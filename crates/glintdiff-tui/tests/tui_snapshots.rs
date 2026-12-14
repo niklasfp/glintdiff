@@ -22980,4 +22980,44 @@ fn about_and_settings_expose_manual_update_checks_with_shared_status_wording() {
         settings_frame.contains("Release channel"),
         "{settings_frame}"
     );
+
+    // The release found on the stable channel is still shown after Cancel.
+    let _ = update(&mut model, Msg::OverlayCancel);
+    assert!(matches!(
+        model.update_status,
+        glintdiff_core::updates::UpdateStatus::Available(_)
+    ));
+
+    // A check of the draft's channel is dropped with the draft, and its late answer with it.
+    let _ = update(&mut model, Msg::OpenSettings);
+    let Overlay::Settings(st) = &mut model.overlay else {
+        panic!("Settings is open");
+    };
+    st.draft.updates.channel = glintdiff_core::config::UpdateChannel::Prerelease;
+    st.field_index = glintdiff_tui::settings::UPDATES_CHECK_NOW_ROW;
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    let Some(Effect::CheckForUpdates { seq, channel }) = effects.first() else {
+        panic!("a check starts: {effects:?}");
+    };
+    assert_eq!(*channel, glintdiff_core::config::UpdateChannel::Prerelease);
+    let _ = update(&mut model, Msg::OverlayCancel);
+    assert_eq!(
+        model.update_status,
+        glintdiff_core::updates::UpdateStatus::Idle
+    );
+    let _ = update(
+        &mut model,
+        Msg::UpdateCheckFinished {
+            seq: *seq,
+            result: Ok(glintdiff_core::updates::UpdateCheckOutcome::Available(
+                glintdiff_core::updates::sample::available_update(
+                    glintdiff_core::updates::UpdateProduct::Cli,
+                ),
+            )),
+        },
+    );
+    assert_eq!(
+        model.update_status,
+        glintdiff_core::updates::UpdateStatus::Idle
+    );
 }

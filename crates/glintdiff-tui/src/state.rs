@@ -1015,6 +1015,8 @@ pub struct AppModel {
     pub pattern_import_running: bool,
     /// Current state of signed release update checks (shared wording from `glintdiff-core`).
     pub update_status: glintdiff_core::updates::UpdateStatus,
+    /// The channel `update_status` is about, once a check was asked for.
+    pub update_channel: Option<glintdiff_core::config::UpdateChannel>,
     /// Monotonic sequence number for in-flight background update checks.
     pub update_check_seq: u64,
     /// In-flight background update check thread handle (never runs unless requested or opt-in auto).
@@ -1091,9 +1093,23 @@ pub enum PrTabItem {
 impl AppModel {
     /// Takes over the update check of the review that is left: it is about the app.
     pub fn keep_updates_of(&mut self, left: &mut AppModel) {
+        self.update_channel = left.update_channel;
         self.update_check_seq = left.update_check_seq;
         self.update_status = std::mem::take(&mut left.update_status);
         self.update_run = left.update_run.take();
+    }
+
+    /// Drops what a check said, or will say, about another channel than the one in the settings.
+    fn follow_update_channel(&mut self) {
+        if self
+            .update_channel
+            .is_some_and(|channel| channel != self.config.updates.channel)
+        {
+            self.update_channel = None;
+            self.update_check_seq += 1;
+            self.update_run = None;
+            self.update_status = glintdiff_core::updates::UpdateStatus::Idle;
+        }
     }
 
     /// Starts looking for a release on `channel`, or nothing while a check is on its way.
@@ -1104,6 +1120,7 @@ impl AppModel {
         if self.update_status.is_busy() {
             return None;
         }
+        self.update_channel = Some(channel);
         self.update_check_seq += 1;
         self.update_status = glintdiff_core::updates::UpdateStatus::Checking;
         Some(Effect::CheckForUpdates {
@@ -1759,6 +1776,7 @@ impl AppModel {
             counts_missing: false,
             pattern_import_running: false,
             update_status: glintdiff_core::updates::UpdateStatus::Idle,
+            update_channel: None,
             update_check_seq: 0,
             update_run: None,
             publishing_review: None,
@@ -8179,6 +8197,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     }
                     // Revert all live previews without shifting viewport scroll.
                     model.config = st.original;
+                    model.follow_update_channel();
                     model.comment_labels = model.config.comments.labels();
                     model.apply_theme_spec(&st.original_theme_spec);
                     model.inspector_open = st.original_inspector_open;
@@ -8358,6 +8377,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         let queue_was_on = model.config.review_queue.enabled;
                         let github_changed = model.config.github != saved.github;
                         model.config = saved.clone();
+                        model.follow_update_channel();
                         model.comment_labels = model.config.comments.labels();
                         // A sign-in or another backend can answer what could not be fetched.
                         model.link_card.previews.clear_cache();

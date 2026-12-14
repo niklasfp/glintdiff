@@ -290,6 +290,8 @@ pub struct GuiUpdater {
     source: StatusSource,
     /// The channel `status` is about: of the saved settings, or of the last check asked for.
     channel: UpdateChannel,
+    /// The saved channel, while an update that is restarting keeps the status on the other one.
+    channel_after_restart: Option<UpdateChannel>,
     /// Where a check that moves from the service to the core keeps its sequence marks.
     state_file: Option<PathBuf>,
     check_seq: u64,
@@ -315,6 +317,7 @@ impl Default for GuiUpdater {
             status: UpdateStatus::Idle,
             source: StatusSource::Core,
             channel: UpdateChannel::Stable,
+            channel_after_restart: None,
             state_file: None,
             check_seq: 0,
             check_run: None,
@@ -474,17 +477,22 @@ impl GuiUpdater {
     }
 
     fn start_core_check(&mut self, channel: UpdateChannel, state_file: Option<PathBuf>) {
-        self.check_seq += 1;
-        let seq = self.check_seq;
-        self.source = StatusSource::Core;
-        self.status = UpdateStatus::Checking;
-        let req = UpdateCheckRequest::for_current(
+        self.run_core_check(UpdateCheckRequest::for_current(
             UpdateProduct::Gui,
             channel,
             // Only the service installs a release, and it never shows through this check.
             false,
             state_file,
-        );
+        ));
+    }
+
+    /// Runs `req` off the UI thread and shows its answer.
+    pub(crate) fn run_core_check(&mut self, req: UpdateCheckRequest) {
+        self.check_seq += 1;
+        let seq = self.check_seq;
+        self.channel = req.channel;
+        self.source = StatusSource::Core;
+        self.status = UpdateStatus::Checking;
         let waker = Arc::clone(&self.waker);
         let notify = Box::new(move || {
             let wake = waker.lock().ok().and_then(|slot| slot.clone());
@@ -524,17 +532,10 @@ impl GuiUpdater {
     /// shown, and the answer of a check still on its way there is dropped.
     pub fn sync_config(&mut self, config: &AppConfig) {
         let channel = config.updates.channel;
-        if channel != self.channel {
-            self.channel = channel;
-            if !matches!(self.status, UpdateStatus::Restarting { .. }) {
-                self.check_run = None;
-                self.status = UpdateStatus::Idle;
-                self.source = match channel {
-                    UpdateChannel::Stable if self.service.is_some() => StatusSource::Service,
-                    _ => StatusSource::Core,
-                };
-                self.service_revision = u64::MAX;
-            }
+        if matches!(self.status, UpdateStatus::Restarting { .. }) {
+            self.channel_after_restart = Some(channel);
+        } else {
+            self.follow_channel(channel);
         }
         if let Some(service) = &mut self.service {
             let auto_allowed = should_auto_check(AutoCheckInputs::for_process(
@@ -544,6 +545,21 @@ impl GuiUpdater {
             ));
             service.set_auto_check_enabled(auto_allowed && channel == UpdateChannel::Stable);
         }
+    }
+
+    fn follow_channel(&mut self, channel: UpdateChannel) {
+        self.channel_after_restart = None;
+        if channel == self.channel {
+            return;
+        }
+        self.channel = channel;
+        self.check_run = None;
+        self.status = UpdateStatus::Idle;
+        self.source = match channel {
+            UpdateChannel::Stable if self.service.is_some() => StatusSource::Service,
+            _ => StatusSource::Core,
+        };
+        self.service_revision = u64::MAX;
     }
 
     /// Cleanly disposes the updater service during application quit.
@@ -637,6 +653,14 @@ impl GuiUpdater {
         if service_cannot_check {
             let state_file = self.state_file.clone();
             self.start_core_check(UpdateChannel::Stable, state_file);
+        }
+
+        // A restart the reviewer called off: the status follows the saved channel again.
+        if !matches!(self.status, UpdateStatus::Restarting { .. })
+            && let Some(channel) = self.channel_after_restart.take()
+        {
+            self.follow_channel(channel);
+            changed = true;
         }
 
         changed

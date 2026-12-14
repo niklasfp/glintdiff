@@ -18230,6 +18230,105 @@ fn the_crash_scenes_show_the_notice_and_the_report_in_both_themes() {
     }
 }
 
+/// An update check that fails at once, without leaving this machine.
+fn refused_update_check(
+    channel: glintdiff_core::config::UpdateChannel,
+) -> glintdiff_core::updates::UpdateCheckRequest {
+    use glintdiff_core::updates::{UpdateCheckRequest, UpdateEndpoints, UpdateProduct};
+    let mut req = UpdateCheckRequest::for_current(UpdateProduct::Gui, channel, false, None);
+    req.endpoints = UpdateEndpoints {
+        web_base: "http://127.0.0.1:1".to_string(),
+        api_base: "http://127.0.0.1:1".to_string(),
+        ..UpdateEndpoints::default()
+    };
+    req
+}
+
+fn update_check_answer(state: &mut AppState) -> glintdiff_core::updates::UpdateStatus {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while state.updates.status.is_busy() && std::time::Instant::now() < deadline {
+        state.poll_updates();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    state.updates.status.clone()
+}
+
+#[test]
+fn an_update_check_goes_on_through_a_switch_of_repository() {
+    use glintdiff_core::config::UpdateChannel;
+    use glintdiff_core::updates::{InstallCapability, UpdateStatus};
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    let woken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = std::sync::Arc::clone(&woken);
+    state.set_updater_waker(std::sync::Arc::new(move || {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst)
+    }));
+    state.updates.capability = InstallCapability::InPlace;
+    state.close_repository();
+    state
+        .updates
+        .run_core_check(refused_update_check(UpdateChannel::Stable));
+    state.open_repository(fx.config.repo_path.clone());
+    assert!(!state.shows_start_page());
+    assert!(state.updates.capability.is_in_place());
+    assert_eq!(state.updates.status, UpdateStatus::Checking);
+    assert!(matches!(
+        update_check_answer(&mut state),
+        UpdateStatus::Error { .. }
+    ));
+    assert!(woken.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+fn leaving_an_update_channel_drops_what_its_check_said() {
+    use glintdiff_core::config::UpdateChannel;
+    use glintdiff_core::updates::UpdateStatus;
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+
+    // Checked for the channel of the draft, which Cancel takes back: while on its way, and
+    // after it answered.
+    for answered in [false, true] {
+        state.open_settings();
+        state.settings.draft.updates.channel = UpdateChannel::Prerelease;
+        state
+            .updates
+            .run_core_check(refused_update_check(UpdateChannel::Prerelease));
+        if answered {
+            assert!(matches!(
+                update_check_answer(&mut state),
+                UpdateStatus::Error { .. }
+            ));
+        }
+        state.cancel_settings();
+        assert_eq!(state.updates.status, UpdateStatus::Idle);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        state.poll_updates();
+        assert_eq!(state.updates.status, UpdateStatus::Idle);
+    }
+
+    // A restart under way keeps its status. Called off, its release is not shown under the
+    // channel saved meanwhile.
+    state.updates.status = UpdateStatus::Restarting {
+        version: "99.0.0".to_string(),
+    };
+    let mut config = state.app_config.clone();
+    config.updates.channel = UpdateChannel::Prerelease;
+    state.updates.sync_config(&config);
+    state.poll_updates();
+    assert!(matches!(
+        state.updates.status,
+        UpdateStatus::Restarting { .. }
+    ));
+    state.updates.status = UpdateStatus::ReadyToRestart {
+        version: "99.0.0".to_string(),
+        release_url: String::new(),
+    };
+    state.poll_updates();
+    assert_eq!(state.updates.status, UpdateStatus::Idle);
+}
+
 #[test]
 fn the_crash_notice_stays_through_a_switch_of_repository() {
     use crate::crash_ui::*;

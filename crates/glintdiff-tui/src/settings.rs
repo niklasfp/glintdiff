@@ -154,7 +154,7 @@ const QUEUE_ROW: usize = 4;
 
 /// The row of the Updates check cadence in `Appearance & UI`; channel is `+ 1`, check now `+ 2`.
 pub(crate) const UPDATES_ROW: usize = 6;
-pub(crate) const UPDATES_CHECK_NOW_ROW: usize = UPDATES_ROW + 2;
+pub const UPDATES_CHECK_NOW_ROW: usize = UPDATES_ROW + 2;
 
 /// Which text field is currently being edited inline inside the TUI Settings modal.
 #[derive(Clone, Debug, PartialEq, Eq)]
