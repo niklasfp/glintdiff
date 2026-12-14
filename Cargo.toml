@@ -51,6 +51,10 @@ exr = { version = "1.74", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "exr"] }
 # Pure-Rust JPEG XL decoder (no rayon; uses `moxcms` already pulled in by `image` for ICC/gamut).
 jxl-oxide = { version = "0.12", default-features = false, features = ["moxcms"] }
+# Parts of `jxl-oxide` it does not re-export, to check a file's headers before it is decoded.
+jxl-bitstream = "1.1"
+jxl-coding = "1.0"
+jxl-oxide-common = "1.0"
 notify = "9"
 # Markdown parsing for the rendered file preview (no HTML renderer, no CLI).
 pulldown-cmark = { version = "0.13", default-features = false }

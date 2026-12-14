@@ -43,11 +43,13 @@ use std::borrow::Cow;
 use std::io::Cursor;
 
 use image::RgbaImage;
+use jxl_bitstream::{Bitstream, ContainerParser, ParseEvent};
 use jxl_oxide::color::{ColourEncoding, ColourSpace, Primaries, TransferFunction, WhitePoint};
 use jxl_oxide::{
-    AllocTracker, EnumColourEncoding, ImageStream, InitializeResult, JxlImage, JxlThreadPool,
-    RenderingIntent,
+    AllocTracker, EnumColourEncoding, ImageHeader, ImageStream, InitializeResult, JxlImage,
+    JxlThreadPool, RenderingIntent,
 };
+use jxl_oxide_common::Bundle;
 
 use crate::preview::{
     MAX_DECODE_ALLOC_BYTES, MAX_IMAGE_PREVIEW_BYTES, format_byte_size, image_cap_reason,
@@ -1352,8 +1354,17 @@ const JXL_CONTAINER_SIG: [u8; 12] = [
 ];
 /// Chunk size fed to `jxl-oxide` while reading the header and frame 0.
 const JXL_FEED_CHUNK: usize = 64 * 1024;
-/// Largest embedded ICC profile forwarded to `moxcms` inside `jxl-oxide`.
-const MAX_JXL_ICC_BYTES: usize = 16 * 1024 * 1024;
+/// Largest embedded ICC profile, encoded and unpacked.
+const MAX_JXL_ICC_BYTES: u64 = 4 * 1024 * 1024;
+/// Most bytes of commands an embedded profile is unpacked with. One byte can stand for 36 bytes of
+/// the profile, and the decoder compares the result with the declared size only at the end.
+const MAX_JXL_ICC_COMMANDS: u64 = 256 * 1024;
+/// Contexts of the entropy code of an embedded profile.
+const JXL_ICC_CONTEXTS: u32 = 41;
+/// Most bytes of a codestream before its first frame. The desktop app's decoder starts over from
+/// the first byte for each chunk it is fed until the header is whole, so a long one takes minutes.
+const MAX_JXL_HEADER_BYTES: usize = 4 * 1024 * 1024;
+const JXL_CODESTREAM_SIG: [u8; 2] = [0xff, 0x0a];
 /// Scratch buffer length (divisible by 1, 2, 3, and 4) for streaming decoded channels to RGBA8.
 const JXL_STREAM_SCRATCH: usize = 3072;
 
@@ -1428,154 +1439,77 @@ fn parse_jxl_codestream_size(bytes: &[u8]) -> Result<(u32, u32), String> {
     Ok((w, ysize))
 }
 
-fn append_jxl_head(buf: &mut [u8; 16], len: &mut usize, chunk: &[u8]) {
-    let take = (buf.len() - *len).min(chunk.len());
-    buf[*len..*len + take].copy_from_slice(&chunk[..take]);
-    *len += take;
-}
-
-type JxlBmffBox<'a> = ([u8; 4], &'a [u8], usize);
-
-fn read_jxl_bmff_box(bytes: &[u8], pos: usize) -> Result<Option<JxlBmffBox<'_>>, String> {
-    let invalid = || "invalid JPEG XL container".to_string();
-    if pos >= bytes.len() {
-        return Ok(None);
-    }
-    let header = pos
-        .checked_add(8)
-        .and_then(|end| bytes.get(pos..end))
-        .ok_or_else(invalid)?;
-    let size32 = be_u32(header, 0).ok_or_else(invalid)?;
-    let kind: [u8; 4] = bytes_at(header, 4).ok_or_else(invalid)?;
-    let (payload_start, end) = match size32 {
-        0 => (pos + 8, bytes.len()),
-        1 => {
-            let wide = pos
-                .checked_add(16)
-                .and_then(|end| bytes.get(pos + 8..end))
-                .ok_or_else(invalid)?;
-            let size64 = be_u64(wide, 0).ok_or_else(invalid)?;
-            if size64 < 16 {
-                return Err(invalid());
-            }
-            let size = usize::try_from(size64).map_err(|_| invalid())?;
-            let end = pos
-                .checked_add(size)
-                .filter(|&e| e <= bytes.len())
-                .ok_or_else(invalid)?;
-            (pos + 16, end)
-        }
-        s if s < 8 => return Err(invalid()),
-        s => {
-            let end = pos
-                .checked_add(s as usize)
-                .filter(|&e| e <= bytes.len())
-                .ok_or_else(invalid)?;
-            (pos + 8, end)
-        }
-    };
-    Ok(Some((kind, &bytes[payload_start..end], end)))
-}
-
-fn parse_jxl_container_size(bytes: &[u8]) -> Result<(u32, u32), String> {
-    let invalid = || "invalid JPEG XL container".to_string();
-    let mut pos = JXL_CONTAINER_SIG.len();
-    let mut version: Option<u32> = None;
-    let mut codestream = [0u8; 16];
-    let mut codestream_len = 0usize;
-    let mut saw_jxlp = false;
-    let mut saw_last_jxlp = false;
-    let mut next_jxlp = 0u32;
-    let mut pending_jxlp: [Option<(&[u8], bool)>; 16] = [None; 16];
-    let mut boxes_scanned = 0usize;
-
-    while let Some((kind, payload, next)) = read_jxl_bmff_box(bytes, pos)? {
-        boxes_scanned += 1;
-        if boxes_scanned > MAX_AVIF_BOXES {
-            return Err("JPEG XL container exceeds header box limit".to_string());
-        }
-        pos = next;
-        if version.is_none() {
-            if &kind != b"ftyp" || payload.len() < 8 || &payload[0..4] != b"jxl " {
-                return Err(invalid());
-            }
-            let ver = be_u32(payload, 4).ok_or_else(invalid)?;
-            if ver > 1 {
-                return Err(invalid());
-            }
-            version = Some(ver);
-            continue;
-        }
-        match &kind {
-            b"ftyp" => return Err(invalid()),
-            b"jxlc" => {
-                if saw_jxlp {
-                    return Err(invalid());
-                }
-                return parse_jxl_codestream_size(payload);
-            }
-            b"jxlp" => {
-                if saw_last_jxlp || payload.len() < 4 {
-                    return Err(invalid());
-                }
-                saw_jxlp = true;
-                let raw = be_u32(payload, 0).ok_or_else(invalid)?;
-                let is_last = (raw & 0x8000_0000) != 0;
-                let idx = raw & 0x7fff_ffff;
-                let chunk = &payload[4..];
-                if idx < next_jxlp {
-                    return Err(invalid());
-                }
-                if idx == next_jxlp {
-                    append_jxl_head(&mut codestream, &mut codestream_len, chunk);
-                    if is_last {
-                        saw_last_jxlp = true;
-                    } else {
-                        next_jxlp = next_jxlp.checked_add(1).ok_or_else(invalid)?;
-                        while let Some(slot) = pending_jxlp.get_mut(next_jxlp as usize) {
-                            let Some((pchunk, plast)) = slot.take() else {
-                                break;
-                            };
-                            append_jxl_head(&mut codestream, &mut codestream_len, pchunk);
-                            if plast {
-                                saw_last_jxlp = true;
-                                break;
-                            }
-                            next_jxlp = next_jxlp.checked_add(1).ok_or_else(invalid)?;
-                        }
-                    }
-                } else {
-                    if version != Some(1) {
-                        return Err(invalid());
-                    }
-                    let slot = pending_jxlp.get_mut(idx as usize).ok_or_else(invalid)?;
-                    if slot.is_some() {
-                        return Err(invalid());
-                    }
-                    *slot = Some((chunk, is_last));
-                }
-                if codestream_len >= 11 {
-                    return parse_jxl_codestream_size(&codestream[..codestream_len]);
-                }
-            }
-            _ => {}
-        }
-    }
-    if codestream_len > 0 {
-        parse_jxl_codestream_size(&codestream[..codestream_len])
-    } else {
-        Err(invalid())
-    }
-}
-
-fn parse_jxl_raw_size(bytes: &[u8]) -> Result<(u32, u32), String> {
-    if bytes.starts_with(&[0xff, 0x0a]) {
-        parse_jxl_codestream_size(bytes)
+/// The codestream of a JPEG XL file: the file itself, or what the codestream boxes of a container
+/// hold, put together by the parser the decoder uses. Only this is ever decoded. The other boxes of
+/// a container (metadata, what it takes to write the original JPEG file again) are not needed for
+/// the picture, and the decoder would unpack compressed ones without a limit.
+pub(crate) fn jxl_codestream(bytes: &[u8]) -> Result<Cow<'_, [u8]>, String> {
+    let mut codestream = Cow::Borrowed(&[][..]);
+    if bytes.starts_with(&JXL_CODESTREAM_SIG) {
+        codestream = Cow::Borrowed(bytes);
     } else if bytes.starts_with(&JXL_CONTAINER_SIG) {
-        parse_jxl_container_size(bytes)
+        for event in ContainerParser::new().feed_bytes(bytes) {
+            let event = event.map_err(|e| format!("invalid JPEG XL container: {e}"))?;
+            match event {
+                ParseEvent::Codestream(part) if codestream.is_empty() => {
+                    codestream = Cow::Borrowed(part);
+                }
+                ParseEvent::Codestream(part) => codestream.to_mut().extend_from_slice(part),
+                _ => {}
+            }
+        }
+    }
+    if codestream.starts_with(&JXL_CODESTREAM_SIG) {
+        Ok(codestream)
     } else {
         Err("invalid JPEG XL header".to_string())
     }
+}
+
+/// Checks how large the colour profile embedded in a codestream says it is. The decoder allocates
+/// what the profile declares, outside of its memory limit, and a few bytes can declare 256 MiB.
+/// Reads the same fields in the same way as the decoder, and nothing after them.
+fn check_jxl_icc(codestream: &[u8]) -> Result<Option<String>, String> {
+    let mut bits = Bitstream::new(codestream);
+    let header = ImageHeader::parse(&mut bits, ()).map_err(|e| e.to_string())?;
+    if !header.metadata.colour_encoding.want_icc() {
+        return Ok(None);
+    }
+    let too_large = || {
+        Some(format!(
+            "the color profile of this JPEG XL image is larger than {}",
+            format_byte_size(MAX_JXL_ICC_BYTES)
+        ))
+    };
+    let encoded = bits.read_u64().map_err(|e| e.to_string())?;
+    if encoded > MAX_JXL_ICC_BYTES {
+        return Ok(too_large());
+    }
+    let mut decoder = jxl_coding::Decoder::parse(&mut bits, JXL_ICC_CONTEXTS)
+        .and_then(|mut d| d.begin(&mut bits).map(|()| d))
+        .map_err(|e| e.to_string())?;
+    // The profile starts with two sizes of at most nine bytes each, all in the first context.
+    let mut left = encoded.min(18);
+    let mut read_size = || -> Result<u64, String> {
+        let mut value = 0u64;
+        for shift in (0..63).step_by(7) {
+            if left == 0 {
+                return Err("truncated color profile".to_string());
+            }
+            left -= 1;
+            let byte = decoder
+                .read_varint(&mut bits, 0)
+                .map_err(|e| e.to_string())?;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        Ok(value)
+    };
+    let (unpacked, commands) = (read_size()?, read_size()?);
+    let fits = unpacked <= MAX_JXL_ICC_BYTES && commands <= MAX_JXL_ICC_COMMANDS;
+    Ok(if fits { None } else { too_large() })
 }
 
 /// Recognises a JPEG XL container (12-byte signature) or bare codestream (`FF 0A`).
@@ -1607,11 +1541,19 @@ fn init_jxl_header(bytes: &[u8]) -> Result<(JxlImage, usize), String> {
         .build_uninit();
     let mut pos = 0usize;
     let mut window = JXL_FEED_CHUNK;
+    let header = &bytes[..bytes.len().min(MAX_JXL_HEADER_BYTES)];
     let image = loop {
-        if pos >= bytes.len() {
-            return Err("unexpected end of JPEG XL header".to_string());
+        if pos >= header.len() {
+            return Err(if header.len() < bytes.len() {
+                format!(
+                    "the header is larger than {}",
+                    format_byte_size(MAX_JXL_HEADER_BYTES as u64)
+                )
+            } else {
+                "unexpected end of JPEG XL header".to_string()
+            });
         }
-        let end = pos.saturating_add(window).min(bytes.len());
+        let end = pos.saturating_add(window).min(header.len());
         let consumed = uninit
             .feed_bytes(&bytes[pos..end])
             .map_err(|e| e.to_string())?;
@@ -1619,12 +1561,11 @@ fn init_jxl_header(bytes: &[u8]) -> Result<(JxlImage, usize), String> {
         match uninit.try_init().map_err(|e| e.to_string())? {
             InitializeResult::NeedMoreData(next) => {
                 uninit = next;
-                if consumed == 0 {
-                    if end >= bytes.len() {
-                        return Err("unexpected end of JPEG XL header".to_string());
-                    }
-                    window = window.saturating_mul(2);
+                if consumed == 0 && end >= header.len() {
+                    return Err("unexpected end of JPEG XL header".to_string());
                 }
+                // Each try starts over from the first byte, so ever larger steps keep them few.
+                window = window.saturating_mul(2);
             }
             InitializeResult::Initialized(img) => break img,
         }
@@ -1635,7 +1576,8 @@ fn init_jxl_header(bytes: &[u8]) -> Result<(JxlImage, usize), String> {
 /// Probes a JPEG XL image without decoding frame pixels, applying JXL header orientation.
 pub(crate) fn probe_jxl(bytes: &[u8]) -> Result<ProbeOutcome, String> {
     let unreadable = |msg: &str| format!("not a readable JPEG XL image: {msg}");
-    let (raw_w, raw_h) = parse_jxl_raw_size(bytes).map_err(|e| unreadable(&e))?;
+    let codestream = jxl_codestream(bytes).map_err(|e| unreadable(&e))?;
+    let (raw_w, raw_h) = parse_jxl_codestream_size(&codestream).map_err(|e| unreadable(&e))?;
     // If raw dimensions already exceed caps, stop here without feeding `jxl-oxide` so oversized
     // headers allocate nothing while still reporting their dimensions.
     if image_cap_reason(0, raw_w, raw_h).is_some() {
@@ -1645,7 +1587,15 @@ pub(crate) fn probe_jxl(bytes: &[u8]) -> Result<ProbeOutcome, String> {
             extra_cap_reason: None,
         });
     }
-    let (image, _) = init_jxl_header(bytes).map_err(|e| unreadable(&e))?;
+    let icc = check_jxl_icc(&codestream).map_err(|e| unreadable(&e))?;
+    if icc.is_some() {
+        return Ok(ProbeOutcome {
+            width: raw_w,
+            height: raw_h,
+            extra_cap_reason: icc,
+        });
+    }
+    let (image, _) = init_jxl_header(&codestream).map_err(|e| unreadable(&e))?;
     Ok(ProbeOutcome {
         width: image.width(),
         height: image.height(),
@@ -1787,8 +1737,14 @@ fn stream_jxl_to_rgba8(
 /// Decodes a JPEG XL image (or keyframe 0 of an animated JPEG XL) to straight-alpha sRGB RGBA8.
 pub(crate) fn decode_jxl(bytes: &[u8]) -> Result<RgbaImage, String> {
     let undecodable = jxl_failure;
-    let (raw_w, raw_h) = parse_jxl_raw_size(bytes).map_err(|e| undecodable(&e))?;
-    if let Some(reason) = image_cap_reason(bytes.len(), raw_w, raw_h) {
+    let encoded_len = bytes.len();
+    let codestream = jxl_codestream(bytes).map_err(|e| undecodable(&e))?;
+    let bytes = codestream.as_ref();
+    let (raw_w, raw_h) = parse_jxl_codestream_size(bytes).map_err(|e| undecodable(&e))?;
+    if let Some(reason) = image_cap_reason(encoded_len, raw_w, raw_h) {
+        return Err(reason);
+    }
+    if let Some(reason) = check_jxl_icc(bytes).map_err(|e| undecodable(&e))? {
         return Err(reason);
     }
     let (mut image, mut pos) = init_jxl_header(bytes).map_err(|e| undecodable(&e))?;
@@ -1806,14 +1762,10 @@ pub(crate) fn decode_jxl(bytes: &[u8]) -> Result<RgbaImage, String> {
     let mut fallback_icc: Option<Vec<u8>> = None;
 
     if is_icc_source {
-        let icc_bytes = image.original_icc();
-        let oversized_icc = icc_bytes.is_some_and(|icc| icc.len() > MAX_JXL_ICC_BYTES);
-        if orig_has_black || xyb_encoded || !oversized_icc {
-            if !orig_has_black && !xyb_encoded {
-                fallback_icc = icc_bytes.map(|b| b.to_vec());
-            }
-            image.request_color_encoding(EnumColourEncoding::srgb(RenderingIntent::Relative));
+        if !orig_has_black && !xyb_encoded {
+            fallback_icc = image.original_icc().map(|b| b.to_vec());
         }
+        image.request_color_encoding(EnumColourEncoding::srgb(RenderingIntent::Relative));
     } else if !jxl_is_already_srgb(&image.image_header().metadata.colour_encoding) {
         image.request_color_encoding(EnumColourEncoding::srgb(RenderingIntent::Relative));
     }
@@ -1914,12 +1866,16 @@ fn read_exr_cstr<'a>(bytes: &'a [u8], pos: &mut usize, max_len: usize) -> Result
 /// Copies of the largest block that are in memory at once while it is decoded: the compressed
 /// bytes, the unpacked bytes and the working buffers of the compression method.
 const EXR_BLOCK_COPIES: u64 = 4;
+/// The `compression` value of RLE.
+const EXR_RLE: u8 = 1;
+/// Bytes one compressed byte of RLE unpacks to at most: two bytes stand for up to 128.
+const EXR_RLE_GROWTH: u64 = 64;
 /// Most bytes all blocks of the data window may unpack to. Channels that are not drawn are
 /// unpacked too, so without a limit a small file could keep the decoder busy for minutes.
 const MAX_EXR_UNPACKED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Scan lines stored together in one block, by the value of the `compression` attribute. The
-/// methods [`check_exr_compression`] refuses count as the largest block.
+/// methods [`check_exr_compression`] refuses never get this far.
 fn exr_lines_per_block(compression: u8) -> u32 {
     match compression {
         0..=2 => 1,      // none, RLE, ZIPS
@@ -2102,18 +2058,18 @@ fn parse_exr_part(
 
 /// Checks the windows of a part as a float buffer, which the desktop app's decoder makes of the
 /// whole picture ([`decode_exr`] does not), so both apps accept the same files.
-fn check_exr_part_caps(part: &ExrPart) -> Option<String> {
+fn check_exr_part_caps(part: &ExrPart, encoded_len: usize) -> Option<String> {
     let bpp = part.channels.decoded_bpp();
     check_buffer_caps(part.display_window.0, part.display_window.1, bpp)
         .or_else(|| check_buffer_caps(part.data_window.0, part.data_window.1, bpp))
         .or_else(|| check_exr_compression(part))
-        .or_else(|| check_exr_block_caps(part))
+        .or_else(|| check_exr_block_caps(part, encoded_len))
 }
 
 /// Refuses the compression methods whose blocks say themselves how large they unpack. The decoder
 /// allocates what such a block declares, so a damaged file of a few kilobytes can ask for more
-/// memory than there is and end the process. The other methods unpack to the size the header
-/// gives, which [`check_exr_block_caps`] bounds.
+/// memory than there is and end the process. [`check_exr_block_caps`] bounds what the other
+/// methods unpack to.
 fn check_exr_compression(part: &ExrPart) -> Option<String> {
     match part.compression {
         0..=7 => None,
@@ -2125,12 +2081,24 @@ fn check_exr_compression(part: &ExrPart) -> Option<String> {
 /// Checks what decoding a part takes beyond the picture itself. A block holds every channel of
 /// its pixels and is unpacked whole, so a file with many channels or one large tile can need far
 /// more memory than its picture.
-fn check_exr_block_caps(part: &ExrPart) -> Option<String> {
+///
+/// The other methods stop at the size the header gives, but RLE can step past it and then unpacks
+/// the whole block, so there the compressed bytes count, at the most they can unpack to.
+fn check_exr_block_caps(part: &ExrPart, encoded_len: usize) -> Option<String> {
     let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
     let (w, h) = part.data_window;
     let lines = area((w, h.min(exr_lines_per_block(part.compression))));
     let tile = part.tile.map_or(0, |(tw, th)| area((tw.min(w), th.min(h))));
-    let block = lines.max(tile).saturating_mul(part.channels.stored_bpp);
+    let mut block = lines.max(tile).saturating_mul(part.channels.stored_bpp);
+    if part.compression == EXR_RLE {
+        // The decoder reads as many compressed bytes as a whole tile has, also for a tile that
+        // the data window cuts.
+        let stored = part.tile.map_or(lines, area).max(lines);
+        let compressed = stored
+            .saturating_mul(part.channels.stored_bpp)
+            .min(encoded_len as u64);
+        block = block.max(compressed.saturating_mul(EXR_RLE_GROWTH));
+    }
     let needed = block
         .saturating_mul(EXR_BLOCK_COPIES)
         .saturating_add(area(part.display_window).saturating_mul(4));
@@ -2179,7 +2147,7 @@ pub(crate) fn probe_exr(bytes: &[u8]) -> Result<ProbeOutcome, String> {
         if part.is_deep || !part.channels.has_rgb() {
             return Err(unreadable("image does not contain non-deep RGB channels"));
         }
-        let extra_cap_reason = check_exr_part_caps(&part);
+        let extra_cap_reason = check_exr_part_caps(&part, bytes.len());
         return Ok(ProbeOutcome {
             width: part.display_window.0,
             height: part.display_window.1,
@@ -2205,7 +2173,7 @@ pub(crate) fn probe_exr(bytes: &[u8]) -> Result<ProbeOutcome, String> {
         let part =
             parse_exr_part(bytes, &mut pos, max_name_len, false).map_err(|e| unreadable(&e))?;
         if extra_cap_reason.is_none() {
-            extra_cap_reason = check_exr_part_caps(&part);
+            extra_cap_reason = check_exr_part_caps(&part, bytes.len());
         }
         if selected.is_none() && !part.is_deep && part.channels.has_rgb() {
             selected = Some(part.display_window);
@@ -2547,7 +2515,8 @@ pub mod sample {
 mod tests {
     use super::*;
     use crate::preview::{
-        ImageFormat, ImageInfo, PreviewKind, classify, decode_image, inspect_blob, probe_image,
+        ImageFormat, ImageInfo, PreviewKind, classify, decode_image, decoder_input, inspect_blob,
+        probe_image,
     };
 
     /// 2×2 animated 2-frame JPEG XL codestream (frame 0 red, frame 1 blue).
@@ -2573,6 +2542,31 @@ mod tests {
         0xdc, 0x9b, 0x24, 0x49, 0x42, 0x40, 0x55, 0x55, 0x55, 0x55, 0x55, 0xf5, 0xff, 0xff, 0xff,
         0xdc, 0xfb, 0xba, 0xbb, 0xbb, 0xbb, 0x2f, 0x10, 0x05, 0x00, 0x87, 0xff, 0xb3, 0x72, 0x9c,
         0x71, 0xf4, 0x3f, 0x69, 0x87, 0xbf, 0xc3, 0xff, 0xe8, 0x7f, 0x8c, 0x47, 0x66, 0x08, 0x02,
+    ];
+
+    /// The start of a codestream like [`sample::JXL_RGB_3X2`] up to its frame, with an embedded
+    /// profile of 4 KiB that is nearly all zeros, which take no bits.
+    const JXL_HEAD_ICC_4_KIB: &[u8] = &[
+        0xff, 0x0a, 0x08, 0x00, 0x04, 0x80, 0x10, 0x0e, 0x00, 0x03, 0x98, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x00, 0x07, 0x1a, 0xe2, 0xd0, 0xf6, 0x3f, 0x5c, 0x00, 0xb7, 0xef, 0x01, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    /// The same with a profile of 256 MiB.
+    const JXL_HEAD_ICC_256_MIB: &[u8] = &[
+        0xff, 0x0a, 0x08, 0x00, 0x04, 0x80, 0x10, 0x0e, 0x00, 0x01, 0x02, 0x0c, 0x60, 0xfe, 0xff,
+        0xff, 0xff, 0xff, 0x03, 0x1c, 0x68, 0x88, 0x43, 0xcb, 0xff, 0xff, 0xff, 0xcf, 0x07, 0x70,
+        0xf9, 0xfe, 0xff, 0xff, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ];
+    /// The same with a profile of 4 KiB and a preview frame as large as the file, 5 MiB.
+    const JXL_HEAD_LONG: &[u8] = &[
+        0xff, 0x0a, 0x08, 0x00, 0x04, 0x08, 0x13, 0x20, 0x24, 0x07, 0x80, 0x01, 0xcc, 0xff, 0xff,
+        0xff, 0xff, 0x7f, 0x80, 0x03, 0x0d, 0x71, 0x68, 0xfb, 0x1f, 0x2e, 0x80, 0xdb, 0xf7, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0x03, 0xf0, 0x3e,
     ];
 
     /// 2×2 lossless grayscale bare JPEG XL codestream.
@@ -3282,6 +3276,85 @@ mod tests {
             probe_avif(&file).unwrap_err().contains("channel count"),
             "refused before avif-parse reads it"
         );
+    }
+
+    #[test]
+    fn jxl_declared_profile_size_is_checked_before_decoding() {
+        let file = |head: &[u8]| [head, &sample::JXL_RGB_3X2[6..]].concat();
+        let small = file(JXL_HEAD_ICC_4_KIB);
+        assert_eq!(check_jxl_icc(&small).unwrap(), None);
+        assert_eq!(decode_jxl(&small).unwrap().dimensions(), (3, 2));
+
+        let reason = "the color profile of this JPEG XL image is larger than 4.0 MiB";
+        let large = file(JXL_HEAD_ICC_256_MIB);
+        for file in [wrap_jxl_container(&large), large] {
+            let p = inspect_blob("icc.jxl", Some(&file), file.len() as u64, false).unwrap();
+            assert_eq!(p.unavailable.as_deref(), Some(reason));
+            assert_eq!(p.image.map(|i| (i.width, i.height)), Some((3, 2)));
+            assert_eq!(decode_jxl(&file).unwrap_err(), reason);
+        }
+    }
+
+    #[test]
+    fn jxl_header_length_is_capped() {
+        let mut file = JXL_HEAD_LONG.to_vec();
+        file.resize(5 * 1024 * 1024, 0);
+        let error = probe_jxl(&file).unwrap_err();
+        assert!(error.contains("header is larger than 4.0 MiB"), "{error}");
+    }
+
+    #[test]
+    fn jxl_container_is_reduced_to_its_codestream() {
+        // Two parts of the codestream between a compressed metadata box and one that would hold
+        // what it takes to write the original JPEG file again, neither of them readable.
+        let (first, rest) = sample::JXL_RGB_3X2.split_at(20);
+        let mut file = JXL_CONTAINER_SIG.to_vec();
+        file.extend_from_slice(&bmff_box(b"ftyp", b"jxl \0\0\0\0jxl "));
+        file.extend_from_slice(&bmff_box(b"brob", b"Exif\xff\xff\xff\xff"));
+        file.extend_from_slice(&bmff_box(b"jxlp", &[&[0, 0, 0, 0], first].concat()));
+        file.extend_from_slice(&bmff_box(b"jbrd", b"\xff\xff\xff\xff"));
+        file.extend_from_slice(&bmff_box(b"jxlp", &[&[0x80, 0, 0, 1], rest].concat()));
+
+        let info = inspect_blob("a.jxl", Some(&file), file.len() as u64, false).unwrap();
+        assert!(info.is_available(), "{:?}", info.unavailable);
+        let bare = sample::JXL_RGB_3X2.to_vec();
+        assert_eq!(decode_jxl(&file), decode_jxl(&bare));
+        assert_eq!(decoder_input(&info, file), bare);
+        assert_eq!(decoder_input(&info, bare.clone()), bare);
+
+        // A container inside a container is not a codestream.
+        let nested = wrap_jxl_container(&wrap_jxl_container(&bare));
+        assert!(jxl_codestream(&nested).is_err());
+    }
+
+    #[test]
+    fn exr_rle_memory_counts_what_the_compressed_bytes_can_unpack_to() {
+        use exr::prelude::{Blocks, Compression, Vec2};
+        let rgb = named(&[("B", 0.0), ("G", 0.0), ("R", 0.0)]);
+        let refused = "decoding this OpenEXR image needs more than 256.0 MiB of memory";
+        // One whole tile, and one the data window cuts to a few pixels.
+        for side in [1024, 8] {
+            let size = (side, side);
+            let file =
+                |compression, blocks| exr_file(size, size, (0, 0), &rgb, compression, blocks);
+            let tile = Blocks::Tiles(Vec2(1024, 1024));
+            let mut rle = file(Compression::RLE, tile);
+            assert_eq!(probe_exr(&rle).unwrap().extra_cap_reason, None);
+            assert!(decode_exr(&rle).is_ok());
+            rle.resize(4 * 1024 * 1024, 0);
+            assert_eq!(
+                probe_exr(&rle).unwrap().extra_cap_reason.as_deref(),
+                Some(refused)
+            );
+            // Scan lines are small blocks, and ZIP stops at the size the header gives.
+            for mut fits in [
+                file(Compression::RLE, Blocks::ScanLines),
+                file(Compression::ZIP16, tile),
+            ] {
+                fits.resize(4 * 1024 * 1024, 0);
+                assert_eq!(probe_exr(&fits).unwrap().extra_cap_reason, None);
+            }
+        }
     }
 
     #[test]

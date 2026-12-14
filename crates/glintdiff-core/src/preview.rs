@@ -744,6 +744,20 @@ impl std::fmt::Debug for DecodedImage {
     }
 }
 
+/// The bytes of an available picture as a decoder outside this crate is to get them. A JPEG XL
+/// container is reduced to its codestream: its other boxes are not needed for the picture, and a
+/// decoder would unpack compressed ones without a limit. Any other picture stays as it is.
+pub fn decoder_input(info: &BlobPreview, bytes: Vec<u8>) -> Vec<u8> {
+    if !matches!(info.kind, PreviewKind::Image(ImageFormat::Jxl)) {
+        return bytes;
+    }
+    match preview_codecs::jxl_codestream(&bytes) {
+        Ok(codestream) if codestream.len() < bytes.len() => codestream.into_owned(),
+        Ok(_) => bytes,
+        Err(_) => Vec::new(),
+    }
+}
+
 /// Decodes a raster image (the first frame of an animation) and scales it down to fit
 /// `max_width` × `max_height`, keeping its aspect ratio. Never scales up.
 ///

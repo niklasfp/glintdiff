@@ -4300,6 +4300,13 @@ fn avif_jxl_and_exr_preview_compare_and_markdown_images_in_gui() {
     let mut avis = Vec::new();
     avis.extend_from_slice(&20u32.to_be_bytes());
     avis.extend_from_slice(b"ftypavis\0\0\0\0mif1");
+    // A JPEG XL container with a compressed metadata box that cannot be read: Rune gets the
+    // codestream alone, so it never unpacks such a box.
+    let mut jxl_new = b"\0\0\0\x0cJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl ".to_vec();
+    jxl_new.extend_from_slice(b"\0\0\0\x10brobExif\xff\xff\xff\xff");
+    jxl_new.extend_from_slice(&(sample::JXL_SPLIT_8X8.len() as u32 + 8).to_be_bytes());
+    jxl_new.extend_from_slice(b"jxlc");
+    jxl_new.extend_from_slice(sample::JXL_SPLIT_8X8);
 
     let fx = create_preview_fixture();
     let repo = fx.config.repo_path.clone();
@@ -4326,7 +4333,7 @@ fn avif_jxl_and_exr_preview_compare_and_markdown_images_in_gui() {
     git(&["checkout", "-q", "feat/safe-discount"]);
     git(&["merge", "-q", "main", "-m", "merge main"]);
     std::fs::write(repo.join("assets/banner.avif"), sample::AVIF_NEW).unwrap();
-    std::fs::write(repo.join("assets/palette.jxl"), sample::JXL_SPLIT_8X8).unwrap();
+    std::fs::write(repo.join("assets/palette.jxl"), &jxl_new).unwrap();
     std::fs::write(repo.join("assets/lighting.exr"), &exr_new).unwrap();
     std::fs::write(repo.join("assets/anim.avif"), &avis).unwrap();
     std::fs::write(repo.join("assets/alpha.avif"), sample::AVIF_ALPHA).unwrap();
