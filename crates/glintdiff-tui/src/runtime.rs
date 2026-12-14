@@ -186,6 +186,33 @@ impl ReviewUi {
         )
         .ok();
 
+        // Opt-in automatic update check on startup: strictly suppressed under default `manual`,
+        // headless, `--mcp`, CI, and debug/dev builds.
+        if glintdiff_core::updates::should_auto_check(
+            glintdiff_core::updates::AutoCheckInputs::for_process(
+                model.config.updates.check,
+                false,
+                false,
+            ),
+        ) {
+            model.update_check_seq += 1;
+            model.update_status = glintdiff_core::updates::UpdateStatus::Checking;
+            let req = glintdiff_core::updates::UpdateCheckRequest::for_current(
+                glintdiff_core::updates::UpdateProduct::Cli,
+                model.config.updates.channel,
+                false,
+                model
+                    .config_paths
+                    .updates_state_file()
+                    .map(Path::to_path_buf),
+            );
+            model.update_run = Some(glintdiff_core::updates::UpdateCheckRun::start(
+                model.update_check_seq,
+                req,
+                Some(queue_runs.wake_cb()),
+            ));
+        }
+
         Ok(Self {
             workspace,
             model,
@@ -948,6 +975,17 @@ fn event_loop(
         // link the pointer rested on long enough to fetch.
         for (url, outcome) in model.link_card.fetches.poll() {
             let _ = update(model, Msg::LinkCardFetched { url, outcome });
+        }
+        // 1e. Background signed release update check (explicit or opt-in auto).
+        if let Some(ev) = model.update_run.as_ref().and_then(|r| r.try_recv()) {
+            model.update_run = None;
+            let _ = update(
+                model,
+                Msg::UpdateCheckFinished {
+                    seq: ev.seq,
+                    result: ev.result,
+                },
+            );
         }
         if !model.link_card.fetches.is_full()
             && let Some(target) = model.link_card.previews.due(Instant::now())
@@ -2321,6 +2359,22 @@ fn execute_effects(
                 worker.send(WorkerReq::ImportPatterns {
                     config: Box::new(model.config.clone()),
                 });
+            }
+            Effect::CheckForUpdates { seq, channel } => {
+                let req = glintdiff_core::updates::UpdateCheckRequest::for_current(
+                    glintdiff_core::updates::UpdateProduct::Cli,
+                    channel,
+                    false,
+                    model
+                        .config_paths
+                        .updates_state_file()
+                        .map(Path::to_path_buf),
+                );
+                model.update_run = Some(glintdiff_core::updates::UpdateCheckRun::start(
+                    seq,
+                    req,
+                    Some(queue_runs.wake_cb()),
+                ));
             }
             Effect::SaveConfig(cfg) => model.save_config(&cfg),
         }

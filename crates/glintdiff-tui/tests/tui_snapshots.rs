@@ -509,6 +509,7 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
             | Effect::SaveQueueView(_)
             | Effect::ListRefs { .. }
             | Effect::AheadBehind { .. }
+            | Effect::CheckForUpdates { .. }
             | Effect::Quit => {}
         }
     }
@@ -4117,10 +4118,10 @@ fn settings_fonts_section_snapshot_edits_and_terminal_note() {
     let _ = update(&mut model, Msg::OpenSettings);
     // Move past the 6 Theme & Window rows (the window, then the Review Queue) to the first row
     // of the Fonts subsection.
-    for _ in 0..6 {
+    for _ in 0..9 {
         let _ = update(&mut model, Msg::MoveDown);
     }
-    let screen = render_to_string(&mut model, 150, 38);
+    let screen = render_to_string(&mut model, 150, 44);
     assert!(
         screen.contains(
             " Appearance   Diff   Labels   Editor   Providers   Views   Patterns   Assistant "
@@ -4726,7 +4727,7 @@ fn settings_overlay_renders_all_sections_live_previews_and_cancels_cleanly() {
 
     // Open Settings modal (`Msg::OpenSettings`)
     let _ = update(&mut model, Msg::OpenSettings);
-    let appearance = render_to_string(&mut model, 150, 38);
+    let appearance = render_to_string(&mut model, 150, 44);
     assert!(
         appearance.contains("Settings")
             && appearance.contains("Theme & Window")
@@ -5362,11 +5363,11 @@ fn settings_mark_modified_and_unsaved_rows_with_counts_reset_and_revert() {
     cfg.github.host = Some("ghe.example.com".to_string());
     let mut model = AppModel::from_workspace(&ws, cfg.clone(), None).unwrap();
     let _ = update(&mut model, Msg::OpenSettings);
-    // Move past the 6 Theme & Window rows (the window, then the Review Queue) to Code font.
-    for _ in 0..6 {
+    // Move past the 9 Theme & Window / Review Queue / Updates rows to Code font.
+    for _ in 0..9 {
         let _ = update(&mut model, Msg::MoveDown);
     }
-    let screen = render_to_string(&mut model, 150, 38);
+    let screen = render_to_string(&mut model, 150, 44);
     assert!(
         screen.contains(" Appearance 2   Diff 1   Labels   Editor   Providers 1 "),
         "tab counts:\n{screen}"
@@ -5393,7 +5394,7 @@ fn settings_mark_modified_and_unsaved_rows_with_counts_reset_and_revert() {
     let _ = update(&mut model, Msg::MoveDown);
     let _ = update(&mut model, Msg::MoveRight);
     let _ = update(&mut model, Msg::MoveRight);
-    let screen = render_to_string(&mut model, 150, 38);
+    let screen = render_to_string(&mut model, 150, 44);
     assert!(screen.contains("┌ Settings [1 unsaved]"), "{screen}");
     assert!(screen.contains(" Appearance 2 ✱1 "), "{screen}");
     assert!(screen.contains("4 modified · 1 unsaved") && screen.contains("[s: Save (1)]"));
@@ -5431,7 +5432,7 @@ fn settings_mark_modified_and_unsaved_rows_with_counts_reset_and_revert() {
     ));
     let _ = update(&mut model, Msg::MoveUp);
     let _ = update(&mut model, Msg::SettingsResetField);
-    let screen = render_to_string(&mut model, 150, 38);
+    let screen = render_to_string(&mut model, 150, 44);
     let body = settings_body_lines(&screen);
     assert!(
         body.iter().any(|l| l
@@ -13710,7 +13711,7 @@ fn a_click_on_a_settings_row_selects_it_and_a_second_toggles_it() {
 
     let code_font = cell_of(&screen, "Code font ", None);
     let _ = click(&mut model, code_font);
-    assert_eq!(settings(&model).0, 6);
+    assert_eq!(settings(&model).0, 9);
     let _ = click(&mut model, code_font);
     let Overlay::Settings(st) = &model.overlay else {
         panic!("Settings stays open");
@@ -22217,7 +22218,8 @@ fn about_dialog_draws_each_tab_at_eighty_by_twenty_four() {
     assert!(about.contains("Mark files and hunks reviewed"), "{about}");
     assert!(about.contains("MIT License"), "{about}");
     assert!(about.contains("github.com/niklasfp/glintdiff"), "{about}");
-    assert!(about.contains("y copy diagnostics"), "{about}");
+    assert!(about.contains("u updates"), "{about}");
+    assert!(about.contains("y copy"), "{about}");
     // The box fits inside a 24-row terminal, with a blank row above and below the tabs.
     assert!(about.lines().count() == 24);
     let lines: Vec<&str> = about.lines().collect();
@@ -22253,16 +22255,16 @@ fn about_dialog_draws_each_tab_at_eighty_by_twenty_four() {
     );
     let diagnostics = render_to_string(&mut model, 80, 24);
     for label in [
-        "Version", "Commit", "System", "Terminal", "Graphics", "Theme", "Config",
+        "Version", "Commit", "System", "Terminal", "Graphics", "Updates", "Theme", "Config",
     ] {
         assert!(diagnostics.contains(label), "{label}: {diagnostics}");
     }
     assert!(
-        diagnostics.contains("Paths under your home folder"),
+        diagnostics.contains("Paths under home use ~"),
         "{diagnostics}"
     );
     assert!(
-        diagnostics.contains("not sent anywhere") || diagnostics.contains("Nothing here is sent"),
+        diagnostics.contains("Diagnostics stay local"),
         "{diagnostics}"
     );
 }
@@ -22881,5 +22883,86 @@ gateway,us-east-1,acme/edge,healthy,14250,14.8,=SUM(E2:E3),\"Line 1\nLine 2\",al
             .as_deref()
             .unwrap_or("")
             .contains("unclosed quoted field")
+    );
+}
+
+#[test]
+fn about_and_settings_expose_manual_update_checks_with_shared_status_wording() {
+    let tmp = setup_repo();
+    let ws = ReviewWorkspace::open(tmp.path(), None, DiffTarget::default()).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    // Default config is manual with no active update check at startup.
+    assert_eq!(
+        model.update_status,
+        glintdiff_core::updates::UpdateStatus::Idle
+    );
+    assert!(model.update_run.is_none());
+
+    // Open About dialog and trigger explicit check with `u`.
+    let _ = update(&mut model, Msg::OpenAbout);
+    model.about.settle();
+    let idle_frame = render_to_string(&mut model, 156, 36);
+    assert!(idle_frame.contains("press u to check"), "{idle_frame}");
+
+    let effects = update(&mut model, Msg::CheckForUpdates);
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::CheckForUpdates { .. }))
+    );
+    assert_eq!(
+        model.update_status,
+        glintdiff_core::updates::UpdateStatus::Checking
+    );
+    let checking_frame = render_to_string(&mut model, 156, 36);
+    assert!(
+        checking_frame.contains("Checking for updates"),
+        "{checking_frame}"
+    );
+
+    // Deliver a verified available update and confirm shared status wording renders cleanly.
+    let seq = model.update_check_seq;
+    let sample = glintdiff_core::updates::sample::available_update(
+        glintdiff_core::updates::UpdateProduct::Cli,
+    );
+    let _ = update(
+        &mut model,
+        Msg::UpdateCheckFinished {
+            seq,
+            result: Ok(glintdiff_core::updates::UpdateCheckOutcome::Available(
+                sample,
+            )),
+        },
+    );
+    let avail_frame = render_to_string(&mut model, 156, 36);
+    assert!(
+        avail_frame.contains("Update available: v0.2.0"),
+        "{avail_frame}"
+    );
+
+    // Diagnostics tab reports honest privacy note and Updates cadence/channel.
+    let _ = update(
+        &mut model,
+        Msg::AboutTab(glintdiff_core::about::AboutTab::Diagnostics),
+    );
+    let diag_frame = render_to_string(&mut model, 156, 36);
+    assert!(
+        diag_frame.contains("manual · stable · download-only"),
+        "{diag_frame}"
+    );
+    assert!(
+        diag_frame.contains("Diagnostics stay local"),
+        "{diag_frame}"
+    );
+
+    // Close About and inspect Settings -> Appearance Updates controls.
+    let _ = update(&mut model, Msg::OverlayCancel);
+    let _ = update(&mut model, Msg::OpenSettings);
+    let settings_frame = render_to_string(&mut model, 156, 36);
+    assert!(settings_frame.contains("Update checks"), "{settings_frame}");
+    assert!(
+        settings_frame.contains("Release channel"),
+        "{settings_frame}"
     );
 }

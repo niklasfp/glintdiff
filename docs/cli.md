@@ -55,6 +55,10 @@ glintdiff issue pin PROJ-1234                # choose it by hand; `clear` for no
 # Pick a pull request from the Review Queue and review it; needs no repository
 glintdiff queue
 
+# Check GitHub Releases for a newer Ed25519-signed release; needs no repository
+glintdiff update
+glintdiff update --channel prerelease --json
+
 # Start the stdio MCP server for coding-agent review handoff
 glintdiff mcp
 

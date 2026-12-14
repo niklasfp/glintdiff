@@ -60,6 +60,9 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a
 # `rune-kit-core` under the name `rune-kit`: the `rune-kit` crate is the same components with
 # Rune's studio set (charts, code editor, node graph) always built in, which the app does not use.
 rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6", default-features = false, features = ["syntax", "markdown", "mermaid"] }
+# Cross-platform self-updater engine (Ed25519 trust, verified streaming transport, Linux unpacked
+# in-place swap, and `QuitReason::Update` consent state machine).
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6", default-features = false, features = ["in-app", "net", "tar-zst", "ed25519"] }
 
 [dev-dependencies]
 # Shared fixtures, measurement and result model for `benches/bench_gui.rs`.

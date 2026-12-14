@@ -128,7 +128,14 @@ panel_transitions = true   # file navigator and side panel open/close
 modal_transitions = true   # command palette, theme picker, comment composer
 smooth_scroll = true       # wheel glide and jump-to-line
 landing_highlight = true   # flash on the line a jump lands on
+
+# Signed release update checks (Settings → Appearance & UI → Updates).
+[updates]
+check = "manual"           # "manual" (default — zero startup network traffic) or "auto"
+channel = "stable"         # "stable" (default) or "prerelease"
 ```
+
+`[updates]` defaults to `check = "manual"` so GlintDiff never contacts GitHub Releases on startup until you explicitly check or opt into `"auto"`. Automatic checks remain disabled in headless runs, `--mcp`, CI environments, and local debug/source builds. Persisted anti-rollback `sequence` state lives in `updates.json` inside the per-user state directory (next to `recent.json`). See [Updates and self-update support](install.md#updates-and-self-update-support) for the per-OS support matrix.
 
 `[ui.animations]` applies to `glintdiff-gui`, with one exception: the terminal app's activity spinner reads `mode`, and stands still while it is `"off"` (`auto` turns, since a terminal cannot tell whether the system reduces motion). The TUI shows no rows for these keys, and its **Reset Section** (`D`) on Appearance and **Reset to Defaults** (`R`) leave these keys as they are. A file that still has the old `tui_spinners` key loads as before: the key is ignored, and the next save from Settings leaves it out.
 

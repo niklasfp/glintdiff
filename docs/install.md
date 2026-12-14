@@ -4,6 +4,7 @@ The short version is in the [README](../README.md#install). This page holds what
 needs beyond that.
 
 - [Release archives](#release-archives)
+- [Updates and self-update support](#updates-and-self-update-support)
 - [First run on macOS](#first-run-on-macos)
 - [Shell environment](#shell-environment)
 - [Linux desktop entry and icon](#linux-desktop-entry-and-icon)
@@ -20,13 +21,42 @@ Every release carries these archives, where `<tag>` is the release tag (such as
 | --- | --- | --- |
 | macOS, Apple silicon | `glintdiff-gui-<tag>-aarch64-apple-darwin.zip` (holds `GlintDiff.app`) | `glintdiff-<tag>-aarch64-apple-darwin.tar.gz` |
 | macOS, Intel | [from source](../README.md#install-from-source) | [from source](../README.md#install-from-source) |
-| Linux, x86_64 | `glintdiff-gui-<tag>-x86_64-unknown-linux-gnu.tar.gz` | `glintdiff-<tag>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux, x86_64 | `glintdiff-gui-<tag>-x86_64-unknown-linux-gnu.tar.gz` and `.tar.zst` (unpacked self-update) | `glintdiff-<tag>-x86_64-unknown-linux-gnu.tar.gz` |
 | Linux, arm64 | [from source](../README.md#install-from-source) | `glintdiff-<tag>-aarch64-unknown-linux-gnu.tar.gz` |
 | Windows, x86_64 | `glintdiff-gui-<tag>-x86_64-pc-windows-msvc.zip` | `glintdiff-<tag>-x86_64-pc-windows-msvc.zip` |
 
 - **macOS:** on Apple silicon, `curl -fsSL https://raw.githubusercontent.com/niklasfp/glintdiff/main/packaging/macos/install.sh | sh` downloads the desktop archive, checks it against `SHA256SUMS.txt`, copies `GlintDiff.app` into Applications, and clears the quarantine flag. It follows GitHub's latest release, which skips a prerelease; `GLINTDIFF_VERSION=v0.1.0-alpha.4` selects a tag. A browser download of the same zip is quarantined; [First run on macOS](#first-run-on-macos) shows how to clear that flag by hand. For the terminal UI, unpack the `.tar.gz` and move `glintdiff` to a directory on your `PATH`. The desktop app is not built for Intel Macs.
 - **Linux:** unpack the archive and move `glintdiff` or `glintdiff-gui` to a directory on your `PATH`, such as `~/.local/bin/`. [Linux desktop entry and icon](#linux-desktop-entry-and-icon) adds the desktop app to the application menu.
 - **Windows:** unzip the archive and run `glintdiff-gui.exe`, or put `glintdiff.exe` in a directory on your `PATH`. The executables are not code-signed, so SmartScreen shows "Windows protected your PC" the first time: choose **More info**, then **Run anyway**.
+
+## Updates and self-update support
+
+Every tagged release publishes an Ed25519-signed canonical `latest.json` manifest alongside `SHA256SUMS.txt`. GlintDiff verifies the manifest signature against its embedded public key(s) and enforces monotonic release `sequence` rollback protection before reporting or staging an update.
+
+### Privacy and opt-in defaults
+
+- **Zero network traffic on startup by default:** `[updates] check = "manual"` is the default. GlintDiff makes no update network calls until you explicitly run `glintdiff update`, press `u` in About (TUI), or click **Check for updates** in About, Settings, or the command palette.
+- **Opt-in automatic checks:** set `[updates] check = "auto"` in `config.toml` (or **Settings → Appearance & UI → Updates**) to check automatically in interactive release builds. Automatic checks stay disabled in headless renders, `--mcp`, CI environments, and local debug/source builds.
+- **Channel selection:** `[updates] channel = "stable"` (default) follows GitHub Releases' latest stable manifest directly without hitting GitHub REST API rate limits; `"prerelease"` includes `alpha` / `beta` / `rc` releases alongside newer stable releases.
+
+### Per-OS support matrix
+
+| Platform / Install type | Signed update check | In-app self-update | Behaviour when newer release is found |
+| --- | --- | --- | --- |
+| Linux desktop (`glintdiff-gui --install-linux` unpacked user install under `~/.local/lib/glintdiff-gui`, symlinked at `~/.local/bin/glintdiff-gui`) | Yes | **Yes** (via `rune-update`) | Downloads `.tar.zst` off the UI thread, verifies Ed25519 manifest + exact byte size + streaming SHA-256, stages, and swaps atomically on **Restart to update** (with unsaved-draft quit consent). |
+| Linux desktop (read-only path, `.deb` / `.rpm`, Snap / Flatpak / Nix, or `cargo` build) | Yes | No | Guided fallback to the verified GitHub Release download link; never modifies the installed executable. |
+| macOS desktop (`GlintDiff.app`, ad-hoc signed) | Yes | No (download-only while ad-hoc signed) | Guided fallback to GitHub Releases or `packaging/macos/install.sh`. Gatekeeper and Team ID verification are never bypassed. |
+| Windows desktop (`glintdiff-gui.exe`, unsigned portable `.zip`) | Yes | No (download-only while unsigned) | Guided fallback to the verified GitHub Release `.zip` download link. |
+| Terminal UI & CLI (`glintdiff` on macOS, Linux, Windows) | Yes (`glintdiff update`, About `u`, Settings) | No | Prints or shows the verified version, release URL, and platform upgrade instructions. |
+
+To set up a self-updating Linux desktop user install from an unpacked release binary:
+
+```bash
+./glintdiff-gui --install-linux
+# Installs into ~/.local/lib/glintdiff-gui/, links ~/.local/bin/glintdiff-gui,
+# and registers the XDG desktop entry and icons. Remove with:
+glintdiff-gui --uninstall-linux
+```
 
 ## First run on macOS
 

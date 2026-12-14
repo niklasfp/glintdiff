@@ -8,8 +8,9 @@
 //! card closing it. The opening motion is drawn from the poll's clock
 //! ([`AppState::poll_about`]); under reduced motion the still frame is drawn at once.
 //!
-//! Nothing here reads the network, and nothing copies more than the Diagnostics tab's plain
-//! Markdown.
+//! Opening About never reads the network; update checks run only when the user explicitly
+//! triggers Check for updates (or opts into `[updates] check = "auto"`), and Copy diagnostics
+//! copies only the Diagnostics tab's plain Markdown.
 
 use glintdiff_core::about::{self, AboutTab, DiagnosticRow, MotionFrame};
 use std::sync::OnceLock;
@@ -22,13 +23,13 @@ use crate::renderer::{RendererChoice, RendererSource};
 use crate::theme::{GuiTheme, rgb};
 
 /// The width the card asks for; a narrower window keeps it inside its edges.
-const CARD_WIDTH: f32 = 440.0;
+const CARD_WIDTH: f32 = 456.0;
 
 /// The icon's size in points.
 const ICON: f32 = 76.0;
 
 /// The fixed height of the tab's pane, so switching tabs never moves the buttons.
-const PANE_HEIGHT: f32 = 200.0;
+const PANE_HEIGHT: f32 = 244.0;
 
 /// Mounts the About dialog over the window when it is open.
 pub(crate) fn mount(
@@ -100,7 +101,7 @@ pub(crate) fn mount(
         .min_h(0.0)
         .pt(2.0)
         .child(match s.about_tab {
-            AboutTab::About => about_tab(theme, kit),
+            AboutTab::About => about_tab(s, theme, kit),
             AboutTab::Credits => credits_tab(theme, kit),
             AboutTab::Diagnostics => diagnostics_tab(s, theme, kit),
         });
@@ -335,17 +336,68 @@ fn chip(
         )
 }
 
-fn about_tab(theme: &GuiTheme, kit: &Kit) -> El {
+fn about_tab(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    use glintdiff_core::updates::UpdateStatus;
+
+    let status = &s.updates.status;
+    let status_color = match status {
+        UpdateStatus::Available(_) | UpdateStatus::ReadyToRestart { .. } => theme.accent,
+        UpdateStatus::UpToDate { .. } => theme.good,
+        UpdateStatus::Error { .. } => theme.crit,
+        UpdateStatus::Checking
+        | UpdateStatus::Downloading { .. }
+        | UpdateStatus::Verifying { .. }
+        | UpdateStatus::Restarting { .. } => theme.accent,
+        UpdateStatus::Idle => theme.ink_secondary,
+    };
+
+    let mut update_card = col()
+        .key("about-updates-card")
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(6.0)
+        .radius(8.0)
+        .fill(theme.panel)
+        .border(1.0, theme.border_subtle)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(status.status_line())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap()
+                        .font(theme.ui_semibold(kit))
+                        .color(status_color),
+                )
+                .child(about_update_action_button(s, theme, kit)),
+        );
+
+    if let Some(detail) = status.detail_line() {
+        update_card = update_card.child(
+            text(detail)
+                .w_full()
+                .wrap()
+                .font(theme.small(kit))
+                .color(theme.muted),
+        );
+    }
+
     col()
         .w_full()
         .h_full()
         .items_center()
         .gap(8.0)
-        .pt(8.0)
+        .pt(10.0)
+        .pb(6.0)
         .child(
             text(about::WHAT_IT_DOES)
                 .wrap()
-                .max_w(340.0)
+                .max_w(380.0)
                 .center()
                 .font(theme.small(kit))
                 .color(theme.ink_secondary),
@@ -365,6 +417,74 @@ fn about_tab(theme: &GuiTheme, kit: &Kit) -> El {
                 .font(theme.small(kit)),
             ),
         )
+        .child(el().grow(1.0).min_h(12.0))
+        .child(update_card)
+}
+
+fn about_update_action_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    use glintdiff_core::updates::UpdateStatus;
+
+    match &s.updates.status {
+        UpdateStatus::ReadyToRestart { .. } => row()
+            .key("about-update-restart")
+            .role("button")
+            .label("Restart to update")
+            .px(10.0)
+            .py(4.0)
+            .radius(6.0)
+            .fill(theme.accent)
+            .cursor(Cursor::Pointer)
+            .on_press(|st: &mut AppState, _: &mut Tx| st.restart_to_update())
+            .child(
+                text("Restart to update")
+                    .font(theme.ui_semibold(kit))
+                    .color(theme.on_accent),
+            ),
+        UpdateStatus::Available(up) => {
+            let release_url = up.release_url.clone();
+            row()
+                .key("about-update-open")
+                .role("link")
+                .label("Open release page")
+                .px(10.0)
+                .py(4.0)
+                .radius(6.0)
+                .fill(theme.accent)
+                .cursor(Cursor::Pointer)
+                .on_press(move |_st: &mut AppState, tx: &mut Tx| {
+                    let _ = tx.open_url(&release_url);
+                })
+                .child(
+                    text("Open release ↗")
+                        .font(theme.ui_semibold(kit))
+                        .color(theme.on_accent),
+                )
+        }
+        status if status.is_busy() => row()
+            .key("about-update-busy")
+            .px(10.0)
+            .py(4.0)
+            .radius(6.0)
+            .fill(theme.bg)
+            .border(1.0, theme.border_subtle)
+            .child(text("Working…").font(theme.small(kit)).color(theme.muted)),
+        _ => row()
+            .key("about-update-check")
+            .role("button")
+            .label("Check for updates")
+            .px(10.0)
+            .py(4.0)
+            .radius(6.0)
+            .fill(theme.bg)
+            .border(1.0, theme.border_subtle)
+            .cursor(Cursor::Pointer)
+            .on_press(|st: &mut AppState, _: &mut Tx| st.check_for_updates())
+            .child(
+                text("Check for updates")
+                    .font(theme.small(kit))
+                    .color(theme.ink),
+            ),
+    }
 }
 
 fn credits_tab(theme: &GuiTheme, kit: &Kit) -> El {
@@ -529,10 +649,19 @@ impl AppState {
     /// The rows of the About dialog's Diagnostics tab: the build, the system, how this run's
     /// window draws, the theme on screen and where the configuration lives.
     pub fn about_diagnostics(&self, theme: &str) -> Vec<DiagnosticRow> {
-        let extra = [DiagnosticRow::new(
-            "Renderer",
-            renderer_fact(self.renderer.as_ref()),
-        )];
+        let extra = [
+            DiagnosticRow::new("Renderer", renderer_fact(self.renderer.as_ref())),
+            DiagnosticRow::new(
+                "Updates",
+                glintdiff_core::updates::diagnostics_value(
+                    self.app_config.updates.check,
+                    self.app_config.updates.channel,
+                    glintdiff_core::updates::install_mode_label(
+                        self.updates.capability.is_in_place(),
+                    ),
+                ),
+            ),
+        ];
         about::diagnostics(
             theme,
             self.config_paths.file(),

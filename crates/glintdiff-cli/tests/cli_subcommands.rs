@@ -1835,3 +1835,114 @@ fn a_comparison_made_from_a_pull_request_keeps_the_base_commit_the_app_resolved(
         "feat/linked (worktree linked)"
     );
 }
+
+#[test]
+fn update_sign_and_verify_manifest_subcommands_round_trip_and_reject_tampering() {
+    let dir = tempfile::tempdir().unwrap();
+    let assets_dir = dir.path().join("release-assets");
+    std::fs::create_dir_all(&assets_dir).unwrap();
+    std::fs::write(
+        assets_dir.join("glintdiff-gui-v0.2.0-aarch64-apple-darwin.zip"),
+        b"mac-gui-archive-bytes",
+    )
+    .unwrap();
+    std::fs::write(
+        assets_dir.join("glintdiff-gui-v0.2.0-x86_64-unknown-linux-gnu.tar.zst"),
+        b"linux-zst-bytes",
+    )
+    .unwrap();
+    std::fs::write(
+        assets_dir.join("glintdiff-v0.2.0-x86_64-unknown-linux-gnu.tar.gz"),
+        b"linux-cli-bytes",
+    )
+    .unwrap();
+
+    let manifest_path = assets_dir.join("latest.json");
+    let pub_path = dir.path().join("pubkeys.txt");
+    let bin = env!("CARGO_BIN_EXE_glintdiff");
+
+    // 1. Dry-run ephemeral signing works without GLINTDIFF_UPDATE_SIGNING_KEY.
+    let sign_out = std::process::Command::new(bin)
+        .env_remove("GLINTDIFF_UPDATE_SIGNING_KEY")
+        .args([
+            "update",
+            "sign-manifest",
+            "--assets-dir",
+            assets_dir.to_str().unwrap(),
+            "--tag",
+            "v0.2.0",
+            "--version",
+            "0.2.0",
+            "--channel",
+            "stable",
+            "--sequence",
+            "42",
+            "--base-url",
+            "https://github.com/niklasfp/glintdiff/releases/download/v0.2.0",
+            "--notes-url",
+            "https://github.com/niklasfp/glintdiff/releases/tag/v0.2.0",
+            "--output",
+            manifest_path.to_str().unwrap(),
+            "--write-public-key",
+            pub_path.to_str().unwrap(),
+            "--ephemeral-dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sign_out.status.success(),
+        "sign-manifest failed: {}",
+        String::from_utf8_lossy(&sign_out.stderr)
+    );
+
+    // 2. Verify-manifest succeeds against generated public key and local asset files.
+    let verify_out = std::process::Command::new(bin)
+        .args([
+            "update",
+            "verify-manifest",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--assets-dir",
+            assets_dir.to_str().unwrap(),
+            "--public-keys-file",
+            pub_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verify_out.status.success(),
+        "verify-manifest failed: {}",
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+
+    // 3. Tampering with an archive on disk causes verify-manifest to fail.
+    std::fs::write(
+        assets_dir.join("glintdiff-v0.2.0-x86_64-unknown-linux-gnu.tar.gz"),
+        b"tampered-cli-bytes!",
+    )
+    .unwrap();
+    let tampered = std::process::Command::new(bin)
+        .args([
+            "update",
+            "verify-manifest",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--assets-dir",
+            assets_dir.to_str().unwrap(),
+            "--public-keys-file",
+            pub_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !tampered.status.success(),
+        "verify-manifest must reject tampered archive"
+    );
+
+    // 4. `glintdiff update` refuses `--view`.
+    let bad_view = std::process::Command::new(bin)
+        .args(["--view", "repo", "update"])
+        .output()
+        .unwrap();
+    assert!(!bad_view.status.success());
+}

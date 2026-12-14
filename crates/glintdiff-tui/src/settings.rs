@@ -145,11 +145,16 @@ impl SettingsSection {
 }
 
 /// Number of Theme & Window rows before the Fonts subsection inside `Appearance & UI`: the
-/// four of the window, then the Review Queue's switch and refresh age ([`QUEUE_ROW`]).
-const APPEARANCE_GENERAL_ROWS: usize = 6;
+/// four of the window, the Review Queue's switch and refresh age ([`QUEUE_ROW`]), and the
+/// Updates rows ([`UPDATES_ROW`]: check cadence, release channel, and check now action).
+const APPEARANCE_GENERAL_ROWS: usize = 9;
 
 /// The row of the Review Queue's switch in `Appearance & UI`; its refresh age is the next.
 const QUEUE_ROW: usize = 4;
+
+/// The row of the Updates check cadence in `Appearance & UI`; channel is `+ 1`, check now `+ 2`.
+pub(crate) const UPDATES_ROW: usize = 6;
+pub(crate) const UPDATES_CHECK_NOW_ROW: usize = UPDATES_ROW + 2;
 
 /// Which text field is currently being edited inline inside the TUI Settings modal.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -337,15 +342,19 @@ impl SettingsOverlayState {
         ];
         match self.section {
             SettingsSection::Appearance => [
-                SettingId::Theme,
-                SettingId::InspectorOpen,
-                SettingId::RememberRecent,
-                SettingId::TerminalMouse,
-                SettingId::ReviewQueueEnabled,
-                SettingId::ReviewQueueRefresh,
+                Some(SettingId::Theme),
+                Some(SettingId::InspectorOpen),
+                Some(SettingId::RememberRecent),
+                Some(SettingId::TerminalMouse),
+                Some(SettingId::ReviewQueueEnabled),
+                Some(SettingId::ReviewQueueRefresh),
+                Some(SettingId::UpdatesCheck),
+                Some(SettingId::UpdatesChannel),
+                None, // Check for updates now action row
             ]
             .get(index)
             .copied()
+            .flatten()
             .or_else(|| {
                 index
                     .checked_sub(APPEARANCE_GENERAL_ROWS)
@@ -458,6 +467,13 @@ impl SettingsOverlayState {
                     i64::from(MAX_REVIEW_QUEUE_REFRESH_MINUTES),
                 ) as u32;
             }
+            (SettingsSection::Appearance, UPDATES_ROW) => {
+                self.draft.updates.check = self.draft.updates.check.toggle();
+            }
+            (SettingsSection::Appearance, idx) if idx == UPDATES_ROW + 1 => {
+                self.draft.updates.channel = self.draft.updates.channel.toggle();
+            }
+            (SettingsSection::Appearance, UPDATES_CHECK_NOW_ROW) => {}
             (SettingsSection::Appearance, idx) if idx >= APPEARANCE_GENERAL_ROWS => {
                 fonts::step(
                     &mut self.draft.ui.fonts,
@@ -1274,6 +1290,40 @@ fn build_section_lines<'a>(
                 "Refresh after",
                 format!("‹ {} min ›", queue.refresh_after_minutes),
                 "←/→ to change · a view older than this is fetched again when shown",
+            ));
+            lines.push(Line::raw(""));
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "   Updates",
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "  Ed25519-signed release checks",
+                    Style::default().fg(t.muted),
+                ),
+            ]));
+            lines.push(field_row(
+                UPDATES_ROW,
+                "Update checks",
+                format!("‹ {} ›", draft.updates.check.label()),
+                glintdiff_core::updates::privacy_note(draft.updates.check),
+            ));
+            lines.push(field_row(
+                UPDATES_ROW + 1,
+                "Release channel",
+                format!("‹ {} ›", draft.updates.channel.label()),
+                "Stable releases only, or include alpha/beta/rc prereleases",
+            ));
+            let check_action_label = if model.update_status.is_busy() {
+                "Checking…".to_string()
+            } else {
+                "[ Check for updates ]".to_string()
+            };
+            lines.push(field_row(
+                UPDATES_CHECK_NOW_ROW,
+                "Check now",
+                check_action_label,
+                &model.update_status.status_line(),
             ));
             entry_rows(&mut lines);
             // The directory this process loads them from, not a path written out here.

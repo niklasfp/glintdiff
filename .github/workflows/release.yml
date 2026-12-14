@@ -29,10 +29,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
-      # The release tag (`v0.2.0`) and the version every binary reports (`0.2.0`). The other jobs
-      # take both from here, because a dry run has no tag to read them from.
+      # The release tag (`v0.2.0`), version (`0.2.0`), update channel (`stable` or `prerelease`),
+      # and monotonic release sequence. The other jobs take all of these from here because a dry
+      # run has no tag to read them from.
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
+      channel: ${{ steps.version.outputs.channel }}
+      sequence: ${{ steps.version.outputs.sequence }}
 
     steps:
       - name: Checkout repository
@@ -79,8 +82,16 @@ jobs:
             exit 1
           fi
 
+          CHANNEL="stable"
+          case "${TAG}" in
+            *-alpha*|*-beta*|*-rc*) CHANNEL="prerelease" ;;
+          esac
+          SEQUENCE="$(date -u +%s)"
+
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${TAG_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
+          echo "sequence=${SEQUENCE}" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -144,6 +155,8 @@ jobs:
           echo "GLINTDIFF_VERSION=${VERSION}" >> "$GITHUB_ENV"
 
       - name: Build release binary
+        env:
+          GLINTDIFF_UPDATE_PUBLIC_KEYS: ${{ vars.GLINTDIFF_UPDATE_PUBLIC_KEYS }}
         run: cargo build --release --locked -p glintdiff-cli --target ${{ matrix.target }}
 
       - name: Package tar.gz
@@ -159,6 +172,22 @@ jobs:
           cp docs/*.md "dist/${STAGE}/docs/"
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
           rm -rf "dist/${STAGE}"
+
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            # Unpacked layout for in-app self-update via `rune-update` (`bin/glintdiff-gui` + `share/`).
+            ZST_STAGE="dist/${STAGE}-unpacked"
+            mkdir -p "${ZST_STAGE}/bin" "${ZST_STAGE}/docs"
+            cp "crates/glintdiff-gui/target/${{ matrix.target }}/release/glintdiff-gui" "${ZST_STAGE}/bin/glintdiff-gui"
+            chmod 0755 "${ZST_STAGE}/bin/glintdiff-gui"
+            cp LICENSE README.md "${ZST_STAGE}/"
+            cp docs/*.md "${ZST_STAGE}/docs/"
+            install -Dm644 packaging/linux/glintdiff-gui.desktop "${ZST_STAGE}/share/applications/glintdiff-gui.desktop"
+            install -Dm644 assets/glintdiff-icon.svg "${ZST_STAGE}/share/icons/hicolor/scalable/apps/glintdiff-gui.svg"
+            install -Dm644 assets/glintdiff-icon-256.png "${ZST_STAGE}/share/icons/hicolor/256x256/apps/glintdiff-gui.png"
+            install -Dm644 assets/glintdiff-icon-512.png "${ZST_STAGE}/share/icons/hicolor/512x512/apps/glintdiff-gui.png"
+            tar -C "${ZST_STAGE}" -cf - . | zstd -19 -T0 -o "dist/${STAGE}.tar.zst"
+            rm -rf "${ZST_STAGE}"
+          fi
 
       - name: Package zip
         if: matrix.archive == 'zip'
@@ -223,7 +252,7 @@ jobs:
 
       - name: Install Linux desktop link libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev zstd
 
       - name: Resolve release version
         shell: bash
@@ -235,6 +264,8 @@ jobs:
           echo "GLINTDIFF_VERSION=${VERSION}" >> "$GITHUB_ENV"
 
       - name: Build release binary
+        env:
+          GLINTDIFF_UPDATE_PUBLIC_KEYS: ${{ vars.GLINTDIFF_UPDATE_PUBLIC_KEYS }}
         run: cargo build --manifest-path crates/glintdiff-gui/Cargo.toml --release --locked --target ${{ matrix.target }}
 
       - name: Package GlintDiff.app
@@ -269,6 +300,22 @@ jobs:
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
           rm -rf "dist/${STAGE}"
 
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            # Unpacked layout for in-app self-update via `rune-update` (`bin/glintdiff-gui` + `share/`).
+            ZST_STAGE="dist/${STAGE}-unpacked"
+            mkdir -p "${ZST_STAGE}/bin" "${ZST_STAGE}/docs"
+            cp "crates/glintdiff-gui/target/${{ matrix.target }}/release/glintdiff-gui" "${ZST_STAGE}/bin/glintdiff-gui"
+            chmod 0755 "${ZST_STAGE}/bin/glintdiff-gui"
+            cp LICENSE README.md "${ZST_STAGE}/"
+            cp docs/*.md "${ZST_STAGE}/docs/"
+            install -Dm644 packaging/linux/glintdiff-gui.desktop "${ZST_STAGE}/share/applications/glintdiff-gui.desktop"
+            install -Dm644 assets/glintdiff-icon.svg "${ZST_STAGE}/share/icons/hicolor/scalable/apps/glintdiff-gui.svg"
+            install -Dm644 assets/glintdiff-icon-256.png "${ZST_STAGE}/share/icons/hicolor/256x256/apps/glintdiff-gui.png"
+            install -Dm644 assets/glintdiff-icon-512.png "${ZST_STAGE}/share/icons/hicolor/512x512/apps/glintdiff-gui.png"
+            tar -C "${ZST_STAGE}" -cf - . | zstd -19 -T0 -o "dist/${STAGE}.tar.zst"
+            rm -rf "${ZST_STAGE}"
+          fi
+
       - name: Package zip
         if: matrix.archive == 'zip'
         shell: pwsh
@@ -297,7 +344,7 @@ jobs:
 
   assets:
     name: Collect release assets
-    needs: [build-cli, build-gui]
+    needs: [gate, build-cli, build-gui]
     runs-on: ubuntu-latest
 
     steps:
@@ -309,6 +356,61 @@ jobs:
           pattern: glintdiff-*
           path: release-assets
           merge-multiple: true
+
+      - name: Generate and verify Ed25519-signed latest.json
+        env:
+          RELEASE_TAG: ${{ needs.gate.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.gate.outputs.version }}
+          RELEASE_CHANNEL: ${{ needs.gate.outputs.channel }}
+          RELEASE_SEQUENCE: ${{ needs.gate.outputs.sequence }}
+          RELEASE_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          GLINTDIFF_UPDATE_SIGNING_KEY: ${{ secrets.GLINTDIFF_UPDATE_SIGNING_KEY }}
+          GLINTDIFF_UPDATE_PUBLIC_KEYS: ${{ vars.GLINTDIFF_UPDATE_PUBLIC_KEYS }}
+        run: |
+          TOOL_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TOOL_DIR}"' EXIT
+
+          CLI_ARCHIVE="release-assets/glintdiff-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz"
+          tar -xzf "${CLI_ARCHIVE}" -C "${TOOL_DIR}"
+          CLI_BIN="${TOOL_DIR}/glintdiff-${RELEASE_TAG}-x86_64-unknown-linux-gnu/glintdiff"
+          PUB_FILE="${TOOL_DIR}/verify-pubkeys.txt"
+
+          EXTRA_ARGS=()
+          if [ -z "${GLINTDIFF_UPDATE_SIGNING_KEY}" ]; then
+            if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+              echo "::notice::GLINTDIFF_UPDATE_SIGNING_KEY is unset; using an ephemeral Ed25519 key for dry-run signing and verification."
+              EXTRA_ARGS+=(--ephemeral-dry-run)
+            else
+              echo "::error::GLINTDIFF_UPDATE_SIGNING_KEY secret must be configured to sign tagged releases."
+              exit 1
+            fi
+          fi
+
+          "${CLI_BIN}" update sign-manifest \
+            --assets-dir release-assets \
+            --tag "${RELEASE_TAG}" \
+            --version "${RELEASE_VERSION}" \
+            --channel "${RELEASE_CHANNEL}" \
+            --sequence "${RELEASE_SEQUENCE}" \
+            --base-url "https://github.com/${RELEASE_REPO}/releases/download/${RELEASE_TAG}" \
+            --notes-url "https://github.com/${RELEASE_REPO}/releases/tag/${RELEASE_TAG}" \
+            --output release-assets/latest.json \
+            --write-public-key "${PUB_FILE}" \
+            "${EXTRA_ARGS[@]}"
+
+          "${CLI_BIN}" update verify-manifest \
+            --manifest release-assets/latest.json \
+            --assets-dir release-assets \
+            --public-keys-file "${PUB_FILE}"
+
+          if [ -n "${GLINTDIFF_UPDATE_PUBLIC_KEYS}" ] && [ -n "${GLINTDIFF_UPDATE_SIGNING_KEY}" ]; then
+            echo "${GLINTDIFF_UPDATE_PUBLIC_KEYS}" > "${TOOL_DIR}/configured-pubkeys.txt"
+            "${CLI_BIN}" update verify-manifest \
+              --manifest release-assets/latest.json \
+              --assets-dir release-assets \
+              --public-keys-file "${TOOL_DIR}/configured-pubkeys.txt"
+          fi
 
       - name: Generate SHA256SUMS.txt
         working-directory: release-assets

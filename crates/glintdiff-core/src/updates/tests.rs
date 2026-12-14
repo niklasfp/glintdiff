@@ -1,0 +1,721 @@
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::thread;
+use std::time::Duration;
+
+use crate::config::{AppConfig, UpdateChannel, UpdateCheckMode};
+
+use super::*;
+
+fn test_secret(byte: u8) -> [u8; 32] {
+    [byte; 32]
+}
+
+fn sample_build_input(
+    version: &str,
+    channel: &str,
+    sequence: u64,
+    url_base: &str,
+) -> ManifestBuildInput {
+    ManifestBuildInput {
+        app: APP_NAME.to_string(),
+        artifact: ARTIFACT_NAME.to_string(),
+        channel: channel.to_string(),
+        sequence,
+        version: version.to_string(),
+        rollout_percent: 100,
+        required: false,
+        notes: Some(format!(
+            "https://github.com/niklasfp/glintdiff/releases/tag/v{version}"
+        )),
+        targets: vec![
+            TargetBuildInput {
+                target_key: "darwin-aarch64".to_string(),
+                url: format!("{url_base}/glintdiff-gui-v{version}-aarch64-apple-darwin.zip"),
+                size: 12_345_678,
+                sha256: "a".repeat(64),
+            },
+            TargetBuildInput {
+                target_key: "linux-x86_64-zst".to_string(),
+                url: format!(
+                    "{url_base}/glintdiff-gui-v{version}-x86_64-unknown-linux-gnu.tar.zst"
+                ),
+                size: 11_111_111,
+                sha256: "b".repeat(64),
+            },
+            TargetBuildInput {
+                target_key: "cli-darwin-aarch64".to_string(),
+                url: format!("{url_base}/glintdiff-v{version}-aarch64-apple-darwin.tar.gz"),
+                size: 4_567_890,
+                sha256: "c".repeat(64),
+            },
+            TargetBuildInput {
+                target_key: "cli-linux-x86_64".to_string(),
+                url: format!("{url_base}/glintdiff-v{version}-x86_64-unknown-linux-gnu.tar.gz"),
+                size: 4_321_000,
+                sha256: "d".repeat(64),
+            },
+        ],
+    }
+}
+
+struct LoopbackServer {
+    base_url: String,
+    hits: Arc<AtomicUsize>,
+    _handle: thread::JoinHandle<()>,
+}
+
+impl LoopbackServer {
+    fn start(
+        max_requests: usize,
+        handler: impl Fn(&str) -> (u16, String, Duration) + Send + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let handle = thread::spawn(move || {
+            for _ in 0..max_requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                hits_bg.fetch_add(1, AtomicOrdering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, body, delay) = handler(path);
+                if !delay.is_zero() {
+                    thread::sleep(delay);
+                }
+                let reason = match status {
+                    200 => "OK",
+                    404 => "Not Found",
+                    500 => "Internal Server Error",
+                    _ => "Response",
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        Self {
+            base_url: format!("http://127.0.0.1:{}", addr.port()),
+            hits,
+            _handle: handle,
+        }
+    }
+
+    fn hits(&self) -> usize {
+        self.hits.load(AtomicOrdering::SeqCst)
+    }
+}
+
+#[test]
+fn default_config_is_manual_and_suppresses_startup_network_checks() {
+    let cfg = AppConfig::default();
+    assert_eq!(cfg.updates.check, UpdateCheckMode::Manual);
+    assert_eq!(cfg.updates.channel, UpdateChannel::Stable);
+
+    // Default serialized config omits `[updates]`.
+    let toml_text = toml::to_string(&cfg).expect("serialize default config");
+    assert!(!toml_text.contains("[updates]"), "{toml_text}");
+
+    // Manual mode never auto-checks even on an interactive release build.
+    assert!(!should_auto_check(AutoCheckInputs {
+        mode: UpdateCheckMode::Manual,
+        headless: false,
+        mcp: false,
+        ci: false,
+        debug_build: false,
+    }));
+
+    // Auto mode is allowed only for interactive non-CI release builds.
+    assert!(should_auto_check(AutoCheckInputs {
+        mode: UpdateCheckMode::Auto,
+        headless: false,
+        mcp: false,
+        ci: false,
+        debug_build: false,
+    }));
+    assert!(!should_auto_check(AutoCheckInputs {
+        mode: UpdateCheckMode::Auto,
+        headless: true,
+        mcp: false,
+        ci: false,
+        debug_build: false,
+    }));
+    assert!(!should_auto_check(AutoCheckInputs {
+        mode: UpdateCheckMode::Auto,
+        headless: false,
+        mcp: true,
+        ci: false,
+        debug_build: false,
+    }));
+    assert!(!should_auto_check(AutoCheckInputs {
+        mode: UpdateCheckMode::Auto,
+        headless: false,
+        mcp: false,
+        ci: true,
+        debug_build: false,
+    }));
+    assert!(!should_auto_check(AutoCheckInputs {
+        mode: UpdateCheckMode::Auto,
+        headless: false,
+        mcp: false,
+        ci: false,
+        debug_build: true,
+    }));
+}
+
+#[test]
+fn valid_signature_and_rotated_public_key_verify_strictly() {
+    let key1 = test_secret(0x11);
+    let key2 = test_secret(0x22);
+    let pub1 = public_key_from_secret(&key1);
+    let pub2 = public_key_from_secret(&key2);
+
+    let url_base = "https://github.com/niklasfp/glintdiff/releases/download/v0.2.0";
+    let input = sample_build_input("0.2.0", "stable", 10, url_base);
+
+    // Signed with key1, verified with [pub1].
+    let json1 = build_and_sign_manifest(&input, &key1).expect("sign with key1");
+    let manifest1 = parse_manifest(
+        &json1,
+        "https://github.com/niklasfp/glintdiff/releases/latest/download/latest.json",
+    )
+    .expect("parse manifest1");
+    verify_manifest_all_targets(&manifest1, &[pub1]).expect("verify with pub1");
+
+    // Signed with rotated key2, verified with [pub1, pub2].
+    let json2 = build_and_sign_manifest(&input, &key2).expect("sign with key2");
+    let manifest2 = parse_manifest(
+        &json2,
+        "https://github.com/niklasfp/glintdiff/releases/latest/download/latest.json",
+    )
+    .expect("parse manifest2");
+    assert!(verify_manifest_all_targets(&manifest2, &[pub1]).is_err());
+    verify_manifest_all_targets(&manifest2, &[pub1, pub2]).expect("verify with rotated pub2");
+}
+
+#[test]
+fn tampered_manifest_fields_and_missing_keys_are_rejected() {
+    let key = test_secret(0x33);
+    let pub_key = public_key_from_secret(&key);
+    let url_base = "https://github.com/niklasfp/glintdiff/releases/download/v0.2.0";
+    let input = sample_build_input("0.2.0", "stable", 12, url_base);
+    let json = build_and_sign_manifest(&input, &key).expect("sign");
+    let manifest_url = "https://github.com/niklasfp/glintdiff/releases/latest/download/latest.json";
+
+    // Empty trusted keys fails closed.
+    let manifest = parse_manifest(&json, manifest_url).expect("parse");
+    let err = verify_manifest_all_targets(&manifest, &[]).unwrap_err();
+    assert_eq!(err.kind, UpdateErrorKind::Unsupported);
+
+    // Tampered version.
+    let mut bad_ver = manifest.clone();
+    bad_ver.release.version = "0.2.1".to_string();
+    assert_eq!(
+        verify_manifest_all_targets(&bad_ver, &[pub_key])
+            .unwrap_err()
+            .kind,
+        UpdateErrorKind::Verification
+    );
+
+    // Tampered sequence.
+    let mut bad_seq = manifest.clone();
+    bad_seq.sequence = 13;
+    assert_eq!(
+        verify_manifest_all_targets(&bad_seq, &[pub_key])
+            .unwrap_err()
+            .kind,
+        UpdateErrorKind::Verification
+    );
+
+    // Tampered size.
+    let mut bad_size = manifest.clone();
+    bad_size
+        .release
+        .targets
+        .get_mut("darwin-aarch64")
+        .unwrap()
+        .size += 1;
+    assert_eq!(
+        verify_manifest_all_targets(&bad_size, &[pub_key])
+            .unwrap_err()
+            .kind,
+        UpdateErrorKind::Verification
+    );
+
+    // Tampered sha256.
+    let mut bad_sha = manifest.clone();
+    bad_sha
+        .release
+        .targets
+        .get_mut("darwin-aarch64")
+        .unwrap()
+        .sha256 = "f".repeat(64);
+    assert_eq!(
+        verify_manifest_all_targets(&bad_sha, &[pub_key])
+            .unwrap_err()
+            .kind,
+        UpdateErrorKind::Verification
+    );
+
+    // Missing signature.
+    let mut no_sig = manifest.clone();
+    no_sig
+        .release
+        .targets
+        .get_mut("darwin-aarch64")
+        .unwrap()
+        .signature = None;
+    assert_eq!(
+        verify_manifest_all_targets(&no_sig, &[pub_key])
+            .unwrap_err()
+            .kind,
+        UpdateErrorKind::Verification
+    );
+
+    // Corrupted signature bytes.
+    let mut bad_sig = manifest;
+    bad_sig
+        .release
+        .targets
+        .get_mut("darwin-aarch64")
+        .unwrap()
+        .signature = Some(encode_base64(&[0u8; 64]));
+    assert_eq!(
+        verify_manifest_all_targets(&bad_sig, &[pub_key])
+            .unwrap_err()
+            .kind,
+        UpdateErrorKind::Verification
+    );
+}
+
+#[test]
+fn monotonic_sequence_rejects_downgrade_and_equivocation_only_after_signature_passes() {
+    let key = test_secret(0x44);
+    let pub_key = public_key_from_secret(&key);
+    let policy = UpdateTrustPolicy::with_keys(vec![pub_key]);
+
+    let meta_seq_10 = TargetSigningMeta {
+        app: APP_NAME,
+        artifact: ARTIFACT_NAME,
+        channel: "stable",
+        sequence: 10,
+        version: "0.2.0",
+        target_key: "darwin-aarch64",
+        size: 1024,
+        sha256: &"a".repeat(64),
+    };
+    let sig_10 = sign_target(&key, meta_seq_10).expect("sign seq 10");
+    let state_10 = policy
+        .verify_target(meta_seq_10, Some(&sig_10), None)
+        .expect("seq 10 ok")
+        .expect("sequence state");
+    assert_eq!(state_10.last_sequence, 10);
+
+    // Same sequence + same digest is idempotent.
+    let same = policy
+        .verify_target(meta_seq_10, Some(&sig_10), Some(&state_10))
+        .expect("idempotent");
+    assert_eq!(same, Some(state_10.clone()));
+
+    // Lower sequence is rejected as downgrade.
+    let meta_seq_9 = TargetSigningMeta {
+        sequence: 9,
+        ..meta_seq_10
+    };
+    let sig_9 = sign_target(&key, meta_seq_9).expect("sign seq 9");
+    let err = policy
+        .verify_target(meta_seq_9, Some(&sig_9), Some(&state_10))
+        .unwrap_err();
+    assert_eq!(
+        err.kind,
+        UpdateErrorKind::DowngradeRejected {
+            current: 10,
+            offered: 9
+        }
+    );
+
+    // Same sequence + different checksum is rejected as equivocation.
+    let meta_equiv = TargetSigningMeta {
+        sha256: &"b".repeat(64),
+        ..meta_seq_10
+    };
+    let sig_equiv = sign_target(&key, meta_equiv).expect("sign equiv");
+    let err = policy
+        .verify_target(meta_equiv, Some(&sig_equiv), Some(&state_10))
+        .unwrap_err();
+    assert_eq!(
+        err.kind,
+        UpdateErrorKind::EquivocationRejected { sequence: 10 }
+    );
+
+    // Higher sequence advances high-water mark.
+    let meta_seq_11 = TargetSigningMeta {
+        sequence: 11,
+        version: "0.3.0",
+        sha256: &"b".repeat(64),
+        ..meta_seq_10
+    };
+    let sig_11 = sign_target(&key, meta_seq_11).expect("sign seq 11");
+    let state_11 = policy
+        .verify_target(meta_seq_11, Some(&sig_11), Some(&state_10))
+        .expect("seq 11 ok")
+        .expect("state 11");
+    assert_eq!(state_11.last_sequence, 11);
+}
+
+#[test]
+fn loopback_stable_check_persists_sequence_and_rejects_rollback() {
+    let key = test_secret(0x55);
+    let pub_key = public_key_from_secret(&key);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_path = tmp.path().join("updates.json");
+
+    let url_base = "https://github.com/niklasfp/glintdiff/releases/download/v0.2.0";
+    let manifest_v2 =
+        build_and_sign_manifest(&sample_build_input("0.2.0", "stable", 20, url_base), &key)
+            .unwrap();
+    let manifest_v1_rollback =
+        build_and_sign_manifest(&sample_build_input("0.1.9", "stable", 19, url_base), &key)
+            .unwrap();
+    let call_num = AtomicUsize::new(0);
+    let server = LoopbackServer::start(2, move |path| {
+        assert_eq!(path, "/releases/latest/download/latest.json");
+        if call_num.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+            (200, manifest_v2.clone(), Duration::ZERO)
+        } else {
+            (200, manifest_v1_rollback.clone(), Duration::ZERO)
+        }
+    });
+
+    let req = UpdateCheckRequest {
+        product: UpdateProduct::Cli,
+        current_version: "0.1.0".to_string(),
+        channel: UpdateChannel::Stable,
+        os: "macos".to_string(),
+        arch: "aarch64".to_string(),
+        can_self_update: false,
+        trust: UpdateTrustPolicy::with_keys(vec![pub_key]),
+        endpoints: UpdateEndpoints {
+            web_base: server.base_url.clone(),
+            api_base: server.base_url.clone(),
+            manifest_asset: "latest.json".to_string(),
+        },
+        state_file: Some(state_path.clone()),
+        timeout: Duration::from_secs(5),
+    };
+
+    let outcome = check_for_updates(&req).expect("first check succeeds");
+    match outcome {
+        UpdateCheckOutcome::Available(up) => {
+            assert_eq!(up.version, "0.2.0");
+            assert_eq!(up.sequence, 20);
+            assert_eq!(up.target_key, "cli-darwin-aarch64");
+        }
+        other => panic!("expected Available, got {other:?}"),
+    }
+
+    // Persisted sequence high-water mark is 20.
+    let saved = UpdateStateFile::load(&state_path);
+    assert_eq!(
+        saved.last_sequence.as_ref().map(|s| s.last_sequence),
+        Some(20)
+    );
+
+    // Second check gets sequence 19 -> rejected as downgrade.
+    let err = check_for_updates(&req).unwrap_err();
+    assert_eq!(
+        err.kind,
+        UpdateErrorKind::DowngradeRejected {
+            current: 20,
+            offered: 19
+        }
+    );
+    assert_eq!(server.hits(), 2);
+}
+
+#[test]
+fn prerelease_channel_filtering_enforces_stable_vs_prerelease() {
+    let key = test_secret(0x66);
+    let pub_key = public_key_from_secret(&key);
+
+    // 1. Stable channel rejects a prerelease manifest served on latest.json.
+    let pre_json = build_and_sign_manifest(
+        &sample_build_input(
+            "0.2.0-rc.1",
+            "prerelease",
+            30,
+            "https://github.com/niklasfp/glintdiff/releases/download/v0.2.0-rc.1",
+        ),
+        &key,
+    )
+    .unwrap();
+    let stable_server = LoopbackServer::start(1, move |_| (200, pre_json.clone(), Duration::ZERO));
+    let stable_req = UpdateCheckRequest {
+        product: UpdateProduct::Gui,
+        current_version: "0.1.0".to_string(),
+        channel: UpdateChannel::Stable,
+        os: "macos".to_string(),
+        arch: "aarch64".to_string(),
+        can_self_update: false,
+        trust: UpdateTrustPolicy::with_keys(vec![pub_key]),
+        endpoints: UpdateEndpoints {
+            web_base: stable_server.base_url.clone(),
+            api_base: stable_server.base_url.clone(),
+            manifest_asset: "latest.json".to_string(),
+        },
+        state_file: None,
+        timeout: Duration::from_secs(5),
+    };
+    let err = check_for_updates(&stable_req).unwrap_err();
+    assert_eq!(err.kind, UpdateErrorKind::Verification);
+
+    // 2. Prerelease channel discovers the newest non-draft release attaching latest.json via API.
+    let pre_manifest = build_and_sign_manifest(
+        &sample_build_input(
+            "0.2.0-beta.2",
+            "prerelease",
+            31,
+            "https://github.com/niklasfp/glintdiff/releases/download/v0.2.0-beta.2",
+        ),
+        &key,
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let api_response = serde_json::json!([
+        {
+            "tag_name": "v0.3.0-draft.1",
+            "draft": true,
+            "prerelease": true,
+            "assets": [{ "name": "latest.json", "browser_download_url": format!("{base}/draft/latest.json") }]
+        },
+        {
+            "tag_name": "v0.2.0-beta.2",
+            "draft": false,
+            "prerelease": true,
+            "assets": [{ "name": "latest.json", "browser_download_url": format!("{base}/v0.2.0-beta.2/latest.json") }]
+        }
+    ])
+    .to_string();
+
+    let bg = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req_str = String::from_utf8_lossy(&buf[..n]);
+            let path = req_str
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let body = if path.starts_with("/releases?") {
+                &api_response
+            } else if path == "/v0.2.0-beta.2/latest.json" {
+                &pre_manifest
+            } else {
+                panic!("unexpected path: {path}");
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    let pre_req = UpdateCheckRequest {
+        product: UpdateProduct::Gui,
+        current_version: "0.2.0-beta.1".to_string(),
+        channel: UpdateChannel::Prerelease,
+        os: "macos".to_string(),
+        arch: "aarch64".to_string(),
+        can_self_update: false,
+        trust: UpdateTrustPolicy::with_keys(vec![pub_key]),
+        endpoints: UpdateEndpoints {
+            web_base: base.clone(),
+            api_base: base,
+            manifest_asset: "latest.json".to_string(),
+        },
+        state_file: None,
+        timeout: Duration::from_secs(5),
+    };
+    let outcome = check_for_updates(&pre_req).expect("prerelease check succeeds");
+    bg.join().unwrap();
+    match outcome {
+        UpdateCheckOutcome::Available(up) => {
+            assert_eq!(up.version, "0.2.0-beta.2");
+            assert_eq!(up.channel, "prerelease");
+        }
+        other => panic!("expected Available, got {other:?}"),
+    }
+}
+
+#[test]
+fn offline_timeout_and_oversized_manifest_fail_cleanly() {
+    let key = test_secret(0x77);
+    let pub_key = public_key_from_secret(&key);
+
+    // 1. Offline / closed loopback port.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+    let offline_req = UpdateCheckRequest {
+        product: UpdateProduct::Cli,
+        current_version: "0.1.0".to_string(),
+        channel: UpdateChannel::Stable,
+        os: "linux".to_string(),
+        arch: "x86_64".to_string(),
+        can_self_update: false,
+        trust: UpdateTrustPolicy::with_keys(vec![pub_key]),
+        endpoints: UpdateEndpoints {
+            web_base: format!("http://127.0.0.1:{closed_port}"),
+            api_base: format!("http://127.0.0.1:{closed_port}"),
+            manifest_asset: "latest.json".to_string(),
+        },
+        state_file: None,
+        timeout: Duration::from_secs(2),
+    };
+    let err = check_for_updates(&offline_req).unwrap_err();
+    assert_eq!(err.kind, UpdateErrorKind::Network);
+
+    // 2. Timeout.
+    let slow_server =
+        LoopbackServer::start(1, |_| (200, "{}".to_string(), Duration::from_millis(800)));
+    let timeout_req = UpdateCheckRequest {
+        endpoints: UpdateEndpoints {
+            web_base: slow_server.base_url.clone(),
+            api_base: slow_server.base_url.clone(),
+            manifest_asset: "latest.json".to_string(),
+        },
+        timeout: Duration::from_millis(120),
+        ..offline_req.clone()
+    };
+    let err = check_for_updates(&timeout_req).unwrap_err();
+    assert_eq!(err.kind, UpdateErrorKind::Network);
+    assert!(err.message.contains("timed out"), "{}", err.message);
+
+    // 3. Oversized manifest (> 256 KiB).
+    let huge = "x".repeat(MAX_MANIFEST_BYTES + 16);
+    let huge_server = LoopbackServer::start(1, move |_| (200, huge.clone(), Duration::ZERO));
+    let huge_req = UpdateCheckRequest {
+        endpoints: UpdateEndpoints {
+            web_base: huge_server.base_url.clone(),
+            api_base: huge_server.base_url.clone(),
+            manifest_asset: "latest.json".to_string(),
+        },
+        timeout: Duration::from_secs(5),
+        ..offline_req
+    };
+    let err = check_for_updates(&huge_req).unwrap_err();
+    assert_eq!(err.kind, UpdateErrorKind::Format);
+    assert!(err.message.contains("exceeds maximum"), "{}", err.message);
+}
+
+#[test]
+fn semver_comparison_handles_stable_and_prerelease() {
+    assert_eq!(
+        compare_semver("0.2.0", "0.1.0"),
+        Some(std::cmp::Ordering::Greater)
+    );
+    assert_eq!(
+        compare_semver("v0.2.0", "0.2.0"),
+        Some(std::cmp::Ordering::Equal)
+    );
+    assert_eq!(
+        compare_semver("0.2.0", "0.2.0-rc.1"),
+        Some(std::cmp::Ordering::Greater)
+    );
+    assert_eq!(
+        compare_semver("0.2.0-rc.2", "0.2.0-rc.1"),
+        Some(std::cmp::Ordering::Greater)
+    );
+    assert_eq!(
+        compare_semver("0.2.0-beta.10", "0.2.0-beta.2"),
+        Some(std::cmp::Ordering::Greater)
+    );
+    assert!(is_prerelease("0.2.0-alpha.1"));
+    assert!(!is_prerelease("0.2.0"));
+}
+
+#[test]
+fn update_check_run_delivers_answer_and_wakes_caller() {
+    let key = test_secret(0x88);
+    let pub_key = public_key_from_secret(&key);
+    let json = build_and_sign_manifest(
+        &sample_build_input(
+            "0.2.0",
+            "stable",
+            5,
+            "https://github.com/niklasfp/glintdiff/releases/download/v0.2.0",
+        ),
+        &key,
+    )
+    .unwrap();
+    let server = LoopbackServer::start(1, move |_| (200, json.clone(), Duration::ZERO));
+    let woke = Arc::new(AtomicUsize::new(0));
+    let woke_cb = Arc::clone(&woke);
+    let run = UpdateCheckRun::start(
+        7,
+        UpdateCheckRequest {
+            product: UpdateProduct::Cli,
+            current_version: "0.2.0".to_string(),
+            channel: UpdateChannel::Stable,
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            can_self_update: false,
+            trust: UpdateTrustPolicy::with_keys(vec![pub_key]),
+            endpoints: UpdateEndpoints {
+                web_base: server.base_url.clone(),
+                api_base: server.base_url.clone(),
+                manifest_asset: "latest.json".to_string(),
+            },
+            state_file: None,
+            timeout: Duration::from_secs(5),
+        },
+        Some(Box::new(move || {
+            woke_cb.fetch_add(1, AtomicOrdering::SeqCst);
+        })),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let event = loop {
+        if let Some(ev) = run.try_recv() {
+            break ev;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "UpdateCheckRun timed out"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(event.seq, 7);
+    assert_eq!(
+        event.result.unwrap(),
+        UpdateCheckOutcome::UpToDate {
+            current_version: "0.2.0".to_string(),
+            latest_version: "0.2.0".to_string(),
+        }
+    );
+    // Allow notify callback to finish on the worker thread.
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while woke.load(AtomicOrdering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(woke.load(AtomicOrdering::SeqCst), 1);
+}

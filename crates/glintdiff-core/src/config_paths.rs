@@ -81,6 +81,14 @@ const REVIEW_QUEUE_SNOOZE_FILE: &str = "review_queue_snoozed.json";
 /// The file the worktrees trusted for Code Mode are kept in, in the state directory.
 const CODE_MODE_TRUST_FILE: &str = "code_mode_trust.json";
 
+/// The file that persists update verification state (monotonic sequence high-water mark), in
+/// the state directory.
+const UPDATES_STATE_FILE: &str = "updates.json";
+
+/// The directory that holds staged desktop update bundles and updater state, in the state
+/// directory.
+const UPDATES_DIR: &str = "updates";
+
 /// The environment variable of the XDG Base Directory specification that names the per-user
 /// configuration directory. Only an absolute path counts; anything else is ignored.
 pub const XDG_CONFIG_HOME_ENV: &str = "XDG_CONFIG_HOME";
@@ -171,6 +179,8 @@ pub struct ConfigPaths {
     review_queue_file: Option<PathBuf>,
     review_queue_snooze_file: Option<PathBuf>,
     code_mode_trust_file: Option<PathBuf>,
+    updates_state_file: Option<PathBuf>,
+    updates_dir: Option<PathBuf>,
 }
 
 impl ConfigPaths {
@@ -225,6 +235,9 @@ impl ConfigPaths {
                 .map(|base| base.join(APP_DIR).join(REVIEW_QUEUE_SNOOZE_FILE)),
             code_mode_trust_file: state_base_dir(env)
                 .map(|base| base.join(APP_DIR).join(CODE_MODE_TRUST_FILE)),
+            updates_state_file: state_base_dir(env)
+                .map(|base| base.join(APP_DIR).join(UPDATES_STATE_FILE)),
+            updates_dir: state_base_dir(env).map(|base| base.join(APP_DIR).join(UPDATES_DIR)),
         }
     }
 
@@ -285,6 +298,19 @@ impl ConfigPaths {
     /// [`Self::recent_file`] is: then no worktree is trusted and Code Mode is not offered.
     pub fn code_mode_trust_file(&self) -> Option<&Path> {
         self.code_mode_trust_file.as_deref()
+    }
+
+    /// The file that persists update verification state (monotonic release sequence high-water
+    /// mark), in the state directory next to [`Self::recent_file`]. `None` exactly when
+    /// [`Self::recent_file`] is.
+    pub fn updates_state_file(&self) -> Option<&Path> {
+        self.updates_state_file.as_deref()
+    }
+
+    /// The directory where staged desktop update payloads and updater receipts live, in the
+    /// state directory. `None` exactly when [`Self::recent_file`] is.
+    pub fn updates_dir(&self) -> Option<&Path> {
+        self.updates_dir.as_deref()
     }
 
     /// The old macOS `config.toml`, when it is the file being read: the configuration directory

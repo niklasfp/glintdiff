@@ -141,8 +141,8 @@ impl AboutState {
     }
 }
 
-/// The keys of the About dialog: `1` / `2` / `3` and `Tab` switch tabs, `y` copies the
-/// diagnostics, `o` opens the repository, and `Esc` closes it.
+/// The keys of the About dialog: `1` / `2` / `3` and `Tab` switch tabs, `u` checks for updates,
+/// `y` copies the diagnostics, `o` opens the repository (or available release), and `Esc` closes.
 pub(crate) fn map_key(key: KeyEvent, tab: AboutTab) -> Option<Msg> {
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => Some(Msg::OverlayCancel),
@@ -151,6 +151,7 @@ pub(crate) fn map_key(key: KeyEvent, tab: AboutTab) -> Option<Msg> {
         KeyCode::Char('3') => Some(Msg::AboutTab(AboutTab::Diagnostics)),
         KeyCode::Tab | KeyCode::Right => Some(Msg::AboutTab(tab.step(1))),
         KeyCode::BackTab | KeyCode::Left => Some(Msg::AboutTab(tab.step(-1))),
+        KeyCode::Char('u') => Some(Msg::CheckForUpdates),
         KeyCode::Char('y') => Some(Msg::CopyAboutDiagnostics),
         KeyCode::Char('o') => Some(Msg::OpenAboutRepository),
         _ => None,
@@ -173,6 +174,14 @@ impl AppModel {
                 format!("{term} · {}", self.color_support.label()),
             ),
             DiagnosticRow::new("Graphics", graphics),
+            DiagnosticRow::new(
+                "Updates",
+                glintdiff_core::updates::diagnostics_value(
+                    self.config.updates.check,
+                    self.config.updates.channel,
+                    glintdiff_core::updates::install_mode_label(false),
+                ),
+            ),
         ];
         about::diagnostics(
             &self.theme.label,
@@ -349,7 +358,7 @@ fn dialog_lines(model: &AppModel, width: usize, height: usize) -> Vec<Line<'stat
     // The tab's content. It never takes the keys line's place: a tab that would grow past
     // the room it has is cut here, at the size this box is drawn at.
     let content = match model.about.tab {
-        AboutTab::About => about_content(t, width),
+        AboutTab::About => about_content(model, t, width),
         AboutTab::Credits => credits_content(t, width),
         AboutTab::Diagnostics => diagnostics_content(model, t, width),
     };
@@ -395,7 +404,9 @@ fn put_name(row: &mut RowBuilder, at: usize, frame: &MotionFrame, t: &TuiTheme) 
 /// The GitHub line of the About tab, as drawn.
 const REPO_LINK_TEXT: &str = "github.com/niklasfp/glintdiff";
 
-fn about_content(t: &TuiTheme, width: usize) -> Vec<Line<'static>> {
+fn about_content(model: &AppModel, t: &TuiTheme, width: usize) -> Vec<Line<'static>> {
+    use glintdiff_core::updates::UpdateStatus;
+
     let width = width.saturating_sub(6);
     let mut lines = Vec::new();
     for line in wrap(about::WHAT_IT_DOES, width) {
@@ -414,6 +425,38 @@ fn about_content(t: &TuiTheme, width: usize) -> Vec<Line<'static>> {
             crate::links::link_style(t, Style::default()),
         ),
     ]));
+    lines.push(Line::raw(""));
+    let status_style = match &model.update_status {
+        UpdateStatus::Available(_) | UpdateStatus::ReadyToRestart { .. } => {
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+        }
+        UpdateStatus::UpToDate { .. } => Style::default().fg(t.good),
+        UpdateStatus::Error { .. } => Style::default().fg(t.crit),
+        UpdateStatus::Checking
+        | UpdateStatus::Downloading { .. }
+        | UpdateStatus::Verifying { .. }
+        | UpdateStatus::Restarting { .. } => Style::default().fg(t.accent),
+        UpdateStatus::Idle => Style::default().fg(t.muted),
+    };
+    let status_text = match &model.update_status {
+        UpdateStatus::Idle => format!(
+            "Updates: {} · press u to check",
+            model.config.updates.check.label().to_ascii_lowercase()
+        ),
+        other => other.status_line(),
+    };
+    for line in wrap(&status_text, width) {
+        lines.push(content_line(line, status_style));
+    }
+    if let UpdateStatus::Available(up) = &model.update_status {
+        for line in wrap(&up.upgrade_hint, width) {
+            lines.push(content_line(line, Style::default().fg(t.ink_secondary)));
+        }
+        lines.push(content_line(
+            format!("Release: {}", up.release_url),
+            Style::default().fg(t.muted),
+        ));
+    }
     lines
 }
 
@@ -492,7 +535,8 @@ fn keys_line(t: &TuiTheme) -> Line<'static> {
     let mut first = true;
     for (keys, what) in [
         ("1-3", "tabs"),
-        ("y", "copy diagnostics"),
+        ("u", "updates"),
+        ("y", "copy"),
         ("o", "GitHub"),
         ("Esc", "close"),
     ] {

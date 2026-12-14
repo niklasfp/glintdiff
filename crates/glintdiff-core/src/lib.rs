@@ -61,6 +61,7 @@ pub mod symbol_list;
 mod test_support;
 pub mod theme;
 pub mod thread_actions;
+pub mod updates;
 pub mod watch;
 pub mod whole_files;
 pub mod worker;
