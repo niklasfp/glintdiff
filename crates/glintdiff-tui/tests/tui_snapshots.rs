@@ -7099,6 +7099,128 @@ fn flipped_pictures_of_different_sizes_share_one_scale() {
 }
 
 #[test]
+fn jxl_and_exr_preview_and_diff_while_avif_degrades_cleanly_in_tui() {
+    use crossterm::event::KeyCode;
+    use glintdiff_core::preview::sample;
+    use glintdiff_tui::graphics::{CellSize, GraphicsProtocol};
+    use glintdiff_tui::preview::{CompareMode, ImageSource, prepare};
+
+    let (exr_old, exr_new) = sample::exr_pair();
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    std::fs::create_dir_all(repo.join("assets")).unwrap();
+    std::fs::write(repo.join("assets/palette.jxl"), sample::JXL_RGB_3X2).unwrap();
+    std::fs::write(repo.join("assets/lighting.exr"), &exr_old).unwrap();
+    std::fs::write(repo.join("assets/banner.avif"), sample::AVIF_OLD).unwrap();
+    std::fs::write(repo.join("assets/converted.jxl"), sample::JXL_SPLIT_8X8).unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial raster assets"]);
+
+    git(repo, &["checkout", "-b", "feat/raster-formats"]);
+    std::fs::write(repo.join("assets/palette.jxl"), sample::JXL_SPLIT_8X8).unwrap();
+    std::fs::write(repo.join("assets/lighting.exr"), &exr_new).unwrap();
+    std::fs::write(repo.join("assets/banner.avif"), sample::AVIF_NEW).unwrap();
+    std::fs::write(repo.join("assets/converted.jxl"), sample::AVIF_NEW).unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "update raster assets"]);
+
+    let (mut ws, mut model) = preview_model(&dir);
+    model.preview.graphics = Some(GraphicsProtocol::Kitty);
+
+    // JPEG XL opens in preview mode and computes pixel-by-pixel Difference stats.
+    focus_changed_file(&mut model, &mut ws, "assets/palette.jxl");
+    assert!(model.preview.active, "JXL should open in preview mode");
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(screen.contains("[Preview · JPEG XL]"), "{screen}");
+    assert!(screen.contains("Change: 3×2 → 8×8 · "), "{screen}");
+    let jxl_diff = prepare(
+        ImageSource::Difference {
+            old_path: "assets/palette.jxl".to_string(),
+            old_bytes: sample::JXL_RGB_3X2.to_vec(),
+            new_path: "assets/palette.jxl".to_string(),
+            new_bytes: sample::JXL_SPLIT_8X8.to_vec(),
+        },
+        40,
+        16,
+        Some(CellSize {
+            width: 8,
+            height: 16,
+        }),
+        GraphicsProtocol::Kitty,
+        [0, 0, 0],
+    )
+    .unwrap();
+    assert!(
+        jxl_diff
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("of 64 pixels differ")),
+        "{:?}",
+        jxl_diff.note
+    );
+
+    // OpenEXR opens in preview mode and computes linear-to-sRGB Difference stats.
+    focus_changed_file(&mut model, &mut ws, "assets/lighting.exr");
+    assert!(model.preview.active, "EXR should open in preview mode");
+    model.preview.compare = CompareMode::Difference;
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(screen.contains("[Preview · OpenEXR]"), "{screen}");
+    assert!(screen.contains("Change: 128×96 (unchanged) · "), "{screen}");
+    let exr_diff = prepare(
+        ImageSource::Difference {
+            old_path: "assets/lighting.exr".to_string(),
+            old_bytes: exr_old,
+            new_path: "assets/lighting.exr".to_string(),
+            new_bytes: exr_new,
+        },
+        40,
+        16,
+        Some(CellSize {
+            width: 8,
+            height: 16,
+        }),
+        GraphicsProtocol::Kitty,
+        [0, 0, 0],
+    )
+    .unwrap();
+    assert_eq!(
+        exr_diff.note.as_deref(),
+        Some("2,688 of 12,288 pixels differ (21.9%), within 56×48 px at 36,24")
+    );
+
+    // AVIF stays in the binary placeholder with probed dimensions and a clear reason sentence.
+    focus_changed_file(&mut model, &mut ws, "assets/banner.avif");
+    assert!(!model.preview.active, "AVIF must not activate TUI preview");
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(screen.contains("Old: AVIF image · 128×96 · "), "{screen}");
+    assert!(screen.contains("New: AVIF image · 128×96 · "), "{screen}");
+    assert!(
+        screen.contains(
+            "No image preview: the terminal does not decode AVIF; glintdiff-gui renders it."
+        ),
+        "{screen}"
+    );
+    press(&mut model, &mut ws, KeyCode::Char('M'));
+    assert!(!model.preview.active);
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some("Preview unavailable: the terminal does not decode AVIF; glintdiff-gui renders it.")
+    );
+
+    // A picture that became an AVIF still shows its old side; the new one says why it is empty.
+    focus_changed_file(&mut model, &mut ws, "assets/converted.jxl");
+    model.preview.compare = CompareMode::SideBySide;
+    assert!(model.preview.active, "the old side can be drawn");
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(screen.contains("JPEG XL image · 8×8"), "{screen}");
+    assert!(
+        screen.contains("No preview: the terminal does not decode AVIF"),
+        "{screen}"
+    );
+}
+
+#[test]
 fn the_comparison_keeps_the_comments_note_and_its_keys_are_text_in_a_field() {
     use crossterm::event::KeyCode;
     use glintdiff_core::store::{AnchorKind, DiffSide};

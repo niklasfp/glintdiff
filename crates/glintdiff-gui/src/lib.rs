@@ -5796,6 +5796,95 @@ fn show_pr_tab(s: &mut AppState) {
     s.def_picker = None;
 }
 
+/// Loads a synthetic changed-image pair into the main pane for deterministic raster-format
+/// scenes (`preview-avif`, `preview-jxl`, `preview-exr`) without relying on committed image
+/// changes in the repository under inspection.
+fn sample_raster_scene(
+    s: &mut AppState,
+    path: &str,
+    old_bytes: Vec<u8>,
+    new_bytes: Vec<u8>,
+    mode: compare_ui::CompareMode,
+) {
+    use glintdiff_core::FocusedFileView;
+    use glintdiff_core::diff::FileDiff;
+    use glintdiff_core::git::{FileBlobs, FileChangeKind, FileChangeStat};
+    use glintdiff_core::preview::{DiffPreview, inspect_blob};
+    use glintdiff_core::store::FileHunkProgress;
+
+    s.palette_open = false;
+    s.composer_open = false;
+    s.publish_open = false;
+    s.theme_picker_open = false;
+    s.about_open = false;
+    s.peek_snippet = None;
+    s.def_picker = None;
+    s.inspector_open = false;
+
+    let old_size = old_bytes.len() as u64;
+    let new_size = new_bytes.len() as u64;
+    let preview = DiffPreview {
+        old: inspect_blob(path, Some(&old_bytes), old_size, false),
+        new: inspect_blob(path, Some(&new_bytes), new_size, false),
+    };
+    s.main_view_mode = MainViewMode::Diff;
+    s.selected_path = Some(path.to_string());
+    s.focused = Some(FocusedFileView {
+        stat: FileChangeStat {
+            path: path.to_string(),
+            old_path: None,
+            kind: FileChangeKind::Modified,
+            additions: 0,
+            deletions: 0,
+            is_binary: true,
+            is_untracked: false,
+            old_oid: Some("0000000000000000000000000000000000000001".to_string()),
+            new_oid: Some("0000000000000000000000000000000000000002".to_string()),
+            old_size,
+            new_size,
+            truncated: false,
+            net_diff_hash: String::new(),
+            submodule: None,
+            stats_pending: false,
+        },
+        blobs: FileBlobs {
+            old_bytes: Some(old_bytes),
+            new_bytes: Some(new_bytes),
+            old_text: String::new(),
+            new_text: String::new(),
+            is_binary: true,
+            truncated: false,
+            old_size,
+            new_size,
+        },
+        diff: FileDiff {
+            path: path.to_string(),
+            old_path: None,
+            is_binary: true,
+            truncated: false,
+            total_old_lines: 0,
+            total_new_lines: 0,
+            additions: 0,
+            deletions: 0,
+            hunks: Vec::new(),
+            hidden_after: 0,
+        },
+        hunk_statuses: Vec::new(),
+        hunk_progress: FileHunkProgress::default(),
+        changed_symbols: Vec::new(),
+        file_status: DerivedStatus::Unreviewed,
+        comments: Vec::new(),
+        preview,
+    });
+    s.main_file_changed();
+    s.sync_preview_after_load(false);
+    if !s.preview.active {
+        s.toggle_preview();
+    }
+    s.set_compare_mode(mode);
+    s.preview.wait_for_images();
+}
+
 /// A changed image with an old and a new picture, compared in `mode`: the one with the most
 /// bytes, where a comparison has most to show, or with `sizes_differ` the first whose two
 /// pictures have different pixel sizes. Without such a file the scene shows what the review
@@ -7095,6 +7184,37 @@ pub const SCENES: &[SceneDef] = &[
             }
         }
         s.preview.wait_for_images();
+    }),
+    ("preview-avif", |s| {
+        use glintdiff_core::preview::sample;
+        sample_raster_scene(
+            s,
+            "assets/banner.avif",
+            sample::AVIF_OLD.to_vec(),
+            sample::AVIF_NEW.to_vec(),
+            compare_ui::CompareMode::TwoUp,
+        );
+    }),
+    ("preview-jxl", |s| {
+        use glintdiff_core::preview::sample;
+        sample_raster_scene(
+            s,
+            "assets/palette.jxl",
+            sample::JXL_RGB_3X2.to_vec(),
+            sample::JXL_SPLIT_8X8.to_vec(),
+            compare_ui::CompareMode::Difference,
+        );
+    }),
+    ("preview-exr", |s| {
+        use glintdiff_core::preview::sample;
+        let (old, new) = sample::exr_pair();
+        sample_raster_scene(
+            s,
+            "assets/lighting.exr",
+            old,
+            new,
+            compare_ui::CompareMode::Difference,
+        );
     }),
     // A changed image in each comparison mode.
     ("compare-2up", |s| {

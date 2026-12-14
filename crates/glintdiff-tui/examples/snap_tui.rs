@@ -102,6 +102,9 @@ const SCENES: &[&str] = &[
     "preview-html",
     "preview-csv",
     "preview-image",
+    "preview-avif",
+    "preview-jxl",
+    "preview-exr",
     "binary-comments",
     "preview-comments",
     "compare-flip",
@@ -1639,6 +1642,117 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             if let Some(path) = files.iter().find(is_image) {
                 model.load_source_sync(&ws, path, false)?;
+            }
+        }
+        "preview-avif" | "preview-jxl" | "preview-exr" => {
+            use glintdiff_core::FocusedFileView;
+            use glintdiff_core::diff::FileDiff;
+            use glintdiff_core::git::{FileBlobs, FileChangeKind, FileChangeStat};
+            use glintdiff_core::preview::{DiffPreview, inspect_blob, sample};
+            use glintdiff_core::store::{DerivedStatus, FileHunkProgress};
+            use glintdiff_tui::graphics::GraphicsProtocol;
+            use glintdiff_tui::preview::{CompareMode, ImageKey, image_source, prepare};
+
+            model.inspector_open = false;
+            model.preview.graphics = Some(GraphicsProtocol::Kitty);
+            let (path, old_bytes, new_bytes) = match scene.as_str() {
+                "preview-avif" => (
+                    "assets/banner.avif",
+                    sample::AVIF_OLD.to_vec(),
+                    sample::AVIF_NEW.to_vec(),
+                ),
+                "preview-jxl" => (
+                    "assets/palette.jxl",
+                    sample::JXL_RGB_3X2.to_vec(),
+                    sample::JXL_SPLIT_8X8.to_vec(),
+                ),
+                _ => {
+                    let (old, new) = sample::exr_pair();
+                    ("assets/lighting.exr", old, new)
+                }
+            };
+            let old_size = old_bytes.len() as u64;
+            let new_size = new_bytes.len() as u64;
+            let preview = DiffPreview {
+                old: inspect_blob(path, Some(&old_bytes), old_size, false),
+                new: inspect_blob(path, Some(&new_bytes), new_size, false),
+            };
+            let focused = FocusedFileView {
+                stat: FileChangeStat {
+                    path: path.to_string(),
+                    old_path: None,
+                    kind: FileChangeKind::Modified,
+                    additions: 0,
+                    deletions: 0,
+                    is_binary: true,
+                    is_untracked: false,
+                    old_oid: Some("0000000000000000000000000000000000000001".to_string()),
+                    new_oid: Some("0000000000000000000000000000000000000002".to_string()),
+                    old_size,
+                    new_size,
+                    truncated: false,
+                    net_diff_hash: String::new(),
+                    submodule: None,
+                    stats_pending: false,
+                },
+                blobs: FileBlobs {
+                    old_bytes: Some(old_bytes),
+                    new_bytes: Some(new_bytes),
+                    old_text: String::new(),
+                    new_text: String::new(),
+                    is_binary: true,
+                    truncated: false,
+                    old_size,
+                    new_size,
+                },
+                diff: FileDiff {
+                    path: path.to_string(),
+                    old_path: None,
+                    is_binary: true,
+                    truncated: false,
+                    total_old_lines: 0,
+                    total_new_lines: 0,
+                    additions: 0,
+                    deletions: 0,
+                    hunks: Vec::new(),
+                    hidden_after: 0,
+                },
+                hunk_statuses: Vec::new(),
+                hunk_progress: FileHunkProgress::default(),
+                changed_symbols: Vec::new(),
+                file_status: DerivedStatus::Unreviewed,
+                comments: Vec::new(),
+                preview,
+            };
+            model.preview.compare = CompareMode::Difference;
+            model.apply_loaded_file(focused, Vec::new(), Vec::new(), false);
+            model.focus = glintdiff_tui::FocusPane::Diff;
+
+            // Warm one layout pass and prepare the real pixel-difference image synchronously so
+            // the headless frame shows the computed pixel-diff stats (for JXL and EXR).
+            if model.preview.active {
+                let mut probe = Terminal::new(TestBackend::new(cols, rows))?;
+                probe.draw(|f| render(&mut model, f))?;
+                let generation = model.preview.generation;
+                for slot in model.preview.image_slots.clone() {
+                    if let Some(source) = image_source(&model, slot.picture) {
+                        let key = ImageKey {
+                            generation,
+                            picture: slot.picture,
+                            columns: slot.area.width,
+                            rows: slot.area.height,
+                        };
+                        let prepared = prepare(
+                            source,
+                            slot.area.width,
+                            slot.area.height,
+                            None,
+                            GraphicsProtocol::Kitty,
+                            [0, 0, 0],
+                        );
+                        model.preview.prepared.insert(key, prepared);
+                    }
+                }
             }
         }
         "binary-comments" | "preview-comments" => {

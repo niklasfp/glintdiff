@@ -4291,6 +4291,166 @@ fn an_image_over_the_load_limit_previews_without_loading_it_by_hand() {
 }
 
 #[test]
+fn avif_jxl_and_exr_preview_compare_and_markdown_images_in_gui() {
+    use crate::compare_ui::{COMPARE_DETAIL_KEY, CompareMode};
+    use glintdiff_core::preview::sample;
+
+    let (exr_old, exr_new) = sample::exr_pair();
+    // Minimal animated AVIF (`avis`) box to verify clean rejection in the GUI.
+    let mut avis = Vec::new();
+    avis.extend_from_slice(&20u32.to_be_bytes());
+    avis.extend_from_slice(b"ftypavis\0\0\0\0mif1");
+    // A JPEG XL container with a compressed metadata box that cannot be read: Rune gets the
+    // codestream alone, so it never unpacks such a box.
+    let mut jxl_new = b"\0\0\0\x0cJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl ".to_vec();
+    jxl_new.extend_from_slice(b"\0\0\0\x10brobExif\xff\xff\xff\xff");
+    jxl_new.extend_from_slice(&(sample::JXL_SPLIT_8X8.len() as u32 + 8).to_be_bytes());
+    jxl_new.extend_from_slice(b"jxlc");
+    jxl_new.extend_from_slice(sample::JXL_SPLIT_8X8);
+
+    let fx = create_preview_fixture();
+    let repo = fx.config.repo_path.clone();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "Reviewer")
+            .env("GIT_AUTHOR_EMAIL", "reviewer@example.com")
+            .env("GIT_COMMITTER_NAME", "Reviewer")
+            .env("GIT_COMMITTER_EMAIL", "reviewer@example.com")
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?} failed");
+    };
+
+    git(&["checkout", "-q", "main"]);
+    std::fs::write(repo.join("assets/banner.avif"), sample::AVIF_OLD).unwrap();
+    std::fs::write(repo.join("assets/palette.jxl"), sample::JXL_RGB_3X2).unwrap();
+    std::fs::write(repo.join("assets/lighting.exr"), &exr_old).unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "baseline avif jxl exr"]);
+
+    git(&["checkout", "-q", "feat/safe-discount"]);
+    git(&["merge", "-q", "main", "-m", "merge main"]);
+    std::fs::write(repo.join("assets/banner.avif"), sample::AVIF_NEW).unwrap();
+    std::fs::write(repo.join("assets/palette.jxl"), &jxl_new).unwrap();
+    std::fs::write(repo.join("assets/lighting.exr"), &exr_new).unwrap();
+    std::fs::write(repo.join("assets/anim.avif"), &avis).unwrap();
+    std::fs::write(repo.join("assets/alpha.avif"), sample::AVIF_ALPHA).unwrap();
+    std::fs::write(
+        repo.join("GALLERY.md"),
+        "# Gallery\n\n![avif](assets/banner.avif)\n\n![jxl](assets/palette.jxl)\n\n![exr](assets/lighting.exr)\n\n![alpha](assets/alpha.avif)\n",
+    )
+    .unwrap();
+
+    // 1. AVIF: native 2-up / Swipe / Onion Skin via Rune, clean unavailable message in Difference.
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.select_file("assets/banner.avif");
+    assert!(state.preview.active, "AVIF opens in GUI preview");
+    state.preview.wait_for_images();
+    let mut rt = runtime(state, true);
+    rt.frame(1.0 / 60.0);
+    rt.frame(2.0 / 60.0);
+    assert!(text_of_key(&rt, "preview-caption-old").starts_with("Old · AVIF image · 128×96 · "));
+    assert!(text_of_key(&rt, "preview-caption-new").starts_with("New · AVIF image · 128×96 · "));
+    for side in [&rt.state.preview.old, &rt.state.preview.new] {
+        let pic = side.as_ref().expect("AVIF picture");
+        assert!(pic.image.error().is_none(), "{:?}", pic.image.error());
+        assert!(pic.image.is_ready(), "AVIF should decode cleanly in Rune");
+    }
+    rt.update(|s, _| s.set_compare_mode(CompareMode::Swipe));
+    rt.frame(3.0 / 60.0);
+    assert!(rt.find("compare-canvas").is_some());
+    rt.update(|s, _| s.set_compare_mode(CompareMode::OnionSkin));
+    rt.frame(4.0 / 60.0);
+    assert!(rt.find("compare-canvas").is_some());
+    rt.update(|s, _| {
+        s.set_compare_mode(CompareMode::Difference);
+        s.preview.wait_for_images();
+    });
+    rt.frame(5.0 / 60.0);
+    assert!(
+        text_of_key(&rt, COMPARE_DETAIL_KEY)
+            .contains("pixel-by-pixel comparison is not available for AVIF images"),
+        "{}",
+        text_of_key(&rt, COMPARE_DETAIL_KEY)
+    );
+
+    // 2. JPEG XL: native preview + pixel-by-pixel Difference.
+    rt.update(|s, _| {
+        s.select_file("assets/palette.jxl");
+        s.set_compare_mode(CompareMode::Difference);
+        s.preview.wait_for_images();
+    });
+    rt.frame(6.0 / 60.0);
+    rt.frame(7.0 / 60.0);
+    for side in [&rt.state.preview.old, &rt.state.preview.new] {
+        let pic = side.as_ref().expect("JXL picture");
+        assert!(pic.image.error().is_none(), "{:?}", pic.image.error());
+        assert!(pic.image.is_ready());
+    }
+    let jxl_stats = rt
+        .state
+        .preview
+        .compare
+        .difference_stats()
+        .expect("JXL pixel diff stats");
+    assert_eq!(jxl_stats.old_size, (3, 2));
+    assert_eq!(jxl_stats.new_size, (8, 8));
+    assert!(jxl_stats.differing > 0);
+
+    // 3. OpenEXR: native preview + linear-to-sRGB pixel-by-pixel Difference.
+    rt.update(|s, _| {
+        s.select_file("assets/lighting.exr");
+        s.set_compare_mode(CompareMode::Difference);
+        s.preview.wait_for_images();
+    });
+    rt.frame(8.0 / 60.0);
+    rt.frame(9.0 / 60.0);
+    for side in [&rt.state.preview.old, &rt.state.preview.new] {
+        let pic = side.as_ref().expect("EXR picture");
+        assert!(pic.image.error().is_none(), "{:?}", pic.image.error());
+        assert!(pic.image.is_ready());
+    }
+    let exr_stats = rt
+        .state
+        .preview
+        .compare
+        .difference_stats()
+        .expect("EXR pixel diff stats");
+    assert_eq!(exr_stats.differing, 56 * 48);
+
+    // 4. Animated AVIF (`avis`) stays on placeholder with a clean reason.
+    rt.update(|s, _| s.select_file("assets/anim.avif"));
+    rt.frame(10.0 / 60.0);
+    assert!(!rt.state.preview.active);
+    let screen = drawn_text(&rt);
+    assert!(
+        screen.contains("No preview: animated AVIF images are not supported"),
+        "{screen}"
+    );
+
+    // 5. Markdown preview embeds AVIF, JXL, and EXR repository images natively.
+    rt.update(|s, _| {
+        s.open_repo_file("GALLERY.md", true);
+        s.toggle_preview();
+        s.preview.wait_for_images();
+    });
+    rt.frame(11.0 / 60.0);
+    assert!(rt.state.preview.active);
+    let images = rt
+        .state
+        .preview
+        .markdown_images()
+        .expect("Markdown preview");
+    assert_eq!(images.len(), 4);
+    for (link, image) in images {
+        assert!(image.error().is_none(), "{link}: {:?}", image.error());
+        assert!(image.is_ready(), "{link} should decode");
+    }
+}
+
+#[test]
 fn the_markdown_preview_shows_html_as_text_marks_remote_images_and_links_a_lone_image() {
     let fx = create_preview_fixture();
     let readme = "# Readme\n\n<picture><img src=\"assets/new.png\"></picture>\n\nInline <img src=\"assets/new.png\"> here.\n\n[![Logo](assets/new.png)](https://example.com/home)\n\n| Cell |\n| - |\n| ![cell](assets/logo.png) |\n\n![remote](https://example.com/a.png)\n\n![plain](assets/logo.png)\n";

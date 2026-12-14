@@ -20,7 +20,8 @@ use glintdiff_core::markdown::{
     MdBlock, MdBlockKind, MdSpan, alert_segments, parse_markdown_file, resolve_repo_link,
 };
 use glintdiff_core::preview::{
-    BlobPreview, PreviewDefaults, PreviewKind, PreviewMode, TableFormat, inspect_blob,
+    BlobPreview, PreviewDefaults, PreviewKind, PreviewMode, TableFormat, decoder_input,
+    inspect_blob,
 };
 use glintdiff_core::preview_html::parse_html;
 use glintdiff_core::preview_markdown::{self, normalize_mermaid_source};
@@ -360,6 +361,12 @@ impl PreviewUi {
     /// Number of repository images the Markdown preview shows.
     pub fn markdown_image_count(&self) -> usize {
         self.markdown.as_ref().map_or(0, |m| m.images.len())
+    }
+
+    /// The repository images of the Markdown preview by their link as written (tests).
+    #[cfg(test)]
+    pub(crate) fn markdown_images(&self) -> Option<&HashMap<String, Image>> {
+        self.markdown.as_ref().map(|m| m.images.as_ref())
     }
 
     /// The document as the Markdown component draws it, once the preview was read (tests).
@@ -819,7 +826,7 @@ impl AppState {
                 // one frame, not a whole animation.
                 let side = size.width.max(size.height) as f32;
                 Some(Picture {
-                    image: cache.load_scaled(bytes, side, 1.0),
+                    image: cache.load_scaled(decoder_input(info, bytes), side, 1.0),
                     header_size: Some([size.width as f32, size.height as f32]),
                     scalable: false,
                 })
@@ -906,16 +913,20 @@ impl AppState {
             };
             // Same caps as a previewed image file; anything else stays alt text. An image is
             // read up to the image preview cap, past the load limit, and bytes read are whole.
-            let available = inspect_blob(&repo_path, Some(&bytes), blob.size, false)
-                .is_some_and(|p| p.kind.is_picture() && p.is_available());
-            if !available || blob.size > budget {
+            let Some(info) = inspect_blob(&repo_path, Some(&bytes), blob.size, false)
+                .filter(|p| p.kind.is_picture() && p.is_available())
+            else {
+                continue;
+            };
+            if blob.size > budget {
                 continue;
             }
             budget -= blob.size;
-            let image = self
-                .preview
-                .cache()
-                .load_scaled(bytes, INLINE_IMAGE_POINTS, 1.0);
+            let image = self.preview.cache().load_scaled(
+                decoder_input(&info, bytes),
+                INLINE_IMAGE_POINTS,
+                1.0,
+            );
             images.insert(link, image);
         }
         // What the component draws: HTML as the text it is written as, an image from an address
