@@ -26,6 +26,8 @@ agent-client-protocol = "5.6.1"
 # OpenAI-compatible API client for the review assistant. TLS uses the `ring` provider already
 # in the tree (installed at runtime) so no second crypto backend has to be built.
 async-openai = { version = "0.43", default-features = false, features = ["chat-completion", "responses", "rustls-no-provider"] }
+# Pure-Rust AVIF container parser for header probing (dimensions, orientation, rejecting `avis`).
+avif-parse = "2.1"
 # Payload encoding for terminal graphics protocols (already in the tree through reqwest).
 base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
@@ -45,7 +47,9 @@ globset = "0.4"
 hex = "0.4"
 # Bounded image decoding for file previews. Pure-Rust codecs only, no rayon: one image is
 # decoded at a time, off the UI thread.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "exr"] }
+# Pure-Rust JPEG XL decoder (no rayon; uses `moxcms` already pulled in by `image` for ICC/gamut).
+jxl-oxide = { version = "0.12", default-features = false, features = ["moxcms"] }
 notify = "9"
 # Markdown parsing for the rendered file preview (no HTML renderer, no CLI).
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -114,6 +118,36 @@ opt-level = 2
 [profile.dev.package.zune-jpeg]
 opt-level = 2
 [profile.dev.package.image-webp]
+opt-level = 2
+[profile.dev.package.exr]
+opt-level = 2
+[profile.dev.package.jxl-oxide]
+opt-level = 2
+[profile.dev.package.jxl-render]
+opt-level = 2
+[profile.dev.package.jxl-vardct]
+opt-level = 2
+[profile.dev.package.jxl-modular]
+opt-level = 2
+[profile.dev.package.jxl-coding]
+opt-level = 2
+[profile.dev.package.jxl-color]
+opt-level = 2
+[profile.dev.package.jxl-frame]
+opt-level = 2
+[profile.dev.package.jxl-grid]
+opt-level = 2
+[profile.dev.package.jxl-bitstream]
+opt-level = 2
+[profile.dev.package.jxl-image]
+opt-level = 2
+[profile.dev.package.moxcms]
+opt-level = 2
+[profile.dev.package.pxfm]
+opt-level = 2
+[profile.dev.package.zune-inflate]
+opt-level = 2
+[profile.dev.package.brotli-decompressor]
 opt-level = 2
 
 # Optimised builds for trying the app locally. Incremental compilation and many

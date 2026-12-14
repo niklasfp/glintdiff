@@ -39,14 +39,17 @@ glintdiff-mcp = { path = "../glintdiff-mcp" }
 # when the pin moves.
 rune = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6", default-features = false, features = [
     "accessibility",
+    "avif",
     "bmp",
     "dbus",
     "embedded-fonts",
+    "exr",
     "gif",
     "hunspell",
     "icc",
     "ico",
     "jpeg",
+    "jxl",
     "metal-backend",
     "native-file-dialog",
     "png",

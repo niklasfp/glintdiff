@@ -464,6 +464,10 @@ pub fn subject(model: &AppModel) -> Option<PreviewSubject> {
             PreviewKind::Mermaid => {
                 Some("the terminal shows Mermaid as source; glintdiff-gui renders it".to_string())
             }
+            PreviewKind::Image(format) if !format.supports_pixel_decode() => Some(format!(
+                "the terminal does not decode {}; glintdiff-gui renders it",
+                format.label()
+            )),
             PreviewKind::Image(_) if model.preview.graphics.is_none() => {
                 Some("this terminal has no graphics protocol (Kitty, iTerm2 or Sixel)".to_string())
             }
@@ -1345,7 +1349,13 @@ fn render_pictures(model: &mut AppModel, frame: &mut Frame<'_>, inner: Rect) {
         caption: caption_of(label, preview),
         caption_color: None,
         caption_rows: 1,
-        unavailable: preview.unavailable.clone(),
+        unavailable: preview.unavailable.clone().or_else(|| match preview.kind {
+            PreviewKind::Image(format) if !format.supports_pixel_decode() => Some(format!(
+                "the terminal does not decode {}; glintdiff-gui renders it",
+                format.label()
+            )),
+            _ => None,
+        }),
         waiting: "Rendering image…",
         warm: None,
     };

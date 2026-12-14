@@ -272,7 +272,21 @@ pub fn difference_unavailable(preview: &DiffPreview) -> Option<String> {
         return Some(reason.clone());
     }
     match (old.kind, new.kind, old.image, new.image) {
-        (PreviewKind::Image(_), PreviewKind::Image(_), Some(a), Some(b)) => canvas_cap_reason(a, b),
+        (PreviewKind::Image(old_fmt), PreviewKind::Image(new_fmt), Some(a), Some(b)) => {
+            if !new_fmt.supports_pixel_decode() {
+                Some(format!(
+                    "pixel-by-pixel comparison is not available for {} images",
+                    new_fmt.label()
+                ))
+            } else if !old_fmt.supports_pixel_decode() {
+                Some(format!(
+                    "pixel-by-pixel comparison is not available for {} images",
+                    old_fmt.label()
+                ))
+            } else {
+                canvas_cap_reason(a, b)
+            }
+        }
         _ => Some("only images made of pixels can be compared pixel by pixel".to_string()),
     }
 }
@@ -304,6 +318,18 @@ pub fn compare_images(
 ) -> Result<ImageDifference, String> {
     let old_info = checked_image_info(old_path, old_bytes)?;
     let new_info = checked_image_info(new_path, new_bytes)?;
+    if !new_info.format.supports_pixel_decode() {
+        return Err(format!(
+            "pixel-by-pixel comparison is not available for {} images",
+            new_info.format.label()
+        ));
+    }
+    if !old_info.format.supports_pixel_decode() {
+        return Err(format!(
+            "pixel-by-pixel comparison is not available for {} images",
+            old_info.format.label()
+        ));
+    }
     if let Some(reason) = canvas_cap_reason(old_info, new_info) {
         return Err(reason);
     }
@@ -577,5 +603,69 @@ mod tests {
         assert_eq!(percentage(9_999_999, 10_000_000), ">99.9%");
         assert_eq!(percentage(5, 10), "50.0%");
         assert_eq!(percentage(10, 10), "100.0%");
+    }
+
+    #[test]
+    fn compares_jxl_and_exr_and_reports_avif_pixel_diff_unavailable() {
+        use crate::preview::sample;
+
+        // JXL: identical pair has zero differing pixels; changed pair reports exact bounds.
+        let same_jxl =
+            compare_images("a.jxl", sample::JXL_RGB_3X2, "a.jxl", sample::JXL_RGB_3X2).unwrap();
+        assert_eq!(same_jxl.stats.differing, 0);
+        assert_eq!(same_jxl.stats.compared, 6);
+
+        let diff_jxl =
+            compare_images("a.jxl", sample::JXL_RGB_3X2, "a.jxl", sample::JXL_RGBA_2X2).unwrap();
+        assert!(diff_jxl.stats.differing > 0);
+        assert!(diff_jxl.stats.sizes_differ());
+        assert_eq!(diff_jxl.stats.old_size, (3, 2));
+        assert_eq!(diff_jxl.stats.new_size, (2, 2));
+
+        // OpenEXR: 128×96 pair differs only inside the 56×48 badge at (36, 24).
+        let (exr_old, exr_new) = sample::exr_pair();
+        let diff_exr = compare_images("render.exr", &exr_old, "render.exr", &exr_new).unwrap();
+        assert_eq!(diff_exr.stats.differing, 56 * 48);
+        assert_eq!(
+            diff_exr.stats.bounds,
+            Some(PixelRect {
+                x: 36,
+                y: 24,
+                width: 56,
+                height: 48,
+            })
+        );
+        let pair_exr = DiffPreview {
+            old: inspect_blob("render.exr", Some(&exr_old), exr_old.len() as u64, false),
+            new: inspect_blob("render.exr", Some(&exr_new), exr_new.len() as u64, false),
+        };
+        assert_eq!(difference_unavailable(&pair_exr), None);
+
+        // AVIF: headers probe cleanly, but pixel-by-pixel Difference degrades with a clear reason.
+        let pair_avif = DiffPreview {
+            old: inspect_blob(
+                "banner.avif",
+                Some(sample::AVIF_OLD),
+                sample::AVIF_OLD.len() as u64,
+                false,
+            ),
+            new: inspect_blob(
+                "banner.avif",
+                Some(sample::AVIF_NEW),
+                sample::AVIF_NEW.len() as u64,
+                false,
+            ),
+        };
+        assert!(pair_avif.is_comparable());
+        let reason = difference_unavailable(&pair_avif).unwrap();
+        assert!(reason.contains("AVIF"), "{reason}");
+        let err = compare_images(
+            "banner.avif",
+            sample::AVIF_OLD,
+            "banner.avif",
+            sample::AVIF_NEW,
+        )
+        .unwrap_err();
+        assert!(err.contains("AVIF"), "{err}");
     }
 }

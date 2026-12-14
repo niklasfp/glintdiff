@@ -35,6 +35,7 @@ syntax-languages = [
 [dependencies]
 agent-client-protocol.workspace = true
 async-openai.workspace = true
+avif-parse.workspace = true
 chrono.workspace = true
 clap = { workspace = true, optional = true }
 dirs.workspace = true
@@ -45,6 +46,7 @@ gix-imara-diff.workspace = true
 globset.workspace = true
 hex.workspace = true
 image.workspace = true
+jxl-oxide.workspace = true
 notify.workspace = true
 pulldown-cmark.workspace = true
 regex.workspace = true

@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::MAX_FILE_BYTES;
 use crate::git::is_binary_bytes;
+use crate::preview_codecs;
+pub use crate::preview_codecs::sample;
 
 /// Largest encoded image a preview decodes, even after an explicit "Load anyway" (16 MiB).
 pub const MAX_IMAGE_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
@@ -45,9 +47,9 @@ pub const MAX_MERMAID_ITEMS: usize = 400;
 pub const MAX_MERMAID_DIAGRAMS_PER_DOC: usize = 32;
 
 /// Memory the image decoder may allocate for one image, intermediate buffers included.
-const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Raster image formats a preview can decode.
+/// Raster image formats a preview can recognise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ImageFormat {
     Png,
@@ -56,6 +58,9 @@ pub enum ImageFormat {
     WebP,
     Bmp,
     Ico,
+    Avif,
+    Jxl,
+    Exr,
 }
 
 impl ImageFormat {
@@ -67,7 +72,17 @@ impl ImageFormat {
             Self::WebP => "WebP",
             Self::Bmp => "BMP",
             Self::Ico => "ICO",
+            Self::Avif => "AVIF",
+            Self::Jxl => "JPEG XL",
+            Self::Exr => "OpenEXR",
         }
+    }
+
+    /// Whether `glintdiff-core` can decode this format to RGBA pixels itself (for terminal image
+    /// previews and pixel-by-pixel diffs). AVIF is header-probed in core and decoded natively by
+    /// Rune in `glintdiff-gui`.
+    pub fn supports_pixel_decode(self) -> bool {
+        self != Self::Avif
     }
 
     fn from_extension(ext: &str) -> Option<Self> {
@@ -78,6 +93,9 @@ impl ImageFormat {
             "webp" => Some(Self::WebP),
             "bmp" | "dib" => Some(Self::Bmp),
             "ico" => Some(Self::Ico),
+            "avif" => Some(Self::Avif),
+            "jxl" => Some(Self::Jxl),
+            "exr" => Some(Self::Exr),
             _ => None,
         }
     }
@@ -93,6 +111,12 @@ impl ImageFormat {
             Some(Self::Gif)
         } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
             Some(Self::WebP)
+        } else if preview_codecs::is_avif_magic(bytes) {
+            Some(Self::Avif)
+        } else if preview_codecs::is_jxl_magic(bytes, extension == Some(Self::Jxl)) {
+            Some(Self::Jxl)
+        } else if preview_codecs::is_exr_magic(bytes) {
+            Some(Self::Exr)
         } else if extension == Some(Self::Bmp) && bytes.starts_with(b"BM") {
             Some(Self::Bmp)
         } else if extension == Some(Self::Ico) && bytes.starts_with(&[0, 0, 1, 0]) {
@@ -102,14 +126,15 @@ impl ImageFormat {
         }
     }
 
-    fn decoder_format(self) -> image::ImageFormat {
+    fn decoder_format(self) -> Option<image::ImageFormat> {
         match self {
-            Self::Png => image::ImageFormat::Png,
-            Self::Jpeg => image::ImageFormat::Jpeg,
-            Self::Gif => image::ImageFormat::Gif,
-            Self::WebP => image::ImageFormat::WebP,
-            Self::Bmp => image::ImageFormat::Bmp,
-            Self::Ico => image::ImageFormat::Ico,
+            Self::Png => Some(image::ImageFormat::Png),
+            Self::Jpeg => Some(image::ImageFormat::Jpeg),
+            Self::Gif => Some(image::ImageFormat::Gif),
+            Self::WebP => Some(image::ImageFormat::WebP),
+            Self::Bmp => Some(image::ImageFormat::Bmp),
+            Self::Ico => Some(image::ImageFormat::Ico),
+            Self::Avif | Self::Jxl | Self::Exr => None,
         }
     }
 }
@@ -509,10 +534,11 @@ pub fn inspect_blob(
     };
 
     match kind {
-        PreviewKind::Image(format) => match probe_image(bytes, format) {
-            Ok(info) => {
+        PreviewKind::Image(format) => match probe_image_checked(bytes, format) {
+            Ok((info, extra_cap)) => {
                 preview.image = Some(info);
-                preview.unavailable = image_cap_reason(bytes.len(), info.width, info.height);
+                preview.unavailable =
+                    image_cap_reason(bytes.len(), info.width, info.height).or(extra_cap);
             }
             Err(reason) => preview.unavailable = Some(reason),
         },
@@ -575,7 +601,7 @@ pub fn inspect_blob(
 }
 
 /// Why an image of this encoded size and pixel size is over the decoding caps, if it is.
-fn image_cap_reason(encoded_len: usize, width: u32, height: u32) -> Option<String> {
+pub(crate) fn image_cap_reason(encoded_len: usize, width: u32, height: u32) -> Option<String> {
     if encoded_len > MAX_IMAGE_PREVIEW_BYTES {
         return Some(format!(
             "image is {}; previews are limited to {}",
@@ -601,18 +627,70 @@ fn image_cap_reason(encoded_len: usize, width: u32, height: u32) -> Option<Strin
 }
 
 /// Reads an image's pixel size from its header. Decodes no pixel data. The size is the one
-/// the image is shown at: a JPEG's EXIF orientation is applied, as every viewer applies it.
+/// the image is shown at: EXIF, AVIF `irot`/`imir`, and JPEG XL orientation are applied, as
+/// every viewer applies them.
 pub fn probe_image(bytes: &[u8], format: ImageFormat) -> Result<ImageInfo, String> {
-    let unreadable = |e: image::ImageError| format!("not a readable {} image: {e}", format.label());
-    let mut decoder = ImageReader::with_format(Cursor::new(bytes), format.decoder_format())
-        .into_decoder()
-        .map_err(unreadable)?;
-    let (width, height) = oriented_size(decoder.dimensions(), orientation_of(&mut decoder));
-    Ok(ImageInfo {
-        format,
-        width,
-        height,
-    })
+    probe_image_checked(bytes, format).map(|(info, _)| info)
+}
+
+fn probe_image_checked(
+    bytes: &[u8],
+    format: ImageFormat,
+) -> Result<(ImageInfo, Option<String>), String> {
+    match format {
+        ImageFormat::Avif => {
+            let outcome = preview_codecs::probe_avif(bytes)?;
+            Ok((
+                ImageInfo {
+                    format,
+                    width: outcome.width,
+                    height: outcome.height,
+                },
+                outcome.extra_cap_reason,
+            ))
+        }
+        ImageFormat::Jxl => {
+            let outcome = preview_codecs::probe_jxl(bytes)?;
+            Ok((
+                ImageInfo {
+                    format,
+                    width: outcome.width,
+                    height: outcome.height,
+                },
+                outcome.extra_cap_reason,
+            ))
+        }
+        ImageFormat::Exr => {
+            let outcome = preview_codecs::probe_exr(bytes)?;
+            Ok((
+                ImageInfo {
+                    format,
+                    width: outcome.width,
+                    height: outcome.height,
+                },
+                outcome.extra_cap_reason,
+            ))
+        }
+        _ => {
+            let decoder_fmt = format
+                .decoder_format()
+                .ok_or_else(|| format!("not a readable {} image", format.label()))?;
+            let unreadable =
+                |e: image::ImageError| format!("not a readable {} image: {e}", format.label());
+            let mut decoder = ImageReader::with_format(Cursor::new(bytes), decoder_fmt)
+                .into_decoder()
+                .map_err(unreadable)?;
+            let (width, height) = oriented_size(decoder.dimensions(), orientation_of(&mut decoder));
+            Ok((
+                ImageInfo {
+                    format,
+                    width,
+                    height,
+                },
+                None,
+            ))
+        }
+    }
 }
 
 fn orientation_of(decoder: &mut impl ImageDecoder) -> Orientation {
@@ -636,8 +714,8 @@ pub(crate) fn checked_image_info(path: &str, bytes: &[u8]) -> Result<ImageInfo, 
     let Some(PreviewKind::Image(format)) = classify(path, Some(bytes)) else {
         return Err("not a raster image".to_string());
     };
-    let info = probe_image(bytes, format)?;
-    match image_cap_reason(bytes.len(), info.width, info.height) {
+    let (info, extra_cap) = probe_image_checked(bytes, format)?;
+    match image_cap_reason(bytes.len(), info.width, info.height).or(extra_cap) {
         Some(reason) => Err(reason),
         None => Ok(info),
     }
@@ -680,18 +758,31 @@ pub fn decode_image(
     let info = checked_image_info(path, bytes)?;
     let format = info.format;
 
-    let undecodable =
-        |e: image::ImageError| format!("could not decode {} image: {e}", format.label());
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), format.decoder_format());
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_SIDE);
-    limits.max_image_height = Some(MAX_IMAGE_SIDE);
-    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
-    reader.limits(limits);
-    let mut decoder = reader.into_decoder().map_err(undecodable)?;
-    let orientation = orientation_of(&mut decoder);
-    let mut decoded = image::DynamicImage::from_decoder(decoder).map_err(undecodable)?;
-    decoded.apply_orientation(orientation);
+    let decoded = match format {
+        ImageFormat::Avif => {
+            return Err("AVIF pixel decoding is not available in the core engine".to_string());
+        }
+        ImageFormat::Jxl => image::DynamicImage::ImageRgba8(preview_codecs::decode_jxl(bytes)?),
+        ImageFormat::Exr => image::DynamicImage::ImageRgba8(preview_codecs::decode_exr(bytes)?),
+        _ => {
+            let decoder_fmt = format
+                .decoder_format()
+                .ok_or_else(|| format!("could not decode {} image", format.label()))?;
+            let undecodable =
+                |e: image::ImageError| format!("could not decode {} image: {e}", format.label());
+            let mut reader = ImageReader::with_format(Cursor::new(bytes), decoder_fmt);
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(MAX_IMAGE_SIDE);
+            limits.max_image_height = Some(MAX_IMAGE_SIDE);
+            limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+            reader.limits(limits);
+            let mut decoder = reader.into_decoder().map_err(undecodable)?;
+            let orientation = orientation_of(&mut decoder);
+            let mut decoded = image::DynamicImage::from_decoder(decoder).map_err(undecodable)?;
+            decoded.apply_orientation(orientation);
+            decoded
+        }
+    };
 
     let (source_width, source_height) = (decoded.width(), decoded.height());
     let (max_width, max_height) = (max_width.max(1), max_height.max(1));
