@@ -437,6 +437,8 @@ fn about_content(model: &AppModel, t: &TuiTheme, width: usize) -> Vec<Line<'stat
         | UpdateStatus::Verifying { .. }
         | UpdateStatus::Restarting { .. } => Style::default().fg(t.accent),
         UpdateStatus::Idle => Style::default().fg(t.muted),
+        // An answer, not a failure: there is nothing on the stable channel yet.
+        UpdateStatus::NoStableRelease { .. } => Style::default().fg(t.ink_secondary),
     };
     let status_text = match &model.update_status {
         UpdateStatus::Idle => format!(

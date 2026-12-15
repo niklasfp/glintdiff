@@ -421,6 +421,7 @@ The `assets` job in `.github/workflows/release.yml` builds and strictly verifies
 
 - **Key generation:** run `glintdiff update keygen` to print a fresh base64 32-byte seed (`GLINTDIFF_UPDATE_SIGNING_KEY`, stored as a GitHub Actions repository secret) and verifying key (`GLINTDIFF_UPDATE_PUBLIC_KEYS`, stored as a GitHub Actions repository variable and/or embedded in `crates/glintdiff-core/src/updates/trust.rs`).
 - **Key rotation:** list both the retiring and new base64 public keys in `GLINTDIFF_UPDATE_PUBLIC_KEYS` (comma-separated) for at least one release cycle before switching `GLINTDIFF_UPDATE_SIGNING_KEY` and retiring the old key.
+- **Embedded keys:** a run fails when a shipped binary does not embed every key of `GLINTDIFF_UPDATE_PUBLIC_KEYS` (`packaging/check-update-keys.sh`; Release workflow and Packaging in [AGENTS.md](../AGENTS.md#workspace-layout)). A dry run without the variable skips that check.
 - **Dry runs:** `workflow_dispatch` runs without `GLINTDIFF_UPDATE_SIGNING_KEY` configured automatically use an ephemeral Ed25519 key (`--ephemeral-dry-run`) so manifest generation, Ed25519 signature verification, and asset checksum verification are exercised on every dry run. Tagged releases (`v*`) fail closed if `GLINTDIFF_UPDATE_SIGNING_KEY` is missing.
 
 ## Benchmarks

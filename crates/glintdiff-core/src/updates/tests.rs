@@ -938,3 +938,174 @@ fn update_check_run_delivers_answer_and_wakes_caller() {
     }
     assert_eq!(woke.load(AtomicOrdering::SeqCst), 1);
 }
+
+fn loopback_request(
+    base_url: &str,
+    channel: UpdateChannel,
+    pub_key: [u8; 32],
+) -> UpdateCheckRequest {
+    UpdateCheckRequest {
+        product: UpdateProduct::Cli,
+        current_version: "0.1.0-alpha.5".to_string(),
+        channel,
+        os: "linux".to_string(),
+        arch: "x86_64".to_string(),
+        can_self_update: false,
+        trust: UpdateTrustPolicy::with_keys(vec![pub_key]),
+        endpoints: UpdateEndpoints {
+            web_base: base_url.to_string(),
+            api_base: base_url.to_string(),
+            manifest_asset: "latest.json".to_string(),
+        },
+        state_file: None,
+        timeout: Duration::from_secs(5),
+    }
+}
+
+#[test]
+fn stable_channel_without_a_stable_release_is_no_failure() {
+    let pub_key = public_key_from_secret(&test_secret(0x91));
+    let server = LoopbackServer::start(1, |path| {
+        assert_eq!(path, "/releases/latest/download/latest.json");
+        (404, "Not Found".to_string(), Duration::ZERO)
+    });
+    let outcome = check_for_updates(&loopback_request(
+        &server.base_url,
+        UpdateChannel::Stable,
+        pub_key,
+    ))
+    .expect("a missing stable release is an answer, not an error");
+    assert_eq!(
+        outcome,
+        UpdateCheckOutcome::NoStableRelease {
+            current_version: "0.1.0-alpha.5".to_string(),
+        }
+    );
+
+    let status = UpdateStatus::from_outcome(outcome);
+    assert!(!status.is_busy());
+    let line = status.status_line();
+    assert!(
+        line.starts_with("There is no stable release yet."),
+        "{line}"
+    );
+    assert!(line.contains("Release channel"), "{line}");
+    assert!(line.contains("Prerelease"), "{line}");
+    assert!(!line.contains("failed"), "{line}");
+    assert!(!line.contains("http"), "shipped text never links: {line}");
+    assert!(NO_STABLE_RELEASE_CLI_HINT.contains("--channel prerelease"));
+}
+
+#[test]
+fn a_missing_manifest_on_the_prerelease_channel_is_still_an_error() {
+    let pub_key = public_key_from_secret(&test_secret(0x92));
+    // A listing without any release that has a manifest.
+    let server = LoopbackServer::start(1, |path| {
+        assert!(path.starts_with("/releases?"), "{path}");
+        (200, "[]".to_string(), Duration::ZERO)
+    });
+    let err = check_for_updates(&loopback_request(
+        &server.base_url,
+        UpdateChannel::Prerelease,
+        pub_key,
+    ))
+    .unwrap_err();
+    assert_eq!(err.kind, UpdateErrorKind::Format, "{}", err.message);
+    assert!(
+        err.message.contains("No published release"),
+        "{}",
+        err.message
+    );
+
+    // A listing that names a manifest the server no longer has.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let listing = serde_json::json!([{
+        "tag_name": "v0.1.0-alpha.6",
+        "draft": false,
+        "prerelease": true,
+        "assets": [{ "name": "latest.json", "browser_download_url": format!("{base}/gone/latest.json") }]
+    }])
+    .to_string();
+    let bg = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let resp = if req.starts_with("GET /releases?") {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{listing}",
+                    listing.len()
+                )
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            };
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+    let err = check_for_updates(&loopback_request(&base, UpdateChannel::Prerelease, pub_key))
+        .unwrap_err();
+    bg.join().unwrap();
+    assert_eq!(err.kind, UpdateErrorKind::Network);
+    assert!(err.message.contains("latest.json"), "{}", err.message);
+}
+
+#[test]
+fn a_server_error_on_the_stable_channel_is_still_an_error() {
+    let pub_key = public_key_from_secret(&test_secret(0x93));
+    let server = LoopbackServer::start(1, |_| (500, String::new(), Duration::ZERO));
+    let err = check_for_updates(&loopback_request(
+        &server.base_url,
+        UpdateChannel::Stable,
+        pub_key,
+    ))
+    .unwrap_err();
+    assert_eq!(err.kind, UpdateErrorKind::Network);
+    assert!(err.message.contains("HTTP 500"), "{}", err.message);
+}
+
+#[test]
+fn a_build_without_keys_never_reports_no_stable_release() {
+    // The trust root is checked before anything is fetched, so an unsigned build still says why
+    // it cannot check rather than looking like a channel without releases.
+    let server = LoopbackServer::start(1, |_| (404, String::new(), Duration::ZERO));
+    let req = UpdateCheckRequest {
+        trust: UpdateTrustPolicy::with_keys(Vec::new()),
+        ..loopback_request(
+            &server.base_url,
+            UpdateChannel::Stable,
+            public_key_from_secret(&test_secret(0x94)),
+        )
+    };
+    let err = check_for_updates(&req).unwrap_err();
+    assert_eq!(err.kind, UpdateErrorKind::Unsupported);
+}
+
+#[test]
+fn embedded_key_check_names_what_a_build_is_missing() {
+    let a = public_key_from_secret(&test_secret(0xa1));
+    let b = public_key_from_secret(&test_secret(0xa2));
+    let a64 = encode_base64(&a);
+    let b64 = encode_base64(&b);
+
+    assert_eq!(trust::check_keys_present(&[a, b], &a64).unwrap(), 2);
+    assert_eq!(
+        trust::check_keys_present(&[a, b], &format!("{a64}, {b64}\n")).unwrap(),
+        2
+    );
+
+    let none = trust::check_keys_present(&[], &a64).unwrap_err();
+    assert_eq!(none.kind, UpdateErrorKind::Unsupported);
+    assert!(none.message.contains("No release signing public keys"));
+
+    let missing = trust::check_keys_present(&[a], &format!("{a64},{b64}")).unwrap_err();
+    assert_eq!(missing.kind, UpdateErrorKind::Unsupported);
+    assert!(missing.message.contains(&b64), "{}", missing.message);
+    assert!(!missing.message.contains(&a64), "{}", missing.message);
+
+    let empty = trust::check_keys_present(&[a], " , ").unwrap_err();
+    assert_eq!(empty.kind, UpdateErrorKind::Format);
+    assert!(trust::check_keys_present(&[a], "not-a-key").is_err());
+}

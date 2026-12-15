@@ -32,14 +32,15 @@ pub use manifest::{
 };
 pub use run::{UpdateCheckEvent, UpdateCheckRun};
 pub use state::{
-    AutoCheckInputs, AvailableUpdate, InstallCapability, UpdateCheckOutcome, UpdateStateFile,
+    AutoCheckInputs, AvailableUpdate, InstallCapability, NO_STABLE_RELEASE,
+    NO_STABLE_RELEASE_APP_HINT, NO_STABLE_RELEASE_CLI_HINT, UpdateCheckOutcome, UpdateStateFile,
     UpdateStatus, diagnostics_value, install_mode_label, privacy_note, sample, should_auto_check,
     upgrade_hint,
 };
 pub use trust::{
     PUBLIC_KEYS_ENV, SIGNING_DOMAIN, SequenceState, TRUSTED_PUBLIC_KEYS_BASE64, TargetSigningMeta,
-    UpdateTrustPolicy, check_monotonic_sequence, decode_key_base64, encode_base64,
-    generate_keypair_seed, parse_public_keys, public_key_from_secret, sign_target,
+    UpdateTrustPolicy, check_embedded_keys, check_monotonic_sequence, decode_key_base64,
+    encode_base64, generate_keypair_seed, parse_public_keys, public_key_from_secret, sign_target,
     trusted_public_keys, verify_manifest_all_targets, verify_signature_strict,
 };
 

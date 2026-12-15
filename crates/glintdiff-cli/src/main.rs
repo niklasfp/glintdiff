@@ -198,6 +198,13 @@ enum UpdateCommands {
     /// Generate a new Ed25519 release signing keypair (base64 seed + public key).
     #[command(hide = true)]
     Keygen,
+    /// Fail unless this build embeds every given release signing public key (release check).
+    #[command(hide = true)]
+    CheckKeys {
+        /// The public keys the release was built with, separated by commas or whitespace.
+        #[arg(long)]
+        expect: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -710,6 +717,13 @@ fn run_update(
             );
             Ok(())
         }
+        Some(UpdateCommands::CheckKeys { expect }) => {
+            let count = updates::check_embedded_keys(&expect)?;
+            println!(
+                "{count} release signing public key(s) embedded, every expected one among them"
+            );
+            Ok(())
+        }
         Some(UpdateCommands::Keygen) => {
             let seed = updates::generate_keypair_seed()?;
             let pub_key = updates::public_key_from_secret(&seed);
@@ -743,19 +757,8 @@ fn run_update_check(channel_override: Option<CliUpdateChannel>, json: bool) -> R
             if json {
                 println!("{}", serde_json::to_string_pretty(&outcome)?);
             } else {
-                let status = UpdateStatus::from_outcome(outcome.clone());
-                println!("{}", status.status_line());
-                match outcome {
-                    UpdateCheckOutcome::UpToDate { .. } => {
-                        if let Some(detail) = status.detail_line() {
-                            println!("{detail}");
-                        }
-                    }
-                    UpdateCheckOutcome::Available(up) => {
-                        println!("Release: {}", up.release_url);
-                        println!("Download: {}", up.download_url);
-                        println!("{}", up.upgrade_hint);
-                    }
+                for line in update_check_lines(&outcome) {
+                    println!("{line}");
                 }
             }
             Ok(())
@@ -777,6 +780,33 @@ fn run_update_check(channel_override: Option<CliUpdateChannel>, json: bool) -> R
                 );
             }
             std::process::exit(1);
+        }
+    }
+}
+
+/// What `glintdiff update` prints for a check that got an answer.
+fn update_check_lines(outcome: &UpdateCheckOutcome) -> Vec<String> {
+    let status = UpdateStatus::from_outcome(outcome.clone());
+    match outcome {
+        UpdateCheckOutcome::UpToDate { .. } => {
+            let mut lines = vec![status.status_line()];
+            lines.extend(status.detail_line());
+            lines
+        }
+        UpdateCheckOutcome::Available(up) => vec![
+            status.status_line(),
+            format!("Release: {}", up.release_url),
+            format!("Download: {}", up.download_url),
+            up.upgrade_hint.clone(),
+        ],
+        // The apps' wording points at their Settings; here it is a switch and a config key.
+        UpdateCheckOutcome::NoStableRelease { .. } => {
+            let mut lines = vec![
+                updates::NO_STABLE_RELEASE.to_string(),
+                updates::NO_STABLE_RELEASE_CLI_HINT.to_string(),
+            ];
+            lines.extend(status.detail_line());
+            lines
         }
     }
 }
@@ -1100,5 +1130,22 @@ mod tests {
         conformance::check_after_subcommand(&Cli::command(), |args| {
             select(&[&["summary"], args].concat())
         });
+    }
+
+    #[test]
+    fn a_stable_channel_without_releases_points_at_the_prerelease_switch() {
+        let lines = update_check_lines(&UpdateCheckOutcome::NoStableRelease {
+            current_version: "0.1.0-alpha.5".to_string(),
+        });
+        assert_eq!(lines[0], "There is no stable release yet.");
+        let text = lines.join("\n");
+        assert!(
+            text.contains("glintdiff update --channel prerelease"),
+            "{text}"
+        );
+        assert!(text.contains("v0.1.0-alpha.5"), "{text}");
+        assert!(!text.contains("failed"), "{text}");
+        // The apps' Settings are no place to send a terminal reader.
+        assert!(!text.contains("Settings"), "{text}");
     }
 }

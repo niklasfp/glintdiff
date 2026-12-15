@@ -81,7 +81,9 @@ are refused, because the queue picks the repository and the pull request.
 `glintdiff update` asks GitHub for the newest signed release and prints its version, its release
 page and how to upgrade; it installs nothing. `--channel <stable|prerelease>` overrides
 `[updates] channel` for this run, and `--json` prints the result as JSON. A manifest that is not
-signed with a key this build trusts, or that is older than one already seen, is an error. See
+signed with a key this build trusts, or that is older than one already seen, is an error. While
+every release is a prerelease, a check of the stable channel says that there is no stable release
+yet and exits 0; `--channel prerelease` finds the alphas. See
 [Updates and self-update support](install.md#updates-and-self-update-support).
 
 `glintdiff sync` fetches the pull request and issue context of the branch from the providers

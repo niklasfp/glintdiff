@@ -175,6 +175,41 @@ pub fn trusted_public_keys() -> Vec<[u8; 32]> {
     keys
 }
 
+/// Checks that this build embeds every key of `expected`, the list the release build was given
+/// (`GLINTDIFF_UPDATE_PUBLIC_KEYS`). Returns how many keys the build trusts. The release workflow
+/// asks each shipped binary this before anything is published, because a build step that runs
+/// without the variable produces a binary that refuses every update.
+pub fn check_embedded_keys(expected: &str) -> Result<usize, UpdateError> {
+    check_keys_present(&trusted_public_keys(), expected)
+}
+
+pub(crate) fn check_keys_present(
+    embedded: &[[u8; 32]],
+    expected: &str,
+) -> Result<usize, UpdateError> {
+    if embedded.is_empty() {
+        return Err(UpdateError::unsupported(
+            "No release signing public keys are embedded in this build.",
+        ));
+    }
+    let expected = parse_public_keys(expected)?;
+    if expected.is_empty() {
+        return Err(UpdateError::format("No expected public key was given."));
+    }
+    let missing: Vec<String> = expected
+        .iter()
+        .filter(|key| !embedded.contains(key))
+        .map(|key| encode_base64(key))
+        .collect();
+    if !missing.is_empty() {
+        return Err(UpdateError::unsupported(format!(
+            "This build does not embed the release signing public key(s): {}",
+            missing.join(", ")
+        )));
+    }
+    Ok(embedded.len())
+}
+
 /// Parses a comma- or whitespace-separated list of standard-base64 32-byte Ed25519 public keys.
 pub fn parse_public_keys(raw: &str) -> Result<Vec<[u8; 32]>, UpdateError> {
     let mut keys = Vec::new();

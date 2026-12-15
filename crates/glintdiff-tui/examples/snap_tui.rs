@@ -92,6 +92,7 @@ const SCENES: &[&str] = &[
     "help",
     "about",
     "about-update",
+    "about-no-stable-release",
     "about-credits",
     "about-diagnostics",
     "crash-notice",
@@ -1445,7 +1446,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "help" => {
             let _ = update(&mut model, Msg::ToggleHelp);
         }
-        "about" | "about-update" | "about-credits" | "about-diagnostics" => {
+        "about"
+        | "about-update"
+        | "about-no-stable-release"
+        | "about-credits"
+        | "about-diagnostics" => {
             // A terminal a reviewer would see this in, so the diagnostics name real
             // capabilities; the picture itself never reads the environment.
             model.terminal_term = Some("xterm-ghostty".to_string());
@@ -1454,6 +1459,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 model.update_status = glintdiff_core::updates::sample::available_status(
                     glintdiff_core::updates::UpdateProduct::Cli,
                 );
+            }
+            if scene == "about-no-stable-release" {
+                model.update_status = glintdiff_core::updates::sample::no_stable_release_status();
             }
             let _ = update(&mut model, Msg::OpenAbout);
             model.about.settle();

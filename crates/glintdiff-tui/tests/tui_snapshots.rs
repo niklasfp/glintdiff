@@ -23143,3 +23143,54 @@ fn about_and_settings_expose_manual_update_checks_with_shared_status_wording() {
         glintdiff_core::updates::UpdateStatus::Idle
     );
 }
+
+#[test]
+fn a_stable_channel_without_releases_is_an_answer_that_names_the_channel_setting() {
+    let tmp = setup_repo();
+    let ws = ReviewWorkspace::open(tmp.path(), None, DiffTarget::default()).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+
+    let _ = update(&mut model, Msg::OpenAbout);
+    model.about.settle();
+    let _ = update(&mut model, Msg::CheckForUpdates);
+    let seq = model.update_check_seq;
+    let _ = update(
+        &mut model,
+        Msg::UpdateCheckFinished {
+            seq,
+            result: Ok(
+                glintdiff_core::updates::UpdateCheckOutcome::NoStableRelease {
+                    current_version: "0.1.0-alpha.5".to_string(),
+                },
+            ),
+        },
+    );
+    assert!(matches!(
+        model.update_status,
+        glintdiff_core::updates::UpdateStatus::NoStableRelease { .. }
+    ));
+    let said = model.status_message.as_deref().unwrap_or("");
+    assert!(
+        said.starts_with("There is no stable release yet."),
+        "{said}"
+    );
+    assert!(
+        said.contains("Release channel") && said.contains("Prerelease"),
+        "{said}"
+    );
+    assert!(!said.contains("failed"), "{said}");
+
+    let about = render_to_string(&mut model, 156, 36);
+    assert!(about.contains("There is no stable release yet."), "{about}");
+    assert!(!about.contains("Update check failed"), "{about}");
+
+    // Settings shows the same answer next to the row it names.
+    let _ = update(&mut model, Msg::OverlayCancel);
+    let _ = update(&mut model, Msg::OpenSettings);
+    let settings = render_to_string(&mut model, 156, 36);
+    assert!(settings.contains("Release channel"), "{settings}");
+    assert!(
+        settings.contains("There is no stable release yet."),
+        "{settings}"
+    );
+}

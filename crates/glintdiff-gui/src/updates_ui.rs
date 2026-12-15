@@ -69,10 +69,42 @@ fn stage_probe_banner(
         .then(|| format!("{APP_ID} {APP_VERSION} ({})", own_build_channel().as_str()))
 }
 
+/// The release workflow's question to a shipped binary: `glintdiff-gui --check-update-keys
+/// <KEYS>` exits 0 only when this build embeds every key of `KEYS`, the public keys the release
+/// was built with. The answer is the exit code, so it holds where a window app has no console.
+pub(crate) fn check_update_keys_if_asked(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Option<i32> {
+    if args.next()? != "--check-update-keys" {
+        return None;
+    }
+    let (Some(expected), None) = (args.next(), args.next()) else {
+        eprintln!("usage: glintdiff-gui --check-update-keys <PUBLIC_KEYS>");
+        return Some(2);
+    };
+    Some(
+        match updates::check_embedded_keys(&expected.to_string_lossy()) {
+            Ok(count) => {
+                println!(
+                    "{count} release signing public key(s) embedded, every expected one among them"
+                );
+                0
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                1
+            }
+        },
+    )
+}
+
 /// Intercepts `--apply-update` and Linux `--install-linux` / `--uninstall-linux` early in `main`
 /// before window, login-shell, or storage initialization.
 /// Also answers the version probe the installed release's updater runs on a staged binary.
 pub fn run_if_asked_early() {
+    if let Some(code) = check_update_keys_if_asked(std::env::args_os().skip(1)) {
+        std::process::exit(code);
+    }
     if let Some(banner) = stage_probe_banner(
         std::env::args_os().skip(1),
         std::env::var_os(STAGE_PROBE_VARIABLE).as_deref(),
@@ -667,6 +699,16 @@ impl GuiUpdater {
     }
 }
 
+/// Whether the in-app updater's failure is GitHub's 404 for the newest stable release's
+/// manifest, which is what the stable channel gets while every release is a prerelease. The core
+/// check says the same as an answer, not a failure; `rune-update` only has the sentence, which
+/// its `feed/mod.rs` writes for any status but 200 and 304. Should its wording change, the 404
+/// shows as an error again, and the test of the in-app updater fails.
+fn no_stable_release(channel: &str, message: &str) -> bool {
+    channel == UpdateChannel::Stable.key()
+        && message.starts_with("manifest fetch failed with HTTP status 404")
+}
+
 fn map_service_snapshot(snap: &rune_update::service::Snapshot) -> UpdateStatus {
     match &snap.state {
         ServiceView::Starting | ServiceView::Disabled | ServiceView::Idle => UpdateStatus::Idle,
@@ -714,6 +756,11 @@ fn map_service_snapshot(snap: &rune_update::service::Snapshot) -> UpdateStatus {
         ServiceView::Installing(version) => UpdateStatus::Restarting {
             version: version.clone(),
         },
+        ServiceView::Error(message) if no_stable_release(&snap.channel, message) => {
+            UpdateStatus::NoStableRelease {
+                current_version: snap.version.clone(),
+            }
+        }
         ServiceView::Error(message) => UpdateStatus::Error {
             message: message.clone(),
         },
@@ -765,6 +812,7 @@ impl AppState {
                 UpdateStatus::Available(_)
                 | UpdateStatus::ReadyToRestart { .. }
                 | UpdateStatus::UpToDate { .. }
+                | UpdateStatus::NoStableRelease { .. }
                 | UpdateStatus::Error { .. } => {
                     self.status_message = Some(self.updates.status.status_line());
                 }

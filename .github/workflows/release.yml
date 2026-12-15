@@ -115,6 +115,12 @@ jobs:
     needs: gate
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    # For the whole job, never for one step: these are compiled in, and cargo rebuilds what a
+    # later step's build sees differently, overwriting the binary of the step that had them.
+    env:
+      RELEASE_TAG: ${{ needs.gate.outputs.tag }}
+      GLINTDIFF_VERSION: ${{ needs.gate.outputs.version }}
+      GLINTDIFF_UPDATE_PUBLIC_KEYS: ${{ vars.GLINTDIFF_UPDATE_PUBLIC_KEYS }}
     strategy:
       fail-fast: false
       matrix:
@@ -147,19 +153,18 @@ jobs:
         with:
           key: release-cli-${{ matrix.target }}
 
-      - name: Resolve release version
-        shell: bash
-        env:
-          TAG: ${{ needs.gate.outputs.tag }}
-          VERSION: ${{ needs.gate.outputs.version }}
-        run: |
-          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
-          echo "GLINTDIFF_VERSION=${VERSION}" >> "$GITHUB_ENV"
-
       - name: Build release binary
-        env:
-          GLINTDIFF_UPDATE_PUBLIC_KEYS: ${{ vars.GLINTDIFF_UPDATE_PUBLIC_KEYS }}
         run: cargo build --release --locked -p glintdiff-cli --target ${{ matrix.target }}
+
+      # The binary that is packaged, asked itself. A dry run without the variable has nothing to
+      # check; a tag never gets here without it (the gate refuses).
+      - name: Check embedded update keys
+        if: env.GLINTDIFF_UPDATE_PUBLIC_KEYS != '' || github.event_name != 'workflow_dispatch'
+        shell: bash
+        run: |
+          EXE=""
+          if [ "${RUNNER_OS}" = "Windows" ]; then EXE=".exe"; fi
+          packaging/check-update-keys.sh --run "target/${{ matrix.target }}/release/glintdiff${EXE}"
 
       - name: Package tar.gz
         if: matrix.archive == 'tar.gz'
@@ -206,6 +211,12 @@ jobs:
     needs: gate
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    # For the whole job, never for one step: these are compiled in, and cargo rebuilds what a
+    # later step's build sees differently, overwriting the binary of the step that had them.
+    env:
+      RELEASE_TAG: ${{ needs.gate.outputs.tag }}
+      GLINTDIFF_VERSION: ${{ needs.gate.outputs.version }}
+      GLINTDIFF_UPDATE_PUBLIC_KEYS: ${{ vars.GLINTDIFF_UPDATE_PUBLIC_KEYS }}
     strategy:
       fail-fast: false
       matrix:
@@ -240,28 +251,19 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev zstd
 
-      - name: Resolve release version
-        shell: bash
-        env:
-          TAG: ${{ needs.gate.outputs.tag }}
-          VERSION: ${{ needs.gate.outputs.version }}
-        run: |
-          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
-          echo "GLINTDIFF_VERSION=${VERSION}" >> "$GITHUB_ENV"
-
       - name: Build release binary
-        env:
-          GLINTDIFF_UPDATE_PUBLIC_KEYS: ${{ vars.GLINTDIFF_UPDATE_PUBLIC_KEYS }}
         run: cargo build --manifest-path crates/glintdiff-gui/Cargo.toml --release --locked --target ${{ matrix.target }}
 
       - name: Package GlintDiff.app
         if: matrix.archive == 'app'
         shell: bash
         run: |
-          # The script that builds the bundle locally. The binary is built above, so the script's
-          # own cargo build has nothing left to do. The script fails if the binary does not
-          # report the release version or if the signature does not survive the zip.
-          packaging/macos/package.sh --target "${{ matrix.target }}" --out bundle
+          # The script that builds the bundle locally, handed the binary built above so that it
+          # builds nothing itself. It fails if the binary does not report the release version or
+          # if the signature does not survive the zip.
+          packaging/macos/package.sh --target "${{ matrix.target }}" \
+            --binary "crates/glintdiff-gui/target/${{ matrix.target }}/release/glintdiff-gui" \
+            --out bundle
           mkdir -p dist
           mv "bundle/glintdiff-gui-${RELEASE_TAG}-${{ matrix.target }}.zip" dist/
 
@@ -322,6 +324,18 @@ jobs:
           Compress-Archive -Path "dist/$stage" -DestinationPath "dist/$stage.zip"
           Remove-Item -Recurse -Force "dist/$stage"
 
+      # The binary as it is packaged (signed inside the macOS bundle), asked itself.
+      - name: Check embedded update keys
+        if: env.GLINTDIFF_UPDATE_PUBLIC_KEYS != '' || github.event_name != 'workflow_dispatch'
+        shell: bash
+        run: |
+          case "${{ matrix.archive }}" in
+            app) BIN="bundle/GlintDiff.app/Contents/MacOS/glintdiff-gui" ;;
+            zip) BIN="crates/glintdiff-gui/target/${{ matrix.target }}/release/glintdiff-gui.exe" ;;
+            *) BIN="crates/glintdiff-gui/target/${{ matrix.target }}/release/glintdiff-gui" ;;
+          esac
+          packaging/check-update-keys.sh --run "${BIN}"
+
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -332,8 +346,17 @@ jobs:
     name: Collect release assets
     needs: [gate, build-cli, build-gui]
     runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ needs.gate.outputs.tag }}
+      GLINTDIFF_UPDATE_PUBLIC_KEYS: ${{ vars.GLINTDIFF_UPDATE_PUBLIC_KEYS }}
 
     steps:
+      # For the key check's script; before the download, since a checkout empties the workspace.
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Download all build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -343,15 +366,35 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      # Every archive a release gets, as it will be published: each executable in it must embed
+      # the keys. The script is taken from the commit being released, not from an archive.
+      - name: Check every shipped binary embeds the update keys
+        if: env.GLINTDIFF_UPDATE_PUBLIC_KEYS != '' || github.event_name != 'workflow_dispatch'
+        run: |
+          packaging/check-update-keys.sh \
+            "release-assets/glintdiff-${RELEASE_TAG}-aarch64-apple-darwin.tar.gz" \
+            "release-assets/glintdiff-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz" \
+            "release-assets/glintdiff-${RELEASE_TAG}-aarch64-unknown-linux-gnu.tar.gz" \
+            "release-assets/glintdiff-${RELEASE_TAG}-x86_64-pc-windows-msvc.zip" \
+            "release-assets/glintdiff-gui-${RELEASE_TAG}-aarch64-apple-darwin.zip" \
+            "release-assets/glintdiff-gui-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz" \
+            "release-assets/glintdiff-gui-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.zst" \
+            "release-assets/glintdiff-gui-${RELEASE_TAG}-x86_64-pc-windows-msvc.zip"
+          # Nothing else is published as a program: an archive added to the build jobs gets a
+          # line above.
+          COUNT="$(find release-assets -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.tar.zst' -o -name '*.zip' \) | wc -l)"
+          if [ "${COUNT}" -ne 8 ]; then
+            echo "::error::release-assets holds ${COUNT} archives; this check knows 8"
+            exit 1
+          fi
+
       - name: Generate and verify Ed25519-signed latest.json
         env:
-          RELEASE_TAG: ${{ needs.gate.outputs.tag }}
           RELEASE_VERSION: ${{ needs.gate.outputs.version }}
           RELEASE_CHANNEL: ${{ needs.gate.outputs.channel }}
           RELEASE_REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           GLINTDIFF_UPDATE_SIGNING_KEY: ${{ secrets.GLINTDIFF_UPDATE_SIGNING_KEY }}
-          GLINTDIFF_UPDATE_PUBLIC_KEYS: ${{ vars.GLINTDIFF_UPDATE_PUBLIC_KEYS }}
         run: |
           TOOL_DIR="$(mktemp -d)"
           trap 'rm -rf "${TOOL_DIR}"' EXIT
