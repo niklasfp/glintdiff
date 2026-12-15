@@ -29,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/niklasfp/glintdiff/main/packaging/m
 A prerelease is not the latest release. This selects one:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/niklasfp/glintdiff/main/packaging/macos/install.sh | GLINTDIFF_VERSION=v0.1.0-alpha.5 sh
+curl -fsSL https://raw.githubusercontent.com/niklasfp/glintdiff/main/packaging/macos/install.sh | GLINTDIFF_VERSION=v0.1.0-alpha.6 sh
 ```
 
 A copy downloaded in a browser is quarantined, and macOS then refuses to open it. After moving `GlintDiff.app` to Applications:
