@@ -7164,7 +7164,7 @@ fn apply_queue_effect(model: &mut AppModel, effect: QueueEffect, effects: &mut V
         QueueEffect::EditViews => {
             leave_queue(model, effects);
             let mut st = SettingsOverlayState::from_model(model);
-            st.section = SettingsSection::QueueViews;
+            st.show_queue_views();
             model.overlay = Overlay::Settings(Box::new(st));
             effects.push(Effect::LoadPatterns);
         }
@@ -8295,7 +8295,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     if st.section == SettingsSection::QueueViews
                         && st
                             .view_cursor()
-                            .and_then(crate::settings::ViewCursor::home_setting)
+                            .and_then(crate::settings::ViewCursor::row_setting)
                             .is_none() =>
                 {
                     if st.remove_view() == Some(true) {
@@ -8320,7 +8320,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     model.apply_settings_preview(&st.draft, &mut effects);
                 }
                 Msg::OverlayConfirm | Msg::SelectOrActivate => {
-                    if st.section == SettingsSection::Appearance
+                    if st.section == SettingsSection::General
                         && st.field_index == crate::settings::UPDATES_CHECK_NOW_ROW
                     {
                         let channel = st.draft.updates.channel;

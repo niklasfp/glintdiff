@@ -1,4 +1,4 @@
-//! Fonts subsection of Appearance & UI in the terminal Settings modal.
+//! Fonts subsection of Appearance in the terminal Settings modal.
 //!
 //! A terminal owns its own font, so nothing here changes how the TUI draws. The subsection shows
 //! and edits the desktop app's `[ui.fonts]` so both frontends offer the same settings; rows,

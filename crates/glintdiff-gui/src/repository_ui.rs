@@ -1067,6 +1067,38 @@ pub const SETTINGS_KEY_LABEL: &str = if cfg!(target_os = "macos") {
 /// The custom items of the menu bar for `menu`: About GlintDiff, and the File menu with Open
 /// Repository, Open Pull Request, Open Recent (with Clear Recent) and Close Repository. An
 /// item that cannot act is disabled, and every item while a dialog is open.
+/// The key that opens Settings, as a menu shows it and Rune reads it: `⌘,` on macOS,
+/// `Ctrl+,` elsewhere.
+pub const SETTINGS_SHORTCUT: &str = "mod+comma";
+
+/// Id of the Settings item: in the app menu on macOS, in File elsewhere.
+pub const SETTINGS_MENU_ID: &str = if cfg!(target_os = "macos") {
+    "app-settings"
+} else {
+    "file-settings"
+};
+
+/// The menu bar's Settings item. On macOS it is the app menu's, right after About, where every
+/// Mac app keeps it; Rune drops app-menu items outside macOS, so elsewhere it goes in File.
+/// Picking it does what `⌘,` does from the review: Settings, at General.
+fn settings_item(menu: &FileMenu) -> MenuItem<AppState> {
+    let mut item = MenuItem::new("Settings…", |s: &mut AppState, _| {
+        if !s.dialog_open() {
+            s.open_settings();
+        }
+    })
+    .id(SETTINGS_MENU_ID)
+    .enabled(!menu.dialog_open);
+    if !cfg!(target_os = "macos") {
+        item = item.menu("File");
+    }
+    if let Ok(shortcut) = SETTINGS_SHORTCUT.parse() {
+        // The window sees the key first, so `⌘,` still closes Settings when it is open.
+        item = item.key_equivalent(shortcut).keys_first();
+    }
+    item
+}
+
 pub fn menu_items(menu: &FileMenu) -> Vec<MenuItem<AppState>> {
     let mut open = MenuItem::new("Open Repository…", |s: &mut AppState, _| {
         if !s.dialog_open() {
@@ -1128,6 +1160,7 @@ pub fn menu_items(menu: &FileMenu) -> Vec<MenuItem<AppState>> {
             .id("file-open-recent")
             .menu("File")
             .enabled(menu.has_recent()),
+        settings_item(menu),
         MenuItem::separator().menu("File"),
         MenuItem::new("Close Repository", |s: &mut AppState, _| {
             if !s.dialog_open() {

@@ -31,9 +31,9 @@ use crate::review_queue::text::clipped_line;
 use crate::review_queue::{QueueView, builtin_views};
 
 /// Name of the section in a sidebar or heading.
-pub const SECTION_LABEL: &str = "Review Queue Views";
+pub const SECTION_LABEL: &str = "Review Queue";
 /// Name of the section where room is short, such as a tab bar.
-pub const SECTION_SHORT_LABEL: &str = "Views";
+pub const SECTION_SHORT_LABEL: &str = "Queue";
 /// Words a settings search finds the section and its rows by.
 pub const SEARCH_TERMS: &str = "review queue views view query queries filter tabs search \
      custom built-in order pull requests";

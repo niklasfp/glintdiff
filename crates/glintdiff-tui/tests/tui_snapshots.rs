@@ -2903,6 +2903,7 @@ fn side_panel_wording_and_header_indicator() {
     let _ = update(&mut model, Msg::ToggleHelp);
 
     let _ = update(&mut model, Msg::OpenSettings);
+    let _ = update(&mut model, Msg::OverlayTab);
     let settings = render_to_string(&mut model, 150, 40);
     assert!(settings.contains("Side panel open"), "{settings}");
     assert!(!settings.to_lowercase().contains("inspector"), "{settings}");
@@ -4116,17 +4117,17 @@ fn settings_fonts_section_snapshot_edits_and_terminal_note() {
     model.diff_scroll = 2;
 
     let _ = update(&mut model, Msg::OpenSettings);
-    // Move past the 6 Theme & Window rows (the window, then the Review Queue) to the first row
-    // of the Fonts subsection.
-    for _ in 0..9 {
+    let _ = update(&mut model, Msg::OverlayTab); // Appearance
+    // Move past the 2 Theme & Window rows to the first row of the Fonts subsection.
+    for _ in 0..2 {
         let _ = update(&mut model, Msg::MoveDown);
     }
     let screen = render_to_string(&mut model, 150, 44);
     assert!(
         screen.contains(
-            " Appearance   Diff   Labels   Editor   Providers   Views   Patterns   Assistant "
+            " General   Appearance   Diff   Labels   Editor   Providers   Queue   Patterns   Assistant "
         ),
-        "8 top-level tabs without a separate Fonts tab:\n{screen}"
+        "9 top-level tabs without a separate Fonts tab:\n{screen}"
     );
     let body = settings_body_lines(&screen);
     let fonts_start = body
@@ -4231,7 +4232,7 @@ fn settings_fonts_section_snapshot_edits_and_terminal_note() {
     );
     assert!(!floor_screen.contains("Validation"));
 
-    // Searching finds font rows under Appearance & UI from any section.
+    // Searching finds font rows under Appearance from any section.
     let _ = update(&mut model, Msg::OverlayTab); // Diff
     let _ = update(&mut model, Msg::SettingsStartSearch);
     for ch in "letter spacing".chars() {
@@ -4240,10 +4241,10 @@ fn settings_fonts_section_snapshot_edits_and_terminal_note() {
     let _ = update(&mut model, Msg::OverlayConfirm);
     let found = render_to_string(&mut model, 150, 36);
     assert!(
-        found.contains("Appearance & UI")
+        found.contains("Appearance")
             && found.contains("Code letter spacing")
             && found.contains("Interface letter spacing"),
-        "expected font rows under Appearance & UI in search results:\n{found}"
+        "expected font rows under Appearance in search results:\n{found}"
     );
     assert!(!found.contains("Code size"));
     let _ = update(&mut model, Msg::OverlayCancel);
@@ -4256,7 +4257,7 @@ fn settings_fonts_section_snapshot_edits_and_terminal_note() {
     let _ = update(&mut model, Msg::OverlayConfirm);
     let found_font = render_to_string(&mut model, 150, 36);
     assert!(
-        found_font.contains("Appearance & UI")
+        found_font.contains("Appearance")
             && found_font.contains("Code font")
             && found_font.contains("Code size")
             && found_font.contains("Interface line height")
@@ -4359,6 +4360,7 @@ fn settings_from_before_the_move_on_macos_are_used_named_once_and_saved_to_the_n
 
     // Settings names the file a save writes and the directory new themes go in.
     let _ = update(&mut model, Msg::OpenSettings);
+    let _ = update(&mut model, Msg::OverlayTab); // Appearance
     let settings = render_to_string(&mut model, 200, 40);
     assert!(
         settings.contains("Tip: Custom themes are loaded from ~/.config/glintdiff/themes/*.toml"),
@@ -4563,6 +4565,7 @@ fn settings_name_the_file_and_themes_directory_this_start_resolved() {
         )
         .unwrap();
         let _ = update(&mut model, Msg::OpenSettings);
+        let _ = update(&mut model, Msg::OverlayTab); // Appearance
         let shown = render_to_string(&mut model, 240, 40);
         assert!(
             shown.contains(
@@ -4643,6 +4646,7 @@ letter_spacing = -0.3
 
     // Change something unrelated and save; Fonts are shown in the same Appearance section.
     let _ = update(&mut model, Msg::OpenSettings);
+    let _ = update(&mut model, Msg::OverlayTab); // Appearance
     let _ = update(&mut model, Msg::MoveDown);
     let _ = update(&mut model, Msg::OverlayConfirm);
     let shown = render_to_string(&mut model, 150, 38);
@@ -4677,10 +4681,12 @@ fn settings_can_turn_off_the_desktop_apps_recent_repositories() {
     let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
     assert!(model.config.ui.remember_recent_repositories);
 
-    // The third row of Appearance: it says whose list it is, since the terminal has none.
+    // Under General's Workspace, after the three update rows: it says whose list it is, since
+    // the terminal has none.
     let _ = update(&mut model, Msg::OpenSettings);
-    let _ = update(&mut model, Msg::MoveDown);
-    let _ = update(&mut model, Msg::MoveDown);
+    for _ in 0..3 {
+        let _ = update(&mut model, Msg::MoveDown);
+    }
     let before = render_to_string(&mut model, 150, 36);
     assert!(
         before.contains("Remember recent repositories")
@@ -4693,7 +4699,7 @@ fn settings_can_turn_off_the_desktop_apps_recent_repositories() {
         screen.contains("Remember recent repositories") && screen.contains("Unsaved · was On"),
         "{screen}"
     );
-    assert!(screen.contains(" Appearance ✱1 "), "{screen}");
+    assert!(screen.contains(" General ✱1 "), "{screen}");
 
     let effects = update(&mut model, Msg::SettingsSave);
     let saved = effects
@@ -4725,8 +4731,22 @@ fn settings_overlay_renders_all_sections_live_previews_and_cancels_cleanly() {
     model.diff_scroll = 2;
     let initial_theme = model.theme_spec.clone();
 
-    // Open Settings modal (`Msg::OpenSettings`)
+    // Open Settings modal (`Msg::OpenSettings`): it opens at General.
     let _ = update(&mut model, Msg::OpenSettings);
+    let general = render_to_string(&mut model, 150, 44);
+    assert!(
+        general.contains("Updates")
+            && general.contains("Update checks")
+            && general.contains("Release channel")
+            && general.contains("Check now")
+            && general.contains("Workspace")
+            && general.contains("Remember recent repositories")
+            && general.contains("Mouse")
+            && !general.contains("Active theme"),
+        "expected General with Updates and Workspace:\n{general}"
+    );
+
+    let _ = update(&mut model, Msg::OverlayTab);
     let appearance = render_to_string(&mut model, 150, 44);
     assert!(
         appearance.contains("Settings")
@@ -4734,7 +4754,9 @@ fn settings_overlay_renders_all_sections_live_previews_and_cancels_cleanly() {
             && appearance.contains("Active theme")
             && appearance.contains("Fonts")
             && appearance.contains("Code font")
-            && appearance.contains("Interface line height"),
+            && appearance.contains("Interface line height")
+            && !appearance.contains("Update checks")
+            && !appearance.contains("Remember recent repositories"),
         "expected Appearance section with Theme & Window and Fonts subsections:\n{appearance}"
     );
 
@@ -4845,25 +4867,31 @@ fn settings_overlay_validates_raw_secret_and_emits_save_config_effect() {
 }
 
 #[test]
-fn the_review_queue_rows_are_in_appearance_as_in_the_desktop_app() {
+fn the_review_queue_switch_and_refresh_lead_the_review_queue_section() {
     let dir = setup_repo();
     let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
     let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
     let _ = update(&mut model, Msg::OpenSettings);
-    // Rows 4 and 5 of Appearance, after the window's four.
-    for _ in 0..4 {
-        let _ = update(&mut model, Msg::MoveDown);
+    // General → Assistant → Patterns → Review Queue.
+    for _ in 0..3 {
+        let _ = update(&mut model, Msg::OverlayBackTab);
     }
     let screen = render_to_string(&mut model, 150, 38);
     let body = settings_body_lines(&screen);
     let heading = body
         .iter()
         .position(|line| line.starts_with("   Review Queue  Open pull requests"))
-        .unwrap_or_else(|| panic!("a Review Queue heading in Appearance:\n{screen}"));
+        .unwrap_or_else(|| panic!("a Review Queue heading first in its section:\n{screen}"));
+    assert_eq!(heading, 0, "{screen}");
     assert!(body[heading + 1].starts_with(" ▸ Review Queue"), "{screen}");
     assert!(body[heading + 2].contains("Refresh after"), "{screen}");
+    let general = screen
+        .lines()
+        .any(|line| line.contains("Refresh after") && line.contains("Remember recent"));
+    assert!(!general, "{screen}");
 
-    // Enter toggles the switch; → on the next row steps the interval. Both count in Appearance.
+    // Enter toggles the switch; → on the next row steps the interval. Both count in the
+    // Review Queue section, and nothing in Appearance or General.
     let _ = update(&mut model, Msg::OverlayConfirm);
     let _ = update(&mut model, Msg::MoveDown);
     let _ = update(&mut model, Msg::MoveRight);
@@ -4873,8 +4901,30 @@ fn the_review_queue_rows_are_in_appearance_as_in_the_desktop_app() {
     assert!(st.draft.review_queue.enabled);
     assert_eq!(st.draft.review_queue.refresh_after_minutes, 6);
     let screen = render_to_string(&mut model, 150, 38);
-    assert!(screen.contains(" Appearance ✱2 "), "{screen}");
-    assert!(screen.contains("Providers   Views   Patterns"), "{screen}");
+    assert!(screen.contains(" Queue ✱2 "), "{screen}");
+    assert!(screen.contains(" Appearance   Diff "), "{screen}");
+    assert!(screen.contains(" General   Appearance "), "{screen}");
+
+    // Reset Section on Appearance leaves the queue on; on the Review Queue it turns it off.
+    for _ in 0..5 {
+        let _ = update(&mut model, Msg::OverlayBackTab);
+    }
+    let _ = update(&mut model, Msg::SettingsResetSection);
+    let Overlay::Settings(st) = &model.overlay else {
+        panic!("Settings stays open");
+    };
+    assert_eq!(st.section, glintdiff_tui::SettingsSection::Appearance);
+    assert!(st.draft.review_queue.enabled);
+    for _ in 0..5 {
+        let _ = update(&mut model, Msg::OverlayTab);
+    }
+    let _ = update(&mut model, Msg::SettingsResetSection);
+    let Overlay::Settings(st) = &model.overlay else {
+        panic!("Settings stays open");
+    };
+    assert_eq!(st.section, glintdiff_tui::SettingsSection::QueueViews);
+    assert!(!st.draft.review_queue.enabled);
+    assert_eq!(st.draft.review_queue.refresh_after_minutes, 5);
 }
 
 fn review_queue_problem_config() -> AppConfig {
@@ -5270,6 +5320,108 @@ fn scrollbars_appear_only_on_overflowing_panes_and_track_the_scroll_position() {
 }
 
 #[test]
+fn settings_open_at_general_and_tab_walks_every_section_both_ways() {
+    use glintdiff_tui::SettingsSection;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut model, Msg::OpenSettings);
+    assert_eq!(settings_state(&model).section, SettingsSection::General);
+    assert_eq!(SettingsSection::ALL[0], SettingsSection::General);
+
+    let mut forward = Vec::new();
+    for _ in 0..SettingsSection::ALL.len() {
+        forward.push(settings_state(&model).section);
+        let _ = update(&mut model, Msg::OverlayTab);
+    }
+    assert_eq!(forward, SettingsSection::ALL);
+    assert_eq!(settings_state(&model).section, SettingsSection::General);
+
+    let mut backward = Vec::new();
+    for _ in 0..SettingsSection::ALL.len() {
+        let _ = update(&mut model, Msg::OverlayBackTab);
+        backward.push(settings_state(&model).section);
+    }
+    backward.reverse();
+    assert_eq!(backward, SettingsSection::ALL);
+}
+
+#[test]
+fn settings_general_holds_the_updates_and_the_workspace_and_resets_only_them() {
+    use glintdiff_core::config::{UpdateChannel, UpdateCheckMode};
+    use glintdiff_core::settings_changes::{Counts, Section};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut model, Msg::OpenSettings);
+    let screen = render_to_string(&mut model, 156, 36);
+    let body = settings_body_lines(&screen);
+    let labels: Vec<&str> = body
+        .iter()
+        .map(|line| line.trim_start_matches([' ', '▸', '●', '✱']))
+        .filter(|line| !line.is_empty())
+        .collect();
+    let starts = |prefix: &str| {
+        labels
+            .iter()
+            .position(|line| line.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no {prefix} in General:\n{screen}"))
+    };
+    let order = [
+        starts("Updates"),
+        starts("Update checks"),
+        starts("Release channel"),
+        starts("Check now"),
+        starts("Workspace"),
+        starts("Remember recent repositories"),
+        starts("Mouse"),
+    ];
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{screen}");
+    assert!(!screen.contains("Active theme"), "{screen}");
+    assert!(!screen.contains("Refresh after"), "{screen}");
+
+    // ←/→ step the cadence and the channel; Enter toggles the two switches.
+    let _ = update(&mut model, Msg::MoveRight);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::MoveRight);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    // And one edit in Appearance, which General's reset leaves alone.
+    let _ = update(&mut model, Msg::OverlayTab);
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    let _ = update(&mut model, Msg::OverlayBackTab);
+    let st = settings_state(&model);
+    assert_eq!(st.draft.updates.check, UpdateCheckMode::Auto);
+    assert_eq!(st.draft.updates.channel, UpdateChannel::Prerelease);
+    assert!(!st.draft.ui.remember_recent_repositories);
+    assert!(!st.draft.ui.terminal_mouse);
+    assert_eq!(
+        st.changes().counts(Section::General),
+        Counts {
+            modified: 0,
+            unsaved: 4
+        }
+    );
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(screen.contains(" General ✱4   Appearance ✱1 "), "{screen}");
+
+    let _ = update(&mut model, Msg::SettingsResetSection);
+    let st = settings_state(&model);
+    assert_eq!(st.section, glintdiff_tui::SettingsSection::General);
+    assert_eq!(st.draft.updates, AppConfig::default().updates);
+    assert!(st.draft.ui.remember_recent_repositories);
+    assert!(st.draft.ui.terminal_mouse);
+    assert!(st.draft.ui.inspector_open, "Appearance keeps its edit");
+    assert_eq!(st.changes().counts(Section::General), Counts::default());
+}
+
+#[test]
 fn settings_have_no_motion_section_and_leave_the_desktop_only_settings_alone() {
     use glintdiff_core::config::AnimationMode;
     use glintdiff_core::settings_changes::{Counts, Section};
@@ -5283,10 +5435,10 @@ fn settings_have_no_motion_section_and_leave_the_desktop_only_settings_alone() {
     let mut model = AppModel::from_workspace(&ws, cfg.clone(), None).unwrap();
     let _ = update(&mut model, Msg::OpenSettings);
 
-    // 8 top-level sections, no Motion or Fonts section of its own, and the desktop app's
+    // 9 top-level sections, no Motion or Fonts section of its own, and the desktop app's
     // `[ui.animations]` and `[ui] renderer` values are never counted as changes on Appearance
     // or total, and the terminal shows no row for how the desktop app draws.
-    assert_eq!(glintdiff_tui::SettingsSection::ALL.len(), 8);
+    assert_eq!(glintdiff_tui::SettingsSection::ALL.len(), 9);
     for section in glintdiff_tui::SettingsSection::ALL {
         assert!(!section.label().contains("Motion"), "{section:?}");
         assert!(!section.label().contains("Fonts"), "{section:?}");
@@ -5298,7 +5450,7 @@ fn settings_have_no_motion_section_and_leave_the_desktop_only_settings_alone() {
     let screen = render_to_string(&mut model, 150, 36);
     assert!(
         screen.contains(
-            " Appearance   Diff   Labels   Editor   Providers   Views   Patterns   Assistant "
+            " General   Appearance   Diff   Labels   Editor   Providers   Queue   Patterns   Assistant "
         ),
         "{screen}"
     );
@@ -5310,6 +5462,7 @@ fn settings_have_no_motion_section_and_leave_the_desktop_only_settings_alone() {
 
     // Reset Section (`D`) on Appearance resets visible Appearance settings (theme/fonts) and
     // keeps `[ui.animations]` untouched without creating phantom unsaved counts.
+    let _ = update(&mut model, Msg::OverlayTab); // Appearance
     let _ = update(&mut model, Msg::MoveRight); // edit theme
     let _ = update(&mut model, Msg::SettingsResetSection);
     let st = settings_state(&model);
@@ -5350,7 +5503,7 @@ fn settings_mark_modified_and_unsaved_rows_with_counts_reset_and_revert() {
     );
     assert!(fresh.contains("0 modified · 0 unsaved") && fresh.contains("Nothing to save"));
     assert!(fresh.contains(
-        " Appearance   Diff   Labels   Editor   Providers   Views   Patterns   Assistant "
+        " General   Appearance   Diff   Labels   Editor   Providers   Queue   Patterns   Assistant "
     ));
     assert!(!fresh.contains('●') && !fresh.contains('✱'), "{fresh}");
     let _ = update(&mut model, Msg::OverlayCancel);
@@ -5363,13 +5516,14 @@ fn settings_mark_modified_and_unsaved_rows_with_counts_reset_and_revert() {
     cfg.github.host = Some("ghe.example.com".to_string());
     let mut model = AppModel::from_workspace(&ws, cfg.clone(), None).unwrap();
     let _ = update(&mut model, Msg::OpenSettings);
-    // Move past the 9 Theme & Window / Review Queue / Updates rows to Code font.
-    for _ in 0..9 {
+    let _ = update(&mut model, Msg::OverlayTab); // Appearance
+    // Move past the 2 Theme & Window rows to Code font.
+    for _ in 0..2 {
         let _ = update(&mut model, Msg::MoveDown);
     }
     let screen = render_to_string(&mut model, 150, 44);
     assert!(
-        screen.contains(" Appearance 2   Diff 1   Labels   Editor   Providers 1 "),
+        screen.contains(" General   Appearance 2   Diff 1   Labels   Editor   Providers 1 "),
         "tab counts:\n{screen}"
     );
     assert!(screen.contains("4 modified · 0 unsaved") && screen.contains("Nothing to save"));
@@ -5539,6 +5693,7 @@ fn settings_label_session_overrides_and_keep_them_unsaved() {
     assert!(model.diff_opts.ignore_whitespace);
 
     let _ = update(&mut model, Msg::OpenSettings);
+    let _ = update(&mut model, Msg::OverlayTab); // Appearance
     let screen = render_to_string(&mut model, 150, 36);
     // Saving would write both, so they count as unsaved, but they are not called edits.
     assert!(screen.contains("┌ Settings [2 unsaved]"), "{screen}");
@@ -7681,6 +7836,7 @@ fn preview_key_and_settings_rows() {
     // Settings → Diff lists how each kind of previewable file opens.
     let _ = update(&mut model, Msg::OpenSettings);
     let _ = update(&mut model, Msg::OverlayTab);
+    let _ = update(&mut model, Msg::OverlayTab);
     let diff_section = render_to_string(&mut model, 150, 36);
     assert!(diff_section.contains("Images open as"), "{diff_section}");
     assert!(diff_section.contains("SVG opens as"), "{diff_section}");
@@ -9107,7 +9263,7 @@ fn settings_patterns_section_lists_adds_edits_and_removes_patterns() {
     // The section: where patterns live, the stored pattern, the two actions, no change marks.
     let screen = render_to_string(&mut model, 170, 44);
     assert!(
-        screen.contains(" Providers   Views   Patterns   Assistant "),
+        screen.contains(" Providers   Queue   Patterns   Assistant "),
         "{screen}"
     );
     let body = settings_body_lines(&screen);
@@ -9625,11 +9781,13 @@ fn settings_patterns_are_outside_save_cancel_and_the_resets() {
     // One unsaved config edit (Fonts under Appearance), then a pattern change.
     let effects = update(&mut model, Msg::OpenSettings);
     apply_effects_sync(effects, &mut model, &mut ws);
-    for _ in 0..5 {
+    let _ = update(&mut model, Msg::OverlayTab); // Appearance
+    for _ in 0..3 {
         let _ = update(&mut model, Msg::MoveDown);
     }
     let _ = update(&mut model, Msg::MoveRight);
-    for _ in 0..2 {
+    // Appearance → General → Assistant → Patterns.
+    for _ in 0..3 {
         let effects = update(&mut model, Msg::OverlayBackTab);
         apply_effects_sync(effects, &mut model, &mut ws);
     }
@@ -9653,7 +9811,7 @@ fn settings_patterns_are_outside_save_cancel_and_the_resets() {
         "{screen}"
     );
     assert!(
-        screen.contains(" Providers   Views   Patterns   Assistant "),
+        screen.contains(" Providers   Queue   Patterns   Assistant "),
         "{screen}"
     );
     assert!(screen.contains("1 modified · 1 unsaved") && screen.contains("[s: Save (1)]"));
@@ -13032,7 +13190,7 @@ fn the_keymap_names_the_side_panel_tab_keys() {
 /// Opens Settings on the Comment Labels section.
 fn open_comment_labels_settings(model: &mut AppModel) {
     let _ = update(model, Msg::OpenSettings);
-    for _ in 0..2 {
+    for _ in 0..3 {
         let _ = update(model, Msg::OverlayTab);
     }
     match &model.overlay {
@@ -13294,7 +13452,7 @@ fn the_mouse_is_on_by_default_and_a_setting_turns_it_off() {
     let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
     let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
     let _ = update(&mut model, Msg::OpenSettings);
-    for _ in 0..3 {
+    for _ in 0..4 {
         let _ = update(&mut model, Msg::MoveDown);
     }
     let screen = render_to_string(&mut model, 150, 36);
@@ -13807,33 +13965,37 @@ fn a_click_on_a_settings_row_selects_it_and_a_second_toggles_it() {
     let _ = click(&mut model, row);
     assert_eq!(
         settings(&model),
-        (3, true),
+        (4, true),
         "the row is selected, nothing changed"
     );
     let _ = click(&mut model, row);
     assert_eq!(
         settings(&model),
-        (3, false),
+        (4, false),
         "a click on the selected row toggles it"
     );
     let screen = render_to_string(&mut model, 150, 36);
     assert!(screen.contains("Unsaved · was On"), "{screen}");
 
     // Another row, above it: selected on the first click.
-    let theme = cell_of(&screen, "Side panel open", None);
-    let _ = click(&mut model, theme);
-    assert_eq!(settings(&model).0, 1);
+    let recent = cell_of(&screen, "Remember recent repositories", None);
+    let _ = click(&mut model, recent);
+    assert_eq!(settings(&model).0, 3);
 
-    // A click on a Fonts subsection heading does nothing; clicking a Fonts row selects it,
-    // and a second click activates it (opening the family editor on Code font).
+    // In Appearance, a click on a Fonts subsection heading does nothing; clicking a Fonts row
+    // selects it, and a second click activates it (opening the family editor on Code font).
+    let _ = update(&mut model, Msg::OverlayTab);
     let screen = render_to_string(&mut model, 150, 38);
+    let side_panel = cell_of(&screen, "Side panel open", None);
+    let _ = click(&mut model, side_panel);
+    assert_eq!(settings(&model).0, 1);
     let fonts_heading = cell_of(&screen, "   Fonts", None);
     let _ = click(&mut model, fonts_heading);
     assert_eq!(settings(&model).0, 1);
 
     let code_font = cell_of(&screen, "Code font ", None);
     let _ = click(&mut model, code_font);
-    assert_eq!(settings(&model).0, 9);
+    assert_eq!(settings(&model).0, 2);
     let _ = click(&mut model, code_font);
     let Overlay::Settings(st) = &model.overlay else {
         panic!("Settings stays open");
@@ -13848,7 +14010,7 @@ fn a_click_on_a_settings_row_selects_it_and_a_second_toggles_it() {
     let short = render_to_string(&mut model, 150, 22);
     assert!(
         short.contains('█'),
-        "combined Appearance & UI renders a scrollbar when taller than viewport:\n{short}"
+        "combined Appearance renders a scrollbar when taller than viewport:\n{short}"
     );
     for _ in 0..4 {
         let _ = wheel(&mut model, (75, 11), true);
@@ -13867,7 +14029,8 @@ fn settings_appearance_wrapped_rows_keep_cursor_visible_in_narrow_terminal() {
     let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
 
     let _ = update(&mut model, Msg::OpenSettings);
-    // Navigate all the way to the last row of Appearance & UI (`Interface letter spacing`).
+    let _ = update(&mut model, Msg::OverlayTab);
+    // Navigate all the way to the last row of Appearance (`Interface letter spacing`).
     let last_index = settings_state(&model).field_count() - 1;
     for _ in 0..last_index {
         let _ = update(&mut model, Msg::MoveDown);
@@ -13885,7 +14048,8 @@ fn settings_appearance_wrapped_rows_keep_cursor_visible_in_narrow_terminal() {
         );
     }
 
-    // Searching "window" returns the window rows under Appearance & UI, not an orphan heading.
+    // Searching "window" returns the window row under Appearance and the recent list under
+    // General, not an orphan heading.
     let _ = update(&mut model, Msg::SettingsStartSearch);
     for ch in "window".chars() {
         let _ = update(&mut model, Msg::OverlayChar(ch));
@@ -13893,7 +14057,8 @@ fn settings_appearance_wrapped_rows_keep_cursor_visible_in_narrow_terminal() {
     let _ = update(&mut model, Msg::OverlayConfirm);
     let found = render_to_string(&mut model, 120, 30);
     assert!(
-        found.contains("Appearance & UI")
+        found.contains("Appearance")
+            && found.contains("General")
             && found.contains("Side panel open")
             && found.contains("Remember recent repositories"),
         "expected window rows in search results:\n{found}"
@@ -16807,7 +16972,7 @@ query = "is:snoozed"
         let (dir, mut model) = model_with(AppConfig::default(), ReviewQueue::default());
         open_views_settings(&mut model);
         let screen = render_to_string(&mut model, 160, 48);
-        assert!(screen.contains(" Views "), "{screen}");
+        assert!(screen.contains(" Queue "), "{screen}");
         assert!(screen.contains(BUILTIN_NOTE), "{screen}");
         assert!(screen.contains("Needs review"), "{screen}");
         assert!(
@@ -16816,8 +16981,9 @@ query = "is:snoozed"
         );
 
         // Add: the name, then a query that cannot be read keeps the prompt open with the
-        // parser's sentence, and the term it is about is marked.
-        for _ in 0..6 {
+        // parser's sentence, and the term it is about is marked. The queue's switch and
+        // refresh come first, then the six views.
+        for _ in 0..8 {
             let _ = update(&mut model, Msg::MoveDown);
         }
         let _ = update(&mut model, Msg::OverlayConfirm);
@@ -16852,17 +17018,17 @@ query = "is:snoozed"
         let st = settings_state(&model);
         assert!(st.editing.is_none());
         assert_eq!(st.draft.review_queue.views.len(), 7);
-        assert_eq!(st.field_index, 6);
+        assert_eq!(st.field_index, 8);
         assert!(st.dirty);
 
         // K twice moves it above Snoozed and Mine; d on Mine removes it.
         let _ = update(&mut model, Msg::SettingsMoveItemUp);
         let _ = update(&mut model, Msg::SettingsMoveItemUp);
-        assert_eq!(settings_state(&model).field_index, 4);
+        assert_eq!(settings_state(&model).field_index, 6);
         let _ = update(&mut model, Msg::MoveDown);
         let _ = update(&mut model, Msg::SettingsResetField);
         let screen = render_to_string(&mut model, 160, 48);
-        assert!(screen.contains(" Views ✱1 "), "{screen}");
+        assert!(screen.contains(" Queue ✱1 "), "{screen}");
         assert!(
             screen.contains("Unsaved · was the built-in views"),
             "{screen}"
@@ -16913,8 +17079,9 @@ query = "is:snoozed"
         assert!(screen.contains(HOME_HEADING), "{screen}");
         assert!(screen.contains("First view (Needs review)"), "{screen}");
 
-        // Six built-in views, Add and Restore, then the switch, the view and the filter.
-        for _ in 0..8 {
+        // The queue's switch and refresh, six built-in views, Add and Restore, then the
+        // switch, the view and the filter.
+        for _ in 0..10 {
             let _ = update(&mut model, Msg::MoveDown);
         }
         let _ = update(&mut model, Msg::MoveRight);
@@ -16971,7 +17138,7 @@ query = "is:snoozed"
         for _ in 0..9 {
             let _ = update(&mut model, Msg::MoveUp);
         }
-        assert_eq!(settings_state(&model).field_index, 0);
+        assert_eq!(settings_state(&model).field_index, 2);
         let _ = update(&mut model, Msg::OverlayConfirm);
         let _ = retype_and_confirm(&mut model, "Asked of me");
         let _ = update(&mut model, Msg::OverlayConfirm);
@@ -17006,9 +17173,10 @@ query = "is:snoozed"
         }];
         let (_dir, mut model) = model_with(config, ReviewQueue::default());
         open_views_settings(&mut model);
-        // The one view, Add, then Restore.
-        let _ = update(&mut model, Msg::MoveDown);
-        let _ = update(&mut model, Msg::MoveDown);
+        // The queue's switch and refresh, the one view, Add, then Restore.
+        for _ in 0..4 {
+            let _ = update(&mut model, Msg::MoveDown);
+        }
         let _ = update(&mut model, Msg::OverlayConfirm);
         let st = settings_state(&model);
         assert!(st.draft.review_queue.views.is_empty());
@@ -17039,6 +17207,8 @@ query = "is:snoozed"
             settings_state(&model).section,
             glintdiff_tui::SettingsSection::QueueViews
         );
+        // The cursor starts on the first view, past the queue's switch and refresh.
+        assert_eq!(settings_state(&model).field_index, 2);
         // `d` removes only a view: the footer offers it on a view's row, not on Add.
         let screen = render_to_string(&mut model, 160, 48);
         assert!(screen.contains("[d: Remove view]"), "{screen}");
@@ -17146,8 +17316,8 @@ query = "is:snoozed"
         assert!(model.queue.queue.count(&mine, None).is_some());
 
         open_views_settings(&mut model);
-        // Mine is the fifth built-in view.
-        for _ in 0..4 {
+        // Mine is the fifth built-in view, after the queue's switch and refresh.
+        for _ in 0..6 {
             let _ = update(&mut model, Msg::MoveDown);
         }
         let _ = update(&mut model, Msg::SettingsResetField);

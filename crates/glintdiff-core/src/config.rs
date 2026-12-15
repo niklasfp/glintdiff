@@ -3496,4 +3496,65 @@ line_height = 1.5
                 .collect::<Vec<_>>()
         );
     }
+
+    #[test]
+    fn the_keys_settings_groups_under_general_and_review_queue_keep_their_tables() {
+        // Settings sections are a grouping of the dialog only: a file written before the
+        // General section existed reads the same, and a save writes the same tables and keys.
+        let text = r#"
+[ui]
+theme = "nord"
+remember_recent_repositories = false
+terminal_mouse = false
+
+[updates]
+check = "auto"
+channel = "prerelease"
+
+[review_queue]
+enabled = true
+refresh_after_minutes = 30
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        let cfg = AppConfig::load_from(&path).expect("an older file loads");
+        assert_eq!(cfg.ui.theme, "nord");
+        assert!(!cfg.ui.remember_recent_repositories);
+        assert!(!cfg.ui.terminal_mouse);
+        assert_eq!(cfg.updates.check, UpdateCheckMode::Auto);
+        assert_eq!(cfg.updates.channel, UpdateChannel::Prerelease);
+        assert!(cfg.review_queue.enabled);
+        assert_eq!(cfg.review_queue.refresh_after_minutes, 30);
+
+        cfg.save_to(&path).expect("save succeeds");
+        assert_eq!(AppConfig::load_from(&path).unwrap(), cfg);
+        let saved: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let key = |table: &str, key: &str| saved.get(table).and_then(|t| t.get(key)).cloned();
+        assert_eq!(
+            key("ui", "remember_recent_repositories"),
+            Some(toml::Value::Boolean(false))
+        );
+        assert_eq!(
+            key("ui", "terminal_mouse"),
+            Some(toml::Value::Boolean(false))
+        );
+        assert_eq!(
+            key("updates", "check"),
+            Some(toml::Value::String("auto".to_string()))
+        );
+        assert_eq!(
+            key("updates", "channel"),
+            Some(toml::Value::String("prerelease".to_string()))
+        );
+        assert_eq!(
+            key("review_queue", "enabled"),
+            Some(toml::Value::Boolean(true))
+        );
+        assert_eq!(
+            key("review_queue", "refresh_after_minutes"),
+            Some(toml::Value::Integer(30))
+        );
+        assert!(saved.get("general").is_none());
+    }
 }

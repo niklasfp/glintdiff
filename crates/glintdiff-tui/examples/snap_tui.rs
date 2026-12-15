@@ -1321,8 +1321,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             model.config.ui.fonts.interface.size = 13.5;
             model.config.diff.side_by_side_min_cols = 140;
             let _ = update(&mut model, Msg::OpenSettings);
-            // Move past the 4 Theme & Window rows and Code font to Code size.
-            for _ in 0..5 {
+            // Appearance: past the 2 Theme & Window rows and Code font to Code size.
+            let _ = update(&mut model, Msg::OverlayTab);
+            for _ in 0..3 {
                 let _ = update(&mut model, Msg::MoveDown);
             }
             for _ in 0..4 {
@@ -1390,7 +1391,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = update(&mut model, Msg::SettingsToggleBlocking);
         }
         "settings-queue-views" => {
-            // Settings → Review Queue Views: the built-in views, and a view being added whose
+            // Settings → Review Queue: the built-in views, and a view being added whose
             // query names a qualifier that does not exist, marked in the prompt.
             let _ = update(&mut model, Msg::OpenSettings);
             while !matches!(
@@ -1400,7 +1401,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ) {
                 let _ = update(&mut model, Msg::OverlayTab);
             }
-            for _ in 0..5 {
+            // Past the queue's switch and refresh age.
+            for _ in 0..7 {
                 let _ = update(&mut model, Msg::MoveDown);
             }
             let _ = update(&mut model, Msg::OverlayConfirm);
@@ -1413,7 +1415,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         "settings-home-suggestions" => {
-            // Settings → Review Queue Views, at the rows of Home's Suggested reviews: from
+            // Settings → Review Queue, at the rows of Home's Suggested reviews: from
             // Re-review, under a filter that reads, the cursor on the filter.
             let _ = update(&mut model, Msg::OpenSettings);
             while !matches!(
@@ -1423,8 +1425,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ) {
                 let _ = update(&mut model, Msg::OverlayTab);
             }
-            // Six built-in views, Add and Restore, then the switch.
-            for _ in 0..9 {
+            // The queue's switch and refresh age, six built-in views, Add and Restore, then the
+            // switch of Suggested reviews.
+            for _ in 0..11 {
                 let _ = update(&mut model, Msg::MoveDown);
             }
             let _ = update(&mut model, Msg::MoveRight);
@@ -1438,8 +1441,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "fonts" => {
             let _ = update(&mut model, Msg::OpenSettings);
-            // Focus the first row of the Fonts subsection under Appearance & UI.
-            for _ in 0..4 {
+            // Focus the first row of the Fonts subsection under Appearance.
+            let _ = update(&mut model, Msg::OverlayTab);
+            for _ in 0..2 {
                 let _ = update(&mut model, Msg::MoveDown);
             }
         }

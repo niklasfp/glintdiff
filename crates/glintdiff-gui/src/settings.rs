@@ -21,7 +21,7 @@ use glintdiff_core::provider_setup::{ProviderKind, ProviderSetups, SetupField};
 use glintdiff_core::settings_changes::{
     ChangeTracker, EntryChange, Section, SettingId, SettingState, SettingsChanges, Unsaved,
 };
-use rune::{Color, Cursor, El, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text};
+use rune::{Color, Cursor, El, Icon, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, SegmentedControl, Slider, Switch, TextInput};
 
 use crate::AppState;
@@ -42,14 +42,18 @@ pub const SETTINGS_DIALOG_KEY: &str = "settings-dialog";
 /// Sidebar sections in the desktop Settings dialog.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsSection {
+    /// What GlintDiff does rather than how it looks: update checks, the list of recent
+    /// repositories and the terminal app's mouse. The section Settings opens at.
     #[default]
+    General,
     Appearance,
     Diff,
     /// Comment labels: the built-in ones, read-only, and the custom ones of the draft.
     Comments,
     Editor,
     Providers,
-    /// The Review Queue's views: the built-in ones until the first change.
+    /// The Review Queue: its switch and refresh interval, Home's Suggested reviews and the
+    /// views, which are the built-in ones until the first change.
     QueueViews,
     /// The repository's issue tracker patterns: stored at once, outside the config draft.
     Patterns,
@@ -57,7 +61,8 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
+        Self::General,
         Self::Appearance,
         Self::Diff,
         Self::Comments,
@@ -70,7 +75,8 @@ impl SettingsSection {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Appearance => "Appearance & UI",
+            Self::General => "General",
+            Self::Appearance => "Appearance",
             Self::Diff => "Diff & Navigation",
             Self::Comments => glintdiff_core::comment_label_settings::SECTION_LABEL,
             Self::Editor => "Editor Handoff",
@@ -83,6 +89,9 @@ impl SettingsSection {
 
     pub fn glyph(self) -> &'static str {
         match self {
+            // General draws a vector gear instead (`GEAR`): the text gear is drawn smaller
+            // than the other glyphs by every font that has it.
+            Self::General => "",
             Self::Appearance => "◐",
             Self::Diff => "⇄",
             Self::Comments => "◆",
@@ -97,6 +106,7 @@ impl SettingsSection {
     /// The section as the shared change model names it.
     pub fn changes_section(self) -> Section {
         match self {
+            Self::General => Section::General,
             Self::Appearance => Section::Appearance,
             Self::Diff => Section::Diff,
             Self::Comments => Section::Comments,
@@ -110,6 +120,7 @@ impl SettingsSection {
 
     pub fn key_id(self) -> &'static str {
         match self {
+            Self::General => "settings-nav-general",
             Self::Appearance => "settings-nav-appearance",
             Self::Diff => "settings-nav-diff",
             Self::Comments => "settings-nav-comments",
@@ -172,7 +183,7 @@ impl Default for GuiSettingsState {
     fn default() -> Self {
         Self {
             open: false,
-            section: SettingsSection::Appearance,
+            section: SettingsSection::General,
             search_query: TextEdit::default(),
             modified_only: false,
             tracker: ChangeTracker::default(),
@@ -598,6 +609,33 @@ impl Marks<'_> {
 }
 
 /// Color of a change marker; the marker glyph and text carry the state on their own.
+/// General's mark in the sidebar: a gear of eight teeth with its hub cut out, 15 units square
+/// like the title bar's icons. A vector body, so it is tinted like the glyphs beside it and as
+/// large as they are at every interface font size.
+static GEAR: Icon = Icon {
+    name: "glintdiff-settings-general",
+    view: 15.0,
+    body: concat!(
+        r#"<path fill="currentColor" fill-rule="evenodd" d="M12.57 5.95 L14.37 6.16 L14.37 8.84 "#,
+        r#"L12.57 9.05 L12.18 9.99 L13.30 11.41 L11.41 13.30 L9.99 12.18 L9.05 12.57 L8.84 14.37 "#,
+        r#"L6.16 14.37 L5.95 12.57 L5.01 12.18 L3.59 13.30 L1.70 11.41 L2.82 9.99 L2.43 9.05 "#,
+        r#"L0.63 8.84 L0.63 6.16 L2.43 5.95 L2.82 5.01 L1.70 3.59 L3.59 1.70 L5.01 2.82 L5.95 2.43 "#,
+        r#"L6.16 0.63 L8.84 0.63 L9.05 2.43 L9.99 2.82 L11.41 1.70 L13.30 3.59 L12.18 5.01Z "#,
+        r#"M9.80 7.5A2.3 2.3 0 1 0 5.20 7.5A2.3 2.3 0 1 0 9.80 7.5Z"/>"#
+    ),
+};
+
+/// The mark in front of a section's name in the sidebar: its glyph, or General's gear.
+fn section_mark(sec: SettingsSection, theme: &GuiTheme, kit: &Kit, color: Color) -> El {
+    if sec == SettingsSection::General {
+        icon(&GEAR, theme.fonts.small.size)
+            .color(color)
+            .a11y_hidden()
+    } else {
+        text(sec.glyph()).font(theme.small(kit)).color(color)
+    }
+}
+
 fn state_color(theme: &GuiTheme, state: SettingState) -> Color {
     match state {
         SettingState::Default => theme.muted,
@@ -663,16 +701,16 @@ fn section_match_count(
     };
     entries
         + match sec {
+            SettingsSection::General => count(&[
+                (SettingId::UpdatesCheck, UPDATES_CHECK_KEYWORDS),
+                (SettingId::UpdatesChannel, UPDATES_CHANNEL_KEYWORDS),
+                (SettingId::RememberRecent, RECENT_KEYWORDS),
+                (SettingId::TerminalMouse, TERMINAL_MOUSE_KEYWORDS),
+            ]),
             SettingsSection::Appearance => {
                 count(&[
                     (SettingId::InspectorOpen, INSPECTOR_KEYWORDS),
-                    (SettingId::RememberRecent, RECENT_KEYWORDS),
-                    (SettingId::TerminalMouse, TERMINAL_MOUSE_KEYWORDS),
                     (SettingId::Renderer, RENDERER_KEYWORDS),
-                    (SettingId::ReviewQueueEnabled, QUEUE_KEYWORDS),
-                    (SettingId::ReviewQueueRefresh, QUEUE_REFRESH_KEYWORDS),
-                    (SettingId::UpdatesCheck, UPDATES_CHECK_KEYWORDS),
-                    (SettingId::UpdatesChannel, UPDATES_CHANNEL_KEYWORDS),
                     (SettingId::Theme, THEME_KEYWORDS),
                 ]) + fonts::match_count(marks, query)
                     + count(&ANIMATION_ROWS)
@@ -695,7 +733,12 @@ fn section_match_count(
                         .count()
                 })
                 .sum(),
-            SettingsSection::QueueViews => views::match_count(s, marks, query),
+            SettingsSection::QueueViews => {
+                count(&[
+                    (SettingId::ReviewQueueEnabled, QUEUE_KEYWORDS),
+                    (SettingId::ReviewQueueRefresh, QUEUE_REFRESH_KEYWORDS),
+                ]) + views::match_count(s, marks, query)
+            }
             SettingsSection::Patterns => patterns::match_count(s, marks, query),
             SettingsSection::Assistant => {
                 assistant_setup::visible_fields(&s.settings.draft.assistant)
@@ -928,13 +971,18 @@ fn render_sidebar(s: &AppState, theme: &GuiTheme, kit: &Kit, query: &str, marks:
                     st.reload_patterns();
                 }
             })
-            .child(text(sec.glyph()).font(theme.small(kit)).color(if active {
-                theme.accent
-            } else if dimmed {
-                theme.muted.alpha(0.45)
-            } else {
-                theme.ink_secondary
-            }))
+            .child(section_mark(
+                sec,
+                theme,
+                kit,
+                if active {
+                    theme.accent
+                } else if dimmed {
+                    theme.muted.alpha(0.45)
+                } else {
+                    theme.ink_secondary
+                },
+            ))
             .child(
                 text(sec.label())
                     .grow(1.0)
@@ -1050,6 +1098,7 @@ fn render_right_pane(
 
     if !filtering {
         body = match s.settings.section {
+            SettingsSection::General => append_general_groups(s, theme, kit, "", marks, body),
             SettingsSection::Appearance => append_appearance_groups(
                 s,
                 theme,
@@ -1115,6 +1164,7 @@ fn render_right_pane(
                 )),
         );
     } else {
+        body = append_general_groups(s, theme, kit, query, marks, body);
         body = append_appearance_groups(
             s,
             theme,
@@ -1176,179 +1226,21 @@ fn append_subsection(
     body
 }
 
-#[allow(clippy::too_many_arguments)]
-fn append_appearance_groups(
+/// Appends General: the update checks, then the rest of what the app does rather than how it
+/// looks. No subsection heading: the section is short enough to read as one.
+fn append_general_groups(
     s: &AppState,
     theme: &GuiTheme,
     kit: &Kit,
-    system_dark: bool,
-    system_reduced_motion: bool,
     query: &str,
     marks: &Marks<'_>,
     mut body: El,
 ) -> El {
-    let show_inspector = marks.shows(SettingId::InspectorOpen, query, INSPECTOR_KEYWORDS);
     let show_recent = marks.shows(SettingId::RememberRecent, query, RECENT_KEYWORDS);
     let show_mouse = marks.shows(SettingId::TerminalMouse, query, TERMINAL_MOUSE_KEYWORDS);
-    let show_renderer = marks.shows(SettingId::Renderer, query, RENDERER_KEYWORDS);
-    let show_queue = marks.shows(SettingId::ReviewQueueEnabled, query, QUEUE_KEYWORDS);
-    let show_queue_refresh =
-        marks.shows(SettingId::ReviewQueueRefresh, query, QUEUE_REFRESH_KEYWORDS);
     let show_updates_check = marks.shows(SettingId::UpdatesCheck, query, UPDATES_CHECK_KEYWORDS);
     let show_updates_channel =
         marks.shows(SettingId::UpdatesChannel, query, UPDATES_CHANNEL_KEYWORDS);
-    let show_themes = marks.shows(SettingId::Theme, query, THEME_KEYWORDS);
-
-    let mut theme_window_groups = Vec::new();
-    let mut workspace_rows = Vec::new();
-    if show_inspector {
-        let sw = Switch::new(s.settings.draft.ui.inspector_open)
-            .label("Open side panel by default")
-            .hide_label()
-            .on_toggle(move |st: &mut AppState| {
-                st.settings.draft.ui.inspector_open = !st.settings.draft.ui.inspector_open;
-                st.apply_settings_live_preview(system_dark);
-            })
-            .build(kit);
-        workspace_rows.push(marks.wrap(
-            SettingId::InspectorOpen,
-            "settings-toggle-inspector",
-            theme,
-            kit,
-            setting_row(
-                "settings-toggle-inspector",
-                "Open side panel by default",
-                "Show the panel with Comments, AST Symbols, PR & Jira and AI on launch",
-                sw,
-                theme,
-                kit,
-            ),
-        ));
-    }
-    if show_recent {
-        let sw = Switch::new(s.settings.draft.ui.remember_recent_repositories)
-            .label("Remember recent repositories")
-            .hide_label()
-            .on_toggle(|st: &mut AppState| {
-                st.settings.draft.ui.remember_recent_repositories =
-                    !st.settings.draft.ui.remember_recent_repositories;
-            })
-            .build(kit);
-        workspace_rows.push(marks.wrap(
-            SettingId::RememberRecent,
-            "settings-toggle-recent",
-            theme,
-            kit,
-            setting_row(
-                "settings-toggle-recent",
-                "Remember recent repositories",
-                "Show on the start page and Open Recent; turning off deletes the list",
-                sw,
-                theme,
-                kit,
-            ),
-        ));
-    }
-    if show_mouse {
-        let sw = Switch::new(s.settings.draft.ui.terminal_mouse)
-            .label("Mouse in the terminal app")
-            .hide_label()
-            .on_toggle(|st: &mut AppState| {
-                st.settings.draft.ui.terminal_mouse = !st.settings.draft.ui.terminal_mouse;
-            })
-            .build(kit);
-        workspace_rows.push(marks.wrap(
-            SettingId::TerminalMouse,
-            "settings-toggle-terminal-mouse",
-            theme,
-            kit,
-            setting_row(
-                "settings-toggle-terminal-mouse",
-                "Mouse in the terminal app",
-                "Click and scroll in glintdiff in a terminal; off leaves the mouse to the terminal",
-                sw,
-                theme,
-                kit,
-            ),
-        ));
-    }
-    if !workspace_rows.is_empty() {
-        theme_window_groups.push(settings_group("Workspace", workspace_rows, theme, kit));
-    }
-    if show_renderer {
-        let row = marks.wrap(
-            SettingId::Renderer,
-            "settings-renderer",
-            theme,
-            kit,
-            renderer_row(s, theme, kit),
-        );
-        theme_window_groups.push(settings_group("Drawing", vec![row], theme, kit));
-    }
-
-    let mut queue_rows = Vec::new();
-    if show_queue {
-        let sw = Switch::new(s.settings.draft.review_queue.enabled)
-            .label("Review Queue on Home")
-            .hide_label()
-            .on_toggle(|st: &mut AppState| {
-                st.settings.draft.review_queue.enabled = !st.settings.draft.review_queue.enabled;
-            })
-            .build(kit);
-        queue_rows.push(marks.wrap(
-            SettingId::ReviewQueueEnabled,
-            "settings-toggle-review-queue",
-            theme,
-            kit,
-            setting_row(
-                "settings-toggle-review-queue",
-                "Review Queue on Home",
-                "Ask GitHub for the pull requests that involve you; turning off deletes the \
-                 saved list",
-                sw,
-                theme,
-                kit,
-            ),
-        ));
-    }
-    if show_queue_refresh {
-        let minutes = s.settings.draft.review_queue.refresh_after_minutes;
-        let slider = Slider::new(
-            "settings-review-queue-refresh-slider",
-            queue_refresh_step(minutes) as f32,
-        )
-        .range(0.0..=(QUEUE_REFRESH_STEPS.len() - 1) as f32)
-        .step(1.0)
-        .width(150.0)
-        .on_change(|st: &mut AppState, val, _dragging| {
-            let at = (val.round().max(0.0) as usize).min(QUEUE_REFRESH_STEPS.len() - 1);
-            st.settings.draft.review_queue.refresh_after_minutes = QUEUE_REFRESH_STEPS[at];
-        })
-        .build(kit);
-        queue_rows.push(
-            marks.wrap(
-                SettingId::ReviewQueueRefresh,
-                "settings-review-queue-refresh",
-                theme,
-                kit,
-                setting_row(
-                    "settings-review-queue-refresh",
-                    "Refresh the queue after",
-                    "Opening Home asks again once the list is this old; r on Home always asks",
-                    row().gap(10.0).center_y().child(slider).child(
-                        text(format!("{minutes} min"))
-                            .font(theme.mono(kit))
-                            .color(theme.ink),
-                    ),
-                    theme,
-                    kit,
-                ),
-            ),
-        );
-    }
-    if !queue_rows.is_empty() {
-        theme_window_groups.push(settings_group("Review Queue", queue_rows, theme, kit));
-    }
 
     let mut updates_rows = Vec::new();
     if show_updates_check {
@@ -1480,7 +1372,196 @@ fn append_appearance_groups(
         ));
     }
     if !updates_rows.is_empty() {
-        theme_window_groups.push(settings_group("Updates", updates_rows, theme, kit));
+        body = body.child(settings_group("Updates", updates_rows, theme, kit));
+    }
+
+    let mut workspace_rows = Vec::new();
+    if show_recent {
+        let sw = Switch::new(s.settings.draft.ui.remember_recent_repositories)
+            .label("Remember recent repositories")
+            .hide_label()
+            .on_toggle(|st: &mut AppState| {
+                st.settings.draft.ui.remember_recent_repositories =
+                    !st.settings.draft.ui.remember_recent_repositories;
+            })
+            .build(kit);
+        workspace_rows.push(marks.wrap(
+            SettingId::RememberRecent,
+            "settings-toggle-recent",
+            theme,
+            kit,
+            setting_row(
+                "settings-toggle-recent",
+                "Remember recent repositories",
+                "Show on the start page and Open Recent; turning off deletes the list",
+                sw,
+                theme,
+                kit,
+            ),
+        ));
+    }
+    if show_mouse {
+        let sw = Switch::new(s.settings.draft.ui.terminal_mouse)
+            .label("Mouse in the terminal app")
+            .hide_label()
+            .on_toggle(|st: &mut AppState| {
+                st.settings.draft.ui.terminal_mouse = !st.settings.draft.ui.terminal_mouse;
+            })
+            .build(kit);
+        workspace_rows.push(marks.wrap(
+            SettingId::TerminalMouse,
+            "settings-toggle-terminal-mouse",
+            theme,
+            kit,
+            setting_row(
+                "settings-toggle-terminal-mouse",
+                "Mouse in the terminal app",
+                "Click and scroll in glintdiff in a terminal; off leaves the mouse to the terminal",
+                sw,
+                theme,
+                kit,
+            ),
+        ));
+    }
+    if !workspace_rows.is_empty() {
+        body = body.child(settings_group("Workspace", workspace_rows, theme, kit));
+    }
+
+    let entries = marks.entry_rows(Section::General, query, theme, kit);
+    if !entries.is_empty() {
+        body = body.child(settings_group("Config File Entries", entries, theme, kit));
+    }
+    body
+}
+
+/// The Review Queue's switch and refresh interval: the first group of its section.
+pub(crate) fn review_queue_group(
+    s: &AppState,
+    theme: &GuiTheme,
+    kit: &Kit,
+    query: &str,
+    marks: &Marks<'_>,
+) -> Option<El> {
+    let show_queue = marks.shows(SettingId::ReviewQueueEnabled, query, QUEUE_KEYWORDS);
+    let show_queue_refresh =
+        marks.shows(SettingId::ReviewQueueRefresh, query, QUEUE_REFRESH_KEYWORDS);
+
+    let mut queue_rows = Vec::new();
+    if show_queue {
+        let sw = Switch::new(s.settings.draft.review_queue.enabled)
+            .label("Review Queue on Home")
+            .hide_label()
+            .on_toggle(|st: &mut AppState| {
+                st.settings.draft.review_queue.enabled = !st.settings.draft.review_queue.enabled;
+            })
+            .build(kit);
+        queue_rows.push(marks.wrap(
+            SettingId::ReviewQueueEnabled,
+            "settings-toggle-review-queue",
+            theme,
+            kit,
+            setting_row(
+                "settings-toggle-review-queue",
+                "Review Queue on Home",
+                "Ask GitHub for the pull requests that involve you; turning off deletes the \
+                 saved list",
+                sw,
+                theme,
+                kit,
+            ),
+        ));
+    }
+    if show_queue_refresh {
+        let minutes = s.settings.draft.review_queue.refresh_after_minutes;
+        let slider = Slider::new(
+            "settings-review-queue-refresh-slider",
+            queue_refresh_step(minutes) as f32,
+        )
+        .range(0.0..=(QUEUE_REFRESH_STEPS.len() - 1) as f32)
+        .step(1.0)
+        .width(150.0)
+        .on_change(|st: &mut AppState, val, _dragging| {
+            let at = (val.round().max(0.0) as usize).min(QUEUE_REFRESH_STEPS.len() - 1);
+            st.settings.draft.review_queue.refresh_after_minutes = QUEUE_REFRESH_STEPS[at];
+        })
+        .build(kit);
+        queue_rows.push(
+            marks.wrap(
+                SettingId::ReviewQueueRefresh,
+                "settings-review-queue-refresh",
+                theme,
+                kit,
+                setting_row(
+                    "settings-review-queue-refresh",
+                    "Refresh the queue after",
+                    "Opening Home asks again once the list is this old; r on Home always asks",
+                    row().gap(10.0).center_y().child(slider).child(
+                        text(format!("{minutes} min"))
+                            .font(theme.mono(kit))
+                            .color(theme.ink),
+                    ),
+                    theme,
+                    kit,
+                ),
+            ),
+        );
+    }
+    (!queue_rows.is_empty()).then(|| settings_group("Review Queue", queue_rows, theme, kit))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_appearance_groups(
+    s: &AppState,
+    theme: &GuiTheme,
+    kit: &Kit,
+    system_dark: bool,
+    system_reduced_motion: bool,
+    query: &str,
+    marks: &Marks<'_>,
+    mut body: El,
+) -> El {
+    let show_inspector = marks.shows(SettingId::InspectorOpen, query, INSPECTOR_KEYWORDS);
+    let show_renderer = marks.shows(SettingId::Renderer, query, RENDERER_KEYWORDS);
+    let show_themes = marks.shows(SettingId::Theme, query, THEME_KEYWORDS);
+
+    let mut theme_window_groups = Vec::new();
+    let mut window_rows = Vec::new();
+    if show_inspector {
+        let sw = Switch::new(s.settings.draft.ui.inspector_open)
+            .label("Open side panel by default")
+            .hide_label()
+            .on_toggle(move |st: &mut AppState| {
+                st.settings.draft.ui.inspector_open = !st.settings.draft.ui.inspector_open;
+                st.apply_settings_live_preview(system_dark);
+            })
+            .build(kit);
+        window_rows.push(marks.wrap(
+            SettingId::InspectorOpen,
+            "settings-toggle-inspector",
+            theme,
+            kit,
+            setting_row(
+                "settings-toggle-inspector",
+                "Open side panel by default",
+                "Show the panel with Comments, AST Symbols, PR & Jira and AI on launch",
+                sw,
+                theme,
+                kit,
+            ),
+        ));
+    }
+    if !window_rows.is_empty() {
+        theme_window_groups.push(settings_group("Window", window_rows, theme, kit));
+    }
+    if show_renderer {
+        let row = marks.wrap(
+            SettingId::Renderer,
+            "settings-renderer",
+            theme,
+            kit,
+            renderer_row(s, theme, kit),
+        );
+        theme_window_groups.push(settings_group("Drawing", vec![row], theme, kit));
     }
 
     if show_themes {

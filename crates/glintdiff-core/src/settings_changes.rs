@@ -23,14 +23,17 @@ const FLOAT_TOLERANCE: f32 = 1e-3;
 /// The Settings section a setting is shown in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Section {
+    /// What GlintDiff does rather than how it looks: update checks, the list of recent
+    /// repositories and the terminal app's mouse. The section Settings opens at.
+    General,
     Appearance,
     Diff,
     /// Comment labels (`[comments] labels`).
     Comments,
     Editor,
     Providers,
-    /// The Review Queue's views (`[[review_queue.views]]`), edited through
-    /// [`crate::review_queue::view_settings`].
+    /// The Review Queue: its switch and refresh interval, Home's Suggested reviews and the
+    /// views (`[[review_queue.views]]`, edited through [`crate::review_queue::view_settings`]).
     QueueViews,
     /// The repository's issue tracker patterns ([`crate::autolink_settings`]). The one section
     /// that is not part of `config.toml`: see [`Section::tracks_changes`].
@@ -39,7 +42,8 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
+        Self::General,
         Self::Appearance,
         Self::Diff,
         Self::Comments,
@@ -120,14 +124,12 @@ pub enum SettingId {
 /// Settings that are a single config value, in display order. Provider rows are not listed
 /// here because which of them exist depends on the chosen connection method.
 const PLAIN_SETTINGS: [SettingId; 31] = [
-    SettingId::Theme,
-    SettingId::InspectorOpen,
-    SettingId::RememberRecent,
-    SettingId::TerminalMouse,
-    SettingId::ReviewQueueEnabled,
-    SettingId::ReviewQueueRefresh,
     SettingId::UpdatesCheck,
     SettingId::UpdatesChannel,
+    SettingId::RememberRecent,
+    SettingId::TerminalMouse,
+    SettingId::Theme,
+    SettingId::InspectorOpen,
     SettingId::Renderer,
     SettingId::AnimationMode,
     SettingId::AnimationSpeed,
@@ -147,6 +149,8 @@ const PLAIN_SETTINGS: [SettingId; 31] = [
     SettingId::Preview(PreviewClass::Table),
     SettingId::CommentLabels,
     SettingId::EditorCommand,
+    SettingId::ReviewQueueEnabled,
+    SettingId::ReviewQueueRefresh,
     SettingId::ReviewQueueViews,
     SettingId::ReviewQueueHomeSuggestions,
     SettingId::ReviewQueueHomeView,
@@ -156,14 +160,12 @@ const PLAIN_SETTINGS: [SettingId; 31] = [
 impl SettingId {
     pub fn section(self) -> Section {
         match self {
+            Self::UpdatesCheck
+            | Self::UpdatesChannel
+            | Self::RememberRecent
+            | Self::TerminalMouse => Section::General,
             Self::Theme
             | Self::InspectorOpen
-            | Self::RememberRecent
-            | Self::TerminalMouse
-            | Self::ReviewQueueEnabled
-            | Self::ReviewQueueRefresh
-            | Self::UpdatesCheck
-            | Self::UpdatesChannel
             | Self::Renderer
             | Self::Font(..)
             | Self::AnimationMode
@@ -180,7 +182,9 @@ impl SettingId {
             | Self::Preview(_) => Section::Diff,
             Self::CommentLabels => Section::Comments,
             Self::EditorCommand => Section::Editor,
-            Self::ReviewQueueViews
+            Self::ReviewQueueEnabled
+            | Self::ReviewQueueRefresh
+            | Self::ReviewQueueViews
             | Self::ReviewQueueHomeSuggestions
             | Self::ReviewQueueHomeView
             | Self::ReviewQueueHomeFilter => Section::QueueViews,
@@ -799,15 +803,15 @@ impl ChangeTracker {
         section: Section,
     ) {
         match section {
+            Section::General => {
+                self.reset_to_default(draft, providers, SettingId::UpdatesCheck);
+                self.reset_to_default(draft, providers, SettingId::UpdatesChannel);
+                self.reset_to_default(draft, providers, SettingId::RememberRecent);
+                self.reset_to_default(draft, providers, SettingId::TerminalMouse);
+            }
             Section::Appearance => {
                 self.reset_to_default(draft, providers, SettingId::Theme);
                 self.reset_to_default(draft, providers, SettingId::InspectorOpen);
-                self.reset_to_default(draft, providers, SettingId::RememberRecent);
-                self.reset_to_default(draft, providers, SettingId::TerminalMouse);
-                self.reset_to_default(draft, providers, SettingId::ReviewQueueEnabled);
-                self.reset_to_default(draft, providers, SettingId::ReviewQueueRefresh);
-                self.reset_to_default(draft, providers, SettingId::UpdatesCheck);
-                self.reset_to_default(draft, providers, SettingId::UpdatesChannel);
                 self.reset_to_default(draft, providers, SettingId::Renderer);
                 draft.ui.theme_overrides = None;
                 draft.themes.clear();
@@ -820,6 +824,8 @@ impl ChangeTracker {
             Section::Comments => draft.comments = self.default.comments.clone(),
             Section::Editor => draft.editor = self.default.editor.clone(),
             Section::QueueViews => {
+                self.reset_to_default(draft, providers, SettingId::ReviewQueueEnabled);
+                self.reset_to_default(draft, providers, SettingId::ReviewQueueRefresh);
                 draft.review_queue.views = self.default.review_queue.views.clone();
                 self.reset_to_default(draft, providers, SettingId::ReviewQueueHomeSuggestions);
                 self.reset_to_default(draft, providers, SettingId::ReviewQueueHomeView);
@@ -1880,7 +1886,8 @@ mod tests {
         saved.diff.context_lines = 9;
         let (tracker, mut draft, mut providers) = opened_on(&saved);
 
-        assert_eq!(Section::ALL.len(), 8);
+        assert_eq!(Section::ALL.len(), 9);
+        assert_eq!(Section::ALL[0], Section::General);
         assert_eq!(SettingId::ReviewQueueViews.section(), Section::QueueViews);
         assert_eq!(CODE_SIZE.section(), Section::Appearance);
         assert_eq!(SettingId::AnimationMode.section(), Section::Appearance);
@@ -1929,6 +1936,96 @@ mod tests {
     }
 
     #[test]
+    fn general_holds_the_updates_the_recent_list_and_the_mouse() {
+        use crate::config::{UpdateChannel, UpdateCheckMode};
+        let general = [
+            SettingId::UpdatesCheck,
+            SettingId::UpdatesChannel,
+            SettingId::RememberRecent,
+            SettingId::TerminalMouse,
+        ];
+        for id in general {
+            assert_eq!(id.section(), Section::General, "{id}");
+            assert!(!id.is_desktop_only(), "{id}");
+        }
+        assert_eq!(SettingId::ReviewQueueEnabled.section(), Section::QueueViews);
+        assert_eq!(SettingId::ReviewQueueRefresh.section(), Section::QueueViews);
+        assert_eq!(SettingId::Theme.section(), Section::Appearance);
+        assert_eq!(SettingId::InspectorOpen.section(), Section::Appearance);
+        assert!(Section::General.tracks_changes());
+
+        let mut saved = AppConfig::default();
+        saved.updates.check = UpdateCheckMode::Auto;
+        saved.updates.channel = UpdateChannel::Prerelease;
+        saved.ui.remember_recent_repositories = !saved.ui.remember_recent_repositories;
+        saved.ui.terminal_mouse = !saved.ui.terminal_mouse;
+        saved.ui.theme = "nord".to_string();
+        saved.ui.inspector_open = !saved.ui.inspector_open;
+        saved.review_queue.enabled = true;
+        saved.review_queue.refresh_after_minutes = 30;
+        for scope in [Scope::All, Scope::Terminal] {
+            let tracker = ChangeTracker::with_scope(&saved, &saved, scope);
+            let mut draft = saved.clone();
+            let mut providers = ProviderSetups::from_config(&draft);
+            let changes = tracker.changes(&draft, &providers);
+            for (section, modified) in [
+                (Section::General, 4),
+                (Section::Appearance, 2),
+                (Section::QueueViews, 2),
+            ] {
+                assert_eq!(
+                    changes.counts(section),
+                    Counts {
+                        modified,
+                        unsaved: 0
+                    },
+                    "{section:?} {scope:?}"
+                );
+            }
+
+            // Appearance's reset leaves the updates, the recent list, the mouse and the queue.
+            tracker.reset_section(&mut draft, &mut providers, Section::Appearance);
+            assert_eq!(draft.ui.theme, AppConfig::default().ui.theme);
+            assert_eq!(
+                draft.ui.inspector_open,
+                AppConfig::default().ui.inspector_open
+            );
+            assert_eq!(draft.updates, saved.updates, "{scope:?}");
+            assert_eq!(
+                draft.ui.remember_recent_repositories,
+                saved.ui.remember_recent_repositories
+            );
+            assert_eq!(draft.ui.terminal_mouse, saved.ui.terminal_mouse);
+            assert_eq!(draft.review_queue, saved.review_queue, "{scope:?}");
+
+            // General's reset puts back exactly its four keys.
+            let mut draft = saved.clone();
+            tracker.reset_section(&mut draft, &mut providers, Section::General);
+            let mut expected = saved.clone();
+            expected.updates = AppConfig::default().updates;
+            expected.ui.remember_recent_repositories =
+                AppConfig::default().ui.remember_recent_repositories;
+            expected.ui.terminal_mouse = AppConfig::default().ui.terminal_mouse;
+            assert_eq!(draft, expected, "{scope:?}");
+            let changes = tracker.changes(&draft, &providers);
+            assert_eq!(
+                changes.counts(Section::General),
+                Counts {
+                    modified: 0,
+                    unsaved: 4
+                }
+            );
+            assert_eq!(
+                changes.counts(Section::Appearance),
+                Counts {
+                    modified: 2,
+                    unsaved: 0
+                }
+            );
+        }
+    }
+
+    #[test]
     fn both_scopes_count_and_reset_the_queue_settings_and_its_views() {
         let mut saved = AppConfig::default();
         saved.review_queue.enabled = true;
@@ -1948,10 +2045,7 @@ mod tests {
             let changes = tracker.changes(&draft, &providers);
             assert_eq!(
                 changes.counts(Section::Appearance),
-                Counts {
-                    modified: 2,
-                    unsaved: 0
-                },
+                Counts::default(),
                 "{scope:?}"
             );
             assert_eq!(
@@ -1961,20 +2055,22 @@ mod tests {
             assert_eq!(
                 changes.counts(Section::QueueViews),
                 Counts {
-                    modified: 1,
+                    modified: 3,
                     unsaved: 0
                 },
                 "{scope:?}"
             );
 
+            // Neither Appearance nor General holds the queue: their resets leave it as it is.
             tracker.reset_section(&mut draft, &mut providers, Section::Appearance);
+            tracker.reset_section(&mut draft, &mut providers, Section::General);
+            assert_eq!(draft.review_queue, saved.review_queue, "{scope:?}");
+            tracker.reset_section(&mut draft, &mut providers, Section::QueueViews);
             assert!(!draft.review_queue.enabled, "{scope:?}");
             assert_eq!(
                 draft.review_queue.refresh_after_minutes,
                 AppConfig::default().review_queue.refresh_after_minutes
             );
-            assert_eq!(draft.review_queue.views, saved.review_queue.views);
-            tracker.reset_section(&mut draft, &mut providers, Section::QueueViews);
             assert!(draft.review_queue.views.is_empty(), "{scope:?}");
 
             let mut draft = saved.clone();

@@ -13,9 +13,8 @@ use glintdiff_core::assistant_setup::{self, AssistantField, FieldKind};
 use glintdiff_core::autolink_settings::{self, PatternChange, PatternField, PatternForm};
 use glintdiff_core::comment_label_settings::{self, LabelForm};
 use glintdiff_core::config::{
-    AppConfig, MAX_CONTEXT_LINES, MAX_REVIEW_QUEUE_REFRESH_MINUTES, MAX_SIDE_BY_SIDE_MIN_COLS,
-    MIN_CONTEXT_LINES, MIN_REVIEW_QUEUE_REFRESH_MINUTES, MIN_SIDE_BY_SIDE_MIN_COLS, SecretStatus,
-    ValidationIssue, blocks_settings_save,
+    AppConfig, MAX_CONTEXT_LINES, MAX_SIDE_BY_SIDE_MIN_COLS, MIN_CONTEXT_LINES,
+    MIN_SIDE_BY_SIDE_MIN_COLS, SecretStatus, ValidationIssue, blocks_settings_save,
 };
 use glintdiff_core::diff::DiffOptions;
 use glintdiff_core::preview::PreviewClass;
@@ -41,7 +40,9 @@ pub use views::ViewCursor;
 /// Top-level sections in the interactive Settings modal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsSection {
+    /// Update checks, the list of recent repositories and the mouse. Settings opens here.
     #[default]
+    General,
     Appearance,
     Diff,
     /// Comment labels: the built-in ones, read-only, and the custom ones of the draft.
@@ -56,7 +57,8 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
+        Self::General,
         Self::Appearance,
         Self::Diff,
         Self::Comments,
@@ -69,7 +71,8 @@ impl SettingsSection {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Appearance => "Appearance & UI",
+            Self::General => "General",
+            Self::Appearance => "Appearance",
             Self::Diff => "Diff & Navigation",
             Self::Comments => comment_label_settings::SECTION_LABEL,
             Self::Editor => "Editor Handoff",
@@ -82,6 +85,7 @@ impl SettingsSection {
 
     pub fn short_label(self) -> &'static str {
         match self {
+            Self::General => "General",
             Self::Appearance => "Appearance",
             Self::Diff => "Diff",
             Self::Comments => comment_label_settings::SECTION_SHORT_LABEL,
@@ -106,6 +110,7 @@ impl SettingsSection {
     /// The section as the shared change model names it.
     pub fn changes_section(self) -> Section {
         match self {
+            Self::General => Section::General,
             Self::Appearance => Section::Appearance,
             Self::Diff => Section::Diff,
             Self::Comments => Section::Comments,
@@ -119,6 +124,7 @@ impl SettingsSection {
 
     pub fn next(self) -> Self {
         match self {
+            Self::General => Self::Appearance,
             Self::Appearance => Self::Diff,
             Self::Diff => Self::Comments,
             Self::Comments => Self::Editor,
@@ -126,13 +132,14 @@ impl SettingsSection {
             Self::Providers => Self::QueueViews,
             Self::QueueViews => Self::Patterns,
             Self::Patterns => Self::Assistant,
-            Self::Assistant => Self::Appearance,
+            Self::Assistant => Self::General,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            Self::Appearance => Self::Assistant,
+            Self::General => Self::Assistant,
+            Self::Appearance => Self::General,
             Self::Assistant => Self::Patterns,
             Self::Patterns => Self::QueueViews,
             Self::QueueViews => Self::Providers,
@@ -144,17 +151,26 @@ impl SettingsSection {
     }
 }
 
-/// Number of Theme & Window rows before the Fonts subsection inside `Appearance & UI`: the
-/// four of the window, the Review Queue's switch and refresh age ([`QUEUE_ROW`]), and the
-/// Updates rows ([`UPDATES_ROW`]: check cadence, release channel, and check now action).
-const APPEARANCE_GENERAL_ROWS: usize = 9;
+/// The rows of `General`, in the order shown: the Updates rows (check cadence, release
+/// channel, the check now action), then the Workspace rows (recent repositories, mouse).
+const GENERAL_ROWS: [Option<SettingId>; 5] = [
+    Some(SettingId::UpdatesCheck),
+    Some(SettingId::UpdatesChannel),
+    None, // Check for updates now
+    Some(SettingId::RememberRecent),
+    Some(SettingId::TerminalMouse),
+];
 
-/// The row of the Review Queue's switch in `Appearance & UI`; its refresh age is the next.
-const QUEUE_ROW: usize = 4;
-
-/// The row of the Updates check cadence in `Appearance & UI`; channel is `+ 1`, check now `+ 2`.
-pub(crate) const UPDATES_ROW: usize = 6;
+/// The row of the update check cadence in `General`; the channel is the next.
+const UPDATES_ROW: usize = 0;
+/// The row of the check now action in `General`.
 pub const UPDATES_CHECK_NOW_ROW: usize = UPDATES_ROW + 2;
+/// The row of "Remember recent repositories" in `General`; the mouse is the next.
+const WORKSPACE_ROW: usize = 3;
+
+/// Number of Theme & Window rows before the Fonts subsection inside `Appearance`: the theme
+/// and whether the side panel opens.
+const APPEARANCE_WINDOW_ROWS: usize = 2;
 
 /// Which text field is currently being edited inline inside the TUI Settings modal.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -244,7 +260,7 @@ impl SettingsOverlayState {
         ));
         let mut st = Self {
             tracker,
-            section: SettingsSection::Appearance,
+            section: SettingsSection::General,
             field_index: 0,
             search_query: String::new(),
             searching: false,
@@ -271,8 +287,9 @@ impl SettingsOverlayState {
 
     pub fn field_count(&self) -> usize {
         match self.section {
+            SettingsSection::General => GENERAL_ROWS.len(),
             SettingsSection::Appearance => {
-                APPEARANCE_GENERAL_ROWS + glintdiff_core::font_settings::font_row_count()
+                APPEARANCE_WINDOW_ROWS + glintdiff_core::font_settings::font_row_count()
             }
             SettingsSection::Diff => 5 + PreviewClass::ALL.len(),
             SettingsSection::Comments => labels::row_count(&self.draft.comments),
@@ -284,6 +301,13 @@ impl SettingsOverlayState {
                 assistant_setup::visible_fields(&self.draft.assistant).len()
             }
         }
+    }
+
+    /// Shows the Review Queue section with the cursor on its first view, past the queue's
+    /// switch and refresh rows: what the queue's `E` opens.
+    pub fn show_queue_views(&mut self) {
+        self.section = SettingsSection::QueueViews;
+        self.field_index = views::QUEUE_ROWS;
     }
 
     /// The assistant setup row under the cursor, when the Assistant section is active.
@@ -341,26 +365,16 @@ impl SettingsOverlayState {
             SettingId::Preview(PreviewClass::Table),
         ];
         match self.section {
-            SettingsSection::Appearance => [
-                Some(SettingId::Theme),
-                Some(SettingId::InspectorOpen),
-                Some(SettingId::RememberRecent),
-                Some(SettingId::TerminalMouse),
-                Some(SettingId::ReviewQueueEnabled),
-                Some(SettingId::ReviewQueueRefresh),
-                Some(SettingId::UpdatesCheck),
-                Some(SettingId::UpdatesChannel),
-                None, // Check for updates now action row
-            ]
-            .get(index)
-            .copied()
-            .flatten()
-            .or_else(|| {
-                index
-                    .checked_sub(APPEARANCE_GENERAL_ROWS)
-                    .and_then(|i| glintdiff_core::font_settings::font_rows().nth(i))
-                    .map(|(role, field)| SettingId::Font(role, field))
-            }),
+            SettingsSection::General => GENERAL_ROWS.get(index).copied().flatten(),
+            SettingsSection::Appearance => [SettingId::Theme, SettingId::InspectorOpen]
+                .get(index)
+                .copied()
+                .or_else(|| {
+                    index
+                        .checked_sub(APPEARANCE_WINDOW_ROWS)
+                        .and_then(|i| glintdiff_core::font_settings::font_rows().nth(i))
+                        .map(|(role, field)| SettingId::Font(role, field))
+                }),
             SettingsSection::Diff => DIFF.get(index).copied(),
             // The list is one setting: its change marker is on the Add row, the last.
             SettingsSection::Comments => (index + 1 == labels::row_count(&self.draft.comments))
@@ -394,7 +408,7 @@ impl SettingsOverlayState {
             SettingsSection::Comments => SettingId::CommentLabels,
             SettingsSection::QueueViews => self
                 .view_cursor()
-                .and_then(ViewCursor::home_setting)
+                .and_then(ViewCursor::row_setting)
                 .unwrap_or(SettingId::ReviewQueueViews),
             _ => self.selected_setting()?,
         };
@@ -448,36 +462,24 @@ impl SettingsOverlayState {
             (SettingsSection::Appearance, 1) => {
                 self.draft.ui.inspector_open = !self.draft.ui.inspector_open;
             }
-            (SettingsSection::Appearance, 2) => {
+            (SettingsSection::General, UPDATES_ROW) => {
+                self.draft.updates.check = self.draft.updates.check.toggle();
+            }
+            (SettingsSection::General, idx) if idx == UPDATES_ROW + 1 => {
+                self.draft.updates.channel = self.draft.updates.channel.toggle();
+            }
+            (SettingsSection::General, UPDATES_CHECK_NOW_ROW) => {}
+            (SettingsSection::General, WORKSPACE_ROW) => {
                 self.draft.ui.remember_recent_repositories =
                     !self.draft.ui.remember_recent_repositories;
             }
-            (SettingsSection::Appearance, 3) => {
+            (SettingsSection::General, idx) if idx == WORKSPACE_ROW + 1 => {
                 self.draft.ui.terminal_mouse = !self.draft.ui.terminal_mouse;
             }
-            (SettingsSection::Appearance, QUEUE_ROW) => {
-                let queue = &mut self.draft.review_queue;
-                queue.enabled = !queue.enabled;
-            }
-            (SettingsSection::Appearance, idx) if idx == QUEUE_ROW + 1 => {
-                let queue = &mut self.draft.review_queue;
-                let next = i64::from(queue.refresh_after_minutes) + i64::from(delta);
-                queue.refresh_after_minutes = next.clamp(
-                    i64::from(MIN_REVIEW_QUEUE_REFRESH_MINUTES),
-                    i64::from(MAX_REVIEW_QUEUE_REFRESH_MINUTES),
-                ) as u32;
-            }
-            (SettingsSection::Appearance, UPDATES_ROW) => {
-                self.draft.updates.check = self.draft.updates.check.toggle();
-            }
-            (SettingsSection::Appearance, idx) if idx == UPDATES_ROW + 1 => {
-                self.draft.updates.channel = self.draft.updates.channel.toggle();
-            }
-            (SettingsSection::Appearance, UPDATES_CHECK_NOW_ROW) => {}
-            (SettingsSection::Appearance, idx) if idx >= APPEARANCE_GENERAL_ROWS => {
+            (SettingsSection::Appearance, idx) if idx >= APPEARANCE_WINDOW_ROWS => {
                 fonts::step(
                     &mut self.draft.ui.fonts,
-                    idx - APPEARANCE_GENERAL_ROWS,
+                    idx - APPEARANCE_WINDOW_ROWS,
                     delta,
                 );
             }
@@ -509,7 +511,7 @@ impl SettingsOverlayState {
                 preview.set_mode(class, preview.mode(class).toggle());
             }
             (SettingsSection::QueueViews, _) => {
-                self.step_home(delta);
+                self.step_queue_row(delta);
             }
             (SettingsSection::Providers, _) => {
                 if let Some((kind, SetupField::Method)) = self.selected_provider_row() {
@@ -549,8 +551,9 @@ impl SettingsOverlayState {
                 Some(_) => self.step_field(model, 1),
                 None => {}
             },
+            SettingsSection::General => self.step_field(model, 1),
             SettingsSection::Appearance => {
-                if let Some(font_idx) = self.field_index.checked_sub(APPEARANCE_GENERAL_ROWS) {
+                if let Some(font_idx) = self.field_index.checked_sub(APPEARANCE_WINDOW_ROWS) {
                     self.editing = fonts::activate(&mut self.draft.ui.fonts, font_idx);
                     self.revalidate(model);
                 } else {
@@ -1051,7 +1054,7 @@ pub fn render_settings_overlay(
                             SettingsSection::QueueViews
                                 if settings
                                     .view_cursor()
-                                    .and_then(ViewCursor::home_setting)
+                                    .and_then(ViewCursor::row_setting)
                                     .is_some() =>
                             {
                                 "[d: Reset]  [u: Revert]  [D: Reset section]  [R: Reset all]"
@@ -1084,7 +1087,10 @@ pub fn render_settings_overlay(
 
 /// Extra search terms for a rendered line of `section`, beyond its visible text.
 fn line_search_keywords(line: &Line<'_>, section: SettingsSection) -> &'static str {
-    if section != SettingsSection::Appearance {
+    if !matches!(
+        section,
+        SettingsSection::General | SettingsSection::Appearance
+    ) {
         return "";
     }
     let Some(label_span) = line.spans.get(1) else {
@@ -1095,7 +1101,9 @@ fn line_search_keywords(line: &Line<'_>, section: SettingsSection) -> &'static s
         .trim_start_matches([' ', CURSOR_MARK])
         .trim();
     match label {
-        "Side panel open" | "Remember recent repositories" => "window workspace",
+        "Side panel open" => "window workspace",
+        "Remember recent repositories" => "window workspace history",
+        "Update checks" | "Release channel" | "Check now" => "updates releases version",
         _ => {
             for (role, field) in glintdiff_core::font_settings::font_rows() {
                 let info = glintdiff_core::font_settings::field_info(role, field);
@@ -1229,69 +1237,7 @@ fn build_section_lines<'a>(
     };
 
     match settings.section {
-        SettingsSection::Appearance => {
-            lines.push(Line::styled(
-                "   Theme & Window",
-                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-            ));
-            let theme_label = if draft.ui.theme.eq_ignore_ascii_case("auto") {
-                format!("auto ({})", model.theme.label)
-            } else {
-                model
-                    .theme_registry
-                    .get(&draft.ui.theme)
-                    .map(|th| format!("{} ({})", th.label, th.id))
-                    .unwrap_or_else(|| draft.ui.theme.clone())
-            };
-            lines.push(field_row(
-                0,
-                "Active theme",
-                theme_label,
-                "live preview · ←/→ or Enter",
-            ));
-            lines.push(field_row(
-                1,
-                "Side panel open",
-                bool_badge(draft.ui.inspector_open),
-                "default state on launch",
-            ));
-            lines.push(field_row(
-                2,
-                "Remember recent repositories",
-                bool_badge(draft.ui.remember_recent_repositories),
-                "start page, Open Recent, Review Queue clones",
-            ));
-            lines.push(field_row(
-                3,
-                "Mouse",
-                bool_badge(draft.ui.terminal_mouse),
-                "terminal: click and scroll · off: the terminal selects text",
-            ));
-            lines.push(Line::raw(""));
-            lines.push(Line::from(vec![
-                Span::styled(
-                    "   Review Queue",
-                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    "  Open pull requests that wait for you, across repositories (Q)",
-                    Style::default().fg(t.muted),
-                ),
-            ]));
-            let queue = &draft.review_queue;
-            lines.push(field_row(
-                QUEUE_ROW,
-                "Review Queue",
-                bool_badge(queue.enabled),
-                "Asks GitHub with your gh login; off deletes the kept listing",
-            ));
-            lines.push(field_row(
-                QUEUE_ROW + 1,
-                "Refresh after",
-                format!("‹ {} min ›", queue.refresh_after_minutes),
-                "←/→ to change · a view older than this is fetched again when shown",
-            ));
-            lines.push(Line::raw(""));
+        SettingsSection::General => {
             lines.push(Line::from(vec![
                 Span::styled(
                     "   Updates",
@@ -1325,6 +1271,50 @@ fn build_section_lines<'a>(
                 check_action_label,
                 &model.update_status.status_line(),
             ));
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                "   Workspace",
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            ));
+            lines.push(field_row(
+                WORKSPACE_ROW,
+                "Remember recent repositories",
+                bool_badge(draft.ui.remember_recent_repositories),
+                "start page, Open Recent, Review Queue clones",
+            ));
+            lines.push(field_row(
+                WORKSPACE_ROW + 1,
+                "Mouse",
+                bool_badge(draft.ui.terminal_mouse),
+                "terminal: click and scroll · off: the terminal selects text",
+            ));
+        }
+        SettingsSection::Appearance => {
+            lines.push(Line::styled(
+                "   Theme & Window",
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            ));
+            let theme_label = if draft.ui.theme.eq_ignore_ascii_case("auto") {
+                format!("auto ({})", model.theme.label)
+            } else {
+                model
+                    .theme_registry
+                    .get(&draft.ui.theme)
+                    .map(|th| format!("{} ({})", th.label, th.id))
+                    .unwrap_or_else(|| draft.ui.theme.clone())
+            };
+            lines.push(field_row(
+                0,
+                "Active theme",
+                theme_label,
+                "live preview · ←/→ or Enter",
+            ));
+            lines.push(field_row(
+                1,
+                "Side panel open",
+                bool_badge(draft.ui.inspector_open),
+                "default state on launch",
+            ));
             entry_rows(&mut lines);
             // The directory this process loads them from, not a path written out here.
             if let Some(theme_files) = model.config_paths.theme_files_label() {
@@ -1342,7 +1332,7 @@ fn build_section_lines<'a>(
             fonts::push_lines(
                 &mut lines,
                 &draft.ui.fonts,
-                APPEARANCE_GENERAL_ROWS,
+                APPEARANCE_WINDOW_ROWS,
                 t,
                 &field_row,
             );

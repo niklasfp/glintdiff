@@ -2826,7 +2826,10 @@ fn the_side_panel_icon_starts_from_the_inspector_open_setting() {
     );
 
     // Settings names the option after the panel, not after an inspector.
-    rt.update(|s, _| s.open_settings());
+    rt.update(|s, _| {
+        s.open_settings();
+        s.settings.section = crate::settings::SettingsSection::Appearance;
+    });
     rt.frame(1.0);
     let shown = drawn_text(&rt);
     assert!(shown.contains("Open side panel by default"), "{shown}");
@@ -4772,7 +4775,7 @@ fn settings_panel_live_preview_save_cancel_and_reduced_motion() {
     assert_eq!(rt.state.theme_spec, initial_theme);
     assert_eq!(rt.state.composer_body.text, "in-progress draft");
 
-    // 3. Re-open Settings, test Animations & Motion subsection under Appearance & UI + OS reduced motion wiring.
+    // 3. Re-open Settings, test Animations & Motion subsection under Appearance + OS reduced motion wiring.
     rt.update(|s, _| {
         s.open_settings();
         s.settings.section = crate::settings::SettingsSection::Appearance;
@@ -5070,9 +5073,9 @@ fn fonts_settings_search_live_preview_cancel_and_save() {
     let built_in = code_style(&rt);
     assert_eq!((built_in.size, built_in.line_height), (12.0, 17.0));
 
-    // 1. Appearance & UI lists Theme & Window, Fonts (every row, both previews, reset button),
-    //    and Animations & Motion under an 8-section sidebar.
-    assert_eq!(SettingsSection::ALL.len(), 8);
+    // 1. Appearance lists Theme & Window, Fonts (every row, both previews, reset button),
+    //    and Animations & Motion under a 9-section sidebar.
+    assert_eq!(SettingsSection::ALL.len(), 9);
     rt.update(|s, _| {
         s.open_settings();
         s.settings.section = SettingsSection::Appearance;
@@ -5107,7 +5110,7 @@ fn fonts_settings_search_live_preview_cancel_and_save() {
     ] {
         assert!(
             rt.find(key).is_some(),
-            "Appearance & UI section is missing {key}"
+            "Appearance section is missing {key}"
         );
     }
     assert!(rt.find("settings-font-interface-bold-weight").is_none());
@@ -5120,7 +5123,7 @@ fn fonts_settings_search_live_preview_cancel_and_save() {
     assert_eq!(style_of_text(&rt, "## Review notes").size, 12.0);
 
     // 2. Settings search reaches theme, font, and animation rows from any section with accurate
-    //    match counts on Appearance & UI, hiding unmatched subsections.
+    //    match counts on Appearance, hiding unmatched subsections.
     rt.update(|s, _| {
         s.settings.section = SettingsSection::Diff;
         s.settings.search_query.text = "letter spacing".to_string();
@@ -5149,8 +5152,8 @@ fn fonts_settings_search_live_preview_cancel_and_save() {
     assert!(rt.find("settings-subsection-fonts").is_none());
     assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "6");
 
-    // Searching "window" finds the Theme & Window workspace toggles and the renderer under
-    // Appearance & UI.
+    // Searching "window" finds the side panel toggle and the renderer under Appearance, and
+    // the recent repositories under General.
     rt.update(|s, _| s.settings.search_query.text = "window".to_string());
     rt.frame(3.6 / 60.0);
     assert!(rt.find("settings-toggle-inspector").is_some());
@@ -5158,7 +5161,8 @@ fn fonts_settings_search_live_preview_cancel_and_save() {
     assert!(rt.find("settings-renderer").is_some());
     assert!(rt.find("settings-subsection-theme-window").is_some());
     assert!(rt.find("settings-subsection-fonts").is_none());
-    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "3");
+    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "2");
+    assert_eq!(text_of_key(&rt, "settings-nav-general-badge"), "1");
 
     // Queries that only match extra preview/reset keywords must not render an orphan Fonts
     // subsection header, preview-only cards, or a lone Reset button.
@@ -5638,7 +5642,7 @@ fn rows_are_marked_counted_reset_and_reverted_one_at_a_time() {
     assert!(rt.find("settings-font-code-size-revert").is_none());
 
     // 3. Per-setting reset restores only that setting, with live preview.
-    //    Scroll down into the Fonts subsection inside Appearance & UI to click its controls.
+    //    Scroll down into the Fonts subsection inside Appearance to click its controls.
     rt.update(|s, _| s.step_font_setting(FontRole::Interface, FontField::Size, 2, true));
     rt.frame(3.0 / 60.0);
     click_shown(&mut rt, "settings-font-code-size-reset");
@@ -5766,7 +5770,10 @@ fn loaded_config_is_modified_in_every_section_and_session_overrides_are_labelled
     assert_eq!(state.theme_spec, "auto");
     state.diff_opts.ignore_whitespace = true;
     let mut rt = runtime(state, true);
-    rt.update(|s, _| s.open_settings());
+    rt.update(|s, _| {
+        s.open_settings();
+        s.settings.section = SettingsSection::Appearance;
+    });
     rt.frame(1.0 / 60.0);
 
     assert_eq!(
@@ -5779,7 +5786,7 @@ fn loaded_config_is_modified_in_every_section_and_session_overrides_are_labelled
         text_of_key(&rt, "settings-theme-state-text"),
         "✱ Session override · saved is dark"
     );
-    // Inspector, font family, and animation mode all roll up into Appearance & UI (3 modified + 1 unsaved).
+    // Inspector, font family, and animation mode all roll up into Appearance (3 modified + 1 unsaved).
     assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "3");
     assert_eq!(text_of_key(&rt, "settings-nav-appearance-unsaved"), "✱1");
     for (i, (section, marked)) in [
@@ -6512,7 +6519,10 @@ fn settings_choose_the_renderer_for_the_next_start() {
     assert_eq!(rt.state.app_config.ui.renderer(), Renderer::Cpu);
 
     // Back to Automatic, the default, which is not written.
-    rt.update(|s, _| s.open_settings());
+    rt.update(|s, _| {
+        s.open_settings();
+        s.settings.section = SettingsSection::Appearance;
+    });
     rt.frame(5.0 / 60.0);
     click(&mut rt, "settings-renderer-choice/segment0");
     rt.frame(6.0 / 60.0);
@@ -6570,7 +6580,10 @@ fn settings_say_what_comes_before_the_renderer_setting_and_name_an_unknown_one()
     assert!(saved.contains("context_lines = 5"), "{saved}");
 
     // Picking one replaces it; what comes before the setting is still said.
-    rt.update(|s, _| s.open_settings());
+    rt.update(|s, _| {
+        s.open_settings();
+        s.settings.section = SettingsSection::Appearance;
+    });
     rt.frame(2.0 / 60.0);
     click(&mut rt, "settings-renderer-choice/segment1");
     rt.frame(3.0 / 60.0);
@@ -8306,8 +8319,8 @@ fn the_file_menu_and_the_palette_offer_what_can_act() {
     let sets = Rc::new(Cell::new(0usize));
     let counted = Rc::clone(&sets);
     state.set_menu_hook(Box::new(move |items| {
-        // About, Open Repository, Open Pull Request, Open Recent, a separator, Close.
-        assert_eq!(items.len(), 6);
+        // About, Open Repository, Open Pull Request, Open Recent, Settings, a separator, Close.
+        assert_eq!(items.len(), 7);
         counted.set(counted.get() + 1);
     }));
     let mut rt = polled_window(state);
@@ -8352,7 +8365,7 @@ fn the_file_menu_and_the_palette_offer_what_can_act() {
     assert_eq!(menu.recent.len(), 1);
     assert_eq!(menu.recent[0].0, app);
     assert_eq!(sets.get(), 2);
-    assert_eq!(menu_items(&menu).len(), 6);
+    assert_eq!(menu_items(&menu).len(), 7);
     let palette = labels(&rt.state);
     for wanted in [
         "Open Repository…",
@@ -34614,4 +34627,185 @@ mod updates_loopback_tests {
             "UpdatesChannel should be tracked as Unsaved"
         );
     }
+}
+
+#[test]
+fn settings_open_at_general_with_the_updates_and_the_workspace() {
+    use crate::settings::SettingsSection;
+
+    let fx = create_fixture();
+    let state = font_app(&fx, glintdiff_core::config::AppConfig::default());
+    let mut rt = runtime(state, true);
+    rt.update(|s, _| {
+        // Another section last time: Settings still opens at General.
+        s.open_settings();
+        s.settings.section = SettingsSection::Diff;
+        s.cancel_settings();
+        s.open_settings();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(SettingsSection::ALL[0], SettingsSection::General);
+    assert_eq!(rt.state.settings.section, SettingsSection::General);
+    for key in [
+        "settings-nav-general",
+        "settings-updates-check",
+        "settings-updates-channel",
+        "settings-updates-now",
+        "settings-toggle-recent",
+        "settings-toggle-terminal-mouse",
+    ] {
+        assert!(rt.find(key).is_some(), "General is missing {key}");
+    }
+    for key in [
+        "settings-toggle-inspector",
+        "settings-renderer",
+        "settings-toggle-review-queue",
+        "settings-review-queue-refresh",
+        "settings-subsection-theme-window",
+    ] {
+        assert!(rt.find(key).is_none(), "General shows {key}");
+    }
+    let shown = drawn_text(&rt);
+    assert!(
+        shown.contains("Updates") && shown.contains("Workspace"),
+        "{shown}"
+    );
+    // General's mark is the vector gear, never the text gear that draws too small: the one
+    // text gear on screen is the title bar's Settings button.
+    assert_eq!(shown.matches('⚙').count(), 1, "{shown}");
+    assert!(SettingsSection::General.glyph().is_empty());
+
+    // Appearance keeps how the app looks; the Review Queue section starts with the queue.
+    rt.update(|s, _| s.settings.section = SettingsSection::Appearance);
+    rt.frame(2.0 / 60.0);
+    assert!(rt.find("settings-toggle-inspector").is_some());
+    assert!(rt.find("settings-renderer").is_some());
+    assert!(rt.find("settings-updates-check").is_none());
+    assert!(rt.find("settings-toggle-recent").is_none());
+    assert!(rt.find("settings-toggle-review-queue").is_none());
+    rt.update(|s, _| s.settings.section = SettingsSection::QueueViews);
+    rt.frame(3.0 / 60.0);
+    assert!(rt.find("settings-toggle-review-queue").is_some());
+    assert!(rt.find("settings-review-queue-refresh").is_some());
+    assert_eq!(
+        SettingsSection::QueueViews.label(),
+        glintdiff_core::review_queue::view_settings::SECTION_LABEL
+    );
+    assert!(drawn_text(&rt).contains("Review Queue"));
+}
+
+#[test]
+fn reset_section_resets_only_the_settings_of_that_section() {
+    use glintdiff_core::config::{AppConfig, UpdateChannel, UpdateCheckMode};
+
+    use crate::settings::SettingsSection;
+
+    let fx = create_fixture();
+    let mut rt = runtime(font_app(&fx, AppConfig::default()), true);
+    let edit = |s: &mut AppState| {
+        s.settings.draft.updates.check = UpdateCheckMode::Auto;
+        s.settings.draft.updates.channel = UpdateChannel::Prerelease;
+        s.settings.draft.ui.remember_recent_repositories = false;
+        s.settings.draft.ui.terminal_mouse = false;
+        s.settings.draft.ui.inspector_open = !s.settings.draft.ui.inspector_open;
+        s.settings.draft.review_queue.enabled = true;
+        s.settings.draft.review_queue.refresh_after_minutes = 30;
+    };
+    rt.update(|s, _| {
+        s.open_settings();
+        edit(s);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(text_of_key(&rt, "settings-nav-general-unsaved"), "✱4");
+    assert_eq!(text_of_key(&rt, "settings-nav-views-unsaved"), "✱2");
+
+    // Appearance's reset leaves the updates, the recent list, the mouse and the queue alone.
+    rt.update(|s, _| s.reset_settings_section(SettingsSection::Appearance, true));
+    let draft = rt.state.settings.draft.clone();
+    assert_eq!(draft.updates.check, UpdateCheckMode::Auto);
+    assert!(!draft.ui.remember_recent_repositories && !draft.ui.terminal_mouse);
+    assert!(draft.review_queue.enabled);
+    assert_eq!(draft.review_queue.refresh_after_minutes, 30);
+
+    // General's resets those four and nothing else.
+    rt.update(|s, _| s.reset_settings_section(SettingsSection::General, true));
+    let draft = rt.state.settings.draft.clone();
+    assert_eq!(draft.updates, AppConfig::default().updates);
+    assert!(draft.ui.remember_recent_repositories && draft.ui.terminal_mouse);
+    assert!(draft.review_queue.enabled);
+
+    // The Review Queue's turns the queue off and puts the refresh back.
+    rt.update(|s, _| s.reset_settings_section(SettingsSection::QueueViews, true));
+    let draft = rt.state.settings.draft.clone();
+    assert_eq!(draft.review_queue, AppConfig::default().review_queue);
+}
+
+#[test]
+fn the_menu_bar_opens_settings_at_general() {
+    use crate::repository_ui::{SETTINGS_MENU_ID, SETTINGS_SHORTCUT, menu_items};
+    use crate::settings::SettingsSection;
+
+    let fx = create_fixture();
+    let mut rt = runtime(
+        font_app(&fx, glintdiff_core::config::AppConfig::default()),
+        true,
+    );
+    let items = menu_items(&rt.state.file_menu());
+    let index = items
+        .iter()
+        .position(|item| item.item_id() == SETTINGS_MENU_ID)
+        .expect("a Settings item");
+    let item = &items[index];
+    assert_eq!(item.title(), "Settings…");
+    assert!(item.is_enabled() && item.is_keys_first());
+    let shortcut: rune::Shortcut = SETTINGS_SHORTCUT.parse().expect("the shortcut parses");
+    assert_eq!(item.key_equivalent_shortcut(), Some(&shortcut));
+    if cfg!(target_os = "macos") {
+        // The app menu, right after About GlintDiff.
+        assert_eq!(item.location(), &rune::MenuLocation::App);
+        assert!(items[..index].iter().any(|item| item.is_about()));
+        assert!(
+            items[..index]
+                .iter()
+                .all(|item| item.is_about() || item.location() != &rune::MenuLocation::App)
+        );
+    } else {
+        // File, above Close Repository and its separator.
+        assert_eq!(
+            item.location(),
+            &rune::MenuLocation::Named("File".to_string())
+        );
+        let close = items
+            .iter()
+            .position(|item| item.item_id() == "file-close-repository")
+            .unwrap();
+        assert!(index < close);
+    }
+
+    // Picking it opens Settings at General, also after another section was shown last.
+    rt.update(|s, _| {
+        s.open_settings();
+        s.settings.section = SettingsSection::Assistant;
+        s.cancel_settings();
+    });
+    rt.update(|s, tx| assert!(item.invoke(s, tx)));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.settings.open);
+    assert_eq!(rt.state.settings.section, SettingsSection::General);
+    assert!(rt.find("settings-updates-check").is_some());
+
+    // While a dialog is open (Settings itself, here) the item waits, and picking it anyway
+    // changes nothing.
+    let items = menu_items(&rt.state.file_menu());
+    let item = items
+        .iter()
+        .find(|item| item.item_id() == SETTINGS_MENU_ID)
+        .unwrap();
+    assert!(!item.is_enabled());
+    rt.update(|s, _| s.settings.section = SettingsSection::Diff);
+    rt.update(|s, tx| {
+        item.invoke(s, tx);
+    });
+    assert!(rt.state.settings.open);
+    assert_eq!(rt.state.settings.section, SettingsSection::Diff);
 }
