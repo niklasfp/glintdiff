@@ -134,7 +134,9 @@ pub fn check_for_updates(req: &UpdateCheckRequest) -> Result<UpdateCheckOutcome,
 
     let body = match req.channel {
         // GitHub answers 404 for the newest stable release's manifest while every release is a
-        // prerelease. That is no failure: the stable channel has nothing to offer yet.
+        // prerelease. That is no failure: the stable channel has nothing to offer yet. A stable
+        // release published without `latest.json` would answer the same, but the release
+        // workflow attaches one to every release it publishes.
         UpdateChannel::Stable => {
             match fetch_bounded(&client, &manifest_url, MAX_MANIFEST_BYTES, &[])? {
                 Some(body) => body,

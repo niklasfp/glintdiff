@@ -8,9 +8,10 @@
 # binary that refuses every update, and nothing else would notice.
 #
 # Each argument is an executable, or a release archive (.tar.gz, .tar.zst, .zip, the macOS app
-# zip included) whose glintdiff and glintdiff-gui executables are checked; an archive without
-# one fails. Every executable must hold each key's text. With --run, each executable is also
-# asked itself, which only works for executables built for this machine:
+# zip included) whose glintdiff and glintdiff-gui executables are checked. An archive must hold
+# the executable it is named after: glintdiff-gui-* holds glintdiff-gui, glintdiff-* glintdiff.
+# Every executable must hold each key's text. With --run, each executable is also asked itself,
+# which only works for executables built for this machine:
 #
 #   glintdiff update check-keys --expect <keys>
 #   glintdiff-gui --check-update-keys <keys>
@@ -87,14 +88,19 @@ for path in "$@"; do
     *.zip) unzip -q "${path}" -d "${dir}" ;;
   esac
 
+  case "$(basename "${path}")" in
+    glintdiff-gui-*) own=glintdiff-gui ;;
+    *) own=glintdiff ;;
+  esac
   found=0
   while IFS= read -r -d '' bin; do
-    found=1
+    name="$(basename "${bin}")"
+    if [ "${name%.exe}" = "${own}" ]; then found=1; fi
     check_binary "${bin}" "$(basename "${path}"):${bin#"${dir}"/}"
   done < <(find "${dir}" -type f \( -name glintdiff -o -name glintdiff.exe \
     -o -name glintdiff-gui -o -name glintdiff-gui.exe \) -print0)
   if [ "${found}" = 0 ]; then
-    echo "::error::$(basename "${path}") holds no glintdiff executable"
+    echo "::error::$(basename "${path}") holds no ${own} executable"
     FAILED=1
   fi
   rm -rf "${dir}"

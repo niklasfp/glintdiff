@@ -810,6 +810,7 @@ impl AppState {
                 UpdateStatus::Available(_)
                 | UpdateStatus::ReadyToRestart { .. }
                 | UpdateStatus::UpToDate { .. }
+                | UpdateStatus::NoStableRelease { .. }
                 | UpdateStatus::Error { .. } => {
                     self.status_message = Some(self.updates.status.status_line());
                 }

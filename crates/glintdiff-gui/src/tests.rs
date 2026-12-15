@@ -34358,6 +34358,12 @@ mod updates_loopback_tests {
             "{:?}",
             rt.state.updates.status
         );
+        // The status bar said it was checking; it says the answer now.
+        let said = rt.state.status_message.clone().unwrap_or_default();
+        assert!(
+            said.starts_with("There is no stable release yet."),
+            "{said}"
+        );
         rt.update(|s, _| s.quitting_updater());
     }
 
