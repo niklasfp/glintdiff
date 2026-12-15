@@ -1076,7 +1076,9 @@ pub const SETTINGS_MENU_ID: &str = if cfg!(target_os = "macos") {
 };
 
 /// The menu bar's Settings item. On macOS it is the app menu's, right after About, where every
-/// Mac app keeps it; Rune drops app-menu items outside macOS, so elsewhere it goes in File.
+/// Mac app keeps it; Rune drops app-menu items outside macOS, so elsewhere it goes in File,
+/// which Linux shows as a global menu and Windows, whose window draws its own title bar, not
+/// at all.
 /// Picking it does what `⌘,` does from the review: Settings, at General.
 fn settings_item(menu: &FileMenu) -> MenuItem<AppState> {
     let mut item = MenuItem::new("Settings…", |s: &mut AppState, _| {

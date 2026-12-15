@@ -1426,11 +1426,6 @@ fn append_general_groups(
     if !workspace_rows.is_empty() {
         body = body.child(settings_group("Workspace", workspace_rows, theme, kit));
     }
-
-    let entries = marks.entry_rows(Section::General, query, theme, kit);
-    if !entries.is_empty() {
-        body = body.child(settings_group("Config File Entries", entries, theme, kit));
-    }
     body
 }
 
