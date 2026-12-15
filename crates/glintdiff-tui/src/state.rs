@@ -8290,7 +8290,8 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         st.revalidate(model);
                     }
                 }
-                // `d` removes a view; on a row of Home's Suggested reviews it resets that row.
+                // `d` removes a view; on the queue's switch and refresh rows and the rows of Home's
+                // Suggested reviews it resets that row.
                 Msg::SettingsResetField
                     if st.section == SettingsSection::QueueViews
                         && st

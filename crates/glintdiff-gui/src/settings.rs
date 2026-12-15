@@ -608,7 +608,6 @@ impl Marks<'_> {
     }
 }
 
-/// Color of a change marker; the marker glyph and text carry the state on their own.
 /// General's mark in the sidebar: a gear of eight teeth with its hub cut out, 15 units square
 /// like the title bar's icons. A vector body, so it is tinted like the glyphs beside it and as
 /// large as they are at every interface font size.
@@ -636,6 +635,7 @@ fn section_mark(sec: SettingsSection, theme: &GuiTheme, kit: &Kit, color: Color)
     }
 }
 
+/// Color of a change marker; the marker glyph and text carry the state on their own.
 fn state_color(theme: &GuiTheme, state: SettingState) -> Color {
     match state {
         SettingState::Default => theme.muted,

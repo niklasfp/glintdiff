@@ -1064,9 +1064,6 @@ pub const SETTINGS_KEY_LABEL: &str = if cfg!(target_os = "macos") {
     "Ctrl+,"
 };
 
-/// The custom items of the menu bar for `menu`: About GlintDiff, and the File menu with Open
-/// Repository, Open Pull Request, Open Recent (with Clear Recent) and Close Repository. An
-/// item that cannot act is disabled, and every item while a dialog is open.
 /// The key that opens Settings, as a menu shows it and Rune reads it: `⌘,` on macOS,
 /// `Ctrl+,` elsewhere.
 pub const SETTINGS_SHORTCUT: &str = "mod+comma";
@@ -1099,6 +1096,10 @@ fn settings_item(menu: &FileMenu) -> MenuItem<AppState> {
     item
 }
 
+/// The custom items of the menu bar for `menu`: About GlintDiff, the File menu with Open
+/// Repository, Open Pull Request, Open Recent (with Clear Recent) and Close Repository, and
+/// Settings (`settings_item`). An item that cannot act is disabled, and every item while a
+/// dialog is open.
 pub fn menu_items(menu: &FileMenu) -> Vec<MenuItem<AppState>> {
     let mut open = MenuItem::new("Open Repository…", |s: &mut AppState, _| {
         if !s.dialog_open() {

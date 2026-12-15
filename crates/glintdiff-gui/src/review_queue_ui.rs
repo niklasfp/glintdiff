@@ -1752,6 +1752,8 @@ impl AppState {
     pub fn edit_queue_views(&mut self) {
         self.open_settings();
         self.settings.section = crate::settings::SettingsSection::QueueViews;
+        // Past the queue's switch and refresh, which lead the section, to the views.
+        self.pending_scroll_key = Some(crate::settings::views::VIEWS_NOTE_KEY.to_string());
     }
 
     // ----- Settings -----------------------------------------------------------------------

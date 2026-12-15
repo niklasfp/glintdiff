@@ -26,6 +26,8 @@ use super::{
 use crate::AppState;
 use crate::theme::GuiTheme;
 
+/// Key of what the views are, above their list: where Edit views scrolls to.
+pub const VIEWS_NOTE_KEY: &str = "settings-views-note";
 /// Key of the text input of the draft view's name.
 pub const VIEW_NAME_INPUT_KEY: &str = "settings-view-name-input";
 /// Key of the text input of the draft view's query.
@@ -234,7 +236,7 @@ pub(crate) fn append_views_groups(
     // 2. The views: one setting, marked as a whole when it changed.
     if show_list {
         let mut note = col()
-            .key("settings-views-note")
+            .key(VIEWS_NOTE_KEY)
             .w_full()
             .px(14.0)
             .py(11.0)

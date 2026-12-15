@@ -23785,6 +23785,14 @@ query = "is:snoozed"
         assert!(rt.state.settings.open);
         assert_eq!(rt.state.settings.section, SettingsSection::QueueViews);
         assert!(rt.find("settings-views-list-rows").is_some());
+        // The queue's switch leads the section; Edit views asks the window to scroll past it
+        // to the views.
+        assert!(rt.find("settings-toggle-review-queue").is_some());
+        assert!(rt.find(crate::settings::views::VIEWS_NOTE_KEY).is_some());
+        assert_eq!(
+            rt.state.pending_scroll_key.as_deref(),
+            Some(crate::settings::views::VIEWS_NOTE_KEY)
+        );
     }
 
     #[test]
@@ -34595,7 +34603,7 @@ mod updates_loopback_tests {
             "Diagnostics note must be honest about opt-in update checks: {DIAGNOSTICS_NOTE}"
         );
 
-        // Settings -> Appearance -> Updates exposes manual/auto and stable/prerelease controls
+        // Settings -> General -> Updates exposes manual/auto and stable/prerelease controls
         // and tracks changes through ChangeTracker.
         rt.update(|s, _| {
             s.close_about_modal();

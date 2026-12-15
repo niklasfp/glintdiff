@@ -333,7 +333,7 @@ Up to 12 recently opened repositories are remembered: for the desktop app's star
 
 ## The mouse in the terminal UI
 
-`[ui] terminal_mouse` (on by default) lets `glintdiff` take the mouse: a click focuses a pane, shows a side panel tab, selects a file, a line or a row, and the wheel scrolls the pane under the pointer ([Keybindings](keybindings.md#the-mouse-in-the-terminal-ui) has the details). Turn it off under **Settings → General → Workspace** in either app, or with `terminal_mouse = false`, to leave the mouse to the terminal, so a plain drag selects text. A change saved in Settings applies at once. The terminal gets the mouse back when `glintdiff` quits, when it crashes, and while `e` has an editor open. The desktop app does not read the setting.
+`[ui] terminal_mouse` (on by default) lets `glintdiff` take the mouse: a click focuses a pane, shows a side panel tab, selects a file, a line or a row, and the wheel scrolls the pane under the pointer ([Keybindings](keybindings.md#the-mouse-in-the-terminal-ui) has the details). Turn it off under **Settings → General → Workspace → Mouse** in either app, or with `terminal_mouse = false`, to leave the mouse to the terminal, so a plain drag selects text. A change saved in Settings applies at once. The terminal gets the mouse back when `glintdiff` quits, when it crashes, and while `e` has an editor open. The desktop app does not read the setting.
 
 ## How the desktop app draws
 
