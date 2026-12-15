@@ -210,7 +210,8 @@ pub const NO_STABLE_RELEASE_APP_HINT: &str =
     "Set Release channel to Prerelease in Settings to get alphas.";
 
 /// How a reviewer at the command line gets alphas instead.
-pub const NO_STABLE_RELEASE_CLI_HINT: &str = "Run glintdiff update --channel prerelease to get alphas, or set channel = \"prerelease\" under [updates] in config.toml.";
+pub const NO_STABLE_RELEASE_CLI_HINT: &str =
+    "Run glintdiff update --channel prerelease to get alphas.";
 
 /// Outcome of a completed update check.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

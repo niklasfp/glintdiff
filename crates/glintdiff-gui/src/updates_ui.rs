@@ -701,7 +701,9 @@ impl GuiUpdater {
 
 /// Whether the in-app updater's failure is GitHub's 404 for the newest stable release's
 /// manifest, which is what the stable channel gets while every release is a prerelease. The core
-/// check says the same as an answer, not a failure; `rune-update` only has the sentence.
+/// check says the same as an answer, not a failure; `rune-update` only has the sentence, which
+/// its `feed/mod.rs` writes for any status but 200 and 304. Should its wording change, the 404
+/// shows as an error again, and the test of the in-app updater fails.
 fn no_stable_release(channel: &str, message: &str) -> bool {
     channel == UpdateChannel::Stable.key()
         && message.starts_with("manifest fetch failed with HTTP status 404")
