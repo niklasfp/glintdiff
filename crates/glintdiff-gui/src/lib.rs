@@ -6595,6 +6595,10 @@ pub const SCENES: &[SceneDef] = &[
         );
         about_scene(s, glintdiff_core::about::AboutTab::About);
     }),
+    ("about-no-stable-release", |s| {
+        s.updates.status = glintdiff_core::updates::sample::no_stable_release_status();
+        about_scene(s, glintdiff_core::about::AboutTab::About);
+    }),
     ("about-update-ready", |s| {
         s.updates.status = glintdiff_core::updates::sample::ready_to_restart_status();
         about_scene(s, glintdiff_core::about::AboutTab::About);

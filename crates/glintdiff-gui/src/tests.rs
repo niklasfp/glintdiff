@@ -34229,6 +34229,171 @@ mod updates_loopback_tests {
         rt.update(|s, _| s.quitting_updater());
     }
 
+    /// What the window shows anywhere, joined: the About card and the Settings row draw the same
+    /// status sentence.
+    fn shown_texts(rt: &Runtime<AppState>) -> String {
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_stable_channel_without_releases_is_an_answer_in_about_and_settings() {
+        // No route at all: the stable manifest answers 404, as GitHub does while every release
+        // is a prerelease. This is the check a macOS or Windows build runs.
+        let server = LoopbackServer::start(|_| Vec::new());
+        let mut req = glintdiff_core::updates::UpdateCheckRequest::for_current(
+            glintdiff_core::updates::UpdateProduct::Gui,
+            UpdateChannel::Stable,
+            false,
+            None,
+        );
+        req.trust =
+            glintdiff_core::updates::UpdateTrustPolicy::with_keys(vec![public_key_from_secret(
+                &[7; 32],
+            )]);
+        req.endpoints = glintdiff_core::updates::UpdateEndpoints {
+            web_base: server.base_url.clone(),
+            api_base: server.base_url.clone(),
+            ..Default::default()
+        };
+
+        let fx = create_fixture();
+        let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+        settle(&mut rt);
+        rt.update(|s, _| s.updates.run_core_check(req));
+        poll_until(&mut rt, |s| !s.updates.status.is_busy());
+        assert!(
+            matches!(
+                rt.state.updates.status,
+                UpdateStatus::NoStableRelease { .. }
+            ),
+            "{:?}",
+            rt.state.updates.status
+        );
+        assert_eq!(server.request_count(), 1);
+
+        rt.update(|s, _| s.open_about_modal());
+        frames(&mut rt);
+        let about = shown_texts(&rt);
+        assert!(about.contains("There is no stable release yet."), "{about}");
+        assert!(
+            about.contains("Set Release channel to Prerelease in Settings"),
+            "{about}"
+        );
+        assert!(!about.contains("Update check failed"), "{about}");
+        rt.update(|s, _| s.close_about_modal());
+        frames(&mut rt);
+
+        rt.update(|s, _| {
+            s.open_settings();
+            s.fonts_ui.catalog = crate::settings::fonts::FontCatalog::Ready(Default::default());
+            s.pending_scroll_key = Some("settings-updates-now".to_string());
+        });
+        frames(&mut rt);
+        let settings = shown_texts(&rt);
+        assert!(settings.contains("Release channel"), "{settings}");
+        assert!(
+            settings.contains("There is no stable release yet."),
+            "{settings}"
+        );
+    }
+
+    #[test]
+    fn the_in_app_updater_says_the_same_when_no_stable_release_exists() {
+        // A Linux install checks the stable channel through `rune-update`, which only has a
+        // sentence for the 404.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let server = LoopbackServer::start(|_| Vec::new());
+        let secret = generate_keypair_seed().expect("generate keypair seed");
+        let cfg = test_updater_config(public_key_from_secret(&secret), tmp.path().to_path_buf());
+        let feed: Arc<dyn Feed> =
+            Arc::new(crate::updates_ui::stable_feed(server.url("/latest.json")));
+        let transport: Arc<dyn Transport> = Arc::new(UreqTransport::new());
+        let store: Arc<dyn UpdateStore> =
+            Arc::new(FileUpdateStore::new(tmp.path().join("store.json")));
+        let platform_cfg = cfg.clone();
+        let platform_store = Arc::clone(&store);
+        let stage_dir = tmp.path().join("stage");
+        let service = UpdaterService::start(
+            &cfg,
+            Box::new(move || {
+                Some(Arc::new(LoopbackPlatform::new(
+                    platform_cfg,
+                    feed,
+                    transport,
+                    platform_store,
+                    stage_dir,
+                    Arc::new(AtomicBool::new(false)),
+                )) as Arc<dyn Platform>)
+            }),
+            Some(Arc::clone(&store)),
+            Some(Arc::new(crate::updates_ui::GlintDiffUpdateHooks)),
+            None,
+            None,
+        );
+
+        let fx = create_fixture();
+        let mut rt = quit_window_runtime(AppState::from_config(fx.config.clone(), false));
+        settle(&mut rt);
+        rt.update(|s, _| {
+            s.updates
+                .attach_service(service, InstallCapability::InPlace, None);
+            s.check_for_updates();
+        });
+        poll_until(&mut rt, |s| {
+            matches!(
+                s.updates.status,
+                UpdateStatus::NoStableRelease { .. } | UpdateStatus::Error { .. }
+            )
+        });
+        assert!(
+            matches!(
+                rt.state.updates.status,
+                UpdateStatus::NoStableRelease { .. }
+            ),
+            "{:?}",
+            rt.state.updates.status
+        );
+        rt.update(|s, _| s.quitting_updater());
+    }
+
+    #[test]
+    fn a_shipped_binary_answers_whether_it_embeds_the_release_keys() {
+        use crate::updates_ui::check_update_keys_if_asked;
+        use std::ffi::OsString;
+        let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+
+        // Anything else is left to the rest of `main`.
+        assert_eq!(check_update_keys_if_asked(args(&[]).into_iter()), None);
+        assert_eq!(
+            check_update_keys_if_asked(args(&["--repo", "."]).into_iter()),
+            None
+        );
+        // Without the keys, or with more than one word, it is a usage error.
+        assert_eq!(
+            check_update_keys_if_asked(args(&["--check-update-keys"]).into_iter()),
+            Some(2)
+        );
+        // A key no build embeds is never there.
+        let stranger = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        assert_eq!(
+            check_update_keys_if_asked(args(&["--check-update-keys", stranger]).into_iter()),
+            Some(1)
+        );
+        if let Some(keys) =
+            option_env!("GLINTDIFF_UPDATE_PUBLIC_KEYS").filter(|k| !k.trim().is_empty())
+        {
+            assert_eq!(
+                check_update_keys_if_asked(args(&["--check-update-keys", keys]).into_iter()),
+                Some(0)
+            );
+        }
+    }
+
     #[test]
     fn desktop_updater_loopback_rejects_corrupt_payload_and_rollback_sequence() {
         let tmp = tempfile::tempdir().expect("tempdir");

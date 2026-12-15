@@ -132,7 +132,23 @@ pub fn check_for_updates(req: &UpdateCheckRequest) -> Result<UpdateCheckOutcome,
         UpdateChannel::Prerelease => discover_prerelease_manifest_url(&client, &req.endpoints)?,
     };
 
-    let body = fetch_text_bounded(&client, &manifest_url, MAX_MANIFEST_BYTES, &[])?;
+    let body = match req.channel {
+        // GitHub answers 404 for the newest stable release's manifest while every release is a
+        // prerelease. That is no failure: the stable channel has nothing to offer yet.
+        UpdateChannel::Stable => {
+            match fetch_bounded(&client, &manifest_url, MAX_MANIFEST_BYTES, &[])? {
+                Some(body) => body,
+                None => {
+                    return Ok(UpdateCheckOutcome::NoStableRelease {
+                        current_version: req.current_version.clone(),
+                    });
+                }
+            }
+        }
+        UpdateChannel::Prerelease => {
+            fetch_text_bounded(&client, &manifest_url, MAX_MANIFEST_BYTES, &[])?
+        }
+    };
     let manifest = parse_manifest(&body, &manifest_url)?;
 
     // Enforce channel policy strictly: Stable never accepts prerelease manifests or versions.
@@ -332,10 +348,22 @@ fn build_client(timeout: Duration) -> Result<Client, UpdateError> {
 
 fn fetch_text_bounded(
     client: &Client,
-    initial_url: &str,
+    url: &str,
     max_bytes: usize,
     headers: &[(&str, &str)],
 ) -> Result<String, UpdateError> {
+    fetch_bounded(client, url, max_bytes, headers)?.ok_or_else(|| {
+        UpdateError::network("No signed release manifest (latest.json) is published yet.")
+    })
+}
+
+/// Fetches `initial_url` as text, following redirects; `None` when the server answers 404.
+fn fetch_bounded(
+    client: &Client,
+    initial_url: &str,
+    max_bytes: usize,
+    headers: &[(&str, &str)],
+) -> Result<Option<String>, UpdateError> {
     if !allowed_update_url(initial_url) {
         return Err(UpdateError::verification(format!(
             "refusing disallowed update URL: {initial_url}"
@@ -385,9 +413,7 @@ fn fetch_text_bounded(
         }
 
         if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(UpdateError::network(
-                "No signed release manifest (latest.json) is published yet.",
-            ));
+            return Ok(None);
         }
         if !status.is_success() {
             return Err(UpdateError::network(format!(
@@ -407,6 +433,7 @@ fn fetch_text_bounded(
             )));
         }
         return String::from_utf8(buf)
+            .map(Some)
             .map_err(|_| UpdateError::format("release manifest is not valid UTF-8"));
     }
 

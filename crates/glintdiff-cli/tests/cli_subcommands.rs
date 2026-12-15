@@ -1956,3 +1956,41 @@ fn update_sign_and_verify_manifest_subcommands_round_trip_and_reject_tampering()
         assert!(said.contains("it opens no review"), "{said}");
     }
 }
+
+/// The release workflow asks every shipped binary whether it embeds the keys it was built with.
+#[test]
+fn update_check_keys_reports_whether_the_build_embeds_the_expected_keys() {
+    let bin = env!("CARGO_BIN_EXE_glintdiff");
+    // A throwaway key no build embeds: 32 bytes of 0x01, base64.
+    let stranger = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+    let ask = |expect: &str| {
+        std::process::Command::new(bin)
+            .args(["update", "check-keys", "--expect", expect])
+            .output()
+            .unwrap()
+    };
+
+    let refused = ask(stranger);
+    assert!(!refused.status.success());
+    let said = String::from_utf8_lossy(&refused.stderr);
+    match option_env!("GLINTDIFF_UPDATE_PUBLIC_KEYS").filter(|k| !k.trim().is_empty()) {
+        // This build has keys: they pass, and the stranger is named as missing.
+        Some(keys) => {
+            assert!(said.contains(stranger), "{said}");
+            let passed = ask(keys);
+            assert!(
+                passed.status.success(),
+                "{}",
+                String::from_utf8_lossy(&passed.stderr)
+            );
+        }
+        // A build made without the variable embeds nothing, which is what the check is for.
+        None => assert!(
+            said.contains("No release signing public keys are embedded"),
+            "{said}"
+        ),
+    }
+
+    let malformed = ask("not-a-key");
+    assert!(!malformed.status.success());
+}

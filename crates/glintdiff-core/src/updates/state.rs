@@ -202,6 +202,16 @@ pub struct AvailableUpdate {
     pub upgrade_hint: String,
 }
 
+/// What an update check on the stable channel says while every release is a prerelease.
+pub const NO_STABLE_RELEASE: &str = "There is no stable release yet.";
+
+/// How a reviewer in either app gets alphas instead: the `Release channel` setting.
+pub const NO_STABLE_RELEASE_APP_HINT: &str =
+    "Set Release channel to Prerelease in Settings to get alphas.";
+
+/// How a reviewer at the command line gets alphas instead.
+pub const NO_STABLE_RELEASE_CLI_HINT: &str = "Run glintdiff update --channel prerelease to get alphas, or set channel = \"prerelease\" under [updates] in config.toml.";
+
 /// Outcome of a completed update check.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UpdateCheckOutcome {
@@ -210,6 +220,10 @@ pub enum UpdateCheckOutcome {
         latest_version: String,
     },
     Available(AvailableUpdate),
+    /// The stable channel was asked and no stable release is published yet (only prereleases).
+    NoStableRelease {
+        current_version: String,
+    },
 }
 
 /// Shared UI state of update checking and (on desktop) download/staging/restart.
@@ -224,6 +238,8 @@ pub enum UpdateStatus {
     UpToDate { current_version: String },
     /// A newer signed release is available.
     Available(AvailableUpdate),
+    /// The stable channel has no release yet; the prerelease channel may have one.
+    NoStableRelease { current_version: String },
     /// Desktop app is downloading and streaming-verifying the signed release archive.
     Downloading {
         version: String,
@@ -260,6 +276,9 @@ impl UpdateStatus {
                 current_version, ..
             } => Self::UpToDate { current_version },
             UpdateCheckOutcome::Available(update) => Self::Available(update),
+            UpdateCheckOutcome::NoStableRelease { current_version } => {
+                Self::NoStableRelease { current_version }
+            }
         }
     }
 
@@ -273,6 +292,9 @@ impl UpdateStatus {
             }
             Self::Available(update) => {
                 format!("Update available: v{}", update.version)
+            }
+            Self::NoStableRelease { .. } => {
+                format!("{NO_STABLE_RELEASE} {NO_STABLE_RELEASE_APP_HINT}")
             }
             Self::Downloading {
                 version,
@@ -304,6 +326,9 @@ impl UpdateStatus {
                 Some("Signed manifest verified against trusted release keys.".to_string())
             }
             Self::Available(update) => Some(update.upgrade_hint.clone()),
+            Self::NoStableRelease { current_version } => {
+                Some(format!("You are running v{current_version}."))
+            }
             Self::Downloading { .. } => {
                 Some("Verifying exact size and SHA-256 while downloading.".to_string())
             }
@@ -434,6 +459,13 @@ pub mod sample {
 
     pub fn available_status(product: UpdateProduct) -> UpdateStatus {
         UpdateStatus::Available(available_update(product))
+    }
+
+    /// A check of the stable channel while every release is a prerelease.
+    pub fn no_stable_release_status() -> UpdateStatus {
+        UpdateStatus::NoStableRelease {
+            current_version: "0.1.0-alpha.5".to_string(),
+        }
     }
 
     pub fn ready_to_restart_status() -> UpdateStatus {

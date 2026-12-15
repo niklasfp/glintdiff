@@ -38,7 +38,7 @@ Every tagged release publishes an Ed25519-signed canonical `latest.json` manifes
 - **Zero network traffic on startup by default:** `[updates] check = "manual"` is the default. GlintDiff makes no update network calls until you explicitly run `glintdiff update`, press `u` in About (TUI), or click **Check for updates** in About, Settings, or the command palette.
 - **Opt-in automatic checks:** set `[updates] check = "auto"` in `config.toml` (or **Settings → Appearance & UI → Updates**) to check automatically in interactive release builds. Automatic checks stay disabled in headless renders, `--mcp`, CI environments, and local debug/source builds.
 - **Linux desktop app that can update itself:** a check on the stable channel, automatic or asked for, also downloads and stages the release it finds. It is installed only when you choose **Restart to update**.
-- **Channel selection:** `[updates] channel = "stable"` (default) follows GitHub Releases' latest stable manifest directly without hitting GitHub REST API rate limits; `"prerelease"` includes `alpha` / `beta` / `rc` releases alongside newer stable releases.
+- **Channel selection:** `[updates] channel = "stable"` (default) follows GitHub Releases' latest stable manifest directly without hitting GitHub REST API rate limits; `"prerelease"` includes `alpha` / `beta` / `rc` releases alongside newer stable releases. While every release is a prerelease, a check of the stable channel says that there is no stable release yet, which is not an error; set **Release channel** to **Prerelease** in Settings (or run `glintdiff update --channel prerelease`) to get alphas.
 
 ### Per-OS support matrix
 

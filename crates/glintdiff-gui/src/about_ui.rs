@@ -348,7 +348,8 @@ fn about_tab(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         | UpdateStatus::Downloading { .. }
         | UpdateStatus::Verifying { .. }
         | UpdateStatus::Restarting { .. } => theme.accent,
-        UpdateStatus::Idle => theme.ink_secondary,
+        // An answer, not a failure: there is nothing on the stable channel yet.
+        UpdateStatus::Idle | UpdateStatus::NoStableRelease { .. } => theme.ink_secondary,
     };
 
     let mut update_card = col()
