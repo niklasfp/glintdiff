@@ -13,7 +13,7 @@ needs beyond that.
 ## Release archives
 
 Every release carries these archives, where `<tag>` is the release tag (such as
-`v0.1.0-alpha.6`), and a `SHA256SUMS.txt` to check them against. Get them from the
+`v0.1.0-alpha.7`), and a `SHA256SUMS.txt` to check them against. Get them from the
 [latest release](https://github.com/niklasfp/glintdiff/releases/latest), or build from source as the
 [README](../README.md#install-from-source) describes.
 
@@ -25,7 +25,7 @@ Every release carries these archives, where `<tag>` is the release tag (such as
 | Linux, arm64 | [from source](../README.md#install-from-source) | `glintdiff-<tag>-aarch64-unknown-linux-gnu.tar.gz` |
 | Windows, x86_64 | `glintdiff-gui-<tag>-x86_64-pc-windows-msvc.zip` | `glintdiff-<tag>-x86_64-pc-windows-msvc.zip` |
 
-- **macOS:** on Apple silicon, `curl -fsSL https://raw.githubusercontent.com/niklasfp/glintdiff/main/packaging/macos/install.sh | sh` downloads the desktop archive, checks it against `SHA256SUMS.txt`, copies `GlintDiff.app` into Applications, and clears the quarantine flag. It follows GitHub's latest release, which skips a prerelease; `GLINTDIFF_VERSION=v0.1.0-alpha.6` selects a tag. A browser download of the same zip is quarantined; [First run on macOS](#first-run-on-macos) shows how to clear that flag by hand. For the terminal UI, unpack the `.tar.gz` and move `glintdiff` to a directory on your `PATH`. The desktop app is not built for Intel Macs.
+- **macOS:** on Apple silicon, `curl -fsSL https://raw.githubusercontent.com/niklasfp/glintdiff/main/packaging/macos/install.sh | sh` downloads the desktop archive, checks it against `SHA256SUMS.txt`, copies `GlintDiff.app` into Applications, and clears the quarantine flag. It follows GitHub's latest release, which skips a prerelease; `GLINTDIFF_VERSION=v0.1.0-alpha.7` selects a tag. A browser download of the same zip is quarantined; [First run on macOS](#first-run-on-macos) shows how to clear that flag by hand. For the terminal UI, unpack the `.tar.gz` and move `glintdiff` to a directory on your `PATH`. The desktop app is not built for Intel Macs.
 - **Linux:** unpack the archive and move `glintdiff` or `glintdiff-gui` to a directory on your `PATH`, such as `~/.local/bin/`. [Linux desktop entry and icon](#linux-desktop-entry-and-icon) adds the desktop app to the application menu.
 - **Windows:** unzip the archive and run `glintdiff-gui.exe`, or put `glintdiff.exe` in a directory on your `PATH`. The executables are not code-signed, so SmartScreen shows "Windows protected your PC" the first time: choose **More info**, then **Run anyway**.
 
