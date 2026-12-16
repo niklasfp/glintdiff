@@ -4144,6 +4144,9 @@ impl AppState {
         self.settings.tracker =
             glintdiff_core::settings_changes::ChangeTracker::new(&self.app_config, &draft);
         self.settings.modified_only = false;
+        // Settings opens at General, as the terminal app's does; a caller that wants another
+        // section picks it after this.
+        self.settings.section = crate::settings::SettingsSection::General;
         self.settings.draft = draft;
         self.settings.original = self.app_config.clone();
         self.settings.original_theme_spec = self.theme_spec.clone();
@@ -6561,7 +6564,7 @@ pub const SCENES: &[SceneDef] = &[
         s.edit_comment_label(LabelRowId::Entry(0));
     }),
     ("settings-queue-views", |s| {
-        // Settings → Review Queue Views: the built-in views are kept with Security added in
+        // Settings → Review Queue: the built-in views are kept with Security added in
         // the dialog, so the list is an unsaved change, and a new view's query has a term the
         // queue cannot read, marked.
         s.app_config.review_queue = Default::default();
@@ -6576,7 +6579,7 @@ pub const SCENES: &[SceneDef] = &[
         s.pending_scroll_key = Some("settings-view-actions".to_string());
     }),
     ("settings-home-suggestions", |s| {
-        // Settings → Review Queue Views at Home's Suggested reviews: another view chosen and a
+        // Settings → Review Queue at Home's Suggested reviews: another view chosen and a
         // filter typed, both unsaved.
         s.app_config.review_queue = Default::default();
         s.open_settings();
@@ -6625,6 +6628,7 @@ pub const SCENES: &[SceneDef] = &[
         // Settings → Appearance at the Renderer row: CPU picked and not yet saved, in a run
         // started with `--renderer gpu`, which comes before the setting.
         s.open_settings();
+        s.settings.section = settings::SettingsSection::Appearance;
         s.fonts_ui.catalog = settings::fonts::FontCatalog::Ready(Default::default());
         s.renderer = Some(renderer::RendererChoice::resolve(
             None,

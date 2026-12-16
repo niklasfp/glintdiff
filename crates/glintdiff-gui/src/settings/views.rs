@@ -1,4 +1,5 @@
-//! Review Queue views section of the desktop Settings dialog.
+//! Review Queue section of the desktop Settings dialog: the queue's switch and refresh
+//! interval, Home's Suggested reviews and the views.
 //!
 //! Rows, sentences and what an action may change come from
 //! `glintdiff_core::review_queue::view_settings`, shared with the terminal UI. The views are
@@ -18,10 +19,15 @@ use glintdiff_core::settings_changes::SettingId;
 use rune::{El, Span, col, el, row, text};
 use rune_kit::{Kit, Switch, TextInput};
 
-use super::{Marks, setting_row, setting_row_stacked, settings_group, small_btn, text_edit_from};
+use super::{
+    Marks, review_queue_group, setting_row, setting_row_stacked, settings_group, small_btn,
+    text_edit_from,
+};
 use crate::AppState;
 use crate::theme::GuiTheme;
 
+/// Key of what the views are, above their list: where Edit views scrolls to.
+pub const VIEWS_NOTE_KEY: &str = "settings-views-note";
 /// Key of the text input of the draft view's name.
 pub const VIEW_NAME_INPUT_KEY: &str = "settings-view-name-input";
 /// Key of the text input of the draft view's query.
@@ -216,16 +222,21 @@ pub(crate) fn append_views_groups(
     let show_list = marks.shows(SettingId::ReviewQueueViews, query, &list_haystack(&all));
     let show_add = marks.shows_extra(query, &add_haystack());
 
-    // 0. Home's Suggested reviews: which view and filter, or none at all.
+    // 0. The queue itself: on or off, and how old its list may get.
+    if let Some(group) = review_queue_group(s, theme, kit, query, marks) {
+        body = body.child(group);
+    }
+
+    // 1. Home's Suggested reviews: which view and filter, or none at all.
     let home_rows = home_rows(s, theme, kit, query, marks);
     if !home_rows.is_empty() {
         body = body.child(settings_group(HOME_HEADING, home_rows, theme, kit));
     }
 
-    // 1. The views: one setting, marked as a whole when it changed.
+    // 2. The views: one setting, marked as a whole when it changed.
     if show_list {
         let mut note = col()
-            .key("settings-views-note")
+            .key(VIEWS_NOTE_KEY)
             .w_full()
             .px(14.0)
             .py(11.0)
@@ -313,7 +324,7 @@ pub(crate) fn append_views_groups(
         body = body.child(settings_group(HEADING, vec![note, marked], theme, kit));
     }
 
-    // 2. The view being added or edited.
+    // 3. The view being added or edited.
     if show_add {
         body = body.child(settings_group(
             &s.settings.views.draft_title(),

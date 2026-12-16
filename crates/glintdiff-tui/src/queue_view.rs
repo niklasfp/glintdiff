@@ -2017,7 +2017,7 @@ fn render_off(
     }
     let hint = match kind {
         QueueFrame::Overlay => {
-            "   Enter turns it on. The switch is also in Settings (,), under Appearance."
+            "   Enter turns it on. The switch is also in Settings (,), under Review Queue."
         }
         QueueFrame::Picker => "   Enter turns it on.",
     };

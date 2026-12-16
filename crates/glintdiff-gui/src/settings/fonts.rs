@@ -1,4 +1,4 @@
-//! Fonts subsection of Appearance & UI in the desktop Settings dialog and the font state behind it.
+//! Fonts subsection of Appearance in the desktop Settings dialog and the font state behind it.
 //!
 //! Rows, labels, hints, stepping and family suggestions come from
 //! `glintdiff_core::font_settings`, shared with the terminal UI. This module renders them and

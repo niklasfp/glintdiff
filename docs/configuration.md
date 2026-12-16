@@ -15,7 +15,14 @@ platform; the themes folder stays where the table says. Settings shows the file 
 its footer.
 
 Every key is optional, and both apps edit the same file under **Settings** (`,` in the terminal,
-`⌘,` / `Ctrl+,` in the desktop app).
+`⌘,` / `Ctrl+,` in the desktop app, and **GlintDiff → Settings…** on macOS or **File →
+Settings…** on Linux).
+
+Settings opens at **General**: the update checks and release channel, whether recent
+repositories are remembered, and whether the terminal app takes the mouse. **Appearance** holds
+how the apps look (theme, side panel, renderer, fonts, motion), and **Review Queue** holds the
+queue's switch and refresh interval, Home's Suggested reviews and the views. **Reset Section**
+resets only the settings of the section it is pressed on.
 
 - [macOS: settings saved by an earlier version](#macos-settings-saved-by-an-earlier-version)
 - [`config.toml`](#configtoml)
@@ -106,7 +113,7 @@ renderer = "auto"                   # desktop app only: how the window draws, "a
 # [ui.theme_overrides.tags]
 # praise = "#a6e3a1"
 
-# Desktop app fonts (Settings → Appearance & UI → Fonts). Omit a key, or the whole section, to keep the built-in look.
+# Desktop app fonts (Settings → Appearance → Fonts). Omit a key, or the whole section, to keep the built-in look.
 [ui.fonts.code]            # diffs, source view, line numbers
 family = ""                # empty = system monospace; otherwise a family name or list, e.g. "JetBrains Mono, Menlo"
 size = 12.0                # points, 8.0..=32.0
@@ -120,7 +127,7 @@ size = 12.5                # points, 9.0..=24.0
 line_height = 1.36         # multiplier of size, 1.0..=2.0
 letter_spacing = 0.0       # points, -1.0..=3.0
 
-# Desktop app motion (Settings → Appearance & UI → Animations & Motion in glintdiff-gui).
+# Desktop app motion (Settings → Appearance → Animations & Motion in glintdiff-gui).
 [ui.animations]
 mode = "auto"              # "auto" follows the system's reduce-motion setting, "on", "off"
 speed_scale = 1.0          # 0.0 instant, 0.5 fast, 1.0 normal, 1.5 relaxed, 2.0 slow
@@ -129,7 +136,7 @@ modal_transitions = true   # command palette, theme picker, comment composer
 smooth_scroll = true       # wheel glide and jump-to-line
 landing_highlight = true   # flash on the line a jump lands on
 
-# Signed release update checks (Settings → Appearance & UI → Updates).
+# Signed release update checks (Settings → General → Updates).
 [updates]
 check = "manual"           # "manual" (default — zero startup network traffic) or "auto"
 channel = "stable"         # "stable" (default) or "prerelease"
@@ -139,7 +146,7 @@ channel = "stable"         # "stable" (default) or "prerelease"
 
 `[ui.animations]` applies to `glintdiff-gui`, with one exception: the terminal app's activity spinner reads `mode`, and stands still while it is `"off"` (`auto` turns, since a terminal cannot tell whether the system reduces motion). The TUI shows no rows for these keys, and its **Reset Section** (`D`) on Appearance and **Reset to Defaults** (`R`) leave these keys as they are. A file that still has the old `tui_spinners` key loads as before: the key is ignored, and the next save from Settings leaves it out.
 
-Fonts apply to `glintdiff-gui` only: a terminal chooses its own font, size and ligatures, so the TUI shows and edits `[ui.fonts]` under **Settings → Appearance & UI → Fonts** but draws with your terminal emulator's font. A family that is not installed falls back to the default without an error, and out-of-range numbers are clamped. Code is always drawn without ligatures.
+Fonts apply to `glintdiff-gui` only: a terminal chooses its own font, size and ligatures, so the TUI shows and edits `[ui.fonts]` under **Settings → Appearance → Fonts** but draws with your terminal emulator's font. A family that is not installed falls back to the default without an error, and out-of-range numbers are clamped. Code is always drawn without ligatures.
 
 ## Comment labels
 
@@ -216,7 +223,7 @@ A built-in theme derives every one of them from its own accent: the four older b
 
 ## Review Queue
 
-The Review Queue lists open pull requests that involve you across repositories, filtered by saved views. It is opt-in, and a view can also filter on facts a host's search cannot express (unresolved threads, needs re-review, local review progress). The desktop app shows the first rows of one view on its start page as Suggested reviews, and the whole queue on the Review Queue page ([Features](features.md#start-page-recent-repositories-and-file-menu-desktop-app)); **Turn on** on the start page saves `enabled = true`. The terminal app shows it over a review with `Q` and on the whole screen with `glintdiff queue` ([Features](features.md#the-review-queue-terminal-app)); `Enter` on its off card turns it on. Turning it on reads `config.toml` again and changes only `enabled`; a file that cannot be read is left as it is, and the queue stays off. In both apps' Settings, **Appearance → Review Queue** has the on/off switch and the refresh interval, and **Review Queue Views** has the views ([Editing views in Settings](#editing-views-in-settings)).
+The Review Queue lists open pull requests that involve you across repositories, filtered by saved views. It is opt-in, and a view can also filter on facts a host's search cannot express (unresolved threads, needs re-review, local review progress). The desktop app shows the first rows of one view on its start page as Suggested reviews, and the whole queue on the Review Queue page ([Features](features.md#start-page-recent-repositories-and-file-menu-desktop-app)); **Turn on** on the start page saves `enabled = true`. The terminal app shows it over a review with `Q` and on the whole screen with `glintdiff queue` ([Features](features.md#the-review-queue-terminal-app)); `Enter` on its off card turns it on. Turning it on reads `config.toml` again and changes only `enabled`; a file that cannot be read is left as it is, and the queue stays off. In both apps' Settings, **Review Queue** has the on/off switch and the refresh interval first, then Home's Suggested reviews and the views ([Editing views in Settings](#editing-views-in-settings)).
 
 ```toml
 [review_queue]
@@ -236,11 +243,11 @@ query = "review-requested:@me size:<200 ci:passing"
 - `[[review_queue.views]]` are the view tabs, in the order written. A configured view replaces the built-ins; with none configured, the built-ins are *Needs review* (`review-requested:@me`), *Re-review* (`re-review:yes`), *No open threads* (`review-requested:@me threads:resolved`), *Has local drafts* (`in:queue local:drafts`), *Mine* (`author:@me`) and *Snoozed* (`is:snoozed`).
 - `home_suggestions`, `home_view` and `home_filter` are about the desktop app's Home, whose Suggested reviews are the first five rows of one view: `home_view` names it (empty, the default, or a name no view has, means the first view) and `home_filter` narrows its rows with the [query language of the views](#view-queries), in memory, without asking the host anything of its own. They are apart from the view and the filter line chosen on the Review Queue page, which leave Home alone. `home_suggestions = false` hides the suggestions; the summary at the top of Home and the page stay. A `home_view` no view is called and a `home_filter` that cannot be read are reported at start, are not used (the first view, no filter), and block nothing. A view renamed in Settings takes `home_view` with it, and removing it there empties `home_view`.
 - A view with no name, a name used twice, a query that cannot be read (including one that names nothing to fetch), and a `refresh_after_minutes` outside 1 to 1440 are reported at start, each saying to edit `[review_queue]` in `config.toml`. None of them stops a start, and they never block saving other settings: Settings lists such a view with what is wrong with it, and it stays as written until it is corrected there or in the file.
-- In both apps, **Reset Section** on Appearance and **Reset to Defaults** turn the queue off and put the refresh interval back to 5 minutes. **Reset to Defaults** and **Reset Section** on Review Queue Views also remove the configured views, so the built-in ones are shown again. In the terminal app `←` / `→` step the interval a minute at a time from 1 to 1440. In the desktop app the interval is chosen from 1, 2, 5, 10, 15, 30, 60, 120, 240, 480 and 1440 minutes; any other value in `config.toml` is kept until the slider is moved.
+- The switch and the refresh interval are the first group of **Settings → Review Queue** in both apps. **Reset Section** there and **Reset to Defaults** turn the queue off, put the refresh interval back to 5 minutes and remove the configured views, so the built-in ones are shown again; **Reset Section** on another section leaves the queue alone. In the terminal app `←` / `→` step the interval a minute at a time from 1 to 1440. In the desktop app the interval is chosen from 1, 2, 5, 10, 15, 30, 60, 120, 240, 480 and 1440 minutes; any other value in `config.toml` is kept until the slider is moved.
 
 ### Editing views in Settings
 
-**Settings → Review Queue Views** lists the views in their order, each with its query and whether it is served from the pull requests that involve you (*involvement*) or asks the host a question of its own (*custom search*). While none are configured the list is the built-in views, and the first change keeps them all as your own views, so none disappears. Under the list a form adds a view or changes the one being edited: its name (one line, not used by another view) and its query, which is read as it is typed. A query that cannot be read says why, with the term it is about marked, and cannot be added; a custom search says so next to it. A view is moved up and down, edited and removed on its row; removing the last view brings the built-in views back, and **Restore built-in views** does so at once.
+**Settings → Review Queue** lists the views in their order, each with its query and whether it is served from the pull requests that involve you (*involvement*) or asks the host a question of its own (*custom search*). While none are configured the list is the built-in views, and the first change keeps them all as your own views, so none disappears. Under the list a form adds a view or changes the one being edited: its name (one line, not used by another view) and its query, which is read as it is typed. A query that cannot be read says why, with the term it is about marked, and cannot be added; a custom search says so next to it. A view is moved up and down, edited and removed on its row; removing the last view brings the built-in views back, and **Restore built-in views** does so at once.
 
 The list is one setting, like any other in the draft: a change is marked unsaved, **Save** writes it as `[[review_queue.views]]` tables (an empty list leaves them out), **Cancel** drops it, **Revert** puts back the saved list and **Reset** (or **Reset Section**) the built-in views. In the terminal app `Enter` on a view edits it (its name, then its query), `Enter` on the two rows below the views adds one or restores the built-in views, `J` / `K` move the view under the cursor and `d` removes it.
 
@@ -311,7 +318,7 @@ Up to 12 recently opened repositories are remembered: for the desktop app's star
 | macOS, Linux | `$XDG_STATE_HOME/glintdiff/recent.json` when `XDG_STATE_HOME` is an absolute path, otherwise `~/.local/state/glintdiff/recent.json` |
 | Windows | `%LOCALAPPDATA%\glintdiff\recent.json` |
 
-`GLINTDIFF_CONFIG` does not move this file. It stores only absolute working-tree paths and last-opened timestamps (no review content, tokens, or branch names), is written atomically with owner-only permissions on Unix, and is deleted when `[ui] remember_recent_repositories` is turned off under **Settings → Appearance & UI** (the TUI also shows and saves the setting, as both apps share `config.toml`).
+`GLINTDIFF_CONFIG` does not move this file. It stores only absolute working-tree paths and last-opened timestamps (no review content, tokens, or branch names), is written atomically with owner-only permissions on Unix, and is deleted when `[ui] remember_recent_repositories` is turned off under **Settings → General → Workspace** (the TUI also shows and saves the setting, as both apps share `config.toml`).
 
 ## Worktrees trusted for Code Mode
 
@@ -326,7 +333,7 @@ Up to 12 recently opened repositories are remembered: for the desktop app's star
 
 ## The mouse in the terminal UI
 
-`[ui] terminal_mouse` (on by default) lets `glintdiff` take the mouse: a click focuses a pane, shows a side panel tab, selects a file, a line or a row, and the wheel scrolls the pane under the pointer ([Keybindings](keybindings.md#the-mouse-in-the-terminal-ui) has the details). Turn it off under **Settings → Appearance & UI → Mouse** in either app, or with `terminal_mouse = false`, to leave the mouse to the terminal, so a plain drag selects text. A change saved in Settings applies at once. The terminal gets the mouse back when `glintdiff` quits, when it crashes, and while `e` has an editor open. The desktop app does not read the setting.
+`[ui] terminal_mouse` (on by default) lets `glintdiff` take the mouse: a click focuses a pane, shows a side panel tab, selects a file, a line or a row, and the wheel scrolls the pane under the pointer ([Keybindings](keybindings.md#the-mouse-in-the-terminal-ui) has the details). Turn it off under **Settings → General → Workspace → Mouse** in either app, or with `terminal_mouse = false`, to leave the mouse to the terminal, so a plain drag selects text. A change saved in Settings applies at once. The terminal gets the mouse back when `glintdiff` quits, when it crashes, and while `e` has an editor open. The desktop app does not read the setting.
 
 ## How the desktop app draws
 
@@ -338,7 +345,7 @@ Up to 12 recently opened repositories are remembered: for the desktop app's star
 | `"gpu"` | The GPU, including a software one, as soon as it is ready. Where there is no GPU at all the window still opens, drawn by the CPU. A Mac with a Metal device draws as with `"auto"` |
 | `"cpu"` | The CPU: no GPU is started for the app's views. Useful when a graphics driver misbehaves, and in virtual machines and remote sessions without a usable GPU |
 
-Pick it under **Settings → Appearance & UI → Drawing → Renderer**. The choice is made when the window opens, so a change takes effect the next time GlintDiff starts.
+Pick it under **Settings → Appearance → Drawing → Renderer**. The choice is made when the window opens, so a change takes effect the next time GlintDiff starts.
 
 Two things come before the setting, in this order, and Settings says so under the row when one of them does:
 
