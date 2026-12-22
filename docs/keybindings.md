@@ -24,7 +24,7 @@ switcher. Where a key means something else there, that table counts.
 | `R` / `o` | Resolve / reopen the selected comment in the `Comments` tab of the side panel, while the side panel has the keyboard (elsewhere `o` in `glintdiff-gui` toggles Diff and Source view). On a thread from GitHub they resolve / reopen it on GitHub after a confirmation (`Enter` or `y` sends, `Esc` or `n` sends nothing); in `glintdiff` also on the thread card the diff cursor is on, in `glintdiff-gui` also with the `Resolve` / `Reopen` button of a thread card. On a comment published to GitHub they resolve / reopen it here and then offer the same for its thread on GitHub, behind the same confirmation; in `glintdiff` also on its card the diff cursor is on |
 | `c` on a thread from GitHub, or on a comment published to GitHub | Reply to it on GitHub (a published comment in the thread its copy is in, once a sync has read it): in the `Comments` tab while the side panel has the keyboard, in `glintdiff` also on the comment or thread card the diff cursor is on (`Reply` on the card in `glintdiff-gui`). `Enter` shows the reply in a confirmation, and only `Enter` or `y` there sends it; `Esc` puts the reply aside (it is kept for the thread) or, in the confirmation, goes back to it |
 | `z` | Fold or open a comment card in the diff: in `glintdiff` the card the diff cursor is on, in `glintdiff-gui` the cards under the cursor line (a press on a card's chevron folds one); in the `Comments` tab, the comment under the cursor. Resolved and addressed comments start folded, and so do resolved and outdated threads from GitHub |
-| `s` | Switch diff view (`Auto` ≥ 120 cols split / `Split` / `Unified`) |
+| `s` | Switch diff view (`Auto` ≥ 120 cols split / `Split` / `Unified`; in the desktop app Split or Unified, and Unified while there is no room for two sides) |
 | `w` / `W` | Toggle ignore whitespace / soft-wrap |
 | `E` / `F` | Expand `+20` context lines around the hunk under the cursor / toggle full file |
 | `L` | Load a file above the size cap anyway |
@@ -40,7 +40,7 @@ switcher. Where a key means something else there, that table counts.
 | `<` / `>` (preview of a changed image) | `glintdiff-gui`: move the Swipe divider left / right, or make the new picture less / more opaque in Onion Skin, 5% at a time. `glintdiff`: show the old / the new picture in Flip |
 | `t` | Cycle navigator view (`Triage Groups` → `Directory Tree` → `Flat`) |
 | `a` | Toggle navigator scope (`Changed` ↔ `All Files`) |
-| `u` / `f` | Filter `Unreviewed only` / `Flagged or Stale only` |
+| `u` / `f` | Filter `Unreviewed only` / `Flagged or Stale only` (**Look again** in the desktop app) |
 | `b` / `[` | Toggle the file navigator on the left |
 | `\` / `gv` | Switch between **Review View** and **Repo View**. Repo View's header shows a `[Review | Repo]` switcher that does the same on a click; in a narrow terminal it falls back to a one-word `Repo` badge rather than disappear. Review View keeps its header unchanged. Each view keeps its own side panel tab, navigator position and last file |
 | `gc` | In Repo View, cycle the navigator through `Files`, `Commits` and `Branches` |
