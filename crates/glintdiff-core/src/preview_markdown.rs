@@ -34,7 +34,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 use crate::description::{escape_markdown, escaped_brackets_as_references, image_placeholder};
 use crate::markdown::{file_options, has_scheme};
@@ -98,6 +98,85 @@ pub fn mermaid_blocks(body: &str) -> Vec<String> {
         }
     }
     blocks
+}
+
+/// The most steps the component's search for web addresses may take in one text: a sixth of a
+/// second at the slowest. Text written to be read takes a small part of that.
+const MAX_ADDRESS_SEARCH_STEPS: usize = 32 * 1024 * 1024;
+
+/// Whether the desktop app's Markdown component may look for web addresses in `markdown` by
+/// itself, in its text and its inline code. Asked once, when a text is loaded.
+///
+/// The component looks for them in the frame that first draws the text, and a text made for it
+/// can make that take minutes: it reads an address again for each bracket, semicolon or colon
+/// it leaves out at the end, and the rest of a word again for each address in it. This is the
+/// most that can come to, from the text as the component reads it: without its markup and its
+/// code blocks, in which it does not look.
+pub fn may_look_for_addresses(markdown: &str) -> bool {
+    let mut steps = 0_usize;
+    // The text of the block that is being read. Markup in it may leave no text, and what is on
+    // both sides of that is one word.
+    let mut text = String::new();
+    let mut in_code_block = false;
+    let options = file_options().difference(Options::ENABLE_FOOTNOTES);
+    for event in Parser::new_ext(markdown, options) {
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => in_code_block = true,
+            Event::End(TagEnd::CodeBlock) => in_code_block = false,
+            Event::Text(part) if !in_code_block => text.push_str(&part),
+            Event::Code(code) => {
+                steps = steps.saturating_add(address_search_steps(&code));
+                // Inline code is looked through apart from the text around it.
+                text.push(' ');
+            }
+            Event::SoftBreak | Event::HardBreak => text.push(' '),
+            Event::Start(
+                Tag::Emphasis
+                | Tag::Strong
+                | Tag::Strikethrough
+                | Tag::Link { .. }
+                | Tag::Image { .. },
+            )
+            | Event::End(
+                TagEnd::Emphasis
+                | TagEnd::Strong
+                | TagEnd::Strikethrough
+                | TagEnd::Link
+                | TagEnd::Image,
+            ) => {}
+            Event::Start(_) | Event::End(_) => {
+                steps = steps.saturating_add(address_search_steps(&text));
+                text.clear();
+            }
+            _ => {}
+        }
+        if steps > MAX_ADDRESS_SEARCH_STEPS {
+            return false;
+        }
+    }
+    true
+}
+
+/// The most steps the search takes in `text`: in each word, its length for each address in it,
+/// once and again for each character that can be left out at the end by reading all of it.
+fn address_search_steps(text: &str) -> usize {
+    text.split_whitespace()
+        .map(|word| {
+            let schemes = word.matches("://").count();
+            let addresses = schemes + word.matches("www.").count();
+            if addresses == 0 {
+                return 0;
+            }
+            let left_out = word
+                .bytes()
+                .filter(|b| matches!(b, b')' | b']' | b'}' | b';' | b':'))
+                .count()
+                - schemes;
+            addresses
+                .saturating_mul(left_out + 1)
+                .saturating_mul(word.len())
+        })
+        .fold(0, usize::saturating_add)
 }
 
 /// Prepares `body`, the Markdown of a previewed file after its front matter. `is_repo_image`
@@ -485,6 +564,111 @@ mod tests {
 
     fn markdown(body: &str) -> String {
         prepared(body).markdown
+    }
+
+    #[test]
+    fn addresses_are_not_looked_for_in_a_text_made_to_make_that_slow() {
+        const KIB: usize = 1024;
+        let fill = |unit: &str, bytes: usize| unit.repeat(bytes / unit.len());
+        let address = "https://example.com/";
+        let long_host = format!("https://{}/", "a".repeat(32 * KIB));
+        let code = |text: String| format!("Read this.\n\n- `{text}`\n");
+        for (name, text) in [
+            // In inline code: what is left out at the end, and what follows an address.
+            (
+                "brackets",
+                code(format!("{address}{}", fill(")", 32 * KIB))),
+            ),
+            ("mixed", code(format!("{address}{}", fill("}].", 64 * KIB)))),
+            (
+                "colons",
+                code(format!("{long_host}{}", fill(":", 32 * KIB))),
+            ),
+            ("tags", code(fill("https://a<", 64 * KIB))),
+            ("closed tags", code(fill("https://a<b>", 64 * KIB))),
+            // In the text: also addresses that turn out to be none, each read to the end of
+            // the word.
+            ("text", format!("{address}{}", fill(")", 32 * KIB))),
+            ("entities", format!("{address}{}", fill("&#41;", 128 * KIB))),
+            ("references", format!("{address}{}", fill(")&a;", 32 * KIB))),
+            ("escapes", format!("{address}{}", fill("\\)", 32 * KIB))),
+            ("semicolons", format!("{address}{}", fill(";", 32 * KIB))),
+            ("schemes", fill("https://", 64 * KIB)),
+            ("quoted", fill("'https://a", 64 * KIB)),
+            ("www", fill("www.a_b)", 64 * KIB)),
+            (
+                "both",
+                format!("{}{}", fill("https://", KIB), fill("a", 512 * KIB)) + &fill(")", 127),
+            ),
+            // Many words that take a little each.
+            (
+                "words",
+                (fill("https://", KIB) + &fill(")", 127) + " ").repeat(1024),
+            ),
+            // Words the reader puts together: what stands between them leaves no text.
+            (
+                "empty links",
+                format!("{address}{}", fill(")[]( )", 64 * KIB)),
+            ),
+            (
+                "empty references",
+                format!("{address}{}\n\n[a b]: /x\n", fill(")[][a b]", 64 * KIB)),
+            ),
+            (
+                "tags in text",
+                format!("{address}{}", fill(")<b c>", 64 * KIB)),
+            ),
+            ("emphasis", format!("{address}{}", fill("*)*", 64 * KIB))),
+        ] {
+            assert!(!may_look_for_addresses(&text), "{name}");
+        }
+    }
+
+    #[test]
+    fn addresses_are_looked_for_in_what_people_write() {
+        let json = format!(
+            "[{}]",
+            vec![r#"{"url":"https://example.com/1","tags":["a","b"],"ok":true}"#; 400].join(",")
+        );
+        let badge = "[![b](https://img.example.com/b.svg)](https://example.com/b)";
+        for (name, text) in [
+            ("nothing", String::new()),
+            (
+                "an address in inline code",
+                "Run `curl -fsSL https://example.com/install.sh | sh`.".into(),
+            ),
+            (
+                "a long address",
+                format!("https://example.com/play?code={}", "aB3_-%2F".repeat(4096)),
+            ),
+            (
+                "a long address in inline code",
+                format!(
+                    "`https://example.com/play?code={}`",
+                    "aB3_-%2F".repeat(4096)
+                ),
+            ),
+            ("badges without a space", badge.repeat(1000)),
+            (
+                "a line of JSON in a fence",
+                format!("```json\n{json}\n```\n"),
+            ),
+            (
+                "a long line of code",
+                format!("`{}`", "f(a[0]);".repeat(8192)),
+            ),
+            ("dashes", "\\-".repeat(8192)),
+            (
+                "a page of addresses",
+                "- https://example.com/a?b=c;d (see `https://example.com/b`):\n".repeat(16384),
+            ),
+            (
+                "addresses joined by commas",
+                vec!["https://example.com/some/page"; 200].join(","),
+            ),
+        ] {
+            assert!(may_look_for_addresses(&text), "{name}");
+        }
     }
 
     /// What `markdown` shows as images, links and HTML, read the way the preview reads it.

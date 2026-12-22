@@ -177,7 +177,7 @@ struct MermaidPreview {
 struct HtmlPreviewState {
     source_len: usize,
     markdown: String,
-    /// [`markdown_ui::may_look_for_addresses`] of `markdown`.
+    /// [`preview_markdown::may_look_for_addresses`] of `markdown`.
     look_for_addresses: bool,
     truncated_notice: Option<String>,
     is_empty: bool,
@@ -1103,7 +1103,7 @@ impl AppState {
         self.preview.html = Some(HtmlPreviewState {
             source_len,
             is_empty: parsed.is_empty(),
-            look_for_addresses: markdown_ui::may_look_for_addresses(&parsed.markdown),
+            look_for_addresses: preview_markdown::may_look_for_addresses(&parsed.markdown),
             markdown: parsed.markdown,
             truncated_notice: parsed.truncated_notice,
         });

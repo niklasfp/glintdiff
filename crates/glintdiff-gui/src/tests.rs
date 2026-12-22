@@ -9679,49 +9679,22 @@ fn an_address_in_inline_code_is_a_link_in_a_previewed_file() {
     }
 }
 
-/// Text the search for web addresses reads over and over: a word of `bytes` bytes.
+/// Text the search for web addresses reads over and over: a word of about `bytes` bytes.
 fn slow_words(bytes: usize) -> Vec<String> {
+    let long_host = format!("https://{}/", "a".repeat(bytes / 2));
     [
-        ("https://example.com/", ")"),
-        ("https://example.com/", ");"),
-        ("https://example.com/", ".]"),
-        ("", "https://a<"),
-        ("", "https://a<b>"),
-        ("", "https://"),
-        ("", "'https://a"),
-        ("", "www.a_b)"),
+        ("https://example.com/", ")", bytes),
+        ("https://example.com/", ");", bytes),
+        (&long_host, ":", bytes / 2),
+        ("", "https://a<", bytes),
+        ("", "https://a<b>", bytes),
+        ("", "https://", bytes),
+        ("", "'https://a", bytes),
+        ("", "www.a_b)", bytes),
     ]
     .into_iter()
-    .map(|(start, unit)| format!("{start}{}", unit.repeat(bytes / unit.len())))
+    .map(|(start, unit, bytes)| format!("{start}{}", unit.repeat(bytes / unit.len())))
     .collect()
-}
-
-#[test]
-fn addresses_are_not_looked_for_in_a_text_made_to_be_slow() {
-    use crate::markdown_ui::may_look_for_addresses;
-    for word in slow_words(16 * 1024) {
-        for text in [
-            word.clone(),
-            format!("`{word}`"),
-            format!("Read `https://example.com` first.\n\n- {word} after"),
-        ] {
-            assert!(!may_look_for_addresses(&text), "{}", &text[..60]);
-        }
-    }
-    // What people write, also a long address, a row of badges and a long line of code.
-    let long = format!("https://example.com/play?code={}", "aB3_-%2F".repeat(4096));
-    let badge = "[![b](https://img.example.com/b.svg)](https://example.com/b)";
-    for text in [
-        "",
-        CODE_ADDRESSES_MD,
-        PREVIEW_GUIDE_MD,
-        ISSUE_58_DESCRIPTION,
-        &long,
-        &badge.repeat(30),
-        &"f(a[0]); ".repeat(4096),
-    ] {
-        assert!(may_look_for_addresses(text), "{text:.60}");
-    }
 }
 
 #[test]
