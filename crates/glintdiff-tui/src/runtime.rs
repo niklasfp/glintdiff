@@ -2019,25 +2019,16 @@ fn execute_effects(
                 allow_large,
                 rev,
             } => {
-                let gutter = if model.view() == WorkspaceView::Repo && !model.is_read_only_browse()
-                {
-                    model
-                        .entries
-                        .iter()
-                        .find(|entry| entry.stat.path == path)
-                        .map(|entry| Box::new(entry.stat.clone()))
-                } else {
-                    None
-                };
                 let shown = model.version_to_keep(&path);
                 worker.send(WorkerReq::LoadSource {
                     seq: model.file_seq,
                     shown,
+                    changed: model.changed_row(&path).map(Box::new),
+                    gutter: model.view() == WorkspaceView::Repo,
                     path,
                     target: model.repo_target(),
                     allow_large,
                     rev,
-                    gutter,
                     diff_opts: model.diff_opts.clone(),
                 });
             }
@@ -2084,17 +2075,14 @@ fn execute_effects(
                 }
             }
             Effect::PersistFileStatus { stat, status } => {
-                let diff_ref = model
-                    .focused
-                    .as_ref()
-                    .filter(|f| f.stat.path == stat.path)
-                    .map(|f| &f.diff);
-                let snap_ref = model
-                    .focused
-                    .as_ref()
-                    .filter(|f| f.stat.path == stat.path)
-                    .and_then(|f| f.blobs.new_bytes.as_deref());
-                if let Err(e) = workspace.mark_file_status(&stat, diff_ref, snap_ref, status) {
+                // Asked for the file on screen: its row, diff and text are of one version.
+                let Some(change) = model
+                    .shown_change()
+                    .filter(|change| change.stat.path == stat.path)
+                else {
+                    continue;
+                };
+                if let Err(e) = workspace.mark_shown_file(&change, status) {
                     model.status_message = Some(format!("Save failed: {e}"));
                 } else {
                     model.reload_seq += 1;

@@ -2779,7 +2779,8 @@ impl AppState {
         self.open_repo_file(&next_path, false);
     }
 
-    /// Marks the currently focused file Reviewed (or toggles back to Unreviewed).
+    /// Marks the file in the pane Reviewed (or toggles back to Unreviewed), for the version on
+    /// screen, in the diff and in the Source view alike.
     pub fn toggle_focused_file_reviewed(&mut self) {
         if self.browsing_is_read_only() {
             return;
@@ -2788,28 +2789,34 @@ impl AppState {
             self.status_message = Some("Switching to the commit…".to_string());
             return;
         }
-        if self.focused.is_none() || !self.acts_on_focused_diff() {
+        if self.shown_path().is_none() || !self.acts_on_shown_file() {
             return;
         }
-        let Some(focused) = self.focused.clone() else {
+        let Some(path) = self.selected_path.clone() else {
             return;
         };
-        let next = if focused.file_status == DerivedStatus::Reviewed {
-            ReviewStatus::Unreviewed
-        } else {
-            ReviewStatus::Reviewed
+        let stored = match (self.shown_change(), &self.workspace) {
+            (Some(change), Some(ws)) => {
+                let next = match change.status {
+                    DerivedStatus::Reviewed => ReviewStatus::Unreviewed,
+                    _ => ReviewStatus::Reviewed,
+                };
+                ws.mark_shown_file(&change, next)
+                    .map_err(|e| format!("Save failed: {e}"))
+            }
+            (None, _) => Err(glintdiff_core::shown_file::mark_refusal(
+                &path,
+                self.source_rev.is_some(),
+                self.entries.iter().any(|entry| entry.stat.path == path),
+            )),
+            (Some(_), None) => return,
         };
-        if let Some(ws) = &self.workspace {
-            let _ = ws.mark_file_status(
-                &focused.stat,
-                Some(&focused.diff),
-                focused.blobs.new_bytes.as_deref(),
-                next,
-            );
+        if let Err(sentence) = stored {
+            self.status_message = Some(sentence);
+            return;
         }
         self.refresh_entries();
-        let path = focused.stat.path;
-        self.select_file(&path);
+        self.load_again(&path);
     }
 
     /// Marks a single hunk Reviewed (or toggles back to Unreviewed).
@@ -2900,6 +2907,14 @@ impl AppState {
     /// the first line the hunk (the first hunk, when none is given) shows. The `c` key
     /// anchors at the cursor instead ([`Self::open_composer_at_cursor`]).
     pub fn open_composer(&mut self, line: Option<u32>, hunk_index: Option<usize>) {
+        if self.main_view_mode == MainViewMode::Source {
+            // `focused` is the diff that was loaded last, which may be another file's or an
+            // older version's: the comment is on the line of the text the cursor is on.
+            let line = line.or_else(|| self.cursor_line().map(|(_, line)| line));
+            let count = self.source_lines().len() as u32;
+            let line = line.filter(|_| count > 0).map(|line| line.clamp(1, count));
+            return self.open_composer_on(line.map(|line| (DiffSide::New, line)), None);
+        }
         let h_idx = hunk_index.unwrap_or(0);
         // Without a line, the first one the hunk shows: on the old side in a deleted file.
         let anchor = line.map(|line| (DiffSide::New, line)).or_else(|| {
@@ -6171,6 +6186,7 @@ kanban\n\
     s.main_view_mode = MainViewMode::Source;
     s.selected_path = Some("docs/pipeline.md".to_string());
     s.source_view = Some(glintdiff_core::SourceFileView {
+        change: None,
         path: "docs/pipeline.md".to_string(),
         blob: glintdiff_core::git::SourceFileBlob {
             from_disk: true,
@@ -7189,6 +7205,7 @@ pub const SCENES: &[SceneDef] = &[
             s.main_view_mode = MainViewMode::Source;
             s.selected_path = Some("docs/review-state.mmd".to_string());
             s.source_view = Some(glintdiff_core::SourceFileView {
+                change: None,
                 path: "docs/review-state.mmd".to_string(),
                 blob: glintdiff_core::git::SourceFileBlob {
                     from_disk: true,
@@ -7232,6 +7249,7 @@ pub const SCENES: &[SceneDef] = &[
         s.main_view_mode = MainViewMode::Source;
         s.selected_path = Some("docs/release-report.html".to_string());
         s.source_view = Some(glintdiff_core::SourceFileView {
+            change: None,
             path: "docs/release-report.html".to_string(),
             blob: glintdiff_core::git::SourceFileBlob {
                 from_disk: true,
@@ -7274,6 +7292,7 @@ pub const SCENES: &[SceneDef] = &[
         s.main_view_mode = MainViewMode::Source;
         s.selected_path = Some("data/service-metrics.csv".to_string());
         s.source_view = Some(glintdiff_core::SourceFileView {
+            change: None,
             path: "data/service-metrics.csv".to_string(),
             blob: glintdiff_core::git::SourceFileBlob {
                 from_disk: true,
@@ -7554,6 +7573,7 @@ pub const SCENES: &[SceneDef] = &[
         s.set_external(sample.external);
         s.source_rev = None;
         s.source_view = Some(glintdiff_core::SourceFileView {
+            change: None,
             path: path.clone(),
             blob: glintdiff_core::git::SourceFileBlob {
                 from_disk: true,
@@ -7613,7 +7633,7 @@ pub const SCENES: &[SceneDef] = &[
         s.show_inspector_tab(InspectorTab::Assistant);
         if let Some(path) = s.shown_path().map(str::to_string) {
             let by = glintdiff_core::shown_file::ChangedBy::Agent(s.code_agent_name());
-            s.reading.compared(&path, true, by);
+            s.reading.note_change(&path, by);
         }
         s.dirty_banner = true;
         s.status_message = None;

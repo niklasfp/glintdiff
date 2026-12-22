@@ -406,6 +406,62 @@ fn a_loaded_file_has_the_stats_of_its_row() {
     }
 }
 
+/// And so has the Source view: a file marked there is reviewed in the list, whatever its row is
+/// and however much of the file was loaded.
+#[test]
+fn a_mark_from_the_source_view_is_of_the_row_of_the_list() {
+    for (target, allow_large) in [
+        (DiffTarget::BranchAndWorkingTree, false),
+        (DiffTarget::BranchAndWorkingTree, true),
+        (DiffTarget::UncommittedOnly, false),
+        (DiffTarget::CommittedOnly, false),
+        (DiffTarget::CommittedOnly, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        build_repo(repo);
+        let ws = ReviewWorkspace::open(repo, Some("main"), target.clone()).unwrap();
+        let (entries, _) = ws.load_file_entries().unwrap();
+        let mut marked = Vec::new();
+        for ReviewedFileEntry { stat, .. } in entries {
+            let what = format!("{} {target:?} {allow_large}", stat.path);
+            let Ok(mut source) = ws.load_source_file(&stat.path, allow_large) else {
+                // A submodule has no text.
+                assert!(stat.is_submodule(), "{what}");
+                continue;
+            };
+            let diff_opts = DiffOptions::default();
+            ws.compare_source(&mut source, &stat, &diff_opts, allow_large)
+                .unwrap();
+            let change = source.change().unwrap_or_else(|| panic!("{what}"));
+            assert_eq!(
+                render(std::slice::from_ref(change.stat)),
+                render(std::slice::from_ref(&stat)),
+                "{what}"
+            );
+            let view = ws
+                .load_focused_file(&stat, &diff_opts, allow_large)
+                .unwrap();
+            let hunks = |diff: &glintdiff_core::diff::FileDiff| -> Vec<String> {
+                diff.hunks.iter().map(|h| h.hunk_hash.clone()).collect()
+            };
+            assert_eq!(hunks(change.diff), hunks(&view.diff), "{what}");
+            assert_eq!(change.content, view.blobs.new_bytes.as_deref(), "{what}");
+            ws.mark_shown_file(&change, ReviewStatus::Reviewed).unwrap();
+            marked.push(stat.path);
+        }
+        assert!(marked.len() > 5, "{target:?}: {marked:?}");
+        let (entries, _) = ws.load_file_entries().unwrap();
+        for path in marked {
+            assert_eq!(
+                entry(&entries, &path).status,
+                DerivedStatus::Reviewed,
+                "{path} {target:?} {allow_large}"
+            );
+        }
+    }
+}
+
 #[test]
 fn hunk_hashes_are_the_recorded_ones() {
     let dir = tempfile::tempdir().unwrap();

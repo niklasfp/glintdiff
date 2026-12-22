@@ -17,8 +17,10 @@ use std::sync::Arc;
 
 use crate::assistant::chat::AssistantChat;
 use crate::assistant::code_mode::UNNAMED_AGENT;
+use crate::diff::FileDiff;
 use crate::git::{DiffTarget, FileBlobs, FileChangeStat, SourceFileBlob};
 use crate::link_preview::card_line;
+use crate::store::DerivedStatus;
 use crate::{FocusedFileView, SourceFileView};
 
 /// The version of a file a pane shows. Cheap to make and to send: the content is shared with
@@ -81,6 +83,36 @@ impl ShownFile {
     }
 }
 
+/// The change of a file as a pane shows it, in the diff or as source: what a mark made there is
+/// stored for, all of one version ([`ReviewWorkspace::mark_shown_file`](crate::ReviewWorkspace)).
+#[derive(Clone, Copy, Debug)]
+pub struct ShownChange<'a> {
+    pub stat: &'a FileChangeStat,
+    pub diff: &'a FileDiff,
+    /// The file's content, kept for "Since Last Review"; `None` when it is deleted or was too
+    /// large to read.
+    pub content: Option<&'a [u8]>,
+    /// The review state of this version, which need not be the one of the file by now.
+    pub status: DerivedStatus,
+}
+
+/// What a frontend says when the file at `path` is on screen without a change to mark:
+/// `other_commit` when its text is the version of another commit, `changed` when the review
+/// changes the file.
+pub fn mark_refusal(path: &str, other_commit: bool, changed: bool) -> String {
+    let file = file_name(path);
+    if other_commit {
+        format!(
+            "This is another commit's version of {file}: only the version in this review can be \
+             marked."
+        )
+    } else if changed {
+        format!("The changes of {file} could not be read. Press r to reload.")
+    } else {
+        "This file has no diff in this review.".to_string()
+    }
+}
+
 /// Who a change of the file on screen can be laid on. The reviewer, a build or another program
 /// can write to the working tree while an agent works there, so a change that was noticed
 /// during its answer is not yet its doing.
@@ -90,19 +122,9 @@ pub enum ChangedBy {
     Unknown,
     /// This agent was at work, and nothing says it was the one.
     WhileAtWork(&'static str),
-    /// This agent finished an edit of the file ([`AssistantChat::wrote_file`]).
+    /// This agent finished an edit of the file after the text on screen was read
+    /// ([`AssistantChat::wrote_file`]).
     Agent(&'static str),
-}
-
-impl ChangedBy {
-    /// For the file at `path`: `agent` is the one at work, `chat` its conversation.
-    pub fn of(agent: Option<&'static str>, chat: &AssistantChat, path: &str) -> Self {
-        match agent {
-            None => Self::Unknown,
-            Some(agent) if chat.wrote_file(path) => Self::Agent(agent),
-            Some(agent) => Self::WhileAtWork(agent),
-        }
-    }
 }
 
 /// A file whose content is another one than the text on screen.
@@ -120,6 +142,9 @@ pub struct Reading {
     /// That load, by its sequence number: until it or a later one arrives, nothing is kept.
     fresh_from: Option<u64>,
     behind: Option<Behind>,
+    /// How many of the agent's calls had ended when the text on screen was last known to be
+    /// the file's ([`AssistantChat::finished_calls`]): what they wrote is in it.
+    calls_read: usize,
 }
 
 impl Reading {
@@ -152,22 +177,52 @@ impl Reading {
         shown.filter(|shown| !rereads && shown.path() == path)
     }
 
-    /// The load `seq`, of `path`, arrived; `behind` as the worker said.
-    pub fn loaded(&mut self, seq: u64, path: &str, behind: bool, by: ChangedBy) {
+    /// The load `seq`, of `path`, arrived; `behind` as the worker said. `agent` is the one at
+    /// work and `chat` its conversation.
+    pub fn loaded(
+        &mut self,
+        seq: u64,
+        path: &str,
+        behind: bool,
+        agent: Option<&'static str>,
+        chat: &AssistantChat,
+    ) {
         if self.fresh_from.is_some_and(|fresh| seq >= fresh) {
             self.fresh_from = None;
         }
-        self.compared(path, behind, by);
+        self.compared(path, behind, agent, chat);
     }
 
-    /// The text of `path` on screen was compared with the file. A file that was behind already
-    /// stays as it was noticed first, so an agent that starts to work later was not at work
-    /// when it changed; only an edit of the agent's own names it after all.
-    pub fn compared(&mut self, path: &str, changed: bool, by: ChangedBy) {
-        let known = self.behind.as_ref().is_some_and(|b| b.path == path);
+    /// The text of `path` on screen was compared with the file, while `agent` was at work;
+    /// `chat` is its conversation. Only a call that ended after the text was read can have
+    /// changed the file under it: what an earlier one wrote is on screen, and the change is
+    /// somebody else's.
+    pub fn compared(
+        &mut self,
+        path: &str,
+        changed: bool,
+        agent: Option<&'static str>,
+        chat: &AssistantChat,
+    ) {
         if !changed {
             self.behind = None;
-        } else if !known || matches!(by, ChangedBy::Agent(_)) {
+            self.calls_read = chat.finished_calls();
+            return;
+        }
+        let by = match agent {
+            None => ChangedBy::Unknown,
+            Some(agent) if chat.wrote_file(path, self.calls_read) => ChangedBy::Agent(agent),
+            Some(agent) => ChangedBy::WhileAtWork(agent),
+        };
+        self.note_change(path, by);
+    }
+
+    /// The file at `path` is another one than its text on screen. A file that was behind
+    /// already stays as it was noticed first, so an agent that starts to work later was not at
+    /// work when it changed; only an edit of the agent's own names it after all.
+    pub fn note_change(&mut self, path: &str, by: ChangedBy) {
+        let known = self.behind.as_ref().is_some_and(|b| b.path == path);
+        if !known || matches!(by, ChangedBy::Agent(_)) {
             self.behind = Some(Behind {
                 path: path.to_string(),
                 by,
@@ -226,6 +281,7 @@ mod tests {
 
     #[test]
     fn the_shown_version_goes_with_a_load_of_its_own_file_until_a_reread() {
+        let chat = AssistantChat::default();
         let mut reading = Reading::default();
         let shown = || Some(source("src/a.rs", "one\n"));
         assert!(reading.hold("src/a.rs", shown()).is_some());
@@ -236,13 +292,13 @@ mod tests {
         // the reread up.
         reading.ask_to_reread();
         assert!(reading.hold("src/a.rs", shown()).is_none());
-        reading.loaded(4, "src/a.rs", true, ChangedBy::Unknown);
+        reading.loaded(4, "src/a.rs", true, None, &chat);
         assert!(reading.list_arrived(5));
         assert!(reading.hold("src/a.rs", shown()).is_none());
-        reading.loaded(4, "src/a.rs", true, ChangedBy::Unknown);
+        reading.loaded(4, "src/a.rs", true, None, &chat);
         assert!(reading.hold("src/a.rs", shown()).is_none());
         // Once it, or a later load, has arrived, what is shown is kept again.
-        reading.loaded(6, "src/a.rs", false, ChangedBy::Unknown);
+        reading.loaded(6, "src/a.rs", false, None, &chat);
         assert!(reading.hold("src/a.rs", shown()).is_some());
         assert!(!reading.list_arrived(7));
 
@@ -255,21 +311,22 @@ mod tests {
 
     #[test]
     fn the_notice_names_the_file_an_agent_changed_and_nothing_else() {
+        let chat = AssistantChat::default();
         let mut reading = Reading::default();
         assert_eq!(reading.notice("src/client.rs"), None);
-        reading.compared("src/client.rs", true, OPENCODE);
+        reading.note_change("src/client.rs", OPENCODE);
         assert_eq!(
             reading.notice("src/client.rs").as_deref(),
             Some("opencode changed client.rs. You are still reading the text from before.")
         );
         assert_eq!(reading.notice("src/other.rs"), None);
         // Loaded again without a reread, still behind: said as before.
-        reading.loaded(1, "src/client.rs", true, ChangedBy::Unknown);
+        reading.loaded(1, "src/client.rs", true, None, &chat);
         assert!(reading.notice("src/client.rs").is_some());
         // Reread.
         reading.ask_to_reread();
         reading.list_arrived(2);
-        reading.loaded(2, "src/client.rs", false, OPENCODE);
+        reading.loaded(2, "src/client.rs", false, None, &chat);
         assert_eq!(reading.notice("src/client.rs"), None);
         assert!(!reading.is_behind("src/client.rs"));
     }
@@ -277,7 +334,7 @@ mod tests {
     #[test]
     fn a_change_is_laid_on_the_agent_only_when_it_wrote_the_file() {
         let mut reading = Reading::default();
-        reading.compared("a.rs", true, ChangedBy::WhileAtWork("opencode"));
+        reading.note_change("a.rs", ChangedBy::WhileAtWork("opencode"));
         assert_eq!(
             reading.notice("a.rs").as_deref(),
             Some(
@@ -286,14 +343,14 @@ mod tests {
             )
         );
         // The file was seen to change before the agent said that its edit was done.
-        reading.compared("a.rs", true, OPENCODE);
+        reading.note_change("a.rs", OPENCODE);
         assert!(
             reading
                 .notice("a.rs")
                 .unwrap()
                 .starts_with("opencode changed a.rs.")
         );
-        reading.compared("a.rs", true, ChangedBy::WhileAtWork("opencode"));
+        reading.note_change("a.rs", ChangedBy::WhileAtWork("opencode"));
         assert!(
             reading
                 .notice("a.rs")
@@ -301,7 +358,7 @@ mod tests {
                 .starts_with("opencode changed a.rs.")
         );
 
-        reading.compared("b.rs", true, ChangedBy::WhileAtWork(UNNAMED_AGENT));
+        reading.note_change("b.rs", ChangedBy::WhileAtWork(UNNAMED_AGENT));
         assert!(
             reading
                 .notice("b.rs")
@@ -313,15 +370,15 @@ mod tests {
     #[test]
     fn a_file_that_was_behind_before_the_agent_started_did_not_change_while_it_worked() {
         let mut reading = Reading::default();
-        reading.compared("a.rs", true, ChangedBy::Unknown);
-        reading.compared("a.rs", true, ChangedBy::WhileAtWork("Codex"));
+        reading.note_change("a.rs", ChangedBy::Unknown);
+        reading.note_change("a.rs", ChangedBy::WhileAtWork("Codex"));
         assert!(reading.is_behind("a.rs"));
         assert_eq!(reading.notice("a.rs"), None);
         // Its own edit of the file is its doing all the same, and another file is another
         // matter.
-        reading.compared("a.rs", true, ChangedBy::Agent("Codex"));
+        reading.note_change("a.rs", ChangedBy::Agent("Codex"));
         assert!(reading.notice("a.rs").is_some());
-        reading.compared("b.rs", true, ChangedBy::WhileAtWork("Codex"));
+        reading.note_change("b.rs", ChangedBy::WhileAtWork("Codex"));
         assert!(reading.notice("b.rs").is_some());
     }
 

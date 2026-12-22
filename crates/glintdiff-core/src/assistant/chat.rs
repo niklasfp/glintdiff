@@ -87,6 +87,10 @@ pub struct AssistantChat {
     pub thinking: bool,
     /// Draft comments waiting for the reviewer to accept or dismiss.
     pub proposals: Vec<CommentProposal>,
+    /// The ids of the calls that ended without an error, in the order they ended. (An entry
+    /// stands where its call started.) Kept when the transcript is emptied: a position in it
+    /// ([`Self::finished_calls`]) stays what it was.
+    finished: Vec<String>,
 }
 
 impl AssistantChat {
@@ -177,6 +181,9 @@ impl AssistantChat {
                 });
             }
             AssistantEvent::ToolCallFinished { id, is_error } => {
+                if !*is_error {
+                    self.finished.push(id.clone());
+                }
                 for entry in self.entries.iter_mut().rev() {
                     if let ChatEntry::Tool {
                         id: entry_id,
@@ -256,23 +263,26 @@ impl AssistantChat {
         })
     }
 
-    /// Code Mode: whether the agent finished a call since the reviewer's last question that they
-    /// had allowed to change the file at `path`: an edit, deletion or move that named it. A
+    /// How many calls have ended without an error so far: the point in time
+    /// [`Self::wrote_file`] looks from.
+    pub fn finished_calls(&self) -> usize {
+        self.finished.len()
+    }
+
+    /// Code Mode: whether the agent finished a call since the reviewer's last question, and
+    /// after the first `since` calls ([`Self::finished_calls`]), that they had allowed to
+    /// change the file at `path`: an edit, deletion or move that named it. A
     /// command names no file, and an edit that ran without a request (edits are allowed until
     /// the reviewer leaves the worktree) is not in the transcript with its path, so neither
     /// counts: this says yes only to what is known.
-    pub fn wrote_file(&self, path: &str) -> bool {
+    pub fn wrote_file(&self, path: &str, since: usize) -> bool {
+        let finished = self.finished.get(since..).unwrap_or_default();
         let start = self
             .entries
             .iter()
             .rposition(|entry| matches!(entry, ChatEntry::User { .. }))
             .unwrap_or(0);
         let turn = &self.entries[start..];
-        let finished = |call: &str| {
-            turn.iter().any(|entry| {
-                matches!(entry, ChatEntry::Tool { id, status: ToolStatus::Done, .. } if id == call)
-            })
-        };
         turn.iter().any(|entry| match entry {
             ChatEntry::Permission {
                 prompt,
@@ -287,7 +297,7 @@ impl AssistantChat {
                         .targets
                         .iter()
                         .any(|target| Path::new(target) == Path::new(path))
-                    && finished(&prompt.tool_call_id)
+                    && finished.contains(&prompt.tool_call_id)
             }
             _ => false,
         })
@@ -796,7 +806,7 @@ mod tests {
                 targets: vec!["src/a.rs".into()],
                 session_eligible: true,
             }));
-            assert!(!chat.wrote_file("src/a.rs"));
+            assert!(!chat.wrote_file("src/a.rs", 0));
             chat.resolve_permission(1, decision);
             if let Some(is_error) = ended {
                 chat.apply(&AssistantEvent::ToolCallFinished {
@@ -820,19 +830,54 @@ mod tests {
         ] {
             let chat = after(kind, decision, ended);
             assert_eq!(
-                chat.wrote_file("src/a.rs"),
+                chat.wrote_file("src/a.rs", 0),
                 wrote,
                 "{kind:?} {decision:?} {ended:?}"
             );
-            assert!(!chat.wrote_file("a.rs"));
+            assert!(!chat.wrote_file("a.rs", 0));
         }
 
         // An edit of an earlier turn says nothing about a change during this one.
         let mut chat = after(K::Edit, D::AllowOnce, Some(false));
         chat.finish(None);
-        assert!(chat.wrote_file("src/a.rs"));
+        assert!(chat.wrote_file("src/a.rs", 0));
         chat.begin_turn("And now?");
-        assert!(!chat.wrote_file("src/a.rs"));
+        assert!(!chat.wrote_file("src/a.rs", 0));
+    }
+
+    #[test]
+    fn a_call_counts_from_when_it_ended_and_not_from_when_it_started() {
+        let mut chat = AssistantChat::default();
+        chat.begin_turn("Fix it");
+        // The edit starts first and ends last.
+        for (id, name) in [("c1", "edit"), ("c2", "read")] {
+            chat.apply(&started(id, name));
+        }
+        chat.apply(&AssistantEvent::PermissionRequested(PermissionPrompt {
+            id: 1,
+            tool_call_id: "c1".into(),
+            kind: PermissionKind::Edit,
+            title: "edit".into(),
+            targets: vec!["src/a.rs".into()],
+            session_eligible: true,
+        }));
+        chat.resolve_permission(1, PermissionDecision::AllowOnce);
+        let end = |chat: &mut AssistantChat, id: &str| {
+            chat.apply(&AssistantEvent::ToolCallFinished {
+                id: id.into(),
+                is_error: false,
+            });
+        };
+        end(&mut chat, "c2");
+        let read = chat.finished_calls();
+        assert!(!chat.wrote_file("src/a.rs", read));
+        end(&mut chat, "c1");
+        assert!(chat.wrote_file("src/a.rs", read));
+        assert!(!chat.wrote_file("src/a.rs", chat.finished_calls()));
+        // An emptied transcript does not make a later call an earlier one.
+        let read = chat.finished_calls();
+        chat.clear();
+        assert_eq!(chat.finished_calls(), read);
     }
 
     #[test]

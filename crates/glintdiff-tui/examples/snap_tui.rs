@@ -818,7 +818,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             use glintdiff_core::assistant::code_mode::{
                 CodeAgent, PermissionDecision, PermissionKind, PermissionPrompt,
             };
-            use glintdiff_core::shown_file::ChangedBy;
             use glintdiff_core::workspace_view::InspectorTab;
             model.config.assistant.backend = glintdiff_core::config::AssistantBackend::Acp;
             model.config.assistant.acp.command = "opencode acp".to_string();
@@ -862,8 +861,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ] {
                     let _ = update(&mut model, Msg::CodeEvent(event));
                 }
-                let by = ChangedBy::of(Some("opencode"), &model.code_assistant, &path);
-                model.reading.compared(&path, true, by);
+                model
+                    .reading
+                    .compared(&path, true, Some("opencode"), &model.code_assistant);
                 model.dirty_banner = true;
             }
             model.status_message = None;
@@ -1139,6 +1139,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             model.set_external(sample.external);
             model.apply_loaded_source(
                 glintdiff_core::SourceFileView {
+                    change: None,
                     path: path.clone(),
                     blob: glintdiff_core::git::SourceFileBlob {
                         from_disk: true,
@@ -1679,6 +1680,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             model.apply_loaded_source(
                 glintdiff_core::SourceFileView {
+                    change: None,
                     path: "docs/release-report.html".to_string(),
                     blob: glintdiff_core::git::SourceFileBlob {
                         from_disk: true,
@@ -1714,6 +1716,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             model.apply_loaded_source(
                 glintdiff_core::SourceFileView {
+                    change: None,
                     path: "data/service-metrics.csv".to_string(),
                     blob: glintdiff_core::git::SourceFileBlob {
                         from_disk: true,

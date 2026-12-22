@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use glintdiff_core::comment_location::{self, Anchor};
 use glintdiff_core::git::{DiffTarget, FileChangeStat};
 use glintdiff_core::nav::{DefinitionMatch, PeekSnippet};
-use glintdiff_core::shown_file::{ChangedBy, ShownFile};
+use glintdiff_core::shown_file::{ShownChange, ShownFile, mark_refusal};
 use glintdiff_core::stats_fill::{
     FIRST_STATS_BATCH, StatsProgress, keep_known_stats, later_batch_size,
 };
@@ -29,6 +29,7 @@ use glintdiff_core::worker::{self, WorkerFrontend, WorkerNotify, WorkerRecvError
 use glintdiff_core::workspace_view::WorkspaceView;
 use rune::Tx;
 
+use crate::focus_ui::HUNKS_IN_DIFF_VIEW;
 use crate::syntax::highlight_document;
 use crate::{
     AppState, DefinitionPickerState, InspectorTab, MainViewMode, first_changed_line_cursor,
@@ -504,18 +505,50 @@ impl AppState {
         false
     }
 
-    /// [`Self::acts_on_shown_file`] for an action on the diff in `focused`, which the Source
-    /// view of a file that is not in the change set does not show.
+    /// The change of the file in the main pane, of the version on screen: what a mark of it is
+    /// stored for. `None` when what is shown is no change of the review.
+    pub(crate) fn shown_change(&self) -> Option<ShownChange<'_>> {
+        match self.main_view_mode {
+            MainViewMode::Diff => self.focused.as_ref().map(|focused| focused.change()),
+            MainViewMode::Source => self.source_view.as_ref()?.change(),
+        }
+    }
+
+    /// [`Self::acts_on_shown_file`] for an action on a hunk of the diff in `focused`, which the
+    /// Source view does not show, also not of the same file.
     pub(crate) fn acts_on_focused_diff(&mut self) -> bool {
         if !self.acts_on_shown_file() {
             return false;
         }
         let focused = self.focused.as_ref().map(|f| f.stat.path.as_str());
-        if focused == self.selected_path.as_deref() {
+        if self.main_view_mode == MainViewMode::Diff && focused == self.selected_path.as_deref() {
             return true;
         }
-        self.status_message = Some("This file has no diff in this review.".to_string());
+        let changed = |path: &String| self.entries.iter().any(|entry| entry.stat.path == *path);
+        self.status_message = Some(match &self.selected_path {
+            Some(path) if !changed(path) => mark_refusal(path, false, false),
+            _ => HUNKS_IN_DIFF_VIEW.to_string(),
+        });
         false
+    }
+
+    /// Loads the file at `path` again in the view the pane is in, after something about it was
+    /// stored: its text stays the version on screen.
+    pub(crate) fn load_again(&mut self, path: &str) {
+        match self.main_view_mode {
+            MainViewMode::Diff => self.select_file(path),
+            MainViewMode::Source => {
+                let preview_kept = self.preview_kept(path, MainViewMode::Source);
+                self.request_load(PendingLoad {
+                    path: path.to_string(),
+                    view: MainViewMode::Source,
+                    seq: None,
+                    preview_kept,
+                    cursor_carries: true,
+                    rev: None,
+                });
+            }
+        }
     }
 
     pub(crate) fn send_worker(&mut self, req: WorkerReq) {
@@ -802,8 +835,9 @@ impl AppState {
 
     /// Takes note of what a load of the file at `path` said about its version.
     fn file_version_loaded(&mut self, seq: u64, path: &str, behind: bool) {
-        let by = ChangedBy::of(self.agent_at_work(), &self.code_assistant, path);
-        self.reading.loaded(seq, path, behind, by);
+        let agent = self.agent_at_work();
+        self.reading
+            .loaded(seq, path, behind, agent, &self.code_assistant);
         self.dirty_banner |= behind;
     }
 
@@ -886,15 +920,15 @@ impl AppState {
                 target: self.repo_target(),
                 allow_large,
                 rev: load.rev.clone(),
-                gutter: (self.view() == WorkspaceView::Repo
-                    && !glintdiff_core::refs::is_read_only_browse(self.browse_ref()))
-                .then(|| {
-                    self.entries
-                        .iter()
-                        .find(|entry| entry.stat.path == load.path)
-                        .map(|entry| Box::new(entry.stat.clone()))
-                })
-                .flatten(),
+                changed: (!glintdiff_core::refs::is_read_only_browse(self.browse_ref()))
+                    .then(|| {
+                        self.entries
+                            .iter()
+                            .find(|entry| entry.stat.path == load.path)
+                            .map(|entry| Box::new(entry.stat.clone()))
+                    })
+                    .flatten(),
+                gutter: self.view() == WorkspaceView::Repo,
                 diff_opts: self.diff_opts.clone(),
             },
         };
@@ -1885,8 +1919,8 @@ impl AppState {
             } => {
                 // A file asked for since then says itself which version it is.
                 if seq == self.background.file_seq && self.shown_path() == Some(path.as_str()) {
-                    let by = ChangedBy::of(agent, &self.code_assistant, &path);
-                    self.reading.compared(&path, changed, by);
+                    self.reading
+                        .compared(&path, changed, agent, &self.code_assistant);
                     self.dirty_banner |= changed;
                 }
             }

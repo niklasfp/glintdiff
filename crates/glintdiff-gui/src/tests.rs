@@ -30844,6 +30844,157 @@ fn a_file_opened_after_it_changed_and_loaded_again_is_reviewed_as_it_was_read() 
 }
 
 #[test]
+fn a_file_opened_as_source_after_it_changed_is_reviewed_as_it_was_read() {
+    use glintdiff_core::store::DerivedStatus;
+    use glintdiff_core::workspace_view::WorkspaceView;
+
+    const PRICING: &str = "src/pricing.rs";
+    for diff_was_loaded in [true, false] {
+        let what = format!("its diff was loaded: {diff_was_loaded}");
+        let fx = create_fixture();
+        let home = tempfile::tempdir().unwrap();
+        let file = fx.config.repo_path.join(PRICING);
+        let before = std::fs::read(&file).unwrap();
+        let mut rt = polled_window(code_mode_state(&fx, home.path()));
+        let other = rt
+            .state
+            .entries
+            .iter()
+            .filter(|entry| entry.stat.kind != glintdiff_core::git::FileChangeKind::Deleted)
+            .map(|entry| entry.stat.path.clone())
+            .find(|path| path != PRICING)
+            .unwrap();
+        let listed = |rt: &Runtime<AppState>| {
+            let entry = |e: &&glintdiff_core::ReviewedFileEntry| e.stat.path == PRICING;
+            rt.state.entries.iter().find(entry).unwrap().status
+        };
+        rt.update(|s, _| s.select_file(if diff_was_loaded { PRICING } else { &other }));
+        frames(&mut rt);
+        rt.update(|s, _| s.switch_workspace_view(WorkspaceView::Repo, None));
+        frames(&mut rt);
+        rt.update(|s, _| s.open_repo_file(&other, false));
+        frames(&mut rt);
+        std::fs::write(&file, "// new\n").unwrap();
+        rt.update(|s, _| {
+            s.dirty_banner = true;
+            s.open_repo_file(PRICING, false);
+        });
+        frames(&mut rt);
+        assert_eq!(rt.state.source_view.as_ref().unwrap().blob.text, "// new\n");
+
+        window_key(&mut rt, Key::Text("v".into()), plain());
+        frames(&mut rt);
+        assert_eq!(listed(&rt), DerivedStatus::Reviewed, "{what}");
+        // The file stays in the view it was marked in.
+        assert_eq!(rt.state.main_view_mode, MainViewMode::Source, "{what}");
+        let status = |rt: &Runtime<AppState>| rt.state.shown_change().unwrap().status;
+        assert_eq!(status(&rt), DerivedStatus::Reviewed, "{what}");
+        // The version of before the change was not the one that was marked.
+        for (content, expected) in [
+            (&b"// new\n"[..], DerivedStatus::Reviewed),
+            (&before[..], DerivedStatus::Stale),
+        ] {
+            std::fs::write(&file, content).unwrap();
+            window_key(&mut rt, Key::Text("r".into()), plain());
+            frames(&mut rt);
+            assert_eq!(listed(&rt), expected, "{what}");
+        }
+        // The file changes under the reader: `v` marks the text on screen, and pressed again
+        // takes that mark back.
+        std::fs::write(&file, "// newer\n").unwrap();
+        for expected in [DerivedStatus::Reviewed, DerivedStatus::Unreviewed] {
+            window_key(&mut rt, Key::Text("v".into()), plain());
+            frames(&mut rt);
+            assert_eq!(status(&rt), expected, "{what}");
+            assert_ne!(listed(&rt), DerivedStatus::Reviewed, "{what}");
+            let text = &rt.state.source_view.as_ref().unwrap().blob.text;
+            assert_eq!(text.as_bytes(), before, "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_mark_on_another_commits_version_of_a_file_is_refused() {
+    use glintdiff_core::workspace_view::WorkspaceView;
+
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut rt = polled_window(code_mode_state(&fx, home.path()));
+    rt.update(|s, _| {
+        s.select_file("src/pricing.rs");
+        s.switch_workspace_view(WorkspaceView::Repo, None);
+        s.open_repo_file("src/pricing.rs", false);
+        // The version of a parent commit, which the blame leads to.
+        s.open_repo_file_at_rev("src/pricing.rs", "main", 1);
+    });
+    frames(&mut rt);
+    window_key(&mut rt, Key::Text("v".into()), plain());
+    frames(&mut rt);
+    assert_eq!(rt.state.summary.reviewed_files, 0);
+    assert_eq!(
+        rt.state.status_message.as_deref().unwrap(),
+        "This is another commit's version of pricing.rs: only the version in this review can be \
+         marked."
+    );
+}
+
+#[test]
+fn a_comment_from_the_palette_in_the_source_view_is_on_its_text() {
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut s = code_mode_state(&fx, home.path());
+    let other = s
+        .entries
+        .iter()
+        .map(|entry| entry.stat.path.clone())
+        .find(|path| path != "src/pricing.rs")
+        .unwrap();
+    // The diff loaded last is another file's.
+    s.select_file(&other);
+    s.open_repo_file("src/pricing.rs", true);
+    assert_eq!(s.main_view_mode, MainViewMode::Source);
+    s.active_diff_cursor = Some((DiffSide::New, 2, None));
+    s.execute_palette_action(crate::PaletteAction::OpenCommentComposer);
+    assert!(s.composer_open);
+    assert_eq!(s.composer_line, Some(2));
+    assert_eq!(s.composer_hunk_hash, None);
+    assert_eq!(s.composer_snippet, None);
+}
+
+#[test]
+fn a_change_after_the_agents_was_read_is_not_laid_on_it() {
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let (mut rt, _turn) = reading_while_the_agent_works(&fx, home.path());
+    agent_edits_pricing(&mut rt, &fx, "// the agent's\n");
+    assert!(drawn_text(&rt).contains("opencode changed pricing.rs."));
+    window_key(&mut rt, Key::Text("r".into()), plain());
+    frames(&mut rt);
+    assert!(!drawn_text(&rt).contains("still reading"));
+
+    // The reviewer saves it from their own editor, while the agent goes on answering.
+    std::fs::write(fx.config.repo_path.join("src/pricing.rs"), "// mine\n").unwrap();
+    rt.update(|s, _| s.look_at_shown_file(s.agent_at_work()));
+    frames(&mut rt);
+    assert!(drawn_text(&rt).contains("pricing.rs changed while opencode was working."));
+
+    // Its next edit of the file is its own again.
+    let glintdiff_core::assistant::AssistantEvent::PermissionRequested(mut prompt) =
+        edit_request(2, true)
+    else {
+        panic!("a request");
+    };
+    prompt.tool_call_id = "call-2".to_string();
+    let path = fx.config.repo_path.join("src/pricing.rs");
+    agent_call(
+        &mut rt,
+        glintdiff_core::assistant::AssistantEvent::PermissionRequested(prompt),
+        || std::fs::write(path, "// again\n").unwrap(),
+    );
+    assert!(drawn_text(&rt).contains("opencode changed pricing.rs."));
+}
+
+#[test]
 fn a_trust_taken_back_in_another_glintdiff_is_asked_for_again_after_the_refused_question() {
     use crate::code_mode_ui::CODE_TRUST_KEY;
     use glintdiff_core::assistant::code_mode::CodeModeRefusal;
@@ -34468,6 +34619,7 @@ fn overview_rail_updates_on_review_state_comments_threads_and_find_in_source() {
         s.selected_path = Some(path.clone());
         s.focused = Some(sample_rev.focused);
         s.source_view = Some(glintdiff_core::SourceFileView {
+            change: None,
             path: path.clone(),
             blob: glintdiff_core::git::SourceFileBlob {
                 from_disk: true,

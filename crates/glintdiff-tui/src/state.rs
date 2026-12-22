@@ -51,7 +51,7 @@ use glintdiff_core::review_threads::{
     ThreadPlace,
 };
 use glintdiff_core::search::{InFileFind, SearchMatch, SearchQuery, SearchRequest, SearchView};
-use glintdiff_core::shown_file::{ChangedBy, Reading, ShownFile};
+use glintdiff_core::shown_file::{Reading, ShownChange, ShownFile, mark_refusal};
 use glintdiff_core::stats_fill::{
     FIRST_STATS_BATCH, StatsProgress, all_counts_known, keep_known_stats, later_batch_size,
 };
@@ -1676,13 +1676,11 @@ impl AppModel {
         let (entries, summary) = listed.unwrap_or_default();
         let all_comments = ws.store.list_comments(ws.session.id, None)?;
         let external = ws.load_cached_external_context().unwrap_or_default();
-        let assistant = AssistantChat {
-            proposals: ws
-                .store
-                .list_comment_proposals(ws.session.id, true)
-                .unwrap_or_default(),
-            ..AssistantChat::default()
-        };
+        let mut assistant = AssistantChat::default();
+        assistant.proposals = ws
+            .store
+            .list_comment_proposals(ws.session.id, true)
+            .unwrap_or_default();
 
         let mut collapsed_buckets = HashSet::new();
         collapsed_buckets.insert(TriageBucket::GeneratedOrBinary);
@@ -1935,20 +1933,50 @@ impl AppModel {
         })
     }
 
-    /// The row to store review state against for the file at `path`, or what to tell the
-    /// reviewer instead. The loaded file's row is the one whose stats belong to the content
-    /// on screen; a row whose stats have not arrived cannot be marked yet.
-    fn stat_to_mark(&self, listed: &FileChangeStat) -> Result<FileChangeStat, String> {
-        if let Some(focused) = self.focused.as_ref().filter(|f| f.stat.path == listed.path) {
-            return Ok(focused.stat.clone());
+    /// What a mark of the file under the cursor is stored for, or what to tell the reviewer
+    /// instead: a mark is for the version on screen, so the file must be the one in the pane.
+    /// `None` when there is no file to mark.
+    fn change_to_mark(&self) -> Option<Result<ShownChange<'_>, String>> {
+        let listed = self.selected_entry().map(|entry| entry.stat.path.as_str());
+        let path = listed.or(self.focused_path.as_deref())?;
+        let row = self.entries.iter().find(|entry| entry.stat.path == path);
+        let shown = self.shown_path() == Some(path);
+        if shown && let Some(change) = self.shown_change() {
+            return Some(Ok(change));
         }
-        if listed.stats_pending {
-            return Err(format!(
-                "Still counting the changes of {}. Try again in a moment.",
-                listed.path
-            ));
+        Some(Err(if shown && !self.loading_file {
+            mark_refusal(path, self.source_rev.is_some(), row.is_some())
+        } else if row.is_some_and(|row| row.stat.stats_pending) {
+            format!("Still counting the changes of {path}. Try again in a moment.")
+        } else if self.loading_file {
+            format!("Still loading {path}.")
+        } else {
+            format!("{path} is not loaded.")
+        }))
+    }
+
+    /// Marks the file on screen with what `next` makes of its status, or says why not.
+    fn mark_shown_file(
+        &mut self,
+        next: impl Fn(DerivedStatus) -> ReviewStatus,
+        effects: &mut Vec<Effect>,
+    ) {
+        if self.switching_review {
+            self.status_message = Some("Switching to the commit…".to_string());
+            return;
         }
-        Ok(listed.clone())
+        let refusal = match self.change_to_mark() {
+            None => return,
+            Some(Ok(change)) => {
+                effects.push(Effect::PersistFileStatus {
+                    stat: change.stat.clone(),
+                    status: next(change.status),
+                });
+                return;
+            }
+            Some(Err(refusal)) => refusal,
+        };
+        self.status_message = Some(refusal);
     }
 
     /// The view the workspace shows.
@@ -2889,9 +2917,26 @@ impl AppModel {
     /// Takes note of what a load of the file at `path` said about its version.
     fn file_version_loaded(&mut self, path: &str, behind: bool) {
         let agent = crate::code_mode_view::agent_at_work(self);
-        let by = ChangedBy::of(agent, &self.code_assistant, path);
-        self.reading.loaded(self.file_seq, path, behind, by);
+        self.reading
+            .loaded(self.file_seq, path, behind, agent, &self.code_assistant);
         self.dirty_banner |= behind;
+    }
+
+    /// The row of the file at `path`, when the review changes it and its files are what is
+    /// browsed: what its Source view is compared by.
+    pub fn changed_row(&self, path: &str) -> Option<FileChangeStat> {
+        let row = self.entries.iter().find(|entry| entry.stat.path == path);
+        row.filter(|_| !self.is_read_only_browse())
+            .map(|entry| entry.stat.clone())
+    }
+
+    /// The change of the file in the pane, of the version on screen: what a mark of it is
+    /// stored for. `None` when what is shown is no change of the review.
+    pub fn shown_change(&self) -> Option<ShownChange<'_>> {
+        match self.main_view_mode {
+            MainViewMode::Diff => self.focused.as_ref().map(FocusedFileView::change),
+            MainViewMode::Source => self.source_view.as_ref()?.change(),
+        }
     }
 
     /// The request for the Source view of the file at `path`.
@@ -2924,7 +2969,7 @@ impl AppModel {
     ) -> glintdiff_core::error::Result<()> {
         self.source_rev = None;
         self.source_rev_pending = None;
-        let sv = match self.repo_target() {
+        let mut sv = match self.repo_target() {
             DiffTarget::SingleCommit { rev } => {
                 ws.load_source_file_at_rev(path, &rev, allow_large)?
             }
@@ -2935,17 +2980,10 @@ impl AppModel {
         } else {
             tokenize_lines(&sv.path, &sv.blob.text)
         };
-        let gutter = if self.is_read_only_browse() {
-            None
-        } else {
-            self.entries
-                .iter()
-                .find(|entry| entry.stat.path == path)
-                .and_then(|entry| {
-                    ws.load_source_gutter(&entry.stat, &self.diff_opts, None)
-                        .ok()
-                })
-        };
+        let gutter = self.changed_row(path).and_then(|stat| {
+            ws.compare_source(&mut sv, &stat, &self.diff_opts, allow_large)
+                .ok()
+        });
         self.apply_loaded_source(sv, syntax);
         self.source_gutter = gutter;
         self.rebuild_overview_rail();
@@ -5038,8 +5076,9 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         } => {
             // The file on its way since then says itself which version it is.
             if seq == model.file_seq && !model.loading_file && model.shown_path() == Some(&path) {
-                let by = ChangedBy::of(agent, &model.code_assistant, &path);
-                model.reading.compared(&path, changed, by);
+                model
+                    .reading
+                    .compared(&path, changed, agent, &model.code_assistant);
                 model.dirty_banner |= changed;
             }
             return effects;
@@ -6586,54 +6625,25 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 }
             },
         },
-        Msg::ToggleFileReviewed => {
-            if model.switching_review {
-                model.status_message = Some("Switching to the commit…".to_string());
-                return effects;
-            }
-            if let Some(entry) = model.selected_entry().cloned().or_else(|| {
-                model
-                    .focused_path
-                    .as_deref()
-                    .and_then(|p| model.entries.iter().find(|e| e.stat.path == p).cloned())
-            }) {
-                let next = if entry.status == DerivedStatus::Reviewed {
-                    ReviewStatus::Unreviewed
-                } else {
-                    ReviewStatus::Reviewed
-                };
-                match model.stat_to_mark(&entry.stat) {
-                    Ok(stat) => effects.push(Effect::PersistFileStatus { stat, status: next }),
-                    Err(wait) => model.status_message = Some(wait),
-                }
-            }
-        }
-        Msg::CycleFileStatus => {
-            if model.switching_review {
-                model.status_message = Some("Switching to the commit…".to_string());
-                return effects;
-            }
-            if let Some(entry) = model.selected_entry().cloned().or_else(|| {
-                model
-                    .focused_path
-                    .as_deref()
-                    .and_then(|p| model.entries.iter().find(|e| e.stat.path == p).cloned())
-            }) {
-                let cur = match entry.status {
+        Msg::ToggleFileReviewed => model.mark_shown_file(
+            |status| match status {
+                DerivedStatus::Reviewed => ReviewStatus::Unreviewed,
+                _ => ReviewStatus::Reviewed,
+            },
+            &mut effects,
+        ),
+        Msg::CycleFileStatus => model.mark_shown_file(
+            |status| {
+                match status {
                     DerivedStatus::Unreviewed | DerivedStatus::Stale => ReviewStatus::Unreviewed,
                     DerivedStatus::Reviewed => ReviewStatus::Reviewed,
                     DerivedStatus::Flagged => ReviewStatus::Flagged,
                     DerivedStatus::Question => ReviewStatus::Question,
-                };
-                match model.stat_to_mark(&entry.stat) {
-                    Ok(stat) => effects.push(Effect::PersistFileStatus {
-                        stat,
-                        status: cur.next(),
-                    }),
-                    Err(wait) => model.status_message = Some(wait),
                 }
-            }
-        }
+                .next()
+            },
+            &mut effects,
+        ),
         Msg::ToggleHunkReviewed
             if model.focus == FocusPane::Inspector
                 && model.inspector_tab == InspectorTab::Assistant =>
@@ -6870,9 +6880,12 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
             let path = model.focused_path.clone();
             // The line and the hunk are of the file in the pane. While the selected file is
-            // another one, they would anchor the comment in a file the rows are not of.
+            // another one, they would anchor the comment in a file the rows are not of. Nor are
+            // they the review's while the pane still shows another commit's version.
+            let other_commit =
+                model.main_view_mode == MainViewMode::Source && model.source_rev.is_some();
             if let Some(selected) = &path
-                && model.shown_path() != Some(selected.as_str())
+                && (other_commit || model.shown_path() != Some(selected.as_str()))
             {
                 model.status_message = Some(if model.loading_file {
                     format!("Still loading {selected}.")

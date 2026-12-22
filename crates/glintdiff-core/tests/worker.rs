@@ -164,7 +164,8 @@ fn every_request_is_answered_once_and_in_order_with_the_frontends_syntax() {
         target: target.clone(),
         allow_large: false,
         rev: None,
-        gutter: None,
+        changed: None,
+        gutter: false,
         diff_opts: DiffOptions::default(),
         shown: None,
     });
@@ -370,7 +371,8 @@ fn the_version_on_screen_goes_along_between_the_diff_and_the_source() {
             target: target.clone(),
             allow_large: false,
             rev: None,
-            gutter: Some(Box::new(read.stat.clone())),
+            changed: Some(Box::new(read.stat.clone())),
+            gutter: true,
             diff_opts: DiffOptions::default(),
             shown,
         });
@@ -396,6 +398,12 @@ fn the_version_on_screen_goes_along_between_the_diff_and_the_source() {
     assert_eq!(now.blob.text, "pub fn three() {}\n");
     // The gutter marks the lines of the text it is beside.
     assert_ne!(gutter, other_gutter);
+    // And a mark is of that text.
+    let hash = |view: &glintdiff_core::SourceFileView| {
+        view.change().expect("a change").stat.net_diff_hash.clone()
+    };
+    assert_eq!(hash(&kept), read.stat.net_diff_hash);
+    assert_ne!(hash(&now), read.stat.net_diff_hash);
 
     // And back: the diff is of the text in the Source view, with stats of its own.
     let shown = ShownFile::of_source(&kept).unwrap();
@@ -628,6 +636,28 @@ fn a_version_over_the_load_limit_hashes_as_the_list_hashes_it() {
 }
 
 #[test]
+fn a_mark_in_the_source_view_is_of_its_text_also_when_the_file_changed_right_after_it_was_read() {
+    let dir = repo();
+    let path = dir.path().join("lib.rs");
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let old_row = listed_lib(&ws).unwrap().stat;
+    let read = "pub fn read() {}\n";
+    std::fs::write(&path, read).unwrap();
+    let mut source = ws.load_source_file("lib.rs", false).unwrap();
+    assert!(source.change().is_none(), "nothing to mark yet");
+    std::fs::write(&path, "pub fn later() {}\n").unwrap();
+    ws.compare_source(&mut source, &old_row, &DiffOptions::default(), false)
+        .unwrap();
+    let change = source.change().unwrap();
+    assert_eq!(change.content, Some(read.as_bytes()));
+    assert_eq!(change.status, DerivedStatus::Unreviewed);
+    ws.mark_shown_file(&change, ReviewStatus::Reviewed).unwrap();
+    assert_eq!(listed_lib(&ws).unwrap().status, DerivedStatus::Stale);
+    std::fs::write(&path, read).unwrap();
+    assert_eq!(listed_lib(&ws).unwrap().status, DerivedStatus::Reviewed);
+}
+
+#[test]
 fn a_file_deleted_under_its_source_is_a_change_though_the_commit_still_has_it() {
     let dir = repo();
     let target = DiffTarget::BranchAndWorkingTree;
@@ -733,7 +763,8 @@ fn a_reload_that_does_not_resolve_says_so_and_the_review_stays_usable() {
         target: target.clone(),
         allow_large: false,
         rev: None,
-        gutter: None,
+        changed: None,
+        gutter: false,
         diff_opts: DiffOptions::default(),
         shown: None,
     });

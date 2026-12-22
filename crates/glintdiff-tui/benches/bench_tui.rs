@@ -415,15 +415,8 @@ impl App {
                     seq: self.model.file_seq,
                     shown: self.model.version_to_keep(&path),
                     rev,
-                    gutter: if self.model.view() == WorkspaceView::Repo {
-                        self.model
-                            .entries
-                            .iter()
-                            .find(|entry| entry.stat.path == path)
-                            .map(|entry| Box::new(entry.stat.clone()))
-                    } else {
-                        None
-                    },
+                    changed: self.model.changed_row(&path).map(Box::new),
+                    gutter: self.model.view() == WorkspaceView::Repo,
                     path,
                     target: self.model.target.clone(),
                     allow_large,

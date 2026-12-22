@@ -239,7 +239,7 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
                 ws.target = model.target.clone();
                 let shown = model.version_to_keep(&path);
                 let mut behind = false;
-                let sv = match &rev {
+                let mut sv = match &rev {
                     Some(rev) => ws.load_source_file_at_rev(&path, rev, allow_large).unwrap(),
                     None => {
                         let (source, was_behind) = ws
@@ -251,11 +251,10 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
                 };
                 let syn = tokenize_lines(&sv.path, &sv.blob.text);
                 let gutter = model
-                    .entries
-                    .iter()
-                    .find(|entry| entry.stat.path == path)
-                    .and_then(|entry| {
-                        ws.load_source_gutter(&entry.stat, &model.diff_opts, shown.as_ref())
+                    .changed_row(&path)
+                    .filter(|_| rev.is_none())
+                    .and_then(|stat| {
+                        ws.compare_source(&mut sv, &stat, &model.diff_opts, allow_large)
                             .ok()
                     })
                     .map(Box::new);
@@ -333,17 +332,9 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
                 }
             }
             Effect::PersistFileStatus { stat, status } => {
-                let diff_ref = model
-                    .focused
-                    .as_ref()
-                    .filter(|f| f.stat.path == stat.path)
-                    .map(|f| &f.diff);
-                let snap = model
-                    .focused
-                    .as_ref()
-                    .filter(|f| f.stat.path == stat.path)
-                    .and_then(|f| f.blobs.new_bytes.as_deref());
-                ws.mark_file_status(&stat, diff_ref, snap, status).unwrap();
+                let change = model.shown_change().unwrap();
+                assert_eq!(change.stat, &stat);
+                ws.mark_shown_file(&change, status).unwrap();
                 model.reload_seq += 1;
                 apply_effects_sync(vec![Effect::RequestReload], model, ws);
             }
@@ -20630,6 +20621,7 @@ mod browsing_writes {
 
         // Its answer, arriving late, changes nothing.
         let source = glintdiff_core::SourceFileView {
+            change: None,
             path: "src/being-read.rs".to_string(),
             blob: glintdiff_core::git::SourceFileBlob {
                 from_disk: true,
@@ -22605,6 +22597,187 @@ mod the_file_an_agent_changes {
                 );
             }
         }
+    }
+
+    /// Opens `path` through its row in Repo View's tree, as `Enter` does.
+    fn open_in_repo_view(model: &mut AppModel, ws: &mut ReviewWorkspace, path: &str) {
+        use glintdiff_core::workspace_view::WorkspaceView;
+
+        if model.view() != WorkspaceView::Repo {
+            let effects = update(model, Msg::ToggleWorkspaceView);
+            apply_effects_sync(effects, model, ws);
+        }
+        model.focus = glintdiff_tui::FocusPane::Files;
+        model.nav_cursor = model
+            .nav_rows
+            .iter()
+            .position(|row| matches!(row, NavRow::RepoFile { path: listed, .. } if listed == path))
+            .unwrap();
+        let effects = update(model, Msg::SelectOrActivate);
+        apply_effects_sync(effects, model, ws);
+        assert_eq!(model.shown_path(), Some(path));
+    }
+
+    fn status_of(model: &AppModel, path: &str) -> glintdiff_core::store::DerivedStatus {
+        model
+            .entries
+            .iter()
+            .find(|entry| entry.stat.path == path)
+            .unwrap()
+            .status
+    }
+
+    #[test]
+    fn opened_as_source_after_it_changed_is_reviewed_as_it_was_read() {
+        use glintdiff_core::store::DerivedStatus;
+
+        for (what, last_diff) in [
+            ("its diff was never loaded", "tests/calc_test.rs"),
+            ("its diff was loaded before the change", "src/calc.rs"),
+        ] {
+            for mark in [Msg::ToggleFileReviewed, Msg::CycleFileStatus] {
+                let what = format!("{what}, {mark:?}");
+                let (dir, mut ws, mut model) = reading_calc();
+                let before = std::fs::read(dir.path().join("src/calc.rs")).unwrap();
+                open_from_navigator(&mut model, &mut ws, last_diff);
+                open_in_repo_view(&mut model, &mut ws, "tests/calc_test.rs");
+                edit(&dir);
+                let _ = update(&mut model, Msg::WatcherDirty);
+                open_in_repo_view(&mut model, &mut ws, "src/calc.rs");
+                let screen = render_to_string(&mut model, 156, 36);
+                assert!(screen.contains("a line of the agent's"), "{what}: {screen}");
+
+                for msg in [mark, Msg::RequestReload] {
+                    let effects = update(&mut model, msg);
+                    apply_effects_sync(effects, &mut model, &mut ws);
+                    assert_eq!(
+                        status_of(&model, "src/calc.rs"),
+                        DerivedStatus::Reviewed,
+                        "{what}"
+                    );
+                }
+                // The version of before the change was not the one that was marked.
+                std::fs::write(dir.path().join("src/calc.rs"), &before).unwrap();
+                let effects = update(&mut model, Msg::RequestReload);
+                apply_effects_sync(effects, &mut model, &mut ws);
+                assert_eq!(
+                    status_of(&model, "src/calc.rs"),
+                    DerivedStatus::Stale,
+                    "{what}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_mark_in_the_source_view_is_taken_back_in_it_and_keeps_the_text() {
+        use glintdiff_core::store::DerivedStatus;
+
+        let (dir, mut ws, mut model) = reading_calc();
+        open_in_repo_view(&mut model, &mut ws, "src/calc.rs");
+        edit(&dir);
+        // The text on screen is marked, not what the file has become; the banner says that it
+        // has, and `v` again takes back what was marked.
+        for (status, listed) in [
+            (DerivedStatus::Reviewed, DerivedStatus::Stale),
+            (DerivedStatus::Unreviewed, DerivedStatus::Unreviewed),
+        ] {
+            let effects = update(&mut model, Msg::ToggleFileReviewed);
+            apply_effects_sync(effects, &mut model, &mut ws);
+            assert_eq!(model.shown_change().unwrap().status, status);
+            assert_eq!(status_of(&model, "src/calc.rs"), listed);
+            let screen = render_to_string(&mut model, 156, 36);
+            assert!(screen.contains("saturating_add"), "{screen}");
+            assert!(!screen.contains("a line of the agent's"), "{screen}");
+            assert!(model.dirty_banner);
+        }
+    }
+
+    #[test]
+    fn a_mark_without_the_file_on_screen_is_refused() {
+        let (_dir, mut ws, mut model) = reading_calc();
+        let refused = |model: &mut AppModel| {
+            for msg in [Msg::ToggleFileReviewed, Msg::CycleFileStatus] {
+                let effects = update(model, msg);
+                assert!(effects.is_empty(), "{effects:?}");
+            }
+            model.status_message.take().unwrap()
+        };
+        // The cursor is on another file, whose diff is on its way.
+        model.focus = glintdiff_tui::FocusPane::Files;
+        model.nav_cursor = model
+            .nav_rows
+            .iter()
+            .position(|row| {
+                matches!(row, NavRow::File { entry_idx, .. }
+                    if model.entries[*entry_idx].stat.path == "tests/calc_test.rs")
+            })
+            .unwrap();
+        model.loading_file = true;
+        assert_eq!(refused(&mut model), "Still loading tests/calc_test.rs.");
+        model.loading_file = false;
+        assert_eq!(refused(&mut model), "tests/calc_test.rs is not loaded.");
+
+        // The version of a parent commit, which the blame leads to.
+        open_in_repo_view(&mut model, &mut ws, "src/calc.rs");
+        model.file_seq += 1;
+        let load = model.load_source_at_rev_effect("src/calc.rs".to_string(), "main".to_string());
+        apply_effects_sync(vec![load], &mut model, &mut ws);
+        assert_eq!(
+            refused(&mut model),
+            "This is another commit's version of calc.rs: only the version in this review can be \
+             marked."
+        );
+        // It is still in the pane while the review's version is on its way.
+        model.enter_workspace_view(glintdiff_core::workspace_view::WorkspaceView::Review);
+        model.loading_file = true;
+        assert_eq!(refused(&mut model), "Still loading src/calc.rs.");
+        let _ = update(&mut model, Msg::OpenCommentComposer);
+        assert_eq!(model.overlay, Overlay::None);
+        assert_eq!(
+            model.status_message.as_deref(),
+            Some("Still loading src/calc.rs.")
+        );
+    }
+
+    #[test]
+    fn a_change_after_the_agents_was_read_is_not_laid_on_it() {
+        let (dir, mut ws, mut model) = reading_calc();
+        ask(&mut model, &mut ws);
+        allowed(&mut model, edit_prompt(1, true));
+        edit(&dir);
+        let effects = update(&mut model, call_finished());
+        apply_effects_sync(effects, &mut model, &mut ws);
+        assert!(render_to_string(&mut model, 156, 36).contains(NOTICE));
+        let effects = update(&mut model, Msg::RequestReload);
+        apply_effects_sync(effects, &mut model, &mut ws);
+        assert!(!render_to_string(&mut model, 156, 36).contains("still reading"));
+
+        // The reviewer saves it from their own editor, while the agent goes on answering.
+        std::fs::write(dir.path().join("src/calc.rs"), "// mine\n").unwrap();
+        let effects = update(&mut model, Msg::WatcherDirty);
+        apply_effects_sync(effects, &mut model, &mut ws);
+        let screen = render_to_string(&mut model, 156, 36);
+        assert!(screen.contains(WHILE_WORKING), "{screen}");
+
+        // Its next edit of the file is its own again.
+        allowed(
+            &mut model,
+            PermissionPrompt {
+                tool_call_id: "call-2".to_string(),
+                ..edit_prompt(2, true)
+            },
+        );
+        std::fs::write(dir.path().join("src/calc.rs"), "// the agent's again\n").unwrap();
+        let effects = update(
+            &mut model,
+            Msg::CodeEvent(AssistantEvent::ToolCallFinished {
+                id: "call-2".to_string(),
+                is_error: false,
+            }),
+        );
+        apply_effects_sync(effects, &mut model, &mut ws);
+        assert!(render_to_string(&mut model, 156, 36).contains(NOTICE));
     }
 
     #[test]
