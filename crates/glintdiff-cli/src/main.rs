@@ -32,6 +32,7 @@ use glintdiff_core::git::DiffTarget;
 use glintdiff_core::providers::ExternalReviewContext;
 use glintdiff_core::pull_request::{open_pull_request, review_branch, review_phrase, review_title};
 use glintdiff_core::references::IssuePin;
+use glintdiff_core::review_scope::scope_note;
 use glintdiff_core::updates::{
     self, APP_NAME, ARTIFACT_NAME, ManifestBuildInput, UpdateCheckOutcome, UpdateCheckRequest,
     UpdateProduct, UpdateStatus,
@@ -908,6 +909,8 @@ fn main() -> Result<()> {
                     "branch": review_branch(&ws.context, external.pull_request.as_ref()),
                     "base_ref": ws.context.base_ref,
                     "target": ws.target.label(),
+                    // Which part of the review the files are, when they are not all of it.
+                    "shown": scope_note(&ws.target, &ws.context, &summary),
                     "total_files": summary.total_files,
                     "reviewed_files": summary.reviewed_files,
                     "stale_files": summary.stale_files,
@@ -948,7 +951,8 @@ fn main() -> Result<()> {
                 for line in issue_lines(&external) {
                     println!("{line}");
                 }
-                if let Some(note) = ws.context.part.note(entries.len()) {
+                let note = scope_note(&ws.target, &ws.context, &summary);
+                if let Some(note) = note.filter(|_| !ws.target.is_checked_out()) {
                     println!("{note}");
                 }
                 println!(
@@ -973,7 +977,7 @@ fn main() -> Result<()> {
                     };
                     println!(
                         "  [{}] {} {:<30} {:<40} {}",
-                        entry.status.badge(),
+                        entry.badge(),
                         entry.stat.kind.badge(),
                         entry.effective_bucket.label(),
                         entry.stat.path,

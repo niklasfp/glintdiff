@@ -12,14 +12,24 @@
 //! their id. After a force push the old commit is in no branch any more, and Git removes it
 //! some time later: the whole is then shown, and [`ResolvedPart::note`] says why.
 //!
-//! What a part shows is not the change that is reviewed and published, so two things are
-//! decided here for both frontends: what a mark in a part means ([`ResolvedPart::mark_refusal`])
-//! and which lines a comment can be on ([`ResolvedPart::comment_refusal`]).
+//! What a part shows is not the change that is reviewed and published, so these are decided in
+//! one place for both frontends:
+//!
+//! - **What a mark means.** It covers what was on screen and nothing else. A file is reviewed
+//!   when its whole change was shown, or when the version the part starts from was reviewed,
+//!   by the hash of that change, and the rest was shown. Otherwise only what is shown is marked
+//!   ([`MarkOutcome::ShownOnly`]) and the file stays open. One commit takes no marks
+//!   ([`ResolvedPart::mark_refusal`]).
+//! - **When a review is done.** A head is finished when every file of the whole range is
+//!   reviewed, so progress is counted over the whole in every part, and what is left outside
+//!   the part is named ([`Elsewhere`], [`scope_note`]).
+//! - **Which lines a comment can be on** ([`ResolvedPart::comment_refusal`]).
 
 use serde::{Deserialize, Serialize};
 
-use crate::git::{DiffTarget, RepoContext};
-use crate::store::DiffSide;
+use crate::ReviewProgressSummary;
+use crate::git::{DiffTarget, FileChangeStat, RepoContext};
+use crate::store::{AnchorKind, DiffSide, ReviewComment};
 
 /// Characters of a commit id in a sentence.
 const SHORT_ID: usize = 8;
@@ -68,13 +78,75 @@ pub enum ResolvedPart {
     CommitGone { rev: String },
 }
 
+/// What a mark came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkOutcome {
+    /// The mark is one of the file.
+    Complete,
+    /// Only what is shown is marked: there is more of the file that was never reviewed.
+    ShownOnly,
+}
+
+impl MarkOutcome {
+    /// What the status line says after the file at `path` was marked reviewed; `None` when the
+    /// file is.
+    pub fn sentence(self, path: &str) -> Option<String> {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        (self == Self::ShownOnly).then(|| {
+            format!(
+                "Marked what is shown. {name} has earlier changes you have not reviewed: show \
+                 all changes to review them."
+            )
+        })
+    }
+}
+
+/// How many of the files left outside a part are named.
+const NAMED_ELSEWHERE: usize = 3;
+/// The longest path in a sentence.
+const PATH_IN_SENTENCE: usize = 48;
+
+/// The files of a range that have changes left to review outside the part that is shown.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Elsewhere {
+    pub count: usize,
+    /// The first of them.
+    pub names: Vec<String>,
+}
+
+impl Elsewhere {
+    pub(crate) fn add(&mut self, path: &str) {
+        self.count += 1;
+        if self.names.len() < NAMED_ELSEWHERE {
+            self.names.push(path.to_string());
+        }
+    }
+
+    /// `Not reviewed outside of this: a.rs, b.rs and 3 more.`; `None` when there are none.
+    pub fn sentence(&self) -> Option<String> {
+        let names: Vec<String> = self
+            .names
+            .iter()
+            .map(|path| crate::comment_location::shorten_path(path, PATH_IN_SENTENCE).into_owned())
+            .collect();
+        let more = self.count - self.names.len();
+        let list = match (names.as_slice(), more) {
+            ([], _) => return None,
+            ([one], 0) => one.clone(),
+            ([first @ .., last], 0) => format!("{} and {last}", first.join(", ")),
+            (all, more) => format!("{} and {more} more", all.join(", ")),
+        };
+        Some(format!("Not reviewed outside of this: {list}."))
+    }
+}
+
 /// A head at which the reviewer reviewed files of a range.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewedHead {
     pub oid: String,
     /// When the first file was marked at it or its review was published, in milliseconds.
     pub started_at: i64,
-    /// When every file was marked at it, or its review was published.
+    /// When every file of the range was reviewed at it, or its review was published.
     pub finished_at: Option<i64>,
     /// Whether a review was published from it.
     pub published: bool,
@@ -115,7 +187,7 @@ impl ResolvedPart {
 
     /// The line above the changes that says what is shown when that is not simply all of them,
     /// where `shown` is how many files there are; `None` for all changes.
-    pub fn note(&self, shown: usize) -> Option<String> {
+    fn note(&self, shown: usize) -> Option<String> {
         Some(match self {
             Self::All => return None,
             Self::Since { head } if shown == 0 => format!(
@@ -144,22 +216,48 @@ impl ResolvedPart {
 
     /// Why nothing can be marked reviewed in this part; `None` when it can.
     ///
-    /// A mark says that the file's whole change was read. What is new since the last review
-    /// is the rest of a change that was read before, so a mark made there is one of the whole
-    /// file. One commit of several is not the whole change of a file.
+    /// One commit of several is not the whole change of a file, and what it changed may have
+    /// changed again since.
     pub fn mark_refusal(&self) -> Option<&'static str> {
         matches!(self, Self::Commit { .. }).then_some(
             "One commit is not the whole change of a file. Show all changes to mark it reviewed.",
         )
     }
 
-    /// Why a new comment cannot be on a line of `side`; `None` when it can. `head` is the full
-    /// id of the review's head.
+    /// Why a new comment cannot be on a line of `side` of the file `row` lists; `None` when it
+    /// can. `head` is the full id of the review's head.
     ///
     /// A comment is anchored to a line of the head or of the base, and is published there. A
     /// part's lines count only where they are the lines of one of the two: the new side is the
     /// head's in what is new since the last review and in the newest commit. The old side is
     /// some version in between.
+    ///
+    /// A file that is not among all changes any more is shown by a part that takes its change
+    /// back. A pull request has no line of it, and a host refuses the whole review for one.
+    pub fn new_line_comment_refusal(
+        &self,
+        side: DiffSide,
+        head: Option<&str>,
+        row: Option<&FileChangeStat>,
+    ) -> Option<&'static str> {
+        // First, because showing all changes would not help here.
+        if !self.shows_all() && row.is_some_and(|row| row.whole.is_none()) {
+            return Some(
+                "All changes together leave this file as it was, so no line of it takes a \
+                 comment. Write it in the summary of the review.",
+            );
+        }
+        self.comment_refusal(side, head)
+    }
+
+    /// Whether `comment` is on a line of a version of the file that is not shown: the line of
+    /// that number is another one here. Such a comment is not drawn and not jumped to.
+    pub fn has_no_line_of(&self, comment: &ReviewComment, head: Option<&str>) -> bool {
+        matches!(comment.anchor_kind, AnchorKind::Line | AnchorKind::Range)
+            && self.comment_refusal(comment.side, head).is_some()
+    }
+
+    /// Why a comment cannot be shown on a line of `side`, by the version of the file there.
     pub fn comment_refusal(&self, side: DiffSide, head: Option<&str>) -> Option<&'static str> {
         match self {
             Self::Commit { oid, .. } if Some(oid.as_str()) != head => Some(
@@ -179,7 +277,7 @@ fn short(id: &str) -> String {
     id.chars().take(SHORT_ID).collect()
 }
 
-/// A part of the review that can be shown, for the list both frontends offer.
+/// A part of the review that can be shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Scope {
     pub label: String,
@@ -188,8 +286,9 @@ pub struct Scope {
     pub target: DiffTarget,
 }
 
-/// The parts of the review `target` shows that can be shown instead, in the order they are
-/// listed: for the checked-out branch its modes, for a range [`RangePart`], then the commits,
+/// The parts of the review `target` shows that can be shown instead, in the order the desktop
+/// app lists them. The terminal app has the modes on their keys and "since your last review",
+/// and no list of commits: for the checked-out branch its modes, for a range [`RangePart`], then the commits,
 /// newest first and at most `max_commits`.
 pub fn scopes(target: &DiffTarget, context: &RepoContext, max_commits: usize) -> Vec<Scope> {
     let scope = |label: &str, target: DiffTarget| Scope {
@@ -252,12 +351,25 @@ pub fn scope_name(target: &DiffTarget, context: &RepoContext) -> String {
 }
 
 /// The line above the changes when not everything is shown, or everything in place of a part
-/// that was asked for ([`ResolvedPart::note`]); `None` for all changes. `shown` is how many
-/// files there are.
-pub fn scope_note(target: &DiffTarget, context: &RepoContext, shown: usize) -> Option<String> {
+/// that was asked for ([`ResolvedPart::note`]), with what is left to review outside of it;
+/// `None` for all changes. `summary` is that of the list.
+pub fn scope_note(
+    target: &DiffTarget,
+    context: &RepoContext,
+    summary: &ReviewProgressSummary,
+) -> Option<String> {
+    let shown = summary.shown_files;
     match target {
         DiffTarget::BranchAndWorkingTree => None,
-        DiffTarget::Range { .. } => context.part.note(shown),
+        DiffTarget::Range { .. } => {
+            let note = context.part.note(shown)?;
+            Some(match summary.elsewhere.sentence() {
+                // A commit's subject has no full stop of its own.
+                Some(left) if note.ends_with('.') => format!("{note} {left}"),
+                Some(left) => format!("{note}. {left}"),
+                None => note,
+            })
+        }
         DiffTarget::SinceLastReview if shown == 0 => {
             Some("Nothing has changed since you reviewed it.".to_string())
         }

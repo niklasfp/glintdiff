@@ -275,7 +275,7 @@ fn a_reviewed_commit_that_is_gone_shows_all_changes_and_says_so() {
     );
     assert!(ws.context.part.shows_all());
     assert_eq!(paths(&ws), ["a.txt", "b.txt"]);
-    let note = scope_note(&ws.target, &ws.context, 2).unwrap();
+    let note = scope_note(&ws.target, &ws.context, &ws.load_change_list().unwrap().1).unwrap();
     assert!(
         note.contains(&reviewed[..8]) && note.contains("force push") && note.contains("All"),
         "{note}"
@@ -304,7 +304,7 @@ fn a_published_review_of_the_current_head_leaves_nothing_new() {
     publish(&repo.open(RangePart::All));
     let ws = repo.open(RangePart::SinceReview);
     assert!(paths(&ws).is_empty());
-    let note = scope_note(&ws.target, &ws.context, 0).unwrap();
+    let note = scope_note(&ws.target, &ws.context, &ws.load_change_list().unwrap().1).unwrap();
     assert!(note.starts_with("Nothing has changed"), "{note}");
 }
 
@@ -448,5 +448,8 @@ fn both_kinds_of_review_list_the_parts_that_can_be_shown() {
             "Committed"
         ]
     );
-    assert_eq!(scope_note(&ws.target, &ws.context, 2), None);
+    assert_eq!(
+        scope_note(&ws.target, &ws.context, &ws.load_change_list().unwrap().1),
+        None
+    );
 }

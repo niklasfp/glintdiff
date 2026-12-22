@@ -887,6 +887,8 @@ fn event_loop(
                     })
                 }
                 WorkerResp::PatternsImported { outcome } => Msg::WorkerPatternsImported { outcome },
+                // Asked for by the desktop app only.
+                WorkerResp::ExportSaved { .. } => continue,
                 WorkerResp::WorktreesLoaded {
                     seq,
                     worktrees,
@@ -2082,15 +2084,17 @@ fn execute_effects(
                 else {
                     continue;
                 };
-                if let Err(e) = workspace.mark_shown_file(&change, status) {
-                    model.status_message = Some(format!("Save failed: {e}"));
-                } else {
-                    model.reload_seq += 1;
-                    worker.send(WorkerReq::Reload {
-                        seq: model.reload_seq,
-                        cli_base: model.cli_base.clone(),
-                        target: model.target.clone(),
-                    });
+                match workspace.mark_shown_file(&change, status) {
+                    Err(e) => model.status_message = Some(format!("Save failed: {e}")),
+                    Ok(outcome) => {
+                        model.say_mark_outcome(&stat.path, status, outcome);
+                        model.reload_seq += 1;
+                        worker.send(WorkerReq::Reload {
+                            seq: model.reload_seq,
+                            cli_base: model.cli_base.clone(),
+                            target: model.target.clone(),
+                        });
+                    }
                 }
             }
             Effect::PersistHunkStatus {
@@ -2099,16 +2103,17 @@ fn execute_effects(
                 status,
             } => {
                 if let Some(focused) = model.focused.as_ref().filter(|f| f.stat.path == stat.path) {
-                    if let Err(e) = workspace.mark_shown_hunk(&focused.change(), hunk_index, status)
-                    {
-                        model.status_message = Some(format!("Save hunk failed: {e}"));
-                    } else {
-                        model.reload_seq += 1;
-                        worker.send(WorkerReq::Reload {
-                            seq: model.reload_seq,
-                            cli_base: model.cli_base.clone(),
-                            target: model.target.clone(),
-                        });
+                    match workspace.mark_shown_hunk(&focused.change(), hunk_index, status) {
+                        Err(e) => model.status_message = Some(format!("Save hunk failed: {e}")),
+                        Ok(outcome) => {
+                            model.say_mark_outcome(&stat.path, status, outcome);
+                            model.reload_seq += 1;
+                            worker.send(WorkerReq::Reload {
+                                seq: model.reload_seq,
+                                cli_base: model.cli_base.clone(),
+                                target: model.target.clone(),
+                            });
+                        }
                     }
                 }
             }

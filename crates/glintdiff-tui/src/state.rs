@@ -37,7 +37,7 @@ use glintdiff_core::overview_rail::{
 };
 use glintdiff_core::providers::{
     ExternalReviewContext, PrReviewThread, PublishDefaults, PublishReviewRequest, ReviewVerdict,
-    SyncReport, build_publish_request_from_comments,
+    SyncReport, build_publish_request_from_comments, outside_sentence,
 };
 use glintdiff_core::pull_request::{
     OpenedPullRequest, PullRequestKey, PullRequestRef, reopen_reference, review_noun, review_title,
@@ -46,7 +46,7 @@ use glintdiff_core::references::IssuePin;
 use glintdiff_core::refs::WorktreeInfo;
 use glintdiff_core::review_queue::QueueItemKey;
 use glintdiff_core::review_queue::run::{LocalRequest, QueueRequest};
-use glintdiff_core::review_scope::RangePart;
+use glintdiff_core::review_scope::{MarkOutcome, RangePart, scope_note};
 use glintdiff_core::review_threads::{
     self, CommentFilter, CommentItem, CommentKey, PlacedThread, ShownThread, ThreadFolds,
     ThreadPlace,
@@ -451,6 +451,8 @@ pub enum Overlay {
         verdict: ReviewVerdict,
         summary_body: String,
         draft_inline_count: usize,
+        /// Which comments go into the summary because the pull request has no line for them.
+        outside: Option<String>,
         /// The verdict the dialog opened with and how many of the comments block.
         defaults: PublishDefaults,
     },
@@ -1956,6 +1958,16 @@ impl AppModel {
         }))
     }
 
+    /// Says what a stored mark came to where that is less than the file: in what changed since
+    /// the last review, a mark covers what is shown.
+    pub fn say_mark_outcome(&mut self, path: &str, status: ReviewStatus, outcome: MarkOutcome) {
+        if status == ReviewStatus::Reviewed
+            && let Some(rest) = outcome.sentence(path)
+        {
+            self.status_message = Some(rest);
+        }
+    }
+
     /// Marks the file on screen with what `next` makes of its status, or says why not.
     fn mark_shown_file(
         &mut self,
@@ -1969,9 +1981,15 @@ impl AppModel {
         let refusal = match self.change_to_mark() {
             None => return,
             Some(Ok(change)) => {
+                // In a part of a range the mark can be one of what is shown alone.
+                let status = if change.is_read() {
+                    DerivedStatus::Reviewed
+                } else {
+                    change.status
+                };
                 effects.push(Effect::PersistFileStatus {
                     stat: change.stat.clone(),
-                    status: next(change.status),
+                    status: next(status),
                 });
                 return;
             }
@@ -2674,10 +2692,8 @@ impl AppModel {
                 .enumerate()
                 .filter(|(_, e)| match self.nav_filter {
                     NavFilter::All => true,
-                    NavFilter::UnreviewedOnly => e.status != DerivedStatus::Reviewed,
-                    NavFilter::FlaggedOrStaleOnly => {
-                        e.status.is_attention_needed() || e.addressed_comments > 0
-                    }
+                    NavFilter::UnreviewedOnly => !e.is_read(),
+                    NavFilter::FlaggedOrStaleOnly => e.needs_attention(),
                 })
                 .map(|(i, _)| i)
                 .collect();
@@ -2805,15 +2821,16 @@ impl AppModel {
                 NavViewMode::FlatUnreviewed => {
                     let mut sorted = filtered_indices;
                     sorted.sort_by(|&a, &b| {
-                        let rank = |s: DerivedStatus| match s {
+                        let rank = |e: &ReviewedFileEntry| match e.status {
+                            _ if e.is_read() => 4,
                             DerivedStatus::Stale => 0,
                             DerivedStatus::Flagged => 1,
                             DerivedStatus::Question => 2,
                             DerivedStatus::Unreviewed => 3,
                             DerivedStatus::Reviewed => 4,
                         };
-                        rank(self.entries[a].status)
-                            .cmp(&rank(self.entries[b].status))
+                        rank(&self.entries[a])
+                            .cmp(&rank(&self.entries[b]))
                             .then_with(|| self.entries[a].stat.path.cmp(&self.entries[b].stat.path))
                     });
                     for idx in sorted {
@@ -4963,9 +4980,25 @@ fn settings_saved(model: &mut AppModel, saved: AppConfig, message: String) -> Ve
 
 /// Why no comment can be written on a line of `side` in the part of the review that is shown;
 /// `None` when it can, and for a comment that is not on a line.
-fn line_refusal(model: &AppModel, side: Option<DiffSide>) -> Option<String> {
-    let head = model.context.head_oid.as_deref();
-    side.and_then(|side| model.context.part.comment_refusal(side, head))
+fn line_refusal(model: &AppModel, path: Option<&str>, side: Option<DiffSide>) -> Option<String> {
+    line_refusal_in(&model.context, &model.entries, path, side)
+}
+
+/// [`line_refusal`], where the overlay is borrowed from the model.
+fn line_refusal_in(
+    context: &RepoContext,
+    entries: &[ReviewedFileEntry],
+    path: Option<&str>,
+    side: Option<DiffSide>,
+) -> Option<String> {
+    let row = entries
+        .iter()
+        .map(|e| &e.stat)
+        .find(|stat| path == Some(stat.path.as_str()));
+    let head = context.head_oid.as_deref();
+    context
+        .part
+        .new_line_comment_refusal(side?, head, row)
         .map(str::to_string)
 }
 
@@ -5284,7 +5317,8 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             // Another part of the review is shown than before, or the whole because there is
             // no such part any more: say which.
             if model.context.part != part_before
-                && let Some(note) = model.context.part.note(model.entries.len())
+                && !model.target.is_checked_out()
+                && let Some(note) = scope_note(&model.target, &model.context, &model.summary)
             {
                 model.status_message = Some(note);
             }
@@ -6591,7 +6625,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         let line = proposal.start_line.map(|_| proposal.side);
                         let refusal = model
                             .new_comment_refusal(proposal.path.as_deref())
-                            .or_else(|| line_refusal(model, line));
+                            .or_else(|| line_refusal(model, proposal.path.as_deref(), line));
                         match refusal {
                             Some(refusal) => model.status_message = Some(refusal),
                             None => effects.push(Effect::AcceptProposal { id: proposal.id }),
@@ -6922,7 +6956,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 return effects;
             }
             let (side, start_line, hunk_idx) = model.comment_anchor();
-            if let Some(refusal) = line_refusal(model, start_line.map(|_| side)) {
+            if let Some(refusal) = line_refusal(model, path.as_deref(), start_line.map(|_| side)) {
                 model.status_message = Some(refusal);
                 return effects;
             }
@@ -7229,6 +7263,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     "",
                     &model.all_comments,
                     &model.comment_labels,
+                    &model.summary.commented_outside,
                 );
                 model.overlay = Overlay::PublishReview {
                     pr_number: pr.number,
@@ -7237,6 +7272,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     defaults,
                     summary_body: String::new(),
                     draft_inline_count: preview.comments.len(),
+                    outside: outside_sentence(
+                        &model.all_comments,
+                        &model.summary.commented_outside,
+                    ),
                 };
             } else {
                 model.status_message = Some(
@@ -8124,10 +8163,12 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                             },
                         )
                         .or_else(|| {
-                            let head = model.context.head_oid.as_deref();
-                            start_line
-                                .and_then(|_| model.context.part.comment_refusal(*side, head))
-                                .map(str::to_string)
+                            line_refusal_in(
+                                &model.context,
+                                &model.entries,
+                                path.as_deref(),
+                                start_line.map(|_| *side),
+                            )
                         })
                     })
                     .flatten()
@@ -8247,6 +8288,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     summary_body,
                     &model.all_comments,
                     &model.comment_labels,
+                    &model.summary.commented_outside,
                 );
                 model.overlay = Overlay::None;
                 // The footer says the review is being published until the worker answers.
@@ -8998,6 +9040,15 @@ fn jump_to_comment(model: &mut AppModel, comment: &ReviewComment, effects: &mut 
         return;
     };
     match anchor {
+        Anchor::Lines { start, .. }
+            if model
+                .context
+                .part
+                .has_no_line_of(comment, model.context.head_oid.as_deref()) =>
+        {
+            let said = comment_location::line_not_shown_message(&path, start);
+            model.status_message = Some(said);
+        }
         Anchor::Lines { side, start, .. } => {
             navigate(model, path, (start, side), None, true, true, effects);
         }

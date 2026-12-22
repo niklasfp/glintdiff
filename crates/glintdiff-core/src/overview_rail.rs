@@ -1382,6 +1382,7 @@ pub mod sample {
             submodule: None,
             stats_pending: false,
             whole: None,
+            before_part: Default::default(),
         };
 
         let find = InFileFind::new(&new_text, SearchQuery::new("saturating_mul"));
@@ -1411,6 +1412,7 @@ pub mod sample {
             },
             changed_symbols: Vec::new(),
             file_status: DerivedStatus::Unreviewed,
+            shown_reviewed: false,
             comments,
             preview: DiffPreview::default(),
         };

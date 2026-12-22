@@ -7,7 +7,7 @@
 //! - Compressed `last_reviewed_snapshot` blobs (via pure-Rust `flate2` + `zlib-rs`) for
 //!   `Since Last Review Pass` interdiffs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -934,6 +934,14 @@ impl ReviewStore {
                 PRIMARY KEY (session_id, head_oid)
             );
 
+            CREATE TABLE IF NOT EXISTS reviewed_changes (
+                session_id INTEGER NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+                path TEXT NOT NULL,
+                net_diff_hash TEXT NOT NULL,
+                head_oid TEXT NOT NULL,
+                PRIMARY KEY (session_id, path, net_diff_hash)
+            );
+
             CREATE TABLE IF NOT EXISTS diff_stat_cache (
                 version INTEGER NOT NULL,
                 path TEXT NOT NULL,
@@ -1233,6 +1241,95 @@ impl ReviewStore {
             ],
         )?;
         Ok(())
+    }
+
+    /// The review of `head_oid` goes on: a mark that finished it was taken back. A published
+    /// review stays one.
+    pub fn note_head_unfinished(&self, session_id: i64, head_oid: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE reviewed_heads SET finished_at = NULL
+             WHERE session_id = ?1 AND head_oid = ?2 AND NOT published",
+            params![session_id, head_oid],
+        )?;
+        Ok(())
+    }
+
+    /// Records that the reviewer read these changes of the file at `path`, at `head_oid`.
+    ///
+    /// `file_reviews` has only the last mark of a file. Which version of it was reviewed at an
+    /// earlier head is what a part of a range is completed by, also when a later one was
+    /// marked since. The version marked before this table knew of it is taken over first.
+    pub fn note_changes_reviewed(
+        &self,
+        session_id: i64,
+        path: &str,
+        head_oid: &str,
+        hashes: &[&str],
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO reviewed_changes (session_id, path, net_diff_hash, head_oid)
+             SELECT session_id, path, net_diff_hash, '' FROM file_reviews
+             WHERE session_id = ?1 AND path = ?2 AND status = ?3",
+            params![session_id, path, ReviewStatus::Reviewed.as_str()],
+        )?;
+        for hash in hashes {
+            tx.execute(
+                "INSERT OR IGNORE INTO reviewed_changes
+                    (session_id, path, net_diff_hash, head_oid)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![session_id, path, hash, head_oid],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Takes back what [`Self::note_changes_reviewed`] recorded for the file at `head_oid`,
+    /// and these changes whenever they were read. What was read at other heads stays.
+    pub fn forget_changes_reviewed(
+        &self,
+        session_id: i64,
+        path: &str,
+        head_oid: &str,
+        hashes: &[&str],
+    ) -> Result<()> {
+        self.note_changes_reviewed(session_id, path, head_oid, &[])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM reviewed_changes
+             WHERE session_id = ?1 AND path = ?2 AND head_oid = ?3",
+            params![session_id, path, head_oid],
+        )?;
+        for hash in hashes {
+            tx.execute(
+                "DELETE FROM reviewed_changes
+                 WHERE session_id = ?1 AND path = ?2 AND net_diff_hash = ?3",
+                params![session_id, path, hash],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The changes of each file that the reviewer read at any head, by path
+    /// ([`FileChangeStat::net_diff_hash`](crate::git::FileChangeStat)).
+    pub fn reviewed_changes(&self, session_id: i64) -> Result<HashMap<String, HashSet<String>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path, net_diff_hash FROM reviewed_changes WHERE session_id = ?1
+             UNION
+             SELECT path, net_diff_hash FROM file_reviews WHERE session_id = ?1 AND status = ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![session_id, ReviewStatus::Reviewed.as_str()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?;
+        let mut out: HashMap<String, HashSet<String>> = HashMap::new();
+        for row in rows {
+            let (path, hash) = row?;
+            out.entry(path).or_default().insert(hash);
+        }
+        Ok(out)
     }
 
     /// The heads the session's review was done at ([`crate::review_scope::since_which_head`]).

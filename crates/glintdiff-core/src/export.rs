@@ -1,13 +1,14 @@
 //! Structured Markdown, AI-prompt, and JSON exporters for review notes & branch status.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::comment_labels::{LabelSet, label_order};
 use crate::comment_time;
 use crate::error::Result;
-use crate::git::{FileChangeStat, RepoContext, SubmoduleChange};
+use crate::git::{FileChangeStat, GitRepository, RepoContext, SubmoduleChange};
 use crate::providers::ExternalReviewContext;
 use crate::pull_request::{PullRequestKey, review_branch, review_phrase, review_title};
 use crate::references::{IssueReference, PrimaryIssue};
@@ -178,6 +179,39 @@ pub fn render_export(
             true,
         )),
     }
+}
+
+/// Writes an export to the file the reviewer chose, and says so or why not. Never into the
+/// repository: neither its Git directory nor a working tree of it, this one or another.
+pub fn save_outside_repository(git: &GitRepository, path: &Path, words: &str) -> String {
+    match is_in_repository(git, path) {
+        Ok(false) => match std::fs::write(path, words) {
+            Ok(()) => format!("Saved {}.", path.display()),
+            Err(e) => format!("Not saved: {e}"),
+        },
+        Ok(true) => "Not saved: GlintDiff changes nothing in the repository. Choose a folder \
+                     outside it."
+            .to_string(),
+        Err(e) => format!("Not saved: {e}"),
+    }
+}
+
+fn is_in_repository(git: &GitRepository, path: &Path) -> Result<bool> {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    // The file itself can be a link into the repository, or not be there yet. A link to a file
+    // that is not there could lead anywhere.
+    if path.is_symlink() && !path.exists() {
+        return Ok(true);
+    }
+    let at: PathBuf = match (path.canonicalize(), path.parent()) {
+        (Ok(file), _) => file,
+        (Err(_), Some(folder)) => real(folder),
+        (Err(_), None) => path.to_path_buf(),
+    };
+    let mut folders = crate::refs::worktree_folders(git)?;
+    folders.push(git.workdir().to_path_buf());
+    folders.push(git.git_common_dir().to_path_buf());
+    Ok(folders.iter().any(|folder| at.starts_with(real(folder))))
 }
 
 /// `[key](url)`, or the bare key when it has no link.

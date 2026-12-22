@@ -146,6 +146,21 @@ pub fn comparison_target(base: &str, worktree: &WorktreeInfo) -> Option<crate::g
     })
 }
 
+/// The folders of the main and every linked worktree, from their registration alone.
+pub(crate) fn worktree_folders(git: &GitRepository) -> crate::Result<Vec<PathBuf>> {
+    let repo = git.local_repo();
+    let main = repo.main_repo().ok();
+    let mut folders: Vec<PathBuf> = main
+        .iter()
+        .filter_map(|main| main.workdir().map(absolute))
+        .collect();
+    let linked = repo
+        .worktrees()
+        .map_err(|e| crate::error::CoreError::Git(format!("list worktrees: {e}")))?;
+    folders.extend(linked.iter().filter_map(|proxy| proxy.base().ok()));
+    Ok(folders)
+}
+
 /// The main worktree first, then every linked worktree by its private Git directory.
 ///
 /// Reads the repository's administrative files, `HEAD` and the review database; opens no

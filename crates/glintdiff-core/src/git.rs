@@ -441,6 +441,22 @@ pub struct FileChangeStat {
     /// that is no longer among them.
     #[serde(default, skip_serializing)]
     pub whole: Option<Box<FileChangeStat>>,
+    /// The file's change up to where the part starts, on a row that has a [`Self::whole`].
+    #[serde(skip)]
+    pub before_part: BeforePart,
+}
+
+/// What the review changed in a file up to the head a part of a range starts from: what the
+/// part does not show.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum BeforePart {
+    /// Not worked out: the part does not start at a head that was reviewed.
+    #[default]
+    Unknown,
+    /// Nothing: the part shows all there is of the file.
+    Unchanged,
+    /// The file's row in all changes as they were at that head.
+    Changed(Box<FileChangeStat>),
 }
 
 /// Version of what [`FileStats`] holds for a [`StatsKey`]. Raise it when the same key would
@@ -1145,6 +1161,22 @@ impl GitRepository {
         Ok(paths)
     }
 
+    /// The rows of a range as [`Self::list_change_rows`] lists them, and the files of the
+    /// range that the part shown does not list. Read from the object database only.
+    pub fn list_range_rows(&self, ctx: &RepoContext) -> Result<RangeRows> {
+        let repo = self.repo.to_thread_local();
+        let old_id = parse_opt_oid(ctx.merge_base_oid.as_deref());
+        let new_id = parse_opt_oid(ctx.head_oid.as_deref());
+        let whole = list_tree_to_tree_changes(&repo, old_id, new_id)?;
+        if ctx.part.shows_all() {
+            return Ok(RangeRows {
+                shown: whole,
+                outside: Vec::new(),
+            });
+        }
+        list_part_changes(&repo, ctx, whole)
+    }
+
     /// Lists the changed files of `target` as rows whose stats may still be pending
     /// ([`FileChangeStat::stats_pending`]). Which rows there are, their kind and their rename
     /// pairing are final; no file is diffed to produce them.
@@ -1169,7 +1201,7 @@ impl GitRepository {
                 if ctx.part.shows_all() {
                     return Ok(whole);
                 }
-                list_part_changes(&repo, ctx, whole)
+                Ok(list_part_changes(&repo, ctx, whole)?.shown)
             }
             DiffTarget::SingleCommit { rev } => {
                 let new_id = resolve_commit_oid(&repo, rev)?;
@@ -1261,6 +1293,7 @@ impl GitRepository {
                                 submodule: None,
                                 stats_pending: false,
                                 whole: None,
+                                before_part: Default::default(),
                             });
                         }
                         Ok(None) => {
@@ -1288,6 +1321,7 @@ impl GitRepository {
                                 submodule: None,
                                 stats_pending: false,
                                 whole: None,
+                                before_part: Default::default(),
                             });
                         }
                         Err(_) => {}
@@ -2326,8 +2360,17 @@ fn pending_row(
     }
 }
 
+/// The change list of a range ([`GitRepository::list_range_rows`]).
+#[derive(Clone, Debug, Default)]
+pub struct RangeRows {
+    /// The rows of the part that is shown.
+    pub shown: Vec<FileChangeStat>,
+    /// The rows of all changes whose files are not among `shown`, by path.
+    pub outside: Vec<FileChangeStat>,
+}
+
 /// The rows of the part of a range that `ctx` shows, each with the row of its file in `whole`,
-/// the changes of the whole range.
+/// the changes of the whole range, and what is left of those.
 ///
 /// What is new since the last review is the difference of two heads. When the branch was put
 /// on a newer base in between, that difference also holds everything the base brought along,
@@ -2336,13 +2379,14 @@ fn list_part_changes(
     repo: &gix::Repository,
     ctx: &RepoContext,
     whole: Vec<FileChangeStat>,
-) -> Result<Vec<FileChangeStat>> {
+) -> Result<RangeRows> {
     let (old, new) = ctx.compared();
     let mut rows = list_tree_to_tree_changes(repo, parse_opt_oid(old), parse_opt_oid(new))?;
     let mut whole: HashMap<String, FileChangeStat> = whole
         .into_iter()
         .map(|row| (row.path.clone(), row))
         .collect();
+    let mut before = None;
     if let ResolvedPart::Since { head } = &ctx.part {
         let reviewed = parse_opt_oid(Some(head));
         let base = parse_opt_oid(ctx.base_oid.as_deref());
@@ -2355,19 +2399,45 @@ fn list_part_changes(
                 .or(Some(base)),
             _ => None,
         };
-        let then: BTreeSet<String> = list_tree_to_tree_changes(repo, fork, reviewed)?
-            .into_iter()
-            .flat_map(|row| row.old_path.into_iter().chain([row.path]))
+        let then = list_tree_to_tree_changes(repo, fork, reviewed)?;
+        let changed_then: BTreeSet<&str> = then
+            .iter()
+            .flat_map(|row| {
+                row.old_path
+                    .as_deref()
+                    .into_iter()
+                    .chain([row.path.as_str()])
+            })
             .collect();
-        let of_the_range = |path: &str| whole.contains_key(path) || then.contains(path);
+        let of_the_range = |path: &str| whole.contains_key(path) || changed_then.contains(path);
         rows.retain(|row| {
             of_the_range(&row.path) || row.old_path.as_deref().is_some_and(of_the_range)
         });
+        let by_path: HashMap<String, FileChangeStat> = then
+            .into_iter()
+            .map(|row| (row.path.clone(), row))
+            .collect();
+        before = Some(by_path);
     }
     for row in &mut rows {
         row.whole = whole.remove(&row.path).map(Box::new);
+        if let (Some(before), Some(_)) = (&mut before, &row.whole) {
+            // A file that was renamed since had its old name then.
+            let name_then = row.old_path.as_deref().unwrap_or(&row.path);
+            row.before_part = before
+                .get(name_then)
+                .cloned()
+                .map_or(BeforePart::Unchanged, |row| {
+                    BeforePart::Changed(Box::new(row))
+                });
+        }
     }
-    Ok(rows)
+    let mut outside: Vec<FileChangeStat> = whole.into_values().collect();
+    outside.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(RangeRows {
+        shown: rows,
+        outside,
+    })
 }
 
 fn list_tree_to_tree_changes(

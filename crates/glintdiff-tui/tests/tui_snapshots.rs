@@ -1236,6 +1236,7 @@ fn composer_lists_every_tag_on_one_line_and_the_card_names_it_in_sentence_case()
         "",
         &stored,
         &glintdiff_core::comment_labels::LabelSet::system(),
+        &Default::default(),
     );
     assert_eq!(request.comments[0].body, "question: Why saturate here?");
 }
@@ -8997,6 +8998,29 @@ fn a_pull_request_review_shows_the_pull_request_and_never_the_working_tree() {
     assert_eq!(branch.target, DiffTarget::CommittedOnly);
 }
 
+/// Picks "since your last review" in the mode switcher of a pull request.
+fn choose_since(model: &mut AppModel, ws: &mut ReviewWorkspace) {
+    let _ = update(model, Msg::OpenModeSwitcher);
+    let Overlay::ModeSwitcher { selected, .. } = model.overlay else {
+        panic!("the switcher is not open");
+    };
+    let step = if selected == 0 {
+        Msg::MoveDown
+    } else {
+        Msg::MoveUp
+    };
+    for _ in 0..selected.abs_diff(1) {
+        let _ = update(model, step.clone());
+    }
+    assert!(matches!(
+        model.overlay,
+        Overlay::ModeSwitcher { selected: 1, .. }
+    ));
+    let effects = update(model, Msg::OverlayConfirm);
+    assert_eq!(effects, [Effect::RequestReload], "the same review");
+    apply_effects_sync(effects, model, ws);
+}
+
 /// The scope the terminal app adds to its mode switcher for a pull request: what changed since
 /// the reviewer's last review of it, also when the branch was pushed over.
 #[test]
@@ -9019,20 +9043,6 @@ fn a_pull_request_shows_what_changed_since_the_last_review() {
     let reviewed = ws.context.head_oid.clone().unwrap();
     // Without an earlier review there is nothing to compare with: all changes, and why.
     let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
-    let choose_since = |model: &mut AppModel, ws: &mut ReviewWorkspace| {
-        let _ = update(model, Msg::OpenModeSwitcher);
-        while !matches!(model.overlay, Overlay::ModeSwitcher { selected: 1, .. }) {
-            let step = if matches!(model.overlay, Overlay::ModeSwitcher { selected: 0, .. }) {
-                Msg::MoveDown
-            } else {
-                Msg::MoveUp
-            };
-            let _ = update(model, step);
-        }
-        let effects = update(model, Msg::OverlayConfirm);
-        assert_eq!(effects, [Effect::RequestReload], "the same review");
-        apply_effects_sync(effects, model, ws);
-    };
     let all = model.entries.len();
     choose_since(&mut model, &mut ws);
     assert_eq!(model.entries.len(), all);
@@ -9101,6 +9111,126 @@ fn a_pull_request_shows_what_changed_since_the_last_review() {
         "{screen}"
     );
     assert!(screen.contains("zz_other.txt"), "{screen}");
+}
+
+/// In a part of a pull request nothing outside it is taken for reviewed, a line only the part
+/// has takes no comment, and a comment the pull request has no file for goes into the summary,
+/// which the dialog says before it is sent.
+#[test]
+fn a_part_of_a_pull_request_names_what_lies_outside_of_it() {
+    let (dir, key) = setup_fetched_pull_request();
+    let repo = dir.path();
+    let mut ws = ReviewWorkspace::open(repo, None, key.target()).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let mark = |ws: &mut ReviewWorkspace, path: &str| {
+        let row = model.entries.iter().find(|e| e.stat.path == path).unwrap();
+        let view = ws
+            .load_focused_file(&row.stat, &Default::default(), false)
+            .unwrap();
+        ws.mark_shown_file(&view.change(), ReviewStatus::Reviewed)
+            .unwrap()
+    };
+    // Two of its three files are reviewed, and one of them has a comment.
+    assert_eq!(model.entries.len(), 3);
+    mark(&mut ws, "src/calc.rs");
+    mark(&mut ws, "tests/calc_test.rs");
+    ws.store
+        .add_comment(&glintdiff_core::store::NewComment {
+            session_id: ws.session.id,
+            path: Some("tests/calc_test.rs".into()),
+            anchor_kind: glintdiff_core::store::AnchorKind::Line,
+            side: glintdiff_core::store::DiffSide::New,
+            start_line: Some(3),
+            end_line: Some(3),
+            hunk_hash: None,
+            label: "comment".into(),
+            blocking: false,
+            body: "Is this test needed?".into(),
+            snippet: None,
+        })
+        .unwrap();
+
+    // The author takes the commented file out again and adds another.
+    let work = tempfile::tempdir().unwrap();
+    let tree = work.path().join("wt");
+    git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            tree.to_str().unwrap(),
+            &key.head_ref(),
+        ],
+    );
+    std::fs::write(tree.join("zz_pushed.txt"), "pushed later\n").unwrap();
+    std::fs::remove_file(tree.join("tests/calc_test.rs")).unwrap();
+    git(&tree, &["add", "-A"]);
+    git(&tree, &["commit", "-m", "pushed later"]);
+    git(&tree, &["update-ref", &key.head_ref(), "HEAD"]);
+
+    choose_since(&mut model, &mut ws);
+    let screen = render_to_string(&mut model, 156, 36);
+    let paths: Vec<&str> = model.entries.iter().map(|e| e.stat.path.as_str()).collect();
+    assert_eq!(paths, ["tests/calc_test.rs", "zz_pushed.txt"], "{screen}");
+    // Three files are in the pull request, and one of them is reviewed.
+    assert_eq!(model.summary.total_files, 3);
+    assert_eq!(model.summary.reviewed_files, 1);
+    assert!(screen.contains("1/3"), "{screen}");
+    let note = model.status_message.clone().unwrap();
+    assert!(
+        note.ends_with("Not reviewed outside of this: Cargo.lock."),
+        "{note}"
+    );
+
+    // The pull request leaves the deleted file as it was, so no line of it takes a comment.
+    model.focus = FocusPane::Files;
+    let mut effects = Vec::new();
+    // Over the heading of its group.
+    while effects.is_empty() && model.nav_cursor > 0 {
+        effects = update(&mut model, Msg::MoveUp);
+    }
+    apply_effects_sync(effects, &mut model, &mut ws);
+    let screen = render_to_string(&mut model, 156, 36);
+    let on = model.focused_path.as_deref();
+    assert_eq!(on, Some("tests/calc_test.rs"), "{screen}");
+    let _ = update(&mut model, Msg::OpenCommentComposer);
+    assert_eq!(model.overlay, Overlay::None);
+    let refusal = model.status_message.clone().unwrap();
+    assert!(
+        refusal.contains("no line of it takes a comment"),
+        "{refusal}"
+    );
+
+    // What was written there before goes into the summary.
+    let _ = update(&mut model, Msg::OpenPublishReview);
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(
+        screen.contains("The pull request does not change the file of tests/calc_test.rs:3"),
+        "{screen}"
+    );
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    let [Effect::PublishPrReview { request }] = effects.as_slice() else {
+        panic!("{effects:?}");
+    };
+    assert!(request.comments.is_empty());
+    let summary = &request.summary_body;
+    assert!(
+        summary.contains("`tests/calc_test.rs:3`: Is this test needed?"),
+        "{summary}"
+    );
+
+    // A comment on a line of the base is on none of the lines shown, so nothing jumps to one.
+    model.inspector_cursor = 0;
+    model.all_comments.retain(|c| c.start_line == Some(3));
+    model.all_comments[0].side = glintdiff_core::store::DiffSide::Old;
+    model.overlay = Overlay::None;
+    model.inspector_open = true;
+    model.inspector_tab = InspectorTab::Comments;
+    model.focus = FocusPane::Inspector;
+    let _ = update(&mut model, Msg::SelectOrActivate);
+    let said = model.status_message.clone().unwrap();
+    assert!(said.contains("is not on a line of what is shown"), "{said}");
 }
 
 #[test]

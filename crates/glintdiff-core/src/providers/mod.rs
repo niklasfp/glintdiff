@@ -12,6 +12,7 @@ pub mod github_queue;
 
 pub use error::{ProviderError, ProviderErrorKind};
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -19,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::autolinks::Autolink;
 use crate::comment_labels::LabelSet;
+use crate::comment_location::location_label;
 use crate::config::{AppConfig, AtlassianBackend, GitHubBackend};
 use crate::error::{CoreError, Result};
 use crate::providers::atlassian::{AtlassianMcpProvider, JiraRestProvider};
@@ -1130,18 +1132,59 @@ fn blocking_comments(n: usize) -> String {
     }
 }
 
+/// Whether `comment` is on a line of a file the pull request does not change, so that it is
+/// written into the summary.
+pub fn goes_outside(comment: &ReviewComment, not_in_pr: &BTreeSet<String>) -> bool {
+    matches!(comment.anchor_kind, AnchorKind::Line | AnchorKind::Range)
+        && comment.start_line.is_some_and(|line| line > 0)
+        && comment
+            .path
+            .as_ref()
+            .is_some_and(|path| not_in_pr.contains(path))
+}
+
+/// What both apps say before a review is sent when comments of it are not in the diff of the
+/// pull request ([`goes_outside`]); `None` when all are.
+pub fn outside_sentence(
+    comments: &[ReviewComment],
+    not_in_pr: &BTreeSet<String>,
+) -> Option<String> {
+    let places: Vec<String> = comments
+        .iter()
+        .filter(|c| publish_sends(c) && goes_outside(c, not_in_pr))
+        .map(location_label)
+        .collect();
+    let (first, more) = places.split_first()?;
+    Some(match more.len() {
+        0 => format!(
+            "The pull request does not change the file of {first}: that comment goes into the \
+             summary, with its place."
+        ),
+        n => format!(
+            "The pull request does not change the files of {first} and {n} more: those comments \
+             go into the summary, with their places."
+        ),
+    })
+}
+
 /// Builds a [`PublishReviewRequest`] from the local comments a publish sends
 /// ([`publish_sends`]: open, and not sent by an earlier review), converting line/range
 /// comments into inline PR comments and rolling file/branch comments into the review summary.
 /// Each body is written with its label in front (`nit: trailing space`), with a
 /// `(blocking)` or `(non-blocking)` decoration where the comment differs from its label's
 /// default in `labels`.
+///
+/// A host takes a review whole or not at all, and refuses it for one comment on a file the pull
+/// request does not change. A line comment on one of the paths in `not_in_pr`
+/// ([`ReviewProgressSummary::commented_outside`](crate::ReviewProgressSummary)) is therefore
+/// one of the notes too, with the place it is about.
 pub fn build_publish_request_from_comments(
     pr_number: u64,
     verdict: ReviewVerdict,
     summary_body: &str,
     local_comments: &[ReviewComment],
     labels: &LabelSet,
+    not_in_pr: &BTreeSet<String>,
 ) -> PublishReviewRequest {
     let mut inline = Vec::new();
     let mut general_notes = Vec::new();
@@ -1153,6 +1196,10 @@ pub fn build_publish_request_from_comments(
         }
         published.push(PublishedComment::from(c));
         let tagged_body = labels.written(&c.label, c.blocking, &c.body);
+        if goes_outside(c, not_in_pr) {
+            general_notes.push(format!("- `{}`: {tagged_body}", location_label(c)));
+            continue;
+        }
         match (c.anchor_kind, c.path.as_deref(), c.start_line) {
             (AnchorKind::Line | AnchorKind::Range, Some(path), Some(line)) if line > 0 => {
                 inline.push(DraftPrComment {
@@ -1641,6 +1688,7 @@ mod tests {
             "Overall looking good.",
             &comments,
             &LabelSet::system(),
+            &BTreeSet::new(),
         );
         assert_eq!(req.pr_number, 42);
         // Every open comment it carries, inline or among the notes, is locked once published.
@@ -1697,8 +1745,14 @@ mod tests {
             line_comment(4, "security", false, CommentState::Open),
             line_comment(5, "typed-in", false, CommentState::Open),
         ];
-        let req =
-            build_publish_request_from_comments(1, ReviewVerdict::Comment, "", &comments, &labels);
+        let req = build_publish_request_from_comments(
+            1,
+            ReviewVerdict::Comment,
+            "",
+            &comments,
+            &labels,
+            &BTreeSet::new(),
+        );
         let bodies: Vec<_> = req.comments.iter().map(|c| c.body.as_str()).collect();
         assert_eq!(
             bodies,
@@ -1769,6 +1823,7 @@ mod tests {
             "",
             &comments,
             &LabelSet::default(),
+            &BTreeSet::new(),
         );
         assert_eq!(
             req.published.iter().map(|c| c.id).collect::<Vec<_>>(),
@@ -1786,6 +1841,7 @@ mod tests {
             "Looks good.",
             &comments[..1],
             &LabelSet::default(),
+            &BTreeSet::new(),
         );
         assert!(req.comments.is_empty() && req.published.is_empty());
         assert_eq!(req.summary_body, "Looks good.");
@@ -1804,6 +1860,7 @@ mod tests {
             "",
             &[edited],
             &LabelSet::default(),
+            &BTreeSet::new(),
         );
         assert_eq!(req.comments.len(), 1);
         assert_eq!(req.comments[0].body, "nit: reworded");

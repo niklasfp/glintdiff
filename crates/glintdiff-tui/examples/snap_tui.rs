@@ -1804,6 +1804,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     submodule: None,
                     stats_pending: false,
                     whole: None,
+                    before_part: Default::default(),
                 },
                 blobs: FileBlobs {
                     old_bytes: Some(old_bytes),
@@ -1832,6 +1833,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 hunk_progress: FileHunkProgress::default(),
                 changed_symbols: Vec::new(),
                 file_status: DerivedStatus::Unreviewed,
+                shown_reviewed: false,
                 comments: Vec::new(),
                 preview,
             };

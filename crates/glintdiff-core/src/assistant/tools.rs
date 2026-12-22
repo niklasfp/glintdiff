@@ -355,7 +355,7 @@ impl<'a> ReviewTools<'a> {
             "base_ref": ws.context.base_ref,
             "target": ws.target.label(),
             // Which part of the review the files are, when they are not all of it.
-            "shown": scope_note(&ws.target, &ws.context, entries.len()),
+            "shown": scope_note(&ws.target, &ws.context, &summary),
             "total_files": summary.total_files,
             "reviewed_files": summary.reviewed_files,
             "stale_files": summary.stale_files,
@@ -700,11 +700,11 @@ impl<'a> ReviewTools<'a> {
         // Nor does a line that is not the one of that number in the review: the draft would
         // be published somewhere else.
         if start_line.is_some()
-            && let Some(refusal) = self
-                .ws
-                .context
-                .part
-                .comment_refusal(side, self.ws.context.head_oid.as_deref())
+            && let Some(refusal) = self.ws.context.part.new_line_comment_refusal(
+                side,
+                self.ws.context.head_oid.as_deref(),
+                self.changed_stat(&path).ok(),
+            )
         {
             return Err(refusal.to_string());
         }
