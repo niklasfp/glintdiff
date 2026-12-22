@@ -924,6 +924,8 @@ pub fn mount_trust_dialog(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &
         .w_full()
         .shrink()
         .min_h(0.0)
+        // Room for the scroll bar beside the text.
+        .pr(12.0)
         .gap(10.0)
         .scroll(ScrollSpec {
             stick_bottom: s.code_trust_opens_at_end,
@@ -945,7 +947,7 @@ pub fn mount_trust_dialog(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &
                 }),
         );
     }
-    card = card.child(sentences).child(
+    card = card.child(kit.scroll_bar(sentences)).child(
         row()
             .w_full()
             .gap(8.0)

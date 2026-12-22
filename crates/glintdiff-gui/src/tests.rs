@@ -1850,6 +1850,131 @@ fn the_palette_runs_go_to_and_peek_definition() {
     assert!(rt.find("peek-definition-dialog").is_some());
 }
 
+/// The height of the scroll bar's track beside the scroll view keyed `key`: nothing while the
+/// content fits, `None` when the view has no bar at all.
+fn scroll_bar_height(rt: &Runtime<AppState>, key: &str) -> Option<f32> {
+    let area = format!("{key}-scroll-area");
+    rt.elements()
+        .into_iter()
+        .find(|e| {
+            let mut path = e.path.rsplit('/');
+            !e.exiting && path.next() == Some("scroll-bar") && path.next() == Some(area.as_str())
+        })
+        .map(|e| e.rect[3])
+}
+
+#[test]
+fn views_that_scroll_have_a_scroll_bar() {
+    type Setup = Box<dyn Fn(&mut AppState)>;
+    let fx = create_fixture();
+    let scene = |name: &'static str| -> Setup {
+        let setup = SCENES
+            .iter()
+            .find(|(scene, _)| *scene == name)
+            .unwrap_or_else(|| panic!("no scene {name}"))
+            .1;
+        Box::new(setup)
+    };
+    let definition = |line: u32| glintdiff_core::nav::DefinitionMatch {
+        path: "src/calc.rs".to_string(),
+        line,
+        end_line: line + 2,
+        name: "apply_discount".to_string(),
+        kind: glintdiff_core::ast::SymbolKind::Function,
+        container: None,
+        signature: None,
+        doc_comment: None,
+        origin: glintdiff_core::nav::MatchOrigin::ChangedFile,
+        is_changed_file: true,
+        side: glintdiff_core::store::DiffSide::New,
+        score: 1,
+    };
+    let picker: Setup = Box::new(move |s| {
+        s.def_picker = Some(crate::DefinitionPickerState {
+            query_name: "apply_discount".to_string(),
+            matches: (1..=40).map(definition).collect(),
+            selected: 0,
+            peek_only: false,
+        });
+    });
+    let peek: Setup = Box::new(move |s| {
+        s.peek_snippet = Some(glintdiff_core::nav::PeekSnippet {
+            path: "src/calc.rs".to_string(),
+            target_line: 1,
+            start_line: 1,
+            lines: (1..=60).map(|n| format!("let line_{n} = {n};")).collect(),
+            syntax_spans: Vec::new(),
+            symbol: definition(1),
+            truncated: false,
+        });
+    });
+    let worktrees = scene("worktrees");
+    let many_worktrees: Setup = Box::new(move |s| {
+        worktrees(s);
+        let last = s.worktrees.last().cloned().expect("a worktree");
+        s.worktrees.extend((0..20).map(|n| {
+            let mut more = last.clone();
+            more.id = format!("more-{n}");
+            more
+        }));
+    });
+    let reply = scene("thread-resolve-confirm");
+    let long_reply: Setup = Box::new(move |s| {
+        reply(s);
+        s.thread_dialog = None;
+        s.ask_thread_action(
+            "t1",
+            glintdiff_core::thread_actions::ThreadAction::Reply(
+                "A line of a long reply.\n".repeat(60),
+            ),
+        );
+    });
+
+    let crash = scene(crate::CRASH_REPORT_SCENE);
+    let large_crash_report: Setup = Box::new(move |s| {
+        s.app_config.ui.fonts.code.size = 20.0;
+        crash(s);
+    });
+
+    // The key of the scroll view, what shows it, and a window short enough for it to overflow.
+    let cases: Vec<(&str, Setup, (f32, f32))> = vec![
+        (
+            crate::start_ui::START_PAGE_KEY,
+            scene(crate::START_PAGE_RECENT_LONG_SCENE),
+            (1320.0, 420.0),
+        ),
+        (
+            "queue-page-views-scroll",
+            scene(crate::QUEUE_PAGE_SCENE),
+            (1320.0, 320.0),
+        ),
+        ("worktree-scroll", many_worktrees, (1320.0, 820.0)),
+        ("def-picker-scroll", picker, (1320.0, 820.0)),
+        ("peek-scroll", peek, (1320.0, 820.0)),
+        ("crash-report-scroll", large_crash_report, (1320.0, 820.0)),
+        ("thread-confirm-reply-box", long_reply, (1320.0, 820.0)),
+        (
+            crate::code_mode_ui::CODE_TRUST_TEXT_KEY,
+            scene("repo-code-mode-trust"),
+            (1320.0, 480.0),
+        ),
+    ];
+    let mut without = Vec::new();
+    for (key, open, size) in cases {
+        let state = AppState::from_config(fx.config.clone(), false);
+        let mut rt = Runtime::new(state, view, size, Env::new(true, 2.0));
+        rt.frame(0.0);
+        rt.update(|s, _| open(s));
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        if scroll_bar_height(&rt, key).is_none_or(|height| height <= 0.0) {
+            without.push(format!("{key}: {:?}", scroll_bar_height(&rt, key)));
+        }
+    }
+    assert!(without.is_empty(), "no scroll bar: {without:#?}");
+}
+
 #[test]
 fn titlebar_theme_picker_about_focus_scrollbars_and_splitters() {
     let fx = create_fixture();

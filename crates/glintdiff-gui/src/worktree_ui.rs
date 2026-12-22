@@ -403,13 +403,15 @@ pub(crate) fn mount(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
             )
             .virtual_rows_version((s.worktrees_seq, s.worktree_ui.selected, s.worktrees.len()));
         list = list.child(
-            col()
-                .key("worktree-scroll")
-                .w_full()
-                .h(row_height * visible_rows)
-                .clip_rounded(5.0)
-                .scroll(ScrollSpec::default())
-                .child(rows),
+            kit.scroll_bar(
+                col()
+                    .key("worktree-scroll")
+                    .w_full()
+                    .h(row_height * visible_rows)
+                    .clip_rounded(5.0)
+                    .scroll(ScrollSpec::default())
+                    .child(rows),
+            ),
         );
     }
 
