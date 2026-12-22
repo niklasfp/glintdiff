@@ -781,7 +781,7 @@ fn render_tree_row(
 
             if let Some(e) = entry {
                 frow = frow.child(
-                    text(e.status.badge())
+                    text(e.badge())
                         .font(theme.mono_small(kit))
                         .color(derived_status_color(e.status, theme)),
                 );
@@ -859,7 +859,7 @@ fn render_file_row(
             st.select_file(&path_owned);
         })
         .child(
-            text(entry.status.badge())
+            text(entry.badge())
                 .font(theme.mono_small(kit))
                 .color(status_color),
         )
@@ -931,6 +931,20 @@ fn path_column(narrow: bool) -> El {
     }
 }
 
+/// The key of the path above the main pane.
+pub(crate) const FILE_PATH_KEY: &str = "main-pane-path";
+
+/// The path of the file in the pane. Where it does not fit, its first folders give way and the
+/// file's name stays; the whole path is then what the pointer brings up.
+fn file_path(path: &str, theme: &GuiTheme, kit: &Kit) -> El {
+    text(path.to_string())
+        .key(FILE_PATH_KEY)
+        .truncate_head()
+        .help_when_truncated(path.to_string())
+        .font(theme.mono(kit))
+        .color(theme.ink)
+}
+
 fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme) -> El {
     if s.view() == WorkspaceView::Repo && s.history.inspector.is_some() {
         return crate::history_ui::render_inspector(s, theme, kit, syn);
@@ -956,7 +970,7 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
         return pane_region(pane, FocusPane::Diff, "Diff", s, theme);
     };
 
-    let reviewed = focused.file_status == DerivedStatus::Reviewed;
+    let read = focused.change().is_read();
     let narrow = s.main_pane_is_narrow(theme);
     // A submodule pointer has no file behind it: the header offers nothing that needs one.
     let has_file = !focused.stat.is_submodule();
@@ -970,14 +984,7 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
             .center_y()
             .fill(theme.panel)
             .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
-            .child(
-                path_column(narrow).child(
-                    text(focused.stat.path.clone())
-                        .truncate()
-                        .font(theme.mono(kit))
-                        .color(theme.ink),
-                ),
-            )
+            .child(path_column(narrow).child(file_path(&focused.stat.path, theme, kit)))
             .children(loading_label(s, theme, kit))
             .child(
                 text(if has_file {
@@ -1094,10 +1101,13 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
                     .px(10.0)
                     .py(4.0)
                     .radius(5.0)
-                    .fill(if reviewed { theme.good } else { theme.accent })
+                    .fill(if read { theme.good } else { theme.accent })
                     .on_press(|st: &mut AppState| st.toggle_focused_file_reviewed())
                     .child(
-                        text(if reviewed {
+                        text(if focused.shown_reviewed {
+                            // There is more of the file than what is marked.
+                            "◐ Reviewed here"
+                        } else if read {
                             "✓ Reviewed"
                         } else {
                             "Mark Reviewed"
@@ -1228,9 +1238,9 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
             s,
         );
         if show_rail {
-            let columns = match s.diff_layout {
-                DiffLayoutMode::Unified => code_wrap_columns(s, theme, (52.0, 9.0, 1.0), 1.0),
-                DiffLayoutMode::SideBySide => code_wrap_columns(s, theme, (35.0, 4.0, 1.0), 2.0),
+            let columns = match s.shown_layout() {
+                DiffLayoutMode::Unified => code_wrap_columns(s, theme, UNIFIED_GUTTER, 1.0),
+                DiffLayoutMode::SideBySide => code_wrap_columns(s, theme, SPLIT_GUTTER, 2.0),
             };
             crate::overview_rail_ui::with_overview_rail(
                 viewport.min_w(0.0).h_full(),
@@ -1416,14 +1426,7 @@ fn render_source_pane(
                         .color(theme.accent),
                 ),
         )
-        .child(
-            path_column(narrow).child(
-                text(sv.path.clone())
-                    .truncate()
-                    .font(theme.mono(kit))
-                    .color(theme.ink),
-            ),
-        )
+        .child(path_column(narrow).child(file_path(&sv.path, theme, kit)))
         .children(loading_label(s, theme, kit));
     if gone.is_none() {
         header = header.child(
@@ -1692,16 +1695,33 @@ const MONO_ADVANCE: f32 = 0.6;
 /// How many monospace characters fit on one line before wrapping, or `0` before layout has
 /// measured the viewport.
 fn code_wrap_columns(s: &AppState, theme: &GuiTheme, gutter: (f32, f32, f32), sides: f32) -> usize {
-    let fonts = &theme.fonts;
     let pane = s.preview.text_viewport_width();
     if pane > 0.0 {
-        let code_char = MONO_ADVANCE * fonts.mono.size + fonts.code_letter_spacing;
-        let small_char = MONO_ADVANCE * fonts.mono_small.size + fonts.code_letter_spacing;
-        let text = pane / sides - gutter.0 - gutter.1 * small_char - gutter.2 * code_char;
-        (text / code_char.max(1.0)).floor().max(8.0) as usize
+        code_columns(pane, &theme.fonts, gutter, sides)
     } else {
         0
     }
+}
+
+/// What a row of the Unified layout spends beside its code: the pane's padding and the row's,
+/// both line numbers, the sign and two gaps.
+const UNIFIED_GUTTER: (f32, f32, f32) = (52.0, 9.0, 1.0);
+/// The same for one side of the Split layout: the cell's padding, one line number, the sign
+/// and the gaps.
+pub(crate) const SPLIT_GUTTER: (f32, f32, f32) = (35.0, 4.0, 1.0);
+
+/// How many characters of code a line has room for in a pane `width` points wide that `sides`
+/// columns of code share, each less its `gutter` (points, small characters, code characters).
+pub(crate) fn code_columns(
+    width: f32,
+    fonts: &ResolvedFonts,
+    gutter: (f32, f32, f32),
+    sides: f32,
+) -> usize {
+    let code_char = MONO_ADVANCE * fonts.mono.size + fonts.code_letter_spacing;
+    let small_char = MONO_ADVANCE * fonts.mono_small.size + fonts.code_letter_spacing;
+    let text = width / sides - gutter.0 - gutter.1 * small_char - gutter.2 * code_char;
+    (text / code_char.max(1.0)).floor().max(8.0) as usize
 }
 
 /// The height a row of code is taken to have until it has been laid out, measured and
@@ -1732,11 +1752,9 @@ fn diff_rows_list(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme) 
     s.main_list_mounted();
     let look = Rc::new(RowLook::new(theme, kit, syn));
     let keys = rows.clone();
-    // Unified: the pane's padding and the row's, both line numbers, the sign and two gaps.
-    // Split: half the pane each, less the cell's padding, one line number, sign and gaps.
     let estimate = match rows.layout() {
-        DiffLayoutMode::Unified => code_row_height(s, theme, (52.0, 9.0, 1.0), 1.0),
-        DiffLayoutMode::SideBySide => code_row_height(s, theme, (35.0, 4.0, 1.0), 2.0),
+        DiffLayoutMode::Unified => code_row_height(s, theme, UNIFIED_GUTTER, 1.0),
+        DiffLayoutMode::SideBySide => code_row_height(s, theme, SPLIT_GUTTER, 2.0),
     };
     let split = rows.layout() == DiffLayoutMode::SideBySide;
     let side = split.then_some(s.code_selection_side).flatten();

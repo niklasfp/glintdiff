@@ -841,12 +841,17 @@ impl AppState {
     /// Whether the main pane is too narrow for the path of its file beside the header's
     /// buttons: the path then has a line of its own, and the buttons as many as they need.
     pub(crate) fn main_pane_is_narrow(&self, theme: &GuiTheme) -> bool {
-        let width = self.frame.window_width.get();
+        self.main_pane_width()
+            .is_some_and(|width| width < 50.0 * theme.fonts.small.size)
+    }
+
+    /// How wide the main pane is beside the list and the panel; `None` before the first frame,
+    /// which says how wide the window is.
+    pub(crate) fn main_pane_width(&self) -> Option<f32> {
+        let window = self.frame.window_width.get();
         let beside = self.panes();
         let taken = |pane: Option<f32>| pane.map_or(0.0, |w| w + SPLITTER_WIDTH);
-        width > 0.0
-            && width - STRIP_WIDTH - taken(beside.list) - taken(beside.panel)
-                < 50.0 * theme.fonts.small.size
+        (window > 0.0).then(|| window - STRIP_WIDTH - taken(beside.list) - taken(beside.panel))
     }
 
     /// The width of the list on the left, as it shows or would show.
@@ -1636,7 +1641,7 @@ fn snapshot_badge(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
 /// The bar of Code: whether the files are read-only, and the way to what the review changes.
 fn code_bar(controls: El, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let chip = glintdiff_core::workspace_view::repo_chip_label(
-        s.summary.total_files,
+        s.summary.shown_files,
         s.summary.total_additions,
         s.summary.total_deletions,
     )

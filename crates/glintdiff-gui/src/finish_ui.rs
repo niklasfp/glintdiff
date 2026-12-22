@@ -11,7 +11,7 @@
 //! for a coding agent, or as a file.
 
 use std::borrow::Cow;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use glintdiff_core::comment_fold;
@@ -20,9 +20,11 @@ use glintdiff_core::export::{ExportFormat, ExportOptions, render_export};
 use glintdiff_core::focus::FocusPane;
 use glintdiff_core::git::FileChangeStat;
 use glintdiff_core::providers::{
-    PublishDefaults, ReviewVerdict, build_publish_request_from_comments, publish_sends,
+    PublishDefaults, PublishReviewRequest, ReviewVerdict, build_publish_request_from_comments,
+    outside_sentence, publish_sends,
 };
 use glintdiff_core::store::{CommentState, DerivedStatus, ReviewComment};
+use glintdiff_core::worker::WorkerReq;
 use rune::{
     Color, Cursor, El, FileDialogOptions, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row,
     text,
@@ -63,8 +65,59 @@ pub struct FinishUi {
     pub(crate) picked: Option<ReviewVerdict>,
     /// The comment the list's cursor is on.
     pub(crate) cursor: Option<i64>,
-    /// The summary of the review that is on its way, back in the form should it not get there.
-    sent: Option<TextEdit>,
+    /// The words of the review that is on its way.
+    on_its_way: Option<UnsentReview>,
+    /// The words of reviews that did not get there, until their form is opened again.
+    not_sent: Vec<UnsentReview>,
+    /// Said once more when the switch is done that a review failed during.
+    failure: Option<String>,
+}
+
+/// What was typed and picked for a review that the host has not taken. It belongs to that
+/// review and never shows in the form of another.
+struct UnsentReview {
+    /// The session of the review.
+    session: i64,
+    pull_request: u64,
+    summary: TextEdit,
+    picked: Option<ReviewVerdict>,
+}
+
+/// What `unsaved_drafts` calls the words of a review that is on its way, and of one that did
+/// not get there.
+const REVIEW_ON_ITS_WAY: &str = "The summary of the review that is still being sent";
+pub(crate) const REVIEW_NOT_SENT: &str = "The summary of a review that was not sent";
+
+impl FinishUi {
+    /// What stays when another review shows: words of a review are kept until it is back.
+    pub(crate) fn for_another_review(self) -> Self {
+        Self {
+            on_its_way: self.on_its_way,
+            not_sent: self.not_sent,
+            failure: self.failure,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn unsaved(&self) -> impl Iterator<Item = &'static str> {
+        let typed = |review: &UnsentReview| !review.summary.text.trim().is_empty();
+        let on_its_way = self.on_its_way.as_ref().is_some_and(typed);
+        let not_sent = self.not_sent.iter().any(typed);
+        on_its_way
+            .then_some(REVIEW_ON_ITS_WAY)
+            .into_iter()
+            .chain(not_sent.then_some(REVIEW_NOT_SENT))
+    }
+
+    /// The review that was on its way will not be answered for.
+    pub(crate) fn not_answered(&mut self) {
+        self.not_sent.extend(self.on_its_way.take());
+    }
+
+    pub(crate) fn discard_unsent(&mut self) {
+        self.on_its_way = None;
+        self.not_sent.clear();
+    }
 }
 
 const VERDICTS: [ReviewVerdict; 3] = [
@@ -151,6 +204,7 @@ impl AppState {
             );
             return;
         }
+        self.take_unsent_back();
         self.show_form(SideForm::Finish);
         self.pending_focus = Some(PUBLISH_INPUT_KEY);
     }
@@ -208,19 +262,27 @@ impl AppState {
             .collect()
     }
 
-    /// Files of the list that are not reviewed, and how many it has.
-    fn files_left(&self) -> (usize, usize) {
-        let left = self
-            .entries
-            .iter()
-            .filter(|e| e.status != DerivedStatus::Reviewed)
-            .count();
-        (left, self.entries.len())
+    /// The review the form shows, without the summary: its verdict and its comments.
+    pub fn review_to_send(&self) -> PublishReviewRequest {
+        self.request_of(&self.all_comments, "")
     }
 
-    /// The button of Finish review, drawn for `verdict`: sends the review. One at a time, and
-    /// only what the form shows.
-    pub fn send_review(&mut self, verdict: ReviewVerdict) {
+    fn request_of(&self, comments: &[ReviewComment], summary: &str) -> PublishReviewRequest {
+        let pr = self.external.pull_request.as_ref();
+        build_publish_request_from_comments(
+            pr.map_or(0, |pr| pr.number),
+            self.publish_verdict(),
+            summary,
+            comments,
+            &self.comment_labels,
+            &self.summary.commented_outside,
+        )
+    }
+
+    /// The button of Finish review, drawn with `drawn`: sends the review. One at a time, and
+    /// only what the form showed when the button was pressed.
+    pub fn send_review(&mut self, drawn: &PublishReviewRequest) {
+        let verdict = drawn.verdict;
         let Some(pr) = self.external.pull_request.clone() else {
             self.publish_open = false;
             return;
@@ -244,19 +306,20 @@ impl AppState {
             self.publish_open = false;
             return;
         };
-        let request = |comments: &[ReviewComment]| {
-            build_publish_request_from_comments(
-                pr.number,
-                verdict,
-                &self.publish_summary.text,
-                comments,
-                &self.comment_labels,
-            )
-        };
+        const CHANGED: &str = "Nothing was sent: the comments have changed. Look at the list \
+                               once more, then send.";
+        // A list that came in between the frame and the press has not been read.
+        if *drawn != self.review_to_send() {
+            self.status_message = Some(CHANGED.to_string());
+            return;
+        }
+        let session = ws.session.id;
+        let request =
+            |comments: &[ReviewComment]| self.request_of(comments, &self.publish_summary.text);
         let listed = request(&self.all_comments);
         // The list is a moment old: a comment can have been saved, resolved or edited since,
         // here or by another program. What is sent is what was read, or nothing.
-        let stored = match ws.store.list_comments(ws.session.id, None) {
+        let stored = match ws.store.list_comments(session, None) {
             Ok(comments) => request(&comments),
             Err(e) => {
                 self.status_message = Some(format!("Nothing was sent: {e}"));
@@ -264,11 +327,7 @@ impl AppState {
             }
         };
         if stored != listed {
-            self.status_message = Some(
-                "Nothing was sent: the comments have changed. Look at the list once more, \
-                 then send."
-                    .to_string(),
-            );
+            self.status_message = Some(CHANGED.to_string());
             self.refresh_entries();
             return;
         }
@@ -283,26 +342,68 @@ impl AppState {
         }
         self.publish_open = false;
         self.settle_focus();
-        self.changes.finish.sent = Some(std::mem::take(&mut self.publish_summary));
-        self.changes.finish.picked = None;
+        self.changes.finish.on_its_way = Some(UnsentReview {
+            session,
+            pull_request: pr.number,
+            summary: std::mem::take(&mut self.publish_summary),
+            picked: self.changes.finish.picked.take(),
+        });
         self.start_publishing(listed);
     }
 
     /// The host has the review: its text is not needed any more.
     pub(crate) fn review_sent(&mut self) {
-        self.changes.finish.sent = None;
+        self.changes.finish.on_its_way = None;
     }
 
-    /// The review did not get there: its text is back in the form, unless another one was
-    /// begun. Returns whether it is.
-    pub(crate) fn review_not_sent(&mut self) -> bool {
-        match self.changes.finish.sent.take() {
-            Some(text) if self.publish_summary.text.trim().is_empty() => {
-                let kept = !text.text.trim().is_empty();
-                self.publish_summary = text;
-                kept
+    /// The review did not get there because of `why`. What was typed for it is kept for its
+    /// form, and the status bar says where.
+    pub(crate) fn review_not_sent(&mut self, why: &str) {
+        let mut said = why.to_string();
+        if let Some(review) = &self.changes.finish.on_its_way {
+            let here = self.session_id() == Some(review.session);
+            if !here {
+                said = format!("Pull request #{}: {said}", review.pull_request);
             }
-            _ => false,
+            if !review.summary.text.trim().is_empty() {
+                said.push_str(if here && !self.is_switching_review() {
+                    " · Your summary is kept (P)."
+                } else {
+                    " · Your summary is kept with its pull request."
+                });
+            }
+        }
+        self.changes.finish.not_answered();
+        if self.is_switching_review() {
+            self.changes.finish.failure = Some(said.clone());
+        }
+        self.status_message = Some(said);
+    }
+
+    /// Says once more what failed while the review that is shown now was on its way: the
+    /// switch had the last word in the status bar.
+    pub(crate) fn say_review_not_sent(&mut self) {
+        if let Some(failure) = self.changes.finish.failure.take() {
+            self.status_message = Some(failure);
+        }
+    }
+
+    fn session_id(&self) -> Option<i64> {
+        self.workspace.as_ref().map(|ws| ws.session.id)
+    }
+
+    /// What was typed and picked for a review of this session that was not sent is back in
+    /// the form, unless another one was begun.
+    fn take_unsent_back(&mut self) {
+        let finish = &mut self.changes.finish;
+        let session = self.workspace.as_ref().map(|ws| ws.session.id);
+        let of_this = |review: &UnsentReview| Some(review.session) == session;
+        if self.publish_summary.text.trim().is_empty()
+            && let Some(at) = finish.not_sent.iter().rposition(of_this)
+        {
+            let review = finish.not_sent.remove(at);
+            self.publish_summary = review.summary;
+            finish.picked = review.picked;
         }
     }
 
@@ -359,42 +460,15 @@ impl AppState {
         };
         tx.save_file(options, move |s: &mut AppState, answer, _| {
             if let Some(path) = answer.ok().and_then(|paths| paths.into_iter().next()) {
-                s.save_export(&path, &words);
+                s.save_export(path, words.clone());
             }
         });
     }
 
-    /// Writes an export where the reviewer chose, which is never in the repository: nothing
-    /// here changes a file there.
-    pub(crate) fn save_export(&mut self, path: &Path, words: &str) {
-        self.status_message = Some(if self.is_in_repository(path) {
-            "Not saved: GlintDiff changes nothing in the repository. Choose a folder outside it."
-                .to_string()
-        } else {
-            match std::fs::write(path, words) {
-                Ok(()) => format!("Saved {}.", path.display()),
-                Err(e) => format!("Not saved: {e}"),
-            }
-        });
-    }
-
-    fn is_in_repository(&self, path: &Path) -> bool {
-        let Some(ws) = &self.workspace else {
-            return false;
-        };
-        let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-        // The file itself can be a link into the repository, or not be there yet. A link to a
-        // file that is not there could lead anywhere.
-        if path.is_symlink() && !path.exists() {
-            return true;
-        }
-        let at: PathBuf = match (path.canonicalize(), path.parent()) {
-            (Ok(file), _) => file,
-            (Err(_), Some(folder)) => real(folder),
-            (Err(_), None) => path.to_path_buf(),
-        };
-        at.starts_with(real(&ws.context.workdir))
-            || at.starts_with(real(&ws.context.git_common_dir))
+    /// Writes an export where the reviewer chose, on the worker: whether that is in the
+    /// repository, where nothing is written, takes looking at its worktrees.
+    pub(crate) fn save_export(&mut self, path: PathBuf, words: String) {
+        self.send_worker(WorkerReq::SaveExport { path, words });
     }
 }
 
@@ -516,8 +590,10 @@ pub(crate) fn render(form: SideForm, s: &AppState, theme: &GuiTheme, kit: &Kit) 
         SideForm::HandOff => ("Hand off your comments", "Hand off"),
     };
     let listed = s.form_comments(form);
+    // The list and the button are of the same review.
+    let drawn = Rc::new(s.review_to_send());
     let body = match form {
-        SideForm::Finish => finish_body(s, &listed, theme, kit),
+        SideForm::Finish => finish_body(s, &listed, &drawn, theme, kit),
         SideForm::HandOff => hand_off_body(&listed, theme, kit),
     };
     let body = body.children(comment_list(s, listed, theme, kit));
@@ -541,7 +617,7 @@ pub(crate) fn render(form: SideForm, s: &AppState, theme: &GuiTheme, kit: &Kit) 
             ),
         )
         .child(match form {
-            SideForm::Finish => finish_footer(s, theme, kit),
+            SideForm::Finish => finish_footer(s, drawn, theme, kit),
             SideForm::HandOff => hand_off_footer(theme, kit),
         });
     pane_region(pane, FocusPane::Inspector, label, s, theme)
@@ -561,7 +637,13 @@ fn note(words: impl Into<String>, color: Color, theme: &GuiTheme, kit: &Kit) -> 
         .color(color)
 }
 
-fn finish_body(s: &AppState, listed: &[usize], theme: &GuiTheme, kit: &Kit) -> El {
+fn finish_body(
+    s: &AppState,
+    listed: &[usize],
+    drawn: &PublishReviewRequest,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
     let defaults = s.publish_defaults();
     let host = s.host_name();
     let input = TextArea::new(&s.publish_summary)
@@ -574,15 +656,7 @@ fn finish_body(s: &AppState, listed: &[usize], theme: &GuiTheme, kit: &Kit) -> E
         .indent_with_tab(false)
         .on_edit(|st: &mut AppState| &mut st.publish_summary)
         .build(kit);
-    let inline = build_publish_request_from_comments(
-        0,
-        s.publish_verdict(),
-        "",
-        &s.all_comments,
-        &s.comment_labels,
-    )
-    .comments
-    .len();
+    let inline = drawn.comments.len();
     let mut goes = col().key("finish-goes").w_full().gap(3.0).child(heading(
         match listed.len() {
             0 => "No comments go with it".to_string(),
@@ -601,6 +675,9 @@ fn finish_body(s: &AppState, listed: &[usize], theme: &GuiTheme, kit: &Kit) -> E
             theme,
             kit,
         ));
+    }
+    if let Some(outside) = outside_sentence(&s.all_comments, &s.summary.commented_outside) {
+        goes = goes.child(note(outside, theme.warn, theme, kit).key("finish-outside"));
     }
     if defaults.already_published > 0 {
         goes = goes.child(note(
@@ -630,7 +707,7 @@ fn finish_body(s: &AppState, listed: &[usize], theme: &GuiTheme, kit: &Kit) -> E
 
 fn verdicts(s: &AppState, defaults: &PublishDefaults, theme: &GuiTheme, kit: &Kit) -> El {
     let chosen = s.publish_verdict();
-    let (left, _) = s.files_left();
+    let left = s.summary.files_left();
     let blocking = |n: usize| {
         if n == 1 {
             "1 of your comments blocks.".to_string()
@@ -730,13 +807,10 @@ fn verdict_color(verdict: ReviewVerdict, theme: &GuiTheme) -> Color {
 
 /// What the review has not looked at yet: files, and suggestions of the assistant.
 fn what_is_left(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
-    let (left, all) = s.files_left();
+    let (left, all) = (s.summary.files_left(), s.summary.total_files);
+    let elsewhere = s.summary.elsewhere.sentence();
     let suggestions = s.assistant.proposals.len();
-    let part = s
-        .workspace
-        .as_ref()
-        .is_some_and(|ws| !ws.context.part.shows_all());
-    if left == 0 && suggestions == 0 && !part {
+    if left == 0 && suggestions == 0 {
         return None;
     }
     let line = |words: String, button: Option<El>| {
@@ -764,18 +838,17 @@ fn what_is_left(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
                 |st: &mut AppState, tx: &mut Tx| {
                     if st.next_file().is_some_and(|next| next.to_review) {
                         st.open_next_file(tx);
+                    } else if st.summary.elsewhere.count > 0 {
+                        // Nothing of what is left is shown.
+                        st.show_all_changes();
                     }
                     st.focus_pane(FocusPane::Diff, tx);
                 },
             )),
         ));
     }
-    if part {
-        // The list, and so the count above, is of a part of the review.
-        lines = lines.child(line(
-            "Only a part of the changes is shown: files outside it are not counted.".to_string(),
-            None,
-        ));
+    if let Some(elsewhere) = elsewhere {
+        lines = lines.child(line(elsewhere, None));
     }
     if suggestions > 0 {
         lines = lines.child(line(
@@ -846,8 +919,8 @@ fn footer() -> El {
         .flex_wrap()
 }
 
-fn finish_footer(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let verdict = s.publish_verdict();
+fn finish_footer(s: &AppState, drawn: Rc<PublishReviewRequest>, theme: &GuiTheme, kit: &Kit) -> El {
+    let verdict = drawn.verdict;
     let label = match verdict {
         ReviewVerdict::Comment => "Send review",
         ReviewVerdict::Approve => "Approve",
@@ -868,7 +941,7 @@ fn finish_footer(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         )
         .child(
             main_button(SEND_KEY, label, verdict_color(verdict, theme), theme, kit)
-                .on_press(move |st: &mut AppState| st.send_review(verdict)),
+                .on_press(move |st: &mut AppState| st.send_review(&drawn)),
         )
 }
 
@@ -1020,7 +1093,7 @@ fn comment_row(
             })
             .child(
                 text(place)
-                    .truncate()
+                    .truncate_head()
                     .font(theme.mono_small(kit))
                     .color(theme.accent),
             )

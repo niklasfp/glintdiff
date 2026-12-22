@@ -11,9 +11,11 @@ use std::borrow::Cow;
 use std::cell::Cell;
 
 use glintdiff_core::focus::FocusPane;
+use glintdiff_core::font_settings::ResolvedFonts;
 use glintdiff_core::git::DiffTarget;
+use glintdiff_core::review_scope::MarkOutcome;
 use glintdiff_core::review_scope::{self, Scope};
-use glintdiff_core::store::{DerivedStatus, DiffSide, ReviewStatus};
+use glintdiff_core::store::{DiffSide, ReviewStatus};
 use glintdiff_core::symbol_list::SymbolList;
 use rune::{Cursor, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::Kit;
@@ -26,7 +28,7 @@ use crate::rows::NavRows;
 use crate::strip_ui::STRIP_WIDTH;
 use crate::theme::GuiTheme;
 use crate::views::rows_land_at_once;
-use crate::{AppState, InspectorTab, NavFilter, WorkspaceView};
+use crate::{AppState, DiffLayoutMode, InspectorTab, NavFilter, WorkspaceView};
 
 /// The button above the list that says which part of the review is shown.
 pub const SCOPE_BUTTON_KEY: &str = "scope-button";
@@ -67,8 +69,10 @@ impl ChangesUi {
     pub(crate) fn for_another_review(&mut self) {
         let mut bar = std::mem::take(&mut self.bar);
         bar.hover = None;
+        let finish = std::mem::take(&mut self.finish).for_another_review();
         *self = Self {
             bar,
+            finish,
             scope_button: self.scope_button.clone(),
             ..Self::default()
         };
@@ -95,7 +99,10 @@ pub(crate) enum GoOn {
     Go(String),
     /// The list has nothing left to review, but it does not show these many files that are.
     Hidden(usize),
-    /// Everything is reviewed.
+    /// What is shown is reviewed and the review is more than that: which files are left, as
+    /// the core says it.
+    Elsewhere(String),
+    /// Every file of the review is reviewed.
     Done,
 }
 
@@ -118,11 +125,18 @@ impl AppState {
     }
 
     /// Whether a comment cannot be on a line of `side` in the part of the review that is
-    /// shown; the status bar says why. `None` for a comment on no line, which can always be.
-    pub(crate) fn part_refuses_comment(&mut self, side: Option<DiffSide>) -> bool {
+    /// shown, in the file at `path`; the status bar says why. `None` for a comment on no line,
+    /// which can always be.
+    pub(crate) fn part_refuses_comment(
+        &mut self,
+        path: Option<&str>,
+        side: Option<DiffSide>,
+    ) -> bool {
         let refusal = side.zip(self.workspace.as_ref()).and_then(|(side, ws)| {
             let head = ws.context.head_oid.as_deref();
-            ws.context.part.comment_refusal(side, head)
+            let mut rows = self.entries.iter().map(|entry| &entry.stat);
+            let row = rows.find(|row| path == Some(row.path.as_str()));
+            ws.context.part.new_line_comment_refusal(side, head, row)
         });
         if let Some(refusal) = refusal {
             self.status_message = Some(refusal.to_string());
@@ -130,11 +144,23 @@ impl AppState {
         refusal.is_some()
     }
 
-    /// Whether the outcome of storing a mark is that it is stored. The status bar says why
-    /// not.
-    pub(crate) fn mark_stored(&mut self, outcome: glintdiff_core::error::Result<()>) -> bool {
+    /// Whether the outcome of storing `status` for the file in the pane is that it is stored.
+    /// The status bar says why not, and when the mark covers less than the file.
+    pub(crate) fn mark_stored(
+        &mut self,
+        status: ReviewStatus,
+        outcome: glintdiff_core::error::Result<MarkOutcome>,
+    ) -> bool {
         match outcome {
-            Ok(()) => true,
+            Ok(outcome) => {
+                let path = self.shown_path().unwrap_or_default();
+                if status == ReviewStatus::Reviewed
+                    && let Some(rest) = outcome.sentence(path)
+                {
+                    self.status_message = Some(rest);
+                }
+                true
+            }
             Err(e) => {
                 self.status_message = Some(format!("Not marked: {e}"));
                 false
@@ -151,7 +177,7 @@ impl AppState {
         let to_review = |row: &usize| {
             rows.entry(*row).is_some_and(|entry| {
                 self.entries.get(entry).is_some_and(|entry| {
-                    entry.status != DerivedStatus::Reviewed
+                    !entry.is_read()
                         && self.selected_path.as_deref() != Some(entry.stat.path.as_str())
                 })
             })
@@ -169,41 +195,36 @@ impl AppState {
         }
     }
 
-    /// Files that are not reviewed and are neither the selected one nor in the list.
+    /// Files whose shown changes are not reviewed and that are neither the selected one nor in
+    /// the list.
     fn left_out_of_list(&self, rows: &NavRows) -> usize {
-        let left = self
-            .entries
-            .iter()
-            .filter(|e| e.status != DerivedStatus::Reviewed)
-            .count();
+        let left = self.entries.iter().filter(|e| !e.is_read()).count();
         let selected = self.selected_path.as_deref();
         let listed = (0..rows.len())
             .filter_map(|row| self.entries.get(rows.entry(row)?))
-            .filter(|e| {
-                e.status != DerivedStatus::Reviewed && selected != Some(e.stat.path.as_str())
-            })
+            .filter(|e| !e.is_read() && selected != Some(e.stat.path.as_str()))
             .count();
         let this = selected.is_some_and(|path| {
             self.entries
                 .iter()
-                .any(|e| e.stat.path == path && e.status != DerivedStatus::Reviewed)
+                .any(|e| e.stat.path == path && !e.is_read())
         });
         left - listed - usize::from(this)
     }
 
     /// What the last row of the file in the pane offers.
     pub(crate) fn go_on(&self) -> GoOn {
-        let reviewed = self
-            .focused
-            .as_ref()
-            .is_some_and(|f| f.file_status == DerivedStatus::Reviewed);
-        let can_mark = !reviewed && self.mark_refusal().is_none();
+        let read = self.focused.as_ref().is_some_and(|f| f.change().is_read());
+        let can_mark = !read && self.mark_refusal().is_none();
         match self.next_file().filter(|next| next.to_review) {
             Some(next) if can_mark => GoOn::MarkAndGo(next.path),
             Some(next) => GoOn::Go(next.path),
             None if can_mark => GoOn::MarkLast,
             None => match self.left_out_of_list(&self.nav_rows()) {
-                0 => GoOn::Done,
+                0 => match self.summary.elsewhere.sentence() {
+                    Some(left) => GoOn::Elsewhere(left),
+                    None => GoOn::Done,
+                },
                 n => GoOn::Hidden(n),
             },
         }
@@ -227,7 +248,10 @@ impl AppState {
         const LAST: &str = "That was the last file of the list.";
         match self.left_out_of_list(&self.nav_rows()) {
             _ if self.view() == WorkspaceView::Repo => LAST.to_string(),
-            0 => LAST.to_string(),
+            0 => match self.summary.elsewhere.sentence() {
+                Some(left) => format!("{LAST} {left}"),
+                None => LAST.to_string(),
+            },
             1 => format!("{LAST} 1 file it does not show is not reviewed yet."),
             n => format!("{LAST} {n} files it does not show are not reviewed yet."),
         }
@@ -251,6 +275,7 @@ impl AppState {
                 }
             }
             GoOn::Hidden(_) => self.show_every_changed_file(),
+            GoOn::Elsewhere(_) => self.show_all_changes(),
             GoOn::Done => self.open_primary_action(tx),
         }
     }
@@ -352,7 +377,7 @@ impl AppState {
     }
 
     /// Back to all changes, from the line that says not everything is shown.
-    fn show_all_changes(&mut self) {
+    pub(crate) fn show_all_changes(&mut self) {
         if let Some(all) = self.scopes().into_iter().next() {
             self.request_target_switch(all.target);
         }
@@ -454,6 +479,44 @@ fn scope_row_key(at: usize) -> String {
     format!("scope-row-{at}")
 }
 
+// ----- How the diff is drawn --------------------------------------------------------------
+
+/// The fewest characters of code each side of the Split layout has room for: with fewer, most
+/// lines wrap and a longer name runs out of its side, so the diff is drawn Unified.
+const MIN_SPLIT_COLUMNS: usize = 40;
+
+const SPLIT_NEEDS_ROOM: &str = "The diff is too narrow for the split view. \
+    Close the panel beside it or widen the window.";
+
+impl AppState {
+    /// Whether the main pane has room for the two sides of the Split layout.
+    fn split_fits(&self) -> bool {
+        let fonts = ResolvedFonts::from_config(self.effective_fonts());
+        self.main_pane_width().is_none_or(|width| {
+            crate::views::code_columns(width, &fonts, crate::views::SPLIT_GUTTER, 2.0)
+                >= MIN_SPLIT_COLUMNS
+        })
+    }
+
+    /// The layout the diff is drawn in: the one that was picked, and Unified while the pane is
+    /// too narrow for Split. The pick stays, so Split is back as soon as there is room.
+    pub fn shown_layout(&self) -> DiffLayoutMode {
+        match self.diff_layout {
+            DiffLayoutMode::SideBySide if !self.split_fits() => DiffLayoutMode::Unified,
+            picked => picked,
+        }
+    }
+
+    /// `s`: the other layout. Where the pane has no room for Split, it says so.
+    pub fn toggle_layout(&mut self) {
+        if self.split_fits() {
+            self.diff_layout = self.diff_layout.toggle();
+        } else {
+            self.status_message = Some(SPLIT_NEEDS_ROOM.into());
+        }
+    }
+}
+
 // ----- The bar of the page ----------------------------------------------------------------
 
 /// The controls of the page's bar: every file of the review, how the diff is drawn, and the
@@ -463,9 +526,9 @@ pub(crate) fn page_controls(controls: El, s: &AppState, theme: &GuiTheme, kit: &
         .child(crate::review_bar::render(s, theme, kit))
         .child(progress(s, theme, kit))
         .child(
-            crate::frame_ui::bar_button("btn-layout", s.diff_layout.label(), false, theme, kit)
+            crate::frame_ui::bar_button("btn-layout", s.shown_layout().label(), false, theme, kit)
                 .help("Split or unified (s)")
-                .on_press(|st: &mut AppState| st.diff_layout = st.diff_layout.toggle()),
+                .on_press(|st: &mut AppState| st.toggle_layout()),
         )
         .child(
             crate::frame_ui::bar_button("btn-ws", "-w", s.diff_opts.ignore_whitespace, theme, kit)
@@ -638,7 +701,7 @@ pub(crate) fn scope_note(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El
         return None;
     }
     let ws = s.workspace.as_ref()?;
-    let note = review_scope::scope_note(&s.config.target, &ws.context, s.entries.len())?;
+    let note = review_scope::scope_note(&s.config.target, &ws.context, &s.summary)?;
     Some(
         row()
             .key(SCOPE_NOTE_KEY)
@@ -940,6 +1003,7 @@ pub(crate) fn next_file_row_el(s: &AppState, stamp: u64, theme: &GuiTheme, kit: 
             None,
             Some("Show them"),
         ),
+        GoOn::Elsewhere(left) => (left, None, Some("Show all changes")),
         GoOn::Done => (
             "Every file is reviewed.".to_string(),
             None,
@@ -954,7 +1018,7 @@ pub(crate) fn next_file_row_el(s: &AppState, stamp: u64, theme: &GuiTheme, kit: 
                 .key("next-file-path")
                 .min_w(0.0)
                 .shrink()
-                .truncate()
+                .truncate_head()
                 .font(theme.mono_small(kit))
                 .color(theme.ink),
         );

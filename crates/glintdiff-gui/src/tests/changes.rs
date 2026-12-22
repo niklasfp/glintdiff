@@ -17,7 +17,7 @@ use crate::frame_ui::WindowTab;
 use crate::review_bar::{BarState, REVIEW_BAR_KEY, ReviewBar};
 use crate::{NavFilter, PUBLISH_INPUT_KEY};
 
-fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
+pub(super) fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args(["-c", "user.name=Reviewer"])
         .args(["-c", "user.email=reviewer@example.com"])
@@ -33,7 +33,7 @@ fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-fn window_of(fx: &Fixture) -> Runtime<AppState> {
+pub(super) fn window_of(fx: &Fixture) -> Runtime<AppState> {
     let state = AppState::from_config(fx.config.clone(), false);
     assert!(state.startup_error.is_none(), "{:?}", state.startup_error);
     let mut rt = polled_window(state);
@@ -41,7 +41,7 @@ fn window_of(fx: &Fixture) -> Runtime<AppState> {
     rt
 }
 
-fn bar_of(state: &AppState) -> std::rc::Rc<ReviewBar> {
+pub(super) fn bar_of(state: &AppState) -> std::rc::Rc<ReviewBar> {
     state.review_bar_versioned().0
 }
 
@@ -72,7 +72,7 @@ fn press_bar_at(rt: &mut Runtime<AppState>, file: usize) {
     settle(rt);
 }
 
-fn select(rt: &mut Runtime<AppState>, path: &str) {
+pub(super) fn select(rt: &mut Runtime<AppState>, path: &str) {
     let path = path.to_string();
     rt.update(move |s, tx| s.open_changed_file(&path, tx));
     settle(rt);
@@ -388,8 +388,8 @@ fn the_box_of_a_hunk_marks_it_and_fills_the_bar() {
 // ----- The part that is shown -------------------------------------------------------------
 
 /// A pull request of this machine, with a second working tree where its author goes on.
-struct Author {
-    tree: PathBuf,
+pub(super) struct Author {
+    pub(super) tree: PathBuf,
     head_ref: String,
 }
 
@@ -415,7 +415,7 @@ impl Author {
 
     /// Commits what `file` says now, on top of the last commit or in place of it, and lets
     /// the review's copy of the pull request see it.
-    fn push(&self, file: &str, text: &str, amend: bool) {
+    pub(super) fn push(&self, file: &str, text: &str, amend: bool) {
         std::fs::write(self.tree.join(file), text).unwrap();
         git_in(&self.tree, &["add", "."]);
         if amend {
@@ -427,7 +427,7 @@ impl Author {
     }
 }
 
-fn pull_request_window(fx: &Fixture) -> (Runtime<AppState>, Author) {
+pub(super) fn pull_request_window(fx: &Fixture) -> (Runtime<AppState>, Author) {
     let (author, target) = Author::of(fx);
     let mut config = fx.config.clone();
     config.target = target;
@@ -456,12 +456,12 @@ pub(super) fn choose_part(rt: &mut Runtime<AppState>, label: &str) {
     );
 }
 
-fn scope_note_text(rt: &Runtime<AppState>) -> Option<String> {
+pub(super) fn scope_note_text(rt: &Runtime<AppState>) -> Option<String> {
     let ws = rt.state.workspace.as_ref()?;
     let words = glintdiff_core::review_scope::scope_note(
         &rt.state.config.target,
         &ws.context,
-        rt.state.entries.len(),
+        &rt.state.summary,
     );
     assert_eq!(words.is_some(), rt.find(SCOPE_NOTE_KEY).is_some());
     words
@@ -590,13 +590,13 @@ fn the_parts_of_a_branch_are_its_modes_and_escape_changes_nothing() {
 // ----- Finish review ----------------------------------------------------------------------
 
 /// A host that keeps every review it is given: a GitHub MCP server on this machine.
-struct Host {
+pub(super) struct Host {
     url: String,
     reviews: Arc<Mutex<Vec<serde_json::Value>>>,
 }
 
 impl Host {
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         use serde_json::{Value, json};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
@@ -647,7 +647,7 @@ impl Host {
         Self { url, reviews }
     }
 
-    fn reviews(&self) -> Vec<serde_json::Value> {
+    pub(super) fn reviews(&self) -> Vec<serde_json::Value> {
         self.reviews.lock().unwrap().clone()
     }
 
@@ -689,7 +689,13 @@ fn read_request(stream: &mut std::net::TcpStream) -> Option<String> {
     }
 }
 
-fn add_comment(state: &AppState, path: &str, line: Option<u32>, label: &str, body: &str) -> i64 {
+pub(super) fn add_comment(
+    state: &AppState,
+    path: &str,
+    line: Option<u32>,
+    label: &str,
+    body: &str,
+) -> i64 {
     let ws = state.workspace.as_ref().unwrap();
     ws.store
         .add_comment(&NewComment {
@@ -715,13 +721,13 @@ fn add_comment(state: &AppState, path: &str, line: Option<u32>, label: &str, bod
 
 /// A window on a pull request with comments of every kind: two that go out on a line, one
 /// that goes out in the summary, a resolved one and one that is on the host already.
-fn finish_window(fx: &Fixture, host: Option<&Host>) -> Runtime<AppState> {
+pub(super) fn finish_window(fx: &Fixture, host: Option<&Host>) -> Runtime<AppState> {
     let mut rt = polled_window(finish_state(fx, host));
     settle(&mut rt);
     rt
 }
 
-fn finish_state(fx: &Fixture, host: Option<&Host>) -> AppState {
+pub(super) fn finish_state(fx: &Fixture, host: Option<&Host>) -> AppState {
     git_in(
         &fx.config.repo_path,
         &[
@@ -762,14 +768,14 @@ fn finish_state(fx: &Fixture, host: Option<&Host>) -> AppState {
     state
 }
 
-fn form_bodies(state: &AppState) -> Vec<String> {
+pub(super) fn form_bodies(state: &AppState) -> Vec<String> {
     let body = |at: usize| state.all_comments[at].body.clone();
     let form = state.side_form().expect("a form is open");
     state.form_comments(form).into_iter().map(body).collect()
 }
 
 /// Presses the form's button and waits for the host's answer.
-fn press_send(rt: &mut Runtime<AppState>) {
+pub(super) fn press_send(rt: &mut Runtime<AppState>) {
     click(rt, SEND_KEY);
     settle(rt);
     rt.update(|s, _| s.settle());
@@ -1075,9 +1081,15 @@ fn hand_off_copies_the_open_comments_and_saves_nothing_in_the_repository() {
         std::os::unix::fs::symlink(repo.join("new.md"), outside.join("dangling.md")).unwrap();
         refused.extend([outside.join("link.md"), outside.join("dangling.md")]);
     }
+    // Nor one of its other worktrees, whichever of them is open.
+    let other = repo.parent().unwrap().join("other");
+    let folder = other.to_str().unwrap();
+    git_in(repo, &["worktree", "add", "-q", "--detach", folder, "HEAD"]);
+    refused.extend([other.join("review.md"), other.join(PRICING)]);
     let before = std::fs::read_to_string(repo.join(PRICING)).unwrap();
     for path in &refused {
-        rt.update(|s, _| s.save_export(path, "words"));
+        rt.update(|s, _| s.save_export(path.clone(), "words".into()));
+        settle(&mut rt);
         let said = rt.state.status_message.clone().unwrap();
         assert!(
             said.starts_with("Not saved: "),
@@ -1087,8 +1099,10 @@ fn hand_off_copies_the_open_comments_and_saves_nothing_in_the_repository() {
     }
     assert_eq!(std::fs::read_to_string(repo.join(PRICING)).unwrap(), before);
     assert!(!repo.join("review.md").exists() && !repo.join("new.md").exists());
+    assert!(!other.join("review.md").exists());
     let saved = outside.join("review.md");
-    rt.update(|s, _| s.save_export(&saved, "words"));
+    rt.update(|s, _| s.save_export(saved.clone(), "words".into()));
+    settle(&mut rt);
     assert_eq!(std::fs::read_to_string(&saved).unwrap(), "words");
 }
 

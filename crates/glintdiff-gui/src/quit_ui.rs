@@ -152,6 +152,7 @@ impl AppState {
         self.composer_body = TextEdit::default();
         self.publish_open = false;
         self.publish_summary = TextEdit::default();
+        self.changes.finish.discard_unsent();
         self.thread_dialog = None;
         self.thread_reply = TextEdit::default();
         // The replies kept for their threads, and one GitHub has not taken yet.

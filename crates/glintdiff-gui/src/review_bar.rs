@@ -141,6 +141,8 @@ impl ReviewBar {
             };
             let path = file.stat.path.as_str();
             let state = match file.status {
+                // Not what never was on screen: it is drawn half done.
+                _ if file.shown_reviewed => BarState::NotReviewed,
                 DerivedStatus::Reviewed => BarState::Reviewed,
                 DerivedStatus::Stale => BarState::Changed,
                 _ => BarState::NotReviewed,
@@ -149,6 +151,7 @@ impl ReviewBar {
             let hunks = in_pane.map(|f| f.hunk_progress);
             let reviewed = match (state, hunks) {
                 (BarState::Reviewed, _) => 1.0,
+                _ if file.shown_reviewed => 0.5,
                 (BarState::NotReviewed, Some(hunks)) if hunks.total_hunks > 0 => {
                     hunks.reviewed_hunks as f32 / hunks.total_hunks as f32
                 }
@@ -191,6 +194,14 @@ impl ReviewBar {
             count(BarState::Changed),
             count(BarState::NotReviewed)
         ));
+        let half = |f: &&BarFile| s.entries.get(f.entry).is_some_and(|e| e.shown_reviewed);
+        match self.files.iter().filter(half).count() {
+            0 => {}
+            1 => words.push_str(" 1 of those is reviewed as far as it is shown."),
+            n => words.push_str(&format!(
+                " {n} of those are reviewed as far as they are shown."
+            )),
+        }
         match self.files.iter().filter(|f| f.commented).count() {
             0 => {}
             1 => words.push_str(" 1 has comments."),

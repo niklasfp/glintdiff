@@ -612,3 +612,20 @@ fn a_file_of_code_that_is_gone_says_so() {
     let said = accessible(&rt, crate::views::GONE_FILE_KEY).1;
     assert!(said.contains(QUIET) && said.contains("no longer"), "{said}");
 }
+
+/// Changes has no tab for the symbols of a file, so the scenes that show one start in Code.
+#[test]
+fn the_symbol_scenes_show_the_symbols_beside_a_file_in_code() {
+    let fx = create_fixture();
+    for name in ["inspector", "symbols", "symbols-filter", "symbols-empty"] {
+        let mut state = AppState::from_config(fx.config.clone(), false);
+        scene_named(name)(&mut state);
+        let rt = runtime(state, true);
+        assert_eq!(rt.state.tab(), WindowTab::Code, "{name}");
+        assert!(
+            rt.find(crate::symbols_ui::SYMBOL_FILTER_INPUT_KEY)
+                .is_some(),
+            "{name}"
+        );
+    }
+}

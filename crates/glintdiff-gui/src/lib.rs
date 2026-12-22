@@ -248,7 +248,7 @@ impl NavFilter {
         match self {
             Self::All => "All",
             Self::UnreviewedOnly => "Unreviewed",
-            Self::FlaggedOrStaleOnly => "Stale/Flagged",
+            Self::FlaggedOrStaleOnly => "Look again",
         }
     }
 }
@@ -2358,7 +2358,7 @@ impl AppState {
         let path = proposal.and_then(|p| p.path.clone());
         let side = proposal.and_then(|p| p.start_line.map(|_| p.side));
         // Nor does one on a line of a version that is neither end of the review.
-        if self.part_refuses_comment(side) {
+        if self.part_refuses_comment(path.as_deref(), side) {
             return;
         }
         // A draft whose file the review no longer changes becomes no comment.
@@ -2836,9 +2836,7 @@ impl AppState {
         if self.shown_path().is_none() || !self.acts_on_shown_file() {
             return;
         }
-        let reviewed = self
-            .shown_change()
-            .is_some_and(|change| change.status == DerivedStatus::Reviewed);
+        let reviewed = self.shown_change().is_some_and(|change| change.is_read());
         let next = if reviewed {
             ReviewStatus::Unreviewed
         } else {
@@ -2868,7 +2866,7 @@ impl AppState {
             return false;
         };
         let outcome = ws.mark_shown_file(&change, status);
-        let stored = self.mark_stored(outcome);
+        let stored = self.mark_stored(status, outcome);
         if stored {
             self.refresh_entries();
         }
@@ -2908,7 +2906,7 @@ impl AppState {
             ReviewStatus::Reviewed
         };
         let outcome = ws.mark_shown_hunk(&focused.change(), hunk_index, next);
-        self.mark_stored(outcome);
+        self.mark_stored(next, outcome);
         self.refresh_entries();
         self.reload_shown_file();
     }
@@ -2999,7 +2997,9 @@ impl AppState {
         if self.selected_path.is_some() && !self.acts_on_shown_file() {
             return;
         }
-        if self.refuses_new_comment() || self.part_refuses_comment(anchor.map(|(side, _)| side)) {
+        let path = self.selected_path.clone();
+        let side = anchor.map(|(side, _)| side);
+        if self.refuses_new_comment() || self.part_refuses_comment(path.as_deref(), side) {
             return;
         }
         let hunk_hash = self
@@ -3165,7 +3165,8 @@ impl AppState {
         // The change list can have dropped the file while the composer was open; the draft
         // stays in the composer.
         let side = self.composer_line.map(|_| self.composer_side);
-        if self.refuses_new_comment() || self.part_refuses_comment(side) {
+        let path = self.selected_path.clone();
+        if self.refuses_new_comment() || self.part_refuses_comment(path.as_deref(), side) {
             return;
         }
         let Some(ws) = &self.workspace else {
@@ -3366,7 +3367,7 @@ impl AppState {
         let rows = self.diff_rows();
         match (rows.row_of_line(side, line), &self.focused) {
             (Some(row), Some(focused)) => self.main_row_key(&rows.key(row, focused)),
-            _ => diff_line_element_key(self.diff_layout, side, line),
+            _ => diff_line_element_key(self.shown_layout(), side, line),
         }
     }
 
@@ -4184,7 +4185,7 @@ impl AppState {
             PaletteAction::CloseItem(id) => self.close_item(id),
             PaletteAction::SetTarget(target) => self.request_target_switch(target),
             PaletteAction::OpenPullRequest => self.open_pull_request_prompt(),
-            PaletteAction::ToggleLayout => self.diff_layout = self.diff_layout.toggle(),
+            PaletteAction::ToggleLayout => self.toggle_layout(),
             PaletteAction::ToggleWhitespace => self.toggle_whitespace(),
             PaletteAction::TogglePreview => self.toggle_preview(),
             PaletteAction::ToggleInspector => self.toggle_side_panel(),
@@ -5474,7 +5475,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             "s" => {
-                s.diff_layout = s.diff_layout.toggle();
+                s.toggle_layout();
                 true
             }
             "w" => {
@@ -6076,6 +6077,7 @@ fn sample_raster_scene(
             submodule: None,
             stats_pending: false,
             whole: None,
+            before_part: Default::default(),
         },
         blobs: FileBlobs {
             old_bytes: Some(old_bytes),
@@ -6104,6 +6106,7 @@ fn sample_raster_scene(
         hunk_progress: FileHunkProgress::default(),
         changed_symbols: Vec::new(),
         file_status: DerivedStatus::Unreviewed,
+        shown_reviewed: false,
         comments: Vec::new(),
         preview,
     });
@@ -6371,8 +6374,9 @@ pub const SCENES: &[SceneDef] = &[
         s.peek_snippet = None;
         s.def_picker = None;
     }),
+    // The symbols of a file have a tab beside Code; Changes lists them under the file.
     ("inspector", |s| {
-        s.diff_layout = DiffLayoutMode::SideBySide;
+        s.show_tab(frame_ui::WindowTab::Code, None);
         s.inspector_open = true;
         s.inspector_tab = InspectorTab::AstSymbols;
         s.palette_open = false;
@@ -7990,6 +7994,7 @@ fn symbols_scene(s: &mut AppState, scene: SymbolsScene) {
     s.about_open = false;
     s.peek_snippet = None;
     s.def_picker = None;
+    s.show_tab(frame_ui::WindowTab::Code, None);
     s.inspector_open = true;
     s.inspector_tab = InspectorTab::AstSymbols;
 
@@ -8425,6 +8430,7 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     // What was built by now is what the frame before showed.
     s.frame_begins();
     s.track_top_row(tx);
+    s.follow_layout();
     s.track_list_place();
     let mut changed = s.poll_watcher();
     // A pane that was hidden no longer has the keyboard.

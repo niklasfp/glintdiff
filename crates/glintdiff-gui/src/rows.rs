@@ -768,10 +768,8 @@ impl NavFilter {
     pub fn admits(self, entry: &ReviewedFileEntry) -> bool {
         match self {
             Self::All => true,
-            Self::UnreviewedOnly => entry.status != DerivedStatus::Reviewed,
-            Self::FlaggedOrStaleOnly => {
-                entry.status.is_attention_needed() || entry.addressed_comments > 0
-            }
+            Self::UnreviewedOnly => !entry.is_read(),
+            Self::FlaggedOrStaleOnly => entry.needs_attention(),
         }
     }
 }
@@ -886,6 +884,7 @@ impl NavRows {
             NavViewMode::FlatPath => shown.sort_by(|&a, &b| path(a).cmp(path(b))),
             NavViewMode::FlatUnreviewed => {
                 let rank = |i: usize| match entries[i].status {
+                    _ if entries[i].is_read() => 4,
                     DerivedStatus::Stale => 0,
                     DerivedStatus::Flagged => 1,
                     DerivedStatus::Question => 2,
@@ -1567,7 +1566,8 @@ impl AppState {
 
     /// The rows of the diff in the main pane, with the number that changes when they do.
     pub fn diff_rows_versioned(&self) -> (Rc<DiffRows>, u64) {
-        let key = (self.rows.main_rev, self.diff_layout);
+        let layout = self.shown_layout();
+        let key = (self.rows.main_rev, layout);
         self.rows.diff.get(
             key,
             &self.rows.builds,
@@ -1575,7 +1575,7 @@ impl AppState {
                 let threads = self.threads_in_pane();
                 DiffRows::build_with_threads(
                     self.focused.as_ref(),
-                    self.diff_layout,
+                    layout,
                     &threads,
                     self.pr_threads(),
                 )
@@ -1822,6 +1822,7 @@ mod tests {
             hunk_progress: Default::default(),
             changed_symbols: Vec::new(),
             file_status: DerivedStatus::Unreviewed,
+            shown_reviewed: false,
             comments: Vec::new(),
             preview: Default::default(),
         }
@@ -2472,6 +2473,7 @@ mod tests {
             open_comments: 0,
             addressed_comments: 0,
             has_snapshot: false,
+            shown_reviewed: false,
         }
     }
 

@@ -748,6 +748,7 @@ impl AppState {
         self.clear_repo_files_request();
         self.background.syncing = false;
         self.background.publishing = false;
+        self.changes.finish.not_answered();
         // An action on a GitHub thread that was on its way will not be answered.
         self.thread_actions.stopped();
         self.pull_request_switch_stopped();
@@ -1573,6 +1574,17 @@ impl AppState {
                     }
                 }
                 Anchor::Lines {
+                    path, start: line, ..
+                } if self.workspace.as_ref().is_some_and(|ws| {
+                    let head = ws.context.head_oid.as_deref();
+                    ws.context.part.has_no_line_of(&comment, head)
+                }) =>
+                {
+                    let said = comment_location::line_not_shown_message(path, line);
+                    self.status_message = Some(said);
+                    return;
+                }
+                Anchor::Lines {
                     side, start: line, ..
                 } => (jump.side, jump.line) = (side, line),
             }
@@ -2041,6 +2053,7 @@ impl AppState {
                 self.set_external(report.context);
                 self.status_message = Some(format!("Synced {pr_part}, {issue_part}{warn}"));
             }
+            WorkerResp::ExportSaved { message } => self.status_message = Some(message),
             WorkerResp::ReviewPublished { message } => {
                 self.background.publishing = false;
                 self.review_sent();
@@ -2197,11 +2210,7 @@ impl AppState {
             }
             WorkerTask::Publish => {
                 self.background.publishing = false;
-                self.status_message = Some(if self.review_not_sent() {
-                    format!("Publish failed: {message} · Your summary is kept (P).")
-                } else {
-                    format!("Publish failed: {message}")
-                });
+                self.review_not_sent(&format!("Publish failed: {message}"));
             }
             WorkerTask::Definition => {
                 if seq == self.background.nav_seq {
@@ -2363,6 +2372,7 @@ impl AppState {
             // The status bar keeps saying why the review did not change.
             AfterReload::Restore => {}
         }
+        self.say_review_not_sent();
         if pending.switches_review {
             // The dialog it was asked for in has closed by now.
             self.keyboard_to_kept_pane();

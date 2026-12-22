@@ -16,8 +16,9 @@ use std::collections::BTreeMap;
 use glintdiff_core::store::DiffSide;
 use rune::{ScrollAnchor, Tx};
 
+use crate::rows::DiffRows;
 use crate::views::{DIFF_ROWS_KEY, SOURCE_ROWS_KEY};
-use crate::{AppState, MainViewMode, WorkspaceView};
+use crate::{AppState, DiffLayoutMode, MainViewMode, WorkspaceView};
 
 /// Where the main pane was: a file, a line of it and how far it was scrolled.
 #[derive(Clone, Debug, PartialEq)]
@@ -44,6 +45,8 @@ pub struct MainPlace {
 /// it is asked again only once the pane has moved.
 #[derive(Debug, Default)]
 pub(crate) struct TopRow {
+    /// The layout of the diff the row is a row of.
+    layout: Option<DiffLayoutMode>,
     anchor: Option<(String, f64)>,
     asked_at: Option<(u64, f32)>,
     /// The next polls ask in any case: the app moved the pane, and Rune does not always report
@@ -82,6 +85,42 @@ impl AppState {
                 .next()
                 .and_then(|a| Some((a.key.strip_prefix(&mark)?.to_string(), a.local_offset)));
         });
+    }
+
+    /// Keeps the reader's place when the diff changes its layout, by hand or because the pane
+    /// became wider or narrower: the line at the top of the pane stays there. Called by the
+    /// poll of every frame, after [`Self::track_top_row`].
+    pub(crate) fn follow_layout(&mut self) {
+        let layout = self.shown_layout();
+        let before = self.top_row.layout.replace(layout);
+        let Some(before) = before.filter(|&before| before != layout) else {
+            return;
+        };
+        let stamp = self.main_rows_stamp();
+        let Some(focused) = self.focused.as_ref().filter(|_| {
+            self.main_view_mode == MainViewMode::Diff
+                && !self.preview.active
+                && self.place_scroll.is_none()
+                && self.top_row.asked_at.map(|(rev, _)| rev) == Some(stamp)
+        }) else {
+            return;
+        };
+        let Some((key, into)) = &self.top_row.anchor else {
+            return;
+        };
+        let threads = self.threads_in_pane();
+        let old = DiffRows::build_with_threads(Some(focused), before, &threads, self.pr_threads());
+        let line = (0..old.len())
+            .find(|&row| old.key(row, focused) == *key)
+            .and_then(|row| old.line_at(row, focused));
+        // A row that is no line, a hunk's header or a comment, has one key in both layouts.
+        let rows = self.diff_rows();
+        let key = line
+            .and_then(|(side, line)| rows.row_of_line(side, line))
+            .map_or_else(|| key.clone(), |row| rows.key(row, focused));
+        let top = (key, *into);
+        self.top_row.anchor = Some(top.clone());
+        self.place_scroll = Some(top);
     }
 
     /// The app moves the main pane: which row is at its top then is asked in any case.
