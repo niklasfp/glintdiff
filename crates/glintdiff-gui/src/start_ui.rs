@@ -985,21 +985,23 @@ pub fn render_start_page(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     }
     page = page.child(hints_col);
 
-    col()
-        .key(START_PAGE_KEY)
-        .role("group")
-        .label("Start page")
-        .focusable(true)
-        .no_focus_ring()
-        .on_key(crate::handle_key)
-        // The scroll view's own width, which its parent gives it and its content cannot
-        // change, so the cards standing side by side or stacked never feed back into it.
-        .on_layout(|st: &mut AppState, [_, _, w, _]| st.home_laid_out(w))
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .child(page)
+    kit.scroll_bar(
+        col()
+            .key(START_PAGE_KEY)
+            .role("group")
+            .label("Start page")
+            .focusable(true)
+            .no_focus_ring()
+            .on_key(crate::handle_key)
+            // The scroll view's own width, which its parent gives it and its content cannot
+            // change, so the cards standing side by side or stacked never feed back into it.
+            .on_layout(|st: &mut AppState, [_, _, w, _]| st.home_laid_out(w))
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(page),
+    )
 }
 
 /// The summary at the top of Home: the app, the way back to a review left open, what waits

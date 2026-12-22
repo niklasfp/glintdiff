@@ -891,12 +891,15 @@ fn render_sidebar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 .color(theme.muted),
         )
         .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .child(views),
+            kit.scroll_bar(
+                col()
+                    .key("queue-page-views-scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec::default())
+                    .child(views),
+            ),
         )
         .child(
             col()

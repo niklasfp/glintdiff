@@ -4843,11 +4843,14 @@ fn mount_def_picker(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
                 ),
         )
         .child(
-            col()
-                .w_full()
-                .max_h(340.0)
-                .scroll(ScrollSpec::default())
-                .child(list),
+            kit.scroll_bar(
+                col()
+                    .key("def-picker-scroll")
+                    .w_full()
+                    .max_h(340.0)
+                    .scroll(ScrollSpec::default())
+                    .child(list),
+            ),
         );
 
     let layer = col()
@@ -5035,11 +5038,14 @@ fn mount_peek_modal(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
 
     dialog = dialog
         .child(
-            col()
-                .w_full()
-                .max_h(360.0)
-                .scroll(ScrollSpec::default())
-                .child(code_col),
+            kit.scroll_bar(
+                col()
+                    .key("peek-scroll")
+                    .w_full()
+                    .max_h(360.0)
+                    .scroll(ScrollSpec::default())
+                    .child(code_col),
+            ),
         )
         .child(actions);
 

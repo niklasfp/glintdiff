@@ -562,21 +562,23 @@ pub(crate) fn mount_thread_dialog(
             if let ThreadAction::Reply(reply) = &pending.action {
                 // A long reply scrolls inside the dialog, so its buttons stay on screen.
                 card = card.child(
-                    col()
-                        .key("thread-confirm-reply-box")
-                        .w_full()
-                        .max_h(220.0)
-                        .scroll(ScrollSpec::default())
-                        .padding(8.0)
-                        .radius(5.0)
-                        .fill(theme.comment_bg)
-                        .child(
-                            text(reply.as_str())
-                                .key("thread-confirm-reply")
-                                .wrap()
-                                .font(theme.ui(kit))
-                                .color(theme.ink),
-                        ),
+                    kit.scroll_bar(
+                        col()
+                            .key("thread-confirm-reply-box")
+                            .w_full()
+                            .max_h(220.0)
+                            .scroll(ScrollSpec::default())
+                            .padding(8.0)
+                            .radius(5.0)
+                            .fill(theme.comment_bg)
+                            .child(
+                                text(reply.as_str())
+                                    .key("thread-confirm-reply")
+                                    .wrap()
+                                    .font(theme.ui(kit))
+                                    .color(theme.ink),
+                            ),
+                    ),
                 );
             }
             card = card.child(

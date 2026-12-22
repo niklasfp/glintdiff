@@ -368,15 +368,17 @@ fn item_tiles(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         let shown = active == Some(item.id);
         tiles = tiles.child(item_tile(item, status, at + 1, shown, theme, kit));
     }
-    col()
-        .key("open-items")
-        .role("group")
-        .label("Open items")
-        .w_full()
-        .min_h(0.0)
-        .shrink()
-        .scroll(ScrollSpec::default())
-        .child(tiles)
+    kit.scroll_bar(
+        col()
+            .key("open-items")
+            .role("group")
+            .label("Open items")
+            .w_full()
+            .min_h(0.0)
+            .shrink()
+            .scroll(ScrollSpec::default())
+            .child(tiles),
+    )
 }
 
 /// The strip: Home, what is open, **+** and, at the bottom, Settings.
