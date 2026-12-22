@@ -7,6 +7,7 @@ use std::path::Path;
 use glintdiff_core::ReviewWorkspace;
 use glintdiff_core::diff::DiffOptions;
 use glintdiff_core::git::{DiffTarget, FileChangeStat};
+use glintdiff_core::review_scope::RangePart;
 use glintdiff_core::shown_file::{ShownChange, ShownFile};
 use glintdiff_core::store::{DerivedStatus, ReviewStatus};
 
@@ -164,6 +165,13 @@ fn a_file_is_reviewed_exactly_when_the_version_shown_is_the_one_listed() {
             base: "main".to_string(),
             head: "feat".to_string(),
             name: None,
+            part: RangePart::All,
+        },
+        DiffTarget::Range {
+            base: "main".to_string(),
+            head: "feat".to_string(),
+            name: None,
+            part: RangePart::SinceReview,
         },
     ];
     let steps: [(&str, &[Option<&str>]); 5] = [
@@ -221,9 +229,16 @@ fn run(
     put(repo, Some(BASE), true);
     git(repo, &["checkout", "--quiet", "-b", "feat"]);
     let mut target = target.clone();
-    let since = target == DiffTarget::SinceLastReview;
+    let since_head = matches!(
+        target,
+        DiffTarget::Range {
+            part: RangePart::SinceReview,
+            ..
+        }
+    );
+    let since = since_head || target == DiffTarget::SinceLastReview;
     if since {
-        put(repo, Some(EARLIER), false);
+        put(repo, Some(EARLIER), since_head);
         let ws = ReviewWorkspace::open(repo, Some("main"), target.clone()).unwrap();
         let (rows, _) = ws.load_file_entries().unwrap();
         for (_, _, path) in CASES {
@@ -232,6 +247,8 @@ fn run(
             ws.mark_shown_file(&pane.change(), ReviewStatus::Reviewed)
                 .unwrap();
         }
+        // The list says that every file of this head is reviewed.
+        ws.load_file_entries().unwrap();
     }
     put(repo, start, target != DiffTarget::UncommittedOnly);
     if let DiffTarget::SingleCommit { rev } = &mut target

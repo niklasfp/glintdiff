@@ -481,6 +481,7 @@ mod tests {
             merge_base_oid: None,
             on_base_branch: false,
             commits: Vec::new(),
+            part: crate::review_scope::ResolvedPart::All,
         }
     }
 

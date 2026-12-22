@@ -75,7 +75,7 @@ variants:
 | `Uncommitted Only` | `HEAD -> working tree` |
 | `Single Commit` | `parent(rev) -> rev` |
 | `Since Last Review Pass` | the working tree against the last-reviewed snapshot of each file, and against the merge-base for a file with no snapshot yet |
-| `Range` | `merge-base(base, head) -> head` between two revisions, read from the object database only (a pull request) |
+| `Range` | `merge-base(base, head) -> head` between two revisions, read from the object database only (a pull request); or a part of it, `RangePart`: the head last reviewed `-> head`, or one commit |
 
 When the checked-out branch is the base branch itself, `Branch + Working Tree` and
 `Since Last Review Pass` fall back to `HEAD -> working tree`. In the modes that include the
@@ -94,6 +94,11 @@ A file and each of its hunks are marked separately as `Unreviewed`, `Reviewed`, 
 after a follow-up edit or a new commit, untouched files and hunks stay reviewed and only the
 hunks whose changed lines differ become stale. A submodule pointer row is hashed from its path
 and the two commit ids, with an input no file hash can produce.
+
+For a range the store also keeps the heads it was reviewed at (`reviewed_heads`), which is what
+"since your last review" starts from (`review_scope.rs`). The part shown is not the change that
+is marked: a row of a part carries the file's row in the whole range, and marks are stored and
+compared by that row's hash.
 
 Each reviewed file also stores the blob it was reviewed at, which is what
 `Since Last Review Pass` diffs the working tree against. Review state belongs to a session: a

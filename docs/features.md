@@ -91,7 +91,7 @@ Every hunk is keyed by SHA-256 of its normalized diff content (`path + removed +
 
 ## Since Last Review Pass
 
-Compressed last-reviewed file snapshots in `.git/glintdiff.db` let you inspect *only what changed since your last review pass*.
+Compressed last-reviewed file snapshots in `.git/glintdiff.db` let you inspect *only what changed since your last review pass*. For a pull request, and for a comparison with a worktree or a ref, the app compares commits instead: the head you last reviewed with the one there is now ([Pull requests](pull-requests.md#since-your-last-review)).
 
 ## File triage
 

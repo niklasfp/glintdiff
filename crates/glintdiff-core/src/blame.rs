@@ -369,17 +369,17 @@ pub fn blame_file(
     now: i64,
 ) -> Result<BlameFile> {
     let repo = git.handle();
-    let rev = match &request.rev {
-        Some(rev) => rev.clone(),
-        // Exactly the commit whose content the Source view reads (see `read_repo_file_capped`).
-        None => match target {
-            DiffTarget::SingleCommit { rev } => rev.clone(),
-            _ => context
-                .head_oid
-                .clone()
-                .ok_or_else(|| CoreError::Git("This repository has no commit to blame.".into()))?,
-        },
-    };
+    let rev =
+        match &request.rev {
+            Some(rev) => rev.clone(),
+            // Exactly the commit whose content the Source view reads (see `read_repo_file_capped`).
+            None => match target {
+                DiffTarget::SingleCommit { rev } => rev.clone(),
+                _ => context.compared().1.map(str::to_string).ok_or_else(|| {
+                    CoreError::Git("This repository has no commit to blame.".into())
+                })?,
+            },
+        };
     let rev_oid = resolve_commit(&repo, &rev)?;
     let rev_id: gix::ObjectId = rev_oid
         .parse()

@@ -15,6 +15,7 @@ use glintdiff_core::comment_time::Clock;
 use glintdiff_core::diff::{DiffLine, DiffLineKind};
 use glintdiff_core::git::FileChangeStat;
 use glintdiff_core::pull_request::review_title;
+use glintdiff_core::review_scope::RangePart;
 use glintdiff_core::review_threads::{self, CommentFilter, CommentItem, ShownThread};
 use glintdiff_core::search::{InFileFind, TextMatch};
 use glintdiff_core::store::{CommentState, DiffSide, ReviewComment};
@@ -116,7 +117,12 @@ fn render_header(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
         Span::styled(model.context.base_ref.clone(), Style::default().fg(t.warn)),
     ];
     // The target's name. The read-only badge belongs to Repo View's snapshot review only.
-    let target = model.target.label();
+    let target = if model.context.part.fell_back() {
+        // A part was asked for and there is none: the whole is shown, and named.
+        model.target.with_part(RangePart::All).label()
+    } else {
+        model.target.label()
+    };
     let target_label = if view == WorkspaceView::Repo && !model.target.is_checked_out() {
         format!("{target} · read-only")
     } else {

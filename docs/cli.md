@@ -25,6 +25,7 @@ glintdiff --mode committed                   # merge-base(base, HEAD) -> HEAD
 glintdiff --mode uncommitted                 # HEAD -> Working Tree
 glintdiff --mode commit --commit HEAD~1      # single commit
 glintdiff --mode since-last-review           # per-file interdiff since last review pass
+glintdiff --pr 123 --mode since-last-review  # what changed in a pull request since you last reviewed it
 glintdiff-gui --mode commit --commit HEAD~1  # the same single-commit review in the desktop app
 
 # Review a pull request without checking it out (the same switch works with glintdiff-gui)
@@ -105,6 +106,6 @@ Both apps take the same switches to choose what to review, with the same values,
 | `--theme <THEME>` | Color theme for this run: `auto`, a built-in preset, or a custom theme name (see [Configuration](configuration.md)) |
 | `--view <VIEW>` | Which view the interactive app opens in: `review` (default) or `repo` (the read-only repository browser). The subcommands do not take it |
 
-An unknown `--mode` value, a switch without its value, and `--commit` without `--mode commit` (or the reverse) are errors in both apps. So is `--pr` with `--commit` or with `--mode commit`, `uncommitted` or `since-last-review`: a pull request is reviewed as a whole and without the working tree. `--view` opens a view of the interactive app and is refused by every subcommand, including `queue`. `update` opens no review and refuses every switch that chooses one.
+An unknown `--mode` value, a switch without its value, and `--commit` without `--mode commit` (or the reverse) are errors in both apps. So is `--pr` with `--mode uncommitted`: a pull request is reviewed without the working tree. With `--pr`, `--mode since-last-review` and `--mode commit --commit <REV>` start the review with [that part of it](pull-requests.md#since-your-last-review) shown. `--view` opens a view of the interactive app and is refused by every subcommand, including `queue`. `update` opens no review and refuses every switch that chooses one.
 
 Each app also has switches of its own: `glintdiff` has its subcommands, and `glintdiff-gui` has `--mcp` (serve the review tools over stdio instead of opening a window) and `--renderer <auto|gpu|cpu>` (how the window draws for this run, before the `[ui] renderer` setting and after the `RUNE_CPU_FIRST` variable: see [How the desktop app draws](configuration.md#how-the-desktop-app-draws); refused with `--mcp`), and passes anything it does not know on to Rune, such as `--snap` and `--scene`, which only a build with the `tooling` feature has ([Development](development.md#screenshots-and-the-hero-image)). `--help` lists them.

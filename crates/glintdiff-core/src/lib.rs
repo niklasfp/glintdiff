@@ -52,6 +52,7 @@ pub mod recent;
 pub mod references;
 pub mod refs;
 pub mod review_queue;
+pub mod review_scope;
 pub mod review_threads;
 pub mod search;
 pub mod settings_changes;
@@ -100,10 +101,11 @@ use crate::pull_request::{PRUNE_AFTER_DAYS, PullRequestKey, review_branch};
 use crate::references::{
     IssuePin, IssueReference, IssueRoute, LinkResolver, collect_references, is_github_host,
 };
+use crate::review_scope::{RangePart, ResolvedPart, since_which_head};
 use crate::shown_file::{ShownChange, ShownFile};
 use crate::store::{
-    CommentState, DerivedStatus, FileHunkProgress, FileReviewRecord, ReviewComment, ReviewSession,
-    ReviewStatus, ReviewStore, derive_file_status, derive_hunk_statuses,
+    AnchorKind, CommentState, DerivedStatus, FileHunkProgress, FileReviewRecord, ReviewComment,
+    ReviewSession, ReviewStatus, ReviewStore, derive_file_status, derive_hunk_statuses,
 };
 
 /// Application version reported by CLI, GUI, MCP, and HTTP User-Agent headers.
@@ -323,8 +325,10 @@ fn resolve_review(
     cli_base: Option<&str>,
     target: &DiffTarget,
 ) -> Result<(RepoContext, ReviewSession)> {
-    let context = match target {
-        DiffTarget::Range { base, head, name } => {
+    let mut context = match target {
+        DiffTarget::Range {
+            base, head, name, ..
+        } => {
             let key = PullRequestKey::from_head_ref(head);
             let name = name.clone().unwrap_or_else(|| {
                 key.as_ref()
@@ -379,7 +383,44 @@ fn resolve_review(
         context.merge_base_oid.as_deref(),
         context.head_oid.as_deref(),
     )?;
+    if let DiffTarget::Range { part, .. } = target {
+        context.part = resolve_part(git, store, &session, &context, part)?;
+    }
     Ok((context, session))
+}
+
+/// What the asked for `part` of the range in `context` comes to now.
+fn resolve_part(
+    git: &GitRepository,
+    store: &ReviewStore,
+    session: &ReviewSession,
+    context: &RepoContext,
+    part: &RangePart,
+) -> Result<ResolvedPart> {
+    Ok(match part {
+        RangePart::All => ResolvedPart::All,
+        RangePart::SinceReview => {
+            let heads = store.reviewed_heads(session.id)?;
+            let current = context.head_oid.as_deref().unwrap_or_default();
+            match since_which_head(&heads, current) {
+                None => ResolvedPart::SinceNothing,
+                Some(head) if git.resolve_commit(&head.oid).is_some() => ResolvedPart::Since {
+                    head: head.oid.clone(),
+                },
+                Some(head) => ResolvedPart::SinceGone {
+                    head: head.oid.clone(),
+                },
+            }
+        }
+        RangePart::Commit { rev } => match git.commit_of_range(context, rev) {
+            Some((oid, parent, summary)) => ResolvedPart::Commit {
+                oid,
+                parent,
+                summary,
+            },
+            None => ResolvedPart::CommitGone { rev: rev.clone() },
+        },
+    })
 }
 
 /// High-level facade coordinating `GitRepository`, `ReviewStore`, `GitAttributes`, and diffing.
@@ -498,7 +539,7 @@ impl ReviewWorkspace {
     /// a state nobody saw. The row of the loaded file ([`FocusedFileView::stat`]) has its
     /// stats from when the file was loaded, and [`Self::complete_stats`] fills in any other.
     fn require_stats(stat: &FileChangeStat) -> Result<()> {
-        if stat.stats_pending {
+        if stat.stats_pending || stat.whole.as_ref().is_some_and(|w| w.stats_pending) {
             return Err(CoreError::InvalidOperation(format!(
                 "the change stats of {} are not computed yet, so its review status cannot be \
                  saved",
@@ -510,11 +551,12 @@ impl ReviewWorkspace {
 
     /// `stat` with its stats, computed now if they are pending.
     fn completed_stat<'a>(&self, stat: &'a FileChangeStat) -> Result<Cow<'a, FileChangeStat>> {
-        if !stat.stats_pending {
+        if !stat.stats_pending && !stat.whole.as_ref().is_some_and(|w| w.stats_pending) {
             return Ok(Cow::Borrowed(stat));
         }
         let mut row = [stat.clone()];
         self.complete_stats(&mut row)?;
+        self.complete_whole_rows(&mut row, &[0])?;
         let [row] = row;
         Ok(Cow::Owned(row))
     }
@@ -582,6 +624,20 @@ impl ReviewWorkspace {
         first_error.map_or(Ok(()), Err)
     }
 
+    /// Completes the rows of all changes ([`FileChangeStat::whole`]) that the rows at
+    /// `indices` carry.
+    fn complete_whole_rows(&self, stats: &mut [FileChangeStat], indices: &[usize]) -> Result<()> {
+        let (at, mut whole): (Vec<usize>, Vec<FileChangeStat>) = indices
+            .iter()
+            .filter_map(|&i| Some((i, *stats[i].whole.take()?)))
+            .unzip();
+        let done = self.complete_stats(&mut whole);
+        for (i, row) in at.into_iter().zip(whole) {
+            stats[i].whole = Some(Box::new(row));
+        }
+        done
+    }
+
     fn list_entries(
         &self,
         wanted: StatsWanted,
@@ -633,6 +689,15 @@ impl ReviewWorkspace {
             })
             .collect();
         self.complete_rows(&mut stats, &needed, true)?;
+        // In a part of a range the status is that of the file's whole change.
+        let marked: Vec<usize> = (0..stats.len())
+            .filter(|&i| {
+                file_reviews
+                    .get(&stats[i].path)
+                    .is_some_and(|saved| saved.status == ReviewStatus::Reviewed)
+            })
+            .collect();
+        self.complete_whole_rows(&mut stats, &marked)?;
 
         let mut open_by_path: HashMap<&str, usize> = HashMap::new();
         let mut addressed_by_path: HashMap<&str, usize> = HashMap::new();
@@ -667,7 +732,7 @@ impl ReviewWorkspace {
         let mut entries = Vec::with_capacity(stats.len());
         for stat in stats {
             let saved = file_reviews.get(&stat.path);
-            let status = derive_file_status(saved, &stat.net_diff_hash);
+            let status = derive_file_status(saved, stat.review_hash());
             let base_bucket = classify_change(&stat, &self.attrs);
             let open_comments = open_by_path.get(stat.path.as_str()).copied().unwrap_or(0);
             let addressed_comments = addressed_by_path
@@ -703,6 +768,16 @@ impl ReviewWorkspace {
             });
         }
 
+        // The last file of a range was marked: its head counts as reviewed from now on. Best
+        // effort, like the stored stats: the list is not refused for it.
+        if !self.target.is_checked_out()
+            && summary.total_files > 0
+            && summary.reviewed_files == summary.total_files
+            && let Some(head) = self.context.head_oid.as_deref()
+        {
+            let _ = self.store.note_head_finished(self.session.id, head, false);
+        }
+
         Ok((entries, summary))
     }
 
@@ -732,8 +807,10 @@ impl ReviewWorkspace {
                 None
             };
         // The row may be of another version than the one read below: its stats come from what
-        // was read. Only a submodule pointer has no content, and its stats are its own.
-        let mut stat = if stat.is_submodule() {
+        // was read. Only a submodule pointer has no content, and its stats are its own. In a
+        // part of a range the file's row in all changes is completed too, because a mark is
+        // stored with that one; both are of commits, so nothing can have moved on.
+        let mut stat = if stat.is_submodule() || stat.whole.is_some() {
             self.completed_stat(stat)?.into_owned()
         } else {
             stat.clone()
@@ -790,6 +867,28 @@ impl ReviewWorkspace {
         {
             stat.net_diff_hash = saved.net_diff_hash;
         }
+        Ok(())
+    }
+
+    /// Gives `whole`, the row of a file in all changes of a range, the stats it has with the
+    /// text of `shown` as its new side. A mark made in a part of the range is stored with that
+    /// row, and `shown` is not the version the row names.
+    fn apply_text_to_whole_row(
+        &self,
+        whole: &mut FileChangeStat,
+        shown: &SourceFileBlob,
+    ) -> Result<()> {
+        let old = if whole.old_oid.is_some() {
+            let read = self
+                .git
+                .load_file_blobs(&self.context, &self.target, whole, false, None)?;
+            (read.old_bytes, read.old_size)
+        } else {
+            (None, 0)
+        };
+        let blobs = FileBlobs::of_sides(old, (shown.bytes.clone(), shown.size));
+        whole.apply_stats(blobs.stats_of(whole));
+        whole.new_oid = None;
         Ok(())
     }
 
@@ -863,6 +962,9 @@ impl ReviewWorkspace {
                     stat.kind = git::FileChangeKind::Modified;
                 }
                 self.apply_content_stats(&mut stat, &blobs, read.since_snapshot)?;
+                if let Some(whole) = stat.whole.as_deref_mut() {
+                    self.apply_text_to_whole_row(whole, blob)?;
+                }
                 // The blob the row names is what the file has become, not the text shown.
                 stat.new_oid = None;
                 ReadFile {
@@ -935,9 +1037,9 @@ impl ReviewWorkspace {
             .iter()
             .map(|h| h.hunk_hash.clone())
             .collect();
+        let file_status = derive_file_status(file_saved, stat.review_hash());
         let (hunk_statuses, hunk_progress) =
-            derive_hunk_statuses(file_saved, &saved_hunks, &hunk_hashes);
-        let file_status = derive_file_status(file_saved, &stat.net_diff_hash);
+            derive_hunk_statuses(file_saved, file_status, &saved_hunks, &hunk_hashes);
 
         let changed_symbols = if blobs.is_binary || blobs.truncated {
             Vec::new()
@@ -952,9 +1054,7 @@ impl ReviewWorkspace {
             )
         };
 
-        let comments = self
-            .store
-            .list_comments(self.session.id, Some(&stat.path))?;
+        let comments = self.comments_of_part(&stat.path)?;
 
         // A side exists when its blob does: an added file has no old side to preview. A blob
         // over its read cap has a size but no bytes, and still names what it is. Only such a
@@ -991,6 +1091,19 @@ impl ReviewWorkspace {
             comments,
         };
         Ok((view, behind))
+    }
+
+    /// The comments on `path` for a view of its changes in the part of the review that is
+    /// shown. A comment on a line of a side that is another version there is left out: the
+    /// line of that number is not the one it was written on.
+    fn comments_of_part(&self, path: &str) -> Result<Vec<ReviewComment>> {
+        let mut comments = self.store.list_comments(self.session.id, Some(path))?;
+        let head = self.context.head_oid.as_deref();
+        comments.retain(|c| {
+            !matches!(c.anchor_kind, AnchorKind::Line | AnchorKind::Range)
+                || self.context.part.comment_refusal(c.side, head).is_none()
+        });
+        Ok(comments)
     }
 
     /// Lists all repository file paths visible under the active `DiffTarget`, respecting `.gitignore`.
@@ -1040,7 +1153,7 @@ impl ReviewWorkspace {
         source.change = if same {
             let reviews = self.store.list_file_reviews(self.session.id)?;
             let file_status =
-                derive_file_status(reviews.get(&read.stat.path), &read.stat.net_diff_hash);
+                derive_file_status(reviews.get(&read.stat.path), read.stat.review_hash());
             Some(Box::new(SourceChange {
                 deleted: read.blobs.new_bytes.is_none(),
                 stat: read.stat,
@@ -1128,7 +1241,7 @@ impl ReviewWorkspace {
         } else {
             extract_symbols(path, &blob.text)
         };
-        let comments = self.store.list_comments(self.session.id, Some(path))?;
+        let comments = self.comments_of_part(path)?;
         // Bytes that were read are whole: only a file with none was cut off.
         let cut = blob.truncated && blob.bytes.is_none();
         let preview = inspect_blob(path, blob.bytes.as_deref(), blob.size, cut);
@@ -1161,6 +1274,7 @@ impl ReviewWorkspace {
     pub fn mark_shown_file(&self, change: &ShownChange<'_>, status: ReviewStatus) -> Result<()> {
         let stat = change.stat;
         Self::require_stats(stat)?;
+        self.start_marking(status)?;
         // A submodule row has no file content: what is kept for "Since Last Review" is the
         // commit it pointed at.
         let pointer = stat.submodule.as_ref().filter(|_| stat.is_submodule());
@@ -1174,7 +1288,7 @@ impl ReviewWorkspace {
             self.session.id,
             &stat.path,
             status,
-            &stat.net_diff_hash,
+            stat.review_hash(),
             stat.new_oid.as_deref(),
             snap,
         )?;
@@ -1182,6 +1296,22 @@ impl ReviewWorkspace {
         let hashes: Vec<&str> = hunks.iter().map(|h| h.hunk_hash.as_str()).collect();
         self.store
             .set_all_hunks_review(self.session.id, &stat.path, &hashes, status)
+    }
+
+    /// Refuses a mark in a part of the review that has none
+    /// ([`ResolvedPart::mark_refusal`]), and remembers that this head of a range is being
+    /// reviewed.
+    fn start_marking(&self, status: ReviewStatus) -> Result<()> {
+        if let Some(refusal) = self.context.part.mark_refusal() {
+            return Err(CoreError::InvalidOperation(refusal.to_string()));
+        }
+        if status == ReviewStatus::Reviewed
+            && !self.target.is_checked_out()
+            && let Some(head) = self.context.head_oid.as_deref()
+        {
+            self.store.note_head_started(self.session.id, head)?;
+        }
+        Ok(())
     }
 
     /// Marks a single hunk of the change shown with `status`, and promotes the file to
@@ -1198,6 +1328,7 @@ impl ReviewWorkspace {
             return Ok(());
         };
         Self::require_stats(stat)?;
+        self.start_marking(status)?;
         self.store
             .set_hunk_review(self.session.id, &stat.path, &hunk.hunk_hash, status)?;
 
@@ -1208,12 +1339,22 @@ impl ReviewWorkspace {
                 .hunks
                 .iter()
                 .all(|h| saved_hunks.get(&h.hunk_hash) == Some(&ReviewStatus::Reviewed));
-        if all_reviewed {
+        // In a part of a range these are not all hunks of the file's change. They complete it
+        // only when the rest was reviewed before.
+        let rest_reviewed = || -> Result<bool> {
+            Ok(self.context.part.shows_all()
+                || self
+                    .store
+                    .list_file_reviews(self.session.id)?
+                    .get(&stat.path)
+                    .is_some_and(|saved| saved.status == ReviewStatus::Reviewed))
+        };
+        if all_reviewed && rest_reviewed()? {
             self.store.set_file_review(
                 self.session.id,
                 &stat.path,
                 ReviewStatus::Reviewed,
-                &stat.net_diff_hash,
+                stat.review_hash(),
                 stat.new_oid.as_deref(),
                 change.content,
             )?;
@@ -1222,7 +1363,7 @@ impl ReviewWorkspace {
                 self.session.id,
                 &stat.path,
                 ReviewStatus::Flagged,
-                &stat.net_diff_hash,
+                stat.review_hash(),
                 stat.new_oid.as_deref(),
                 None,
             )?;
@@ -1495,6 +1636,13 @@ impl ReviewWorkspace {
         })?;
         let provider = build_github_provider(&remote_url, config, self.git.workdir())?;
         let published = provider.publish_review(&self.pinned_publish_request(request))?;
+        if !self.target.is_checked_out()
+            && let Some(head) = self.context.head_oid.as_deref()
+        {
+            // What is new is counted from here on. Not worth a word when it is not recorded:
+            // the next review then starts at the one before.
+            let _ = self.store.note_head_finished(self.session.id, head, true);
+        }
         // The comments are on GitHub now whatever happens here: a failure to record that is
         // said, never turned into a failed publish.
         Ok(

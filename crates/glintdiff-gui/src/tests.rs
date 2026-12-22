@@ -19704,6 +19704,7 @@ fn another_file_or_review_drops_the_selection() {
             base: "main".into(),
             head: "feat/rows".into(),
             name: None,
+            part: glintdiff_core::review_scope::RangePart::All,
         })
     });
     settle_frames(&mut rt);
@@ -20932,6 +20933,7 @@ fn another_review_forgets_the_thread_folds_and_the_filter() {
             base: "main".into(),
             head: "feat/rows".into(),
             name: None,
+            part: glintdiff_core::review_scope::RangePart::All,
         })
     });
     settle_frames(&mut rt);
@@ -29450,6 +29452,7 @@ fn c_asks_for_the_comparison_of_the_selected_ref() {
             base,
             head: "refs/heads/feat/repo-view".to_string(),
             name: Some("feat/repo-view (ref refs/heads/feat/repo-view)".to_string()),
+            part: glintdiff_core::review_scope::RangePart::All,
         }
     );
 }
@@ -34852,6 +34855,7 @@ fn overview_rail_stays_bounded_on_twenty_thousand_line_diff() {
             net_diff_hash: "big-hash".to_string(),
             submodule: None,
             stats_pending: false,
+            whole: None,
         },
         blobs: FileBlobs {
             old_text: old_text.clone(),

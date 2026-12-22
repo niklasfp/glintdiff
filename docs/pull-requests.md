@@ -24,11 +24,23 @@ glintdiff-gui --pr https://github.com/owner/repo/pull/123
 - **Which repository.** A number is a pull request of the repository's `origin` (or its first remote). `owner/repo#123` and a URL must name a repository one of the remotes points to; anything else is refused with both repositories named. GitHub Enterprise hosts work. In `glintdiff-gui`, `#` / **Open Pull Request…** also works from Home or across known repositories: a URL or `owner/repo#123` is matched against the open repository and then recent repositories (most recent first) and opens in the matching clone; if none matches, the switcher names the repository needed and offers **Choose its folder…** (cloning is out of scope). A bare number without an open repository lets you choose one of the recent repositories.
 - **Credentials.** The lookup uses the GitHub provider you have configured (`gh` login, `GITHUB_TOKEN`, or the GitHub MCP server). The fetch runs your own `git`, so the credentials, proxies and SSH setup of `git fetch` apply. It never asks for a password: if Git cannot sign in on its own, the fetch fails and says so. It needs Git 2.29 or newer, stops after two minutes, and can be stopped with `Esc` in the apps.
 - **Staying current.** Opening a pull request fetches it again, following force-pushes. A sync (`S`) refreshes its title, checks and threads and tells you when it has new commits; inside a pull request review `#` then `Enter` fetches them.
-- **Differences from a branch review.** The diff mode is the pull request; the mode switcher (`m`, the mode buttons in `glintdiff-gui`) leads back to the checked-out branch. `e` does not open an editor, because the file on disk is not the reviewed one. A merged or closed pull request can still be reviewed, and says that it is.
+- **Differences from a branch review.** The diff mode is the pull request; the mode switcher (`m` in `glintdiff`, the list of scopes in `glintdiff-gui`) shows [a part of it](#since-your-last-review), and in `glintdiff` it also leads back to the checked-out branch. `e` does not open an editor, because the file on disk is not the reviewed one. A merged or closed pull request can still be reviewed, and says that it is.
 
 The switch itself is described with the others in [Command line](cli.md#switches).
 
 In the terminal app a pull request can also be opened from the [Review Queue](features.md#the-review-queue-terminal-app) (`Q`, or `glintdiff queue`): one of the repository on screen opens as `#` opens it, one of another repository is fetched in its clone and the app switches to that repository. In the desktop app a pull request opens as an item of the [strip](features.md#the-window-of-the-desktop-app) and leaves what you had open in it.
+
+### Since your last review
+
+The mode switcher of `glintdiff` (`m`), the scopes of `glintdiff-gui` and `--mode since-last-review` show only what changed in a pull request since you last reviewed it. The comparison is between two commits: the head you last reviewed and the head there is now.
+
+- **What counts as reviewed.** A head you published a review from in GlintDiff, or one at which you marked every file reviewed. When you never finished one, the comparison starts at the first head you marked a file at, so nothing you skipped is left out. A review you wrote on the website is not known here. Publishing a review of the current head leaves nothing new until the next push.
+- **Which files.** The files that differ between the two heads and that the pull request changes now or changed then. After a rebase, files that only its base brought along are left out; a file the pull request does change is shown with whatever the base changed in it too.
+- **After a force push.** The old head is compared as long as its commit is still in your repository. Git removes a commit nothing refers to after some time; the app then says that it is gone and shows all changes.
+- **Marks.** A mark made here counts for the whole file, in every scope. Marking hunk by hunk completes a file only when the rest of it was reviewed before.
+- **Comments.** A comment goes on a line of the current version. Deleted lines are those of the version you last reviewed, which is no place in the pull request: comment on those in all changes, where existing comments on deleted lines are shown as well.
+
+One commit of a pull request can be shown too (`--mode commit --commit <REV>`, or the scopes of `glintdiff-gui`). It takes no marks, because one commit is not a file's whole change, and comments on lines only when it is the newest one.
 
 ## What is read from GitHub
 

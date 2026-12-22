@@ -1307,6 +1307,7 @@ impl AppState {
         let Some(reference) = self.config.open_pr.take() else {
             return;
         };
+        self.open_pr.part = self.config.target.range_part();
         if self.workspace.is_some() {
             self.item_is_passing();
             self.fetch_pull_request_here(reference);
@@ -6095,6 +6096,7 @@ fn sample_raster_scene(
             net_diff_hash: String::new(),
             submodule: None,
             stats_pending: false,
+            whole: None,
         },
         blobs: FileBlobs {
             old_bytes: Some(old_bytes),

@@ -46,6 +46,7 @@ use glintdiff_core::references::IssuePin;
 use glintdiff_core::refs::WorktreeInfo;
 use glintdiff_core::review_queue::QueueItemKey;
 use glintdiff_core::review_queue::run::{LocalRequest, QueueRequest};
+use glintdiff_core::review_scope::RangePart;
 use glintdiff_core::review_threads::{
     self, CommentFilter, CommentItem, CommentKey, PlacedThread, ShownThread, ThreadFolds,
     ThreadPlace,
@@ -4960,6 +4961,14 @@ fn settings_saved(model: &mut AppModel, saved: AppConfig, message: String) -> Ve
     effects
 }
 
+/// Why no comment can be written on a line of `side` in the part of the review that is shown;
+/// `None` when it can, and for a comment that is not on a line.
+fn line_refusal(model: &AppModel, side: Option<DiffSide>) -> Option<String> {
+    let head = model.context.head_oid.as_deref();
+    side.and_then(|side| model.context.part.comment_refusal(side, head))
+        .map(str::to_string)
+}
+
 /// The effect that carries out what an action in the Settings patterns section asked for.
 fn pattern_effect(request: PatternRequest) -> Effect {
     match request {
@@ -4983,7 +4992,8 @@ fn next_in_queue_view(model: &AppModel) -> Option<&str> {
 /// The choices of the mode switcher (`m`).
 ///
 /// For the checked-out branch: its diff modes and its commits. In a pull request review: the
-/// pull request, and the modes of the checked-out branch, which leave the pull request.
+/// pull request, what is new in it since the last review, and the modes of the checked-out
+/// branch, which leave the pull request.
 fn mode_switcher_options(model: &AppModel) -> Vec<(String, DiffTarget)> {
     let branch_modes = [
         (
@@ -5013,10 +5023,14 @@ fn mode_switcher_options(model: &AppModel) -> Vec<(String, DiffTarget)> {
         }
         return options;
     }
-    let mut options = vec![(
-        format!("{} (this review)", model.target.label()),
-        model.target.clone(),
-    )];
+    let whole = model.target.with_part(RangePart::All);
+    let mut options = vec![(format!("{} (this review)", whole.label()), whole)];
+    let since = model.target.with_part(RangePart::SinceReview);
+    options.push((format!("{} (this review)", since.label()), since));
+    // One of its commits, when the app was started on it.
+    if !options.iter().any(|(_, target)| *target == model.target) {
+        options.push((model.target.label(), model.target.clone()));
+    }
     options.extend(
         branch_modes
             .into_iter()
@@ -5225,7 +5239,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             if seq < model.reload_seq {
                 return effects;
             }
-            model.context = *context;
+            let part_before = std::mem::replace(&mut model.context, *context).part;
             // What the reviewer asked to see whole holds for a file while it is a change of
             // this review. (Another branch checked out under the app is another review.)
             if session_id != model.session_id {
@@ -5267,6 +5281,13 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 model.dirty_banner = false;
             }
             model.rebuild_nav_rows();
+            // Another part of the review is shown than before, or the whole because there is
+            // no such part any more: say which.
+            if model.context.part != part_before
+                && let Some(note) = model.context.part.note(model.entries.len())
+            {
+                model.status_message = Some(note);
+            }
             // The first list of a start that did not wait for it: the cursor goes where a
             // start that waited puts it, on the first file.
             if std::mem::take(&mut model.changes_loading) && model.view() == WorkspaceView::Review {
@@ -6567,7 +6588,11 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                             Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
                     } else if let Some(proposal) = model.shown_assistant().proposals.get(cursor) {
                         // A draft whose file the review no longer changes becomes no comment.
-                        match model.new_comment_refusal(proposal.path.as_deref()) {
+                        let line = proposal.start_line.map(|_| proposal.side);
+                        let refusal = model
+                            .new_comment_refusal(proposal.path.as_deref())
+                            .or_else(|| line_refusal(model, line));
+                        match refusal {
                             Some(refusal) => model.status_message = Some(refusal),
                             None => effects.push(Effect::AcceptProposal { id: proposal.id }),
                         }
@@ -6897,6 +6922,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 return effects;
             }
             let (side, start_line, hunk_idx) = model.comment_anchor();
+            if let Some(refusal) = line_refusal(model, start_line.map(|_| side)) {
+                model.status_message = Some(refusal);
+                return effects;
+            }
             let hunk_hash = hunk_idx.and_then(|idx| {
                 model
                     .focused
@@ -8094,6 +8123,12 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                                     && model.focused.as_ref().is_some_and(|f| f.stat.path == p)
                             },
                         )
+                        .or_else(|| {
+                            let head = model.context.head_oid.as_deref();
+                            start_line
+                                .and_then(|_| model.context.part.comment_refusal(*side, head))
+                                .map(str::to_string)
+                        })
                     })
                     .flatten()
                 {

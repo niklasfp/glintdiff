@@ -52,6 +52,7 @@ fn parse_args() -> Args {
 
     let repo_given = selection.repo.is_some();
     let repo_path = selection.repo_path();
+    let part = selection.range_part();
     // Naming every field makes a switch added to the shared definition a compile error here
     // until this app uses it.
     let ReviewSelection {
@@ -105,7 +106,7 @@ fn parse_args() -> Args {
             ) {
                 Ok(opened) => {
                     eprintln!("{}", opened.summary());
-                    cfg.target = opened.target;
+                    cfg.target = opened.target.with_part(part);
                 }
                 Err(e) => {
                     eprintln!("glintdiff-gui: {e}");

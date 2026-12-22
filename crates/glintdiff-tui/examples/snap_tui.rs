@@ -336,6 +336,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_default(),
             head,
             name: None,
+            part: glintdiff_core::review_scope::RangePart::All,
         },
         None => DiffTarget::BranchAndWorkingTree,
     };
@@ -1802,6 +1803,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     net_diff_hash: String::new(),
                     submodule: None,
                     stats_pending: false,
+                    whole: None,
                 },
                 blobs: FileBlobs {
                     old_bytes: Some(old_bytes),

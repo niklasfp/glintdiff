@@ -27,8 +27,9 @@ use crate::git::{FileStats, STATS_VERSION, StatsKey};
 use crate::issues::{IssueId, IssueKind, IssueState, StateCategory, TrackerKind};
 use crate::providers::{IssueInfo, PullRequestInfo};
 use crate::references::IssuePin;
+use crate::review_scope::ReviewedHead;
 
-const SCHEMA_VERSION: &str = "6";
+const SCHEMA_VERSION: &str = "7";
 
 /// How long a statement waits for another process that holds the database's write lock.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -924,6 +925,15 @@ impl ReviewStore {
                 issue_key TEXT
             );
 
+            CREATE TABLE IF NOT EXISTS reviewed_heads (
+                session_id INTEGER NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+                head_oid TEXT NOT NULL,
+                started_at INTEGER NOT NULL,
+                finished_at INTEGER,
+                published INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (session_id, head_oid)
+            );
+
             CREATE TABLE IF NOT EXISTS diff_stat_cache (
                 version INTEGER NOT NULL,
                 path TEXT NOT NULL,
@@ -1186,6 +1196,60 @@ impl ReviewStore {
         })
         .optional()
         .map_err(Into::into)
+    }
+
+    /// Records that files of the session's review were marked reviewed at `head_oid`.
+    pub fn note_head_started(&self, session_id: i64, head_oid: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO reviewed_heads (session_id, head_oid, started_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(session_id, head_oid) DO NOTHING",
+            params![session_id, head_oid, Utc::now().timestamp_millis()],
+        )?;
+        Ok(())
+    }
+
+    /// Records that the session's review of `head_oid` is finished: every file was marked at
+    /// it or, with `published`, its review went out. A head finished before keeps its time
+    /// until its review is published.
+    pub fn note_head_finished(
+        &self,
+        session_id: i64,
+        head_oid: &str,
+        published: bool,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO reviewed_heads (session_id, head_oid, started_at, finished_at, published)
+             VALUES (?1, ?2, ?3, ?3, ?4)
+             ON CONFLICT(session_id, head_oid) DO UPDATE SET
+                finished_at = CASE
+                    WHEN excluded.published OR reviewed_heads.finished_at IS NULL
+                    THEN excluded.finished_at ELSE reviewed_heads.finished_at END,
+                published = reviewed_heads.published OR excluded.published",
+            params![
+                session_id,
+                head_oid,
+                Utc::now().timestamp_millis(),
+                published
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The heads the session's review was done at ([`crate::review_scope::since_which_head`]).
+    pub fn reviewed_heads(&self, session_id: i64) -> Result<Vec<ReviewedHead>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT head_oid, started_at, finished_at, published
+             FROM reviewed_heads WHERE session_id = ?1 ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok(ReviewedHead {
+                oid: row.get(0)?,
+                started_at: row.get(1)?,
+                finished_at: row.get(2)?,
+                published: row.get(3)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
     }
 
     /// Saves or clears a per-branch base ref override.
@@ -2882,9 +2946,12 @@ pub fn derive_file_status(
 /// saved review record.
 ///
 /// When the file was previously marked `Reviewed` and has since changed, unchanged hunks remain
-/// `Reviewed` while newly added or edited hunks flip to `Stale`.
+/// `Reviewed` while newly added or edited hunks flip to `Stale`. In a file that is `Reviewed` as
+/// it is (`file_status`) a hunk without a mark of its own is reviewed: the mark was made while
+/// the change was cut into other hunks (another part of the review, other whitespace).
 pub fn derive_hunk_statuses(
     file_saved: Option<&FileReviewRecord>,
+    file_status: DerivedStatus,
     saved_hunks: &HashMap<String, ReviewStatus>,
     current_hunk_hashes: &[String],
 ) -> (Vec<DerivedStatus>, FileHunkProgress) {
@@ -2911,7 +2978,10 @@ pub fn derive_hunk_statuses(
             }
             Some(ReviewStatus::Unreviewed) => DerivedStatus::Unreviewed,
             None => {
-                if file_was_reviewed {
+                if file_status == DerivedStatus::Reviewed {
+                    progress.reviewed_hunks += 1;
+                    DerivedStatus::Reviewed
+                } else if file_was_reviewed {
                     progress.stale_hunks += 1;
                     DerivedStatus::Stale
                 } else {
@@ -3919,6 +3989,7 @@ mod tests {
         let saved_hunks = store.list_hunk_reviews(session.id, "src/lib.rs").unwrap();
         let (statuses, progress) = derive_hunk_statuses(
             file_rec,
+            DerivedStatus::Stale,
             &saved_hunks,
             &["hunk_a".to_string(), "hunk_b_v2".to_string()],
         );
@@ -4864,7 +4935,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, "6");
+        assert_eq!(version, "7");
         assert_eq!(issue_rows(&store), 6, "no row is lost");
         let legacy: i64 = store
             .conn

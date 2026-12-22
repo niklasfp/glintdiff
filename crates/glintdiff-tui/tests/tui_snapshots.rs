@@ -2625,6 +2625,7 @@ fn opening_a_commit_from_a_pull_request_review_switches_the_review() {
         base: "refs/glintdiff/pr/origin/7/base".into(),
         head: "refs/glintdiff/pr/origin/7/head".into(),
         name: None,
+        part: glintdiff_core::review_scope::RangePart::All,
     };
     let mut ws = ReviewWorkspace::open(repo, None, target).unwrap();
     let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
@@ -8933,6 +8934,7 @@ fn a_pull_request_review_shows_the_pull_request_and_never_the_working_tree() {
         labels,
         [
             "Pull Request #7 (this review)",
+            "Pull Request #7, since your last review (this review)",
             "Checked-out branch: Branch + Working Tree (default)",
             "Checked-out branch: Committed Only (merge-base..HEAD)",
             "Checked-out branch: Uncommitted Only (HEAD -> WT)",
@@ -8949,6 +8951,7 @@ fn a_pull_request_review_shows_the_pull_request_and_never_the_working_tree() {
     let effects = update(&mut model, Msg::OverlayConfirm);
     assert_eq!(effects, [Effect::RequestReload]);
     let _ = update(&mut model, Msg::OpenModeSwitcher);
+    let _ = update(&mut model, Msg::MoveDown);
     let _ = update(&mut model, Msg::MoveDown);
     let effects = update(&mut model, Msg::OverlayConfirm);
     assert_eq!(
@@ -8992,6 +8995,112 @@ fn a_pull_request_review_shows_the_pull_request_and_never_the_working_tree() {
         [Effect::RequestReload]
     );
     assert_eq!(branch.target, DiffTarget::CommittedOnly);
+}
+
+/// The scope the terminal app adds to its mode switcher for a pull request: what changed since
+/// the reviewer's last review of it, also when the branch was pushed over.
+#[test]
+fn a_pull_request_shows_what_changed_since_the_last_review() {
+    let (dir, key) = setup_fetched_pull_request();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let mut ws = ReviewWorkspace::open(dir.path(), None, key.target()).unwrap();
+    let reviewed = ws.context.head_oid.clone().unwrap();
+    // Without an earlier review there is nothing to compare with: all changes, and why.
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let choose_since = |model: &mut AppModel, ws: &mut ReviewWorkspace| {
+        let _ = update(model, Msg::OpenModeSwitcher);
+        while !matches!(model.overlay, Overlay::ModeSwitcher { selected: 1, .. }) {
+            let step = if matches!(model.overlay, Overlay::ModeSwitcher { selected: 0, .. }) {
+                Msg::MoveDown
+            } else {
+                Msg::MoveUp
+            };
+            let _ = update(model, step);
+        }
+        let effects = update(model, Msg::OverlayConfirm);
+        assert_eq!(effects, [Effect::RequestReload], "the same review");
+        apply_effects_sync(effects, model, ws);
+    };
+    let all = model.entries.len();
+    choose_since(&mut model, &mut ws);
+    assert_eq!(model.entries.len(), all);
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(
+        screen.contains("You have not reviewed an earlier version here"),
+        "{screen}"
+    );
+    assert!(screen.contains("[Pull Request #7]"), "{screen}");
+
+    // The review of this head goes out, then the author pushes one more file.
+    ws.store
+        .note_head_finished(ws.session.id, &reviewed, true)
+        .unwrap();
+    let push = |parent: &str, name: &str| {
+        // A commit made without touching the working tree, which is another branch's.
+        let blob = dir.path().join("pushed.tmp");
+        std::fs::write(&blob, "pushed later\n").unwrap();
+        let blob = git(&["hash-object", "-w", "pushed.tmp"]);
+        std::fs::remove_file(dir.path().join("pushed.tmp")).unwrap();
+        let tree = git(&["ls-tree", parent]);
+        let tree = format!("{tree}\n100644 blob {blob}\t{name}\n");
+        let listing = dir.path().join("tree.tmp");
+        std::fs::write(&listing, tree).unwrap();
+        let tree = Command::new("git")
+            .args(["mktree"])
+            .current_dir(dir.path())
+            .stdin(std::fs::File::open(&listing).unwrap())
+            .output()
+            .unwrap();
+        std::fs::remove_file(&listing).unwrap();
+        let tree = String::from_utf8_lossy(&tree.stdout).trim().to_string();
+        let commit = git(&["commit-tree", &tree, "-p", parent, "-m", "pushed later"]);
+        git(&["update-ref", &key.head_ref(), &commit]);
+    };
+    push(&reviewed, "zz_pushed.txt");
+    choose_since(&mut model, &mut ws);
+    let screen = render_to_string(&mut model, 156, 36);
+    assert_eq!(model.entries.len(), 1, "{screen}");
+    assert!(screen.contains("zz_pushed.txt"), "{screen}");
+    assert!(
+        screen.contains("[Pull Request #7, since your last review]"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains(&format!(
+            "Only what changed since your last review, at {}.",
+            &reviewed[..8]
+        )),
+        "{screen}"
+    );
+
+    // Pushed over it from the base, and the commit reviewed is gone from the repository.
+    let base = git(&["rev-parse", &key.base_ref()]);
+    push(&base, "zz_other.txt");
+    let object = dir
+        .path()
+        .join(".git/objects")
+        .join(&reviewed[..2])
+        .join(&reviewed[2..]);
+    std::fs::remove_file(object).expect("a loose commit");
+    choose_since(&mut model, &mut ws);
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(
+        screen.contains(&format!("{}, is gone", &reviewed[..8])),
+        "{screen}"
+    );
+    assert!(screen.contains("zz_other.txt"), "{screen}");
 }
 
 #[test]
@@ -18809,7 +18918,13 @@ mod worktrees {
         let [Effect::SwitchReview { target, .. }] = effects.as_slice() else {
             panic!("expected a switch, got {effects:?}");
         };
-        let DiffTarget::Range { base, head, name } = target else {
+        let DiffTarget::Range {
+            base,
+            head,
+            name,
+            part: glintdiff_core::review_scope::RangePart::All,
+        } = target
+        else {
             panic!("expected a range, got {target:?}");
         };
         assert_eq!(base, &model.context.base_ref);
@@ -18874,9 +18989,11 @@ mod worktrees {
             base: model.context.base_ref.clone(),
             head: model.context.head_oid.clone().unwrap(),
             name: None,
+            part: glintdiff_core::review_scope::RangePart::All,
         };
         model.assistant.busy = true;
         let _ = update(&mut model, Msg::OpenModeSwitcher);
+        let _ = update(&mut model, Msg::MoveDown);
         let _ = update(&mut model, Msg::MoveDown);
         let effects = update(&mut model, Msg::OverlayConfirm);
         assert!(
@@ -20191,6 +20308,7 @@ mod branches {
                 base: model.review_base(),
                 head: "refs/heads/feat/repo-view".to_string(),
                 name: Some("feat/repo-view (ref refs/heads/feat/repo-view)".to_string()),
+                part: glintdiff_core::review_scope::RangePart::All,
             }
         );
         assert_eq!(model.views.active(), WorkspaceView::Review);
@@ -21305,6 +21423,7 @@ fn code_mode_is_offered_in_both_views_of_a_worktree_and_only_while_it_is_allowed
         base: "main".to_string(),
         head: "HEAD".to_string(),
         name: Some("PR #7 (origin)".to_string()),
+        part: glintdiff_core::review_scope::RangePart::All,
     };
     let screen = render_to_string(&mut model, 160, 30);
     assert!(screen.contains("Read-only"), "{screen}");
@@ -22270,6 +22389,7 @@ fn a_look_at_the_disk_that_ends_over_another_ref_or_review_starts_no_code_mode()
                 base: "main".to_string(),
                 head: "HEAD".to_string(),
                 name: None,
+                part: glintdiff_core::review_scope::RangePart::All,
             };
         }),
     ];

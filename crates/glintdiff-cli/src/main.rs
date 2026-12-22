@@ -849,6 +849,7 @@ fn main() -> Result<()> {
         crash::note_repository_path(&selection.repo_path());
     }
     let repo_path = selection.repo_path();
+    let part = selection.range_part();
     // Naming every field makes a switch added to the shared definition a compile error here
     // until this app uses it.
     let ReviewSelection {
@@ -886,7 +887,7 @@ fn main() -> Result<()> {
                 open_pull_request(&repo_path, &reference, &config, &AtomicBool::new(false))?;
             eprintln!("{}", opened.summary());
             startup_notice = Some(opened.summary());
-            opened.target
+            opened.target.with_part(part)
         }
         None => target,
     };
@@ -946,6 +947,9 @@ fn main() -> Result<()> {
                 }
                 for line in issue_lines(&external) {
                     println!("{line}");
+                }
+                if let Some(note) = ws.context.part.note(entries.len()) {
+                    println!("{note}");
                 }
                 println!(
                     "Progress: {}/{} reviewed · {} stale · {} flagged · {} open / {} addressed notes (+{} -{})",

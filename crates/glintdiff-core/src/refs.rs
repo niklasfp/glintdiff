@@ -142,6 +142,7 @@ pub fn comparison_target(base: &str, worktree: &WorktreeInfo) -> Option<crate::g
         base: base.to_string(),
         head,
         name: Some(comparison_name(worktree)),
+        part: crate::review_scope::RangePart::All,
     })
 }
 
@@ -488,6 +489,7 @@ impl RefEntry {
             base: base.to_string(),
             head: self.compare_rev().to_string(),
             name: Some(ref_comparison_name(self)),
+            part: crate::review_scope::RangePart::All,
         })
     }
 }
@@ -1657,6 +1659,7 @@ mod tests {
                 base: "main".to_string(),
                 head: "feat/review-queue".to_string(),
                 name: Some("feat/review-queue (worktree review-queue)".to_string()),
+                part: crate::review_scope::RangePart::All,
             }
         );
         // Detached names its commit the way the glance looks it up.
@@ -1689,6 +1692,7 @@ mod tests {
             base: "main".to_string(),
             head: "PROJ-9-old".to_string(),
             name: Some("PROJ-9-old (worktree PROJ-8-old)".to_string()),
+            part: crate::review_scope::RangePart::All,
         };
         let ws = ReviewWorkspace::open(&repo_dir, None, target).unwrap();
         assert_eq!(
@@ -1710,6 +1714,7 @@ mod tests {
             base: "main".to_string(),
             head: "PROJ-9-old".to_string(),
             name: Some("PROJ-9-old (worktree wt-2)".to_string()),
+            part: crate::review_scope::RangePart::All,
         };
         {
             let ws = ReviewWorkspace::open(&repo_dir, None, target.clone()).unwrap();
@@ -2767,6 +2772,7 @@ mod tests {
                 base: "main".to_string(),
                 head: "refs/heads/feat/repo-view".to_string(),
                 name: Some("feat/repo-view (ref refs/heads/feat/repo-view)".to_string()),
+                part: crate::review_scope::RangePart::All,
             }
         );
         assert_eq!(

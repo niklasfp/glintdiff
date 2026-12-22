@@ -563,6 +563,7 @@ fn a_comparison_that_is_not_found_moves_nothing() {
                     base: "main".into(),
                     head: "refs/heads/not-there".into(),
                     name: Some("not-there".into()),
+                    part: glintdiff_core::review_scope::RangePart::All,
                 },
                 "Comparing not-there with main.".into(),
             );

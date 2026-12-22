@@ -1381,6 +1381,7 @@ pub mod sample {
             net_diff_hash: "sample-overview-rail".to_string(),
             submodule: None,
             stats_pending: false,
+            whole: None,
         };
 
         let find = InFileFind::new(&new_text, SearchQuery::new("saturating_mul"));

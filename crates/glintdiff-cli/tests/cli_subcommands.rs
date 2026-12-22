@@ -590,15 +590,8 @@ fn pr_conflicts_and_bad_references_are_usage_errors() {
              the working tree",
         ),
         (
-            vec![
-                "--repo", repo, "summary", "--pr", "5", "--mode", "commit", "--commit", "HEAD",
-            ],
-            "error: '--pr <PR>' cannot be used with '--commit <REV>' or '--mode commit': it is \
-             reviewed as a whole",
-        ),
-        (
-            vec!["--repo", repo, "--pr", "5", "--mode", "since-last-review"],
-            "error: '--pr <PR>' cannot be used with '--mode since-last-review'",
+            vec!["--repo", repo, "summary", "--pr", "5", "--mode", "commit"],
+            "error: '--mode commit' requires '--commit <REV>'",
         ),
     ] {
         let out = Command::new(bin).args(&args).output().unwrap();
@@ -1708,6 +1701,7 @@ fn the_agents_command_reopens_a_comparisons_own_session_and_base() {
         base: "main".into(),
         head: "feat/linked".into(),
         name: Some("feat/linked (worktree linked)".into()),
+        part: glintdiff_core::review_scope::RangePart::All,
     };
     let original = ReviewWorkspace::open(dir.path(), None, target.clone()).unwrap();
     let bin = env!("CARGO_BIN_EXE_glintdiff");
@@ -1790,6 +1784,7 @@ fn a_comparison_made_from_a_pull_request_keeps_the_base_commit_the_app_resolved(
             base: "refs/glintdiff/pr/origin/7/base".into(),
             head: "refs/glintdiff/pr/origin/7/head".into(),
             name: None,
+            part: glintdiff_core::review_scope::RangePart::All,
         },
     )
     .unwrap();

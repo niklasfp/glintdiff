@@ -25,6 +25,7 @@ use glintdiff_core::pull_request::{
     reopen_reference, unknown_repository_message,
 };
 use glintdiff_core::recent::repository_name;
+use glintdiff_core::review_scope::RangePart;
 use rune::{El, Key, KeyEvent, TextEdit, col, row, text};
 use rune_kit::Kit;
 
@@ -68,6 +69,8 @@ pub struct OpenPullRequestUi {
     /// The repository that was opened for the pull request being fetched, as the status bar
     /// names it once the review shows.
     pub(crate) opened_in: Option<String>,
+    /// The part of the pull request that `--mode` asked for along with `--pr`.
+    pub(crate) part: RangePart,
     /// Looks the pull request up at its host and fetches it. Tests put a function here that
     /// makes no request.
     pub starter: StartOpening,
@@ -87,6 +90,7 @@ impl Default for OpenPullRequestUi {
             unmatched: None,
             pick: 0,
             opened_in: None,
+            part: RangePart::All,
             starter: PullRequestOpening::start,
         }
     }
@@ -392,13 +396,15 @@ impl AppState {
                 if let Some(repository) = self.open_pr.opened_in.take() {
                     notice.push_str(&format!(" · opened in {repository}"));
                 }
-                self.request_pull_request_switch(opened.target, notice);
+                let part = std::mem::take(&mut self.open_pr.part);
+                self.request_pull_request_switch(opened.target.with_part(part), notice);
             }
             Err(message) => {
                 self.queue_opening_ended();
                 self.item_stays();
                 self.open_pr.fetching = None;
                 self.open_pr.opened_in = None;
+                self.open_pr.part = RangePart::All;
                 if self.open_pr.open {
                     self.open_pr.error = Some(message);
                 } else {

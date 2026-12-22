@@ -13,6 +13,7 @@ use crate::config::AssistantConfig;
 use crate::git::DiffTarget;
 use crate::pull_request::PullRequestKey;
 use crate::refs::BrowseRef;
+use crate::review_scope::RangePart;
 use crate::store::ReviewStore;
 
 use super::code_mode::{
@@ -79,12 +80,17 @@ pub fn mcp_server_command(
         DiffTarget::UncommittedOnly => "uncommitted",
         DiffTarget::SingleCommit { .. } => "commit",
         DiffTarget::SinceLastReview => "since-last-review",
-        // A range has no mode: it is named by its head and, when it has one of its own, its
+        // A range is named by its head and, when it has one of its own, its
         // review name. For a pull request this is the ref it was fetched into, and the parser
         // derives its base from that ref: no `--base` is emitted, so a display name is never
         // turned into a hard base. Another range gets the base the app resolved (a ref it
         // landed on, or the base commit).
-        DiffTarget::Range { base, head, name } => {
+        DiffTarget::Range {
+            base,
+            head,
+            name,
+            part,
+        } => {
             if PullRequestKey::from_head_ref(head).is_none() {
                 if let Some(base) = explicit_base {
                     cmd.extend(["--base".to_string(), base.to_string()]);
@@ -95,6 +101,15 @@ pub fn mcp_server_command(
             cmd.extend(["--head".to_string(), head.clone()]);
             if let Some(name) = name {
                 cmd.extend(["--review-name".to_string(), name.clone()]);
+            }
+            match part {
+                RangePart::All => {}
+                RangePart::SinceReview => {
+                    cmd.extend(["--mode".to_string(), "since-last-review".to_string()]);
+                }
+                RangePart::Commit { rev } => {
+                    cmd.extend(["--mode", "commit", "--commit", rev].map(str::to_string));
+                }
             }
             cmd.push(mcp_arg.to_string());
             return cmd;
@@ -691,6 +706,7 @@ mod tests {
             base: "main".into(),
             head: "feat/linked".into(),
             name: Some("feat/linked (worktree linked)".into()),
+            part: crate::review_scope::RangePart::All,
         };
         assert_eq!(
             mcp_server_command(
@@ -719,6 +735,7 @@ mod tests {
             base: "main".into(),
             head: "refs/glintdiff/pr/origin/7/head".into(),
             name: None,
+            part: crate::review_scope::RangePart::All,
         };
         assert_eq!(
             mcp_server_command(
@@ -847,6 +864,7 @@ mod tests {
             base: "main".into(),
             head: "feat/x".into(),
             name: None,
+            part: crate::review_scope::RangePart::All,
         };
         assert!(
             refused(&mut runners, range, config.clone(), repo.clone())
