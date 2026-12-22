@@ -382,10 +382,7 @@ fn has_definitions(s: &AppState) -> bool {
 /// Whether a new comment can be written on a line of the file in the pane.
 fn takes_comments(s: &AppState) -> bool {
     s.view() == crate::WorkspaceView::Review
-        && glintdiff_core::comment_location::new_comment_refusal(s.selected_path.as_deref(), |p| {
-            s.entries.iter().any(|e| e.stat.path == p)
-        })
-        .is_none()
+        && s.new_comment_refusal(s.selected_path.as_deref()).is_none()
 }
 
 /// Makes `line` the reading position and gives the main pane the keyboard, as a click on the

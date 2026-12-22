@@ -644,6 +644,14 @@ impl AppState {
             return;
         }
         self.worktree_ui.open = false;
+        if target.same_review(&self.config.target) {
+            // Other changes of the review on screen: nothing of it is left.
+            if let Some(view) = view {
+                self.switch_workspace_view(view, None);
+            }
+            self.set_target(target);
+            return;
+        }
         self.repository.switch_to_view = view;
         let switch = Switch::Target(target);
         let drafts = self.unsaved_drafts();

@@ -34,7 +34,7 @@ resets only the settings of the section it is pressed on.
 - [Issue tracker patterns in Settings](#issue-tracker-patterns-in-settings)
 - [Environment variables](#environment-variables)
 
-The `[assistant]` section is described in [Review assistant](assistant.md#setting-it-up). Its `allow_code_mode` key (off by default, and not shown in Settings) offers [Code Mode](assistant.md#code-mode) in Repo View.
+The `[assistant]` section is described in [Review assistant](assistant.md#setting-it-up). Its `allow_code_mode` key (off by default; **Settings → Assistant → Allow Code Mode**) offers [Code Mode](assistant.md#code-mode) in the checked-out worktree.
 
 ## macOS: settings saved by an earlier version
 
@@ -56,7 +56,8 @@ you saved there keeps working, and GlintDiff never deletes, moves or changes any
 - **`GLINTDIFF_CONFIG`:** when it is set, the old `config.toml` is never read.
 - **A save that fails** (the folder cannot be created, the home directory is read-only) says
   which file could not be written and leaves no settings file behind; the old file stays the one
-  in effect.
+  in effect. The terminal app then keeps Settings open with your changes and goes on with the
+  settings it had, so a running Code Mode agent is not stopped by a save that did not happen.
 
 To move by hand instead, quit the apps and move the files (`-n` keeps a file that is already
 in the new folder):
@@ -329,7 +330,9 @@ Up to 12 recently opened repositories are remembered: for the desktop app's star
 | macOS, Linux | `$XDG_STATE_HOME/glintdiff/code_mode_trust.json` when `XDG_STATE_HOME` is an absolute path, otherwise `~/.local/state/glintdiff/code_mode_trust.json` |
 | Windows | `%LOCALAPPDATA%\glintdiff\code_mode_trust.json` |
 
-`GLINTDIFF_CONFIG` does not move it. It is versioned and written atomically with owner-only permissions on Unix; a file that is missing, damaged, too large or written by another version trusts nothing. Deleting it, or an entry in it, means you are asked again. Trust belongs to the folder's path, not to the repository: a worktree whose folder is moved or renamed is no longer trusted, and you are asked again there. The file is read, and written when you trust a worktree, on a thread of its own, never while a window or the terminal waits for it.
+Both apps list these worktrees under **Settings → Assistant → Trusted worktrees**, where **Stop trusting** takes one out of the file. Like the issue tracker patterns, the list is not part of `config.toml`: it is read when Settings or the section opens, a change is made at once, and **Save**, **Cancel**, **Reset Section** and **Reset to Defaults** leave it alone. A missing or damaged file shows an empty list; a change that cannot be written says so and leaves the list as it was.
+
+`GLINTDIFF_CONFIG` does not move it. It is versioned and written atomically with owner-only permissions on Unix; a file that is missing, damaged, too large or written by another version trusts nothing. Every GlintDiff that is running shares it: a change takes a lock on a file of its own beside it (`.code_mode_trust.json.lock`, which can stay), so a worktree one of them stops trusting is not put back by another that writes at the same moment. When the lock is not free within a few seconds, nothing is changed and a message says so. Deleting it, or an entry in it, means you are asked again. Trust belongs to the folder's path, not to the repository: a worktree whose folder is moved or renamed is no longer trusted, and you are asked again there. The file is read, and written when you trust a worktree, on a thread of its own, never while a window or the terminal waits for it.
 
 ## The mouse in the terminal UI
 

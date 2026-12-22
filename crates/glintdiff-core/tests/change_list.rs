@@ -351,13 +351,8 @@ fn since_last_review_lists_the_recorded_rows_stats_and_hashes() {
         let view = ws
             .load_focused_file(stat, &DiffOptions::default(), false)
             .unwrap();
-        ws.mark_file_status(
-            stat,
-            Some(&view.diff),
-            view.blobs.new_bytes.as_deref(),
-            ReviewStatus::Reviewed,
-        )
-        .unwrap();
+        ws.mark_shown_file(&view.change(), ReviewStatus::Reviewed)
+            .unwrap();
     }
     write(
         repo,
@@ -371,6 +366,95 @@ fn since_last_review_lists_the_recorded_rows_stats_and_hashes() {
     let (entries, _) = ws.load_file_entries().unwrap();
     let rows: Vec<FileChangeStat> = entries.into_iter().map(|e| e.stat).collect();
     assert_rows("since last review", &render(&rows), SINCE_LAST_REVIEW);
+}
+
+/// A loaded file gets its stats from the content it shows. They are those of the list for every
+/// kind of row, or a mark would be of no version the list ever has.
+#[test]
+fn a_loaded_file_has_the_stats_of_its_row() {
+    for target in [
+        DiffTarget::BranchAndWorkingTree,
+        DiffTarget::UncommittedOnly,
+        DiffTarget::CommittedOnly,
+        DiffTarget::SinceLastReview,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        build_repo(repo);
+        // Taken out of the index and ignored, but still on disk.
+        git(repo, &["rm", "--cached", "--quiet", "src/keep2.rs"]);
+        write(repo, ".git/info/exclude", "src/keep2.rs\n");
+        let ws = ReviewWorkspace::open(repo, Some("main"), target.clone()).unwrap();
+        let (entries, _) = ws.load_file_entries().unwrap();
+        assert!(!entries.is_empty());
+        for entry in entries {
+            let stat = entry.stat;
+            let view = ws
+                .load_focused_file(&stat, &DiffOptions::default(), false)
+                .unwrap();
+            assert_eq!(
+                render(std::slice::from_ref(&view.stat)),
+                render(std::slice::from_ref(&stat)),
+                "{target:?}"
+            );
+        }
+    }
+}
+
+/// And so has the Source view: a file marked there is reviewed in the list, whatever its row is
+/// and however much of the file was loaded.
+#[test]
+fn a_mark_from_the_source_view_is_of_the_row_of_the_list() {
+    for (target, allow_large) in [
+        (DiffTarget::BranchAndWorkingTree, false),
+        (DiffTarget::BranchAndWorkingTree, true),
+        (DiffTarget::UncommittedOnly, false),
+        (DiffTarget::CommittedOnly, false),
+        (DiffTarget::CommittedOnly, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        build_repo(repo);
+        let ws = ReviewWorkspace::open(repo, Some("main"), target.clone()).unwrap();
+        let (entries, _) = ws.load_file_entries().unwrap();
+        let mut marked = Vec::new();
+        for ReviewedFileEntry { stat, .. } in entries {
+            let what = format!("{} {target:?} {allow_large}", stat.path);
+            let Ok(mut source) = ws.load_source_file(&stat.path, allow_large) else {
+                // A submodule has no text.
+                assert!(stat.is_submodule(), "{what}");
+                continue;
+            };
+            let diff_opts = DiffOptions::default();
+            ws.compare_source(&mut source, &stat, &diff_opts, allow_large)
+                .unwrap();
+            let change = source.change().unwrap_or_else(|| panic!("{what}"));
+            assert_eq!(
+                render(std::slice::from_ref(change.stat)),
+                render(std::slice::from_ref(&stat)),
+                "{what}"
+            );
+            let view = ws
+                .load_focused_file(&stat, &diff_opts, allow_large)
+                .unwrap();
+            let hunks = |diff: &glintdiff_core::diff::FileDiff| -> Vec<String> {
+                diff.hunks.iter().map(|h| h.hunk_hash.clone()).collect()
+            };
+            assert_eq!(hunks(change.diff), hunks(&view.diff), "{what}");
+            assert_eq!(change.content, view.blobs.new_bytes.as_deref(), "{what}");
+            ws.mark_shown_file(&change, ReviewStatus::Reviewed).unwrap();
+            marked.push(stat.path);
+        }
+        assert!(marked.len() > 5, "{target:?}: {marked:?}");
+        let (entries, _) = ws.load_file_entries().unwrap();
+        for path in marked {
+            assert_eq!(
+                entry(&entries, &path).status,
+                DerivedStatus::Reviewed,
+                "{path} {target:?} {allow_large}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -592,13 +676,7 @@ fn review_status_is_exact_in_the_list_without_stats() {
         let view = ws
             .load_focused_file(stat, &DiffOptions::default(), false)
             .unwrap();
-        ws.mark_file_status(
-            stat,
-            Some(&view.diff),
-            view.blobs.new_bytes.as_deref(),
-            status,
-        )
-        .unwrap();
+        ws.mark_shown_file(&view.change(), status).unwrap();
     };
     for path in [
         "src/added.rs",
@@ -754,27 +832,18 @@ fn review_state_is_stored_only_against_a_row_with_its_stats() {
 
     // Marking with the pending row is refused, whatever the status, and stores nothing: its
     // hash would be of the file as it is now, which need not be what was looked at.
+    let mut unread = view.clone();
+    unread.stat = pending.clone();
     for status in [
         ReviewStatus::Reviewed,
         ReviewStatus::Flagged,
         ReviewStatus::Unreviewed,
     ] {
-        let refused = ws.mark_file_status(
-            &pending,
-            Some(&view.diff),
-            view.blobs.new_bytes.as_deref(),
-            status,
-        );
+        let refused = ws.mark_shown_file(&unread.change(), status);
         let message = refused.unwrap_err().to_string();
         assert!(message.contains("src/added.rs"), "{message}");
     }
-    let refused = ws.mark_hunk_status(
-        &pending,
-        &view.diff,
-        0,
-        view.blobs.new_bytes.as_deref(),
-        ReviewStatus::Reviewed,
-    );
+    let refused = ws.mark_shown_hunk(&unread.change(), 0, ReviewStatus::Reviewed);
     assert!(refused.is_err());
     assert!(
         ws.store
@@ -790,13 +859,8 @@ fn review_state_is_stored_only_against_a_row_with_its_stats() {
     );
 
     // With the view's row it is stored, against the hash of what was loaded.
-    ws.mark_file_status(
-        &view.stat,
-        Some(&view.diff),
-        view.blobs.new_bytes.as_deref(),
-        ReviewStatus::Reviewed,
-    )
-    .unwrap();
+    ws.mark_shown_file(&view.change(), ReviewStatus::Reviewed)
+        .unwrap();
 
     // Hunk by hunk, on a file that is on disk.
     let pending = entry(&list, "src/modified.rs").stat.clone();
@@ -816,14 +880,8 @@ fn review_state_is_stored_only_against_a_row_with_its_stats() {
         .2
     );
     for hunk in 0..view.diff.hunks.len() {
-        ws.mark_hunk_status(
-            &view.stat,
-            &view.diff,
-            hunk,
-            view.blobs.new_bytes.as_deref(),
-            ReviewStatus::Reviewed,
-        )
-        .unwrap();
+        ws.mark_shown_hunk(&view.change(), hunk, ReviewStatus::Reviewed)
+            .unwrap();
     }
 
     let saved = ws.store.list_file_reviews(ws.session.id).unwrap();
@@ -847,13 +905,8 @@ fn review_state_is_stored_only_against_a_row_with_its_stats() {
         .load_focused_file(&pending, &DiffOptions::default(), false)
         .unwrap();
     write(repo, "src/untracked.rs", source("untracked", 4, &[1]));
-    ws.mark_file_status(
-        &view.stat,
-        Some(&view.diff),
-        view.blobs.new_bytes.as_deref(),
-        ReviewStatus::Reviewed,
-    )
-    .unwrap();
+    ws.mark_shown_file(&view.change(), ReviewStatus::Reviewed)
+        .unwrap();
     let (list, _) = ws.load_change_list().unwrap();
     assert_eq!(
         entry(&list, "src/untracked.rs").status,
@@ -1002,13 +1055,8 @@ fn a_file_is_compared_as_it_is_on_disk_whether_or_not_its_path_is_clean() {
     let view = ws
         .load_focused_file(&dirty, &DiffOptions::default(), false)
         .unwrap();
-    ws.mark_file_status(
-        &view.stat,
-        Some(&view.diff),
-        view.blobs.new_bytes.as_deref(),
-        ReviewStatus::Reviewed,
-    )
-    .unwrap();
+    ws.mark_shown_file(&view.change(), ReviewStatus::Reviewed)
+        .unwrap();
     git(repo, &["commit", "-am", "more"]);
     assert_eq!(
         std::fs::read_to_string(repo.join("note.txt")).unwrap(),

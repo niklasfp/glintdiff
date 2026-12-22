@@ -1,10 +1,12 @@
 //! Frontend-neutral view model of the assistant conversation, shared by the TUI and GUI so both
 //! show the same transcript, quick actions, and citations.
 
+use std::path::Path;
+
 use crate::store::{CommentProposal, DiffSide};
 use crate::workspace_view::WorkspaceView;
 
-use super::code_mode::{AssistantMode, PermissionDecision, PermissionPrompt};
+use super::code_mode::{AssistantMode, PermissionDecision, PermissionKind, PermissionPrompt};
 use super::message::{AssistantError, ChatMessage, ContentPart, Role};
 use super::session::AssistantEvent;
 use super::tools::describe_tool_call;
@@ -85,6 +87,10 @@ pub struct AssistantChat {
     pub thinking: bool,
     /// Draft comments waiting for the reviewer to accept or dismiss.
     pub proposals: Vec<CommentProposal>,
+    /// The ids of the calls that ended without an error, in the order they ended. (An entry
+    /// stands where its call started.) Kept when the transcript is emptied: a position in it
+    /// ([`Self::finished_calls`]) stays what it was.
+    finished: Vec<String>,
 }
 
 impl AssistantChat {
@@ -175,6 +181,9 @@ impl AssistantChat {
                 });
             }
             AssistantEvent::ToolCallFinished { id, is_error } => {
+                if !*is_error {
+                    self.finished.push(id.clone());
+                }
                 for entry in self.entries.iter_mut().rev() {
                     if let ChatEntry::Tool {
                         id: entry_id,
@@ -251,6 +260,46 @@ impl AssistantChat {
                 decision: None,
             } => Some(prompt),
             _ => None,
+        })
+    }
+
+    /// How many calls have ended without an error so far: the point in time
+    /// [`Self::wrote_file`] looks from.
+    pub fn finished_calls(&self) -> usize {
+        self.finished.len()
+    }
+
+    /// Code Mode: whether the agent finished a call since the reviewer's last question, and
+    /// after the first `since` calls ([`Self::finished_calls`]), that they had allowed to
+    /// change the file at `path`: an edit, deletion or move that named it. A
+    /// command names no file, and an edit that ran without a request (edits are allowed until
+    /// the reviewer leaves the worktree) is not in the transcript with its path, so neither
+    /// counts: this says yes only to what is known.
+    pub fn wrote_file(&self, path: &str, since: usize) -> bool {
+        let finished = self.finished.get(since..).unwrap_or_default();
+        let start = self
+            .entries
+            .iter()
+            .rposition(|entry| matches!(entry, ChatEntry::User { .. }))
+            .unwrap_or(0);
+        let turn = &self.entries[start..];
+        turn.iter().any(|entry| match entry {
+            ChatEntry::Permission {
+                prompt,
+                decision: Some(decision),
+            } => {
+                decision.allows()
+                    && matches!(
+                        prompt.kind,
+                        PermissionKind::Edit | PermissionKind::Delete | PermissionKind::Move
+                    )
+                    && prompt
+                        .targets
+                        .iter()
+                        .any(|target| Path::new(target) == Path::new(path))
+                    && finished.contains(&prompt.tool_call_id)
+            }
+            _ => false,
         })
     }
 
@@ -499,7 +548,7 @@ pub fn question_about(draft: &str, place: &str, code: Option<&str>) -> String {
 
 /// One-step prompts offered next to the question box. Which ones are offered depends on the
 /// view and the assistant's mode ([`QuickAction::offered`]): the review questions in Review
-/// View, questions about the code in Repo View's Ask, and changes to make in its Code Mode.
+/// View, questions about the code in Repo View's Ask, and changes to make in Code Mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuickAction {
     AskAboutHunk,
@@ -544,7 +593,7 @@ impl QuickAction {
     ];
 
     /// The quick actions offered in `view` with the assistant in `mode`, in the order they are
-    /// shown. Code Mode exists only in Repo View; it is offered its own whatever `view` says.
+    /// shown. Code Mode has its own, the same in both views.
     pub fn offered(view: WorkspaceView, mode: AssistantMode) -> &'static [Self] {
         match (mode, view) {
             (AssistantMode::Code, _) => &Self::CODE,
@@ -738,6 +787,97 @@ mod tests {
             ]
         );
         assert_eq!(chat.last_answer(), Some("See a.rs:3."));
+    }
+
+    #[test]
+    fn a_file_counts_as_written_only_by_an_allowed_edit_that_finished_in_this_turn() {
+        use PermissionDecision as D;
+        use PermissionKind as K;
+        // One request for `src/a.rs`, its answer, and how its call ended (`None`: still running).
+        let after = |kind: K, decision: D, ended: Option<bool>| {
+            let mut chat = AssistantChat::default();
+            chat.begin_turn("Fix it");
+            chat.apply(&started("c1", "edit"));
+            chat.apply(&AssistantEvent::PermissionRequested(PermissionPrompt {
+                id: 1,
+                tool_call_id: "c1".into(),
+                kind,
+                title: "edit".into(),
+                targets: vec!["src/a.rs".into()],
+                session_eligible: true,
+            }));
+            assert!(!chat.wrote_file("src/a.rs", 0));
+            chat.resolve_permission(1, decision);
+            if let Some(is_error) = ended {
+                chat.apply(&AssistantEvent::ToolCallFinished {
+                    id: "c1".into(),
+                    is_error,
+                });
+            }
+            chat
+        };
+        for (kind, decision, ended, wrote) in [
+            (K::Edit, D::AllowOnce, Some(false), true),
+            (K::Edit, D::AllowEditsInRepo, Some(false), true),
+            (K::Delete, D::AllowOnce, Some(false), true),
+            (K::Move, D::AllowOnce, Some(false), true),
+            (K::Edit, D::AllowOnce, None, false),
+            (K::Edit, D::AllowOnce, Some(true), false),
+            (K::Edit, D::Reject, Some(false), false),
+            (K::Edit, D::Cancelled, Some(false), false),
+            (K::Read, D::AllowOnce, Some(false), false),
+            (K::Execute, D::AllowOnce, Some(false), false),
+        ] {
+            let chat = after(kind, decision, ended);
+            assert_eq!(
+                chat.wrote_file("src/a.rs", 0),
+                wrote,
+                "{kind:?} {decision:?} {ended:?}"
+            );
+            assert!(!chat.wrote_file("a.rs", 0));
+        }
+
+        // An edit of an earlier turn says nothing about a change during this one.
+        let mut chat = after(K::Edit, D::AllowOnce, Some(false));
+        chat.finish(None);
+        assert!(chat.wrote_file("src/a.rs", 0));
+        chat.begin_turn("And now?");
+        assert!(!chat.wrote_file("src/a.rs", 0));
+    }
+
+    #[test]
+    fn a_call_counts_from_when_it_ended_and_not_from_when_it_started() {
+        let mut chat = AssistantChat::default();
+        chat.begin_turn("Fix it");
+        // The edit starts first and ends last.
+        for (id, name) in [("c1", "edit"), ("c2", "read")] {
+            chat.apply(&started(id, name));
+        }
+        chat.apply(&AssistantEvent::PermissionRequested(PermissionPrompt {
+            id: 1,
+            tool_call_id: "c1".into(),
+            kind: PermissionKind::Edit,
+            title: "edit".into(),
+            targets: vec!["src/a.rs".into()],
+            session_eligible: true,
+        }));
+        chat.resolve_permission(1, PermissionDecision::AllowOnce);
+        let end = |chat: &mut AssistantChat, id: &str| {
+            chat.apply(&AssistantEvent::ToolCallFinished {
+                id: id.into(),
+                is_error: false,
+            });
+        };
+        end(&mut chat, "c2");
+        let read = chat.finished_calls();
+        assert!(!chat.wrote_file("src/a.rs", read));
+        end(&mut chat, "c1");
+        assert!(chat.wrote_file("src/a.rs", read));
+        assert!(!chat.wrote_file("src/a.rs", chat.finished_calls()));
+        // An emptied transcript does not make a later call an earlier one.
+        let read = chat.finished_calls();
+        chat.clear();
+        assert_eq!(chat.finished_calls(), read);
     }
 
     #[test]

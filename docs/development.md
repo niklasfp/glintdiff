@@ -160,7 +160,9 @@ such a version writes has no `label` or `blocking` and reads with `tag` and that
 default.
 
 A debounced watcher on the working tree and the refs never reloads anything by itself: it shows
-a banner, and `r` reloads while the reading position and any draft stay where they are.
+a banner, and `r` reloads while the reading position and any draft stay where they are. Until then
+the file on screen is the version that was read, also when a comment, a mark or a switch of view
+loads it again (`shown_file`).
 
 ### Pull requests without a checkout
 

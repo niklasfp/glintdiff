@@ -96,13 +96,8 @@ pub fn second() -> i32 {
     assert_eq!(focused.diff.hunks.len(), 2);
     assert_eq!(focused.changed_symbols.len(), 2);
 
-    ws.mark_file_status(
-        &entries[0].stat,
-        Some(&focused.diff),
-        focused.blobs.new_bytes.as_deref(),
-        ReviewStatus::Reviewed,
-    )
-    .unwrap();
+    ws.mark_shown_file(&focused.change(), ReviewStatus::Reviewed)
+        .unwrap();
 
     let (entries_after_review, summary_after) = ws.load_file_entries().unwrap();
     assert_eq!(entries_after_review[0].status, DerivedStatus::Reviewed);
@@ -454,13 +449,8 @@ fn a_submodule_row_is_reviewed_goes_stale_and_is_exported() {
         let focused = ws
             .load_focused_file(&entry.stat, &DiffOptions::default(), false)
             .unwrap();
-        ws.mark_file_status(
-            &entry.stat,
-            Some(&focused.diff),
-            focused.blobs.new_bytes.as_deref(),
-            ReviewStatus::Reviewed,
-        )
-        .unwrap();
+        ws.mark_shown_file(&focused.change(), ReviewStatus::Reviewed)
+            .unwrap();
     };
     mark(&ws, "vendor/dep");
     mark(&ws, "vendor/gone");
@@ -648,13 +638,8 @@ fn a_file_replaced_by_a_submodule_and_the_reverse_are_reviewed_as_one_row_each()
     assert_eq!(deleted.diff.deletions, 1);
 
     // Reviewed as one row; it goes stale when the pointer half moves.
-    ws.mark_file_status(
-        &entries[1].stat,
-        Some(&deleted.diff),
-        deleted.blobs.new_bytes.as_deref(),
-        ReviewStatus::Reviewed,
-    )
-    .unwrap();
+    ws.mark_shown_file(&deleted.change(), ReviewStatus::Reviewed)
+        .unwrap();
     let (entries, _) = ws.load_file_entries().unwrap();
     assert_eq!(entries[1].status, DerivedStatus::Reviewed);
     gitlink(repo, "src/tool.rs", POINTER_2);
@@ -724,13 +709,8 @@ fn since_last_review_never_compares_a_file_with_a_pointer() {
             let focused = ws
                 .load_focused_file(&entry.stat, &DiffOptions::default(), false)
                 .unwrap();
-            ws.mark_file_status(
-                &entry.stat,
-                Some(&focused.diff),
-                focused.blobs.new_bytes.as_deref(),
-                ReviewStatus::Reviewed,
-            )
-            .unwrap();
+            ws.mark_shown_file(&focused.change(), ReviewStatus::Reviewed)
+                .unwrap();
         }
     };
     let listed = || {
