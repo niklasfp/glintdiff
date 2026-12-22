@@ -7401,7 +7401,6 @@ pub const SCENES: &[SceneDef] = &[
             .unwrap_or(0.5);
         s.overview_rail.set_hover_for_scene_fraction(
             hover_fraction,
-            716.0,
             format!(
                 "Comment, line {}",
                 glintdiff_core::overview_rail::format_line(sample.comment_line)

@@ -32024,6 +32024,160 @@ fn overview_rail_press_drag_hover_cover_top_middle_and_bottom() {
     );
 }
 
+/// A window whose main pane shows the overview rail's sample diff, with the interface text at
+/// `ui_size` points and the window at `window`.
+fn rail_tooltip_runtime(fx: &Fixture, ui_size: f32, window: (f32, f32)) -> Runtime<AppState> {
+    let sample = glintdiff_core::overview_rail::sample::overview_rail_scene();
+    let mut config = glintdiff_core::config::AppConfig::default();
+    config.ui.fonts.interface.size = ui_size;
+    let mut state = font_app(fx, config);
+    state.diff_layout = DiffLayoutMode::Unified;
+    state.inspector_open = false;
+    state.nav_open = false;
+    state.selected_path = Some(sample.focused.stat.path.clone());
+    state.all_comments = sample.focused.comments.clone();
+    state.focused = Some(sample.focused);
+    state.set_external(sample.external);
+    state.main_file_changed();
+    let mut rt = Runtime::new(state, view, window, Env::new(true, 2.0));
+    rt.on_key = Some(handle_key);
+    settle_frames(&mut rt);
+    rt
+}
+
+/// The hover tooltip of the overview rail, when one shows.
+fn rail_tooltip(rt: &Runtime<AppState>) -> Option<rune::ElementInfo> {
+    rt.elements().into_iter().find(|e| {
+        !e.exiting && e.key.as_deref() == Some(crate::overview_rail_ui::OVERVIEW_RAIL_TOOLTIP_KEY)
+    })
+}
+
+#[test]
+fn the_rail_tooltip_stays_whole_inside_the_pane_beside_its_mark() {
+    use crate::overview_rail_ui::{OVERVIEW_RAIL_KEY, RailHover};
+
+    let fx = create_preview_fixture();
+    // The tooltip is as tall as its text, which follows the interface font.
+    for ui_size in [12.5, 24.0] {
+        let mut rt = rail_tooltip_runtime(&fx, ui_size, (1320.0, 820.0));
+        let rail = rect_of_key(&rt, OVERVIEW_RAIL_KEY);
+        let mut heights = Vec::new();
+        for (fraction, tooltip) in [
+            (0.0, "Hunk 1, line 1"),
+            (0.5, "Hunk 2, line 700 and 3 more"),
+            (1.0, "Hunk 3, line 1,400"),
+        ] {
+            // One that is up, or still fading out, glides to the next mark; each of these is a
+            // tooltip of its own.
+            rt.update(|s, _| s.overview_rail.hover = None);
+            rest(&mut rt);
+            assert!(rail_tooltip(&rt).is_none());
+            rt.update(|s, _| {
+                s.overview_rail.hover = Some(RailHover {
+                    bucket: 0,
+                    y_fraction: fraction,
+                    tooltip: tooltip.to_string(),
+                });
+            });
+            // The frame that shows it first shows it in its place, and it stays there.
+            rt.frame(1.0 / 60.0);
+            let tip = rail_tooltip(&rt).expect("the tooltip");
+            settle_frames(&mut rt);
+            let rested = rail_tooltip(&rt).expect("the tooltip");
+            assert_eq!(tip.rect, rested.rect, "{ui_size} {fraction}: no jump");
+            assert_eq!(tip.role, "tooltip");
+            assert_eq!(tip.label.as_deref(), Some(tooltip));
+
+            let [_, y, _, h] = tip.rect;
+            let (top, bottom) = (rail[1] + 4.0, rail[1] + rail[3] - 4.0);
+            assert!(
+                y >= top - 0.01 && y + h <= bottom + 0.01,
+                "{ui_size} {fraction}: {:?} in {rail:?}",
+                tip.rect
+            );
+            // Centered on the mark, unless an edge keeps it from that.
+            let centered = rail[1] + fraction * rail[3] - h / 2.0;
+            let expected = centered.clamp(top, bottom - h);
+            assert!((y - expected).abs() < 1.0, "{y} for {expected}");
+            assert!((tip.rect[0] + tip.rect[2] - (rail[0] - 6.0)).abs() < 0.6);
+            // All of its text is in it.
+            let text = rect_of_text(&rt, tooltip);
+            assert!(text[1] >= y && text[1] + text[3] <= y + h, "{text:?}");
+            heights.push(h);
+        }
+        assert!(heights.iter().all(|h| *h == heights[0]), "{heights:?}");
+
+        // On its way from the last mark to the first it is in the pane at every frame.
+        rt.update(|s, _| {
+            if let Some(hover) = &mut s.overview_rail.hover {
+                hover.y_fraction = 0.0;
+            }
+        });
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+            let [_, y, _, h] = rail_tooltip(&rt).expect("the tooltip").rect;
+            assert!(y >= rail[1] && y + h <= rail[1] + rail[3], "{y} {h}");
+        }
+    }
+}
+
+#[test]
+fn the_rail_tooltip_never_takes_the_pointer_from_the_rail() {
+    use crate::overview_rail_ui::{OVERVIEW_RAIL_KEY, OVERVIEW_RAIL_TOOLTIP_KEY, RailHover};
+
+    let fx = create_preview_fixture();
+    let mut rt = rail_tooltip_runtime(&fx, 12.5, (1320.0, 820.0));
+    let rail = rect_of_key(&rt, OVERVIEW_RAIL_KEY);
+    let cx = rail[0] + rail[2] / 2.0;
+    // Down the whole rail: a tooltip that shows is beside the pointer, and the next point is
+    // still the rail's.
+    let mut shown = 0;
+    let mut y = rail[1] + 1.0;
+    while y < rail[1] + rail[3] {
+        rt.pointer_move(cx, y);
+        rt.frame(1.0 / 60.0);
+        if let Some(tip) = rail_tooltip(&rt) {
+            shown += 1;
+            assert!(tip.rect[0] + tip.rect[2] <= rail[0], "{:?}", tip.rect);
+        }
+        y += 7.0;
+    }
+    assert!(shown > 3, "{shown} tooltips");
+
+    // A press while one shows is the rail's.
+    let top = rt.state.preview.text_scroll_offset();
+    rt.pointer_down(cx, rail[1] + rail[3] - 2.0);
+    rt.pointer_up(cx, rail[1] + rail[3] - 2.0);
+    settle_frames(&mut rt);
+    assert!(rt.state.preview.text_scroll_offset() > top);
+
+    // In a pane too narrow for the text in one line the tooltip still ends beside the rail,
+    // and says all of it.
+    let long = "Comment, line 412 and 2 more marks on lines 413, 415 and 420 of this file";
+    let mut rt = rail_tooltip_runtime(&fx, 12.5, (300.0, 500.0));
+    rt.update(|s, _| {
+        s.overview_rail.hover = Some(RailHover {
+            bucket: 0,
+            y_fraction: 1.0,
+            tooltip: long.to_string(),
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    let (rail, pane) = (
+        rect_of_key(&rt, OVERVIEW_RAIL_KEY),
+        rect_of_key(&rt, "overview-rail-wrapper"),
+    );
+    let tip = rect_of_key(&rt, OVERVIEW_RAIL_TOOLTIP_KEY);
+    assert!(tip[0] >= pane[0] && tip[0] + tip[2] <= rail[0], "{tip:?}");
+    assert!(tip[1] >= pane[1] && tip[1] + tip[3] <= pane[1] + pane[3]);
+    let text = rect_of_text(&rt, long);
+    assert!(
+        text[0] >= tip[0] && text[0] + text[2] <= tip[0] + tip[2],
+        "{text:?} in {tip:?}"
+    );
+    assert!(text[1] >= tip[1] && text[1] + text[3] <= tip[1] + tip[3]);
+}
+
 #[test]
 fn overview_rail_updates_on_review_state_comments_threads_and_find_in_source() {
     use crate::overview_rail_ui::OVERVIEW_RAIL_KEY;
