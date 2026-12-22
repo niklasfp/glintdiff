@@ -41,11 +41,21 @@ Both can be driven from the keyboard alone. The workspace has three panes (the l
 `glintdiff-gui` shows one piece of work at a time, in four tabs, with everything else you have open in the strip on the left. The terminal app keeps its two views, Review and [Repo](#repo-view).
 
 - **Overview** (`1`): the pull request with its description, checks and threads, and the issues the branch belongs to. This is what the terminal app shows in its `PR & Jira` tab.
-- **Changes** (`2`): the list of changed files, the diff, and a panel on the right with `Comments` (`i`), `AST` and `AI` (`A`). The bar above holds what is compared with what, the progress of the review, the diff mode, Split or Unified, and whitespace.
+- **Changes** (`2`): the review itself: the list of changed files, the diff, and a panel on the right for the comments (`i`) and the assistant (`A`). [Below](#the-changes-tab) is what it holds.
 - **Code** (`3`): every file of the repository with its source, and a panel on the right with `AST`, `File Info` and `AI`. [Repo View](#repo-view) says what it can do.
 - **History** (`4`): the commits, and the worktrees, branches and tags, with the chosen commit beside them.
 
 Each tab comes back at the file, line and scroll position you left it at, with the keyboard in the same pane: Overview where it was scrolled, History at the commit you were reading. `\` goes between Changes and Code at the same line. When the file Code was on has been deleted or renamed in the meantime, the pane says so.
+
+### The Changes tab
+
+- **The bar along the top** has a part for every file of the review, in the order of the list and as wide as its change is large. Green is reviewed, amber changed after you reviewed it, and the file in the pane fills up as you mark its hunks. A dot above a part means there are comments. Files too small to draw on their own are drawn as one part, and files a filter hides from the list stay in the bar, fainter. A press on a part opens its file; on a part with several files it opens the next of them to review. Resting the pointer on a part names its files.
+- **What is shown** is chosen above the list, or with `m`: all changes, what changed since your last review, only uncommitted or only committed changes, or one commit. In a pull request it is all changes, [since your last review](pull-requests.md#since-your-last-review), or one commit. A line above the diff says when not everything is shown, with the way back to all changes.
+- **The list** keeps the groups of [File triage](#file-triage), with the files to look at again first. Under the file in the pane are its changed symbols; press one, or go down to it and press `Enter`, to go to its line.
+- **A box on each hunk** marks it reviewed (`x`).
+- **After the last hunk** a row names the next file. **Mark reviewed and go on** marks this one and opens that one. It is the next file in the list that you have not reviewed, starting again at the top after the last one, and the one `]` opens too.
+- **Finish review** (`P`), for a pull request, opens beside the diff, which stays in use. It asks for a verdict, lists the comments that go with it and says what you have not looked at: files not reviewed, and suggestions of the assistant. Only its button sends ([Publishing a review](pull-requests.md#publishing-a-review)).
+- **Hand off** (`P`) takes its place when there is no pull request: it lists your open comments, copies them as a prompt for a coding agent, or saves them as Markdown or JSON. It saves nothing inside the repository.
 
 **The strip.** From the top: Home, what you have open, **+**, and Settings at the bottom. An open item is a pull request, a worktree or a comparison. It shows a short name and how many of its files you have reviewed, and a dot when an agent waits there for your answer. Press it (or `⌘1` – `⌘9`, `Ctrl` on Linux and Windows) and you are back at the tab, file, line and scroll position you left. You need not wait for it to load: `1` – `4` go to the tab you want meanwhile, and every tab is still where you left it. Only the review on screen is loaded: the strip keeps a name, a few numbers and your place for the others, so five open items take about as much memory as one. A review is read again when you come back to it. Text you have not sent brings up a question before anything replaces it. Closing an item (middle click, right click, or `✕` in the switcher) takes it out of the strip and does nothing else: the review, its comments and the branch stay. The strip starts empty each time the app starts.
 
@@ -95,11 +105,11 @@ Compressed last-reviewed file snapshots in `.git/glintdiff.db` let you inspect *
 
 ## File triage
 
-Automatically groups changed files into `Stale / Flagged`, `Source`, `Tests`, `Config & Build`, `Docs`, and `Generated / Lockfiles / Binary` (collapsed by default, honoring `.gitattributes` `linguist-*` rules). Cycle between **Triage Groups**, **Directory Tree**, and **Flat (Churn / Path / Unreviewed)** with `t`.
+Automatically groups changed files into `Stale / Flagged` (**Look again** in the desktop app), `Source`, `Tests`, `Config & Build`, `Docs`, and `Generated / Lockfiles / Binary` (collapsed by default, honoring `.gitattributes` `linguist-*` rules). Cycle between **Triage Groups**, **Directory Tree**, and **Flat (Churn / Path / Unreviewed)** with `t`.
 
 ## Diff views and AST outlines
 
-Switch freely between **Side-by-Side (`Split`)** and **Unified** diff views (auto-responsive in the TUI at `≥ 120` cols), with `tree-sitter` changed-symbol outlines (`AST Symbols`: `Enter` or a click jumps to a symbol, `/` filters the list), intra-line word diffing, expandable context (`+20` / full file), and whitespace-ignore mode (`-w`).
+Switch freely between **Side-by-Side (`Split`)** and **Unified** diff views (auto-responsive in the TUI at `≥ 120` cols), with `tree-sitter` changed-symbol outlines (`AST Symbols`: `Enter` or a click jumps to a symbol, `/` filters the list; in the desktop app's Changes tab they are in the list, under the file in the pane), intra-line word diffing, expandable context (`+20` / full file), and whitespace-ignore mode (`-w`).
 
 The terminal colours 26 languages: Rust, TypeScript, TSX, JavaScript, Python, Go, C, C++, Java, C#, Ruby and Bash, plus YAML, HTML, JSON, TOML, CSS, SQL, XML and SVG, Markdown, Dockerfile, Make, PHP, HCL, Protocol Buffers and diff files. The last fourteen have no symbol outline (the `AST Symbols` tab lists code only). The desktop app colours files with `rune_kit::syntax` (80 languages) and resolves the same names and extensions, including `.svg`, `Dockerfile.*`, `Containerfile`, `GNUmakefile` and shell dotfiles. Both apps colour the code blocks of rendered Markdown in the language a fence names.
 

@@ -76,7 +76,7 @@ switcher. Where a key means something else there, that table counts.
 | `gf` (`⌘F` / `Ctrl+F` in the GUI, and "Find in File…" in its command palette) | Find in the file the Source view shows: in `glintdiff` a one-line bar at the bottom of the pane, in `glintdiff-gui` a bar above the pane. Type the query, `Enter` / `Tab` go to the next match and `Shift-Tab` to the previous one, `Alt-r` / `Alt-c` switch the regular expression and matching case (a `.*` and an `Aa` chip in the desktop app), `Esc` closes it. A file loaded whole with `L` is not searched past `2 MiB` |
 | `gr` (in both apps, and "Find Textual References" in the GUI's command palette) | The textual references of the symbol under the cursor: the same identifier written in files of the same language family, found with the same scanner. Textual, not semantic; the list names the symbol and is labelled **Textual references (same language family, capped)**. `Enter` opens a reference in Repo View's Source view |
 | `gF` (in both apps, and "Filter Files by Path" in the GUI's command palette) | Repo View's file tree filters. In `glintdiff`: a dialog whose path is typed, whose language is picked with `←` / `→`, whose generated and vendored files are hidden with `Space`, and whose rows `Tab` moves between (`Enter` or `Esc` closes it). In `glintdiff-gui`: the path field and the language and generated chips under the navigator's header; the command palette also has "Filter Files by Language", "Show or Hide Generated and Vendored Files" and "Show All Files Again" |
-| `S` / `P` | Sync GitHub PR & Jira context / open the Publish PR Review confirmation |
+| `S` / `P` | Sync GitHub PR & Jira context / open the Publish PR Review confirmation (in `glintdiff-gui`, **Finish review**) |
 | `#` | Open a pull request by number or URL and review it without checking it out (`Enter` opens, `Esc` cancels or stops the fetch) |
 | `Q` | Open the Review Queue over the review: the open pull requests that wait for you across repositories (see [Features](features.md#the-review-queue-terminal-app)). `glintdiff queue` shows it on the whole screen, with the same keys. |
 | `j` / `k` (`↓` / `↑`), `Ctrl-n` / `Ctrl-p`, `Ctrl-d` / `Ctrl-u`, `PageDown` / `PageUp`, `g` / `G` in the Review Queue (`glintdiff`) | Move the cursor a row (`j` / `k`, `Ctrl-n` / `Ctrl-p`), a page of rows (`Ctrl-d` / `Ctrl-u` and `PageDown` / `PageUp` alike), or to the first or the last row (`g` / `G`) |
@@ -169,7 +169,9 @@ On Linux and Windows `Ctrl` takes the place of `⌘`.
 | --- | --- |
 | `1` / `2` / `3` / `4` | Show **Overview**, **Changes**, **Code** or **History**, each at the file, the line and the scroll position it was left at |
 | `\` / `gv` | From Changes to the same file and line in Code, and back. From a deleted line it goes to the line that took its place, and back to the deleted line while you have not moved. A file the review does not change opens in Changes as its source, and a line outside the diff opens with the whole file as context. From Overview it goes to Changes, from History to Code |
-| `]` | Next file of the list. After a mark took the file out of the list, the one that followed it |
+| `]` | On Changes the next file you have not reviewed, starting again at the top after the last one: the file that the row at the end of a diff names. In Code the next file of the list. After a mark took the file out of the list, it goes on from where the file was |
+| `m` | On Changes: choose what is shown (all changes, since your last review, uncommitted, committed, one commit). `↓` / `↑` (`j` / `k`) move, `Enter` or `Space` chooses, `Esc` or `m` closes. In the `Commits` list of History it leaves merges out |
+| `P` | Open **Finish review** for a pull request, or **Hand off** for work without one, beside the diff |
 | `i` | Show or hide the comments beside the changes. In Code it shows or hides the panel on the right |
 | `A` | Show the assistant beside the changes or the code, with the keyboard in its question box |
 | `gt` / `gT` | Next / previous tab of the panel on the right |
@@ -204,7 +206,8 @@ title bar take the keyboard from assistive technology, and `Enter` or `Space` pr
   - **Files:** the cursor goes over every row. A file is selected as the cursor reaches it;
     on a group heading or a folder `h` / `←` collapses it, `l` / `→` expands it, and `Enter` /
     `Space` do either. `l`, `→`, `Enter` or `Space` on a file hand the keyboard to the main
-    pane.
+    pane. On Changes `l` / `→` on the file in the pane goes to its changed symbols first, when
+    it has any; `Enter` / `Space` on a symbol go to its line, and `h` / `←` back to the file.
   - **Diff and Source view:** the cursor line moves, and the view scrolls only as far as it
     takes to keep that line in view. The cursor line is marked across its whole row, at half
     strength while another pane has the keyboard. In the Split layout a key puts the cursor
@@ -240,7 +243,11 @@ title bar take the keyboard from assistive technology, and `Enter` or `Space` pr
   has, the editor opens at the line that follows it there.
 - Where the first table says Review View, the desktop app has Changes; where it says Repo View,
   it has Code and History; and its `PR & Jira` tab is Overview.
-- `v`, `s`, `w`, `o`, `M`, `t`, `a`, `T`, `S`, `P`, `r`, `N`, `/`, `g/`, `gf`, `gr`, `gF`, `ga`
+- **In Finish review and Hand off**, `Tab` / `Shift-Tab` go through the parts of the form and
+  on to the next pane. In the summary `Enter` starts a new line and sends nothing. `↓` / `↑`
+  choose the verdict, or a comment in the list, whose line `Enter` shows. Only the button sends.
+  `Esc` puts the form away and keeps what you typed.
+- `v`, `s`, `w`, `o`, `M`, `t`, `a`, `T`, `S`, `r`, `N`, `/`, `g/`, `gf`, `gr`, `gF`, `ga`
   and `gy` do what the first table says (`gy` goes to Changes or Code when the page has no side
   panel), and `y` / `Y` / `n` answer a request of the Code Mode agent while the side panel has the
   keyboard. While the Code Mode trust question is open its text has the keyboard: `↑` / `↓`,
@@ -300,7 +307,7 @@ covers the diff.
 While a text field has the keyboard (the filter of the `AST` tab, a dialog, the
 assistant's input) these keys are text.
 
-These keys of the table are keys of `glintdiff` only: `V`, `W`, `L`, `u` / `f`, `m`, `y`, `*`
+These keys of the table are keys of `glintdiff` only: `V`, `W`, `L`, `u` / `f`, `y`, `*`
 and `-` in the `PR & Jira` tab, `C`, `[`, `?`, `q`, and the
 keys of Settings. The desktop app has a button, a menu or a command palette entry for most of
 them.
