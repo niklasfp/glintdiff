@@ -69,7 +69,7 @@ glintdiff-gui --uninstall-linux
 
 Right-click → Open no longer gets past the warning on macOS 15 and later. A `glintdiff` binary unpacked from an archive that a browser downloaded is held back the same way: `xattr -dr com.apple.quarantine glintdiff`.
 
-Started from Finder or the Dock, the app opens on its start page where you can choose a repository (**Open Repository…**, `⌘O`, or drop a folder onto the window), open a pull request by URL (`#`), or pick a recent repository. The **File** menu carries the same actions plus **Close Repository** to return to the start page. You can also name a repository when starting from a terminal:
+Started from Finder or the Dock, the app opens on Home, where you can choose a repository (**Open Repository…**, `⌘O`, or drop a folder onto the window), open a pull request by URL (`#`), or pick a recent repository. The **File** menu carries the same actions plus **Close Repository** to return to Home. You can also name a repository when starting from a terminal:
 
 ```bash
 # Review the repository you are in (the path must be absolute)

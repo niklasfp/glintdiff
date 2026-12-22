@@ -82,7 +82,7 @@ In the terminal UI, `j` / `k` move, `v` marks a file reviewed and `x` a hunk, `c
 - **File triage.** Changed files grouped as `Stale / Flagged`, `Source`, `Tests`, `Config & Build`, `Docs` and `Generated / Lockfiles / Binary`, or shown as a tree or a flat list.
 - **Split and unified diffs** with word-level changes, expandable context, syntax highlighting and an outline of the changed symbols.
 - **Previews.** Markdown and images rendered in place, a changed image compared side by side, by swipe, onion skin or pixel difference; a submodule pointer change is a row of its own.
-- **Issue and pull request context.** Issue keys in branch names, commits and pull request text become links, and the pull request's description, checks and threads sit in the side panel.
+- **Issue and pull request context.** Issue keys in branch names, commits and pull request text become links, and the pull request's description, checks and threads sit beside the review.
 - **Pull requests without a checkout.** `--pr` fetches a pull request and reviews it without touching your working tree.
 - **Comments and agent handoff.** `blocker`, `change`, `question` and `nit` comments on lines and hunks, exported or served over MCP. Agents can reply and mark a comment addressed; only you resolve it.
 - **Review assistant.** Optional: ask about a hunk or have a file reviewed, on Claude Code, an ACP agent, the Anthropic API or an OpenAI-compatible server.
@@ -98,7 +98,7 @@ In the terminal UI, `j` / `k` move, `v` marks a file reviewed and `x` a hunk, `c
 | [Keybindings](docs/keybindings.md) | Every key of the terminal UI and the desktop app |
 | [Command line](docs/cli.md) | The switches both apps take, and the `glintdiff` subcommands |
 | [Configuration](docs/configuration.md) | `config.toml`, themes, fonts, preview defaults, environment variables |
-| [Pull requests](docs/pull-requests.md) | Reviewing a pull request by number or URL, and its description in the side panel |
+| [Pull requests](docs/pull-requests.md) | Reviewing a pull request by number or URL, and where its description shows |
 | [Review assistant](docs/assistant.md) | The backends, how to set one up, and what the assistant may do |
 | [Installing and starting](docs/install.md) | Release archives, macOS first run, the shell environment of the desktop app, the Linux desktop entry |
 | [Development](docs/development.md) | Workspace layout, architecture, building, packaging, benchmarks, how the screenshots are rendered |

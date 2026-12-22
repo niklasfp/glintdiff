@@ -102,8 +102,8 @@ table = "source"     # .csv / .tsv table preview
 # "solarized-dark", "solarized-light",
 # or a custom theme: themes/<name>.toml in the configuration folder
 theme = "dark"
-inspector_open = false              # whether the side panel (`i`) is open at start
-remember_recent_repositories = true # remember opened repositories: start page, Open Recent, the Review Queue's clones
+inspector_open = false              # whether the side panel on the right is open at start
+remember_recent_repositories = true # remember opened repositories: Home, Open Recent, the Review Queue's clones
 terminal_mouse = true               # terminal UI: clicks and the wheel; false leaves the mouse to the terminal
 renderer = "auto"                   # desktop app only: how the window draws, "auto", "gpu" or "cpu"; read at start
 
@@ -223,7 +223,7 @@ A built-in theme derives every one of them from its own accent: the four older b
 
 ## Review Queue
 
-The Review Queue lists open pull requests that involve you across repositories, filtered by saved views. It is opt-in, and a view can also filter on facts a host's search cannot express (unresolved threads, needs re-review, local review progress). The desktop app shows the first rows of one view on its start page as Suggested reviews, and the whole queue on the Review Queue page ([Features](features.md#start-page-recent-repositories-and-file-menu-desktop-app)); **Turn on** on the start page saves `enabled = true`. The terminal app shows it over a review with `Q` and on the whole screen with `glintdiff queue` ([Features](features.md#the-review-queue-terminal-app)); `Enter` on its off card turns it on. Turning it on reads `config.toml` again and changes only `enabled`; a file that cannot be read is left as it is, and the queue stays off. In both apps' Settings, **Review Queue** has the on/off switch and the refresh interval first, then Home's Suggested reviews and the views ([Editing views in Settings](#editing-views-in-settings)).
+The Review Queue lists open pull requests that involve you across repositories, filtered by saved views. It is opt-in, and a view can also filter on facts a host's search cannot express (unresolved threads, needs re-review, local review progress). The desktop app shows the first rows of one view on its start page as Suggested reviews, and the whole queue on the Review Queue page ([Features](features.md#home-recent-repositories-and-file-menu-desktop-app)); **Turn on** on the start page saves `enabled = true`. The terminal app shows it over a review with `Q` and on the whole screen with `glintdiff queue` ([Features](features.md#the-review-queue-terminal-app)); `Enter` on its off card turns it on. Turning it on reads `config.toml` again and changes only `enabled`; a file that cannot be read is left as it is, and the queue stays off. In both apps' Settings, **Review Queue** has the on/off switch and the refresh interval first, then Home's Suggested reviews and the views ([Editing views in Settings](#editing-views-in-settings)).
 
 ```toml
 [review_queue]
@@ -311,7 +311,7 @@ The rows you snooze (`z` in the queue) are kept in a file of their own next to t
 
 ## Recent repositories state
 
-Up to 12 recently opened repositories are remembered: for the desktop app's start page, **File → Open Recent** and command palette, and in both apps for finding the clone of a [Review Queue](features.md#the-review-queue-terminal-app) row. Both apps record the repository they open while `remember_recent_repositories` is on. Because this is per-user state rather than configuration, it is kept outside `config.toml` and never inside any repository:
+Up to 12 recently opened repositories are remembered: for the desktop app's Home, **File → Open Recent** and command palette, and in both apps for finding the clone of a [Review Queue](features.md#the-review-queue-terminal-app) row. Both apps record the repository they open while `remember_recent_repositories` is on. Because this is per-user state rather than configuration, it is kept outside `config.toml` and never inside any repository:
 
 | Platform | State file |
 | --- | --- |
