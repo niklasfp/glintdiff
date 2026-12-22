@@ -414,13 +414,13 @@ fn header_map<K: AsRef<str>, V: AsRef<str>>(headers: &[(K, V)]) -> Result<Header
 
 /// Requests `initial_url` and follows its redirects by hand, whatever status the last answer
 /// has: only an address [`allowed_update_url`] accepts, never from HTTPS to anything else, no
-/// redirect at all from a loopback address, and at most [`MAX_REDIRECTS`] of them, each begun
-/// before `deadline`. What identifies the caller goes to the first address only.
+/// redirect at all from a loopback address, and at most [`MAX_REDIRECTS`] of them, all within
+/// `limit`. What identifies the caller goes to the first address only.
 fn get_following_redirects(
     client: &Client,
     initial_url: &str,
     mut headers: HeaderMap,
-    deadline: Option<Instant>,
+    limit: Option<Limit>,
 ) -> Result<Response, UpdateError> {
     if !allowed_update_url(initial_url) {
         return Err(UpdateError::verification(format!(
@@ -436,14 +436,19 @@ fn get_following_redirects(
                 "refusing HTTPS downgrade to {current_url}"
             )));
         }
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err(UpdateError::network(TIMED_OUT));
+        let mut request = client.get(&current_url).headers(headers.clone());
+        if let Some(limit) = limit {
+            let left = limit.deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(UpdateError::network(TIMED_OUT));
+            }
+            // The timeout of a request covers all of it, its body included, where the client's
+            // is for each wait. The shorter of the two has to win.
+            if left < limit.stall {
+                request = request.timeout(left);
+            }
         }
-        let resp = client
-            .get(&current_url)
-            .headers(headers.clone())
-            .send()
-            .map_err(classify_reqwest_error)?;
+        let resp = request.send().map_err(classify_reqwest_error)?;
         let status = resp.status().as_u16();
         // Not every 3xx is a redirect: 304 answers a request that named what it already has.
         if !matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -459,7 +464,7 @@ fn get_following_redirects(
             .get(LOCATION)
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| {
-                UpdateError::network(format!("redirect {status} missing Location header"))
+                UpdateError::verification(format!("refusing redirect {status} without an address"))
             })?;
         let next_url = resolve_redirect_url(&current_url, location)?;
         if started_https && !next_url.starts_with("https://") {
@@ -473,9 +478,18 @@ fn get_following_redirects(
         current_url = next_url;
     }
 
-    Err(UpdateError::network(
-        "too many redirects while contacting GitHub Releases",
+    Err(UpdateError::verification(
+        "refusing more redirects while contacting GitHub Releases",
     ))
+}
+
+/// How long a request of the in-place updater may take.
+#[derive(Clone, Copy)]
+struct Limit {
+    /// When all of it has to be over, its redirects and its body included.
+    deadline: Instant,
+    /// How long the client waits for the answer, or for the next bytes of it.
+    stall: Duration,
 }
 
 /// The answer to a request of the in-place updater, its body still to be read.
@@ -490,6 +504,7 @@ pub struct UpdateResponse {
 /// them and nothing here vouches for them.
 pub struct UpdateHttp {
     client: Client,
+    stall: Duration,
 }
 
 impl UpdateHttp {
@@ -500,20 +515,26 @@ impl UpdateHttp {
     pub(super) fn with_stall_timeout(stall: Duration) -> Result<Self, UpdateError> {
         Ok(Self {
             client: build_client(stall)?,
+            stall,
         })
     }
 
     /// Requests `url` and returns the answer whatever its status. `timeout` bounds all of it, the
-    /// body included, and is looked at whenever something arrives; a server that sends nothing
-    /// is given up on after [`STALL_TIMEOUT`].
+    /// redirects and the body included, and a server that sends nothing is given up on after
+    /// [`STALL_TIMEOUT`]. Only a body that stops arriving just before the end of a longer
+    /// `timeout` is waited for past it, by [`STALL_TIMEOUT`] at most.
     pub fn get(
         &self,
         url: &str,
         headers: &[(String, String)],
         timeout: Duration,
     ) -> Result<UpdateResponse, UpdateError> {
-        let deadline = Instant::now().checked_add(timeout);
-        let resp = get_following_redirects(&self.client, url, header_map(headers)?, deadline)?;
+        // A timeout too long for the clock is none.
+        let limit = Instant::now().checked_add(timeout).map(|deadline| Limit {
+            deadline,
+            stall: self.stall,
+        });
+        let resp = get_following_redirects(&self.client, url, header_map(headers)?, limit)?;
         let text = |(name, value): (&HeaderName, &HeaderValue)| {
             Some((name.as_str().to_string(), value.to_str().ok()?.to_string()))
         };
@@ -522,7 +543,7 @@ impl UpdateHttp {
             headers: resp.headers().iter().filter_map(text).collect(),
             body: Box::new(BodyUntil {
                 body: resp,
-                deadline,
+                deadline: limit.map(|limit| limit.deadline),
             }),
         })
     }

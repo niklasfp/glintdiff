@@ -37,11 +37,12 @@ glintdiff-mcp = { path = "../glintdiff-mcp" }
 # Rune's default features without the ones the app has no use for: media playback and
 # recording (`media`, `macos-media`, `windows-media`), PDF pages (`pdf-preview`), the compiler for
 # shaders an app brings itself (`wgsl-compiler`, `metal-wgsl-compiler`), development tools
-# (`devtools`, `headless`, `json`) and the web-only ones, plus opt-in `avif`, `exr`, `jxl`,
-# `native-file-dialog` and `svg-text`. Rune puts parts of its runtime behind features too, and a
-# part that is off compiles to a stub that does nothing (text fields, virtual lists), so a feature
-# another one switches on today is still listed when the app relies on it. Compare this list with
-# Rune's `default` whenever the pin moves.
+# (`devtools`, `headless`, `json`), spelling, which no field of the app checks (`spellcheck`,
+# `hunspell`), and the web-only ones, plus opt-in `avif`, `exr`, `jxl` and `native-file-dialog`.
+# Rune puts parts of its runtime behind features too, and a part that is off compiles to a stub
+# that does nothing (text fields, virtual lists), so a feature another one switches on today is
+# still listed when the app relies on it. Compare this list with Rune's `default` whenever the pin
+# moves.
 rune = { git = "https://github.com/anomalyco/rune", rev = "b5ec088cc32b487044a8102437d2c3e7d27baf11", default-features = false, features = [
     "aat",
     "accessibility",
@@ -55,7 +56,6 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "b5ec088cc32b487044a81
     "embedded-fonts",
     "exr",
     "gif",
-    "hunspell",
     "icc",
     "ico",
     "jpeg",
@@ -69,7 +69,6 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "b5ec088cc32b487044a81
     "retained-paint",
     "svg",
     "svg-raster",
-    "svg-text",
     "text-edit",
     "text-full",
     "text-selection",

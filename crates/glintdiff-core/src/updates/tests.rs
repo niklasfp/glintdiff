@@ -1245,3 +1245,24 @@ fn a_download_outlasts_the_stall_limit_but_not_a_stall_or_its_deadline() {
     assert!(get(Duration::from_millis(50), minute).is_err(), "a stall");
     assert!(get(minute, Duration::from_millis(300)).is_err(), "too long");
 }
+
+#[test]
+fn a_server_that_goes_quiet_is_not_waited_for_past_the_timeout() {
+    let head = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n".to_vec();
+    let pause = Duration::from_millis(1500);
+    for (when, pieces) in [
+        ("before the answer", vec![Vec::new(), head.clone()]),
+        ("before the body", vec![head, b"x".to_vec()]),
+    ] {
+        let (base, server) = raw_server(vec![pieces], pause);
+        let http = UpdateHttp::new().unwrap();
+        let begun = std::time::Instant::now();
+        let read = http
+            .get(&base, &[], Duration::from_millis(200))
+            .map(body_of);
+        let took = begun.elapsed();
+        assert!(!matches!(read, Ok(Ok(_))), "{when}");
+        assert!(took < Duration::from_millis(1200), "{when}: {took:?}");
+        server.join().unwrap();
+    }
+}
