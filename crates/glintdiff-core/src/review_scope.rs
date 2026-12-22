@@ -268,10 +268,12 @@ pub fn scope_note(target: &DiffTarget, context: &RepoContext, shown: usize) -> O
         DiffTarget::CommittedOnly => {
             Some("Only what is committed, without the working tree.".to_string())
         }
-        DiffTarget::SingleCommit { rev } => Some(format!(
-            "Only commit {}: {}",
-            short(rev),
-            scope_name(target, context)
-        )),
+        DiffTarget::SingleCommit { rev } => {
+            let subject = context.commits.iter().find(|c| c.oid.starts_with(rev));
+            Some(match subject {
+                Some(commit) => format!("Only commit {}: {}", short(rev), commit.summary),
+                None => format!("Only commit {}.", short(rev)),
+            })
+        }
     }
 }

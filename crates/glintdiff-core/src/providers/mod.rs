@@ -425,6 +425,19 @@ pub struct PullRequestInfo {
 }
 
 impl PullRequestInfo {
+    /// The host as a reader knows it: the product's name where the provider has one, else the
+    /// host of the pull request's address.
+    pub fn host_name(&self) -> String {
+        if self.provider.starts_with("github") {
+            return "GitHub".to_string();
+        }
+        let host = self.url.split_once("://").map_or("", |(_, rest)| rest);
+        match host.split(['/', '?', '#']).next() {
+            Some(host) if !host.is_empty() => host.rsplit('@').next().unwrap_or(host).to_string(),
+            _ => self.provider.clone(),
+        }
+    }
+
     /// Takes the parts of the discussion this fetch could not read from `cached`, what an
     /// earlier fetch of the same pull request read, so a failed request never replaces what
     /// was read before with nothing.
@@ -1306,6 +1319,28 @@ pub fn build_atlassian_provider(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pull_request_names_its_host_by_product_or_by_address() {
+        let of = |provider: &str, url: &str| {
+            PullRequestInfo {
+                provider: provider.into(),
+                url: url.into(),
+                ..PullRequestInfo::default()
+            }
+            .host_name()
+        };
+        for provider in ["github", "github-mcp"] {
+            assert_eq!(of(provider, "https://git.example.com/a/b/pull/7"), "GitHub");
+        }
+        let url = "https://code.example.com/a/b/-/merge_requests/7";
+        assert_eq!(of("other", url), "code.example.com");
+        assert_eq!(
+            of("other", "https://me@code.example.com?x"),
+            "code.example.com"
+        );
+        assert_eq!(of("other", ""), "other");
+    }
+
     #[test]
     fn what_a_cap_cut_off_is_said_in_one_sentence() {
         assert_eq!(DiscussionCut::default().sentence(), None);
