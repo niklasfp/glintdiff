@@ -9700,34 +9700,41 @@ fn slow_words(bytes: usize) -> Vec<String> {
 #[test]
 fn a_text_made_to_be_slow_does_not_stop_the_window() {
     let fx = create_issue_fixture();
-    let started = std::time::Instant::now();
-    for word in slow_words(48 * 1024) {
-        let rt = pr_tab_with_description(&fx, &format!("Read this.\n\n`{word}`\n"));
+    // Each is drawn in well under a second. When addresses are looked for all the same, at least
+    // three of them take longer than this limit in each of the three places.
+    let in_time = |what: &str, draw: &dyn Fn() -> Runtime<AppState>| {
+        let started = std::time::Instant::now();
+        let rt = draw();
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(10),
+            "{what}: {took:?}"
+        );
+        assert!(drawn_text(&rt).contains("Read this."), "{what}");
+        assert!(drawn_link_addresses(&rt).is_empty(), "{what}");
+        rt
+    };
+    for (index, word) in slow_words(48 * 1024).into_iter().enumerate() {
+        let body = format!("Read this.\n\n`{word}`\n");
+        let rt = in_time(&format!("description {index}"), &|| {
+            pr_tab_with_description(&fx, &body)
+        });
         assert!(rt.find("pr-description").is_some());
-        assert!(drawn_text(&rt).contains("Read this."));
-        assert!(drawn_link_addresses(&rt).is_empty());
-    }
-    for (name, open, close) in [("SLOW.md", "", ""), ("slow.html", "<p>", "</p>")] {
-        for word in slow_words(48 * 1024) {
+
+        for (name, open, close) in [("SLOW.md", "", ""), ("slow.html", "<p>", "</p>")] {
             // `<` starts a tag in HTML.
             let word = word.replace('<', "&lt;");
             let text = format!("{open}Read this.{close}\n\n{open}{word}{close}\n");
             std::fs::write(fx.config.repo_path.join(name), text).unwrap();
-            let mut state = AppState::from_config(fx.config.clone(), false);
-            state.open_repo_file(name, true);
-            state.toggle_preview();
-            assert!(state.preview.active, "{name}");
-            let rt = runtime(state, true);
-            assert!(drawn_text(&rt).contains("Read this."), "{name}");
-            assert!(drawn_link_addresses(&rt).is_empty(), "{name}");
+            in_time(&format!("{name} {index}"), &|| {
+                let mut state = AppState::from_config(fx.config.clone(), false);
+                state.open_repo_file(name, true);
+                state.toggle_preview();
+                assert!(state.preview.active, "{name}");
+                runtime(state, true)
+            });
         }
     }
-    // A few seconds for all of them; without the guard the first one alone took over 20.
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(60),
-        "{:?}",
-        started.elapsed()
-    );
 }
 
 /// A description is not a file: one that starts like front matter is the Markdown it always
