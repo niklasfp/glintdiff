@@ -704,6 +704,8 @@ pub struct AppState {
     /// selection is not drawn on the code of the other side meanwhile, so it shows on the side
     /// it copies (`copy_ui`).
     pub code_selection_side: Option<DiffSide>,
+    /// Where that selection starts: while it is the same place it is the same selection.
+    pub(crate) code_selection_start: Option<copy_ui::SelectionStart>,
     /// Another file or view came into the main pane: a selection in the rows it replaced is
     /// cleared at the next poll (`copy_ui`), as a selection of text that is no longer shown.
     pub(crate) pending_selection_clear: bool,
@@ -1122,6 +1124,7 @@ impl AppState {
             find_input: TextEdit::default(),
             diff_layout: DiffLayoutMode::SideBySide,
             code_selection_side: None,
+            code_selection_start: None,
             pending_selection_clear: false,
             press_side: None,
             inspector_width: DEFAULT_INSPECTOR_WIDTH,

@@ -1513,6 +1513,33 @@ fn text_selected_in_a_comment_card_is_no_code_to_the_code_menu() {
 }
 
 #[test]
+fn added_lines_between_two_old_ones_are_nothing_to_copy_from_the_old_side() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = AppState::from_config(code_nav_repo(dir.path()), false);
+    state.select_file("src/app.rs");
+    let mut rt = window_runtime_with_modifiers(state);
+    let layout = DiffLayoutMode::SideBySide;
+    rt.update(|s, _| s.diff_layout = layout);
+    settle(&mut rt);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    // From the end of an old line to the start of the next: what Rune has selected are the
+    // added lines between the two, and nothing of them is drawn as selected.
+    let from = text_end(code_rect(&rt, layout, DiffSide::Old, 4));
+    let to = text_start(code_rect(&rt, layout, DiffSide::Old, 5));
+    drag_select(&mut rt, from, to);
+    assert_eq!(rt.state.code_selection_side, Some(DiffSide::Old));
+    window_key(&mut rt, Key::Command('c'), cmd());
+    assert_eq!(clipboard.text(), None);
+    // A right click in the selection keeps it.
+    secondary_click_code(&mut rt, layout, DiffSide::New, 7);
+    assert_eq!(rt.state.code_selection_side, Some(DiffSide::Old));
+    assert!(!code_menu_enables(&rt, "copy-code"));
+    pick_from_code_menu(&mut rt, "ask-assistant");
+    assert_eq!(rt.state.assistant_input.text, "About src/app.rs:7: ");
+}
+
+#[test]
 fn the_code_menu_waits_for_the_selected_file() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = AppState::from_config(code_nav_repo(dir.path()), false);
@@ -19011,6 +19038,114 @@ fn a_copy_keeps_blank_lines_and_the_side_a_drag_started_on_at_its_edge() {
         copy_text(&mut rt).as_deref(),
         Some("    let line_99 = 99;\n    let line_100 = 100;")
     );
+
+    // From the edge of one line to the edge of the next there is nothing selected on the side
+    // the drag runs on, only the line of the other side between the two in the list. The
+    // selection stays on its side, also once the button is up.
+    for (from, to, side) in [
+        (
+            text_start(code_rect(&rt, SideBySide, DiffSide::Old, 101)),
+            text_end(code_rect(&rt, SideBySide, DiffSide::Old, 100)),
+            DiffSide::Old,
+        ),
+        (
+            text_end(code_rect(&rt, SideBySide, DiffSide::New, 99)),
+            text_start(code_rect(&rt, SideBySide, DiffSide::New, 100)),
+            DiffSide::New,
+        ),
+    ] {
+        rt.frame(1.0);
+        drag_select(&mut rt, from, to);
+        assert_eq!(rt.state.code_selection_side, Some(side));
+        assert_eq!(copy_text(&mut rt), None, "{side:?}");
+    }
+}
+
+#[test]
+fn a_selection_keeps_its_side_when_the_rows_around_it_change() {
+    use DiffLayoutMode::{SideBySide, Unified};
+    let fx = create_rows_fixture(0);
+    let mut rt = selection_runtime(&fx, LONG, SideBySide);
+    // The cursor is on the other side, which is where a selection without a side would go.
+    rt.update(|s, _| s.active_diff_cursor = Some((DiffSide::New, 99, None)));
+    settle_frames(&mut rt);
+    let from = text_start(code_rect(&rt, SideBySide, DiffSide::Old, 99));
+    let to = text_end(code_rect(&rt, SideBySide, DiffSide::Old, 101));
+    drag_select(&mut rt, from, to);
+    let old_side = "    let line_99 = 99;\n    let line_100 = 100;\n    let line_101 = 101;";
+    let more_rows: fn(&mut AppState) = |s| s.toggle_full_context();
+    for change in [more_rows, AppState::reload_repo] {
+        rt.update(|s, _| {
+            change(s);
+            s.settle();
+        });
+        settle_frames(&mut rt);
+        assert_eq!(rt.state.code_selection_side, Some(DiffSide::Old));
+        assert_eq!(copy_text(&mut rt).as_deref(), Some(old_side));
+    }
+    // The rows of the other layout are other rows: the selection ends with them.
+    rt.update(|s, _| s.diff_layout = Unified);
+    settle_frames(&mut rt);
+    assert_eq!(rt.selected_text(), None);
+    assert_eq!(rt.state.code_selection_side, None);
+
+    // A drag by word, backwards over the word it started on, moves the start to its other end.
+    let mut rt = selection_runtime(&fx, LONG, SideBySide);
+    let word = code_rect(&rt, SideBySide, DiffSide::Old, 101);
+    let to = text_start(code_rect(&rt, SideBySide, DiffSide::Old, 99));
+    let at = (word[0] + 80.0, word[1] + 7.0);
+    rt.pointer_move(at.0, at.1);
+    rt.pointer_down(at.0, at.1);
+    rt.pointer_up(at.0, at.1);
+    drag_select(&mut rt, at, to);
+    assert_eq!(rt.state.code_selection_side, Some(DiffSide::Old));
+    assert_eq!(
+        copy_text(&mut rt).as_deref(),
+        Some("    let line_99 = 99;\n    let line_100 = 100;\n    let line_101")
+    );
+}
+
+#[test]
+fn a_selection_made_longer_stays_on_the_side_it_started_on() {
+    use DiffLayoutMode::SideBySide;
+    let fx = create_rows_fixture(0);
+    let mut rt = selection_runtime(&fx, LONG, SideBySide);
+    let shift = Mods {
+        shift: true,
+        ..Mods::default()
+    };
+    let old_side = "    let line_99 = 99;\n    let line_100 = 100;\n    let line_101 = 101;";
+    // The cursor is on the other side, which is where a selection without a side would go.
+    rt.update(|s, _| s.active_diff_cursor = Some((DiffSide::New, 99, None)));
+    settle_frames(&mut rt);
+
+    // By a click with Shift, pressed and let go between two frames.
+    let from = text_start(code_rect(&rt, SideBySide, DiffSide::Old, 99));
+    let to = text_end(code_rect(&rt, SideBySide, DiffSide::Old, 100));
+    drag_select(&mut rt, from, to);
+    assert_eq!(rt.state.code_selection_side, Some(DiffSide::Old));
+    let (x, y) = text_end(code_rect(&rt, SideBySide, DiffSide::Old, 101));
+    rt.physical_input(rune::PhysicalInput::Modifiers(shift));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+    settle_frames(&mut rt);
+    assert_eq!(rt.state.code_selection_side, Some(DiffSide::Old));
+    assert_eq!(copy_text(&mut rt).as_deref(), Some(old_side));
+
+    // By the keyboard, back to the line it started on and past its start.
+    rt.frame(1.0);
+    let from = text_start(code_rect(&rt, SideBySide, DiffSide::Old, 101));
+    let to = text_end(code_rect(&rt, SideBySide, DiffSide::Old, 101));
+    drag_select(&mut rt, from, to);
+    for _ in 0..4 {
+        window_key(&mut rt, Key::Up, shift);
+        assert!(
+            matches!(rt.state.code_selection_side, None | Some(DiffSide::Old)),
+            "{:?}",
+            rt.selected_text()
+        );
+    }
 }
 
 #[test]

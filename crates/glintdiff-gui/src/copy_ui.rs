@@ -168,11 +168,30 @@ fn in_main_rows(selection: &TextSelection) -> bool {
     })
 }
 
-/// Whether `selection` holds code of the main pane. One in a comment card is in the same rows
-/// and holds none, nor does the "word" a right click selects on a blank line.
-fn has_code(selection: &TextSelection) -> bool {
-    let texts = code_texts(selection);
-    in_main_rows(selection) && (texts.len() > 1 || texts.iter().any(|t| !t.text().is_empty()))
+/// Whether `selection` holds code of the main pane, in the Split layout on the side it is
+/// drawn on. One in a comment card is in the same rows and holds none, nor does the "word" a
+/// right click selects on a blank line.
+fn has_code(s: &AppState, selection: &TextSelection) -> bool {
+    if !in_main_rows(selection) {
+        return false;
+    }
+    match code_texts(selection)[..] {
+        [] => false,
+        // The word a right click has just selected: its side is heard only after the menu.
+        [one] => !one.text().is_empty(),
+        ref texts => selection_side(s)
+            .is_none_or(|side| texts.iter().any(|t| side_of(t.key()) == Some(side))),
+    }
+}
+
+/// The one side a copy takes lines from: in the Split layout the side the selection started
+/// on, once that is known.
+fn selection_side(s: &AppState) -> Option<DiffSide> {
+    s.code_selection_side.filter(|_| is_split(s))
+}
+
+fn is_split(s: &AppState) -> bool {
+    s.main_view_mode == MainViewMode::Diff && s.diff_rows().layout() == DiffLayoutMode::SideBySide
 }
 
 /// `⌘C` / `Ctrl+C` as the window gives it to [`crate::handle_key`]. A selection of code in the
@@ -210,13 +229,12 @@ fn copy_selection(s: &mut AppState, tx: &mut Tx) -> bool {
     if !in_main_rows(selection) {
         return false;
     }
-    let split = s.main_view_mode == MainViewMode::Diff
-        && s.diff_rows().layout() == DiffLayoutMode::SideBySide;
-    let side = split.then_some(s.code_selection_side).flatten();
-    let Some(copy) = code_copy(selection, split, side, |side, line| {
+    let Some(copy) = code_copy(selection, is_split(s), selection_side(s), |side, line| {
         s.code_of_line(side, line)
     }) else {
-        return false;
+        // Only lines of the other side, of which nothing is drawn as selected: Rune would copy
+        // them all the same.
+        return !code_texts(selection).is_empty();
     };
     s.status_message = Some(copy.message());
     tx.copy(copy.text);
@@ -241,7 +259,9 @@ pub struct CodeLine {
 /// selection as it is drawn.
 pub fn with_code_menu(code: El, line: Option<CodeLine>) -> El {
     code.selection_menu(
-        move |s: &AppState, ctx, _| code_menu(s, line, ctx.selection().is_some_and(has_code)),
+        move |s: &AppState, ctx, _| {
+            code_menu(s, line, ctx.selection().is_some_and(|sel| has_code(s, sel)))
+        },
         move |s: &mut AppState, item, ctx, tx| code_menu_picked(s, line, item, ctx.point(), tx),
     )
 }
@@ -380,13 +400,10 @@ fn put_cursor_on(s: &mut AppState, line: CodeLine, col: Option<usize>, tx: &mut 
 /// Opens the assistant's question box with the place of the selected code in it, or of `line`
 /// when no code is selected. Nothing is sent: the question is still to be typed.
 fn ask_about_code(s: &mut AppState, line: CodeLine, tx: &mut Tx) {
-    let split = s.main_view_mode == MainViewMode::Diff
-        && s.diff_rows().layout() == DiffLayoutMode::SideBySide;
-    let side = split.then_some(s.code_selection_side).flatten();
     let picked = tx
         .text_selection()
-        .filter(|selection| has_code(selection))
-        .and_then(|selection| picked_code(selection, split, side));
+        .filter(|selection| has_code(s, selection))
+        .and_then(|selection| picked_code(selection, is_split(s), selection_side(s)));
     if !put_cursor_on(s, line, None, tx) {
         return;
     }
@@ -463,6 +480,15 @@ const ASK_ITEM: &str = "ask-assistant";
 const GO_TO_DEFINITION_ITEM: &str = "go-to-definition";
 const PEEK_DEFINITION_ITEM: &str = "peek-definition";
 
+/// Where a selection in the rows of the main pane starts: the key of the row, the path of the
+/// text in it and the byte in that text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectionStart {
+    row: String,
+    text: String,
+    offset: usize,
+}
+
 impl AppState {
     /// Clears a selection of the rows of the main pane after another file or view replaced
     /// them (`main_file_changed`): Rune would otherwise keep it on the rows of the new file
@@ -471,7 +497,7 @@ impl AppState {
         if !std::mem::take(&mut self.pending_selection_clear) {
             return false;
         }
-        self.code_selection_side = None;
+        self.forget_code_selection();
         // A selection whose rows are not built at the moment is not reported: only one that
         // is known to be elsewhere is kept.
         if tx
@@ -484,34 +510,51 @@ impl AppState {
         true
     }
 
-    /// Hears the selection of code in the rows of the main pane change: the side it started
-    /// on is kept while it lasts. A drag started on the side its press went down on
-    /// (`press_side`), also when nothing of the line under it is selected; a selection within
-    /// one line (the word a right click selects) is on the side of that line; a selection a
-    /// key made (`⌘A`) takes the side of the cursor's line. True when the side changed.
+    /// Hears the selection of code in the rows of the main pane change: the side it started on
+    /// is kept while it lasts, which is as long as it starts at the same place. A drag started
+    /// on the side its press went down on (`press_side`), also when nothing of the line under it
+    /// is selected; a selection within one line (the word a right click selects) is on the side
+    /// of that line; a longer one that a key made (`⌘A`) takes the side of the cursor's line.
+    /// Text of a comment card is on no side. True when the side changed.
+    ///
+    /// The place is read from the ends of the selection, not from its texts: Rune may report it
+    /// without them, and a line it starts at the very edge of has nothing selected.
     pub fn code_selection_changed(&mut self, change: &rune::SelectionChange) -> bool {
         let was = self.code_selection_side;
-        match change.selection() {
-            None => self.code_selection_side = None,
-            // One in a comment card: it is on no side, and what follows it starts over.
-            Some(selection) if code_texts(selection).is_empty() => {
-                self.code_selection_side = None;
-            }
-            // Also where it takes the place of a selection on the other side in one step.
-            Some(selection) if !change.dragging() && code_texts(selection).len() == 1 => {
-                self.code_selection_side = anchor_side(selection);
-            }
-            Some(selection) if change.started() || was.is_none() => {
-                let made_by = if change.dragging() {
-                    self.press_side
-                } else {
-                    self.cursor_line().map(|(side, _)| side)
-                };
-                self.code_selection_side = made_by.or_else(|| anchor_side(selection));
-            }
-            Some(_) => {}
+        let Some(range) = change.virtual_document_selection() else {
+            self.forget_code_selection();
+            return was.is_some();
+        };
+        let anchor = range.anchor();
+        let start = SelectionStart {
+            row: anchor.row_key().to_string(),
+            text: anchor.child_path().to_string(),
+            offset: anchor.byte_offset(),
+        };
+        if self.code_selection_start.as_ref() == Some(&start) {
+            return false;
         }
+        let on = side_of(start.text.rsplit('/').next());
+        self.code_selection_start = Some(start);
+        let focus = range.focus();
+        let within_one_text =
+            focus.row_key() == anchor.row_key() && focus.child_path() == anchor.child_path();
+        self.code_selection_side = on.map(|on| {
+            let made_by = if change.dragging() {
+                self.press_side
+            } else if within_one_text {
+                None
+            } else {
+                self.cursor_line().map(|(side, _)| side)
+            };
+            made_by.unwrap_or(on)
+        });
         self.code_selection_side != was
+    }
+
+    fn forget_code_selection(&mut self) {
+        self.code_selection_side = None;
+        self.code_selection_start = None;
     }
 
     /// The code of line `line` on `side` as the main pane shows it, whole also when it is too
