@@ -4,6 +4,8 @@
 //! `glintdiff_core::assistant` / `glintdiff_core::assistant_setup`, shared with the TUI; this
 //! module only lays them out with Rune.
 
+use std::borrow::Cow;
+
 use glintdiff_core::assistant::{ChatEntry, ToolStatus};
 use glintdiff_core::assistant_setup::{self, AssistantField, FieldKind};
 use glintdiff_core::comment_labels::display_name;
@@ -15,6 +17,7 @@ use rune_kit::{Kit, SegmentedControl, Switch, TextInput};
 use glintdiff_core::settings_changes::SettingId;
 
 use crate::links_ui::linked_text;
+use crate::settings::trusted::append_trusted_group;
 use crate::settings::{
     Marks, secret_badge, setting_row, setting_row_stacked, settings_group, text_edit_from,
 };
@@ -26,6 +29,17 @@ use crate::{ASSISTANT_INPUT_KEY, AppState};
 pub const ASSISTANT_SEARCH_TERMS: &str = "assistant ai review llm backend claude code cli anthropic openai compatible api \
      model base url api key env keychain effort tokens ollama openrouter azure conversation history \
      acp agent client protocol agy opencode gemini command";
+
+/// Search text of one row of the Assistant section.
+pub(crate) fn assistant_haystack(field: AssistantField) -> Cow<'static, str> {
+    match field {
+        AssistantField::AllowCodeMode => Cow::Owned(format!(
+            "{ASSISTANT_SEARCH_TERMS} {}",
+            assistant_setup::CODE_MODE_SEARCH_TERMS
+        )),
+        _ => Cow::Borrowed(ASSISTANT_SEARCH_TERMS),
+    }
+}
 
 /// The most segments a choice has room for beside its title. One with more gets a line of its
 /// own.
@@ -450,6 +464,13 @@ fn files_modified_note(count: usize) -> String {
     }
 }
 
+/// Flips a switch of the section in the Settings draft.
+pub(crate) fn toggle_setting(s: &mut AppState, field: AssistantField) {
+    let on = !assistant_setup::toggle_value(&s.settings.draft.assistant, field);
+    assistant_setup::set_toggle(&mut s.settings.draft.assistant, field, on);
+    s.revalidate_settings();
+}
+
 /// Appends the Review Assistant settings group, built from the shared setup form.
 pub(crate) fn append_assistant_groups(
     s: &AppState,
@@ -463,7 +484,7 @@ pub(crate) fn append_assistant_groups(
     let mut rows = Vec::new();
     for field in assistant_setup::visible_fields(cfg) {
         let id = SettingId::Assistant(field);
-        if !marks.shows(id, query, ASSISTANT_SEARCH_TERMS) {
+        if !marks.shows(id, query, &assistant_haystack(field)) {
             continue;
         }
         let info = field.info();
@@ -505,11 +526,7 @@ pub(crate) fn append_assistant_groups(
             FieldKind::Toggle => Switch::new(assistant_setup::toggle_value(cfg, field))
                 .label(info.label)
                 .hide_label()
-                .on_toggle(move |st: &mut AppState| {
-                    let on = !assistant_setup::toggle_value(&st.settings.draft.assistant, field);
-                    assistant_setup::set_toggle(&mut st.settings.draft.assistant, field, on);
-                    st.revalidate_settings();
-                })
+                .on_toggle(move |st: &mut AppState| toggle_setting(st, field))
                 .build(kit),
             FieldKind::Text | FieldKind::Secret => {
                 let fallback = rune::TextEdit::default();
@@ -553,12 +570,30 @@ pub(crate) fn append_assistant_groups(
         } else {
             setting_row(key.clone(), info.label, &description, control, theme, kit)
         };
+        // A row that has no effect with this assistant says why, and still changes.
+        let row = match assistant_setup::note(cfg, field) {
+            Some(note) => col().w_full().child(row).child(
+                text(note)
+                    .key(format!("{key}-note"))
+                    .w_full()
+                    .px(14.0)
+                    .pb(11.0)
+                    .wrap()
+                    .font(theme.small(kit))
+                    .color(theme.warn),
+            ),
+            None => row,
+        };
         rows.push(marks.wrap(id, &key, theme, kit, row));
     }
-    if rows.is_empty() {
+    let has_settings = !rows.is_empty();
+    if has_settings {
+        body = body.child(settings_group("Review Assistant", rows, theme, kit));
+    }
+    body = append_trusted_group(s, theme, kit, query, marks, body);
+    if !has_settings {
         return body;
     }
-    body = body.child(settings_group("Review Assistant", rows, theme, kit));
     if !marks.shows_extra(query, ASSISTANT_SEARCH_TERMS) {
         return body;
     }

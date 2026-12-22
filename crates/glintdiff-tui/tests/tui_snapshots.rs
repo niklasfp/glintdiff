@@ -451,6 +451,8 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
                 apply_effects_sync(vec![Effect::RequestReload], model, ws);
             }
             Effect::LoadPatterns => model.load_patterns(&ws.store),
+            // Reads the state directory: a test that is about it runs it on a scratch one.
+            Effect::LoadTrusted { .. } | Effect::StopTrusting { .. } => {}
             Effect::ApplyPatternChange(change) => {
                 if model.commit_pattern_change(&ws.store, &change) {
                     model.reload_seq += 1;
@@ -9200,7 +9202,10 @@ const TRACKER: &str = "https://tracker.example.com/browse/PROJ-<num>";
 /// Opens Settings on its issue tracker patterns section, applying the effects on the way.
 fn open_patterns_section(model: &mut AppModel, ws: &mut ReviewWorkspace) {
     let effects = update(model, Msg::OpenSettings);
-    assert_eq!(effects, vec![Effect::LoadPatterns]);
+    assert_eq!(
+        effects,
+        vec![Effect::LoadPatterns, Effect::LoadTrusted { opening: true }]
+    );
     apply_effects_sync(effects, model, ws);
     for _ in 0..2 {
         let effects = update(model, Msg::OverlayBackTab);
@@ -21024,6 +21029,195 @@ mod browsing_writes {
             "the note's row does not push the newest line out: {screen}"
         );
     }
+}
+
+/// Runs the trusted worktrees' effects as the runtime does, on the state directory `paths`
+/// names, and applies the answers. Returns every effect seen, in order.
+fn run_trust_effects(model: &mut AppModel, effects: Vec<Effect>) -> Vec<Effect> {
+    let mut seen = effects.clone();
+    for effect in effects {
+        let workdir = model.context.workdir.clone();
+        match effect {
+            Effect::LoadTrusted { .. } => {
+                model
+                    .trusted
+                    .open(&model.config_paths, Some(&workdir), || {});
+            }
+            Effect::StopTrusting { path } => {
+                model
+                    .trusted
+                    .stop_trusting(&model.config_paths, Some(&workdir), &path, || {});
+            }
+            _ => continue,
+        }
+        let answer = model.trusted.wait().unwrap();
+        seen.extend(update(model, Msg::TrustedAnswered(answer)));
+    }
+    seen
+}
+
+/// A state directory of the test's own.
+fn scratch_state(dir: &std::path::Path) -> ConfigPaths {
+    ConfigPaths::from_env(&PathEnv {
+        platform: Platform::Unix,
+        home: Some(dir.canonicalize().unwrap()),
+        ..PathEnv::default()
+    })
+}
+
+#[test]
+fn settings_turns_code_mode_on_and_off_and_finds_the_row() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let _ = update(&mut model, Msg::OpenAssistantSettings);
+    let screen = render_to_string(&mut model, 156, 40);
+    assert!(screen.contains("Allow Code Mode"), "{screen}");
+    assert!(screen.contains("It asks before each one."), "{screen}");
+    // The assistant is off, so it has no Code Mode; the switch changes all the same.
+    assert!(screen.contains("! Code Mode is offered for"), "{screen}");
+    let _ = update(&mut model, Msg::MoveDown);
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    assert!(settings_state(&model).draft.assistant.allow_code_mode);
+    assert!(
+        !model.config.assistant.allow_code_mode,
+        "not before it is saved"
+    );
+    let screen = render_to_string(&mut model, 156, 40);
+    assert!(screen.contains("[1 unsaved]"), "{screen}");
+    assert!(
+        screen.contains("It asks before each one."),
+        "a changed row keeps the sentence: {screen}"
+    );
+    for query in ["code mode", "agent"] {
+        let _ = update(&mut model, Msg::SettingsStartSearch);
+        for ch in query.chars() {
+            let _ = update(&mut model, Msg::OverlayChar(ch));
+        }
+        let screen = render_to_string(&mut model, 156, 40);
+        assert!(screen.contains("Allow Code Mode"), "{query}: {screen}");
+        let _ = update(&mut model, Msg::OverlayCancel);
+    }
+    let effects = update(&mut model, Msg::SettingsSave);
+    assert!(model.config.assistant.allow_code_mode);
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::SaveConfig(cfg) if cfg.assistant.allow_code_mode))
+    );
+}
+
+#[test]
+fn turning_code_mode_off_stops_the_agent_once_it_is_saved() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = code_mode_model(&ws);
+    let _ = update(&mut model, Msg::CodeModeChecked(None));
+    let _ = update(&mut model, Msg::OpenAssistantSettings);
+    let field = glintdiff_core::assistant_setup::AssistantField::AllowCodeMode;
+    while settings_state(&model).selected_assistant_field() != Some(field) {
+        let _ = update(&mut model, Msg::MoveDown);
+    }
+    assert_eq!(update(&mut model, Msg::OverlayConfirm), vec![]);
+    assert!(model.code_mode(), "nothing is saved yet");
+    let effects = update(&mut model, Msg::SettingsSave);
+    assert_eq!(effects.first(), Some(&Effect::LeaveCodeMode), "{effects:?}");
+    assert!(!model.code_mode());
+}
+
+#[test]
+fn settings_lists_the_trusted_worktrees_and_stops_trusting_one_at_once() {
+    use glintdiff_core::code_mode_trust::CodeModeTrust;
+
+    let dir = setup_repo();
+    let state = tempfile::tempdir().unwrap();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = code_mode_model(&ws);
+    model.config_paths = scratch_state(state.path());
+    let file = model
+        .config_paths
+        .code_mode_trust_file()
+        .unwrap()
+        .to_path_buf();
+    assert!(file.starts_with(state.path().canonicalize().unwrap()));
+    let gone = state.path().join("gone");
+    std::fs::create_dir(&gone).unwrap();
+    CodeModeTrust::trust(&file, dir.path(), chrono::Utc::now()).unwrap();
+    CodeModeTrust::trust(&file, &gone, chrono::Utc::now()).unwrap();
+    std::fs::remove_dir(&gone).unwrap();
+    let _ = update(&mut model, Msg::CodeModeChecked(None));
+
+    let effects = update(&mut model, Msg::OpenAssistantSettings);
+    run_trust_effects(&mut model, effects);
+    let screen = render_to_string(&mut model, 156, 44);
+    assert!(screen.contains("Trusted worktrees"), "{screen}");
+    let missing = screen.lines().find(|line| line.contains("~/gone")).unwrap();
+    assert!(
+        missing.contains("[Stop trusting]") && missing.contains("missing"),
+        "{missing}"
+    );
+
+    // The missing one first: Code Mode goes on in the open worktree.
+    while settings_state(&model)
+        .selected_trusted()
+        .is_none_or(|row| !row.missing)
+    {
+        let _ = update(&mut model, Msg::MoveDown);
+    }
+    let screen = render_to_string(&mut model, 156, 44);
+    assert!(screen.contains("[d: Stop trusting]"), "{screen}");
+    let effects = update(&mut model, Msg::SettingsResetField);
+    let seen = run_trust_effects(&mut model, effects);
+    assert!(!seen.contains(&Effect::LeaveCodeMode), "{seen:?}");
+    assert!(model.code_mode());
+    let screen = render_to_string(&mut model, 156, 44);
+    assert!(
+        screen.contains("✓ ~/gone is no longer trusted for Code Mode."),
+        "{screen}"
+    );
+
+    // The open one: its agent is stopped before anything is written.
+    let open = settings_state(&model).trusted.rows()[0].clone();
+    assert!(open.open);
+    assert!(settings_state(&model).selected_trusted().is_some());
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    assert_eq!(
+        effects,
+        vec![
+            Effect::LeaveCodeMode,
+            Effect::StopTrusting { path: open.path }
+        ]
+    );
+    assert!(!model.code_mode());
+    assert!(CodeModeTrust::is_trusted_in(Some(&file), dir.path()));
+    run_trust_effects(&mut model, effects);
+    assert!(!CodeModeTrust::is_trusted_in(Some(&file), dir.path()));
+    let screen = render_to_string(&mut model, 156, 44);
+    assert!(screen.contains("No worktree is trusted."), "{screen}");
+
+    // Cancel leaves it, and says so.
+    let _ = update(&mut model, Msg::OverlayCancel);
+    assert!(
+        model
+            .status_message
+            .as_deref()
+            .unwrap()
+            .ends_with("Worktrees no longer trusted stay that way."),
+        "{:?}",
+        model.status_message
+    );
+
+    // Code Mode asks its question there again.
+    glintdiff_tui::code_mode_view::keep_disk(&mut model);
+    let answer = model.code_disk.wait().unwrap();
+    let _ = update(&mut model, Msg::CodeModeDiskAnswered(answer));
+    let msg = glintdiff_tui::code_mode_view::check_now(&mut model).unwrap();
+    let _ = update(&mut model, msg);
+    assert!(
+        matches!(model.overlay, Overlay::CodeModeTrust { .. }),
+        "{:?}",
+        model.overlay
+    );
 }
 
 /// A model in Repo View with Code Mode allowed and opencode as the agent.

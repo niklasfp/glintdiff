@@ -989,6 +989,17 @@ fn event_loop(
             }
         }
 
+        // 1c''. The trusted worktrees Settings lists, read and changed on a thread of their own.
+        if let Some(answer) = model.trusted.poll() {
+            let effects = update(model, Msg::TrustedAnswered(answer));
+            match execute_effects(
+                effects, model, workspace, worker, watcher, assistant, queue_runs, terminal,
+            )? {
+                Flow::Continue => {}
+                flow => return Ok(flow),
+            }
+        }
+
         // 1d. A link's preview card: its details fetched on threads of their own, and the
         // link the pointer rested on long enough to fetch.
         for (url, outcome) in model.link_card.fetches.poll() {
@@ -2366,6 +2377,22 @@ fn execute_effects(
                 }
             }
             Effect::LoadPatterns => model.load_patterns(&workspace.store),
+            Effect::LoadTrusted { opening } => {
+                let workdir = Some(model.context.workdir.as_path());
+                if opening {
+                    model.trusted.open(&model.config_paths, workdir, || {});
+                } else {
+                    model.trusted.refresh(&model.config_paths, workdir, || {});
+                }
+                crate::code_mode_view::show_trusted(model);
+            }
+            Effect::StopTrusting { path } => {
+                let workdir = Some(model.context.workdir.as_path());
+                model
+                    .trusted
+                    .stop_trusting(&model.config_paths, workdir, &path, || {});
+                crate::code_mode_view::show_trusted(model);
+            }
             Effect::ApplyPatternChange(change) => {
                 // The links and the primary issue come from the stored patterns.
                 if model.commit_pattern_change(&workspace.store, &change) {

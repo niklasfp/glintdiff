@@ -88,6 +88,8 @@ const SCENES: &[&str] = &[
     "settings-comment-labels",
     "settings-queue-views",
     "settings-home-suggestions",
+    "settings-code-mode",
+    "settings-code-mode-refused",
     "fonts",
     "help",
     "about",
@@ -1335,6 +1337,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = update(&mut model, Msg::MoveDown);
             }
             let _ = update(&mut model, Msg::SettingsResetField);
+        }
+        "settings-code-mode" | "settings-code-mode-refused" => {
+            // Settings → Review Assistant: the Code Mode switch and the trusted worktrees. The
+            // rows are set here, so no trust file is read. "refused" has an assistant without
+            // Code Mode, and no worktree trusted.
+            let refused = scene == "settings-code-mode-refused";
+            model.config.assistant.backend = if refused {
+                glintdiff_core::config::AssistantBackend::ClaudeCode
+            } else {
+                glintdiff_core::config::AssistantBackend::Acp
+            };
+            model.config.assistant.acp.command = "opencode acp".to_string();
+            model.config.assistant.allow_code_mode = !refused;
+            let _ = update(&mut model, Msg::OpenAssistantSettings);
+            if let glintdiff_tui::Overlay::Settings(settings) = &mut model.overlay {
+                settings.set_trusted(if refused {
+                    glintdiff_core::trusted_worktrees::TrustedList::none()
+                } else {
+                    glintdiff_core::trusted_worktrees::TrustedList::sample()
+                });
+            }
+            // The cursor: on the switch, or on the first trusted worktree.
+            for _ in 0..if refused { 4 } else { 6 } {
+                let _ = update(&mut model, Msg::MoveDown);
+            }
         }
         "settings-patterns" => {
             // Settings → Issue Tracker Patterns. The rows are set here instead of being read

@@ -839,6 +839,9 @@ pub struct AppState {
     /// What Code Mode needs from the disk (the worktree's directory, the trust), read on a
     /// thread of its own while Repo View shows ([`AppState::poll_code_disk`]).
     pub code_disk: glintdiff_core::assistant::code_mode::CodeModeDisk,
+    /// The worktrees trusted for Code Mode as Settings lists them, and the thread that reads
+    /// and changes them. Not part of the Settings draft.
+    pub trusted: glintdiff_core::trusted_worktrees::TrustedWorktrees,
     /// The reviewer asked for Code Mode (or trusted the worktree) while the disk was still
     /// being read: the answer decides, when it comes.
     pub code_wanted: bool,
@@ -1193,6 +1196,7 @@ impl AppState {
             code_trust: None,
             code_trust_opens_at_end: false,
             code_disk: Default::default(),
+            trusted: Default::default(),
             code_wanted: false,
             code_mode_note: false,
             permission_arming: Default::default(),
@@ -4171,6 +4175,7 @@ impl AppState {
         let fonts = self.settings.draft.ui.fonts.clone();
         self.fonts_ui.sync_from(&fonts);
         self.open_patterns();
+        self.open_trusted();
         self.open_comment_labels();
         self.open_queue_views();
         self.settings.open = true;
@@ -4231,15 +4236,24 @@ impl AppState {
         {
             self.select_file(&path);
         }
-        self.status_message = Some(if self.patterns_ui.form.changed {
-            // Patterns are stored when they are changed: Cancel leaves them.
-            format!(
-                "Settings canceled (changes reverted). {}",
-                glintdiff_core::autolink_settings::CANCEL_NOTE
-            )
-        } else {
-            "Settings canceled (changes reverted).".to_string()
-        });
+        // Patterns and trust are stored when they are changed: Cancel leaves them.
+        let mut said = "Settings canceled (changes reverted).".to_string();
+        for (changed, note) in [
+            (
+                self.patterns_ui.form.changed,
+                glintdiff_core::autolink_settings::CANCEL_NOTE,
+            ),
+            (
+                self.trusted.list().changed(),
+                glintdiff_core::trusted_worktrees::CANCEL_NOTE,
+            ),
+        ] {
+            if changed {
+                said.push(' ');
+                said.push_str(note);
+            }
+        }
+        self.status_message = Some(said);
     }
 
     /// Resets the Settings draft to `AppConfig::default()` with live preview.
@@ -4386,6 +4400,8 @@ impl AppState {
                 let queue_was = self.app_config.review_queue.clone();
                 let queue_changed = queue_was != to_save.review_queue;
                 self.app_config = to_save;
+                // Code Mode turned off stops its agent before anything else.
+                self.keep_code_mode_valid();
                 self.updates.sync_config(&self.app_config);
                 self.comment_labels = self.app_config.comments.labels();
                 // A sign-in or another backend can answer what could not be fetched.
@@ -6531,6 +6547,25 @@ pub const SCENES: &[SceneDef] = &[
         );
         s.pending_scroll_key = Some("settings-font-code-preview".to_string());
     }),
+    // Settings → Assistant, down at the Code Mode switch and the trusted worktrees. The list
+    // is set here, so no trust file is read.
+    ("settings-code-mode", |s| {
+        allow_code_mode(s);
+        s.open_assistant_settings();
+        s.trusted
+            .set_for_scene(glintdiff_core::trusted_worktrees::TrustedList::sample());
+        s.pending_scroll_key = Some(settings::trusted::stop_key(2));
+    }),
+    // The same with an assistant that has no Code Mode, and no worktree trusted.
+    ("settings-code-mode-refused", |s| {
+        allow_code_mode(s);
+        s.app_config.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
+        s.app_config.assistant.allow_code_mode = false;
+        s.open_assistant_settings();
+        s.trusted
+            .set_for_scene(glintdiff_core::trusted_worktrees::TrustedList::none());
+        s.pending_scroll_key = Some(settings::trusted::TRUSTED_EMPTY_KEY.to_string());
+    }),
     ("settings-patterns", |s| {
         // Settings → Issue Tracker Patterns. The rows are set here instead of being read
         // from the repository, so the scene shows the same patterns anywhere and never
@@ -8160,6 +8195,8 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.keep_code_mode_valid();
     // What Code Mode needs from the disk is read on a thread of its own.
     changed |= s.poll_code_disk();
+    // So are the trusted worktrees Settings lists.
+    changed |= s.poll_trusted();
     // A pull request being fetched for review reports back from its own thread.
     changed |= s.poll_open_pull_request();
     // An import of issue tracker patterns asked GitHub from its own thread.

@@ -64,6 +64,7 @@ use glintdiff_core::thread_actions::{
     PendingThreadAction, PublishedFollow, RUNNING_MESSAGE, ThreadAction, ThreadActions,
     ThreadOutcome,
 };
+use glintdiff_core::trusted_worktrees;
 use glintdiff_core::whole_files::WholeFiles;
 use glintdiff_core::worker::{NavTarget, WorkerTask};
 use glintdiff_core::workspace_view::{RepoFileInfo, SourceDiffGutter, TreeFilters, WorkspaceViews};
@@ -695,6 +696,16 @@ pub enum Effect {
     /// Read the repository's issue tracker patterns into the open Settings dialog. Reads the
     /// review database only.
     LoadPatterns,
+    /// Read the worktrees trusted for Code Mode into the open Settings dialog, on a thread of
+    /// their own ([`Msg::TrustedAnswered`]). `opening` when the dialog has just opened.
+    LoadTrusted {
+        opening: bool,
+    },
+    /// "Stop trusting": take the worktree listed as `path` off the list, at once, on that
+    /// thread. Code Mode has been left before, when it is the open worktree.
+    StopTrusting {
+        path: PathBuf,
+    },
     /// Write a change to the stored issue tracker patterns, then reload the review's links.
     ApplyPatternChange(PatternChange),
     /// Copy the GitHub repository's autolink references into the stored patterns, on the
@@ -964,6 +975,9 @@ pub struct AppModel {
     /// What Code Mode needs from the disk (the worktree's directory, the trust), read on a
     /// thread of its own while Repo View shows (`code_mode_view::keep_disk`).
     pub code_disk: glintdiff_core::assistant::code_mode::CodeModeDisk,
+    /// The worktrees trusted for Code Mode as Settings lists them, and the thread that reads
+    /// and changes them.
+    pub trusted: glintdiff_core::trusted_worktrees::TrustedWorktrees,
     /// The reviewer asked for Code Mode (or trusted the worktree) while the disk was still
     /// being read: the answer decides, when it comes.
     pub code_wanted: bool,
@@ -1757,6 +1771,7 @@ impl AppModel {
             assistant_mode: AssistantMode::default(),
             code_assistant: AssistantChat::default(),
             code_disk: Default::default(),
+            trusted: Default::default(),
             code_wanted: false,
             code_mode_note: false,
             permission_arming: Default::default(),
@@ -4544,6 +4559,8 @@ pub enum Msg {
     CodeModeChecked(Option<CodeModeRefusal>),
     /// The disk was read for Code Mode (and the trust recorded, when asked).
     CodeModeDiskAnswered(glintdiff_core::assistant::code_mode::DiskAnswer),
+    /// The trusted worktrees were read, or one was taken off the list.
+    TrustedAnswered(glintdiff_core::trusted_worktrees::TrustAnswer),
     /// Answer the Code Mode permission request that waits (a button).
     AnswerPermission(PermissionDecision),
     /// `y`, `Y` or `n` on the card of the request that waits: answers it once the card has
@@ -5605,6 +5622,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         }
         Msg::CodeModeDiskAnswered(answer) => {
             crate::code_mode_view::disk_answered(model, answer);
+            return effects;
+        }
+        Msg::TrustedAnswered(answer) => {
+            crate::code_mode_view::trusted_answered(model, answer, &mut effects);
             return effects;
         }
         Msg::AssistantFinished(result) => {
@@ -6914,12 +6935,14 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
             model.overlay = Overlay::Settings(Box::new(st));
             effects.push(Effect::LoadPatterns);
+            effects.push(Effect::LoadTrusted { opening: true });
         }
         Msg::OpenAssistantSettings => {
             let mut st = SettingsOverlayState::from_model(model);
             st.section = SettingsSection::Assistant;
             model.overlay = Overlay::Settings(Box::new(st));
             effects.push(Effect::LoadPatterns);
+            effects.push(Effect::LoadTrusted { opening: true });
         }
         Msg::OpenInEditor if model.shows_submodule_path() => {
             model.status_message =
@@ -7167,6 +7190,7 @@ fn apply_queue_effect(model: &mut AppModel, effect: QueueEffect, effects: &mut V
             st.show_queue_views();
             model.overlay = Overlay::Settings(Box::new(st));
             effects.push(Effect::LoadPatterns);
+            effects.push(Effect::LoadTrusted { opening: true });
         }
         QueueEffect::ReadDetail(request) => effects.push(Effect::ReadQueueDetail(request)),
         QueueEffect::Close => {
@@ -8210,15 +8234,18 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     } else if model.focused.is_some() {
                         model.rebuild_diff_rows();
                     }
-                    model.status_message = Some(if st.patterns.changed {
-                        // Patterns are stored when they are changed: Cancel leaves them.
-                        format!(
-                            "Settings canceled (changes reverted). {}",
-                            autolink_settings::CANCEL_NOTE
-                        )
-                    } else {
-                        "Settings canceled (changes reverted).".to_string()
-                    });
+                    // Patterns and trust are stored when they are changed: Cancel leaves them.
+                    let mut said = "Settings canceled (changes reverted).".to_string();
+                    for (changed, note) in [
+                        (st.patterns.changed, autolink_settings::CANCEL_NOTE),
+                        (st.trusted.changed(), trusted_worktrees::CANCEL_NOTE),
+                    ] {
+                        if changed {
+                            said.push(' ');
+                            said.push_str(note);
+                        }
+                    }
+                    model.status_message = Some(said);
                     return effects;
                 }
                 Msg::OverlayTab | Msg::OverlayBackTab => {
@@ -8232,6 +8259,27 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     if st.section == SettingsSection::Patterns {
                         effects.push(Effect::LoadPatterns);
                     }
+                    // Or the trusted worktrees.
+                    if st.section == SettingsSection::Assistant {
+                        effects.push(Effect::LoadTrusted { opening: false });
+                    }
+                }
+                // A trusted worktree is no setting: "Stop trusting" is written at once.
+                Msg::OverlayConfirm | Msg::SelectOrActivate | Msg::SettingsResetField
+                    if st.selected_trusted().is_some() =>
+                {
+                    if let Some(row) = st.selected_trusted().filter(|_| !st.trusted.is_stopping()) {
+                        // The agent of the open worktree is stopped before anything else.
+                        if row.open {
+                            crate::code_mode_view::leave(model, &mut effects);
+                        }
+                        effects.push(Effect::StopTrusting {
+                            path: row.path.clone(),
+                        });
+                    }
+                }
+                Msg::SettingsRevertField if st.selected_trusted().is_some() => {
+                    model.status_message = Some(trusted_worktrees::RESET_NOTE.to_string());
                 }
                 // The patterns section is outside the draft: its keys write to the
                 // repository, or say why the draft's own actions do nothing here.

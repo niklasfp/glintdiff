@@ -16,6 +16,7 @@
 //!   that is renamed over it, readable by its owner only.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -63,6 +64,13 @@ pub struct CodeModeTrust {
 /// directory cannot be resolved (it is gone), which is never trusted.
 pub fn trust_key(workdir: &Path) -> Option<PathBuf> {
     workdir.canonicalize().ok()
+}
+
+/// Held from reading the list to writing it, so a trust and a "Stop trusting" of this process
+/// on two threads never write over each other.
+fn lock_writes() -> MutexGuard<'static, ()> {
+    static WRITES: Mutex<()> = Mutex::new(());
+    WRITES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl CodeModeTrust {
@@ -129,6 +137,7 @@ impl CodeModeTrust {
                 key.display()
             )));
         }
+        let _writing = lock_writes();
         let mut list = Self::load(file);
         list.worktrees.retain(|w| w.path != key);
         list.worktrees.insert(
@@ -145,10 +154,17 @@ impl CodeModeTrust {
 
     /// Takes the worktree whose working tree is `workdir` out of the list kept in `file`.
     pub fn revoke(file: &Path, workdir: &Path) -> Result<Self> {
-        let mut list = Self::load(file);
         let key = trust_key(workdir).unwrap_or_else(|| workdir.to_path_buf());
+        Self::revoke_listed(file, &key)
+    }
+
+    /// Takes the entry listed as `path` out of the list kept in `file`, by the path the file
+    /// has: the folder may be gone, or lead somewhere else by now.
+    pub fn revoke_listed(file: &Path, path: &Path) -> Result<Self> {
+        let _writing = lock_writes();
+        let mut list = Self::load(file);
         let before = list.worktrees.len();
-        list.worktrees.retain(|w| w.path != key);
+        list.worktrees.retain(|w| w.path != path);
         if list.worktrees.len() != before {
             list.write(file)?;
         }

@@ -983,6 +983,7 @@ fn same_assistant_field(a: &AssistantConfig, b: &AssistantConfig, field: Assista
         F::AcpAgent | F::AcpCommand => same_text(Some(&a.acp.command), Some(&b.acp.command)),
         F::AcpModel => text(&a.acp.model, &b.acp.model),
         F::PersistHistory => a.persist_history == b.persist_history,
+        F::AllowCodeMode => a.allow_code_mode == b.allow_code_mode,
     }
 }
 
@@ -1008,6 +1009,7 @@ fn copy_assistant_field(from: &AssistantConfig, to: &mut AssistantConfig, field:
         F::AcpAgent | F::AcpCommand => to.acp.command = from.acp.command.clone(),
         F::AcpModel => to.acp.model = from.acp.model.clone(),
         F::PersistHistory => to.persist_history = from.persist_history,
+        F::AllowCodeMode => to.allow_code_mode = from.allow_code_mode,
     }
 }
 
@@ -1424,6 +1426,10 @@ mod tests {
         assert_lifecycle(SettingId::ReviewQueueEnabled, |d, _| {
             d.review_queue.enabled = true
         });
+        assert_lifecycle(
+            SettingId::Assistant(AssistantField::AllowCodeMode),
+            |d, _| d.assistant.allow_code_mode = true,
+        );
         assert_lifecycle(SettingId::ReviewQueueViews, |d, _| {
             d.review_queue.views = vec![QueueView {
                 name: "Mine".to_string(),

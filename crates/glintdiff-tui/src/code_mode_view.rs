@@ -18,6 +18,7 @@ use glintdiff_core::assistant::code_mode::{
 };
 use glintdiff_core::code_mode_trust::{TRUST_CANCEL_LABEL, TRUST_CONFIRM_LABEL, trust_question};
 use glintdiff_core::git::DiffTarget;
+use glintdiff_core::trusted_worktrees::TrustAnswer;
 
 use crate::mouse::Action;
 use std::path::Path;
@@ -128,6 +129,31 @@ pub fn disk_answered(model: &mut AppModel, answer: DiskAnswer) {
         CodeModeState::Ready => checked(model, None),
         CodeModeState::Refused(refusal) => checked(model, Some(refusal)),
         CodeModeState::Checking => model.code_wanted = true,
+    }
+}
+
+/// The trusted worktrees were read, or one was taken off the list: Settings shows them. When
+/// one was, what is known of the open worktree's trust is read again, so Code Mode asks its
+/// question there the next time.
+pub fn trusted_answered(model: &mut AppModel, answer: TrustAnswer, effects: &mut Vec<Effect>) {
+    if let Some(row) = answer.stopped {
+        if row.open {
+            leave(model, effects);
+        }
+        model.code_wanted = false;
+        model.code_disk.keep(None, None, || {});
+    }
+    show_trusted(model);
+}
+
+/// Hands the open Settings dialog the list as it is now; without one, what the last change
+/// came to goes to the status line.
+pub fn show_trusted(model: &mut AppModel) {
+    let list = model.trusted.list().clone();
+    if let Overlay::Settings(st) = &mut model.overlay {
+        st.set_trusted(list);
+    } else if let Some(notice) = list.notice() {
+        model.status_message = Some(notice.text.clone());
     }
 }
 

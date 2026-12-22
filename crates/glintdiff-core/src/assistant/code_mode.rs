@@ -118,8 +118,8 @@ impl CodeModeRefusal {
     pub fn sentence(self) -> Cow<'static, str> {
         let sentence = match self {
             Self::NotAllowed => {
-                "Code Mode is off. Set allow_code_mode = true in the [assistant] section of \
-                 config.toml to offer it in Repo View."
+                "Code Mode is off. Turn on Allow Code Mode under Settings → Assistant to offer \
+                 it in Repo View."
             }
             Self::ReviewView => {
                 "Code Mode runs in Repo View only. The assistant in Review View is read-only."

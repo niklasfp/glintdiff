@@ -30087,6 +30087,169 @@ fn code_mode_state(fx: &Fixture, home: &std::path::Path) -> AppState {
     state
 }
 
+/// Settings at the Assistant section, saving to a file of the test's own.
+fn open_assistant_settings(rt: &mut Runtime<AppState>, home: &std::path::Path) {
+    let file = home.join("saved-config.toml");
+    rt.update(|s, _| {
+        s.settings.config_path_override = Some(file);
+        s.open_assistant_settings();
+    });
+    frames(rt);
+}
+
+#[test]
+fn settings_turns_code_mode_on_and_off_and_finds_the_row() {
+    use crate::settings::trusted::TRUSTED_EMPTY_KEY;
+    use glintdiff_core::config::AssistantBackend;
+    const ROW: &str = "settings-assistant-allow-code-mode";
+    const NOTE: &str = "settings-assistant-allow-code-mode-note";
+
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_state(&fx, home.path());
+    state.app_config.assistant.allow_code_mode = false;
+    state.app_config.assistant.backend = AssistantBackend::ClaudeCode;
+    let mut rt = polled_window(state);
+    open_assistant_settings(&mut rt, home.path());
+    let drawn = drawn_text(&rt);
+    assert!(drawn.contains("It asks before each one."), "{drawn}");
+    assert!(drawn.contains("Code Mode needs an ACP agent"), "{drawn}");
+    // None is trusted, and no trust file is no error.
+    assert!(rt.find(TRUSTED_EMPTY_KEY).is_some());
+    assert!(drawn.contains("No worktree is trusted."), "{drawn}");
+
+    // Without a Code Mode agent the switch still changes; nothing happens before Save.
+    rt.update(|s, _| {
+        crate::assistant_ui::toggle_setting(
+            s,
+            glintdiff_core::assistant_setup::AssistantField::AllowCodeMode,
+        );
+    });
+    frames(&mut rt);
+    assert!(rt.state.settings.draft.assistant.allow_code_mode);
+    assert!(!rt.state.app_config.assistant.allow_code_mode);
+    let id = glintdiff_core::settings_changes::SettingId::Assistant(
+        glintdiff_core::assistant_setup::AssistantField::AllowCodeMode,
+    );
+    assert!(matches!(
+        rt.state.settings.changes().state(id),
+        glintdiff_core::settings_changes::SettingState::Unsaved(_)
+    ));
+    for query in ["code mode", "agent"] {
+        rt.update(|s, _| s.settings.search_query = rune::TextEdit::new(query));
+        frames(&mut rt);
+        assert!(rt.find(ROW).is_some(), "{query}");
+        assert!(rt.find(NOTE).is_some(), "{query}");
+    }
+    rt.update(|s, _| s.settings.search_query = rune::TextEdit::default());
+    rt.update(|s, _| assert!(s.save_settings(true)));
+    assert!(rt.state.app_config.assistant.allow_code_mode);
+    let saved = std::fs::read_to_string(home.path().join("saved-config.toml")).unwrap();
+    assert!(saved.contains("allow_code_mode = true"), "{saved}");
+}
+
+#[test]
+fn turning_code_mode_off_stops_the_agent_once_it_is_saved() {
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_state(&fx, home.path());
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.enter_code_mode();
+    let held = state
+        .assistant_runners
+        .runner_mut(glintdiff_core::assistant::code_mode::AssistantMode::Code)
+        .hold_busy_for_tests();
+    let mut rt = polled_window(state);
+    open_assistant_settings(&mut rt, home.path());
+    rt.update(|s, _| s.settings.draft.assistant.allow_code_mode = false);
+    frames(&mut rt);
+    assert!(rt.state.code_mode(), "nothing is saved yet");
+    assert!(!held.is_cancelled());
+    rt.update(|s, _| {
+        assert!(s.save_settings(true));
+        assert!(held.is_cancelled());
+        assert!(!s.code_mode());
+    });
+}
+
+#[test]
+fn settings_lists_the_trusted_worktrees_and_stops_trusting_one_at_once() {
+    use crate::code_mode_ui::CODE_TRUST_KEY;
+    use crate::settings::trusted::{TRUSTED_EMPTY_KEY, TRUSTED_NOTICE_KEY, stop_key};
+    use glintdiff_core::code_mode_trust::CodeModeTrust;
+
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut state = code_mode_state(&fx, home.path());
+    let file = state
+        .config_paths
+        .code_mode_trust_file()
+        .unwrap()
+        .to_path_buf();
+    assert!(file.starts_with(home.path()));
+    let workdir = state.workspace.as_ref().unwrap().context.workdir.clone();
+    let gone = home.path().join("gone");
+    std::fs::create_dir(&gone).unwrap();
+    CodeModeTrust::trust(&file, &workdir, chrono::Utc::now()).unwrap();
+    CodeModeTrust::trust(&file, &gone, chrono::Utc::now()).unwrap();
+    std::fs::remove_dir(&gone).unwrap();
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.enter_code_mode();
+    let held = state
+        .assistant_runners
+        .runner_mut(glintdiff_core::assistant::code_mode::AssistantMode::Code)
+        .hold_busy_for_tests();
+    let mut rt = polled_window(state);
+    open_assistant_settings(&mut rt, home.path());
+
+    // The missing worktree is listed as missing, and taking it off leaves the agent alone.
+    let rows = rt.state.trusted.list().rows();
+    assert_eq!(
+        rows.iter().map(|r| (r.missing, r.open)).collect::<Vec<_>>(),
+        [(true, false), (false, true)]
+    );
+    assert!(rt.find("settings-trusted-0-missing").is_some());
+    assert!(rt.find("settings-trusted-1-missing").is_none());
+    let gone_listed = rows[0].path.clone();
+    let open_listed = rows[1].path.clone();
+    rt.update(|s, _| s.pending_scroll_key = Some(stop_key(1)));
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    click(&mut rt, &stop_key(0));
+    frames(&mut rt);
+    assert_eq!(rt.state.trusted.list().rows().len(), 1);
+    assert_ne!(rt.state.trusted.list().rows()[0].path, gone_listed);
+    assert!(rt.find(TRUSTED_NOTICE_KEY).is_some());
+    assert!(rt.state.code_mode());
+    assert!(!held.is_cancelled());
+
+    // The open one: the agent is stopped, and the file is written at once.
+    rt.update(|s, _| s.stop_trusting(&open_listed));
+    frames(&mut rt);
+    assert!(held.is_cancelled());
+    assert!(!rt.state.code_mode());
+    assert!(!CodeModeTrust::is_trusted_in(Some(&file), &workdir));
+    assert!(rt.find(TRUSTED_EMPTY_KEY).is_some());
+
+    // Cancel leaves it, and Code Mode asks its question here again.
+    rt.update(|s, _| s.cancel_settings());
+    assert!(
+        rt.state
+            .status_message
+            .as_deref()
+            .unwrap()
+            .ends_with("Worktrees no longer trusted stay that way."),
+        "{:?}",
+        rt.state.status_message
+    );
+    drop(held);
+    frames(&mut rt);
+    rt.update(|s, _| s.toggle_assistant_mode());
+    frames(&mut rt);
+    assert!(rt.find(CODE_TRUST_KEY).is_some());
+}
+
 fn edit_request(id: u64, session_eligible: bool) -> glintdiff_core::assistant::AssistantEvent {
     use glintdiff_core::assistant::code_mode::{PermissionKind, PermissionPrompt};
     glintdiff_core::assistant::AssistantEvent::PermissionRequested(PermissionPrompt {
