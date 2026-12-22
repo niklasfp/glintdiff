@@ -85,7 +85,9 @@ impl ShownFile {
 
 /// The change of a file as a pane shows it, in the diff or as source: what a mark made there is
 /// stored for, all of one version ([`ReviewWorkspace::mark_shown_file`](crate::ReviewWorkspace)).
+/// Only a loaded view makes one ([`FocusedFileView::change`], [`SourceFileView::change`]).
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct ShownChange<'a> {
     pub stat: &'a FileChangeStat,
     pub diff: &'a FileDiff,

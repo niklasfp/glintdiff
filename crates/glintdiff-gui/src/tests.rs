@@ -30961,6 +30961,36 @@ fn a_comment_from_the_palette_in_the_source_view_is_on_its_text() {
     assert_eq!(s.composer_snippet, None);
 }
 
+/// A preview shows no lines: a comment started there is on the file, from the palette as with
+/// the key.
+#[test]
+fn a_comment_from_the_palette_on_a_preview_is_on_the_file() {
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(fx.config.repo_path.join("NOTES.md"), "# Notes\n\nOne.\n").unwrap();
+    let mut s = code_mode_state(&fx, home.path());
+    for view in [MainViewMode::Source, MainViewMode::Diff] {
+        s.composer_open = false;
+        match view {
+            MainViewMode::Source => s.open_repo_file("NOTES.md", true),
+            MainViewMode::Diff => {
+                s.select_file("NOTES.md");
+                s.toggle_full_context();
+            }
+        }
+        assert_eq!(s.main_view_mode, view);
+        s.active_diff_cursor = Some((DiffSide::New, 3, None));
+        if !s.preview.active {
+            s.toggle_preview();
+        }
+        assert!(s.preview.active, "{view:?}: {:?}", s.status_message);
+        s.execute_palette_action(crate::PaletteAction::OpenCommentComposer);
+        assert!(s.composer_open, "{view:?}: {:?}", s.status_message);
+        assert_eq!(s.composer_line, None, "{view:?}");
+        assert_eq!(s.composer_hunk_hash, None, "{view:?}");
+    }
+}
+
 #[test]
 fn a_change_after_the_agents_was_read_is_not_laid_on_it() {
     let fx = create_fixture();

@@ -751,13 +751,7 @@ impl AppState {
             return;
         };
         if let Some(ws) = &self.workspace {
-            let _ = ws.mark_hunk_status(
-                &focused.stat,
-                &focused.diff,
-                hunk,
-                focused.blobs.new_bytes.as_deref(),
-                ReviewStatus::Flagged,
-            );
+            let _ = ws.mark_shown_hunk(&focused.change(), hunk, ReviewStatus::Flagged);
         }
         self.refresh_entries();
         let path = focused.stat.path;

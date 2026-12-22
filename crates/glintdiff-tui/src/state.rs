@@ -6881,9 +6881,11 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             let path = model.focused_path.clone();
             // The line and the hunk are of the file in the pane. While the selected file is
             // another one, they would anchor the comment in a file the rows are not of. Nor are
-            // they the review's while the pane still shows another commit's version.
-            let other_commit =
-                model.main_view_mode == MainViewMode::Source && model.source_rev.is_some();
+            // they the review's while the pane still shows the version of another commit or of
+            // a ref that was browsed.
+            let read_for = model.shown_as.as_ref().map(|(_, target)| target);
+            let other_commit = model.main_view_mode == MainViewMode::Source
+                && (model.source_rev.is_some() || read_for.is_some_and(|t| *t != model.target));
             if let Some(selected) = &path
                 && (other_commit || model.shown_path() != Some(selected.as_str()))
             {

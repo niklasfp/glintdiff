@@ -344,14 +344,9 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
                 status,
             } => {
                 let focused = model.focused.as_ref().unwrap();
-                ws.mark_hunk_status(
-                    &stat,
-                    &focused.diff,
-                    hunk_index,
-                    focused.blobs.new_bytes.as_deref(),
-                    status,
-                )
-                .unwrap();
+                assert_eq!(focused.stat, stat);
+                ws.mark_shown_hunk(&focused.change(), hunk_index, status)
+                    .unwrap();
                 model.reload_seq += 1;
                 apply_effects_sync(vec![Effect::RequestReload], model, ws);
             }
@@ -22693,6 +22688,68 @@ mod the_file_an_agent_changes {
         }
     }
 
+    /// A review of commits alone moves on with `HEAD`, which every stored mark resolves again.
+    #[test]
+    fn a_new_commit_is_not_reviewed_by_marking_the_text_of_before() {
+        use glintdiff_core::store::DerivedStatus;
+
+        for deleted in [false, true] {
+            let dir = setup_repo();
+            let mut ws =
+                ReviewWorkspace::open(dir.path(), None, DiffTarget::CommittedOnly).unwrap();
+            let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+            open_in_repo_view(&mut model, &mut ws, "src/calc.rs");
+            if deleted {
+                std::fs::remove_file(dir.path().join("src/calc.rs")).unwrap();
+            } else {
+                edit(&dir);
+            }
+            git(dir.path(), &["commit", "-am", "another version"]);
+            for status in [
+                DerivedStatus::Reviewed,
+                DerivedStatus::Unreviewed,
+                DerivedStatus::Reviewed,
+            ] {
+                let effects = update(&mut model, Msg::ToggleFileReviewed);
+                apply_effects_sync(effects, &mut model, &mut ws);
+                let screen = render_to_string(&mut model, 156, 36);
+                assert!(screen.contains("saturating_add"), "{screen}");
+                assert_eq!(model.shown_change().unwrap().status, status, "{deleted}");
+                assert_ne!(
+                    status_of(&model, "src/calc.rs"),
+                    DerivedStatus::Reviewed,
+                    "deleted: {deleted}, the text shown is {status:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_comment_does_not_take_its_line_from_a_browsed_ref() {
+        let (_dir, mut ws, mut model) = reading_calc();
+        open_in_repo_view(&mut model, &mut ws, "src/calc.rs");
+        let mut effects = Vec::new();
+        model.set_browse_ref(
+            Some(glintdiff_core::refs::BrowseRef::new("main", "main")),
+            &mut effects,
+        );
+        apply_effects_sync(effects, &mut model, &mut ws);
+        assert_eq!(model.shown_path(), Some("src/calc.rs"));
+
+        // Back in Review View, whose diff is on its way: the ref's text is still in the pane.
+        let effects = update(&mut model, Msg::ToggleWorkspaceView);
+        assert!(!effects.is_empty());
+        let _ = update(&mut model, Msg::OpenCommentComposer);
+        assert_eq!(model.overlay, Overlay::None);
+        assert_eq!(
+            model.status_message.as_deref(),
+            Some("Still loading src/calc.rs.")
+        );
+        apply_effects_sync(effects, &mut model, &mut ws);
+        let _ = update(&mut model, Msg::OpenCommentComposer);
+        assert!(matches!(model.overlay, Overlay::CommentComposer { .. }));
+    }
+
     #[test]
     fn a_mark_without_the_file_on_screen_is_refused() {
         let (_dir, mut ws, mut model) = reading_calc();
@@ -23895,11 +23952,9 @@ fn overview_rail_shows_marks_beside_scroll_thumb_and_setting_off_removes_it() {
         ..Default::default()
     };
     if let Some(focused) = &model.focused.clone() {
-        ws.mark_hunk_status(
-            &focused.stat,
-            &focused.diff,
+        ws.mark_shown_hunk(
+            &focused.change(),
             0,
-            focused.blobs.new_bytes.as_deref(),
             glintdiff_core::store::ReviewStatus::Reviewed,
         )
         .unwrap();

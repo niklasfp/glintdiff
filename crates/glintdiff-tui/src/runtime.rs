@@ -2099,13 +2099,8 @@ fn execute_effects(
                 status,
             } => {
                 if let Some(focused) = model.focused.as_ref().filter(|f| f.stat.path == stat.path) {
-                    if let Err(e) = workspace.mark_hunk_status(
-                        &stat,
-                        &focused.diff,
-                        hunk_index,
-                        focused.blobs.new_bytes.as_deref(),
-                        status,
-                    ) {
+                    if let Err(e) = workspace.mark_shown_hunk(&focused.change(), hunk_index, status)
+                    {
                         model.status_message = Some(format!("Save hunk failed: {e}"));
                     } else {
                         model.reload_seq += 1;

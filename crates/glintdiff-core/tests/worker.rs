@@ -316,13 +316,8 @@ fn a_file_on_screen_stays_as_it_was_read_until_it_is_reread() {
     std::fs::write(dir.path().join("lib.rs"), "pub fn three() {}\n").unwrap();
     assert!(changed(&worker, &target, &shown));
     let ws = ReviewWorkspace::open(dir.path(), None, target.clone()).unwrap();
-    ws.mark_file_status(
-        &read.stat,
-        Some(&read.diff),
-        read.blobs.new_bytes.as_deref(),
-        ReviewStatus::Reviewed,
-    )
-    .unwrap();
+    ws.mark_shown_file(&read.change(), ReviewStatus::Reviewed)
+        .unwrap();
     let (kept, behind) = load_lib(&worker, &target, Some(shown.clone()));
     assert!(behind);
     assert_eq!(kept.blobs.new_text, read.blobs.new_text);
@@ -427,13 +422,8 @@ fn since_the_last_review_a_mark_moves_the_old_side_and_the_file_stays() {
     let shown = ShownFile::of_diff(&read).unwrap();
     std::fs::write(dir.path().join("lib.rs"), "pub fn three() {}\n").unwrap();
     let ws = ReviewWorkspace::open(dir.path(), None, target.clone()).unwrap();
-    ws.mark_file_status(
-        &read.stat,
-        Some(&read.diff),
-        read.blobs.new_bytes.as_deref(),
-        ReviewStatus::Reviewed,
-    )
-    .unwrap();
+    ws.mark_shown_file(&read.change(), ReviewStatus::Reviewed)
+        .unwrap();
     // Reviewed as it was read: nothing is left to review in that version.
     let (kept, behind) = load_lib(&worker, &target, Some(shown));
     assert!(behind);
@@ -456,13 +446,8 @@ fn since_the_last_review_a_row_with_pending_stats_gets_those_of_the_list() {
     let read = ws
         .load_focused_file(&row(&ws).unwrap().stat, &DiffOptions::default(), false)
         .unwrap();
-    ws.mark_file_status(
-        &read.stat,
-        Some(&read.diff),
-        read.blobs.new_bytes.as_deref(),
-        ReviewStatus::Reviewed,
-    )
-    .unwrap();
+    ws.mark_shown_file(&read.change(), ReviewStatus::Reviewed)
+        .unwrap();
     std::fs::write(
         dir.path().join("lib.rs"),
         format!("{}\npub fn three() {{}}\n", read.blobs.new_text),
@@ -530,13 +515,8 @@ fn listed_lib(ws: &ReviewWorkspace) -> Option<ReviewedFileEntry> {
 }
 
 fn mark_reviewed(ws: &ReviewWorkspace, view: &FocusedFileView) {
-    ws.mark_file_status(
-        &view.stat,
-        Some(&view.diff),
-        view.blobs.new_bytes.as_deref(),
-        ReviewStatus::Reviewed,
-    )
-    .unwrap();
+    ws.mark_shown_file(&view.change(), ReviewStatus::Reviewed)
+        .unwrap();
 }
 
 #[test]

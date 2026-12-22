@@ -2845,13 +2845,7 @@ impl AppState {
             ReviewStatus::Reviewed
         };
         if let Some(ws) = &self.workspace {
-            let _ = ws.mark_hunk_status(
-                &focused.stat,
-                &focused.diff,
-                hunk_index,
-                focused.blobs.new_bytes.as_deref(),
-                next,
-            );
+            let _ = ws.mark_shown_hunk(&focused.change(), hunk_index, next);
         }
         self.refresh_entries();
         let path = focused.stat.path;
@@ -2907,6 +2901,10 @@ impl AppState {
     /// the first line the hunk (the first hunk, when none is given) shows. The `c` key
     /// anchors at the cursor instead ([`Self::open_composer_at_cursor`]).
     pub fn open_composer(&mut self, line: Option<u32>, hunk_index: Option<usize>) {
+        // A preview shows neither lines nor hunks: the comment is on the file.
+        if self.preview.active && line.is_none() && hunk_index.is_none() {
+            return self.open_composer_on(None, None);
+        }
         if self.main_view_mode == MainViewMode::Source {
             // `focused` is the diff that was loaded last, which may be another file's or an
             // older version's: the comment is on the line of the text the cursor is on.

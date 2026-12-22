@@ -351,13 +351,8 @@ fn since_last_review_lists_the_recorded_rows_stats_and_hashes() {
         let view = ws
             .load_focused_file(stat, &DiffOptions::default(), false)
             .unwrap();
-        ws.mark_file_status(
-            stat,
-            Some(&view.diff),
-            view.blobs.new_bytes.as_deref(),
-            ReviewStatus::Reviewed,
-        )
-        .unwrap();
+        ws.mark_shown_file(&view.change(), ReviewStatus::Reviewed)
+            .unwrap();
     }
     write(
         repo,
@@ -681,13 +676,7 @@ fn review_status_is_exact_in_the_list_without_stats() {
         let view = ws
             .load_focused_file(stat, &DiffOptions::default(), false)
             .unwrap();
-        ws.mark_file_status(
-            stat,
-            Some(&view.diff),
-            view.blobs.new_bytes.as_deref(),
-            status,
-        )
-        .unwrap();
+        ws.mark_shown_file(&view.change(), status).unwrap();
     };
     for path in [
         "src/added.rs",
@@ -843,27 +832,18 @@ fn review_state_is_stored_only_against_a_row_with_its_stats() {
 
     // Marking with the pending row is refused, whatever the status, and stores nothing: its
     // hash would be of the file as it is now, which need not be what was looked at.
+    let mut unread = view.clone();
+    unread.stat = pending.clone();
     for status in [
         ReviewStatus::Reviewed,
         ReviewStatus::Flagged,
         ReviewStatus::Unreviewed,
     ] {
-        let refused = ws.mark_file_status(
-            &pending,
-            Some(&view.diff),
-            view.blobs.new_bytes.as_deref(),
-            status,
-        );
+        let refused = ws.mark_shown_file(&unread.change(), status);
         let message = refused.unwrap_err().to_string();
         assert!(message.contains("src/added.rs"), "{message}");
     }
-    let refused = ws.mark_hunk_status(
-        &pending,
-        &view.diff,
-        0,
-        view.blobs.new_bytes.as_deref(),
-        ReviewStatus::Reviewed,
-    );
+    let refused = ws.mark_shown_hunk(&unread.change(), 0, ReviewStatus::Reviewed);
     assert!(refused.is_err());
     assert!(
         ws.store
@@ -879,13 +859,8 @@ fn review_state_is_stored_only_against_a_row_with_its_stats() {
     );
 
     // With the view's row it is stored, against the hash of what was loaded.
-    ws.mark_file_status(
-        &view.stat,
-        Some(&view.diff),
-        view.blobs.new_bytes.as_deref(),
-        ReviewStatus::Reviewed,
-    )
-    .unwrap();
+    ws.mark_shown_file(&view.change(), ReviewStatus::Reviewed)
+        .unwrap();
 
     // Hunk by hunk, on a file that is on disk.
     let pending = entry(&list, "src/modified.rs").stat.clone();
@@ -905,14 +880,8 @@ fn review_state_is_stored_only_against_a_row_with_its_stats() {
         .2
     );
     for hunk in 0..view.diff.hunks.len() {
-        ws.mark_hunk_status(
-            &view.stat,
-            &view.diff,
-            hunk,
-            view.blobs.new_bytes.as_deref(),
-            ReviewStatus::Reviewed,
-        )
-        .unwrap();
+        ws.mark_shown_hunk(&view.change(), hunk, ReviewStatus::Reviewed)
+            .unwrap();
     }
 
     let saved = ws.store.list_file_reviews(ws.session.id).unwrap();
@@ -936,13 +905,8 @@ fn review_state_is_stored_only_against_a_row_with_its_stats() {
         .load_focused_file(&pending, &DiffOptions::default(), false)
         .unwrap();
     write(repo, "src/untracked.rs", source("untracked", 4, &[1]));
-    ws.mark_file_status(
-        &view.stat,
-        Some(&view.diff),
-        view.blobs.new_bytes.as_deref(),
-        ReviewStatus::Reviewed,
-    )
-    .unwrap();
+    ws.mark_shown_file(&view.change(), ReviewStatus::Reviewed)
+        .unwrap();
     let (list, _) = ws.load_change_list().unwrap();
     assert_eq!(
         entry(&list, "src/untracked.rs").status,
@@ -1091,13 +1055,8 @@ fn a_file_is_compared_as_it_is_on_disk_whether_or_not_its_path_is_clean() {
     let view = ws
         .load_focused_file(&dirty, &DiffOptions::default(), false)
         .unwrap();
-    ws.mark_file_status(
-        &view.stat,
-        Some(&view.diff),
-        view.blobs.new_bytes.as_deref(),
-        ReviewStatus::Reviewed,
-    )
-    .unwrap();
+    ws.mark_shown_file(&view.change(), ReviewStatus::Reviewed)
+        .unwrap();
     git(repo, &["commit", "-am", "more"]);
     assert_eq!(
         std::fs::read_to_string(repo.join("note.txt")).unwrap(),
