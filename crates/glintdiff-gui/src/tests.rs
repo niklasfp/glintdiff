@@ -12347,6 +12347,137 @@ fn a_truncated_file_shows_its_comments_under_the_notice_until_it_is_loaded_whole
     assert_eq!(count_of_key(&rt, &card(on_line)), 1);
 }
 
+// ----- What is left behind is given back ------------------------------------------------------
+
+/// A file the branch adds that is over [`crate::cold_trim::LARGE_FILE_BYTES`], and one just
+/// under it.
+const TRIM_LARGE: &str = "large.txt";
+const TRIM_ORDINARY: &str = "ordinary.txt";
+
+/// A window over the fixture with [`TRIM_LARGE`] and [`TRIM_ORDINARY`] among its changes.
+fn trim_runtime() -> (Fixture, Runtime<AppState>) {
+    let fx = create_fixture();
+    let line = "a line of a file that is long enough to scroll\n";
+    let limit = crate::cold_trim::LARGE_FILE_BYTES;
+    for (path, bytes) in [
+        (TRIM_LARGE, limit + 2 * line.len()),
+        (TRIM_ORDINARY, limit - 2 * line.len()),
+    ] {
+        std::fs::write(
+            fx.config.repo_path.join(path),
+            line.repeat(bytes / line.len()),
+        )
+        .unwrap();
+    }
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = window_runtime(state);
+    rt.poll = Some(crate::poll_state);
+    settle_frames(&mut rt);
+    (fx, rt)
+}
+
+fn trims(rt: &Runtime<AppState>) -> usize {
+    rt.state.cold_trim.requests
+}
+
+#[test]
+fn leaving_a_large_file_gives_back_what_it_kept_and_an_ordinary_switch_does_not() {
+    let (_fx, mut rt) = trim_runtime();
+    let select = |rt: &mut Runtime<AppState>, path: &str| {
+        rt.update(|s, _| s.select_file(path));
+        settle_frames(rt);
+        assert_eq!(rt.state.shown_path(), Some(path));
+    };
+
+    // From file to file, and to a large one: nothing large was left.
+    select(&mut rt, TRIM_ORDINARY);
+    select(&mut rt, "src/pricing.rs");
+    select(&mut rt, TRIM_ORDINARY);
+    select(&mut rt, TRIM_LARGE);
+    assert_eq!(trims(&rt), 0);
+
+    // The same file is not left by scrolling it, loading it again or showing its source.
+    rt.update(|s, tx| tx.scroll_to_instant(s.main_scroll_key(), 0.0, 20_000.0));
+    settle_frames(&mut rt);
+    rt.update(|s, _| s.reload_repo());
+    settle_frames(&mut rt);
+    rt.update(|s, _| s.toggle_diff_source_mode());
+    settle_frames(&mut rt);
+    assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Source);
+    assert_eq!(rt.state.shown_path(), Some(TRIM_LARGE));
+    assert_eq!(trims(&rt), 0);
+    rt.update(|s, _| s.toggle_diff_source_mode());
+    settle_frames(&mut rt);
+    assert_eq!(trims(&rt), 0);
+
+    // Leaving it asks once, and the frames and switches after it do not ask again.
+    select(&mut rt, TRIM_ORDINARY);
+    assert_eq!(trims(&rt), 1);
+    select(&mut rt, "src/pricing.rs");
+    assert_eq!(trims(&rt), 1);
+
+    // Every time it is left, also from the Source view.
+    rt.update(|s, _| s.open_repo_file(TRIM_LARGE, true));
+    settle_frames(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some(TRIM_LARGE));
+    rt.update(|s, _| s.open_repo_file("src/pricing.rs", true));
+    settle_frames(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some("src/pricing.rs"));
+    assert_eq!(trims(&rt), 2);
+}
+
+#[test]
+fn a_large_file_is_left_when_its_replacement_shows_and_not_while_it_loads() {
+    let (fx, _) = trim_runtime();
+    let state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    let mut rt = window_runtime(state);
+    rt.poll = Some(crate::poll_state);
+    rt.update(|s, _| {
+        s.select_file(TRIM_LARGE);
+        s.settle();
+    });
+    settle_frames(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some(TRIM_LARGE));
+    rt.update(|s, tx| {
+        s.select_file("src/pricing.rs");
+        // The pane keeps the file it has until the other one is there.
+        assert_eq!(s.shown_path(), Some(TRIM_LARGE));
+        s.trim_what_was_left(tx);
+        assert_eq!(s.cold_trim.requests, 0);
+        s.settle();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.shown_path(), Some("src/pricing.rs"));
+    assert_eq!(trims(&rt), 1);
+}
+
+#[test]
+fn closing_or_replacing_the_repository_gives_back_what_its_review_kept() {
+    let (fx, mut rt) = trim_runtime();
+    assert_ne!(rt.state.shown_path(), Some(TRIM_LARGE));
+    rt.update(|s, _| s.close_repository());
+    settle_frames(&mut rt);
+    assert!(rt.state.no_repository);
+    assert_eq!(trims(&rt), 1, "once, however many frames follow");
+
+    // Opening one from the start page leaves nothing worth it but the page; replacing the
+    // repository on screen is a close as well. Both go through the same switch.
+    rt.update(|s, _| s.open_repository(fx.config.repo_path.clone()));
+    settle_frames(&mut rt);
+    assert!(rt.state.workspace.is_some());
+    let opened = trims(&rt);
+    rt.update(|s, _| s.select_file(TRIM_LARGE));
+    settle_frames(&mut rt);
+    let other = create_fixture();
+    rt.update(|s, _| s.open_repository(other.config.repo_path.clone()));
+    settle_frames(&mut rt);
+    assert_eq!(
+        open_repository_path(&rt.state),
+        Some(canonical(&other.config.repo_path))
+    );
+    assert_eq!(trims(&rt), opened + 1, "the large file and its repository");
+}
+
 // ----- "Load anyway" holds for the file -----------------------------------------------------
 
 /// A file over the load limit the branch changes in many places.

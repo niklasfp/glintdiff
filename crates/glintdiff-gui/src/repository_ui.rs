@@ -876,6 +876,7 @@ impl AppState {
         next.crash = std::mem::take(&mut self.crash);
         // So is the updater: a check on its way, a staged release and the window's waker.
         next.updates = std::mem::take(&mut self.updates);
+        next.cold_trim = std::mem::take(&mut self.cold_trim).repository_left();
         next.repository = std::mem::take(&mut self.repository);
         next.repository.epoch += 1;
         next.repository.confirm = None;
