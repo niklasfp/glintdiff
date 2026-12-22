@@ -332,22 +332,34 @@ impl AppState {
     pub fn select_history_subview(&mut self, view: HistorySubView) {
         if view == HistorySubView::Files {
             self.show_tab(WindowTab::Code, None);
-            self.focus = FocusPane::Files;
+            self.keyboard_to(FocusPane::Files);
             return;
         }
-        if self.view() != crate::WorkspaceView::Repo {
+        if self.tab() != WindowTab::History {
+            if self.history_place().list.unwrap_or(HistorySubView::Commits) != view {
+                self.start_history_at(view);
+            }
             self.show_tab(WindowTab::History, None);
+            return;
         }
         if self.history.sub_view == view {
             return;
         }
-        if self.tab() == WindowTab::Code {
-            self.frame.code_place = self.main_place();
+        if self.frame.awaits_changes {
+            self.start_history_at(view);
+            self.enter_history();
+        } else {
+            self.show_history_list(view);
         }
+        self.keyboard_to(FocusPane::Files);
+    }
+
+    /// The part of [`Self::select_history_subview`] that puts the list on screen.
+    pub(crate) fn show_history_list(&mut self, view: HistorySubView) {
         self.history.sub_view = view;
+        self.history.cursor_again = None;
         self.history.cursor = 0;
         self.history.version += 1;
-        self.focus = FocusPane::Files;
         match view {
             HistorySubView::Commits => {
                 self.nav_scope = crate::NavScope::AllFiles;
@@ -598,7 +610,7 @@ impl AppState {
             self.request_target_switch_with(target, crate::worker::AfterReload::Commit { file });
             return;
         }
-        self.history.close_commit();
+        // The commit stays open in History: that is where the reader goes back to.
         self.switch_workspace_view(crate::WorkspaceView::Review, None);
         self.clear_pending_jump();
         self.config.target = target;
@@ -762,11 +774,11 @@ impl AppState {
                     commit.cursor = place.cursor.min(commit.len().saturating_sub(1));
                     commit.top.clone_from(&place.top);
                 }
+                self.history.inspector = Some(commit);
                 // One that is opened again leaves the keyboard in the pane that has it.
                 if place.is_none_or(|place| place.top.is_none()) {
-                    self.focus = FocusPane::Diff;
+                    self.keyboard_to(FocusPane::Diff);
                 }
-                self.history.inspector = Some(commit);
                 self.status_message = None;
             }
             WorkerResp::FileHistoryLoaded {
@@ -876,11 +888,15 @@ impl AppState {
             self.status_message = Some("Open a file to see its history.".to_string());
             return;
         };
+        if self.tab() != WindowTab::History {
+            self.start_history_at(HistorySubView::Commits);
+        }
         self.select_history_subview(HistorySubView::Commits);
         self.history.file = Some(FileHistory::new(path.clone()));
         self.history.cursor = 0;
+        self.history.cursor_again = None;
         self.history.version += 1;
-        self.focus = FocusPane::Files;
+        self.keyboard_to(FocusPane::Files);
         self.request_file_history(path, None, false);
     }
 

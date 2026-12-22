@@ -1498,12 +1498,10 @@ mod tests {
         use crate::comment_label_settings::{LabelDraft, LabelForm, LabelRowId};
 
         let mut saved = AppConfig::default();
-        let mut form = LabelForm {
-            draft: LabelDraft {
-                name: "praise".to_string(),
-                ..LabelDraft::default()
-            },
-            ..LabelForm::default()
+        let mut form = LabelForm::default();
+        form.draft = LabelDraft {
+            name: "praise".to_string(),
+            ..LabelDraft::default()
         };
         assert!(form.submit(&mut saved.comments.labels));
         let (tracker, mut draft, mut providers) = opened_on(&saved);

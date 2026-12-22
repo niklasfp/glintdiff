@@ -398,10 +398,11 @@ impl AppState {
         self.history.file = None;
         self.history.log = CommitLog::new(scope);
         self.history.cursor = 0;
+        self.history.cursor_again = None;
         self.history.version += 1;
         self.history.close_commit();
         self.nav_scope = crate::NavScope::AllFiles;
-        self.focus = FocusPane::Files;
+        self.keyboard_to(FocusPane::Files);
         self.reload_commit_log();
     }
 

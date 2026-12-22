@@ -209,6 +209,13 @@ impl PendingThreadAction {
 /// Said when a thread action is asked for while another is on its way.
 pub const RUNNING_MESSAGE: &str = "A change to a GitHub thread is on its way: wait for it.";
 
+/// The line of the question about unsaved text for a reply that is written or kept.
+pub const REPLY_DRAFT: &str = "The reply to a GitHub thread you are writing";
+
+/// The same for a reply whose thread the pull request does not have any more.
+pub const REPLY_DRAFT_OF_GONE_THREAD: &str =
+    "The reply you kept for a GitHub thread that is not in the pull request any more";
+
 /// The thread actions of one frontend: the one on its way, and the replies GitHub did not
 /// take, kept per thread for the next time its reply composer opens. One per frontend, in
 /// memory only; neither frontend keeps this state itself.
@@ -315,6 +322,22 @@ impl ThreadActions {
     /// The reply to `thread_id` GitHub did not take, or that was put aside unsent.
     pub fn kept_reply(&self, thread_id: &str) -> Option<&str> {
         self.kept_replies.get(thread_id).map(String::as_str)
+    }
+
+    /// What leaving the review would lose of the kept replies, each as a line for the question
+    /// about unsaved text: [`REPLY_DRAFT`] for a thread of `shown`, the threads of the pull
+    /// request as it was last read, and [`REPLY_DRAFT_OF_GONE_THREAD`] for one that is not
+    /// there any more.
+    pub fn kept_reply_drafts(&self, shown: &[PrReviewThread]) -> Vec<&'static str> {
+        let is_shown = |id: &String| shown.iter().any(|thread| &thread.id == id);
+        let mut drafts = Vec::new();
+        if self.kept_replies.keys().any(is_shown) {
+            drafts.push(REPLY_DRAFT);
+        }
+        if self.kept_replies.keys().any(|id| !is_shown(id)) {
+            drafts.push(REPLY_DRAFT_OF_GONE_THREAD);
+        }
+        drafts
     }
 
     /// Keeps the text of a reply composer closed without sending, for the next time.
@@ -520,6 +543,26 @@ mod tests {
         let done = actions.finish("PRRT_1", reply.clone(), ThreadOutcome::Done(Box::default()));
         assert!(done.report.is_some());
         assert_eq!(done.message, "Replied on GitHub.");
+    }
+
+    #[test]
+    fn a_kept_reply_is_unsaved_text_also_after_its_thread_has_gone() {
+        let threads = [thread("PRRT_1", false), thread("PRRT_2", false)];
+        let mut actions = ThreadActions::default();
+        assert!(actions.kept_reply_drafts(&threads).is_empty());
+        actions.keep_reply("PRRT_1", "Fixed.");
+        assert_eq!(actions.kept_reply_drafts(&threads), [REPLY_DRAFT]);
+        assert_eq!(
+            actions.kept_reply_drafts(&threads[1..]),
+            [REPLY_DRAFT_OF_GONE_THREAD]
+        );
+        actions.keep_reply("PRRT_2", "Done.");
+        assert_eq!(
+            actions.kept_reply_drafts(&threads[1..]),
+            [REPLY_DRAFT, REPLY_DRAFT_OF_GONE_THREAD]
+        );
+        actions.review_changed();
+        assert!(actions.kept_reply_drafts(&[]).is_empty());
     }
 
     #[test]

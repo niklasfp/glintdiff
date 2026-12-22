@@ -211,6 +211,7 @@ impl AppState {
             self.pending_focus = Some(QUEUE_PAGE_KEY);
             return;
         }
+        self.note_covered();
         self.queue.page.open = true;
         self.queue.page.showing_detail = false;
         self.queue.snooze = None;

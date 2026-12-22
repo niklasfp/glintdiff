@@ -34,6 +34,7 @@ use glintdiff_core::assistant::runner::AssistantRunners;
 use glintdiff_core::git::{DiffTarget, GitRepository};
 use glintdiff_core::pull_request::PullRequestRef;
 use glintdiff_core::recent::{RecentRepositories, repository_name};
+use glintdiff_core::thread_actions::REPLY_DRAFT;
 use glintdiff_core::watch::DirtyWatcher;
 use glintdiff_core::worker::WorkerNotify;
 use rune::{
@@ -42,7 +43,6 @@ use rune::{
 use rune_kit::Kit;
 
 use crate::WorkspaceView;
-use crate::focus_ui::MAIN_PANE_EMPTY_KEY;
 use crate::open_items::ItemTarget;
 use crate::pull_request_ui::repository_label;
 use crate::start_ui::START_PAGE_KEY;
@@ -190,6 +190,9 @@ pub(crate) struct RepositoryUi {
     /// Background probe or open in progress for a repository switch. Dropping it cancels
     /// applying its result.
     job: Option<RepoJob>,
+    /// Home or the Review Queue page was opened after the repository on its way was asked for:
+    /// it stays when the repository comes.
+    pub(crate) covered_since: bool,
     /// Replaces the items of the menu bar, where there is one.
     menu_hook: Option<MenuHook>,
     /// The menu the menu bar shows now.
@@ -407,6 +410,7 @@ impl AppState {
             );
             return;
         }
+        self.repository.covered_since = false;
         let paths = paths.to_vec();
         let current = self
             .workspace
@@ -456,6 +460,7 @@ impl AppState {
             .workspace
             .as_ref()
             .map(|ws| ws.git.workdir().to_path_buf());
+        self.repository.covered_since = false;
         let name = repository_name(&path);
         let waker = self.repository.waker();
         let (tx, rx) = mpsc::channel();
@@ -502,8 +507,8 @@ impl AppState {
                     let already = format!("{} is already open.", repository_name(&root));
                     // The repository asked for is the one open behind Home or the page: the
                     // press is a way back to that review, not a switch.
-                    self.close_review_queue_page();
-                    if self.start_page_open {
+                    if !self.repository.covered_since {
+                        self.close_review_queue_page();
                         self.close_start_page();
                     }
                     self.status_message = Some(already);
@@ -579,13 +584,11 @@ impl AppState {
                 if matches!(pending.action, glintdiff_core::thread_actions::ThreadAction::Reply(_))
         );
         // One put aside, or one GitHub refused, waits for its thread's composer to open again.
-        let reply_kept = self
-            .pr_threads()
-            .iter()
-            .any(|thread| self.thread_actions.kept_reply(&thread.id).is_some());
-        if typed(&self.thread_reply) || reply_confirming || reply_kept {
-            drafts.push("The reply to a GitHub thread you are writing");
+        let kept = self.thread_actions.kept_reply_drafts(self.pr_threads());
+        if (typed(&self.thread_reply) || reply_confirming) && !kept.contains(&REPLY_DRAFT) {
+            drafts.push(REPLY_DRAFT);
         }
+        drafts.extend(kept);
         if self.thread_actions.reply_on_its_way() {
             drafts.push("The reply GitHub has not taken yet");
         }
@@ -602,11 +605,11 @@ impl AppState {
             drafts.push("The change the Code Mode agent is still making");
         }
         let settings = &self.settings;
-        let half_typed = !settings.views.draft.is_blank() || !settings.labels.draft.is_blank();
+        let half_typed = settings.views.draft_is_unsaved() || settings.labels.draft_is_unsaved();
         if settings.open && (settings.is_dirty() || half_typed) {
             drafts.push("The settings you changed and have not saved");
         }
-        if !self.patterns_ui.form.draft.is_blank() {
+        if self.patterns_ui.form.draft_is_unsaved() {
             drafts.push("The issue tracker pattern you are adding");
         }
         drafts
@@ -643,6 +646,7 @@ impl AppState {
     /// "Discard and open" / "Discard and close": the switch goes on.
     pub fn confirm_switch(&mut self) {
         if let Some(pending) = self.repository.confirm.take() {
+            self.repository.covered_since = false;
             self.switch_now(pending.switch, true);
         }
     }
@@ -826,9 +830,13 @@ impl AppState {
 
     fn apply_opened(&mut self, opened: OpenedRepository) {
         let stopped_fetch = self.open_pr.fetching.is_some();
+        let covered = self.repository.covered_since;
+        let (home, page) = (
+            covered && self.start_page_open,
+            covered && self.queue.page.open,
+        );
         let mut next = self.successor(opened.config.clone());
         next.attach_opened(opened);
-        next.pending_focus = Some(MAIN_PANE_EMPTY_KEY);
         if let Some(reference) = &next.config.open_pr {
             // The reviewer named the pull request, not the repository:
             // which one was opened for it is said.
@@ -842,6 +850,20 @@ impl AppState {
         }
         next.open_pull_request_of_config();
         *self = next;
+        if (home || page) && !self.is_fetching_pull_request() {
+            if home {
+                self.toggle_start_page();
+            }
+            if page {
+                self.open_review_queue_page();
+            }
+        }
+        self.repository.covered_since = false;
+    }
+
+    /// Home or the Review Queue page comes on screen.
+    pub(crate) fn note_covered(&mut self) {
+        self.repository.covered_since |= self.is_opening_repository();
     }
 
     /// The state of the window for another repository (or none): everything that belongs to
@@ -885,6 +907,10 @@ impl AppState {
         next.window_visible = self.window_visible;
         next.window_focused = self.window_focused;
         next.background.set_wait(self.background.waits());
+        #[cfg(test)]
+        if self.holds_answers() {
+            next.hold_answers();
+        }
         // Stamps and keys of rows go on counting, so none of the repository left behind
         // names a row of the new one.
         next.rows = self.rows.continued();
@@ -967,6 +993,14 @@ impl AppState {
     pub(crate) fn poll_repository(&mut self, tx: &mut Tx) -> bool {
         if self.quit_awaits_answer() {
             return false;
+        }
+        #[cfg(test)]
+        if self.holds_answers() {
+            let next = self.is_opening_repository() && self.takes_answer();
+            if next {
+                self.wait_for_repository_open();
+            }
+            return next;
         }
         let mut changed = false;
         if let Some(job) = self.repository.job.take() {

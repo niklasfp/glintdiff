@@ -370,6 +370,8 @@ impl PatternNotice {
 pub struct PatternForm {
     rows: Vec<PatternRow>,
     pub draft: PatternDraft,
+    /// The draft as it was put into the form, before the reviewer changed it.
+    opened: PatternDraft,
     /// What the last change or import did, or why it was refused.
     pub notice: Option<PatternNotice>,
     /// Whether an import from GitHub is running.
@@ -425,7 +427,7 @@ impl PatternForm {
 
     /// Starts a new, empty pattern.
     pub fn begin_add(&mut self) {
-        self.draft = PatternDraft::default();
+        self.open_draft(PatternDraft::default());
     }
 
     /// Loads a stored pattern into the draft for editing; false when there is none.
@@ -433,18 +435,38 @@ impl PatternForm {
         let Some(row) = self.row(prefix) else {
             return false;
         };
-        self.draft = PatternDraft {
+        self.open_draft(PatternDraft {
             prefix: row.link.key_prefix.clone(),
             template: row.link.url_template.clone(),
             alphanumeric: row.link.is_alphanumeric,
             editing: Some(row.link.key_prefix.clone()),
-        };
+        });
         true
     }
 
     /// Drops what was typed. Nothing stored changes.
     pub fn clear_draft(&mut self) {
-        self.draft = PatternDraft::default();
+        self.open_draft(PatternDraft::default());
+    }
+
+    fn open_draft(&mut self, draft: PatternDraft) {
+        self.opened = draft.clone();
+        self.draft = draft;
+    }
+
+    /// Whether the draft holds something that would be lost with the form: a pattern that is
+    /// being added, or one opened for editing that was changed or is not stored any more.
+    pub fn draft_is_unsaved(&self) -> bool {
+        let shown = |draft: &PatternDraft| {
+            let draft = draft.clone();
+            (
+                draft.prefix,
+                draft.template,
+                draft.alphanumeric,
+                draft.editing.is_some(),
+            )
+        };
+        !self.draft.is_blank() && shown(&self.draft) != shown(&self.opened)
     }
 
     /// Heading of the draft: adding, or which pattern is edited.
@@ -776,6 +798,27 @@ mod tests {
     fn notice(form: &PatternForm) -> (&str, bool) {
         let notice = form.notice.as_ref().expect("a notice");
         (notice.text.as_str(), notice.is_error)
+    }
+
+    #[test]
+    fn a_pattern_opened_for_editing_is_unsaved_only_once_it_is_changed() {
+        let stored = link("PROJ-", JIRA, false);
+        let mut form = PatternForm::new(vec![stored.clone()]);
+        assert!(!form.draft_is_unsaved());
+        assert!(form.begin_edit("PROJ-"));
+        assert!(!form.draft_is_unsaved());
+        form.set_rows(vec![stored]);
+        assert!(!form.draft_is_unsaved());
+        form.draft.alphanumeric = true;
+        assert!(form.draft_is_unsaved());
+        form.draft.alphanumeric = false;
+        // Removed elsewhere meanwhile: the form holds the only copy.
+        form.set_rows(Vec::new());
+        assert!(form.draft_is_unsaved());
+        form.clear_draft();
+        assert!(!form.draft_is_unsaved());
+        form.draft.prefix = "OPS-".to_string();
+        assert!(form.draft_is_unsaved());
     }
 
     #[test]

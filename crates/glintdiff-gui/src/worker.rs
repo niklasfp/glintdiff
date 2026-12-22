@@ -171,6 +171,12 @@ pub struct Background {
     whole_files: WholeFiles,
     /// Until when the frame that sent a request may wait for its answer.
     same_frame_until: Option<Instant>,
+    /// Answers stay where they are until a test lets the next one in
+    /// ([`AppState::release_answer`]).
+    #[cfg(test)]
+    held: bool,
+    #[cfg(test)]
+    released: bool,
 }
 
 impl Default for Background {
@@ -193,6 +199,10 @@ impl Default for Background {
             stats: StatsProgress::default(),
             whole_files: WholeFiles::default(),
             same_frame_until: None,
+            #[cfg(test)]
+            held: false,
+            #[cfg(test)]
+            released: false,
         }
     }
 }
@@ -574,6 +584,33 @@ impl AppState {
         true
     }
 
+    /// From here on a poll applies an answer only after [`Self::release_answer`], one each
+    /// time, so that a test decides what the reader does in between. It holds for every
+    /// repository that is opened after this one as well.
+    #[cfg(test)]
+    pub(crate) fn hold_answers(&mut self) {
+        self.background.wait = false;
+        self.background.held = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holds_answers(&self) -> bool {
+        self.background.held
+    }
+
+    /// The next poll waits for the next answer and applies it: the repository that is being
+    /// opened, else the next one of the worker. Returns whether there is one.
+    #[cfg(test)]
+    pub(crate) fn release_answer(&mut self) -> bool {
+        self.background.released = self.is_opening_repository() || self.background.outstanding > 0;
+        self.background.released
+    }
+
+    #[cfg(test)]
+    pub(crate) fn takes_answer(&mut self) -> bool {
+        std::mem::take(&mut self.background.released)
+    }
+
     /// Replaces the worker with one started on `repo`, for tests of a worker that cannot run.
     #[cfg(test)]
     pub(crate) fn replace_worker(&mut self, repo: std::path::PathBuf) {
@@ -597,6 +634,11 @@ impl AppState {
     /// Right after a request to an idle worker it first gives the worker [`SAME_FRAME_WAIT`]
     /// to answer, once, so that a quick answer is drawn by the frame that follows the input.
     pub fn poll_worker(&mut self) -> bool {
+        #[cfg(test)]
+        if self.background.held {
+            let next = !self.is_opening_repository() && self.takes_answer();
+            return next && self.background.outstanding > 0 && self.apply_next_answer();
+        }
         let mut changed = false;
         // Looked at before the answers are taken: what a worker sent before it ended is then
         // in the queue below.
@@ -840,8 +882,11 @@ impl AppState {
         if self.selected_path.as_deref() != Some(path) {
             self.nav_cursor = None;
         }
-        // Another file is selected: the commit inspector is about the one before it.
-        self.history.close_commit();
+        // Another file is selected: the commit read over the one before it goes. In History the
+        // commit is what the tab is for, and a reload selects the file of Code again.
+        if self.tab() != WindowTab::History {
+            self.history.close_commit();
+        }
         self.selected_path = Some(path.to_string());
     }
 
@@ -2086,7 +2131,7 @@ impl AppState {
             self.pending_repo_handoff = None;
             self.forget_history();
             // It is another piece of work: its views as it was left, or its changes.
-            self.views_of_arriving_item();
+            self.show_arriving_item();
             // Nor is a file the reviewer asked to see whole there asked for here, also when
             // the two reviews share a session.
             self.background.whole_files.review_changed();
@@ -2134,7 +2179,7 @@ impl AppState {
             Some(load) if in_diff(self, &load.path) => {
                 self.select_file(&load.path);
             }
-            _ if pending.switches_review => self.arrive(),
+            _ if pending.switches_review || self.frame.awaits_changes => self.arrive(),
             // Back on the review that never left the screen: the pane is left as it is.
             _ if restored && self.shows_selected_file() => {}
             _ => self.show_selected_again(),
@@ -2168,7 +2213,8 @@ impl AppState {
                 self.status_message = Some(notice);
             }
             AfterReload::Commit { file } => {
-                self.show_tab(WindowTab::Changes, None);
+                // Home may have been opened in the meantime, and then it stays.
+                self.change_tab(WindowTab::Changes, None);
                 if let Some(path) = file.filter(|path| in_diff(self, path)) {
                     self.select_file(&path);
                 }
@@ -2176,6 +2222,10 @@ impl AppState {
             }
             // The status bar keeps saying why the review did not change.
             AfterReload::Restore => {}
+        }
+        if pending.switches_review {
+            // The dialog it was asked for in has closed by now.
+            self.keyboard_to_kept_pane();
         }
     }
 
@@ -2186,6 +2236,8 @@ impl AppState {
                 self.open_repo_file(&path, true);
             }
             Some(path) if in_diff(self, &path) => self.select_file(&path),
+            // Code shows no diff: without a file of its own it stays empty.
+            _ if self.view() == WorkspaceView::Repo => {}
             _ => self.show_first_file(),
         }
     }

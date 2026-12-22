@@ -3730,15 +3730,9 @@ impl AppModel {
     /// replaced by the question (the prompt is put aside and comes back). One line each, in
     /// the words of the desktop app's question.
     pub fn unsaved_drafts(&self) -> Vec<&'static str> {
-        let mut drafts = Vec::new();
-        let kept_reply = self.external.pull_request.as_ref().is_some_and(|pr| {
-            pr.threads
-                .iter()
-                .any(|thread| self.thread_actions.kept_reply(&thread.id).is_some())
-        });
-        if kept_reply {
-            drafts.push("The reply to a GitHub thread you are writing");
-        }
+        let pull_request = self.external.pull_request.as_ref();
+        let threads = pull_request.map_or(&[][..], |pr| pr.threads.as_slice());
+        let mut drafts = self.thread_actions.kept_reply_drafts(threads);
         if self.assistant.busy {
             drafts.push("The answer the assistant is still writing");
         }

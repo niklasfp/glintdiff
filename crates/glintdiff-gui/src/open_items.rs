@@ -155,7 +155,8 @@ pub struct OpenItems {
     passing: Option<u64>,
     /// The active item was not in the strip before this review was opened.
     new: Option<u64>,
-    /// Where the reader was in the item that is being opened, until its changes are listed.
+    /// Where the reader was in the item that is being opened, until its tab shows
+    /// ([`AppState::show_arriving_item`]).
     arriving: Option<ReviewPlace>,
     /// Counts the changes to which items there are and what they are called.
     version: u64,
@@ -225,12 +226,9 @@ impl AppState {
             waiting: false,
             ..self.status_on_screen()
         };
-        // A review that is left before its changes were listed was not returned to yet.
-        let listed = self.changes_are_listed() && self.open_items.arriving.is_none();
-        let place = match self.open_items.arriving.take() {
-            Some(place) => place,
-            None => self.review_place(),
-        };
+        // Before its changes are listed there is nothing to count.
+        let listed = self.changes_are_listed() && !self.frame.awaits_changes;
+        let place = self.review_place();
         if let Some(item) = self.open_items.items.iter_mut().find(|item| item.id == id) {
             item.place = Some(place);
             if listed {
@@ -254,9 +252,15 @@ impl AppState {
         }
     }
 
+    /// What the item on screen would be put aside with.
+    #[cfg(test)]
+    pub(crate) fn place_for_test(&mut self) -> ReviewPlace {
+        self.review_place()
+    }
+
     /// The review on screen is `self.workspace` now: its item becomes the active one, new at
     /// the end of the strip when it was not open. What was put aside when it was left is kept
-    /// for [`Self::arrive`]. While the review stays the same this only brings the item's name
+    /// for [`Self::show_arriving_item`]. While the review stays the same this only brings the item's name
     /// and target up to date.
     pub(crate) fn follow_review(&mut self) {
         let (Some(ws), Some(title)) = (&self.workspace, self.open_title()) else {
@@ -358,21 +362,37 @@ impl AppState {
 
     // ----- Coming back --------------------------------------------------------------------
 
-    /// Both views as the item that is being opened left them, before any of its files show. A
-    /// review that is new here starts at its changes, with the side panel the reader had.
-    pub(crate) fn views_of_arriving_item(&mut self) {
-        let views = match &self.open_items.arriving {
+    /// The item that is being opened comes on screen: the tab it was left on, before any of its
+    /// files. Every place it was left at goes to the frame at once and stays there until the
+    /// changes are listed ([`FrameUi::awaits_changes`](crate::frame_ui::FrameUi)), so the
+    /// reader can go to any tab, or leave again, without waiting. A review that is new here
+    /// starts at its changes, with the side panel the reader had.
+    pub(crate) fn show_arriving_item(&mut self) {
+        self.frame.awaits_changes = true;
+        let arriving = self.open_items.arriving.take();
+        self.views = match &arriving {
             Some(place) => place.views.clone(),
             None => self.views_for_new_item(),
         };
-        self.views = views;
         self.nav_scope = nav_scope_of(self.view());
         self.main_view_mode = match self.view() {
             WorkspaceView::Review => MainViewMode::Diff,
             WorkspaceView::Repo => MainViewMode::Source,
         };
         self.restore_view_state();
+        if let Some(place) = arriving {
+            self.frame.changes_place = place.changes;
+            self.frame.code_place = place.code;
+            self.keep_history_place(place.history);
+            self.frame.overview_again = Some(place.overview);
+            self.frame.keyboard = place.keyboard;
+            self.frame.overview = place.tab == WindowTab::Overview;
+            if place.tab == WindowTab::History {
+                self.enter_history();
+            }
+        }
         self.nav_rows_changed();
+        self.keyboard_to_kept_pane();
     }
 
     /// The views of a review nobody has been in yet. Which tab the side panel shows is the
@@ -385,40 +405,26 @@ impl AppState {
         views
     }
 
-    /// The changes of the item that was opened are listed: the tab, file, line and scroll
-    /// position it was left at. One that is new here shows its first file.
+    /// The changes of the review on screen are listed: the tab that shows by now gets its file,
+    /// line and scroll position back. A review that is new here shows its first file.
     pub(crate) fn arrive(&mut self) {
-        let Some(place) = self.open_items.arriving.take() else {
-            if self.tab() == WindowTab::Changes {
-                self.show_first_file();
-            }
+        self.frame.awaits_changes = false;
+        if self.tab_shows_file() && (self.shown_path().is_some() || self.pending_load().is_some()) {
+            // A file was opened in the meantime: that is what the reader wants to see.
             return;
-        };
-        let ReviewPlace {
-            tab,
-            views: _,
-            changes,
-            code,
-            history,
-            overview,
-            keyboard,
-        } = place;
-        self.frame.changes_place = changes;
-        self.frame.code_place = code;
-        self.keep_history_place(history);
-        self.frame.overview_again = Some(overview);
-        self.frame.keyboard = keyboard;
-        match tab {
-            WindowTab::Overview => self.frame.overview = true,
-            WindowTab::Changes => self.show_changes_place_again(),
-            WindowTab::Code => self.return_to_code(None, None),
-            WindowTab::History => {
-                let code_place = self.frame.code_place.take();
-                self.enter_history();
-                self.frame.code_place = code_place;
-            }
         }
-        self.focus_kept_pane();
+        let line = |place: &Option<MainPlace>| place.as_ref().map(|p| (p.path.clone(), p.line));
+        match self.tab() {
+            WindowTab::Overview => {}
+            WindowTab::Changes => match line(&self.frame.code_place) {
+                Some((path, _)) if self.frame.changes_place.is_none() => {
+                    self.return_to_changes(Some(path), None);
+                }
+                _ => self.show_changes_place_again(),
+            },
+            WindowTab::Code => self.return_to_code(line(&self.frame.changes_place), None),
+            WindowTab::History => self.enter_history(),
+        }
     }
 
     // ----- Going to an item ---------------------------------------------------------------

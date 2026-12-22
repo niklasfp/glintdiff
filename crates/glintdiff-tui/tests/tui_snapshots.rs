@@ -15352,6 +15352,14 @@ fn the_thread_card_under_the_diff_cursor_takes_c_and_r() {
     key_effects(&mut model, KeyCode::Esc);
 
     assert_eq!(model.thread_actions.kept_reply("t-open"), Some("x"));
+
+    // It is asked about before another review opens, also once its thread has left the pull
+    // request and no composer can show it any more.
+    use glintdiff_core::thread_actions::{REPLY_DRAFT, REPLY_DRAFT_OF_GONE_THREAD};
+    assert_eq!(model.unsaved_drafts(), [REPLY_DRAFT]);
+    let pull_request = model.external.pull_request.as_mut().unwrap();
+    pull_request.threads.retain(|thread| thread.id != "t-open");
+    assert_eq!(model.unsaved_drafts(), [REPLY_DRAFT_OF_GONE_THREAD]);
 }
 
 #[test]

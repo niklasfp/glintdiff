@@ -165,6 +165,10 @@ impl TabKeyboard {
 pub struct FrameUi {
     /// Review View shows the Overview instead of the changes.
     pub(crate) overview: bool,
+    /// The review was opened from the strip or the switcher and its changes are not listed yet.
+    /// A tab shows at once, but nothing is loaded for it: every place stays where it is kept,
+    /// and [`AppState::arrive`] returns to the one of the tab that shows then.
+    pub(crate) awaits_changes: bool,
     /// The width of the window, as the last view was built for it. `0.0` before the first.
     pub(crate) window_width: Cell<f32>,
     /// The file list was brought back in a window that has no room for it beside the side
@@ -185,6 +189,9 @@ pub struct FrameUi {
     pub(crate) changes_place: Option<MainPlace>,
     pub(crate) code_place: Option<MainPlace>,
     crossing: Option<Crossing>,
+    /// The focused pane gets the keyboard once nothing covers it any more. What a dialog gives
+    /// it back to can be gone by then: another tab or another review shows.
+    keyboard_owed: bool,
     /// The pane that had the keyboard on each tab.
     pub(crate) keyboard: TabKeyboard,
     /// How far the Overview is scrolled. Once it is gone from the screen this says nothing of
@@ -303,6 +310,12 @@ impl AppState {
         }
         self.close_review_queue_page();
         self.close_start_page();
+        self.change_tab(tab, tx);
+    }
+
+    /// [`Self::show_tab`], but Home and the Review Queue page stay when they cover the review:
+    /// for an answer that comes after the reader went there.
+    pub(crate) fn change_tab(&mut self, tab: WindowTab, tx: Option<&mut Tx>) {
         let from = self.tab();
         if from == tab {
             return;
@@ -335,10 +348,14 @@ impl AppState {
                 self.enter_view(WorkspaceView::Review);
                 self.return_to_changes(shown, tx);
             }
-            (WindowTab::Code, WindowTab::History) => self.enter_history(),
+            (WindowTab::Code, WindowTab::History) => {
+                self.remember_view_state();
+                self.enter_history();
+            }
             (WindowTab::History, WindowTab::Code) => {
                 self.leave_history();
                 self.nav_rows_changed();
+                self.pending_nav_scroll = Some(self.views.memory().nav_scroll);
                 self.return_to_code(None, tx);
             }
             (_, WindowTab::Code | WindowTab::History) => {
@@ -352,14 +369,11 @@ impl AppState {
                 } else {
                     // No file is read for a tab that shows none: Code opens it.
                     self.pending_repo_handoff = shown;
-                    let code_place = self.frame.code_place.take();
                     self.enter_history();
-                    self.frame.code_place = code_place;
                 }
             }
         }
-        self.focus_kept_pane();
-        self.pending_focus = Some(self.pane_element_key(self.focused_pane()));
+        self.keyboard_to_kept_pane();
         self.request_dossier_if_wanted();
     }
 
@@ -369,17 +383,40 @@ impl AppState {
         self.frame.keyboard.keep(tab, pane);
     }
 
-    /// The tab on screen has just come there: the pane it was left in gets the keyboard.
-    pub(crate) fn focus_kept_pane(&mut self) {
+    /// The tab on screen has just come there: the pane it was left in gets the keyboard, or
+    /// will have it once nothing covers the tab any more.
+    pub(crate) fn keyboard_to_kept_pane(&mut self) {
         let tab = self.tab();
         let pane = self.frame.keyboard.pane_of(tab, self.focused_pane());
         // Without a commit there is nothing beside History's list to have it in.
-        let no_commit = self.history.inspector.is_none() && self.history.opening.is_none();
-        self.focus = if tab == WindowTab::History && no_commit {
+        let no_commit = self.history_place().commit.is_none();
+        self.keyboard_to(if tab == WindowTab::History && no_commit {
             FocusPane::Files
         } else {
             pane
-        };
+        });
+    }
+
+    /// `pane` gets the keyboard. While a dialog is open or something covers the tab, what is on
+    /// top keeps it, and the pane has it afterwards.
+    pub(crate) fn keyboard_to(&mut self, pane: FocusPane) {
+        self.focus = pane;
+        self.frame.keyboard_owed = self.dialog_open() || self.covers_review();
+        if !self.frame.keyboard_owed {
+            self.pending_focus = Some(self.pane_element_key(self.focused_pane()));
+        }
+    }
+
+    /// The part of [`Self::keyboard_to`] that waits for what is on top to go. Called by the poll
+    /// of every frame.
+    pub(crate) fn give_owed_keyboard(&mut self) {
+        if self.frame.keyboard_owed && !self.dialog_open() && !self.covers_review() {
+            self.frame.keyboard_owed = false;
+            // A field that was asked for in the meantime comes first.
+            if self.pending_focus.is_none() {
+                self.pending_focus = Some(self.pane_element_key(self.focused_pane()));
+            }
+        }
     }
 
     // ----- Where Overview and History are scrolled ----------------------------------------
@@ -460,6 +497,9 @@ impl AppState {
     /// The file of Changes again, in the scroll position the pane had when it was left.
     pub(crate) fn show_changes_place_again(&mut self) {
         self.pending_nav_scroll = Some(self.views.memory().nav_scroll);
+        if self.frame.awaits_changes {
+            return;
+        }
         let returned = match self.frame.changes_place.take() {
             Some(place) => self.open_place(place),
             None => false,
@@ -471,7 +511,11 @@ impl AppState {
 
     /// Changes comes back from Code or History: the file it showed, else the one Code showed
     /// (`shown`) when the review changes it, else its first one.
-    fn return_to_changes(&mut self, shown: Option<String>, tx: Option<&mut Tx>) {
+    pub(crate) fn return_to_changes(&mut self, shown: Option<String>, tx: Option<&mut Tx>) {
+        if self.frame.awaits_changes {
+            self.main_view_mode = MainViewMode::Diff;
+            return;
+        }
         if let Some(place) = self.frame.changes_place.take()
             && self.open_place(place)
         {
@@ -493,6 +537,9 @@ impl AppState {
     /// on screen (`shown`).
     pub(crate) fn return_to_code(&mut self, shown: Option<(String, u32)>, tx: Option<&mut Tx>) {
         self.main_view_mode = MainViewMode::Source;
+        if self.frame.awaits_changes {
+            return;
+        }
         let place = self.frame.code_place.take();
         self.pending_repo_handoff = match place {
             Some(place) if self.open_place(place.clone()) => None,
@@ -507,13 +554,18 @@ impl AppState {
     /// The list and commit History showed come back; the first time it is the commits.
     pub(crate) fn enter_history(&mut self) {
         let list = self.frame.history_list.unwrap_or(HistorySubView::Commits);
+        if self.frame.awaits_changes {
+            self.history.sub_view = list;
+            self.history.version += 1;
+            return;
+        }
         let commit = self.frame.history_commit.take();
         let cursor = std::mem::take(&mut self.frame.history_cursor);
         let file = self.frame.history_file.take();
-        self.history.inspector = None;
-        self.select_history_subview(list);
+        self.history.close_commit();
+        self.show_history_list(list);
         self.history.file = file;
-        self.history.cursor = cursor.min(self.history.len().saturating_sub(1));
+        self.history_cursor_to(cursor);
         if commit.is_some() {
             self.history.inspector = commit;
         }
@@ -532,7 +584,7 @@ impl AppState {
         if self.tab() == WindowTab::History {
             HistoryPlace {
                 list: Some(self.history.sub_view),
-                cursor: self.history.cursor,
+                cursor: self.history.cursor_again.unwrap_or(self.history.cursor),
                 file: path(&self.history.file),
                 // One that is on its way is what the reader asked for last.
                 commit: (self.history.opening.clone()).or_else(|| read(&self.history.inspector)),
@@ -564,14 +616,29 @@ impl AppState {
             self.history.file = Some(FileHistory::new(path.clone()));
             self.request_file_history(path, None, false);
         }
-        if self.history.is_empty() {
-            self.history.cursor_again = Some(place.cursor);
-        } else {
-            self.history.cursor = place.cursor.min(self.history.len() - 1);
-        }
+        self.history_cursor_to(place.cursor);
         if let Some(commit) = place.commit {
             self.open_commit_at(commit);
         }
+    }
+
+    /// The cursor of History's list goes to `row`, now or when the list has been read.
+    fn history_cursor_to(&mut self, row: usize) {
+        if self.history.is_empty() {
+            self.history.cursor_again = Some(row);
+        } else {
+            self.history.cursor = row.min(self.history.len() - 1);
+            self.history.cursor_again = None;
+        }
+    }
+
+    /// The next time History shows it is `list` from its top, with no commit open.
+    pub(crate) fn start_history_at(&mut self, list: HistorySubView) {
+        self.frame.history_list = Some(list);
+        self.frame.history_commit = None;
+        self.frame.history_cursor = 0;
+        self.frame.history_file = None;
+        self.frame.history_again = None;
     }
 
     /// Another tab than History comes on screen: its commit and its place in the list are put
@@ -581,13 +648,15 @@ impl AppState {
             return;
         }
         self.keep_keyboard();
-        if self.history.opening.is_some() {
-            // Its answer is not waited for: it is asked for again when the tab is back.
+        let reads_file = self.history.file.as_ref().is_some_and(|file| file.loading);
+        if self.history.opening.is_some() || reads_file {
+            // The answer is not waited for: it is asked for again when the tab is back.
             self.frame.history_again = Some(self.history_place());
             self.history.opening = None;
         }
         self.frame.history_list = Some(self.history.sub_view);
-        self.frame.history_cursor = self.history.cursor;
+        self.frame.history_cursor = self.history_place().cursor;
+        self.history.cursor_again = None;
         self.frame.history_commit = self.history.inspector.take();
         self.frame.history_file = self.history.file.take();
         self.history.inspector_seq += 1;
@@ -607,6 +676,7 @@ impl AppState {
             WindowTab::History => {
                 self.leave_history();
                 self.nav_rows_changed();
+                self.pending_nav_scroll = Some(self.views.memory().nav_scroll);
             }
             WindowTab::Changes | WindowTab::Code => {}
         }

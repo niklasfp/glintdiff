@@ -434,23 +434,25 @@ pub struct ViewNotice {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ViewForm {
     pub draft: ViewDraft,
+    /// The draft as it was put into the form, before the reviewer changed it.
+    opened: ViewDraft,
     pub notice: Option<ViewNotice>,
 }
 
 impl ViewForm {
     /// Starts a new, empty view.
     pub fn begin_add(&mut self) {
-        self.draft = ViewDraft::default();
+        self.open_draft(ViewDraft::default());
     }
 
     /// Starts a new view from the chosen view's query and the filter line: only its name is
     /// left to type.
     pub fn begin_save_filter(&mut self, view_query: &str, filter: &str) {
-        self.draft = ViewDraft {
+        self.open_draft(ViewDraft {
             name: String::new(),
             query: combined_query(view_query, filter),
             editing: None,
-        };
+        });
         self.notice = None;
     }
 
@@ -459,18 +461,33 @@ impl ViewForm {
         let Some(row) = rows(views).into_iter().nth(index) else {
             return self.fail("That view is not there any more.".to_string());
         };
-        self.draft = ViewDraft {
+        self.open_draft(ViewDraft {
             name: row.name.clone(),
             query: row.query,
             editing: Some((index, row.name)),
-        };
+        });
         self.notice = None;
         true
     }
 
     /// Drops what was typed. The views do not change.
     pub fn clear_draft(&mut self) {
-        self.draft = ViewDraft::default();
+        self.open_draft(ViewDraft::default());
+    }
+
+    fn open_draft(&mut self, draft: ViewDraft) {
+        self.opened = draft.clone();
+        self.draft = draft;
+    }
+
+    /// Whether the draft holds something that would be lost with the form: a view that is
+    /// being added, or one opened for editing that was changed or is not stored any more.
+    pub fn draft_is_unsaved(&self) -> bool {
+        let shown = |draft: &ViewDraft| {
+            let draft = draft.clone();
+            (draft.name, draft.query, draft.editing.is_some())
+        };
+        !self.draft.is_blank() && shown(&self.draft) != shown(&self.opened)
     }
 
     /// Heading of the draft: adding, or which view is edited.
@@ -577,7 +594,7 @@ impl ViewForm {
         // The view being edited is gone, and with the last one the rows are the built-ins:
         // the draft goes with them, as it does when the built-ins are restored.
         match self.draft.editing.take() {
-            Some((at, _)) if at == index || views.is_empty() => self.draft = ViewDraft::default(),
+            Some((at, _)) if at == index || views.is_empty() => self.clear_draft(),
             Some((at, name)) if at > index => self.draft.editing = Some((at - 1, name)),
             other => self.draft.editing = other,
         }
@@ -1090,6 +1107,29 @@ mod tests {
 
     fn rows_ok(views: &[QueueView], index: usize) -> bool {
         rows(views)[index].is_usable()
+    }
+
+    #[test]
+    fn a_view_opened_for_editing_is_unsaved_only_once_it_is_changed() {
+        let mut views = vec![view("A", "author:@me"), view("B", "author:@me label:x")];
+        let mut form = ViewForm::default();
+        assert!(!form.draft_is_unsaved());
+        assert!(form.begin_edit(&views, 1));
+        assert!(!form.draft_is_unsaved());
+        // Its place in the list is not part of what was typed.
+        assert!(form.move_by(&mut views, 1, -1));
+        assert!(form.move_by(&mut views, 0, 1));
+        assert!(form.remove(&mut views, 0));
+        assert_eq!(form.draft.editing, Some((0, "B".to_string())));
+        assert!(!form.draft_is_unsaved());
+
+        form.draft.query.push('y');
+        assert!(form.draft_is_unsaved());
+        form.clear_draft();
+        assert!(!form.draft_is_unsaved());
+        form.begin_add();
+        form.draft.name = "C".to_string();
+        assert!(form.draft_is_unsaved());
     }
 
     #[test]

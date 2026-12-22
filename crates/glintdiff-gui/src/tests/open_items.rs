@@ -11,7 +11,7 @@ use crate::strip_ui::{CLOSE_ITEM, OpenKind, SHOW_ITEM, open_item_key};
 
 /// A repository with a long changed file, checked out on a branch, and a worktree of it on
 /// `feat/linked` with the same long file changed.
-fn open_work_fixture() -> (Fixture, PathBuf) {
+pub(super) fn open_work_fixture() -> (Fixture, PathBuf) {
     let fx = create_worktree_fixture();
     let linked = fx._dir.path().join("linked");
     let mut long = String::from("pub fn discount(price: i64, pct: i64) -> i64 {\n");
@@ -47,12 +47,12 @@ fn names(s: &AppState) -> Vec<String> {
         .collect()
 }
 
-fn active(s: &AppState) -> &OpenItem {
+pub(super) fn active(s: &AppState) -> &OpenItem {
     let id = s.open_items.active().expect("an item is on screen");
     s.open_items.get(id).expect("the active item is listed")
 }
 
-fn id_of(s: &AppState, name: &str) -> u64 {
+pub(super) fn id_of(s: &AppState, name: &str) -> u64 {
     s.open_items
         .items()
         .iter()
@@ -63,15 +63,15 @@ fn id_of(s: &AppState, name: &str) -> u64 {
 
 /// Where the pane is: its file, the cursor's line, and the row at its top with how far it is
 /// scrolled into it.
-type Reading = (String, Option<(DiffSide, u32)>, Option<(String, f64)>);
+pub(super) type Reading = (String, Option<(DiffSide, u32)>, Option<(String, f64)>);
 
-fn reading(rt: &Runtime<AppState>) -> Reading {
+pub(super) fn reading(rt: &Runtime<AppState>) -> Reading {
     let place = rt.state.main_place().expect("a file is in the pane");
     (place.path.clone(), rt.state.cursor_line(), place.top)
 }
 
 /// Puts the cursor on `line` and scrolls the pane a little past where that left it.
-fn read_at(rt: &mut Runtime<AppState>, scroll: &'static str, line: u32) {
+pub(super) fn read_at(rt: &mut Runtime<AppState>, scroll: &'static str, line: u32) {
     let path = rt.state.shown_path().expect("a file").to_string();
     rt.update(move |s, tx| s.navigate_to_target(path, line, DiffSide::New, true, Some(tx)));
     settle(rt);
@@ -470,7 +470,7 @@ fn an_item_is_a_name_and_a_few_numbers() {
 
 /// A fetched pull request whose description is far longer than the window, with an open
 /// review thread.
-fn long_pull_request(fx: &Fixture) -> glintdiff_core::pull_request::PullRequestKey {
+pub(super) fn long_pull_request(fx: &Fixture) -> glintdiff_core::pull_request::PullRequestKey {
     use glintdiff_core::providers::{PrReviewThread, PrThreadComment};
 
     let key = fetch_pull_request_locally(fx);
@@ -499,7 +499,7 @@ fn long_pull_request(fx: &Fixture) -> glintdiff_core::pull_request::PullRequestK
 }
 
 /// A window with Changes far down the long file and Code on another one, on `tab`.
-fn reading_two_files(fx: &Fixture, tab: WindowTab) -> (Runtime<AppState>, [Reading; 2]) {
+pub(super) fn reading_two_files(fx: &Fixture, tab: WindowTab) -> (Runtime<AppState>, [Reading; 2]) {
     use crate::preview::DIFF_SCROLL_KEY;
 
     let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
@@ -519,7 +519,7 @@ fn reading_two_files(fx: &Fixture, tab: WindowTab) -> (Runtime<AppState>, [Readi
 }
 
 /// Checks that the item on screen is on `tab`, with Changes and Code where `places` says.
-fn is_back(rt: &mut Runtime<AppState>, tab: WindowTab, places: &[Reading; 2]) {
+pub(super) fn is_back(rt: &mut Runtime<AppState>, tab: WindowTab, places: &[Reading; 2]) {
     assert_eq!(rt.state.tab(), tab);
     let order = match tab {
         WindowTab::Code => [("3", 1), ("2", 0)],

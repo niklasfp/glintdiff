@@ -15,6 +15,7 @@ use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use tempfile::TempDir;
 
 mod frame;
+mod late_answers;
 mod open_items;
 mod switcher;
 
@@ -7905,6 +7906,22 @@ fn unsaved_text_is_not_given_up_without_asking() {
         ["The issue tracker pattern you are adding"]
     );
     rt.update(|s, _| s.patterns_ui.form.draft = Default::default());
+    // A form of Settings that only shows what is stored holds nothing to lose.
+    rt.update(|s, _| {
+        s.open_settings();
+        s.theme_spec = s.app_config.ui.theme.clone();
+        let views = s.settings.draft.review_queue.views.clone();
+        assert!(s.settings.views.begin_edit(&views, 0));
+    });
+    assert!(!rt.state.settings.is_dirty());
+    assert!(rt.state.unsaved_drafts().is_empty());
+    rt.update(|s, _| s.settings.views.draft.query.push_str(" is:draft"));
+    assert_eq!(
+        rt.state.unsaved_drafts(),
+        ["The settings you changed and have not saved"]
+    );
+    rt.update(|s, _| s.cancel_settings());
+    assert!(rt.state.unsaved_drafts().is_empty());
 
     // "Discard and open" goes on: `Tab` chooses it and `Enter` presses it.
     rt.update(|s, _| {
@@ -21821,10 +21838,10 @@ fn a_thread_dialog_closes_when_its_thread_leaves_and_keeps_the_reply() {
             .is_none()
     );
     assert_eq!(rt.state.thread_reply.text, "");
-    assert!(
-        rt.state.unsaved_drafts().is_empty(),
-        "{:?}",
-        rt.state.unsaved_drafts()
+    // No composer shows it any more, so the question names it when it would be lost.
+    assert_eq!(
+        rt.state.unsaved_drafts(),
+        [glintdiff_core::thread_actions::REPLY_DRAFT_OF_GONE_THREAD]
     );
     // The thread comes back: so does the reply.
     let back = github_threads_context_to_act_on(&rt);
@@ -26232,11 +26249,10 @@ fn repo_commits_lists_the_log_filters_it_and_opens_a_commit_in_review() {
         glintdiff_core::git::DiffTarget::SingleCommit { .. }
     ));
 
-    // `Enter` on a file row opens that file's diff in Review View.
+    // The commit is still open in History. `Enter` on a file row opens that file's diff in
+    // Review View.
     press(&mut rt, Key::Text("g".into()), plain());
     press(&mut rt, Key::Text("c".into()), plain());
-    settle(&mut rt);
-    press(&mut rt, Key::Enter, plain());
     settle(&mut rt);
     let at = rt
         .state
@@ -26261,9 +26277,11 @@ fn repo_commits_lists_the_log_filters_it_and_opens_a_commit_in_review() {
     assert_eq!(rt.state.selected_path.as_deref(), Some("src/pricing.rs"));
     assert_eq!(rt.state.main_view_mode, MainViewMode::Diff);
 
-    // The filter narrows the log by message.
+    // The filter narrows the log by message. `Esc` goes back to it from the open commit.
     press(&mut rt, Key::Text("g".into()), plain());
     press(&mut rt, Key::Text("c".into()), plain());
+    settle(&mut rt);
+    press(&mut rt, Key::Escape, plain());
     settle(&mut rt);
     press(&mut rt, Key::Text("f".into()), plain());
     settle(&mut rt);

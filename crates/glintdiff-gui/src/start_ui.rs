@@ -414,6 +414,7 @@ impl AppState {
         } else {
             // Home covers Repo View, and with it the requests of a Code Mode agent.
             self.leave_code_mode();
+            self.note_covered();
             self.start_page_open = true;
             self.status_message = None;
             self.pending_focus = Some(START_PAGE_KEY);

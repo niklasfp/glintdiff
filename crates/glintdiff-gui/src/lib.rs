@@ -1266,7 +1266,7 @@ impl AppState {
         self.startup_error = None;
         self.no_repository = false;
         self.follow_review();
-        self.views_of_arriving_item();
+        self.show_arriving_item();
         self.start_worker();
         self.list_changes_at_start();
         if self.view() == WorkspaceView::Repo {
@@ -1417,6 +1417,12 @@ impl AppState {
 
     pub(crate) fn remember_view_state(&mut self) {
         let tab = self.inspector_tab;
+        self.keep_keyboard();
+        if self.frame.awaits_changes && self.main_place().is_none() {
+            // Nothing of the view is on screen yet: what is remembered of it still holds.
+            self.views.memory_mut().inspector_tab = Some(tab);
+            return;
+        }
         let cursor = self.nav_cursor_key();
         let collapsed: std::collections::BTreeSet<String> =
             self.collapsed_dirs.iter().cloned().collect();
@@ -1429,16 +1435,17 @@ impl AppState {
             .map(|(_, line, _)| line)
             .unwrap_or(1);
         let mode = self.main_view_mode;
-        let nav_scroll = self.nav_rows_in_view().start;
+        let nav_scroll = self.nav_top_row();
         let memory = self.views.memory_mut();
         memory.inspector_tab = Some(tab);
         memory.nav_cursor = cursor;
-        memory.nav_scroll = nav_scroll;
+        if let Some(row) = nav_scroll {
+            memory.nav_scroll = row;
+        }
         memory.collapsed_dirs = collapsed;
         memory.last_path = last_path;
         memory.last_line = last_line;
         memory.main_view_mode = mode;
-        self.keep_keyboard();
         if self.tab_shows_file() {
             let place = self.main_place();
             match self.view() {
@@ -1446,6 +1453,38 @@ impl AppState {
                 WorkspaceView::Repo => self.frame.code_place = place,
             }
         }
+    }
+
+    /// The row at the top of the file list, or `None` while the list does not show it: another
+    /// tab is on screen, the list is hidden, or it has not been brought back to its row yet.
+    fn nav_top_row(&self) -> Option<usize> {
+        let in_view = self.nav_rows_in_view();
+        let shows = self.tab_shows_file() && self.pending_nav_scroll.is_none();
+        (shows && !in_view.is_empty()).then_some(in_view.start)
+    }
+
+    /// Brings the file list back to the row it had at its top, once the list is on screen and
+    /// has its files. Until then the row stays asked for.
+    fn apply_nav_scroll(&mut self, tx: &mut Tx) -> bool {
+        let Some(row) = self.pending_nav_scroll else {
+            return false;
+        };
+        let listed = match self.tab() {
+            frame_ui::WindowTab::Changes => !self.frame.awaits_changes && self.changes_are_listed(),
+            frame_ui::WindowTab::Code => self.repo_files_loaded,
+            frame_ui::WindowTab::Overview | frame_ui::WindowTab::History => false,
+        };
+        if !listed || self.covers_review() || self.panes().list.is_none() {
+            return false;
+        }
+        self.pending_nav_scroll = None;
+        let rows = self.nav_rows();
+        let Some(last) = rows.len().checked_sub(1) else {
+            return false;
+        };
+        let key = rows.key(row.min(last), &self.entries);
+        tx.scroll_to_anchor(rune::ScrollAnchor::new(key, 0.0));
+        true
     }
 
     pub(crate) fn restore_view_state(&mut self) {
@@ -2747,8 +2786,10 @@ impl AppState {
         }
         // A review that starts showing another target is the review on screen, not the page
         // that covered it: a pull request opened from there lands on its diff.
-        self.close_start_page();
-        self.close_review_queue_page();
+        if !self.repository.covered_since {
+            self.close_start_page();
+            self.close_review_queue_page();
+        }
         self.config.target = target;
         self.request_reload(then);
     }
@@ -5233,6 +5274,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         && s.focused_pane() != FocusPane::Inspector
     {
         s.history.close_commit();
+        s.keyboard_to(FocusPane::Files);
         s.status_message = Some("Back to the commit list.".to_string());
         return true;
     }
@@ -8334,13 +8376,8 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.apply_queue_page_scroll(tx);
     changed |= s.keep_tab_scroll(tx);
     changed |= s.clear_left_selection(tx);
-    if let Some(index) = s.pending_nav_scroll.take() {
-        let rows = s.nav_rows();
-        if index < rows.len() {
-            tx.scroll_into_view(rows.key(index, &s.entries));
-            changed = true;
-        }
-    }
+    changed |= s.apply_nav_scroll(tx);
+    s.give_owed_keyboard();
     if let Some(key) = s.pending_focus.take() {
         tx.focus_when_shown(key, false);
         changed = true;
