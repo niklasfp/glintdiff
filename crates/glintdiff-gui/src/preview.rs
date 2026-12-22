@@ -1254,7 +1254,7 @@ impl AppState {
         }
         if let Some(repo_path) = self.repo_link_target(url) {
             self.open_repo_file(&repo_path, true);
-        } else if url.starts_with("https://") || url.starts_with("http://") {
+        } else if glintdiff_core::references::is_http_url(url) {
             let _ = tx.open_url(url);
         } else {
             self.status_message = Some(format!("Not opening {url}: not a file of this repository"));
@@ -1877,6 +1877,8 @@ fn render_markdown(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme)
                 .selectable(true)
                 // A long table builds only the rows in view.
                 .windowed(true)
+                // A web address in inline code is a link, as one written out in the text is.
+                .autolink_code(true)
                 .images(move |src| images.get(src).cloned())
                 .image_frame(move |image, frame| match image_links.get(frame.src) {
                     Some(url) => linked_image(image, url.clone()),

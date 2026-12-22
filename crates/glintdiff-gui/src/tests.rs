@@ -9551,6 +9551,95 @@ fn pr_tab_with_description(fx: &Fixture, body: &str) -> Runtime<AppState> {
     runtime(state, true)
 }
 
+/// Addresses in inline code, and the ones that must stay text: an address with a gap to fill
+/// in, one that is no web address, one in a code block, and one whose link goes elsewhere.
+const CODE_ADDRESSES_MD: &str = "Open `https://example.com/alone` first.\n\nThen run `curl -fsSL https://example.com/install.sh | sh` here.\n\nThe page is [`https://example.com/shown`](https://example.com/target).\n\nLeave `https://example.com/items/<id>` and `ftp://example.com/file` alone.\n\n```sh\ncurl https://example.com/fenced\n```\n";
+
+/// What `CODE_ADDRESSES_MD` links to, wherever it is drawn.
+#[track_caller]
+fn assert_code_addresses_are_links(rt: &mut Runtime<AppState>) {
+    for address in [
+        "https://example.com/alone",
+        "https://example.com/install.sh",
+        "https://example.com/target",
+    ] {
+        assert_eq!(click_for_urls(rt, address), [address]);
+    }
+    for text in [
+        "https://example.com/shown",
+        "https://example.com/items/",
+        "https://example.com/items/<id>",
+        "ftp://example.com/file",
+        "https://example.com/fenced",
+    ] {
+        assert!(rt.find(text).is_none(), "{text} must not be a link");
+    }
+    // Still inline code: the command is one text with its address in it.
+    assert!(
+        drawn_text(rt).contains("curl -fsSL https://example.com/install.sh | sh"),
+        "{}",
+        drawn_text(rt)
+    );
+}
+
+#[test]
+fn an_address_in_inline_code_is_a_link_in_a_description() {
+    let fx = create_issue_fixture();
+    let mut rt = pr_tab_with_description(&fx, CODE_ADDRESSES_MD);
+    assert_code_addresses_are_links(&mut rt);
+}
+
+#[test]
+fn an_address_in_inline_code_is_a_link_in_a_comment() {
+    let fx = create_issue_fixture();
+    {
+        let ws = glintdiff_core::ReviewWorkspace::open(
+            &fx.config.repo_path,
+            None,
+            DiffTarget::BranchAndWorkingTree,
+        )
+        .unwrap();
+        ws.store
+            .add_comment(&NewComment {
+                session_id: ws.session.id,
+                path: None,
+                anchor_kind: AnchorKind::Branch,
+                side: DiffSide::New,
+                start_line: None,
+                end_line: None,
+                hunk_hash: None,
+                label: "comment".into(),
+                blocking: false,
+                body: CODE_ADDRESSES_MD.into(),
+                snippet: None,
+            })
+            .unwrap();
+    }
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.inspector_open = true;
+    state.inspector_tab = crate::InspectorTab::Comments;
+    let mut rt = runtime(state, true);
+    settle_frames(&mut rt);
+    assert_code_addresses_are_links(&mut rt);
+}
+
+#[test]
+fn an_address_in_inline_code_is_a_link_in_a_previewed_file() {
+    let fx = create_preview_fixture();
+    std::fs::write(fx.config.repo_path.join("LINKS.md"), CODE_ADDRESSES_MD).unwrap();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.open_repo_file("LINKS.md", true);
+    state.toggle_preview();
+    assert!(state.preview.active);
+    let mut rt = runtime(state, true);
+    settle_frames(&mut rt);
+    assert_code_addresses_are_links(&mut rt);
+
+    // The scheme of an address is read without regard to case.
+    rt.update(|s, tx| s.open_preview_link("HTTPS://example.com/upper", tx));
+    assert_eq!(rt.take_url_requests(), ["https://example.com/upper"]);
+}
+
 /// A description is not a file: one that starts like front matter is the Markdown it always
 /// was, and the card of the file preview never shows on the PR tab.
 #[test]

@@ -152,9 +152,12 @@ fn render_prepared(
                         // fences in untrusted descriptions and comments as code blocks so nothing
                         // parses a diagram in a frame here.
                         .diagram_renderer(|_, _| None)
-                        // Every link is written out by the time the text gets here: the
-                        // component is not left to find more.
+                        // Every link in the text is written out by the time it gets here: the
+                        // component is not left to find more. An address in inline code cannot
+                        // be written as a link, so the component finds those. What is shown is
+                        // where the link goes.
                         .autolink(false)
+                        .autolink_code(true)
                         // The card is narrow: a long address or path breaks rather than
                         // widening it.
                         .wrap_anywhere(true)
