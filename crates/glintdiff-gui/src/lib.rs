@@ -2351,10 +2351,11 @@ impl AppState {
     /// Opens an issue or pull request link in the system browser. Only web addresses are
     /// opened.
     pub fn open_link(&mut self, url: &str, tx: &mut Tx) {
-        if glintdiff_core::references::is_http_url(url) {
-            let _ = tx.open_url(url);
-        } else {
+        if !glintdiff_core::references::is_http_url(url) {
             self.status_message = Some(format!("Not opening {url}: not a web address"));
+        } else if tx.open_url(url).is_err() {
+            // One the text holds as it is written, with a character no address has.
+            self.status_message = Some(format!("Not opening {url}: not a valid web address"));
         }
     }
 

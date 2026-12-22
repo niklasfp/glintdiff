@@ -9553,26 +9553,54 @@ fn pr_tab_with_description(fx: &Fixture, body: &str) -> Runtime<AppState> {
 
 /// Addresses in inline code, and the ones that must stay text: an address with a gap to fill
 /// in, one that is no web address, one in a code block, and one whose link goes elsewhere.
-const CODE_ADDRESSES_MD: &str = "Open `https://example.com/alone` first.\n\nThen run `curl -fsSL https://example.com/install.sh | sh` here.\n\nThe page is [`https://example.com/shown`](https://example.com/target).\n\nLeave `https://example.com/items/<id>` and `ftp://example.com/file` alone.\n\n```sh\ncurl https://example.com/fenced\n```\n";
+const CODE_ADDRESSES_MD: &str = "\
+## See `https://example.com/heading`
+
+Open `https://example.com/alone` first.
+
+Then run `curl -fsSL https://example.com/install.sh | sh` here.
+
+> [!NOTE]
+> Or `https://example.com/callout`.
+
+| Page |
+| --- |
+| `https://example.com/cell` |
+
+The page is [`https://example.com/shown`](https://example.com/target).
+
+Leave `https://example.com/items/<id>` and `ftp://example.com/file` alone.
+
+```sh
+curl https://example.com/fenced
+```
+";
+
+/// The addresses of the links that are drawn, in the order they are drawn.
+fn drawn_link_addresses(rt: &Runtime<AppState>) -> Vec<String> {
+    rt.elements()
+        .iter()
+        .filter(|e| e.role == "link")
+        .filter_map(|e| e.key.as_deref())
+        .filter(|key| key.contains("://example.com"))
+        .map(str::to_string)
+        .collect()
+}
 
 /// What `CODE_ADDRESSES_MD` links to, wherever it is drawn.
 #[track_caller]
 fn assert_code_addresses_are_links(rt: &mut Runtime<AppState>) {
-    for address in [
+    let expected = [
+        "https://example.com/heading",
         "https://example.com/alone",
         "https://example.com/install.sh",
+        "https://example.com/callout",
+        "https://example.com/cell",
         "https://example.com/target",
-    ] {
+    ];
+    assert_eq!(drawn_link_addresses(rt), expected);
+    for address in expected {
         assert_eq!(click_for_urls(rt, address), [address]);
-    }
-    for text in [
-        "https://example.com/shown",
-        "https://example.com/items/",
-        "https://example.com/items/<id>",
-        "ftp://example.com/file",
-        "https://example.com/fenced",
-    ] {
-        assert!(rt.find(text).is_none(), "{text} must not be a link");
     }
     // Still inline code: the command is one text with its address in it.
     assert!(
@@ -9638,6 +9666,95 @@ fn an_address_in_inline_code_is_a_link_in_a_previewed_file() {
     // The scheme of an address is read without regard to case.
     rt.update(|s, tx| s.open_preview_link("HTTPS://example.com/upper", tx));
     assert_eq!(rt.take_url_requests(), ["https://example.com/upper"]);
+
+    // Inline code can hold what no address has. Pressing that says why nothing opens.
+    for follow in [AppState::open_link, AppState::open_preview_link] {
+        rt.state.status_message = None;
+        rt.update(|s, tx| follow(s, "https://example.com/install.sh|sh", tx));
+        assert!(rt.take_url_requests().is_empty());
+        assert_eq!(
+            rt.state.status_message.as_deref(),
+            Some("Not opening https://example.com/install.sh|sh: not a valid web address")
+        );
+    }
+}
+
+/// Text the search for web addresses reads over and over: a word of `bytes` bytes.
+fn slow_words(bytes: usize) -> Vec<String> {
+    [
+        ("https://example.com/", ")"),
+        ("https://example.com/", ");"),
+        ("https://example.com/", ".]"),
+        ("", "https://a<"),
+        ("", "https://a<b>"),
+        ("", "https://"),
+        ("", "'https://a"),
+        ("", "www.a_b)"),
+    ]
+    .into_iter()
+    .map(|(start, unit)| format!("{start}{}", unit.repeat(bytes / unit.len())))
+    .collect()
+}
+
+#[test]
+fn addresses_are_not_looked_for_in_a_text_made_to_be_slow() {
+    use crate::markdown_ui::may_look_for_addresses;
+    for word in slow_words(16 * 1024) {
+        for text in [
+            word.clone(),
+            format!("`{word}`"),
+            format!("Read `https://example.com` first.\n\n- {word} after"),
+        ] {
+            assert!(!may_look_for_addresses(&text), "{}", &text[..60]);
+        }
+    }
+    // What people write, also a long address, a row of badges and a long line of code.
+    let long = format!("https://example.com/play?code={}", "aB3_-%2F".repeat(4096));
+    let badge = "[![b](https://img.example.com/b.svg)](https://example.com/b)";
+    for text in [
+        "",
+        CODE_ADDRESSES_MD,
+        PREVIEW_GUIDE_MD,
+        ISSUE_58_DESCRIPTION,
+        &long,
+        &badge.repeat(30),
+        &"f(a[0]); ".repeat(4096),
+    ] {
+        assert!(may_look_for_addresses(text), "{text:.60}");
+    }
+}
+
+#[test]
+fn a_text_made_to_be_slow_does_not_stop_the_window() {
+    let fx = create_issue_fixture();
+    let started = std::time::Instant::now();
+    for word in slow_words(48 * 1024) {
+        let rt = pr_tab_with_description(&fx, &format!("Read this.\n\n`{word}`\n"));
+        assert!(rt.find("pr-description").is_some());
+        assert!(drawn_text(&rt).contains("Read this."));
+        assert!(drawn_link_addresses(&rt).is_empty());
+    }
+    for (name, open, close) in [("SLOW.md", "", ""), ("slow.html", "<p>", "</p>")] {
+        for word in slow_words(48 * 1024) {
+            // `<` starts a tag in HTML.
+            let word = word.replace('<', "&lt;");
+            let text = format!("{open}Read this.{close}\n\n{open}{word}{close}\n");
+            std::fs::write(fx.config.repo_path.join(name), text).unwrap();
+            let mut state = AppState::from_config(fx.config.clone(), false);
+            state.open_repo_file(name, true);
+            state.toggle_preview();
+            assert!(state.preview.active, "{name}");
+            let rt = runtime(state, true);
+            assert!(drawn_text(&rt).contains("Read this."), "{name}");
+            assert!(drawn_link_addresses(&rt).is_empty(), "{name}");
+        }
+    }
+    // A few seconds for all of them; without the guard the first one alone took over 20.
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(60),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 /// A description is not a file: one that starts like front matter is the Markdown it always

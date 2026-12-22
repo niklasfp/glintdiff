@@ -28,12 +28,39 @@ const CALLOUT_MARGIN: f32 = 16.0;
 /// Space between the title of a callout and its text.
 const TITLE_GAP: f32 = 6.0;
 
+/// The most of what [`may_look_for_addresses`] counts that one word may hold.
+const MAX_ADDRESS_MARKS: usize = 256;
+
+/// Whether the Markdown component may look for web addresses in `markdown` by itself
+/// (`autolink`, `autolink_code`). Asked once, when the text is loaded.
+///
+/// The component looks for them in the frame that first draws the text. It reads an address
+/// again for each bracket or semicolon it leaves out at its end, and the rest of the word again
+/// for each address in it, so a word made of thousands of those stops the window for seconds.
+/// Nothing written to be read has hundreds of them in one word.
+pub fn may_look_for_addresses(markdown: &str) -> bool {
+    markdown.split_whitespace().all(|word| {
+        // The shortest word that could hold too many is longer than nearly every word.
+        if word.len() <= MAX_ADDRESS_MARKS {
+            return true;
+        }
+        let marks = word
+            .bytes()
+            .filter(|b| matches!(b, b')' | b']' | b'}' | b';' | b'<' | b'\\'))
+            .count();
+        let addresses = word.matches("://").count() + word.matches("www.").count();
+        marks + addresses <= MAX_ADDRESS_MARKS
+    })
+}
+
 /// A Markdown text cut at its alerts, ready to draw.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Document {
     /// The pieces in reading order. Empty for a text that is one piece as it is written,
     /// which is drawn from the text and needs no copy of itself here.
     segments: Vec<MdSegment>,
+    /// [`may_look_for_addresses`] of the text. Not in a text that was not read yet.
+    look_for_addresses: bool,
 }
 
 impl Document {
@@ -46,7 +73,13 @@ impl Document {
         );
         Self {
             segments: if as_written { Vec::new() } else { segments },
+            look_for_addresses: may_look_for_addresses(source),
         }
+    }
+
+    /// Whether the component that draws this may look for web addresses in it.
+    pub const fn look_for_addresses(&self) -> bool {
+        self.look_for_addresses
     }
 
     /// The kinds of the alerts drawn as callouts, in reading order.

@@ -141,6 +141,7 @@ fn render_prepared(
                 style: &style,
                 body: font,
             };
+            let look_for_addresses = document.look_for_addresses();
             let document =
                 markdown_ui::render(markdown, document, &look, theme, kit, |_, markdown| {
                     Markdown::new(markdown)
@@ -157,7 +158,7 @@ fn render_prepared(
                         // be written as a link, so the component finds those. What is shown is
                         // where the link goes.
                         .autolink(false)
-                        .autolink_code(true)
+                        .autolink_code(look_for_addresses)
                         // The card is narrow: a long address or path breaks rather than
                         // widening it.
                         .wrap_anywhere(true)

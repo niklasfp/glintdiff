@@ -177,6 +177,8 @@ struct MermaidPreview {
 struct HtmlPreviewState {
     source_len: usize,
     markdown: String,
+    /// [`markdown_ui::may_look_for_addresses`] of `markdown`.
+    look_for_addresses: bool,
     truncated_notice: Option<String>,
     is_empty: bool,
 }
@@ -1101,6 +1103,7 @@ impl AppState {
         self.preview.html = Some(HtmlPreviewState {
             source_len,
             is_empty: parsed.is_empty(),
+            look_for_addresses: markdown_ui::may_look_for_addresses(&parsed.markdown),
             markdown: parsed.markdown,
             truncated_notice: parsed.truncated_notice,
         });
@@ -1255,7 +1258,7 @@ impl AppState {
         if let Some(repo_path) = self.repo_link_target(url) {
             self.open_repo_file(&repo_path, true);
         } else if glintdiff_core::references::is_http_url(url) {
-            let _ = tx.open_url(url);
+            self.open_link(url, tx);
         } else {
             self.status_message = Some(format!("Not opening {url}: not a file of this repository"));
         }
@@ -1526,6 +1529,7 @@ fn render_html(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme) -> 
 
     let content = match loaded {
         Some(html) if !html.is_empty => Markdown::new(html.markdown.as_str())
+            .autolink(html.look_for_addresses)
             .windowed(true)
             .tasks_read_only()
             .selectable(true)
@@ -1857,6 +1861,7 @@ fn render_markdown(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme)
     // A text that has not been read yet is drawn whole, its alerts as the quotes they are
     // written as.
     let uncut = markdown_ui::Document::default();
+    let look_for_addresses = loaded.is_some_and(|m| m.document.look_for_addresses());
     let look = markdown_ui::Look {
         style: &style,
         body: body_font(theme, kit),
@@ -1877,8 +1882,9 @@ fn render_markdown(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme)
                 .selectable(true)
                 // A long table builds only the rows in view.
                 .windowed(true)
-                // A web address in inline code is a link, as one written out in the text is.
-                .autolink_code(true)
+                // A web address in the text is a link, also in inline code.
+                .autolink(look_for_addresses)
+                .autolink_code(look_for_addresses)
                 .images(move |src| images.get(src).cloned())
                 .image_frame(move |image, frame| match image_links.get(frame.src) {
                     Some(url) => linked_image(image, url.clone()),
