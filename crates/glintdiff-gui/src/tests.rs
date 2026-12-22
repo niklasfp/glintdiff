@@ -32864,8 +32864,7 @@ fn html_and_htm_preview_inert_with_no_images_scripts_or_overflows() {
     let md = rt.state.preview.html_markdown().expect("HTML lowered");
     assert!(md.contains("Platform Status"), "{md}");
     assert!(
-        md.contains("[image: Architecture overview]")
-            || md.contains("\\[image\\: Architecture overview\\]"),
+        md.contains("&lsqb;image\\: Architecture overview&rsqb;"),
         "{md}"
     );
     assert!(md.contains("Safe Docs"), "{md}");

@@ -746,15 +746,46 @@ impl std::fmt::Debug for DecodedImage {
 
 /// The bytes of an available picture as a decoder outside this crate is to get them. A JPEG XL
 /// container is reduced to its codestream: its other boxes are not needed for the picture, and a
-/// decoder would unpack compressed ones without a limit. Any other picture stays as it is.
-pub fn decoder_input(info: &BlobPreview, bytes: Vec<u8>) -> Vec<u8> {
-    if !matches!(info.kind, PreviewKind::Image(ImageFormat::Jxl)) {
-        return bytes;
+/// decoder would unpack compressed ones without a limit. A PNG ends with its end marker: browsers
+/// and this crate's own decoder ignore what follows, a strict decoder refuses the file for it. Any
+/// other picture stays as it is.
+pub fn decoder_input(info: &BlobPreview, mut bytes: Vec<u8>) -> Vec<u8> {
+    match info.kind {
+        PreviewKind::Image(ImageFormat::Jxl) => match preview_codecs::jxl_codestream(&bytes) {
+            Ok(codestream) if codestream.len() < bytes.len() => codestream.into_owned(),
+            Ok(_) => bytes,
+            Err(_) => Vec::new(),
+        },
+        PreviewKind::Image(ImageFormat::Png) => {
+            if let Some(end) = png_end(&bytes) {
+                bytes.truncate(end);
+            }
+            bytes
+        }
+        _ => bytes,
     }
-    match preview_codecs::jxl_codestream(&bytes) {
-        Ok(codestream) if codestream.len() < bytes.len() => codestream.into_owned(),
-        Ok(_) => bytes,
-        Err(_) => Vec::new(),
+}
+
+/// Where the end marker of a PNG ends, or `None` when the chunks do not lead to one. Reads the
+/// length and the name of each chunk and nothing else.
+fn png_end(bytes: &[u8]) -> Option<usize> {
+    const SIGNATURE_LEN: usize = 8;
+    /// The length and the name before a chunk's data, and the checksum after it.
+    const CHUNK_FRAME_LEN: usize = 4 + 4 + 4;
+    let mut at = SIGNATURE_LEN;
+    loop {
+        let header = bytes.get(at..at.checked_add(8)?)?;
+        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        let end = at
+            .checked_add(usize::try_from(len).ok()?)?
+            .checked_add(CHUNK_FRAME_LEN)?;
+        if end > bytes.len() {
+            return None;
+        }
+        if &header[4..] == b"IEND" {
+            return Some(end);
+        }
+        at = end;
     }
 }
 
@@ -1121,6 +1152,39 @@ mod tests {
         let fast = encode_png_fast(small.width, small.height, &small.rgba).unwrap();
         let decoded_fast = decode_image("a.png", &fast, 100, 100).unwrap();
         assert_eq!(decoded_fast.rgba, small.rgba);
+    }
+
+    #[test]
+    fn a_png_reaches_the_decoder_without_the_bytes_after_its_end() {
+        let bare = png(4, 2, [1, 2, 3, 255]);
+        let input = |bytes: &[u8]| {
+            let info = inspect_blob("a.png", Some(bytes), bytes.len() as u64, false).unwrap();
+            assert!(info.is_available(), "{:?}", info.unavailable);
+            decoder_input(&info, bytes.to_vec())
+        };
+        assert_eq!(input(&bare), bare, "a file that ends where it should");
+        for tail in [&[0u8; 16][..], b"\n", b"IEND", &bare] {
+            assert_eq!(input(&[&bare, tail].concat()), bare);
+        }
+        // Without a readable end there is nothing to cut: the decoder says what is wrong.
+        let cut = &bare[..bare.len() - 5];
+        assert_eq!(input(cut), cut);
+        let mut endless = bare.clone();
+        endless[33..37].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(input(&endless), endless);
+        // The name of the end marker inside another chunk is not the end.
+        let text = b"Comment\0IEND";
+        let mut chunk = (text.len() as u32).to_be_bytes().to_vec();
+        chunk.extend_from_slice(b"tEXt");
+        chunk.extend_from_slice(text);
+        chunk.extend_from_slice(&[0; 4]);
+        let commented = [&bare[..33], &chunk, &bare[33..]].concat();
+        assert_eq!(input(&[&commented[..], b"tail"].concat()), commented);
+
+        // Only a PNG has this end.
+        let jpeg = [&encode(4, 2, image::ImageFormat::Jpeg)[..], b"tail"].concat();
+        let info = inspect_blob("a.jpg", Some(&jpeg), jpeg.len() as u64, false).unwrap();
+        assert_eq!(decoder_input(&info, jpeg.clone()), jpeg);
     }
 
     #[test]

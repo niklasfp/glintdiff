@@ -30,7 +30,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
 
 use crate::markdown::{MarkdownDoc, MdSegment, alert_segments_with, parse_markdown_with};
 use crate::preview::format_byte_size;
@@ -263,6 +263,8 @@ fn settle(source: &str, links: &LinkResolver) -> Option<String> {
 struct OpenLink {
     range: Range<usize>,
     keep: bool,
+    /// Its text is a label ([`text_is_label`]).
+    label: bool,
     /// Where its text starts and ends in the source, once any of it was seen.
     inner: Option<Range<usize>>,
 }
@@ -323,9 +325,12 @@ impl Rewriter<'_> {
             self.end_run();
         }
         if !matches!(event, Event::End(_)) {
+            // The backslash of an escape is part of what the text is written as.
+            let escaped = matches!(event, Event::Text(_)) && is_escaped(self.source, range.start);
+            let start = range.start - usize::from(escaped);
             for link in &mut self.open_links {
                 let inner = link.inner.get_or_insert(range.clone());
-                inner.start = inner.start.min(range.start);
+                inner.start = inner.start.min(start);
                 inner.end = inner.end.max(range.end);
             }
         }
@@ -385,9 +390,14 @@ impl Rewriter<'_> {
             Tag::HtmlBlock => self.in_comment = false,
             Tag::Heading { .. } | Tag::TableCell => self.one_line += 1,
             // A link the author wrote stays as written when it is a web address.
-            Tag::Link { dest_url, .. } => self.open_links.push(OpenLink {
+            Tag::Link {
+                link_type,
+                dest_url,
+                ..
+            } => self.open_links.push(OpenLink {
                 range,
                 keep: is_http_url(&dest_url),
+                label: text_is_label(link_type),
                 inner: None,
             }),
             Tag::Image { dest_url, .. } => self.open_images.push(OpenImage {
@@ -445,6 +455,12 @@ impl Rewriter<'_> {
             image.alt.push_str(text);
             self.end_run();
             return;
+        }
+        if !self.in_code_block
+            && !self.open_links.iter().any(|link| link.label)
+            && let Some(edit) = escaped_bracket_edit(self.source, &range)
+        {
+            self.edits.push(edit);
         }
         // Text that is not the source as written (an entity, an escape) is left alone.
         let searchable =
@@ -649,11 +665,14 @@ pub(crate) fn image_placeholder(alt: &str, src: &str, in_link: bool) -> String {
 }
 
 /// `text` as Markdown that shows exactly `text`: every character Markdown could read as
-/// markup is escaped, and control characters are dropped.
+/// markup is escaped, and control characters are dropped. Brackets and parentheses are written
+/// as character references ([`bracket_reference`]).
 pub(crate) fn escape_markdown(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 8);
     for ch in text.chars() {
-        if ch.is_ascii_punctuation() {
+        if let Some(reference) = bracket_reference(ch) {
+            out.push_str(reference);
+        } else if ch.is_ascii_punctuation() {
             out.push('\\');
             out.push(ch);
         } else if ch.is_whitespace() {
@@ -663,6 +682,42 @@ pub(crate) fn escape_markdown(text: &str) -> String {
         }
     }
     out
+}
+
+/// A square bracket or a parenthesis as the character reference that is only ever that
+/// character. A backslash is not enough: `\[x\]` and `\(x\)` are formulas to the desktop app's
+/// Markdown component, which shows them backslashes and all.
+fn bracket_reference(ch: char) -> Option<&'static str> {
+    match ch {
+        '[' => Some("&lsqb;"),
+        ']' => Some("&rsqb;"),
+        '(' => Some("&lpar;"),
+        ')' => Some("&rpar;"),
+        _ => None,
+    }
+}
+
+/// Whether the character at `at` is one a backslash right before it escapes.
+fn is_escaped(source: &str, at: usize) -> bool {
+    let backslashes = source.as_bytes()[..at].iter().rev();
+    backslashes.take_while(|b| **b == b'\\').count() % 2 == 1
+}
+
+/// The edit that writes a bracket the author escaped as [`bracket_reference`] does, when the
+/// text event at `text` starts with one. The parser starts a new event after every backslash
+/// that escapes, so each such bracket is the first character of one.
+pub(crate) fn escaped_bracket_edit(
+    source: &str,
+    text: &Range<usize>,
+) -> Option<(Range<usize>, String)> {
+    let reference = bracket_reference(source.get(text.clone())?.chars().next()?)?;
+    is_escaped(source, text.start).then(|| (text.start - 1..text.start + 1, reference.to_string()))
+}
+
+/// Whether the text of a link is also the label that finds its definition: `[label]` or
+/// `[label][]`. Such text is matched as it is written, so writing it another way loses the link.
+pub(crate) fn text_is_label(link_type: LinkType) -> bool {
+    matches!(link_type, LinkType::Shortcut | LinkType::Collapsed)
 }
 
 /// An HTML tag at the start of a piece of text.
@@ -833,7 +888,7 @@ mod tests {
         );
         assert!(!markdown.contains("<b>"), "{markdown}");
         assert!(
-            markdown.contains(r"[\[image\: x\]](<https://e.com/x.png>)"),
+            markdown.contains(r"[&lsqb;image\: x&rsqb;](<https://e.com/x.png>)"),
             "{markdown}"
         );
         assert!(markdown.contains("https://github.com/acme/widgets/issues/12"));
@@ -1244,6 +1299,79 @@ mod tests {
             )]
         );
         assert!(spans.iter().all(|s| !s.bold && !s.code));
+    }
+
+    /// Whether `markdown` holds a bracket or a parenthesis behind the backslash that escapes it.
+    fn has_escaped_bracket(markdown: &str) -> bool {
+        let mut escaped = false;
+        markdown.chars().any(|c| {
+            let found = escaped && matches!(c, '[' | ']' | '(' | ')');
+            escaped = !escaped && c == '\\';
+            found
+        })
+    }
+
+    #[test]
+    fn escaped_text_reads_back_as_written_and_escapes_no_bracket() {
+        let ascii: String = (' '..='~').collect();
+        for written in [
+            ascii.as_str(),
+            "[image: a (b) [c]]",
+            "\\[x\\] \\(y\\)",
+            "](https://evil.example)",
+            "&lsqb; &amp; #12",
+        ] {
+            let escaped = escape_markdown(written);
+            assert!(!has_escaped_bracket(&escaped), "{escaped}");
+            let (doc, spans) = {
+                let doc = parse_prepared(&escaped);
+                let mut spans = Vec::new();
+                spans_of(&doc.blocks, &mut spans);
+                (doc, spans)
+            };
+            assert_eq!(text(&spans).trim(), written.trim(), "{escaped}");
+            assert!(links(&spans).is_empty(), "{escaped}");
+            assert!(!has_html(&doc.blocks), "{escaped}");
+        }
+    }
+
+    #[test]
+    fn brackets_the_author_escaped_are_shown_without_their_backslash() {
+        for (body, shown) in [
+            ("\\[security\\] bump x (\\#12)\n", "[security] bump x (#12)"),
+            ("Call \\(a, b\\) now\n", "Call (a, b) now"),
+            ("\\[E = mc^2\\]\n", "[E = mc^2]"),
+            ("# \\[x\\]\n", "[x]"),
+            ("**\\[x\\]**\n", "[x]"),
+            ("two \\\\\\[x\\]\n", "two \\[x]"),
+        ] {
+            let prepared = markdown(body);
+            assert!(!has_escaped_bracket(&prepared), "{prepared}");
+            let (_, spans) = parsed(body);
+            assert_eq!(text(&spans).trim(), shown, "{prepared}");
+        }
+        // A backslash that is itself escaped escapes nothing, and code is not text.
+        for kept in ["a \\\\[x] b\n", "`\\[x\\]`\n", "```\n\\[x\\]\n```\n"] {
+            assert_eq!(markdown(kept), kept);
+        }
+    }
+
+    #[test]
+    fn an_escaped_bracket_in_a_link_keeps_the_link() {
+        let (_, spans) = parsed(
+            "[\\[docs\\] (v1)](https://a.example/x) and [\\[local\\] \\*x\\*](../y)\n\n\
+             [a\\]b] [c\\]d][]\n\n[a\\]b]: https://a.example/1\n[c\\]d]: https://a.example/2\n",
+        );
+        assert_eq!(
+            links(&spans),
+            [
+                ("[docs] (v1)", "https://a.example/x"),
+                ("a]b", "https://a.example/1"),
+                ("c]d", "https://a.example/2"),
+            ]
+            .map(|(text, url)| (text.to_string(), url.to_string()))
+        );
+        assert!(text(&spans).contains("and [local] *x*"), "{spans:?}");
     }
 
     #[test]

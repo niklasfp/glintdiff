@@ -20,6 +20,8 @@
 //!   [`PreparedPreview::inline_images`] says which image each name is. The component draws it on
 //!   the text's line, as tall as that line and no taller, and without a press of its own: a
 //!   linked badge keeps its link in the text, but pressing the picture does not follow it.
+//! - A bracket or a parenthesis the author escaped (`\[x\]`, `\(x\)`) is written as a character
+//!   reference: with the backslashes, the component takes it for a formula and shows them.
 //!
 //! What the result may hold is checked when it is made: no HTML, no image that is not one of
 //! the file's own images of the repository, no link to anywhere the file does not link to or
@@ -33,7 +35,7 @@ use std::ops::Range;
 
 use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 
-use crate::description::{escape_markdown, image_placeholder};
+use crate::description::{escape_markdown, escaped_bracket_edit, image_placeholder, text_is_label};
 use crate::markdown::{file_options, has_scheme};
 
 /// A previewed Markdown file's text, ready for the desktop app's Markdown component.
@@ -127,6 +129,9 @@ pub fn prepare(body: &str, is_repo_image: impl Fn(&str) -> bool) -> PreparedPrev
     }
 
     let mut links = 0usize;
+    // Inside a link whose text is the label of its definition: that stays as written.
+    let mut label = false;
+    let mut code_block = false;
     // Where the component will not lift an image into a block of its own.
     let mut heading = 0usize;
     let mut cell = 0usize;
@@ -191,8 +196,19 @@ pub fn prepare(body: &str, is_repo_image: impl Fn(&str) -> bool) -> PreparedPrev
                     lone: lone_images.contains(&range.start),
                 });
             }
-            Event::Start(Tag::Link { .. }) => links += 1,
-            Event::End(TagEnd::Link) => links = links.saturating_sub(1),
+            Event::Start(Tag::Link { link_type, .. }) => {
+                links += 1;
+                label = text_is_label(*link_type);
+            }
+            Event::End(TagEnd::Link) => {
+                links = links.saturating_sub(1);
+                label = false;
+            }
+            Event::Start(Tag::CodeBlock(_)) => code_block = true,
+            Event::End(TagEnd::CodeBlock) => code_block = false,
+            Event::Text(_) if !code_block && !label => {
+                edits.extend(escaped_bracket_edit(body, range));
+            }
             Event::Start(Tag::Heading { .. }) => heading += 1,
             Event::End(TagEnd::Heading(_)) => heading = heading.saturating_sub(1),
             Event::Start(Tag::TableCell) => cell += 1,
@@ -727,6 +743,45 @@ mod tests {
             out.inline_images,
             HashMap::from([("glintdiffimg0".into(), "assets/b.png".into())])
         );
+    }
+
+    #[test]
+    fn brackets_are_never_written_behind_a_backslash() {
+        for (body, shown) in [
+            (
+                "![a (b) [c]](https://img.example/a.png)\n",
+                "[image: a (b) [c]]\n",
+            ),
+            ("<a href=\"x(1)[2]\">\n", "<a href=\"x(1)[2]\">\n"),
+            (
+                "Inline <b title=\"[x](y)\"> here\n",
+                "Inline <b title=\"[x](y)\"> here\n",
+            ),
+            ("- \\[ \\] not a task\n", "[ ] not a task"),
+            ("\\[E = mc^2\\]\n", "[E = mc^2]\n"),
+            ("Call \\(a\\) and **\\[b\\]**\n", "Call (a) and [b]\n"),
+        ] {
+            let out = markdown(body);
+            for escaped in ["\\[", "\\]", "\\(", "\\)"] {
+                assert!(!out.contains(escaped), "{out}");
+            }
+            assert_eq!(shown_text(&out), shown, "{out}");
+            assert_eq!(markdown(&out), out, "preparing it again changes nothing");
+        }
+        // An escaped backslash escapes no bracket, and neither code nor an address is text.
+        for body in [
+            "a \\\\[x] b\n",
+            "`\\[x\\]` and [y](docs/a\\(1\\).md)\n",
+            "```\n\\[x\\]\n```\n",
+            "    \\[x\\]\n",
+        ] {
+            assert_eq!(markdown(body), body);
+        }
+        // The label of a reference is what finds its definition.
+        let body = "[a\\]b] and [\\[c\\]][a\\]b]\n\n[a\\]b]: docs/a.md\n";
+        let out = markdown(body);
+        assert_eq!(reading(&out), ["link docs/a.md", "link docs/a.md"], "{out}");
+        assert_eq!(shown_text(&out), "a]b and [c]\n", "{out}");
     }
 
     #[test]
