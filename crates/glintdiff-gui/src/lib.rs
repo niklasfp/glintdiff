@@ -3948,7 +3948,7 @@ impl AppState {
         }
         file.push((
             "Review Queue".to_string(),
-            Some(queue_page_ui::QUEUE_PAGE_KEY_LABEL.to_string()),
+            Some("Q on Home".to_string()),
             PaletteAction::ShowReviewQueue,
         ));
         if self.review_queue_enabled() {

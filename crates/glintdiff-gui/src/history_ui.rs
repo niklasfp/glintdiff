@@ -1269,6 +1269,7 @@ fn inspector_row_el(s: &AppState, index: usize, cursor: usize, theme: &GuiTheme,
         // The padding is the row's, so that the text wraps at the room it has left.
         InspectorRow::Strong(value) => row().w_full().px(6.0).child(
             crate::links_ui::linked_text(s, value, theme)
+                .wrap()
                 .grow(1.0)
                 .min_w(0.0)
                 .font(theme.ui_semibold(kit))
@@ -1277,6 +1278,7 @@ fn inspector_row_el(s: &AppState, index: usize, cursor: usize, theme: &GuiTheme,
         InspectorRow::Text(value) | InspectorRow::Meta(value) => {
             row().w_full().px(6.0).py(2.0).child(
                 crate::links_ui::linked_text(s, value, theme)
+                    .wrap()
                     .grow(1.0)
                     .min_w(0.0)
                     .font(theme.small(kit))
@@ -1284,6 +1286,7 @@ fn inspector_row_el(s: &AppState, index: usize, cursor: usize, theme: &GuiTheme,
             )
         }
         InspectorRow::Note(value) => text(value.clone())
+            .wrap()
             .w_full()
             .px(6.0)
             .py(2.0)

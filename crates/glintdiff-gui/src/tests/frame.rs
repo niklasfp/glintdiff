@@ -253,6 +253,33 @@ fn a_narrow_window_folds_the_file_list_and_b_brings_it_back() {
 }
 
 #[test]
+fn a_narrow_window_wraps_the_message_of_a_commit() {
+    let (_fx, mut state) = commits_inspector_state();
+    let mut detail = state.history.inspector.take().expect("a commit").detail;
+    detail.message = format!(
+        "feat: cross\n\nshort\n{}",
+        "a long line of words ".repeat(8)
+    );
+    state.history.inspector = Some(crate::history_ui::CommitInspector::new(detail));
+    let mut rt = Runtime::new(state, view, (760.0, 700.0), Env::new(true, 2.0));
+    rt.on_key = Some(handle_key);
+    rt.frame(0.0);
+    settle(&mut rt);
+    let rows = &rt.state.history.inspector.as_ref().expect("a commit").rows;
+    let height = |starts: &str| {
+        let index = rows
+            .iter()
+            .position(|row| {
+                matches!(row, crate::history_ui::InspectorRow::Text(text) if text.starts_with(starts))
+            })
+            .expect("a line of the message");
+        element_rect(&rt, &format!("commit-line-{index}"))[3]
+    };
+    let (short, long) = (height("short"), height("a long line"));
+    assert!(long > short * 1.8, "{long} beside {short}");
+}
+
+#[test]
 fn the_tabs_and_the_strip_have_names_roles_and_a_press_from_the_keyboard() {
     let fx = crossing_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
