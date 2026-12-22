@@ -208,7 +208,7 @@ fn report_on_github(st: &mut AppState, tx: &mut Tx) {
     }
 }
 
-/// The notice under the title bar, on the start page and over a review alike.
+/// The notice under the title bar, on Home and over a review alike.
 pub fn render_crash_notice(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
     let message = s.crash.notice.as_ref()?.sentence();
     Some(

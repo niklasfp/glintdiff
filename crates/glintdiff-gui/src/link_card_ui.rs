@@ -67,7 +67,7 @@ impl AppState {
                     &target,
                     &self.external,
                     Some(&self.queue.queue),
-                    Some(&self.queue.page.details),
+                    Some(&self.home.pane.details),
                 );
                 self.link_card.previews.hover(Some(target), local, now);
                 self.link_card.rect = rect;

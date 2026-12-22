@@ -109,12 +109,8 @@ pub enum SettingId {
     /// The Review Queue's views, as one list: added, removed, changed or moved, it is one
     /// change. Empty is the default: the built-in views.
     ReviewQueueViews,
-    /// Whether Home shows its Suggested reviews (`[review_queue] home_suggestions`).
-    ReviewQueueHomeSuggestions,
-    /// The view Home's Suggested reviews come from (`[review_queue] home_view`).
+    /// The view the desktop app's Home opens on (`[review_queue] home_view`).
     ReviewQueueHomeView,
-    /// The filter over them (`[review_queue] home_filter`).
-    ReviewQueueHomeFilter,
     /// A row of a provider connection form. Only rows the form currently shows have a state.
     Provider(ProviderKind, SetupField),
     /// A row of the assistant setup form. Only rows the chosen backend shows have a state.
@@ -123,7 +119,7 @@ pub enum SettingId {
 
 /// Settings that are a single config value, in display order. Provider rows are not listed
 /// here because which of them exist depends on the chosen connection method.
-const PLAIN_SETTINGS: [SettingId; 31] = [
+const PLAIN_SETTINGS: [SettingId; 29] = [
     SettingId::UpdatesCheck,
     SettingId::UpdatesChannel,
     SettingId::RememberRecent,
@@ -152,9 +148,7 @@ const PLAIN_SETTINGS: [SettingId; 31] = [
     SettingId::ReviewQueueEnabled,
     SettingId::ReviewQueueRefresh,
     SettingId::ReviewQueueViews,
-    SettingId::ReviewQueueHomeSuggestions,
     SettingId::ReviewQueueHomeView,
-    SettingId::ReviewQueueHomeFilter,
 ];
 
 impl SettingId {
@@ -185,9 +179,7 @@ impl SettingId {
             Self::ReviewQueueEnabled
             | Self::ReviewQueueRefresh
             | Self::ReviewQueueViews
-            | Self::ReviewQueueHomeSuggestions
-            | Self::ReviewQueueHomeView
-            | Self::ReviewQueueHomeFilter => Section::QueueViews,
+            | Self::ReviewQueueHomeView => Section::QueueViews,
             Self::Provider(..) => Section::Providers,
             Self::Assistant(..) => Section::Assistant,
         }
@@ -273,9 +265,7 @@ impl fmt::Display for SettingId {
             Self::EditorCommand => "editor.command",
             Self::CommentLabels => "comments.labels",
             Self::ReviewQueueViews => "review_queue.views",
-            Self::ReviewQueueHomeSuggestions => "review_queue.home_suggestions",
             Self::ReviewQueueHomeView => "review_queue.home_view",
-            Self::ReviewQueueHomeFilter => "review_queue.home_filter",
             Self::Provider(kind, field) => {
                 return write!(f, "{}.{}", kind.key(), field.key().replace('-', "_"));
             }
@@ -827,9 +817,7 @@ impl ChangeTracker {
                 self.reset_to_default(draft, providers, SettingId::ReviewQueueEnabled);
                 self.reset_to_default(draft, providers, SettingId::ReviewQueueRefresh);
                 draft.review_queue.views = self.default.review_queue.views.clone();
-                self.reset_to_default(draft, providers, SettingId::ReviewQueueHomeSuggestions);
                 self.reset_to_default(draft, providers, SettingId::ReviewQueueHomeView);
-                self.reset_to_default(draft, providers, SettingId::ReviewQueueHomeFilter);
             }
             Section::Providers => {
                 draft.github = self.default.github.clone();
@@ -852,7 +840,12 @@ impl ChangeTracker {
             .then(|| std::mem::take(&mut draft.ui.animations));
         let renderer = (!self.scope.includes(SettingId::Renderer))
             .then(|| std::mem::take(&mut draft.ui.renderer));
+        // Keys of earlier versions no row shows: what the user wrote stays in the file.
+        let home_suggestions = draft.review_queue.home_suggestions.take();
+        let home_filter = draft.review_queue.home_filter.take();
         *draft = self.default.clone();
+        draft.review_queue.home_suggestions = home_suggestions;
+        draft.review_queue.home_filter = home_filter;
         if let Some(animations) = animations {
             draft.ui.animations = animations;
         }
@@ -947,14 +940,8 @@ fn same_setting(id: SettingId, a: &AppConfig, b: &AppConfig) -> bool {
         }
         SettingId::CommentLabels => a.comments.labels == b.comments.labels,
         SettingId::ReviewQueueViews => a.review_queue.views == b.review_queue.views,
-        SettingId::ReviewQueueHomeSuggestions => {
-            a.review_queue.home_suggestions == b.review_queue.home_suggestions
-        }
         SettingId::ReviewQueueHomeView => {
             a.review_queue.home_view.trim() == b.review_queue.home_view.trim()
-        }
-        SettingId::ReviewQueueHomeFilter => {
-            a.review_queue.home_filter.trim() == b.review_queue.home_filter.trim()
         }
         // Provider rows are compared through their forms.
         SettingId::Provider(..) => true,
@@ -1101,9 +1088,6 @@ fn copy_setting(
                 &draft.review_queue.views,
             );
         }
-        SettingId::ReviewQueueHomeSuggestions => {
-            draft.review_queue.home_suggestions = from.review_queue.home_suggestions;
-        }
         SettingId::ReviewQueueHomeView => {
             // A name the draft's views do not have would only leave a warning behind.
             let name = from.review_queue.home_view.trim();
@@ -1115,9 +1099,6 @@ fn copy_setting(
             } else {
                 String::new()
             };
-        }
-        SettingId::ReviewQueueHomeFilter => {
-            draft.review_queue.home_filter = from.review_queue.home_filter.clone();
         }
         SettingId::Provider(kind, field) => {
             let source = from_providers.get(kind);
@@ -1210,14 +1191,9 @@ fn value_label(id: SettingId, config: &AppConfig, providers: &ProviderSetups) ->
             1 => "1 view".to_string(),
             n => format!("{n} views"),
         },
-        SettingId::ReviewQueueHomeSuggestions => on_off(config.review_queue.home_suggestions),
         SettingId::ReviewQueueHomeView => match config.review_queue.home_view.trim() {
             "" => "the first view".to_string(),
             name => name.to_string(),
-        },
-        SettingId::ReviewQueueHomeFilter => match config.review_queue.home_filter.trim() {
-            "" => "none".to_string(),
-            filter => filter.to_string(),
         },
         SettingId::Provider(kind, field) => {
             let value = providers.get(kind).value(field).trim();
@@ -1430,14 +1406,8 @@ mod tests {
                 query: "author:@me".to_string(),
             }]
         });
-        assert_lifecycle(SettingId::ReviewQueueHomeSuggestions, |d, _| {
-            d.review_queue.home_suggestions = false
-        });
         assert_lifecycle(SettingId::ReviewQueueHomeView, |d, _| {
             d.review_queue.home_view = "Re-review".to_string()
-        });
-        assert_lifecycle(SettingId::ReviewQueueHomeFilter, |d, _| {
-            d.review_queue.home_filter = "repo:acme/app".to_string()
         });
         assert_lifecycle(SettingId::ReviewQueueRefresh, |d, _| {
             d.review_queue.refresh_after_minutes = 30
@@ -2218,10 +2188,17 @@ mod tests {
             name: "Mine".to_string(),
             query: "author:@me".to_string(),
         }];
+        saved.review_queue.home_filter = Some("repo:acme/app".into());
         let (tracker, mut draft, mut providers) = opened_on(&saved);
         draft.diff.context_lines = 9;
 
         tracker.reset_all(&mut draft, &mut providers);
+
+        // A key no row shows is not the dialog's to take out of the file.
+        assert_eq!(
+            draft.review_queue.home_filter,
+            saved.review_queue.home_filter
+        );
 
         // Both Settings dialogs show the switch, the interval and the views: the views go back
         // to the built-in ones.

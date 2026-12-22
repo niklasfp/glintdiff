@@ -293,11 +293,11 @@ impl AppState {
             worker.set_notify(waker.clone());
         }
         self.set_syntax_waker(waker.clone());
-        self.set_start_waker(waker.clone());
+        self.set_repositories_waker(waker.clone());
         self.set_queue_waker(waker.clone());
         self.set_crash_waker(waker.clone());
         // Kept for the worker of a repository that is opened later, and for the threads
-        // that look at the repositories of the start page.
+        // that look at the repositories of Home.
         self.repository.set_waker(waker);
     }
 
@@ -1647,6 +1647,7 @@ impl AppState {
                 }
                 let pending = self.background.reload.take();
                 if let Some(pending) = pending.as_ref().filter(|p| p.switches_review) {
+                    self.uncover_review();
                     // Everything of the review left behind is still there.
                     let for_pull_request = matches!(pending.then, AfterReload::PullRequest { .. });
                     self.leave_item(for_pull_request);
@@ -2268,6 +2269,7 @@ impl AppState {
     fn reload_failed(&mut self, pending: PendingReload, message: &str) {
         self.config.target = pending.previous;
         self.item_not_closed();
+        self.repository.covered_since = false;
         let status = format!("Reload failed: {message}");
         if matches!(pending.then, AfterReload::PullRequest { .. }) {
             self.open_pr.fetching = None;

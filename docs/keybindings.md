@@ -67,7 +67,7 @@ switcher. Where a key means something else there, that table counts.
 | `Enter` / `←` `→` / `d` (in Settings → Issue Tracker Patterns, `glintdiff`) | Edit the pattern under the cursor, or add one or import from GitHub on the two rows below the patterns / make it numeric or alphanumeric / remove it, after `Enter` on the question (`Edit`, the `Numeric` / `Alphanumeric` control and `Remove…` on a row in `glintdiff-gui`) |
 | `Enter` / `←` `→` / `b` / `J` `K` / `d` (in Settings → Comment Labels, `glintdiff`) | Rename the custom label under the cursor, or add one on the row below the labels / step its icon / switch whether it blocks / move it down or up / remove it; the built-in labels refuse all of these (`Edit`, the `Blocks` switch, `↑` `↓` and `Remove` on a row, and the form under the list in `glintdiff-gui`) |
 | `Enter` / `J` `K` / `d` (in Settings → Review Queue, `glintdiff`) | Edit the view under the cursor (its name, then its query), or add one or restore the built-in views on the two rows below the views / move it down or up / remove it (`Edit`, `↑` `↓` and `Remove` on a row, **Restore built-in views** and the form under the list in `glintdiff-gui`) |
-| `←` `→` `Enter` / `d` (on the queue's switch and Refresh after rows and the rows of Home's Suggested reviews in Settings → Review Queue, `glintdiff`) | Turn the queue on or off, step its refresh interval, turn Suggested reviews on or off and step the view they come from, `Enter` on the filter row types their filter / reset the row to its default instead of removing anything (the switches, the slider, the view picker and the filter field in `glintdiff-gui`) |
+| `←` `→` `Enter` / `d` (on the queue's switch, Refresh after and Home's Opens on the view in Settings → Review Queue, `glintdiff`) | Turn the queue on or off, step its refresh interval, step the view the desktop app's Home opens on / reset the row to its default instead of removing anything (the switch, the slider and the view picker in `glintdiff-gui`) |
 | `m` | Open diff mode switcher (including individual branch commits; in a pull request review it offers the pull request and the way back to the checked-out branch) |
 | `/` (`⌘K` / `Ctrl-K` in GUI) | Fuzzy jump across files, changed AST symbols, and commands. In Repo View the repository's files come before the changed ones, the view's commands ("Search Repository…", "Find in File…", "Find Textual References", "Filter Files…", "Switch to Review View") come first, and the file in the pane offers its whole AST outline. The desktop app's palette orders repository files and the same Repo View commands first there. Type to filter; `↓` / `↑`, `Tab` / `Shift+Tab` or `Ctrl+N` / `Ctrl+P` move the selection while the search field keeps the keyboard, `Enter` runs the selected row, `Esc` closes |
 | `g/` (`⇧⌘F` / `Ctrl+Shift+F` in the GUI, and "Search Repository…" in its command palette) | Search the whole repository: type what to look for, `Enter` searches the files of the active diff target, `Enter` again opens the match under the cursor in Repo View's Source view through the jump history. `Tab` / `Shift-Tab` (and `↑` / `↓`) move the selection, `Alt-r` switches literal / regular expression and `Alt-c` matching case (the desktop app also has a `.*` and an `Aa` chip), `Esc` stops the search and closes it. The list says how many matches there are, in how many files, and when a cap shaped it |
@@ -128,10 +128,9 @@ Every click does what a key does, and the keys work as before:
   click on a view's tab shows that view and a click on the filter line starts typing a filter. In
   the terminal app the wheel over the details scrolls them, and over the rows moves the cursor. While
   the queue is off, only a click on the footer's **Enter: turn the queue on** turns it on. On
-  the desktop app's Review Queue page a click on a row selects it and shows its details (in a
-  narrow window, **Details ›** shows them), and a double click (or **Open** in the details)
-  opens it; on Home a click on one of Suggested reviews opens it, and a click on
-  a figure of the summary opens the page on what it counts.
+  the desktop app's Home a click on a row selects it and shows its details (in a narrow window,
+  **Details ›** shows them), and a double click (or **Open** in the details) opens it; a click
+  on a worktree of Repositories opens it.
 - In a dialog with a list (diff modes, themes, the fuzzy jump, definitions, worktrees) a click
   selects an item and a click on the selected one chooses it, as `Enter` does. In Settings a
   click on a section opens it, a click on a row selects it and a click on the selected row is
@@ -176,7 +175,7 @@ On Linux and Windows `Ctrl` takes the place of `⌘`.
 | `⌘L` / `gw` | Open the switcher: what is open, the worktrees and branches of this repository, and pull requests. The name in the title bar and **+** in the strip open it too |
 | `#` | Open the switcher for a pull request number, `owner/repo#123` or a URL |
 | `⌘1` – `⌘9` | Go to an open item of the strip, by its place. It comes back at the tab, file, line and scroll position you left |
-| `Q` | Show Home, and go back to the review. On Home, `Q` opens the Review Queue page |
+| `Q` | Show Home, and go back to the review |
 | `*` | Actual size, while an image preview shows |
 
 **In the switcher** the field keeps the keyboard: what you type filters the list, `↓` / `↑`
@@ -261,30 +260,22 @@ title bar take the keyboard from assistive technology, and `Enter` or `Space` pr
   other panes. `⌘A` / `Ctrl+A` after a click in a text selects all of it: the code of the
   whole diff, a Markdown document, a description or a comment, never the whole window.
 - **On Home** (when no repository is open, or over an open review with `Q` or the strip's Home
-  button): `j` / `k`, `↓` / `↑`, `Tab` / `Shift-Tab`,
-  `Home` / `End` and `PageUp` / `PageDown` move between **Open Repository…**, **Open Pull
-  Request…**, **Review Queue** (while the queue is on), Suggested reviews and the recent
-  repositories; `Enter` / `Space` opens the focused row; `x`, `Delete`
-  or `Backspace` removes the focused recent repository from the list; `o` opens the folder
-  picker; `#` opens the switcher for a pull request; `/` or `⌘K` / `Ctrl+K` opens the command palette;
-  `T` cycles the theme; `Q` opens the Review Queue page; `⌘,` / `Ctrl+,` opens Settings. `Esc` returns to the review when the
-  page was toggled over one. While the Review Queue is on, `Enter` on **Review Queue** opens
-  its page and `Enter` on one of Suggested reviews opens its pull request; `r` refreshes the
-  queue, `z` asks how long to snooze the row under the cursor (`c` until it changes, `t` until
-  tomorrow, `Tab` / `←` / `→` and `Enter`, `Esc` cancels), `u` brings a snoozed row back, and
-  `N` opens the next row after the one last opened. The views and the filter line are the
-  Review Queue page's: Home has no `[` / `]` or `f`.
-- **On the Review Queue page** (`Q` on Home, or **Review Queue** in the command palette): `j` / `k`, `↓` / `↑`,
-  `Home` / `End` move the selection, and `PageDown` / `PageUp` and `Ctrl-d` / `Ctrl-u` move it
-  ten rows; its details show on the right; `Enter` / `Space` open the selected pull request the way a row
-  of Home opens, and `o` opens it in the browser. `[` / `]` and `Tab` / `Shift-Tab`
-  choose the view, `f` or `/` goes to the filter line, `r` refreshes, `z` / `u` snooze and
-  bring back, `N` opens the next row, `S` saves the filter as a view, `E` opens the views
-  in Settings and `T` cycles the theme. `⌘\` / `Ctrl+\` (or `⌘B` / `Ctrl+B`) hides or shows
-  the views on the left. In a narrow window, where the rows and the details take turns, a
-  click on a row selects it, `l` / `→` or **Details ›** shows its details and `h` / `←` the
-  rows again. `Esc`, `q` or `Q` goes back to what the page covered (from the details of a
-  narrow window, first to the rows). While the queue is off, `Enter` turns it on.
+  button): `[` / `]` and `Tab` / `Shift-Tab` go to the view before or after, and to
+  **Repositories** after the last one; `j` / `k`, `↓` / `↑`, `Home` / `End` move the selection,
+  and `PageDown` / `PageUp` and `Ctrl-d` / `Ctrl-u` move it ten rows. `#` opens the switcher for
+  a pull request, `N` the next row after the one last opened, `E` the views in Settings, `T`
+  cycles the theme, `⌘K` / `Ctrl+K` opens the command palette and `⌘,` / `Ctrl+,` Settings.
+  `⌘\` / `Ctrl+\` (or `⌘B` / `Ctrl+B`) hides or shows the views on the left. `Esc`, `q` and `Q`
+  go back to the review when there is one underneath.
+- **On a view of Home:** `Enter` / `Space` open the selected pull request and `o` opens it in the
+  browser; `f` or `/` goes to the filter line, where `Enter` gives the keyboard back to the rows;
+  `r` refreshes; `z` asks how long to snooze (`c` until it changes, `t` until tomorrow, `Tab` /
+  `←` / `→` and `Enter`, `Esc` cancels) and `u` brings back; `S` saves the filter as a view. In a
+  narrow window, where the rows and the details take turns, `l` / `→` or **Details ›** shows the
+  details and `h` / `←`, `Esc` or **‹ Rows** the rows again.
+- **On Repositories of Home:** `Enter` / `Space` open the selected worktree, `o` opens the folder
+  picker, `x`, `Delete` or `Backspace` removes the repository from the list, `r` looks at the
+  repositories again and `/` opens the command palette.
 - **In the switcher**, while the Review Queue is on, the rows of its first view are offered under
   the worktrees and branches and narrowed by what is typed.
 

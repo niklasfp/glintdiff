@@ -326,7 +326,7 @@ fn the_tabs_and_the_strip_have_names_roles_and_a_press_from_the_keyboard() {
     rt.update(|_, tx| tx.focus_when_shown("btn-start-page", true));
     frames(&mut rt);
     window_key(&mut rt, Key::Enter, plain());
-    assert!(rt.state.start_page_open);
+    assert!(rt.state.home.open);
 }
 
 /// Adds a commit whose message has 120 lines to the branch that is checked out.

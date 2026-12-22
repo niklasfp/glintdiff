@@ -178,11 +178,12 @@ fn icon_tile(
         )
 }
 
-/// The Home button, with how many pull requests wait in Home's view of the Review Queue.
+/// The Home button, with how many pull requests wait in the first view of the
+/// Review Queue.
 fn home_tile(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let on_home = s.shows_start_page() && !s.queue.page.open;
+    let on_home = s.shows_home();
     let count = if s.review_queue_enabled() {
-        s.queue.home_count.unwrap_or(0)
+        s.queue.counts.first().copied().flatten().unwrap_or(0)
     } else {
         0
     };
@@ -204,14 +205,7 @@ fn home_tile(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         on_home,
         theme,
     )
-    .on_press(|st: &mut AppState| {
-        // Over the Review Queue page, Home is what shows next, not what is toggled.
-        if st.queue.page.open {
-            st.show_home_from_queue_page();
-        } else {
-            st.toggle_start_page();
-        }
-    });
+    .on_press(|st: &mut AppState| st.toggle_home());
     if count == 0 {
         return tile;
     }
@@ -360,7 +354,7 @@ fn item_tile(
 
 /// What is open, one tile each. A window that is too low for all of them scrolls them.
 fn item_tiles(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    // Home and the Review Queue page cover the review: nothing of it is what shows.
+    // Home covers the review: nothing of it is what shows.
     let active = s.open_items.active().filter(|_| !s.covers_review());
     let mut tiles = col().w_full().gap(4.0).items_center();
     for (at, item) in s.open_items.items().iter().enumerate() {

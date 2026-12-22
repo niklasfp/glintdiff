@@ -44,6 +44,8 @@ pub enum SampleQueue {
     RateLimited,
     /// No login: the host refused before anything was listed.
     SignedOut,
+    /// The rows of an earlier refresh, and a refresh that did not reach the host.
+    Offline,
     /// [`Self::Rows`] with what only this machine knows: `acme/app #412` changed since its
     /// review was opened here, `acme/web #1203` is snoozed until tomorrow and
     /// `acme/infra #77` until it changes.
@@ -137,6 +139,21 @@ pub fn sample_queue(state: SampleQueue) -> ReviewQueue {
                     kind: ProviderErrorKind::RateLimited,
                     retry_at: Some(at + TimeDelta::minutes(30)),
                     message: "GitHub's request limit is used up until 10:30. Try again then."
+                        .to_string(),
+                },
+                at,
+            );
+        }
+        SampleQueue::Offline => {
+            fill(&mut queue, sample_items(), true, at - TimeDelta::days(1));
+            fail(
+                &mut queue,
+                ProviderError {
+                    provider: "github".to_string(),
+                    host: Some(SAMPLE_HOST.to_string()),
+                    kind: ProviderErrorKind::Unreachable,
+                    retry_at: None,
+                    message: "Could not reach github.com. Check the network connection."
                         .to_string(),
                 },
                 at,
@@ -554,6 +571,13 @@ mod tests {
         assert_eq!(
             signed_out.accounts(&view)[0].error.as_ref().map(|e| e.kind),
             Some(ProviderErrorKind::Unauthenticated)
+        );
+
+        let offline = sample_queue(SampleQueue::Offline);
+        assert_eq!(offline.count(&view, None), Some(4));
+        assert_eq!(
+            offline.accounts(&view)[0].error.as_ref().map(|e| e.kind),
+            Some(ProviderErrorKind::Unreachable)
         );
 
         let empty = sample_queue(SampleQueue::Empty);

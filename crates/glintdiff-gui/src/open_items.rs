@@ -374,6 +374,10 @@ impl AppState {
             Some(place) => place.views.clone(),
             None => self.views_for_new_item(),
         };
+        // A pull request opened from Home starts at what it is about.
+        if arriving.is_none() && self.shows_row_being_opened() {
+            self.frame.overview = true;
+        }
         self.nav_scope = nav_scope_of(self.view());
         self.main_view_mode = match self.view() {
             WorkspaceView::Review => MainViewMode::Diff,
@@ -444,8 +448,7 @@ impl AppState {
             return;
         };
         if self.open_items.active == Some(id) && !self.is_leaving_review() {
-            self.close_review_queue_page();
-            self.close_start_page();
+            self.close_home();
             return;
         }
         let again = ItemTarget {
@@ -478,6 +481,23 @@ impl AppState {
     /// Whether another review is on its way in place of the one on screen.
     fn is_leaving_review(&self) -> bool {
         self.is_opening_repository() || self.is_switching_review()
+    }
+
+    /// A worktree on Home: what is checked out in the working tree at `path`. Its item when it is
+    /// open already, else its repository as a new one.
+    pub(crate) fn open_worktree_from_home(&mut self, path: &Path) {
+        let on_screen = self
+            .open_items
+            .active
+            .and_then(|id| self.open_items.get(id));
+        if let Some(item) = self.open_items.of_worktree(path) {
+            self.switch_to_item(item);
+        } else if on_screen.is_some_and(|item| item.tree == path) && !self.is_leaving_review() {
+            // A pull request or a comparison read from this repository is on screen.
+            self.request_target_switch(DiffTarget::default());
+        } else {
+            self.open_recent(path);
+        }
     }
 
     /// `⌘1`–`⌘9`: the item at `place` of the strip, counted from one.

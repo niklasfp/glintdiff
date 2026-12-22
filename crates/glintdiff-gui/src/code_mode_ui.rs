@@ -457,7 +457,7 @@ fn waiting_status(s: &AppState, prompt: &PermissionPrompt) -> String {
 }
 
 /// After the view is built: the card it showed counts from the first frame that showed it, and
-/// one it did not show, or that a dialog or the start page covers or that is in a window off
+/// one it did not show, or that a dialog or Home covers or that is in a window off
 /// screen or without the keyboard (`uncovered` false), counts again from when it is seen.
 pub fn card_built(s: &AppState, uncovered: bool, now: std::time::Instant) {
     let mut arming = s.permission_arming.get();

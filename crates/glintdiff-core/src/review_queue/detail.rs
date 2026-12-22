@@ -1089,7 +1089,7 @@ fn reviewer_lines(row: &QueueRow, detail: Option<&PullRequestDetail>) -> Vec<Rev
 }
 
 /// The CI rollup of a row, as words.
-fn ci_text(ci: &Known<CiRollup>) -> String {
+pub fn ci_text(ci: &Known<CiRollup>) -> String {
     match ci {
         Known::Unknown => "checks not known yet".to_string(),
         Known::Known(CiRollup::Passing) => "checks passing".to_string(),

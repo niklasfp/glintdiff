@@ -17078,26 +17078,26 @@ query = "is:snoozed"
     }
 
     #[test]
-    fn settings_choose_where_homes_suggested_reviews_come_from() {
-        use glintdiff_core::review_queue::view_settings::{HOME_FILTER_READ, HOME_HEADING};
+    fn settings_choose_the_view_home_opens_on() {
+        use glintdiff_core::review_queue::view_settings::{HOME_HEADING, HOME_VIEW_TITLE};
 
-        let (dir, mut model) = model_with(AppConfig::default(), ReviewQueue::default());
+        // A file with the settings of earlier versions: no row shows them.
+        let mut config = AppConfig::default();
+        config.review_queue.home_suggestions = Some(false.into());
+        config.review_queue.home_filter = Some("ci:passing".into());
+        let (dir, mut model) = model_with(config, ReviewQueue::default());
         open_views_settings(&mut model);
         let screen = render_to_string(&mut model, 160, 48);
         assert!(screen.contains(HOME_HEADING), "{screen}");
+        assert!(screen.contains(HOME_VIEW_TITLE), "{screen}");
+        assert!(!screen.contains("Suggested reviews"), "{screen}");
+        assert!(!screen.contains("ci:passing"), "{screen}");
         assert!(screen.contains("First view (Needs review)"), "{screen}");
 
-        // The queue's switch and refresh, six built-in views, Add and Restore, then the
-        // switch, the view and the filter.
+        // The queue's switch and refresh, six built-in views, Add and Restore, then the view.
         for _ in 0..10 {
             let _ = update(&mut model, Msg::MoveDown);
         }
-        let _ = update(&mut model, Msg::MoveRight);
-        assert!(!settings_state(&model).draft.review_queue.home_suggestions);
-        let _ = update(&mut model, Msg::OverlayConfirm);
-        assert!(settings_state(&model).draft.review_queue.home_suggestions);
-
-        let _ = update(&mut model, Msg::MoveDown);
         let _ = update(&mut model, Msg::MoveRight);
         let _ = update(&mut model, Msg::MoveRight);
         assert_eq!(
@@ -17119,31 +17119,18 @@ query = "is:snoozed"
         assert_eq!(st.draft.review_queue.home_view, "");
         assert!(st.draft.review_queue.views.is_empty());
 
-        // The filter: a prompt, checked under the row, kept trimmed.
+        // It is the last row of the section.
+        let last = settings_state(&model).field_index;
         let _ = update(&mut model, Msg::MoveDown);
-        let _ = update(&mut model, Msg::OverlayConfirm);
-        assert!(settings_prompt(&model).0.starts_with(HOME_HEADING));
-        type_text(&mut model, "ci:");
-        let _ = update(&mut model, Msg::OverlayConfirm);
-        let screen = render_to_string(&mut model, 160, 48);
-        assert!(screen.contains("Left out, it cannot be read: "), "{screen}");
-        let _ = update(&mut model, Msg::OverlayConfirm);
-        let _ = retype_and_confirm(&mut model, " ci:passing ");
-        assert_eq!(
-            settings_state(&model).draft.review_queue.home_filter,
-            "ci:passing"
-        );
-        let screen = render_to_string(&mut model, 160, 48);
-        assert!(screen.contains(HOME_FILTER_READ), "{screen}");
+        assert_eq!(settings_state(&model).field_index, last);
 
-        // A view renamed in the list takes Suggested reviews along.
-        let _ = update(&mut model, Msg::MoveUp);
+        // A view renamed in the list takes it along.
         let _ = update(&mut model, Msg::MoveRight);
         assert_eq!(
             settings_state(&model).draft.review_queue.home_view,
             "Needs review"
         );
-        for _ in 0..9 {
+        for _ in 0..8 {
             let _ = update(&mut model, Msg::MoveUp);
         }
         assert_eq!(settings_state(&model).field_index, 2);
@@ -17169,7 +17156,7 @@ query = "is:snoozed"
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("home_view = \"Asked of me\""), "{text}");
         assert!(text.contains("home_filter = \"ci:passing\""), "{text}");
-        assert!(!text.contains("home_suggestions"), "{text}");
+        assert!(text.contains("home_suggestions = false"), "{text}");
     }
 
     #[test]

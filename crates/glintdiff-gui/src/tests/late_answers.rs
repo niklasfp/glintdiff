@@ -6,6 +6,7 @@ use super::frame::commit_with_long_message;
 use super::open_items::{Reading, active, long_pull_request, open_work_fixture, read_at, reading};
 use super::*;
 use crate::frame_ui::WindowTab;
+use crate::home_ui::HOME_KEY;
 use crate::preview::{DIFF_SCROLL_KEY, SOURCE_SCROLL_KEY};
 
 /// Lets the next answer in. Returns whether there was one.
@@ -289,10 +290,10 @@ fn home_opened_while_something_else_is_on_its_way_stays() {
     // The commit is another review than the pull request.
     rt.update(|s, _| s.commit_open_in_review());
     text_key(&mut rt, "Q");
-    assert!(rt.state.start_page_open);
+    assert!(rt.state.home.open);
     let keyboard = focused_key(&rt);
     deliver(&mut rt);
-    assert!(rt.state.start_page_open, "Home was asked for after it");
+    assert!(rt.state.home.open, "Home was asked for after it");
     assert_eq!(focused_key(&rt), keyboard);
     press(&mut rt, Key::Escape, plain());
     settle(&mut rt);
@@ -309,10 +310,10 @@ fn home_opened_while_another_repository_opens_stays() {
     let (_fx, mut rt, _, _) = two_items();
     item_key(&mut rt, "2");
     text_key(&mut rt, "Q");
-    assert!(rt.state.start_page_open);
+    assert!(rt.state.home.open);
     deliver(&mut rt);
     assert_eq!(active(&rt.state).title.name, "feat/linked");
-    assert!(rt.state.start_page_open, "Home was asked for after it");
+    assert!(rt.state.home.open, "Home was asked for after it");
     press(&mut rt, Key::Escape, plain());
     settle(&mut rt);
     keyboard_is_in_its_pane(&rt, "after Home");
@@ -322,8 +323,109 @@ fn home_opened_while_another_repository_opens_stays() {
     item_key(&mut rt, "1");
     deliver(&mut rt);
     assert_eq!(active(&rt.state).title.name, "feat/safe-discount");
-    assert!(!rt.state.start_page_open);
+    assert!(!rt.state.home.open);
     keyboard_is_in_its_pane(&rt, "from Home");
+}
+
+/// Lets the pull request of a row be found and fetched, and none of the answers after it: the
+/// other review is asked for and not resolved.
+fn until_fetched(rt: &mut Runtime<AppState>) {
+    let started = std::time::Instant::now();
+    while !rt.state.is_switching_review() {
+        assert!(
+            started.elapsed().as_secs() < 20,
+            "the pull request never came"
+        );
+        if rt.state.is_opening_repository() {
+            assert!(answer(rt));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        rt.frame(1.0 / 60.0);
+    }
+    settle(rt);
+}
+
+/// Lets the answers in that open a repository or switch the review, up to the first after which
+/// Home is gone.
+fn until_home_is_gone(rt: &mut Runtime<AppState>) {
+    while rt.state.home.open {
+        assert!(answer(rt), "Home never gave way");
+    }
+}
+
+#[test]
+fn a_row_opened_from_home_shows_its_overview_when_it_is_there_and_not_before() {
+    let fx = create_fixture();
+    let mut rt = super::home::home_with_a_fetched_row(&fx);
+    text_key(&mut rt, "Q");
+    settle(&mut rt);
+    text_key(&mut rt, "3");
+    settle(&mut rt);
+    text_key(&mut rt, "Q");
+    settle(&mut rt);
+    let review = |rt: &Runtime<AppState>| rt.state.workspace.as_ref().unwrap().target.clone();
+    let before = review(&rt);
+    rt.update(|s, _| s.hold_answers());
+    press(&mut rt, Key::Enter, plain());
+    until_fetched(&mut rt);
+    // Fetched, and its changes not resolved yet: Home and the review under it are as they were.
+    assert!(rt.state.home.open);
+    assert_eq!(review(&rt), before);
+    assert_eq!(rt.state.tab(), WindowTab::Code);
+    until_home_is_gone(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::Overview);
+    // A tab key before the rest of it is there is the reader's choice.
+    text_key(&mut rt, "2");
+    deliver(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::Changes);
+    keyboard_is_in_its_pane(&rt, "after the row was opened");
+}
+
+#[test]
+fn home_opened_again_while_a_row_of_it_opens_stays() {
+    let fx = create_fixture();
+    let mut rt = super::home::home_with_a_fetched_row(&fx);
+    rt.update(|s, _| s.hold_answers());
+    press(&mut rt, Key::Enter, plain());
+    until_fetched(&mut rt);
+    let before = rt.state.open_items.items().len();
+    // Back to the review, and to Home again: that was asked for after the row.
+    rt.update(|s, _| s.toggle_home());
+    settle(&mut rt);
+    assert!(!rt.state.home.open);
+    rt.update(|s, _| s.toggle_home());
+    assert!(rt.state.home.open);
+    let chosen = rt.state.home_anchor();
+    deliver(&mut rt);
+    assert!(rt.state.home.open, "Home was asked for after it");
+    assert_eq!(rt.state.home_anchor(), chosen);
+    assert_eq!(rt.state.open_items.items().len(), before + 1);
+    press(&mut rt, Key::Escape, plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::Overview);
+    keyboard_is_in_its_pane(&rt, "after Home");
+}
+
+#[test]
+fn a_worktree_opened_from_home_comes_back_where_it_was_left() {
+    use crate::home_ui::HomePlace;
+
+    let (fx, mut rt, places, open) = two_items();
+    let second = rt.state.open_items.items()[1].id;
+    text_key(&mut rt, "2");
+    deliver(&mut rt);
+    item_key(&mut rt, "2");
+    deliver(&mut rt);
+    // Home, and from there the first working tree again.
+    text_key(&mut rt, "Q");
+    rt.update(|s, _| s.show_home_place(HomePlace::Repositories));
+    let first = canonical(&fx.config.repo_path);
+    rt.update(move |s, _| s.open_worktree_from_home(&first));
+    assert_eq!(rt.state.open_items.active(), Some(second), "not there yet");
+    assert!(rt.state.home.open);
+    deliver(&mut rt);
+    assert!(!rt.state.home.open);
+    has_every_place(&mut rt, &places, &open, "from Repositories");
 }
 
 // ----- Random sequences ----------------------------------------------------------------------
@@ -477,7 +579,12 @@ fn three_items() -> (Fixture, Runtime<AppState>, Vec<Expected>) {
             kept,
         });
     }
-    rt.update(|s, _| s.hold_answers());
+    rt.update(|s, _| {
+        // Home has rows to walk. No host is asked: there is no provider.
+        use glintdiff_core::review_queue::sample::{SampleQueue, sample_queue};
+        s.fill_review_queue(sample_queue(SampleQueue::LocalFirst));
+        s.hold_answers();
+    });
     (fx, rt, expected)
 }
 
@@ -501,8 +608,14 @@ fn as_expected(rt: &mut Runtime<AppState>, items: &[Expected], home: bool, steps
     let mut now = None;
     rt.update(|s, _| now = Some(kept(s)));
     assert_eq!(now.as_ref(), Some(&item.kept), "item {id}, {}", last(steps));
-    assert_eq!(rt.state.start_page_open, home, "Home, {}", last(steps));
-    if !home && !rt.state.dialog_open() {
+    assert_eq!(rt.state.home.open, home, "Home, {}", last(steps));
+    if rt.state.dialog_open() {
+        return;
+    }
+    if home {
+        let focused = focused_key(rt);
+        assert_eq!(focused.as_deref(), Some(HOME_KEY), "{}", last(steps));
+    } else {
         keyboard_is_in_its_pane(rt, &format!("item {id}, {}", last(steps)));
     }
 }
@@ -526,6 +639,8 @@ fn play(seed: u64, count: usize) {
     let (_fx, mut rt, mut items) = three_items();
     let mut dice = Dice(seed);
     let mut steps: Vec<String> = Vec::new();
+    // Where Home is, and the row it chose: only its own keys change them.
+    let at_home = |s: &AppState| (s.home_place(), s.queue.view_index(), s.home_anchor());
     // The item that was asked for last, and whether Home shows.
     let (mut wanted, mut home) = (2, false);
     for _ in 0..count {
@@ -535,6 +650,8 @@ fn play(seed: u64, count: usize) {
             0..=6 => "answer".to_string(),
             7 => "all answers".to_string(),
             _ if dialog => "Esc".to_string(),
+            8..=10 if home => ["j", "k", "]", "["][dice.roll(4) as usize].to_string(),
+            11 | 12 if home => "⌘b".to_string(),
             8..=12 if !home => WindowTab::ALL[dice.roll(4) as usize].digit().to_string(),
             13..=15 => format!("⌘{}", dice.roll(3) + 1),
             16 => if home { "Esc" } else { "Q" }.to_string(),
@@ -547,7 +664,11 @@ fn play(seed: u64, count: usize) {
         };
         steps.push(step.clone());
         let id = active(&rt.state).id;
+        let home_before = at_home(&rt.state);
+        let walks_home = home && matches!(step.as_str(), "j" | "k" | "[" | "]");
         match step.as_str() {
+            "j" | "k" | "[" | "]" => text_key(&mut rt, &step),
+            "⌘b" => press(&mut rt, Key::Text("b".into()), command()),
             "answer" => {
                 answer(&mut rt);
             }
@@ -592,7 +713,7 @@ fn play(seed: u64, count: usize) {
                 if let Ok(number) = key.parse::<usize>() {
                     wanted = number - 1;
                     // What was asked for from Home takes its place once it is there.
-                    home = rt.state.start_page_open;
+                    home = rt.state.home.open;
                     if active(&rt.state).id == items[wanted].id
                         && !rt.state.is_opening_repository()
                         && !rt.state.is_switching_review()
@@ -604,9 +725,12 @@ fn play(seed: u64, count: usize) {
         }
         if step.contains("answer") && home {
             // Home gives way only to what was asked for from there.
-            home = rt.state.start_page_open;
+            home = rt.state.home.open;
             let left = active(&rt.state).id != id;
             assert!(home || left, "an answer closed Home, {}", last(&steps));
+        }
+        if !walks_home {
+            assert_eq!(at_home(&rt.state), home_before, "{}", last(&steps));
         }
         as_expected(&mut rt, &items, home, &steps);
     }
@@ -615,7 +739,7 @@ fn play(seed: u64, count: usize) {
     }
     deliver(&mut rt);
     assert_eq!(active(&rt.state).id, items[wanted].id, "{}", last(&steps));
-    let home = rt.state.start_page_open;
+    let home = rt.state.home.open;
     as_expected(&mut rt, &items, home, &steps);
 }
 

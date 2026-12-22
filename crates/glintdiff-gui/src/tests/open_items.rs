@@ -352,7 +352,7 @@ fn closing_an_item_takes_it_out_of_the_strip_and_shows_the_one_beside_it() {
     settle(&mut rt);
     assert!(rt.state.open_items.items().is_empty());
     assert!(rt.state.workspace.is_none());
-    assert!(rt.state.shows_start_page());
+    assert!(rt.state.shows_home());
     assert!(linked.join(PRICING).exists());
 }
 
@@ -375,11 +375,11 @@ fn closing_the_repository_keeps_the_other_items_and_home_goes_back_to_them() {
     // Under Home the item is still open: its tile is the way back.
     text_key(&mut rt, "Q");
     settle(&mut rt);
-    assert!(rt.state.shows_start_page());
+    assert!(rt.state.shows_home());
     let tile = open_item_key(active(&rt.state).id);
     click(&mut rt, &tile);
     settle(&mut rt);
-    assert!(!rt.state.shows_start_page());
+    assert!(!rt.state.shows_home());
 }
 
 #[test]

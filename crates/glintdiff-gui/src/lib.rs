@@ -23,6 +23,8 @@ pub mod frame_ui;
 pub mod front_matter_ui;
 pub mod github_ui;
 pub mod history_ui;
+pub mod home_detail_ui;
+pub mod home_ui;
 pub mod link_card_ui;
 pub mod links_ui;
 pub mod login_env;
@@ -34,14 +36,13 @@ pub mod panel_toggle;
 pub mod places;
 pub mod preview;
 pub mod pull_request_ui;
-pub mod queue_page_ui;
 pub mod quit_ui;
 pub mod renderer;
+pub mod repositories_ui;
 pub mod repository_ui;
 pub mod review_queue_ui;
 pub mod rows;
 pub mod settings;
-pub mod start_ui;
 pub mod strip_ui;
 pub mod submodule_ui;
 pub mod switcher_ui;
@@ -413,7 +414,7 @@ pub enum PaletteAction {
     ClearRecent,
     CloseRepository,
     /// Show Home over what is open.
-    ShowStartPage,
+    ShowHome,
     /// Show the Review Queue page.
     ShowReviewQueue,
     /// Ask the hosts for the Review Queue again.
@@ -574,19 +575,17 @@ pub struct AppState {
     pub workspace: Option<ReviewWorkspace>,
     pub watcher: Option<DirtyWatcher>,
     pub startup_error: Option<String>,
-    /// No repository is open and that is no failure: the window shows the start page. It is
+    /// No repository is open and that is no failure: the window shows Home. It is
     /// what a start without `--repo` outside any repository shows (from Finder or an
     /// application menu), and what Close Repository goes back to.
     pub no_repository: bool,
-    /// The start page was toggled over a review that is still open: the workspace, its
-    /// drafts and its scroll position stay as they are until the reviewer goes back or
-    /// chooses another repository.
-    pub start_page_open: bool,
-    /// The start page, the list of repositories opened before, and what switching to
-    /// another repository is waiting for. Session-wide: it outlives the review on screen.
-    pub start: start_ui::StartUi,
-    /// The Review Queue on Home: its rows, the chosen view and filter, and the runs that
-    /// fill it. Session-wide, like the start page.
+    /// Home: whether it covers the review, where the reader is on it, and the details of the
+    /// chosen pull request. Session-wide: it outlives the review on screen.
+    pub home: home_ui::HomeUi,
+    /// The repositories opened before, with what was seen of them. Session-wide, like Home.
+    pub repositories: repositories_ui::RepositoriesUi,
+    /// The Review Queue: its rows, the chosen view and filter, and the runs that fill it.
+    /// Session-wide, like Home.
     pub queue: review_queue_ui::QueueUi,
     /// The preview card of the issue or pull request link under the pointer.
     pub link_card: link_card_ui::LinkCardUi,
@@ -1063,8 +1062,8 @@ impl AppState {
             watcher: None,
             startup_error: None,
             no_repository: false,
-            start_page_open: false,
-            start: start_ui::StartUi::default(),
+            home: home_ui::HomeUi::default(),
+            repositories: repositories_ui::RepositoriesUi::default(),
             queue: review_queue_ui::QueueUi::default(),
             link_card: Default::default(),
             crash: crash_ui::CrashUi::default(),
@@ -2781,14 +2780,14 @@ impl AppState {
 
     pub(crate) fn switch_target(&mut self, target: DiffTarget, then: AfterReload) {
         // Another review is not the worktree Code Mode works in: its agent is stopped first.
-        if !target.same_review(&self.config.target) {
+        let another = !target.same_review(&self.config.target);
+        if another {
             self.leave_code_mode();
         }
-        // A review that starts showing another target is the review on screen, not the page
-        // that covered it: a pull request opened from there lands on its diff.
-        if !self.repository.covered_since {
-            self.close_start_page();
-            self.close_review_queue_page();
+        // What was asked for from Home is what shows. Another review is not resolved yet, and
+        // Home gives way when it is ([`Self::uncover_review`]): the one underneath is not it.
+        if !another || self.workspace.is_none() || !self.has_worker() {
+            self.uncover_review();
         }
         self.config.target = target;
         self.request_reload(then);
@@ -3976,27 +3975,27 @@ impl AppState {
         if self.can_close_repository() {
             file.push((
                 "Close Repository".to_string(),
-                Some("Home / Start Page".to_string()),
+                Some("Home".to_string()),
                 PaletteAction::CloseRepository,
             ));
         }
         if self.workspace.is_some() {
             file.push((
-                "Show Home (Start Page)".to_string(),
-                Some("Q".to_string()),
-                PaletteAction::ShowStartPage,
+                "Show Home".to_string(),
+                Some(home_ui::HOME_KEY_LABEL.to_string()),
+                PaletteAction::ShowHome,
             ));
         }
         file.push((
             "Review Queue".to_string(),
-            Some("Q on Home".to_string()),
+            Some(home_ui::HOME_KEY_LABEL.to_string()),
             PaletteAction::ShowReviewQueue,
         ));
         if self.review_queue_enabled() {
             file.push((
                 "Refresh Review Queue".to_string(),
-                // `r` refreshes on Home and on the page; in a review it reloads.
-                Some("r on the queue".to_string()),
+                // In a review the key reloads.
+                Some("r on Home".to_string()),
                 PaletteAction::RefreshReviewQueue,
             ));
             file.push((
@@ -4091,7 +4090,7 @@ impl AppState {
         self.palette_query = TextEdit::default();
         self.palette_index = 0;
 
-        // A command that acts on the review takes the start page away first; the ones that
+        // A command that acts on the review takes Home away first; the ones that
         // belong to the page, or open a dialog over it, leave it in place.
         let stays_on_page = matches!(
             &action,
@@ -4107,15 +4106,12 @@ impl AppState {
                 | PaletteAction::OpenThemePicker
                 | PaletteAction::SelectTheme(_)
                 | PaletteAction::CloseRepository
-                | PaletteAction::ShowStartPage
+                | PaletteAction::ShowHome
                 | PaletteAction::ShowReviewQueue
                 | PaletteAction::RefreshReviewQueue
         );
-        if self.start_page_open && !stays_on_page {
-            self.close_start_page();
-        }
-        if self.queue.page.open && !stays_on_page {
-            self.close_review_queue_page();
+        if !stays_on_page {
+            self.close_home();
         }
 
         // What acts on the file in the pane needs a tab that shows one.
@@ -4207,15 +4203,12 @@ impl AppState {
             PaletteAction::OpenRecent(path) => self.open_recent(&path),
             PaletteAction::ClearRecent => self.clear_recents(),
             PaletteAction::CloseRepository => self.close_repository(),
-            PaletteAction::ShowStartPage => {
-                // Home is under the page: the page goes, as with the strip's Home button.
-                if self.queue.page.open {
-                    self.show_home_from_queue_page();
-                } else if !self.start_page_open {
-                    self.toggle_start_page();
+            PaletteAction::ShowHome => {
+                if !self.home.open {
+                    self.toggle_home();
                 }
             }
-            PaletteAction::ShowReviewQueue => self.open_review_queue_page(),
+            PaletteAction::ShowReviewQueue => self.show_review_queue(),
             PaletteAction::RefreshReviewQueue => self.refresh_review_queue_on_home(),
             PaletteAction::NextInReviewQueue => self.next_in_review_queue(),
             PaletteAction::GoToDefinition => {
@@ -4578,6 +4571,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .with_fonts(ResolvedFonts::from_config(s.effective_fonts()));
     let kit = theme.kit();
     s.frame.window_width.set(cx.window_width());
+    s.home.set_width(cx.window_width() - strip_ui::STRIP_WIDTH);
     let mut insets = cx.chrome_insets();
     insets.leading = insets.leading.max(cx.titlebar_inset());
     views::render_app(s, &theme, &kit, insets, system_dark, system_reduced_motion)
@@ -4826,7 +4820,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
-    // `⌘A` / `Ctrl+A` while the file navigator has the keyboard, or while the start page
+    // `⌘A` / `Ctrl+A` while the file navigator has the keyboard, or while Home
     // covers the review: there is no text of the review to select, and Rune would otherwise
     // select the only text there is, the covered diff's.
     if chord_char == Some('a')
@@ -4883,7 +4877,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
 
-    // `⌘1`–`⌘9`: the items of the strip, also from Home and the Review Queue page.
+    // `⌘1`–`⌘9`: the items of the strip, also from Home.
     if let Some(place) = chord_char.and_then(|c| c.to_digit(10)).filter(|n| *n > 0)
         && !s.dialog_open()
     {
@@ -4892,7 +4886,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
-    // `⌘B` / `Ctrl+B`: the file list. The Review Queue page has its own list on the left, and
+    // `⌘B` / `Ctrl+B`: the file list. Home has its own list on the left, and
     // a text field its own meaning for the key.
     if chord_char == Some('b') && !s.dialog_open() && !s.covers_review() {
         s.pending_g = false;
@@ -5104,21 +5098,15 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return switcher_ui::switcher_key(s, e, tx);
     }
 
-    // The Review Queue page covers Home and the review alike.
-    if s.queue.page.open {
-        s.pending_g = false;
-        return queue_page_ui::queue_page_key(s, e, tx);
-    }
-
     if s.code_trust.is_some() {
         s.pending_g = false;
         return code_mode_ui::trust_window_key(s, e, tx);
     }
 
-    // Without a repository the keys are the start page's.
-    if s.shows_start_page() {
+    // While Home shows, over a review or alone, the keys are its own.
+    if s.shows_home() {
         s.pending_g = false;
-        return start_ui::start_key(s, e, tx);
+        return home_ui::home_key(s, e, tx);
     }
 
     // `Tab` / `Shift-Tab`: the keyboard goes to the next or the previous pane. In a dialog
@@ -5394,7 +5382,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             "Q" => {
-                s.toggle_start_page();
+                s.toggle_home();
                 true
             }
             "N" => {
@@ -5659,78 +5647,56 @@ fn first_changed_line_cursor(focused: &FocusedFileView) -> Option<(DiffSide, u32
 /// Named headless scene descriptor for Rune `--scene` / `--snap` verification.
 pub type SceneDef = (&'static str, fn(&mut AppState));
 
-/// The scene of the start page as a first start outside any repository shows it: nothing
-/// was opened before. Unlike the scenes of a review it cannot be left again.
-pub const START_PAGE_SCENE: &str = "start-page";
+/// The scene of a first start outside any repository: Home with nothing opened before and the
+/// card that says what the Review Queue does. Unlike the scenes of a review it cannot be left
+/// again.
+pub const NO_REPOSITORY_SCENE: &str = "home-start";
 
-/// The scene of the start page with repositories that were opened before. It cannot be left
-/// again either.
-pub const START_PAGE_RECENT_SCENE: &str = "start-page-recent";
-
-/// The scene of the start page whose first recent repository has a folder and branch too
-/// long for the card beside the Review Queue. It cannot be left again either.
-pub const START_PAGE_RECENT_LONG_SCENE: &str = "start-page-recent-long";
-
-/// The scene of the start page toggled over a review that stays open, with the way back to
-/// it. Unlike the scenes of a start outside a repository it can be left again.
+/// The scene of Home over a review that stays open: the first view of the Review Queue, with
+/// the details of its first row.
 pub const HOME_SCENE: &str = "home";
+/// Home while the first row's details are on their way.
+pub const HOME_LOADING_SCENE: &str = "home-details-loading";
+/// Home with a pull request chosen that has no clone here.
+pub const HOME_UNCLONED_SCENE: &str = "home-uncloned";
+/// Home with the places folded away by hand.
+pub const HOME_FOLDED_SCENE: &str = "home-folded";
+/// Home in a narrow window. Rendered as wide as it is laid out for (`--size 760x820`).
+pub const HOME_NARROW_SCENE: &str = "home-narrow";
+/// Home in a narrow window, with the details in place of the rows (`--size 760x820`).
+pub const HOME_NARROW_DETAIL_SCENE: &str = "home-narrow-details";
+/// Home with a refresh on its way that counts the rows it has read threads and checks of.
+pub const HOME_REFRESHING_SCENE: &str = "home-refreshing";
+/// Home when nothing waits.
+pub const HOME_EMPTY_SCENE: &str = "home-empty";
+/// Home with the rows of an earlier refresh and the request limit the last one ran into.
+pub const HOME_RATE_LIMITED_SCENE: &str = "home-rate-limited";
+/// Home without a login.
+pub const HOME_SIGNED_OUT_SCENE: &str = "home-signed-out";
+/// Home with the rows of an earlier refresh and no network.
+pub const HOME_OFFLINE_SCENE: &str = "home-offline";
+/// Home with what only this machine knows: a pull request that changed since its review was
+/// opened here, and two snoozed ones out of the view.
+pub const HOME_LOCAL_SCENE: &str = "home-changed";
+/// The question how long to snooze a row.
+pub const HOME_SNOOZE_SCENE: &str = "home-snooze";
+/// Home on the Snoozed view.
+pub const HOME_SNOOZED_SCENE: &str = "home-snoozed";
+/// Home asking for the name of the view Save as view keeps.
+pub const HOME_SAVE_VIEW_SCENE: &str = "home-save-view";
+/// The repositories on Home, with the Review Queue on.
+pub const HOME_REPOSITORIES_SCENE: &str = "home-repositories";
+/// The repositories on Home while the Review Queue is off.
+pub const HOME_QUEUE_OFF_SCENE: &str = "home-queue-off";
 
-/// The scene of the start page with the Review Queue on: rows with facts known, unknown and
-/// from the local clones. It cannot be left again.
-pub const HOME_QUEUE_SCENE: &str = "home-review-queue";
-
-/// The scene of the start page with the card that turns the Review Queue on.
-pub const HOME_QUEUE_OFF_SCENE: &str = "home-review-queue-off";
-
-/// The scene of the Review Queue when the host lists nothing.
-pub const HOME_QUEUE_EMPTY_SCENE: &str = "home-review-queue-empty";
-
-/// The scene of the Review Queue with the rows of an earlier refresh and the request limit the
-/// last one ran into.
-pub const HOME_QUEUE_RATE_LIMITED_SCENE: &str = "home-review-queue-rate-limited";
-
-/// The scene of the Review Queue without a GitHub login.
-pub const HOME_QUEUE_SIGNED_OUT_SCENE: &str = "home-review-queue-signed-out";
-
-/// The scene of the Review Queue page asking for the name of the view Save as view keeps:
-/// the chosen view with the filter line.
-pub const QUEUE_PAGE_SAVE_VIEW_SCENE: &str = "review-queue-page-save-view";
-
-/// The scene of Home with the Review Queue on in a narrow window: the summary, then
-/// Suggested reviews above the recent repositories. Rendered narrower than
-/// [`start_ui::HOME_COLUMNS_WIDTH`] (`--size 760x1000`), as the page is laid out for it.
-pub const HOME_QUEUE_NARROW_SCENE: &str = "home-review-queue-narrow";
-/// The scene of the Review Queue with what only this machine knows: a pull request that
-/// changed since its review was opened here, and two snoozed ones out of the view.
-pub const HOME_QUEUE_LOCAL_FIRST_SCENE: &str = "home-review-queue-local-first";
-
-/// The scene of the question how long to snooze a row.
-pub const HOME_QUEUE_SNOOZE_SCENE: &str = "home-review-queue-snooze";
-
-/// The scene of Home whose Suggested reviews come from the Snoozed view, whose rows offer
-/// Bring back.
-pub const HOME_QUEUE_SNOOZED_SCENE: &str = "home-review-queue-snoozed";
-
-/// The scene of the Review Queue page over a review: the views on the left, the rows, and the
-/// details of the first row read from its host.
-pub const QUEUE_PAGE_SCENE: &str = "review-queue-page";
-
-/// The scene of the Review Queue page with its views folded into the switcher above the rows.
-pub const QUEUE_PAGE_COLLAPSED_SCENE: &str = "review-queue-page-collapsed";
-
-/// The scene of the Review Queue page while the selected row's details are on their way.
-pub const QUEUE_PAGE_LOADING_SCENE: &str = "review-queue-page-loading";
-
-/// The scene of the Review Queue page with a pull request that has no clone here selected.
-pub const QUEUE_PAGE_UNCLONED_SCENE: &str = "review-queue-page-uncloned";
-
-/// The scene of the Review Queue page in a narrow window, showing the details in place of the
-/// rows. Rendered at most 560 points wide (`--size 520x720`), as the page is laid out for it.
-pub const QUEUE_PAGE_NARROW_SCENE: &str = "review-queue-page-narrow";
-
-/// The Review Queue page over the review, with the sample queue and its details, against the
-/// scenes' fixed clock.
-fn queue_page_scene(s: &mut AppState, selected: usize, loading: bool, sidebar: Option<bool>) {
+/// Home over the review with the sample queue of `scene` and the row `selected` chosen, against
+/// the scenes' fixed clock.
+fn home_scene(
+    s: &mut AppState,
+    scene: review_queue_ui::QueueScene,
+    selected: usize,
+    loading: bool,
+) {
     s.clock = glintdiff_core::review_queue::sample::sample_clock();
     s.palette_open = false;
     s.composer_open = false;
@@ -5739,20 +5705,18 @@ fn queue_page_scene(s: &mut AppState, selected: usize, loading: bool, sidebar: O
     s.about_open = false;
     s.peek_snippet = None;
     s.def_picker = None;
-    s.queue_page_scene(
-        review_queue_ui::QueueScene::Rows,
-        selected,
-        loading,
-        sidebar,
-    );
+    s.status_message = None;
+    s.home_queue_scene(scene, selected, loading);
+}
+
+/// The sample rows on Home, with their details read.
+fn home_rows_scene(s: &mut AppState) {
+    home_scene(s, review_queue_ui::QueueScene::Rows, 0, false);
 }
 
 /// The scene of a review opened from the Review Queue just after it was published: the status
 /// line names the key that opens the next pull request.
 pub const REVIEW_QUEUE_NEXT_SCENE: &str = "review-queue-next";
-
-/// The scene of the Review Queue with a refresh on its way that counts the rows it enriches.
-pub const HOME_QUEUE_ENRICHING_SCENE: &str = "home-review-queue-enriching";
 
 /// The scene of a review with a sync of its pull request and a thread action on GitHub on
 /// their way: the status bar names the first and counts the other.
@@ -5782,20 +5746,6 @@ fn activity_scene(s: &mut AppState, still: bool) {
             thread_id: "PRRT_sample".to_string(),
             action: glintdiff_core::thread_actions::ThreadAction::Resolve,
         });
-}
-
-/// The start page with the made-up repositories of its scenes and the Review Queue of `scene`,
-/// or the card that turns it on for `None`. Read against the scenes' fixed clock.
-fn review_queue_scene(s: &mut AppState, scene: Option<review_queue_ui::QueueScene>) {
-    s.clock = glintdiff_core::review_queue::sample::sample_clock();
-    s.start_page_scene(true);
-    let Some(scene) = scene else {
-        return;
-    };
-    s.review_queue_scene(true, |queue| {
-        review_queue_ui::fill_scene_queue(queue, scene);
-    });
-    s.set_start_cursor(start_ui::StartRow::Queue(0));
 }
 
 /// The scene of a review with the notice about a crash of an earlier run.
@@ -6210,8 +6160,7 @@ fn quit_confirm_scene(s: &mut AppState, reason: rune::QuitReason) {
     s.about_open = false;
     s.close_crash_report();
     s.repository.confirm = None;
-    s.queue.page.open = false;
-    s.start_page_open = false;
+    s.home.open = false;
     s.open_quit_confirm_scene(
         reason,
         vec![
@@ -6764,16 +6713,13 @@ pub const SCENES: &[SceneDef] = &[
         s.queue_view_draft_changed();
         s.pending_scroll_key = Some("settings-view-actions".to_string());
     }),
-    ("settings-home-suggestions", |s| {
-        // Settings → Review Queue at Home's Suggested reviews: another view chosen and a
-        // filter typed, both unsaved.
+    ("settings-home-view", |s| {
+        // Settings → Review Queue with another view for Home to open on, unsaved.
         s.app_config.review_queue = Default::default();
         s.open_settings();
         s.settings.section = settings::SettingsSection::QueueViews;
         s.step_home_view(true);
         s.step_home_view(true);
-        s.settings.home_filter = TextEdit::new("repo:acme/app");
-        s.home_filter_edited();
     }),
     (ABOUT_SCENE, |s| {
         about_scene(s, glintdiff_core::about::AboutTab::About)
@@ -6910,98 +6856,89 @@ pub const SCENES: &[SceneDef] = &[
             glintdiff_core::review_queue::text::published_next_hint("Needs review")
         ));
     }),
-    (QUEUE_PAGE_SCENE, |s| queue_page_scene(s, 0, false, None)),
-    (QUEUE_PAGE_COLLAPSED_SCENE, |s| {
-        queue_page_scene(s, 0, false, Some(false));
+    (HOME_SCENE, home_rows_scene),
+    (HOME_LOADING_SCENE, |s| {
+        home_scene(s, review_queue_ui::QueueScene::Rows, 0, true)
     }),
-    (QUEUE_PAGE_LOADING_SCENE, |s| {
-        queue_page_scene(s, 0, true, None)
+    (HOME_FOLDED_SCENE, |s| {
+        home_rows_scene(s);
+        s.toggle_home_places();
     }),
-    (QUEUE_PAGE_NARROW_SCENE, |s| {
-        queue_page_scene(s, 0, false, None);
-        // One frame is drawn: the width the window would report is the one it is laid out
-        // for.
-        s.queue_page_laid_out(520.0);
-        s.show_queue_page_detail();
+    (HOME_NARROW_SCENE, |s| {
+        home_rows_scene(s);
     }),
-    (QUEUE_PAGE_UNCLONED_SCENE, |s| {
-        queue_page_scene(s, 0, false, None);
+    (HOME_NARROW_DETAIL_SCENE, |s| {
+        home_rows_scene(s);
+        // Before the first frame, which is the one that is drawn.
+        s.home.set_width(700.0);
+        s.show_home_detail();
+    }),
+    (HOME_UNCLONED_SCENE, |s| {
+        home_rows_scene(s);
         if let Some(at) = s
             .queue
             .rows()
             .iter()
             .position(|shown| shown.row.item.key.label() == "acme/infra #77")
         {
-            s.select_queue_page_row(at);
+            s.select_home_row(at);
         }
     }),
-    // What a start from Finder or an application menu shows. These close the review, so no
-    // other scene can follow one in the same run.
-    (CRASH_NOTICE_SCENE, |s| s.crash_scene(false)),
-    (CRASH_REPORT_SCENE, |s| s.crash_scene(true)),
-    (START_PAGE_SCENE, |s| s.start_page_scene(false)),
-    (START_PAGE_RECENT_SCENE, |s| s.start_page_scene(true)),
-    (START_PAGE_RECENT_LONG_SCENE, |s| {
-        s.start_page_long_recent_scene()
+    (HOME_REFRESHING_SCENE, |s| {
+        home_scene(s, review_queue_ui::QueueScene::Enriching, 0, false);
     }),
-    (HOME_QUEUE_SCENE, |s| {
-        review_queue_scene(s, Some(review_queue_ui::QueueScene::Rows));
+    (HOME_EMPTY_SCENE, |s| {
+        home_scene(s, review_queue_ui::QueueScene::Empty, 0, false);
     }),
-    (HOME_QUEUE_OFF_SCENE, |s| review_queue_scene(s, None)),
-    (HOME_QUEUE_ENRICHING_SCENE, |s| {
-        review_queue_scene(s, Some(review_queue_ui::QueueScene::Enriching));
+    (HOME_RATE_LIMITED_SCENE, |s| {
+        home_scene(s, review_queue_ui::QueueScene::RateLimited, 0, false);
     }),
-    (HOME_QUEUE_EMPTY_SCENE, |s| {
-        review_queue_scene(s, Some(review_queue_ui::QueueScene::Empty));
+    (HOME_SIGNED_OUT_SCENE, |s| {
+        home_scene(s, review_queue_ui::QueueScene::SignedOut, 0, false);
     }),
-    (HOME_QUEUE_RATE_LIMITED_SCENE, |s| {
-        review_queue_scene(s, Some(review_queue_ui::QueueScene::RateLimited));
+    (HOME_OFFLINE_SCENE, |s| {
+        home_scene(s, review_queue_ui::QueueScene::Offline, 0, false);
     }),
-    (HOME_QUEUE_LOCAL_FIRST_SCENE, |s| {
-        review_queue_scene(s, Some(review_queue_ui::QueueScene::LocalFirst));
+    (HOME_LOCAL_SCENE, |s| {
+        home_scene(s, review_queue_ui::QueueScene::LocalFirst, 0, false);
     }),
-    (HOME_QUEUE_SNOOZE_SCENE, |s| {
-        review_queue_scene(s, Some(review_queue_ui::QueueScene::LocalFirst));
-        if let Some(key) = s.queue.home_rows().first().map(|r| r.row.item.key.clone()) {
-            s.set_start_cursor(start_ui::StartRow::Queue(0));
+    (HOME_SNOOZE_SCENE, |s| {
+        home_scene(s, review_queue_ui::QueueScene::LocalFirst, 0, false);
+        if let Some(key) = s.home_anchor() {
             s.ask_snooze_review_queue_row(&key);
         }
     }),
-    (HOME_QUEUE_SNOOZED_SCENE, |s| {
-        review_queue_scene(s, Some(review_queue_ui::QueueScene::LocalFirst));
-        if let Some(name) = s
+    (HOME_SNOOZED_SCENE, |s| {
+        home_scene(s, review_queue_ui::QueueScene::LocalFirst, 0, false);
+        let snoozed = s
             .queue
             .views()
             .iter()
-            .find(|(_, query)| query.shows_snoozed())
-            .map(|(view, _)| view.name.clone())
-        {
-            s.app_config.review_queue.home_view = name;
-            s.sync_queue_views();
+            .position(|(_, query)| query.shows_snoozed());
+        if let Some(at) = snoozed {
+            s.select_review_queue_view(at);
         }
-        s.set_start_cursor(start_ui::StartRow::Queue(0));
     }),
-    (HOME_QUEUE_NARROW_SCENE, |s| {
-        review_queue_scene(s, Some(review_queue_ui::QueueScene::Rows));
-        // One frame is drawn: the width the window would report is the one it is laid out
-        // for.
-        s.home_laid_out(700.0);
-    }),
-    (HOME_QUEUE_SIGNED_OUT_SCENE, |s| {
-        review_queue_scene(s, Some(review_queue_ui::QueueScene::SignedOut));
-    }),
-    (QUEUE_PAGE_SAVE_VIEW_SCENE, |s| {
-        queue_page_scene(s, 0, false, None);
+    (HOME_SAVE_VIEW_SCENE, |s| {
+        home_rows_scene(s);
         s.set_review_queue_filter("ci:passing");
         s.begin_save_queue_view();
         s.queue.save_view_name = TextEdit::new("Passing CI");
         s.save_view_name_changed();
     }),
-    (HOME_SCENE, |s| {
-        // The queue as a first start has it, whatever the settings of whoever renders.
-        s.review_queue_scene(false, |_| {});
-        s.toggle_start_page();
+    (HOME_REPOSITORIES_SCENE, |s| {
+        home_rows_scene(s);
+        s.show_home_place(home_ui::HomePlace::Repositories);
     }),
+    (HOME_QUEUE_OFF_SCENE, |s| {
+        home_rows_scene(s);
+        s.review_queue_scene(false, |_| {});
+    }),
+    (CRASH_NOTICE_SCENE, |s| s.crash_scene(false)),
+    (CRASH_REPORT_SCENE, |s| s.crash_scene(true)),
+    // What a start from Finder or an application menu shows. It closes the review, so no other
+    // scene can follow it in the same run.
+    (NO_REPOSITORY_SCENE, |s| s.no_repository_scene()),
     ("worktrees", |s| {
         // The main and linked worktrees as a repository with four linked ones lists them:
         // one current, one locked, one gone.
@@ -8349,8 +8286,8 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.poll_open_pull_request();
     // An import of issue tracker patterns asked GitHub from its own thread.
     changed |= s.poll_pattern_import();
-    // The repositories of the start page are looked at on a thread of their own.
-    changed |= s.poll_start_page();
+    // The repositories opened before are read, looked at and counted on threads of their own.
+    changed |= s.poll_repositories();
     // The Review Queue is read, fetched and joined with the clones on threads of its own.
     changed |= s.poll_review_queue();
     // Reports of an earlier crash are looked for on a thread of their own.
@@ -8373,7 +8310,7 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.refresh_mermaid_theme(s.system_dark.get());
     changed |= s.preview.apply_pending_scroll(tx);
     changed |= s.apply_pending_scroll(tx);
-    changed |= s.apply_queue_page_scroll(tx);
+    changed |= s.apply_home_scroll(tx);
     changed |= s.keep_tab_scroll(tx);
     changed |= s.clear_left_selection(tx);
     changed |= s.apply_nav_scroll(tx);

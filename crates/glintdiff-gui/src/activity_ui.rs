@@ -19,18 +19,15 @@ use crate::theme::GuiTheme;
 /// Rune key of the indicator in the status bar.
 pub const STATUS_ACTIVITY_KEY: &str = "status-activity";
 
-/// Rune key of the indicator in the Review Queue's heading on Home.
-pub const QUEUE_ACTIVITY_KEY: &str = "start-queue-activity";
+/// Rune key of the indicator of the Review Queue's run above the rows on Home.
+pub const QUEUE_ACTIVITY_KEY: &str = "home-queue-activity";
 
 /// Rune key of the indicator in the "Open pull request" prompt.
 pub const OPEN_PR_ACTIVITY_KEY: &str = "open-pr-activity";
 
-/// Rune key of the indicator above the rows of the Review Queue page.
-pub const QUEUE_PAGE_ACTIVITY_KEY: &str = "queue-page-activity";
-
 impl AppState {
     /// The external work on its way, the one that started first first: the Review Queue's
-    /// run, the details its page reads, a pull request being opened, a sync, a publish, a
+    /// run, the details Home reads, a pull request being opened, a sync, a publish, a
     /// thread action and an import of issue tracker patterns.
     pub fn activities(&self) -> Vec<Activity> {
         let mut out = Vec::new();

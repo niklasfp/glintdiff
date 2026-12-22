@@ -191,8 +191,6 @@ pub enum SettingsEditTarget {
     QueueViewName,
     /// The query of the Review Queue view being added or edited.
     QueueViewQuery,
-    /// The filter of Home's Suggested reviews (`[review_queue] home_filter`).
-    HomeFilter,
 }
 
 /// Active inline text editor prompt inside the Settings modal.
@@ -633,7 +631,6 @@ impl SettingsOverlayState {
             SettingsEditTarget::CommentLabel => self.commit_label_edit(edit, trimmed),
             SettingsEditTarget::QueueViewName => self.commit_view_name(edit, trimmed),
             SettingsEditTarget::QueueViewQuery => self.commit_view_query(edit, trimmed),
-            SettingsEditTarget::HomeFilter => self.commit_home_filter(trimmed),
             SettingsEditTarget::Provider { kind, field } => {
                 let setup = self.providers.get_mut(kind);
                 setup.set_value(field, &trimmed);
