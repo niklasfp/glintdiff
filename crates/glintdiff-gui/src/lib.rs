@@ -59,13 +59,17 @@ pub mod worktree_ui;
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use glintdiff_core::assistant::ChatMessage;
 use glintdiff_core::assistant::code_mode::AssistantMode;
+use glintdiff_core::assistant::permission_change::sample::Sample;
 use glintdiff_core::assistant::runner::AssistantRunners;
 use glintdiff_core::assistant::{
     AssistantChat, Citation, PromptContext, QuickAction, RunnerUpdate, TurnLaunch,
@@ -889,6 +893,13 @@ pub struct AppState {
     pub permission_arming: std::cell::Cell<glintdiff_core::assistant::code_mode::PermissionArming>,
     /// The request whose card the frame being built shows, if any.
     pub permission_card_built: std::cell::Cell<Option<u64>>,
+    /// Whether the change on a card has more than shows without scrolling, as its scroll view
+    /// last said, and the request that is about.
+    pub permission_change_scrolls: Option<(u64, bool)>,
+    /// The same of what the request is about, above the change.
+    pub permission_request_scrolls: Option<(u64, bool)>,
+    /// The rows of that, kept from frame to frame.
+    permission_request_rows: RefCell<Option<Rc<code_mode_ui::RequestRows>>>,
     /// Whether the window is on screen, as the window last said ([`code_mode_ui::window_visibility`]).
     /// A permission card counts as seen only while it is and the window has the keyboard.
     pub window_visible: bool,
@@ -1241,6 +1252,9 @@ impl AppState {
             code_mode_note: false,
             permission_arming: Default::default(),
             permission_card_built: Default::default(),
+            permission_change_scrolls: None,
+            permission_request_scrolls: None,
+            permission_request_rows: RefCell::new(None),
             window_visible: true,
             window_focused: true,
             settings: GuiSettingsState::default(),
@@ -7789,21 +7803,45 @@ pub const SCENES: &[SceneDef] = &[
     }),
     ("repo-branches", |s| repo_branches_scene(s, false)),
     ("repo-browse-ref", |s| repo_branches_scene(s, true)),
-    ("repo-code-mode", |s| code_mode_scene(s, false, false)),
-    ("repo-permission-prompt", |s| {
-        code_mode_scene(s, true, false)
+    ("repo-code-mode", |s| {
+        code_mode_scene(s, false, Some(Sample::Placed))
     }),
-    ("repo-permission-read", |s| code_mode_scene(s, true, true)),
+    ("repo-permission-prompt", |s| {
+        code_mode_scene(s, true, Some(Sample::Placed))
+    }),
+    // The change as the agent sent it, one with more lines than a card holds, and none.
+    ("repo-permission-as-sent", |s| {
+        code_mode_scene(s, true, Some(Sample::AsSent))
+    }),
+    ("repo-permission-long", |s| {
+        code_mode_scene(s, true, Some(Sample::Long))
+    }),
+    ("repo-permission-no-text", |s| {
+        code_mode_scene(s, true, Some(Sample::NoText))
+    }),
+    ("repo-permission-read", |s| code_mode_scene(s, true, None)),
+    // A command that is longer than the card shows at once, and runs in another folder.
+    ("repo-permission-command", |s| {
+        use glintdiff_core::assistant::permission_request::sample;
+        code_request_scene(s, sample::command(2));
+        s.permission_request_scrolls = Some((2, true));
+    }),
+    // A tool that is no edit of a file here, with all it was given.
+    ("repo-permission-tool", |s| {
+        use glintdiff_core::assistant::permission_request::sample;
+        code_request_scene(s, sample::tool(2));
+        s.permission_request_scrolls = Some((2, true));
+    }),
     // The agent goes on in Review View of its worktree: its request while the side panel shows
     // another tab, and the file on screen it changed.
     ("code-mode-request-away", |s| {
-        code_mode_scene(s, true, false);
+        code_mode_scene(s, true, Some(Sample::Placed));
         s.switch_workspace_view(WorkspaceView::Review, None);
         s.show_inspector_tab(InspectorTab::Comments);
         s.status_message = None;
     }),
     ("code-mode-file-changed", |s| {
-        code_mode_scene(s, false, false);
+        code_mode_scene(s, false, Some(Sample::Placed));
         s.switch_workspace_view(WorkspaceView::Review, None);
         s.show_inspector_tab(InspectorTab::Assistant);
         if let Some(path) = s.shown_path().map(str::to_string) {
@@ -8333,15 +8371,40 @@ fn code_trust_scene(s: &mut AppState, command: &str) {
     s.status_message = None;
 }
 
+/// Code Mode with `prompt` waiting on its card.
+fn code_request_scene(
+    s: &mut AppState,
+    prompt: glintdiff_core::assistant::code_mode::PermissionPrompt,
+) {
+    use glintdiff_core::assistant::AssistantEvent;
+    use glintdiff_core::assistant::code_mode::PermissionDecision;
+
+    code_mode_scene(s, true, None);
+    for event in [
+        AssistantEvent::PermissionResolved {
+            id: 1,
+            decision: PermissionDecision::Reject,
+        },
+        AssistantEvent::PermissionRequested(prompt),
+    ] {
+        s.code_assistant.apply(&event);
+    }
+}
+
 /// Code Mode in Repo View's `AI` tab with a canned turn: nothing is started, no trust is read
 /// or recorded, and no agent is asked. `waiting` leaves the agent's request on screen, which is
-/// one to open a file the agent asks about with `read`, else an edit.
-fn code_mode_scene(s: &mut AppState, waiting: bool, read: bool) {
+/// an edit with the change `edit`, or without one to open a file the agent asks about.
+fn code_mode_scene(s: &mut AppState, waiting: bool, edit: Option<Sample>) {
     use glintdiff_core::assistant::AssistantEvent;
     use glintdiff_core::assistant::code_mode::{
         PermissionDecision, PermissionKind, PermissionPrompt,
     };
+    let read = edit.is_none();
     repo_view_scene(s, false);
+    // A still frame has no earlier layout to know from that not all of the change shows.
+    if matches!(edit, Some(Sample::Placed | Sample::Long)) {
+        s.permission_change_scrolls = Some((1, true));
+    }
     allow_code_mode(s);
     s.enter_code_mode();
     s.code_agent = Some(glintdiff_core::assistant::code_mode::CodeAgent::Opencode);
@@ -8381,7 +8444,18 @@ fn code_mode_scene(s: &mut AppState, waiting: bool, read: bool) {
             } else {
                 path.clone()
             }],
+            files: vec![if read {
+                ".env.local".into()
+            } else {
+                path.clone().into()
+            }],
             session_eligible: !read,
+            more: Vec::new(),
+            change: edit.map(|sample| {
+                Arc::new(
+                    glintdiff_core::assistant::permission_change::sample::change(sample, &path),
+                )
+            }),
         }),
     ];
     if !waiting {

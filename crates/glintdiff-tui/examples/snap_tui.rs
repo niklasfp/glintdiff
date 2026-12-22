@@ -147,7 +147,12 @@ const SCENES: &[&str] = &[
     "repo-view-preview",
     "repo-code-mode",
     "repo-permission-prompt",
+    "repo-permission-as-sent",
+    "repo-permission-long",
+    "repo-permission-no-text",
     "repo-permission-read",
+    "repo-permission-command",
+    "repo-permission-tool",
     "code-mode-request-away",
     "code-mode-file-changed",
     "repo-code-mode-trust",
@@ -726,10 +731,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = update(&mut model, Msg::OverlayTab);
             model.status_message = None;
         }
-        "repo-code-mode" | "repo-permission-prompt" | "repo-permission-read" => {
+        "repo-code-mode"
+        | "repo-permission-prompt"
+        | "repo-permission-as-sent"
+        | "repo-permission-long"
+        | "repo-permission-no-text"
+        | "repo-permission-read"
+        | "repo-permission-command"
+        | "repo-permission-tool" => {
             // Code Mode in Repo View's AI tab with a canned turn: nothing is started, no
             // trust is recorded, and no agent is asked.
             use glintdiff_core::assistant::code_mode::{PermissionKind, PermissionPrompt};
+            use glintdiff_core::assistant::permission_change::sample::{Sample, change};
+            use glintdiff_core::assistant::permission_request::sample::{command, tool};
             use glintdiff_core::assistant::{AssistantEvent, TurnSummary};
             model.config.assistant.backend = glintdiff_core::config::AssistantBackend::Acp;
             model.config.assistant.acp.command = "opencode acp".to_string();
@@ -755,11 +769,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             model
                 .code_assistant
                 .begin_turn("Return an error instead of saturating.");
+            let sample = match scene.as_str() {
+                "repo-permission-as-sent" => Sample::AsSent,
+                "repo-permission-long" => Sample::Long,
+                "repo-permission-no-text" => Sample::NoText,
+                _ => Sample::Placed,
+            };
             let edit = |id: u64, title: String, targets: Vec<String>| PermissionPrompt {
+                more: Vec::new(),
+                change: Some(std::sync::Arc::new(change(sample, &path))),
                 id,
                 tool_call_id: format!("call-{id}"),
                 kind: PermissionKind::Edit,
                 title,
+                files: targets.iter().map(std::path::PathBuf::from).collect(),
                 targets,
                 session_eligible: true,
             };
@@ -767,6 +790,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let open = PermissionPrompt {
                 kind: PermissionKind::Read,
                 session_eligible: false,
+                more: Vec::new(),
+                change: None,
                 ..edit(1, "read".to_string(), vec![".env.local".to_string()])
             };
             let mut events = vec![
@@ -782,10 +807,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 AssistantEvent::TextDelta(format!(
                     "I will change `add` in {path} to return a `Result`."
                 )),
-                AssistantEvent::PermissionRequested(if scene == "repo-permission-read" {
-                    open
-                } else {
-                    edit(1, format!("Edit {path}"), vec![path.clone()])
+                AssistantEvent::PermissionRequested(match scene.as_str() {
+                    "repo-permission-read" => open,
+                    "repo-permission-command" => command(1),
+                    "repo-permission-tool" => tool(1),
+                    _ => edit(1, format!("Edit {path}"), vec![path.clone()]),
                 }),
             ];
             if scene == "repo-code-mode" {
@@ -836,7 +862,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 kind: PermissionKind::Edit,
                 title: format!("Edit {path}"),
                 targets: vec![path.clone()],
+                files: vec![path.clone().into()],
                 session_eligible: true,
+                more: Vec::new(),
+                change: None,
             });
             if scene == "code-mode-request-away" {
                 model.inspector_tab = InspectorTab::Comments;
