@@ -2033,15 +2033,14 @@ fn render_stage(
             .w_full()
             .grow(1.0)
             .padding(16.0)
-            .child(text(message).font(theme.ui(kit)).color(color))
+            .child(text(message).wrap().font(theme.ui(kit)).color(color))
     };
 
     // The reason comes from the header checks, or from the decoder once it has run.
-    let failure = info.unavailable.clone().or_else(|| {
-        picture
-            .and_then(|p| p.image.error())
-            .map(|e| format!("could not decode the image ({e})"))
-    });
+    let failure = info
+        .unavailable
+        .clone()
+        .or_else(|| picture.and_then(|p| p.image.error()).map(decode_failure));
     let content = match (failure, picture) {
         (Some(reason), _) => note(format!("No preview: {reason}."), theme.warn),
         (None, None) => note("No preview.".to_string(), theme.muted),
@@ -2089,6 +2088,21 @@ fn render_stage(
             .min_h(0.0)
             .child(content),
     )
+}
+
+/// Why the decoder drew nothing. macOS decodes AVIF itself; elsewhere Rune loads a decoder the
+/// system has, and a system without one is told what to install.
+pub(crate) fn decode_failure(error: &rune::image::ImageError) -> String {
+    let no_decoder = error.0.starts_with("AVIF codec unavailable");
+    match std::env::consts::OS {
+        "windows" if no_decoder => "AVIF images need the AV1 Video Extension from the Microsoft \
+             Store, which is not installed"
+            .to_string(),
+        "linux" if no_decoder => "AVIF images need libdav1d 7 (libdav1d.so.7) or libheif with an \
+             AV1 decoder, and neither is installed"
+            .to_string(),
+        _ => format!("could not decode the image ({error})"),
+    }
 }
 
 /// The checkerboard shown behind an image so its transparency is visible: a tile of two by

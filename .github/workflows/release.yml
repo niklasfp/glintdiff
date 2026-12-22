@@ -247,9 +247,9 @@ jobs:
           workspaces: "crates/glintdiff-gui"
           key: release-gui-${{ matrix.target }}
 
-      - name: Install Linux desktop link libraries
+      - name: Install zstd for the Linux archive
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev zstd
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd
 
       - name: Build release binary
         run: cargo build --manifest-path crates/glintdiff-gui/Cargo.toml --release --locked --target ${{ matrix.target }}

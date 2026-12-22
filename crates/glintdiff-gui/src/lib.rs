@@ -8205,6 +8205,10 @@ pub fn nav_modifiers(s: &mut AppState, mods: rune::Mods, _: &mut Tx) {
     s.set_nav_modifier_held(held);
 }
 
+/// Whether a drag that starts on selected text drags the text itself. Off: such a drag starts a
+/// new selection, which is what a drag over code has always done here.
+pub const TEXT_DRAG: bool = false;
+
 /// Builds the `rune::AppSpec` for `glintdiff-gui` and registers the app's desktop identity, which
 /// has to happen before the app runs.
 pub fn app_spec(init: fn() -> AppState) -> AppSpec<AppState> {

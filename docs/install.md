@@ -8,6 +8,7 @@ needs beyond that.
 - [First run on macOS](#first-run-on-macos)
 - [Shell environment](#shell-environment)
 - [Linux desktop entry and icon](#linux-desktop-entry-and-icon)
+- [AVIF images in the desktop app](#avif-images-in-the-desktop-app)
 - [When the desktop app's window does not draw](#when-the-desktop-apps-window-does-not-draw)
 
 ## Release archives
@@ -128,6 +129,16 @@ install -Dm644 assets/glintdiff-icon-256.png ~/.local/share/icons/hicolor/256x25
 ```
 
 Use `/usr/local/share` in place of `~/.local/share` to install for every user. Log out and back in if the icon does not appear at once, or if the application menu cannot start GlintDiff: the entry runs `glintdiff-gui` from the desktop session's `PATH`, which may not yet include a `~/.local/bin` that was just created, and does not include `~/.cargo/bin` on every distribution. To avoid depending on `PATH`, put the full path in the entry's `Exec=` line. Started from the application menu, GlintDiff opens on its start page where you can open a repository or a pull request (or pass `--repo` from a terminal).
+
+## AVIF images in the desktop app
+
+The desktop app shows AVIF images with a decoder of the system. Without one, the preview says that the decoder is missing, and every other image format still works.
+
+| Platform | Decoder |
+| --- | --- |
+| macOS | Part of the system. |
+| Linux | `libdav1d.so.7`, or `libheif` with an AV1 decoder. Debian and Ubuntu have the first as `libdav1d7`. |
+| Windows | The AV1 Video Extension from the Microsoft Store. |
 
 ## When the desktop app's window does not draw
 

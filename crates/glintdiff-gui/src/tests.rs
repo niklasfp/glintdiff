@@ -176,6 +176,7 @@ fn workspace_scenes() -> impl Iterator<Item = &'static crate::SceneDef> {
 
 fn runtime(state: AppState, dark: bool) -> Runtime<AppState> {
     let mut rt = Runtime::new(state, view, (1320.0, 820.0), Env::new(dark, 2.0));
+    rt.set_text_drag_and_drop(crate::TEXT_DRAG);
     rt.frame(0.0);
     rt
 }
@@ -2563,6 +2564,11 @@ fn help_of_key(rt: &Runtime<AppState>, key: &str) -> Option<String> {
         .help
 }
 
+/// The accessibility tree of the window.
+fn accessibility_tree(rt: &Runtime<AppState>) -> serde_json::Value {
+    serde_json::from_str(&rt.accessibility_json().to_string()).expect("the tree is JSON")
+}
+
 /// What assistive technology is told about a keyed element: its role, its name and its states.
 fn accessible(rt: &Runtime<AppState>, key: &str) -> (String, String, Vec<String>) {
     fn find<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
@@ -2574,7 +2580,7 @@ fn accessible(rt: &Runtime<AppState>, key: &str) -> (String, String, Vec<String>
             .iter()
             .find_map(|child| find(child, key))
     }
-    let tree = rt.accessibility_json();
+    let tree = accessibility_tree(rt);
     let node =
         find(&tree, key).unwrap_or_else(|| panic!("{key:?} is not in the accessibility tree"));
     let states = node["states"]
@@ -3464,7 +3470,7 @@ const INLINE_IMAGES_MD: &str = "# ![Logo](assets/logo.png) Inline images\n\n| Ki
 
 #[test]
 fn markdown_draws_images_in_a_table_cell_a_heading_and_a_row_of_badges() {
-    use rune::render::KIND_IMAGE;
+    use rune::render::Kind;
 
     let fx = create_preview_fixture();
     std::fs::write(fx.config.repo_path.join("INLINE.md"), INLINE_IMAGES_MD).unwrap();
@@ -3501,7 +3507,7 @@ fn markdown_draws_images_in_a_table_cell_a_heading_and_a_row_of_badges() {
     let pictures = rt
         .instances
         .iter()
-        .filter(|i| i.params[1] == KIND_IMAGE)
+        .filter(|i| i.kind() == Some(Kind::Image))
         .count();
     assert!(
         pictures >= 4,
@@ -4365,17 +4371,35 @@ fn avif_jxl_and_exr_preview_compare_and_markdown_images_in_gui() {
     rt.frame(2.0 / 60.0);
     assert!(text_of_key(&rt, "preview-caption-old").starts_with("Old · AVIF image · 128×96 · "));
     assert!(text_of_key(&rt, "preview-caption-new").starts_with("New · AVIF image · 128×96 · "));
-    for side in [&rt.state.preview.old, &rt.state.preview.new] {
+    // Off macOS the decoder is a library of the system. Without one the pane names it.
+    let no_decoder = |image: &rune::image::Image| {
+        !cfg!(target_os = "macos")
+            && image
+                .error()
+                .is_some_and(|error| error.0.starts_with("AVIF codec unavailable"))
+    };
+    let mut decodes = true;
+    for (side, name) in [
+        (&rt.state.preview.old, "old"),
+        (&rt.state.preview.new, "new"),
+    ] {
         let pic = side.as_ref().expect("AVIF picture");
+        if no_decoder(&pic.image) {
+            decodes = false;
+            let note = drawn_text(&rt);
+            assert!(rt.find(&format!("preview-note-{name}")).is_some());
+            assert!(note.contains("No preview: AVIF images need"), "{note}");
+            continue;
+        }
         assert!(pic.image.error().is_none(), "{:?}", pic.image.error());
         assert!(pic.image.is_ready(), "AVIF should decode cleanly in Rune");
     }
     rt.update(|s, _| s.set_compare_mode(CompareMode::Swipe));
     rt.frame(3.0 / 60.0);
-    assert!(rt.find("compare-canvas").is_some());
+    assert_eq!(rt.find("compare-canvas").is_some(), decodes);
     rt.update(|s, _| s.set_compare_mode(CompareMode::OnionSkin));
     rt.frame(4.0 / 60.0);
-    assert!(rt.find("compare-canvas").is_some());
+    assert_eq!(rt.find("compare-canvas").is_some(), decodes);
     rt.update(|s, _| {
         s.set_compare_mode(CompareMode::Difference);
         s.preview.wait_for_images();
@@ -4457,6 +4481,10 @@ fn avif_jxl_and_exr_preview_compare_and_markdown_images_in_gui() {
         .expect("Markdown preview");
     assert_eq!(images.len(), 4);
     for (link, image) in images {
+        if link.ends_with(".avif") && !decodes {
+            assert!(no_decoder(image), "{link}: {:?}", image.error());
+            continue;
+        }
         assert!(image.error().is_none(), "{link}: {:?}", image.error());
         assert!(image.is_ready(), "{link} should decode");
     }
@@ -14597,20 +14625,21 @@ fn the_row_being_read_stays_where_it_is_when_rows_above_it_go_or_come() {
         settle_frames(&mut rt);
         assert_eq!(hunks(&rt), 46);
         assert_eq!(span_of_key(&rt, &key), Some(reading), "{layout:?}");
+        let without = offset(&rt);
         assert!(
-            offset(&rt) < before - 100.0,
-            "{layout:?}: {} from {before}",
-            offset(&rt)
+            without < before - 100.0,
+            "{layout:?}: {without} from {before}"
         );
 
-        // And back: the rows come in above the reader.
+        // And back: the rows come in above the reader. How far that scrolls the pane depends
+        // on the heights guessed for rows that were never drawn, so it need not be `before`.
         rt.update(|s, _| s.toggle_whitespace());
         settle_frames(&mut rt);
         assert_eq!(hunks(&rt), 50);
         assert_eq!(span_of_key(&rt, &key), Some(reading), "{layout:?}");
         assert!(
-            offset(&rt) > before - 100.0,
-            "{layout:?}: {} from {before}",
+            offset(&rt) > without + 100.0,
+            "{layout:?}: {} from {without}",
             offset(&rt)
         );
 
@@ -30485,7 +30514,7 @@ fn accessible_keys(rt: &Runtime<AppState>) -> Vec<String> {
         }
     }
     let mut keys = Vec::new();
-    walk(&rt.accessibility_json(), &mut keys);
+    walk(&accessibility_tree(rt), &mut keys);
     keys
 }
 
@@ -34425,7 +34454,6 @@ mod updates_loopback_tests {
     use rune_update::platform::{Platform, Report, StageStep};
     use rune_update::service::{QuitDecision, QuitRequester, UpdaterService};
     use rune_update::store::{FileUpdateStore, UpdateStore};
-    use rune_update::transport::{Transport, UreqTransport};
     use rune_update::trust::{MacTeamPolicy, SignatureMode, TrustPolicy, WindowsPublisherPolicy};
 
     struct LoopbackServer {
@@ -34527,13 +34555,12 @@ mod updates_loopback_tests {
         fn new(
             config: UpdaterConfig,
             feed: Arc<dyn Feed>,
-            transport: Arc<dyn Transport>,
             store: Arc<dyn UpdateStore>,
             stage_dir: PathBuf,
             handoff_called: Arc<AtomicBool>,
         ) -> Self {
             let version = config.current_version.clone();
-            let engine = UpdateEngine::new(config, feed, transport, store);
+            let engine = crate::updates_ui::update_engine(config, feed, store);
             Self {
                 version,
                 engine,
@@ -34744,7 +34771,6 @@ mod updates_loopback_tests {
         let cfg = test_updater_config(public, tmp.path().to_path_buf());
         let feed: Arc<dyn Feed> =
             Arc::new(crate::updates_ui::stable_feed(server.url("/latest.json")));
-        let transport: Arc<dyn Transport> = Arc::new(UreqTransport::new());
         let store: Arc<dyn UpdateStore> = Arc::new(FileUpdateStore::new(store_path.clone()));
         let hooks: Arc<dyn rune_update::hooks::UpdateHooks> =
             Arc::new(crate::updates_ui::GlintDiffUpdateHooks);
@@ -34757,7 +34783,6 @@ mod updates_loopback_tests {
                 Some(Arc::new(LoopbackPlatform::new(
                     platform_cfg,
                     feed,
-                    transport,
                     platform_store,
                     platform_stage,
                     handoff_flag,
@@ -35030,7 +35055,6 @@ mod updates_loopback_tests {
         let cfg = test_updater_config(public_key_from_secret(&secret), tmp.path().to_path_buf());
         let feed: Arc<dyn Feed> =
             Arc::new(crate::updates_ui::stable_feed(server.url("/latest.json")));
-        let transport: Arc<dyn Transport> = Arc::new(UreqTransport::new());
         let store: Arc<dyn UpdateStore> =
             Arc::new(FileUpdateStore::new(tmp.path().join("store.json")));
         let platform_cfg = cfg.clone();
@@ -35042,7 +35066,6 @@ mod updates_loopback_tests {
                 Some(Arc::new(LoopbackPlatform::new(
                     platform_cfg,
                     feed,
-                    transport,
                     platform_store,
                     stage_dir,
                     Arc::new(AtomicBool::new(false)),
@@ -35153,7 +35176,6 @@ mod updates_loopback_tests {
         let cfg = test_updater_config(public, tmp.path().to_path_buf());
         let feed: Arc<dyn Feed> =
             Arc::new(crate::updates_ui::stable_feed(server.url("/latest.json")));
-        let transport: Arc<dyn Transport> = Arc::new(UreqTransport::new());
         let store: Arc<dyn UpdateStore> = Arc::new(FileUpdateStore::new(store_path));
         let platform_cfg = cfg.clone();
         let platform_store = Arc::clone(&store);
@@ -35164,7 +35186,6 @@ mod updates_loopback_tests {
                 Some(Arc::new(LoopbackPlatform::new(
                     platform_cfg,
                     feed,
-                    transport,
                     platform_store,
                     platform_stage,
                     handoff_flag,
@@ -35199,10 +35220,9 @@ mod updates_loopback_tests {
         // Rollback test: persisted sequence is now 50; a manifest with sequence 49 must be rejected.
         let engine_store = Arc::clone(&store);
         let engine_cfg = cfg.clone();
-        let rollback_engine = UpdateEngine::new(
+        let rollback_engine = crate::updates_ui::update_engine(
             cfg,
             Arc::new(crate::updates_ui::stable_feed(server.url("/rollback.json"))),
-            Arc::new(UreqTransport::new()),
             store,
         );
         let rollback_platform = TargetPlatform {
@@ -35227,12 +35247,11 @@ mod updates_loopback_tests {
 
         // A manifest of the other channel is refused by the stable feed, though it is signed with
         // the trusted key and newer.
-        let channel_engine = UpdateEngine::new(
+        let channel_engine = crate::updates_ui::update_engine(
             engine_cfg,
             Arc::new(crate::updates_ui::stable_feed(
                 server.url("/prerelease.json"),
             )),
-            Arc::new(UreqTransport::new()),
             engine_store,
         );
         let channel_err = channel_engine
@@ -35242,6 +35261,62 @@ mod updates_loopback_tests {
             channel_err.to_string().contains("channel"),
             "unexpected error: {channel_err}"
         );
+    }
+
+    #[test]
+    fn the_updater_takes_a_release_only_on_a_signature_of_a_trusted_key() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let [trusted, stranger] = [(); 2].map(|()| generate_keypair_seed().expect("key"));
+        let server = LoopbackServer::start(|base| {
+            let signed = |by| signed_manifest_json(by, base, "99.0.0", 7, b"payload");
+            let ours = signed(&trusted);
+            let mut unsigned: serde_json::Value = serde_json::from_slice(&ours).unwrap();
+            for target in unsigned["release"]["targets"]
+                .as_object_mut()
+                .unwrap()
+                .values_mut()
+            {
+                target.as_object_mut().unwrap().remove("signature").unwrap();
+            }
+            vec![
+                ("/ours.json".to_string(), ours),
+                ("/theirs.json".to_string(), signed(&stranger)),
+                ("/unsigned.json".to_string(), unsigned.to_string().into()),
+            ]
+        });
+        let check = |manifest: &str, keys: Vec<[u8; 32]>| {
+            let mut config =
+                test_updater_config(public_key_from_secret(&trusted), tmp.path().to_path_buf());
+            config.trust.ed25519_public_keys = keys;
+            let engine = crate::updates_ui::update_engine(
+                config,
+                Arc::new(crate::updates_ui::stable_feed(server.url(manifest))),
+                Arc::new(rune_update::store::MemoryUpdateStore::default()),
+            );
+            let platform = TargetPlatform {
+                os: TargetOs::Linux,
+                arch: TargetArch::X86_64,
+                install: RuneInstallKind::Linux(LinuxPkgKind::Unpacked),
+            };
+            engine.check_feed(platform, &["linux-x86_64-zst"])
+        };
+        let ours = public_key_from_secret(&trusted);
+        let another = public_key_from_secret(&stranger);
+        assert!(matches!(
+            check("/ours.json", vec![ours]),
+            Ok(FeedOutcome::Available(_))
+        ));
+        assert!(matches!(
+            check("/ours.json", vec![another, ours]),
+            Ok(FeedOutcome::Available(_))
+        ));
+        for (manifest, keys) in [
+            ("/theirs.json", vec![ours]),
+            ("/unsigned.json", vec![ours]),
+            ("/ours.json", vec![]),
+        ] {
+            assert!(check(manifest, keys).is_err(), "{manifest} was accepted");
+        }
     }
 
     #[test]

@@ -40,8 +40,6 @@ Run everything from the repository root.
    cargo test --manifest-path crates/glintdiff-gui/Cargo.toml --locked
    ```
 
-   On Linux this workspace needs `libxkbcommon-dev` to link.
-
 ## `--locked` is required
 
 Keep `--locked` on every clippy and test command; CI uses it. If Cargo refuses to run because a

@@ -7,13 +7,18 @@
 //! - Enforces HTTPS-only redirects (up to 5 hops; debug/test loopback HTTP allowed without
 //!   HTTPS downgrade), a hard `256 KiB` manifest cap, request timeouts, strict Ed25519 signature
 //!   verification, and monotonic `sequence` anti-rollback protection.
+//! - [`UpdateHttp`] hands the same client and the same rules to the desktop app's in-place
+//!   updater, which reads the manifest and streams the archive itself.
 
 use std::cmp::Ordering;
-use std::io::Read as _;
+use std::io::{self, Read};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, Response};
+use reqwest::header::{
+    AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue, LOCATION, PROXY_AUTHORIZATION,
+};
 use reqwest::redirect::Policy;
 use serde_json::Value;
 
@@ -32,6 +37,8 @@ use super::{DEFAULT_API_BASE, DEFAULT_WEB_BASE, MAX_MANIFEST_BYTES, UpdateError,
 
 const MAX_REDIRECTS: usize = 5;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a download may wait for the answer, or for the next bytes of it.
+const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Endpoints queried by an update check (defaults to GitHub Releases; overridable in tests with
 /// a local loopback server).
@@ -366,6 +373,55 @@ fn fetch_bounded(
     max_bytes: usize,
     headers: &[(&str, &str)],
 ) -> Result<Option<String>, UpdateError> {
+    let resp = get_following_redirects(client, initial_url, header_map(headers)?, None)?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(UpdateError::network(format!(
+            "release server returned HTTP {}",
+            status.as_u16()
+        )));
+    }
+
+    let mut buf = Vec::new();
+    resp.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| UpdateError::network(format!("reading release manifest: {e}")))?;
+    if buf.len() > max_bytes {
+        return Err(UpdateError::format(format!(
+            "release manifest exceeds maximum allowed size ({max_bytes} bytes)"
+        )));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| UpdateError::format("release manifest is not valid UTF-8"))
+}
+
+fn header_map<K: AsRef<str>, V: AsRef<str>>(headers: &[(K, V)]) -> Result<HeaderMap, UpdateError> {
+    let mut map = HeaderMap::with_capacity(headers.len());
+    for (name, value) in headers {
+        let (name, value) = (name.as_ref(), value.as_ref());
+        let invalid = || UpdateError::format(format!("invalid request header: {name}"));
+        map.append(
+            HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid())?,
+            HeaderValue::from_str(value).map_err(|_| invalid())?,
+        );
+    }
+    Ok(map)
+}
+
+/// Requests `initial_url` and follows its redirects by hand, whatever status the last answer
+/// has: only an address [`allowed_update_url`] accepts, never from HTTPS to anything else, no
+/// redirect at all from a loopback address, and at most [`MAX_REDIRECTS`] of them, each begun
+/// before `deadline`. What identifies the caller goes to the first address only.
+fn get_following_redirects(
+    client: &Client,
+    initial_url: &str,
+    mut headers: HeaderMap,
+    deadline: Option<Instant>,
+) -> Result<Response, UpdateError> {
     if !allowed_update_url(initial_url) {
         return Err(UpdateError::verification(format!(
             "refusing disallowed update URL: {initial_url}"
@@ -380,68 +436,111 @@ fn fetch_bounded(
                 "refusing HTTPS downgrade to {current_url}"
             )));
         }
-        let mut req = client.get(&current_url);
-        for &(k, v) in headers {
-            req = req.header(k, v);
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(UpdateError::network(TIMED_OUT));
         }
-        let mut resp = req.send().map_err(classify_reqwest_error)?;
-        let status = resp.status();
-
-        if status.is_redirection() {
-            if is_loopback_http(&current_url) {
-                return Err(UpdateError::verification(format!(
-                    "refusing redirect ({}) on loopback update URL",
-                    status.as_u16()
-                )));
-            }
-            let location = resp
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| {
-                    UpdateError::network(format!(
-                        "redirect {} missing Location header",
-                        status.as_u16()
-                    ))
-                })?;
-            let next_url = resolve_redirect_url(&current_url, location)?;
-            if started_https && !next_url.starts_with("https://") {
-                return Err(UpdateError::verification(format!(
-                    "refusing redirect from HTTPS to non-HTTPS target: {next_url}"
-                )));
-            }
-            current_url = next_url;
-            continue;
+        let resp = client
+            .get(&current_url)
+            .headers(headers.clone())
+            .send()
+            .map_err(classify_reqwest_error)?;
+        let status = resp.status().as_u16();
+        // Not every 3xx is a redirect: 304 answers a request that named what it already has.
+        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+            return Ok(resp);
         }
-
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if !status.is_success() {
-            return Err(UpdateError::network(format!(
-                "release server returned HTTP {}",
-                status.as_u16()
+        if is_loopback_http(&current_url) {
+            return Err(UpdateError::verification(format!(
+                "refusing redirect ({status}) on loopback update URL"
             )));
         }
-
-        let mut buf = Vec::new();
-        (&mut resp)
-            .take((max_bytes as u64).saturating_add(1))
-            .read_to_end(&mut buf)
-            .map_err(|e| UpdateError::network(format!("reading release manifest: {e}")))?;
-        if buf.len() > max_bytes {
-            return Err(UpdateError::format(format!(
-                "release manifest exceeds maximum allowed size ({max_bytes} bytes)"
+        let location = resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                UpdateError::network(format!("redirect {status} missing Location header"))
+            })?;
+        let next_url = resolve_redirect_url(&current_url, location)?;
+        if started_https && !next_url.starts_with("https://") {
+            return Err(UpdateError::verification(format!(
+                "refusing redirect from HTTPS to non-HTTPS target: {next_url}"
             )));
         }
-        return String::from_utf8(buf)
-            .map(Some)
-            .map_err(|_| UpdateError::format("release manifest is not valid UTF-8"));
+        for name in [AUTHORIZATION, PROXY_AUTHORIZATION, COOKIE] {
+            headers.remove(name);
+        }
+        current_url = next_url;
     }
 
     Err(UpdateError::network(
-        "too many redirects while fetching release manifest",
+        "too many redirects while contacting GitHub Releases",
     ))
+}
+
+/// The answer to a request of the in-place updater, its body still to be read.
+pub struct UpdateResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Box<dyn Read + Send>,
+}
+
+/// Requests for an updater that reads and verifies the answers itself (`rune-update` in the
+/// desktop app), under the rules of [`get_following_redirects`]. The bytes are as the server sent
+/// them and nothing here vouches for them.
+pub struct UpdateHttp {
+    client: Client,
+}
+
+impl UpdateHttp {
+    pub fn new() -> Result<Self, UpdateError> {
+        Self::with_stall_timeout(STALL_TIMEOUT)
+    }
+
+    pub(super) fn with_stall_timeout(stall: Duration) -> Result<Self, UpdateError> {
+        Ok(Self {
+            client: build_client(stall)?,
+        })
+    }
+
+    /// Requests `url` and returns the answer whatever its status. `timeout` bounds all of it, the
+    /// body included, and is looked at whenever something arrives; a server that sends nothing
+    /// is given up on after [`STALL_TIMEOUT`].
+    pub fn get(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        timeout: Duration,
+    ) -> Result<UpdateResponse, UpdateError> {
+        let deadline = Instant::now().checked_add(timeout);
+        let resp = get_following_redirects(&self.client, url, header_map(headers)?, deadline)?;
+        let text = |(name, value): (&HeaderName, &HeaderValue)| {
+            Some((name.as_str().to_string(), value.to_str().ok()?.to_string()))
+        };
+        Ok(UpdateResponse {
+            status: resp.status().as_u16(),
+            headers: resp.headers().iter().filter_map(text).collect(),
+            body: Box::new(BodyUntil {
+                body: resp,
+                deadline,
+            }),
+        })
+    }
+}
+
+/// A body that can be read until `deadline`.
+struct BodyUntil {
+    body: Response,
+    deadline: Option<Instant>,
+}
+
+impl Read for BodyUntil {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.deadline.is_some_and(|at| Instant::now() >= at) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, TIMED_OUT));
+        }
+        self.body.read(buf)
+    }
 }
 
 fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, UpdateError> {
@@ -456,12 +555,14 @@ fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, Upd
     resolve_asset_url(current_url, location)
 }
 
+const TIMED_OUT: &str = "request timed out while contacting GitHub Releases";
+
 fn classify_reqwest_error(err: reqwest::Error) -> UpdateError {
     if err.is_timeout() {
-        UpdateError::network("request timed out while contacting GitHub Releases")
+        UpdateError::network(TIMED_OUT)
     } else if err.is_connect() {
         UpdateError::network("could not reach GitHub Releases (offline or connection refused)")
     } else {
-        UpdateError::network(format!("could not fetch release manifest: {err}"))
+        UpdateError::network(format!("could not reach GitHub Releases: {err}"))
     }
 }

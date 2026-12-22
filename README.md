@@ -49,7 +49,6 @@ Requires Rust (2024 edition).
 cargo install --locked --path crates/glintdiff-cli
 
 # Native GPU desktop app (`glintdiff-gui`)
-# On Linux, install `libxkbcommon-dev` first.
 cargo install --locked --path crates/glintdiff-gui
 ```
 

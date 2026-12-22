@@ -30,15 +30,20 @@ use glintdiff_core::updates::{
 };
 use rune::{AppHandle, QuitReason, Waker};
 use rune_update::config::UpdaterConfig;
-#[cfg(any(target_os = "linux", test))]
-use rune_update::feed::StaticJsonFeed;
-#[cfg(any(target_os = "linux", test))]
-use rune_update::hooks::UpdateHooks;
 use rune_update::machine::View as ServiceView;
 use rune_update::model::BuildChannel;
 use rune_update::platform::StageStep;
 use rune_update::service::{Answer, QuitDecision, QuitRequester, Ticket, UpdaterService};
 use rune_update::trust::{MacTeamPolicy, SignatureMode, TrustPolicy, WindowsPublisherPolicy};
+#[cfg(any(target_os = "linux", test))]
+use rune_update::{
+    crypto::{SignatureVerifier, VerificationKey},
+    engine::UpdateEngine,
+    feed::{Feed, StaticJsonFeed},
+    hooks::{ExternalOpen, UpdateHooks},
+    store::UpdateStore,
+    transport::{HttpRequest, HttpResponse, Transport, TransportError},
+};
 
 use crate::{APP_ID, AppState};
 
@@ -264,7 +269,7 @@ pub(crate) struct GlintDiffUpdateHooks;
 
 #[cfg(any(target_os = "linux", test))]
 impl UpdateHooks for GlintDiffUpdateHooks {
-    fn open_external_url(&self, url: &str) -> Result<(), String> {
+    fn open_external_url(&self, url: &str) -> Result<ExternalOpen, String> {
         self.preflight_external_url(url)?;
         let (program, args) = glintdiff_core::references::open_url_command(url)
             .ok_or_else(|| format!("refusing disallowed URL: {url}"))?;
@@ -274,9 +279,80 @@ impl UpdateHooks for GlintDiffUpdateHooks {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .map(|_| ())
+            .map(|_| ExternalOpen::Handled)
             .map_err(|e| format!("could not open {url}: {e}"))
     }
+}
+
+/// The requests of `rune-update`, sent by `glintdiff-core` under the rules of its own update
+/// checks: HTTPS only, across redirects too. The client is made for the first request, so a
+/// window that never checks for updates has none.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+pub(crate) struct CoreTransport {
+    http: std::sync::OnceLock<Result<updates::UpdateHttp, updates::UpdateError>>,
+}
+
+/// For a request that names no timeout; the engine names one for each of its own.
+#[cfg(any(target_os = "linux", test))]
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[cfg(any(target_os = "linux", test))]
+impl Transport for CoreTransport {
+    fn get(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        let failed = |err: updates::UpdateError| match err.kind {
+            updates::UpdateErrorKind::Verification => TransportError::Policy(err.message),
+            _ => TransportError::Network(err.message),
+        };
+        let http = self.http.get_or_init(updates::UpdateHttp::new);
+        let answer = http
+            .as_ref()
+            .map_err(|err| failed(err.clone()))?
+            .get(
+                &req.url,
+                &req.headers,
+                req.timeout.unwrap_or(REQUEST_TIMEOUT),
+            )
+            .map_err(failed)?;
+        Ok(HttpResponse {
+            status: answer.status,
+            headers: answer.headers,
+            body: answer.body,
+        })
+    }
+}
+
+/// The signature check of `glintdiff-core`, for `rune-update`: the desktop app takes an update on
+/// the word of the same code as `glintdiff update` and the release workflow.
+#[cfg(any(target_os = "linux", test))]
+struct CoreSignatureVerifier;
+
+#[cfg(any(target_os = "linux", test))]
+impl SignatureVerifier for CoreSignatureVerifier {
+    fn verify(
+        &self,
+        allowed_keys: &[VerificationKey],
+        message: &[u8],
+        signature: &str,
+    ) -> Result<(), rune_update::model::UpdateError> {
+        let keys: Vec<[u8; 32]> = allowed_keys
+            .iter()
+            .filter_map(|key| key.bytes().try_into().ok())
+            .collect();
+        updates::verify_signature_strict(&keys, message, signature)
+            .map_err(|err| rune_update::model::UpdateError::verification(err.message))
+    }
+}
+
+/// The engine of the in-place updater: requests and signature checks are `glintdiff-core`'s.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn update_engine(
+    config: UpdaterConfig,
+    feed: Arc<dyn Feed>,
+    store: Arc<dyn UpdateStore>,
+) -> UpdateEngine {
+    UpdateEngine::new(config, feed, Arc::new(CoreTransport::default()), store)
+        .with_signature_verifier(Arc::new(CoreSignatureVerifier))
 }
 
 /// Builds a [`QuitRequester`] that routes `rune-update`'s `Effect::AskQuit` through Rune's
@@ -401,26 +477,28 @@ impl GuiUpdater {
                 updates_dir.clone(),
             );
             let linux_cfg = build_linux_config(&updater_cfg);
-            let store: Arc<dyn rune_update::store::UpdateStore> = updates_dir
+            let store: Arc<dyn UpdateStore> = updates_dir
                 .as_ref()
                 .map(|dir| {
                     Arc::new(rune_update::store::FileUpdateStore::new(
                         dir.join("store.json"),
-                    )) as Arc<dyn rune_update::store::UpdateStore>
+                    )) as Arc<dyn UpdateStore>
                 })
                 .unwrap_or_else(|| Arc::new(rune_update::store::MemoryUpdateStore::default()));
             let hooks: Arc<dyn UpdateHooks> = Arc::new(GlintDiffUpdateHooks);
-            let feed: Arc<dyn rune_update::feed::Feed> = Arc::new(stable_feed(format!(
+            let feed: Arc<dyn Feed> = Arc::new(stable_feed(format!(
                 "{}/releases/latest/download/latest.json",
                 updates::DEFAULT_WEB_BASE
             )));
-            let transport: Arc<dyn rune_update::transport::Transport> =
-                Arc::new(rune_update::transport::UreqTransport::new());
             let make_store = Arc::clone(&store);
             let make_hooks = Arc::clone(&hooks);
             let make_platform: rune_update::service::MakePlatform = Box::new(move || {
-                rune_update::linux::Linux::new(
-                    &exe_path, linux_cfg, feed, transport, make_store, make_hooks,
+                let engine = update_engine(linux_cfg.updater.clone(), feed, make_store);
+                rune_update::linux::Linux::with_engine(
+                    &exe_path,
+                    linux_cfg,
+                    Arc::new(engine),
+                    make_hooks,
                 )
                 .map(|p| Arc::new(p) as Arc<dyn rune_update::platform::Platform>)
             });

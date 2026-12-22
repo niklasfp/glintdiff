@@ -89,7 +89,8 @@ else
         cargo run --quiet --locked -p glintdiff-tui --example snap_tui -- "$@"
     }
     gui() {
-        cargo run --quiet --locked --manifest-path crates/glintdiff-gui/Cargo.toml -- "$@"
+        cargo run --quiet --locked --manifest-path crates/glintdiff-gui/Cargo.toml \
+            --features tooling -- "$@"
     }
 
     tui --demo-repo "$demo"

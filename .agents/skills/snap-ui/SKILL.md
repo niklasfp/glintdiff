@@ -26,8 +26,11 @@ Run everything from the repository root.
 
    ```bash
    cargo run -p glintdiff-tui --locked --example snap_tui -- --list-scenes
-   cargo run --manifest-path crates/glintdiff-gui/Cargo.toml --locked -- --repo . --list-scenes
+   cargo run --manifest-path crates/glintdiff-gui/Cargo.toml --locked --features tooling -- --repo . --list-scenes
    ```
+
+   The desktop app renders scenes only with `--features tooling`: without it a debug build has
+   none of these switches either, and shipped builds never have them.
 
 3. **Pick the scenes that show the change.** If no scene shows it, add one: the `SCENES` list and
    its `match` arm in `crates/glintdiff-tui/examples/snap_tui.rs`, and `SCENES` in
@@ -43,7 +46,7 @@ Run everything from the repository root.
 5. **Render each GUI scene** to PNG, once per theme (`dark` and `light`):
 
    ```bash
-   cargo run --manifest-path crates/glintdiff-gui/Cargo.toml --locked -- \
+   cargo run --manifest-path crates/glintdiff-gui/Cargo.toml --locked --features tooling -- \
      --repo . --snap <out>/gui-<scene>-<theme>.png \
      --scene <scene> --theme <theme> --size 1320x820 --scale 2
    ```

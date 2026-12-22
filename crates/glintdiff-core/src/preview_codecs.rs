@@ -11,8 +11,8 @@
 //!   picture is made: linear samples are unpremultiplied, clamped to `[0, 1]` and encoded.
 //! - **AVIF** (`avif-parse` + bounded container/AV1 OBU/orientation preflight): probes still
 //!   images (with `irot`/`imir` orientation) and rejects animated AVIF (`avis`) cleanly without
-//!   pulling `rav1d` or `unsafe` into `glintdiff-core`. `glintdiff-gui` decodes AVIF natively
-//!   through Rune.
+//!   pulling a decoder or `unsafe` into `glintdiff-core`. `glintdiff-gui` shows AVIF with the
+//!   system's decoder, through Rune.
 
 // The AVIF container and AV1 header checks, the JPEG XL header and pixel streaming code and the
 // OpenEXR header checks are adapted from the `rune-image` crate of Anomaly Rune, under this licence:

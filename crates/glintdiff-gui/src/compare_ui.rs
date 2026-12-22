@@ -692,7 +692,7 @@ fn stage_note(message: String, color: Color, theme: &GuiTheme, kit: &Kit) -> El 
         .w_full()
         .grow(1.0)
         .padding(16.0)
-        .child(text(message).font(theme.ui(kit)).color(color))
+        .child(text(message).wrap().font(theme.ui(kit)).color(color))
 }
 
 /// The stage Swipe, Onion Skin and Difference share: both pictures at one zoom and pan.
@@ -717,7 +717,7 @@ fn stage_content(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     };
     if let Some(error) = old.image.error().or(new.image.error()) {
         return stage_note(
-            format!("No preview: could not decode the image ({error})."),
+            format!("No preview: {}.", crate::preview::decode_failure(error)),
             theme.warn,
             theme,
             kit,

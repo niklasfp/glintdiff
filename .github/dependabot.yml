@@ -64,16 +64,10 @@ updates:
     commit-message:
       prefix: "build(deps-gui)"
     ignore:
-      # Anomaly Rune and its [patch.crates-io] crates are pinned to a coordinated Git rev;
-      # bump them intentionally rather than via automated bot PRs.
+      # Every crate of Anomaly Rune is pinned to one Git rev; bump it intentionally rather than
+      # via automated bot PRs.
       - dependency-name: "rune"
-      - dependency-name: "rune-kit"
-      - dependency-name: "wgpu-hal"
-      - dependency-name: "naga"
-      - dependency-name: "winit"
-      - dependency-name: "sctk-adwaita"
-      - dependency-name: "parley_engine"
-      - dependency-name: "accesskit_*"
+      - dependency-name: "rune-*"
     groups:
       desktop-minor-and-patch:
         patterns:

@@ -15,9 +15,10 @@ name = "glintdiff-gui"
 path = "src/main.rs"
 
 [features]
-# Rune's headless tooling (`--snap`, `--scene`, ...) in release builds; debug builds always have
-# it. Off by default, so shipped binaries are unchanged. `tools/bench/run.sh` turns it on to time
-# a headless `--snap` launch of the release executable.
+# Rune's headless tooling (`--snap`, `--scene`, `--list-scenes`, ...). No build has it on its own,
+# debug builds included, so shipped binaries never carry it. Rendering a scene turns it on
+# (`cargo run --features tooling`), and so does `tools/bench/run.sh`, to time a headless `--snap`
+# launch of the release executable.
 tooling = ["rune/tooling"]
 
 # End-to-end scenario process started by `glintdiff-bench run` (see docs/benchmarks/README.md).
@@ -34,14 +35,23 @@ clap = { version = "4.6", features = ["derive"] }
 glintdiff-core = { path = "../glintdiff-core", default-features = false, features = ["cli"] }
 glintdiff-mcp = { path = "../glintdiff-mcp" }
 # Rune's default features without the ones the app has no use for: media playback and
-# recording (`media`, `macos-media`), PDF pages (`pdf-preview`) and the web-only `jspi` and
-# `web-video`, plus opt-in `native-file-dialog`. Keep this list in step with Rune's `default`
-# when the pin moves.
-rune = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6", default-features = false, features = [
+# recording (`media`, `macos-media`, `windows-media`), PDF pages (`pdf-preview`), the compiler for
+# shaders an app brings itself (`wgsl-compiler`, `metal-wgsl-compiler`), development tools
+# (`devtools`, `headless`, `json`) and the web-only ones, plus opt-in `avif`, `exr`, `jxl`,
+# `native-file-dialog` and `svg-text`. Rune puts parts of its runtime behind features too, and a
+# part that is off compiles to a stub that does nothing (text fields, virtual lists), so a feature
+# another one switches on today is still listed when the app relies on it. Compare this list with
+# Rune's `default` whenever the pin moves.
+rune = { git = "https://github.com/anomalyco/rune", rev = "b5ec088cc32b487044a8102437d2c3e7d27baf11", default-features = false, features = [
+    "aat",
     "accessibility",
+    "animated",
+    "autohint",
     "avif",
     "bmp",
+    "cpu-boot",
     "dbus",
+    "desktop-shell",
     "embedded-fonts",
     "exr",
     "gif",
@@ -50,24 +60,37 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a
     "ico",
     "jpeg",
     "jxl",
+    "layer-effects",
+    "macos-standard-menus",
     "metal-backend",
     "native-file-dialog",
+    "partial-damage",
     "png",
+    "retained-paint",
     "svg",
     "svg-raster",
-    "wayland-csd-frame",
-    "wayland-csd-title",
+    "svg-text",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "tt-hinting",
+    "virtual-list",
     "webp",
     "x11",
 ] }
 # `rune-kit-core` under the name `rune-kit`: the `rune-kit` crate is the same components with
 # Rune's studio set (charts, code editor, node graph) always built in, which the app does not use.
-rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6", default-features = false, features = ["syntax", "markdown", "mermaid"] }
-# Cross-platform self-updater engine (Ed25519 trust, verified streaming transport, Linux unpacked
-# in-place swap, and `QuitReason::Update` consent state machine).
-rune-update = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6", default-features = false, features = ["in-app", "net", "tar-zst", "ed25519"] }
+rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "b5ec088cc32b487044a8102437d2c3e7d27baf11", default-features = false, features = ["syntax", "markdown", "mermaid"] }
+# Cross-platform self-updater engine (streaming size and checksum verification, Linux unpacked
+# in-place swap, and `QuitReason::Update` consent state machine). Without `net` and `ed25519`: both
+# requests and signature checks go through `glintdiff-core` (`updates_ui.rs`). Rune's own HTTPS
+# loads the system's OpenSSL when it runs, which a Linux system may not have, and its own
+# signature check answers every signature with an error while its feature is off.
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "b5ec088cc32b487044a8102437d2c3e7d27baf11", default-features = false, features = ["in-app", "tar-zst"] }
 
 [dev-dependencies]
+# Tests read the accessibility tree as JSON.
+rune = { git = "https://github.com/anomalyco/rune", rev = "b5ec088cc32b487044a8102437d2c3e7d27baf11", default-features = false, features = ["json"] }
 # Shared fixtures, measurement and result model for `benches/bench_gui.rs`.
 glintdiff-bench = { path = "../glintdiff-bench" }
 serde_json = "1.0"
@@ -76,13 +99,6 @@ tempfile = "3.20"
 # The build script embeds the Windows icon and version information; other hosts build nothing extra.
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"
-
-[patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6" }
 
 # Optimised builds for trying the app locally. Incremental compilation and many
 # codegen units keep a one-file change from rebuilding the whole crate. Line
