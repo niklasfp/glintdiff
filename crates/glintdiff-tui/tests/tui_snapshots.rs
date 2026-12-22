@@ -21245,6 +21245,7 @@ fn edit_prompt(
         kind: PermissionKind::Edit,
         title: "Edit src/calc.rs".to_string(),
         targets: vec!["src/calc.rs".to_string()],
+        files: vec!["src/calc.rs".into()],
         session_eligible,
         more: Vec::new(),
         change: None,
@@ -22392,6 +22393,34 @@ fn a_card_without_room_leaves_no_word_of_it_behind_when_the_tab_changes() {
     assert!(!screen.contains("No room"), "{screen}");
 }
 
+/// The status line names a key of the card only while the card gets it: with the keyboard in
+/// the diff, `n` goes to the next hunk.
+#[test]
+fn a_card_without_room_names_the_way_to_it_while_another_pane_has_the_keyboard() {
+    use glintdiff_core::assistant::permission_change::sample::Sample;
+    use glintdiff_tui::state::FocusPane;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = card_model(&ws, Sample::Long);
+    for (focus, says, never) in [
+        (FocusPane::Diff, "gy: go to its card", "n: Reject"),
+        (FocusPane::Inspector, "n: Reject", "gy:"),
+        (FocusPane::Files, "gy: go to its card", "n: Reject"),
+    ] {
+        model.focus = focus;
+        let _ = render_to_string(&mut model, 156, 12);
+        let said = model.status_message.clone().unwrap_or_default();
+        assert!(said.contains("No room to show this request"), "{said}");
+        assert!(said.contains(says) && !said.contains(never), "{said}");
+    }
+    // With room again, the same holds for the keys that allow it.
+    let _ = render_to_string(&mut model, 156, 36);
+    let said = model.status_message.clone().unwrap_or_default();
+    assert!(said.contains("gy: go to its card"), "{said}");
+    assert!(!said.contains("No room"), "{said}");
+}
+
 /// Code Mode is left while a card is scrolled: its request is answered by nobody, and neither
 /// the footer nor a key speaks of it any more.
 #[test]
@@ -23241,11 +23270,13 @@ mod the_file_an_agent_changes {
     fn is_named_as_the_agents_only_when_a_call_of_its_own_wrote_it() {
         let elsewhere = PermissionPrompt {
             targets: vec!["src/other.rs".to_string()],
+            files: vec!["src/other.rs".into()],
             ..edit_prompt(1, true)
         };
         let command = PermissionPrompt {
             kind: PermissionKind::Execute,
             targets: vec!["cargo test".to_string()],
+            files: Vec::new(),
             ..edit_prompt(1, false)
         };
         for (what, call) in [

@@ -337,26 +337,23 @@ pub fn terminal_focus(model: &mut AppModel, focused: bool) {
 }
 
 /// Before the status line is drawn: what it says of the request that waits names the keys that
-/// allow it only while its card has room to show it.
+/// allow it only while its card has room to show it, and a key of the card only while the side
+/// panel has the keyboard.
 pub fn status_for_room(model: &mut AppModel) {
     let Some(prompt) = model.code_assistant.waiting_permission() else {
         return;
     };
-    let with_room = waiting_status(model, prompt);
-    let without = format!(
-        "The agent asks: {}. {REQUEST_DOES_NOT_FIT} {REJECT_KEY}: {REJECT_LABEL}",
-        prompt.kind.label()
-    );
-    // Where the tab is not shown there is nothing to say here: the footer names the request.
-    let (is, says) = match model.permission_no_room.get() {
-        Some(_) => (with_room, Some(without)),
-        None => (Some(without), with_room),
-    };
-    if model.status_message.is_some() && model.status_message == is
-        || model.permission_no_room.get().is_none()
-            && model.status_message.as_deref() == Some(NOT_ALLOWED_UNREAD)
-    {
-        model.status_message = says;
+    let no_room = model.permission_no_room.get().is_some();
+    let said_before = model.status_message.as_ref().is_some_and(|said| {
+        [(false, false), (false, true), (true, false), (true, true)]
+            .into_iter()
+            .any(|(no_room, has_keyboard)| *said == request_status(prompt, no_room, has_keyboard))
+            || !no_room && said == NOT_ALLOWED_UNREAD
+    });
+    if said_before {
+        // Where the tab is not shown there is nothing to say here: the footer names the request.
+        model.status_message = request_tab_shown(model)
+            .then(|| request_status(prompt, no_room, model.focus == FocusPane::Inspector));
     }
 }
 
@@ -486,24 +483,40 @@ pub fn show_request(model: &mut AppModel) {
 /// may be allowed so. `None` while the tab is not shown: [`waiting_line`] says it then, for as
 /// long as the request waits.
 pub fn waiting_status(model: &AppModel, prompt: &PermissionPrompt) -> Option<String> {
+    request_tab_shown(model)
+        .then(|| request_status(prompt, false, model.focus == FocusPane::Inspector))
+}
+
+fn request_tab_shown(model: &AppModel) -> bool {
+    model.inspector_open && model.inspector_tab == InspectorTab::Assistant
+}
+
+/// The status line's sentence for `prompt`: that its card has no room, where it has none, and
+/// the keys, or the way to them while another pane has the keyboard.
+fn request_status(prompt: &PermissionPrompt, no_room: bool, has_keyboard: bool) -> String {
     let what = prompt.kind.label();
-    if !model.inspector_open || model.inspector_tab != InspectorTab::Assistant {
-        return None;
+    let room = if no_room {
+        format!(" {REQUEST_DOES_NOT_FIT}")
+    } else {
+        String::new()
+    };
+    if !has_keyboard {
+        return format!(
+            "The agent asks: {what}.{room} {SHOW_REQUEST_KEYS}: go to its card in the AI tab."
+        );
     }
-    if model.focus != FocusPane::Inspector {
-        return Some(format!(
-            "The agent asks: {what}. {SHOW_REQUEST_KEYS}: go to its card in the AI tab."
-        ));
+    if no_room {
+        return format!("The agent asks: {what}.{room} {REJECT_KEY}: {REJECT_LABEL}");
     }
     let session = if prompt.session_eligible {
         format!(" · {ALLOW_EDITS_KEY}: {ALLOW_EDITS_LABEL}")
     } else {
         String::new()
     };
-    Some(format!(
+    format!(
         "The agent asks: {what}. {ALLOW_ONCE_KEY}: {ALLOW_ONCE_LABEL}{session} · {REJECT_KEY}: \
          {REJECT_LABEL}"
-    ))
+    )
 }
 
 /// Whether a permission key reaches the card: Code Mode, a request waiting, and the side

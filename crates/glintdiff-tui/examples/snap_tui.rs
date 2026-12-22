@@ -782,6 +782,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tool_call_id: format!("call-{id}"),
                 kind: PermissionKind::Edit,
                 title,
+                files: targets.iter().map(std::path::PathBuf::from).collect(),
                 targets,
                 session_eligible: true,
             };
@@ -861,6 +862,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 kind: PermissionKind::Edit,
                 title: format!("Edit {path}"),
                 targets: vec![path.clone()],
+                files: vec![path.clone().into()],
                 session_eligible: true,
                 more: Vec::new(),
                 change: None,

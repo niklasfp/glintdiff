@@ -164,6 +164,9 @@ pub(crate) struct Proposed {
     pub approves: Vec<EditText>,
     /// The files those inputs name.
     pub files: Vec<PathBuf>,
+    /// The files whose change the card shows, by the names the diffs and patches it is made
+    /// from give them, one that is renamed under both.
+    pub shown: Vec<PathBuf>,
 }
 
 /// The change a card shows for a call of `kind` that names `paths`, or `None` for a call that
@@ -243,6 +246,13 @@ pub(crate) fn proposed_change(
             approves.push(text);
         }
     }
+    let shown = found
+        .iter()
+        .flat_map(|(files, other)| files.iter().chain(other.iter().flatten()))
+        .flat_map(|file| [Some(&file.path), file.moved_from.as_ref()])
+        .flatten()
+        .cloned()
+        .collect();
     let change = match found {
         Some((files, other)) => card.build(files, other, unreadable, paths),
         None if unreadable => card.without_text(paths, UNREADABLE),
@@ -253,6 +263,7 @@ pub(crate) fn proposed_change(
         change,
         approves,
         files,
+        shown,
     })
 }
 

@@ -736,7 +736,11 @@ pub struct PermissionPrompt {
     pub kind: PermissionKind,
     pub title: String,
     /// What the call acts on: its paths, its command line, or the address it fetches.
+    /// Written to be drawn, so never compared with a path or opened: that is [`Self::files`].
     pub targets: Vec<String>,
+    /// The files the call names, from the working tree where they lie in it, by their real
+    /// names. Empty for a command or a fetch.
+    pub files: Vec<PathBuf>,
     /// Whether "Allow edits until you leave this worktree" may be offered: an edit whose every path is
     /// inside the working tree ([`edit_paths_inside`]).
     pub session_eligible: bool,
@@ -1007,31 +1011,59 @@ pub const TOO_SOON_MESSAGE: &str =
 
 /// The reviewer's "Allow edits until you leave this worktree": in memory only, for one working
 /// tree, until Code Mode is left or another worktree is opened.
+///
+/// A turn gets a handle of its own ([`Self::for_turn`]). Its thread takes an answer a moment
+/// after the reviewer gave it, and Code Mode can have been left by then: a handle from before
+/// [`Self::clear`] sets nothing and is allowed nothing any more.
 #[derive(Clone, Default)]
 pub struct SessionAllowlist {
-    workdir: Arc<Mutex<Option<PathBuf>>>,
+    allowed: Arc<Mutex<Allowance>>,
+    /// The generation this handle is of.
+    generation: u64,
+}
+
+#[derive(Default)]
+struct Allowance {
+    /// Raised each time the allowance is forgotten.
+    generation: u64,
+    workdir: Option<PathBuf>,
 }
 
 impl SessionAllowlist {
-    /// Edits inside `workdir` are allowed from now on.
-    pub fn allow(&self, workdir: &Path) {
-        if let Ok(mut allowed) = self.workdir.lock() {
-            *allowed = Some(workdir.to_path_buf());
+    /// A handle for a turn that starts now.
+    pub fn for_turn(&self) -> Self {
+        Self {
+            allowed: Arc::clone(&self.allowed),
+            generation: self
+                .allowed
+                .lock()
+                .map_or(self.generation, |allowed| allowed.generation),
         }
     }
 
+    /// Edits inside `workdir` are allowed from now on, unless the allowance was cleared since
+    /// this handle was made.
+    pub fn allow(&self, workdir: &Path) {
+        if let Ok(mut allowed) = self.allowed.lock()
+            && allowed.generation == self.generation
+        {
+            allowed.workdir = Some(workdir.to_path_buf());
+        }
+    }
+
+    /// Forgets the allowance, for every handle there is.
     pub fn clear(&self) {
-        if let Ok(mut allowed) = self.workdir.lock() {
-            *allowed = None;
+        if let Ok(mut allowed) = self.allowed.lock() {
+            allowed.generation += 1;
+            allowed.workdir = None;
         }
     }
 
     /// Whether edits inside `workdir` are allowed. Another working tree's allowance is none.
     pub fn allows(&self, workdir: &Path) -> bool {
-        self.workdir
-            .lock()
-            .ok()
-            .is_some_and(|allowed| allowed.as_deref() == Some(workdir))
+        self.allowed.lock().ok().is_some_and(|allowed| {
+            allowed.generation == self.generation && allowed.workdir.as_deref() == Some(workdir)
+        })
     }
 }
 
@@ -1485,6 +1517,9 @@ pub struct Approval {
     /// The changes it was given for, each with its files and its text: one of them has to cover
     /// all that a report says, so two approvals of one call never add up to a third change.
     changes: Vec<ApprovedChange>,
+    /// The files whose diffs the card showed besides `paths`, compared like those. Only a diff
+    /// is held to them: a location or an input that names one goes by `paths`.
+    files: BTreeSet<PathBuf>,
     /// The folder of a command, and every other value its card listed.
     values: RequestValues,
 }
@@ -1515,6 +1550,7 @@ impl Approval {
             paths: BTreeSet::new(),
             targets: BTreeSet::new(),
             changes: Vec::new(),
+            files: BTreeSet::new(),
             values: RequestValues::default(),
         };
         if approval.binds_paths() {
@@ -1545,6 +1581,32 @@ impl Approval {
                 .extend(files.iter().map(|path| approved_path(&root, path)));
         }
         self
+    }
+
+    /// The same, given for a request whose diffs are of `files`.
+    pub fn with_files(mut self, workdir: &Path, files: &[PathBuf]) -> Self {
+        let root = workdir
+            .canonicalize()
+            .unwrap_or_else(|_| workdir.to_path_buf());
+        self.files
+            .extend(files.iter().map(|path| approved_path(&root, path)));
+        self
+    }
+
+    /// Whether `files`, which the agent reports a diff of for the approved call, has one the
+    /// approval was not given for. A command, a fetch and a tool whose card showed no diff
+    /// name no files, so their approval is held to none.
+    pub fn is_for_other_files(&self, workdir: &Path, files: &[PathBuf]) -> bool {
+        if files.is_empty() || !self.binds_paths() && self.files.is_empty() {
+            return false;
+        }
+        let root = workdir
+            .canonicalize()
+            .unwrap_or_else(|_| workdir.to_path_buf());
+        files.iter().any(|path| {
+            let path = approved_path(&root, path);
+            !self.paths.contains(&path) && !self.files.contains(&path)
+        })
     }
 
     /// The same, given for a request whose card also listed `values`.
@@ -1587,6 +1649,7 @@ impl Approval {
             self.paths.extend(other.paths);
             self.targets.extend(other.targets);
             self.changes.extend(other.changes);
+            self.files.extend(other.files);
             self.values.merge(other.values);
         }
     }
@@ -1810,6 +1873,7 @@ mod tests {
             kind,
             title: title.into(),
             targets: targets.iter().map(|target| target.to_string()).collect(),
+            files: Vec::new(),
             session_eligible: false,
             more: Vec::new(),
             change: Some(Arc::new(change(Sample::Placed, "src/a.rs"))),
@@ -1861,6 +1925,7 @@ mod tests {
                 kind,
                 title: "Check".into(),
                 targets: vec!["make".into()],
+                files: Vec::new(),
                 session_eligible: false,
                 more: vec![
                     Detail::Note("Runs in the folder sub.".into()),
@@ -2189,6 +2254,13 @@ mod tests {
         assert!(!allowlist.allows(Path::new("/work/other")));
         let shared = allowlist.clone();
         shared.clear();
+        assert!(!allowlist.allows(here));
+        // A turn from before that sets nothing and is allowed nothing; the next one starts anew.
+        allowlist.allow(here);
+        let next = shared.for_turn();
+        assert!(!next.allows(here));
+        next.allow(here);
+        assert!(next.allows(here) && shared.for_turn().allows(here));
         assert!(!allowlist.allows(here));
     }
 
@@ -2826,6 +2898,7 @@ mod tests {
                     kind,
                     title: "Some\ntool".to_string(),
                     targets: targets.iter().map(|t| t.to_string()).collect(),
+                    files: Vec::new(),
                     session_eligible: false,
                     more: Vec::new(),
                     change: None,

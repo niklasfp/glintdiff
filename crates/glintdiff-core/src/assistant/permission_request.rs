@@ -595,6 +595,7 @@ pub mod sample {
             kind,
             title: title.to_string(),
             targets: acts_on(kind, Some(&input)).into_iter().collect(),
+            files: Vec::new(),
             session_eligible: false,
             more: listed(Path::new("/"), &request).0,
             change: None,

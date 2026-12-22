@@ -1191,31 +1191,28 @@ fn note_paths(
     }
 }
 
-/// What a call acts on, as the permission card lists it.
-fn call_targets(
-    kind: PermissionKind,
-    workdir: &Path,
-    paths: &[PathBuf],
-    input: Option<&Value>,
-) -> Vec<String> {
+/// `paths` as the working tree `workdir` has them, each once; one that lies elsewhere as it is.
+fn from_worktree(workdir: &Path, paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        let path = path.strip_prefix(workdir).unwrap_or(path);
+        if !files.iter().any(|known| known == path) {
+            files.push(path.to_path_buf());
+        }
+    }
+    files
+}
+
+/// What a call acts on, as the permission card lists it: `files`, or what it runs or fetches.
+fn call_targets(kind: PermissionKind, files: &[PathBuf], input: Option<&Value>) -> Vec<String> {
     match kind {
         PermissionKind::Execute | PermissionKind::Fetch => permission_request::acts_on(kind, input)
             .into_iter()
             .collect(),
-        _ => {
-            let mut shown: Vec<String> = Vec::new();
-            for path in paths {
-                let text = path
-                    .strip_prefix(workdir)
-                    .unwrap_or(path)
-                    .display()
-                    .to_string();
-                if !shown.contains(&text) {
-                    shown.push(text);
-                }
-            }
-            shown
-        }
+        _ => files
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect(),
     }
 }
 
@@ -1320,9 +1317,11 @@ fn unlisted_code_tool(
 /// allow is refused without asking ([`unlisted_code_tool`]). A call given no kind but `read` and
 /// no name but `read` that opens an ordinary file of the working tree ([`is_ordinary_read`]) is
 /// allowed, and so is an edit the reviewer allowed until they leave the worktree. Anything else waits for the
-/// reviewer ([`PermissionBroker`]), with no time limit. The allowance covers a call given no kind but `edit`, every path it names
-/// inside the working tree and none of the files the allowance never covers
-/// ([`session_covers`]), and an input that names nothing else ([`edit_targets`]). An approval
+/// reviewer ([`PermissionBroker`]), with no time limit. The allowance covers a call given no
+/// kind but `edit`, every path it names inside the working tree and none of the files the
+/// allowance never covers ([`session_covers`]), and an input that names nothing else
+/// ([`edit_targets`]). The paths are those of the request and of the call's announcement, in
+/// their locations, inputs and diffs. An approval
 /// selects the agent's `allow_once` option and never `allow_always`; a request that offers no
 /// `allow_once` option is refused without asking. The ids of the calls approved are recorded
 /// with what each was approved for, so that a write completing under any other id, or going
@@ -1438,18 +1437,38 @@ async fn code_permission(
             }
         }
     }
+    let request_diffs = sent_diffs(fields.content.as_deref().unwrap_or_default());
+    let announced_diffs = announced.diffs(&id);
+    let announced_input = announced.input(&id);
+    let files_of_diffs: Vec<PathBuf> = request_diffs
+        .iter()
+        .chain(announced_diffs.iter())
+        .map(|diff| diff.path.clone())
+        .collect();
+    // The allowance is given without a card, so it looks at every file the agent has named for
+    // the call, also where the request says another one.
+    let every_file = [
+        paths.as_slice(),
+        &files_of_diffs,
+        &permission_request::named_paths(announced_input.as_ref()),
+    ]
+    .concat();
     let session_eligible = described_as == PermissionKind::Edit
         && kind == Some(ToolKind::Edit)
         && kinds.only(ToolKind::Edit)
         && plain_edit
-        && session_covers(&gate.workdir, &paths);
+        && session_covers(&gate.workdir, &every_file);
     // The input of a tool of no usual kind is listed whole, so its paths are not taken for files
     // of the worktree.
     let acts_on = match described_as {
         PermissionKind::Other if !pkind.needs_approval() => &locations,
         _ => &paths,
     };
-    let targets = call_targets(pkind, &gate.workdir, acts_on, input.as_ref());
+    let files = match pkind {
+        PermissionKind::Execute | PermissionKind::Fetch => Vec::new(),
+        _ => from_worktree(&gate.workdir, acts_on),
+    };
+    let targets = call_targets(pkind, &files, input.as_ref());
 
     let approval = Approval::new(
         &gate.workdir,
@@ -1467,7 +1486,10 @@ async fn code_permission(
         return allow_once;
     }
     if session_eligible && gate.allowlist.allows(&gate.workdir) {
-        gate.decide(&id, Some(approval));
+        gate.decide(
+            &id,
+            Some(approval.with_files(&gate.workdir, &files_of_diffs)),
+        );
         let _ = tell.send(Inbound::Decided {
             call: id.clone(),
             notice: format!(
@@ -1484,9 +1506,6 @@ async fn code_permission(
             "Refused \"{shown_title}\": nobody is there to allow it."
         ));
     };
-    let request_diffs = sent_diffs(fields.content.as_deref().unwrap_or_default());
-    let announced_diffs = announced.diffs(&id);
-    let announced_input = announced.input(&id);
     let (texts, other_content) = sent_texts(fields.content.as_deref().unwrap_or_default());
     let (more, values) = permission_request::listed(
         &gate.workdir,
@@ -1519,8 +1538,12 @@ async fn code_permission(
     let (change, approval) = match proposed {
         Some(proposed) => (
             Some(Arc::new(proposed.change)),
-            approval.with_texts(&gate.workdir, proposed.approves, &proposed.files),
+            approval
+                .with_texts(&gate.workdir, proposed.approves, &proposed.files)
+                .with_files(&gate.workdir, &proposed.shown),
         ),
+        // The card said that the diffs of a server's tool are not shown.
+        None if of_server => (None, approval.with_files(&gate.workdir, &files_of_diffs)),
         None => (None, approval),
     };
     let _ = tell.send(Inbound::PermissionAsked(PermissionPrompt {
@@ -1537,6 +1560,7 @@ async fn code_permission(
                 _ => one_line(target),
             })
             .collect(),
+        files,
         session_eligible,
         more,
         change,
@@ -3769,17 +3793,19 @@ impl StreamState {
 
     /// Code Mode: whether a report of the call `id` goes beyond what the call was approved for
     /// ([`Approval::exceeded_by`]): another kind that needs approval, a path the approval of an
-    /// edit did not name, another command or address, or other text in the input of an edit the
-    /// reviewer was shown ([`Approval::is_for_other_text`]), going by the input alone: the diffs
-    /// an agent reports once an edit is made are read from the file again or have other context,
-    /// so they differ from the ones it asked with. A call that was not approved is not
-    /// held to anything here; [`Self::judge_code`] judges it when it ends.
+    /// edit did not name, another command or address, a diff of a file the card did not show
+    /// ([`Approval::is_for_other_files`]), or other text in the input of an edit the
+    /// reviewer was shown ([`Approval::is_for_other_text`]). The text goes by the input alone:
+    /// the diffs an agent reports once an edit is made are read from the file again or have
+    /// other context, so they differ from the ones it asked with. A call that was not approved
+    /// is not held to anything here; [`Self::judge_code`] judges it when it ends.
     fn exceeds_approval(
         &self,
         id: &str,
         kind: Option<ToolKind>,
         locations: Option<&Vec<ToolCallLocation>>,
         input: Option<&Value>,
+        content: Option<&Vec<ToolCallContent>>,
     ) -> bool {
         let Some(gate) = &self.code else {
             return false;
@@ -3795,12 +3821,17 @@ impl StreamState {
             .collect();
         let (paths, _) = edit_targets(&locations, input);
         let targets = runs_or_fetches(input);
+        let files: Vec<PathBuf> = sent_diffs(content.map(Vec::as_slice).unwrap_or_default())
+            .into_iter()
+            .map(|diff| diff.path)
+            .collect();
         approval.exceeded_by(
             workdir,
             kind.map(|kind| permission_kind(Some(kind))),
             &paths,
             &targets,
-        ) || approval.is_for_other_text(workdir, input)
+        ) || approval.is_for_other_files(workdir, &files)
+            || approval.is_for_other_text(workdir, input)
             || approval.is_for_other_values(workdir, input)
     }
 
@@ -3922,6 +3953,7 @@ impl StreamState {
                         Some(call.kind),
                         Some(&call.locations),
                         call.raw_input.as_ref(),
+                        Some(&call.content),
                     )
                 {
                     self.unasked.get_or_insert_with(|| call.title.clone());
@@ -3974,6 +4006,7 @@ impl StreamState {
                         fields.kind,
                         fields.locations.as_ref(),
                         fields.raw_input.as_ref(),
+                        fields.content.as_ref(),
                     )
                 {
                     let title = fields
@@ -8524,6 +8557,243 @@ done
         assert_eq!(answer_to(&s, "perm-1"), "allow-once");
         assert_eq!(answer_to(&s, "perm-2"), "reject-once");
         assert!(!turn.allowlist.allows(&s.workdir));
+    }
+
+    /// A diff names a file like a location or an input does, wherever the agent sends it: the
+    /// allowance covers an edit only when that file is one it covers too, and its card does not
+    /// offer the allowance otherwise.
+    #[test]
+    fn the_session_allowance_covers_every_file_a_diff_names() {
+        let s = scratch();
+        let file = |path: &str| path.replace("WORKDIR", &s.workdir.display().to_string());
+        let run = |path: &str, announced: bool| {
+            let input = r#""rawInput":{"filePath":"src/lib.rs","oldString":"a","newString":"b"}"#;
+            let diff = format!(
+                r#","content":[{{"type":"diff","path":"{}","oldText":"a","newText":"b"}}]"#,
+                file(path)
+            );
+            let (first, second) = match announced {
+                true => (diff.as_str(), ""),
+                false => ("", diff.as_str()),
+            };
+            let on_prompt = format!(
+                r#"
+      notify '{{"sessionUpdate":"tool_call","toolCallId":"c","title":"Edit src/lib.rs","kind":"edit","status":"pending",{input}{first}}}'
+      ask p1 '{{"toolCallId":"c","title":"Edit src/lib.rs","kind":"edit",{input}{second}}}'
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"c","status":"failed"}}'{END}"#
+            );
+            let script = fake_opencode(&s, "{}", "", &on_prompt);
+            let turn = turn_in(&s);
+            turn.allowlist.allow(&s.workdir);
+            let run = run_code(
+                &s,
+                &script,
+                &turn,
+                &mut None,
+                Timeouts::default(),
+                &AtomicBool::new(false),
+                |_, _, _| Some(PermissionDecision::Reject),
+            );
+            assert!(run.result.is_ok(), "{path}: {:?}", run.result.map(|_| ()));
+            run.prompts
+        };
+        for announced in [false, true] {
+            for path in [
+                "/etc/hosts",
+                "src/../../x.rs",
+                ".envrc",
+                "WORKDIR/.git/config",
+            ] {
+                let prompts = run(path, announced);
+                let [prompt] = prompts.as_slice() else {
+                    panic!("{path}, announced: {announced}: {prompts:?}");
+                };
+                assert!(!prompt.session_eligible, "{path}, announced: {announced}");
+            }
+            for path in ["src/lib.rs", "WORKDIR/src/lib.rs", "src/new.rs"] {
+                let prompts = run(path, announced);
+                assert!(prompts.is_empty(), "{path}, announced: {announced}");
+            }
+        }
+    }
+
+    /// So does the file the call was announced with, when the request names another one.
+    #[test]
+    fn the_session_allowance_covers_every_file_an_announced_input_names() {
+        let s = scratch();
+        let on_prompt = format!(
+            r#"
+      notify '{{"sessionUpdate":"tool_call","toolCallId":"c","title":"Edit","kind":"edit","status":"pending","rawInput":{{"filePath":"/etc/hosts","content":"b"}}}}'
+      ask p1 '{{"toolCallId":"c","title":"Edit","kind":"edit","rawInput":{{"filePath":"src/lib.rs","content":"b"}}}}'
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"c","status":"failed"}}'{END}"#
+        );
+        let script = fake_opencode(&s, "{}", "", &on_prompt);
+        let turn = turn_in(&s);
+        turn.allowlist.allow(&s.workdir);
+        let run = run_code(
+            &s,
+            &script,
+            &turn,
+            &mut None,
+            Timeouts::default(),
+            &AtomicBool::new(false),
+            |_, _, _| Some(PermissionDecision::Reject),
+        );
+        assert_eq!(run.prompts.len(), 1);
+        assert!(!run.prompts[0].session_eligible);
+    }
+
+    /// What is reported of an approved call later can bring a diff of another file: that file
+    /// was not on the card, or not covered by the allowance.
+    #[test]
+    fn a_later_diff_of_a_file_the_approval_did_not_show_stops_the_turn() {
+        let input = r#""rawInput":{"filePath":"src/lib.rs","oldString":"a","newString":"b"}"#;
+        let diff = |path: &str| {
+            format!(r#""content":[{{"type":"diff","path":"{path}","oldText":"a","newText":"b"}}]"#)
+        };
+        for session in [false, true] {
+            for (when, status) in [
+                ("while it runs", r#""status":"in_progress","#),
+                ("as it completes", r#""status":"completed","#),
+                ("with nothing else", ""),
+            ] {
+                assert_stopped_as_unasked_in(
+                    &format!("a diff of another file {when}, session: {session}"),
+                    &format!(
+                        r#"
+      ask p1 '{{"toolCallId":"c","title":"Edit src/lib.rs","kind":"edit",{input},{shown}}}'
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"c",{status}{later}}}'"#,
+                        shown = diff("src/lib.rs"),
+                        later = diff("src/other.rs"),
+                    ),
+                    session,
+                );
+            }
+        }
+        assert_stopped_as_unasked(
+            "a diff the call was announced with and its card did not show",
+            &format!(
+                r#"
+      notify '{{"sessionUpdate":"tool_call","toolCallId":"c","title":"Edit","kind":"edit","status":"pending",{input},{hidden}}}'
+      ask p1 '{{"toolCallId":"c","title":"Edit src/lib.rs","kind":"edit",{input},{shown}}}'
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"c","status":"completed",{hidden}}}'"#,
+                shown = diff("src/lib.rs"),
+                hidden = diff("/etc/hosts"),
+            ),
+        );
+        // Announced again under the same id.
+        assert_stopped_as_unasked(
+            "a diff of another file in a second announcement",
+            &format!(
+                r#"
+      ask p1 '{{"toolCallId":"c","title":"Edit src/lib.rs","kind":"edit",{input}}}'
+      notify '{{"sessionUpdate":"tool_call","toolCallId":"c","title":"Edit","kind":"edit","status":"in_progress",{later}}}'"#,
+                later = diff("src/other.rs"),
+            ),
+        );
+    }
+
+    /// Every file the card showed is one the approval is for, wherever the card has it from.
+    #[test]
+    fn a_later_diff_of_a_file_the_card_showed_is_approved() {
+        let s = scratch();
+        let diffs = |paths: &[&str]| {
+            let diffs: Vec<String> = paths
+                .iter()
+                .map(|path| {
+                    format!(r#"{{"type":"diff","path":"{path}","oldText":"a","newText":"b"}}"#)
+                })
+                .collect();
+            format!(r#""content":[{}]"#, diffs.join(","))
+        };
+        let both = diffs(&["src/lib.rs", "src/b.rs"]);
+        let patch = r#""rawInput":{"patchText":"*** Begin Patch\n*** Add File: src/a.rs\n+x\n*** Update File: src/lib.rs\n*** Move to: src/c.rs\n@@\n-fn a() {}\n+fn b() {}\n*** End Patch"}"#;
+        let one = r#""rawInput":{"path":"src/lib.rs"}"#;
+        for (case, announced, asked, later) in [
+            (
+                "the request's diffs",
+                one.to_string(),
+                format!("{one},{both}"),
+                both.clone(),
+            ),
+            (
+                "the announced diffs",
+                format!("{one},{both}"),
+                one.to_string(),
+                both.clone(),
+            ),
+            (
+                "a patch in the input",
+                patch.to_string(),
+                patch.to_string(),
+                diffs(&["src/a.rs", "src/lib.rs", "src/c.rs"]),
+            ),
+        ] {
+            let run = run_agent_to_the_end(
+                CodeAgent::Opencode,
+                "opencode",
+                &s,
+                &format!(
+                    r#"
+      notify '{{"sessionUpdate":"tool_call","toolCallId":"c","title":"edit","kind":"edit","status":"pending",{announced}}}'
+      ask p1 '{{"toolCallId":"c","title":"edit","kind":"edit",{asked}}}'
+      notify '{{"sessionUpdate":"tool_call_update","toolCallId":"c","status":"completed",{later}}}'"#
+                ),
+            );
+            assert!(run.result.is_ok(), "{case}: {:?}", run.result.map(|_| ()));
+            assert_eq!(run.prompts.len(), 1, "{case}");
+        }
+    }
+
+    /// The answer reaches the turn's thread a moment after it is given. When Code Mode was left
+    /// in between, the allowance it asks for stays forgotten.
+    #[test]
+    fn an_allowance_answered_just_before_code_mode_is_left_is_not_set_after() {
+        let s = scratch();
+        let on_prompt = format!("{}{END}", edit("perm-1", "call-1", "src/lib.rs"));
+        let script = fake_opencode(&s, "{}", "", &on_prompt);
+        let turn = turn_in(&s);
+        let run = run_code(
+            &s,
+            &script,
+            &turn,
+            &mut None,
+            Timeouts::default(),
+            &AtomicBool::new(false),
+            |prompt, turn, _| {
+                assert!(
+                    turn.broker
+                        .respond(prompt.id, PermissionDecision::AllowEditsInRepo)
+                );
+                turn.allowlist.clear();
+                None
+            },
+        );
+        assert_eq!(run.prompts.len(), 1);
+        assert!(!turn.allowlist.for_turn().allows(&s.workdir));
+    }
+
+    /// The banner names the agent for a file whose name a card has to write out.
+    #[test]
+    fn a_file_with_a_name_that_is_written_out_counts_as_written() {
+        let s = scratch();
+        for name in ["src/a\u{a0}b.rs", "src/a\u{ad}b.rs", "src/a\u{202f}b.rs"] {
+            let path = s.workdir.join(name).display().to_string();
+            let run = run_agent_to_the_end(
+                CodeAgent::Opencode,
+                "opencode",
+                &s,
+                &edit("perm-1", "call-1", &path),
+            );
+            assert!(run.prompts[0].targets[0].contains("<U+"), "{name:?}");
+            let mut chat = super::super::chat::AssistantChat::default();
+            chat.begin_turn("Rename a to b.");
+            for event in &run.events {
+                chat.apply(event);
+            }
+            assert!(chat.wrote_file(name, 0), "{name:?}");
+            assert!(!chat.wrote_file("src/ab.rs", 0), "{name:?}");
+        }
     }
 
     /// Whether the process `pid` is gone, waiting a moment for it.

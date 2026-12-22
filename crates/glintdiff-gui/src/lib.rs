@@ -8267,6 +8267,11 @@ fn code_mode_scene(s: &mut AppState, waiting: bool, edit: Option<Sample>) {
             } else {
                 path.clone()
             }],
+            files: vec![if read {
+                ".env.local".into()
+            } else {
+                path.clone().into()
+            }],
             session_eligible: !read,
             more: Vec::new(),
             change: edit.map(|sample| {
