@@ -289,7 +289,6 @@ impl PreviewUi {
     }
 
     /// How far down the diff or source view is scrolled, as its viewport last reported.
-    #[cfg(test)]
     pub(crate) fn text_scroll_offset(&self) -> f32 {
         self.text_scroll.get().offset[1]
     }
@@ -546,6 +545,21 @@ impl PreviewUi {
         }
         tx.scroll_to_instant(key, 0.0, fraction * pos.max[1]);
         true
+    }
+
+    /// How far down the rendered preview is scrolled, as a fraction of its height.
+    pub(crate) fn preview_fraction(&self) -> f32 {
+        match self.pending_scroll {
+            // Still on its way there.
+            Some((PREVIEW_SCROLL_KEY, fraction)) => fraction,
+            _ => scroll_fraction(self.preview_scroll.get()),
+        }
+    }
+
+    /// The rendered preview opens `fraction` of its height down, once it has been laid out.
+    pub(crate) fn return_to_fraction(&mut self, fraction: f32) {
+        self.preview_scroll.set(ScrollPos::default());
+        self.pending_scroll = Some((PREVIEW_SCROLL_KEY, fraction));
     }
 
     /// The fraction of its height the pending scroll will move a viewport to, if one waits.

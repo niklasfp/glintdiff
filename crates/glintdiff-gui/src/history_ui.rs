@@ -18,6 +18,7 @@ use rune_kit::{Kit, TextInput};
 
 use crate::AppState;
 use crate::focus_ui::Move;
+use crate::frame_ui::WindowTab;
 use crate::theme::GuiTheme;
 use glintdiff_core::focus::FocusPane;
 
@@ -289,25 +290,29 @@ impl AppState {
         self.view() == crate::WorkspaceView::Repo && self.history.is_commits()
     }
 
-    /// `gc`: the next navigator sub-view: `Files`, `Commits`, `Branches`.
+    /// `gc`: the commits of the History tab, then its branches, then the files of Code.
     pub fn toggle_history_subview(&mut self) {
-        // Leaving Review View resets the navigator to `Files` first, as the toggle always
-        // has: the cycle starts there rather than where the review left it.
-        if self.view() != crate::WorkspaceView::Repo {
-            self.switch_workspace_view(crate::WorkspaceView::Repo, None);
-            self.history.sub_view = HistorySubView::Files;
-        }
-        self.select_history_subview(self.history.sub_view.toggled());
+        self.select_history_subview(match self.tab() {
+            WindowTab::History => self.history.sub_view.toggled(),
+            _ => HistorySubView::Commits,
+        });
     }
 
-    /// Shows `view` in the navigator, loading what it needs.
+    /// Shows `view`: a list of the History tab, loading what it needs, or the files of Code.
     pub fn select_history_subview(&mut self, view: HistorySubView) {
+        if view == HistorySubView::Files {
+            self.show_tab(WindowTab::Code, None);
+            self.focus = FocusPane::Files;
+            return;
+        }
         if self.view() != crate::WorkspaceView::Repo {
-            self.switch_workspace_view(crate::WorkspaceView::Repo, None);
-            self.history.sub_view = HistorySubView::Files;
+            self.show_tab(WindowTab::History, None);
         }
         if self.history.sub_view == view {
             return;
+        }
+        if self.tab() == WindowTab::Code {
+            self.frame.code_place = self.main_place();
         }
         self.history.sub_view = view;
         self.history.cursor = 0;
@@ -328,12 +333,7 @@ impl AppState {
                 self.history.inspector_seq += 1;
                 self.request_branches();
             }
-            HistorySubView::Files => {
-                self.history.file = None;
-                self.history.inspector = None;
-                self.history.inspector_seq += 1;
-                self.nav_rows_changed();
-            }
+            HistorySubView::Files => {}
         }
     }
 
@@ -624,7 +624,7 @@ impl AppState {
 
     /// Asks for the dossier when the `File Info` tab shows a file it has none for.
     pub fn request_dossier_if_wanted(&mut self) {
-        if !self.inspector_open || self.view() != crate::WorkspaceView::Repo {
+        if !self.panel_shown() || self.view() != crate::WorkspaceView::Repo {
             return;
         }
         if self.inspector_tab != crate::InspectorTab::FileInfo {
@@ -806,7 +806,7 @@ impl AppState {
             self.status_message = Some("Open a file to see its history.".to_string());
             return;
         };
-        self.history.sub_view = HistorySubView::Commits;
+        self.select_history_subview(HistorySubView::Commits);
         self.history.file = Some(FileHistory::new(path.clone()));
         self.history.cursor = 0;
         self.history.version += 1;
@@ -824,61 +824,52 @@ impl AppState {
     }
 }
 
-/// The `Commits` navigator: a filter line and the commits in view.
-pub fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let pill = |id: &'static str, label: String, active: bool| {
-        let mut el = text(label)
-            .key(id)
-            .px(7.0)
-            .py(2.0)
-            .radius(4.0)
-            .font(theme.small(kit));
-        if active {
-            el = el.fill(theme.selected_bg);
-        }
-        el.color(if active { theme.accent } else { theme.muted })
-    };
-    let subview = row()
+pub(crate) fn pill(
+    id: &'static str,
+    label: String,
+    active: bool,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
+    let mut el = text(label)
+        .key(id)
+        .px(7.0)
+        .py(2.0)
+        .radius(4.0)
+        .font(theme.small(kit));
+    if active {
+        el = el.fill(theme.selected_bg);
+    }
+    el.color(if active { theme.accent } else { theme.muted })
+}
+
+/// The two lists of the History tab, at the start of the row above either of them.
+pub(crate) fn list_pills(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    let lists = [
+        ("hist-commits", "Commits", HistorySubView::Commits),
+        ("hist-branches", "Branches", HistorySubView::Branches),
+    ];
+    row()
         .w_full()
         .gap(4.0)
         .center_y()
-        .child(
+        .children(lists.map(|(id, label, list)| {
             pill(
-                "hist-files",
-                "Files".to_string(),
-                s.history.sub_view == HistorySubView::Files,
+                id,
+                label.to_string(),
+                s.history.sub_view == list,
+                theme,
+                kit,
             )
-            .on_press(|st: &mut AppState| {
-                if st.history.sub_view != HistorySubView::Files {
-                    st.toggle_history_subview();
-                }
-            }),
-        )
-        .child(
-            pill(
-                "hist-commits",
-                "Commits".to_string(),
-                s.history.sub_view == HistorySubView::Commits,
-            )
-            .on_press(|st: &mut AppState| {
-                if st.history.sub_view != HistorySubView::Commits {
-                    st.toggle_history_subview();
-                }
-            }),
-        )
-        .child(
-            pill(
-                "hist-branches",
-                "Branches".to_string(),
-                s.history.sub_view == HistorySubView::Branches,
-            )
-            .on_press(|st: &mut AppState| {
-                if st.history.sub_view != HistorySubView::Branches {
-                    st.select_history_subview(HistorySubView::Branches);
-                }
-            }),
-        )
+            .on_press(move |st: &mut AppState| st.select_history_subview(list))
+        }))
         .child(el().grow(1.0))
+}
+
+/// The `Commits` navigator: a filter line and the commits in view.
+pub fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    let pill = |id: &'static str, label: String, active: bool| pill(id, label, active, theme, kit);
+    let subview = list_pills(s, theme, kit)
         .child(
             pill(
                 "hist-merges",
@@ -993,7 +984,7 @@ pub fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 
     let pane = col()
         .key(crate::focus_ui::NAV_PANE_KEY)
-        .w(s.nav_width)
+        .w(s.list_width())
         .h_full()
         .fill(theme.panel)
         .border_sides([0.0, 1.0, 0.0, 0.0], theme.border)

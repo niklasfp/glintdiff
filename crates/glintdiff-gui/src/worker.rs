@@ -28,10 +28,9 @@ use glintdiff_core::worker::{self, WorkerFrontend, WorkerNotify, WorkerRecvError
 use glintdiff_core::workspace_view::WorkspaceView;
 use rune::Tx;
 
+use crate::frame_ui::WindowTab;
 use crate::syntax::highlight_document;
-use crate::{
-    AppState, DefinitionPickerState, InspectorTab, MainViewMode, first_changed_line_cursor,
-};
+use crate::{AppState, DefinitionPickerState, MainViewMode, first_changed_line_cursor};
 
 /// The GUI as a frontend of the shared worker.
 #[derive(Debug)]
@@ -756,6 +755,14 @@ impl AppState {
         if self.shown_path() != Some(load.path.as_str()) || self.main_view_mode != load.view {
             self.cancel_syntax();
         }
+        // Another file was asked for than the one that was being returned to.
+        if self
+            .returning_to
+            .as_ref()
+            .is_some_and(|place| place.path != load.path || place.view != load.view)
+        {
+            self.returning_to = None;
+        }
         let b = &mut self.background;
         b.file_seq += 1;
         // A definition that was being looked up belongs to the file the reviewer just left.
@@ -982,8 +989,7 @@ impl AppState {
             return;
         }
         if self.view() == WorkspaceView::Review {
-            self.inspector_open = true;
-            self.show_inspector_tab(InspectorTab::PrAndIssues);
+            self.show_tab(WindowTab::Overview, None);
         }
         if self.background.syncing {
             return;
@@ -1244,6 +1250,8 @@ impl AppState {
         if record_history && let Some(cur) = self.current_jump_location() {
             self.jump_history.push(cur);
         }
+        self.show_file_tab();
+        self.returning_to = None;
         self.background.jump = None;
         let side = jump.side;
         let path = jump.path.as_str();
@@ -1720,6 +1728,7 @@ impl AppState {
                 self.sync_symbol_list();
                 self.sync_preview_after_load(load.preview_kept);
                 self.continue_jump_after_load(&load.path);
+                self.arrive_at_place(&load.path);
                 self.start_syntax_for_focused(same_file);
                 self.request_dossier_if_wanted();
             }
@@ -1766,6 +1775,7 @@ impl AppState {
                 self.sync_symbol_list();
                 self.sync_preview_after_load(load.preview_kept);
                 self.continue_jump_after_load(&load.path);
+                self.arrive_at_place(&load.path);
                 self.start_syntax_for_source(same_file);
                 self.request_dossier_if_wanted();
                 self.blame_after_source_loaded();
@@ -1952,6 +1962,7 @@ impl AppState {
                     return;
                 };
                 self.background.jump = None;
+                self.returning_to = None;
                 self.status_message = Some(format!("Failed to load {}: {message}", load.path));
                 // The pane is in Diff view with what was loaded before: the list follows it.
                 self.main_view_mode = MainViewMode::Diff;
@@ -1963,6 +1974,7 @@ impl AppState {
                     return;
                 };
                 self.background.jump = None;
+                self.returning_to = None;
                 self.status_message = Some(format!("Failed to read {}: {message}", load.path));
                 self.resume_syntax_if_interrupted();
             }
@@ -2026,6 +2038,8 @@ impl AppState {
     /// back while it was on its way.
     fn finish_reload(&mut self, pending: PendingReload) {
         if pending.switches_review {
+            // It is another piece of work, and its changes are what shows of it.
+            self.enter_view(WorkspaceView::Review);
             // Everything that belongs to the review left behind is dropped, also the file in
             // the pane: it is not a file of this review.
             self.selected_path = None;
@@ -2042,6 +2056,10 @@ impl AppState {
             self.publish_open = false;
             self.active_diff_cursor = None;
             self.highlighted_line = None;
+            // Nor is where the reader was in it.
+            self.frame = self.frame.for_another_review();
+            self.returning_to = None;
+            self.place_scroll = None;
             // Nor is a file the reviewer asked to see whole there asked for here, also when
             // the two reviews share a session.
             self.background.whole_files.review_changed();

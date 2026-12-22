@@ -840,6 +840,7 @@ impl AppState {
         next.inspector_open = self.inspector_open;
         next.inspector_width = self.inspector_width;
         next.inspector_tab = self.inspector_tab;
+        next.frame = self.frame.for_another_review();
         // Both views' remembered state and the view on screen belong to the window, not to the
         // review that is left behind.
         next.views = self.views.clone();

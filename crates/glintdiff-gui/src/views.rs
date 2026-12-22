@@ -15,14 +15,12 @@ use glintdiff_core::diff::{DiffLine, DiffLineKind};
 use glintdiff_core::focus::FocusPane;
 use glintdiff_core::font_settings::ResolvedFonts;
 use glintdiff_core::git::{DiffTarget, FlatTreeRow};
-use glintdiff_core::history::HistorySubView;
 use glintdiff_core::providers::{ReviewVerdict, build_publish_request_from_comments};
-use glintdiff_core::pull_request::{review_phrase, review_title};
 use glintdiff_core::references::IssuePin;
 use glintdiff_core::store::{CommentState, DerivedStatus, DiffSide, ReviewComment};
 use rune::{
-    ChromeInsets, Color, Cursor, Drag, El, GrowthSpec, Icon, KeyEvent, Phase, PointerEvent,
-    ScrollSpec, Spring, Tx, col, el, icon, row, text,
+    ChromeInsets, Color, Cursor, Drag, El, GrowthSpec, KeyEvent, Phase, PointerEvent, ScrollSpec,
+    Spring, Tx, col, el, row, text,
 };
 use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{Kit, TextInput};
@@ -33,8 +31,9 @@ use crate::focus_ui::{
     MAIN_PANE_EMPTY_KEY, MAIN_PANE_KEY, NAV_PANE_KEY, NAV_SCROLL_KEY, NavHeading, SIDE_PANEL_KEY,
     SIDE_PANEL_SCROLL_KEY, pane_region, track_side_panel_scroll,
 };
+use crate::frame_ui::WindowTab;
 use crate::links_ui::{link_label, linked_text};
-use crate::panel_toggle::{SidePanel, toggle_button};
+
 use crate::pull_request_ui::mount_open_pull_request;
 use crate::quit_ui::mount_quit_confirm;
 use crate::repository_ui::mount_switch_confirm;
@@ -74,46 +73,61 @@ pub fn render_app(
     // The permission card of Code Mode counts from the first frame that shows it.
     s.permission_card_built.set(None);
 
-    let mut root = col()
-        .key("glintdiff-root")
-        .w_full()
+    // The page: everything between the title bar and the status bar, right of the strip.
+    let mut page = col()
+        .key("window-page")
+        .grow(1.0)
+        .min_w(0.0)
         .h_full()
-        .fill(theme.bg)
-        .child(render_toolbar(s, theme, kit, chrome_insets, system_dark));
+        .fill(theme.bg);
 
     if let Some(notice) = crate::crash_ui::render_crash_notice(s, theme, kit) {
-        root = root.child(notice);
+        page = page.child(notice);
     }
     if s.view() == WorkspaceView::Repo
         && s.is_read_only_browse()
         && !s.covers_review()
         && let Some(banner) = render_browse_banner(s, theme, kit)
     {
-        root = root.child(banner);
+        page = page.child(banner);
     }
     if s.dirty_banner && !s.covers_review() {
-        root = root.child(render_dirty_banner(theme, kit));
-    }
-    // Find takes its place in the layout, under the toolbar: it never covers a line.
-    if s.find.is_some() && s.main_view_mode == MainViewMode::Source && s.workspace.is_some() {
-        root = root.child(render_find_bar(s, theme, kit));
+        page = page.child(render_dirty_banner(theme, kit));
     }
 
     if s.workspace.is_some() {
         // The workspace stays mounted under the start page: unmounting it would drop the
         // scroll position of every pane, and the page is only a look away from the review.
-        let mut body = row().key("workspace-body").w_full().grow(1.0).min_h(0.0);
-        if s.nav_open {
-            body = body
+        let mut panes = row().key("workspace-body").w_full().grow(1.0).min_h(0.0);
+        let shown = s.panes();
+        if shown.list.is_some() {
+            panes = panes
                 .child(render_navigator(s, theme, kit))
                 .child(render_nav_splitter(theme));
         }
-        body = body.child(render_diff_pane(s, theme, kit, &syn));
-        if s.inspector_open {
-            body = body
+        panes = panes.child(match s.tab() {
+            WindowTab::Overview => render_overview(s, theme, kit),
+            WindowTab::History if s.history.inspector.is_none() => {
+                crate::frame_ui::no_commit_pane(s, theme, kit)
+            }
+            _ => render_diff_pane(s, theme, kit, &syn),
+        });
+        if shown.panel.is_some() {
+            panes = panes
                 .child(render_inspector_splitter(theme))
                 .child(render_inspector(s, theme, kit));
         }
+        let mut body = col()
+            .key("tab-page")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(crate::frame_ui::page_bar(s, theme, kit));
+        // Find takes its place in the layout, under the page's bar: it never covers a line.
+        if s.find.is_some() && s.main_view_mode == MainViewMode::Source && s.tab_shows_file() {
+            body = body.child(render_find_bar(s, theme, kit));
+        }
+        body = body.child(panes);
         if s.queue.page.open || s.start_page_open {
             // A page covers the review, which stays mounted under it: nothing in it can be
             // clicked, scrolled or focused, and assistive technology does not read it.
@@ -149,12 +163,12 @@ pub fn render_app(
                     .child(render_start_page(s, theme, kit)),
             );
         }
-        root = root.child(slot);
+        page = page.child(slot);
     } else {
         // No repository is open: the start page, which also says why one that was named
         // could not be opened, or the Review Queue page over it.
-        root = if s.queue.page.open {
-            root.child(
+        page = if s.queue.page.open {
+            page.child(
                 col()
                     .key("queue-page-layer")
                     .w_full()
@@ -163,12 +177,32 @@ pub fn render_app(
                     .child(crate::queue_page_ui::render_queue_page(s, theme, kit, &syn)),
             )
         } else {
-            root.child(render_start_page(s, theme, kit))
+            page.child(render_start_page(s, theme, kit))
         };
     }
 
     s.main_view_ends();
-    root = root.child(render_status_bar(s, theme, kit));
+    let root = col()
+        .key("glintdiff-root")
+        .w_full()
+        .h_full()
+        .fill(theme.bg)
+        .child(crate::frame_ui::render_title_bar(
+            s,
+            theme,
+            kit,
+            chrome_insets,
+        ))
+        .child(
+            row()
+                .key("window-body")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(crate::strip_ui::render_strip(s, theme, kit))
+                .child(page),
+        )
+        .child(render_status_bar(s, theme, kit));
 
     let mut overlays = Vec::new();
     mount_palette(s, theme, kit, &mut overlays);
@@ -261,7 +295,8 @@ fn render_nav_splitter(theme: &GuiTheme) -> El {
         .cursor(Cursor::ResizeColumn)
         .on_drag(
             |st: &mut AppState, d: &mut Drag, _tx: &mut Tx| match d.phase {
-                Phase::Down => d.data = st.nav_width,
+                // From the width it has, which a narrow window can have taken some of.
+                Phase::Down => d.data = st.list_width(),
                 Phase::Move | Phase::Up => {
                     st.nav_width = (d.data + d.dx).clamp(MIN_NAV_WIDTH, MAX_NAV_WIDTH);
                 }
@@ -280,7 +315,7 @@ fn render_inspector_splitter(theme: &GuiTheme) -> El {
         .cursor(Cursor::ResizeColumn)
         .on_drag(
             |st: &mut AppState, d: &mut Drag, _tx: &mut Tx| match d.phase {
-                Phase::Down => d.data = st.inspector_width,
+                Phase::Down => d.data = st.panel_width(),
                 Phase::Move | Phase::Up => {
                     st.inspector_width =
                         (d.data - d.dx).clamp(MIN_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH);
@@ -290,649 +325,6 @@ fn render_inspector_splitter(theme: &GuiTheme) -> El {
         .on_double_press(|st: &mut AppState| {
             st.inspector_width = DEFAULT_INSPECTOR_WIDTH;
         })
-}
-
-/// A house: the title bar's way back to the start page.
-static HOME_ICON: Icon = Icon {
-    name: "glintdiff-home",
-    view: 15.0,
-    body: concat!(
-        r#"<path d="M1.5 7 7.5 2l6 5" stroke="currentColor" stroke-width="1" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
-        r#"<path d="M3.5 6.5V12.5H11.5V6.5" stroke="currentColor" stroke-width="1" fill="none" stroke-linejoin="round"/>"#
-    ),
-};
-
-/// The Home button beside the file navigator toggle: over a review it shows the start page
-/// without closing anything, and takes it away again on the next press.
-fn start_page_button(s: &AppState, theme: &GuiTheme) -> El {
-    let side = theme.fonts.small.line_height;
-    let open = s.start_page_open && !s.queue.page.open;
-    row()
-        .key("btn-start-page")
-        .role("button")
-        .label("Home")
-        .help(if open {
-            "Back to the review"
-        } else {
-            "Show the start page"
-        })
-        .checked(open)
-        .px(4.0)
-        .py(4.0)
-        .center()
-        .radius(5.0)
-        .fill(if open { theme.selected_bg } else { theme.panel })
-        .border(
-            1.0,
-            if open {
-                theme.accent
-            } else {
-                theme.border_subtle
-            },
-        )
-        .on_press(|st: &mut AppState| {
-            // Over the Review Queue page, Home is what shows next, not what is toggled.
-            if st.queue.page.open {
-                st.show_home_from_queue_page();
-            } else {
-                st.toggle_start_page();
-            }
-        })
-        .child(
-            icon(&HOME_ICON, side)
-                .color(if open {
-                    theme.accent
-                } else {
-                    theme.ink_secondary
-                })
-                .a11y_hidden(),
-        )
-}
-
-/// A tray of stacked rows: the title bar's way to the Review Queue page.
-static QUEUE_ICON: Icon = Icon {
-    name: "glintdiff-review-queue",
-    view: 15.0,
-    body: concat!(
-        r#"<path d="M2.5 3.5h10M2.5 7.5h10M2.5 11.5h6" stroke="currentColor" stroke-width="1" fill="none" stroke-linecap="round"/>"#,
-        r#"<path d="M10.5 10.5l1.5 1.5 2-2.5" stroke="currentColor" stroke-width="1" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#
-    ),
-};
-
-/// The Review Queue button beside Home: the page over whatever shows, and back again.
-fn queue_page_button(s: &AppState, theme: &GuiTheme) -> El {
-    let side = theme.fonts.small.line_height;
-    let open = s.queue.page.open;
-    row()
-        .key("btn-review-queue")
-        .role("button")
-        .label("Review Queue")
-        .help(if open {
-            "Back (Esc)"
-        } else {
-            "Show the Review Queue (Q)"
-        })
-        .checked(open)
-        .px(4.0)
-        .py(4.0)
-        .center()
-        .radius(5.0)
-        .fill(if open { theme.selected_bg } else { theme.panel })
-        .border(
-            1.0,
-            if open {
-                theme.accent
-            } else {
-                theme.border_subtle
-            },
-        )
-        .on_press(|st: &mut AppState| st.toggle_review_queue_page())
-        .child(
-            icon(&QUEUE_ICON, side)
-                .color(if open {
-                    theme.accent
-                } else {
-                    theme.ink_secondary
-                })
-                .a11y_hidden(),
-        )
-}
-
-fn render_toolbar(
-    s: &AppState,
-    theme: &GuiTheme,
-    kit: &Kit,
-    chrome_insets: ChromeInsets,
-    system_dark: bool,
-) -> El {
-    // The branch under review: for a pull request, its head branch.
-    let (branch, base) = match &s.workspace {
-        Some(ws) => (
-            review_title(&ws.context, s.external.pull_request.as_ref()),
-            ws.context.base_ref.as_str(),
-        ),
-        None => ("—", "—"),
-    };
-    let progress = format!(
-        "{}/{} reviewed · {} stale · {} notes",
-        s.summary.reviewed_files,
-        s.summary.total_files,
-        s.summary.stale_files,
-        s.summary.open_comments + s.summary.addressed_comments
-    );
-
-    let mode_btn = |id: &'static str, label: &'static str, target: DiffTarget| {
-        let active = s.config.target == target;
-        let t_clone = target.clone();
-        row()
-            .key(id)
-            .px(8.0)
-            .py(4.0)
-            .radius(5.0)
-            .fill(if active {
-                theme.selected_bg
-            } else {
-                theme.panel
-            })
-            .border(
-                1.0,
-                if active {
-                    theme.accent
-                } else {
-                    theme.border_subtle
-                },
-            )
-            .on_press(move |st: &mut AppState| {
-                st.close_start_page();
-                st.set_target(t_clone.clone());
-            })
-            .child(text(label).font(theme.small(kit)).color(if active {
-                theme.accent
-            } else {
-                theme.ink_secondary
-            }))
-    };
-
-    let pill_btn = |id: &'static str, label: String, active: bool, on_click: fn(&mut AppState)| {
-        row()
-            .key(id)
-            .px(8.0)
-            .py(4.0)
-            .radius(5.0)
-            .fill(if active {
-                theme.selected_bg
-            } else {
-                theme.panel
-            })
-            .border(
-                1.0,
-                if active {
-                    theme.accent
-                } else {
-                    theme.border_subtle
-                },
-            )
-            .on_press(on_click)
-            .child(text(label).font(theme.small(kit)).color(if active {
-                theme.accent
-            } else {
-                theme.ink_secondary
-            }))
-    };
-
-    let view_btn =
-        |id: &'static str, label: &'static str, active: bool, on_click: fn(&mut AppState)| {
-            row()
-                .key(id)
-                .px(5.0)
-                .py(2.0)
-                .radius(4.0)
-                .fill(if active {
-                    theme.selected_bg
-                } else {
-                    theme.panel
-                })
-                .on_press(on_click)
-                .child(text(label).font(theme.small(kit)).color(if active {
-                    theme.accent
-                } else {
-                    theme.ink_secondary
-                }))
-        };
-
-    let leading_inset = chrome_insets.leading.max(0.0);
-    let trailing_inset = chrome_insets.trailing.max(0.0);
-    let bar_min_h = chrome_insets.height.max(40.0);
-
-    // The bar has three parts: the file navigator toggle at its left end, the side panel
-    // toggle at its right end, and the controls between them. Only the controls wrap when
-    // text is enlarged and give way when the window is narrow, so each toggle stays at its
-    // end, on the side its panel opens on, and the window's own controls keep their insets.
-    let wraps = chrome_wraps(theme);
-    let mut frame = row()
-        .key("top-toolbar")
-        .w_full()
-        .min_h(bar_min_h)
-        .px(12.0)
-        .py(6.0)
-        .gap(8.0)
-        .window_drag()
-        .fill(theme.bar)
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border);
-    // Beside wrapped controls the toggles line up with the first line.
-    frame = if wraps {
-        frame.items_start()
-    } else {
-        frame.center_y()
-    };
-
-    // A full-height spacer would stretch a wrapped toolbar's first line to the whole bar.
-    let spacer = move |e: El| if wraps { e.h(1.0) } else { e.h_full() };
-
-    // Clear of the macOS window controls.
-    if leading_inset > 0.0 {
-        frame =
-            frame.child(spacer(el().key("titlebar-leading-inset").w(leading_inset)).window_drag());
-    }
-    // The file navigator toggle and, while a review is open, the Home button beside it:
-    // one group at the left end, so the page costs the controls no extra outer gap.
-    let mut titlebar_panels = row()
-        .key("titlebar-panels")
-        .gap(2.0)
-        .center_y()
-        .window_drag()
-        .child(toggle_button(SidePanel::Navigator, s, theme));
-    if s.workspace.is_some() {
-        titlebar_panels = titlebar_panels.child(start_page_button(s, theme));
-    }
-    // The Review Queue's button while the queue is on: off, `Q`, the palette and Home still
-    // reach the page, and the title bar keeps its room for the review.
-    if s.review_queue_enabled() || s.queue.page.open {
-        titlebar_panels = titlebar_panels.child(queue_page_button(s, theme));
-    }
-    frame = frame.child(titlebar_panels);
-
-    let mut bar = row()
-        .key("toolbar-controls")
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(8.0)
-        .center_y()
-        .window_drag()
-        // Controls that do not fit a narrow window are cut off horizontally here, not drawn
-        // under the side panel toggle.
-        .clip_x();
-
-    bar = bar.child(
-        row()
-            .key("brand-badge")
-            .px(8.0)
-            .py(3.0)
-            .radius(5.0)
-            .fill(theme.accent)
-            .cursor(Cursor::Pointer)
-            .on_press(|st: &mut AppState| st.open_about_modal())
-            .child(
-                text("GlintDiff")
-                    .font(theme.ui_semibold(kit))
-                    .color(theme.on_accent),
-            ),
-    );
-    if s.view() == WorkspaceView::Repo && !s.config.target.is_checked_out() {
-        // A range is read from the object database: Repo View says it is read-only.
-        let phrase = s
-            .workspace
-            .as_ref()
-            .map(|ws| review_phrase(&ws.context))
-            .unwrap_or_else(|| "review".to_string());
-        bar = bar.child(
-            row()
-                .key("repo-snapshot-badge")
-                .px(8.0)
-                .py(4.0)
-                .radius(5.0)
-                .fill(theme.panel)
-                .border(1.0, theme.border_subtle)
-                .child(
-                    text(format!("{phrase} snapshot · read-only"))
-                        .font(theme.small(kit))
-                        .color(theme.ink_secondary),
-                ),
-        );
-    }
-    bar = bar.child(
-        text(format!("{branch} -> {base}"))
-            .font(theme.ui_semibold(kit))
-            .color(theme.ink),
-    );
-    // The worktree this window shows, when the repository has linked ones: a press opens the
-    // Worktree Switcher.
-    if let Some(badge) = s.worktree_badge() {
-        bar = bar.child(
-            row()
-                .key("toolbar-worktree-badge")
-                .px(8.0)
-                .py(3.0)
-                .radius(5.0)
-                .fill(theme.selected_bg)
-                .cursor(Cursor::Pointer)
-                .on_press(|st: &mut AppState| st.open_worktree_switcher())
-                .child(text(badge).font(theme.small(kit)).color(theme.accent)),
-        );
-    }
-    // The review's pull request and primary issue, each a link.
-    if let Some(pr) = &s.external.pull_request {
-        bar = bar.child(
-            link_label(format!("PR #{}", pr.number), Some(&pr.url), theme)
-                .key("toolbar-pr-link")
-                .font(theme.ui_semibold(kit))
-                .color(theme.ink),
-        );
-    }
-    if let Some(issue) = &s.external.primary_issue {
-        bar = bar.child(
-            link_label(issue.key.clone(), issue.url.as_deref(), theme)
-                .key("toolbar-issue-link")
-                .font(theme.ui_semibold(kit))
-                .color(theme.ink),
-        );
-    }
-    // The progress text takes the room that is left and is cut short before the links or
-    // the controls after it are pushed out of the window (main's toolbar, unchanged). Repo
-    // View has no diff to report on: its dirty summary chip and the view switcher take that
-    // room, the switcher right-aligned, so no control to the right of it moves.
-    let small_size = theme.fonts.small.size;
-    let estimate = |chars: f32, padding: f32| small_size * 0.62 * chars + padding;
-    let full_switch_width = if s.switcher_full_width > 0.0 {
-        s.switcher_full_width
-    } else {
-        estimate(13.0, 16.0)
-    };
-    let one_word_width = if s.switcher_one_word_width > 0.0 {
-        s.switcher_one_word_width
-    } else {
-        estimate(6.0, 10.0)
-    };
-    let chip_label = glintdiff_core::workspace_view::repo_chip_label(
-        s.summary.total_files,
-        s.summary.total_additions,
-        s.summary.total_deletions,
-    );
-    let chip_width = if s.repo_chip_width > 0.0 {
-        s.repo_chip_width
-    } else {
-        estimate(chip_label.chars().count() as f32, 16.0)
-    };
-    let repo = s.view() == WorkspaceView::Repo;
-    // The room this area has, measured, whatever it holds.
-    let free_room = s.toolbar_progress_width.max(0.0);
-    let show_chip = repo && free_room >= chip_width + one_word_width + 8.0;
-    let mut progress_area = row()
-        .key("toolbar-progress")
-        .grow(1.0)
-        .min_w(if repo { one_word_width } else { 0.0 })
-        .clip_rounded(0.0)
-        .window_drag()
-        .on_layout(|s: &mut AppState, [_, _, width, _]| s.toolbar_progress_width = width);
-    if repo {
-        if show_chip {
-            progress_area = progress_area.child(
-                row()
-                    .key("repo-review-chip")
-                    .px(8.0)
-                    .py(4.0)
-                    .radius(5.0)
-                    .fill(theme.panel)
-                    .border(1.0, theme.border_subtle)
-                    .cursor(Cursor::Pointer)
-                    .on_layout(|s: &mut AppState, [_, _, width, _]| s.repo_chip_width = width)
-                    .on_press(|st: &mut AppState| {
-                        st.switch_workspace_view(WorkspaceView::Review, None)
-                    })
-                    .child(
-                        text(chip_label.clone())
-                            .font(theme.small(kit))
-                            .color(theme.info),
-                    ),
-            );
-        }
-        progress_area = progress_area.child(el().grow(1.0).min_w(0.0));
-        let switcher_room = free_room - if show_chip { chip_width + 8.0 } else { 0.0 };
-        if switcher_room >= full_switch_width {
-            progress_area = progress_area.child(
-                row()
-                    .key("view-switcher")
-                    .gap(1.0)
-                    // The brackets and the labels sit on one baseline.
-                    .center_y()
-                    .on_layout(|s: &mut AppState, [_, _, width, _]| {
-                        s.switcher_full_width = width;
-                    })
-                    .child(text("[").font(theme.small(kit)).color(theme.muted))
-                    .child(view_btn(
-                        "view-review",
-                        WorkspaceView::Review.label(),
-                        false,
-                        |st| st.switch_workspace_view(WorkspaceView::Review, None),
-                    ))
-                    .child(text("|").font(theme.small(kit)).color(theme.muted))
-                    .child(view_btn(
-                        "view-repo",
-                        WorkspaceView::Repo.label(),
-                        true,
-                        |st| st.switch_workspace_view(WorkspaceView::Repo, None),
-                    ))
-                    .child(text("]").font(theme.small(kit)).color(theme.muted)),
-            );
-        } else {
-            progress_area = progress_area.child(
-                row()
-                    .key("view-switcher")
-                    .px(5.0)
-                    .py(2.0)
-                    .radius(4.0)
-                    .fill(theme.selected_bg)
-                    .cursor(Cursor::Pointer)
-                    .on_layout(|s: &mut AppState, [_, _, width, _]| {
-                        s.switcher_one_word_width = width;
-                    })
-                    .on_press(|st: &mut AppState| {
-                        st.switch_workspace_view(WorkspaceView::Review, None)
-                    })
-                    .child(
-                        text(WorkspaceView::Repo.label())
-                            .font(theme.small(kit))
-                            .color(theme.accent),
-                    ),
-            );
-        }
-    } else {
-        progress_area = progress_area.child(
-            text(progress)
-                .key("toolbar-progress-text")
-                .truncate()
-                .font(theme.small(kit))
-                .color(theme.muted)
-                .on_layout(|s: &mut AppState, [_, _, width, _]| {
-                    s.toolbar_progress_text_width = width;
-                }),
-        );
-    }
-    bar = bar.child(progress_area);
-    // A pull request review is not one of the checked-out branch's modes: it has its own
-    // pill, and the mode buttons next to it go back to the checked-out branch.
-    if !s.config.target.is_checked_out() {
-        bar = bar.child(
-            row()
-                .key("mode-pull-request")
-                .px(8.0)
-                .py(4.0)
-                .radius(5.0)
-                .fill(theme.selected_bg)
-                .border(1.0, theme.accent)
-                .child(
-                    text(s.config.target.label())
-                        .font(theme.small(kit))
-                        .color(theme.accent),
-                ),
-        );
-    }
-    bar = bar
-        .child(mode_btn(
-            "mode-branch",
-            "Branch+WT",
-            DiffTarget::BranchAndWorkingTree,
-        ))
-        .child(mode_btn(
-            "mode-committed",
-            "Committed",
-            DiffTarget::CommittedOnly,
-        ))
-        .child(mode_btn(
-            "mode-uncommitted",
-            "Uncommitted",
-            DiffTarget::UncommittedOnly,
-        ))
-        .child(mode_btn(
-            "mode-since",
-            "Since Review",
-            DiffTarget::SinceLastReview,
-        ))
-        .child(pill_btn(
-            "btn-layout",
-            s.diff_layout.label().to_string(),
-            false,
-            |st| {
-                st.close_start_page();
-                st.close_review_queue_page();
-                st.diff_layout = st.diff_layout.toggle();
-            },
-        ))
-        .child(pill_btn(
-            "btn-ws",
-            "-w".to_string(),
-            s.diff_opts.ignore_whitespace,
-            |st| {
-                st.close_start_page();
-                st.close_review_queue_page();
-                st.toggle_whitespace();
-            },
-        ))
-        .child(
-            row()
-                .key("btn-theme")
-                .px(8.0)
-                .py(4.0)
-                .gap(6.0)
-                .center_y()
-                .radius(5.0)
-                .fill(if s.theme_picker_open {
-                    theme.selected_bg
-                } else {
-                    theme.panel
-                })
-                .border(
-                    1.0,
-                    if s.theme_picker_open {
-                        theme.accent
-                    } else {
-                        theme.border_subtle
-                    },
-                )
-                .on_press(move |st: &mut AppState| {
-                    if st.theme_picker_open {
-                        st.cancel_theme_picker();
-                    } else {
-                        st.open_theme_picker(system_dark);
-                    }
-                })
-                .child(el().w(8.0).h(8.0).radius(4.0).fill(theme.accent))
-                .child(
-                    text(format!("{} ▾", theme.short_label))
-                        .font(theme.small(kit))
-                        .color(if s.theme_picker_open {
-                            theme.accent
-                        } else {
-                            theme.ink_secondary
-                        }),
-                ),
-        )
-        .child(
-            row()
-                .key("btn-palette")
-                .px(8.0)
-                .py(4.0)
-                .radius(5.0)
-                .fill(if s.palette_open {
-                    theme.selected_bg
-                } else {
-                    theme.panel
-                })
-                .border(
-                    1.0,
-                    if s.palette_open {
-                        theme.accent
-                    } else {
-                        theme.border_subtle
-                    },
-                )
-                .on_press(|st: &mut AppState, tx: &mut Tx| {
-                    if st.palette_open {
-                        st.palette_open = false;
-                    } else {
-                        st.open_palette();
-                        tx.focus_when_shown(PALETTE_INPUT_KEY, false);
-                    }
-                })
-                .child(text("⌘K").font(theme.small(kit)).color(if s.palette_open {
-                    theme.accent
-                } else {
-                    theme.ink_secondary
-                })),
-        )
-        .child(
-            row()
-                .key("btn-settings")
-                .px(8.0)
-                .py(4.0)
-                .radius(5.0)
-                .cursor(Cursor::Pointer)
-                .fill(if s.settings.open {
-                    theme.selected_bg
-                } else {
-                    theme.panel
-                })
-                .border(
-                    1.0,
-                    if s.settings.open {
-                        theme.accent
-                    } else {
-                        theme.border_subtle
-                    },
-                )
-                .on_press(|st: &mut AppState| {
-                    if st.settings.open {
-                        st.cancel_settings();
-                    } else {
-                        st.open_settings();
-                    }
-                })
-                .child(text("⚙").font(theme.small(kit)).color(if s.settings.open {
-                    theme.accent
-                } else {
-                    theme.ink_secondary
-                })),
-        );
-
-    frame = frame
-        .child(wrap_when_enlarged(bar, theme))
-        .child(toggle_button(SidePanel::Inspector, s, theme));
-    // Clear of the caption buttons Rune draws at this end on Windows and Linux.
-    if trailing_inset > 0.0 {
-        frame = frame
-            .child(spacer(el().key("titlebar-trailing-inset").w(trailing_inset)).window_drag());
-    }
-    frame
 }
 
 /// The banner of Browse-at-Ref: what is read, that it is read-only, and the one step back.
@@ -1124,66 +516,34 @@ fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .w_full()
         .padding(8.0)
         .gap(6.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle);
-    if s.view() == WorkspaceView::Repo {
-        // `Files | Commits | Branches`: the navigator's three lists. The commits and branches
-        // lists have their own headers.
-        let sub = |id: &'static str, label: &'static str, target: HistorySubView| {
-            let active = s.history.sub_view == target;
-            let mut el = text(label)
-                .key(id)
-                .px(7.0)
-                .py(2.0)
-                .radius(4.0)
-                .font(theme.small(kit))
-                .color(if active { theme.accent } else { theme.muted });
-            if active {
-                el = el.fill(theme.selected_bg);
-            }
-            el.cursor(Cursor::Pointer)
-                .on_press(move |st: &mut AppState| {
-                    if st.history.sub_view != target {
-                        st.select_history_subview(target);
-                    }
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
+        .child(if s.view() == WorkspaceView::Review {
+            wrap_when_enlarged(row().w_full().gap(4.0).center_y(), theme)
+                .child(scope_pill("scope-changed", NavScope::Changed))
+                .child(scope_pill("scope-all", NavScope::AllFiles))
+                .child(el().grow(1.0))
+                .child(if s.nav_scope == NavScope::Changed {
+                    row()
+                        .key("btn-nav-mode")
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .cursor(Cursor::Pointer)
+                        .fill(theme.bar)
+                        .on_press(|st: &mut AppState| st.nav_mode = st.nav_mode.next())
+                        .child(
+                            text(s.nav_mode.label())
+                                .font(theme.small(kit))
+                                .color(theme.ink_secondary),
+                        )
+                } else {
+                    text(format!("{} files", s.repo_files.len()))
+                        .font(theme.mono_small(kit))
+                        .color(theme.muted)
                 })
-        };
-        header = header.child(
-            row()
-                .w_full()
-                .gap(4.0)
-                .center_y()
-                .child(sub("nav-files", "Files", HistorySubView::Files))
-                .child(sub("nav-commits", "Commits", HistorySubView::Commits))
-                .child(sub("nav-branches", "Branches", HistorySubView::Branches)),
-        );
-    }
-    header = header.child(if s.view() == WorkspaceView::Review {
-        wrap_when_enlarged(row().w_full().gap(4.0).center_y(), theme)
-            .child(scope_pill("scope-changed", NavScope::Changed))
-            .child(scope_pill("scope-all", NavScope::AllFiles))
-            .child(el().grow(1.0))
-            .child(if s.nav_scope == NavScope::Changed {
-                row()
-                    .key("btn-nav-mode")
-                    .px(6.0)
-                    .py(2.0)
-                    .radius(4.0)
-                    .cursor(Cursor::Pointer)
-                    .fill(theme.bar)
-                    .on_press(|st: &mut AppState| st.nav_mode = st.nav_mode.next())
-                    .child(
-                        text(s.nav_mode.label())
-                            .font(theme.small(kit))
-                            .color(theme.ink_secondary),
-                    )
-            } else {
-                text(format!("{} files", s.repo_files.len()))
-                    .font(theme.mono_small(kit))
-                    .color(theme.muted)
-            })
-    } else {
-        repo_tree_filter_header(s, theme, kit)
-    });
+        } else {
+            repo_tree_filter_header(s, theme, kit)
+        });
 
     if s.nav_scope == NavScope::Changed {
         header = header.child(
@@ -1238,7 +598,7 @@ fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 
     let pane = col()
         .key(NAV_PANE_KEY)
-        .w(s.nav_width)
+        .w(s.list_width())
         .h_full()
         .fill(theme.panel)
         .border_sides([0.0, 1.0, 0.0, 0.0], theme.border)
@@ -3738,13 +3098,11 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 
     let mut body = col().w_full().padding(8.0).gap(6.0);
     match s.inspector_tab {
-        // The symbols tab pins its filter above its own scrolling list.
-        InspectorTab::AstSymbols => {}
+        // The symbols tab pins its filter above its own scrolling list. The pull request is
+        // no tab here: it is the Overview.
+        InspectorTab::AstSymbols | InspectorTab::PrAndIssues => {}
         InspectorTab::Comments => {
             body = body.child(crate::comments_ui::render_comments_tab(s, theme, kit));
-        }
-        InspectorTab::PrAndIssues => {
-            body = body.child(render_pr_and_issues_body(s, theme, kit));
         }
         InspectorTab::FileInfo => {
             body = body.child(render_file_info_body(s, theme, kit));
@@ -3762,7 +3120,7 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle),
         theme,
     );
-    for tab in InspectorTab::tabs_for(s.view()) {
+    for tab in s.tab().panel_tabs() {
         tab_row = tab_row.child(tab_btn(inspector_tab_key(*tab), tab.label(), *tab));
     }
 
@@ -3770,7 +3128,7 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let code = s.code_mode() && s.inspector_tab == InspectorTab::Assistant;
     let pane = col()
         .key(SIDE_PANEL_KEY)
-        .w(s.inspector_width)
+        .w(s.panel_width())
         .h_full()
         .fill(theme.panel)
         .border_sides(
@@ -3799,6 +3157,39 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     pane_region(pane, FocusPane::Inspector, "Side panel", s, theme)
 }
 
+/// The widest the text of the Overview gets: a line longer than this is hard to read.
+const OVERVIEW_TEXT_WIDTH: f32 = 980.0;
+
+/// The Overview: the pull request, its description, its threads and its issues, or what is
+/// known without one, over the whole width of the page.
+fn render_overview(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    let into = s.frame.overview_scroll.clone();
+    let body = col()
+        .w_full()
+        .max_w(OVERVIEW_TEXT_WIDTH)
+        .padding(16.0)
+        .child(render_pr_and_issues_body(s, theme, kit));
+    let pane = col()
+        .key(crate::focus_ui::OVERVIEW_PANE_KEY)
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .fill(theme.bg)
+        .child(
+            kit.scroll_bar(
+                col()
+                    .key(crate::focus_ui::OVERVIEW_SCROLL_KEY)
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec::default())
+                    .on_scroll_offset(move |pos| into.set(pos))
+                    .child(body),
+            ),
+        );
+    pane_region(pane, FocusPane::Diff, "Overview", s, theme)
+}
+
 fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let msg = s.status_message.as_deref().unwrap_or(if s.queue.page.open {
         if cfg!(target_os = "macos") {
@@ -3818,10 +3209,21 @@ fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         } else {
             "No repository open · o open a repository · # open a pull request · Ctrl+K palette"
         }
-    } else if s.view() == WorkspaceView::Repo {
-        "Tab panes · j/k move · Enter open · gd/K definition · D line in Review · \\ / gv Review · i side panel · ⌘C copy · ⌘K palette · r reload"
     } else {
-        "Tab panes · j/k move · n/p hunk · v review file · x review hunk · c comment · s split/unified · i side panel · ⌘C copy · ⌘K palette · r reload"
+        match s.tab() {
+            WindowTab::Overview => {
+                "1-4 tabs · j/k scroll · S sync · P finish review · \\ changes · Q home · ⌘L switch to · ⌘K palette · r reload"
+            }
+            WindowTab::Changes => {
+                "1-4 tabs · j/k move · n/p hunk · ] next file · v review file · x review hunk · c comment · i comments · \\ this line in Code · ⌘L switch to · ⌘K palette"
+            }
+            WindowTab::Code => {
+                "1-4 tabs · j/k move · Enter open · gd/K definition · B blame · A assistant · \\ this line in Changes · ⌘L switch to · ⌘K palette"
+            }
+            WindowTab::History => {
+                "1-4 tabs · j/k move · Enter open · gc commits/branches · f filter · b list · ⌘L switch to · ⌘K palette"
+            }
+        }
     });
     let mut bar = row()
         .key("status-bar")

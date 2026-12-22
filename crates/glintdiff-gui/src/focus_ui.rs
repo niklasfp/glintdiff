@@ -22,6 +22,7 @@ use glintdiff_core::git::FlatTreeRow;
 use glintdiff_core::store::{DerivedStatus, DiffSide, ReviewStatus};
 use rune::{El, Key, KeyEvent, ScrollPos, Tx};
 
+use crate::frame_ui::WindowTab;
 use crate::rows::{NavRow, NavRows};
 use crate::symbols_ui::SYMBOL_LIST_KEY;
 use crate::theme::GuiTheme;
@@ -33,6 +34,9 @@ pub const NAV_PANE_KEY: &str = "file-navigator";
 pub const MAIN_PANE_KEY: &str = "diff-pane";
 /// The main pane's element while it shows no file.
 pub const MAIN_PANE_EMPTY_KEY: &str = "diff-pane-empty";
+/// The Overview, which is the main pane of its tab, and its scroll view.
+pub const OVERVIEW_PANE_KEY: &str = "overview-pane";
+pub const OVERVIEW_SCROLL_KEY: &str = "overview-scroll";
 /// The side panel's element.
 pub const SIDE_PANEL_KEY: &str = "inspector-drawer";
 /// The scroll viewport of the file navigator.
@@ -216,7 +220,9 @@ impl AppState {
     /// The pane that has the keyboard. A pane that is hidden cannot have it: the main pane
     /// has it then.
     pub fn focused_pane(&self) -> FocusPane {
-        self.focus.or_shown(self.nav_open, self.inspector_open)
+        let shown = self.panes();
+        self.focus
+            .or_shown(shown.list.is_some(), shown.panel.is_some())
     }
 
     /// Takes the keyboard away from a pane that was hidden, for good: it does not get it
@@ -229,8 +235,14 @@ impl AppState {
     pub(crate) fn pane_element_key(&self, pane: FocusPane) -> &'static str {
         match pane {
             FocusPane::Files => NAV_PANE_KEY,
-            FocusPane::Diff if self.main_pane_is_empty() => MAIN_PANE_EMPTY_KEY,
-            FocusPane::Diff => MAIN_PANE_KEY,
+            FocusPane::Diff => match self.tab() {
+                WindowTab::Overview => OVERVIEW_PANE_KEY,
+                WindowTab::History if self.history.inspector.is_none() => MAIN_PANE_EMPTY_KEY,
+                WindowTab::Changes | WindowTab::Code if self.main_pane_is_empty() => {
+                    MAIN_PANE_EMPTY_KEY
+                }
+                _ => MAIN_PANE_KEY,
+            },
             // The list of the AST Symbols tab owns its keyboard.
             FocusPane::Inspector if self.inspector_tab == InspectorTab::AstSymbols => {
                 SYMBOL_LIST_KEY
@@ -267,17 +279,20 @@ impl AppState {
 
     /// Gives `pane` the keyboard (the main pane, when `pane` is hidden). Nothing scrolls.
     pub fn focus_pane(&mut self, pane: FocusPane, tx: &mut Tx) {
-        self.focus = pane.or_shown(self.nav_open, self.inspector_open);
+        self.focus = pane;
+        self.settle_focus();
         tx.focus(self.pane_element_key(self.focus), false);
     }
 
     /// `Tab` / `Shift-Tab`: the keyboard goes to the next or the previous pane that shows.
     pub fn cycle_focus(&mut self, back: bool, tx: &mut Tx) {
         let from = self.focused_pane();
+        let shown = self.panes();
+        let (list, panel) = (shown.list.is_some(), shown.panel.is_some());
         let to = if back {
-            from.prev(self.nav_open, self.inspector_open)
+            from.prev(list, panel)
         } else {
-            from.next(self.nav_open, self.inspector_open)
+            from.next(list, panel)
         };
         self.focus_pane(to, tx);
     }
@@ -343,7 +358,7 @@ impl AppState {
     /// Puts the navigator's cursor on `row` and keeps that row in view. A file is selected
     /// as the cursor reaches it, as in the TUI: its diff is asked for, and an answer that a
     /// later selection overtook is dropped, so holding a key down ends on one file.
-    fn set_nav_cursor(&mut self, row: usize, rows: &NavRows, tx: &mut Tx) {
+    pub(crate) fn set_nav_cursor(&mut self, row: usize, rows: &NavRows, tx: &mut Tx) {
         match rows.get(row) {
             Some(NavRow::Bucket { bucket, .. }) => {
                 self.nav_cursor = Some(NavHeading::Bucket(*bucket));
@@ -521,6 +536,20 @@ impl AppState {
     }
 
     fn move_in_main_pane(&mut self, step: Move, tx: &mut Tx) {
+        match self.tab() {
+            // The Overview has no cursor: the keys scroll it.
+            WindowTab::Overview => {
+                let pos = self.frame.overview_scroll.get();
+                return scroll_viewport(tx, OVERVIEW_SCROLL_KEY, pos, step);
+            }
+            WindowTab::History => {
+                if step == Move::Left && self.list_shown() {
+                    self.focus_pane(FocusPane::Files, tx);
+                }
+                return;
+            }
+            WindowTab::Changes | WindowTab::Code => {}
+        }
         match step {
             // In a CSV/TSV table preview, Left and Right scroll the table sideways before pane
             // switching so horizontal scrolling works even while the navigator or side panel is
@@ -536,8 +565,8 @@ impl AppState {
                 tx.scroll_to_instant(crate::preview::PREVIEW_SCROLL_KEY, target, pos.offset[1]);
                 return;
             }
-            Move::Left if self.nav_open => return self.focus_pane(FocusPane::Files, tx),
-            Move::Right if self.inspector_open => {
+            Move::Left if self.list_shown() => return self.focus_pane(FocusPane::Files, tx),
+            Move::Right if self.panel_shown() => {
                 return self.focus_pane(FocusPane::Inspector, tx);
             }
             // A line has no action of its own, except with the blame gutter showing: Enter
@@ -866,7 +895,7 @@ impl AppState {
     /// `gd`, `Ctrl-]` and `K`: code navigation from the cursor line, when its row is one the
     /// reviewer has seen.
     pub fn code_nav_at_cursor_key(&mut self, peek_only: bool, tx: &mut Tx) {
-        if self.acts_on_drawn_rows() {
+        if self.acts_on_tab_file() && self.acts_on_drawn_rows() {
             self.trigger_code_nav_at_cursor(peek_only, Some(tx));
         }
     }

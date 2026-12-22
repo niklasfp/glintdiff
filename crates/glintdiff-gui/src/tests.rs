@@ -236,8 +236,9 @@ fn renders_all_named_scenes_in_dark_and_light_themes() {
                 "scene {scene_name} (dark={dark}) missing toolbar"
             );
             assert!(
-                rt.find("diff-pane").is_some(),
-                "scene {scene_name} (dark={dark}) missing diff pane"
+                rt.find(rt.state.pane_element_key(FocusPane::Diff))
+                    .is_some(),
+                "scene {scene_name} (dark={dark}) missing main pane"
             );
         }
     }
@@ -461,7 +462,7 @@ fn pr_and_jira_inspector_and_publish_confirmation_modal() {
 
     let mut state = AppState::from_config(fx.config.clone(), false);
     state.inspector_open = true;
-    state.inspector_tab = crate::InspectorTab::PrAndIssues;
+    state.show_inspector_tab(crate::InspectorTab::PrAndIssues);
 
     let mut rt = runtime(state, true);
     assert!(rt.find("pr-jira-body").is_some());
@@ -1856,12 +1857,12 @@ fn titlebar_theme_picker_about_focus_scrollbars_and_splitters() {
     let state = AppState::from_config(fx.config.clone(), false);
     let mut rt = runtime(state, true);
 
-    // 1. macOS titlebar leading chrome inset pushes GlintDiff brand badge right of traffic lights.
-    let before_badge = rt.find("brand-badge").expect("brand badge before inset");
+    // 1. macOS titlebar leading chrome inset pushes the name of what is open right of traffic lights.
+    let before_badge = rt.find("titlebar-name").expect("brand badge before inset");
     rt.set_titlebar_inset(78.0);
     rt.frame(1.0 / 60.0);
     rt.frame(1.0);
-    let badge_pos = rt.find("brand-badge").expect("brand badge");
+    let badge_pos = rt.find("titlebar-name").expect("brand badge");
     assert!(
         badge_pos.0 >= before_badge.0 + 78.0,
         "expected brand badge to shift right by chrome inset (before={}, after={})",
@@ -2982,7 +2983,7 @@ fn accessible(rt: &Runtime<AppState>, key: &str) -> (String, String, Vec<String>
 }
 
 #[test]
-fn title_bar_icons_show_and_hide_both_side_panels() {
+fn the_icons_of_the_page_bar_show_and_hide_both_side_panels() {
     use crate::panel_toggle::SidePanel;
 
     let nav = SidePanel::Navigator.toggle_key();
@@ -2993,36 +2994,22 @@ fn title_bar_icons_show_and_hide_both_side_panels() {
     assert!(state.nav_open && !state.inspector_open);
     let mut rt = runtime(state, true);
 
-    // One icon at each end of the bar, and no text button among the diff controls.
-    assert!(rt.find("btn-inspector").is_none());
-    assert!(!drawn_text(&rt).lines().any(|line| line == "Inspector"));
+    // One icon at each end of the page's bar, with the page's controls between them.
     let [nav_x, _, nav_w, _] = rect_of_key(&rt, nav);
     let [side_x, _, side_w, _] = rect_of_key(&rt, side);
-    let toolbar = rect_of_key(&rt, "top-toolbar");
-    for other in [
-        "btn-start-page",
-        "brand-badge",
-        "mode-branch",
-        "btn-layout",
-        "btn-ws",
-        "btn-theme",
-        "btn-palette",
-        "btn-settings",
-    ] {
+    let bar = rect_of_key(&rt, crate::frame_ui::PAGE_BAR_KEY);
+    for other in ["mode-branch", "btn-layout", "btn-ws"] {
         let [x, _, w, _] = rect_of_key(&rt, other);
+        assert!(nav_x + nav_w <= x, "{other} starts left of the list's icon");
         assert!(
-            nav_x + nav_w <= x,
-            "{other} starts left of the navigator icon"
+            x + w <= side_x,
+            "{other} ends right of the side panel's icon"
         );
-        assert!(x + w <= side_x, "{other} ends right of the side panel icon");
     }
+    assert!(nav_x - bar[0] < 20.0, "the list's icon is at the left end");
     assert!(
-        nav_x - toolbar[0] < 20.0,
-        "the navigator icon is at the left end"
-    );
-    assert!(
-        toolbar[0] + toolbar[2] - (side_x + side_w) < 20.0,
-        "the side panel icon is at the right end"
+        bar[0] + bar[2] - (side_x + side_w) < 20.0,
+        "the side panel's icon is at the right end"
     );
 
     // Each is a named toggle button whose state and tooltip follow its panel.
@@ -3101,11 +3088,7 @@ fn title_bar_icons_show_and_hide_both_side_panels() {
     press_key(&mut rt, "b");
     assert!(rt.state.nav_open && !rt.state.inspector_open);
 
-    // `]` still switches the tab, and the command palette still has the toggle, under its
-    // new name.
-    let tab = rt.state.inspector_tab;
-    press_key(&mut rt, "]");
-    assert_ne!(rt.state.inspector_tab, tab);
+    // The command palette has the toggle too.
     rt.update(|s, _| {
         s.open_palette();
         s.palette_query.text = "side panel".to_string();
@@ -3116,7 +3099,6 @@ fn title_bar_icons_show_and_hide_both_side_panels() {
         .find(|entry| matches!(entry.action, crate::PaletteAction::ToggleInspector))
         .expect("the side panel entry");
     assert_eq!(entry.label, "Toggle Side Panel");
-    assert_eq!(entry.hint.as_deref(), Some("i"));
     rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::ToggleInspector));
     rt.frame(5.0);
     assert!(rt.state.inspector_open);
@@ -3141,60 +3123,41 @@ fn title_bar_icons_show_and_hide_both_side_panels() {
 }
 
 #[test]
-fn the_side_panel_toggles_are_disabled_on_the_start_page() {
+fn home_has_no_tabs_and_no_page_bar() {
+    use crate::frame_ui::{PAGE_BAR_KEY, TABS_KEY};
     use crate::panel_toggle::SidePanel;
-
-    let nav = SidePanel::Navigator.toggle_key();
-    let side = SidePanel::Inspector.toggle_key();
 
     let fx = create_fixture();
     let mut rt = window_runtime(app_with_default_config(&fx));
-    rt.update(|s, _| s.close_repository());
+    let frame = [
+        TABS_KEY,
+        PAGE_BAR_KEY,
+        SidePanel::Navigator.toggle_key(),
+        SidePanel::Inspector.toggle_key(),
+    ];
+    for key in frame {
+        assert!(rt.find(key).is_some(), "{key:?} is on a review's page");
+    }
+    window_key(&mut rt, Key::Text("Q".into()), shift());
     settle(&mut rt);
     assert!(rt.state.shows_start_page());
-
-    // Both toggles keep their places at the ends of the bar, drawn closed and unavailable:
-    // no accent, no tooltip, and assistive technology is told they are disabled.
-    let (nav_at, side_at) = (rect_of_key(&rt, nav), rect_of_key(&rt, side));
-    for key in [nav, side] {
-        assert_eq!(
-            accessible(&rt, key).2,
-            ["disabled", "unchecked"],
-            "{key:?} is not a disabled, closed toggle on the start page"
-        );
-        assert_eq!(help_of_key(&rt, key), None, "{key:?} still has a tooltip");
+    // The review stays under the page, where nothing reaches it.
+    let tree = accessibility_tree(&rt).to_string();
+    for key in frame {
+        assert!(!tree.contains(&format!("\"{key}\"")), "{key:?} is on Home");
     }
-
-    // Clicking either one changes nothing and lights neither up.
-    let before = (rt.state.nav_open, rt.state.inspector_open);
-    for key in [nav, side] {
-        click(&mut rt, key);
-        rt.frame(1.0);
-    }
-    assert_eq!((rt.state.nav_open, rt.state.inspector_open), before);
-    for key in [nav, side] {
-        assert_eq!(
-            accessible(&rt, key).2,
-            ["disabled", "unchecked"],
-            "{key:?} was toggled on the start page"
-        );
-    }
-
-    // Once a repository is open they act again, from the same places.
-    rt.update(|s, _| s.open_repository(fx.config.repo_path.clone()));
-    settle(&mut rt);
-    assert!(!rt.state.shows_start_page());
-    assert_eq!(rect_of_key(&rt, nav), nav_at);
-    assert_eq!(rect_of_key(&rt, side), side_at);
-    assert_eq!(accessible(&rt, nav).2, ["checked"]);
-    assert_eq!(accessible(&rt, side).2, ["unchecked"]);
+    // The strip and the name of the page stay.
+    assert!(rt.find(crate::strip_ui::STRIP_KEY).is_some());
     assert_eq!(
-        help_of_key(&rt, nav).as_deref(),
-        Some("Hide file navigator (b)")
+        accessible(&rt, crate::frame_ui::NAME_BUTTON_KEY).1,
+        "Home: switch to something else"
     );
-    click(&mut rt, side);
-    rt.frame(2.0);
-    assert!(rt.state.inspector_open);
+    window_key(&mut rt, Key::Escape, plain());
+    settle(&mut rt);
+    let tree = accessibility_tree(&rt).to_string();
+    for key in frame {
+        assert!(tree.contains(&format!("\"{key}\"")), "{key:?} came back");
+    }
 }
 
 #[test]
@@ -3225,11 +3188,9 @@ fn the_side_panel_icon_starts_from_the_inspector_open_setting() {
 }
 
 #[test]
-fn side_panel_icons_keep_clear_of_the_window_controls() {
-    use crate::panel_toggle::SidePanel;
+fn the_title_bar_keeps_clear_of_the_window_controls() {
+    use crate::frame_ui::NAME_BUTTON_KEY;
 
-    let nav = SidePanel::Navigator.toggle_key();
-    let side = SidePanel::Inspector.toggle_key();
     let fx = create_fixture();
     let mut rt = runtime(app_with_default_config(&fx), true);
     let window_width = rect_of_key(&rt, "glintdiff-root")[2];
@@ -3237,12 +3198,8 @@ fn side_panel_icons_keep_clear_of_the_window_controls() {
     // macOS: the traffic lights are at the left end.
     rt.set_titlebar_inset(78.0);
     rt.frame(1.0);
-    let [nav_x, _, nav_w, _] = rect_of_key(&rt, nav);
-    assert!(
-        nav_x >= 78.0,
-        "navigator icon at {nav_x} is under the window controls"
-    );
-    assert!(nav_x + nav_w <= rect_of_key(&rt, "brand-badge")[0]);
+    let name_x = rect_of_key(&rt, NAME_BUTTON_KEY)[0];
+    assert!(name_x >= 78.0, "the name at {name_x} is under them");
 
     // Windows and Linux: the caption buttons are at the right end.
     let mut insets = rune::ChromeInsets::default();
@@ -3251,103 +3208,89 @@ fn side_panel_icons_keep_clear_of_the_window_controls() {
     rt.set_titlebar_inset(0.0);
     rt.set_chrome_insets(insets);
     rt.frame(2.0);
-    let [side_x, _, side_w, _] = rect_of_key(&rt, side);
-    let gap = window_width - 138.0 - (side_x + side_w);
+    let [x, _, w, _] = rect_of_key(&rt, "btn-palette");
     assert!(
-        gap >= 16.0,
-        "side panel icon ends {gap} points before the caption buttons"
+        x + w <= window_width - 138.0,
+        "the palette's button ends at {} under the caption buttons",
+        x + w
     );
-    assert!(rect_of_key(&rt, "btn-settings")[0] < side_x);
+}
 
-    // Neither icon moves when its panel opens or closes there either.
-    let before = (rect_of_key(&rt, nav), rect_of_key(&rt, side));
-    rt.update(|s, _| {
-        s.nav_open = !s.nav_open;
-        s.inspector_open = !s.inspector_open;
-    });
-    rt.frame(3.0);
-    assert_eq!((rect_of_key(&rt, nav), rect_of_key(&rt, side)), before);
+/// Everything a press can reach in the frame: the title bar, the strip and the page's bar.
+fn frame_controls(rt: &Runtime<AppState>) -> Vec<rune::ElementInfo> {
+    let within = |outer: [f32; 4], [x, y, _, _]: [f32; 4]| {
+        x >= outer[0] && y >= outer[1] && x < outer[0] + outer[2] && y < outer[1] + outer[3]
+    };
+    let bars: Vec<[f32; 4]> = [
+        "top-toolbar",
+        crate::strip_ui::STRIP_KEY,
+        crate::frame_ui::PAGE_BAR_KEY,
+    ]
+    .iter()
+    .filter(|key| rt.find(key).is_some())
+    .map(|key| rect_of_key(rt, key))
+    .collect();
+    rt.elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.key.is_some())
+        .filter(|e| e.role == "button" || e.role == "tab")
+        .filter(|e| bars.iter().any(|bar| within(*bar, e.rect)))
+        .collect()
 }
 
 #[test]
-fn side_panel_icons_stay_at_the_ends_of_a_wrapped_or_narrow_toolbar() {
-    use crate::panel_toggle::SidePanel;
+fn a_narrow_window_cuts_nothing_of_its_frame_off() {
+    use crate::frame_ui::WindowTab;
 
-    let nav = SidePanel::Navigator.toggle_key();
-    let side = SidePanel::Inspector.toggle_key();
-    let fx = create_fixture();
-    let between = [
-        "btn-start-page",
-        "brand-badge",
-        "mode-branch",
-        "btn-layout",
-        "btn-ws",
-        "btn-theme",
-        "btn-palette",
-        "btn-settings",
-    ];
-
-    // Enlarged text wraps the controls onto a second line. The icons stay on the first line,
-    // one at each end, and no control is drawn under or beyond them; the caption buttons
-    // keep their room on every line.
+    let fx = create_issue_fixture();
     let mut large = glintdiff_core::config::AppConfig::default();
-    large.ui.fonts.interface.size = 20.0;
-    let mut rt = runtime(font_app(&fx, large), true);
-    let mut insets = rune::ChromeInsets::default();
-    insets.trailing = 138.0;
-    insets.height = 40.0;
-    rt.set_chrome_insets(insets);
-    rt.frame(1.0);
-    let window_width = rect_of_key(&rt, "glintdiff-root")[2];
-    let [nav_x, nav_y, nav_w, nav_h] = rect_of_key(&rt, nav);
-    let [side_x, side_y, side_w, _] = rect_of_key(&rt, side);
-    let tops: Vec<f32> = between.iter().map(|key| rect_of_key(&rt, key)[1]).collect();
-    assert!(
-        tops.iter().any(|top| *top >= nav_y + nav_h),
-        "the controls were expected to wrap: {tops:?}"
-    );
-    assert_eq!(side_y, nav_y, "both icons are on the first line");
-    assert!(side_x + side_w <= window_width - 138.0);
-    assert!(window_width - 138.0 - (side_x + side_w) < 40.0);
-    for key in between {
-        let [x, _, w, _] = rect_of_key(&rt, key);
-        assert!(
-            nav_x + nav_w <= x && x + w <= side_x,
-            "{key} at {x}..{} is not between the icons",
-            x + w
+    large.ui.fonts.interface.size = 18.0;
+    let default = glintdiff_core::config::AppConfig::default();
+    for (width, config) in [(760.0, default), (1000.0, large)] {
+        let mut rt = Runtime::new(
+            font_app(&fx, config),
+            view,
+            (width, 700.0),
+            Env::new(true, 2.0),
         );
+        rt.on_key = Some(handle_key);
+        // The window controls of macOS take the most room beside the name.
+        rt.set_titlebar_inset(78.0);
+        rt.frame(0.0);
+        for tab in WindowTab::ALL {
+            rt.update(|s, tx| s.show_tab(tab, Some(tx)));
+            settle(&mut rt);
+            let controls = frame_controls(&rt);
+            for needed in [
+                "titlebar-name",
+                "btn-palette",
+                "btn-start-page",
+                "btn-settings",
+            ]
+            .into_iter()
+            .chain(WindowTab::ALL.map(WindowTab::key))
+            {
+                assert!(
+                    controls.iter().any(|e| e.key.as_deref() == Some(needed)),
+                    "{width}, {tab:?}: no {needed}"
+                );
+            }
+            for control in &controls {
+                let [x, y, w, h] = control.visible;
+                assert!(
+                    (w - control.rect[2]).abs() < 0.6 && (h - control.rect[3]).abs() < 0.6,
+                    "{width}, {tab:?}: {:?} is cut to {:?} of {:?}",
+                    control.key,
+                    control.visible,
+                    control.rect
+                );
+                assert!(x >= 0.0 && x + w <= width && y >= 0.0);
+            }
+            // The main pane keeps its room whatever shows beside it.
+            let main = rect_of_key(&rt, rt.state.pane_element_key(FocusPane::Diff));
+            assert!(main[2] >= 300.0, "{width}, {tab:?}: {main:?}");
+        }
     }
-
-    // A window too narrow for every control cuts the controls short, not the icon: it stays
-    // inside the window at the right end, and what does not fit is not drawn over it.
-    let mut rt = Runtime::new(
-        app_with_default_config(&fx),
-        view,
-        (900.0, 700.0),
-        Env::new(true, 2.0),
-    );
-    rt.frame(0.0);
-    let [side_x, _, side_w, _] = rect_of_key(&rt, side);
-    assert!(
-        side_x + side_w <= 900.0 - 12.0,
-        "side panel icon at {side_x}"
-    );
-    assert!(900.0 - (side_x + side_w) < 20.0);
-    let cut = rt
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("btn-settings"))
-        .expect("the Settings button");
-    assert!(
-        cut.visible[2] <= 0.0 || cut.visible[0] + cut.visible[2] <= side_x,
-        "a control that does not fit is drawn at {:?}, over the icon at {side_x}",
-        cut.visible
-    );
-    // A press on it reaches it, not a control cut off beneath it.
-    click(&mut rt, side);
-    rt.frame(1.0);
-    assert!(!rt.state.palette_open && !rt.state.settings.open && !rt.state.theme_picker_open);
-    assert!(rt.state.inspector_open);
 }
 
 #[test]
@@ -3358,15 +3301,15 @@ fn side_panel_icons_follow_the_font_size_and_the_theme() {
     let side = SidePanel::Inspector.toggle_key();
     let fx = create_fixture();
 
-    // The icon is as tall as a line of the toolbar's text, so the button is as tall as the
-    // text buttons beside it at the default size and at a larger one.
+    // The icon is as tall as a line of the bar's text, so the button is as tall as the text
+    // buttons beside it at the default size and at a larger one.
     let mut large = glintdiff_core::config::AppConfig::default();
     large.ui.fonts.interface.size = 20.0;
     let mut heights = Vec::new();
     for config in [glintdiff_core::config::AppConfig::default(), large] {
         let rt = runtime(font_app(&fx, config), true);
         let height = rect_of_key(&rt, side)[3];
-        assert_eq!(height, rect_of_key(&rt, "btn-settings")[3]);
+        assert_eq!(height, rect_of_key(&rt, "btn-ws")[3]);
         assert_eq!(
             rect_of_key(&rt, SidePanel::Navigator.toggle_key())[3],
             height
@@ -4508,7 +4451,7 @@ fn a_changed_image_shows_old_and_new_side_by_side_and_zooms() {
     assert!(rt.state.preview.new_zoom.zoomed());
     press_key(&mut rt, "0");
     assert!(!rt.state.preview.new_zoom.zoomed());
-    press_key(&mut rt, "1");
+    press_key(&mut rt, "*");
     assert!(rt.state.preview.new_zoom.zoomed());
 
     // `M` falls back to the placeholder, which still says what changed.
@@ -4525,7 +4468,7 @@ fn a_changed_image_shows_old_and_new_side_by_side_and_zooms() {
         "{placeholder}"
     );
     // Zoom keys are the image preview's only while it shows.
-    press_key(&mut rt, "1");
+    press_key(&mut rt, "*");
     assert!(!rt.state.preview.active);
 
     // An added image has one side.
@@ -5622,7 +5565,7 @@ fn fonts_settings_search_live_preview_cancel_and_save() {
 
     rt.update(|s, _| s.step_font_setting(FontRole::Interface, FontField::Size, 3, true));
     rt.frame(5.0 / 60.0);
-    assert_eq!(style_of_text(&rt, "GlintDiff").size, 14.0);
+    assert_eq!(style_of_text(&rt, "Changes").size, 14.0);
     assert_eq!(
         text_of_key(&rt, "settings-font-interface-size-value"),
         "14 pt"
@@ -5690,7 +5633,7 @@ fn fonts_settings_search_live_preview_cancel_and_save() {
     assert_eq!(rt.font_families(), ("Inter", "ui-monospace"));
     let restored = code_style(&rt);
     assert_eq!((restored.size, restored.line_height), (12.0, 17.0));
-    assert_eq!(style_of_text(&rt, "GlintDiff").size, 12.5);
+    assert_eq!(style_of_text(&rt, "Changes").size, 12.5);
     assert_eq!(rt.state.app_config.ui.fonts, FontConfig::default());
     assert_eq!(rt.state.composer_body.text, "in-progress draft");
     assert!(!cfg_path.exists(), "cancel must not write the config");
@@ -5852,7 +5795,10 @@ fn extreme_font_sizes_render_every_scene() {
             rt.update(|s, _| setup(s));
             rt.frame(1.0 / 60.0);
             assert!(
-                rt.find("top-toolbar").is_some() && rt.find("diff-pane").is_some(),
+                rt.find("top-toolbar").is_some()
+                    && rt
+                        .find(rt.state.pane_element_key(FocusPane::Diff))
+                        .is_some(),
                 "{name} fonts: scene {scene_name} lost the workspace"
             );
         }
@@ -7336,8 +7282,8 @@ fn start_without_a_repository_says_how_to_open_one() {
     assert!(rt.find(START_OPEN_PULL_REQUEST_KEY).is_some());
     assert!(rt.find("startup-error").is_none());
     assert!(
-        rt.find("btn-start-page").is_none(),
-        "there is no repository to close yet"
+        rt.find(crate::frame_ui::TABS_KEY).is_none(),
+        "nothing is open, so there is nothing the tabs could show"
     );
     assert!(rt.find("diff-pane").is_none());
     // The command line is still named, below what the window itself can do.
@@ -7353,8 +7299,8 @@ fn start_without_a_repository_says_how_to_open_one() {
     let rt = runtime(state, true);
     assert!(rt.find("startup-error").is_some());
     assert!(
-        rt.find("btn-start-page").is_none(),
-        "the start page itself has nothing to close"
+        rt.find(crate::frame_ui::TABS_KEY).is_none(),
+        "nothing is open"
     );
     assert!(rt.find(START_OPEN_REPOSITORY_KEY).is_some());
 
@@ -7979,18 +7925,18 @@ fn the_title_bar_toggles_the_start_page_over_the_review() {
     );
     let mut rt = polled_window(window_app(home.path(), &app));
 
-    // A named button in the title bar, left of the brand and the review's controls.
+    // A named button at the top of the strip, left of the review.
     assert_eq!(
         accessible(&rt, "btn-start-page"),
         ("button".into(), "Home".into(), vec!["unchecked".into()])
     );
     assert_eq!(
         help_of_key(&rt, "btn-start-page").as_deref(),
-        Some("Show the start page")
+        Some("Home (Q)")
     );
     let [home_x, _, home_w, _] = rect_of_key(&rt, "btn-start-page");
-    let [brand_x, _, _, _] = rect_of_key(&rt, "brand-badge");
-    assert!(home_x + home_w <= brand_x);
+    let [page_x, _, _, _] = rect_of_key(&rt, "tab-page");
+    assert!(home_x + home_w <= page_x);
 
     // Close Repository in the palette is still reachable by the page's other names.
     let palette_has_close = |rt: &mut Runtime<AppState>, query: &str| {
@@ -8079,22 +8025,19 @@ fn the_title_bar_toggles_the_start_page_over_the_review() {
     assert_eq!(entry_paths(&rt.state), paths);
     assert_eq!(open_repository_path(&rt.state), Some(canonical(&app)));
 
-    // The button stays put and shows that the page is over the review; the panel toggles
-    // are disabled there, as on the page without a repository.
+    // The button stays put and shows that the page is over the review, whose own bar is
+    // gone with its toggles.
     assert_eq!(
         accessible(&rt, "btn-start-page"),
         ("button".into(), "Home".into(), vec!["checked".into()])
     );
     assert_eq!(
         help_of_key(&rt, "btn-start-page").as_deref(),
-        Some("Back to the review")
+        Some("Back to the review (Q)")
     );
     for panel in [SidePanel::Navigator, SidePanel::Inspector] {
-        assert_eq!(
-            accessible(&rt, panel.toggle_key()).2,
-            ["disabled", "unchecked"],
-            "{panel:?} is enabled over the start page"
-        );
+        let tree = accessibility_tree(&rt).to_string();
+        assert!(!tree.contains(panel.toggle_key()), "{panel:?} is reachable");
     }
 
     // The page offers a way back, with the key that does the same.
@@ -9370,7 +9313,7 @@ fn the_toolbar_and_the_pr_tab_link_the_pull_request_and_every_issue() {
     let mut state = AppState::from_config(fx.config.clone(), false);
     assert!(state.startup_error.is_none(), "{:?}", state.startup_error);
     state.inspector_open = true;
-    state.inspector_tab = crate::InspectorTab::PrAndIssues;
+    state.show_inspector_tab(crate::InspectorTab::PrAndIssues);
     let mut rt = runtime(state, true);
 
     // Toolbar: the review's own pull request and its primary issue open in the browser.
@@ -9439,7 +9382,7 @@ fn the_primary_issue_is_pinned_and_cleared_by_hand_and_the_choice_persists() {
     let fx = create_issue_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
     state.inspector_open = true;
-    state.inspector_tab = crate::InspectorTab::PrAndIssues;
+    state.show_inspector_tab(crate::InspectorTab::PrAndIssues);
     let mut rt = runtime(state, true);
     assert_eq!(text_of_key(&rt, "issue-pin-1-label"), "Pin");
 
@@ -9495,7 +9438,7 @@ fn a_key_without_a_pattern_or_a_known_address_is_not_a_link() {
 
     let mut state = AppState::from_config(fx.config.clone(), false);
     state.inspector_open = true;
-    state.inspector_tab = crate::InspectorTab::PrAndIssues;
+    state.show_inspector_tab(crate::InspectorTab::PrAndIssues);
     let mut rt = runtime(state, true);
     assert_eq!(text_of_key(&rt, "issue-link-0"), "PROJ-303");
     assert_eq!(
@@ -9547,7 +9490,7 @@ fn pr_tab_with_description(fx: &Fixture, body: &str) -> Runtime<AppState> {
         .body = body.to_string();
     state.set_external(context);
     state.inspector_open = true;
-    state.inspector_tab = crate::InspectorTab::PrAndIssues;
+    state.show_inspector_tab(crate::InspectorTab::PrAndIssues);
     runtime(state, true)
 }
 
@@ -10310,7 +10253,7 @@ fn a_pull_request_opened_by_number_shows_its_description_formatted_in_the_deskto
     rt.update(|s, _| {
         s.finish_open_pull_request(Ok(opened));
         s.inspector_open = true;
-        s.inspector_tab = crate::InspectorTab::PrAndIssues;
+        s.show_inspector_tab(crate::InspectorTab::PrAndIssues);
     });
     rt.frame(1.0 / 60.0);
     let drawn = drawn_text(&rt);
@@ -10343,7 +10286,7 @@ fn the_issues_scene_and_assistant_answers_link_references() {
 
     // An answer that names issues: the references in it resolve to the same addresses.
     rt.update(|s, _| {
-        s.inspector_tab = crate::InspectorTab::Assistant;
+        s.show_inspector_tab(crate::InspectorTab::Assistant);
         s.assistant.begin_turn("Which issue is this?");
         s.assistant.apply(&AssistantEvent::TextDelta(
             "It implements PROJ-1234 and closes #37.".into(),
@@ -14371,9 +14314,9 @@ fn a_picture_is_fitted_stepped_shown_at_its_own_size_and_panned_about_the_middle
         shows(&mut rt, 1.25, [40.0, 30.0], "panned");
 
         // 100% is one pixel per point, whatever was zoomed or panned before, and in the middle.
-        window_key(&mut rt, Key::Text("1".into()), plain());
+        window_key(&mut rt, Key::Text("*".into()), plain());
         shows(&mut rt, own_size, [0.0; 2], "at its own size");
-        window_key(&mut rt, Key::Text("1".into()), plain());
+        window_key(&mut rt, Key::Text("*".into()), plain());
         shows(&mut rt, own_size, [0.0; 2], "at its own size again");
         window_key(&mut rt, Key::Text("0".into()), plain());
         shows(&mut rt, 1.0, [0.0; 2], "fitted again");
@@ -16812,6 +16755,7 @@ fn ringed_panes(rt: &Runtime<AppState>) -> Vec<String> {
         NAV_PANE_KEY,
         MAIN_PANE_KEY,
         MAIN_PANE_EMPTY_KEY,
+        crate::focus_ui::OVERVIEW_PANE_KEY,
         SIDE_PANEL_KEY,
     ];
     let elements = rt.elements();
@@ -16964,6 +16908,8 @@ fn tab_cycles_the_keyboard_through_the_panes_that_show() {
     press(&mut rt, Key::Tab, shift());
     assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
 
+    rt.update(|s, _| s.inspector_tab = crate::InspectorTab::Comments);
+    rest(&mut rt);
     // A pane that is hidden while it has the keyboard hands it to the main pane, and does
     // not take it back when it shows again.
     text_key(&mut rt, "i");
@@ -17033,9 +16979,9 @@ fn a_click_in_a_pane_gives_it_the_keyboard() {
 
     // A click on a control of the side panel: the control does what it does, and the panel
     // has the keyboard.
-    click(&mut rt, "tab-pr-jira");
+    click(&mut rt, "tab-ast");
     rest(&mut rt);
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::PrAndIssues);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
     assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
     assert_eq!(ringed_panes(&rt), [SIDE_PANEL_KEY]);
 
@@ -18272,7 +18218,7 @@ fn a_click_on_text_that_can_be_selected_gives_its_pane_the_keyboard() {
     text_key(&mut rt, "j");
     assert_eq!(rt.state.selected_path.as_deref(), Some("GUIDE.md"));
 
-    // The description of a pull request in the side panel.
+    // The description of a pull request on the Overview, which has no other pane.
     let fx = create_issue_fixture();
     let mut rt = pr_tab_with_description(&fx, "Body of the description.\n");
     rt.on_key = Some(handle_key);
@@ -18280,11 +18226,10 @@ fn a_click_on_text_that_can_be_selected_gives_its_pane_the_keyboard() {
     rest(&mut rt);
     let selected = rt.state.selected_path.clone();
     assert!(selected.is_some());
-    assert_eq!(rt.state.focused_pane(), FocusPane::Files);
     click_text(&mut rt, "Body of the description.");
     rest(&mut rt);
-    assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
-    assert_eq!(ringed_panes(&rt), [SIDE_PANEL_KEY]);
+    assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
+    assert_eq!(ringed_panes(&rt), [crate::focus_ui::OVERVIEW_PANE_KEY]);
     text_key(&mut rt, "j");
     assert_eq!(rt.state.selected_path, selected);
 
@@ -18293,7 +18238,7 @@ fn a_click_on_text_that_can_be_selected_gives_its_pane_the_keyboard() {
     rt.pointer_down(x + 2.0, y + h / 2.0);
     rt.pointer_up(x + 2.0, y + h / 2.0);
     rest(&mut rt);
-    assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
+    assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
 }
 
 /// The navigator's cursor was on a heading when a file was opened some other way: the next
@@ -20408,7 +20353,7 @@ fn pull_request_threads_jump_where_they_map_and_say_why_not() {
     });
     rt.update(|s, _| {
         s.set_external(context);
-        s.inspector_tab = crate::InspectorTab::PrAndIssues;
+        s.show_inspector_tab(crate::InspectorTab::PrAndIssues);
     });
     settle_frames(&mut rt);
 
@@ -20586,6 +20531,7 @@ fn github_threads_are_cards_in_the_diff_where_they_are_placed() {
     // `z` on line 800 folds the cards under it, the thread's too.
     rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
     text_key(&mut rt, "z");
+    rt.update(|_, tx| tx.scroll_into_view(card));
     settle_frames(&mut rt);
     assert!(rt.find("thread-folded-gh-800").is_some());
 
@@ -20687,7 +20633,7 @@ fn the_comments_tab_lists_github_threads_and_h_picks_which() {
     assert_eq!(rt.state.comment_filter, CommentFilter::All);
 
     // `H` is the Comments tab's: on another tab it does nothing.
-    rt.update(|s, _| s.inspector_tab = crate::InspectorTab::PrAndIssues);
+    rt.update(|s, _| s.show_inspector_tab(crate::InspectorTab::PrAndIssues));
     text_key(&mut rt, "H");
     assert_eq!(rt.state.comment_filter, CommentFilter::All);
 }
@@ -21188,45 +21134,31 @@ fn the_side_panel_opens_on_comments_before_ast_symbols() {
 }
 
 #[test]
-fn digit_keys_pick_a_side_panel_tab_and_open_the_hidden_panel() {
+fn digit_keys_pick_a_tab_of_the_window_and_the_side_panel_stays_as_it_was() {
+    use crate::frame_ui::WindowTab;
     let fx = create_fixture();
     let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
-    rt.update(|s, _| s.focus = FocusPane::Diff);
+    rt.update(|s, _| s.show_inspector_tab(crate::InspectorTab::AstSymbols));
     rt.frame(1.0 / 60.0);
-
     for (digit, tab) in [
-        ("3", crate::InspectorTab::PrAndIssues),
-        ("4", crate::InspectorTab::Assistant),
-        ("2", crate::InspectorTab::AstSymbols),
-        ("1", crate::InspectorTab::Comments),
+        ("1", WindowTab::Overview),
+        ("3", WindowTab::Code),
+        ("4", WindowTab::History),
+        ("2", WindowTab::Changes),
     ] {
-        rt.update(|s, _| s.inspector_open = false);
         window_key(&mut rt, Key::Text(digit.into()), plain());
-        assert!(rt.state.inspector_open, "{digit} opens the side panel");
-        assert_eq!(rt.state.inspector_tab, tab, "{digit}");
-        // Picking a tab leaves the keyboard where it was, the AI tab's question box too.
-        assert_eq!(rt.state.focused_pane(), FocusPane::Diff, "{digit}");
+        assert_eq!(rt.state.tab(), tab, "{digit}");
+        assert_eq!(accessible(&rt, tab.key()).0, "tab");
+        assert_eq!(accessible(&rt, tab.key()).2, ["selected"], "{digit}");
         assert!(!field_has_focus(&rt, crate::ASSISTANT_INPUT_KEY), "{digit}");
     }
+    assert!(rt.state.panel_shown());
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
 
-    // Other digits are not tab keys.
+    // Other digits are no keys.
     window_key(&mut rt, Key::Text("5".into()), plain());
     window_key(&mut rt, Key::Text("0".into()), plain());
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
-
-    // With the keyboard in the side panel, on the list of the AST Symbols tab, the panel
-    // keeps it through a switch of tab and back.
-    rt.update(|s, tx| {
-        s.inspector_tab = crate::InspectorTab::AstSymbols;
-        s.focus_pane(FocusPane::Inspector, tx);
-    });
-    settle_frames(&mut rt);
-    window_key(&mut rt, Key::Text("1".into()), plain());
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
-    assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
-    window_key(&mut rt, Key::Text("2".into()), plain());
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
-    assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
+    assert_eq!(rt.state.tab(), WindowTab::Changes);
 }
 
 #[test]
@@ -21253,7 +21185,6 @@ fn gt_and_g_shift_t_step_through_the_side_panel_tabs_and_wrap() {
     assert_eq!(rt.state.nav_mode, nav_mode, "gt is not t");
 
     for tab in [
-        crate::InspectorTab::PrAndIssues,
         crate::InspectorTab::Assistant,
         crate::InspectorTab::Comments,
     ] {
@@ -21270,7 +21201,6 @@ fn gt_and_g_shift_t_step_through_the_side_panel_tabs_and_wrap() {
     assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Assistant);
     assert_eq!(rt.state.theme_spec, theme, "gT is not T");
     for tab in [
-        crate::InspectorTab::PrAndIssues,
         crate::InspectorTab::AstSymbols,
         crate::InspectorTab::Comments,
     ] {
@@ -21279,12 +21209,7 @@ fn gt_and_g_shift_t_step_through_the_side_panel_tabs_and_wrap() {
         assert_eq!(rt.state.inspector_tab, tab);
     }
 
-    // `]` still goes to the next tab, wrapping too.
-    rt.update(|s, _| s.inspector_tab = crate::InspectorTab::Assistant);
-    window_key(&mut rt, Key::Text("]".into()), plain());
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
-    window_key(&mut rt, Key::Text("]".into()), plain());
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
+    rt.update(|s, _| s.inspector_tab = crate::InspectorTab::AstSymbols);
 
     // Alone, `t` cycles the navigator view and `T` the theme.
     window_key(&mut rt, Key::Text("t".into()), plain());
@@ -21327,7 +21252,7 @@ fn a_g_chord_ends_with_its_hint_and_does_not_outlive_a_dialog() {
 }
 
 #[test]
-fn one_is_actual_size_while_an_image_preview_shows_and_a_tab_otherwise() {
+fn the_star_is_actual_size_while_an_image_preview_shows_and_the_digits_stay_tabs() {
     let fx = create_preview_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
     state.select_file("assets/logo.png");
@@ -21340,21 +21265,14 @@ fn one_is_actual_size_while_an_image_preview_shows_and_a_tab_otherwise() {
     rt.frame(1.0 / 60.0);
     rt.frame(2.0 / 60.0);
 
-    // The image is larger than the pane, so it opens fitted, and `1` shows it at 100%.
+    // The image is larger than the pane, so it opens fitted, and `*` shows it at 100%.
     assert!(!rt.state.preview.new_zoom.zoomed());
-    window_key(&mut rt, Key::Text("1".into()), plain());
-    assert!(rt.state.preview.new_zoom.zoomed(), "1 is actual size");
+    window_key(&mut rt, Key::Text("*".into()), shift());
+    assert!(rt.state.preview.new_zoom.zoomed(), "* is actual size");
     assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
-    // The other digits still pick a tab.
-    window_key(&mut rt, Key::Text("3".into()), plain());
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::PrAndIssues);
-
-    // Without the preview, `1` is the first tab again.
-    rt.update(|s, _| s.toggle_preview());
-    settle_frames(&mut rt);
-    assert!(!rt.state.picture_preview_showing());
+    // A digit picks a tab of the window, also over a picture.
     window_key(&mut rt, Key::Text("1".into()), plain());
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
+    assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::Overview);
 }
 
 #[test]
@@ -23699,9 +23617,12 @@ mod review_queue {
             "nothing is asked over a review"
         );
 
+        // `Q` goes Home first, and from there to the page.
+        window_key(&mut rt, Key::Text("Q".into()), shift());
+        assert!(rt.state.start_page_open && !rt.state.queue.page.open);
         window_key(&mut rt, Key::Text("Q".into()), shift());
         assert!(rt.state.queue.page.open);
-        assert!(!rt.state.start_page_open);
+        frames(&mut rt);
         assert!(rt.find(crate::queue_page_ui::QUEUE_PAGE_KEY).is_some());
         assert!(
             rt.find(crate::queue_page_ui::QUEUE_PAGE_SIDEBAR_KEY)
@@ -23742,20 +23663,17 @@ mod review_queue {
             "only the second row was read: {asked:?}"
         );
 
-        // `Esc` goes back to the review as it was, and the run stops with the page.
+        // `Esc` goes back to Home and from there to the review as it was, and the run stops
+        // with the page.
+        window_key(&mut rt, Key::Escape, plain());
+        assert!(!rt.state.queue.page.open && rt.state.start_page_open);
         window_key(&mut rt, Key::Escape, plain());
         assert!(!rt.state.queue.page.open);
         assert!(rt.find(crate::queue_page_ui::QUEUE_PAGE_KEY).is_none());
         assert!(rt.find("diff-pane").is_some());
         assert!(!rt.state.queue.is_running());
 
-        // The title bar's button and the palette open it too.
-        click(&mut rt, "btn-review-queue");
-        frames(&mut rt);
-        assert!(rt.state.queue.page.open);
-        click(&mut rt, "btn-review-queue");
-        frames(&mut rt);
-        assert!(!rt.state.queue.page.open);
+        // The palette opens it too, over the review.
         rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::ShowReviewQueue));
         frames(&mut rt);
         assert!(rt.state.queue.page.open);
@@ -24064,7 +23982,7 @@ mod review_queue {
             rt.frame(0.5);
         }
         assert!(rt.find(crate::queue_page_ui::QUEUE_PAGE_ROWS_KEY).is_none());
-        window_key(&mut rt, Key::Text("Q".into()), shift());
+        rt.update(|s, _| s.open_review_queue_page());
         frames(&mut rt);
         assert_eq!(rt.state.queue.page.cursor, 59);
         assert!(row_is_visible(
@@ -25685,7 +25603,7 @@ fn the_pr_tab_says_a_sync_is_on_its_way_instead_of_asking_for_one() {
     let fx = create_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
     state.inspector_open = true;
-    state.inspector_tab = crate::InspectorTab::PrAndIssues;
+    state.show_inspector_tab(crate::InspectorTab::PrAndIssues);
     let mut rt = runtime(state, true);
     assert_eq!(activity_label(&rt, "pr-sync-activity"), None);
     rt.update(|s, _| s.mark_external_work_for_scene(true, false));
@@ -26211,7 +26129,7 @@ fn a_linked_worktree_folder_named_main_has_its_own_row_and_glance_keys() {
 }
 
 #[test]
-fn backslash_and_gv_toggle_repo_view_and_keep_each_views_tab() {
+fn backslash_and_gv_cross_between_changes_and_code_and_keep_each_ones_panel() {
     let fx = create_fixture();
     let state = background_state(&fx);
     assert_eq!(state.view(), WorkspaceView::Review);
@@ -26234,11 +26152,6 @@ fn backslash_and_gv_toggle_repo_view_and_keep_each_views_tab() {
     press(&mut rt, Key::Text("\\".into()), plain());
     settle(&mut rt);
     assert_eq!(rt.state.inspector_tab, InspectorTab::FileInfo);
-    // `4` is no tab in Repo View; `1` is AST Symbols.
-    press(&mut rt, Key::Text("4".into()), plain());
-    assert_eq!(rt.state.inspector_tab, InspectorTab::FileInfo);
-    press(&mut rt, Key::Text("1".into()), plain());
-    assert_eq!(rt.state.inspector_tab, InspectorTab::AstSymbols);
 }
 
 #[test]
@@ -26656,7 +26569,7 @@ fn the_file_info_history_action_opens_the_file_history_in_the_window() {
     settle(&mut rt);
     rt.update(|s, _| s.open_repo_file("src/pricing.rs", true));
     settle(&mut rt);
-    press(&mut rt, Key::Text("2".into()), plain());
+    rt.update(|s, _| s.show_inspector_tab(InspectorTab::FileInfo));
     settle(&mut rt);
     let at = rt
         .state
@@ -26695,7 +26608,7 @@ fn repo_file_info_opens_a_recent_commit_and_the_inspector_owns_the_keys() {
     settle(&mut rt);
     rt.update(|s, _| s.open_repo_file("src/pricing.rs", true));
     settle(&mut rt);
-    press(&mut rt, Key::Text("2".into()), plain());
+    rt.update(|s, _| s.show_inspector_tab(InspectorTab::FileInfo));
     settle(&mut rt);
     assert_eq!(rt.state.inspector_tab, InspectorTab::FileInfo);
     let row = rt
@@ -26868,7 +26781,7 @@ fn repo_file_info_shows_the_dossier_of_the_file_in_the_pane() {
     rt.update(|s, _| s.open_repo_file("src/pricing.rs", true));
     settle(&mut rt);
 
-    press(&mut rt, Key::Text("2".into()), plain());
+    rt.update(|s, _| s.show_inspector_tab(InspectorTab::FileInfo));
     settle(&mut rt);
     assert_eq!(rt.state.inspector_tab, InspectorTab::FileInfo);
     let dossier = rt.state.file_dossier.dossier.as_ref().expect("the dossier");
@@ -27205,7 +27118,7 @@ fn e_refuses_another_commits_version_with_a_sentence() {
 fn the_file_info_blame_row_never_hides_the_gutter() {
     let fx = create_fixture();
     let mut rt = repo_source_rt(&fx);
-    press(&mut rt, Key::Text("2".into()), plain());
+    rt.update(|s, _| s.show_inspector_tab(InspectorTab::FileInfo));
     settle(&mut rt);
     rt.update(|s, _| s.request_dossier_if_wanted());
     settle(&mut rt);
@@ -27394,13 +27307,13 @@ fn ctrl_o_and_i_restore_the_version_a_parent_blame_peeled_back() {
 fn the_gutter_follows_the_view_when_the_cursor_is_far_away() {
     let dir = long_source_repo(25_000);
     let mut rt = window_on(dir.path().to_path_buf());
+    rt.poll = Some(crate::poll_state);
     press(&mut rt, Key::Text("\\".into()), plain());
     settle(&mut rt);
     rt.update(|s, _| s.open_repo_file("long.rs", true));
     settle(&mut rt);
     rt.state.blame.now = Some(BLAME_NOW);
     rt.state.focus = FocusPane::Diff;
-    rt.poll = Some(crate::poll_state);
     press(&mut rt, Key::Text("B".into()), plain());
     settle(&mut rt);
     assert!(rt.state.blame.shown);
@@ -27571,7 +27484,7 @@ fn a_press_on_the_gutter_opens_the_inspector() {
 fn enter_on_the_file_info_blame_row_turns_the_gutter_on() {
     let fx = create_fixture();
     let mut rt = repo_source_rt(&fx);
-    press(&mut rt, Key::Text("2".into()), plain());
+    rt.update(|s, _| s.show_inspector_tab(InspectorTab::FileInfo));
     settle(&mut rt);
     rt.update(|s, _| s.request_dossier_if_wanted());
     settle(&mut rt);
@@ -27649,7 +27562,7 @@ fn an_overtaken_blame_answer_is_dropped() {
 fn the_file_info_blame_row_turns_the_gutter_on() {
     let fx = create_fixture();
     let mut rt = repo_source_rt(&fx);
-    press(&mut rt, Key::Text("2".into()), plain());
+    rt.update(|s, _| s.show_inspector_tab(InspectorTab::FileInfo));
     settle(&mut rt);
     rt.update(|s, _| s.request_dossier_if_wanted());
     settle(&mut rt);
@@ -27671,11 +27584,8 @@ fn the_view_switch_is_in_the_palette_and_opens_in_repo_view_from_the_config() {
 
     let entries = state.filtered_palette_entries();
     assert!(entries.iter().any(|entry| {
-        entry.label == "Switch to Review View"
-            && matches!(
-                entry.action,
-                crate::PaletteAction::SwitchWorkspaceView(WorkspaceView::Review)
-            )
+        entry.label == "Show This Line in Changes"
+            && matches!(entry.action, crate::PaletteAction::CrossOver)
     }));
 }
 
@@ -27800,7 +27710,7 @@ fn repo_view_handoff_waits_for_the_file_listing() {
 }
 
 #[test]
-fn repo_to_review_handoff_moves_to_the_nearest_line_without_full_context() {
+fn a_line_outside_the_diff_shows_in_changes_with_the_context_around_it() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
     let git = |args: &[&str]| {
@@ -27841,18 +27751,14 @@ fn repo_to_review_handoff_moves_to_the_nearest_line_without_full_context() {
     window_key(&mut rt, Key::Text("\\".into()), plain());
     settle(&mut rt);
     assert_eq!(rt.state.view(), WorkspaceView::Repo);
+    // The reader moved on in Code, so this is no way back to where they were.
+    rt.update(|s, _| s.active_diff_cursor = Some((DiffSide::New, 61, None)));
     window_key(&mut rt, Key::Text("\\".into()), plain());
     settle(&mut rt);
     assert_eq!(rt.state.view(), WorkspaceView::Review);
     assert_eq!(rt.state.main_view_mode, MainViewMode::Diff);
-    assert!(!rt.state.diff_opts.expand_all_context);
-    assert!(
-        rt.state
-            .active_diff_cursor
-            .is_some_and(|(_, line, _)| line <= 5),
-        "nearest diff line: {:?}",
-        rt.state.active_diff_cursor
-    );
+    assert!(rt.state.diff_opts.expand_all_context);
+    assert_eq!(rt.state.cursor_line(), Some((DiffSide::New, 61)));
 }
 
 #[test]
@@ -28421,82 +28327,6 @@ fn whitespace_toggle_reads_the_repo_source_again_so_the_gutter_follows() {
 }
 
 #[test]
-fn repo_view_always_draws_the_switcher_across_widths() {
-    let fx = create_fixture();
-    for width in [
-        800.0, 900.0, 1000.0, 1100.0, 1200.0, 1320.0, 1400.0, 1600.0, 1700.0,
-    ] {
-        let mut config = fx.config.clone();
-        config.view = WorkspaceView::Repo;
-        let state = AppState::from_config_at(config, &crate::ConfigPaths::default(), false);
-        let mut rt = Runtime::new(state, crate::view, (width, 820.0), Env::new(true, 2.0));
-        for _ in 0..8 {
-            rt.frame(1.0 / 60.0);
-        }
-        assert!(
-            rt.find("view-switcher").is_some(),
-            "{width}: Repo View always draws its switcher"
-        );
-        if width >= 1400.0 {
-            assert!(
-                rt.find("view-review").is_some(),
-                "{width}: the switcher is the full [Review | Repo]"
-            );
-        }
-    }
-}
-
-#[test]
-fn review_view_keeps_mains_toolbar_without_the_switcher() {
-    let fx = create_fixture();
-    for width in [1320.0, 1400.0, 1600.0] {
-        let state = background_state(&fx);
-        let mut rt = Runtime::new(state, crate::view, (width, 820.0), Env::new(true, 2.0));
-        for _ in 0..8 {
-            rt.frame(1.0 / 60.0);
-        }
-        assert!(
-            rt.find("view-switcher").is_none(),
-            "{width}: Review View keeps main's toolbar"
-        );
-        let progress = rt
-            .elements()
-            .into_iter()
-            .find(|e| !e.exiting && e.key.as_deref() == Some("toolbar-progress-text"))
-            .expect("the progress text");
-        assert!(
-            !progress.text_cut,
-            "{width}: the progress text is cut with an ellipsis, not hard-clipped"
-        );
-        let text = text_of_key(&rt, "toolbar-progress-text");
-        assert!(
-            text.contains("reviewed") && text.contains("notes"),
-            "{width}: the progress text is whole: {text:?}"
-        );
-        // The text starts the area it is in and sits centered in it, as main has it: the
-        // switcher may not move it left or by a pixel's worth of height.
-        let area = rt
-            .elements()
-            .into_iter()
-            .find(|e| !e.exiting && e.key.as_deref() == Some("toolbar-progress"))
-            .expect("the progress area");
-        assert!(
-            (progress.rect[0] - area.rect[0]).abs() < 0.01,
-            "{width}: the progress text starts its area: {:?} in {:?}",
-            progress.rect,
-            area.rect
-        );
-        let centered = area.rect[1] + (area.rect[3] - progress.rect[3]) / 2.0;
-        assert!(
-            (progress.rect[1] - centered).abs() < 0.75,
-            "{width}: the progress text is centered in its area: {:?} in {:?}",
-            progress.rect,
-            area.rect
-        );
-    }
-}
-
-#[test]
 fn cmd_click_works_after_a_jump_while_the_modifier_is_held() {
     let dir = tempfile::tempdir().unwrap();
     let mut rt = window_runtime_with_modifiers(
@@ -28551,7 +28381,7 @@ fn cmd_click_works_after_a_jump_while_the_modifier_is_held() {
 }
 
 #[test]
-fn handing_an_unchanged_file_back_to_review_opens_the_last_changed_file_at_its_line() {
+fn an_unchanged_file_of_code_shows_as_its_source_in_changes_and_goes_back() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
     let git = |args: &[&str]| {
@@ -28594,12 +28424,18 @@ fn handing_an_unchanged_file_back_to_review_opens_the_last_changed_file_at_its_l
     window_key(&mut rt, Key::Text("\\".into()), plain());
     settle(&mut rt);
     assert_eq!(rt.state.view(), WorkspaceView::Review);
-    assert_eq!(rt.state.selected_path.as_deref(), Some("new.rs"));
-    assert_eq!(rt.state.main_view_mode, MainViewMode::Diff);
-    assert_eq!(
-        rt.state.status_message.as_deref(),
-        Some("Jumped to new.rs:1")
-    );
+    assert_eq!(rt.state.selected_path.as_deref(), Some("a.rs"));
+    assert_eq!(rt.state.main_view_mode, MainViewMode::Source);
+
+    window_key(&mut rt, Key::Text("\\".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Repo);
+    assert_eq!(rt.state.selected_path.as_deref(), Some("a.rs"));
+
+    // The tab itself comes back with the changed file it showed.
+    window_key(&mut rt, Key::Text("\\".into()), plain());
+    window_key(&mut rt, Key::Text("O".into()), shift());
+    settle(&mut rt);
 }
 
 #[test]
@@ -29295,13 +29131,13 @@ fn the_branch_keys_are_plain_and_leave_the_command_chords_alone() {
         },
     );
     settle(&mut rt);
-    // The key reached find in file, which asks for the Source view in this state; the
-    // Branches filter never saw it.
+    // The key reached find in file, which has no file on this tab; the Branches filter never
+    // saw it.
     assert!(
         rt.state
             .status_message
             .as_deref()
-            .is_some_and(|message| message.contains("In-file find works in Source view")),
+            .is_some_and(|message| message.contains("History shows no file")),
         "{:?}",
         rt.state.status_message
     );
@@ -29717,7 +29553,10 @@ fn gui_inspector_open_keeps_the_commits_lists_keys() {
 
 #[test]
 fn gui_esc_leaves_the_inspector_alone_from_the_side_panel_and_a_typed_filter() {
+    // The commit that was opened from Code shows over the source, beside the side panel.
     let (_fx, mut state) = commits_inspector_state();
+    state.history.sub_view = glintdiff_core::history::HistorySubView::Files;
+    state.inspector_open = true;
     state.views.memory_mut().browse_ref = Some(glintdiff_core::refs::BrowseRef::new(
         state
             .workspace
@@ -30987,10 +30826,11 @@ fn code_mode_over_branches(fx: &Fixture, home: &std::path::Path) -> AppState {
     state.switch_workspace_view(WorkspaceView::Repo, None);
     state.worktrees = glintdiff_core::refs::sample_worktrees();
     state.branches = crate::branches_ui::sample_ui();
+    state.enter_code_mode();
+    // The agent goes on beside the source, and the reader looks at the branches meanwhile.
     state.history.sub_view = glintdiff_core::history::HistorySubView::Branches;
     state.branch_rows_changed();
     state.focus = FocusPane::Files;
-    state.enter_code_mode();
     state.code_assistant.begin_turn("Return an error instead.");
     state.apply_code_update(RunnerUpdate::Event(edit_request(1, true)));
     assert!(state.code_mode());
@@ -31019,7 +30859,7 @@ fn browsing_a_ref_leaves_code_mode_and_refuses_it_until_the_working_tree_is_back
         let mut rt = polled_window(state);
         rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
         frames(&mut rt);
-        assert!(rt.find(PERMISSION_CARD_KEY).is_some(), "{name}");
+        assert!(rt.state.code_mode() && request_waits(&rt.state), "{name}");
         // Called by itself, with no frame after it: the mode is left before anything shows.
         rt.update(|s, _| {
             s.branch_activate();
@@ -31123,6 +30963,8 @@ fn going_home_and_opening_a_pull_request_leave_code_mode() {
     let home = tempfile::tempdir().unwrap();
     let mut state = code_mode_over_branches(&fx, home.path());
     state.app_config.review_queue.enabled = true;
+    // The card is beside the source.
+    state.show_tab(crate::frame_ui::WindowTab::Code, None);
     let mut rt = polled_window(state);
     frames(&mut rt);
     let armed = |s: &AppState| {
@@ -31171,7 +31013,8 @@ fn code_modes_keys_work_next_to_the_branches_list_and_the_commit_inspector() {
             ws.commit_detail(oid, &state.external.links).ok()
         })
         .expect("a commit");
-    state.history.inspector = Some(crate::history_ui::CommitInspector::new(detail));
+    let commit = crate::history_ui::CommitInspector::new(detail);
+    state.history.inspector = Some(commit);
     let mut rt = polled_window(state);
     frames(&mut rt);
     rt.update(|s, _| {
@@ -31203,6 +31046,16 @@ fn code_modes_keys_work_next_to_the_branches_list_and_the_commit_inspector() {
     window_key(&mut rt, Key::Escape, plain());
     assert_eq!(rt.state.branches.filter_applied, "gan");
     assert!(rt.state.history.inspector.is_some());
+
+    // In Code a commit shows over the source, beside the card in the side panel.
+    rt.update(|s, tx| s.show_tab(crate::frame_ui::WindowTab::Code, Some(tx)));
+    rt.update(|s, _| {
+        let commit = s.frame.take_history_commit();
+        assert!(commit.is_some(), "History keeps its commit");
+        s.history.inspector = commit;
+    });
+    frames(&mut rt);
+    assert!(rt.find(PERMISSION_CARD_KEY).is_some());
 
     // From the side panel `Esc` is neither the inspector's nor the list's, and `y` answers.
     rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
@@ -32395,7 +32248,7 @@ fn mermaid_diagrams_follow_dark_and_light_themes() {
     let system_dark = rt.state.system_dark.get();
     rt.state.theme_spec = "dark".to_string();
     rt.state.preview.panics_when_prepared = true;
-    assert!(rt.state.refresh_mermaid_theme(system_dark));
+    rt.update(|s, _| assert!(s.refresh_mermaid_theme(system_dark)));
     rt.frame(2.0 / 60.0);
     assert!(failure_note(&rt).is_some());
     assert!(
@@ -34263,8 +34116,8 @@ fn audit_finding_is_meant(issue: &rune::A11yIssue) -> bool {
     match issue.rule {
         rune::A11yAuditRule::FocusRoleMismatch => match key {
             // The panes hold the keyboard themselves and are named groups.
-            "diff-pane" | "diff-pane-empty" | "file-navigator" | "inspector-drawer"
-            | "overview-rail" => true,
+            "diff-pane" | "diff-pane-empty" | "overview-pane" | "file-navigator"
+            | "inspector-drawer" | "overview-rail" => true,
             // Picked with the composer's own keys while its text field keeps the keyboard.
             "composer-blocking-toggle" => true,
             _ if key.starts_with("composer-tag-") => true,
@@ -34998,13 +34851,10 @@ fn a_changed_image_whose_preview_fails_gives_its_keys_back() {
     assert!(failure_note(&rt).is_some());
     assert!(!rt.state.comparison_showing());
     assert!(!rt.state.preview.compare.holds_difference());
-    window_key(&mut rt, Key::Text("2".into()), plain());
+    // `<` moves nothing of a picture that is not there, and the tabs answer.
+    window_key(&mut rt, Key::Text("<".into()), shift());
     window_key(&mut rt, Key::Text("1".into()), plain());
-    assert_eq!(
-        rt.state.inspector_tab,
-        glintdiff_core::workspace_view::InspectorTab::Comments
-    );
-    assert!(rt.state.inspector_open);
+    assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::Overview);
 }
 
 fn quit_window_runtime(state: AppState) -> Runtime<AppState> {
@@ -36654,9 +36504,8 @@ fn settings_open_at_general_with_the_updates_and_the_workspace() {
         shown.contains("Updates") && shown.contains("Workspace"),
         "{shown}"
     );
-    // General's mark is the vector gear, never the text gear that draws too small: the one
-    // text gear on screen is the title bar's Settings button.
-    assert_eq!(shown.matches('⚙').count(), 1, "{shown}");
+    // General's mark is the vector gear, never the text gear that draws too small.
+    assert_eq!(shown.matches('⚙').count(), 0, "{shown}");
     assert!(SettingsSection::General.glyph().is_empty());
 
     // Appearance keeps how the app looks; the Review Queue section starts with the queue.

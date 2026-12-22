@@ -168,8 +168,7 @@ impl AppState {
                 // The agent is the reviewer's to change: the `AI` tab says how, and stays open.
                 if refusal.is_assistant_setting() {
                     self.code_mode_note = true;
-                    self.inspector_open = true;
-                    self.inspector_tab = InspectorTab::Assistant;
+                    self.show_panel(InspectorTab::Assistant);
                 }
                 self.status_message = Some(refusal.sentence().to_string());
             }
@@ -215,8 +214,7 @@ impl AppState {
     pub(crate) fn enter_code_mode(&mut self) {
         self.code_mode_note = false;
         self.assistant_mode = AssistantMode::Code;
-        self.inspector_open = true;
-        self.inspector_tab = InspectorTab::Assistant;
+        self.show_panel(InspectorTab::Assistant);
         self.status_message = Some(
             "Code Mode: the agent works in this worktree and asks before every edit, command \
              and web fetch."
@@ -430,7 +428,7 @@ impl AppState {
     /// and the side panel's `AI` tab has the keyboard.
     pub(crate) fn takes_permission_keys(&self) -> bool {
         self.code_mode()
-            && self.inspector_open
+            && self.panel_shown()
             && self.inspector_tab == InspectorTab::Assistant
             && self.focused_pane() == FocusPane::Inspector
             && self.code_assistant.waiting_permission().is_some()
@@ -440,7 +438,7 @@ impl AppState {
 /// What the status bar says when a request starts to wait.
 fn waiting_status(s: &AppState, prompt: &PermissionPrompt) -> String {
     let what = prompt.kind.label();
-    if !(s.inspector_open && s.inspector_tab == InspectorTab::Assistant) {
+    if !(s.panel_shown() && s.inspector_tab == InspectorTab::Assistant) {
         return format!("The agent asks: {what}. Answer it in the side panel's AI tab.");
     }
     let session = if prompt.session_eligible {

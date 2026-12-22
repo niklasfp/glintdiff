@@ -1,6 +1,5 @@
-//! The two side panel toggles at the ends of the title bar: the file navigator on the left
-//! (`b`) and the side panel with the `Comments`, `AST Symbols`, `PR & Jira` and `AI` tabs on
-//! the right (`i`).
+//! The two toggles at the ends of a page's bar: the file list on the left (`b`) and the side
+//! panel with the comments, symbols, file info and assistant on the right (`i`).
 //!
 //! Each is an icon of a window with the pane it controls marked: a line where the pane begins
 //! while the panel is hidden, the pane filled in while it is shown. The icons are vector
@@ -17,7 +16,7 @@ use crate::theme::GuiTheme;
 pub enum SidePanel {
     /// The file navigator, on the left.
     Navigator,
-    /// The panel with the `Comments`, `AST Symbols`, `PR & Jira` and `AI` tabs, on the right.
+    /// The side panel, on the right.
     Inspector,
 }
 
@@ -56,7 +55,7 @@ static INSPECTOR_SHOWN: Icon = window_icon!(
 );
 
 impl SidePanel {
-    /// Element key of the panel's toggle in the title bar.
+    /// Element key of the panel's toggle in the page's bar.
     pub const fn toggle_key(self) -> &'static str {
         match self {
             Self::Navigator => "btn-nav-panel",
@@ -92,15 +91,15 @@ impl SidePanel {
 
     pub fn is_open(self, s: &AppState) -> bool {
         match self {
-            Self::Navigator => s.nav_open,
-            Self::Inspector => s.inspector_open,
+            Self::Navigator => s.list_shown(),
+            Self::Inspector => s.panel_shown(),
         }
     }
 
     pub fn toggle(self, s: &mut AppState) {
         match self {
-            Self::Navigator => s.nav_open = !s.nav_open,
-            Self::Inspector => s.inspector_open = !s.inspector_open,
+            Self::Navigator => s.toggle_file_list(),
+            Self::Inspector => s.toggle_side_panel(),
         }
     }
 
@@ -114,7 +113,7 @@ impl SidePanel {
     }
 }
 
-/// The title bar button that shows and hides `panel`. It is the same size whether the panel is
+/// The button that shows and hides `panel`. It is the same size whether the panel is
 /// open or not, so it never moves under the pointer.
 pub fn toggle_button(panel: SidePanel, s: &AppState, theme: &GuiTheme) -> El {
     // On the start page neither panel is shown and there is nothing to hide or show, so the

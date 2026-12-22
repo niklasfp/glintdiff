@@ -534,8 +534,11 @@ impl AppState {
         self.repo_file_info.clear();
         self.repo_files_loaded = false;
         self.pending_repo_handoff = keep.map(|path| (path, 1));
+        // Where Code was belongs to the tree that is being left as well.
+        self.frame.code_place = None;
+        self.returning_to = None;
         if browsing {
-            self.history.sub_view = glintdiff_core::history::HistorySubView::Files;
+            self.leave_history();
             self.main_view_mode = crate::MainViewMode::Source;
             self.focus = FocusPane::Files;
             self.nav_scope = crate::NavScope::AllFiles;
@@ -648,59 +651,7 @@ fn cut(text: &str, width: usize) -> String {
 
 /// The `Branches` navigator: the sub-view pills, a filter field and the sections in view.
 pub fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let pill = |id: &'static str, label: String, active: bool| {
-        let mut el = text(label)
-            .key(id)
-            .px(7.0)
-            .py(2.0)
-            .radius(4.0)
-            .font(theme.small(kit));
-        if active {
-            el = el.fill(theme.selected_bg);
-        }
-        el.color(if active { theme.accent } else { theme.muted })
-    };
-    let subview = row()
-        .w_full()
-        .gap(4.0)
-        .center_y()
-        .child(
-            pill(
-                "hist-files",
-                "Files".to_string(),
-                s.history.sub_view == glintdiff_core::history::HistorySubView::Files,
-            )
-            .on_press(|st: &mut AppState| {
-                if st.history.sub_view != glintdiff_core::history::HistorySubView::Files {
-                    st.select_history_subview(glintdiff_core::history::HistorySubView::Files);
-                }
-            }),
-        )
-        .child(
-            pill(
-                "hist-commits",
-                "Commits".to_string(),
-                s.history.sub_view == glintdiff_core::history::HistorySubView::Commits,
-            )
-            .on_press(|st: &mut AppState| {
-                if st.history.sub_view != glintdiff_core::history::HistorySubView::Commits {
-                    st.select_history_subview(glintdiff_core::history::HistorySubView::Commits);
-                }
-            }),
-        )
-        .child(
-            pill(
-                "hist-branches",
-                "Branches".to_string(),
-                s.history.sub_view == glintdiff_core::history::HistorySubView::Branches,
-            )
-            .on_press(|st: &mut AppState| {
-                if st.history.sub_view != glintdiff_core::history::HistorySubView::Branches {
-                    st.select_history_subview(glintdiff_core::history::HistorySubView::Branches);
-                }
-            }),
-        )
-        .child(el().grow(1.0));
+    let subview = crate::history_ui::list_pills(s, theme, kit);
 
     let base = s.branches.base.as_deref().unwrap_or("default branch");
     let scope_text = match &s.branches.counts_error {
@@ -732,15 +683,15 @@ pub fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .w_full()
         .gap(6.0)
         .child(
-            pill("branch-browse", "Browse".to_string(), false)
+            crate::history_ui::pill("branch-browse", "Browse".to_string(), false, theme, kit)
                 .on_press(|st: &mut AppState| st.branch_activate()),
         )
         .child(
-            pill("branch-compare", "Compare".to_string(), false)
+            crate::history_ui::pill("branch-compare", "Compare".to_string(), false, theme, kit)
                 .on_press(|st: &mut AppState| st.branch_compare()),
         )
         .child(
-            pill("branch-commits", "Commits".to_string(), false)
+            crate::history_ui::pill("branch-commits", "Commits".to_string(), false, theme, kit)
                 .on_press(|st: &mut AppState| st.branch_view_commits()),
         );
 
@@ -796,7 +747,7 @@ pub fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 
     let pane = col()
         .key(crate::focus_ui::NAV_PANE_KEY)
-        .w(s.nav_width)
+        .w(s.list_width())
         .h_full()
         .fill(theme.panel)
         .border_sides([0.0, 1.0, 0.0, 0.0], theme.border)

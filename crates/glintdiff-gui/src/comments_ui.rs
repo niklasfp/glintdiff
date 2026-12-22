@@ -356,7 +356,7 @@ pub fn render_comments_tab(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let cursor = s.cursor_index_in(entries);
     let panel_has_keys = s.focused_pane() == glintdiff_core::focus::FocusPane::Inspector;
     let mono = theme.mono_small(kit);
-    let budget = path_chars(s.inspector_width, mono.size);
+    let budget = path_chars(s.panel_width(), mono.size);
     // Once per frame, not once per card: a review can change many files.
     let changed: std::collections::HashSet<&str> =
         s.entries.iter().map(|e| e.stat.path.as_str()).collect();

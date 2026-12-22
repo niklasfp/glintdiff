@@ -19,6 +19,7 @@ pub mod crash_ui;
 pub mod description_ui;
 pub mod dialog_ui;
 pub mod focus_ui;
+pub mod frame_ui;
 pub mod front_matter_ui;
 pub mod github_ui;
 pub mod history_ui;
@@ -29,6 +30,7 @@ pub mod markdown_ui;
 pub mod mermaid_ui;
 pub mod overview_rail_ui;
 pub mod panel_toggle;
+pub mod places;
 pub mod preview;
 pub mod pull_request_ui;
 pub mod queue_page_ui;
@@ -39,6 +41,7 @@ pub mod review_queue_ui;
 pub mod rows;
 pub mod settings;
 pub mod start_ui;
+pub mod strip_ui;
 pub mod submodule_ui;
 pub mod symbols_ui;
 pub mod syntax;
@@ -117,7 +120,7 @@ use crate::worker::{AfterReload, Background};
 use glintdiff_core::preview::PreviewKind;
 
 /// What the status bar says while a `g` waits for its second key.
-const G_CHORD_HINT: &str = "g... (g: top, d: definition, b: blamed commit, p: blame its parent, t/T: side panel tab, c: commits, w: worktrees, v: review/repo, /: search, f: find in file, r: references, F: filter files, a: ask/code)";
+const G_CHORD_HINT: &str = "g... (g: top, d: definition, b: blamed commit, p: blame its parent, t/T: side panel tab, c: commits, w: switch to, v: changes/code, /: search, f: find in file, r: references, F: filter files, a: ask/code)";
 
 pub const DEFAULT_NAV_WIDTH: f32 = 290.0;
 pub const MIN_NAV_WIDTH: f32 = 180.0;
@@ -359,7 +362,7 @@ impl PaletteGroup {
     pub fn heading(self) -> &'static str {
         match self {
             Self::Files => "FILES",
-            Self::RepoView => "REPO VIEW",
+            Self::RepoView => "CODE",
             Self::Symbols => "CHANGED AST SYMBOLS",
             Self::Commands => "COMMANDS",
         }
@@ -404,9 +407,9 @@ pub enum PaletteAction {
     OpenRecent(PathBuf),
     ClearRecent,
     CloseRepository,
-    /// Show the start page over the open review, the palette's way to Home.
+    /// Show Home over what is open.
     ShowStartPage,
-    /// Show Home on its Review Queue.
+    /// Show the Review Queue page.
     ShowReviewQueue,
     /// Ask the hosts for the Review Queue again.
     RefreshReviewQueue,
@@ -416,8 +419,14 @@ pub enum PaletteAction {
     GoToDefinition,
     /// Peek Definition (`K`) from the cursor line.
     PeekDefinition,
-    /// Switch between Review View and Repo View.
-    SwitchWorkspaceView(WorkspaceView),
+    /// Show one of the four tabs.
+    ShowTab(frame_ui::WindowTab),
+    /// The file and line on screen in Code instead of Changes, or back (`\`).
+    CrossOver,
+    /// Hide or show the file list.
+    ToggleFileList,
+    /// Show the comments beside the changes, or hide them.
+    ToggleComments,
     /// Search the whole repository (`⇧⌘F`).
     SearchRepository,
     /// Find in the file the Source view shows (`⌘F`).
@@ -479,9 +488,9 @@ fn repo_view_commands() -> [(&'static str, Option<&'static str>, PaletteAction);
             PaletteAction::ClearFileFilters,
         ),
         (
-            "Switch to Review View",
-            Some("\\ / gv"),
-            PaletteAction::SwitchWorkspaceView(WorkspaceView::Review),
+            "Show This Line in Changes",
+            Some("\\"),
+            PaletteAction::CrossOver,
         ),
     ]
 }
@@ -497,7 +506,7 @@ fn repo_view_palette_action(action: &PaletteAction) -> bool {
             | PaletteAction::CycleFileLanguage
             | PaletteAction::ToggleGeneratedFiles
             | PaletteAction::ClearFileFilters
-            | PaletteAction::SwitchWorkspaceView(WorkspaceView::Review)
+            | PaletteAction::CrossOver
     )
 }
 
@@ -644,15 +653,15 @@ pub struct AppState {
     pub(crate) source_identifiers: Vec<Vec<LineIdentifier>>,
     /// The navigator's first visible row to restore after a view switch.
     pub(crate) pending_nav_scroll: Option<usize>,
-    /// The room the toolbar's progress area had, and what its text used, as the last frame laid
-    /// them out. The view switcher is placed in the rest.
-    pub(crate) toolbar_progress_width: f32,
-    pub(crate) toolbar_progress_text_width: f32,
-    /// The widths of Repo View's dirty chip and view switcher as the last frame measured
-    /// them, so the toolbar decides what fits from real text, never from a window threshold.
-    pub(crate) repo_chip_width: f32,
-    pub(crate) switcher_full_width: f32,
-    pub(crate) switcher_one_word_width: f32,
+    /// The tabs of the window, the panes beside the main one, and where each tab was left.
+    pub frame: frame_ui::FrameUi,
+    /// The row at the top of the main pane, as its list last said.
+    pub(crate) top_row: places::TopRow,
+    /// The place in a file that is on its way back into the main pane.
+    pub(crate) returning_to: Option<places::MainPlace>,
+    /// The row the main pane is scrolled to next, by its key within the file, and how far
+    /// into it.
+    pub(crate) place_scroll: Option<(String, f64)>,
     /// A file and line to open when Repo View's file listing arrives: the handoff's target.
     pub(crate) pending_repo_handoff: Option<(String, u32)>,
     /// Rendered preview of the focused file (Markdown, images).
@@ -1089,11 +1098,10 @@ impl AppState {
             file_info: Vec::new(),
             source_identifiers: Vec::new(),
             pending_nav_scroll: None,
-            toolbar_progress_width: 0.0,
-            toolbar_progress_text_width: 0.0,
-            repo_chip_width: 0.0,
-            switcher_full_width: 0.0,
-            switcher_one_word_width: 0.0,
+            frame: frame_ui::FrameUi::default(),
+            top_row: places::TopRow::default(),
+            returning_to: None,
+            place_scroll: None,
             pending_repo_handoff: None,
             nav_open: true,
             nav_width: DEFAULT_NAV_WIDTH,
@@ -1418,34 +1426,62 @@ impl AppState {
         memory.last_path = last_path;
         memory.last_line = last_line;
         memory.main_view_mode = mode;
+        if self.tab_shows_file() {
+            let place = self.main_place();
+            match self.view() {
+                WorkspaceView::Review => self.frame.changes_place = place,
+                WorkspaceView::Repo => self.frame.code_place = place,
+            }
+        }
     }
 
     fn restore_view_state(&mut self) {
         let view = self.view();
+        let tabs = match view {
+            WorkspaceView::Review => frame_ui::WindowTab::Changes,
+            WorkspaceView::Repo => frame_ui::WindowTab::Code,
+        }
+        .panel_tabs();
         self.inspector_tab = self
             .views
             .memory()
             .inspector_tab
-            .unwrap_or_else(|| InspectorTab::default_for(view))
-            .or_default_for(view);
+            .filter(|tab| tabs.contains(tab))
+            .unwrap_or(tabs[0]);
         self.collapsed_dirs = self.views.memory().collapsed_dirs.iter().cloned().collect();
         let cursor = self.views.memory().nav_cursor.clone();
         self.restore_nav_cursor(cursor.as_deref());
         self.pending_nav_scroll = Some(self.views.memory().nav_scroll);
     }
 
-    /// Switches to `view`, keeping what the view left behind and handing the file and line in
-    /// the main pane over to the other view.
-    pub fn switch_workspace_view(&mut self, view: WorkspaceView, tx: Option<&mut Tx>) {
+    /// Makes `view` the one that shows, with its list, folders and side panel as they were.
+    /// What the view left behind is remembered. No file is opened: the caller says which.
+    pub(crate) fn enter_view(&mut self, view: WorkspaceView) {
         if self.view() == view {
             return;
         }
         // Code Mode belongs to Repo View: its agent is stopped before another view shows.
         self.leave_code_mode();
-        // The commit inspector belongs to Repo View; another view closes it.
+        self.remember_view_state();
+        self.leave_history();
+        // A commit read over the source belongs to Repo View; another view closes it.
         self.history.inspector = None;
         self.history.inspector_seq += 1;
-        self.remember_view_state();
+        self.views.set_active(view);
+        self.restore_view_state();
+        self.frame.overview = false;
+        self.pending_repo_handoff = None;
+        self.nav_scope = frame_ui::nav_scope_of(view);
+        self.nav_rows_changed();
+    }
+
+    /// Switches to the files of `view`, keeping what the view left behind and handing the file
+    /// and line in the main pane over to the other view.
+    pub fn switch_workspace_view(&mut self, view: WorkspaceView, tx: Option<&mut Tx>) {
+        if self.view() == view {
+            self.show_file_tab();
+            return;
+        }
         let path = self
             .shown_path()
             .map(str::to_string)
@@ -1455,14 +1491,12 @@ impl AppState {
             .active_diff_cursor
             .map(|(_, line, _)| line)
             .unwrap_or(1);
-        self.views.set_active(view);
-        self.restore_view_state();
+        self.enter_view(view);
         match view {
             WorkspaceView::Repo => {
                 // Repo View shows one text and never a diff. The file opens when the listing
                 // is there, which may be the answer to the request made here.
                 self.main_view_mode = MainViewMode::Source;
-                self.nav_scope = NavScope::AllFiles;
                 self.pending_repo_handoff = path.map(|path| (path, line));
                 // The held listing may be of another target (the review's, or a ref another
                 // walk remembered): the handoff waits for the answer when it is.
@@ -1472,11 +1506,8 @@ impl AppState {
                 {
                     self.resolve_repo_handoff(tx);
                 }
-                self.nav_rows_changed();
             }
             WorkspaceView::Review => {
-                self.pending_repo_handoff = None;
-                self.nav_scope = NavScope::Changed;
                 let memory = self.views.memory();
                 // The file Repo View showed when the review changes it, at the line the
                 // reviewer read there; otherwise the last changed file Review View showed,
@@ -1497,7 +1528,6 @@ impl AppState {
                     self.status_message =
                         Some(glintdiff_core::workspace_view::NO_CHANGED_FILE_MESSAGE.to_string());
                 }
-                self.nav_rows_changed();
             }
         }
         self.request_dossier_if_wanted();
@@ -1506,7 +1536,8 @@ impl AppState {
     /// Opens the file a switch from Review View left to hand over, once the repository listing
     /// is there. A path the listing does not hold leaves Repo View with no file and says why.
     pub(crate) fn resolve_repo_handoff(&mut self, tx: Option<&mut Tx>) {
-        if self.view() != WorkspaceView::Repo {
+        // History shows no file: the handover waits for Code.
+        if self.tab() != frame_ui::WindowTab::Code {
             return;
         }
         let Some((path, line)) = self.pending_repo_handoff.take() else {
@@ -1621,10 +1652,10 @@ impl AppState {
 
     /// Puts the keyboard in Repo View's path filter field (`gF`).
     pub fn focus_tree_filter(&mut self) {
-        if self.view() != WorkspaceView::Repo {
-            self.switch_workspace_view(WorkspaceView::Repo, None);
+        self.switch_workspace_view(WorkspaceView::Repo, None);
+        if !self.list_shown() {
+            self.toggle_file_list();
         }
-        self.nav_open = true;
         self.focus = FocusPane::Files;
         self.pending_focus = Some(TREE_FILTER_INPUT_KEY);
     }
@@ -1716,6 +1747,9 @@ impl AppState {
 
     /// Opens `gr`: the textual references of the symbol under the cursor, scanned at once.
     pub fn open_references(&mut self, tx: Option<&mut Tx>) {
+        if !self.acts_on_tab_file() {
+            return;
+        }
         let Some((name, language)) = self.identifier_at_cursor() else {
             self.status_message =
                 Some("No symbol under the cursor to find references of.".to_string());
@@ -1874,6 +1908,9 @@ impl AppState {
 
     /// Opens in-file find (`⌘F` / `Ctrl-f`) over the Source view.
     pub fn open_find_in_file(&mut self) {
+        if !self.acts_on_tab_file() {
+            return;
+        }
         if self.main_view_mode != MainViewMode::Source || self.source_view.is_none() {
             self.status_message =
                 Some("In-file find works in Source view: press O to show it.".to_string());
@@ -2018,19 +2055,8 @@ impl AppState {
     /// Shows `view` with what it remembered, without opening a file: a jump restores its own
     /// location next.
     pub fn restore_workspace_view(&mut self, view: WorkspaceView) {
-        if self.view() == view {
-            return;
-        }
-        // Code Mode belongs to Repo View: its agent is stopped before another view shows.
-        self.leave_code_mode();
-        self.remember_view_state();
-        self.views.set_active(view);
-        self.restore_view_state();
-        self.nav_scope = match view {
-            WorkspaceView::Repo => NavScope::AllFiles,
-            WorkspaceView::Review => NavScope::Changed,
-        };
-        self.nav_rows_changed();
+        self.enter_view(view);
+        self.show_file_tab();
     }
 
     /// `D` in Repo View: open the file and line in Review View.
@@ -2047,7 +2073,7 @@ impl AppState {
                 Some("This file is not part of the review: there is no line to open.".to_string());
             return;
         }
-        self.switch_workspace_view(WorkspaceView::Review, tx);
+        self.see_in_changes(tx);
     }
 
     /// A press on a source line's gutter: Review View opens that line.
@@ -2070,18 +2096,17 @@ impl AppState {
         }
     }
 
-    /// Shows `tab` in the side panel and opens the panel when it is hidden (`1`–`4`, `gt`,
-    /// `gT`). The keyboard stays with the pane that has it, as it does for `]`.
+    /// Shows `tab` in the side panel and opens the panel when it is hidden (`gt`, `gT`). The
+    /// keyboard stays with the pane that has it. The pull request is no tab of the panel: it is
+    /// the Overview.
     pub fn show_inspector_tab(&mut self, tab: InspectorTab) {
-        self.inspector_open = true;
-        self.inspector_tab = tab.or_default_for(self.view());
+        self.show_panel(tab);
         self.request_dossier_if_wanted();
     }
 
-    /// Opens the inspector on the Assistant tab and focuses the question box.
+    /// Opens the side panel on the Assistant tab and focuses the question box.
     pub fn open_assistant(&mut self) {
-        self.inspector_open = true;
-        self.inspector_tab = InspectorTab::Assistant;
+        self.show_panel(InspectorTab::Assistant);
         self.pending_focus = Some(ASSISTANT_INPUT_KEY);
     }
 
@@ -2098,8 +2123,7 @@ impl AppState {
 
     /// Starts answering `question` in the background. Returns whether a turn was started.
     pub fn ask_assistant(&mut self, question: &str) -> bool {
-        self.inspector_open = true;
-        self.inspector_tab = InspectorTab::Assistant;
+        self.show_panel(InspectorTab::Assistant);
         if !self.app_config.assistant.is_enabled() {
             self.status_message = Some(
                 "The assistant is off. Open Settings → Review Assistant and choose a backend."
@@ -2133,8 +2157,7 @@ impl AppState {
     /// Asks one of the quick-action questions about what is currently focused.
     pub fn run_assistant_quick_action(&mut self, action: QuickAction) {
         if !self.quick_actions().contains(&action) {
-            self.inspector_open = true;
-            self.inspector_tab = InspectorTab::Assistant;
+            self.show_panel(InspectorTab::Assistant);
             self.status_message = Some(format!("\"{}\" is not available here.", action.label()));
             return;
         }
@@ -2143,8 +2166,7 @@ impl AppState {
                 self.ask_assistant(&prompt);
             }
             None => {
-                self.inspector_open = true;
-                self.inspector_tab = InspectorTab::Assistant;
+                self.show_panel(InspectorTab::Assistant);
                 self.status_message =
                     Some(format!("\"{}\" is not available here.", action.label()));
             }
@@ -3304,6 +3326,9 @@ impl AppState {
     /// on, or else to the top for a file it did not show before. Returns whether it asked for
     /// either.
     pub(crate) fn apply_pending_scroll(&mut self, tx: &mut Tx) -> bool {
+        if self.apply_place_scroll(tx) {
+            return true;
+        }
         let top = std::mem::take(&mut self.pending_scroll_top);
         let then = self.pending_scroll_then.take();
         match self.pending_scroll_key.take() {
@@ -3651,10 +3676,28 @@ impl AppState {
                     PaletteAction::ToggleWhitespace,
                 ),
                 (
-                    "Toggle Side Panel",
-                    Some("i"),
-                    PaletteAction::ToggleInspector,
+                    "Show Overview",
+                    Some("1"),
+                    PaletteAction::ShowTab(frame_ui::WindowTab::Overview),
                 ),
+                (
+                    "Show Changes",
+                    Some("2"),
+                    PaletteAction::ShowTab(frame_ui::WindowTab::Changes),
+                ),
+                (
+                    "Show Code",
+                    Some("3"),
+                    PaletteAction::ShowTab(frame_ui::WindowTab::Code),
+                ),
+                (
+                    "Show History",
+                    Some("4"),
+                    PaletteAction::ShowTab(frame_ui::WindowTab::History),
+                ),
+                ("Toggle File List", Some("b"), PaletteAction::ToggleFileList),
+                ("Toggle Comments", Some("i"), PaletteAction::ToggleComments),
+                ("Toggle Side Panel", None, PaletteAction::ToggleInspector),
                 ("Browse at Ref", Some("Enter"), PaletteAction::BrowseAtRef),
                 (
                     "Compare Ref with Base",
@@ -3672,14 +3715,9 @@ impl AppState {
                     PaletteAction::ReturnToWorkingTree,
                 ),
                 (
-                    "Switch to Repo View",
-                    Some("\\ / gv"),
-                    PaletteAction::SwitchWorkspaceView(WorkspaceView::Repo),
-                ),
-                (
-                    "Switch to Review View",
-                    Some("\\ / gv"),
-                    PaletteAction::SwitchWorkspaceView(WorkspaceView::Review),
+                    "Show This Line in Code",
+                    Some("\\"),
+                    PaletteAction::CrossOver,
                 ),
                 (
                     "Switch Worktree…",
@@ -3771,7 +3809,7 @@ impl AppState {
                     PaletteAction::SyncExternal,
                 ),
                 (
-                    "Publish PR Review (Confirm Modal)",
+                    "Finish Review… (Publish to the Pull Request)",
                     Some("P"),
                     PaletteAction::OpenPublishModal,
                 ),
@@ -3864,8 +3902,8 @@ impl AppState {
         }
         if self.workspace.is_some() {
             file.push((
-                "Show Start Page".to_string(),
-                Some("Home".to_string()),
+                "Show Home (Start Page)".to_string(),
+                Some("Q".to_string()),
                 PaletteAction::ShowStartPage,
             ));
         }
@@ -4000,8 +4038,28 @@ impl AppState {
             self.close_review_queue_page();
         }
 
+        // What acts on the file in the pane needs a tab that shows one.
+        let acts_on_file = matches!(
+            &action,
+            PaletteAction::ToggleLayout
+                | PaletteAction::ToggleWhitespace
+                | PaletteAction::TogglePreview
+                | PaletteAction::OpenCommentComposer
+                | PaletteAction::GoToDefinition
+                | PaletteAction::PeekDefinition
+                | PaletteAction::FindInFile
+                | PaletteAction::FindReferences
+                | PaletteAction::FocusOverviewRail
+        );
+        if acts_on_file && !self.acts_on_tab_file() {
+            return;
+        }
+
         match action {
-            PaletteAction::SelectFile(path) => self.open_repo_file(&path, false),
+            PaletteAction::SelectFile(path) => {
+                self.show_file_tab();
+                self.open_repo_file(&path, false);
+            }
             PaletteAction::JumpToSymbol { path, line } => {
                 self.navigate_to_target(path, line, DiffSide::New, true, None);
             }
@@ -4012,11 +4070,11 @@ impl AppState {
             PaletteAction::ToggleLayout => self.diff_layout = self.diff_layout.toggle(),
             PaletteAction::ToggleWhitespace => self.toggle_whitespace(),
             PaletteAction::TogglePreview => self.toggle_preview(),
-            PaletteAction::ToggleInspector => {
-                self.inspector_open = !self.inspector_open;
-                self.settle_focus();
-            }
-            PaletteAction::SwitchWorkspaceView(view) => self.switch_workspace_view(view, None),
+            PaletteAction::ToggleInspector => self.toggle_side_panel(),
+            PaletteAction::ToggleComments => self.toggle_comments(),
+            PaletteAction::ToggleFileList => self.toggle_file_list(),
+            PaletteAction::ShowTab(tab) => self.show_tab(tab, None),
+            PaletteAction::CrossOver => self.cross_over(None),
             PaletteAction::CycleTheme => self.cycle_theme(true),
             PaletteAction::OpenThemePicker => self.open_theme_picker(true),
             PaletteAction::SelectTheme(spec) => self.set_theme(spec, true),
@@ -4439,6 +4497,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let theme = GuiTheme::from_core(&core_theme)
         .with_fonts(ResolvedFonts::from_config(s.effective_fonts()));
     let kit = theme.kit();
+    s.frame.window_width.set(cx.window_width());
     let mut insets = cx.chrome_insets();
     insets.leading = insets.leading.max(cx.titlebar_inset());
     views::render_app(s, &theme, &kit, insets, system_dark, system_reduced_motion)
@@ -4620,6 +4679,13 @@ pub fn handle_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     handled
 }
 
+/// The keys that act on the file in the main pane, on the lines and hunks of it, or on how the
+/// changed files are listed and drawn. Overview and History have neither.
+const FILE_KEYS: [&str; 27] = [
+    "n", "p", "K", "v", "x", "X", "E", "F", "c", "z", "e", "o", "M", "B", "D", "s", "w", "t", "a",
+    "I", "<", ">", "+", "=", "-", "0", "*",
+];
+
 /// What [`handle_key`] does with a key.
 fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     let cmd = e.mods.cmd || e.mods.ctrl;
@@ -4722,6 +4788,14 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             s.zoom_code_font(steps);
             return true;
         }
+    }
+
+    // `⌘B` / `Ctrl+B`: the file list. The Review Queue page has its own list on the left, and
+    // a text field its own meaning for the key.
+    if chord_char == Some('b') && !s.dialog_open() && !s.covers_review() {
+        s.pending_g = false;
+        s.toggle_file_list();
+        return true;
     }
 
     if s.settings.open {
@@ -5044,18 +5118,12 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         }
         if (t == "t" || t == "T") && s.pending_g {
             s.end_g_chord();
-            let tab = if t == "t" {
-                s.inspector_tab.next(s.view())
-            } else {
-                s.inspector_tab.previous(s.view())
-            };
-            s.show_inspector_tab(tab);
+            s.step_panel_tab(t == "T");
             return true;
         }
         if t == "v" && s.pending_g {
             s.end_g_chord();
-            let view = s.view().toggled();
-            s.switch_workspace_view(view, Some(tx));
+            s.cross_over(Some(tx));
             return true;
         }
         if t == "c" && s.pending_g {
@@ -5090,8 +5158,12 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         }
         if t == "\\" {
             s.end_g_chord();
-            let view = s.view().toggled();
-            s.switch_workspace_view(view, Some(tx));
+            s.cross_over(Some(tx));
+            return true;
+        }
+        if let Some(tab) = frame_ui::WindowTab::from_digit(t) {
+            s.end_g_chord();
+            s.show_tab(tab, Some(tx));
             return true;
         }
     }
@@ -5161,7 +5233,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if let Key::Text(t) = &e.key
         && !cmd
         && t == "H"
-        && s.inspector_open
+        && s.panel_shown()
         && s.inspector_tab == InspectorTab::Comments
     {
         s.cycle_comment_filter();
@@ -5207,6 +5279,17 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
 
+    // The keys that act on the file in the pane, or on how it is listed and drawn, do nothing
+    // on a tab that shows none.
+    if let Key::Text(t) = &e.key
+        && !cmd
+        && !s.tab_shows_file()
+        && FILE_KEYS.contains(&t.as_str())
+    {
+        s.acts_on_tab_file();
+        return true;
+    }
+
     match &e.key {
         Key::Text(t) if !cmd => match t.as_str() {
             "n" => {
@@ -5214,7 +5297,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             "Q" => {
-                s.open_review_queue_page();
+                s.toggle_start_page();
                 true
             }
             "N" => {
@@ -5262,12 +5345,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             "i" => {
-                s.inspector_open = !s.inspector_open;
-                s.settle_focus();
+                s.toggle_comments();
                 true
             }
             "]" => {
-                s.inspector_tab = s.inspector_tab.next(s.view());
+                s.open_next_file(tx);
                 true
             }
             "S" => {
@@ -5296,8 +5378,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             "b" => {
-                s.nav_open = !s.nav_open;
-                s.settle_focus();
+                s.toggle_file_list();
                 true
             }
             "B" => {
@@ -5355,16 +5436,8 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             {
                 true
             }
-            "1" if s.picture_preview_showing() => {
+            "*" if s.picture_preview_showing() => {
                 s.zoom_preview(ZoomStep::ActualSize, tx);
-                true
-            }
-            // Elsewhere `1`–`4` pick a side panel tab, as many as the view shows.
-            "1" | "2" | "3" | "4" => {
-                let ch = t.chars().next().unwrap_or('1');
-                if let Some(tab) = InspectorTab::numbered(s.view(), ch) {
-                    s.show_inspector_tab(tab);
-                }
                 true
             }
             // The comparison keys belong to a changed image while its two pictures show.
@@ -5593,8 +5666,7 @@ pub const ACTIVITY_STATIC_SCENE: &str = "activity-static";
 
 /// A review with a sync and a thread action on their way, and animations off when `still`.
 fn activity_scene(s: &mut AppState, still: bool) {
-    s.inspector_open = true;
-    s.inspector_tab = InspectorTab::PrAndIssues;
+    s.show_inspector_tab(InspectorTab::PrAndIssues);
     s.palette_open = false;
     s.composer_open = false;
     s.publish_open = false;
@@ -5805,8 +5877,7 @@ fn link_card_scene(s: &mut AppState, which: SampleCard) {
 }
 
 fn show_pr_tab(s: &mut AppState) {
-    s.inspector_open = true;
-    s.inspector_tab = InspectorTab::PrAndIssues;
+    s.show_inspector_tab(InspectorTab::PrAndIssues);
     s.palette_open = false;
     s.composer_open = false;
     s.publish_open = false;
@@ -6231,8 +6302,7 @@ pub const SCENES: &[SceneDef] = &[
         s.composer_body.text = "Why saturate instead of returning an error?".to_string();
     }),
     ("pr", |s| {
-        s.inspector_open = true;
-        s.inspector_tab = InspectorTab::PrAndIssues;
+        s.show_inspector_tab(InspectorTab::PrAndIssues);
         s.palette_open = false;
         s.composer_open = false;
         s.publish_open = false;
@@ -6389,8 +6459,7 @@ pub const SCENES: &[SceneDef] = &[
         show_pr_tab(s);
     }),
     ("publish", |s| {
-        s.inspector_open = true;
-        s.inspector_tab = InspectorTab::PrAndIssues;
+        s.show_inspector_tab(InspectorTab::PrAndIssues);
         s.palette_open = false;
         s.composer_open = false;
         s.theme_picker_open = false;
@@ -6405,8 +6474,7 @@ pub const SCENES: &[SceneDef] = &[
         s.clock = glintdiff_core::comment_time::sample_clock();
         // The dialog as it opens on a review with a blocking comment (`blocker`) among the
         // open ones it sends.
-        s.inspector_open = true;
-        s.inspector_tab = InspectorTab::PrAndIssues;
+        s.show_inspector_tab(InspectorTab::PrAndIssues);
         s.palette_open = false;
         s.composer_open = false;
         s.theme_picker_open = false;
@@ -8144,6 +8212,7 @@ impl AppState {
 pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     // What was built by now is what the frame before showed.
     s.frame_begins();
+    s.track_top_row(tx);
     let mut changed = s.poll_watcher();
     // A pane that was hidden no longer has the keyboard.
     s.settle_focus();
@@ -8255,7 +8324,7 @@ pub const RELEASE_GPU_AFTER: std::time::Duration = std::time::Duration::from_sec
 pub fn app_spec(init: fn() -> AppState) -> AppSpec<AppState> {
     register_desktop_identity();
     AppSpec {
-        min_size: Some((800.0, 520.0)),
+        min_size: Some((760.0, 520.0)),
         scenes: SCENES,
         poll: Some(poll_state),
         setup: Some(|s, waker| {
