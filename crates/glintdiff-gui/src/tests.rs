@@ -15,6 +15,7 @@ use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use tempfile::TempDir;
 
 mod open_items;
+mod switcher;
 
 use crate::compare_ui::CompareMode;
 use crate::{
@@ -9006,6 +9007,7 @@ fn a_pull_request_url_opens_in_the_known_repository_it_belongs_to() {
     assert!(field_has_focus(&rt, crate::OPEN_PR_INPUT_KEY));
     // The list now starts with the clone that was just closed.
     assert_eq!(rt.state.recent_repositories()[1].path, app);
+    type_keys(&mut rt, "41");
     window_key(&mut rt, Key::Down, plain());
     assert_eq!(rt.state.open_pr.pick, 1);
     assert_eq!(accessible(&rt, "open-pr-repository-1").2, ["checked"]);
@@ -10377,14 +10379,13 @@ fn fetch_pull_request_locally(fx: &Fixture) -> glintdiff_core::pull_request::Pul
 fn open_pull_request_prompt_shows_input_fetching_and_error_states() {
     let fx = create_fixture();
     let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
-    assert!(rt.find("open-pr-dialog").is_none());
+    assert!(rt.find(crate::switcher_ui::SWITCHER_KEY).is_none());
 
     // `#` opens the prompt with its input.
     press_key(&mut rt, "#");
     assert!(rt.state.open_pr.open);
-    assert!(rt.find("open-pr-dialog").is_some());
+    assert!(rt.find(crate::switcher_ui::SWITCHER_KEY).is_some());
     assert!(rt.find(crate::pull_request_ui::OPEN_PR_INPUT_KEY).is_some());
-    assert!(rt.find("open-pr-confirm").is_some());
     assert!(rt.find("open-pr-error").is_none());
 
     // Text that is not a pull request is refused on the spot, with what to type instead.
@@ -10410,7 +10411,7 @@ fn open_pull_request_prompt_shows_input_fetching_and_error_states() {
     rt.frame(1.0 / 60.0);
     assert!(rt.find("open-pr-fetching").is_some());
     assert!(rt.find(crate::pull_request_ui::OPEN_PR_INPUT_KEY).is_none());
-    assert!(rt.find("open-pr-confirm").is_none());
+    assert!(rt.find(crate::switcher_ui::SWITCHER_SCROLL_KEY).is_none());
     assert!(rt.find("open-pr-cancel").is_some());
     // Enter does not start a second fetch.
     rt.update(|s, _| s.submit_open_pull_request());
@@ -10442,7 +10443,7 @@ fn open_pull_request_prompt_shows_input_fetching_and_error_states() {
         rt.state.status_message.as_deref(),
         Some("Stopped fetching the pull request.")
     );
-    assert!(rt.find("open-pr-dialog").is_none());
+    assert!(rt.find(crate::switcher_ui::SWITCHER_KEY).is_none());
 
     // The command palette offers it too.
     let entry = rt
@@ -10497,7 +10498,7 @@ fn an_opened_pull_request_is_reviewed_from_git_and_the_branch_modes_lead_back() 
     assert_eq!(ws.context.base_ref, "main");
     assert_ne!(ws.session.id, branch_session);
     assert!(rt.find("mode-pull-request").is_some());
-    assert!(rt.find("open-pr-dialog").is_none());
+    assert!(rt.find(crate::switcher_ui::SWITCHER_KEY).is_none());
 
     // The files are the pull request's two, read from its head: the local edit to the same
     // file is nowhere, in the diff or in the full-file view.
@@ -10663,7 +10664,7 @@ fn without_a_repository_the_open_pull_request_prompt_fetches_nothing() {
 
     let mut rt = runtime(state, true);
     assert!(rt.find(crate::start_ui::START_PAGE_KEY).is_some());
-    assert!(rt.find("open-pr-dialog").is_some());
+    assert!(rt.find(crate::switcher_ui::SWITCHER_KEY).is_some());
     // No repository was opened before either, so there is none to open the number in.
     rt.update(|s, _| s.submit_open_pull_request());
     rt.frame(1.0 / 60.0);
@@ -10676,13 +10677,13 @@ fn without_a_repository_the_open_pull_request_prompt_fetches_nothing() {
     // `#` opens it from the start page, and so does the palette.
     rt.update(|s, _| s.close_open_pull_request());
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("open-pr-dialog").is_none());
+    assert!(rt.find(crate::switcher_ui::SWITCHER_KEY).is_none());
     press_key(&mut rt, "#");
     assert!(rt.state.open_pr.open);
     rt.update(|s, _| s.close_open_pull_request());
     rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::OpenPullRequest));
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("open-pr-dialog").is_some());
+    assert!(rt.find(crate::switcher_ui::SWITCHER_KEY).is_some());
 }
 
 const JIRA_TEMPLATE: &str = "https://jira.example.com/browse/PROJ-<num>";
@@ -22621,6 +22622,11 @@ mod review_queue {
         assert!(rt.find(OPEN_PR_CHOOSE_FOLDER_KEY).is_some());
     }
 
+    /// The switcher's row of the first pull request it suggests.
+    fn suggested(s: &AppState) -> crate::switcher_ui::SwitcherRow {
+        crate::switcher_ui::SwitcherRow::PullRequest(0, s.suggestion_key(0).unwrap())
+    }
+
     #[test]
     fn the_open_pull_request_prompt_suggests_rows_of_the_first_view() {
         let mut state = AppState::from_config(create_fixture().config, false);
@@ -22650,20 +22656,20 @@ mod review_queue {
 
         // `↓` chooses it; an edit of what is typed lets go of it again.
         window_key(&mut rt, Key::Down, plain());
-        assert_eq!(rt.state.open_pr.suggestion, Some(0));
+        assert_eq!(rt.state.switcher.picked, Some(suggested(&rt.state)));
         click_shown(&mut rt, crate::pull_request_ui::OPEN_PR_INPUT_KEY);
         // A space leaves the same suggestions, so only the edit can let go of the choice.
         type_keys(&mut rt, " ");
         frames(&mut rt);
         assert_eq!(rt.state.open_pr.input.text, "infra ");
         assert_eq!(rt.state.queue.suggestions().len(), 1);
-        assert_eq!(rt.state.open_pr.suggestion, None);
+        assert_eq!(rt.state.switcher.picked, None);
 
         // Chosen again, Enter opens it the way its reference would be.
         rt.update(|s, _| s.open_pr.input = rune::TextEdit::new("infra".to_string()));
         frames(&mut rt);
         window_key(&mut rt, Key::Down, plain());
-        assert_eq!(rt.state.open_pr.suggestion, Some(0));
+        assert_eq!(rt.state.switcher.picked, Some(suggested(&rt.state)));
         window_key(&mut rt, Key::Enter, plain());
         frames(&mut rt);
         assert_eq!(
@@ -25833,10 +25839,10 @@ fn the_worktree_scene_shows_the_switcher_with_branches_glances_and_broken_worktr
         .1;
     rt.update(|s, _| setup(s));
     settle(&mut rt);
-    assert!(rt.find(crate::worktree_ui::WORKTREE_DIALOG_KEY).is_some());
+    assert!(rt.find(crate::switcher_ui::SWITCHER_KEY).is_some());
     let drawn = drawn_text(&rt);
     for expected in [
-        "Worktree Switcher",
+        "WORKTREES",
         "feat/review-queue",
         "12 files marked reviewed",
         "PROJ-1234",
@@ -25867,10 +25873,10 @@ fn the_badge_shows_only_with_linked_worktrees_and_gw_or_the_palette_opens_the_sw
     // `gw`, through the window's own key routing and `g` chord.
     window_key(&mut rt, Key::Text("g".into()), plain());
     window_key(&mut rt, Key::Text("w".into()), plain());
-    assert!(rt.state.worktree_ui.open);
-    assert!(rt.find(crate::worktree_ui::WORKTREE_DIALOG_KEY).is_some());
+    assert!(rt.state.open_pr.open);
+    assert!(rt.find(crate::switcher_ui::SWITCHER_KEY).is_some());
     window_key(&mut rt, Key::Escape, plain());
-    assert!(!rt.state.worktree_ui.open);
+    assert!(!rt.state.open_pr.open);
 
     // `Ctrl-W` is not the binding any more.
     window_key(
@@ -25881,11 +25887,11 @@ fn the_badge_shows_only_with_linked_worktrees_and_gw_or_the_palette_opens_the_sw
             ..Default::default()
         },
     );
-    assert!(!rt.state.worktree_ui.open);
+    assert!(!rt.state.open_pr.open);
 
     // The palette's entry opens it too.
     rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::SwitchWorktree));
-    assert!(rt.state.worktree_ui.open);
+    assert!(rt.state.open_pr.open);
 }
 
 #[test]
@@ -25896,12 +25902,14 @@ fn switching_to_a_linked_worktree_opens_its_repository_in_place() {
     settle(&mut rt);
     assert_eq!(rt.state.worktrees.len(), 2, "{:?}", rt.state.worktrees);
 
-    // `gw`, down to the linked worktree, `Enter`.
+    // `gw` and `Enter`.
     window_key(&mut rt, Key::Text("g".into()), plain());
     window_key(&mut rt, Key::Text("w".into()), plain());
-    window_key(&mut rt, Key::Text("j".into()), plain());
-    window_key(&mut rt, Key::Text("k".into()), plain());
-    window_key(&mut rt, Key::Text("j".into()), plain());
+    // The first row that leads somewhere else is the linked worktree.
+    assert_eq!(
+        rt.state.switcher_choice(),
+        Some(worktree_row("linked:linked"))
+    );
     window_key(&mut rt, Key::Enter, plain());
     settle(&mut rt);
     let workdir = rt
@@ -25934,10 +25942,9 @@ fn comparing_a_linked_worktree_shows_its_branch_in_a_review_of_its_own() {
 
     window_key(&mut rt, Key::Text("g".into()), plain());
     window_key(&mut rt, Key::Text("w".into()), plain());
-    window_key(&mut rt, Key::Text("j".into()), plain());
-    window_key(&mut rt, Key::Text("c".into()), plain());
+    window_key(&mut rt, Key::Enter, command());
     settle(&mut rt);
-    assert!(!rt.state.worktree_ui.open);
+    assert!(!rt.state.open_pr.open);
     let DiffTarget::Range { head, name, .. } = &rt.state.config.target else {
         panic!("expected a range review, got {:?}", rt.state.config.target);
     };
@@ -25952,7 +25959,7 @@ fn comparing_a_linked_worktree_shows_its_branch_in_a_review_of_its_own() {
 }
 
 #[test]
-fn y_and_e_of_the_switcher_act_through_the_window() {
+fn a_worktrees_path_is_copied_and_its_folder_opened_from_the_switcher() {
     let fx = create_worktree_fixture();
     let linked = fx._dir.path().join("linked");
     let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
@@ -25962,8 +25969,14 @@ fn y_and_e_of_the_switcher_act_through_the_window() {
     });
     window_key(&mut rt, Key::Text("g".into()), plain());
     window_key(&mut rt, Key::Text("w".into()), plain());
-    window_key(&mut rt, Key::Text("j".into()), plain());
-    window_key(&mut rt, Key::Text("y".into()), plain());
+    window_key(
+        &mut rt,
+        Key::Text("c".into()),
+        Mods {
+            shift: true,
+            ..command()
+        },
+    );
     assert!(
         rt.state
             .status_message
@@ -25972,7 +25985,7 @@ fn y_and_e_of_the_switcher_act_through_the_window() {
         "{:?}",
         rt.state.status_message
     );
-    window_key(&mut rt, Key::Text("e".into()), plain());
+    window_key(&mut rt, Key::Text("e".into()), command());
     assert!(
         rt.state
             .status_message
@@ -25984,24 +25997,40 @@ fn y_and_e_of_the_switcher_act_through_the_window() {
     assert!(linked.is_dir());
 }
 
+/// The row of the switcher for the worktree `key`.
+fn worktree_row(key: &str) -> crate::switcher_ui::SwitcherRow {
+    crate::switcher_ui::SwitcherRow::Worktree(key.to_string())
+}
+
+/// Opens the switcher over `worktrees`, as if the worker had listed them.
+fn switcher_over(s: &mut AppState, worktrees: Vec<glintdiff_core::refs::WorktreeInfo>) {
+    s.open_switcher();
+    let seq = s.worktrees_seq + 1;
+    s.worktrees_seq = seq;
+    s.apply_worktrees(seq, worktrees, None);
+}
+
 #[test]
-fn a_listing_keeps_the_selection_by_worktree_id() {
+fn a_listing_keeps_the_chosen_worktree() {
     let fx = create_fixture();
     let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
     settle(&mut rt);
     rt.update(|s, _| {
-        s.worktrees = glintdiff_core::refs::sample_worktrees();
-        s.worktree_ui.open = true;
-        s.worktree_ui.selected = 2;
-        s.apply_worktrees(1, glintdiff_core::refs::sample_worktrees(), None);
-        assert_eq!(s.worktree_ui.selected, 2, "the cursor did not move");
-        // A listing that no longer holds that worktree falls back to the current one.
+        switcher_over(s, glintdiff_core::refs::sample_worktrees());
+        let chosen = worktree_row(&s.worktrees[2].key());
+        s.switcher.picked = Some(chosen.clone());
+        // Another order leaves the choice on the worktree it was on.
+        let mut moved = glintdiff_core::refs::sample_worktrees();
+        moved.swap(1, 2);
+        s.apply_worktrees(s.worktrees_seq, moved, None);
+        assert_eq!(s.switcher_choice(), Some(chosen));
+        // Without that worktree the first row that leads somewhere else is what `Enter` opens.
         let mut fewer = glintdiff_core::refs::sample_worktrees();
         fewer.remove(2);
-        s.apply_worktrees(2, fewer, None);
+        s.apply_worktrees(s.worktrees_seq, fewer, None);
         assert_eq!(
-            s.worktree_ui.selected, 0,
-            "the current worktree is the fallback"
+            s.switcher_choice(),
+            Some(worktree_row(&s.worktrees[1].key()))
         );
     });
 }
@@ -26012,18 +26041,17 @@ fn switching_worktrees_asks_before_it_gives_up_a_comment_being_written() {
     let repo = std::fs::canonicalize(&fx.config.repo_path).unwrap();
     let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
     settle(&mut rt);
-    let index = rt
+    let linked = rt
         .state
         .worktrees
         .iter()
-        .position(|worktree| !worktree.is_main)
+        .find(|worktree| !worktree.is_main)
+        .map(|worktree| worktree.key())
         .expect("the linked worktree");
     rt.update(|s, _| {
         s.composer_open = true;
         s.composer_body = rune::TextEdit::new("a comment not yet stored");
-        s.worktree_ui.open = true;
-        s.worktree_ui.selected = index;
-        s.switch_selected_worktree();
+        s.switch_to_worktree(&linked);
     });
     settle(&mut rt);
     assert!(rt.state.switch_awaits_answer());
@@ -26050,8 +26078,7 @@ fn a_comparison_over_unsent_text_asks_first_and_discard_applies_it() {
 
     window_key(&mut rt, Key::Text("g".into()), plain());
     window_key(&mut rt, Key::Text("w".into()), plain());
-    window_key(&mut rt, Key::Text("j".into()), plain());
-    window_key(&mut rt, Key::Text("c".into()), plain());
+    window_key(&mut rt, Key::Enter, command());
     assert!(rt.state.switch_awaits_answer());
     assert_eq!(rt.state.config.target, before, "nothing was switched yet");
 
@@ -26078,9 +26105,7 @@ fn worktree_rows_are_keyed_and_truncated_by_worktree() {
     rows[2].is_locked = true;
     rows[2].lock_reason = Some("an external disk whose reason is far too long for the row".into());
     rt.update(|s, _| {
-        s.worktrees = rows;
-        s.worktree_ui.open = true;
-        s.worktree_ui.selected = 2;
+        switcher_over(s, rows);
     });
     settle(&mut rt);
     let keys = built_keys(&rt, "worktree-row-");
@@ -26112,9 +26137,7 @@ fn a_linked_worktree_folder_named_main_has_its_own_row_and_glance_keys() {
     rows[1].id = "main".to_string();
     rows[1].name = "main".to_string();
     rt.update(|s, _| {
-        s.worktrees = rows;
-        s.worktree_ui.open = true;
-        s.worktree_ui.selected = 0;
+        switcher_over(s, rows);
     });
     settle(&mut rt);
     assert!(rt.find("worktree-row-main").is_some());
@@ -26122,14 +26145,11 @@ fn a_linked_worktree_folder_named_main_has_its_own_row_and_glance_keys() {
     assert!(rt.find("worktree-glance-main").is_some());
     assert!(rt.find("worktree-glance-linked:main").is_some());
 
-    let row = rect_of_key(&rt, "worktree-row-linked:main");
-    rt.pointer_down(row[0] + 4.0, row[1] + 4.0);
-    rt.pointer_up(row[0] + 4.0, row[1] + 4.0);
-    rt.frame(1.0 / 60.0);
-    assert_eq!(
-        rt.state.worktree_ui.selected, 1,
-        "the linked row was clicked"
-    );
+    rt.update(|s, _| s.switcher.picked = Some(worktree_row("linked:main")));
+    settle(&mut rt);
+    assert_eq!(accessible(&rt, "worktree-row-linked:main").2, ["checked"]);
+    let main = accessible(&rt, "worktree-row-main").2;
+    assert!(!main.contains(&"checked".to_string()), "{main:?}");
 }
 
 #[test]
@@ -27641,7 +27661,9 @@ fn repo_view_refuses_comments_and_gd_reads_an_unchanged_source() {
     assert!(!rt.state.composer_open);
     assert_eq!(
         rt.state.status_message.as_deref(),
-        Some(glintdiff_core::workspace_view::REPO_VIEW_COMMENT_REFUSAL)
+        Some(&*crate::frame_ui::tab_words(
+            glintdiff_core::workspace_view::REPO_VIEW_COMMENT_REFUSAL
+        ))
     );
 
     // `gd` on the unchanged source goes to its definition there.
@@ -28335,7 +28357,9 @@ fn whitespace_toggle_reads_the_repo_source_again_so_the_gutter_follows() {
     assert!(!rt.state.diff_opts.expand_all_context);
     assert_eq!(
         rt.state.status_message.as_deref(),
-        Some(glintdiff_core::workspace_view::CONTEXT_IN_REPO_VIEW_MESSAGE)
+        Some(&*crate::frame_ui::tab_words(
+            glintdiff_core::workspace_view::CONTEXT_IN_REPO_VIEW_MESSAGE
+        ))
     );
 }
 
@@ -28498,7 +28522,9 @@ fn handing_back_to_the_review_says_when_there_is_no_changed_file() {
     assert_eq!(rt.state.view(), WorkspaceView::Review);
     assert_eq!(
         rt.state.status_message.as_deref(),
-        Some(glintdiff_core::workspace_view::NO_CHANGED_FILE_MESSAGE)
+        Some(&*crate::frame_ui::tab_words(
+            glintdiff_core::workspace_view::NO_CHANGED_FILE_MESSAGE
+        ))
     );
 }
 
@@ -30016,7 +30042,9 @@ fn code_mode_is_offered_only_in_repo_view_and_starts_after_the_worktree_is_trust
     assert!(!rt.state.code_mode());
     assert_eq!(
         rt.state.status_message.as_deref(),
-        Some(&*CodeModeRefusal::NotAllowed.sentence())
+        Some(&*crate::frame_ui::tab_words(
+            &CodeModeRefusal::NotAllowed.sentence()
+        ))
     );
 
     // Review View: the `Read-only` badge, and the toggle refuses.
@@ -30235,7 +30263,7 @@ fn copilot_with_a_switch_that_lets_it_do_more_is_refused_before_the_trust_questi
     assert!(rt.state.code_trust.is_none());
     assert_eq!(
         rt.state.status_message.as_deref(),
-        Some(&*refusal.sentence())
+        Some(&*crate::frame_ui::tab_words(&refusal.sentence()))
     );
     assert_eq!(rt.state.code_agent_note(), Some(refusal));
     assert!(rt.find(CODE_AGENT_NOTE_KEY).is_some());
@@ -30805,9 +30833,8 @@ fn switching_to_or_comparing_another_worktree_leaves_code_mode() {
         frames(&mut rt);
         window_key(&mut rt, Key::Text("g".into()), plain());
         window_key(&mut rt, Key::Text("w".into()), plain());
-        window_key(&mut rt, Key::Text("j".into()), plain());
         if compare {
-            window_key(&mut rt, Key::Text("c".into()), plain());
+            window_key(&mut rt, Key::Enter, command());
         } else {
             window_key(&mut rt, Key::Enter, plain());
         }
@@ -30886,7 +30913,9 @@ fn browsing_a_ref_leaves_code_mode_and_refuses_it_until_the_working_tree_is_back
         assert!(rt.find(CODE_TRUST_KEY).is_none());
         assert_eq!(
             rt.state.status_message.as_deref(),
-            Some(&*CodeModeRefusal::BrowsingRevision.sentence())
+            Some(&*crate::frame_ui::tab_words(
+                &CodeModeRefusal::BrowsingRevision.sentence()
+            ))
         );
         // A question is refused where it is sent, too.
         rt.update(|s, _| {
@@ -30905,7 +30934,9 @@ fn browsing_a_ref_leaves_code_mode_and_refuses_it_until_the_working_tree_is_back
         ga(&mut rt);
         assert_eq!(
             rt.state.status_message.as_deref(),
-            Some(&*CodeModeRefusal::BrowsingRevision.sentence())
+            Some(&*crate::frame_ui::tab_words(
+                &CodeModeRefusal::BrowsingRevision.sentence()
+            ))
         );
 
         // Back on the working tree it stays off until it is asked for again.
@@ -31173,7 +31204,7 @@ fn dialog_cases(elsewhere: &std::path::Path) -> Vec<DialogCase> {
         },
         DialogCase {
             name: "open-pr",
-            card: "open-pr-dialog",
+            card: crate::switcher_ui::SWITCHER_KEY,
             open: scene("open-pr"),
             is_open: |s| s.open_pr.open,
             closes_outside: true,
@@ -31260,9 +31291,9 @@ fn dialog_cases(elsewhere: &std::path::Path) -> Vec<DialogCase> {
         },
         DialogCase {
             name: "worktrees",
-            card: crate::worktree_ui::WORKTREE_DIALOG_KEY,
+            card: crate::switcher_ui::SWITCHER_KEY,
             open: scene("worktrees"),
-            is_open: |s| s.worktree_ui.open,
+            is_open: |s| s.open_pr.open,
             closes_outside: true,
         },
         DialogCase {
@@ -31652,36 +31683,6 @@ fn an_item_of_a_menu_drawn_before_a_dialog_opened_does_nothing_behind_it() {
     assert!(!rt.state.about_open, "About");
     assert!(rt.state.workspace.is_some(), "Close Repository");
     assert!(rt.state.theme_picker_open, "an item closed the dialog");
-}
-
-#[test]
-fn the_worktree_switchers_letters_leave_chords_alone() {
-    let fx = create_fixture();
-    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
-    settle(&mut rt);
-    let setup = SCENES
-        .iter()
-        .find(|(scene, _)| *scene == "worktrees")
-        .expect("the worktrees scene")
-        .1;
-    rt.update(|s, _| setup(s));
-    settle(&mut rt);
-    let selected = rt.state.worktree_ui.selected;
-    let ctrl = Mods {
-        ctrl: true,
-        ..Mods::default()
-    };
-    for mods in [command(), ctrl] {
-        window_key(&mut rt, Key::Text("j".into()), mods);
-    }
-    assert_eq!(
-        rt.state.worktree_ui.selected, selected,
-        "a chord moved the cursor"
-    );
-    assert!(rt.state.worktree_ui.open);
-    // The plain letter still moves it.
-    window_key(&mut rt, Key::Text("j".into()), plain());
-    assert_ne!(rt.state.worktree_ui.selected, selected);
 }
 
 #[test]

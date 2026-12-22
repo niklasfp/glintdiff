@@ -677,7 +677,6 @@ impl AppState {
         if self.repository.confirm.is_some() || self.quit_awaits_answer() {
             return;
         }
-        self.worktree_ui.open = false;
         self.repository.switch_to_view = view;
         let switch = Switch::Target { target, then };
         let drafts = self.unsaved_drafts();

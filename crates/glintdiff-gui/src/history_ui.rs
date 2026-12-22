@@ -536,7 +536,7 @@ impl AppState {
         self.open_commit_in_review_at(rev, Some(path));
     }
 
-    /// "Open commit in Review View": the commit's review, with `file` in the pane when one is
+    /// "Open commit in Changes": the commit's review, with `file` in the pane when one is
     /// named. The switch is the one the view switcher makes; the reload resolves the commit.
     pub fn commit_open_in_review(&mut self) {
         let Some(rev) = self
@@ -1255,7 +1255,7 @@ fn inspector_row_el(s: &AppState, index: usize, cursor: usize, theme: &GuiTheme,
             .cursor(Cursor::Pointer)
             .on_press(|st: &mut AppState| st.commit_open_in_review())
             .child(
-                text("▸ Open commit in Review View")
+                text("▸ Open commit in Changes")
                     .font(theme.ui_semibold(kit))
                     .color(theme.accent),
             ),
@@ -1266,18 +1266,22 @@ fn inspector_row_el(s: &AppState, index: usize, cursor: usize, theme: &GuiTheme,
             .py(4.0)
             .font(theme.section_heading(kit))
             .color(theme.ink_secondary),
-        InspectorRow::Strong(value) => crate::links_ui::linked_text(s, value, theme)
-            .w_full()
-            .px(6.0)
-            .font(theme.ui_semibold(kit))
-            .color(theme.ink),
-        InspectorRow::Text(value) | InspectorRow::Meta(value) => {
+        // The padding is the row's, so that the text wraps at the room it has left.
+        InspectorRow::Strong(value) => row().w_full().px(6.0).child(
             crate::links_ui::linked_text(s, value, theme)
-                .w_full()
-                .px(6.0)
-                .py(2.0)
-                .font(theme.small(kit))
-                .color(theme.ink)
+                .grow(1.0)
+                .min_w(0.0)
+                .font(theme.ui_semibold(kit))
+                .color(theme.ink),
+        ),
+        InspectorRow::Text(value) | InspectorRow::Meta(value) => {
+            row().w_full().px(6.0).py(2.0).child(
+                crate::links_ui::linked_text(s, value, theme)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .font(theme.small(kit))
+                    .color(theme.ink),
+            )
         }
         InspectorRow::Note(value) => text(value.clone())
             .w_full()

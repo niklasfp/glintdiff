@@ -1,11 +1,10 @@
-//! "Open pull request" for `glintdiff-gui`: the prompt (`#`, the File menu, the start page or
-//! the command palette), the fetch in the background, and the switch to the review of the
-//! fetched pull request.
+//! Opening a pull request in `glintdiff-gui`: what is typed in the switcher (`switcher_ui`),
+//! the fetch in the background, and the switch to the review of the fetched pull request.
 //!
 //! Looking the pull request up and fetching it is `glintdiff_core::pull_request`, shared with
-//! the TUI and `--pr`; this module holds the prompt's state and lays it out with Rune.
+//! the TUI and `--pr`; this module holds the state of it, which the switcher lays out.
 //!
-//! A pull request is fetched into a repository, so the prompt first settles which one:
+//! A pull request is fetched into a repository, so the switcher first settles which one:
 //!
 //! - A number belongs to the repository that is open. Without one, the prompt lists the
 //!   repositories opened before and the number is opened in the one that is chosen.
@@ -26,8 +25,8 @@ use glintdiff_core::pull_request::{
     reopen_reference, unknown_repository_message,
 };
 use glintdiff_core::recent::repository_name;
-use rune::{El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
-use rune_kit::{Kit, TextInput};
+use rune::{El, Key, KeyEvent, TextEdit, col, row, text};
+use rune_kit::Kit;
 
 use crate::AppState;
 use crate::theme::GuiTheme;
@@ -66,9 +65,6 @@ pub struct OpenPullRequestUi {
     /// While no repository is open: which of the repositories opened before a number is
     /// opened in, by its place in the list.
     pub pick: usize,
-    /// The Review Queue suggestion `↑` / `↓` chose, by its place among the suggestions;
-    /// `Enter` opens it instead of what was typed.
-    pub suggestion: Option<usize>,
     /// The repository that was opened for the pull request being fetched, as the status bar
     /// names it once the review shows.
     pub(crate) opened_in: Option<String>,
@@ -90,7 +86,6 @@ impl Default for OpenPullRequestUi {
             search: None,
             unmatched: None,
             pick: 0,
-            suggestion: None,
             opened_in: None,
             starter: PullRequestOpening::start,
         }
@@ -98,26 +93,46 @@ impl Default for OpenPullRequestUi {
 }
 
 impl AppState {
-    /// Opens the prompt, closing whatever other modal is up. Refuses to hide an unsaved
-    /// comment or review summary draft.
+    /// `#`, **Open Pull Request** and what else asks for a pull request: the switcher, with the
+    /// pull request on screen typed already, so opening it again (which fetches its new
+    /// commits) is `#` and Enter.
     pub fn open_pull_request_prompt(&mut self) {
-        if self.switch_awaits_answer() || self.quit_awaits_answer() {
+        if !self.show_switcher() {
             return;
+        }
+        // What was typed to find something else is not a pull request to try again.
+        if self.open_pr.input.text.parse::<PullRequestRef>().is_err() {
+            self.open_pr.input = TextEdit::default();
+        }
+        if self.open_pr.input.text.is_empty()
+            && self.workspace.is_some()
+            && !self.config.target.is_checked_out()
+            && let Some(reference) = reopen_reference(self.external.pull_request.as_ref())
+        {
+            self.open_pr.input = TextEdit::new(reference);
+        }
+    }
+
+    /// Puts the switcher on screen in place of whatever other dialog is up. Returns whether it
+    /// did: an unsaved comment or review summary is never hidden by it.
+    pub(crate) fn show_switcher(&mut self) -> bool {
+        if self.switch_awaits_answer() || self.quit_awaits_answer() {
+            return false;
         }
         if self.composer_open && !self.composer_body.text.trim().is_empty() {
             self.status_message = Some(
-                "Finish or cancel the comment you are writing before opening a pull request."
+                "Finish or cancel the comment you are writing before opening something else."
                     .to_string(),
             );
-            return;
+            return false;
         }
         if self.publish_open && !self.publish_summary.text.trim().is_empty() {
             self.status_message = Some(
-                "Finish or cancel the review summary you are writing before opening a pull \
-                 request."
+                "Finish or cancel the review summary you are writing before opening something \
+                 else."
                     .to_string(),
             );
-            return;
+            return false;
         }
         self.palette_open = false;
         self.composer_open = false;
@@ -128,19 +143,25 @@ impl AppState {
         self.open_pr.error = None;
         self.open_pr.unmatched = None;
         self.open_pr.pick = 0;
-        self.open_pr.suggestion = None;
+        self.switcher.picked = None;
         // The suggestions come from the queue's snapshot, read now if Home has not been.
         self.review_queue_prompt_opened();
-        // In a pull request review the prompt starts with that pull request, so opening it
-        // again (which fetches its new commits) is `#` and Enter.
-        if self.open_pr.input.text.is_empty()
-            && self.workspace.is_some()
-            && !self.config.target.is_checked_out()
-            && let Some(reference) = reopen_reference(self.external.pull_request.as_ref())
-        {
-            self.open_pr.input = TextEdit::new(reference);
+        // Listed again, so a worktree or branch that was added since is there.
+        if self.workspace.is_some() {
+            self.request_worktrees();
+            self.request_branches();
         }
         self.pending_focus = Some(OPEN_PR_INPUT_KEY);
+        true
+    }
+
+    /// A number is typed, which names no repository.
+    fn typed_a_number(&self) -> bool {
+        self.open_pr
+            .input
+            .text
+            .parse::<PullRequestRef>()
+            .is_ok_and(|reference| reference.repo.is_none())
     }
 
     /// What the pull request being opened is doing: the step of the fetch, then the switch
@@ -166,15 +187,6 @@ impl AppState {
     /// says why it is not a pull request or has no repository. Does nothing while busy.
     pub fn submit_open_pull_request(&mut self) {
         if self.open_pull_request_is_busy() {
-            return;
-        }
-        // A suggestion of the Review Queue that was chosen is what opens.
-        if let Some(key) = self
-            .open_pr
-            .suggestion
-            .and_then(|index| self.suggestion_key(index))
-        {
-            self.open_review_queue_row_from(&key, crate::review_queue_ui::RowOrigin::Prompt);
             return;
         }
         let reference = match self.open_pr.input.text.parse::<PullRequestRef>() {
@@ -389,193 +401,9 @@ impl AppState {
     }
 }
 
-/// Mounts the prompt when it is open.
-pub fn mount_open_pull_request(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El>) {
-    if !s.open_pr.open {
-        return;
-    }
-    let fetching = s.open_pr.fetching.as_deref();
-    let searching = s.open_pr.searching.as_deref();
-    let busy = fetching.is_some() || searching.is_some();
-
-    let scrim = crate::dialog_ui::scrim("open-pr-scrim", theme);
-
-    let mut dialog = col()
-        .key("open-pr-dialog")
-        .role("dialog")
-        .label("Open pull request")
-        .w(560.0)
-        .radius(9.0)
-        .padding(14.0)
-        .gap(10.0)
-        .fill(theme.bg)
-        .border(
-            1.0,
-            if s.open_pr.error.is_some() {
-                theme.crit
-            } else {
-                theme.border
-            },
-        )
-        // One `Esc` closes the prompt from its field, which would otherwise only lose the focus.
-        .on_key_preview(|st: &mut AppState, e: &KeyEvent, _: &mut Tx| open_pull_request_key(st, e))
-        .child(
-            text("Open Pull Request")
-                .font(theme.ui_semibold(kit))
-                .color(theme.ink),
-        )
-        .child(
-            text(
-                "Review a pull request without checking it out. Your working tree, branches \
-                 and HEAD stay exactly as they are.",
-            )
-            .wrap()
-            .font(theme.small(kit))
-            .color(theme.muted),
-        );
-
-    dialog = match (fetching, searching) {
-        (Some(reference), _) => dialog.child(
-            col()
-                .key("open-pr-fetching")
-                .w_full()
-                .gap(4.0)
-                .child(
-                    text(match &s.open_pr.opened_in {
-                        Some(repository) => {
-                            format!("Fetching pull request {reference} in {repository}…")
-                        }
-                        None => format!("Fetching pull request {reference}…"),
-                    })
-                    .wrap()
-                    .font(theme.ui_semibold(kit))
-                    .color(theme.accent),
-                )
-                .children(s.opening_activity().map(|activity| {
-                    crate::activity_ui::indicator(
-                        crate::activity_ui::OPEN_PR_ACTIVITY_KEY,
-                        &activity,
-                        0,
-                        theme,
-                        kit,
-                    )
-                })),
-        ),
-        (None, Some(reference)) => dialog.child(
-            col()
-                .key("open-pr-searching")
-                .w_full()
-                .gap(4.0)
-                .child(
-                    text(format!("Looking for the repository of {reference}…"))
-                        .wrap()
-                        .font(theme.ui_semibold(kit))
-                        .color(theme.accent),
-                )
-                .child(
-                    text("Reading the Git remotes of the repositories opened before.")
-                        .font(theme.small(kit))
-                        .color(theme.muted),
-                ),
-        ),
-        (None, None) => {
-            let input = TextInput::new(&s.open_pr.input)
-                .label("Pull request")
-                .placeholder("123, owner/repo#123, or https://github.com/owner/repo/pull/123")
-                .width(None)
-                .on_edit(|st: &mut AppState| &mut st.open_pr.input)
-                // A suggestion chosen for what was typed before is not one for what is typed.
-                .on_change(|st: &mut AppState, _| st.open_pr.suggestion = None)
-                .on_submit(|st: &mut AppState, _| st.submit_open_pull_request())
-                .build(kit);
-            let mut dialog = dialog.child(col().key(OPEN_PR_INPUT_KEY).w_full().child(input));
-            if let Some(suggestions) = crate::review_queue_ui::render_suggestions(s, theme, kit) {
-                dialog = dialog.child(suggestions);
-            }
-            if s.workspace.is_none() {
-                dialog = dialog.child(number_repositories(s, theme, kit));
-            }
-            dialog
-        }
-    };
-
-    if let Some(error) = &s.open_pr.error {
-        dialog = dialog.child(
-            text(error.clone())
-                .key("open-pr-error")
-                .wrap()
-                .font(theme.small(kit))
-                .color(theme.crit),
-        );
-    }
-
-    let mut buttons = row().w_full().gap(8.0).child(el().grow(1.0)).child(
-        row()
-            .key("open-pr-cancel")
-            .px(10.0)
-            .py(5.0)
-            .radius(5.0)
-            .fill(theme.panel)
-            .on_press(|st: &mut AppState| st.close_open_pull_request())
-            .child(
-                text(if busy { "Stop" } else { "Cancel" })
-                    .font(theme.small(kit))
-                    .color(theme.muted),
-            ),
-    );
-    if !busy && s.open_pr.unmatched.is_some() {
-        buttons = buttons.child(
-            row()
-                .key(OPEN_PR_CHOOSE_FOLDER_KEY)
-                .role("button")
-                .label("Choose the folder of its clone")
-                .px(10.0)
-                .py(5.0)
-                .radius(5.0)
-                .fill(theme.panel)
-                .border(1.0, theme.accent)
-                .on_press(|st: &mut AppState| st.choose_folder_for_pull_request())
-                .child(
-                    text("Choose its folder…")
-                        .font(theme.small(kit))
-                        .color(theme.accent),
-                ),
-        );
-    }
-    if !busy {
-        buttons = buttons.child(
-            row()
-                .key("open-pr-confirm")
-                .px(12.0)
-                .py(5.0)
-                .radius(5.0)
-                .fill(theme.accent)
-                .on_press(|st: &mut AppState| st.submit_open_pull_request())
-                .child(text("Open").font(theme.small(kit)).color(theme.on_accent)),
-        );
-    }
-    dialog = dialog.child(buttons);
-
-    let layer = col()
-        .key("open-pr-layer")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .pt(88.0)
-        .items_center()
-        .child(crate::dialog_ui::modal(
-            dialog,
-            "open-pr-dialog",
-            AppState::close_open_pull_request,
-        ));
-
-    overlays.push(scrim);
-    overlays.push(layer);
-}
-
 /// While no repository is open: the repositories opened before, one of which a number is
 /// opened in. A URL or `owner/repo#123` finds its repository by itself.
-fn number_repositories(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+pub(crate) fn number_repositories(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let recents = s.recent_repositories();
     let mut list = col().key(OPEN_PR_REPOSITORIES_KEY).w_full().gap(4.0);
     if recents.is_empty() {
@@ -637,41 +465,17 @@ fn number_repositories(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     list
 }
 
-/// Keys of the "Open pull request" prompt: `Esc` closes it (or stops what it is busy with),
-/// `↑` / `↓` choose a suggestion of the Review Queue and `Enter` opens the one chosen, and
-/// while no repository is open and a number is typed they choose the repository the number
-/// is opened in. The prompt installs
-/// it as its key preview too, so the keys work from the focused field.
-pub fn open_pull_request_key(s: &mut AppState, e: &KeyEvent) -> bool {
-    let typed_number = s
-        .open_pr
-        .input
-        .text
-        .parse::<PullRequestRef>()
-        .is_ok_and(|reference| reference.repo.is_none());
-    let suggestions = s.suggestion_count();
+/// The keys the switcher has for opening a pull request: `Esc` closes it (or stops what it is
+/// busy with), and while no repository is open the arrows choose the one a number is opened in.
+/// They do that while a number is typed, and when there is nothing else to choose.
+pub(crate) fn open_pull_request_key(s: &mut AppState, e: &KeyEvent) -> bool {
     match e.key {
         Key::Escape => s.close_open_pull_request(),
-        // A chosen suggestion opens from wherever the keyboard is.
-        Key::Enter if s.open_pr.suggestion.is_some() && !s.open_pull_request_is_busy() => {
-            s.submit_open_pull_request();
-        }
-        Key::Up | Key::Down
-            if suggestions > 0
-                && !s.open_pull_request_is_busy()
-                && !(typed_number && s.workspace.is_none()) =>
-        {
-            s.open_pr.suggestion = match (e.key == Key::Down, s.open_pr.suggestion) {
-                (true, None) => Some(0),
-                (true, Some(at)) => Some((at + 1).min(suggestions - 1)),
-                (false, Some(0) | None) => None,
-                (false, Some(at)) => Some(at - 1),
-            };
-        }
         Key::Up | Key::Down
             if s.workspace.is_none()
                 && !s.open_pull_request_is_busy()
-                && !s.recent_repositories().is_empty() =>
+                && !s.recent_repositories().is_empty()
+                && (s.typed_a_number() || !s.switcher_rows().iter().any(|row| row.opens())) =>
         {
             let last = s.recent_repositories().len() - 1;
             let pick = s.open_pr.pick.min(last);

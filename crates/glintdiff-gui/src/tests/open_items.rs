@@ -23,22 +23,6 @@ fn open_work_fixture() -> (Fixture, PathBuf) {
     (fx, linked)
 }
 
-fn command() -> Mods {
-    if cfg!(target_os = "macos") {
-        Mods {
-            cmd: true,
-            logo: true,
-            ..Mods::default()
-        }
-    } else {
-        Mods {
-            ctrl: true,
-            cmd: true,
-            ..Mods::default()
-        }
-    }
-}
-
 /// The answer to fetching `key`, which the fixture has fetched already.
 fn opened(
     fx: &Fixture,

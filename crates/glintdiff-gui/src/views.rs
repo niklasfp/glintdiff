@@ -34,7 +34,6 @@ use crate::focus_ui::{
 use crate::frame_ui::WindowTab;
 use crate::links_ui::{link_label, linked_text};
 
-use crate::pull_request_ui::mount_open_pull_request;
 use crate::quit_ui::mount_quit_confirm;
 use crate::repository_ui::mount_switch_confirm;
 use crate::rows::{
@@ -210,7 +209,7 @@ pub fn render_app(
     mount_composer(s, theme, kit, &mut overlays);
     mount_publish_modal(s, theme, kit, &mut overlays);
     crate::thread_actions_ui::mount_thread_dialog(s, theme, kit, &mut overlays);
-    mount_open_pull_request(s, theme, kit, &mut overlays);
+    crate::switcher_ui::mount(s, theme, kit, &mut overlays);
     crate::review_queue_ui::mount_snooze_question(s, theme, kit, &mut overlays);
     crate::code_mode_ui::mount_trust_dialog(s, theme, kit, &mut overlays);
     mount_def_picker(s, theme, kit, &mut overlays);
@@ -226,7 +225,6 @@ pub fn render_app(
     );
     crate::about_ui::mount(s, theme, kit, system_reduced_motion, &mut overlays);
     crate::crash_ui::mount_crash_report(s, theme, kit, &mut overlays);
-    crate::worktree_ui::mount(s, theme, kit, &mut overlays);
     // Above everything else: it is asked while another dialog holds the text in question.
     mount_switch_confirm(s, theme, kit, &mut overlays);
     mount_quit_confirm(s, theme, kit, &mut overlays);
@@ -908,6 +906,16 @@ fn loading_label(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
     )
 }
 
+/// Where a file header has the path: what the buttons leave of the line, or a line of its own.
+fn path_column(narrow: bool) -> El {
+    let column = col().min_w(0.0).clip_rounded(0.0);
+    if narrow {
+        column.w_full()
+    } else {
+        column.grow(1.0)
+    }
+}
+
 fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme) -> El {
     if s.view() == WorkspaceView::Repo && s.history.inspector.is_some() {
         return crate::history_ui::render_inspector(s, theme, kit, syn);
@@ -934,6 +942,7 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
     };
 
     let reviewed = focused.file_status == DerivedStatus::Reviewed;
+    let narrow = s.main_pane_is_narrow(theme);
     // A submodule pointer has no file behind it: the header offers nothing that needs one.
     let has_file = !focused.stat.is_submodule();
     let file_header =
@@ -947,7 +956,7 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
             .fill(theme.panel)
             .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
             .child(
-                col().grow(1.0).min_w(0.0).clip_rounded(0.0).child(
+                path_column(narrow).child(
                     text(focused.stat.path.clone())
                         .truncate()
                         .font(theme.mono(kit))
@@ -1082,6 +1091,12 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
                         .color(theme.on_accent),
                     ),
             );
+
+    let file_header = if narrow {
+        file_header.flex_wrap()
+    } else {
+        file_header
+    };
 
     let mut content = main_content("diff-content", 6.0);
 
@@ -1332,6 +1347,7 @@ fn render_source_pane(
     let (lines, lines_version) = s.source_lines_versioned();
     let line_count = lines.len();
 
+    let narrow = s.main_pane_is_narrow(theme);
     let mut header = row()
         .key("source-file-header")
         .w_full()
@@ -1355,7 +1371,7 @@ fn render_source_pane(
                 ),
         )
         .child(
-            col().grow(1.0).min_w(0.0).clip_rounded(0.0).child(
+            path_column(narrow).child(
                 text(sv.path.clone())
                     .truncate()
                     .font(theme.mono(kit))
@@ -1408,6 +1424,9 @@ fn render_source_pane(
             button = button.fill(theme.bar);
         }
         header = header.child(button);
+    }
+    if narrow {
+        header = header.flex_wrap();
     }
     header = header.children(crate::preview::toggle_button(s, theme, kit));
 
@@ -2037,9 +2056,9 @@ fn source_row_el(s: &AppState, lines: &SourceLines, index: usize, look: &RowLook
         if mark.is_marked() {
             cell.cursor(Cursor::Pointer)
                 .help(if mark.comments > 0 {
-                    "Open this line in Review View (it has comments)"
+                    "Open this line in Changes (it has comments)"
                 } else {
-                    "Open this line in Review View"
+                    "Open this line in Changes"
                 })
                 .on_press(move |st: &mut AppState| {
                     if st.main_rows_are(stamp) {
@@ -2283,6 +2302,8 @@ fn render_hunk_header(
                 status.badge(),
                 hunk_index + 1
             ))
+            .truncate()
+            .min_w(0.0)
             .font(theme.mono_small(kit))
             .color(st_color),
         )
@@ -3225,6 +3246,11 @@ fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             }
         }
     });
+    let msg: Cow<'_, str> = if cfg!(target_os = "macos") || s.status_message.is_some() {
+        msg.into()
+    } else {
+        msg.replace('⌘', "Ctrl+").into()
+    };
     let mut bar = row()
         .key("status-bar")
         .w_full()
@@ -3247,7 +3273,13 @@ fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 None => bar,
             }
         }
-        None => bar.child(text(msg).font(theme.small(kit)).color(theme.muted)),
+        None => bar.child(
+            text(msg)
+                .truncate()
+                .min_w(0.0)
+                .font(theme.small(kit))
+                .color(theme.muted),
+        ),
     };
     // A single-commit review is opened from the command line (`--mode commit --commit <REV>`)
     // and has no mode button in the toolbar, so the active mode is named here.

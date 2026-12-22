@@ -400,6 +400,8 @@ pub struct QueueUi {
     pending_force: bool,
     /// The rows of the first view that the "Open pull request" prompt suggests.
     suggestions: Vec<ShownRow>,
+    /// Counts the changes of `suggestions`.
+    suggestions_version: u64,
     /// The prompt's text the suggestions were worked out for.
     suggest_text: Option<String>,
     /// Counts the times the rows were worked out, for the list's version.
@@ -435,7 +437,12 @@ impl QueueUi {
         self.view.min(self.views.len().saturating_sub(1))
     }
 
-    /// The suggestions of the "Open pull request" prompt.
+    /// Another number after every change of [`Self::suggestions`].
+    pub(crate) fn suggestions_version(&self) -> u64 {
+        self.suggestions_version
+    }
+
+    /// The pull requests the switcher suggests.
     pub fn suggestions(&self) -> &[ShownRow] {
         &self.suggestions
     }
@@ -1315,7 +1322,7 @@ impl AppState {
             }
         }
         self.open_pr.input = rune::TextEdit::new(reference.to_string());
-        self.open_pr.suggestion = None;
+        self.switcher.picked = None;
         self.open_pr.error = None;
         self.open_pr.unmatched = None;
         self.queue.opening = Some((view, key.clone()));
@@ -1606,10 +1613,11 @@ impl AppState {
 
     /// Works the prompt's suggestions out again when what is typed changed: the rows of the
     /// first view, filtered by the words typed. A text that is no query suggests nothing.
-    fn sync_open_pr_suggestions(&mut self) -> bool {
+    pub(crate) fn sync_open_pr_suggestions(&mut self) -> bool {
         if !self.open_pr.open || !self.review_queue_enabled() {
             let had = !self.queue.suggestions.is_empty();
             self.queue.suggestions.clear();
+            self.queue.suggestions_version += u64::from(had);
             self.queue.suggest_text = None;
             return had;
         }
@@ -1629,15 +1637,12 @@ impl AppState {
             }
         };
         self.queue.suggestions = suggestions;
+        self.queue.suggestions_version += 1;
         self.queue.suggest_text = Some(typed);
-        self.open_pr.suggestion = self
-            .open_pr
-            .suggestion
-            .filter(|at| *at < self.queue.suggestions.len().min(MAX_SUGGESTIONS));
         true
     }
 
-    /// The suggestion `↑` / `↓` would move from, and how many there are to move over.
+    /// How many suggestions the switcher lists.
     pub(crate) fn suggestion_count(&self) -> usize {
         self.queue.suggestions.len().min(MAX_SUGGESTIONS)
     }
@@ -2460,70 +2465,14 @@ fn snooze_question(pending: &PendingSnooze, theme: &GuiTheme, kit: &Kit) -> El {
         )
 }
 
-/// The suggestions under the "Open pull request" prompt's field.
-pub fn render_suggestions(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
-    let suggestions = &s.queue.suggestions;
-    if suggestions.is_empty() {
-        return None;
-    }
-    let mut list = col().key("open-pr-suggestions").w_full().gap(4.0).child(
-        text("From your Review Queue (↑ ↓ to choose):")
-            .font(theme.small(kit))
-            .color(theme.muted),
-    );
-    for (index, shown) in suggestions.iter().take(MAX_SUGGESTIONS).enumerate() {
-        let on = s.open_pr.suggestion == Some(index);
-        let item = &shown.row.item;
-        let key = item.key.clone();
-        list = list.child(
-            row()
-                .key(queue_suggestion_key(index))
-                .role("button")
-                .label(format!(
-                    "Open {}, {}",
-                    item.key.label(),
-                    one_line(&item.title)
-                ))
-                .checked(on)
-                .w_full()
-                .px(8.0)
-                .py(4.0)
-                .gap(8.0)
-                .radius(5.0)
-                .center_y()
-                .fill(if on { theme.selected_bg } else { theme.panel })
-                .border(
-                    1.0,
-                    if on {
-                        theme.border_focus
-                    } else {
-                        theme.border_subtle
-                    },
-                )
-                .on_press(move |st: &mut AppState| {
-                    st.open_review_queue_row_from(&key, RowOrigin::Prompt);
-                })
-                .child(text(item.key.label()).font(theme.small(kit)).color(if on {
-                    theme.accent
-                } else {
-                    theme.ink
-                }))
-                .child(
-                    text(clipped_line(&item.title, 200))
-                        .truncate()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .font(theme.small(kit))
-                        .color(theme.ink_secondary),
-                )
-                .child(
-                    text(local_line(&shown.row).unwrap_or_default())
-                        .font(theme.small(kit))
-                        .color(theme.muted),
-                ),
-        );
-    }
-    Some(list)
+/// A suggestion in words: which pull request it is, its title, and what this machine has of it.
+pub(crate) fn suggestion_words(shown: &ShownRow) -> (String, String, Option<String>) {
+    let item = &shown.row.item;
+    (
+        item.key.label(),
+        clipped_line(&item.title, 200),
+        local_line(&shown.row),
+    )
 }
 
 // ----- Scenes --------------------------------------------------------------------------------

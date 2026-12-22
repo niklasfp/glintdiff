@@ -290,7 +290,7 @@ fn item_tile(
     let name = text(short_name(&item.title))
         .font(theme.small(kit))
         .color(ink)
-        .max_w(STRIP_WIDTH - 8.0)
+        .max_w(STRIP_WIDTH - 16.0)
         .truncate()
         .a11y_hidden();
     let mut tile = col()

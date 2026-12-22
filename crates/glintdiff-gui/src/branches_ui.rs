@@ -583,7 +583,7 @@ impl AppState {
     }
 
     /// Switches to the comparison in Review View once the worker has resolved it.
-    fn compare_in_review(&mut self, target: DiffTarget, notice: String) {
+    pub(crate) fn compare_in_review(&mut self, target: DiffTarget, notice: String) {
         // Through the same question the worktree comparison asks: a draft is never lost to a
         // comparison.
         self.request_target_switch_in_view(target, WorkspaceView::Review);

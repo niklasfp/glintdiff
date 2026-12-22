@@ -44,6 +44,7 @@ pub mod settings;
 pub mod start_ui;
 pub mod strip_ui;
 pub mod submodule_ui;
+pub mod switcher_ui;
 pub mod symbols_ui;
 pub mod syntax;
 pub mod syntax_run;
@@ -112,7 +113,7 @@ use rune_kit::syntax::Highlight;
 
 use crate::focus_ui::Move;
 use crate::preview::{PreviewUi, ZoomStep};
-use crate::pull_request_ui::{OPEN_PR_INPUT_KEY, OpenPullRequestUi, open_pull_request_key};
+use crate::pull_request_ui::{OPEN_PR_INPUT_KEY, OpenPullRequestUi};
 use crate::settings::fonts::FontSettingsUi;
 use crate::settings::patterns::PatternsUi;
 use crate::settings::{GuiSettingsState, SETTINGS_SEARCH_INPUT_KEY};
@@ -886,7 +887,7 @@ pub struct AppState {
     pub worktrees_loading: bool,
     pub worktrees_error: Option<String>,
     pub worktrees_seq: u64,
-    pub worktree_ui: worktree_ui::WorktreeUi,
+    pub switcher: switcher_ui::SwitcherUi,
     /// The worker thread that does the repository work, and what is on its way to or from it.
     pub(crate) background: Background,
     /// The rows of the long lists (diff, Source view, navigator, palette), kept until their
@@ -1222,7 +1223,7 @@ impl AppState {
             worktrees_loading: false,
             worktrees_error: None,
             worktrees_seq: 0,
-            worktree_ui: worktree_ui::WorktreeUi::default(),
+            switcher: switcher_ui::SwitcherUi::default(),
             background: Background::default(),
             rows: rows::RowCache::default(),
         }
@@ -1536,8 +1537,9 @@ impl AppState {
                 if let Some((path, line)) = target {
                     self.navigate_to_diff_target(path, line, DiffSide::New, false, true, tx);
                 } else {
-                    self.status_message =
-                        Some(glintdiff_core::workspace_view::NO_CHANGED_FILE_MESSAGE.to_string());
+                    self.status_message = Some(crate::frame_ui::tab_words(
+                        glintdiff_core::workspace_view::NO_CHANGED_FILE_MESSAGE,
+                    ));
                 }
             }
         }
@@ -1565,11 +1567,11 @@ impl AppState {
             .any(|entry| entry.stat.path == path && entry.stat.is_submodule())
         {
             self.status_message = Some(format!(
-                "{path} is a submodule pointer: Repo View has no file to show."
+                "{path} is a submodule pointer: Code has no file to show."
             ));
         } else if self.repo_files_truncated {
             self.status_message = Some(format!(
-                "{path} is past the first {} files Repo View lists.",
+                "{path} is past the first {} files Code lists.",
                 glintdiff_core::git::MAX_REPO_FILES
             ));
         }
@@ -2873,8 +2875,9 @@ impl AppState {
     /// shows one text and has no gaps; it says so.
     pub fn expand_gap(&mut self, gap_index: usize) {
         if self.view() == WorkspaceView::Repo {
-            self.status_message =
-                Some(glintdiff_core::workspace_view::CONTEXT_IN_REPO_VIEW_MESSAGE.to_string());
+            self.status_message = Some(crate::frame_ui::tab_words(
+                glintdiff_core::workspace_view::CONTEXT_IN_REPO_VIEW_MESSAGE,
+            ));
             return;
         }
         // The gap is one of the diff in the pane, not of a file that is on its way.
@@ -2891,8 +2894,9 @@ impl AppState {
     /// has no context; it says so.
     pub fn toggle_full_context(&mut self) {
         if self.view() == WorkspaceView::Repo {
-            self.status_message =
-                Some(glintdiff_core::workspace_view::CONTEXT_IN_REPO_VIEW_MESSAGE.to_string());
+            self.status_message = Some(crate::frame_ui::tab_words(
+                glintdiff_core::workspace_view::CONTEXT_IN_REPO_VIEW_MESSAGE,
+            ));
             return;
         }
         self.diff_opts.expand_all_context = !self.diff_opts.expand_all_context;
@@ -2978,14 +2982,13 @@ impl AppState {
         if self.view() != WorkspaceView::Repo {
             return false;
         }
-        self.status_message = Some(
+        self.status_message = Some(crate::frame_ui::tab_words(
             if glintdiff_core::refs::is_read_only_browse(self.browse_ref()) {
                 glintdiff_core::refs::BROWSE_WRITE_REFUSAL
             } else {
                 glintdiff_core::workspace_view::REPO_VIEW_COMMENT_REFUSAL
-            }
-            .to_string(),
-        );
+            },
+        ));
         true
     }
 
@@ -3745,7 +3748,7 @@ impl AppState {
                     PaletteAction::CrossOver,
                 ),
                 (
-                    "Switch Worktree…",
+                    "Switch Worktree or Branch…",
                     Some("gw"),
                     PaletteAction::SwitchWorktree,
                 ),
@@ -4127,7 +4130,7 @@ impl AppState {
             }
             PaletteAction::Reload => self.reload_repo(),
             PaletteAction::OpenRepository => self.choose_repository(),
-            PaletteAction::SwitchWorktree => self.open_worktree_switcher(),
+            PaletteAction::SwitchWorktree => self.open_switcher(),
             PaletteAction::BrowseAtRef => {
                 if self.branches_shown() {
                     self.branch_activate();
@@ -4769,6 +4772,19 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
+    // The switcher, which `⌘L` closes as well.
+    if chord_char == Some('l') && !e.mods.shift && !e.mods.alt {
+        s.pending_g = false;
+        if s.open_pr.open || !s.dialog_open() {
+            s.toggle_switcher();
+            if s.open_pr.open {
+                tx.focus_when_shown(OPEN_PR_INPUT_KEY, false);
+                s.pending_focus = None;
+            }
+        }
+        return true;
+    }
+
     // `⌘A` / `Ctrl+A` while the file navigator has the keyboard, or while the start page
     // covers the review: there is no text of the review to select, and Rune would otherwise
     // select the only text there is, the covered diff's.
@@ -5044,12 +5060,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
 
     if s.open_pr.open {
         s.pending_g = false;
-        return open_pull_request_key(s, e);
-    }
-
-    if s.worktree_ui.open {
-        s.pending_g = false;
-        return worktree_ui::worktree_key(s, e, tx);
+        return switcher_ui::switcher_key(s, e, tx);
     }
 
     // The Review Queue page covers Home and the review alike.
@@ -5142,7 +5153,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         }
         if t == "w" && s.pending_g {
             s.end_g_chord();
-            s.open_worktree_switcher();
+            s.open_switcher();
             return true;
         }
         // `gb` and `gp` are the blame keys in Repo View's Source view; elsewhere `b` and `p`
@@ -6157,7 +6168,6 @@ fn quit_confirm_scene(s: &mut AppState, reason: rune::QuitReason) {
     s.settings.open = false;
     s.about_open = false;
     s.close_crash_report();
-    s.worktree_ui.open = false;
     s.repository.confirm = None;
     s.queue.page.open = false;
     s.start_page_open = false;
@@ -6244,6 +6254,11 @@ kanban\n\
         s.toggle_preview();
     }
 }
+
+/// The scene of the strip with several items.
+pub const OPEN_ITEMS_SCENE: &str = "open-items";
+/// The scene of the switcher over what is open, the worktrees and the branches.
+pub const SWITCHER_SCENE: &str = "switcher";
 
 /// Named headless `--scene` presets for `--snap` visual regression verification.
 pub const SCENES: &[SceneDef] = &[
@@ -6951,8 +6966,11 @@ pub const SCENES: &[SceneDef] = &[
         // one current, one locked, one gone.
         s.worktrees = glintdiff_core::refs::sample_worktrees();
         s.worktrees_loading = false;
-        s.worktree_ui.selected = 1;
-        s.worktree_ui.open = true;
+        s.open_switcher();
+        // The listing the switcher asked for would replace the sample.
+        s.worktrees_seq += 1;
+        s.worktrees = glintdiff_core::refs::sample_worktrees();
+        s.switcher.picked = Some(switcher_ui::SwitcherRow::Worktree(s.worktrees[1].key()));
         s.palette_open = false;
         s.composer_open = false;
         s.publish_open = false;
@@ -7425,7 +7443,18 @@ pub const SCENES: &[SceneDef] = &[
     }),
     (ACTIVITY_SCENE, |s| activity_scene(s, false)),
     (ACTIVITY_STATIC_SCENE, |s| activity_scene(s, true)),
-    // The "Open pull request" prompt: typed, fetching, and with the reason a fetch failed.
+    // The strip with open work of every kind, and the switcher over it.
+    (OPEN_ITEMS_SCENE, |s| {
+        s.diff_layout = DiffLayoutMode::SideBySide;
+        s.sample_items_for_scene();
+    }),
+    (SWITCHER_SCENE, |s| {
+        s.sample_items_for_scene();
+        s.open_switcher();
+        s.worktrees_seq += 1;
+        s.worktrees = glintdiff_core::refs::sample_worktrees();
+    }),
+    // The switcher with a pull request: typed, fetching, and with the reason a fetch failed.
     ("open-pr", |s| {
         s.open_pull_request_prompt();
         s.open_pr.input = TextEdit::new("acme/app#128");

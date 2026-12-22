@@ -891,7 +891,7 @@ impl AppState {
             if changed.is_some_and(|e| e.stat.kind == glintdiff_core::git::FileChangeKind::Deleted)
             {
                 self.status_message = Some(format!(
-                    "{path} was deleted in this review: open it in Review View to see the change."
+                    "{path} was deleted in this review: open it in Changes to see the change."
                 ));
                 return;
             }

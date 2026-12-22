@@ -75,7 +75,7 @@ pub struct OpenItem {
 }
 
 /// How far the review of an item has come, and whether it needs the reviewer.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ItemStatus {
     /// How many of its files are reviewed, and how many it has.
     pub reviewed: usize,
@@ -166,6 +166,15 @@ impl OpenItems {
     /// Another number after every change to which items there are and what they are called.
     pub fn version(&self) -> u64 {
         self.version
+    }
+
+    /// The item of the work checked out in the working tree at `path`, a path whose links are
+    /// resolved.
+    pub(crate) fn of_worktree(&self, path: &Path) -> Option<u64> {
+        self.items
+            .iter()
+            .find(|item| item.target.is_checked_out() && item.tree == path)
+            .map(|item| item.id)
     }
 
     fn active_mut(&mut self) -> Option<&mut OpenItem> {
@@ -530,6 +539,49 @@ impl AppState {
     /// The switch the item was to be closed by did not happen: it stays.
     pub(crate) fn item_not_closed(&mut self) {
         self.open_items.closing = None;
+    }
+}
+
+// ----- Scenes ------------------------------------------------------------------------------
+
+impl AppState {
+    /// Adds open work of other repositories and branches after the item on screen, for the
+    /// scenes: a pull request, a worktree where an agent waits, and a comparison.
+    pub(crate) fn sample_items_for_scene(&mut self) {
+        let sample = [
+            (
+                OpenKind::PullRequest(412),
+                "Retry failed webhooks with backoff",
+                (8, 12, false),
+            ),
+            (OpenKind::Worktree, "feat/csv-export", (3, 14, true)),
+            (OpenKind::Comparison, "release/2.4", (0, 9, false)),
+        ];
+        for (kind, name, (reviewed, total, waiting)) in sample {
+            let folder = PathBuf::from(format!("/work/acme-platform/{name}"));
+            self.open_items.last_id += 1;
+            self.open_items.version += 1;
+            self.open_items.items.push(OpenItem {
+                id: self.open_items.last_id,
+                title: OpenTitle {
+                    kind,
+                    repository: "acme-platform".to_string(),
+                    name: name.to_string(),
+                },
+                workdir: folder.clone(),
+                tree: folder.clone(),
+                repository: folder,
+                review: name.to_string(),
+                target: DiffTarget::BranchAndWorkingTree,
+                cli_base: None,
+                status: ItemStatus {
+                    reviewed,
+                    total,
+                    waiting,
+                },
+                place: None,
+            });
+        }
     }
 }
 

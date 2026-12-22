@@ -313,8 +313,9 @@ impl AppState {
         match path {
             Some(path) => self.navigate_to_diff_target(path, 1, DiffSide::New, false, true, tx),
             None => {
-                self.status_message =
-                    Some(glintdiff_core::workspace_view::NO_CHANGED_FILE_MESSAGE.to_string());
+                self.status_message = Some(tab_words(
+                    glintdiff_core::workspace_view::NO_CHANGED_FILE_MESSAGE,
+                ));
             }
         }
     }
@@ -585,6 +586,17 @@ impl AppState {
         )
     }
 
+    /// Whether the main pane is too narrow for the path of its file beside the header's
+    /// buttons: the path then has a line of its own, and the buttons as many as they need.
+    pub(crate) fn main_pane_is_narrow(&self, theme: &GuiTheme) -> bool {
+        let width = self.frame.window_width.get();
+        let beside = self.panes();
+        let taken = |pane: Option<f32>| pane.map_or(0.0, |w| w + SPLITTER_WIDTH);
+        width > 0.0
+            && width - STRIP_WIDTH - taken(beside.list) - taken(beside.panel)
+                < 50.0 * theme.fonts.small.size
+    }
+
     /// The width of the list on the left, as it shows or would show.
     pub(crate) fn list_width(&self) -> f32 {
         self.panes().list.unwrap_or(self.nav_width)
@@ -593,15 +605,6 @@ impl AppState {
     /// The width of the side panel, as it shows or would show.
     pub(crate) fn panel_width(&self) -> f32 {
         self.panes().panel.unwrap_or(self.inspector_width)
-    }
-
-    /// Opens the list of everything that can be opened, or closes it.
-    pub fn toggle_switcher(&mut self) {
-        if self.open_pr.open {
-            self.close_open_pull_request();
-        } else {
-            self.open_pull_request_prompt();
-        }
     }
 
     /// Whether the file list, or History's list, is on screen.
@@ -859,7 +862,7 @@ pub(crate) fn render_title_bar(
 /// The name of what is open, or of the page over it. A press opens the switcher.
 fn name_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let side = theme.fonts.small.line_height;
-    let mut name = row().gap(6.0).center_y().min_w(0.0);
+    let mut name = row().gap(6.0).center_y().min_w(0.0).shrink();
     let strong = |label: String| {
         text(label)
             .truncate()
@@ -1080,6 +1083,14 @@ fn primary_action(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
     )
 }
 
+/// A sentence of the core with this window's names: the core speaks of the two views the
+/// terminal app shows, and this window has tabs in their place.
+pub(crate) fn tab_words(sentence: &str) -> String {
+    sentence
+        .replace("Review View", "the Changes tab")
+        .replace("Repo View", "the Code tab")
+}
+
 // ----- The bar of a page ------------------------------------------------------------------
 
 /// The bar at the top of the tab's page, with what belongs to the page: the list's and the side
@@ -1284,7 +1295,8 @@ fn code_bar(controls: El, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         s.summary.total_files,
         s.summary.total_additions,
         s.summary.total_deletions,
-    );
+    )
+    .replace("Review", WindowTab::Changes.label());
     review_facts(controls, s, theme, kit)
         .children(snapshot_badge(s, theme, kit))
         .child(el().grow(1.0).min_w(0.0).h(1.0))

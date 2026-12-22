@@ -170,7 +170,7 @@ impl AppState {
                     self.code_mode_note = true;
                     self.show_panel(InspectorTab::Assistant);
                 }
-                self.status_message = Some(refusal.sentence().to_string());
+                self.status_message = Some(crate::frame_ui::tab_words(&refusal.sentence()));
             }
             CodeModeState::Checking => {
                 self.code_wanted = true;
@@ -191,11 +191,15 @@ impl AppState {
             return;
         }
         if !self.app_config.assistant.allow_code_mode {
-            self.status_message = Some(CodeModeRefusal::NotAllowed.sentence().to_string());
+            self.status_message = Some(crate::frame_ui::tab_words(
+                &CodeModeRefusal::NotAllowed.sentence(),
+            ));
             return;
         }
         if self.view() != WorkspaceView::Repo {
-            self.status_message = Some(CodeModeRefusal::ReviewView.sentence().to_string());
+            self.status_message = Some(crate::frame_ui::tab_words(
+                &CodeModeRefusal::ReviewView.sentence(),
+            ));
             return;
         }
         if self
@@ -583,7 +587,7 @@ pub fn render_mode_row(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> 
             row().key("assistant-mode-row").w_full().child(
                 row()
                     .key(READ_ONLY_BADGE_KEY)
-                    .label("The assistant is read-only in Review View")
+                    .label("The assistant is read-only in Changes")
                     .px(8.0)
                     .py(2.0)
                     .radius(10.0)
@@ -676,7 +680,7 @@ pub fn render_agent_note(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El
             .radius(6.0)
             .border(1.0, theme.warn)
             .child(
-                text(refusal.sentence())
+                text(crate::frame_ui::tab_words(&refusal.sentence()))
                     .wrap()
                     .w_full()
                     .font(theme.small(kit))
