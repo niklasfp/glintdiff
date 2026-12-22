@@ -1130,6 +1130,18 @@ fn a_long_list_of_comments_builds_the_cards_in_view() {
         "{} cards",
         first.len()
     );
+    // The wheel goes through them.
+    let [x, y, w, h] = element_rect(&rt, crate::focus_ui::SIDE_PANEL_SCROLL_KEY);
+    for _ in 0..10 {
+        rt.wheel(x + w / 2.0, y + h / 2.0, -200.0);
+        rt.frame(1.0 / 60.0);
+    }
+    settle(&mut rt);
+    let further = cards(&rt);
+    assert!(
+        further.len() < 40 && further.iter().all(|id| !first.contains(id)),
+        "{further:?} after {first:?}"
+    );
     // The last one is brought in by its key, and so is its place in the panel.
     rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
     settle(&mut rt);

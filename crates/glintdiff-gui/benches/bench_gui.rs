@@ -25,7 +25,9 @@ use glintdiff_bench::scenario::{
 use glintdiff_core::config::AppConfig;
 use glintdiff_core::focus::FocusPane;
 use glintdiff_core::git::FlatTreeRow;
+use glintdiff_core::store::{AnchorKind, CardFold, CommentState, DiffSide, ReviewComment};
 use glintdiff_core::theme::ThemeRegistry;
+use glintdiff_gui::frame_ui::WindowTab;
 use glintdiff_gui::{
     AppState, DiffLayoutMode, GuiConfig, InspectorTab, MainViewMode, NavScope, NavViewMode,
     handle_key, poll_state, view,
@@ -39,6 +41,8 @@ const SCALE: f32 = 2.0;
 const DT: f64 = 1.0 / 60.0;
 /// A point inside the diff pane, where wheel events are sent.
 const DIFF_POINT: (f32, f32) = (760.0, 430.0);
+/// A point inside the panel on the right.
+const PANEL_POINT: (f32, f32) = (1180.0, 430.0);
 /// Wheel deltas that scroll down by one notch and by one page, in logical points (a negative
 /// delta moves the content up, which is scrolling down).
 const WHEEL_NOTCH: f32 = -60.0;
@@ -112,6 +116,32 @@ fn sample_search_match(index: usize) -> glintdiff_core::search::SearchMatch {
         length: 9,
         line_text: "let workspace = workspace();".to_string(),
         is_definition: index.is_multiple_of(7),
+    }
+}
+
+/// Comment `index` of a long list, on one of `paths`. It lives in memory only.
+fn sample_comment(index: usize, paths: &[String]) -> ReviewComment {
+    let at = std::time::SystemTime::UNIX_EPOCH;
+    ReviewComment {
+        id: index as i64 + 1,
+        session_id: 1,
+        path: paths.get(index % paths.len().max(1)).cloned(),
+        anchor_kind: AnchorKind::Line,
+        side: DiffSide::New,
+        start_line: Some(index as u32 % 40 + 1),
+        end_line: None,
+        hunk_hash: None,
+        label: "comment".to_string(),
+        blocking: false,
+        state: CommentState::Open,
+        body: format!("Remark {index}: `total` is read **twice** here, once per caller."),
+        snippet: None,
+        github_comment_id: None,
+        created_at: at.into(),
+        updated_at: at.into(),
+        edited_at: None,
+        fold: CardFold::default(),
+        replies: Vec::new(),
     }
 }
 
@@ -303,8 +333,12 @@ impl Gui {
 
     /// One wheel event over the diff pane, and the frame that shows the result.
     fn wheel(&mut self, rec: &mut Recorder, name: &str, distance: f32) {
+        self.wheel_at(rec, name, DIFF_POINT, distance);
+    }
+
+    fn wheel_at(&mut self, rec: &mut Recorder, name: &str, at: (f32, f32), distance: f32) {
         let start = Instant::now();
-        self.rt.wheel(DIFF_POINT.0, DIFF_POINT.1, distance);
+        self.rt.wheel(at.0, at.1, distance);
         self.rt.frame(DT);
         rec.sample(&format!("ui:{name}"), start.elapsed());
     }
@@ -845,6 +879,54 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
             s.inspector_tab = inspector_tab;
         });
     }
+
+    // A long list of comments in the panel on the right, and the same ones handed off.
+    {
+        let (inspector_open, inspector_tab) =
+            (gui.rt.state.inspector_open, gui.rt.state.inspector_tab);
+        let own = gui.rt.state.all_comments.clone();
+        gui.act(&mut rec, "show_changes_tab", |s, _| {
+            s.show_tab(WindowTab::Changes, None);
+        });
+        let entries = &gui.rt.state.entries;
+        let paths: Vec<String> = entries
+            .iter()
+            .take(50)
+            .map(|e| e.stat.path.clone())
+            .collect();
+        gui.act(&mut rec, "comments_open", move |s, _| {
+            s.all_comments = (0..500).map(|n| sample_comment(n, &paths)).collect();
+            s.refresh_comment_bodies();
+            s.inspector_open = true;
+            s.inspector_tab = InspectorTab::Comments;
+        });
+        gui.frames(&mut rec, "comments", 30);
+        repeat(100, || {
+            gui.wheel_at(&mut rec, "scroll_comments", PANEL_POINT, WHEEL_NOTCH);
+            true
+        });
+        gui.text_key(&mut rec, "hand_off_open", "P");
+        gui.frames(&mut rec, "hand_off", 30);
+        gui.key(&mut rec, "hand_off_close", Key::Escape, Mods::default());
+        gui.rt.update(move |s, _| {
+            s.all_comments = own;
+            s.refresh_comment_bodies();
+            s.inspector_open = inspector_open;
+            s.inspector_tab = inspector_tab;
+        });
+        gui.rt.frame(DT);
+    }
+
+    // What is shown of the review, and going on from file to file.
+    gui.text_key(&mut rec, "scopes_open", "m");
+    gui.frames(&mut rec, "scopes", 10);
+    gui.key(&mut rec, "scopes_close", Key::Escape, Mods::default());
+    rec.memory("after_comments");
+    repeat(40, || {
+        let file = gui.rt.state.selected_path.clone();
+        gui.text_key(&mut rec, "next_file", "]");
+        gui.rt.state.selected_path != file
+    });
 
     // The command palette: open, type, pick.
     let command = Mods {
