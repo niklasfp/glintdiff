@@ -168,6 +168,13 @@ fn in_main_rows(selection: &TextSelection) -> bool {
     })
 }
 
+/// Whether `selection` holds code of the main pane. One in a comment card is in the same rows
+/// and holds none, nor does the "word" a right click selects on a blank line.
+fn has_code(selection: &TextSelection) -> bool {
+    let texts = code_texts(selection);
+    in_main_rows(selection) && (texts.len() > 1 || texts.iter().any(|t| !t.text().is_empty()))
+}
+
 /// `⌘C` / `Ctrl+C` as the window gives it to [`crate::handle_key`]. A selection of code in the
 /// main pane is copied as code; any other selection is left to Rune, which copies it as it is
 /// drawn. With nothing selected, the line the cursor is on is copied while the main pane has
@@ -234,7 +241,7 @@ pub struct CodeLine {
 /// selection as it is drawn.
 pub fn with_code_menu(code: El, line: Option<CodeLine>) -> El {
     code.selection_menu(
-        move |s: &AppState, ctx, _| code_menu(s, line, ctx.selection().is_some_and(in_main_rows)),
+        move |s: &AppState, ctx, _| code_menu(s, line, ctx.selection().is_some_and(has_code)),
         move |s: &mut AppState, item, ctx, tx| code_menu_picked(s, line, item, ctx.point(), tx),
     )
 }
@@ -243,8 +250,10 @@ pub fn with_code_menu(code: El, line: Option<CodeLine>) -> El {
 /// of the definition also names the click, so a Control-click on macOS, which opens this menu,
 /// shows the `⌘+Click` it should have been. What cannot be done here is there and disabled.
 fn code_menu(s: &AppState, line: Option<CodeLine>, selected: bool) -> PopupMenu {
-    // The rows can have been replaced since the line was drawn.
-    let line = line.filter(|line| line.rows_stamp == s.main_rows_stamp());
+    // The rows can have been replaced since the line was drawn, or be about to be: the pane
+    // shows the file that was left until the selected one is loaded.
+    let line =
+        line.filter(|line| line.rows_stamp == s.main_rows_stamp() && s.shown_file_is_current());
     let has_name = line.is_some_and(|line| {
         s.code_of_line(line.side, line.line)
             .is_some_and(|code| code.contains(|c: char| c.is_alphabetic() || c == '_'))
@@ -349,7 +358,6 @@ fn has_definitions(s: &AppState) -> bool {
 /// Whether a new comment can be written on a line of the file in the pane.
 fn takes_comments(s: &AppState) -> bool {
     s.view() == crate::WorkspaceView::Review
-        && s.shows_selected_file()
         && glintdiff_core::comment_location::new_comment_refusal(s.selected_path.as_deref(), |p| {
             s.entries.iter().any(|e| e.stat.path == p)
         })
@@ -358,9 +366,10 @@ fn takes_comments(s: &AppState) -> bool {
 
 /// Makes `line` the reading position and gives the main pane the keyboard, as a click on the
 /// line does, before something picked from its menu is done there. False, with the reason in
-/// the status bar, when the rows were replaced while the menu was open.
+/// the status bar, when the rows were replaced while the menu was open, or another file or
+/// another version of this one is on its way.
 fn put_cursor_on(s: &mut AppState, line: CodeLine, col: Option<usize>, tx: &mut Tx) -> bool {
-    if !s.main_rows_are(line.rows_stamp) {
+    if !s.main_rows_are(line.rows_stamp) || !s.acts_on_shown_file() {
         return false;
     }
     s.active_diff_cursor = Some((line.side, line.line, col));
@@ -376,7 +385,7 @@ fn ask_about_code(s: &mut AppState, line: CodeLine, tx: &mut Tx) {
     let side = split.then_some(s.code_selection_side).flatten();
     let picked = tx
         .text_selection()
-        .filter(|selection| in_main_rows(selection))
+        .filter(|selection| has_code(selection))
         .and_then(|selection| picked_code(selection, split, side));
     if !put_cursor_on(s, line, None, tx) {
         return;
@@ -434,10 +443,15 @@ fn picked_code(
     let on_side = || texts.iter().filter(|((on, _), _)| *on == side);
     let lines = on_side().map(|((_, line), _)| *line);
     let lines = (lines.clone().min()?, lines.max()?);
-    let mut texts = on_side();
-    let part = texts
+    // In the Unified layout a line of the other side is part of what is selected.
+    let count = if split {
+        on_side().count()
+    } else {
+        texts.len()
+    };
+    let part = on_side()
         .next()
-        .filter(|(_, text)| texts.next().is_none() && !text.is_whole())
+        .filter(|(_, text)| count == 1 && !text.is_whole())
         .map(|(_, text)| text.text().to_string());
     Some(PickedCode { side, lines, part })
 }
@@ -479,11 +493,17 @@ impl AppState {
         let was = self.code_selection_side;
         match change.selection() {
             None => self.code_selection_side = None,
+            // One in a comment card: it is on no side, and what follows it starts over.
+            Some(selection) if code_texts(selection).is_empty() => {
+                self.code_selection_side = None;
+            }
+            // Also where it takes the place of a selection on the other side in one step.
+            Some(selection) if !change.dragging() && code_texts(selection).len() == 1 => {
+                self.code_selection_side = anchor_side(selection);
+            }
             Some(selection) if change.started() || was.is_none() => {
                 let made_by = if change.dragging() {
                     self.press_side
-                } else if code_texts(selection).len() == 1 {
-                    anchor_side(selection)
                 } else {
                     self.cursor_line().map(|(side, _)| side)
                 };

@@ -1428,6 +1428,158 @@ fn the_code_menu_puts_the_selected_code_in_the_assistants_question_box() {
     assert_eq!(cursor_line(&rt), Some((DiffSide::Old, 4)));
 }
 
+/// [`code_nav_repo`] with a comment whose body is `body` on line 5 of `src/app.rs`, that file
+/// in the pane.
+fn code_menu_runtime_with_comment(repo: &Path, body: &str) -> Runtime<AppState> {
+    let config = code_nav_repo(repo);
+    let ws = glintdiff_core::ReviewWorkspace::open(
+        &config.repo_path,
+        None,
+        DiffTarget::BranchAndWorkingTree,
+    )
+    .unwrap();
+    ws.store
+        .add_comment(&NewComment {
+            session_id: ws.session.id,
+            path: Some("src/app.rs".into()),
+            anchor_kind: AnchorKind::Line,
+            side: DiffSide::New,
+            start_line: Some(5),
+            end_line: Some(5),
+            hunk_hash: None,
+            label: "change".into(),
+            blocking: false,
+            body: body.to_string(),
+            snippet: None,
+        })
+        .unwrap();
+    drop(ws);
+    let mut state = AppState::from_config(config, false);
+    state.select_file("src/app.rs");
+    let mut rt = window_runtime_with_modifiers(state);
+    rt.update(|s, _| s.diff_layout = DiffLayoutMode::SideBySide);
+    settle(&mut rt);
+    rt
+}
+
+/// Selects the first word of the text of a comment card in the diff.
+fn select_word_in_card(rt: &mut Runtime<AppState>, shown: &str) {
+    let card = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.path.contains("/diff-rows/") && e.text.as_deref() == Some(shown))
+        .map(|e| e.rect)
+        .unwrap_or_else(|| panic!("no {shown:?} in the diff"));
+    click_times(rt, (card[0] + 3.0, card[1] + 7.0), 2);
+    let word = shown.split(' ').next();
+    assert_eq!(rt.selected_text().as_deref().map(str::trim_end), word);
+}
+
+#[test]
+fn text_selected_in_a_comment_card_is_no_code_to_the_code_menu() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = code_menu_runtime_with_comment(dir.path(), "Words of a comment");
+    let layout = DiffLayoutMode::SideBySide;
+    // The blank line 3 has no word a right click could select in place of the comment's.
+    select_word_in_card(&mut rt, "Words of a comment");
+    assert_eq!(rt.state.code_selection_side, None);
+    secondary_click_code(&mut rt, layout, DiffSide::New, 3);
+    assert!(!code_menu_enables(&rt, "copy-code"));
+    let menu = rt.popup_menu().expect("the code's menu");
+    assert_eq!(
+        menu.find("ask-assistant").unwrap().title(),
+        "Ask AI About Line"
+    );
+    pick_from_code_menu(&mut rt, "ask-assistant");
+    assert_eq!(rt.state.assistant_input.text, "About src/app.rs:3: ");
+
+    // The next selection of code is on its own side, whatever was selected in the card.
+    select_word_in_card(&mut rt, "Words of a comment");
+    let from = text_start(code_rect(&rt, layout, DiffSide::Old, 3));
+    let to = text_end(code_rect(&rt, layout, DiffSide::Old, 4));
+    drag_select(&mut rt, from, to);
+    assert_eq!(rt.state.code_selection_side, Some(DiffSide::Old));
+    secondary_click_code(&mut rt, layout, DiffSide::Old, 4);
+    assert!(code_menu_enables(&rt, "copy-code"));
+    pick_from_code_menu(&mut rt, "ask-assistant");
+    assert!(
+        rt.state
+            .assistant_input
+            .text
+            .ends_with("(src/app.rs:3–4 (old)) "),
+        "{}",
+        rt.state.assistant_input.text
+    );
+}
+
+#[test]
+fn the_code_menu_waits_for_the_selected_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = AppState::from_config(code_nav_repo(dir.path()), false);
+    state.select_file("src/app.rs");
+    let mut rt = window_runtime_with_modifiers(state);
+    let layout = DiffLayoutMode::Unified;
+    rt.update(|s, _| {
+        s.diff_layout = layout;
+        s.active_diff_cursor = Some((DiffSide::New, 1, None));
+    });
+    settle(&mut rt);
+
+    // The menu is open when another file is selected: the rows are still those of the file
+    // that was left, and nothing is asked about it under the other one's name.
+    for item in ["ask-assistant", "comment-on-line"] {
+        rt.update(|s, _| s.selected_path = Some("src/app.rs".into()));
+        settle(&mut rt);
+        secondary_click_code(&mut rt, layout, DiffSide::New, 5);
+        rt.state.selected_path = Some("src/calc.rs".into());
+        rt.state.status_message = None;
+        pick_from_code_menu(&mut rt, item);
+        assert_eq!(rt.state.shown_path(), Some("src/app.rs"));
+        assert_eq!(rt.state.assistant_input.text, "", "{item}");
+        assert!(!rt.state.composer_open, "{item}");
+        assert_eq!(cursor_line(&rt), Some((DiffSide::New, 1)), "{item}");
+        assert_eq!(
+            rt.state.status_message.as_deref(),
+            Some("src/calc.rs is not loaded."),
+            "{item}"
+        );
+    }
+
+    // Opened then, it offers nothing that would act on the file that was left.
+    secondary_click_code(&mut rt, layout, DiffSide::New, 5);
+    for item in [
+        "go-to-definition",
+        "peek-definition",
+        "comment-on-line",
+        "ask-assistant",
+    ] {
+        assert!(!code_menu_enables(&rt, item), "{item}");
+    }
+    rt.resolve_popup(None).unwrap();
+}
+
+#[test]
+fn a_selection_across_both_sides_of_the_unified_diff_is_named_by_its_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = AppState::from_config(code_nav_repo(dir.path()), false);
+    state.select_file("src/app.rs");
+    let mut rt = window_runtime_with_modifiers(state);
+    let layout = DiffLayoutMode::Unified;
+    rt.update(|s, _| s.diff_layout = layout);
+    settle(&mut rt);
+    // From the start of the last deleted line into the middle of the added line below it.
+    let old = code_rect(&rt, layout, DiffSide::Old, 4);
+    let new = code_rect(&rt, layout, DiffSide::New, 4);
+    assert!(old[1] < new[1]);
+    let middle = (new[0] + new[2] / 2.0, new[1] + 7.0);
+    drag_select(&mut rt, text_start(old), middle);
+    let selected = rt.selected_text().expect("both lines");
+    assert!(selected.contains("format_total(1)") && selected.contains("pub fn"));
+    secondary_click_code(&mut rt, layout, DiffSide::Old, 4);
+    pick_from_code_menu(&mut rt, "ask-assistant");
+    assert_eq!(rt.state.assistant_input.text, "About src/app.rs:4: ");
+}
+
 /// The word a right click selects on macOS is on the side it was clicked on, wherever the
 /// cursor is, and Copy takes it.
 #[cfg(target_os = "macos")]
@@ -1456,6 +1608,36 @@ fn a_right_click_selects_the_word_on_the_side_it_lands_on() {
         assert_eq!(rt.state.code_selection_side, Some(side));
         assert_eq!(clipboard.text().as_deref().map(|t| &**t), Some(name));
         assert_eq!(cursor_line(&rt), Some((DiffSide::New, 5)), "{name}");
+    }
+
+    // Also in place of lines selected on the other side, and of words of a comment.
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = code_menu_runtime_with_comment(dir.path(), "Words of a comment");
+    rt.use_clipboard(&clipboard);
+    let layout = DiffLayoutMode::SideBySide;
+    for in_card in [false, true] {
+        if in_card {
+            select_word_in_card(&mut rt, "Words of a comment");
+        } else {
+            let from = text_start(code_rect(&rt, layout, DiffSide::New, 5));
+            let to = text_end(code_rect(&rt, layout, DiffSide::New, 7));
+            drag_select(&mut rt, from, to);
+            assert_eq!(rt.state.code_selection_side, Some(DiffSide::New));
+        }
+        secondary_click_diff_identifier(&mut rt, DiffSide::Old, 4, "format_total");
+        rt.resolve_popup(Some("copy-code")).unwrap();
+        settle(&mut rt);
+        assert_eq!(
+            rt.state.code_selection_side,
+            Some(DiffSide::Old),
+            "{in_card}"
+        );
+        assert_eq!(
+            clipboard.text().as_deref().map(|t| &**t),
+            Some("format_total"),
+            "{in_card}"
+        );
+        rt.update(|_, tx| tx.copy(String::new()));
     }
 }
 
@@ -18557,6 +18739,76 @@ fn a_long_table_in_a_description_builds_the_rows_in_view_and_copies_whole() {
         assert!(copied.contains(&format!("name {row}\tshort {row}\n")));
     }
     assert!(copied.trim_end().ends_with("After the table."));
+}
+
+#[test]
+fn a_long_table_in_a_comment_card_of_the_diff_scrolls_and_copies_whole() {
+    let fx = create_rows_fixture(0);
+    let mut body = String::from("Before the table.\n\n| Name | Meaning |\n|---|---|\n");
+    for row in 0..LONG_TABLE_ROWS {
+        body.push_str(&format!("| name {row} | short {row} |\n"));
+    }
+    body.push_str("\nAfter the table.\n");
+    let at = LONG_EDITS[0] as u32;
+    let ws = glintdiff_core::ReviewWorkspace::open(
+        &fx.config.repo_path,
+        None,
+        DiffTarget::BranchAndWorkingTree,
+    )
+    .unwrap();
+    ws.store
+        .add_comment(&NewComment {
+            session_id: ws.session.id,
+            path: Some(LONG.into()),
+            anchor_kind: AnchorKind::Line,
+            side: DiffSide::New,
+            start_line: Some(at),
+            end_line: Some(at),
+            hunk_hash: None,
+            label: "change".into(),
+            blocking: false,
+            body,
+            snippet: None,
+        })
+        .unwrap();
+    drop(ws);
+
+    let mut rt = selection_runtime(&fx, LONG, DiffLayoutMode::Unified);
+    let built = built_table_rows(&rt);
+    assert_eq!(built.first(), Some(&0));
+    assert!(built.len() < LONG_TABLE_ROWS / 2, "{} rows", built.len());
+
+    // The whole comment is selected, with the rows that are not built, and none of the code.
+    let first = rect_of_text(&rt, "Before the table.");
+    click_times(&mut rt, (first[0] + 10.0, first[1] + first[3] / 2.0), 1);
+    window_key(&mut rt, Key::Command('a'), cmd());
+    let copied = copy_text(&mut rt).expect("the comment");
+    assert!(copied.starts_with("Before the table."));
+    for row in [0, LONG_TABLE_ROWS / 2, LONG_TABLE_ROWS - 1] {
+        assert!(copied.contains(&format!("name {row}\tshort {row}\n")));
+    }
+    assert!(copied.trim_end().ends_with("After the table."), "{copied}");
+
+    // Scrolled through, every row of it is drawn once in its place, and the line below the
+    // card is reached.
+    let pane = rect_of_key(&rt, crate::preview::DIFF_SCROLL_KEY);
+    let below = crate::diff_line_element_key(DiffLayoutMode::Unified, DiffSide::New, at + 1);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut steps = 0;
+    while !rt
+        .elements()
+        .iter()
+        .any(|e| !e.exiting && e.path.contains(&format!("/{below}/")) && e.rect[1] < pane[1] + 60.0)
+    {
+        let rows = built_table_rows(&rt);
+        assert!(rows.windows(2).all(|pair| pair[0] < pair[1]), "{rows:?}");
+        seen.extend(rows);
+        steps += 1;
+        assert!(steps < 200, "the line below the card is never reached");
+        rt.wheel(pane[0] + pane[2] / 2.0, pane[1] + pane[3] / 2.0, -200.0);
+        settle_frames(&mut rt);
+    }
+    assert_eq!(seen.len(), LONG_TABLE_ROWS);
 }
 
 #[test]
