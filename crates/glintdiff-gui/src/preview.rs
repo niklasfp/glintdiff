@@ -1103,7 +1103,7 @@ impl AppState {
         self.preview.html = Some(HtmlPreviewState {
             source_len,
             is_empty: parsed.is_empty(),
-            look_for_addresses: markdown_ui::may_look_for_addresses([parsed.markdown.as_str()]),
+            look_for_addresses: markdown_ui::may_look_for_addresses(&parsed.markdown),
             markdown: parsed.markdown,
             truncated_notice: parsed.truncated_notice,
         });

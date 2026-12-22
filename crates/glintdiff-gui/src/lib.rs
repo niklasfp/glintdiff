@@ -2346,6 +2346,12 @@ impl AppState {
             bodies,
             description_ui::CommentBody::new,
         );
+        // A tab builds the cards of all of them at once.
+        markdown_ui::share_address_search(
+            self.comment_bodies
+                .values_mut()
+                .map(|body| &mut body.document),
+        );
     }
 
     /// Opens an issue or pull request link in the system browser. Only web addresses are

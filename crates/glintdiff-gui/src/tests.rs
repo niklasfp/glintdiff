@@ -9737,6 +9737,60 @@ fn a_text_made_to_be_slow_does_not_stop_the_window() {
     }
 }
 
+#[test]
+fn many_comments_made_to_be_slow_do_not_stop_the_window_together() {
+    let fx = create_issue_fixture();
+    {
+        let ws = glintdiff_core::ReviewWorkspace::open(
+            &fx.config.repo_path,
+            None,
+            DiffTarget::BranchAndWorkingTree,
+        )
+        .unwrap();
+        // Each alone is quick enough to be searched. The number makes each another text.
+        let slow = (0..40).map(|n| format!("{n} `{}`", "https://a<".repeat(1700)));
+        for body in slow.chain(["Open `https://example.com/kept`.".to_string()]) {
+            ws.store
+                .add_comment(&NewComment {
+                    session_id: ws.session.id,
+                    path: None,
+                    anchor_kind: AnchorKind::Branch,
+                    side: DiffSide::New,
+                    start_line: None,
+                    end_line: None,
+                    hunk_hash: None,
+                    label: "comment".into(),
+                    blocking: false,
+                    body,
+                    snippet: None,
+                })
+                .unwrap();
+        }
+    }
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.inspector_open = true;
+    state.inspector_tab = crate::InspectorTab::Comments;
+    // About a second in all. When each comment has a limit of its own it is over this one.
+    let started = std::time::Instant::now();
+    let rt = runtime(state, true);
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    let drawn = drawn_text(&rt);
+    for n in 0..40 {
+        let start = format!("{n} ");
+        let shows = |line: &str| line.starts_with(&start) && line.contains("https://a<");
+        assert!(drawn.lines().any(shows), "comment {n}");
+    }
+    let bodies = rt.state.all_comments.iter().map(|c| c.body.as_str());
+    let searched = bodies.filter(|body| {
+        let prepared = rt.state.comment_bodies.get(body).unwrap();
+        prepared.document.look_for_addresses()
+    });
+    assert_eq!(searched.count(), 1);
+    // The comment of someone else keeps its link.
+    assert_eq!(drawn_link_addresses(&rt), ["https://example.com/kept"]);
+}
+
 /// A description is not a file: one that starts like front matter is the Markdown it always
 /// was, and the card of the file preview never shows on the PR tab.
 #[test]

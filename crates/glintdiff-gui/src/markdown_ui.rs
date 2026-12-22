@@ -35,7 +35,9 @@ pub struct Document {
     /// The pieces in reading order. Empty for a text that is one piece as it is written,
     /// which is drawn from the text and needs no copy of itself here.
     segments: Vec<MdSegment>,
-    /// [`may_look_for_addresses`] of the pieces. Not in a text that was not read yet.
+    /// The steps the search for web addresses can take in the pieces.
+    address_search_steps: usize,
+    /// Whether the component may do that search. Not in a text that was not read yet.
     look_for_addresses: bool,
 }
 
@@ -47,13 +49,17 @@ impl Document {
             segments.as_slice(),
             [MdSegment::Markdown(only)] if only == source
         );
-        let look_for_addresses = may_look_for_addresses(segments.iter().map(|segment| {
-            let (MdSegment::Markdown(piece) | MdSegment::Alert { body: piece, .. }) = segment;
-            piece.as_str()
-        }));
+        let address_search_steps = segments
+            .iter()
+            .map(|segment| {
+                let (MdSegment::Markdown(piece) | MdSegment::Alert { body: piece, .. }) = segment;
+                address_search_steps(piece)
+            })
+            .fold(0, usize::saturating_add);
         Self {
             segments: if as_written { Vec::new() } else { segments },
-            look_for_addresses,
+            address_search_steps,
+            look_for_addresses: address_search_steps <= MAX_ADDRESS_SEARCH_STEPS,
         }
     }
 
@@ -71,44 +77,55 @@ impl Document {
     }
 }
 
-/// The most steps the component's search for web addresses may take in one document: a sixth
-/// of a second at the slowest. Text written to be read takes a small part of that.
+/// The most steps the component's search for web addresses may take in what is drawn at once: a
+/// sixth of a second at the slowest. Text written to be read takes a small part of that.
 const MAX_ADDRESS_SEARCH_STEPS: usize = 32 * 1024 * 1024;
 
-/// The longest line of a table that ends a text in which addresses are looked for. Anything
-/// this short is searched at once, whatever it holds.
-const MAX_LAST_TABLE_LINE_BYTES: usize = 1024;
-
 /// Whether the Markdown component may look for web addresses by itself (`autolink`,
-/// `autolink_code`) in a document that is drawn as `pieces`. Asked once, when a text is loaded.
+/// `autolink_code`) in `markdown`. Asked once, when a text is loaded.
 ///
 /// The component looks for them in the frame that first draws the text, and a text made for it
 /// can make that take minutes: it reads an address again for each bracket, semicolon or colon
 /// it leaves out at the end, and the rest of a word again for each address in it. What that can
 /// come to is worked out from the text the component's own parser gives, because another parser
 /// reads some texts differently, and what it takes for code is then searched all the same.
-pub fn may_look_for_addresses<'a>(pieces: impl IntoIterator<Item = &'a str>) -> bool {
-    pieces
-        .into_iter()
-        .map(address_search_steps)
-        .fold(0, usize::saturating_add)
-        <= MAX_ADDRESS_SEARCH_STEPS
+pub fn may_look_for_addresses(markdown: &str) -> bool {
+    address_search_steps(markdown) <= MAX_ADDRESS_SEARCH_STEPS
+}
+
+/// Makes `documents` share the limit of one, because all of them can be drawn in one frame. The
+/// ones that take the fewest steps come first, so a text made to be slow loses its own links
+/// and leaves the others theirs.
+pub fn share_address_search<'a>(documents: impl Iterator<Item = &'a mut Document>) {
+    let mut documents: Vec<_> = documents.collect();
+    documents.sort_unstable_by_key(|document| document.address_search_steps);
+    let mut steps = 0_usize;
+    // Those that take equally many are treated alike: their order here says nothing.
+    for alike in documents.chunk_by_mut(|a, b| a.address_search_steps == b.address_search_steps) {
+        for document in alike.iter() {
+            steps = steps.saturating_add(document.address_search_steps);
+        }
+        for document in alike {
+            document.look_for_addresses = steps <= MAX_ADDRESS_SEARCH_STEPS;
+        }
+    }
 }
 
 /// The steps the search can take in `markdown`: those of each text in it. Code blocks have no
 /// such text.
 fn address_search_steps(markdown: &str) -> usize {
     let blocks = parse_with(markdown, Dialect::new().autolink(false));
+    let mut steps = 0_usize;
     // Where a text ends in the first line of a table, the parser searches that line as a
-    // paragraph before it makes cells of it, and the cells do not show all that it searched.
+    // paragraph before it makes cells of it, and the cells do not show all that it searched. So
+    // it counts as the worst line of its length: an eighth of it addresses of four bytes, half
+    // of it brackets.
     if let Some(Block::Table(table)) = blocks.last()
         && table.open
         && table.rows.is_empty()
-        && last_lines_bytes(markdown) > MAX_LAST_TABLE_LINE_BYTES
     {
-        return usize::MAX;
+        steps = last_lines_bytes(markdown).saturating_pow(3) / 16;
     }
-    let mut steps = 0_usize;
     let mut open = vec![blocks.as_slice()];
     while let Some(blocks) = open.pop() {
         for block in blocks {
@@ -425,7 +442,7 @@ mod tests {
                 format!("| a |\n|---|\n| {ADDRESS}{} |\n", fill(")", 32 * KIB)),
             ),
         ] {
-            assert!(!may_look_for_addresses([text.as_str()]), "{name}");
+            assert!(!may_look_for_addresses(&text), "{name}");
         }
     }
 
@@ -450,24 +467,48 @@ mod tests {
                 format!("| a {}{code}\n|--", "| b ".repeat(200)),
             ),
         ] {
-            assert!(!may_look_for_addresses([text.as_str()]), "{name}");
+            assert!(!may_look_for_addresses(&text), "{name}");
         }
     }
 
-    /// The pieces of a document are drawn in one frame, so they share the limit.
+    fn document(source: &str) -> Document {
+        Document::new(source, glintdiff_core::markdown::alert_segments(source))
+    }
+
     #[test]
     fn the_pieces_of_a_document_count_together() {
-        let piece = format!("{ADDRESS}{}", fill(")", 4 * KIB));
-        assert!(may_look_for_addresses([piece.as_str()]));
-        assert!(!may_look_for_addresses([piece.as_str(); 4]));
-
-        let alert = format!("> [!NOTE]\n> {piece}\n\n");
+        let alert = format!("> [!NOTE]\n> {ADDRESS}{}\n\n", fill(")", 4 * KIB));
         for (alerts, looks) in [(1, true), (4, false)] {
-            let source = alert.repeat(alerts);
-            let document =
-                Document::new(&source, glintdiff_core::markdown::alert_segments(&source));
+            let document = document(&alert.repeat(alerts));
             assert_eq!(document.alerts().count(), alerts);
             assert_eq!(document.look_for_addresses(), looks, "{alerts} alerts");
+        }
+    }
+
+    #[test]
+    fn documents_drawn_together_share_the_limit_and_the_slow_ones_lose_their_links() {
+        let slow = |n: usize| document(&format!("{n} {ADDRESS}{}", fill(")", 4 * KIB)));
+        let line = |n: usize| document(&format!("{n}\n\n| a | {} |", fill("www.a)", 480)));
+        let plain = |n: usize| document(&format!("See `{ADDRESS}{n}`."));
+        for (name, made) in [
+            ("brackets", &slow as &dyn Fn(usize) -> Document),
+            ("table", &line),
+        ] {
+            // One of them alone is searched.
+            let mut few = [made(1), plain(1), document("No address.")];
+            share_address_search(few.iter_mut());
+            assert!(few.iter().all(Document::look_for_addresses), "{name}");
+
+            let mut many: Vec<_> = (0..40).map(made).chain((0..400).map(plain)).collect();
+            assert!(many.iter().all(Document::look_for_addresses), "{name}");
+            share_address_search(many.iter_mut());
+            let (slow, plain) = many.split_at(40);
+            assert!(!slow.iter().any(Document::look_for_addresses), "{name}");
+            assert!(plain.iter().all(Document::look_for_addresses), "{name}");
+
+            // Fewer of them again: what was switched off comes back.
+            share_address_search(many[39..41].iter_mut());
+            assert!(many[39].look_for_addresses(), "{name}");
         }
     }
 
@@ -526,7 +567,7 @@ mod tests {
                 format!("{}\n\n", chinese.repeat(8)).repeat(200),
             ),
         ] {
-            assert!(may_look_for_addresses([text.as_str()]), "{name}");
+            assert!(may_look_for_addresses(&text), "{name}");
         }
     }
 }
