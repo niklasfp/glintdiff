@@ -499,7 +499,7 @@ pub fn question_about(draft: &str, place: &str, code: Option<&str>) -> String {
 
 /// One-step prompts offered next to the question box. Which ones are offered depends on the
 /// view and the assistant's mode ([`QuickAction::offered`]): the review questions in Review
-/// View, questions about the code in Repo View's Ask, and changes to make in its Code Mode.
+/// View, questions about the code in Repo View's Ask, and changes to make in Code Mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuickAction {
     AskAboutHunk,
@@ -544,7 +544,7 @@ impl QuickAction {
     ];
 
     /// The quick actions offered in `view` with the assistant in `mode`, in the order they are
-    /// shown. Code Mode exists only in Repo View; it is offered its own whatever `view` says.
+    /// shown. Code Mode has its own, the same in both views.
     pub fn offered(view: WorkspaceView, mode: AssistantMode) -> &'static [Self] {
         match (mode, view) {
             (AssistantMode::Code, _) => &Self::CODE,

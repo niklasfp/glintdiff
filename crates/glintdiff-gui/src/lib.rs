@@ -117,7 +117,7 @@ use crate::worker::{AfterReload, Background};
 use glintdiff_core::preview::PreviewKind;
 
 /// What the status bar says while a `g` waits for its second key.
-const G_CHORD_HINT: &str = "g... (g: top, d: definition, b: blamed commit, p: blame its parent, t/T: side panel tab, c: commits, w: worktrees, v: review/repo, /: search, f: find in file, r: references, F: filter files, a: ask/code)";
+const G_CHORD_HINT: &str = "g... (g: top, d: definition, b: blamed commit, p: blame its parent, t/T: side panel tab, c: commits, w: worktrees, v: review/repo, /: search, f: find in file, r: references, F: filter files, a: ask/code, y: the agent's request)";
 
 pub const DEFAULT_NAV_WIDTH: f32 = 290.0;
 pub const MIN_NAV_WIDTH: f32 = 180.0;
@@ -400,6 +400,8 @@ pub enum PaletteAction {
     /// Show the Worktree Switcher: the main and linked worktrees of the repository.
     SwitchWorktree,
     ToggleAssistantMode,
+    /// Go to the request of the Code Mode agent that waits (`gy`).
+    ShowPermissionRequest,
     /// A repository of the recent list.
     OpenRecent(PathBuf),
     ClearRecent,
@@ -786,7 +788,21 @@ pub struct AppState {
     /// When Copy diagnostics copied the tab, for how long its confirmation stays.
     pub(crate) about_copied_at: Option<f64>,
     pub pending_focus: Option<&'static str>,
+    /// Files changed since they were listed or read. It stands until the reviewer rereads:
+    /// a list that is read again after a mark or a comment says nothing about the text in the
+    /// pane, which may still be the one from before ([`Self::reading`]).
     pub dirty_banner: bool,
+    /// Which version of the file in the pane is shown, and who changed the file since.
+    pub reading: glintdiff_core::shown_file::Reading,
+    /// The view the file in the pane was loaded for last, and for which target: the version the
+    /// pane holds stays with it from one view to the other ([`Self::shown_version`]).
+    pub(crate) shown_as: Option<(MainViewMode, DiffTarget)>,
+    /// The agent did something while the file for the pane was on its way: the two are compared
+    /// once it is there.
+    pub(crate) look_after_load: Option<&'static str>,
+    /// The agent of the Code Mode turn that runs or ran last. Settings can name another one
+    /// while it runs.
+    pub code_agent: Option<glintdiff_core::assistant::code_mode::CodeAgent>,
     pub status_message: Option<String>,
 
     pub palette_open: bool,
@@ -827,7 +843,7 @@ pub struct AppState {
     /// Ask, one for Code Mode, whose turns never overlap.
     pub assistant_runners: AssistantRunners,
     pub assistant_input: TextEdit,
-    /// Ask (read-only) or Code Mode, in Repo View's `AI` tab.
+    /// Ask (read-only) or Code Mode, in the `AI` tab.
     pub assistant_mode: AssistantMode,
     /// The Code Mode conversation, kept apart from the read-only one.
     pub code_assistant: AssistantChat,
@@ -837,7 +853,7 @@ pub struct AppState {
     /// shows a short window's question at its end, since a scene cannot scroll.
     pub code_trust_opens_at_end: bool,
     /// What Code Mode needs from the disk (the worktree's directory, the trust), read on a
-    /// thread of its own while Repo View shows ([`AppState::poll_code_disk`]).
+    /// thread of its own while it can run here ([`AppState::poll_code_disk`]).
     pub code_disk: glintdiff_core::assistant::code_mode::CodeModeDisk,
     /// The worktrees trusted for Code Mode as Settings lists them, and the thread that reads
     /// and changes them. Not part of the Settings draft.
@@ -1168,6 +1184,10 @@ impl AppState {
             about_copied_at: None,
             pending_focus: None,
             dirty_banner: false,
+            reading: Default::default(),
+            shown_as: None,
+            look_after_load: None,
+            code_agent: None,
             status_message: initial_status,
             palette_open: false,
             palette_query: TextEdit::default(),
@@ -1444,8 +1464,6 @@ impl AppState {
         if self.view() == view {
             return;
         }
-        // Code Mode belongs to Repo View: its agent is stopped before another view shows.
-        self.leave_code_mode();
         // The commit inspector belongs to Repo View; another view closes it.
         self.history.inspector = None;
         self.history.inspector_seq += 1;
@@ -1460,6 +1478,11 @@ impl AppState {
             .map(|(_, line, _)| line)
             .unwrap_or(1);
         self.views.set_active(view);
+        // Another view of the worktree leaves Code Mode as it is, but a ref Repo View remembers is
+        // not the worktree: the agent is stopped before anything of it shows.
+        if self.is_read_only_browse() {
+            self.leave_code_mode();
+        }
         self.restore_view_state();
         match view {
             WorkspaceView::Repo => {
@@ -2025,10 +2048,13 @@ impl AppState {
         if self.view() == view {
             return;
         }
-        // Code Mode belongs to Repo View: its agent is stopped before another view shows.
-        self.leave_code_mode();
         self.remember_view_state();
         self.views.set_active(view);
+        // Another view of the worktree leaves Code Mode as it is, but a ref Repo View remembers is
+        // not the worktree: the agent is stopped before anything of it shows.
+        if self.is_read_only_browse() {
+            self.leave_code_mode();
+        }
         self.restore_view_state();
         self.nav_scope = match view {
             WorkspaceView::Repo => NavScope::AllFiles,
@@ -3722,8 +3748,8 @@ impl AppState {
                     PaletteAction::ClearFileFilters,
                 ),
             ]);
-            // Code Mode is offered only where it can be: Repo View, while it is allowed.
-            if self.app_config.assistant.allow_code_mode && self.view() == WorkspaceView::Repo {
+            // Code Mode is offered only where it can be.
+            if self.code_mode_offered() {
                 commands.push((
                     if self.code_mode() {
                         "Assistant: Back to Ask (read-only)"
@@ -3732,6 +3758,13 @@ impl AppState {
                     },
                     Some("ga"),
                     PaletteAction::ToggleAssistantMode,
+                ));
+            }
+            if self.code_mode() && self.code_assistant.waiting_permission().is_some() {
+                commands.push((
+                    "Go to the Agent's Request",
+                    Some(code_mode_ui::SHOW_REQUEST_KEYS),
+                    PaletteAction::ShowPermissionRequest,
                 ));
             }
         }
@@ -4070,6 +4103,7 @@ impl AppState {
                 }
             }
             PaletteAction::ToggleAssistantMode => self.toggle_assistant_mode(),
+            PaletteAction::ShowPermissionRequest => self.show_permission_request(),
             PaletteAction::OpenRecent(path) => self.open_recent(&path),
             PaletteAction::ClearRecent => self.clear_recents(),
             PaletteAction::CloseRepository => self.close_repository(),
@@ -4129,6 +4163,7 @@ impl AppState {
                 return false;
             }
             self.dirty_banner = true;
+            self.look_at_shown_file(self.agent_at_work());
             return true;
         }
         false
@@ -5058,6 +5093,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             s.toggle_assistant_mode();
             return true;
         }
+        if t == "y" && s.pending_g {
+            s.end_g_chord();
+            s.show_permission_request();
+            return true;
+        }
         if (t == "t" || t == "T") && s.pending_g {
             s.end_g_chord();
             let tab = if t == "t" {
@@ -5892,7 +5932,8 @@ fn sample_raster_scene(
             truncated: false,
             old_size,
             new_size,
-        },
+        }
+        .into(),
         diff: FileDiff {
             path: path.to_string(),
             old_path: None,
@@ -6133,7 +6174,8 @@ kanban\n\
             is_binary: false,
             truncated: false,
             size: SAMPLE_MERMAID_DOC.len() as u64,
-        },
+        }
+        .into(),
         symbols: Vec::new(),
         comments: Vec::new(),
         preview,
@@ -7149,7 +7191,8 @@ pub const SCENES: &[SceneDef] = &[
                     is_binary: false,
                     truncated: false,
                     size: SAMPLE_MMD.len() as u64,
-                },
+                }
+                .into(),
                 symbols: Vec::new(),
                 comments: Vec::new(),
                 preview,
@@ -7190,7 +7233,8 @@ pub const SCENES: &[SceneDef] = &[
                 is_binary: false,
                 truncated: false,
                 size: sample.len() as u64,
-            },
+            }
+            .into(),
             symbols: Vec::new(),
             comments: Vec::new(),
             preview,
@@ -7230,7 +7274,8 @@ pub const SCENES: &[SceneDef] = &[
                 is_binary: false,
                 truncated: false,
                 size: sample.len() as u64,
-            },
+            }
+            .into(),
             symbols: Vec::new(),
             comments: Vec::new(),
             preview,
@@ -7508,7 +7553,8 @@ pub const SCENES: &[SceneDef] = &[
                 text: new_text,
                 is_binary: false,
                 truncated: false,
-            },
+            }
+            .into(),
             symbols: Vec::new(),
             comments,
             preview: None,
@@ -7543,6 +7589,24 @@ pub const SCENES: &[SceneDef] = &[
         code_mode_scene(s, true, false)
     }),
     ("repo-permission-read", |s| code_mode_scene(s, true, true)),
+    // The agent goes on in Review View of its worktree: its request while the side panel shows
+    // another tab, and the file on screen it changed.
+    ("code-mode-request-away", |s| {
+        code_mode_scene(s, true, false);
+        s.switch_workspace_view(WorkspaceView::Review, None);
+        s.show_inspector_tab(InspectorTab::Comments);
+        s.status_message = None;
+    }),
+    ("code-mode-file-changed", |s| {
+        code_mode_scene(s, false, false);
+        s.switch_workspace_view(WorkspaceView::Review, None);
+        s.show_inspector_tab(InspectorTab::Assistant);
+        if let Some(path) = s.shown_path().map(str::to_string) {
+            s.reading.compared(&path, true, Some(s.code_agent_name()));
+        }
+        s.dirty_banner = true;
+        s.status_message = None;
+    }),
     ("repo-code-mode-trust", |s| {
         code_trust_scene(s, "opencode acp")
     }),
@@ -8074,6 +8138,7 @@ fn code_mode_scene(s: &mut AppState, waiting: bool, read: bool) {
     repo_view_scene(s, false);
     allow_code_mode(s);
     s.enter_code_mode();
+    s.code_agent = Some(glintdiff_core::assistant::code_mode::CodeAgent::Opencode);
     s.status_message = None;
     s.code_assistant = AssistantChat::default();
     let path = s.selected_path.clone().unwrap_or_default();

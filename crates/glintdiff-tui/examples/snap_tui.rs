@@ -148,6 +148,8 @@ const SCENES: &[&str] = &[
     "repo-code-mode",
     "repo-permission-prompt",
     "repo-permission-read",
+    "code-mode-request-away",
+    "code-mode-file-changed",
     "repo-code-mode-trust",
     "repo-code-mode-trust-scrolled",
     "repo-code-mode-trust-codex",
@@ -809,6 +811,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
+        "code-mode-request-away" | "code-mode-file-changed" => {
+            // The agent goes on in Review View of its worktree: its request while the side
+            // panel shows another tab, and the file on screen it changed. Nothing is started.
+            use glintdiff_core::assistant::AssistantEvent;
+            use glintdiff_core::assistant::code_mode::{
+                CodeAgent, PermissionKind, PermissionPrompt,
+            };
+            use glintdiff_core::workspace_view::InspectorTab;
+            model.config.assistant.backend = glintdiff_core::config::AssistantBackend::Acp;
+            model.config.assistant.acp.command = "opencode acp".to_string();
+            model.config.assistant.allow_code_mode = true;
+            let _ = update(&mut model, Msg::CodeModeChecked(None));
+            model.code_agent = Some(CodeAgent::Opencode);
+            model
+                .code_assistant
+                .begin_turn("Return an error instead of saturating.");
+            model.inspector_open = true;
+            model.focus = glintdiff_tui::FocusPane::Diff;
+            let path = model.shown_path().unwrap_or("src/lib.rs").to_string();
+            if scene == "code-mode-request-away" {
+                model.inspector_tab = InspectorTab::Comments;
+                let _ = update(
+                    &mut model,
+                    Msg::CodeEvent(AssistantEvent::PermissionRequested(PermissionPrompt {
+                        id: 1,
+                        tool_call_id: "call-1".to_string(),
+                        kind: PermissionKind::Edit,
+                        title: format!("Edit {path}"),
+                        targets: vec![path],
+                        session_eligible: true,
+                    })),
+                );
+            } else {
+                model.inspector_tab = InspectorTab::Assistant;
+                let _ = update(
+                    &mut model,
+                    Msg::CodeEvent(AssistantEvent::ToolCallStarted {
+                        id: "e1".into(),
+                        name: "edit".into(),
+                        summary: format!("edit {path}"),
+                    }),
+                );
+                model.reading.compared(&path, true, Some("opencode"));
+                model.dirty_banner = true;
+            }
+            model.status_message = None;
+        }
         "symbols" | "symbols-filter" | "symbols-empty" => {
             // The outline of a whole file in Source view: the first file with enough symbols
             // to fill the list, or failing that the one with the most.
@@ -1088,7 +1137,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         text: new_text,
                         is_binary: false,
                         truncated: false,
-                    },
+                    }
+                    .into(),
                     symbols: Vec::new(),
                     comments,
                     preview: None,
@@ -1548,6 +1598,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             focused: Box::new(focused),
                             old_syntax,
                             new_syntax,
+                            behind: false,
                         },
                     );
                 }
@@ -1625,7 +1676,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         is_binary: false,
                         truncated: false,
                         size: sample.len() as u64,
-                    },
+                    }
+                    .into(),
                     symbols: Vec::new(),
                     comments: Vec::new(),
                     preview,
@@ -1658,7 +1710,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         is_binary: false,
                         truncated: false,
                         size: sample.len() as u64,
-                    },
+                    }
+                    .into(),
                     symbols: Vec::new(),
                     comments: Vec::new(),
                     preview,
@@ -1743,7 +1796,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     truncated: false,
                     old_size,
                     new_size,
-                },
+                }
+                .into(),
                 diff: FileDiff {
                     path: path.to_string(),
                     old_path: None,

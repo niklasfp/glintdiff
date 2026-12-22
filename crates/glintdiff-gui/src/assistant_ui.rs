@@ -87,7 +87,7 @@ pub fn render_assistant_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         );
     }
 
-    // The `[Ask | Code]` toggle in Repo View, the `Read-only` badge in Review View.
+    // The `[Ask | Code]` toggle, or the `Read-only` badge where Code Mode is not offered.
     if let Some(mode_row) = crate::code_mode_ui::render_mode_row(s, theme, kit) {
         stack = stack.child(mode_row);
     }

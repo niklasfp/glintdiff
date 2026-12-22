@@ -237,11 +237,13 @@ fn worker_msg(resp: WorkerResp) -> Msg {
             focused,
             old_syntax,
             new_syntax,
+            behind,
         } => Msg::WorkerFileLoaded {
             seq,
             focused,
             old_syntax,
             new_syntax,
+            behind,
         },
         WorkerResp::StatsCompleted { seq, stats, error } => {
             Msg::WorkerStatsCompleted { seq, stats, error }
@@ -260,11 +262,13 @@ fn worker_msg(resp: WorkerResp) -> Msg {
             source,
             syntax,
             gutter,
+            behind,
         } => Msg::WorkerSourceLoaded {
             seq,
             source,
             syntax,
             gutter,
+            behind,
         },
         WorkerResp::ExternalSynced { report } => Msg::WorkerExternalSynced { report },
         WorkerResp::ReviewPublished { message } => Msg::WorkerReviewPublished { message },
@@ -337,6 +341,17 @@ fn worker_msg(resp: WorkerResp) -> Msg {
             worktrees,
             error,
         },
+        WorkerResp::ShownCompared {
+            seq,
+            path,
+            changed,
+            agent,
+        } => Msg::WorkerShownCompared {
+            seq,
+            path,
+            changed,
+            agent,
+        },
         WorkerResp::Error { seq, task, message } => Msg::WorkerError { seq, task, message },
         WorkerResp::RefsLoaded { .. } | WorkerResp::AheadBehindLoaded { .. } => Msg::RequestReload,
     }
@@ -350,6 +365,7 @@ fn response_kind(resp: &WorkerResp) -> &'static str {
         WorkerResp::StatsCompleted { .. } => "stats_completed",
         WorkerResp::RepoFilesLoaded { .. } => "repo_files_loaded",
         WorkerResp::SourceLoaded { .. } => "source_loaded",
+        WorkerResp::ShownCompared { .. } => "shown_compared",
         WorkerResp::DefinitionResolved { .. } => "definition_resolved",
         WorkerResp::PeekSnippetLoaded { .. } => "peek_loaded",
         WorkerResp::CommitLogLoaded { .. } => "commit_log",
@@ -397,6 +413,7 @@ impl App {
                     rev,
                 } => Some(WorkerReq::LoadSource {
                     seq: self.model.file_seq,
+                    shown: self.model.version_to_keep(&path),
                     rev,
                     gutter: if self.model.view() == WorkspaceView::Repo {
                         self.model
@@ -435,6 +452,7 @@ impl App {
                 }
                 Effect::RequestLoadFile { stat, allow_large } => Some(WorkerReq::LoadFile {
                     seq: self.model.file_seq,
+                    shown: self.model.version_to_keep(&stat.path),
                     stat: Box::new(stat),
                     target: self.model.target.clone(),
                     diff_opts: self.model.diff_opts.clone(),

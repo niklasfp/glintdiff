@@ -34,7 +34,7 @@ resets only the settings of the section it is pressed on.
 - [Issue tracker patterns in Settings](#issue-tracker-patterns-in-settings)
 - [Environment variables](#environment-variables)
 
-The `[assistant]` section is described in [Review assistant](assistant.md#setting-it-up). Its `allow_code_mode` key (off by default; **Settings → Assistant → Allow Code Mode**) offers [Code Mode](assistant.md#code-mode) in Repo View.
+The `[assistant]` section is described in [Review assistant](assistant.md#setting-it-up). Its `allow_code_mode` key (off by default; **Settings → Assistant → Allow Code Mode**) offers [Code Mode](assistant.md#code-mode) in the checked-out worktree.
 
 ## macOS: settings saved by an earlier version
 

@@ -875,6 +875,7 @@ pub fn open_in_review(model: &mut AppModel, effects: &mut Vec<Effect>, file: Opt
     model.target = target;
     model.switching_review = true;
     model.reload_seq += 1;
+    model.reading.ask_to_reread();
     model.history.pending_commit_file = file.map(|path| (path, 1));
     effects.push(Effect::RequestReload);
     model.status_message = Some("Reviewing the commit.".to_string());

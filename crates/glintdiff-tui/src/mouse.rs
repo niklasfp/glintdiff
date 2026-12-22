@@ -101,6 +101,8 @@ pub enum Action {
     QueueRefresh,
     /// `ga`, from the `AI` tab's `[Ask | Code]` toggle.
     ToggleAssistantMode,
+    /// `gy`, from the footer's line about a request whose card is not on screen.
+    ShowPermissionRequest,
     /// Settings at the Assistant section, from the `AI` tab's note about Code Mode's agent.
     OpenAssistantSettings,
     /// `o` in the About dialog: the repository's page.
@@ -128,6 +130,7 @@ impl Action {
             Self::DiscardSwitch => Msg::DiscardReviewSwitch,
             Self::QueueRefresh => Msg::Queue(crate::queue_view::QueueMsg::Refresh),
             Self::ToggleAssistantMode => Msg::ToggleAssistantMode,
+            Self::ShowPermissionRequest => Msg::ShowPermissionRequest,
             Self::OpenAssistantSettings => Msg::OpenAssistantSettings,
             Self::OpenAboutRepository => Msg::OpenAboutRepository,
             Self::Permission(decision) => Msg::AnswerPermission(decision),

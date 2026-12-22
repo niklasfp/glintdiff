@@ -8,15 +8,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use glintdiff_core::ReviewWorkspace;
 use glintdiff_core::diff::DiffOptions;
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::pull_request::PullRequestKey;
 use glintdiff_core::search::{SearchEvent, SearchQuery, SearchRequest};
-use glintdiff_core::store::DiffSide;
+use glintdiff_core::shown_file::ShownFile;
+use glintdiff_core::store::{DerivedStatus, DiffSide, ReviewStatus};
 use glintdiff_core::worker::{
     WorkerFrontend, WorkerHandle, WorkerRecvError, WorkerReq, WorkerResp, WorkerTask,
 };
+use glintdiff_core::{FocusedFileView, ReviewWorkspace};
 
 /// A job that takes long enough to still be running when the test looks.
 const SLOW_JOB: u32 = u32::MAX;
@@ -146,6 +147,7 @@ fn every_request_is_answered_once_and_in_order_with_the_frontends_syntax() {
         target: target.clone(),
         diff_opts: DiffOptions::default(),
         allow_large: false,
+        shown: None,
     });
     worker.send(WorkerReq::Job(21));
     worker.send(WorkerReq::LoadFile {
@@ -154,6 +156,7 @@ fn every_request_is_answered_once_and_in_order_with_the_frontends_syntax() {
         target: target.clone(),
         diff_opts: DiffOptions::default(),
         allow_large: false,
+        shown: None,
     });
     worker.send(WorkerReq::LoadSource {
         seq: 3,
@@ -163,6 +166,7 @@ fn every_request_is_answered_once_and_in_order_with_the_frontends_syntax() {
         rev: None,
         gutter: None,
         diff_opts: DiffOptions::default(),
+        shown: None,
     });
     worker.send(WorkerReq::ListRepoFiles {
         seq: 4,
@@ -174,6 +178,7 @@ fn every_request_is_answered_once_and_in_order_with_the_frontends_syntax() {
         focused,
         old_syntax,
         new_syntax,
+        behind: false,
     } = next(&worker)
     else {
         panic!("the diff of lib.rs");
@@ -189,6 +194,7 @@ fn every_request_is_answered_once_and_in_order_with_the_frontends_syntax() {
         focused,
         old_syntax,
         new_syntax,
+        behind: false,
     } = next(&worker)
     else {
         panic!("the diff of blob.bin");
@@ -203,6 +209,7 @@ fn every_request_is_answered_once_and_in_order_with_the_frontends_syntax() {
         source,
         syntax,
         gutter: _,
+        behind: false,
     } = next(&worker)
     else {
         panic!("the source of lib.rs");
@@ -230,6 +237,203 @@ fn every_request_is_answered_once_and_in_order_with_the_frontends_syntax() {
         Some(WorkerRecvError::Timeout)
     );
     assert!(worker.try_recv().is_none());
+}
+
+/// The change list, then the diff of `lib.rs`, held to `shown`.
+fn load_lib(
+    worker: &Worker,
+    target: &DiffTarget,
+    shown: Option<ShownFile>,
+) -> (FocusedFileView, bool) {
+    worker.send(WorkerReq::Reload {
+        seq: 1,
+        cli_base: None,
+        target: target.clone(),
+    });
+    let Resp::Reloaded { entries, .. } = next(worker) else {
+        panic!("the change list");
+    };
+    let stat = entries
+        .iter()
+        .find(|e| e.stat.path == "lib.rs")
+        .map(|e| e.stat.clone())
+        .or_else(|| match &shown {
+            Some(ShownFile::Diff { stat, .. }) => Some((**stat).clone()),
+            _ => None,
+        })
+        .expect("lib.rs is changed or shown");
+    worker.send(WorkerReq::LoadFile {
+        seq: 2,
+        stat: Box::new(stat),
+        target: target.clone(),
+        diff_opts: DiffOptions::default(),
+        allow_large: false,
+        shown,
+    });
+    match next(worker) {
+        Resp::FileLoaded {
+            focused, behind, ..
+        } => (*focused, behind),
+        other => panic!("the diff of lib.rs: {other:?}"),
+    }
+}
+
+fn changed(worker: &Worker, target: &DiffTarget, shown: &ShownFile) -> bool {
+    worker.send(WorkerReq::CompareShown {
+        seq: 9,
+        target: target.clone(),
+        shown: shown.clone(),
+        agent: Some("opencode"),
+    });
+    match next(worker) {
+        Resp::ShownCompared {
+            seq: 9,
+            path,
+            changed,
+            agent: Some("opencode"),
+        } => {
+            assert_eq!(path, "lib.rs");
+            changed
+        }
+        other => panic!("the comparison: {other:?}"),
+    }
+}
+
+#[test]
+fn a_file_on_screen_stays_as_it_was_read_until_it_is_reread() {
+    let dir = repo();
+    let worker = spawn(dir.path());
+    let target = DiffTarget::BranchAndWorkingTree;
+    let (read, behind) = load_lib(&worker, &target, None);
+    assert!(!behind);
+    let shown = ShownFile::of_diff(&read).unwrap();
+    assert!(!changed(&worker, &target, &shown));
+    // Not changed: loaded as ever.
+    assert!(!load_lib(&worker, &target, Some(shown.clone())).1);
+
+    // Another program changes the file, and the reviewer marks and comments on what they read.
+    std::fs::write(dir.path().join("lib.rs"), "pub fn three() {}\n").unwrap();
+    assert!(changed(&worker, &target, &shown));
+    let ws = ReviewWorkspace::open(dir.path(), None, target.clone()).unwrap();
+    ws.mark_file_status(
+        &read.stat,
+        Some(&read.diff),
+        read.blobs.new_bytes.as_deref(),
+        ReviewStatus::Reviewed,
+    )
+    .unwrap();
+    let (kept, behind) = load_lib(&worker, &target, Some(shown.clone()));
+    assert!(behind);
+    assert_eq!(kept.blobs.new_text, read.blobs.new_text);
+    assert_eq!(kept.stat.net_diff_hash, read.stat.net_diff_hash);
+    // The mark belongs to the version that was read, and shows on it.
+    assert_eq!(kept.file_status, DerivedStatus::Reviewed);
+    assert!(
+        kept.hunk_statuses
+            .iter()
+            .all(|s| *s == DerivedStatus::Reviewed)
+    );
+
+    // Reread, the change shows, and the mark is of an older version.
+    let (now, behind) = load_lib(&worker, &target, None);
+    assert!(!behind);
+    assert_eq!(now.blobs.new_text, "pub fn three() {}\n");
+    assert_eq!(now.file_status, DerivedStatus::Stale);
+
+    // Also when the change is gone from the list, or the file from the disk.
+    git(dir.path(), &["checkout", "main", "--", "lib.rs"]);
+    let (kept, behind) = load_lib(&worker, &target, Some(shown.clone()));
+    assert!(behind);
+    assert_eq!(kept.blobs.new_text, read.blobs.new_text);
+    std::fs::remove_file(dir.path().join("lib.rs")).unwrap();
+    assert!(changed(&worker, &target, &shown));
+    let (kept, behind) = load_lib(&worker, &target, Some(shown.clone()));
+    assert!(behind);
+    assert_eq!(kept.blobs.new_text, read.blobs.new_text);
+
+    // A review of commits alone does not show the file on disk.
+    assert!(!changed(&worker, &DiffTarget::CommittedOnly, &shown));
+}
+
+#[test]
+fn the_version_on_screen_goes_along_between_the_diff_and_the_source() {
+    let dir = repo();
+    let worker = spawn(dir.path());
+    let target = DiffTarget::BranchAndWorkingTree;
+    let (read, _) = load_lib(&worker, &target, None);
+    std::fs::write(dir.path().join("lib.rs"), "pub fn three() {}\n").unwrap();
+
+    let source = |shown: Option<ShownFile>| {
+        worker.send(WorkerReq::LoadSource {
+            seq: 3,
+            path: "lib.rs".to_string(),
+            target: target.clone(),
+            allow_large: false,
+            rev: None,
+            gutter: Some(Box::new(read.stat.clone())),
+            diff_opts: DiffOptions::default(),
+            shown,
+        });
+        match next(&worker) {
+            Resp::SourceLoaded {
+                source,
+                gutter,
+                behind,
+                ..
+            } => (
+                *source,
+                gutter.expect("a changed file has a gutter"),
+                behind,
+            ),
+            other => panic!("the source: {other:?}"),
+        }
+    };
+    let (kept, gutter, behind) = source(ShownFile::of_diff(&read));
+    assert!(behind);
+    assert_eq!(kept.blob.text, read.blobs.new_text);
+    let (now, other_gutter, behind) = source(None);
+    assert!(!behind);
+    assert_eq!(now.blob.text, "pub fn three() {}\n");
+    // The gutter marks the lines of the text it is beside.
+    assert_ne!(gutter, other_gutter);
+
+    // And back: the diff is of the text in the Source view, with stats of its own.
+    let shown = ShownFile::of_source(&kept).unwrap();
+    assert!(changed(&worker, &target, &shown));
+    let (back, behind) = load_lib(&worker, &target, Some(shown));
+    assert!(behind);
+    assert_eq!(back.blobs.new_text, read.blobs.new_text);
+    assert_eq!(back.stat.net_diff_hash, read.stat.net_diff_hash);
+    assert_eq!(
+        (back.stat.additions, back.stat.deletions),
+        (read.stat.additions, read.stat.deletions)
+    );
+}
+
+#[test]
+fn since_the_last_review_a_mark_moves_the_old_side_and_the_file_stays() {
+    let dir = repo();
+    let worker = spawn(dir.path());
+    let target = DiffTarget::SinceLastReview;
+    let (read, _) = load_lib(&worker, &target, None);
+    let shown = ShownFile::of_diff(&read).unwrap();
+    std::fs::write(dir.path().join("lib.rs"), "pub fn three() {}\n").unwrap();
+    let ws = ReviewWorkspace::open(dir.path(), None, target.clone()).unwrap();
+    ws.mark_file_status(
+        &read.stat,
+        Some(&read.diff),
+        read.blobs.new_bytes.as_deref(),
+        ReviewStatus::Reviewed,
+    )
+    .unwrap();
+    // Reviewed as it was read: nothing is left to review in that version.
+    let (kept, behind) = load_lib(&worker, &target, Some(shown));
+    assert!(behind);
+    assert_eq!(kept.blobs.new_text, read.blobs.new_text);
+    assert!(kept.diff.hunks.is_empty());
+    // What came after it is there on a reread.
+    let (now, _) = load_lib(&worker, &target, None);
+    assert_eq!(now.diff.hunks.len(), 1);
 }
 
 #[test]
@@ -276,6 +480,7 @@ fn a_reload_that_does_not_resolve_says_so_and_the_review_stays_usable() {
         rev: None,
         gutter: None,
         diff_opts: DiffOptions::default(),
+        shown: None,
     });
     assert!(matches!(next(&worker), Resp::SourceLoaded { seq: 6, .. }));
 

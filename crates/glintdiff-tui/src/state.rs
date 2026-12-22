@@ -51,6 +51,7 @@ use glintdiff_core::review_threads::{
     ThreadPlace,
 };
 use glintdiff_core::search::{InFileFind, SearchMatch, SearchQuery, SearchRequest, SearchView};
+use glintdiff_core::shown_file::{Reading, ShownFile};
 use glintdiff_core::stats_fill::{
     FIRST_STATS_BATCH, StatsProgress, all_counts_known, keep_known_stats, later_batch_size,
 };
@@ -585,6 +586,11 @@ pub enum Effect {
         /// The commit whose version to read, for a blame peeled back to a parent.
         rev: Option<String>,
     },
+    /// Compare the file in the pane with the version it shows. `agent` is who a change is laid
+    /// on.
+    CompareShown {
+        agent: Option<&'static str>,
+    },
     /// Ask for the blame of the lines around the cursor of the file in the pane. The review's
     /// context and target travel with the request: the worker's copy is the one of the review
     /// the runtime opened, not the one the reloads and view switches leave on the screen.
@@ -967,13 +973,14 @@ pub struct AppModel {
     pub assistant: AssistantChat,
     /// Lines the assistant transcript is scrolled up from its end (0 follows new output).
     pub assistant_scroll: usize,
-    /// Ask or Code in Repo View's `AI` tab. Code only in Repo View, while `[assistant]
-    /// allow_code_mode` is on, and only after the checks of Code Mode found nothing to refuse.
+    /// Ask or Code in the `AI` tab. Code only on the checked-out working tree, while
+    /// `[assistant] allow_code_mode` is on, and only after the checks of Code Mode found nothing
+    /// to refuse.
     pub assistant_mode: AssistantMode,
     /// The Code Mode conversation, apart from the read-only assistant's.
     pub code_assistant: AssistantChat,
     /// What Code Mode needs from the disk (the worktree's directory, the trust), read on a
-    /// thread of its own while Repo View shows (`code_mode_view::keep_disk`).
+    /// thread of its own while it can run here (`code_mode_view::keep_disk`).
     pub code_disk: glintdiff_core::assistant::code_mode::CodeModeDisk,
     /// The worktrees trusted for Code Mode as Settings lists them, and the thread that reads
     /// and changes them.
@@ -1006,7 +1013,21 @@ pub struct AppModel {
     /// The terminal's `$TERM`, read when the app starts. `None` in a test or a headless
     /// render, whose diagnostics then say so.
     pub terminal_term: Option<String>,
+    /// Files changed since they were listed or read. It stands until the reviewer rereads:
+    /// a reload for a mark or a comment lists the changes again, but the text in the pane may
+    /// still be the one from before ([`Self::reading`]).
     pub dirty_banner: bool,
+    /// Which version of the file in the pane is shown, and who changed the file since.
+    pub reading: Reading,
+    /// Whether the Source view was the last to be loaded, and for which target: the version the
+    /// pane holds stays with it from one view to the other ([`Self::shown_version`]).
+    shown_as: Option<(MainViewMode, DiffTarget)>,
+    /// The agent did something while the file for the pane was on its way: the two are compared
+    /// once it is there.
+    pub(crate) look_after_load: Option<&'static str>,
+    /// The agent of the Code Mode turn that runs or ran last. Settings can name another one
+    /// while it runs.
+    pub code_agent: Option<glintdiff_core::assistant::code_mode::CodeAgent>,
     /// The notice about a crash of an earlier run, while it stands (`crash_view`).
     pub crash: Option<glintdiff_core::crash::CrashNotice>,
     pub status_message: Option<String>,
@@ -1782,6 +1803,10 @@ impl AppModel {
             about: crate::about_view::AboutState::default(),
             terminal_term: None,
             dirty_banner: false,
+            reading: Reading::default(),
+            shown_as: None,
+            look_after_load: None,
+            code_agent: None,
             crash: None,
             status_message: initial_status,
             config_paths: paths.clone(),
@@ -2813,10 +2838,52 @@ impl AppModel {
     /// The request for the diff of the row `stat`. This and [`Self::load_source_effect`] are
     /// the only places that say whether a file is read past the load limit: only one the
     /// reviewer asked for whole, whatever the load is for.
-    pub fn load_file_effect(&self, stat: FileChangeStat) -> Effect {
+    pub fn load_file_effect(&self, mut stat: FileChangeStat) -> Effect {
+        // While the list is behind the files, the row of a file that is opened now may be of an
+        // older version: its stats are computed with the content it shows, so a mark is stored
+        // for what was read.
+        if self.dirty_banner && !stat.is_submodule() && self.shown_path() != Some(&stat.path) {
+            stat.stats_pending = true;
+        }
         Effect::RequestLoadFile {
             allow_large: self.whole_files.allows(&stat.path),
             stat,
+        }
+    }
+
+    /// The version of the file the pane holds, as it was loaded last: `None` for another
+    /// commit's version, and while another ref or set of changes is shown than it was read for.
+    pub fn shown_version(&self) -> Option<ShownFile> {
+        let (view, target) = self.shown_as.as_ref()?;
+        if self.source_rev.is_some() || *target != self.repo_target() {
+            return None;
+        }
+        match view {
+            MainViewMode::Diff => self.focused.as_ref().and_then(ShownFile::of_diff),
+            MainViewMode::Source => self.source_view.as_ref().and_then(ShownFile::of_source),
+        }
+    }
+
+    /// The version to send with a load of the file at `path`, so that the text in the pane does
+    /// not change under the reader.
+    pub fn version_to_keep(&self, path: &str) -> Option<ShownFile> {
+        let other_commit = matches!(&self.source_rev_pending, Some((_, Some(_))));
+        self.reading
+            .hold(path, self.shown_version().filter(|_| !other_commit))
+    }
+
+    /// What the banner says when the agent changed the file in the pane.
+    pub fn changed_file_notice(&self) -> Option<String> {
+        self.reading.notice(self.shown_path()?)
+    }
+
+    /// Takes note of what a load of the file at `path` said about its version.
+    fn file_version_loaded(&mut self, path: &str, behind: bool, effects: &mut Vec<Effect>) {
+        let agent = crate::code_mode_view::agent_at_work(self);
+        self.reading.loaded(self.file_seq, path, behind, agent);
+        self.dirty_banner |= behind;
+        if let Some(agent) = self.look_after_load.take() {
+            crate::code_mode_view::look_at_shown_file(self, Some(agent), effects);
         }
     }
 
@@ -2867,7 +2934,10 @@ impl AppModel {
             self.entries
                 .iter()
                 .find(|entry| entry.stat.path == path)
-                .and_then(|entry| ws.load_source_gutter(&entry.stat, &self.diff_opts).ok())
+                .and_then(|entry| {
+                    ws.load_source_gutter(&entry.stat, &self.diff_opts, None)
+                        .ok()
+                })
         };
         self.apply_loaded_source(sv, syntax);
         self.source_gutter = gutter;
@@ -2938,6 +3008,7 @@ impl AppModel {
         };
         let is_binary = source.blob.is_binary;
         self.source_view = Some(source);
+        self.shown_as = Some((MainViewMode::Source, self.repo_target()));
         crate::history_view::rebuild_file_info(self);
         if is_binary {
             self.diff_rows.extend(crate::preview::notice_rows(self));
@@ -2972,6 +3043,7 @@ impl AppModel {
         let preview_kept = self.preview.active && self.shows_diff_of(&focused.stat.path);
         self.focused_path = Some(focused.stat.path.clone());
         self.focused = Some(focused);
+        self.shown_as = Some((MainViewMode::Diff, self.target.clone()));
         self.source_gutter = None;
         self.old_syntax = old_syntax;
         self.new_syntax = new_syntax;
@@ -3778,10 +3850,11 @@ impl AppModel {
         }
     }
 
-    /// Whether the `[Ask | Code]` toggle is offered: in Repo View while `[assistant]
-    /// allow_code_mode` is on.
+    /// Whether the `[Ask | Code]` toggle is offered: while `[assistant] allow_code_mode` is on,
+    /// in Repo View and where Review View shows the checked-out worktree.
     pub fn code_mode_offered(&self) -> bool {
-        self.config.assistant.allow_code_mode && self.view() == WorkspaceView::Repo
+        self.config.assistant.allow_code_mode
+            && (self.view() == WorkspaceView::Repo || self.target.is_checked_out())
     }
 
     /// Whether the files-modified chip is a row of the `AI` tab, before the drafts.
@@ -4555,6 +4628,8 @@ pub enum Msg {
     ToggleSearchRegex,
     /// Switch the `AI` tab between Ask and Code Mode (`ga`, or the toggle).
     ToggleAssistantMode,
+    /// Go to the request of the Code Mode agent that waits (`gy`, or the footer's line).
+    ShowPermissionRequest,
     /// What the runtime found about starting Code Mode here: `None` when nothing refuses it.
     CodeModeChecked(Option<CodeModeRefusal>),
     /// The disk was read for Code Mode (and the trust recorded, when asked).
@@ -4619,6 +4694,15 @@ pub enum Msg {
         focused: Box<FocusedFileView>,
         old_syntax: Vec<Vec<SyntaxSpan>>,
         new_syntax: Vec<Vec<SyntaxSpan>>,
+        /// The view is of the version that was on screen; the file has another one.
+        behind: bool,
+    },
+    /// The answer to [`Effect::CompareShown`].
+    WorkerShownCompared {
+        seq: u64,
+        path: String,
+        changed: bool,
+        agent: Option<&'static str>,
     },
     WorkerRepoFilesLoaded {
         seq: u64,
@@ -4630,6 +4714,7 @@ pub enum Msg {
         source: Box<SourceFileView>,
         syntax: Vec<Vec<SyntaxSpan>>,
         gutter: Option<Box<SourceDiffGutter>>,
+        behind: bool,
     },
     WorkerExternalSynced {
         report: Box<SyncReport>,
@@ -4750,13 +4835,13 @@ pub fn update(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.status_message = Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
         }
     }
-    // Code Mode exists only in Repo View, on the checked-out working tree, while it is
-    // allowed: whatever took the workspace elsewhere leaves it, and so does a switch to another
-    // review (another worktree, a pull request, a comparison). Its agent is stopped first, so
-    // before the session is replaced.
+    // Code Mode exists only on the checked-out working tree, while it is allowed: whatever took
+    // the workspace elsewhere leaves it, and so does a switch to another review (another
+    // worktree, a pull request, a comparison). Its agent is stopped first, so before the
+    // session is replaced. Another view, or other changes of the same review, are the same
+    // worktree: the agent goes on.
     if model.code_mode()
-        && (model.view() != WorkspaceView::Repo
-            || model.is_read_only_browse()
+        && (model.is_read_only_browse()
             || !model.target.is_checked_out()
             || !model.config.assistant.allow_code_mode
             || effects
@@ -4884,6 +4969,21 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
     match msg {
         Msg::WatcherDirty => {
             model.dirty_banner = true;
+            let agent = crate::code_mode_view::agent_at_work(model);
+            crate::code_mode_view::look_at_shown_file(model, agent, &mut effects);
+            return effects;
+        }
+        Msg::WorkerShownCompared {
+            seq,
+            path,
+            changed,
+            agent,
+        } => {
+            // The file on its way since then says itself which version it is.
+            if seq == model.file_seq && !model.loading_file && model.shown_path() == Some(&path) {
+                model.reading.compared(&path, changed, agent);
+                model.dirty_banner |= changed;
+            }
             return effects;
         }
         Msg::TerminalFocus(focused) => {
@@ -5062,7 +5162,12 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.all_comments = all_comments;
             model.set_external(*external);
             model.keep_comment_cursor(comment_cursor);
-            model.dirty_banner = false;
+            // The text in the pane is read again only when the reviewer asked for it, or for
+            // other changes; until then the banner stands.
+            let rereads = model.reading.list_arrived(model.file_seq + 1);
+            if rereads {
+                model.dirty_banner = false;
+            }
             model.rebuild_nav_rows();
             // The first list of a start that did not wait for it: the cursor goes where a
             // start that waited puts it, on the first file.
@@ -5108,6 +5213,18 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 model.file_seq += 1;
                 model.loading_file = true;
                 effects.push(model.load_file_effect(entry.stat.clone()));
+            // The file is no change any more, but its text is still being read.
+            } else if !rereads
+                && model.dirty_banner
+                && model.main_view_mode == MainViewMode::Diff
+                && let Some(focused) = &model.focused
+                && model.focused_path.as_deref() == Some(focused.stat.path.as_str())
+                && model.shown_version().is_some()
+            {
+                let stat = focused.stat.clone();
+                model.file_seq += 1;
+                model.loading_file = true;
+                effects.push(model.load_file_effect(stat));
             } else if let Some(entry) = model.selected_entry().cloned() {
                 model.file_seq += 1;
                 model.loading_file = true;
@@ -5208,6 +5325,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             focused,
             old_syntax,
             new_syntax,
+            behind,
         } => {
             if seq < model.file_seq {
                 return effects;
@@ -5218,6 +5336,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             // for, so it names this file also when the pane shows another one.
             let read_again = model.shows_diff_of(&loaded_path);
             model.apply_loaded_file(*focused, old_syntax, new_syntax, read_again);
+            model.file_version_loaded(&loaded_path, behind, &mut effects);
 
             if let Some((target_path, target_line, target_side, scroll_override)) =
                 model.pending_jump.clone()
@@ -5475,6 +5594,12 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 }
                 model.repo_files_pending_target = None;
             }
+            // The pane goes on with the text it shows, and the banner with what it said of it.
+            if matches!(task, WorkerTask::Reload | WorkerTask::Open) {
+                model.reading.reread_failed();
+                let behind = |path| model.reading.is_behind(path);
+                model.dirty_banner |= model.shown_path().is_some_and(behind);
+            }
             // Each indicator ends with its own task's failure, or with the worker's.
             if matches!(task, WorkerTask::Publish | WorkerTask::Open) {
                 model.publishing_review = None;
@@ -5545,6 +5670,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             source,
             syntax,
             gutter,
+            behind,
         } => {
             if seq >= model.file_seq {
                 let loaded_path = source.path.clone();
@@ -5554,6 +5680,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     model.source_rev = rev;
                 }
                 model.apply_loaded_source(*source, syntax);
+                model.file_version_loaded(&loaded_path, behind, &mut effects);
                 model.source_gutter = gutter.map(|gutter| *gutter);
                 model.rebuild_overview_rail();
                 // A comment on a hunk and a thread are shown in the diff only: their jumps
@@ -5591,10 +5718,20 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             return effects;
         }
         Msg::CodeEvent(event) => {
-            if let AssistantEvent::PermissionRequested(prompt) = &event {
-                model.status_message = Some(crate::code_mode_view::waiting_status(model, prompt));
+            if let AssistantEvent::PermissionRequested(prompt) = &event
+                && let Some(status) = crate::code_mode_view::waiting_status(model, prompt)
+            {
+                model.status_message = Some(status);
             }
             model.code_assistant.apply(&event);
+            // What the agent did may have changed the file in the pane.
+            if matches!(
+                event,
+                AssistantEvent::ToolCallFinished { .. } | AssistantEvent::FilesModified(_)
+            ) {
+                let agent = crate::code_mode_view::agent_name(model);
+                crate::code_mode_view::look_at_shown_file(model, Some(agent), &mut effects);
+            }
             return effects;
         }
         Msg::CodeFinished(result) => {
@@ -5610,6 +5747,8 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 Err(AssistantError::Cancelled) => "Code Mode stopped.".to_string(),
                 Err(e) => format!("Code Mode: {e}"),
             });
+            let agent = crate::code_mode_view::agent_name(model);
+            crate::code_mode_view::look_at_shown_file(model, Some(agent), &mut effects);
             if result.is_ok_and(|summary| summary.comments_changed) {
                 model.reload_seq += 1;
                 effects.push(Effect::RequestReload);
@@ -5876,6 +6015,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
         }
         Msg::ToggleAssistantMode => crate::code_mode_view::toggle(model, &mut effects),
+        Msg::ShowPermissionRequest => crate::code_mode_view::show_request(model),
         Msg::AnswerPermission(decision) => {
             crate::code_mode_view::answer(model, decision, &mut effects);
         }
@@ -6959,6 +7099,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         }
         Msg::RequestReload => {
             model.reload_seq += 1;
+            model.reading.ask_to_reread();
             model.dirty_banner = false;
             model.status_message = Some("Reloading repository...".to_string());
             effects.push(Effect::RequestReload);
@@ -7564,6 +7705,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     } else {
                         model.target = target;
                         model.reload_seq += 1;
+                        model.reading.ask_to_reread();
                         effects.push(Effect::RequestReload);
                     }
                 }
@@ -8583,6 +8725,12 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     model.code_assistant.begin_turn(&question);
                     model.assistant_scroll = 0;
                     model.status_message = Some("Asking the Code Mode agent...".to_string());
+                    model.code_agent = glintdiff_core::assistant::code_mode::code_mode_agent(
+                        &model.config.assistant,
+                    )
+                    .ok();
+                    // What changed before the agent started is not its doing.
+                    crate::code_mode_view::look_at_shown_file(model, None, &mut effects);
                     effects.push(Effect::CodeSend {
                         message: Box::new(message),
                     });

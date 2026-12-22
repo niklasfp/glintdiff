@@ -14,7 +14,6 @@ use crate::git::DiffTarget;
 use crate::pull_request::PullRequestKey;
 use crate::refs::BrowseRef;
 use crate::store::ReviewStore;
-use crate::workspace_view::WorkspaceView;
 
 use super::code_mode::{
     AssistantMode, CodeModeFacts, CodeTurn, PermissionBroker, PermissionDecision, SessionAllowlist,
@@ -47,8 +46,6 @@ pub struct TurnLaunch {
 /// read and the worktree's directory looked at there ([`code_mode_refusal`]).
 #[derive(Clone, Debug)]
 pub struct CodeLaunch {
-    /// The view the workspace shows: Code Mode runs only in Repo View.
-    pub view: WorkspaceView,
     /// The branch, tag or commit Repo View browses instead of the working tree, if any.
     pub browse: Option<BrowseRef>,
     /// [`crate::config_paths::ConfigPaths::code_mode_trust_file`]; `None` trusts nothing.
@@ -160,7 +157,7 @@ pub struct AssistantRunner {
     mode: AssistantMode,
     /// Code Mode: hands the reviewer's answers to the agent's waiting permission requests.
     broker: PermissionBroker,
-    /// Code Mode: the reviewer's "Allow edits in repo (session)", in memory only.
+    /// Code Mode: the reviewer's "Allow edits until you leave this worktree", in memory only.
     allowlist: SessionAllowlist,
 }
 
@@ -244,7 +241,7 @@ impl AssistantRunner {
     pub fn start(&mut self, launch: TurnLaunch) -> Result<(), AssistantError> {
         if self.mode == AssistantMode::Code {
             return Err(AssistantError::Config(
-                "A Code Mode question needs the view and worktree it is asked in.".to_string(),
+                "A Code Mode question needs the worktree it is asked in.".to_string(),
             ));
         }
         self.start_turn(launch, None)
@@ -384,7 +381,7 @@ impl AssistantRunner {
         self.broker.waiting()
     }
 
-    /// Code Mode: forgets "Allow edits in repo (session)".
+    /// Code Mode: forgets "Allow edits until you leave this worktree".
     pub fn clear_session_allowance(&self) {
         self.allowlist.clear();
     }
@@ -429,7 +426,6 @@ fn run_code_mode_turn(
     let workdir = ws.git.workdir().to_path_buf();
     let facts = CodeModeFacts {
         allow_code_mode: launch.config.allow_code_mode,
-        view: code.view,
         target: &ws.target,
         browse: code.browse.as_ref(),
         workdir: Some(&workdir),
@@ -547,8 +543,7 @@ impl AssistantRunners {
             AssistantMode::Code => {
                 let Some(code) = code else {
                     return Err(AssistantError::Config(
-                        "A Code Mode question needs the view and worktree it is asked in."
-                            .to_string(),
+                        "A Code Mode question needs the worktree it is asked in.".to_string(),
                     ));
                 };
                 if let Some(refusal) = launch_refusal(&launch, &code) {
@@ -587,9 +582,10 @@ impl AssistantRunners {
         self.code.cancel();
     }
 
-    /// Code Mode is left (another view, another worktree, the toggle, quitting): every waiting
-    /// request is answered `Cancelled`, a running Code Mode turn is stopped with the agent and
-    /// what it started, and the session's allowance for edits is forgotten.
+    /// Code Mode is left (another worktree or review, a browsed ref, Home, the toggle, Settings
+    /// that turn it off, quitting): every waiting request is answered `Cancelled`, a running Code
+    /// Mode turn is stopped with the agent and what it started, and the session's allowance for
+    /// edits is forgotten.
     pub fn leave_code_mode(&self) {
         self.code.cancel();
         self.code.clear_session_allowance();
@@ -605,7 +601,6 @@ pub fn launch_refusal(
 ) -> Option<super::code_mode::CodeModeRefusal> {
     code_mode_refusal(&CodeModeFacts {
         allow_code_mode: launch.config.allow_code_mode,
-        view: code.view,
         target: &launch.target,
         browse: code.browse.as_ref(),
         workdir: Some(&launch.repo_path),
@@ -618,6 +613,30 @@ pub fn launch_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_and_quitting_cancel_the_code_turn_and_its_waiting_request() {
+        for quit in [false, true] {
+            let mut runners = AssistantRunners {
+                ask: AssistantRunner::new(Vec::new()),
+                code: AssistantRunner::new_code(Vec::new()),
+            };
+            let held = runners.code.hold_busy_for_tests();
+            let broker = runners.code.broker.clone();
+            let (_, mut answer) = broker.register().unwrap();
+            assert!(!held.is_cancelled());
+
+            if quit {
+                drop(runners);
+                assert!(broker.register().is_none(), "nobody is left to answer");
+            } else {
+                runners.cancel();
+            }
+            assert!(held.is_cancelled(), "quit: {quit}");
+            assert_eq!(answer.try_recv(), Ok(PermissionDecision::Cancelled));
+            assert_eq!(broker.waiting(), 0);
+        }
+    }
 
     #[test]
     fn mcp_server_command_uses_the_shared_binary_flags() {
@@ -752,9 +771,8 @@ mod tests {
         assert_eq!(runner.history(), prior.as_slice());
     }
 
-    fn code_launch(view: WorkspaceView, trust_file: Option<PathBuf>) -> CodeLaunch {
+    fn code_launch(trust_file: Option<PathBuf>) -> CodeLaunch {
         CodeLaunch {
-            view,
             browse: None,
             trust_file,
         }
@@ -815,7 +833,7 @@ mod tests {
             assert!(!runners.is_busy(AssistantMode::Code));
             error.to_string()
         };
-        let repo = Some(code_launch(WorkspaceView::Repo, None));
+        let repo = Some(code_launch(None));
         assert!(
             refused(
                 &mut runners,
@@ -823,16 +841,7 @@ mod tests {
                 config.clone(),
                 None
             )
-            .contains("view and worktree")
-        );
-        assert_eq!(
-            refused(
-                &mut runners,
-                DiffTarget::BranchAndWorkingTree,
-                config.clone(),
-                Some(code_launch(WorkspaceView::Review, None)),
-            ),
-            super::super::code_mode::CodeModeRefusal::ReviewView.sentence()
+            .contains("needs the worktree")
         );
         let range = DiffTarget::Range {
             base: "main".into(),
@@ -854,7 +863,7 @@ mod tests {
             )
             .contains(&*super::super::code_mode::CodeModeRefusal::NotAllowed.sentence())
         );
-        let mut browsing = code_launch(WorkspaceView::Repo, None);
+        let mut browsing = code_launch(None);
         browsing.browse = Some(BrowseRef::new("1f2e3d4c", "v1.0"));
         assert!(
             refused(
@@ -912,7 +921,7 @@ mod tests {
                     DiffTarget::BranchAndWorkingTree,
                     opencode_config("opencode acp"),
                 ),
-                Some(code_launch(WorkspaceView::Repo, None)),
+                Some(code_launch(None)),
             )
             .unwrap_err();
         assert!(
@@ -988,7 +997,7 @@ done
                 .start(
                     AssistantMode::Code,
                     launch(&repo, DiffTarget::BranchAndWorkingTree, config.clone()),
-                    Some(code_launch(WorkspaceView::Repo, trust)),
+                    Some(code_launch(trust)),
                 )
                 .unwrap();
             let error = finished(&mut runners, AssistantMode::Code).unwrap_err();
@@ -1014,7 +1023,7 @@ done
             .start(
                 AssistantMode::Code,
                 launch(&repo, DiffTarget::BranchAndWorkingTree, config.clone()),
-                Some(code_launch(WorkspaceView::Repo, Some(trust_file))),
+                Some(code_launch(Some(trust_file))),
             )
             .unwrap();
         let mut events = Vec::new();

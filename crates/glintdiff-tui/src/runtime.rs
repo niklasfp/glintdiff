@@ -778,11 +778,24 @@ fn event_loop(
                     focused,
                     old_syntax,
                     new_syntax,
+                    behind,
                 } => Msg::WorkerFileLoaded {
                     seq,
                     focused,
                     old_syntax,
                     new_syntax,
+                    behind,
+                },
+                WorkerResp::ShownCompared {
+                    seq,
+                    path,
+                    changed,
+                    agent,
+                } => Msg::WorkerShownCompared {
+                    seq,
+                    path,
+                    changed,
+                    agent,
                 },
                 WorkerResp::StatsCompleted { seq, stats, error } => {
                     Msg::WorkerStatsCompleted { seq, stats, error }
@@ -801,11 +814,13 @@ fn event_loop(
                     source,
                     syntax,
                     gutter,
+                    behind,
                 } => Msg::WorkerSourceLoaded {
                     seq,
                     source,
                     syntax,
                     gutter,
+                    behind,
                 },
                 WorkerResp::ExternalSynced { report } => Msg::WorkerExternalSynced { report },
                 WorkerResp::ReviewPublished { message } => Msg::WorkerReviewPublished { message },
@@ -976,8 +991,7 @@ fn event_loop(
             }
         }
 
-        // 1c'. What Code Mode needs from the disk, read on a thread of its own while Repo View
-        // shows.
+        // 1c'. What Code Mode needs from the disk, read on a thread of its own while it can run.
         crate::code_mode_view::keep_disk(model);
         if let Some(answer) = model.code_disk.poll() {
             let effects = update(model, Msg::CodeModeDiskAnswered(answer));
@@ -1046,7 +1060,13 @@ fn event_loop(
                 // its head can move.
                 w.clear();
             } else {
-                let _ = update(model, Msg::WatcherDirty);
+                let effects = update(model, Msg::WatcherDirty);
+                match execute_effects(
+                    effects, model, workspace, worker, watcher, assistant, queue_runs, terminal,
+                )? {
+                    Flow::Continue => {}
+                    flow => return Ok(flow),
+                }
             }
         }
 
@@ -1428,6 +1448,15 @@ pub fn map_key(key: KeyEvent, model: &AppModel, half_page: usize) -> Option<Msg>
         && crate::link_card::peeks_here(model)
     {
         return Some(Msg::PeekLinkCard);
+    }
+    // `gy` goes to the request of the Code Mode agent that waits: never its answer, also where
+    // `y` alone is one.
+    if model.overlay == Overlay::None
+        && model.pending_g
+        && key.modifiers.is_empty()
+        && key.code == KeyCode::Char('y')
+    {
+        return Some(Msg::ShowPermissionRequest);
     }
     // While a Code Mode request waits and the side panel has the keyboard, `y`, `Y` and `n`
     // answer it; a held key's repeat, where the terminal marks one, never does.
@@ -2000,8 +2029,10 @@ fn execute_effects(
                 } else {
                     None
                 };
+                let shown = model.version_to_keep(&path);
                 worker.send(WorkerReq::LoadSource {
                     seq: model.file_seq,
+                    shown,
                     path,
                     target: model.repo_target(),
                     allow_large,
@@ -2035,11 +2066,22 @@ fn execute_effects(
             Effect::RequestLoadFile { stat, allow_large } => {
                 worker.send(WorkerReq::LoadFile {
                     seq: model.file_seq,
+                    shown: model.version_to_keep(&stat.path),
                     stat: Box::new(stat),
                     target: model.target.clone(),
                     diff_opts: model.diff_opts.clone(),
                     allow_large,
                 });
+            }
+            Effect::CompareShown { agent } => {
+                if let Some(shown) = model.shown_version() {
+                    worker.send(WorkerReq::CompareShown {
+                        seq: model.file_seq,
+                        target: model.repo_target(),
+                        shown,
+                        agent,
+                    });
+                }
             }
             Effect::PersistFileStatus { stat, status } => {
                 let diff_ref = model
@@ -2240,7 +2282,6 @@ fn execute_effects(
             Effect::CodeSend { message } => {
                 let launch = turn_launch(model, workspace, *message);
                 let code = CodeLaunch {
-                    view: model.view(),
                     browse: model.browse_ref().cloned(),
                     trust_file: model
                         .config_paths

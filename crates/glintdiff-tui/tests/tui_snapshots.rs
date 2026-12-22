@@ -237,9 +237,17 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
                 rev,
             } => {
                 ws.target = model.target.clone();
+                let shown = model.version_to_keep(&path);
+                let mut behind = false;
                 let sv = match &rev {
                     Some(rev) => ws.load_source_file_at_rev(&path, rev, allow_large).unwrap(),
-                    None => ws.load_source_file(&path, allow_large).unwrap(),
+                    None => {
+                        let (source, was_behind) = ws
+                            .load_shown_source(&path, allow_large, shown.as_ref())
+                            .unwrap();
+                        behind = was_behind;
+                        source
+                    }
                 };
                 let syn = tokenize_lines(&sv.path, &sv.blob.text);
                 let gutter = model
@@ -247,16 +255,10 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
                     .iter()
                     .find(|entry| entry.stat.path == path)
                     .and_then(|entry| {
-                        ws.load_focused_file(&entry.stat, &model.diff_opts, false)
+                        ws.load_source_gutter(&entry.stat, &model.diff_opts, shown.as_ref())
                             .ok()
                     })
-                    .map(|focused| {
-                        Box::new(glintdiff_core::workspace_view::SourceDiffGutter::compute(
-                            &sv.path,
-                            &focused.diff,
-                            &focused.comments,
-                        ))
-                    });
+                    .map(Box::new);
                 let next = update(
                     model,
                     Msg::WorkerSourceLoaded {
@@ -264,6 +266,7 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
                         source: Box::new(sv),
                         syntax: syn,
                         gutter,
+                        behind,
                     },
                 );
                 apply_effects_sync(next, model, ws);
@@ -291,8 +294,9 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
             }
             Effect::RequestLoadFile { stat, allow_large } => {
                 ws.target = model.target.clone();
-                let focused = ws
-                    .load_focused_file(&stat, &model.diff_opts, allow_large)
+                let shown = model.version_to_keep(&stat.path);
+                let (focused, behind) = ws
+                    .load_shown_file(&stat, &model.diff_opts, allow_large, shown.as_ref())
                     .unwrap();
                 let old_syn = tokenize_lines(&focused.stat.path, &focused.blobs.old_text);
                 let new_syn = tokenize_lines(&focused.stat.path, &focused.blobs.new_text);
@@ -303,9 +307,25 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
                         focused: Box::new(focused),
                         old_syntax: old_syn,
                         new_syntax: new_syn,
+                        behind,
                     },
                 );
                 apply_effects_sync(next, model, ws);
+            }
+            Effect::CompareShown { agent } => {
+                if let Some(shown) = model.shown_version() {
+                    ws.target = model.repo_target();
+                    let next = update(
+                        model,
+                        Msg::WorkerShownCompared {
+                            seq: model.file_seq,
+                            path: shown.path().to_string(),
+                            changed: ws.shown_file_changed(&shown),
+                            agent,
+                        },
+                    );
+                    apply_effects_sync(next, model, ws);
+                }
             }
             Effect::PersistFileStatus { stat, status } => {
                 let diff_ref = model
@@ -7564,13 +7584,20 @@ fn unchanged_image_reload_preserves_generation_and_prepared_cache() {
     let screen = render_to_string(&mut model, 150, 30);
     assert!(!screen.contains("Rendering image…"), "{screen}");
 
-    // When the image on disk actually changes, reloading bumps generation and drops the cache.
+    // When the image on disk actually changes, `r` bumps generation and drops the cache.
     std::fs::write(
         dir.path().join("assets/logo.png"),
         png_bytes(8, 4, [255, 255, 0, 255]),
     )
     .unwrap();
     focus_changed_file(&mut model, &mut ws, "assets/logo.png");
+    assert_eq!(
+        model.preview.generation, generation,
+        "the picture on screen stays until it is reread"
+    );
+    assert!(model.dirty_banner);
+    let effects = update(&mut model, Msg::RequestReload);
+    apply_effects_sync(effects, &mut model, &mut ws);
     assert_eq!(model.preview.generation, generation + 1);
     assert!(model.preview.prepared.is_empty());
 }
@@ -20669,7 +20696,8 @@ mod browsing_writes {
                 is_binary: false,
                 truncated: false,
                 size: 11,
-            },
+            }
+            .into(),
             symbols: Vec::new(),
             comments: Vec::new(),
             preview: None,
@@ -20681,6 +20709,7 @@ mod browsing_writes {
                 source: Box::new(source),
                 syntax: Vec::new(),
                 gutter: None,
+                behind: false,
             },
         );
         assert!(model.source_view.is_none(), "the late source is dropped");
@@ -21253,7 +21282,7 @@ fn edit_prompt(
 }
 
 #[test]
-fn code_mode_is_offered_only_in_repo_view_and_only_while_it_is_allowed() {
+fn code_mode_is_offered_in_both_views_of_a_worktree_and_only_while_it_is_allowed() {
     use glintdiff_core::assistant::code_mode::{AssistantMode, CodeModeRefusal};
 
     let dir = setup_repo();
@@ -21273,15 +21302,49 @@ fn code_mode_is_offered_only_in_repo_view_and_only_while_it_is_allowed() {
         Some(&*CodeModeRefusal::NotAllowed.sentence())
     );
 
-    // Review View shows the static `Read-only` badge, and the toggle refuses there.
+    // Review View of the checked-out worktree has the toggle, also for one commit of it.
     let mut model = code_mode_model(&ws);
     let mut effects = Vec::new();
     model.switch_workspace_view(WorkspaceView::Review, &mut effects);
     model.inspector_tab = InspectorTab::Assistant;
+    for target in [
+        DiffTarget::BranchAndWorkingTree,
+        DiffTarget::SingleCommit {
+            rev: "HEAD".to_string(),
+        },
+    ] {
+        model.target = target;
+        let screen = render_to_string(&mut model, 160, 30);
+        assert!(!screen.contains("Read-only"), "{screen}");
+        assert!(model.code_mode_offered());
+        assert_eq!(
+            update(&mut model, Msg::ToggleAssistantMode),
+            vec![Effect::CheckCodeMode]
+        );
+    }
+
+    // A review read from the repository's history (a pull request, a comparison) shows the
+    // static `Read-only` badge, and the toggle says why.
+    model.target = DiffTarget::Range {
+        base: "main".to_string(),
+        head: "HEAD".to_string(),
+        name: Some("PR #7 (origin)".to_string()),
+    };
     let screen = render_to_string(&mut model, 160, 30);
     assert!(screen.contains("Read-only"), "{screen}");
-    assert!(!screen.contains("[Ask"), "{screen}");
-    assert!(update(&mut model, Msg::ToggleAssistantMode).is_empty());
+    assert_eq!(
+        update(&mut model, Msg::ToggleAssistantMode),
+        vec![Effect::CheckCodeMode]
+    );
+    let answer = glintdiff_tui::code_mode_view::check_now(&mut model).unwrap();
+    let _ = update(&mut model, answer);
+    assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some(&*CodeModeRefusal::Snapshot.sentence())
+    );
+    // Nor does a check passed before the comparison was opened start it.
+    let _ = update(&mut model, Msg::CodeModeChecked(None));
     assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
 
     // Repo View: the toggle asks the runtime to check, and only its answer enters Code Mode.
@@ -21877,7 +21940,10 @@ fn a_permission_request_is_answered_by_key_and_by_button() {
     let screen = render_to_string(&mut model, 160, 36);
     assert!(screen.contains("Edit src/calc.rs"), "{screen}");
     assert!(screen.contains("Allow once"), "{screen}");
-    assert!(screen.contains("Allow edits in repo (session)"), "{screen}");
+    assert!(
+        screen.contains("Allow edits until you leave this worktree"),
+        "{screen}"
+    );
     assert!(screen.contains("Reject"), "{screen}");
 
     // `y` allows it once, but not just as the card appears: a key typed for something else
@@ -21934,7 +22000,7 @@ fn a_permission_request_is_answered_by_key_and_by_button() {
     );
     let screen = render_to_string(&mut model, 160, 36);
     assert!(
-        !screen.contains("Allow edits in repo (session)"),
+        !screen.contains("Allow edits until you leave this worktree"),
         "{screen}"
     );
     assert!(
@@ -22193,16 +22259,20 @@ fn code_mode_reads_the_worktree_off_the_ui_thread_and_says_so_meanwhile() {
         Some(Msg::CodeModeChecked(Some(CodeModeRefusal::Untrusted)))
     ));
 
-    // Leaving Repo View forgets what was read, so it is read again when it opens.
+    // Another view of the worktree keeps what was read; turning Code Mode off forgets it, so it
+    // is read again.
     let mut effects = Vec::new();
     model.switch_workspace_view(WorkspaceView::Review, &mut effects);
+    glintdiff_tui::code_mode_view::keep_disk(&mut model);
+    assert!(model.code_disk.facts(&model.context.workdir).is_some());
+    model.config.assistant.allow_code_mode = false;
     glintdiff_tui::code_mode_view::keep_disk(&mut model);
     assert!(!model.code_disk.is_checking());
     assert_eq!(model.code_disk.facts(&model.context.workdir), None);
 }
 
 #[test]
-fn leaving_repo_view_leaves_code_mode_and_the_chip_opens_the_changes_in_review() {
+fn the_agent_goes_on_through_views_settings_and_other_changes_of_its_worktree() {
     use glintdiff_core::assistant::code_mode::AssistantMode;
     use glintdiff_core::assistant::{AssistantEvent, TurnSummary};
 
@@ -22211,13 +22281,57 @@ fn leaving_repo_view_leaves_code_mode_and_the_chip_opens_the_changes_in_review()
     let mut model = code_mode_model(&ws);
     let _ = update(&mut model, Msg::CodeModeChecked(None));
 
-    // Leaving Repo View answers what waits and stops the agent.
-    let effects = update(&mut model, Msg::ToggleWorkspaceView);
-    assert!(effects.contains(&Effect::LeaveCodeMode), "{effects:?}");
-    assert_eq!(model.assistant_mode, AssistantMode::ReviewReadOnly);
+    model.code_assistant.begin_turn("Add a test.");
+    let goes_on = |model: &AppModel, effects: &[Effect]| {
+        assert!(!effects.contains(&Effect::LeaveCodeMode), "{effects:?}");
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::SwitchReview { .. })),
+            "{effects:?}"
+        );
+        assert_eq!(model.assistant_mode, AssistantMode::Code);
+        assert!(model.code_assistant.busy);
+    };
+
+    // Review View and back, every tab, Settings.
+    for view in [WorkspaceView::Review, WorkspaceView::Repo] {
+        let effects = update(&mut model, Msg::ToggleWorkspaceView);
+        assert_eq!(model.view(), view);
+        goes_on(&model, &effects);
+        for _ in 0..4 {
+            let effects = update(&mut model, Msg::StepInspectorTab { forward: true });
+            goes_on(&model, &effects);
+        }
+        let effects = update(&mut model, Msg::OpenSettings);
+        goes_on(&model, &effects);
+        let effects = update(&mut model, Msg::OverlayCancel);
+        goes_on(&model, &effects);
+    }
+
+    // Every other set of changes of the worktree, from the mode switcher: nothing is asked.
+    let _ = update(&mut model, Msg::ToggleWorkspaceView);
+    let _ = update(&mut model, Msg::OpenModeSwitcher);
+    let Overlay::ModeSwitcher { options, .. } = &model.overlay else {
+        panic!("{:?}", model.overlay);
+    };
+    let targets: Vec<DiffTarget> = options.iter().map(|(_, target)| target.clone()).collect();
+    model.overlay = Overlay::None;
+    assert!(targets.len() > 4, "the modes and a commit: {targets:?}");
+    for (index, target) in targets.iter().enumerate() {
+        let _ = update(&mut model, Msg::OpenModeSwitcher);
+        if let Overlay::ModeSwitcher { selected, .. } = &mut model.overlay {
+            *selected = index;
+        }
+        let effects = update(&mut model, Msg::OverlayConfirm);
+        assert_eq!(model.target, *target);
+        assert_eq!(model.overlay, Overlay::None);
+        assert!(effects.contains(&Effect::RequestReload), "{effects:?}");
+        goes_on(&model, &effects);
+    }
 
     // A turn that changed files shows the chip; Enter on it goes to Review View with the
-    // working tree's changes.
+    // working tree's changes, and Code Mode stays on.
     let mut model = code_mode_model(&ws);
     let _ = update(&mut model, Msg::CodeModeChecked(None));
     model.focus = glintdiff_tui::state::FocusPane::Inspector;
@@ -22237,16 +22351,306 @@ fn leaving_repo_view_leaves_code_mode_and_the_chip_opens_the_changes_in_review()
     );
     let effects = update(&mut model, Msg::ReviewCodeChanges);
     assert_eq!(model.view(), WorkspaceView::Review);
-    assert!(
-        effects.iter().any(|e| matches!(
-            e,
-            Effect::SwitchReview {
-                target: DiffTarget::UncommittedOnly,
-                ..
-            }
-        )),
-        "{effects:?}"
+    assert_eq!(model.target, DiffTarget::UncommittedOnly);
+    assert!(effects.contains(&Effect::RequestReload), "{effects:?}");
+    assert!(!effects.contains(&Effect::LeaveCodeMode), "{effects:?}");
+    assert!(model.code_mode());
+}
+
+/// What the agent does to the file on screen: the text stays, the banner names it, and only `r`
+/// shows the change.
+mod the_file_an_agent_changes {
+    use super::*;
+    use glintdiff_core::assistant::{AssistantEvent, TurnSummary};
+    use glintdiff_core::config::{AcpAssistantConfig, AssistantBackend};
+
+    const NOTICE: &str = "opencode changed calc.rs. You are still reading the text from before. Press r to show \
+         the change.";
+
+    fn reading_calc() -> (tempfile::TempDir, ReviewWorkspace, AppModel) {
+        let dir = setup_repo();
+        let mut ws =
+            ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+        let mut config = AppConfig::default();
+        config.assistant.backend = AssistantBackend::Acp;
+        config.assistant.acp = AcpAssistantConfig {
+            command: "opencode acp".to_string(),
+            model: None,
+        };
+        config.assistant.allow_code_mode = true;
+        let mut model = AppModel::from_workspace(&ws, config, None).unwrap();
+        let _ = update(&mut model, Msg::CodeModeChecked(None));
+        let calc = model
+            .entries
+            .iter()
+            .find(|entry| entry.stat.path == "src/calc.rs")
+            .unwrap()
+            .stat
+            .clone();
+        model.file_seq += 1;
+        let load = model.load_file_effect(calc);
+        apply_effects_sync(vec![load], &mut model, &mut ws);
+        assert_eq!(model.shown_path(), Some("src/calc.rs"));
+        (dir, ws, model)
+    }
+
+    /// Asks the agent something, as the question box does.
+    fn ask(model: &mut AppModel, ws: &mut ReviewWorkspace) {
+        model.overlay = Overlay::AssistantPrompt {
+            input: "Rename it.".to_string(),
+            quick: None,
+        };
+        let effects = update(model, Msg::OverlayConfirm);
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::CodeSend { .. })),
+            "{effects:?}"
+        );
+        let looks = effects
+            .into_iter()
+            .filter(|effect| matches!(effect, Effect::CompareShown { .. }))
+            .collect();
+        apply_effects_sync(looks, model, ws);
+    }
+
+    fn edit(dir: &tempfile::TempDir) {
+        std::fs::write(
+            dir.path().join("src/calc.rs"),
+            "// a line of the agent's\npub fn plus(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+        )
+        .unwrap();
+    }
+
+    fn call_finished() -> Msg {
+        Msg::CodeEvent(AssistantEvent::ToolCallFinished {
+            id: "call-1".to_string(),
+            is_error: false,
+        })
+    }
+
+    #[test]
+    fn stays_as_it_was_read_until_r() {
+        let (dir, mut ws, mut model) = reading_calc();
+        ask(&mut model, &mut ws);
+        assert!(!model.dirty_banner);
+        let rows = format!("{:?}", model.diff_rows);
+        model.diff_cursor = 3;
+        model.diff_scroll = 1;
+
+        edit(&dir);
+        let effects = update(&mut model, call_finished());
+        apply_effects_sync(effects, &mut model, &mut ws);
+        assert_eq!(format!("{:?}", model.diff_rows), rows);
+        assert_eq!((model.diff_cursor, model.diff_scroll), (3, 1));
+        let screen = render_to_string(&mut model, 156, 36);
+        assert!(screen.contains(NOTICE), "{screen}");
+        assert!(screen.contains("saturating_add"), "{screen}");
+        assert!(!screen.contains("a line of the agent's"), "{screen}");
+
+        // A mark lists the changes again. It is stored for the version that was read, so the
+        // file as it is now is not reviewed.
+        let read_hash = model.focused.as_ref().unwrap().stat.net_diff_hash.clone();
+        let effects = update(&mut model, Msg::ToggleFileReviewed);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::PersistFileStatus { stat, .. } if stat.net_diff_hash == read_hash
+            )),
+            "{effects:?}"
+        );
+        let shown = model.shown_path().map(str::to_string);
+        apply_effects_sync(effects, &mut model, &mut ws);
+        let status = |model: &AppModel| {
+            model
+                .entries
+                .iter()
+                .find(|entry| entry.stat.path == "src/calc.rs")
+                .unwrap()
+                .status
+        };
+        assert_ne!(
+            status(&model),
+            glintdiff_core::store::DerivedStatus::Reviewed
+        );
+        if model.shown_path() == shown.as_deref() {
+            assert!(render_to_string(&mut model, 156, 36).contains(NOTICE));
+        }
+    }
+
+    #[test]
+    fn stays_through_the_views_and_a_reload_and_r_shows_the_change() {
+        let (dir, mut ws, mut model) = reading_calc();
+        ask(&mut model, &mut ws);
+        edit(&dir);
+        // The watcher can be first to say so.
+        let effects = update(&mut model, Msg::WatcherDirty);
+        apply_effects_sync(effects, &mut model, &mut ws);
+        assert!(render_to_string(&mut model, 156, 36).contains(NOTICE));
+
+        // The agent marked a comment: the review is read again when it has answered.
+        let effects = update(
+            &mut model,
+            Msg::CodeFinished(Ok(TurnSummary {
+                comments_changed: true,
+                ..TurnSummary::default()
+            })),
+        );
+        assert!(effects.contains(&Effect::RequestReload), "{effects:?}");
+        apply_effects_sync(effects, &mut model, &mut ws);
+        for _ in 0..2 {
+            let screen = render_to_string(&mut model, 156, 36);
+            assert!(screen.contains(NOTICE), "{screen}");
+            assert!(screen.contains("saturating_add"), "{screen}");
+            assert!(!screen.contains("a line of the agent's"), "{screen}");
+            let effects = update(&mut model, Msg::ToggleWorkspaceView);
+            apply_effects_sync(effects, &mut model, &mut ws);
+        }
+
+        let effects = update(&mut model, Msg::RequestReload);
+        apply_effects_sync(effects, &mut model, &mut ws);
+        let screen = render_to_string(&mut model, 156, 36);
+        assert!(!screen.contains("still reading"), "{screen}");
+        assert!(!screen.contains("Changes detected"), "{screen}");
+        assert!(screen.contains("a line of the agent's"), "{screen}");
+    }
+
+    #[test]
+    fn a_change_from_before_the_agent_started_is_not_laid_on_it() {
+        let (dir, mut ws, mut model) = reading_calc();
+        edit(&dir);
+        ask(&mut model, &mut ws);
+        let effects = update(&mut model, call_finished());
+        apply_effects_sync(effects, &mut model, &mut ws);
+        let screen = render_to_string(&mut model, 156, 36);
+        assert!(screen.contains("Changes detected"), "{screen}");
+        assert!(!screen.contains("opencode changed"), "{screen}");
+
+        // Nor is another file's change this one's.
+        let (dir, mut ws, mut model) = reading_calc();
+        ask(&mut model, &mut ws);
+        std::fs::write(dir.path().join("src/other.rs"), "fn other() {}\n").unwrap();
+        let effects = update(&mut model, Msg::WatcherDirty);
+        apply_effects_sync(effects, &mut model, &mut ws);
+        let screen = render_to_string(&mut model, 156, 36);
+        assert!(screen.contains("Changes detected"), "{screen}");
+        assert!(!screen.contains("opencode changed"), "{screen}");
+    }
+
+    #[test]
+    fn a_file_the_agent_puts_back_as_it_was_stays_on_screen_until_r() {
+        let (dir, mut ws, mut model) = reading_calc();
+        let before = std::process::Command::new("git")
+            .args(["show", "main:src/calc.rs"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+            .stdout;
+        ask(&mut model, &mut ws);
+        std::fs::write(dir.path().join("src/calc.rs"), before).unwrap();
+        let effects = update(&mut model, call_finished());
+        apply_effects_sync(effects, &mut model, &mut ws);
+        // The next reload has no row for the file any more; its text is still being read.
+        model.reload_seq += 1;
+        apply_effects_sync(vec![Effect::RequestReload], &mut model, &mut ws);
+        assert!(
+            !model
+                .entries
+                .iter()
+                .any(|entry| entry.stat.path == "src/calc.rs")
+        );
+        assert_eq!(model.shown_path(), Some("src/calc.rs"));
+        assert!(render_to_string(&mut model, 156, 36).contains(NOTICE));
+        let effects = update(&mut model, Msg::RequestReload);
+        apply_effects_sync(effects, &mut model, &mut ws);
+        assert_ne!(model.shown_path(), Some("src/calc.rs"));
+        assert!(!model.dirty_banner);
+    }
+}
+
+#[test]
+fn a_request_out_of_sight_stands_in_the_footer_and_leads_to_its_card() {
+    use glintdiff_core::assistant::AssistantEvent;
+    use glintdiff_core::assistant::code_mode::PERMISSION_ARMING;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let key = |model: &mut AppModel, ch| {
+        glintdiff_tui::runtime::map_key(
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            model,
+            10,
+        )
+    };
+    let asks = "⚠ opencode asks to edit calc.rs";
+    let mut model = code_mode_model(&ws);
+    let _ = update(&mut model, Msg::CodeModeChecked(None));
+    model.code_agent = Some(glintdiff_core::assistant::code_mode::CodeAgent::Opencode);
+    let _ = update(&mut model, Msg::ToggleWorkspaceView);
+    model.inspector_open = false;
+    model.focus = glintdiff_tui::FocusPane::Diff;
+    let _ = update(
+        &mut model,
+        Msg::CodeEvent(AssistantEvent::PermissionRequested(edit_prompt(1, true))),
     );
+    // A later message does not take its place.
+    model.status_message = Some("Marked reviewed".to_string());
+    let footer = |model: &mut AppModel| {
+        render_to_string(model, 156, 36)
+            .lines()
+            .last()
+            .unwrap()
+            .to_string()
+    };
+    let line = footer(&mut model);
+    assert!(line.contains(&format!("{asks} · gy: answer")), "{line}");
+    assert!(line.contains("Marked reviewed"), "{line}");
+
+    // The card's keys mean what they mean elsewhere.
+    for ch in ['y', 'Y', 'n'] {
+        let msg = key(&mut model, ch);
+        assert!(!matches!(msg, Some(Msg::PermissionKey(_))), "{ch}: {msg:?}");
+    }
+    // Over it, Settings: the line stays, without the key that Settings would take.
+    let _ = update(&mut model, Msg::OpenSettings);
+    let line = footer(&mut model);
+    assert!(line.contains(asks) && !line.contains("gy"), "{line}");
+    let _ = update(&mut model, Msg::OverlayCancel);
+
+    // `gy` leads to the card, and does not answer it; nor does `y` before it has been seen.
+    let g = key(&mut model, 'g').unwrap();
+    let _ = update(&mut model, g);
+    let gy = key(&mut model, 'y').unwrap();
+    assert!(matches!(gy, Msg::ShowPermissionRequest), "{gy:?}");
+    let _ = update(&mut model, gy);
+    assert!(model.inspector_open);
+    assert_eq!(model.inspector_tab, InspectorTab::Assistant);
+    assert_eq!(model.focus, glintdiff_tui::FocusPane::Inspector);
+    let line = footer(&mut model);
+    assert!(!line.contains(asks), "{line}");
+    let y = key(&mut model, 'y').unwrap();
+    assert!(matches!(y, Msg::PermissionKey(_)), "{y:?}");
+    let effects = update(&mut model, y);
+    assert!(effects.is_empty(), "{effects:?}");
+    assert!(model.code_assistant.waiting_permission().is_some());
+    std::thread::sleep(PERMISSION_ARMING + std::time::Duration::from_millis(50));
+    let _ = footer(&mut model);
+    let y = key(&mut model, 'y').unwrap();
+    let effects = update(&mut model, y);
+    assert_eq!(effects.len(), 1, "{effects:?}");
+
+    // `gy` again, where the card has the keyboard: still no answer.
+    let _ = update(
+        &mut model,
+        Msg::CodeEvent(AssistantEvent::PermissionRequested(edit_prompt(2, true))),
+    );
+    let g = key(&mut model, 'g').unwrap();
+    let _ = update(&mut model, g);
+    assert!(matches!(
+        key(&mut model, 'y'),
+        Some(Msg::ShowPermissionRequest)
+    ));
 }
 
 #[test]
@@ -22319,7 +22723,8 @@ fn the_help_overlay_lists_code_modes_keys_on_a_line_of_their_own() {
     let help = render_to_string(&mut model, 170, 140);
     assert!(
         help.contains(
-            " Code Mode:    ga Ask / Code   y Allow once   Y Allow edits in repo (session)   n Reject"
+            " Code Mode:    ga Ask / Code   gy Go to the agent's request   y Allow once   \
+             Y Allow edits until you leave this worktree   n Reject"
         ),
         "{help}"
     );
@@ -22511,6 +22916,20 @@ mod code_mode_and_browsing {
         model.set_browse_ref(Some(BrowseRef::new("1f2e3d4c", "v1.0.0")), &mut effects);
         stops_the_agent_first(&effects);
         assert!(!model.code_mode());
+
+        // Turned on in Review View while Repo View remembers a ref: going there leaves it.
+        let (_dir, _ws, mut model) = waiting();
+        let _ = update(&mut model, Msg::ToggleWorkspaceView);
+        assert!(model.code_mode());
+        model.config.assistant.allow_code_mode = true;
+        let mut effects = Vec::new();
+        model.switch_workspace_view(WorkspaceView::Repo, &mut effects);
+        model.set_browse_ref(Some(BrowseRef::new("1f2e3d4c", "v1.0.0")), &mut effects);
+        let _ = update(&mut model, Msg::ToggleWorkspaceView);
+        let _ = update(&mut model, Msg::CodeModeChecked(None));
+        assert!(model.code_mode());
+        stops_the_agent_first(&update(&mut model, Msg::ToggleWorkspaceView));
+        assert!(model.is_read_only_browse() && !model.code_mode());
 
         // Whatever set the ref, Code Mode does not stay on over it.
         let (_dir, _ws, mut model) = waiting();

@@ -1,6 +1,7 @@
-//! Code Mode in Repo View's `AI` tab, as the desktop app draws it: the `[Ask | Code]` toggle
-//! and the `Read-only` badge, the question before a worktree's first use, the permission card
-//! the agent's requests wait on, and the files-modified chip. The same parts and keys as the
+//! Code Mode in the `AI` tab, as the desktop app draws it: the `[Ask | Code]` toggle and the
+//! `Read-only` badge, the question before a worktree's first use, the permission card the
+//! agent's requests wait on, the line that leads to it from anywhere else, and the
+//! files-modified chip. The same parts and keys as the
 //! TUI's `code_mode_view.rs`; what is allowed and why comes from
 //! `glintdiff_core::assistant::code_mode`.
 
@@ -10,10 +11,11 @@ use glintdiff_core::assistant::code_mode::{
     ALLOW_EDITS_LABEL, ALLOW_ONCE_LABEL, AssistantMode, CHECKING_WORKTREE, CODE_MODE_BADGE,
     CodeAgent, CodeModeFacts, CodeModeRefusal, CodeModeState, DiskAnswer, PermissionDecision,
     PermissionKind, PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL, TOO_SOON_MESSAGE,
-    WorktreePresence, code_mode_agent, code_mode_state, files_modified_chip,
+    WorktreePresence, agent_in_sentence, code_mode_agent, code_mode_state, files_modified_chip,
+    waiting_sentence,
 };
 use glintdiff_core::assistant::runner::CodeLaunch;
-use glintdiff_core::assistant::{AssistantChat, AssistantError, RunnerUpdate};
+use glintdiff_core::assistant::{AssistantChat, AssistantError, AssistantEvent, RunnerUpdate};
 use glintdiff_core::code_mode_trust::{TRUST_CANCEL_LABEL, TRUST_CONFIRM_LABEL, trust_question};
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::workspace_view::{InspectorTab, WorkspaceView};
@@ -32,7 +34,7 @@ pub const CODE_MODE_CODE_KEY: &str = "code-mode-code";
 pub const CODE_MODE_CHECKING_KEY: &str = "code-mode-checking";
 /// Rune key of the amber `CODE MODE` badge.
 pub const CODE_MODE_BADGE_KEY: &str = "code-mode-badge";
-/// Rune key of the `Read-only` badge of Review View.
+/// Rune key of the `Read-only` badge.
 pub const READ_ONLY_BADGE_KEY: &str = "assistant-read-only";
 /// Rune key of the question before a worktree's first use.
 pub const CODE_TRUST_KEY: &str = "code-trust-dialog";
@@ -85,7 +87,6 @@ impl AppState {
         code_mode_state(
             &CodeModeFacts {
                 allow_code_mode: self.app_config.assistant.allow_code_mode,
-                view: self.view(),
                 target: &self.config.target,
                 browse: self.browse_ref(),
                 workdir: Some(workdir),
@@ -97,12 +98,13 @@ impl AppState {
         )
     }
 
-    /// Keeps what Code Mode needs from the disk read while Repo View shows and Code Mode is
-    /// allowed, on a thread of its own, and forgets it otherwise, so it is read again when
-    /// Repo View opens or another worktree shows; applies the answer when it is there. Called
+    /// Keeps what Code Mode needs from the disk read while it is allowed and the review is of
+    /// the checked-out worktree, on a thread of its own, and forgets it otherwise, so it is read
+    /// again when that worktree or another one shows; applies the answer when it is there. Called
     /// from the poll of every frame. Headless renders, scenes and tests wait for the answer.
     pub(crate) fn poll_code_disk(&mut self) -> bool {
-        let shows = self.view() == WorkspaceView::Repo && self.app_config.assistant.allow_code_mode;
+        let shows =
+            self.app_config.assistant.allow_code_mode && self.config.target.is_checked_out();
         let workdir = self
             .workspace
             .as_ref()
@@ -195,10 +197,6 @@ impl AppState {
             self.status_message = Some(CodeModeRefusal::NotAllowed.sentence().to_string());
             return;
         }
-        if self.view() != WorkspaceView::Repo {
-            self.status_message = Some(CodeModeRefusal::ReviewView.sentence().to_string());
-            return;
-        }
         if self
             .assistant_runners
             .is_busy(AssistantMode::ReviewReadOnly)
@@ -226,12 +224,13 @@ impl AppState {
 
     /// Why Code Mode cannot run with the assistant as it is set up, when the reviewer asked for
     /// it and that is still so: the backend is not an ACP agent, the agent is not one Code Mode
-    /// is offered for, or its command has a switch Code Mode refuses. The `AI` tab says so with a button to Settings → Assistant
-    /// ([`render_agent_note`]), until the reviewer changes the agent or leaves Repo View.
+    /// is offered for, or its command has a switch Code Mode refuses. The `AI` tab says so with a
+    /// button to Settings → Assistant ([`render_agent_note`]), until the reviewer changes the
+    /// agent.
     pub fn code_agent_note(&self) -> Option<CodeModeRefusal> {
         if !self.code_mode_note
             || self.code_mode()
-            || self.view() != WorkspaceView::Repo
+            || !self.config.target.is_checked_out()
             || !self.app_config.assistant.allow_code_mode
         {
             return None;
@@ -295,15 +294,60 @@ impl AppState {
         self.assistant_runners.leave_code_mode();
     }
 
-    /// Leaves Code Mode once what it needs no longer holds: another view, a ref that is
-    /// browsed, a review that is not of the checked-out working tree, or the setting turned
-    /// off. Called every frame.
+    /// Whether the `[Ask | Code]` toggle is offered: while `[assistant] allow_code_mode` is on,
+    /// in Repo View and where Review View shows the checked-out worktree.
+    pub fn code_mode_offered(&self) -> bool {
+        self.app_config.assistant.allow_code_mode
+            && (self.view() == WorkspaceView::Repo || self.config.target.is_checked_out())
+    }
+
+    /// The agent of the turn that runs or ran last, as a sentence names it.
+    pub fn code_agent_name(&self) -> &'static str {
+        agent_in_sentence(self.code_agent)
+    }
+
+    /// The agent at work, for a change found on disk now.
+    pub(crate) fn agent_at_work(&self) -> Option<&'static str> {
+        self.code_assistant.busy.then(|| self.code_agent_name())
+    }
+
+    /// The request that waits while its card is not on screen: who asks for what. `None` while
+    /// the card shows, which says it itself. Asked after the workspace of the frame was built.
+    pub fn request_out_of_sight(&self) -> Option<String> {
+        let prompt = self
+            .code_assistant
+            .waiting_permission()
+            .filter(|_| self.code_mode())?;
+        let seen = self.permission_card_built.get().is_some() && !self.request_card_covered();
+        (!seen).then(|| waiting_sentence(self.code_agent_name(), prompt))
+    }
+
+    /// Whether a dialog or a page is over the side panel.
+    pub(crate) fn request_card_covered(&self) -> bool {
+        self.dialog_open() || self.covers_review()
+    }
+
+    /// `gy` or a press on the status bar's line: the side panel's `AI` tab with the keyboard,
+    /// where the card is.
+    pub fn show_permission_request(&mut self) {
+        if !self.code_mode() || self.code_assistant.waiting_permission().is_none() {
+            self.status_message = Some("No request of the agent waits for an answer.".to_string());
+            return;
+        }
+        self.close_review_queue_page();
+        self.show_inspector_tab(InspectorTab::Assistant);
+        self.focus = FocusPane::Inspector;
+        self.pending_focus = Some(PERMISSION_CARD_KEY);
+    }
+
+    /// Leaves Code Mode once what it needs no longer holds: a ref that is browsed, a review
+    /// that is not of the checked-out working tree, or the setting turned off. Called every
+    /// frame.
     pub(crate) fn keep_code_mode_valid(&mut self) -> bool {
-        if self.code_trust.is_some() && self.view() != WorkspaceView::Repo {
+        if self.code_trust.is_some() && !self.config.target.is_checked_out() {
             self.code_trust = None;
         }
-        let holds = self.view() == WorkspaceView::Repo
-            && !self.is_read_only_browse()
+        let holds = !self.is_read_only_browse()
             && self.app_config.assistant.allow_code_mode
             && !matches!(self.config.target, DiffTarget::Range { .. })
             && self.config.target.is_checked_out();
@@ -327,7 +371,6 @@ impl AppState {
         };
         let launch = self.turn_launch(ws, self.assistant_context().question(question));
         let code = CodeLaunch {
-            view: self.view(),
             browse: self.browse_ref().cloned(),
             trust_file: self
                 .config_paths
@@ -342,6 +385,9 @@ impl AppState {
             self.code_assistant.finish(Some(&e));
             return false;
         }
+        self.code_agent = code_mode_agent(&self.app_config.assistant).ok();
+        // What changed before the agent started is not its doing.
+        self.look_at_shown_file(None);
         true
     }
 
@@ -349,18 +395,26 @@ impl AppState {
     pub(crate) fn apply_code_update(&mut self, update: RunnerUpdate) {
         match update {
             RunnerUpdate::Event(event) => {
-                if let glintdiff_core::assistant::AssistantEvent::PermissionRequested(prompt) =
-                    &event
-                {
+                if let AssistantEvent::PermissionRequested(prompt) = &event {
                     // The keyboard stays where it is: a key meant for the question box is
                     // typed into it, and the card's keys count only a moment after it is seen
                     // ([`card_built`]).
-                    self.status_message = Some(waiting_status(self, prompt));
+                    if let Some(status) = waiting_status(self, prompt) {
+                        self.status_message = Some(status);
+                    }
                 }
                 self.code_assistant.apply(&event);
+                // What the agent did may have changed the file in the pane.
+                if matches!(
+                    event,
+                    AssistantEvent::ToolCallFinished { .. } | AssistantEvent::FilesModified(_)
+                ) {
+                    self.look_at_shown_file(Some(self.code_agent_name()));
+                }
             }
             RunnerUpdate::Finished(result) => {
                 self.code_assistant.finish(result.as_ref().err());
+                self.look_at_shown_file(Some(self.code_agent_name()));
                 self.refresh_entries();
                 self.status_message = Some(match &result {
                     Ok(summary) => match summary.files_modified.filter(|n| *n > 0) {
@@ -384,8 +438,8 @@ impl AppState {
         };
         if decision == PermissionDecision::AllowEditsInRepo && !prompt.session_eligible {
             self.status_message = Some(
-                "Allowing edits for the session covers only edits of files inside this \
-                 worktree. Allow this one once, or reject it."
+                "Allowing edits until you leave this worktree covers only edits of files inside \
+                 it. Allow this one once, or reject it."
                     .to_string(),
             );
             return;
@@ -421,6 +475,9 @@ impl AppState {
         self.switch_workspace_view(WorkspaceView::Review, tx);
         if self.config.target == target {
             self.request_reload(crate::worker::AfterReload::Reloaded);
+        } else if self.config.target.same_review(&target) {
+            // Other changes of the same review: the agent goes on.
+            self.set_target(target);
         } else {
             self.request_target_switch(target);
         }
@@ -437,22 +494,56 @@ impl AppState {
     }
 }
 
-/// What the status bar says when a request starts to wait.
-fn waiting_status(s: &AppState, prompt: &PermissionPrompt) -> String {
+/// What the status bar says when a request starts to wait and its card is on screen. `None`
+/// while the tab is not shown: [`AppState::request_out_of_sight`] says it then, for as long as
+/// the request waits.
+fn waiting_status(s: &AppState, prompt: &PermissionPrompt) -> Option<String> {
     let what = prompt.kind.label();
     if !(s.inspector_open && s.inspector_tab == InspectorTab::Assistant) {
-        return format!("The agent asks: {what}. Answer it in the side panel's AI tab.");
+        return None;
     }
     let session = if prompt.session_eligible {
         format!(" · {ALLOW_EDITS_KEY}: {ALLOW_EDITS_LABEL}")
     } else {
         String::new()
     };
-    format!(
+    Some(format!(
         "The agent asks: {what}. {ALLOW_ONCE_KEY}: {ALLOW_ONCE_LABEL}{session} · {REJECT_KEY}: \
          {REJECT_LABEL}"
-    )
+    ))
 }
+
+/// Rune key of the status bar's line about a request whose card is not on screen.
+pub const REQUEST_LINE_KEY: &str = "code-request-out-of-sight";
+
+/// The status bar's line about a request whose card is not on screen; a press leads to it.
+pub fn render_request_line(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
+    let sentence = s.request_out_of_sight()?;
+    let mut line = row()
+        .key(REQUEST_LINE_KEY)
+        .role("button")
+        .label(format!("{sentence}. Go to the request"))
+        .px(8.0)
+        .py(2.0)
+        .gap(8.0)
+        .center_y()
+        .radius(4.0)
+        .fill(theme.warn)
+        .cursor(Cursor::Pointer)
+        .on_press(|st: &mut AppState| st.show_permission_request())
+        .child(text(sentence).font(theme.small(kit)).color(theme.bg));
+    if !s.request_card_covered() {
+        line = line.child(
+            text(SHOW_REQUEST_KEYS)
+                .font(theme.mono_small(kit))
+                .color(theme.bg),
+        );
+    }
+    Some(line)
+}
+
+/// The key that leads to the request that waits.
+pub const SHOW_REQUEST_KEYS: &str = "gy";
 
 /// After the view is built: the card it showed counts from the first frame that showed it, and
 /// one it did not show, or that a dialog or the start page covers or that is in a window off
@@ -489,8 +580,8 @@ fn hide_card(s: &AppState) {
     s.permission_arming.set(arming);
 }
 
-/// The keys of a waiting request: `y` allows it once, `Y` allows edits in the worktree for the
-/// session, `n` rejects it, once the card has shown for a moment. Asked from the card, while it
+/// The keys of a waiting request: `y` allows it once, `Y` allows edits until the worktree is
+/// left, `n` rejects it, once the card has shown for a moment. Asked from the card, while it
 /// has the keyboard, and from `handle_key`, while nothing in the side panel does; a key typed
 /// into the question box stays text. A held key's auto-repeat (`repeat`) answers nothing.
 pub fn permission_key(s: &mut AppState, e: &KeyEvent, repeat: bool) -> bool {
@@ -500,6 +591,10 @@ pub fn permission_key(s: &mut AppState, e: &KeyEvent, repeat: bool) -> bool {
     let Key::Text(t) = &e.key else {
         return false;
     };
+    // `gy` goes to the card; it never answers it.
+    if s.pending_g && t == "y" {
+        return false;
+    }
     let decision = match t.as_str() {
         "y" if !e.mods.shift => PermissionDecision::AllowOnce,
         "Y" | "y" => PermissionDecision::AllowEditsInRepo,
@@ -573,19 +668,20 @@ pub fn trust_window_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-/// The first row of the `AI` tab: the `[Ask | Code]` toggle in Repo View and the amber badge
-/// in Code Mode, the `Read-only` badge in Review View. Nothing while Code Mode is not allowed.
+/// The first row of the `AI` tab: the `[Ask | Code]` toggle and the amber badge in Code Mode, or
+/// the `Read-only` badge in the Review View of a review read from the repository's history.
+/// Nothing while Code Mode is not allowed.
 pub fn render_mode_row(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
     if !s.app_config.assistant.allow_code_mode {
         return None;
     }
     let small = theme.small(kit);
-    if s.view() != WorkspaceView::Repo {
+    if !s.code_mode_offered() {
         return Some(
             row().key("assistant-mode-row").w_full().child(
                 row()
                     .key(READ_ONLY_BADGE_KEY)
-                    .label("The assistant is read-only in Review View")
+                    .label("The assistant is read-only in this review")
                     .px(8.0)
                     .py(2.0)
                     .radius(10.0)
