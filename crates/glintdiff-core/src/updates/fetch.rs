@@ -444,7 +444,7 @@ fn get_following_redirects(
             }
             // The timeout of a request covers all of it, its body included, where the client's
             // is for each wait. The shorter of the two has to win.
-            if left < limit.stall {
+            if left <= limit.stall {
                 request = request.timeout(left);
             }
         }
