@@ -591,3 +591,171 @@ fn remembering_repositories_can_be_turned_off() {
             .exists()
     );
 }
+
+/// `count` worktrees of `repository` beside it, each on a branch of its own.
+fn worktrees_beside(repository: &Path, count: usize) -> Vec<std::path::PathBuf> {
+    (1..=count)
+        .map(|n| {
+            let name = repository.file_name().unwrap().to_string_lossy();
+            let path = repository.with_file_name(format!("{name}-wt{n}"));
+            let branch = format!("fix/part-{n}");
+            let args = ["worktree", "add", "-b", &branch, path.to_str().unwrap()];
+            git(repository, &args);
+            canonical(&path)
+        })
+        .collect()
+}
+
+/// Puts `paths` in the list of the window whose home directory is `home`, the last one first.
+fn record_opened(home: &Path, paths: &[&Path]) {
+    let file = scratch_home_paths(home)
+        .recent_file()
+        .unwrap()
+        .to_path_buf();
+    for path in paths {
+        glintdiff_core::recent::RecentRepositories::record(&file, path, chrono::Utc::now())
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_repository_is_listed_once_while_its_folders_are_being_looked_at() {
+    let repos = tempfile::tempdir().unwrap();
+    let app = scratch_repository(repos.path(), "example-app", "fix/app", APP_FILE, None);
+    let linked = worktrees_beside(&app, 1).remove(0);
+    let app = canonical(&app);
+    for order in [[&linked, &app], [&app, &linked]] {
+        for first_seen in [&linked, &app] {
+            let mut state = AppState::from_config(create_fixture().config, false);
+            state.no_repository_scene();
+            let opened_at = state.clock.now();
+            state.list_repositories(order.map(|path| glintdiff_core::recent::RecentRepository {
+                path: path.clone(),
+                opened_at,
+            }));
+            let mut rt = window_runtime(state);
+            settle(&mut rt);
+            assert_eq!(rt.state.repositories.listed().len(), 2);
+            for seen in [first_seen, order[0], order[1]] {
+                let glance = glintdiff_core::recent::glance(seen);
+                rt.update(|s, _| s.repository_glanced(seen.clone(), glance));
+                settle(&mut rt);
+                assert!(rt.duplicate_keys().is_empty(), "{:?}", rt.duplicate_keys());
+                let listed = rt.state.repositories.listed();
+                assert_eq!(listed.len(), 1);
+                assert_eq!(listed[0].path, app);
+                assert_eq!(listed[0].entries, order.map(Clone::clone));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_locked_worktree_whose_folder_is_gone_says_so() {
+    let home = tempfile::tempdir().unwrap();
+    let repos = tempfile::tempdir().unwrap();
+    let app = scratch_repository(repos.path(), "example-app", "fix/app", APP_FILE, None);
+    let gone = worktrees_beside(&app, 1).remove(0);
+    let folder = gone.to_str().unwrap();
+    git(
+        &app,
+        &["worktree", "lock", "--reason", "external disk", folder],
+    );
+    std::fs::remove_dir_all(&gone).unwrap();
+    record_opened(home.path(), &[&app]);
+    let rt = polled_window(home_app(home.path()));
+    let texts = frame_texts(&rt);
+    assert!(texts.iter().any(|t| t == "the folder is gone"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t == "cannot be read"), "{texts:?}");
+    assert_eq!(
+        rt.state.repositories.uncommitted(&gone),
+        None,
+        "nothing is counted in it"
+    );
+}
+
+#[test]
+fn a_bare_repository_is_listed_opened_and_removed_through_its_worktree() {
+    let home = tempfile::tempdir().unwrap();
+    let repos = tempfile::tempdir().unwrap();
+    let app = scratch_repository(repos.path(), "example-app", "fix/app", APP_FILE, None);
+    let bare = repos.path().join("platform.git");
+    let (from, to) = (app.to_str().unwrap(), bare.to_str().unwrap());
+    git(repos.path(), &["clone", "--bare", from, to]);
+    let linked = worktrees_beside(&bare, 1).remove(0);
+    record_opened(home.path(), &[&linked]);
+
+    let mut rt = polled_window(home_app(home.path()));
+    let listed = rt.state.repositories.listed();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "platform");
+    assert!(rt.find(&worktree_key(&linked)).is_some());
+    assert_eq!(text_of_key(&rt, &uncommitted_key(&linked)), "clean");
+
+    // The cursor is on the one worktree there is to open.
+    window_key(&mut rt, Key::Enter, plain());
+    frames(&mut rt);
+    assert_eq!(open_repository_path(&rt.state), Some(linked.clone()));
+    window_key(&mut rt, Key::Text("Q".into()), shift());
+    frames(&mut rt);
+    window_key(&mut rt, Key::Text("x".into()), plain());
+    frames(&mut rt);
+    assert!(rt.state.repositories.listed().is_empty());
+    assert!(stored_recents(home.path()).is_empty());
+    assert!(linked.is_dir() && bare.is_dir());
+}
+
+#[test]
+fn x_takes_a_repository_out_with_every_worktree_it_was_opened_at() {
+    let home = tempfile::tempdir().unwrap();
+    let repos = tempfile::tempdir().unwrap();
+    let app = scratch_repository(repos.path(), "example-app", "fix/app", APP_FILE, None);
+    let platform = scratch_repository(
+        repos.path(),
+        "platform",
+        "fix/platform",
+        PLATFORM_FILE,
+        None,
+    );
+    let linked = worktrees_beside(&app, 2);
+    record_opened(home.path(), &[&app, &platform, &linked[0], &linked[1]]);
+
+    let mut rt = polled_window(home_app(home.path()));
+    assert_eq!(rt.state.repositories.listed().len(), 2);
+    assert_eq!(rt.state.repositories.listed()[0].entries.len(), 3);
+    // Whichever of its worktrees the cursor is on: it starts on the one opened last.
+    window_key(&mut rt, Key::Text("k".into()), plain());
+    let on = rt.state.repositories.cursor_folder().map(Path::to_path_buf);
+    assert_eq!(on, Some(linked[0].clone()));
+    window_key(&mut rt, Key::Text("x".into()), plain());
+    frames(&mut rt);
+    let listed = rt.state.repositories.listed();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "platform");
+    assert_eq!(stored_recents(home.path()), [platform]);
+    assert!(app.is_dir() && linked.iter().all(|path| path.is_dir()));
+}
+
+#[test]
+fn a_folder_dropped_on_home_opens_and_home_closes() {
+    let home = tempfile::tempdir().unwrap();
+    let repos = tempfile::tempdir().unwrap();
+    let app = scratch_repository(repos.path(), "example-app", "fix/app", APP_FILE, None);
+    let platform = scratch_repository(
+        repos.path(),
+        "platform",
+        "fix/platform",
+        PLATFORM_FILE,
+        None,
+    );
+    let mut rt = polled_window(window_app(home.path(), &app));
+    window_key(&mut rt, Key::Text("Q".into()), shift());
+    frames(&mut rt);
+    assert!(rt.state.shows_home());
+    let [x, y, w, h] = rect_of_key(&rt, HOME_KEY);
+    rt.drop_files(vec![platform.clone()], Some((x + w / 2.0, y + h / 2.0)));
+    frames(&mut rt);
+    assert_eq!(open_repository_path(&rt.state), Some(canonical(&platform)));
+    assert!(!rt.state.shows_home());
+    assert!(rt.find(HOME_KEY).is_none());
+}

@@ -152,7 +152,8 @@ impl SettingsOverlayState {
     }
 
     /// `←` / `→` (and `Enter`) on a row that steps: the queue on or off, its refresh age a
-    /// minute shorter or longer, the view Home opens on the one before or after. Returns whether the draft changed.
+    /// minute shorter or longer, the view Home opens on the one before or after. Returns
+    /// whether the draft changed.
     pub fn step_queue_row(&mut self, delta: i32) -> bool {
         let cursor = self.view_cursor();
         let queue = &mut self.draft.review_queue;
@@ -323,7 +324,7 @@ pub(super) fn query_prompt_spans<'a>(buffer: &str, theme: &TuiTheme) -> Vec<Span
 }
 
 /// Appends the section body: the queue's switch and refresh age, the views with what each is,
-/// the keys, Add, Restore, Home's Suggested reviews, what the last action did, and what a view
+/// the keys, Add, Restore, the view Home opens on, what the last action did, and what a view
 /// is.
 pub(super) fn push_lines<'a>(
     lines: &mut Vec<Line<'a>>,

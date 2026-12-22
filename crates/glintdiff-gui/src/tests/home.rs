@@ -91,7 +91,7 @@ impl ReviewQueueProvider for Fake {
 
     fn viewer(&self) -> Result<String> {
         self.calls.lock().unwrap().push("viewer".to_string());
-        Ok("niklas".to_string())
+        Ok("acme-reviewer".to_string())
     }
 
     fn list(&self, search: &QueueSearch, _: usize) -> Result<QueueListing> {
@@ -222,7 +222,7 @@ fn fill(queue: &mut ReviewQueue, items: Vec<QueueItem>, now: DateTime<Utc>) {
         },
         QueueEvent::Listed {
             host: "github.com".to_string(),
-            login: "niklas".to_string(),
+            login: "acme-reviewer".to_string(),
             search: None,
             items,
             truncated: false,
@@ -304,7 +304,7 @@ fn switching_views_asks_only_for_what_the_view_needs() {
         vec![item("acme/app", 1, "Fix token refresh race")],
         vec![{
             let mut mine = item("acme/app", 2, "My own change");
-            mine.author.login = "niklas".to_string();
+            mine.author.login = "acme-reviewer".to_string();
             mine.involvement.review_requested = false;
             mine
         }],
@@ -416,7 +416,7 @@ fn a_forced_refresh_drops_the_run_before_it_and_its_events() {
             first_seq,
             vec![QueueEvent::Listed {
                 host: "github.com".to_string(),
-                login: "niklas".to_string(),
+                login: "acme-reviewer".to_string(),
                 search: None,
                 items: vec![item("acme/app", 999, "From the dropped run")],
                 truncated: false,
@@ -1088,7 +1088,7 @@ fn arrive(state: &mut AppState, items: Vec<QueueItem>) {
             },
             QueueEvent::Listed {
                 host: "github.com".to_string(),
-                login: "niklas".to_string(),
+                login: "acme-reviewer".to_string(),
                 search: None,
                 items,
                 truncated: false,
@@ -2532,7 +2532,7 @@ fn home_opens_on_the_view_the_settings_name_and_comes_back_as_it_was_left() {
 fn the_strip_counts_the_first_view_whatever_view_home_shows() {
     let fx = create_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
-    let label = |rt: &Runtime<AppState>| accessible(rt, "btn-start-page").1;
+    let label = |rt: &Runtime<AppState>| accessible(rt, "btn-home").1;
     let now = state.clock.now();
     let mut queue = ReviewQueue::default();
     fill(&mut queue, items(&[1, 2, 3]), now);
@@ -2705,4 +2705,189 @@ fn letters_typed_into_the_filter_are_text_and_enter_gives_the_keyboard_back() {
     assert!(!field_has_focus(&rt, QUEUE_FILTER_KEY));
     window_key(&mut rt, Key::Text("z".into()), plain());
     assert!(rt.state.queue.snooze.is_some());
+}
+
+#[test]
+fn what_went_wrong_for_an_account_leaves_the_status_bar_to_the_keys() {
+    for scene in [
+        crate::HOME_SIGNED_OUT_SCENE,
+        crate::HOME_RATE_LIMITED_SCENE,
+        crate::HOME_OFFLINE_SCENE,
+    ] {
+        let mut rt = home_scene_window(scene);
+        rt.viewport = (760.0, 820.0);
+        rt.update(|_, _| ());
+        settle(&mut rt);
+        assert!(rt.find(&home_note_key(0)).is_some(), "{scene}");
+        let says = home_status(&rt.state);
+        assert!(says.starts_with("j/k move"), "{scene}: {says}");
+        assert!(says.ends_with("Esc back to the review"), "{scene}: {says}");
+    }
+    // With nothing wrong it says how fresh the rows are.
+    let says = home_status(&home_scene_window("home").state);
+    assert!(says.starts_with("Review Queue: "), "{says}");
+}
+
+#[test]
+fn the_place_home_is_at_is_in_view_among_many() {
+    let home = tempfile::tempdir().unwrap();
+    let fx = create_fixture();
+    let providers = fake_providers(
+        vec![item("acme/app", 1, "Fix token refresh race")],
+        Vec::new(),
+        Arc::new(Mutex::new(Vec::new())),
+        None,
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let mut state = window_app(home.path(), &fx.config.repo_path);
+    state.app_config.review_queue.enabled = true;
+    state.app_config.review_queue.views = (0..40)
+        .map(|n| glintdiff_core::review_queue::QueueView {
+            name: format!("View {n}"),
+            query: "review-requested:@me".to_string(),
+        })
+        .collect();
+    let mut rt = polled_window(state.with_review_queue_providers(providers));
+    window_key(&mut rt, Key::Text("Q".into()), shift());
+    frames(&mut rt);
+    let in_view = |rt: &Runtime<AppState>, key: &str| {
+        row_is_visible(rt, crate::home_ui::HOME_PLACES_SCROLL_KEY, key)
+    };
+    assert!(in_view(&rt, &home_view_key(0)));
+
+    // `[` wraps around to Repositories, the last place, and then to the last view.
+    window_key(&mut rt, Key::Text("[".into()), plain());
+    frames(&mut rt);
+    assert_eq!(rt.state.home_place(), HomePlace::Repositories);
+    assert!(in_view(&rt, crate::home_ui::HOME_REPOSITORIES_KEY));
+    window_key(&mut rt, Key::Text("[".into()), plain());
+    frames(&mut rt);
+    assert_eq!(rt.state.queue.view_index(), 39);
+    assert!(in_view(&rt, &home_view_key(39)));
+
+    // Home opens again where it was left, and so do the places when they are unfolded.
+    window_key(&mut rt, Key::Text("Q".into()), shift());
+    frames(&mut rt);
+    assert!(!rt.state.shows_home());
+    window_key(&mut rt, Key::Text("Q".into()), shift());
+    frames(&mut rt);
+    assert!(in_view(&rt, &home_view_key(39)));
+    for _ in 0..2 {
+        rt.update(|s, _| s.toggle_home_places());
+        frames(&mut rt);
+    }
+    assert!(in_view(&rt, &home_view_key(39)));
+
+    // From the last place on to the first.
+    for _ in 0..2 {
+        window_key(&mut rt, Key::Text("]".into()), plain());
+        frames(&mut rt);
+    }
+    assert_eq!(rt.state.queue.view_index(), 0);
+    assert!(in_view(&rt, &home_view_key(0)));
+}
+
+#[test]
+fn unfolding_the_places_leaves_the_rows_where_the_reader_scrolled_them() {
+    let home = tempfile::tempdir().unwrap();
+    let fx = create_fixture();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut rt = home_with_long_rows(home.path(), &fx, &calls);
+    window_key(&mut rt, Key::Text("Q".into()), shift());
+    frames(&mut rt);
+    let chosen = home_row_key(&rt.state.home_selected().unwrap().row.item.key);
+    let last = home_row_key(&rt.state.queue.rows().last().unwrap().row.item.key);
+    rt.update(|_, tx| tx.scroll_into_view(last.clone()));
+    frames(&mut rt);
+    assert!(!row_is_visible(&rt, HOME_ROWS_KEY, &chosen));
+    for _ in 0..2 {
+        rt.update(|s, _| s.toggle_home_places());
+        frames(&mut rt);
+    }
+    assert!(row_is_visible(&rt, HOME_ROWS_KEY, &last));
+}
+
+#[test]
+fn the_filter_is_still_there_when_home_is_left_and_opened_again() {
+    let home = tempfile::tempdir().unwrap();
+    let fx = create_fixture();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut rt = home_with_long_rows(home.path(), &fx, &calls);
+    window_key(&mut rt, Key::Text("Q".into()), shift());
+    frames(&mut rt);
+    let all = numbers(&rt.state);
+    window_key(&mut rt, Key::Text("f".into()), plain());
+    frames(&mut rt);
+    type_keys(&mut rt, "number 41");
+    window_key(&mut rt, Key::Enter, plain());
+    frames(&mut rt);
+    let listed = numbers(&rt.state);
+    assert!(!listed.is_empty() && listed.len() < all.len(), "{listed:?}");
+    window_key(&mut rt, Key::Escape, plain());
+    frames(&mut rt);
+    assert!(!rt.state.shows_home());
+    window_key(&mut rt, Key::Text("Q".into()), shift());
+    frames(&mut rt);
+    assert_eq!(rt.state.queue.filter.text, "number 41");
+    assert_eq!(numbers(&rt.state), listed);
+}
+
+#[test]
+fn a_filter_typed_letter_by_letter_comes_back_to_the_chosen_row() {
+    let chosen = |rt: &Runtime<AppState>| rt.state.home_selected().map(|s| s.row.item.key.number);
+    let type_filter = |rt: &mut Runtime<AppState>, text: &str| {
+        window_key(rt, Key::Text("f".into()), plain());
+        settle(rt);
+        for letter in text.chars() {
+            type_keys(rt, &letter.to_string());
+            settle(rt);
+        }
+    };
+    let on_the_third_row = || {
+        let mut rt = home_scene_window("home");
+        for _ in 0..2 {
+            window_key(&mut rt, Key::Text("j".into()), plain());
+        }
+        settle(&mut rt);
+        assert_eq!(chosen(&rt), Some(398));
+        rt
+    };
+
+    // At `ci` no row is listed; the finished filter lists the chosen one among others.
+    let mut rt = on_the_third_row();
+    type_filter(&mut rt, "ci");
+    assert!(numbers(&rt.state).is_empty());
+    assert_eq!(chosen(&rt), None);
+    for letter in ":failing".chars() {
+        type_keys(&mut rt, &letter.to_string());
+        settle(&mut rt);
+    }
+    assert!(numbers(&rt.state).len() > 1, "{:?}", numbers(&rt.state));
+    assert_ne!(numbers(&rt.state)[0], 398);
+    assert_eq!(chosen(&rt), Some(398));
+
+    // A filter that leaves the row out shows another; without the filter it is back.
+    let mut rt = on_the_third_row();
+    type_filter(&mut rt, "412");
+    assert_eq!(chosen(&rt), Some(412));
+    rt.update(|s, _| s.set_review_queue_filter(""));
+    settle(&mut rt);
+    assert_eq!(chosen(&rt), Some(398));
+
+    // A row the reader moved to since is the choice, and another view starts at its first.
+    let mut rt = on_the_third_row();
+    type_filter(&mut rt, "412");
+    rt.update(|s, _| s.select_home_row(0));
+    rt.update(|s, _| s.set_review_queue_filter(""));
+    settle(&mut rt);
+    assert_eq!(chosen(&rt), Some(412));
+
+    let mut rt = on_the_third_row();
+    type_filter(&mut rt, "412");
+    rt.update(|s, _| s.select_review_queue_view(1));
+    settle(&mut rt);
+    rt.update(|s, _| s.select_review_queue_view(0));
+    rt.update(|s, _| s.set_review_queue_filter(""));
+    settle(&mut rt);
+    assert_ne!(chosen(&rt), Some(398));
 }

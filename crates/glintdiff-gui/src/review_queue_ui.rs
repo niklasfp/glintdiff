@@ -1018,6 +1018,8 @@ impl AppState {
         self.leave_home_questions();
         if first_row {
             self.home_view_changing();
+        } else {
+            self.home_choice_stands();
         }
         self.queue.view = index;
         self.show_home_place(HomePlace::Queue);
@@ -1049,6 +1051,7 @@ impl AppState {
                 }
             }
         }
+        self.home_filter_changing();
         self.queue_rows_changed();
     }
 
@@ -1089,9 +1092,11 @@ impl AppState {
 
     // ----- Opening a row ------------------------------------------------------------------
 
-    /// Opens the pull request of a row of Home the way the switcher opens `owner/repo#N`: the clone that has its repository as a remote is opened and the
-    /// pull request fetched there. With no clone the switcher offers "Choose its folder…".
+    /// Opens the pull request of a row of Home the way the switcher opens `owner/repo#N`: the
+    /// clone that has its repository as a remote is opened and the pull request fetched there.
+    /// With no clone the switcher offers "Choose its folder…".
     pub fn open_review_queue_row(&mut self, key: &QueueItemKey) {
+        self.home_choice_stands();
         self.open_review_queue_row_from(key, RowOrigin::Home);
     }
 
@@ -1303,6 +1308,7 @@ impl AppState {
             return;
         }
         self.status_message = Some(snoozed_sentence(&pending.key, until));
+        self.home_choice_stands();
         let _ = self.save_queue_snoozes();
         self.queue_rows_changed();
     }

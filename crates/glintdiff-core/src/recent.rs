@@ -381,38 +381,54 @@ pub struct ListedRepository {
 }
 
 /// The repositories of `list` in its order, each with what `glances` holds about it. Entries
-/// that are worktrees of one repository become one, at the place of the most recent.
+/// that are worktrees of one repository become one, at the place of the most recent, also
+/// those not looked at yet that a worktree of it names.
 pub fn listed_repositories(
     list: &RecentRepositories,
     glances: &HashMap<PathBuf, RepositoryGlance>,
 ) -> Vec<ListedRepository> {
+    // The repository each working tree belongs to, as far as somebody looked.
+    let mut repository_of: HashMap<&Path, &Path> = HashMap::new();
+    for glance in list.entries().iter().filter_map(|e| glances.get(&e.path)) {
+        if let Some(common_dir) = common_dir_of(glance) {
+            repository_of.extend(glance.worktrees().map(|(path, _)| (path, common_dir)));
+        }
+    }
     let mut listed: Vec<ListedRepository> = Vec::new();
+    // Where each repository is in `listed`, by its common Git directory.
+    let mut places: HashMap<&Path, usize> = HashMap::new();
     for entry in list.entries() {
         let glance = glances.get(&entry.path);
-        let common_dir = glance.and_then(common_dir_of);
-        let known = common_dir.and_then(|common_dir| {
-            listed
-                .iter_mut()
-                .find(|r| r.glance.as_ref().and_then(common_dir_of) == Some(common_dir))
-        });
-        if let Some(known) = known {
-            known.entries.push(entry.path.clone());
-            continue;
+        let repository = match glance {
+            Some(glance) => common_dir_of(glance),
+            None => repository_of.get(entry.path.as_path()).copied(),
+        };
+        let at = match repository {
+            Some(common_dir) => *places.entry(common_dir).or_insert(listed.len()),
+            None => listed.len(),
+        };
+        if at == listed.len() {
+            listed.push(ListedRepository {
+                name: entry.name(),
+                path: entry.path.clone(),
+                opened_at: entry.opened_at,
+                entries: Vec::new(),
+                glance: None,
+            });
         }
-        let (name, path) = match glance {
-            Some(RepositoryGlance::Present {
+        let known = &mut listed[at];
+        known.entries.push(entry.path.clone());
+        // What is said of it comes from the most recent entry that was looked at.
+        if known.glance.is_none() {
+            known.glance = glance.cloned();
+            if let Some(RepositoryGlance::Present {
                 common_dir,
                 worktrees,
-            }) => name_and_place(common_dir, worktrees, entry),
-            _ => (entry.name(), entry.path.clone()),
-        };
-        listed.push(ListedRepository {
-            name,
-            path,
-            opened_at: entry.opened_at,
-            entries: vec![entry.path.clone()],
-            glance: glance.cloned(),
-        });
+            }) = glance
+            {
+                (known.name, known.path) = name_and_place(common_dir, worktrees, entry);
+            }
+        }
     }
     listed
 }
@@ -954,6 +970,42 @@ mod tests {
         }
         let left = RecentRepositories::forget(&file, &listed[0].entries).unwrap();
         assert_eq!(left.paths(), [tools]);
+    }
+
+    #[test]
+    fn an_entry_not_looked_at_yet_joins_the_repository_that_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = repository(&root, "example-app", "main");
+        let linked = root.join("export-worktree");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/export",
+                linked.to_str().unwrap(),
+            ],
+        );
+        let other = repository(&root, "platform", "main");
+        for order in [[&linked, &other, &repo], [&repo, &other, &linked]] {
+            let list = RecentRepositories::from_entries(order.map(|path| RecentRepository {
+                path: path.clone(),
+                opened_at: at(1),
+            }));
+            for seen in [&linked, &repo] {
+                let glances = HashMap::from([(seen.clone(), glance(seen))]);
+                let listed = listed_repositories(&list, &glances);
+                assert_eq!(listed.len(), 2);
+                assert_eq!(listed[0].name, "example-app");
+                assert_eq!(listed[0].path, repo);
+                assert_eq!(listed[0].entries, [order[0].clone(), order[2].clone()]);
+                assert_eq!(listed[0].glance.as_ref(), glances.get(seen));
+                assert_eq!(listed[1].path, other);
+            }
+            assert_eq!(listed_repositories(&list, &HashMap::new()).len(), 3);
+        }
     }
 
     #[test]

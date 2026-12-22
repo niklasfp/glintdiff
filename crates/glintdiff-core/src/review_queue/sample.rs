@@ -31,7 +31,7 @@ use crate::review_queue::{
 pub const SAMPLE_HOST: &str = "github.com";
 
 /// The login the sample account belongs to.
-pub const SAMPLE_LOGIN: &str = "niklas";
+pub const SAMPLE_LOGIN: &str = "acme-reviewer";
 
 /// Which state of the queue a scene shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

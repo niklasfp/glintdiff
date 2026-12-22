@@ -3443,7 +3443,7 @@ fn a_narrow_window_cuts_nothing_of_its_frame_off() {
                 "titlebar-name",
                 "btn-palette",
                 crate::frame_ui::PRIMARY_ACTION_KEY,
-                "btn-start-page",
+                "btn-home",
                 "btn-settings",
             ]
             .into_iter()
@@ -8013,14 +8013,11 @@ fn the_strip_toggles_home_over_the_review() {
 
     // A named button at the top of the strip, left of the review.
     assert_eq!(
-        accessible(&rt, "btn-start-page"),
+        accessible(&rt, "btn-home"),
         ("button".into(), "Home".into(), vec!["unchecked".into()])
     );
-    assert_eq!(
-        help_of_key(&rt, "btn-start-page").as_deref(),
-        Some("Home (Q)")
-    );
-    let [home_x, _, home_w, _] = rect_of_key(&rt, "btn-start-page");
+    assert_eq!(help_of_key(&rt, "btn-home").as_deref(), Some("Home (Q)"));
+    let [home_x, _, home_w, _] = rect_of_key(&rt, "btn-home");
     let [page_x, _, _, _] = rect_of_key(&rt, "tab-page");
     assert!(home_x + home_w <= page_x);
 
@@ -8043,13 +8040,14 @@ fn the_strip_toggles_home_over_the_review() {
             .any(|entry| matches!(entry.action, crate::PaletteAction::ShowHome))
     };
     assert!(palette_has_show(&mut rt, "home"));
+    assert!(palette_has_show(&mut rt, "start"));
     rt.state.palette_query = rune::TextEdit::default();
 
     // The palette opens the page too, and the Home button closes it.
     rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::ShowHome));
     frames(&mut rt);
     assert!(rt.state.home.open && rt.find(HOME_KEY).is_some());
-    click(&mut rt, "btn-start-page");
+    click(&mut rt, "btn-home");
     frames(&mut rt);
     assert!(!rt.state.home.open);
 
@@ -8057,7 +8055,7 @@ fn the_strip_toggles_home_over_the_review() {
     // reading position are all still there.
     let paths = entry_paths(&rt.state);
     rt.update(|s, _| s.assistant_input = rune::TextEdit::new("Why is this?"));
-    click(&mut rt, "btn-start-page");
+    click(&mut rt, "btn-home");
     frames(&mut rt);
     assert!(rt.state.home.open);
     assert!(rt.state.workspace.is_some());
@@ -8113,11 +8111,11 @@ fn the_strip_toggles_home_over_the_review() {
     // The button stays put and shows that the page is over the review, whose own bar is
     // gone with its toggles.
     assert_eq!(
-        accessible(&rt, "btn-start-page"),
+        accessible(&rt, "btn-home"),
         ("button".into(), "Home".into(), vec!["checked".into()])
     );
     assert_eq!(
-        help_of_key(&rt, "btn-start-page").as_deref(),
+        help_of_key(&rt, "btn-home").as_deref(),
         Some("Back to the review (Q)")
     );
     for panel in [SidePanel::Navigator, SidePanel::Inspector] {
@@ -8126,7 +8124,7 @@ fn the_strip_toggles_home_over_the_review() {
     }
 
     // A second press on Home returns to the review as it was.
-    click(&mut rt, "btn-start-page");
+    click(&mut rt, "btn-home");
     frames(&mut rt);
     assert!(!rt.state.home.open && !rt.state.shows_home());
     assert!(rt.find("diff-pane").is_some() && rt.find(HOME_KEY).is_none());
@@ -8139,19 +8137,19 @@ fn the_strip_toggles_home_over_the_review() {
     );
 
     // So do its key and Esc.
-    click(&mut rt, "btn-start-page");
+    click(&mut rt, "btn-home");
     frames(&mut rt);
     window_key(&mut rt, Key::Text("Q".into()), shift());
     frames(&mut rt);
     assert!(!rt.state.home.open && rt.find("diff-pane").is_some());
 
-    click(&mut rt, "btn-start-page");
+    click(&mut rt, "btn-home");
     frames(&mut rt);
     window_key(&mut rt, Key::Escape, plain());
     assert!(!rt.state.home.open && rt.find("diff-pane").is_some());
 
     // A palette command that works on the review takes the page away first.
-    click(&mut rt, "btn-start-page");
+    click(&mut rt, "btn-home");
     frames(&mut rt);
     rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::SelectFile(APP_FILE.into())));
     frames(&mut rt);
@@ -8159,7 +8157,7 @@ fn the_strip_toggles_home_over_the_review() {
 
     // The repository that is open is a way back too, not a reload.
     assert!(rt.find(HOME_REPOSITORIES_KEY).is_none());
-    click(&mut rt, "btn-start-page");
+    click(&mut rt, "btn-home");
     frames(&mut rt);
     let row = worktree_key(rt.state.repositories.cursor_folder().unwrap());
     click(&mut rt, &row);
@@ -8169,7 +8167,7 @@ fn the_strip_toggles_home_over_the_review() {
     assert_eq!(entry_paths(&rt.state), paths);
 
     // Choosing another repository from the page still asks about what would be lost.
-    click(&mut rt, "btn-start-page");
+    click(&mut rt, "btn-home");
     frames(&mut rt);
     rt.update(|s, _| s.open_recent(&platform));
     frames(&mut rt);
@@ -8208,12 +8206,12 @@ fn a_home_round_trip_keeps_the_scroll_where_it_was() {
 
     // The page goes over the mounted review, so no viewport can fall back to its start.
     for way in 0..3 {
-        click(&mut rt, "btn-start-page");
+        click(&mut rt, "btn-home");
         frames(&mut rt);
         assert!(rt.find(HOME_KEY).is_some());
         assert_eq!(rt.state.preview.text_scroll_offset(), offset, "way {way}");
         match way {
-            0 => click(&mut rt, "btn-start-page"),
+            0 => click(&mut rt, "btn-home"),
             1 => {
                 window_key(&mut rt, Key::Text("Q".into()), shift());
             }
@@ -8244,7 +8242,7 @@ fn a_home_round_trip_keeps_the_keyboard_in_its_pane() {
     };
     assert_eq!(focused_key(&rt).as_deref(), Some(NAV_PANE_KEY));
 
-    click(&mut rt, "btn-start-page");
+    click(&mut rt, "btn-home");
     frames(&mut rt);
     assert!(rt.state.home.open);
     window_key(&mut rt, Key::Escape, plain());

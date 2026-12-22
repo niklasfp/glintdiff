@@ -152,6 +152,9 @@ pub struct HomeUi {
     pub(crate) pane: HomeDetail,
     /// Another view was chosen: its first row is.
     view_changed: bool,
+    /// The pull request that was chosen when the filter line took it out of the rows. It is
+    /// chosen again once it is listed again, unless the reader chose or used another row since.
+    filtered_out: Option<QueueItemKey>,
     /// What is to be scrolled before the next frame.
     pub(crate) scroll: HomeScroll,
 }
@@ -167,6 +170,10 @@ pub(crate) struct HomeScroll {
     /// The chosen row into view once the rows have been laid out: they mount at their top when
     /// they come on screen again, and a request made before their first layout lands short.
     selection_after_mount: bool,
+    /// The place Home is at into view, among the places on the left.
+    place: bool,
+    /// The same once the places have been laid out.
+    place_after_mount: bool,
     /// The details to their top: another pull request.
     pub(crate) detail_top: bool,
 }
@@ -261,6 +268,7 @@ impl AppState {
         let last = self.queue.shown.len().saturating_sub(1);
         self.home.cursor = self.home.cursor.min(last);
         self.home.scroll.selection_after_mount = true;
+        self.home.scroll.place_after_mount = true;
         self.sync_queue_detail();
     }
 
@@ -306,6 +314,7 @@ impl AppState {
     pub fn show_home_place(&mut self, place: HomePlace) {
         let from = self.home_place();
         self.home.place = place;
+        self.home.scroll.place = true;
         if self.home_place() == from {
             return;
         }
@@ -347,6 +356,8 @@ impl AppState {
     pub fn toggle_home_places(&mut self) {
         let shown = self.home.places_shown();
         self.home.places = Some(!shown);
+        // They mount at their top.
+        self.home.scroll.place_after_mount = true;
     }
 
     // ----- The chosen row -----------------------------------------------------------------
@@ -363,7 +374,14 @@ impl AppState {
             return;
         }
         self.home.cursor = index;
+        self.home_choice_stands();
         self.sync_queue_detail();
+    }
+
+    /// The reader chose the row the cursor is on, or did something with it: a pull request the
+    /// filter line took out of the rows is not gone back to.
+    pub(crate) fn home_choice_stands(&mut self) {
+        self.home.filtered_out = None;
     }
 
     /// Chooses the row at `index` from outside the rows ("Next in Review Queue"), and has it in
@@ -379,6 +397,7 @@ impl AppState {
     pub fn show_home_detail(&mut self) {
         if self.home.narrow() && self.shows_home_queue() && self.home_selected().is_some() {
             self.home.showing_detail = true;
+            self.home_choice_stands();
         }
     }
 
@@ -409,17 +428,31 @@ impl AppState {
         self.home_selected().map(|shown| shown.row.item.key.clone())
     }
 
+    /// The filter line is about to list other rows: what is chosen now is what the reader goes
+    /// back to when a letter more lists it again.
+    pub(crate) fn home_filter_changing(&mut self) {
+        if self.home.filtered_out.is_none() {
+            self.home.filtered_out = self.home_anchor();
+        }
+    }
+
     /// The choice stays on the same pull request when the rows change, or on the row that took
-    /// its place.
+    /// its place. One the filter line took out is chosen again when it is back.
     pub(crate) fn restore_home_anchor(&mut self, anchor: Option<QueueItemKey>) {
         let shown = &self.queue.shown;
         let home = &mut self.home;
         if std::mem::take(&mut home.view_changed) {
             home.cursor = 0;
+            home.filtered_out = None;
             home.scroll.rows_top = true;
         } else {
-            let at = anchor
-                .and_then(|key| shown.iter().position(|row| row.row.item.key == key))
+            let place = |key: &QueueItemKey| shown.iter().position(|row| row.row.item.key == *key);
+            let back = home.filtered_out.as_ref().and_then(place);
+            if back.is_some() {
+                home.filtered_out = None;
+            }
+            let at = back
+                .or_else(|| anchor.as_ref().and_then(place))
                 .unwrap_or_else(|| home.cursor.min(shown.len().saturating_sub(1)));
             if at != home.cursor {
                 home.scroll.selection = true;
@@ -463,6 +496,13 @@ impl AppState {
                 asked = true;
             }
         }
+        if scroll.place && self.home.places_shown() {
+            tx.scroll_into_view(match self.home_place() {
+                HomePlace::Queue => home_view_key(self.queue.view_index()),
+                HomePlace::Repositories => HOME_REPOSITORIES_KEY.to_string(),
+            });
+            asked = true;
+        }
         if scroll.detail_top {
             tx.scroll_to_instant(HOME_DETAIL_SCROLL_KEY, 0.0, 0.0);
             asked = true;
@@ -470,6 +510,10 @@ impl AppState {
         if scroll.selection_after_mount {
             // Asked at the next poll, after the frame that lays the rows out.
             self.home.scroll.selection = true;
+            asked = true;
+        }
+        if scroll.place_after_mount {
+            self.home.scroll.place = true;
             asked = true;
         }
         asked
@@ -1191,7 +1235,8 @@ fn empty_view(s: &AppState, count: Option<usize>, theme: &GuiTheme, kit: &Kit) -
     empty
 }
 
-/// The status bar's line while Home shows: how fresh the queue is, and the keys.
+/// The status bar's line while Home shows: how fresh the queue is, and the keys. An account's
+/// error stands above the rows ([`home_note_key`]); here it would push the keys out.
 pub(crate) fn home_status(s: &AppState) -> String {
     let back = match s.workspace {
         _ if s.home.shows_detail() => " · Esc back to the rows",
@@ -1204,11 +1249,14 @@ pub(crate) fn home_status(s: &AppState) -> String {
              request · ⌘K palette{back}"
         );
     }
-    let fresh = s
-        .queue
-        .chosen()
-        .map(|view| s.queue.queue.status_line(view, &s.clock))
-        .unwrap_or_default();
+    let noted = s.queue.accounts.iter().any(|a| a.error.is_some());
+    let fresh = match s.queue.chosen() {
+        Some(view) if !noted => format!(
+            "Review Queue: {} · ",
+            s.queue.queue.status_line(view, &s.clock)
+        ),
+        _ => String::new(),
+    };
     let snooze = match s
         .home_selected()
         .is_some_and(|shown| s.queue.queue.snooze_of(&shown.row.item.key).is_some())
@@ -1216,8 +1264,5 @@ pub(crate) fn home_status(s: &AppState) -> String {
         true => "u bring back",
         false => "z snooze",
     };
-    format!(
-        "Review Queue: {fresh} · j/k move · Enter open · {snooze} · f filter · r refresh · [ ] \
-         views{back}"
-    )
+    format!("{fresh}j/k move · Enter open · {snooze} · f filter · r refresh · [ ] views{back}")
 }

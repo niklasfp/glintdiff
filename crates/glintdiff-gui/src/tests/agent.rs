@@ -168,7 +168,7 @@ fn what_shows_something_else_than_the_worktree_stops_its_agent() {
             if by_key {
                 text_key(&mut rt, "Q");
             } else {
-                click(&mut rt, "btn-start-page");
+                click(&mut rt, "btn-home");
             }
             settle(&mut rt);
             assert!(rt.state.home.open);

@@ -1299,7 +1299,7 @@ mod tests {
     fn listed(host: &str, search: Option<&str>, items: Vec<QueueItem>) -> QueueEvent {
         QueueEvent::Listed {
             host: host.to_string(),
-            login: "niklas".to_string(),
+            login: "acme-reviewer".to_string(),
             search: search.map(str::to_string),
             items,
             truncated: false,
@@ -1925,7 +1925,7 @@ mod tests {
             request.seq,
             QueueEvent::Listed {
                 host: "github.com".to_string(),
-                login: "niklas".to_string(),
+                login: "acme-reviewer".to_string(),
                 search: None,
                 items: vec![requested("github.com", "acme/app", 1)],
                 truncated: true,
@@ -2196,7 +2196,7 @@ mod tests {
         .into_iter()
         .map(|(repo, number, additions)| {
             let mut item = item("github.com", repo, number);
-            item.author.login = "niklas".to_string();
+            item.author.login = "acme-reviewer".to_string();
             item.size = Some(DiffSize {
                 additions,
                 deletions: 0,
@@ -2556,7 +2556,7 @@ mod tests {
         let mut queue = filled(vec![requested("github.com", "acme/app", 1)]);
         let request = queue.refresh_request(&mine, at(0), FRESH, false).unwrap();
         let mut own = item("github.com", "acme/lib", 7);
-        own.author.login = "niklas".to_string();
+        own.author.login = "acme-reviewer".to_string();
         queue.apply(
             request.seq,
             listed(
@@ -2757,7 +2757,7 @@ mod tests {
         let older = requested("github.com", "acme/app", 1);
         let mut newer = older.clone();
         newer.updated_at += TimeDelta::minutes(5);
-        newer.author.login = "niklas".to_string();
+        newer.author.login = "acme-reviewer".to_string();
 
         // Snoozed while the involvement listing has the older time and the search the newer:
         // the snooze takes the newer, so neither view shows it.
@@ -2844,7 +2844,7 @@ mod tests {
             request.seq,
             QueueEvent::Listed {
                 host: "github.com".to_string(),
-                login: "niklas".to_string(),
+                login: "acme-reviewer".to_string(),
                 search: None,
                 items: vec![requested("github.com", "acme/app", 1)],
                 truncated: true,
@@ -2865,7 +2865,7 @@ mod tests {
             request.seq,
             QueueEvent::Listed {
                 host: "github.com".to_string(),
-                login: "niklas".to_string(),
+                login: "acme-reviewer".to_string(),
                 search: None,
                 items: Vec::new(),
                 truncated: false,
@@ -2883,7 +2883,7 @@ mod tests {
         let involvement = view("review-requested:@me");
         let mine = view("author:@me");
         let mut pr = requested("github.com", "acme/app", 1);
-        pr.author.login = "niklas".to_string();
+        pr.author.login = "acme-reviewer".to_string();
         let mut queue = filled(vec![pr.clone()]);
 
         // Enrich involvement with threads + ci + local facts.

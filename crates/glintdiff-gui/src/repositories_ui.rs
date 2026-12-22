@@ -322,7 +322,7 @@ impl RepositoriesUi {
         let mut folders: Vec<PathBuf> = Vec::new();
         for glance in self.listed.iter().filter_map(|r| r.glance.as_ref()) {
             for (path, worktree) in glance.worktrees() {
-                if !worktree.is_prunable && !folders.iter().any(|known| known == path) {
+                if !is_gone(worktree) && !folders.iter().any(|known| known == path) {
                     folders.push(path.to_path_buf());
                 }
             }
@@ -499,6 +499,19 @@ impl AppState {
         if let Some(path) = repository.map(|repository| repository.path.clone()) {
             self.forget_repository(&path);
         }
+    }
+
+    /// For the tests: a list with these repositories, none of them looked at.
+    #[cfg(test)]
+    pub(crate) fn list_repositories(&mut self, entries: [RecentRepository; 2]) {
+        self.set_recents(RecentRepositories::from_entries(entries));
+    }
+
+    /// For the tests: what one of them looks like, as the run that looks at them says it.
+    #[cfg(test)]
+    pub(crate) fn repository_glanced(&mut self, path: PathBuf, glance: RepositoryGlance) {
+        self.repositories.glances.insert(path, glance);
+        self.repositories.list_changed();
     }
 
     /// Clear Recent: forgets every repository of the list.
@@ -755,6 +768,7 @@ impl AppState {
             is_locked: false,
             lock_reason: None,
             is_prunable: false,
+            is_missing: false,
             glance,
             issue_keys: Vec::new(),
         };
@@ -768,6 +782,7 @@ impl AppState {
         };
         let gone = WorktreeInfo {
             is_prunable: true,
+            is_missing: true,
             ..worktree("platform-old-spike", "spike/queues", false, None)
         };
         let demo = [
@@ -1130,6 +1145,11 @@ fn repository_row(
         })
 }
 
+/// Whether the folder of `worktree` is gone: there is nothing to count in it.
+fn is_gone(worktree: &WorktreeInfo) -> bool {
+    worktree.is_prunable || worktree.is_missing
+}
+
 /// One worktree of a repository: its branch, its folder, the line of its review when there is
 /// one, and what is not committed in it.
 fn worktree_row(
@@ -1148,7 +1168,7 @@ fn worktree_row(
     let small = theme.small(kit);
     let branch = info.head_label();
     let folder = format!("in {}", repository_name(path));
-    let (state, color) = if info.is_prunable {
+    let (state, color) = if is_gone(info) {
         ("the folder is gone".to_string(), theme.warn)
     } else {
         match ui.uncommitted(path) {

@@ -198,7 +198,7 @@ fn home_tile(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         "Home (Q)"
     };
     let tile = icon_tile(
-        "btn-start-page",
+        "btn-home",
         label,
         help.to_string(),
         &HOME_ICON,

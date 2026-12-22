@@ -211,7 +211,8 @@ pub fn render_app(
     // Above everything else: it is asked while another dialog holds the text in question.
     mount_switch_confirm(s, theme, kit, &mut overlays);
     mount_quit_confirm(s, theme, kit, &mut overlays);
-    // A dialog over the permission card hides it; Home does too, and so does a window that is off screen or does not have the keyboard.
+    // A dialog over the permission card hides it; Home does too, and so does a window that is
+    // off screen or does not have the keyboard.
     crate::code_mode_ui::card_built(
         s,
         overlays.is_empty() && !s.home.open && s.window_visible && s.window_focused,

@@ -32,7 +32,7 @@ pub enum Section {
     Comments,
     Editor,
     Providers,
-    /// The Review Queue: its switch and refresh interval, Home's Suggested reviews and the
+    /// The Review Queue: its switch and refresh interval, the view Home opens on and the
     /// views (`[[review_queue.views]]`, edited through [`crate::review_queue::view_settings`]).
     QueueViews,
     /// The repository's issue tracker patterns ([`crate::autolink_settings`]). The one section

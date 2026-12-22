@@ -4693,7 +4693,7 @@ fn settings_can_turn_off_the_desktop_apps_recent_repositories() {
     let before = render_to_string(&mut model, 150, 36);
     assert!(
         before.contains("Remember recent repositories")
-            && before.contains("start page, Open Recent, Review Queue clones"),
+            && before.contains("Home, Open Recent, Review Queue clones"),
         "{before}"
     );
     let _ = update(&mut model, Msg::OverlayConfirm);
@@ -15858,7 +15858,7 @@ mod review_queue {
         let screen = render_to_string(&mut model, 160, 40);
         for text in [
             "Review Queue",
-            "@niklas",
+            "@acme-reviewer",
             "Needs review",
             "acme/app #412",
             "Fix token refresh race",
@@ -16750,7 +16750,7 @@ mod review_queue {
         let screen = render_picker(&picker, 140, 30);
         assert!(screen.contains("GlintDiff — Review Queue"), "{screen}");
         assert!(screen.contains("Fix token refresh race"), "{screen}");
-        assert!(screen.contains("@niklas"), "{screen}");
+        assert!(screen.contains("@acme-reviewer"), "{screen}");
     }
 
     #[test]

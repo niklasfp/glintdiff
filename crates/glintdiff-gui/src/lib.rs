@@ -4048,7 +4048,9 @@ impl AppState {
         }
         for (label, hint, action) in file {
             let matches = |text: &str| text.to_ascii_lowercase().contains(&q);
-            if q.is_empty() || matches(&label) || hint.as_deref().is_some_and(matches) {
+            // Home is where the app starts, and is looked for by that word too.
+            let also = matches!(action, PaletteAction::ShowHome) && matches("start page");
+            if q.is_empty() || also || matches(&label) || hint.as_deref().is_some_and(matches) {
                 out.push(PaletteEntry {
                     group: PaletteGroup::Commands,
                     label,

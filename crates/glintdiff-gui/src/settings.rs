@@ -53,7 +53,7 @@ pub enum SettingsSection {
     Comments,
     Editor,
     Providers,
-    /// The Review Queue: its switch and refresh interval, Home's Suggested reviews and the
+    /// The Review Queue: its switch and refresh interval, the view Home opens on and the
     /// views, which are the built-in ones until the first change.
     QueueViews,
     /// The repository's issue tracker patterns: stored at once, outside the config draft.
