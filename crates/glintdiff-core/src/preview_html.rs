@@ -2140,6 +2140,28 @@ mod tests {
     }
 
     #[test]
+    fn brackets_in_text_are_never_written_behind_a_backslash() {
+        let preview = parse_html(
+            "<p>[E = mc^2]</p><p>f(x) <b>[b]</b> <a href=\"https://a.example/x\">[link] (1)</a></p>\
+             <table><tr><th>a[0]</th></tr><tr><td>g(y)</td></tr></table>",
+        );
+        for escaped in ["\\[", "\\]", "\\(", "\\)"] {
+            assert!(!preview.markdown.contains(escaped), "{}", preview.markdown);
+        }
+        assert_eq!(parse_markdown(&preview.markdown).blocks.len(), 3);
+        let shown: String = pulldown_cmark::Parser::new_ext(
+            &preview.markdown,
+            pulldown_cmark::Options::ENABLE_TABLES,
+        )
+        .filter_map(|event| match event {
+            pulldown_cmark::Event::Text(text) => Some(text.into_string()),
+            _ => None,
+        })
+        .collect();
+        assert_eq!(shown, "[E = mc^2]f(x) [b] [link] (1)a[0]g(y)");
+    }
+
+    #[test]
     fn hostile_html_renders_inert_text_only_with_zero_fetches_or_scripts() {
         let hostile = r#"<!DOCTYPE html>
 <html>
