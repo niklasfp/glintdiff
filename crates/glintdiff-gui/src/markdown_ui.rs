@@ -77,8 +77,9 @@ impl Document {
     }
 }
 
-/// The most steps the component's search for web addresses may take in what is drawn at once: a
-/// sixth of a second at the slowest. Text written to be read takes a small part of that.
+/// The most steps the component's search for web addresses may take in one text, or in all the
+/// comments of a review together: a sixth of a second at the slowest. Text written to be read
+/// takes a small part of that.
 const MAX_ADDRESS_SEARCH_STEPS: usize = 32 * 1024 * 1024;
 
 /// Whether the Markdown component may look for web addresses by itself (`autolink`,
