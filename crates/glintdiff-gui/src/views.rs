@@ -2715,28 +2715,29 @@ fn source_row_el(s: &AppState, lines: &SourceLines, index: usize, look: &RowLook
                 }),
         )
         .child(
-            col().grow(1.0).min_w(0.0).child(
-                diff_code_el_interactive(
-                    line_text,
-                    &hl,
-                    &[],
-                    source_line_identifiers(s, &sv.path, line_no),
-                    DiffSide::New,
-                    Some(line_no),
-                    false,
-                    s.nav_modifier_held,
-                    stamp,
-                    theme,
-                    syn,
-                    theme.ink,
-                    theme.bg,
-                    theme.mono(kit),
-                )
-                .selection_color(kit.selection())
-                .on_secondary_press(move |s: &mut AppState, at, tx| {
-                    crate::copy_ui::code_menu(s, Some(code_line), at, tx);
-                }),
-            ),
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(crate::copy_ui::with_code_menu(
+                    diff_code_el_interactive(
+                        line_text,
+                        &hl,
+                        &[],
+                        source_line_identifiers(s, &sv.path, line_no),
+                        DiffSide::New,
+                        Some(line_no),
+                        false,
+                        s.nav_modifier_held,
+                        stamp,
+                        theme,
+                        syn,
+                        theme.ink,
+                        theme.bg,
+                        theme.mono(kit),
+                    )
+                    .selection_color(kit.selection()),
+                    Some(code_line),
+                )),
         ),
     )
 }
@@ -3089,28 +3090,29 @@ fn render_unified_line_row(
     )
     .child(text(sign).font(theme.mono(kit)).color(sign_color))
     .child(
-        col().grow(1.0).min_w(0.0).child(
-            diff_code_el_interactive(
-                &line.content,
-                &hl,
-                &line.inline_spans,
-                ids,
-                side,
-                ln,
-                line.kind != DiffLineKind::Context,
-                s.nav_modifier_held,
-                stamp,
-                theme,
-                syn,
-                theme.ink,
-                emph_bg,
-                theme.mono(kit),
-            )
-            .selection_color(kit.selection())
-            .on_secondary_press(move |s: &mut AppState, at, tx| {
-                crate::copy_ui::code_menu(s, code_line, at, tx);
-            }),
-        ),
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .child(crate::copy_ui::with_code_menu(
+                diff_code_el_interactive(
+                    &line.content,
+                    &hl,
+                    &line.inline_spans,
+                    ids,
+                    side,
+                    ln,
+                    line.kind != DiffLineKind::Context,
+                    s.nav_modifier_held,
+                    stamp,
+                    theme,
+                    syn,
+                    theme.ink,
+                    emph_bg,
+                    theme.mono(kit),
+                )
+                .selection_color(kit.selection()),
+                code_line,
+            )),
     )
 }
 
@@ -3249,26 +3251,26 @@ fn render_split_cell(
             .min_w(0.0)
             .clip_rounded(0.0)
             .child(other_side_unmarked(
-                diff_code_el_interactive(
-                    &line.content,
-                    &hl,
-                    &line.inline_spans,
-                    ids,
-                    side,
-                    ln,
-                    line.kind != DiffLineKind::Context,
-                    s.nav_modifier_held,
-                    stamp,
-                    theme,
-                    syn,
-                    theme.ink,
-                    emph_bg,
-                    theme.mono(kit),
-                )
-                .selection_color(kit.selection())
-                .on_secondary_press(move |s: &mut AppState, at, tx| {
-                    crate::copy_ui::code_menu(s, code_line, at, tx);
-                }),
+                crate::copy_ui::with_code_menu(
+                    diff_code_el_interactive(
+                        &line.content,
+                        &hl,
+                        &line.inline_spans,
+                        ids,
+                        side,
+                        ln,
+                        line.kind != DiffLineKind::Context,
+                        s.nav_modifier_held,
+                        stamp,
+                        theme,
+                        syn,
+                        theme.ink,
+                        emph_bg,
+                        theme.mono(kit),
+                    )
+                    .selection_color(kit.selection()),
+                    code_line,
+                ),
                 s.code_selection_side.is_some_and(|on| on != side),
             )),
     )

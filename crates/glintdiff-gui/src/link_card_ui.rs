@@ -21,8 +21,6 @@ use rune_kit::Kit;
 use crate::AppState;
 use crate::theme::GuiTheme;
 
-/// The key of the element the card is anchored to: the line box of the hovered link.
-pub const LINK_CARD_ANCHOR: &str = "link-card-anchor";
 /// The key of the card.
 pub const LINK_CARD_KEY: &str = "link-card";
 /// How wide the card is drawn, in points.
@@ -247,12 +245,6 @@ pub fn mount_link_card(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut
     let Some([x, y, w, h]) = s.link_card.rect else {
         return;
     };
-    // A box just under the link's line, so it never covers the link and ends its hover.
-    overlays.push(
-        el().key(LINK_CARD_ANCHOR)
-            .absolute(x, y + h)
-            .size(w.max(1.0), 0.0),
-    );
     overlays.push(
         col()
             .key(LINK_CARD_KEY)
@@ -263,6 +255,7 @@ pub fn mount_link_card(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut
             .border(1.0, theme.border_focus)
             .shadow(4.0, 16.0, theme.scrim)
             .child(card_body(&card, s, theme, kit))
-            .anchored(LINK_CARD_ANCHOR, Side::Bottom, Align::Start, 6.0),
+            // Under the link, above it near the bottom of the window: never over it.
+            .anchored_rect([x, y, w.max(1.0), h], Side::Bottom, Align::Start, 6.0),
     );
 }

@@ -659,10 +659,15 @@ fn close_button(theme: &GuiTheme, kit: &Kit) -> El {
 }
 
 impl AppState {
-    /// The rows of the About dialog's Diagnostics tab: the build, the system, how this run's
-    /// window draws, the theme on screen and where the configuration lives.
+    /// The rows of the About dialog's Diagnostics tab: the build, the system and its version,
+    /// how this run's window draws, the theme on screen and where the configuration lives.
     pub fn about_diagnostics(&self, theme: &str) -> Vec<DiagnosticRow> {
         let extra = [
+            DiagnosticRow::new(
+                "OS version",
+                // Read once per run; a system that does not say has no version to show.
+                procwatch::os_version().map_or("unknown".to_string(), ToString::to_string),
+            ),
             DiagnosticRow::new("Renderer", renderer_fact(self.renderer.as_ref())),
             DiagnosticRow::new(
                 "Updates",

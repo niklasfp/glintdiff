@@ -77,6 +77,8 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "b5ec088cc32b487044a81
     "webp",
     "x11",
 ] }
+# The version of the operating system for About. Rune builds this crate of its own anyway.
+procwatch = { git = "https://github.com/anomalyco/rune", rev = "b5ec088cc32b487044a8102437d2c3e7d27baf11" }
 # `rune-kit-core` under the name `rune-kit`: the `rune-kit` crate is the same components with
 # Rune's studio set (charts, code editor, node graph) always built in, which the app does not use.
 rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "b5ec088cc32b487044a8102437d2c3e7d27baf11", default-features = false, features = ["syntax", "markdown", "mermaid"] }

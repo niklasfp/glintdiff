@@ -2181,6 +2181,7 @@ dependencies = [
  "glintdiff-bench",
  "glintdiff-core",
  "glintdiff-mcp",
+ "procwatch",
  "rune",
  "rune-kit-core",
  "rune-update",

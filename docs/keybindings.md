@@ -195,9 +195,9 @@ the keyboard:
   `⌘+Click` on macOS (`Ctrl+Click` on Windows and Linux) on an identifier, in the diff or the
   Source view, goes to its definition directly; on macOS a Control-click is a secondary click.
   The code's context menu (a right click, which is what a Control-click is on macOS; native
-  menus are macOS and Windows only) has **Go to Definition** and **Peek Definition** on a line
-  of a file the review changes, each naming its key, and both are in the command palette; a
-  click with `⌘` and `Control` together links nothing, because it would open that menu.
+  menus are macOS and Windows only) has **Go to Definition**, **Peek Definition** and
+  **Comment on Line**, each naming its key, and **Ask AI About Selection**; a click with `⌘`
+  and `Control` together links nothing, because it would open that menu.
   Definitions are looked up from the files the review changes: in the Source view of another
   file the status bar says so.
 - `e` opens the file at the cursor line. From a deleted line, which the file on disk no longer

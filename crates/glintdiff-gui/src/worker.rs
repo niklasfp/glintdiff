@@ -477,6 +477,14 @@ impl AppState {
         self.selected_path.as_deref() == self.shown_path()
     }
 
+    /// Whether the main pane shows the selected file and nothing is about to replace it: what
+    /// [`Self::acts_on_shown_file`] asks, for a view that only shows whether it would act.
+    pub(crate) fn shown_file_is_current(&self) -> bool {
+        self.background.load.is_none()
+            && self.background.reload.is_none()
+            && self.shows_selected_file()
+    }
+
     /// For an action on the file in the main pane (marking it reviewed, commenting on it,
     /// expanding its context, navigating from it): whether that file is the selected one and
     /// nothing is about to replace it. When another file, another version of this one or
@@ -1728,7 +1736,7 @@ impl AppState {
                 // load leaves the pane on the version it showed.
                 self.source_rev = load.rev.clone();
                 self.source_gutter = gutter.map(|gutter| *gutter);
-                // Parsed lazily, only while `⌘` is held or the code's menu opens.
+                // Parsed lazily, only while `⌘` is held.
                 self.source_identifiers = Vec::new();
                 let same_file = self.main_view_mode == MainViewMode::Source
                     && self.source_view.as_ref().map(|sv| sv.path.as_str())

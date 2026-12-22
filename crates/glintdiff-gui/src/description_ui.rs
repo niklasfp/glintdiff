@@ -144,6 +144,8 @@ fn render_prepared(
             let document =
                 markdown_ui::render(markdown, document, &look, theme, kit, |_, markdown| {
                     Markdown::new(markdown)
+                        // A long table builds the rows in view only.
+                        .windowed(true)
                         .tasks_read_only()
                         .selectable(true)
                         // Mermaid diagrams are prepared on load for file previews only; keep

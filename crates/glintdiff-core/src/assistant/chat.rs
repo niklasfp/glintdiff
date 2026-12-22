@@ -473,6 +473,30 @@ impl PromptContext {
     }
 }
 
+/// The longest piece of code a question names in its own words. A longer one is named by its
+/// lines alone: the assistant reads them with its tools.
+const MAX_NAMED_CODE_CHARS: usize = 60;
+
+/// The text of the question box once the reviewer pointed at code to ask about: `place` is
+/// where it is ([`crate::comment_location::lines_label`]) and `code` what they picked within
+/// one line, when it is not the whole line. A question that is already in the box (`draft`)
+/// is kept and the place put after it, so one question can name several.
+pub fn question_about(draft: &str, place: &str, code: Option<&str>) -> String {
+    let code = code.map(str::trim).filter(|code| {
+        !code.is_empty()
+            && code.chars().count() <= MAX_NAMED_CODE_CHARS
+            && !code.contains(|c: char| c == '`' || c.is_control())
+    });
+    let what = match code {
+        Some(code) => format!("`{code}` at {place}"),
+        None => place.to_string(),
+    };
+    match draft.trim_end() {
+        "" => format!("About {what}: "),
+        draft => format!("{draft} ({what}) "),
+    }
+}
+
 /// One-step prompts offered next to the question box. Which ones are offered depends on the
 /// view and the assistant's mode ([`QuickAction::offered`]): the review questions in Review
 /// View, questions about the code in Repo View's Ask, and changes to make in its Code Mode.
@@ -978,5 +1002,29 @@ mod tests {
         }
         assert!(!address.contains("resolve_comment"), "{address}");
         assert!(address.contains("Never resolve a comment"), "{address}");
+    }
+
+    #[test]
+    fn a_question_about_code_names_its_place_and_keeps_what_was_typed() {
+        assert_eq!(
+            question_about("", "src/app.rs:5–7 (old)", None),
+            "About src/app.rs:5–7 (old): "
+        );
+        assert_eq!(
+            question_about("", "src/app.rs:5", Some(" add_tax ")),
+            "About `add_tax` at src/app.rs:5: "
+        );
+        assert_eq!(
+            question_about("Is this safe? ", "src/app.rs:5", Some("add_tax")),
+            "Is this safe? (`add_tax` at src/app.rs:5) "
+        );
+        // Code the box cannot show in one piece is named by its line alone.
+        for code in ["", "  ", "a `b` c", "a\tb", &"x".repeat(61)] {
+            assert_eq!(
+                question_about("", "src/app.rs:5", Some(code)),
+                "About src/app.rs:5: ",
+                "{code:?}"
+            );
+        }
     }
 }
