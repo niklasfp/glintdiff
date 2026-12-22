@@ -922,11 +922,22 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
     gui.frames(&mut rec, "scopes", 10);
     gui.key(&mut rec, "scopes_close", Key::Escape, Mods::default());
     rec.memory("after_comments");
-    repeat(40, || {
+    // Forty times another file. Where `]` ends at the last one it starts over by hand, so runs
+    // of different versions load equally many files and their memory can be compared.
+    let first = gui.rt.state.entries.first().map(|e| e.stat.path.clone());
+    let mut changes = 0;
+    repeat(80, || {
         let file = gui.rt.state.selected_path.clone();
         gui.text_key(&mut rec, "next_file", "]");
-        gui.rt.state.selected_path != file
+        if gui.rt.state.selected_path != file {
+            changes += 1;
+        } else if let Some(first) = first.clone() {
+            gui.rt.update(move |s, _| s.select_file(&first));
+            gui.rt.frame(DT);
+        }
+        changes < 40
     });
+    rec.memory("after_next_file");
 
     // The command palette: open, type, pick.
     let command = Mods {
