@@ -8,13 +8,22 @@
 //! Nothing here reaches the network. Images a Markdown file links to are read from the
 //! repository at the reviewed revision through `glintdiff-core`; any other link shows its alt
 //! text.
+//!
+//! A preview reads whatever a file holds, so an error of ours in one must not end the review: a
+//! panic while a preview is prepared ([`AppState::guard_preview`]) or drawn ([`render_body`]) is
+//! caught, the pane says so and the rest of the window goes on. The panic hook has written its
+//! crash report by then, and that report is kept ([`failure_note`]). Rows that are built only
+//! when they scroll into view (those of a CSV or TSV table, of a long table in Markdown and of
+//! an HTML file) are built by Rune outside the view and are not covered.
 
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use glintdiff_core::crash::keep_report_of_caught_panic;
 use glintdiff_core::font_settings::ResolvedFonts;
 use glintdiff_core::markdown::{
     MdBlock, MdBlockKind, MdSpan, alert_segments, parse_markdown_file, resolve_repo_link,
@@ -41,6 +50,8 @@ use crate::mermaid_ui::{self, DiagramId, DiagramViews, DiagramZoom, LookKey, Pre
 use crate::theme::GuiTheme;
 use crate::{AppState, MainViewMode};
 
+/// Rune key of what the pane shows in place of a preview that panicked.
+pub const PREVIEW_FAILED_KEY: &str = "preview-failed";
 /// Scroll viewport of the rendered Markdown / HTML / table preview.
 pub const PREVIEW_SCROLL_KEY: &str = "preview-scroll";
 /// Scroll viewport of the Source view's text.
@@ -183,6 +194,20 @@ pub struct PreviewUi {
     pub modes: PreviewDefaults,
     /// Whether the main pane shows the preview now.
     pub active: bool,
+    /// Preparing the preview of the file in the pane panicked: there is nothing to draw.
+    failed: bool,
+    /// Raised each time a preview is prepared, so that one whose drawing panicked is drawn again
+    /// from the new content.
+    prepared: u64,
+    /// Whether the panic the pane tells about left a crash report. `None` until that is asked,
+    /// once for each panic.
+    report_kept: Cell<Option<bool>>,
+    /// Makes drawing the preview of the file in the pane panic, for the scene and the tests of
+    /// what the pane says then.
+    pub(crate) panics_when_drawn: bool,
+    /// Makes preparing a preview panic, for the tests.
+    #[cfg(test)]
+    pub(crate) panics_when_prepared: bool,
 
     waker: Option<Waker>,
     cache: Option<ImageCache>,
@@ -231,6 +256,12 @@ impl PreviewUi {
         Self {
             modes,
             active: false,
+            failed: false,
+            prepared: 0,
+            report_kept: Cell::new(None),
+            panics_when_drawn: false,
+            #[cfg(test)]
+            panics_when_prepared: false,
             waker: None,
             cache: None,
             old: None,
@@ -466,14 +497,11 @@ impl PreviewUi {
     }
 
     fn clear_file(&mut self, keep_diagram_view: bool) {
-        self.old = None;
-        self.new = None;
+        self.clear_content();
+        self.failed = false;
+        self.panics_when_drawn = false;
         start_fitted(&mut self.old_zoom);
         start_fitted(&mut self.new_zoom);
-        self.markdown = None;
-        self.mermaid = None;
-        self.html = None;
-        self.table = None;
         // A reload of the file on screen keeps each diagram's zoom and which fences show
         // their source. Another file starts fitted.
         if !keep_diagram_view {
@@ -483,6 +511,16 @@ impl PreviewUi {
         self.mermaid_theme_inputs = None;
         self.ready_seen = 0;
         self.pending_scroll = None;
+    }
+
+    /// Drops everything that was prepared for the file.
+    fn clear_content(&mut self) {
+        self.old = None;
+        self.new = None;
+        self.markdown = None;
+        self.mermaid = None;
+        self.html = None;
+        self.table = None;
     }
 
     /// Scrolls a freshly shown viewport to where the one it replaced was, once it knows its
@@ -769,6 +807,7 @@ impl AppState {
     /// that move the line cursor scroll it instead).
     pub fn markdown_preview_showing(&self) -> bool {
         self.preview.active
+            && !self.preview.failed
             && self
                 .preview_subject()
                 .is_some_and(|s| !s.kind.is_picture() && s.unavailable.is_none())
@@ -777,6 +816,7 @@ impl AppState {
     /// Whether a CSV/TSV table preview is what the main pane shows (so `h`/`l` scroll sideways).
     pub fn table_preview_showing(&self) -> bool {
         self.preview.active
+            && !self.preview.failed
             && self
                 .preview_subject()
                 .is_some_and(|s| matches!(s.kind, PreviewKind::Table(_)) && s.unavailable.is_none())
@@ -785,14 +825,45 @@ impl AppState {
     /// Whether the picture preview is what the main pane shows (so zoom keys apply).
     pub fn picture_preview_showing(&self) -> bool {
         self.preview.active
+            && !self.preview.failed
             && self
                 .preview_subject()
                 .is_some_and(|s| s.kind.is_picture() && s.unavailable.is_none())
     }
 
+    /// Runs `work`, which prepares what the preview draws. When it panics, what it prepared is
+    /// dropped, the pane says that the preview failed, and the app goes on.
+    pub(crate) fn guard_preview<T: Default>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
+        self.preview.failed = false;
+        self.preview.prepared = self.preview.prepared.wrapping_add(1);
+        // The work only fills in the preview's own content, which goes when it does not finish.
+        let work = AssertUnwindSafe(|| {
+            #[cfg(test)]
+            if self.preview.panics_when_prepared {
+                panic!("this preview was asked to fail");
+            }
+            work(self)
+        });
+        catch_unwind(work).unwrap_or_else(|_| {
+            let report_kept = keep_report_of_caught_panic();
+            self.preview.clear_content();
+            self.preview.compare.drop_difference();
+            self.preview.failed = true;
+            self.preview.report_kept.set(Some(report_kept));
+            // Another theme or font is worth another try, the same one is not.
+            let inputs = self.mermaid_theme_inputs(self.system_dark.get());
+            self.preview.mermaid_theme_inputs = Some(inputs);
+            T::default()
+        })
+    }
+
     /// Loads what the active preview draws: the pictures of the focused file, a Markdown
     /// document (with its images and Mermaid diagrams), or a standalone Mermaid file.
     fn load_preview_content(&mut self) {
+        self.guard_preview(Self::prepare_preview_content);
+    }
+
+    fn prepare_preview_content(&mut self) {
         let Some(subject) = self.preview_subject() else {
             return;
         };
@@ -1076,9 +1147,11 @@ impl AppState {
         (theme, kit)
     }
 
-    /// Re-prepares any loaded Mermaid diagrams if the active theme or font metrics changed.
-    /// Returns whether anything was rebuilt. Called on theme/font mutations and in `poll_state`
-    /// when the OS appearance flips under `auto`, never during `view`.
+    /// Re-prepares any loaded Mermaid diagrams if the active theme or font metrics changed, and
+    /// a preview that failed, since a diagram is laid out for a theme and a font. Returns
+    /// whether the pane shows something else now, also that the preview failed. Called on
+    /// theme/font mutations and in `poll_state` when the OS appearance flips under `auto`,
+    /// never during `view`.
     pub(crate) fn refresh_mermaid_theme(&mut self, system_dark: bool) -> bool {
         let has_markdown_mermaid = self
             .preview
@@ -1086,7 +1159,8 @@ impl AppState {
             .as_ref()
             .is_some_and(|m| !m.mermaid_diagrams.is_empty());
         let has_standalone_mermaid = self.preview.mermaid.is_some();
-        if !has_markdown_mermaid && !has_standalone_mermaid {
+        let failed = self.preview.active && self.preview.failed;
+        if !has_markdown_mermaid && !has_standalone_mermaid && !failed {
             return false;
         }
         let inputs = self.mermaid_theme_inputs(system_dark);
@@ -1094,6 +1168,17 @@ impl AppState {
             return false;
         }
         self.preview.mermaid_theme_inputs = Some(inputs);
+        if failed {
+            self.load_preview_content();
+            return true;
+        }
+        let rebuilt = self.guard_preview(|s| s.prepare_mermaid_again(system_dark));
+        rebuilt || self.preview.failed
+    }
+
+    /// Lays the loaded Mermaid diagrams out for the theme and fonts there are now. Returns
+    /// whether anything was rebuilt.
+    fn prepare_mermaid_again(&mut self, system_dark: bool) -> bool {
         let (theme, kit) = self.preview_theme_and_kit(system_dark);
         let mut rebuilt = false;
         if let Some(md) = self.preview.markdown.as_mut()
@@ -1146,7 +1231,7 @@ impl AppState {
             .as_ref()
             .is_none_or(|m| m.has_image_links && m.images.is_empty());
         if self.preview.active && markdown && needs_images {
-            self.load_markdown_preview();
+            self.guard_preview(Self::load_markdown_preview);
         }
     }
 
@@ -1332,8 +1417,71 @@ fn track_scroll(
     })
 }
 
-/// The body of the main pane while the preview shows.
+/// The body of the main pane while the preview shows. A panic while it is built puts
+/// [`failure_note`] in its place, which stays until another file, another version of this one
+/// or another way to compare it is shown, it is prepared again, or the preview is closed.
 pub fn render_body(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme) -> El {
+    if s.preview.failed {
+        return failure_note(s, theme, kit);
+    }
+    rune::panic_boundary(
+        "preview-boundary",
+        (
+            s.main_rows_stamp(),
+            s.preview.prepared,
+            s.preview.compare.mode as u8,
+        ),
+        || build_body(s, theme, kit, syn),
+        |_| failure_note(s, theme, kit),
+    )
+}
+
+/// What the pane shows in place of a preview that panicked. The crash report the panic hook
+/// wrote is kept, also when the app quits normally, so the next start offers it.
+fn failure_note(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    let has_source = s
+        .preview_subject()
+        .is_some_and(|subject| subject.kind.has_source_form());
+    let mut lines = vec!["An error in GlintDiff stopped this preview.".to_string()];
+    lines.push(if has_source {
+        "Press M to read the file's source instead.".to_string()
+    } else {
+        "Press M to close the preview.".to_string()
+    });
+    let report_kept = s.preview.report_kept.get().unwrap_or_else(|| {
+        let kept = keep_report_of_caught_panic();
+        s.preview.report_kept.set(Some(kept));
+        kept
+    });
+    if report_kept {
+        lines.push(
+            "A crash report was saved on this computer; nothing has been sent. The next start \
+             offers it."
+                .to_string(),
+        );
+    }
+    col()
+        .key(PREVIEW_FAILED_KEY)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(24.0)
+        .gap(8.0)
+        .fill(theme.bg)
+        .children(lines.into_iter().enumerate().map(|(i, line)| {
+            text(line)
+                .key(format!("preview-failed-{i}"))
+                .wrap()
+                .font(theme.ui(kit))
+                .color(if i == 0 { theme.warn } else { theme.ink })
+        }))
+}
+
+fn build_body(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme) -> El {
+    s.preview.report_kept.set(None);
+    if s.preview.panics_when_drawn {
+        panic!("this preview was asked to fail");
+    }
     match s.preview_subject().map(|subject| subject.kind) {
         Some(PreviewKind::Markdown) => render_markdown(s, theme, kit, syn),
         Some(PreviewKind::Mermaid) => render_mermaid_file(s, theme, kit),

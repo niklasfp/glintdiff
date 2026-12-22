@@ -1472,6 +1472,8 @@ pub(crate) fn review_queue_group(
             "settings-review-queue-refresh-slider",
             queue_refresh_step(minutes) as f32,
         )
+        .label("Refresh the queue after")
+        .hide_label()
         .range(0.0..=(QUEUE_REFRESH_STEPS.len() - 1) as f32)
         .step(1.0)
         .width(150.0)
@@ -1860,6 +1862,8 @@ fn animations_groups(
         if show_speed {
             let cur_speed = anim.clamped_speed_scale().min(2.0);
             let slider = Slider::new("settings-speed-slider", cur_speed)
+                .label("Transition speed")
+                .hide_label()
                 .range(MIN_ANIMATION_SPEED_SCALE..=2.0)
                 .step(0.1)
                 .width(160.0)

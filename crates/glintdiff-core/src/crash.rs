@@ -26,9 +26,10 @@
 //! **Limits.** A report is at most [`MAX_REPORT_BYTES`]; a run writes at most two, and the
 //! directory keeps the newest [`MAX_REPORTS`], the hook deleting older ones when it writes. A
 //! panic that something catches reaches the hook too, so a run that quits normally deletes the
-//! reports it wrote ([`discard_reports_of_this_run`]). A report is written to a
-//! temporary file readable by its owner only, which is then renamed into place, so a reader
-//! never sees half of one. The directory itself is made readable by its owner only.
+//! reports it wrote ([`discard_reports_of_this_run`]), but for one of a panic whose effect the
+//! user was shown ([`keep_report_of_caught_panic`]). A report is written to a temporary file
+//! readable by its owner only, which is then renamed into place, so a reader never sees half
+//! of one. The directory itself is made readable by its owner only.
 //!
 //! **Safety of the hook.** It runs while the program is failing, so it is written not to fail
 //! itself: no `unwrap`, no indexing, string cuts on character boundaries, every I/O error
@@ -56,6 +57,7 @@
 //! panic hook and are not recorded.
 
 use std::backtrace::Backtrace;
+use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::panic::PanicHookInfo;
@@ -113,9 +115,25 @@ fn written_this_run() -> &'static Mutex<Vec<PathBuf>> {
     WRITTEN.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+thread_local! {
+    /// The report of the last panic of this thread, for [`keep_report_of_caught_panic`]. `None`
+    /// when that panic left none.
+    static LAST_REPORT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// Notes the report of a panic of this thread. For the hook: it never panics.
+fn note_last_report(path: Option<PathBuf>) {
+    let _ = LAST_REPORT.try_with(|last| {
+        if let Ok(mut last) = last.try_borrow_mut() {
+            *last = path;
+        }
+    });
+}
+
 /// Deletes the reports this run wrote: the app is ending normally, so a panic it had was caught
 /// and is no crash to offer on the next start. Called where an app quits (the TUI when its
-/// event loop returns, the desktop app in its quit hook).
+/// event loop returns, the desktop app in its quit hook). A report that
+/// [`keep_report_of_caught_panic`] kept stays.
 pub fn discard_reports_of_this_run() {
     let paths = match written_this_run().lock() {
         Ok(mut written) => std::mem::take(&mut *written),
@@ -124,6 +142,22 @@ pub fn discard_reports_of_this_run() {
     for path in paths {
         let _ = std::fs::remove_file(path);
     }
+}
+
+/// Keeps the report of the panic this thread has just caught although the app may quit normally:
+/// the user was shown that something failed, so the report is one to offer on the next start.
+/// Every other report of this run is still deleted then. Returns whether that panic left a
+/// report, which it does not once the run has written as many as it may. Asked once per panic,
+/// on the thread that caught it, before anything else there can panic.
+pub fn keep_report_of_caught_panic() -> bool {
+    let Some(path) = LAST_REPORT.take() else {
+        return false;
+    };
+    match written_this_run().lock() {
+        Ok(mut written) => written.retain(|p| *p != path),
+        Err(poisoned) => poisoned.into_inner().retain(|p| *p != path),
+    }
+    true
 }
 
 // ----- Redaction ------------------------------------------------------------------------------
@@ -973,6 +1007,7 @@ pub fn install(app: &'static str, dir: Option<PathBuf>, restore: Option<fn()>) {
             restore();
         }
         previous(info);
+        note_last_report(None);
         let Some(dir) = &guard.dir else {
             return;
         };
@@ -984,6 +1019,7 @@ pub fn install(app: &'static str, dir: Option<PathBuf>, restore: Option<fn()>) {
             if let Ok(mut written) = written_this_run().try_lock() {
                 written.push(path.clone());
             }
+            note_last_report(Some(path.clone()));
             let line = format!(
                 "{}: a crash report was saved to {}\n",
                 guard.app,

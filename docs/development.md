@@ -357,7 +357,7 @@ the letters are those of the machine that converts. The script uses `sips` on ma
 
 ## Crash reports
 
-The crash guard (`glintdiff-core::crash`) has no switch or environment variable that makes an app panic. Its hook is tested end to end in `crates/glintdiff-core/tests/crash_hook.rs`, which runs its own test binary again as a child that installs the hook and panics (or catches panics and quits normally), with `HOME`, the user name and the crash folder pointed at a scratch directory. Both apps have `crash-notice` and `crash-report` scenes with a made-up report (`crash::scene_notice`). To see a real report by hand, run a build you changed to panic with `HOME` and `XDG_STATE_HOME` set to a scratch directory, so the report never lands in your own state folder. A headless render (`--snap`, `--scene`) installs no hook.
+The crash guard (`glintdiff-core::crash`) has no switch or environment variable that makes an app panic. Its hook is tested end to end in `crates/glintdiff-core/tests/crash_hook.rs`, which runs its own test binary again as a child that installs the hook and panics (or catches panics and quits normally), with `HOME`, the user name and the crash folder pointed at a scratch directory. Both apps have `crash-notice` and `crash-report` scenes with a made-up report (`crash::scene_notice`), and the desktop app a `preview-failed` scene, whose preview really panics (the message on stderr is expected). To see a real report by hand, run a build you changed to panic with `HOME` and `XDG_STATE_HOME` set to a scratch directory, so the report never lands in your own state folder. A headless render (`--snap`, `--scene`) installs no hook.
 
 ## Screenshots and the hero image
 

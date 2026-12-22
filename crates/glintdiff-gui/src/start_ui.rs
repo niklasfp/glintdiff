@@ -1048,7 +1048,12 @@ fn render_summary(s: &AppState, cursor: StartRow, theme: &GuiTheme, kit: &Kit) -
                         .font(theme.ui_semibold(kit))
                         .color(theme.accent),
                 )
-                .child(text("Esc").font(theme.mono_small(kit)).color(theme.muted)),
+                .child(
+                    text("Esc")
+                        .font(theme.mono_small(kit))
+                        .color(theme.muted)
+                        .a11y_hidden(),
+                ),
         );
     }
 
@@ -1074,7 +1079,12 @@ fn render_summary(s: &AppState, cursor: StartRow, theme: &GuiTheme, kit: &Kit) -
                 },
             )
             .child(text(title).font(theme.ui_semibold(kit)).color(theme.accent))
-            .child(text(keys).font(theme.mono_small(kit)).color(theme.muted))
+            .child(
+                text(keys)
+                    .font(theme.mono_small(kit))
+                    .color(theme.muted)
+                    .a11y_hidden(),
+            )
     };
     let mut actions = row()
         .key("start-actions")

@@ -347,6 +347,8 @@ Up to 12 recently opened repositories are remembered: for the desktop app's star
 
 Pick it under **Settings → Appearance → Drawing → Renderer**. The choice is made when the window opens, so a change takes effect the next time GlintDiff starts.
 
+A window drawn by the GPU gives the GPU and its memory back once it has been minimized for 30 seconds, and takes them again when you restore it. On Wayland a window is not told that it is minimized, so it keeps them there.
+
 Two things come before the setting, in this order, and Settings says so under the row when one of them does:
 
 1. The environment variable `RUNE_CPU_FIRST`, read by Rune, the toolkit the desktop app is built with: `only` draws on the CPU, `gpu` (or `prefer-gpu`) and `auto` as above, and `off` (or `0`) opens directly on the GPU and does not fall back to the CPU when there is none. Any other value is ignored.
