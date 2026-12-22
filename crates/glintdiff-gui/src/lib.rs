@@ -3169,7 +3169,7 @@ impl AppState {
     }
 
     /// Lazily populates `old_identifiers` and `new_identifiers` for the focused file once on demand
-    /// (when `⌘`/`Ctrl` is held, or when the code's menu opens), avoiding extra `tree-sitter` parses
+    /// (when `⌘`/`Ctrl` is held), avoiding extra `tree-sitter` parses
     /// during rapid `j`/`k` file navigation.
     pub fn ensure_focused_identifiers(&mut self) {
         if !self.old_identifiers.is_empty() || !self.new_identifiers.is_empty() {

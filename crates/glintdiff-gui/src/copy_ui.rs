@@ -10,18 +10,19 @@
 //! In the Split layout a row holds a line of each side; a copy takes the lines of the side the
 //! selection started on. What a copy holds is worked out from the selection when it is copied,
 //! never in a frame ([`code_copy`]), the same way for the window's key and for the Copy of the
-//! code's right-click menu ([`code_menu`]).
+//! code's right-click menu ([`with_code_menu`]).
 //!
-//! A right click on a line of a file the review changes also offers Go to Definition and Peek
-//! Definition ([`code_menu`]) for the identifier under the pointer: Rune gives the click's byte
-//! offset in the code text of that line before the view is committed, and the worker resolves
-//! the name from it. The identifiers of the file are read when the menu opens, as they are
-//! while the navigation modifier is held.
+//! That menu also has Go to Definition and Peek Definition for the identifier under the
+//! pointer, on a line of a file definitions are looked up from: Rune gives the byte offset of
+//! the click in the code text of that line, and the worker resolves the name from it. Comment
+//! on Line opens the composer as `c` does on the cursor line, and Ask AI puts the place of the
+//! selected code, or of the line, into the assistant's question box, where the question is
+//! still to be typed.
 //!
 //! With nothing selected, `⌘C` in the main pane copies the line the cursor is on.
 
 use glintdiff_core::store::DiffSide;
-use rune::{KeyEvent, PointerPress, PopupItem, PopupMenu, TextSelection, Tx};
+use rune::{El, KeyEvent, PointerPress, PopupItem, PopupMenu, TextSelection, Tx};
 
 use crate::rows::DiffRow;
 use crate::{AppState, DiffLayoutMode, MainViewMode};
@@ -225,27 +226,83 @@ pub struct CodeLine {
     pub rows_stamp: u64,
 }
 
-/// A right click on the code of the main pane: a menu whose Copy copies as `⌘C` does, in
-/// place of Rune's own, which would copy the selection as it is drawn. A line of a file the
-/// review changes offers Go to Definition and Peek Definition too, with the keys that do the
-/// same, so a Control-click on macOS shows the `⌘+Click` shortcut it should have used.
+/// `code`, the code of a line of the main pane, with the menu a right click on it opens.
 ///
-/// The menu resolves the identifier under the pointer: Rune gives the byte offset of the
-/// click in the code text of the line, before the view is committed, and the menu opens with
-/// it.
-pub fn code_menu(s: &mut AppState, line: Option<CodeLine>, at: PointerPress, tx: &mut Tx) {
-    // Read before the offset is asked for: Rune answers that after this handler, when the
-    // press has already ended the selection it was made on.
-    let selected = tx.text_selection().is_some_and(in_main_rows);
+/// The menu is the one Rune opens on selectable text, so the click selects first what a right
+/// click selects on the platform (on macOS the word under the pointer, unless the click is in
+/// the selection), with the items of the code in place of Rune's: its Copy would copy the
+/// selection as it is drawn.
+pub fn with_code_menu(code: El, line: Option<CodeLine>) -> El {
+    code.selection_menu(
+        move |s: &AppState, ctx, _| code_menu(s, line, ctx.selection().is_some_and(in_main_rows)),
+        move |s: &mut AppState, item, ctx, tx| code_menu_picked(s, line, item, ctx.point(), tx),
+    )
+}
+
+/// What the menu of `line` offers. An item that names a key does what the key does; the item
+/// of the definition also names the click, so a Control-click on macOS, which opens this menu,
+/// shows the `⌘+Click` it should have been. What cannot be done here is there and disabled.
+fn code_menu(s: &AppState, line: Option<CodeLine>, selected: bool) -> PopupMenu {
+    // The rows can have been replaced since the line was drawn.
+    let line = line.filter(|line| line.rows_stamp == s.main_rows_stamp());
+    let has_name = line.is_some_and(|line| {
+        s.code_of_line(line.side, line.line)
+            .is_some_and(|code| code.contains(|c: char| c.is_alphabetic() || c == '_'))
+    });
+    let navigable = has_name && has_definitions(s);
+    let ask = if selected {
+        "Ask AI About Selection"
+    } else {
+        "Ask AI About Line"
+    };
+    PopupMenu::new()
+        .item(PopupItem::new(GO_TO_DEFINITION_ITEM, go_to_definition_title()).enabled(navigable))
+        .item(PopupItem::new(PEEK_DEFINITION_ITEM, "Peek Definition (K)").enabled(navigable))
+        .separator()
+        .item(
+            PopupItem::new(COMMENT_ITEM, "Comment on Line (c)")
+                .enabled(line.is_some() && takes_comments(s)),
+        )
+        .item(PopupItem::new(ASK_ITEM, ask).enabled(line.is_some()))
+        .separator()
+        .item(PopupItem::new(COPY_ITEM, "Copy").enabled(selected))
+}
+
+/// Does what was picked from the menu of `line`, which was opened at `at`.
+fn code_menu_picked(
+    s: &mut AppState,
+    line: Option<CodeLine>,
+    item: &str,
+    at: PointerPress,
+    tx: &mut Tx,
+) {
+    if item == COPY_ITEM {
+        copy_selection(s, tx);
+        return;
+    }
     let Some(line) = line else {
-        open_code_menu(s, None, None, selected, at, tx);
         return;
     };
-    let key = code_text_path(s, line);
-    tx.text_offset_at(key, at.x, at.y, move |s: &mut AppState, offset, tx| {
-        let col = offset.and_then(|offset| column_at_click(s, line, offset));
-        open_code_menu(s, Some(line), col, selected, at, tx);
-    });
+    match item {
+        GO_TO_DEFINITION_ITEM | PEEK_DEFINITION_ITEM => {
+            let peek_only = item == PEEK_DEFINITION_ITEM;
+            tx.text_offset_at(code_text_path(s, line), at.x, at.y, {
+                move |s: &mut AppState, offset, tx| {
+                    let col = offset.and_then(|offset| column_at_click(s, line, offset));
+                    if put_cursor_on(s, line, col, tx) {
+                        s.trigger_code_nav(line.line, col, line.side, peek_only, Some(tx));
+                    }
+                }
+            });
+        }
+        COMMENT_ITEM => {
+            if put_cursor_on(s, line, None, tx) {
+                s.open_composer_at_cursor(tx);
+            }
+        }
+        ASK_ITEM => ask_about_code(s, line, tx),
+        _ => {}
+    }
 }
 
 /// The key path of the code text of `line` in the rows the main pane shows: the row's key and
@@ -272,111 +329,123 @@ fn column_at_click(s: &AppState, line: CodeLine, offset: usize) -> Option<usize>
     Some(offset.min(shown))
 }
 
-/// Opens the code's menu at `(x, y)` with the navigation items enabled when `line` can start
-/// code navigation and `col` is the byte column the click landed on.
-fn open_code_menu(
-    s: &mut AppState,
-    line: Option<CodeLine>,
-    col: Option<usize>,
-    selected: bool,
-    at: PointerPress,
-    tx: &mut Tx,
-) {
-    let navigable = line.is_some_and(|line| prepare_code_nav(s, line, false));
-    let menu = PopupMenu::new()
-        .item(PopupItem::new(GO_TO_DEFINITION_ITEM, go_to_definition_title()).enabled(navigable))
-        .item(PopupItem::new(PEEK_DEFINITION_ITEM, "Peek Definition (K)").enabled(navigable))
-        .separator()
-        .item(PopupItem::new(COPY_ITEM, "Copy").enabled(selected));
-    tx.popup_menu(menu, at, move |s: &mut AppState, picked, tx| match picked {
-        Some(COPY_ITEM) => {
-            copy_selection(s, tx);
-        }
-        Some(GO_TO_DEFINITION_ITEM) => navigate_from_menu(s, line, col, false, tx),
-        Some(PEEK_DEFINITION_ITEM) => navigate_from_menu(s, line, col, true, tx),
-        _ => {}
-    });
-}
-
 /// The Go to Definition item names both ways to it: the key that navigates from the cursor
 /// line, and the click on an identifier that does the same without moving the cursor first.
 fn go_to_definition_title() -> String {
     format!("Go to Definition (gd, {})", crate::syntax::NAV_CLICK)
 }
 
-/// Reads the identifiers of the file in the pane when code navigation could use them, and
-/// says whether it can start from `line` now: the pane shows a file the review changes (a file
-/// outside the change set has no identifiers of its own; its Source view draws none), its row
-/// is still the one drawn, and there is an identifier on the line. `warn` says whether a row
-/// that has been replaced since it was drawn is reported in the status line (an action does,
-/// opening the menu does not).
-fn prepare_code_nav(s: &mut AppState, line: CodeLine, warn: bool) -> bool {
-    let in_repo = s.view() == crate::WorkspaceView::Repo;
-    if in_repo {
-        if s.source_view.as_ref().map(|view| view.path.as_str()) != s.selected_path.as_deref() {
-            return false;
-        }
-    } else if s.focused.as_ref().map(|f| f.stat.path.as_str()) != s.selected_path.as_deref() {
-        return false;
-    }
-    let current = if warn {
-        s.main_rows_are(line.rows_stamp)
+/// Whether definitions are looked up from the file in the pane: any source file in Repo View,
+/// in Review View a file the review changes.
+fn has_definitions(s: &AppState) -> bool {
+    let shown = if s.view() == crate::WorkspaceView::Repo {
+        s.source_view.as_ref().map(|view| view.path.as_str())
     } else {
-        s.main_rows_stamp() == line.rows_stamp
+        s.focused.as_ref().map(|f| f.stat.path.as_str())
     };
-    if !current {
-        return false;
-    }
-    // The identifiers are read the first time they are needed, as holding the navigation
-    // modifier does; they are not kept for every frame the rows are drawn.
-    if in_repo {
-        if s.source_identifiers.is_empty()
-            && let Some(source) = &s.source_view
-            && !source.blob.is_binary
-            && !source.blob.truncated
-        {
-            s.source_identifiers =
-                glintdiff_core::ast::extract_line_identifiers(&source.path, &source.blob.text);
-        }
-    } else {
-        s.ensure_focused_identifiers();
-    }
-    let identifiers = if in_repo {
-        &s.source_identifiers
-    } else {
-        match (s.main_view_mode, line.side) {
-            (MainViewMode::Diff, DiffSide::Old) => &s.old_identifiers,
-            _ => &s.new_identifiers,
-        }
-    };
-    identifiers
-        .get(line.line.saturating_sub(1) as usize)
-        .is_some_and(|on_line| !on_line.is_empty())
+    shown.is_some() && shown == s.selected_path.as_deref()
 }
 
-/// Runs Go to Definition or Peek Definition picked from the code's menu, from `line` and the
-/// clicked column, unless the rows or the file in the pane changed while the menu was open.
-fn navigate_from_menu(
-    s: &mut AppState,
-    line: Option<CodeLine>,
-    col: Option<usize>,
-    peek_only: bool,
-    tx: &mut Tx,
-) {
-    let Some(line) = line else {
-        return;
-    };
-    if !prepare_code_nav(s, line, true) {
-        return;
+/// Whether a new comment can be written on a line of the file in the pane.
+fn takes_comments(s: &AppState) -> bool {
+    s.view() == crate::WorkspaceView::Review
+        && s.shows_selected_file()
+        && glintdiff_core::comment_location::new_comment_refusal(s.selected_path.as_deref(), |p| {
+            s.entries.iter().any(|e| e.stat.path == p)
+        })
+        .is_none()
+}
+
+/// Makes `line` the reading position and gives the main pane the keyboard, as a click on the
+/// line does, before something picked from its menu is done there. False, with the reason in
+/// the status bar, when the rows were replaced while the menu was open.
+fn put_cursor_on(s: &mut AppState, line: CodeLine, col: Option<usize>, tx: &mut Tx) -> bool {
+    if !s.main_rows_are(line.rows_stamp) {
+        return false;
     }
-    // The line becomes the reading position, as the click that opened the menu would have
-    // made it, and the keyboard follows the jump into the pane it starts from.
     s.active_diff_cursor = Some((line.side, line.line, col));
     s.focus_pane(glintdiff_core::focus::FocusPane::Diff, tx);
-    s.trigger_code_nav(line.line, col, line.side, peek_only, Some(tx));
+    true
 }
 
-const COPY_ITEM: &str = "copy";
+/// Opens the assistant's question box with the place of the selected code in it, or of `line`
+/// when no code is selected. Nothing is sent: the question is still to be typed.
+fn ask_about_code(s: &mut AppState, line: CodeLine, tx: &mut Tx) {
+    let split = s.main_view_mode == MainViewMode::Diff
+        && s.diff_rows().layout() == DiffLayoutMode::SideBySide;
+    let side = split.then_some(s.code_selection_side).flatten();
+    let picked = tx
+        .text_selection()
+        .filter(|selection| in_main_rows(selection))
+        .and_then(|selection| picked_code(selection, split, side));
+    if !put_cursor_on(s, line, None, tx) {
+        return;
+    }
+    let Some(path) = s.selected_path.clone() else {
+        return;
+    };
+    let picked = picked.unwrap_or(PickedCode {
+        side: line.side,
+        lines: (line.line, line.line),
+        part: None,
+    });
+    let place = glintdiff_core::comment_location::lines_label(
+        &path,
+        picked.side,
+        picked.lines.0,
+        picked.lines.1,
+    );
+    s.assistant_input = rune::TextEdit::new(glintdiff_core::assistant::chat::question_about(
+        &s.assistant_input.text,
+        &place,
+        picked.part.as_deref(),
+    ));
+    s.open_assistant();
+}
+
+/// Where a selection of code is: the first and last of its lines on one side, and what is
+/// selected when it is a part of one line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PickedCode {
+    side: DiffSide,
+    lines: (u32, u32),
+    part: Option<String>,
+}
+
+/// The place of the code `selection` covers. In the Split layout that is on `side`, else on
+/// the side it started on; the Unified layout mixes both, and the new side is taken when the
+/// selection has a line of it.
+fn picked_code(
+    selection: &TextSelection,
+    split: bool,
+    side: Option<DiffSide>,
+) -> Option<PickedCode> {
+    let texts: Vec<_> = code_texts(selection)
+        .into_iter()
+        .filter_map(|text| Some((line_of_path(text.path())?, text)))
+        .collect();
+    let side = if split {
+        side.or_else(|| anchor_side(selection))?
+    } else if texts.iter().any(|((side, _), _)| *side == DiffSide::New) {
+        DiffSide::New
+    } else {
+        DiffSide::Old
+    };
+    let on_side = || texts.iter().filter(|((on, _), _)| *on == side);
+    let lines = on_side().map(|((_, line), _)| *line);
+    let lines = (lines.clone().min()?, lines.max()?);
+    let mut texts = on_side();
+    let part = texts
+        .next()
+        .filter(|(_, text)| texts.next().is_none() && !text.is_whole())
+        .map(|(_, text)| text.text().to_string());
+    Some(PickedCode { side, lines, part })
+}
+
+/// Not Rune's own `copy`, which it would answer itself with the selection as it is drawn.
+const COPY_ITEM: &str = "copy-code";
+const COMMENT_ITEM: &str = "comment-on-line";
+const ASK_ITEM: &str = "ask-assistant";
 const GO_TO_DEFINITION_ITEM: &str = "go-to-definition";
 const PEEK_DEFINITION_ITEM: &str = "peek-definition";
 
@@ -403,8 +472,9 @@ impl AppState {
 
     /// Hears the selection of code in the rows of the main pane change: the side it started
     /// on is kept while it lasts. A drag started on the side its press went down on
-    /// (`press_side`), also when nothing of the line under it is selected; a selection a key
-    /// made (`⌘A`) takes the side of the cursor's line. True when the side changed.
+    /// (`press_side`), also when nothing of the line under it is selected; a selection within
+    /// one line (the word a right click selects) is on the side of that line; a selection a
+    /// key made (`⌘A`) takes the side of the cursor's line. True when the side changed.
     pub fn code_selection_changed(&mut self, change: &rune::SelectionChange) -> bool {
         let was = self.code_selection_side;
         match change.selection() {
@@ -412,6 +482,8 @@ impl AppState {
             Some(selection) if change.started() || was.is_none() => {
                 let made_by = if change.dragging() {
                     self.press_side
+                } else if code_texts(selection).len() == 1 {
+                    anchor_side(selection)
                 } else {
                     self.cursor_line().map(|(side, _)| side)
                 };

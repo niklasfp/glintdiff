@@ -1728,7 +1728,7 @@ impl AppState {
                 // load leaves the pane on the version it showed.
                 self.source_rev = load.rev.clone();
                 self.source_gutter = gutter.map(|gutter| *gutter);
-                // Parsed lazily, only while `⌘` is held or the code's menu opens.
+                // Parsed lazily, only while `⌘` is held.
                 self.source_identifiers = Vec::new();
                 let same_file = self.main_view_mode == MainViewMode::Source
                     && self.source_view.as_ref().map(|sv| sv.path.as_str())

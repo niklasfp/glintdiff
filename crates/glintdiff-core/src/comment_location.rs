@@ -106,20 +106,24 @@ pub fn location_label(c: &ReviewComment) -> String {
             side,
             start,
             end,
-        } => {
-            let lines = if end > start {
-                format!("{path}:{start}–{end}")
-            } else {
-                format!("{path}:{start}")
-            };
-            match side {
-                DiffSide::New => lines,
-                DiffSide::Old => format!("{lines} (old)"),
-            }
-        }
+        } => lines_label(path, side, start, end),
         Anchor::File { path } | Anchor::Hunk { path, .. } => {
             format!("{path} · {}", anchor.place())
         }
+    }
+}
+
+/// Lines `start..=end` of one side of a file, as every label names them: `src/lib.rs:12`,
+/// `src/lib.rs:12–14 (old)`.
+pub fn lines_label(path: &str, side: DiffSide, start: u32, end: u32) -> String {
+    let lines = if end > start {
+        format!("{path}:{start}–{end}")
+    } else {
+        format!("{path}:{start}")
+    };
+    match side {
+        DiffSide::New => lines,
+        DiffSide::Old => format!("{lines} (old)"),
     }
 }
 
