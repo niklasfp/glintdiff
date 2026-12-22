@@ -926,6 +926,22 @@ impl NavRows {
         &self.rows
     }
 
+    /// Which of the rows that are no symbols `row` is; a symbol counts as its file. Symbols come
+    /// and go with the file in the pane, so this is what a place in the list is kept as.
+    pub fn place_of(&self, row: usize) -> usize {
+        let through = self.rows.iter().take(row + 1);
+        row - through
+            .filter(|row| matches!(row, NavRow::Symbol { .. }))
+            .count()
+    }
+
+    /// The row of `place` ([`Self::place_of`]), or the last one when the list is shorter now.
+    pub fn row_of_place(&self, place: usize) -> Option<usize> {
+        let mut listed = (0..self.rows.len())
+            .filter(|&row| !matches!(self.rows.get(row), Some(NavRow::Symbol { .. })));
+        listed.nth(place).or(self.rows.len().checked_sub(1))
+    }
+
     /// The row `delta` rows from `at` that is not a symbol: symbols are stepped over, unless
     /// the step starts on one. With a `delta` of 0, `at` or the file it is a symbol of.
     pub fn step_over_symbols(&self, at: usize, delta: isize) -> usize {

@@ -2008,6 +2008,16 @@ fn views_that_scroll_have_a_scroll_bar() {
             scene("comments-github"),
             (1320.0, 320.0),
         ),
+        (
+            crate::focus_ui::SIDE_PANEL_SCROLL_KEY,
+            scene("finish-review"),
+            (1320.0, 420.0),
+        ),
+        (
+            crate::changes_ui::SCOPE_SCROLL_KEY,
+            scene("changes-scopes"),
+            (1320.0, 200.0),
+        ),
         ("def-picker-scroll", picker, (1320.0, 820.0)),
         ("peek-scroll", peek, (1320.0, 820.0)),
         ("crash-report-scroll", large_crash_report, (1320.0, 820.0)),

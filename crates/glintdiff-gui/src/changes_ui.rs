@@ -32,7 +32,7 @@ use crate::{AppState, InspectorTab, NavFilter, WorkspaceView};
 pub const SCOPE_BUTTON_KEY: &str = "scope-button";
 /// The list of parts it opens.
 pub const SCOPE_MENU_KEY: &str = "scope-menu";
-const SCOPE_SCROLL_KEY: &str = "scope-menu-scroll";
+pub(crate) const SCOPE_SCROLL_KEY: &str = "scope-menu-scroll";
 /// The line that says when not everything is shown.
 pub const SCOPE_NOTE_KEY: &str = "scope-note";
 /// The button of the last row of a file.
@@ -720,6 +720,8 @@ pub(crate) fn mount_scope_menu(s: &AppState, theme: &GuiTheme, kit: &Kit, overla
         .role("dialog")
         .label("What is shown of the changes")
         .w(SCOPE_MENU_WIDTH)
+        .shrink()
+        .min_h(0.0)
         .radius(8.0)
         .padding(6.0)
         .fill(theme.bg)

@@ -1486,12 +1486,12 @@ impl AppState {
         }
     }
 
-    /// The row at the top of the file list, or `None` while the list does not show it: another
+    /// The place of the row at the top of the file list ([`rows::NavRows::place_of`]), or `None` while the list does not show it: another
     /// tab is on screen, the list is hidden, or it has not been brought back to its row yet.
     fn nav_top_row(&self) -> Option<usize> {
         let in_view = self.nav_rows_in_view();
         let shows = self.tab_shows_file() && self.pending_nav_scroll.is_none();
-        (shows && !in_view.is_empty()).then_some(in_view.start)
+        (shows && !in_view.is_empty()).then(|| self.nav_rows().place_of(in_view.start))
     }
 
     /// Brings the file list back to the row it had at its top, once the list is on screen and
@@ -1510,10 +1510,10 @@ impl AppState {
         }
         self.pending_nav_scroll = None;
         let rows = self.nav_rows();
-        let Some(last) = rows.len().checked_sub(1) else {
+        let Some(row) = rows.row_of_place(row) else {
             return false;
         };
-        let key = rows.key(row.min(last), &self.entries);
+        let key = rows.key(row, &self.entries);
         tx.scroll_to_anchor(rune::ScrollAnchor::new(key, 0.0));
         true
     }

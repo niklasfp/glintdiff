@@ -349,6 +349,10 @@ fn the_file_list_stays_at_its_row_however_often_the_tabs_are_visited() {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, "a note\n").unwrap();
     }
+    let pricing = fx.config.repo_path.join("src/pricing.rs");
+    let mut code = std::fs::read_to_string(&pricing).unwrap();
+    code.extend((0..6).map(|n| format!("\npub fn added_{n}() -> u32 {{\n    {n}\n}}\n")));
+    std::fs::write(&pricing, code).unwrap();
     let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
     settle(&mut rt);
     let scroll = |rt: &mut Runtime<AppState>, by: f32| {
@@ -363,6 +367,9 @@ fn the_file_list_stays_at_its_row_however_often_the_tabs_are_visited() {
     scroll(&mut rt, -2600.0);
     let changes = list_top(&rt);
     assert!(changes.contains("notes/n0"), "{changes}");
+    // The symbols under the file in the pane are above it, and are not there when the list
+    // comes back.
+    assert!(rt.state.file_symbols().is_some_and(|s| s.rows().len() > 5));
     visit(&mut rt, "3");
     scroll(&mut rt, -1900.0);
     let code = list_top(&rt);
