@@ -766,13 +766,16 @@ pub fn decoder_input(info: &BlobPreview, mut bytes: Vec<u8>) -> Vec<u8> {
     }
 }
 
-/// Where the end marker of a PNG ends, or `None` when the chunks do not lead to one. Reads the
-/// length and the name of each chunk and nothing else.
+/// Where the end marker of a PNG ends, or `None` when `bytes` are no PNG or their chunks do not
+/// lead to a well-formed one. Reads the length and the name of each chunk and nothing else.
 fn png_end(bytes: &[u8]) -> Option<usize> {
-    const SIGNATURE_LEN: usize = 8;
+    const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
     /// The length and the name before a chunk's data, and the checksum after it.
     const CHUNK_FRAME_LEN: usize = 4 + 4 + 4;
-    let mut at = SIGNATURE_LEN;
+    if !bytes.starts_with(SIGNATURE) {
+        return None;
+    }
+    let mut at = SIGNATURE.len();
     loop {
         let header = bytes.get(at..at.checked_add(8)?)?;
         let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
@@ -783,7 +786,7 @@ fn png_end(bytes: &[u8]) -> Option<usize> {
             return None;
         }
         if &header[4..] == b"IEND" {
-            return Some(end);
+            return (len == 0).then_some(end);
         }
         at = end;
     }
@@ -1172,6 +1175,10 @@ mod tests {
         let mut endless = bare.clone();
         endless[33..37].copy_from_slice(&u32::MAX.to_be_bytes());
         assert_eq!(input(&endless), endless);
+        let mut marker_with_data = [&bare[..], b"tail"].concat();
+        marker_with_data[bare.len() - 9] = 2;
+        assert_eq!(input(&marker_with_data), marker_with_data);
+        assert_eq!(png_end(&[b"GIF89a..", &bare[8..]].concat()), None);
         // The name of the end marker inside another chunk is not the end.
         let text = b"Comment\0IEND";
         let mut chunk = (text.len() as u32).to_be_bytes().to_vec();

@@ -30,8 +30,9 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
+use crate::emoji::{same_markup, text_is_label};
 use crate::markdown::{MarkdownDoc, MdSegment, alert_segments_with, parse_markdown_with};
 use crate::preview::format_byte_size;
 use crate::references::{LinkResolver, is_http_url};
@@ -125,7 +126,10 @@ impl Description {
         }
         match settle(body, links) {
             Some(markdown) if markdown.trim().is_empty() => Self::Empty,
-            Some(markdown) => Self::Markdown(markdown),
+            Some(markdown) => Self::Markdown(escaped_brackets_as_references(
+                markdown,
+                description_options(),
+            )),
             None => Self::plain(body, format!("This {noun} could not be formatted.")),
         }
     }
@@ -263,8 +267,6 @@ fn settle(source: &str, links: &LinkResolver) -> Option<String> {
 struct OpenLink {
     range: Range<usize>,
     keep: bool,
-    /// Its text is a label ([`text_is_label`]).
-    label: bool,
     /// Where its text starts and ends in the source, once any of it was seen.
     inner: Option<Range<usize>>,
 }
@@ -325,12 +327,14 @@ impl Rewriter<'_> {
             self.end_run();
         }
         if !matches!(event, Event::End(_)) {
-            // The backslash of an escape is part of what the text is written as.
-            let escaped = matches!(event, Event::Text(_)) && is_escaped(self.source, range.start);
-            let start = range.start - usize::from(escaped);
             for link in &mut self.open_links {
-                let inner = link.inner.get_or_insert(range.clone());
-                inner.start = inner.start.min(start);
+                let inner = link.inner.get_or_insert_with(|| {
+                    // The backslash of an escape is part of what the text is written as.
+                    let escaped =
+                        matches!(event, Event::Text(_)) && is_escaped(self.source, range.start);
+                    range.start - usize::from(escaped)..range.end
+                });
+                inner.start = inner.start.min(range.start);
                 inner.end = inner.end.max(range.end);
             }
         }
@@ -390,14 +394,9 @@ impl Rewriter<'_> {
             Tag::HtmlBlock => self.in_comment = false,
             Tag::Heading { .. } | Tag::TableCell => self.one_line += 1,
             // A link the author wrote stays as written when it is a web address.
-            Tag::Link {
-                link_type,
-                dest_url,
-                ..
-            } => self.open_links.push(OpenLink {
+            Tag::Link { dest_url, .. } => self.open_links.push(OpenLink {
                 range,
                 keep: is_http_url(&dest_url),
-                label: text_is_label(link_type),
                 inner: None,
             }),
             Tag::Image { dest_url, .. } => self.open_images.push(OpenImage {
@@ -455,12 +454,6 @@ impl Rewriter<'_> {
             image.alt.push_str(text);
             self.end_run();
             return;
-        }
-        if !self.in_code_block
-            && !self.open_links.iter().any(|link| link.label)
-            && let Some(edit) = escaped_bracket_edit(self.source, &range)
-        {
-            self.edits.push(edit);
         }
         // Text that is not the source as written (an entity, an escape) is left alone.
         let searchable =
@@ -703,21 +696,59 @@ fn is_escaped(source: &str, at: usize) -> bool {
     backslashes.take_while(|b| **b == b'\\').count() % 2 == 1
 }
 
-/// The edit that writes a bracket the author escaped as [`bracket_reference`] does, when the
-/// text event at `text` starts with one. The parser starts a new event after every backslash
-/// that escapes, so each such bracket is the first character of one.
-pub(crate) fn escaped_bracket_edit(
-    source: &str,
-    text: &Range<usize>,
-) -> Option<(Range<usize>, String)> {
-    let reference = bracket_reference(source.get(text.clone())?.chars().next()?)?;
-    is_escaped(source, text.start).then(|| (text.start - 1..text.start + 1, reference.to_string()))
-}
-
-/// Whether the text of a link is also the label that finds its definition: `[label]` or
-/// `[label][]`. Such text is matched as it is written, so writing it another way loses the link.
-pub(crate) fn text_is_label(link_type: LinkType) -> bool {
-    matches!(link_type, LinkType::Shortcut | LinkType::Collapsed)
+/// `markdown` with the brackets and parentheses the author escaped written as
+/// [`bracket_reference`] writes them. Code, addresses and the label of a reference link stay as
+/// written.
+///
+/// The Markdown stays the Markdown it was: a definition can be labelled with the very
+/// references written here, so when the result would read as anything else (a link more, a
+/// footnote), `markdown` is handed back unchanged.
+pub(crate) fn escaped_brackets_as_references(markdown: String, options: Options) -> String {
+    let escapes = ["\\[", "\\]", "\\(", "\\)"];
+    if !escapes.iter().any(|escape| markdown.contains(escape)) {
+        return markdown;
+    }
+    let mut out = String::with_capacity(markdown.len() + markdown.len() / 8);
+    let mut at = 0;
+    let mut in_code_block = false;
+    // The links and images open around the text: whether the text of each is its label, and
+    // how many of them there are.
+    let mut open: Vec<bool> = Vec::new();
+    let mut labels = 0usize;
+    for (event, range) in Parser::new_ext(&markdown, options).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => in_code_block = true,
+            Event::End(TagEnd::CodeBlock) => in_code_block = false,
+            Event::Start(Tag::Link { link_type, .. } | Tag::Image { link_type, .. }) => {
+                let label = text_is_label(link_type);
+                labels += usize::from(label);
+                open.push(label);
+            }
+            Event::End(TagEnd::Link | TagEnd::Image) => {
+                labels -= usize::from(open.pop() == Some(true));
+            }
+            // The parser starts a new text after every backslash that escapes, so a bracket
+            // that is escaped is the first character of one.
+            Event::Text(_) if !in_code_block && labels == 0 => {
+                let first = markdown[range.start..].chars().next();
+                let Some(reference) = first.and_then(bracket_reference) else {
+                    continue;
+                };
+                if range.start > at && is_escaped(&markdown, range.start) {
+                    out.push_str(&markdown[at..range.start - 1]);
+                    out.push_str(reference);
+                    at = range.start + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    out.push_str(&markdown[at..]);
+    if same_markup(&markdown, &out, options) {
+        out
+    } else {
+        markdown
+    }
 }
 
 /// An HTML tag at the start of a piece of text.
@@ -1357,6 +1388,67 @@ mod tests {
     }
 
     #[test]
+    fn escaped_brackets_stay_when_their_references_would_complete_a_definition() {
+        for (body, shown) in [
+            (
+                "[a \\[b\\]]\n\n[a &lsqb;b&rsqb;]: https://a.example\n",
+                "[a [b]]",
+            ),
+            (
+                "[a \\(b\\)]\n\n[a &LPAR;b&rpar;]: https://a.example\n",
+                "[a (b)]",
+            ),
+            (
+                "[x][a \\[b\\]]\n\n[a &lsqb;b&rsqb;]: https://a.example\n",
+                "[x][a [b]]",
+            ),
+            (
+                "![a \\[b\\]]\n\n[a &lsqb;b&rsqb;]: https://a.example/x.png\n",
+                "![a [b]]",
+            ),
+            ("[a \\[b\\]]\n\n[a &lsqb;b&rsqb;]: ../secret\n", "[a [b]]"),
+        ] {
+            let (_, spans) = parsed(body);
+            assert!(links(&spans).is_empty(), "{body}: {spans:?}");
+            assert_eq!(text(&spans), shown, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_reference_and_a_table_keep_their_meaning_around_escaped_brackets() {
+        let issue = "https://github.com/acme/widgets/issues/12".to_string();
+        for (body, shown, url) in [
+            ("\\[#12\\] now\n", "[#12] now", Some(&issue)),
+            ("\\(#12\\) now\n", "(#12) now", Some(&issue)),
+            ("[\\[#12\\]](../y)\n", "[#12]", Some(&issue)),
+            (
+                "[\\[x](../y)](https://a.example)\n",
+                "[x](https://a.example)",
+                None,
+            ),
+        ] {
+            let (_, spans) = parsed(body);
+            assert_eq!(text(&spans), shown, "{body}");
+            let expected: Vec<_> = url
+                .map(|url| ("#12".into(), url.clone()))
+                .into_iter()
+                .collect();
+            let own: Vec<_> = links(&spans)
+                .into_iter()
+                .filter(|(text, _)| text == "#12")
+                .collect();
+            assert_eq!(own, expected, "{body}");
+        }
+        let prepared = markdown(
+            "| \\[a\\] \\| \\(b\\) | [\\[c\\]](../y) |\n| --- | --- |\n| [\\|d](../y) | \\[e |\n",
+        );
+        assert_eq!(
+            prepared,
+            "| &lsqb;a&rsqb; \\| &lpar;b&rpar; | &lsqb;c&rsqb; |\n| --- | --- |\n| \\|d | &lsqb;e |\n"
+        );
+    }
+
+    #[test]
     fn an_escaped_bracket_in_a_link_keeps_the_link() {
         let (_, spans) = parsed(
             "[\\[docs\\] (v1)](https://a.example/x) and [\\[local\\] \\*x\\*](../y)\n\n\
@@ -1672,6 +1764,11 @@ mod tests {
             fill("<!-- "),
             fill("![a]("),
             fill("https://x.example/ "),
+            fill("\\"),
+            format!("[{}](x)", fill("\\")),
+            fill("[\\\\](x)"),
+            fill("\\["),
+            fill("![\\]](x)"),
         ];
         let r = resolver();
         for case in &cases {

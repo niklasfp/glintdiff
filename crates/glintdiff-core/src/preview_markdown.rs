@@ -25,7 +25,8 @@
 //!
 //! What the result may hold is checked when it is made: no HTML, no image that is not one of
 //! the file's own images of the repository, no link to anywhere the file does not link to or
-//! show an image from. A text whose result would hold anything else is handed back unchanged.
+//! show an image from. A text whose result would hold anything else is handed back as it was,
+//! but for its escaped brackets.
 //!
 //! Pure string work: no repository, no file and no network access. Which image sources name a
 //! file of the repository is the caller's to say.
@@ -35,7 +36,7 @@ use std::ops::Range;
 
 use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 
-use crate::description::{escape_markdown, escaped_bracket_edit, image_placeholder, text_is_label};
+use crate::description::{escape_markdown, escaped_brackets_as_references, image_placeholder};
 use crate::markdown::{file_options, has_scheme};
 
 /// A previewed Markdown file's text, ready for the desktop app's Markdown component.
@@ -104,7 +105,7 @@ pub fn mermaid_blocks(body: &str) -> Vec<String> {
 /// shows as a picture.
 pub fn prepare(body: &str, is_repo_image: impl Fn(&str) -> bool) -> PreparedPreview {
     let unchanged = || PreparedPreview {
-        markdown: body.to_string(),
+        markdown: escaped_brackets_as_references(body.to_string(), file_options()),
         image_links: HashMap::new(),
         inline_images: HashMap::new(),
     };
@@ -129,9 +130,6 @@ pub fn prepare(body: &str, is_repo_image: impl Fn(&str) -> bool) -> PreparedPrev
     }
 
     let mut links = 0usize;
-    // Inside a link whose text is the label of its definition: that stays as written.
-    let mut label = false;
-    let mut code_block = false;
     // Where the component will not lift an image into a block of its own.
     let mut heading = 0usize;
     let mut cell = 0usize;
@@ -196,19 +194,8 @@ pub fn prepare(body: &str, is_repo_image: impl Fn(&str) -> bool) -> PreparedPrev
                     lone: lone_images.contains(&range.start),
                 });
             }
-            Event::Start(Tag::Link { link_type, .. }) => {
-                links += 1;
-                label = text_is_label(*link_type);
-            }
-            Event::End(TagEnd::Link) => {
-                links = links.saturating_sub(1);
-                label = false;
-            }
-            Event::Start(Tag::CodeBlock(_)) => code_block = true,
-            Event::End(TagEnd::CodeBlock) => code_block = false,
-            Event::Text(_) if !code_block && !label => {
-                edits.extend(escaped_bracket_edit(body, range));
-            }
+            Event::Start(Tag::Link { .. }) => links += 1,
+            Event::End(TagEnd::Link) => links = links.saturating_sub(1),
             Event::Start(Tag::Heading { .. }) => heading += 1,
             Event::End(TagEnd::Heading(_)) => heading = heading.saturating_sub(1),
             Event::Start(Tag::TableCell) => cell += 1,
@@ -239,7 +226,7 @@ pub fn prepare(body: &str, is_repo_image: impl Fn(&str) -> bool) -> PreparedPrev
         return unchanged();
     }
     PreparedPreview {
-        markdown,
+        markdown: escaped_brackets_as_references(markdown, file_options()),
         image_links,
         inline_images,
     }
@@ -774,6 +761,15 @@ mod tests {
             "`\\[x\\]` and [y](docs/a\\(1\\).md)\n",
             "```\n\\[x\\]\n```\n",
             "    \\[x\\]\n",
+        ] {
+            assert_eq!(markdown(body), body);
+        }
+        // A definition labelled with the references themselves never gets a link, an image or a
+        // footnote out of text.
+        for body in [
+            "[ok](docs/a.md)\n\n[x][a \\[b\\]]\n\n[a &lsqb;b&rsqb;]: docs/a.md\n",
+            "![ok](assets/a.png)\n\n![a \\[b\\]]\n\n[a &lsqb;b&rsqb;]: assets/a.png\n",
+            "[^a\\(1\\)]\n\n[^a&lpar;1&rpar;]: note\n",
         ] {
             assert_eq!(markdown(body), body);
         }

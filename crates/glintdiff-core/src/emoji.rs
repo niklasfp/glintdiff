@@ -244,7 +244,7 @@ fn find_in_text(source: &str, text: Range<usize>, found: &mut Vec<(Range<usize>,
 }
 
 /// Whether the text of a link of this type is the label its destination is defined under.
-const fn text_is_label(link_type: LinkType) -> bool {
+pub(crate) const fn text_is_label(link_type: LinkType) -> bool {
     matches!(
         link_type,
         LinkType::Collapsed
@@ -271,7 +271,7 @@ fn markup(source: &str, options: Options) -> impl Iterator<Item = Option<Event<'
 /// Whether two texts are the same Markdown but for what their text says: the same blocks and
 /// marks in the same order, the same links and images with the same destinations, the same
 /// code and the same HTML.
-fn same_markup<'a>(a: &'a str, b: &'a str, options: Options) -> bool {
+pub(crate) fn same_markup<'a>(a: &'a str, b: &'a str, options: Options) -> bool {
     markup(a, options).eq(markup(b, options))
 }
 
