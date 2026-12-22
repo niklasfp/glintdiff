@@ -560,6 +560,12 @@ impl AppState {
         true
     }
 
+    /// Waits for one answer without applying it, for tests of what happens before it is.
+    #[cfg(test)]
+    pub(crate) fn next_answer(&self) -> Option<WorkerResp> {
+        self.background.worker.as_ref()?.recv()
+    }
+
     /// Replaces the worker with one started on `repo`, for tests of a worker that cannot run.
     #[cfg(test)]
     pub(crate) fn replace_worker(&mut self, repo: std::path::PathBuf) {
@@ -618,6 +624,8 @@ impl AppState {
             self.apply_worker_resp(resp);
             changed = true;
         }
+        // A load that was dropped is not answered.
+        self.look_once_loaded();
         // The repository search on its way runs on threads of its own; its events arrive
         // between the worker's answers.
         for (seq, event) in self.background.poll_search() {
@@ -645,6 +653,7 @@ impl AppState {
         self.background.first_list = false;
         self.background.load = None;
         self.background.jump = None;
+        self.look_after_load = None;
         self.clear_repo_files_request();
         self.background.syncing = false;
         self.background.publishing = false;
@@ -772,9 +781,10 @@ impl AppState {
     /// who a change found now is laid on.
     pub(crate) fn look_at_shown_file(&mut self, agent: Option<&'static str>) {
         // A file on its way is looked at once it is there; it may have been read before the
-        // change.
+        // change. The look asked for first says who a change is laid on: before the agent
+        // started, nobody.
         if self.background.load.is_some() || self.background.reload.is_some() {
-            self.look_after_load = agent;
+            self.look_after_load.get_or_insert(agent);
             return;
         }
         let target = self.repo_target();
@@ -796,8 +806,16 @@ impl AppState {
         let agent = self.agent_at_work();
         self.reading.loaded(seq, path, behind, agent);
         self.dirty_banner |= behind;
-        if let Some(agent) = self.look_after_load.take() {
-            self.look_at_shown_file(Some(agent));
+    }
+
+    /// Takes the look at the file in the pane that waited for a load, once no load is on its way
+    /// any more, also when the load failed or was dropped: it is of whatever the pane shows then.
+    fn look_once_loaded(&mut self) {
+        if self.background.load.is_none()
+            && self.background.reload.is_none()
+            && let Some(agent) = self.look_after_load.take()
+        {
+            self.look_at_shown_file(agent);
         }
     }
 
@@ -1632,6 +1650,11 @@ impl AppState {
     }
 
     pub(crate) fn apply_worker_resp(&mut self, resp: WorkerResp) {
+        self.apply_answer(resp);
+        self.look_once_loaded();
+    }
+
+    fn apply_answer(&mut self, resp: WorkerResp) {
         // The worker reports that it could not start without having been asked anything.
         if !matches!(
             resp,

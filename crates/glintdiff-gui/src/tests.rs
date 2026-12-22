@@ -30476,6 +30476,16 @@ fn code_mode_is_offered_in_both_views_of_a_worktree_and_starts_after_it_is_trust
         Some(&*CodeModeRefusal::Snapshot.sentence())
     );
 
+    // Repo View of that review has the badge too.
+    rt.update(|s, tx| {
+        s.switch_workspace_view(WorkspaceView::Repo, Some(tx));
+        s.inspector_tab = InspectorTab::Assistant;
+    });
+    frames(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Repo);
+    assert!(rt.find(READ_ONLY_BADGE_KEY).is_some());
+    assert!(rt.find(CODE_MODE_CODE_KEY).is_none());
+
     // Review View of the worktree has the toggle, and asks the same question.
     let mut rt = polled_window(code_mode_state(&fx, home.path()));
     assert!(rt.find(READ_ONLY_BADGE_KEY).is_none());
@@ -30809,6 +30819,15 @@ fn a_file_the_agent_puts_back_stays_on_screen_and_an_earlier_change_is_not_its_d
     frames(&mut rt);
     assert_eq!(rt.state.shown_path(), Some("src/pricing.rs"));
     assert!(drawn_text(&rt).contains("opencode changed pricing.rs"));
+    // A comment would be on a change that is gone: it is refused, and says why.
+    rt.update(|s, _| assert!(s.refuses_new_comment()));
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some(
+            "src/pricing.rs is not changed any more: you are reading the text from before. \
+             Comments can only be added to changed files. Press r to reload."
+        )
+    );
     window_key(&mut rt, Key::Text("r".into()), plain());
     frames(&mut rt);
     assert_ne!(rt.state.shown_path(), Some("src/pricing.rs"));
@@ -30825,6 +30844,54 @@ fn a_file_the_agent_puts_back_stays_on_screen_and_an_earlier_change_is_not_its_d
     let drawn = drawn_text(&rt);
     assert!(drawn.contains("Changes detected"), "{drawn}");
     assert!(!drawn.contains("opencode changed"), "{drawn}");
+}
+
+#[test]
+fn a_look_at_the_file_that_waits_for_a_load_is_taken_when_the_load_has_ended() {
+    use glintdiff_core::worker::{WorkerResp, WorkerTask};
+
+    const AGENT: Option<&str> = Some("opencode");
+    let edit = |fx: &Fixture| {
+        std::fs::write(fx.config.repo_path.join("src/pricing.rs"), "// new\n").unwrap();
+    };
+    // Who the looks asked for while the file is on its way lay a change on, and whether the
+    // banner then names the agent. The first look says it: nobody, before the agent started.
+    for (looks, names_agent) in [
+        (vec![None], false),
+        (vec![None, AGENT], false),
+        (vec![AGENT, None], true),
+    ] {
+        for fails in [false, true] {
+            let what = format!("{looks:?}, the load fails: {fails}");
+            let fx = create_fixture();
+            let home = tempfile::tempdir().unwrap();
+            let (rt, _turn) = reading_while_the_agent_works(&fx, home.path());
+            let mut state = rt.state.load_in_background();
+            state.settle();
+            assert!(!state.dirty_banner);
+            state.select_file("src/pricing.rs");
+            // The file was read before the change, and its answer is not applied yet.
+            let answer = state.next_answer().unwrap();
+            edit(&fx);
+            for agent in &looks {
+                state.look_at_shown_file(*agent);
+            }
+            let answer = match answer {
+                WorkerResp::FileLoaded { seq, .. } if fails => WorkerResp::Error {
+                    seq,
+                    task: WorkerTask::File,
+                    message: "it is locked".to_string(),
+                },
+                answer => answer,
+            };
+            assert!(!state.dirty_banner, "{what}");
+            state.apply_worker_resp(answer);
+            state.settle();
+            assert!(state.dirty_banner, "{what}");
+            assert_eq!(state.changed_file_notice().is_some(), names_agent, "{what}");
+            assert!(state.look_after_load.is_none(), "{what}");
+        }
+    }
 }
 
 #[test]
@@ -31771,6 +31838,56 @@ fn comparing_a_ref_leaves_code_mode() {
     frames(&mut rt);
     assert_eq!(rt.state.view(), WorkspaceView::Review);
     assert!(!rt.state.code_mode());
+}
+
+#[test]
+fn a_look_at_the_disk_that_ends_over_home_or_a_ref_starts_no_code_mode() {
+    use glintdiff_core::code_mode_trust::CodeModeTrust;
+    use glintdiff_core::refs::BrowseRef;
+
+    type Leave = fn(&mut AppState);
+    let leaving: [(&str, Leave); 2] = [
+        ("Home", |s| s.toggle_start_page()),
+        ("a browsed ref", |s| {
+            s.set_browse_ref(Some(BrowseRef::new("1f2e3d4c", "v1.0.0")));
+        }),
+    ];
+    for (what, leave) in leaving {
+        for trusted in [false, true] {
+            let fx = create_fixture();
+            let home = tempfile::tempdir().unwrap();
+            let mut state = code_mode_state(&fx, home.path());
+            state.switch_workspace_view(WorkspaceView::Repo, None);
+            let mut state = state.load_in_background();
+            let workdir = state.workspace.as_ref().unwrap().context.workdir.clone();
+            let file = state
+                .config_paths
+                .code_mode_trust_file()
+                .unwrap()
+                .to_path_buf();
+            if trusted {
+                CodeModeTrust::trust(&file, &workdir, chrono::Utc::now()).unwrap();
+            }
+            state.code_disk.keep(Some(&workdir), Some(&file), || {});
+            state.toggle_assistant_mode();
+            assert!(state.code_wanted, "{what}");
+
+            leave(&mut state);
+            while state.code_disk.is_checking() {
+                state.poll_code_disk();
+                state.keep_code_mode_valid();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(!state.code_mode(), "{what}, trusted: {trusted}");
+            assert_eq!(state.code_trust, None, "{what}, trusted: {trusted}");
+            assert!(!state.code_wanted, "{what}, trusted: {trusted}");
+            assert_ne!(
+                state.status_message.as_deref(),
+                Some(glintdiff_core::assistant::code_mode::CHECKING_WORKTREE),
+                "{what}, trusted: {trusted}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -34181,6 +34298,7 @@ fn overview_rail_updates_on_review_state_comments_threads_and_find_in_source() {
         s.source_view = Some(glintdiff_core::SourceFileView {
             path: path.clone(),
             blob: glintdiff_core::git::SourceFileBlob {
+                from_disk: true,
                 path,
                 bytes: Some(text.as_bytes().to_vec()),
                 size: text.len() as u64,

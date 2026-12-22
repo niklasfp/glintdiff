@@ -553,28 +553,44 @@ impl FileBlobs {
     }
 
     /// The stats of `row` with these two sides as its content, computed the way the change
-    /// list computes them, so a mark stored with them holds for exactly this content.
+    /// list computes them ([`compute_row_stats`]), so a mark stored with them holds for exactly
+    /// this content. The list never reads a side over the load cap, so neither does this,
+    /// also when the reviewer asked for the file whole or it is a picture.
     pub(crate) fn stats_of(&self, row: &FileChangeStat) -> FileStats {
-        let old = self.old_bytes.as_deref().unwrap_or(&[]);
-        let new = self.new_bytes.as_deref().unwrap_or(&[]);
+        let (old, old_cut) = side_within_load_cap(self.old_bytes.as_deref(), self.old_size);
+        let (new, new_cut) = side_within_load_cap(self.new_bytes.as_deref(), self.new_size);
+        let truncated = old_cut || new_cut;
+        let is_binary = is_binary_bytes(old) || is_binary_bytes(new);
         let same_content = self.old_bytes.is_some() && self.old_bytes == self.new_bytes;
-        let (additions, deletions, file_hash) = if is_exact_working_tree_rename(row, same_content)
-            || self.is_binary
-            || self.truncated
-        {
-            (0, 0, hash_raw_pair(&row.path, old, new))
-        } else {
-            compute_diff_stats(&row.path, &self.old_text, &self.new_text)
-        };
+        let (additions, deletions, file_hash) =
+            if is_exact_working_tree_rename(row, same_content) || is_binary || truncated {
+                (0, 0, hash_raw_pair(&row.path, old, new))
+            } else {
+                compute_diff_stats(
+                    &row.path,
+                    &String::from_utf8_lossy(old),
+                    &String::from_utf8_lossy(new),
+                )
+            };
         FileStats {
             additions,
             deletions,
-            is_binary: self.is_binary,
-            truncated: self.truncated,
+            is_binary,
+            truncated,
             old_size: self.old_size,
             new_size: self.new_size,
             file_hash,
         }
+    }
+}
+
+/// The content of a side as the change list reads it, and whether it is over the load cap: a
+/// side over it counts as empty.
+fn side_within_load_cap(bytes: Option<&[u8]>, size: u64) -> (&[u8], bool) {
+    match bytes {
+        Some(bytes) if bytes.len() <= MAX_FILE_BYTES => (bytes, false),
+        Some(_) => (&[], true),
+        None => (&[], size > 0),
     }
 }
 
@@ -587,6 +603,8 @@ pub struct SourceFileBlob {
     pub is_binary: bool,
     pub truncated: bool,
     pub size: u64,
+    /// Whether this is the file in the working tree, and not a version a commit has.
+    pub from_disk: bool,
 }
 
 /// The branch `HEAD` is on, or the name its review goes by when it is on none.
@@ -1533,6 +1551,7 @@ impl GitRepository {
             cut,
             allow_large,
             None,
+            false,
         ))
     }
 
@@ -1573,7 +1592,7 @@ impl GitRepository {
             }
             ShownFile::Source(blob) => self
                 .read_repo_file_capped(ctx, target, &blob.path, cap, true)
-                .is_ok_and(|now| now.bytes != blob.bytes),
+                .is_ok_and(|now| shown.is_behind_source(&now, target)),
         }
     }
 
@@ -1623,15 +1642,16 @@ impl GitRepository {
             cut,
             allow_large,
             Some(is_binary),
+            disk.is_some(),
         ))
     }
 }
 
 impl SourceFileBlob {
     /// The blob of a file whose whole content is at hand, whatever its size.
-    pub(crate) fn of_content(path: &str, bytes: Vec<u8>) -> Self {
+    pub(crate) fn of_content(path: &str, bytes: Vec<u8>, from_disk: bool) -> Self {
         let size = bytes.len() as u64;
-        source_blob_from_read(path, Some(bytes), size, false, true, None)
+        source_blob_from_read(path, Some(bytes), size, false, true, None, from_disk)
     }
 }
 
@@ -1645,6 +1665,7 @@ fn source_blob_from_read(
     cut: bool,
     allow_large: bool,
     binary: Option<bool>,
+    from_disk: bool,
 ) -> SourceFileBlob {
     let is_binary = binary.unwrap_or_else(|| bytes.as_deref().is_some_and(is_binary_bytes));
     let truncated = cut || (!is_binary && text_over_limit(bytes.as_deref(), allow_large));
@@ -1664,6 +1685,7 @@ fn source_blob_from_read(
         is_binary,
         truncated,
         size,
+        from_disk,
     }
 }
 

@@ -1131,6 +1131,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 glintdiff_core::SourceFileView {
                     path: path.clone(),
                     blob: glintdiff_core::git::SourceFileBlob {
+                        from_disk: true,
                         path,
                         bytes: Some(new_text.as_bytes().to_vec()),
                         size: new_text.len() as u64,
@@ -1670,6 +1671,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 glintdiff_core::SourceFileView {
                     path: "docs/release-report.html".to_string(),
                     blob: glintdiff_core::git::SourceFileBlob {
+                        from_disk: true,
                         path: "docs/release-report.html".to_string(),
                         bytes: Some(bytes),
                         text: sample.to_string(),
@@ -1704,6 +1706,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 glintdiff_core::SourceFileView {
                     path: "data/service-metrics.csv".to_string(),
                     blob: glintdiff_core::git::SourceFileBlob {
+                        from_disk: true,
                         path: "data/service-metrics.csv".to_string(),
                         bytes: Some(bytes),
                         text: sample.to_string(),

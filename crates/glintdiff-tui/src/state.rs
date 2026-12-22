@@ -680,6 +680,8 @@ pub enum Effect {
         seq: u64,
         target: Box<DefinitionMatch>,
     },
+    /// Write the settings file; the outcome comes back as [`Msg::ConfigSaved`], and only then
+    /// do the settings hold.
     SaveConfig(Box<AppConfig>),
     /// Open a link in the system browser.
     OpenUrl(String),
@@ -1022,9 +1024,9 @@ pub struct AppModel {
     /// Whether the Source view was the last to be loaded, and for which target: the version the
     /// pane holds stays with it from one view to the other ([`Self::shown_version`]).
     shown_as: Option<(MainViewMode, DiffTarget)>,
-    /// The agent did something while the file for the pane was on its way: the two are compared
-    /// once it is there.
-    pub(crate) look_after_load: Option<&'static str>,
+    /// The file in the pane is to be compared with the one on disk once the load on its way has
+    /// ended, and the agent a change is then laid on: `None` inside for nobody.
+    pub(crate) look_after_load: Option<Option<&'static str>>,
     /// The agent of the Code Mode turn that runs or ran last. Settings can name another one
     /// while it runs.
     pub code_agent: Option<glintdiff_core::assistant::code_mode::CodeAgent>,
@@ -1566,25 +1568,29 @@ impl AppModel {
         }
     }
 
-    /// Writes `config` to the settings file of [`Self::config_paths`] and puts the outcome in
-    /// the status line: where it was saved (and, for the save that moves the settings out of
-    /// the old macOS file, that the old file was left in place), or why it was not.
-    pub fn save_config(&mut self, config: &AppConfig) {
-        self.status_message = Some(match self.config_paths.save(config) {
-            Ok(saved) => {
-                if !config.ui.remember_recent_repositories
-                    && let Some(file) = self.config_paths.recent_file()
-                {
-                    let _ = glintdiff_core::recent::RecentRepositories::clear(file);
-                }
-                // The queue is off: the listings and snoozes it kept are not kept any more.
-                if !config.review_queue.enabled {
-                    crate::queue_runs::delete_queue_files(&self.config_paths);
-                }
-                saved.message()
+    /// Writes `config` to the settings file of [`Self::config_paths`] and applies the outcome
+    /// ([`Msg::ConfigSaved`]): written, the settings hold and the status line says where they
+    /// were saved (and, for the save that moves the settings out of the old macOS file, that the
+    /// old file was left in place). Not written, it says why and nothing else changes. Returns
+    /// what is left to do.
+    pub fn save_config(&mut self, config: &AppConfig) -> Vec<Effect> {
+        let outcome = self
+            .config_paths
+            .save(config)
+            .map(|saved| saved.message())
+            .map_err(|e| e.to_string());
+        if outcome.is_ok() {
+            if !config.ui.remember_recent_repositories
+                && let Some(file) = self.config_paths.recent_file()
+            {
+                let _ = glintdiff_core::recent::RecentRepositories::clear(file);
             }
-            Err(e) => format!("Failed to save settings: {e}"),
-        });
+            // The queue is off: the listings and snoozes it kept are not kept any more.
+            if !config.review_queue.enabled {
+                crate::queue_runs::delete_queue_files(&self.config_paths);
+            }
+        }
+        update(self, Msg::ConfigSaved(Box::new(config.clone()), outcome))
     }
 
     /// Initializes an `AppModel` synchronously from a `ReviewWorkspace` with deterministic
@@ -2851,6 +2857,15 @@ impl AppModel {
         }
     }
 
+    /// Why no new comment can be written on `path` (`None`: on the branch), if it cannot.
+    pub fn new_comment_refusal(&self, path: Option<&str>) -> Option<String> {
+        comment_location::new_comment_refusal(
+            path,
+            |p| self.entries.iter().any(|e| e.stat.path == p),
+            |p| self.shows_diff_of(p),
+        )
+    }
+
     /// The version of the file the pane holds, as it was loaded last: `None` for another
     /// commit's version, and while another ref or set of changes is shown than it was read for.
     pub fn shown_version(&self) -> Option<ShownFile> {
@@ -2878,13 +2893,10 @@ impl AppModel {
     }
 
     /// Takes note of what a load of the file at `path` said about its version.
-    fn file_version_loaded(&mut self, path: &str, behind: bool, effects: &mut Vec<Effect>) {
+    fn file_version_loaded(&mut self, path: &str, behind: bool) {
         let agent = crate::code_mode_view::agent_at_work(self);
         self.reading.loaded(self.file_seq, path, behind, agent);
         self.dirty_banner |= behind;
-        if let Some(agent) = self.look_after_load.take() {
-            crate::code_mode_view::look_at_shown_file(self, Some(agent), effects);
-        }
     }
 
     /// The request for the Source view of the file at `path`.
@@ -3850,11 +3862,10 @@ impl AppModel {
         }
     }
 
-    /// Whether the `[Ask | Code]` toggle is offered: while `[assistant] allow_code_mode` is on,
-    /// in Repo View and where Review View shows the checked-out worktree.
+    /// Whether the `[Ask | Code]` toggle is offered: while `[assistant] allow_code_mode` is on
+    /// and the review is of the checked-out worktree, in either view.
     pub fn code_mode_offered(&self) -> bool {
-        self.config.assistant.allow_code_mode
-            && (self.view() == WorkspaceView::Repo || self.target.is_checked_out())
+        self.config.assistant.allow_code_mode && self.target.is_checked_out()
     }
 
     /// Whether the files-modified chip is a row of the `AI` tab, before the drafts.
@@ -4595,6 +4606,9 @@ pub enum Msg {
     /// The settings file was asked to turn the Review Queue on: the sentence the save
     /// reports, or why the queue stays off (the file could not be read or written).
     QueueTurnedOn(Result<String, String>),
+    /// The settings of [`Effect::SaveConfig`] were written, with the sentence the save reports,
+    /// or were not, with why.
+    ConfigSaved(Box<AppConfig>, Result<String, String>),
     /// The settings file was asked to add the view of Save as view: the form after the
     /// change, and what was saved or why nothing was.
     QueueViewSaved(Box<ViewForm>, Result<Option<SavedViews>, String>),
@@ -4840,7 +4854,7 @@ pub fn update(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
     // worktree, a pull request, a comparison). Its agent is stopped first, so before the
     // session is replaced. Another view, or other changes of the same review, are the same
     // worktree: the agent goes on.
-    if model.code_mode()
+    if (model.code_mode() || model.code_wanted)
         && (model.is_read_only_browse()
             || !model.target.is_checked_out()
             || !model.config.assistant.allow_code_mode
@@ -4851,6 +4865,14 @@ pub fn update(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         let mut leave = Vec::new();
         crate::code_mode_view::leave(model, &mut leave);
         effects.splice(0..0, leave);
+    }
+
+    // A look at the file in the pane that waited for a load is taken once no load is on its way
+    // any more, also when the load failed or was dropped: it is of whatever the pane shows then.
+    if !model.loading_file
+        && let Some(agent) = model.look_after_load.take()
+    {
+        crate::code_mode_view::look_at_shown_file(model, agent, &mut effects);
     }
 
     // A pull request is read from Git, not from the files on disk: the working tree holds the
@@ -4868,6 +4890,46 @@ pub fn update(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
     }
     // A scroll can take the cursor out of the lines the gutter holds: the range widens.
     effects.extend(crate::blame_view::after_update(model));
+    effects
+}
+
+/// The settings file was written with `saved`: Settings closes and the settings hold from now on.
+fn settings_saved(model: &mut AppModel, saved: AppConfig, message: String) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    if matches!(model.overlay, Overlay::Settings(_)) {
+        model.overlay = Overlay::None;
+    }
+    // A saved default replaces what the session remembered.
+    if model.config.diff.preview != saved.diff.preview {
+        model.preview.modes = saved.diff.preview;
+    }
+    let queue_was_on = model.config.review_queue.enabled;
+    let github_changed = model.config.github != saved.github;
+    model.config = saved.clone();
+    model.follow_update_channel();
+    model.comment_labels = model.config.comments.labels();
+    // A sign-in or another backend can answer what could not be fetched.
+    model.link_card.previews.clear_cache();
+    if queue_was_on && !model.config.review_queue.enabled {
+        // Turned off: the runs stop and the listings go; saving deleted the snapshot.
+        effects.push(Effect::StopQueueRuns);
+        let clock = model.queue.clock;
+        model.queue = QueuePanel::new(Default::default(), &model.config.review_queue);
+        model.queue.clock = clock;
+    } else {
+        if github_changed {
+            model.queue.queue.reset_freshness();
+            // Another sign-in can answer what could not be read.
+            model.queue.details.forget_failures();
+        }
+        model.queue.configure(&model.config.review_queue);
+        // A view that went took its listing along: the snapshot follows.
+        if std::mem::take(&mut model.queue.snapshot_dirty) {
+            effects.push(Effect::SaveQueueSnapshot);
+        }
+    }
+    model.apply_settings_preview(&saved, &mut effects);
+    model.status_message = Some(message);
     effects
 }
 
@@ -5023,6 +5085,13 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         }
         Msg::Queue(queue_msg) => return queue_update(model, queue_msg),
         // A settings file that could not be read is not overwritten, and the queue stays off.
+        Msg::ConfigSaved(saved, Ok(message)) => {
+            return settings_saved(model, *saved, message);
+        }
+        Msg::ConfigSaved(_, Err(why)) => {
+            model.status_message = Some(format!("Failed to save settings: {why}"));
+            return effects;
+        }
         Msg::QueueTurnedOn(Err(sentence)) => {
             model.queue.notice = Some(sentence);
             return effects;
@@ -5336,7 +5405,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             // for, so it names this file also when the pane shows another one.
             let read_again = model.shows_diff_of(&loaded_path);
             model.apply_loaded_file(*focused, old_syntax, new_syntax, read_again);
-            model.file_version_loaded(&loaded_path, behind, &mut effects);
+            model.file_version_loaded(&loaded_path, behind);
 
             if let Some((target_path, target_line, target_side, scroll_override)) =
                 model.pending_jump.clone()
@@ -5680,7 +5749,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     model.source_rev = rev;
                 }
                 model.apply_loaded_source(*source, syntax);
-                model.file_version_loaded(&loaded_path, behind, &mut effects);
+                model.file_version_loaded(&loaded_path, behind);
                 model.source_gutter = gutter.map(|gutter| *gutter);
                 model.rebuild_overview_rail();
                 // A comment on a hunk and a thread are shown in the diff only: their jumps
@@ -5808,7 +5877,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             } else {
                 model.pending_g = true;
                 model.status_message = Some(
-                    "g... (g: top, d: definition, b: blamed commit, p: blame its parent, t/T: side panel tab, c: commits, w: worktrees, v: review/repo, /: search, f: find in file, r: references, F: file filters, a: ask/code, ?: About)"
+                    "g... (g: top, d: definition, b: blamed commit, p: blame its parent, t/T: side panel tab, c: commits, w: worktrees, v: review/repo, /: search, f: find in file, r: references, F: file filters, a: ask/code, y: the agent's request, ?: About)"
                         .to_string(),
                 );
                 return effects;
@@ -6469,9 +6538,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                             Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
                     } else if let Some(proposal) = model.shown_assistant().proposals.get(cursor) {
                         // A draft whose file the review no longer changes becomes no comment.
-                        match comment_location::new_comment_refusal(proposal.path.as_deref(), |p| {
-                            model.entries.iter().any(|e| e.stat.path == p)
-                        }) {
+                        match model.new_comment_refusal(proposal.path.as_deref()) {
                             Some(refusal) => model.status_message = Some(refusal),
                             None => effects.push(Effect::AcceptProposal { id: proposal.id }),
                         }
@@ -6820,9 +6887,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
             // Only a file the review changes takes a new comment; browsing the rest of the
             // repository (All files) stays read-only.
-            if let Some(refusal) = comment_location::new_comment_refusal(path.as_deref(), |p| {
-                model.entries.iter().any(|e| e.stat.path == p)
-            }) {
+            if let Some(refusal) = model.new_comment_refusal(path.as_deref()) {
                 model.status_message = Some(refusal);
                 return effects;
             }
@@ -8016,9 +8081,14 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 } else if let Some(refusal) = editing
                     .is_none()
                     .then(|| {
-                        comment_location::new_comment_refusal(path.as_deref(), |p| {
-                            model.entries.iter().any(|e| e.stat.path == p)
-                        })
+                        comment_location::new_comment_refusal(
+                            path.as_deref(),
+                            |p| model.entries.iter().any(|e| e.stat.path == p),
+                            |p| {
+                                model.main_view_mode == MainViewMode::Diff
+                                    && model.focused.as_ref().is_some_and(|f| f.stat.path == p)
+                            },
+                        )
                     })
                     .flatten()
                 {
@@ -8560,42 +8630,9 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                             first_err.field, first_err.message
                         ));
                     } else {
-                        let saved = st.draft.clone();
-                        // A saved default replaces what the session remembered.
-                        if model.config.diff.preview != saved.diff.preview {
-                            model.preview.modes = saved.diff.preview;
-                        }
-                        let queue_was_on = model.config.review_queue.enabled;
-                        let github_changed = model.config.github != saved.github;
-                        model.config = saved.clone();
-                        model.follow_update_channel();
-                        model.comment_labels = model.config.comments.labels();
-                        // A sign-in or another backend can answer what could not be fetched.
-                        model.link_card.previews.clear_cache();
-                        if queue_was_on && !model.config.review_queue.enabled {
-                            // Turned off: the runs stop and the listings go; saving deletes
-                            // the snapshot.
-                            effects.push(Effect::StopQueueRuns);
-                            let clock = model.queue.clock;
-                            model.queue =
-                                QueuePanel::new(Default::default(), &model.config.review_queue);
-                            model.queue.clock = clock;
-                        } else {
-                            if github_changed {
-                                model.queue.queue.reset_freshness();
-                                // Another sign-in can answer what could not be read.
-                                model.queue.details.forget_failures();
-                            }
-                            model.queue.configure(&model.config.review_queue);
-                            // A view that went took its listing along: the snapshot follows.
-                            if std::mem::take(&mut model.queue.snapshot_dirty) {
-                                effects.push(Effect::SaveQueueSnapshot);
-                            }
-                        }
-                        model.apply_settings_preview(&saved, &mut effects);
-                        model.status_message = Some("Saving settings...".to_string());
-                        effects.push(Effect::SaveConfig(Box::new(saved)));
-                        return effects;
+                        // Nothing changes before it is written: a save that fails leaves
+                        // Settings open on its draft, and a running agent as it is.
+                        effects.push(Effect::SaveConfig(Box::new(st.draft.clone())));
                     }
                 }
                 _ => {}

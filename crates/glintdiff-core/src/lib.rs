@@ -684,9 +684,6 @@ impl ReviewWorkspace {
 
     /// The content of a changed row as it is now, for its diff.
     fn read_changed_file(&self, stat: &FileChangeStat, allow_large: bool) -> Result<ReadFile> {
-        // The view carries the row with its stats. A row the list had pending gets them
-        // here, a moment before the content is read below.
-        let stat = self.completed_stat(stat)?.into_owned();
         // A row with a submodule pointer is listed whole in "Since Last Review" (see
         // `GitRepository::list_changes`), so its body is not an interdiff either.
         let snapshot_bytes =
@@ -698,6 +695,15 @@ impl ReviewWorkspace {
             } else {
                 None
             };
+        // The view carries the row with its stats. A row the list had pending gets them
+        // here, a moment before the content is read below. One whose old side is what was last
+        // reviewed names that side nowhere, so its stats come from the content itself.
+        let from_content = stat.stats_pending && snapshot_bytes.is_some();
+        let mut stat = if from_content {
+            stat.clone()
+        } else {
+            self.completed_stat(stat)?.into_owned()
+        };
 
         // A submodule row comes back with empty blobs, read from nowhere: its diff has no
         // hunks, no symbols and no preview.
@@ -708,6 +714,9 @@ impl ReviewWorkspace {
             allow_large,
             snapshot_bytes.as_deref(),
         )?;
+        if from_content {
+            stat.apply_stats(blobs.stats_of(&stat));
+        }
         Ok(ReadFile {
             stat,
             blobs: Arc::new(blobs),
@@ -764,16 +773,21 @@ impl ReviewWorkspace {
                     behind: true,
                 }
             }
-            // The Source view of a deleted file shows its last version, which is not what the
-            // file has become.
+            // The Source view of a file that was deleted before it was opened shows its last
+            // version, which is not what the file has become.
             ShownFile::Source(blob)
-                if !same_new && read.stat.kind != git::FileChangeKind::Deleted =>
+                if !same_new
+                    && (blob.from_disk || read.stat.kind != git::FileChangeKind::Deleted) =>
             {
                 let blobs = FileBlobs::of_sides(
                     (read.blobs.old_bytes.clone(), read.blobs.old_size),
                     (blob.bytes.clone(), blob.size),
                 );
                 let mut stat = read.stat;
+                if stat.kind == git::FileChangeKind::Deleted {
+                    // Deleted since: the version shown is still there.
+                    stat.kind = git::FileChangeKind::Modified;
+                }
                 stat.apply_stats(blobs.stats_of(&stat));
                 ReadFile {
                     stat,
@@ -994,14 +1008,16 @@ impl ReviewWorkspace {
             .read_repo_file(&self.context, &self.target, path, allow_large);
         let kept = shown
             .filter(|shown| shown.path() == path)
-            .and_then(ShownFile::content)
-            .filter(|content| {
+            .filter(|shown| {
                 read.as_ref()
-                    .map_or(true, |now| now.bytes.as_deref() != Some(content))
-            });
+                    .map_or(true, |now| shown.is_behind_source(now, &self.target))
+            })
+            .and_then(|shown| Some((shown.content()?, shown.is_from_disk(&self.target))));
         let behind = kept.is_some();
         let blob = match kept {
-            Some(content) => SourceFileBlob::of_content(path, content.to_vec()),
+            Some((content, from_disk)) => {
+                SourceFileBlob::of_content(path, content.to_vec(), from_disk)
+            }
             None => read?,
         };
         let symbols = if blob.is_binary || blob.truncated {

@@ -284,9 +284,15 @@ impl AppState {
 
     /// Code Mode is left: back to Ask. Every waiting request is answered `Cancelled`, a running
     /// turn is stopped with the agent and what it started, and the session's allowance for
-    /// edits is forgotten.
+    /// edits is forgotten. A wish for it that waits for the disk is dropped too, or the answer
+    /// would start it over whatever shows by then.
     pub fn leave_code_mode(&mut self) {
         self.code_trust = None;
+        if std::mem::take(&mut self.code_wanted)
+            && self.status_message.as_deref() == Some(CHECKING_WORKTREE)
+        {
+            self.status_message = None;
+        }
         if !self.code_mode() {
             return;
         }
@@ -294,11 +300,10 @@ impl AppState {
         self.assistant_runners.leave_code_mode();
     }
 
-    /// Whether the `[Ask | Code]` toggle is offered: while `[assistant] allow_code_mode` is on,
-    /// in Repo View and where Review View shows the checked-out worktree.
+    /// Whether the `[Ask | Code]` toggle is offered: while `[assistant] allow_code_mode` is on
+    /// and the review is of the checked-out worktree, in either view.
     pub fn code_mode_offered(&self) -> bool {
-        self.app_config.assistant.allow_code_mode
-            && (self.view() == WorkspaceView::Repo || self.config.target.is_checked_out())
+        self.app_config.assistant.allow_code_mode && self.config.target.is_checked_out()
     }
 
     /// The agent of the turn that runs or ran last, as a sentence names it.
@@ -340,18 +345,16 @@ impl AppState {
         self.pending_focus = Some(PERMISSION_CARD_KEY);
     }
 
-    /// Leaves Code Mode once what it needs no longer holds: a ref that is browsed, a review
-    /// that is not of the checked-out working tree, or the setting turned off. Called every
-    /// frame.
+    /// Leaves Code Mode, and drops the question or the wish for it, once what it needs no longer
+    /// holds: Home over the review, a ref that is browsed, a review that is not of the
+    /// checked-out working tree, or the setting turned off. Called every frame.
     pub(crate) fn keep_code_mode_valid(&mut self) -> bool {
-        if self.code_trust.is_some() && !self.config.target.is_checked_out() {
-            self.code_trust = None;
-        }
-        let holds = !self.is_read_only_browse()
+        let holds = !self.start_page_open
+            && !self.is_read_only_browse()
             && self.app_config.assistant.allow_code_mode
             && !matches!(self.config.target, DiffTarget::Range { .. })
             && self.config.target.is_checked_out();
-        if self.code_mode() && !holds {
+        if !holds && (self.code_mode() || self.code_wanted || self.code_trust.is_some()) {
             self.leave_code_mode();
             return true;
         }
@@ -669,7 +672,7 @@ pub fn trust_window_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// The first row of the `AI` tab: the `[Ask | Code]` toggle and the amber badge in Code Mode, or
-/// the `Read-only` badge in the Review View of a review read from the repository's history.
+/// the `Read-only` badge in either view of a review read from the repository's history.
 /// Nothing while Code Mode is not allowed.
 pub fn render_mode_row(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
     if !s.app_config.assistant.allow_code_mode {

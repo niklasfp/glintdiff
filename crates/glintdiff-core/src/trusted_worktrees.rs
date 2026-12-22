@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-use crate::code_mode_trust::{CodeModeTrust, trust_key};
+use crate::code_mode_trust::{CodeModeTrust, listed_key};
 use crate::config_paths::ConfigPaths;
 
 /// Heading of the list.
@@ -310,7 +310,7 @@ fn run(paths: &ConfigPaths, workdir: Option<&Path>, stop: Option<&Path>) -> Outc
         Some(path) => CodeModeTrust::revoke_listed(file, path).map_err(|e| e.to_string())?,
         None => CodeModeTrust::load(file),
     };
-    let open = workdir.and_then(trust_key);
+    let open = workdir.map(listed_key);
     Ok(list
         .worktrees()
         .iter()
@@ -388,6 +388,29 @@ mod tests {
         );
         assert_eq!(list.list().placeholder(), None);
         assert_eq!(list.list().notice(), None);
+    }
+
+    #[test]
+    fn the_open_worktree_is_known_also_when_its_folder_is_gone() {
+        let scratch = Scratch::new();
+        let repo = scratch.trusted("work/repo");
+        scratch.trusted("work/other");
+        std::fs::remove_dir(&repo).unwrap();
+        let open = |workdir: &Path| {
+            let list = scratch.opened(Some(workdir));
+            let open: Vec<_> = list.list().rows().iter().filter(|r| r.open).collect();
+            assert_eq!(open.len(), 1);
+            assert!(open[0].missing);
+            assert_eq!(open[0].path, repo);
+        };
+        open(&repo);
+        // The path the app has it under leads through a link; the list has the real one.
+        #[cfg(unix)]
+        {
+            let link = scratch.paths.home().unwrap().join("link");
+            std::os::unix::fs::symlink(repo.parent().unwrap(), &link).unwrap();
+            open(&link.join("repo"));
+        }
     }
 
     #[test]

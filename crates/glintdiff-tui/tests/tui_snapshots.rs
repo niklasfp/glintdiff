@@ -312,6 +312,11 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
                 );
                 apply_effects_sync(next, model, ws);
             }
+            Effect::SaveConfig(config) => {
+                // Written, as far as the app can tell: a test writes no settings file.
+                let next = update(model, Msg::ConfigSaved(config, Ok("Saved.".to_string())));
+                apply_effects_sync(next, model, ws);
+            }
             Effect::CompareShown { agent } => {
                 if let Some(shown) = model.shown_version() {
                     ws.target = model.repo_target();
@@ -510,7 +515,6 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
             | Effect::SyncExternal
             | Effect::PublishPrReview { .. }
             | Effect::ActOnThread { .. }
-            | Effect::SaveConfig(_)
             | Effect::AssistantSend { .. }
             | Effect::AssistantCancel
             | Effect::AssistantClear
@@ -4397,13 +4401,11 @@ fn settings_from_before_the_move_on_macos_are_used_named_once_and_saved_to_the_n
     // and the status line says both.
     let _ = update(&mut model, Msg::MoveDown);
     let _ = update(&mut model, Msg::OverlayConfirm);
-    let saved = update(&mut model, Msg::SettingsSave)
-        .into_iter()
-        .find_map(|e| match e {
-            Effect::SaveConfig(cfg) => Some(*cfg),
-            _ => None,
-        })
-        .expect("expected Effect::SaveConfig");
+    let effects = update(&mut model, Msg::SettingsSave);
+    let [Effect::SaveConfig(saved)] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    let saved = (**saved).clone();
     assert!(!new_file.exists(), "nothing is written before the save");
     model.save_config(&saved);
     assert_eq!(
@@ -4678,15 +4680,8 @@ letter_spacing = -0.3
     );
     assert!(!shown.contains("Validation"));
 
-    let effects = update(&mut model, Msg::SettingsSave);
+    let saved = save_settings(&mut model);
     assert_eq!(model.overlay, glintdiff_tui::Overlay::None);
-    let saved = effects
-        .into_iter()
-        .find_map(|e| match e {
-            Effect::SaveConfig(cfg) => Some(*cfg),
-            _ => None,
-        })
-        .expect("expected Effect::SaveConfig");
     assert!(saved.ui.inspector_open, "the unrelated change is saved");
     assert_eq!(saved.ui.fonts, fonts);
 
@@ -4723,14 +4718,7 @@ fn settings_can_turn_off_the_desktop_apps_recent_repositories() {
     );
     assert!(screen.contains(" General ✱1 "), "{screen}");
 
-    let effects = update(&mut model, Msg::SettingsSave);
-    let saved = effects
-        .into_iter()
-        .find_map(|e| match e {
-            Effect::SaveConfig(cfg) => Some(*cfg),
-            _ => None,
-        })
-        .expect("expected Effect::SaveConfig");
+    let saved = save_settings(&mut model);
     assert!(!saved.ui.remember_recent_repositories);
 
     let cfg_path = dir.path().join("config.toml");
@@ -4876,15 +4864,8 @@ fn settings_overlay_validates_raw_secret_and_emits_save_config_effect() {
     let _ = update(&mut model, Msg::OverlayConfirm);
 
     // Save now emits Effect::SaveConfig and closes Settings.
-    let effects = update(&mut model, Msg::SettingsSave);
+    let saved = save_settings(&mut model);
     assert_eq!(model.overlay, glintdiff_tui::Overlay::None);
-    let saved = effects
-        .into_iter()
-        .find_map(|e| match e {
-            Effect::SaveConfig(cfg) => Some(*cfg),
-            _ => None,
-        })
-        .expect("expected Effect::SaveConfig");
     assert_eq!(saved.github.token_env.as_deref(), Some("GITHUB_TOKEN"));
 }
 
@@ -4975,15 +4956,8 @@ fn a_review_queue_problem_does_not_block_settings_save() {
     assert!(screen.contains("2 modified · 0 unsaved"), "{screen}");
     assert!(screen.contains("Nothing to save"), "{screen}");
 
-    let effects = update(&mut model, Msg::SettingsSave);
+    let saved = save_settings(&mut model);
     assert_eq!(model.overlay, Overlay::None);
-    let saved = effects
-        .into_iter()
-        .find_map(|effect| match effect {
-            Effect::SaveConfig(config) => Some(*config),
-            _ => None,
-        })
-        .expect("the queue problem must not block SaveConfig");
     model.save_config(&saved);
     assert!(cfg_path.exists(), "the settings file was not written");
     let status = model.status_message.clone().unwrap_or_default();
@@ -5114,14 +5088,7 @@ fn settings_providers_show_only_fields_for_the_chosen_connection() {
         "a command needs no bearer token:\n{screen}"
     );
 
-    let effects = update(&mut model, Msg::SettingsSave);
-    let saved = effects
-        .into_iter()
-        .find_map(|e| match e {
-            Effect::SaveConfig(cfg) => Some(*cfg),
-            _ => None,
-        })
-        .expect("expected Effect::SaveConfig");
+    let saved = save_settings(&mut model);
     assert_eq!(saved.atlassian.backend, AtlassianBackend::Mcp);
     match saved.mcp_servers.get("atlassian") {
         Some(McpServerConfig::Stdio { command, args, .. }) => {
@@ -7883,13 +7850,8 @@ fn preview_key_and_settings_rows() {
     assert_eq!(model.preview.modes.markdown, PreviewMode::Source);
 
     // Saving makes it how Markdown opens from now on.
-    let effects = update(&mut model, Msg::SettingsSave);
-    assert!(
-        effects.iter().any(
-            |e| matches!(e, Effect::SaveConfig(cfg) if cfg.diff.preview.markdown == PreviewMode::Preview)
-        ),
-        "{effects:?}"
-    );
+    let saved = save_settings(&mut model);
+    assert_eq!(saved.diff.preview.markdown, PreviewMode::Preview);
     assert_eq!(model.preview.modes.markdown, PreviewMode::Preview);
     model.load_source_sync(&ws, "README.md", false).unwrap();
     assert!(model.preview.active, "Markdown now opens rendered");
@@ -9918,6 +9880,7 @@ fn settings_patterns_are_outside_save_cancel_and_the_resets() {
     let effects = update(&mut model, Msg::SettingsSave);
     assert_eq!(effects.len(), 1, "{effects:?}");
     assert!(matches!(&effects[0], Effect::SaveConfig(saved) if **saved == AppConfig::default()));
+    apply_effects_sync(effects, &mut model, &mut ws);
     assert_eq!(model.overlay, Overlay::None);
     assert_eq!(stored_patterns(&ws).len(), 2);
 
@@ -13361,14 +13324,7 @@ fn settings_comment_labels_are_added_changed_moved_and_removed_and_a_save_reache
     assert_eq!(names, ["thought", "security"]);
 
     // Save writes the list and the composer offers it at once.
-    let effects = update(&mut model, Msg::SettingsSave);
-    let saved = effects
-        .into_iter()
-        .find_map(|e| match e {
-            Effect::SaveConfig(cfg) => Some(*cfg),
-            _ => None,
-        })
-        .expect("expected Effect::SaveConfig");
+    let saved = save_settings(&mut model);
     let cfg_path = dir.path().join("saved-config.toml");
     saved.save_to(&cfg_path).expect("save succeeds");
     let reloaded = AppConfig::load_from(&cfg_path).expect("reload succeeds");
@@ -13493,14 +13449,7 @@ fn the_mouse_is_on_by_default_and_a_setting_turns_it_off() {
         "{screen}"
     );
     let _ = update(&mut model, Msg::OverlayConfirm);
-    let effects = update(&mut model, Msg::SettingsSave);
-    let saved = effects
-        .into_iter()
-        .find_map(|e| match e {
-            Effect::SaveConfig(cfg) => Some(*cfg),
-            _ => None,
-        })
-        .expect("expected Effect::SaveConfig");
+    let saved = save_settings(&mut model);
     assert!(!saved.ui.terminal_mouse);
     let cfg_path = dir.path().join("config.toml");
     saved.save_to(&cfg_path).expect("save succeeds");
@@ -16771,7 +16720,7 @@ mod review_queue {
             panic!("Settings is open");
         };
         st.draft.review_queue.enabled = false;
-        let effects = update(&mut model, Msg::SettingsSave);
+        let effects = save_settings_for_effects(&mut model).1;
         assert!(effects.contains(&Effect::StopQueueRuns), "{effects:?}");
         assert!(model.queue.rows().is_empty());
         assert!(!model.config.review_queue.enabled);
@@ -17067,14 +17016,7 @@ query = "is:snoozed"
         );
 
         // Save writes the list, and the queue's tabs follow at once.
-        let effects = update(&mut model, Msg::SettingsSave);
-        let saved = effects
-            .into_iter()
-            .find_map(|e| match e {
-                Effect::SaveConfig(cfg) => Some(*cfg),
-                _ => None,
-            })
-            .expect("expected Effect::SaveConfig");
+        let saved = save_settings(&mut model);
         let path = dir.path().join("saved-config.toml");
         saved.save_to(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
@@ -17354,7 +17296,7 @@ query = "is:snoozed"
         }
         let _ = update(&mut model, Msg::SettingsResetField);
         assert_eq!(settings_state(&model).draft.review_queue.views.len(), 5);
-        let effects = update(&mut model, Msg::SettingsSave);
+        let effects = save_settings_for_effects(&mut model).1;
         assert!(effects.contains(&Effect::SaveQueueSnapshot), "{effects:?}");
 
         // What the runtime writes for that effect no longer holds Mine's listing.
@@ -20690,6 +20632,7 @@ mod browsing_writes {
         let source = glintdiff_core::SourceFileView {
             path: "src/being-read.rs".to_string(),
             blob: glintdiff_core::git::SourceFileBlob {
+                from_disk: true,
                 path: "src/being-read.rs".to_string(),
                 bytes: None,
                 text: "old target\n".to_string(),
@@ -21085,6 +21028,23 @@ fn run_trust_effects(model: &mut AppModel, effects: Vec<Effect>) -> Vec<Effect> 
     seen
 }
 
+/// Presses Save in Settings and answers as the runtime does once the file is written, without
+/// writing one. Returns what was to be written.
+fn save_settings(model: &mut AppModel) -> AppConfig {
+    save_settings_for_effects(model).0
+}
+
+/// [`save_settings`], with the effects of applying the settings.
+fn save_settings_for_effects(model: &mut AppModel) -> (AppConfig, Vec<Effect>) {
+    let effects = update(model, Msg::SettingsSave);
+    let [Effect::SaveConfig(config)] = &effects[..] else {
+        panic!("a save writes the file first: {effects:?}");
+    };
+    let answer = Msg::ConfigSaved(config.clone(), Ok("Saved settings.".to_string()));
+    let applied = update(model, answer);
+    ((**config).clone(), applied)
+}
+
 /// A state directory of the test's own.
 fn scratch_state(dir: &std::path::Path) -> ConfigPaths {
     ConfigPaths::from_env(&PathEnv {
@@ -21127,13 +21087,9 @@ fn settings_turns_code_mode_on_and_off_and_finds_the_row() {
         assert!(screen.contains("Allow Code Mode"), "{query}: {screen}");
         let _ = update(&mut model, Msg::OverlayCancel);
     }
-    let effects = update(&mut model, Msg::SettingsSave);
+    let saved = save_settings(&mut model);
+    assert!(saved.assistant.allow_code_mode);
     assert!(model.config.assistant.allow_code_mode);
-    assert!(
-        effects
-            .iter()
-            .any(|e| matches!(e, Effect::SaveConfig(cfg) if cfg.assistant.allow_code_mode))
-    );
 }
 
 #[test]
@@ -21150,8 +21106,33 @@ fn turning_code_mode_off_stops_the_agent_once_it_is_saved() {
     assert_eq!(update(&mut model, Msg::OverlayConfirm), vec![]);
     assert!(model.code_mode(), "nothing is saved yet");
     let effects = update(&mut model, Msg::SettingsSave);
+    assert!(
+        matches!(&effects[..], [Effect::SaveConfig(_)]),
+        "{effects:?}"
+    );
+
+    // A file where the settings directory would be: the save fails, Settings stays open on
+    // its draft and the agent goes on.
+    let blocked = dir.path().join("blocked");
+    std::fs::write(&blocked, "").unwrap();
+    model.config_paths = ConfigPaths::for_file(blocked.join("config.toml"));
+    let Effect::SaveConfig(draft) = effects[0].clone() else {
+        unreachable!();
+    };
+    assert_eq!(model.save_config(&draft), vec![]);
+    let status = model.status_message.clone().unwrap();
+    assert!(status.starts_with("Failed to save settings: "), "{status}");
+    assert!(model.code_mode());
+    assert!(model.config.assistant.allow_code_mode);
+    assert!(!settings_state(&model).draft.assistant.allow_code_mode);
+
+    // Saved, the agent is stopped before anything else.
+    model.config_paths = ConfigPaths::for_file(dir.path().join("config.toml"));
+    let effects = model.save_config(&draft);
     assert_eq!(effects.first(), Some(&Effect::LeaveCodeMode), "{effects:?}");
     assert!(!model.code_mode());
+    assert!(!model.config.assistant.allow_code_mode);
+    assert_eq!(model.overlay, Overlay::None);
 }
 
 #[test]
@@ -21332,6 +21313,13 @@ fn code_mode_is_offered_in_both_views_of_a_worktree_and_only_while_it_is_allowed
     };
     let screen = render_to_string(&mut model, 160, 30);
     assert!(screen.contains("Read-only"), "{screen}");
+    // In Repo View of that review too.
+    model.switch_workspace_view(WorkspaceView::Repo, &mut Vec::new());
+    model.inspector_tab = InspectorTab::Assistant;
+    let screen = render_to_string(&mut model, 160, 30);
+    assert!(screen.contains("Read-only"), "{screen}");
+    assert!(!screen.contains("Ask | Code"), "{screen}");
+    model.switch_workspace_view(WorkspaceView::Review, &mut Vec::new());
     assert_eq!(
         update(&mut model, Msg::ToggleAssistantMode),
         vec![Effect::CheckCodeMode]
@@ -22272,6 +22260,64 @@ fn code_mode_reads_the_worktree_off_the_ui_thread_and_says_so_meanwhile() {
 }
 
 #[test]
+fn a_look_at_the_disk_that_ends_over_another_ref_or_review_starts_no_code_mode() {
+    use glintdiff_core::assistant::code_mode::CHECKING_WORKTREE;
+    use glintdiff_core::code_mode_trust::CodeModeTrust;
+    use glintdiff_core::refs::BrowseRef;
+
+    type Leave = fn(&mut AppModel);
+    let leaving: [(&str, Leave); 2] = [
+        ("a browsed ref", |model| {
+            model.set_browse_ref(Some(BrowseRef::new("1f2e3d4c", "v1.0.0")), &mut Vec::new());
+        }),
+        ("a comparison", |model| {
+            model.target = DiffTarget::Range {
+                base: "main".to_string(),
+                head: "HEAD".to_string(),
+                name: None,
+            };
+        }),
+    ];
+    for (what, leave) in leaving {
+        for (trusted, back_first) in [(false, false), (true, false), (false, true), (true, true)] {
+            let dir = setup_repo();
+            let home = tempfile::tempdir().unwrap();
+            let ws =
+                ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+            let mut model = code_mode_model(&ws);
+            model.config_paths = scratch_state(home.path());
+            let file = model
+                .config_paths
+                .code_mode_trust_file()
+                .unwrap()
+                .to_path_buf();
+            if trusted {
+                CodeModeTrust::trust(&file, &model.context.workdir, chrono::Utc::now()).unwrap();
+            }
+            glintdiff_tui::code_mode_view::keep_disk(&mut model);
+            assert!(glintdiff_tui::code_mode_view::check_now(&mut model).is_none());
+            assert!(model.code_wanted, "{what}");
+
+            leave(&mut model);
+            let _ = update(&mut model, Msg::MoveDown);
+            assert!(!model.code_wanted, "{what}, trusted: {trusted}");
+            assert_ne!(model.status_message.as_deref(), Some(CHECKING_WORKTREE));
+            // The answer comes while the reviewer is away, or once the worktree is back.
+            let answer = model.code_disk.wait().unwrap();
+            if back_first {
+                model.set_browse_ref(None, &mut Vec::new());
+                model.target = DiffTarget::BranchAndWorkingTree;
+            }
+            let _ = update(&mut model, Msg::CodeModeDiskAnswered(answer));
+            let what = format!("{what}, trusted: {trusted}, back first: {back_first}");
+            assert!(!model.code_mode(), "{what}");
+            assert!(!model.code_wanted, "{what}");
+            assert_eq!(model.overlay, Overlay::None, "{what}");
+        }
+    }
+}
+
+#[test]
 fn the_agent_goes_on_through_views_settings_and_other_changes_of_its_worktree() {
     use glintdiff_core::assistant::code_mode::AssistantMode;
     use glintdiff_core::assistant::{AssistantEvent, TurnSummary};
@@ -22538,6 +22584,76 @@ mod the_file_an_agent_changes {
     }
 
     #[test]
+    fn a_look_that_waits_for_a_load_is_taken_when_the_load_has_ended() {
+        use glintdiff_core::worker::WorkerTask;
+
+        const AGENT: Option<&str> = Some("opencode");
+        // The first look says who a change is laid on: nobody, before the agent started.
+        for (looks, names_agent) in [
+            (vec![None], false),
+            (vec![None, AGENT], false),
+            (vec![AGENT, None], true),
+        ] {
+            for fails in [false, true] {
+                let what = format!("{looks:?}, the load fails: {fails}");
+                let (dir, mut ws, mut model) = reading_calc();
+                // A load is on its way while the looks are asked for.
+                model.loading_file = true;
+                let seq = model.file_seq;
+                for agent in &looks {
+                    let mut effects = Vec::new();
+                    glintdiff_tui::code_mode_view::look_at_shown_file(
+                        &mut model,
+                        *agent,
+                        &mut effects,
+                    );
+                    assert!(effects.is_empty(), "{what}: {effects:?}");
+                }
+                let effects = if fails {
+                    edit(&dir);
+                    update(
+                        &mut model,
+                        Msg::WorkerError {
+                            seq,
+                            task: WorkerTask::File,
+                            message: "it is locked".to_string(),
+                        },
+                    )
+                } else {
+                    // The file was read before the change, and its answer comes after it.
+                    let focused = ws
+                        .load_focused_file(
+                            &model.focused.as_ref().unwrap().stat,
+                            &model.diff_opts,
+                            false,
+                        )
+                        .unwrap();
+                    edit(&dir);
+                    update(
+                        &mut model,
+                        Msg::WorkerFileLoaded {
+                            seq,
+                            old_syntax: tokenize_lines("src/calc.rs", &focused.blobs.old_text),
+                            new_syntax: tokenize_lines("src/calc.rs", &focused.blobs.new_text),
+                            focused: Box::new(focused),
+                            behind: false,
+                        },
+                    )
+                };
+                let looked: Vec<_> = effects
+                    .into_iter()
+                    .filter(|effect| matches!(effect, Effect::CompareShown { .. }))
+                    .collect();
+                assert_eq!(looked, [Effect::CompareShown { agent: looks[0] }], "{what}");
+                apply_effects_sync(looked, &mut model, &mut ws);
+                assert!(model.dirty_banner, "{what}");
+                let screen = render_to_string(&mut model, 156, 36);
+                assert_eq!(screen.contains(NOTICE), names_agent, "{what}: {screen}");
+            }
+        }
+    }
+
+    #[test]
     fn a_file_the_agent_puts_back_as_it_was_stays_on_screen_until_r() {
         let (dir, mut ws, mut model) = reading_calc();
         let before = std::process::Command::new("git")
@@ -22561,6 +22677,16 @@ mod the_file_an_agent_changes {
         );
         assert_eq!(model.shown_path(), Some("src/calc.rs"));
         assert!(render_to_string(&mut model, 156, 36).contains(NOTICE));
+        // A comment would be on a change that is gone: it is refused, and says why.
+        let _ = update(&mut model, Msg::OpenCommentComposer);
+        assert_eq!(model.overlay, Overlay::None);
+        assert_eq!(
+            model.status_message.as_deref(),
+            Some(
+                "src/calc.rs is not changed any more: you are reading the text from before. \
+                 Comments can only be added to changed files. Press r to reload."
+            )
+        );
         let effects = update(&mut model, Msg::RequestReload);
         apply_effects_sync(effects, &mut model, &mut ws);
         assert_ne!(model.shown_path(), Some("src/calc.rs"));
@@ -22728,6 +22854,11 @@ fn the_help_overlay_lists_code_modes_keys_on_a_line_of_their_own() {
         ),
         "{help}"
     );
+    // So does the hint that `g` waits for a second key.
+    let _ = update(&mut model, Msg::OverlayCancel);
+    let _ = update(&mut model, Msg::PressG);
+    let hint = model.status_message.as_deref().unwrap();
+    assert!(hint.contains("y: the agent's request"), "{hint}");
 }
 
 #[test]

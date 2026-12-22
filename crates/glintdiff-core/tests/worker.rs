@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use glintdiff_core::diff::DiffOptions;
-use glintdiff_core::git::DiffTarget;
+use glintdiff_core::git::{DiffTarget, FileChangeKind};
 use glintdiff_core::pull_request::PullRequestKey;
 use glintdiff_core::search::{SearchEvent, SearchQuery, SearchRequest};
 use glintdiff_core::shown_file::ShownFile;
@@ -434,6 +434,152 @@ fn since_the_last_review_a_mark_moves_the_old_side_and_the_file_stays() {
     // What came after it is there on a reread.
     let (now, _) = load_lib(&worker, &target, None);
     assert_eq!(now.diff.hunks.len(), 1);
+}
+
+#[test]
+fn since_the_last_review_a_row_with_pending_stats_gets_those_of_the_list() {
+    let dir = repo();
+    let target = DiffTarget::SinceLastReview;
+    let ws = ReviewWorkspace::open(dir.path(), None, target.clone()).unwrap();
+    let row = |ws: &ReviewWorkspace| {
+        let (entries, _) = ws.load_file_entries().unwrap();
+        entries.into_iter().find(|e| e.stat.path == "lib.rs")
+    };
+    let read = ws
+        .load_focused_file(&row(&ws).unwrap().stat, &DiffOptions::default(), false)
+        .unwrap();
+    ws.mark_file_status(
+        &read.stat,
+        Some(&read.diff),
+        read.blobs.new_bytes.as_deref(),
+        ReviewStatus::Reviewed,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("lib.rs"),
+        format!("{}\npub fn three() {{}}\n", read.blobs.new_text),
+    )
+    .unwrap();
+
+    // What a frontend sends while its list is behind the files.
+    let listed = row(&ws).unwrap().stat;
+    let mut pending = listed.clone();
+    pending.stats_pending = true;
+    let view = ws
+        .load_focused_file(&pending, &DiffOptions::default(), false)
+        .unwrap();
+    assert!(!view.stat.stats_pending);
+    assert_eq!(
+        (view.stat.additions, view.stat.deletions),
+        (listed.additions, listed.deletions)
+    );
+    assert_eq!(view.stat.net_diff_hash, listed.net_diff_hash);
+    assert_eq!(view.stat.old_size, listed.old_size);
+    assert_eq!(view.file_status, DerivedStatus::Stale);
+
+    // Also when the file is gone.
+    std::fs::remove_file(dir.path().join("lib.rs")).unwrap();
+    let listed = row(&ws).unwrap().stat;
+    let mut pending = listed.clone();
+    pending.stats_pending = true;
+    let view = ws
+        .load_focused_file(&pending, &DiffOptions::default(), false)
+        .unwrap();
+    assert_eq!(view.stat.net_diff_hash, listed.net_diff_hash);
+}
+
+#[test]
+fn a_version_over_the_load_limit_hashes_as_the_list_hashes_it() {
+    let dir = repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let path = dir.path().join("lib.rs");
+    std::fs::write(&path, "// a line of a long file\n".repeat(100_000)).unwrap();
+    let (entries, _) = ws.load_file_entries().unwrap();
+    let listed = entries
+        .into_iter()
+        .find(|e| e.stat.path == "lib.rs")
+        .unwrap()
+        .stat;
+    assert!(listed.truncated);
+
+    // Loaded whole in the Source view, changed on disk, then shown as a diff.
+    let source = ws.load_source_file("lib.rs", true).unwrap();
+    let shown = ShownFile::of_source(&source).unwrap();
+    std::fs::write(&path, "pub fn three() {}\n").unwrap();
+    let (view, behind) = ws
+        .load_shown_file(&listed, &DiffOptions::default(), true, Some(&shown))
+        .unwrap();
+    assert!(behind);
+    assert_eq!(view.blobs.new_text, source.blob.text);
+    assert_eq!(view.stat.net_diff_hash, listed.net_diff_hash);
+    assert_eq!(
+        (view.stat.truncated, view.stat.is_binary, view.stat.new_size),
+        (listed.truncated, listed.is_binary, listed.new_size)
+    );
+}
+
+#[test]
+fn a_file_deleted_under_its_source_is_a_change_though_the_commit_still_has_it() {
+    let dir = repo();
+    let target = DiffTarget::BranchAndWorkingTree;
+    let ws = ReviewWorkspace::open(dir.path(), None, target).unwrap();
+    // `HEAD` has exactly the text on screen.
+    let read = ws.load_source_file("lib.rs", false).unwrap();
+    let shown = ShownFile::of_source(&read).unwrap();
+    assert!(!ws.shown_file_changed(&shown));
+    std::fs::remove_file(dir.path().join("lib.rs")).unwrap();
+    assert!(ws.shown_file_changed(&shown));
+    let (kept, behind) = ws.load_shown_source("lib.rs", false, Some(&shown)).unwrap();
+    assert!(behind);
+    assert_eq!(kept.blob.text, read.blob.text);
+    // It goes on being so for as long as the text stays.
+    let still = ShownFile::of_source(&kept).unwrap();
+    assert!(ws.shown_file_changed(&still));
+
+    // Its diff is of the text that is being read, too, not yet of a deleted file.
+    let (entries, _) = ws.load_file_entries().unwrap();
+    let row = entries.iter().find(|e| e.stat.path == "lib.rs").unwrap();
+    assert_eq!(row.stat.kind, FileChangeKind::Deleted);
+    let (diff, behind) = ws
+        .load_shown_file(&row.stat, &DiffOptions::default(), false, Some(&shown))
+        .unwrap();
+    assert!(behind);
+    assert_eq!(diff.blobs.new_text, read.blob.text);
+    assert_eq!(diff.stat.kind, FileChangeKind::Modified);
+    // From the diff to the source it is the same.
+    let shown = ShownFile::of_diff(&diff).unwrap();
+    assert!(
+        ws.load_shown_source("lib.rs", false, Some(&shown))
+            .unwrap()
+            .1
+    );
+
+    // Reread, the Source view shows the last version the commit has, and that is no change.
+    let (now, behind) = ws.load_shown_source("lib.rs", false, None).unwrap();
+    assert!(!behind);
+    let shown = ShownFile::of_source(&now).unwrap();
+    assert!(!ws.shown_file_changed(&shown));
+    assert!(
+        !ws.load_shown_source("lib.rs", false, Some(&shown))
+            .unwrap()
+            .1
+    );
+    let (diff, behind) = ws
+        .load_shown_file(&row.stat, &DiffOptions::default(), false, Some(&shown))
+        .unwrap();
+    assert!(!behind);
+    assert_eq!(diff.stat.kind, FileChangeKind::Deleted);
+
+    // A review of commits alone never looks at the disk.
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::CommittedOnly).unwrap();
+    let read = ws.load_source_file("lib.rs", false).unwrap();
+    let shown = ShownFile::of_source(&read).unwrap();
+    assert!(!ws.shown_file_changed(&shown));
+    assert!(
+        !ws.load_shown_source("lib.rs", false, Some(&shown))
+            .unwrap()
+            .1
+    );
 }
 
 #[test]

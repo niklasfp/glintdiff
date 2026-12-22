@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use crate::git::{FileBlobs, FileChangeStat, SourceFileBlob};
+use crate::git::{DiffTarget, FileBlobs, FileChangeStat, SourceFileBlob};
 use crate::link_preview::card_line;
 use crate::{FocusedFileView, SourceFileView};
 
@@ -60,6 +60,22 @@ impl ShownFile {
             Self::Diff { blobs, .. } => blobs.new_bytes.as_deref(),
             Self::Source(blob) => blob.bytes.as_deref(),
         }
+    }
+
+    /// Whether the content was read from the working tree, in a review of `target`. The Source
+    /// view of a deleted file shows the last version the commit has, which was not.
+    pub(crate) fn is_from_disk(&self, target: &DiffTarget) -> bool {
+        match self {
+            Self::Diff { blobs, .. } => target.includes_working_tree() && blobs.new_bytes.is_some(),
+            Self::Source(blob) => blob.from_disk,
+        }
+    }
+
+    /// Whether the file is another one than shown, where `now` is what the Source view reads:
+    /// other content, or a file that is gone from the working tree although the commit still
+    /// has the very text on screen.
+    pub(crate) fn is_behind_source(&self, now: &SourceFileBlob, target: &DiffTarget) -> bool {
+        now.bytes.as_deref() != self.content() || (self.is_from_disk(target) && !now.from_disk)
     }
 }
 
@@ -174,6 +190,7 @@ mod tests {
             is_binary: false,
             truncated: false,
             size: text.len() as u64,
+            from_disk: true,
         }))
     }
 

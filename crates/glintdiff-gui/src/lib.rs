@@ -797,9 +797,9 @@ pub struct AppState {
     /// The view the file in the pane was loaded for last, and for which target: the version the
     /// pane holds stays with it from one view to the other ([`Self::shown_version`]).
     pub(crate) shown_as: Option<(MainViewMode, DiffTarget)>,
-    /// The agent did something while the file for the pane was on its way: the two are compared
-    /// once it is there.
-    pub(crate) look_after_load: Option<&'static str>,
+    /// The file in the pane is to be compared with the one on disk once the load on its way has
+    /// ended, and the agent a change is then laid on: `None` inside for nobody.
+    pub(crate) look_after_load: Option<Option<&'static str>>,
     /// The agent of the Code Mode turn that runs or ran last. Settings can name another one
     /// while it runs.
     pub code_agent: Option<glintdiff_core::assistant::code_mode::CodeAgent>,
@@ -2279,10 +2279,7 @@ impl AppState {
             .iter()
             .find(|p| p.id == proposal_id)
             .and_then(|p| p.path.clone());
-        let entries = &self.entries;
-        if let Some(refusal) = comment_location::new_comment_refusal(path.as_deref(), |p| {
-            entries.iter().any(|e| e.stat.path == p)
-        }) {
+        if let Some(refusal) = self.new_comment_refusal(path.as_deref()) {
             self.status_message = Some(refusal);
             return;
         }
@@ -2974,15 +2971,23 @@ impl AppState {
         true
     }
 
+    /// Why no new comment can be written on `path` (`None`: on the branch), if it cannot.
+    pub(crate) fn new_comment_refusal(&self, path: Option<&str>) -> Option<String> {
+        comment_location::new_comment_refusal(
+            path,
+            |p| self.entries.iter().any(|e| e.stat.path == p),
+            |p| {
+                self.main_view_mode == MainViewMode::Diff
+                    && self.focused.as_ref().is_some_and(|f| f.stat.path == p)
+            },
+        )
+    }
+
     /// Whether a new comment on the selected file is refused because the review does not
     /// change it (a file browsed in All Files, any file of a review with no changes); the
     /// status bar says why. Reading, copying and code navigation on that file stay as they are.
     pub(crate) fn refuses_new_comment(&mut self) -> bool {
-        let entries = &self.entries;
-        let refusal = comment_location::new_comment_refusal(self.selected_path.as_deref(), |p| {
-            entries.iter().any(|e| e.stat.path == p)
-        });
-        match refusal {
+        match self.new_comment_refusal(self.selected_path.as_deref()) {
             Some(sentence) => {
                 self.status_message = Some(sentence);
                 true
@@ -6168,6 +6173,7 @@ kanban\n\
     s.source_view = Some(glintdiff_core::SourceFileView {
         path: "docs/pipeline.md".to_string(),
         blob: glintdiff_core::git::SourceFileBlob {
+            from_disk: true,
             path: "docs/pipeline.md".to_string(),
             bytes: Some(bytes),
             text: SAMPLE_MERMAID_DOC.to_string(),
@@ -7185,6 +7191,7 @@ pub const SCENES: &[SceneDef] = &[
             s.source_view = Some(glintdiff_core::SourceFileView {
                 path: "docs/review-state.mmd".to_string(),
                 blob: glintdiff_core::git::SourceFileBlob {
+                    from_disk: true,
                     path: "docs/review-state.mmd".to_string(),
                     bytes: Some(bytes),
                     text: SAMPLE_MMD.to_string(),
@@ -7227,6 +7234,7 @@ pub const SCENES: &[SceneDef] = &[
         s.source_view = Some(glintdiff_core::SourceFileView {
             path: "docs/release-report.html".to_string(),
             blob: glintdiff_core::git::SourceFileBlob {
+                from_disk: true,
                 path: "docs/release-report.html".to_string(),
                 bytes: Some(bytes),
                 text: sample.to_string(),
@@ -7268,6 +7276,7 @@ pub const SCENES: &[SceneDef] = &[
         s.source_view = Some(glintdiff_core::SourceFileView {
             path: "data/service-metrics.csv".to_string(),
             blob: glintdiff_core::git::SourceFileBlob {
+                from_disk: true,
                 path: "data/service-metrics.csv".to_string(),
                 bytes: Some(bytes),
                 text: sample.to_string(),
@@ -7547,6 +7556,7 @@ pub const SCENES: &[SceneDef] = &[
         s.source_view = Some(glintdiff_core::SourceFileView {
             path: path.clone(),
             blob: glintdiff_core::git::SourceFileBlob {
+                from_disk: true,
                 path,
                 bytes: Some(new_text.as_bytes().to_vec()),
                 size: new_text.len() as u64,

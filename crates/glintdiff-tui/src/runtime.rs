@@ -2449,7 +2449,15 @@ fn execute_effects(
             Effect::CheckForUpdates { seq, channel } => {
                 start_update_check(model, queue_runs, seq, channel);
             }
-            Effect::SaveConfig(cfg) => model.save_config(&cfg),
+            Effect::SaveConfig(cfg) => {
+                let more = model.save_config(&cfg);
+                let flow = execute_effects(
+                    more, model, workspace, worker, watcher, assistant, queue_runs, terminal,
+                )?;
+                if !matches!(flow, Flow::Continue) {
+                    return Ok(flow);
+                }
+            }
         }
     }
     Ok(Flow::Continue)

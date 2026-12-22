@@ -268,8 +268,14 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
-/// Code Mode is left: back to Ask, and the runtime stops what Code Mode started.
+/// Code Mode is left: back to Ask, and the runtime stops what Code Mode started. A Code Mode
+/// that was asked for and waits for the disk to be read does not start any more either.
 pub fn leave(model: &mut AppModel, effects: &mut Vec<Effect>) {
+    if std::mem::take(&mut model.code_wanted)
+        && model.status_message.as_deref() == Some(CHECKING_WORKTREE)
+    {
+        model.status_message = None;
+    }
     if !model.code_mode() {
         return;
     }
@@ -399,8 +405,9 @@ pub fn look_at_shown_file(
     effects: &mut Vec<Effect>,
 ) {
     // A file on its way is looked at once it is there; it may have been read before the change.
+    // The look asked for first says who a change is laid on: before the agent started, nobody.
     if model.loading_file {
-        model.look_after_load = agent;
+        model.look_after_load.get_or_insert(agent);
         return;
     }
     if model.shown_version().is_some() && model.repo_target().includes_working_tree() {
@@ -500,7 +507,7 @@ pub fn permission_key(ch: char) -> Option<PermissionDecision> {
 }
 
 /// The first row of the `AI` tab while Code Mode is allowed: the `[Ask | Code]` toggle, or the
-/// `Read-only` badge in the Review View of a review read from the repository's history. `None`
+/// `Read-only` badge in either view of a review read from the repository's history. `None`
 /// while Code Mode is not allowed.
 pub fn mode_row(model: &AppModel) -> Option<(Line<'static>, Vec<Segment>)> {
     if !model.config.assistant.allow_code_mode {
