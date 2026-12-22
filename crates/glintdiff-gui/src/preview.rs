@@ -1695,6 +1695,8 @@ fn render_markdown(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme)
             let mut md = Markdown::new(markdown)
                 .tasks_read_only()
                 .selectable(true)
+                // A long table builds only the rows in view.
+                .windowed(true)
                 .images(move |src| images.get(src).cloned())
                 .image_frame(move |image, frame| match image_links.get(frame.src) {
                     Some(url) => linked_image(image, url.clone()),

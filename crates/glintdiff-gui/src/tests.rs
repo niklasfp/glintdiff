@@ -17721,6 +17721,166 @@ fn the_markdown_preview_selects_across_its_blocks_like_a_page() {
     assert_eq!(rt.state.selected_path.as_deref(), Some("NOTES.md"));
 }
 
+/// Body rows of the table in [`long_table_md`]: far more than fit in a pane.
+const LONG_TABLE_ROWS: usize = 240;
+/// The row of that table whose first cell starts with a picture.
+const LONG_TABLE_IMAGE_ROW: usize = 200;
+
+/// A document with everything the preview treats apart from the text (front matter, a callout,
+/// a picture in a cell, a Mermaid fence) around a table with many rows, some of which wrap.
+fn long_table_md() -> String {
+    let mut md = String::from(
+        "---\ntitle: Long table\n---\n\nFirst paragraph.\n\n> [!NOTE]\n> Inside the note.\n\n\
+         | Name | Meaning |\n|------|---------|\n",
+    );
+    for row in 0..LONG_TABLE_ROWS {
+        let picture = if row == LONG_TABLE_IMAGE_ROW {
+            "![Logo](assets/new.png) "
+        } else {
+            ""
+        };
+        let meaning = if row % 7 == 3 {
+            LONG_TABLE_WRAPS
+        } else {
+            "short"
+        };
+        md.push_str(&format!("| {picture}name {row} | {meaning} {row} |\n"));
+    }
+    md.push_str("\n```mermaid\nflowchart LR\n  A[Ingest] --> B[Render]\n```\n\nLast paragraph.\n");
+    md
+}
+
+/// A cell that is wider than its column, so its row is taller than the others.
+const LONG_TABLE_WRAPS: &str = "a meaning that goes on for much longer than the column is wide, \
+     so that the cell needs a second line and perhaps a third one before it has said all of it, \
+     which is what makes the rows of this table differ in height";
+
+fn long_table_runtime(fx: &Fixture) -> Runtime<AppState> {
+    std::fs::write(fx.config.repo_path.join("TABLE.md"), long_table_md()).unwrap();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.open_repo_file("TABLE.md", true);
+    state.toggle_preview();
+    state.preview.wait_for_images();
+    let mut rt = window_runtime(state);
+    settle_frames(&mut rt);
+    assert!(rt.state.preview.active);
+    rt
+}
+
+/// The rows of the previewed table that are built, by the number in their first cell.
+fn built_table_rows(rt: &Runtime<AppState>) -> Vec<usize> {
+    rt.elements()
+        .into_iter()
+        .filter(|e| !e.exiting)
+        .filter_map(|e| {
+            let text = e.text?;
+            text.rsplit_once("name ")?.1.parse().ok()
+        })
+        .collect()
+}
+
+#[test]
+fn a_long_table_in_the_markdown_preview_builds_only_the_rows_around_the_viewport() {
+    use crate::front_matter_ui::CARD_KEY;
+    use crate::preview::PREVIEW_SCROLL_KEY;
+
+    let fx = create_preview_fixture();
+    let mut rt = long_table_runtime(&fx);
+    let scroll_to = |rt: &mut Runtime<AppState>, y: f32| {
+        rt.update(|_, tx| tx.scroll_to_instant(PREVIEW_SCROLL_KEY, 0.0, y));
+        settle_frames(rt);
+    };
+    let on_screen = |rt: &Runtime<AppState>, shown: &str| {
+        let (pane, row) = (rect_of_key(rt, PREVIEW_SCROLL_KEY), rect_of_text(rt, shown));
+        row[1] >= pane[1] - 0.5 && row[1] + row[3] <= pane[1] + pane[3] + 0.5
+    };
+
+    // At the top: what stands above the table is drawn as ever, and the table starts.
+    assert!(rt.find(CARD_KEY).is_some());
+    assert_eq!(drawn_alerts(&rt), ["Note"]);
+    assert!(on_screen(&rt, "First paragraph."));
+    assert!(on_screen(&rt, "Meaning"));
+    let top = built_table_rows(&rt);
+    assert_eq!(top.first(), Some(&0));
+    assert!(top.len() < LONG_TABLE_ROWS / 2, "{} rows built", top.len());
+
+    // At the end: the last rows, the diagram and the text after the table, however far the
+    // heights of the rows nobody has seen were misjudged.
+    scroll_to(&mut rt, 1_000_000.0);
+    let bottom = built_table_rows(&rt);
+    assert_eq!(bottom.last(), Some(&(LONG_TABLE_ROWS - 1)), "{bottom:?}");
+    assert!(!bottom.contains(&0), "{bottom:?}");
+    assert!(
+        bottom.len() < LONG_TABLE_ROWS / 2,
+        "{} rows built",
+        bottom.len()
+    );
+    assert!(on_screen(&rt, "Last paragraph."));
+    assert!(on_screen(&rt, "Ingest"), "the diagram is drawn");
+    assert_eq!(
+        rt.elements()
+            .iter()
+            .filter(|e| !e.exiting && e.role == "figure")
+            .count(),
+        1
+    );
+
+    // On the way back every row is there once, in order, and none is skipped.
+    let mut seen = std::collections::BTreeSet::new();
+    let mut y = rt.state.preview.preview_scroll_pos().offset[1];
+    while y > 0.0 {
+        let rows = built_table_rows(&rt);
+        assert!(
+            rows.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "{rows:?}"
+        );
+        seen.extend(rows);
+        y -= 300.0;
+        scroll_to(&mut rt, y.max(0.0));
+    }
+    seen.extend(built_table_rows(&rt));
+    assert_eq!(seen.len(), LONG_TABLE_ROWS);
+    assert!(on_screen(&rt, "First paragraph."));
+    assert_eq!(built_table_rows(&rt).first(), Some(&0));
+}
+
+#[test]
+fn copying_all_of_a_markdown_preview_takes_the_rows_that_are_not_built() {
+    let fx = create_preview_fixture();
+    let mut rt = long_table_runtime(&fx);
+    let first = rect_of_text(&rt, "First paragraph.");
+    click_times(&mut rt, (first[0] + 10.0, first[1] + first[3] / 2.0), 1);
+    window_key(&mut rt, Key::Command('a'), cmd());
+    let copied = copy_text(&mut rt).expect("the document");
+
+    let mut expected = String::from(
+        "title\tLong table\n\nFirst paragraph.\n\nNote\n\nInside the note.\n\nName\tMeaning\n",
+    );
+    for row in 0..LONG_TABLE_ROWS {
+        let picture = if row == LONG_TABLE_IMAGE_ROW {
+            ":glintdiffimg0: "
+        } else {
+            ""
+        };
+        let meaning = if row % 7 == 3 {
+            LONG_TABLE_WRAPS
+        } else {
+            "short"
+        };
+        expected.push_str(&format!("{picture}name {row}\t{meaning} {row}\n"));
+    }
+    let (table, after) = copied
+        .split_at_checked(expected.len())
+        .unwrap_or((copied.as_str(), ""));
+    assert_eq!(table, expected);
+    assert!(after.trim_end().ends_with("Last paragraph."), "{after:?}");
+    let built = built_table_rows(&rt);
+    assert!(
+        !built.contains(&(LONG_TABLE_ROWS - 1)),
+        "copying built every row: {built:?}"
+    );
+}
+
 #[test]
 fn a_description_selects_across_its_callouts() {
     let fx = create_issue_fixture();
