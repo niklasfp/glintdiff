@@ -99,6 +99,7 @@ without that variable reads the user's file for that one phase and then ignores 
 | `startup` | `core`, `tui`, `gui`, `gui-app` | Start of `main` to first frame, by phase, over several launches |
 | `interactions` | `tui`, `gui` | Frame times in both layouts; input-to-frame latency for opening the largest diff, scrolling by wheel and by cursor line, hunk navigation, layout, whitespace, context expansion, go to definition, "load anyway" on a file over the cap, file switching, navigator modes and folders, the whole-repository tree with source views, toggling the blame gutter and reading it to the end of the file, the Branches navigator's filter and Browse-at-Ref, and the palette; memory at checkpoints |
 | `session` | `tui`, `gui` | Three passes over up to 300 files, opening and scrolling each, with memory after every 100 files |
+| `open-items`, `one-item` | `gui` | Five repositories opened one after another, each with its largest diff scrolled and its source looked at, then visited in turn three times, with memory after each step. In `open-items` all five stay in the strip, in `one-item` each is closed before the next one opens: the difference between the two is what the strip holds |
 | `watch` | `core` | Starting the file watcher on the working tree, its memory, false reports while idle, and the time from a file being created to the watcher reporting it |
 
 Startup phases:

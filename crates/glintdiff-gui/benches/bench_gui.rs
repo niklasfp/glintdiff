@@ -9,7 +9,8 @@
 //!
 //! ```bash
 //! cargo bench --manifest-path crates/glintdiff-gui/Cargo.toml --bench bench_gui -- \
-//!   --repo <PATH> --scenario startup|interactions|session [--base <REF>] [--mode <MODE>]
+//!   --repo <PATH> --scenario startup|interactions|session|open-items|one-item \
+//!   [--base <REF>] [--mode <MODE>]
 //! ```
 #![forbid(unsafe_code)]
 
@@ -18,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use glintdiff_bench::report::{Recorder, ScenarioReport, emit};
 use glintdiff_bench::scenario::{
-    BARE_CARGO_BENCH_HINT, SCENARIO_INTERACTIONS, SCENARIO_SESSION, SCENARIO_STARTUP, ScenarioArgs,
-    started_by_bare_cargo_bench,
+    BARE_CARGO_BENCH_HINT, SCENARIO_INTERACTIONS, SCENARIO_ONE_ITEM, SCENARIO_OPEN_ITEMS,
+    SCENARIO_SESSION, SCENARIO_STARTUP, ScenarioArgs, started_by_bare_cargo_bench,
 };
 use glintdiff_core::config::AppConfig;
 use glintdiff_core::focus::FocusPane;
@@ -72,8 +73,11 @@ fn main() -> ExitCode {
         SCENARIO_STARTUP => startup(&args),
         SCENARIO_INTERACTIONS => interactions(&args),
         SCENARIO_SESSION => session(&args),
+        SCENARIO_OPEN_ITEMS => open_items(&args, SCENARIO_OPEN_ITEMS, true),
+        SCENARIO_ONE_ITEM => open_items(&args, SCENARIO_ONE_ITEM, false),
         other => Err(format!(
-            "bench_gui has no '{other}' scenario (expected startup, interactions or session)"
+            "bench_gui has no '{other}' scenario (expected startup, interactions, session, \
+             open-items or one-item)"
         )),
     };
     match result {
@@ -908,4 +912,98 @@ fn session(args: &ScenarioArgs) -> Outcome {
     }
     rec.counter("files_opened", opened);
     Ok((rec.finish(), gui))
+}
+
+/// Five repositories opened one after another, each with its largest diff scrolled and its
+/// source looked at, and then visited in turn, with memory after each step. With `keep` they
+/// all stay in the strip; without it each is closed before the next one opens, so the two runs
+/// open and read the same and differ in what the strip holds.
+fn open_items(args: &ScenarioArgs, scenario: &str, keep: bool) -> Outcome {
+    const ITEMS: usize = 5;
+    const ROUNDS: usize = 3;
+
+    // The other four are copies: repositories of their own with the same changes.
+    let copies = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut repos = vec![args.repo.clone()];
+    for n in 2..=ITEMS {
+        let to = copies.path().join(format!("copy-{n}"));
+        let copied = std::process::Command::new("cp")
+            .arg("-R")
+            .args([&args.repo, &to])
+            .status();
+        if !copied.is_ok_and(|status| status.success()) {
+            return Err(format!("could not copy {}", args.repo.display()));
+        }
+        repos.push(to);
+    }
+
+    let mut rec = Recorder::new("gui", scenario, &args.label);
+    let mut gui = open_gui(args, &mut rec)?;
+    gui.read_item(&mut rec);
+    rec.memory("opened_1");
+    for (at, repo) in repos.iter().enumerate().skip(1) {
+        gui.show_repository(&mut rec, repo, keep)?;
+        gui.read_item(&mut rec);
+        rec.memory(&format!("opened_{}", at + 1));
+    }
+    for round in 1..=ROUNDS {
+        for repo in &repos {
+            gui.show_repository(&mut rec, repo, keep)?;
+            gui.read_item(&mut rec);
+        }
+        rec.memory(&format!("round_{round}"));
+    }
+    rec.counter("items", gui.rt.state.open_items.items().len());
+    Ok((rec.finish(), gui))
+}
+
+impl Gui {
+    /// Looks at what is on screen as a reviewer would: its largest diff to the end, and the
+    /// same file in Code.
+    fn read_item(&mut self, rec: &mut Recorder) {
+        if let Some(path) = self.largest_diff_path() {
+            self.act(rec, "open_largest_diff", |s, _| s.select_file(&path));
+        }
+        for _ in 0..20 {
+            self.wheel(rec, "scroll_page", WHEEL_PAGE);
+        }
+        self.text_key(rec, "cross_to_code", "\\");
+        self.text_key(rec, "cross_to_changes", "\\");
+    }
+
+    /// Shows the review of `repo` through the strip, opening it when it is not there, and
+    /// waits until its first file is on screen. Without `keep` the item it leaves is closed.
+    fn show_repository(
+        &mut self,
+        rec: &mut Recorder,
+        repo: &std::path::Path,
+        keep: bool,
+    ) -> Result<(), String> {
+        let left = self.rt.state.open_items.active();
+        let started = Instant::now();
+        let repo = repo.to_path_buf();
+        self.rt.update(|s, _| s.open_repository(repo.clone()));
+        self.rt.frame(DT);
+        rec.sample("ui:switch_item", started.elapsed());
+        while self.rt.state.is_opening_repository() {
+            if started.elapsed() > WORKER_TIMEOUT {
+                return Err(format!("{} did not open", repo.display()));
+            }
+            std::thread::sleep(Duration::from_micros(100));
+            self.rt.frame(DT);
+        }
+        self.settle(rec);
+        rec.sample("settled:switch_item", started.elapsed());
+        if let Some(error) = &self.rt.state.startup_error {
+            return Err(format!("could not open {}: {error}", repo.display()));
+        }
+        if !keep
+            && let Some(left) = left
+            && self.rt.state.open_items.active() != Some(left)
+        {
+            self.rt.update(|s, _| s.close_item(left));
+        }
+        self.rt.frame(DT);
+        Ok(())
+    }
 }

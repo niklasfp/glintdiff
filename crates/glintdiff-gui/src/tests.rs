@@ -14,6 +14,7 @@ use glintdiff_core::store::{AnchorKind, DiffSide, NewComment};
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use tempfile::TempDir;
 
+mod frame;
 mod open_items;
 mod switcher;
 

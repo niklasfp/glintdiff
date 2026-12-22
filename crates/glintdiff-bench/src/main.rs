@@ -25,8 +25,9 @@ use glintdiff_bench::report::{
     parse_result,
 };
 use glintdiff_bench::scenario::{
-    SCENARIO_INTERACTIONS, SCENARIO_SESSION, SCENARIO_STARTUP, SCENARIO_WATCH, ScenarioArgs,
-    core_startup, core_watch, parse_mode, refuse_own_repository,
+    SCENARIO_INTERACTIONS, SCENARIO_ONE_ITEM, SCENARIO_OPEN_ITEMS, SCENARIO_SESSION,
+    SCENARIO_STARTUP, SCENARIO_WATCH, ScenarioArgs, core_startup, core_watch, parse_mode,
+    refuse_own_repository,
 };
 use glintdiff_core::config::CONFIG_PATH_ENV;
 
@@ -60,7 +61,8 @@ RUN OPTIONS:
   --gui-bench <EXE>      The bench_gui executable (GUI scenarios)
   --gui-app <EXE>        The glintdiff-gui executable built with `--features tooling` (timed
                          with a headless --snap launch)
-  --scenario <NAME>      startup, interactions, session or watch (repeatable; default: all)
+  --scenario <NAME>      startup, interactions, session, open-items, one-item or watch
+                         (repeatable; default: all)
   --launches <N>         Process launches per startup measurement (default: 6)
   --timeout <SECONDS>    Longest one benchmark process may run (default: 1800)
   --conditions <TEXT>    Note recorded with the results (machine load, power source, ...)
@@ -263,10 +265,12 @@ struct RunOptions {
     conditions: String,
 }
 
-const ALL_SCENARIOS: [&str; 4] = [
+const ALL_SCENARIOS: [&str; 6] = [
     SCENARIO_STARTUP,
     SCENARIO_INTERACTIONS,
     SCENARIO_SESSION,
+    SCENARIO_OPEN_ITEMS,
+    SCENARIO_ONE_ITEM,
     SCENARIO_WATCH,
 ];
 
@@ -809,10 +813,16 @@ fn cmd_run(args: Vec<String>) -> Result<(), String> {
                 measure_startup(frontend, repo, &opts, &mut run);
             }
             // The core process has no interactive scenarios; the frontends have no watch one.
-            let scenarios: &[&str] = if frontend.name == "core" {
-                &[SCENARIO_WATCH]
-            } else {
-                &[SCENARIO_INTERACTIONS, SCENARIO_SESSION]
+            // Only the desktop app keeps several reviews at hand.
+            let scenarios: &[&str] = match frontend.name {
+                "core" => &[SCENARIO_WATCH],
+                "gui" => &[
+                    SCENARIO_INTERACTIONS,
+                    SCENARIO_SESSION,
+                    SCENARIO_OPEN_ITEMS,
+                    SCENARIO_ONE_ITEM,
+                ],
+                _ => &[SCENARIO_INTERACTIONS, SCENARIO_SESSION],
             };
             for scenario in scenarios.iter().filter(|s| wants(s)) {
                 measure_scenario(frontend, repo, scenario, &opts, &mut run);
