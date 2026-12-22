@@ -56,7 +56,11 @@ fn child_catches_panics() {
     for _ in 0..5 {
         let _ = std::panic::catch_unwind(|| panic!("caught"));
     }
-    if mode == "normal-exit" {
+    if mode == "shown-to-the-user" {
+        assert!(crash::keep_reports_of_this_run());
+        assert!(crash::keep_reports_of_this_run());
+    }
+    if mode != "crash" {
         crash::discard_reports_of_this_run();
     }
 }
@@ -140,9 +144,9 @@ fn a_panic_leaves_a_redacted_report_and_the_default_message() {
 }
 
 #[test]
-fn caught_panics_write_at_most_two_reports_and_none_after_a_normal_exit() {
+fn caught_panics_write_at_most_two_reports_kept_after_a_normal_exit_only_when_shown() {
     let scratch = tempfile::tempdir().unwrap();
-    for (mode, expected) in [("crash", 2), ("normal-exit", 0)] {
+    for (mode, expected) in [("crash", 2), ("normal-exit", 0), ("shown-to-the-user", 2)] {
         let dir = scratch.path().join(mode);
         let out = Command::new(std::env::current_exe().unwrap())
             .args([

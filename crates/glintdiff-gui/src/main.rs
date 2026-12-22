@@ -22,7 +22,8 @@ use glintdiff_gui::cli::{self, Invocation};
 use glintdiff_gui::renderer::RendererChoice;
 use glintdiff_gui::repository_ui::{FileMenu, menu_items};
 use glintdiff_gui::{
-    AppState, GuiConfig, TEXT_DRAG, app_spec, code_mode_ui, login_env, nav_modifiers, quit_ui,
+    AppState, GuiConfig, RELEASE_GPU_AFTER, TEXT_DRAG, app_spec, code_mode_ui, login_env,
+    nav_modifiers, quit_ui,
 };
 use rune::{App, Titlebar};
 
@@ -226,7 +227,8 @@ fn main() {
     });
     let mut app = App::new(app_spec(empty_init))
         .titlebar(Titlebar::new(40.0))
-        .text_drag_and_drop(TEXT_DRAG);
+        .text_drag_and_drop(TEXT_DRAG)
+        .release_gpu_when_minimized(RELEASE_GPU_AFTER);
     if let Some(choice) = &renderer {
         app = app.cpu_first(choice.cpu_first);
     }
@@ -280,8 +282,8 @@ fn main() {
     // Ask before quitting or closing the last window when unsaved drafts or active assistant
     // work would be lost; never block OS logout/shutdown (`QuitReason::SessionEnd`).
     .on_quit_request_with_reason(quit_ui::on_quit_request)
-    // Quitting normally: cancel any active assistant task and clear caught panic reports from
-    // this run.
+    // Quitting normally: cancel any active assistant task and clear the reports of panics that
+    // were caught in this run, unless the user was shown one (a preview that failed).
     .on_quit(|s: &mut AppState, _| {
         s.assistant_runners.cancel();
         s.quitting_updater();

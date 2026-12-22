@@ -114,6 +114,11 @@ pub fn render_app(
                 .child(render_inspector_splitter(theme))
                 .child(render_inspector(s, theme, kit));
         }
+        if s.queue.page.open || s.start_page_open {
+            // A page covers the review, which stays mounted under it: nothing in it can be
+            // clicked, scrolled or focused, and assistive technology does not read it.
+            body = body.inert().a11y_hidden();
+        }
         let mut slot = col()
             .key("workspace-content")
             .w_full()
@@ -130,12 +135,10 @@ pub fn render_app(
                     .w_full()
                     .h_full()
                     .fill(theme.bg)
-                    .on_press(|_: &mut AppState| {})
                     .child(crate::queue_page_ui::render_queue_page(s, theme, kit, &syn)),
             );
         } else if s.start_page_open {
-            // An opaque layer over the whole body: the review cannot be clicked, scrolled or
-            // focused while the page covers it.
+            // An opaque layer over the whole body.
             slot = slot.child(
                 col()
                     .key("start-page-layer")
@@ -143,7 +146,6 @@ pub fn render_app(
                     .w_full()
                     .h_full()
                     .fill(theme.bg)
-                    .on_press(|_: &mut AppState| {})
                     .child(render_start_page(s, theme, kit)),
             );
         }

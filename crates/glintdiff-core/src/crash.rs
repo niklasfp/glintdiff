@@ -26,7 +26,8 @@
 //! **Limits.** A report is at most [`MAX_REPORT_BYTES`]; a run writes at most two, and the
 //! directory keeps the newest [`MAX_REPORTS`], the hook deleting older ones when it writes. A
 //! panic that something catches reaches the hook too, so a run that quits normally deletes the
-//! reports it wrote ([`discard_reports_of_this_run`]). A report is written to a
+//! reports it wrote ([`discard_reports_of_this_run`]), unless an app showed the user that
+//! something failed ([`keep_reports_of_this_run`]). A report is written to a
 //! temporary file readable by its owner only, which is then renamed into place, so a reader
 //! never sees half of one. The directory itself is made readable by its owner only.
 //!
@@ -60,7 +61,7 @@ use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, SystemTime};
@@ -113,16 +114,34 @@ fn written_this_run() -> &'static Mutex<Vec<PathBuf>> {
     WRITTEN.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+/// Whether [`keep_reports_of_this_run`] was called.
+static KEEP_REPORTS: AtomicBool = AtomicBool::new(false);
+
 /// Deletes the reports this run wrote: the app is ending normally, so a panic it had was caught
 /// and is no crash to offer on the next start. Called where an app quits (the TUI when its
-/// event loop returns, the desktop app in its quit hook).
+/// event loop returns, the desktop app in its quit hook). Does nothing after
+/// [`keep_reports_of_this_run`].
 pub fn discard_reports_of_this_run() {
+    if KEEP_REPORTS.load(Ordering::SeqCst) {
+        return;
+    }
     let paths = match written_this_run().lock() {
         Ok(mut written) => std::mem::take(&mut *written),
         Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
     };
     for path in paths {
         let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Keeps the reports this run wrote although it may quit normally: an app caught a panic and
+/// showed the user that something failed, so the report is one to offer on the next start.
+/// Returns whether there is a report. Cheap, and calling it again changes nothing.
+pub fn keep_reports_of_this_run() -> bool {
+    KEEP_REPORTS.store(true, Ordering::SeqCst);
+    match written_this_run().lock() {
+        Ok(written) => !written.is_empty(),
+        Err(poisoned) => !poisoned.into_inner().is_empty(),
     }
 }
 

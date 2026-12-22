@@ -6929,6 +6929,29 @@ pub const SCENES: &[SceneDef] = &[
             s.preview.wait_for_images();
         }
     }),
+    ("preview-failed", |s| {
+        // What the pane says when drawing the preview of a file panicked. The panic is a real
+        // one, so its message is on stderr.
+        s.palette_open = false;
+        s.composer_open = false;
+        s.publish_open = false;
+        s.theme_picker_open = false;
+        s.about_open = false;
+        s.inspector_open = false;
+        s.set_nav_scope(NavScope::AllFiles);
+        let target = s
+            .repo_files
+            .iter()
+            .find(|p| glintdiff_core::preview::classify(p, None) == Some(PreviewKind::Markdown))
+            .cloned();
+        if let Some(p) = target {
+            s.open_repo_file(&p, true);
+            if !s.preview.active {
+                s.toggle_preview();
+            }
+            s.preview.panics_when_drawn = true;
+        }
+    }),
     ("preview-front-matter", |s| {
         // A Markdown file that opens with front matter, rendered: one named for it
         // (`front-matter.md` in a scratch repository), else an agent skill.
@@ -8208,6 +8231,11 @@ pub fn nav_modifiers(s: &mut AppState, mods: rune::Mods, _: &mut Tx) {
 /// Whether a drag that starts on selected text drags the text itself. Off: such a drag starts a
 /// new selection, which is what a drag over code has always done here.
 pub const TEXT_DRAG: bool = false;
+
+/// How long the window has to stay minimized before it gives back the GPU device and what is on
+/// it. Restoring the window makes them again, so a window that is only put away for a moment
+/// keeps them.
+pub const RELEASE_GPU_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Builds the `rune::AppSpec` for `glintdiff-gui` and registers the app's desktop identity, which
 /// has to happen before the app runs.

@@ -7020,6 +7020,52 @@ fn the_home_scene_shows_the_start_page_over_the_review() {
     assert!(rt.find("diff-pane").is_some());
 }
 
+#[test]
+fn a_page_over_the_review_keeps_the_pointer_and_assistive_technology_out_of_it() {
+    let fx = create_fixture();
+    let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
+    let row = rt
+        .elements()
+        .into_iter()
+        .filter_map(|e| e.key)
+        .find(|key| {
+            key.strip_prefix("file-row-")
+                .is_some_and(|path| rt.state.selected_path.as_deref() != Some(path))
+        })
+        .expect("a file that is not selected");
+    let selected = rt.state.selected_path.clone();
+    // The edge of the row, where neither page has anything of its own.
+    let [x, y, _, height] = rect_of_key(&rt, &row);
+    let (x, y) = (x + 2.0, y + height / 2.0);
+    let press = |rt: &mut Runtime<AppState>| {
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    };
+    let read = |rt: &Runtime<AppState>| accessibility_tree(rt).to_string().contains(&row);
+
+    assert!(read(&rt));
+    for open in [(|s| s.start_page_open = true) as fn(&mut AppState), |s| {
+        s.queue.page.open = true
+    }] {
+        rt.update(|s, _| open(s));
+        rt.frame(1.0 / 60.0);
+        press(&mut rt);
+        assert_eq!(rt.state.selected_path, selected);
+        assert!(!read(&rt), "the covered review is still read out");
+        rt.update(|s, _| {
+            s.start_page_open = false;
+            s.queue.page.open = false;
+        });
+        rt.frame(1.0 / 60.0);
+    }
+
+    // Without a page the same press selects the row.
+    press(&mut rt);
+    assert_ne!(rt.state.selected_path, selected);
+    assert!(read(&rt));
+}
+
 // ----- Issue 102: the start page, the File menu and switching repository ------------------
 
 /// Settings and state under a scratch home directory, resolved as on Linux on whatever host
@@ -33204,6 +33250,45 @@ fn two_far_apart_hunks_stay_colored_under_tight_budget_without_restart_loop() {
     );
 }
 
+/// Draws every scene and hands it to `look`.
+fn for_each_scene(
+    fx: &Fixture,
+    dark: bool,
+    mut look: impl FnMut(&'static str, &mut Runtime<AppState>),
+) {
+    // Workspace scenes can share one runtime (reset by each scene setup).
+    let state = AppState::from_config(fx.config.clone(), false);
+    assert!(state.startup_error.is_none(), "{:?}", state.startup_error);
+    let mut rt = runtime(state, dark);
+    for &(scene_name, setup) in workspace_scenes() {
+        rt.update(|s, _| setup(s));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        look(scene_name, &mut rt);
+    }
+
+    // Start-page, starting, and home scenes close or hide the review, so each gets a fresh
+    // runtime (and the narrow home scene runs at its documented 760x1000 viewport).
+    for &(scene_name, setup) in SCENES.iter().filter(|(name, _)| {
+        START_PAGE_SCENES.contains(name)
+            || *name == crate::STARTING_SCENE
+            || *name == crate::HOME_SCENE
+    }) {
+        let size = if scene_name == crate::HOME_QUEUE_NARROW_SCENE {
+            (760.0, 1000.0)
+        } else {
+            (1320.0, 820.0)
+        };
+        let state = AppState::from_config(fx.config.clone(), false);
+        let mut rt = Runtime::new(state, view, size, Env::new(dark, 2.0));
+        rt.frame(0.0);
+        rt.update(|s, _| setup(s));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        look(scene_name, &mut rt);
+    }
+}
+
 #[test]
 fn all_registered_scenes_have_no_overflow_warnings() {
     let fx = create_fixture();
@@ -33222,49 +33307,81 @@ fn all_registered_scenes_have_no_overflow_warnings() {
     };
 
     for dark in [true, false] {
-        // Workspace scenes can share one runtime (reset by each scene setup).
-        let state = AppState::from_config(fx.config.clone(), false);
-        assert!(state.startup_error.is_none(), "{:?}", state.startup_error);
-        let mut rt = runtime(state, dark);
-        for &(scene_name, setup) in workspace_scenes() {
-            rt.update(|s, _| setup(s));
-            rt.frame(1.0 / 60.0);
-            rt.frame(1.0 / 60.0);
+        for_each_scene(&fx, dark, |scene_name, rt| {
             let warnings = unexpected(rt.overflow_warnings());
             if !warnings.is_empty() {
                 findings.push(format!("{scene_name} (dark={dark}): {warnings:?}"));
             }
-        }
-
-        // Start-page, starting, and home scenes close or hide the review, so each gets a fresh
-        // runtime (and the narrow home scene runs at its documented 760x1000 viewport).
-        for &(scene_name, setup) in SCENES.iter().filter(|(name, _)| {
-            START_PAGE_SCENES.contains(name)
-                || *name == crate::STARTING_SCENE
-                || *name == crate::HOME_SCENE
-        }) {
-            let size = if scene_name == crate::HOME_QUEUE_NARROW_SCENE {
-                (760.0, 1000.0)
-            } else {
-                (1320.0, 820.0)
-            };
-            let state = AppState::from_config(fx.config.clone(), false);
-            let mut rt = Runtime::new(state, view, size, Env::new(dark, 2.0));
-            rt.frame(0.0);
-            rt.update(|s, _| setup(s));
-            rt.frame(1.0 / 60.0);
-            rt.frame(1.0 / 60.0);
-            let warnings = unexpected(rt.overflow_warnings());
-            if !warnings.is_empty() {
-                findings.push(format!("{scene_name} (dark={dark}): {warnings:?}"));
-            }
-        }
+        });
     }
 
     assert!(
         findings.is_empty(),
         "unexpected layout overflow warnings:\n{}",
         findings.join("\n")
+    );
+}
+
+/// Whether a finding of the accessibility audit is one the app means to have.
+fn audit_finding_is_meant(rule: rune::A11yAuditRule, key: &str) -> bool {
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| key.starts_with(prefix));
+    match rule {
+        // The panes hold the keyboard themselves and are named groups. The controls of the
+        // comment composer and the tabs of the About dialog are picked with the dialog's own
+        // keys while its text field or its card keeps the keyboard, and `control` is the box of
+        // a task in rendered Markdown, which only shows a state.
+        rune::A11yAuditRule::FocusRoleMismatch => starts(&[
+            "diff-pane",
+            "file-navigator",
+            "inspector-drawer",
+            "overview-rail",
+            "composer-tag-",
+            "composer-blocking-toggle",
+            "about-tab-",
+            "control",
+        ]),
+        // A row is named by what it opens and not by every figure in it, and a button by its
+        // word without the key shown beside it.
+        rune::A11yAuditRule::LabelInNameMismatch => starts(&[
+            "start-recent-",
+            "start-queue-row-",
+            "about-close",
+            "start-back-to-review",
+            "start-open-repository",
+            "start-queue-page",
+            "start-queue-snooze-cancel",
+        ]),
+        _ => false,
+    }
+}
+
+#[test]
+fn every_scene_passes_the_accessibility_audit() {
+    let fx = create_fixture();
+    // The controls are as dense as a desktop app's usually are, many of them 15 to 23 points
+    // tall, so the size of a target is not judged.
+    let options = rune::A11yAuditOptions::new().disable(rune::A11yAuditRule::SmallTarget);
+    let mut findings = std::collections::BTreeMap::<String, Vec<&str>>::new();
+    // The structure does not depend on the theme, so one is enough.
+    for_each_scene(&fx, true, |scene, rt| {
+        for issue in rt.a11y_audit_with(&options) {
+            let key = issue.key.as_deref().unwrap_or("(no key)");
+            if !audit_finding_is_meant(issue.rule, key) {
+                let finding = format!("{} {} {key}: {}", issue.rule, issue.role, issue.detail);
+                findings.entry(finding).or_default().push(scene);
+            }
+        }
+    });
+
+    let lines: Vec<String> = findings
+        .iter()
+        .map(|(finding, scenes)| format!("{finding} ({}: {})", scenes.len(), scenes[0]))
+        .collect();
+    assert!(
+        lines.is_empty(),
+        "{} findings:\n{}",
+        lines.len(),
+        lines.join("\n")
     );
 }
 
@@ -33812,6 +33929,96 @@ fn csv_and_tsv_preview_virtualizes_rows_scrolls_horizontally_and_handles_edge_ca
         "status: {:?}",
         rt.state.status_message
     );
+}
+
+/// What the pane says about a preview that failed, while it says it.
+fn failure_note(rt: &Runtime<AppState>) -> Option<String> {
+    rt.find(crate::preview::PREVIEW_FAILED_KEY)?;
+    let lines = (0..3).filter(|i| rt.find(&format!("preview-failed-{i}")).is_some());
+    Some(
+        lines
+            .map(|i| text_of_key(rt, &format!("preview-failed-{i}")))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+/// A preview that panics while it is drawn is replaced by a note in its pane; the rest of the
+/// window goes on, and the note goes with the preview, with the file, and with a new version of
+/// the file.
+#[test]
+fn a_preview_that_panics_shows_a_note_in_its_pane_and_the_app_goes_on() {
+    let fx = create_preview_fixture();
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+    let open = |rt: &mut Runtime<AppState>, path: &str| {
+        rt.update(|s, _| {
+            s.open_repo_file(path, true);
+            if !s.preview.active {
+                s.toggle_preview();
+            }
+            s.preview.wait_for_images();
+        });
+        settle_frames(rt);
+        assert!(rt.state.preview.active, "{path}");
+    };
+
+    for (path, source) in [("GUIDE.md", true), ("assets/new.png", false)] {
+        open(&mut rt, path);
+        assert_eq!(failure_note(&rt), None, "{path}");
+        rt.update(|s, _| s.preview.panics_when_drawn = true);
+        settle_frames(&mut rt);
+        let note = failure_note(&rt).expect(path);
+        assert!(note.contains("An error in GlintDiff"), "{note}");
+        assert_eq!(note.contains("source"), source, "{note}");
+        assert!(rt.find(crate::focus_ui::NAV_PANE_KEY).is_some());
+
+        // The error is over: the note stays until something about the pane changes.
+        rt.update(|s, _| s.preview.panics_when_drawn = false);
+        settle_frames(&mut rt);
+        assert!(failure_note(&rt).is_some());
+        window_key(&mut rt, Key::Text("M".into()), shift());
+        assert!(!rt.state.preview.active);
+        assert_eq!(failure_note(&rt), None);
+        window_key(&mut rt, Key::Text("M".into()), shift());
+        assert!(rt.state.preview.active);
+        assert_eq!(failure_note(&rt), None, "{path} is drawn again");
+
+        // Another file, and the same file loaded again.
+        rt.update(|s, _| s.preview.panics_when_drawn = true);
+        settle_frames(&mut rt);
+        assert!(failure_note(&rt).is_some());
+        rt.update(|s, _| s.reload_repo());
+        settle_frames(&mut rt);
+        assert_eq!(failure_note(&rt), None, "{path} was loaded again");
+        rt.update(|s, _| s.preview.panics_when_drawn = true);
+        settle_frames(&mut rt);
+        assert!(failure_note(&rt).is_some());
+        open(&mut rt, "NOTES.md");
+        assert_eq!(failure_note(&rt), None);
+    }
+}
+
+/// So is one that panics while it is prepared, which happens when its file loads.
+#[test]
+fn a_preview_that_panics_while_it_is_prepared_shows_the_note() {
+    let fx = create_preview_fixture();
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+    rt.update(|s, _| {
+        s.open_repo_file("GUIDE.md", true);
+        if !s.preview.active {
+            s.toggle_preview();
+        }
+        let prepared: usize = s.guard_preview(|_| panic!("a parser gave up"));
+        assert_eq!(prepared, 0);
+        assert_eq!(s.preview.markdown_body(), None);
+    });
+    settle_frames(&mut rt);
+    assert!(failure_note(&rt).is_some());
+    // Closing and opening it tries again.
+    window_key(&mut rt, Key::Text("M".into()), shift());
+    window_key(&mut rt, Key::Text("M".into()), shift());
+    assert!(rt.state.preview.markdown_body().is_some());
+    assert_eq!(failure_note(&rt), None);
 }
 
 fn quit_window_runtime(state: AppState) -> Runtime<AppState> {
