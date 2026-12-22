@@ -28,6 +28,7 @@ pub mod links_ui;
 pub mod login_env;
 pub mod markdown_ui;
 pub mod mermaid_ui;
+pub mod on_its_way;
 pub mod open_items;
 pub mod overview_rail_ui;
 pub mod panel_toggle;
@@ -664,6 +665,8 @@ pub struct AppState {
     pub frame: frame_ui::FrameUi,
     /// The work the strip on the left lists.
     pub open_items: open_items::OpenItems,
+    /// What was asked for that is not on screen yet.
+    on_its_way: Option<on_its_way::OnItsWay>,
     /// The row at the top of the main pane, as its list last said.
     pub(crate) top_row: places::TopRow,
     /// The place in a file that is on its way back into the main pane.
@@ -1126,6 +1129,7 @@ impl AppState {
             pending_nav_scroll: None,
             frame: frame_ui::FrameUi::default(),
             open_items: open_items::OpenItems::default(),
+            on_its_way: None,
             top_row: places::TopRow::default(),
             returning_to: None,
             place_scroll: None,
@@ -1290,8 +1294,8 @@ impl AppState {
         self.startup_error = None;
         self.no_repository = false;
         self.follow_review();
-        self.show_arriving_item();
         self.start_worker();
+        self.show_arriving_item();
         self.list_changes_at_start();
         if self.view() == WorkspaceView::Repo {
             self.ensure_repo_files_loaded();
@@ -1442,7 +1446,8 @@ impl AppState {
     pub(crate) fn remember_view_state(&mut self) {
         let tab = self.inspector_tab;
         self.keep_keyboard();
-        if self.frame.awaits_changes && self.main_place().is_none() {
+        let place = self.main_place();
+        if !self.changes_are_listed() && place.is_none() {
             // Nothing of the view is on screen yet: what is remembered of it still holds.
             self.views.memory_mut().inspector_tab = Some(tab);
             return;
@@ -1470,12 +1475,13 @@ impl AppState {
         memory.last_path = last_path;
         memory.last_line = last_line;
         memory.main_view_mode = mode;
-        if self.tab_shows_file() {
-            let place = self.main_place();
+        if self.tab_shows_file() && place.is_some() {
             match self.view() {
                 WorkspaceView::Review => self.frame.changes_place = place,
                 WorkspaceView::Repo => self.frame.code_place = place,
             }
+            // A file on its way is in that place: the tab asks for it again when it is back.
+            self.drop_load();
         }
     }
 
@@ -1494,7 +1500,7 @@ impl AppState {
             return false;
         };
         let listed = match self.tab() {
-            frame_ui::WindowTab::Changes => !self.frame.awaits_changes && self.changes_are_listed(),
+            frame_ui::WindowTab::Changes => self.changes_are_listed(),
             frame_ui::WindowTab::Code => self.repo_files_loaded,
             frame_ui::WindowTab::Overview | frame_ui::WindowTab::History => false,
         };
@@ -2790,6 +2796,7 @@ impl AppState {
     /// checked-out branch again) with its own session: everything that belongs to the review
     /// left behind is dropped.
     pub fn set_target(&mut self, target: DiffTarget) {
+        self.ask_for_target(&target);
         self.switch_target(target, AfterReload::Switched);
     }
 
@@ -2800,7 +2807,7 @@ impl AppState {
         }
         // A review that starts showing another target is the review on screen, not the page
         // that covered it: a pull request opened from there lands on its diff.
-        if !self.repository.covered_since {
+        if !self.covered_since_asked() {
             self.close_start_page();
             self.close_review_queue_page();
         }
@@ -8495,7 +8502,8 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.keep_tab_scroll(tx);
     changed |= s.clear_left_selection(tx);
     changed |= s.apply_nav_scroll(tx);
-    s.give_owed_keyboard();
+    s.settle_on_its_way();
+    s.give_owed_keyboard(now, tx);
     if let Some(key) = s.pending_focus.take() {
         tx.focus_when_shown(key, false);
         changed = true;

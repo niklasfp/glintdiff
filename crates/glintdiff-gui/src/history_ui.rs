@@ -345,12 +345,7 @@ impl AppState {
         if self.history.sub_view == view {
             return;
         }
-        if self.frame.awaits_changes {
-            self.start_history_at(view);
-            self.enter_history();
-        } else {
-            self.show_history_list(view);
-        }
+        self.show_history_list(view);
         self.keyboard_to(FocusPane::Files);
     }
 
@@ -607,6 +602,7 @@ impl AppState {
     pub(crate) fn open_commit_in_review_at(&mut self, rev: String, file: Option<String>) {
         let target = glintdiff_core::git::DiffTarget::SingleCommit { rev };
         if !target.same_review(&self.config.target) || self.is_switching_review() {
+            self.ask_for_target(&target);
             self.request_target_switch_with(target, crate::worker::AfterReload::Commit { file });
             return;
         }
@@ -884,7 +880,15 @@ impl AppState {
 
     /// Shows the commits list on the history of the file in the pane.
     pub fn show_file_history(&mut self) {
-        let Some(path) = self.shown_path().map(str::to_string) else {
+        // Of one on its way into the pane, too, or of the one the tab waits to show again: it is
+        // the file the reader was in last.
+        let waiting = match self.tab() {
+            WindowTab::Changes => self.frame.changes_place.as_ref(),
+            WindowTab::Code => self.frame.code_place.as_ref(),
+            WindowTab::Overview | WindowTab::History => None,
+        };
+        let place = self.main_place().or_else(|| waiting.cloned());
+        let Some(path) = place.map(|place| place.path) else {
             self.status_message = Some("Open a file to see its history.".to_string());
             return;
         };

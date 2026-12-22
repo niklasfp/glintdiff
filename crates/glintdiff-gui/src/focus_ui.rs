@@ -267,8 +267,14 @@ impl AppState {
     pub(crate) fn keep_pane_focus(&mut self, held: (FocusPane, &'static str), tx: &mut Tx) {
         let (pane, was) = held;
         let now = self.pane_element_key(pane);
-        if self.focused_pane() == pane && now != was && tx.focus_within(was) {
+        if self.focused_pane() != pane || now == was {
+            return;
+        }
+        if tx.focus_within(was) {
             tx.focus(now, false);
+        } else if self.dialog_open() {
+            // The dialog gives the keyboard back to an element that is gone by then.
+            self.keyboard_to(pane);
         }
     }
 

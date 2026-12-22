@@ -1327,6 +1327,7 @@ impl AppState {
         self.open_pr.unmatched = None;
         self.queue.opening = Some((view, key.clone()));
         self.queue.opening_home = from_home;
+        self.ask(None);
         self.find_repository_for(reference);
     }
 
