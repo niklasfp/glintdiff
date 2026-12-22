@@ -51,7 +51,7 @@ use glintdiff_core::review_threads::{
     ThreadPlace,
 };
 use glintdiff_core::search::{InFileFind, SearchMatch, SearchQuery, SearchRequest, SearchView};
-use glintdiff_core::shown_file::{Reading, ShownFile};
+use glintdiff_core::shown_file::{ChangedBy, Reading, ShownFile};
 use glintdiff_core::stats_fill::{
     FIRST_STATS_BATCH, StatsProgress, all_counts_known, keep_known_stats, later_batch_size,
 };
@@ -586,8 +586,8 @@ pub enum Effect {
         /// The commit whose version to read, for a blame peeled back to a parent.
         rev: Option<String>,
     },
-    /// Compare the file in the pane with the version it shows. `agent` is who a change is laid
-    /// on.
+    /// Compare the file in the pane with the version it shows. `agent` is the one at
+    /// work.
     CompareShown {
         agent: Option<&'static str>,
     },
@@ -1025,7 +1025,7 @@ pub struct AppModel {
     /// pane holds stays with it from one view to the other ([`Self::shown_version`]).
     shown_as: Option<(MainViewMode, DiffTarget)>,
     /// The file in the pane is to be compared with the one on disk once the load on its way has
-    /// ended, and the agent a change is then laid on: `None` inside for nobody.
+    /// ended, and the agent that was at work: `None` inside for none.
     pub(crate) look_after_load: Option<Option<&'static str>>,
     /// The agent of the Code Mode turn that runs or ran last. Settings can name another one
     /// while it runs.
@@ -2844,13 +2844,7 @@ impl AppModel {
     /// The request for the diff of the row `stat`. This and [`Self::load_source_effect`] are
     /// the only places that say whether a file is read past the load limit: only one the
     /// reviewer asked for whole, whatever the load is for.
-    pub fn load_file_effect(&self, mut stat: FileChangeStat) -> Effect {
-        // While the list is behind the files, the row of a file that is opened now may be of an
-        // older version: its stats are computed with the content it shows, so a mark is stored
-        // for what was read.
-        if self.dirty_banner && !stat.is_submodule() && self.shown_path() != Some(&stat.path) {
-            stat.stats_pending = true;
-        }
+    pub fn load_file_effect(&self, stat: FileChangeStat) -> Effect {
         Effect::RequestLoadFile {
             allow_large: self.whole_files.allows(&stat.path),
             stat,
@@ -2895,7 +2889,8 @@ impl AppModel {
     /// Takes note of what a load of the file at `path` said about its version.
     fn file_version_loaded(&mut self, path: &str, behind: bool) {
         let agent = crate::code_mode_view::agent_at_work(self);
-        self.reading.loaded(self.file_seq, path, behind, agent);
+        let by = ChangedBy::of(agent, &self.code_assistant, path);
+        self.reading.loaded(self.file_seq, path, behind, by);
         self.dirty_banner |= behind;
     }
 
@@ -5043,7 +5038,8 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         } => {
             // The file on its way since then says itself which version it is.
             if seq == model.file_seq && !model.loading_file && model.shown_path() == Some(&path) {
-                model.reading.compared(&path, changed, agent);
+                let by = ChangedBy::of(agent, &model.code_assistant, &path);
+                model.reading.compared(&path, changed, by);
                 model.dirty_banner |= changed;
             }
             return effects;
@@ -5805,6 +5801,9 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         }
         Msg::CodeFinished(result) => {
             model.code_assistant.finish(result.as_ref().err());
+            if result.is_err() {
+                model.code_disk.forget();
+            }
             model.status_message = Some(match &result {
                 Ok(summary) => match summary.files_modified.filter(|n| *n > 0) {
                     Some(count) => format!(
@@ -5876,10 +5875,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 Msg::JumpTop
             } else {
                 model.pending_g = true;
-                model.status_message = Some(
-                    "g... (g: top, d: definition, b: blamed commit, p: blame its parent, t/T: side panel tab, c: commits, w: worktrees, v: review/repo, /: search, f: find in file, r: references, F: file filters, a: ask/code, y: the agent's request, ?: About)"
-                        .to_string(),
-                );
+                model.status_message = Some(G_CHORD_HINT.to_string());
                 return effects;
             }
         }
@@ -9219,6 +9215,10 @@ fn inspector_len(model: &AppModel) -> usize {
 fn blame_keys_act(model: &AppModel) -> bool {
     model.view() == WorkspaceView::Repo && model.main_view_mode == MainViewMode::Source
 }
+
+/// What the footer says while a `g` waits for its second key: every key there is, in a line
+/// that fits a terminal of 156 columns.
+const G_CHORD_HINT: &str = "g: g top, d definition, b blame, p parent, t/T tab, c commits, w worktree, v view, / search, f find, r references, F filter, a ask/code, y request, ? About";
 
 /// What the status line says when `U` finds no comment to edit.
 pub const EDIT_KEY_HINT: &str = "U edits a comment: the one under the cursor in the Comments tab, or the card the diff cursor is on.";

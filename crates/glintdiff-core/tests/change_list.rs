@@ -373,6 +373,39 @@ fn since_last_review_lists_the_recorded_rows_stats_and_hashes() {
     assert_rows("since last review", &render(&rows), SINCE_LAST_REVIEW);
 }
 
+/// A loaded file gets its stats from the content it shows. They are those of the list for every
+/// kind of row, or a mark would be of no version the list ever has.
+#[test]
+fn a_loaded_file_has_the_stats_of_its_row() {
+    for target in [
+        DiffTarget::BranchAndWorkingTree,
+        DiffTarget::UncommittedOnly,
+        DiffTarget::CommittedOnly,
+        DiffTarget::SinceLastReview,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        build_repo(repo);
+        // Taken out of the index and ignored, but still on disk.
+        git(repo, &["rm", "--cached", "--quiet", "src/keep2.rs"]);
+        write(repo, ".git/info/exclude", "src/keep2.rs\n");
+        let ws = ReviewWorkspace::open(repo, Some("main"), target.clone()).unwrap();
+        let (entries, _) = ws.load_file_entries().unwrap();
+        assert!(!entries.is_empty());
+        for entry in entries {
+            let stat = entry.stat;
+            let view = ws
+                .load_focused_file(&stat, &DiffOptions::default(), false)
+                .unwrap();
+            assert_eq!(
+                render(std::slice::from_ref(&view.stat)),
+                render(std::slice::from_ref(&stat)),
+                "{target:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn hunk_hashes_are_the_recorded_ones() {
     let dir = tempfile::tempdir().unwrap();

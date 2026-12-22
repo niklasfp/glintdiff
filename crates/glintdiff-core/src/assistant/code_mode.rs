@@ -437,8 +437,9 @@ struct DiskLook {
 /// (`glintdiff-code-mode-check`), never on the UI thread. One per frontend: it looks when it
 /// is asked to keep the facts of a working tree it does not have ([`CodeModeDisk::keep`],
 /// called while Code Mode is allowed and the review is of the checked-out worktree; anything
-/// else forgets them, so they are read again), and after the reviewer trusted one ([`CodeModeDisk::trust`]). The launch reads them
-/// once more on the turn's own thread.
+/// else forgets them, and so does a turn that ended with an error ([`CodeModeDisk::forget`]), so
+/// they are read again), and after the reviewer trusted one ([`CodeModeDisk::trust`]). The
+/// launch reads them once more on the turn's own thread.
 #[derive(Debug, Default)]
 pub struct CodeModeDisk {
     known: Option<(PathBuf, Option<DiskFacts>)>,
@@ -480,6 +481,13 @@ impl CodeModeDisk {
         if self.facts(workdir).is_none() && !looking {
             self.start(workdir, trust_file.map(Path::to_path_buf), None, notify);
         }
+    }
+
+    /// The facts may not hold any more, so [`Self::keep`] reads them again: a turn was refused
+    /// or failed, and the trust may have been taken back in another GlintDiff. A look on its
+    /// way goes on.
+    pub fn forget(&mut self) {
+        self.known = None;
     }
 
     /// Records the reviewer's trust of `workdir` in `trust_file` and reads its facts again, on
@@ -731,10 +739,13 @@ pub struct PermissionPrompt {
     pub session_eligible: bool,
 }
 
+/// What a sentence that starts with the agent calls one whose name is not known.
+pub const UNNAMED_AGENT: &str = "The agent";
+
 /// The agent of a turn as a sentence names it. A turn keeps the agent it was started with:
 /// Settings can name another one while it runs.
 pub fn agent_in_sentence(agent: Option<CodeAgent>) -> &'static str {
-    agent.map_or("The agent", CodeAgent::short_name)
+    agent.map_or(UNNAMED_AGENT, CodeAgent::short_name)
 }
 
 /// The most characters of a command or an address the status line shows.
@@ -2684,6 +2695,18 @@ mod tests {
             Some(&trust_file),
             &repo
         ));
+
+        // The trust is taken back elsewhere, which nothing here notices until the facts are
+        // forgotten.
+        crate::code_mode_trust::CodeModeTrust::revoke(&trust_file, &repo).unwrap();
+        disk.keep(Some(&repo), Some(&trust_file), || panic!("looked again"));
+        disk.forget();
+        disk.keep(Some(&repo), Some(&trust_file), notify.clone());
+        assert_eq!(disk.wait().unwrap().facts, Some(untrusted));
+        // Forgetting does not drop a look that records a trust.
+        disk.trust(&repo, &trust_file, chrono::Utc::now(), notify.clone());
+        disk.forget();
+        assert!(disk.wait().unwrap().trusted_now);
 
         // Another working tree is not known; keeping none forgets everything.
         assert_eq!(disk.facts(scratch.path()), None);

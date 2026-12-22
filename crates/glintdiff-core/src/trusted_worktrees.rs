@@ -390,6 +390,44 @@ mod tests {
         assert_eq!(list.list().notice(), None);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_opened_through_a_link_is_known_also_when_its_folder_is_gone() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = Scratch::new();
+        let root = scratch.dir.path().canonicalize().unwrap();
+        let file = scratch.paths.code_mode_trust_file().unwrap();
+        // The folder itself behind a link, behind a link to that link and one that is written
+        // relative, and a folder above it behind one.
+        std::fs::create_dir_all(root.join("disk/trees/wt")).unwrap();
+        symlink(root.join("disk/trees/wt"), root.join("link")).unwrap();
+        symlink("link", root.join("again")).unwrap();
+        std::fs::create_dir(root.join("links")).unwrap();
+        symlink("../disk/trees/wt", root.join("links/relative")).unwrap();
+        symlink(root.join("disk/trees"), root.join("trees")).unwrap();
+        let opened = ["link", "again", "links/relative", "trees/wt"].map(|name| root.join(name));
+        CodeModeTrust::trust(file, &opened[0], Utc::now()).unwrap();
+
+        for gone in ["", "disk/trees/wt", "disk/trees", "disk"] {
+            if !gone.is_empty() {
+                std::fs::remove_dir_all(root.join(gone)).unwrap();
+            }
+            for workdir in &opened {
+                let rows = run(&scratch.paths, Some(workdir), None).unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].missing, !gone.is_empty());
+                assert!(rows[0].open, "{} without {gone:?}", workdir.display());
+            }
+        }
+
+        // Links that lead in a circle lead nowhere, and end.
+        symlink(root.join("b"), root.join("a")).unwrap();
+        symlink(root.join("a"), root.join("b")).unwrap();
+        let rows = run(&scratch.paths, Some(&root.join("a")), None).unwrap();
+        assert!(!rows[0].open);
+    }
+
     #[test]
     fn the_open_worktree_is_known_also_when_its_folder_is_gone() {
         let scratch = Scratch::new();

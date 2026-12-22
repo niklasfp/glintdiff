@@ -69,16 +69,32 @@ pub fn trust_key(workdir: &Path) -> Option<PathBuf> {
 }
 
 /// The path the worktree whose working tree is `workdir` is listed as, also when its folder is
-/// gone: what is still there of the path is resolved, and the rest is taken as it is written.
+/// gone: what is still there of the path is resolved, also a link that leads to nothing any
+/// more, and the rest is taken as it is written.
 pub(crate) fn listed_key(workdir: &Path) -> PathBuf {
-    if let Some(key) = trust_key(workdir) {
+    resolve_what_is_left(workdir, MAX_DEAD_LINKS)
+}
+
+/// The most links to a folder that is gone that are followed for one path, as many as Linux
+/// follows for one: links can lead in a circle.
+const MAX_DEAD_LINKS: usize = 40;
+
+fn resolve_what_is_left(path: &Path, links: usize) -> PathBuf {
+    if let Some(key) = trust_key(path) {
         return key;
     }
-    match (workdir.parent(), workdir.file_name()) {
-        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
-            listed_key(parent).join(name)
-        }
-        _ => workdir.to_path_buf(),
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return path.to_path_buf();
+    };
+    if parent.as_os_str().is_empty() {
+        return path.to_path_buf();
+    }
+    let parent = resolve_what_is_left(parent, links);
+    let resolved = parent.join(name);
+    match std::fs::read_link(&resolved) {
+        // A link's target is written from the folder the link is in.
+        Ok(target) if links > 0 => resolve_what_is_left(&parent.join(target), links - 1),
+        _ => resolved,
     }
 }
 

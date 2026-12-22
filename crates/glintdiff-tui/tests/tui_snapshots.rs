@@ -13075,7 +13075,7 @@ fn gt_and_g_shift_t_step_through_the_side_panel_tabs_and_wrap() {
     // `g` says what may follow it, `t` and `T` among them.
     press(&mut model, &mut ws, KeyCode::Char('g'));
     let hint = model.status_message.clone().unwrap_or_default();
-    assert!(hint.contains("t/T: side panel tab"), "{hint}");
+    assert!(hint.contains("t/T tab"), "{hint}");
     press(&mut model, &mut ws, KeyCode::Char('t'));
     assert!(model.inspector_open, "gt opens the side panel");
     assert_eq!(model.inspector_tab, InspectorTab::AstSymbols);
@@ -19204,7 +19204,7 @@ fn g_slash_searches_the_repository_and_a_result_opens_in_repo_view_source() {
     // `g` says what may follow it, `/` among them.
     press(&mut model, &mut ws, KeyCode::Char('g'));
     let hint = model.status_message.clone().unwrap_or_default();
-    assert!(hint.contains("/: search"), "{hint}");
+    assert!(hint.contains("/ search"), "{hint}");
     press(&mut model, &mut ws, KeyCode::Char('/'));
     assert_eq!(model.overlay, Overlay::RepositorySearch);
     assert!(model.search.as_ref().unwrap().is_text());
@@ -22407,6 +22407,9 @@ fn the_agent_goes_on_through_views_settings_and_other_changes_of_its_worktree() 
 /// shows the change.
 mod the_file_an_agent_changes {
     use super::*;
+    use glintdiff_core::assistant::code_mode::{
+        PermissionDecision, PermissionKind, PermissionPrompt,
+    };
     use glintdiff_core::assistant::{AssistantEvent, TurnSummary};
     use glintdiff_core::config::{AcpAssistantConfig, AssistantBackend};
 
@@ -22468,11 +22471,140 @@ mod the_file_an_agent_changes {
         .unwrap();
     }
 
+    const WHILE_WORKING: &str = "calc.rs changed while opencode was working. You are still reading the text from \
+         before. Press r to show the change.";
+
+    /// The agent asks for a call as `prompt` says, and the reviewer allows it.
+    fn allowed(model: &mut AppModel, prompt: PermissionPrompt) {
+        let id = prompt.id;
+        for event in [
+            AssistantEvent::ToolCallStarted {
+                id: prompt.tool_call_id.clone(),
+                name: "tool".to_string(),
+                summary: prompt.title.clone(),
+            },
+            AssistantEvent::PermissionRequested(prompt),
+            AssistantEvent::PermissionResolved {
+                id,
+                decision: PermissionDecision::AllowOnce,
+            },
+        ] {
+            let _ = update(model, Msg::CodeEvent(event));
+        }
+    }
+
+    /// The call of [`edit_prompt`] 1 has ended.
     fn call_finished() -> Msg {
         Msg::CodeEvent(AssistantEvent::ToolCallFinished {
             id: "call-1".to_string(),
             is_error: false,
         })
+    }
+
+    #[test]
+    fn is_named_as_the_agents_only_when_a_call_of_its_own_wrote_it() {
+        let elsewhere = PermissionPrompt {
+            targets: vec!["src/other.rs".to_string()],
+            ..edit_prompt(1, true)
+        };
+        let command = PermissionPrompt {
+            kind: PermissionKind::Execute,
+            targets: vec!["cargo test".to_string()],
+            ..edit_prompt(1, false)
+        };
+        for (what, call) in [
+            ("no call", None),
+            ("an edit of another file", Some(elsewhere)),
+            ("a command", Some(command)),
+        ] {
+            let (dir, mut ws, mut model) = reading_calc();
+            ask(&mut model, &mut ws);
+            if let Some(call) = call {
+                allowed(&mut model, call);
+                let effects = update(&mut model, call_finished());
+                apply_effects_sync(effects, &mut model, &mut ws);
+            }
+            // The reviewer saves the file from their own editor while the agent answers.
+            edit(&dir);
+            for msg in [
+                Msg::WatcherDirty,
+                Msg::CodeFinished(Ok(TurnSummary::default())),
+            ] {
+                let effects = update(&mut model, msg);
+                apply_effects_sync(effects, &mut model, &mut ws);
+                let screen = render_to_string(&mut model, 156, 36);
+                assert!(screen.contains(WHILE_WORKING), "{what}: {screen}");
+            }
+        }
+
+        // The watcher sees the agent's own edit before the agent says that it is done.
+        let (dir, mut ws, mut model) = reading_calc();
+        ask(&mut model, &mut ws);
+        allowed(&mut model, edit_prompt(1, true));
+        edit(&dir);
+        let effects = update(&mut model, Msg::WatcherDirty);
+        apply_effects_sync(effects, &mut model, &mut ws);
+        assert!(render_to_string(&mut model, 156, 36).contains(WHILE_WORKING));
+        let effects = update(&mut model, call_finished());
+        apply_effects_sync(effects, &mut model, &mut ws);
+        assert!(render_to_string(&mut model, 156, 36).contains(NOTICE));
+    }
+
+    #[test]
+    fn opened_after_it_changed_and_loaded_again_is_reviewed_as_it_was_read() {
+        for (way, msgs) in [
+            (
+                "through the Source view",
+                vec![Msg::ToggleDiffSource, Msg::ToggleDiffSource],
+            ),
+            ("with full context", vec![Msg::ToggleFullFileContext]),
+        ] {
+            let (dir, mut ws, mut model) = reading_calc();
+            let calc = |model: &AppModel| {
+                model
+                    .entries
+                    .iter()
+                    .find(|entry| entry.stat.path == "src/calc.rs")
+                    .unwrap()
+                    .status
+            };
+            let mut open = |model: &mut AppModel, path: &str| {
+                model.nav_cursor = model
+                    .nav_rows
+                    .iter()
+                    .position(|row| {
+                        matches!(row, NavRow::File { entry_idx, .. }
+                            if model.entries[*entry_idx].stat.path == path)
+                    })
+                    .unwrap();
+                let stat = model.selected_entry().unwrap().stat.clone();
+                model.file_seq += 1;
+                let load = model.load_file_effect(stat);
+                apply_effects_sync(vec![load], model, &mut ws);
+                assert_eq!(model.shown_path(), Some(path));
+            };
+            // Another file is on screen while this one changes.
+            open(&mut model, "tests/calc_test.rs");
+            edit(&dir);
+            let _ = update(&mut model, Msg::WatcherDirty);
+            open(&mut model, "src/calc.rs");
+            for msg in msgs {
+                let effects = update(&mut model, msg);
+                apply_effects_sync(effects, &mut model, &mut ws);
+            }
+            let screen = render_to_string(&mut model, 156, 36);
+            assert!(screen.contains("a line of the agent's"), "{way}: {screen}");
+
+            for msg in [Msg::ToggleFileReviewed, Msg::RequestReload] {
+                let effects = update(&mut model, msg);
+                apply_effects_sync(effects, &mut model, &mut ws);
+                assert_eq!(
+                    calc(&model),
+                    glintdiff_core::store::DerivedStatus::Reviewed,
+                    "{way}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -22484,6 +22616,7 @@ mod the_file_an_agent_changes {
         model.diff_cursor = 3;
         model.diff_scroll = 1;
 
+        allowed(&mut model, edit_prompt(1, true));
         edit(&dir);
         let effects = update(&mut model, call_finished());
         apply_effects_sync(effects, &mut model, &mut ws);
@@ -22528,10 +22661,13 @@ mod the_file_an_agent_changes {
     fn stays_through_the_views_and_a_reload_and_r_shows_the_change() {
         let (dir, mut ws, mut model) = reading_calc();
         ask(&mut model, &mut ws);
+        allowed(&mut model, edit_prompt(1, true));
         edit(&dir);
         // The watcher can be first to say so.
-        let effects = update(&mut model, Msg::WatcherDirty);
-        apply_effects_sync(effects, &mut model, &mut ws);
+        for msg in [Msg::WatcherDirty, call_finished()] {
+            let effects = update(&mut model, msg);
+            apply_effects_sync(effects, &mut model, &mut ws);
+        }
         assert!(render_to_string(&mut model, 156, 36).contains(NOTICE));
 
         // The agent marked a comment: the review is read again when it has answered.
@@ -22570,7 +22706,7 @@ mod the_file_an_agent_changes {
         apply_effects_sync(effects, &mut model, &mut ws);
         let screen = render_to_string(&mut model, 156, 36);
         assert!(screen.contains("Changes detected"), "{screen}");
-        assert!(!screen.contains("opencode changed"), "{screen}");
+        assert!(!screen.contains("opencode"), "{screen}");
 
         // Nor is another file's change this one's.
         let (dir, mut ws, mut model) = reading_calc();
@@ -22580,7 +22716,7 @@ mod the_file_an_agent_changes {
         apply_effects_sync(effects, &mut model, &mut ws);
         let screen = render_to_string(&mut model, 156, 36);
         assert!(screen.contains("Changes detected"), "{screen}");
-        assert!(!screen.contains("opencode changed"), "{screen}");
+        assert!(!screen.contains("opencode"), "{screen}");
     }
 
     #[test]
@@ -22588,7 +22724,7 @@ mod the_file_an_agent_changes {
         use glintdiff_core::worker::WorkerTask;
 
         const AGENT: Option<&str> = Some("opencode");
-        // The first look says who a change is laid on: nobody, before the agent started.
+        // The first look says whether the agent was at work: not before it started.
         for (looks, names_agent) in [
             (vec![None], false),
             (vec![None, AGENT], false),
@@ -22648,7 +22784,11 @@ mod the_file_an_agent_changes {
                 apply_effects_sync(looked, &mut model, &mut ws);
                 assert!(model.dirty_banner, "{what}");
                 let screen = render_to_string(&mut model, 156, 36);
-                assert_eq!(screen.contains(NOTICE), names_agent, "{what}: {screen}");
+                assert_eq!(
+                    screen.contains(WHILE_WORKING),
+                    names_agent,
+                    "{what}: {screen}"
+                );
             }
         }
     }
@@ -22663,6 +22803,7 @@ mod the_file_an_agent_changes {
             .unwrap()
             .stdout;
         ask(&mut model, &mut ws);
+        allowed(&mut model, edit_prompt(1, true));
         std::fs::write(dir.path().join("src/calc.rs"), before).unwrap();
         let effects = update(&mut model, call_finished());
         apply_effects_sync(effects, &mut model, &mut ws);
@@ -22857,8 +22998,72 @@ fn the_help_overlay_lists_code_modes_keys_on_a_line_of_their_own() {
     // So does the hint that `g` waits for a second key.
     let _ = update(&mut model, Msg::OverlayCancel);
     let _ = update(&mut model, Msg::PressG);
-    let hint = model.status_message.as_deref().unwrap();
-    assert!(hint.contains("y: the agent's request"), "{hint}");
+    // All of it can be read: the footer is one line and cuts what does not fit.
+    let hint = model.status_message.clone().unwrap();
+    assert!(hint.contains("a ask/code, y request"), "{hint}");
+    let screen = render_to_string(&mut model, 156, 36);
+    let footer = screen.lines().last().unwrap();
+    assert!(footer.contains(&hint), "{footer}");
+}
+
+#[test]
+fn a_trust_taken_back_in_another_glintdiff_is_asked_for_again_after_the_refused_question() {
+    use glintdiff_core::assistant::code_mode::{CodeModeRefusal, CodeModeState};
+    use glintdiff_core::assistant::{AssistantError, TurnSummary};
+    use glintdiff_core::code_mode_trust::CodeModeTrust;
+
+    let dir = setup_repo();
+    let home = tempfile::tempdir().unwrap();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = code_mode_model(&ws);
+    model.config_paths = scratch_state(home.path());
+    let file = model
+        .config_paths
+        .code_mode_trust_file()
+        .unwrap()
+        .to_path_buf();
+    let workdir = model.context.workdir.clone();
+    CodeModeTrust::trust(&file, &workdir, chrono::Utc::now()).unwrap();
+    let toggle = |model: &mut AppModel| {
+        let effects = update(model, Msg::ToggleAssistantMode);
+        if effects.contains(&Effect::CheckCodeMode) {
+            glintdiff_tui::code_mode_view::keep_disk(model);
+            if let Some(msg) = glintdiff_tui::code_mode_view::check_now(model) {
+                let _ = update(model, msg);
+            } else {
+                let answer = model.code_disk.wait().unwrap();
+                let _ = update(model, Msg::CodeModeDiskAnswered(answer));
+            }
+        }
+    };
+    toggle(&mut model);
+    assert!(model.code_mode());
+
+    // An answer that went well reads nothing again.
+    model.code_assistant.begin_turn("Rename it.");
+    let _ = update(&mut model, Msg::CodeFinished(Ok(TurnSummary::default())));
+    assert_eq!(
+        glintdiff_tui::code_mode_view::state(&model),
+        CodeModeState::Ready
+    );
+
+    // Another GlintDiff takes the trust back, and the next question here is refused.
+    CodeModeTrust::revoke(&file, &workdir).unwrap();
+    model.code_assistant.begin_turn("Rename it.");
+    let refused = CodeModeRefusal::Untrusted.sentence().to_string();
+    let _ = update(
+        &mut model,
+        Msg::CodeFinished(Err(AssistantError::Config(refused))),
+    );
+    toggle(&mut model);
+    assert!(!model.code_mode());
+    toggle(&mut model);
+    assert!(!model.code_mode());
+    assert!(
+        matches!(model.overlay, Overlay::CodeModeTrust { .. }),
+        "{:?}",
+        model.overlay
+    );
 }
 
 #[test]

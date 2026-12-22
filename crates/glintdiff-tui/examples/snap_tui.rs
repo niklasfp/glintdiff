@@ -816,8 +816,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // panel shows another tab, and the file on screen it changed. Nothing is started.
             use glintdiff_core::assistant::AssistantEvent;
             use glintdiff_core::assistant::code_mode::{
-                CodeAgent, PermissionKind, PermissionPrompt,
+                CodeAgent, PermissionDecision, PermissionKind, PermissionPrompt,
             };
+            use glintdiff_core::shown_file::ChangedBy;
             use glintdiff_core::workspace_view::InspectorTab;
             model.config.assistant.backend = glintdiff_core::config::AssistantBackend::Acp;
             model.config.assistant.acp.command = "opencode acp".to_string();
@@ -830,30 +831,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             model.inspector_open = true;
             model.focus = glintdiff_tui::FocusPane::Diff;
             let path = model.shown_path().unwrap_or("src/lib.rs").to_string();
+            let request = AssistantEvent::PermissionRequested(PermissionPrompt {
+                id: 1,
+                tool_call_id: "call-1".to_string(),
+                kind: PermissionKind::Edit,
+                title: format!("Edit {path}"),
+                targets: vec![path.clone()],
+                session_eligible: true,
+            });
             if scene == "code-mode-request-away" {
                 model.inspector_tab = InspectorTab::Comments;
-                let _ = update(
-                    &mut model,
-                    Msg::CodeEvent(AssistantEvent::PermissionRequested(PermissionPrompt {
-                        id: 1,
-                        tool_call_id: "call-1".to_string(),
-                        kind: PermissionKind::Edit,
-                        title: format!("Edit {path}"),
-                        targets: vec![path],
-                        session_eligible: true,
-                    })),
-                );
+                let _ = update(&mut model, Msg::CodeEvent(request));
             } else {
                 model.inspector_tab = InspectorTab::Assistant;
-                let _ = update(
-                    &mut model,
-                    Msg::CodeEvent(AssistantEvent::ToolCallStarted {
-                        id: "e1".into(),
+                for event in [
+                    AssistantEvent::ToolCallStarted {
+                        id: "call-1".into(),
                         name: "edit".into(),
                         summary: format!("edit {path}"),
-                    }),
-                );
-                model.reading.compared(&path, true, Some("opencode"));
+                    },
+                    request,
+                    AssistantEvent::PermissionResolved {
+                        id: 1,
+                        decision: PermissionDecision::AllowOnce,
+                    },
+                    AssistantEvent::ToolCallFinished {
+                        id: "call-1".into(),
+                        is_error: false,
+                    },
+                ] {
+                    let _ = update(&mut model, Msg::CodeEvent(event));
+                }
+                let by = ChangedBy::of(Some("opencode"), &model.code_assistant, &path);
+                model.reading.compared(&path, true, by);
                 model.dirty_banner = true;
             }
             model.status_message = None;

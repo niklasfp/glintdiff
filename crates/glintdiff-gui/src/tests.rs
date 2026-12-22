@@ -21370,7 +21370,7 @@ fn gt_and_g_shift_t_step_through_the_side_panel_tabs_and_wrap() {
     // `g` says what may follow it, `t` and `T` among them.
     window_key(&mut rt, Key::Text("g".into()), plain());
     let hint = rt.state.status_message.clone().unwrap_or_default();
-    assert!(hint.contains("t/T: side panel tab"), "{hint}");
+    assert!(hint.contains("t/T tab"), "{hint}");
     window_key(&mut rt, Key::Text("t".into()), plain());
     assert!(rt.state.inspector_open, "gt opens the side panel");
     assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
@@ -30701,17 +30701,185 @@ fn reading_while_the_agent_works(
     (rt, turn)
 }
 
-/// The agent's edit of `src/pricing.rs`, reported as it reports it.
-fn agent_edits_pricing(rt: &mut Runtime<AppState>, fx: &Fixture, text: &str) {
+/// A call of the agent's that `request` asks for and the reviewer allows, from its start to its
+/// end; `writes` is what it does.
+fn agent_call(
+    rt: &mut Runtime<AppState>,
+    request: glintdiff_core::assistant::AssistantEvent,
+    writes: impl FnOnce(),
+) {
+    use glintdiff_core::assistant::code_mode::PermissionDecision;
     use glintdiff_core::assistant::{AssistantEvent, RunnerUpdate};
-    std::fs::write(fx.config.repo_path.join("src/pricing.rs"), text).unwrap();
+    let AssistantEvent::PermissionRequested(prompt) = &request else {
+        panic!("a request");
+    };
+    let (id, call) = (prompt.id, prompt.tool_call_id.clone());
+    let started = AssistantEvent::ToolCallStarted {
+        id: call.clone(),
+        name: "tool".to_string(),
+        summary: prompt.title.clone(),
+    };
+    let allowed = AssistantEvent::PermissionResolved {
+        id,
+        decision: PermissionDecision::AllowOnce,
+    };
+    rt.update(|s, _| {
+        for event in [started, request, allowed] {
+            s.apply_code_update(RunnerUpdate::Event(event));
+        }
+    });
+    writes();
     rt.update(|s, _| {
         s.apply_code_update(RunnerUpdate::Event(AssistantEvent::ToolCallFinished {
-            id: "call-1".to_string(),
+            id: call,
             is_error: false,
         }));
     });
     frames(rt);
+}
+
+/// The agent's edit of `src/pricing.rs`, reported as it reports it.
+fn agent_edits_pricing(rt: &mut Runtime<AppState>, fx: &Fixture, text: &str) {
+    let path = fx.config.repo_path.join("src/pricing.rs");
+    agent_call(rt, edit_request(1, true), || {
+        std::fs::write(path, text).unwrap();
+    });
+}
+
+#[test]
+fn the_banner_names_the_agent_only_when_a_call_of_its_own_wrote_the_file() {
+    use glintdiff_core::assistant::code_mode::PermissionKind;
+    use glintdiff_core::assistant::{AssistantEvent, RunnerUpdate, TurnSummary};
+
+    const WHILE_WORKING: &str = "pricing.rs changed while opencode was working. You are still \
+                                 reading the text from before. Press r to show the change.";
+    let request = |kind: PermissionKind, target: &str| {
+        let AssistantEvent::PermissionRequested(mut prompt) = edit_request(1, true) else {
+            panic!("a request");
+        };
+        prompt.kind = kind;
+        prompt.targets = vec![target.to_string()];
+        AssistantEvent::PermissionRequested(prompt)
+    };
+    for (what, call) in [
+        ("no call", None),
+        (
+            "an edit of another file",
+            Some(request(PermissionKind::Edit, "src/other.rs")),
+        ),
+        (
+            "a command",
+            Some(request(PermissionKind::Execute, "cargo test")),
+        ),
+    ] {
+        let fx = create_fixture();
+        let home = tempfile::tempdir().unwrap();
+        let (mut rt, _turn) = reading_while_the_agent_works(&fx, home.path());
+        if let Some(call) = call {
+            agent_call(&mut rt, call, || {});
+        }
+        assert!(!rt.state.dirty_banner, "{what}");
+        // The reviewer saves the file from their own editor while the agent answers.
+        std::fs::write(fx.config.repo_path.join("src/pricing.rs"), "// mine\n").unwrap();
+        rt.update(|s, _| s.look_at_shown_file(s.agent_at_work()));
+        frames(&mut rt);
+        assert!(drawn_text(&rt).contains(WHILE_WORKING), "{what}");
+        rt.update(|s, _| {
+            s.apply_code_update(RunnerUpdate::Finished(Ok(TurnSummary::default())));
+        });
+        frames(&mut rt);
+        assert!(drawn_text(&rt).contains(WHILE_WORKING), "{what}");
+    }
+}
+
+#[test]
+fn a_file_opened_after_it_changed_and_loaded_again_is_reviewed_as_it_was_read() {
+    use glintdiff_core::store::DerivedStatus;
+
+    type Again = fn(&mut AppState);
+    let ways: [(&str, Again); 3] = [
+        ("marked at once", |_| {}),
+        ("with full context", AppState::toggle_full_context),
+        ("through the Source view", |s| {
+            s.toggle_diff_source_mode();
+            s.toggle_diff_source_mode();
+        }),
+    ];
+    for (way, again) in ways {
+        let fx = create_fixture();
+        let home = tempfile::tempdir().unwrap();
+        let mut rt = polled_window(code_mode_state(&fx, home.path()));
+        let other = rt
+            .state
+            .entries
+            .iter()
+            .map(|entry| entry.stat.path.clone())
+            .find(|path| path != "src/pricing.rs")
+            .unwrap();
+        rt.update(|s, _| s.select_file(&other));
+        frames(&mut rt);
+        std::fs::write(fx.config.repo_path.join("src/pricing.rs"), "// new\n").unwrap();
+        rt.update(|s, _| {
+            s.dirty_banner = true;
+            s.select_file("src/pricing.rs");
+        });
+        frames(&mut rt);
+        rt.update(|s, _| again(s));
+        frames(&mut rt);
+        rt.update(|s, _| s.toggle_focused_file_reviewed());
+        frames(&mut rt);
+        let shown = |rt: &Runtime<AppState>| rt.state.focused.as_ref().unwrap().file_status;
+        assert_eq!(shown(&rt), DerivedStatus::Reviewed, "{way}");
+        rt.update(|s, _| s.select_file("src/pricing.rs"));
+        window_key(&mut rt, Key::Text("r".into()), plain());
+        frames(&mut rt);
+        let listed = rt
+            .state
+            .entries
+            .iter()
+            .find(|entry| entry.stat.path == "src/pricing.rs")
+            .unwrap();
+        assert_eq!(listed.status, DerivedStatus::Reviewed, "{way}");
+    }
+}
+
+#[test]
+fn a_trust_taken_back_in_another_glintdiff_is_asked_for_again_after_the_refused_question() {
+    use crate::code_mode_ui::CODE_TRUST_KEY;
+    use glintdiff_core::assistant::code_mode::CodeModeRefusal;
+    use glintdiff_core::assistant::{AssistantError, RunnerUpdate};
+    use glintdiff_core::code_mode_trust::CodeModeTrust;
+
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let state = code_mode_state(&fx, home.path());
+    let file = state
+        .config_paths
+        .code_mode_trust_file()
+        .unwrap()
+        .to_path_buf();
+    let workdir = state.workspace.as_ref().unwrap().context.workdir.clone();
+    CodeModeTrust::trust(&file, &workdir, chrono::Utc::now()).unwrap();
+    let mut rt = polled_window(state);
+    rt.update(|s, _| s.toggle_assistant_mode());
+    frames(&mut rt);
+    assert!(rt.state.code_mode());
+
+    // Another GlintDiff takes the trust back, and the next question here is refused.
+    CodeModeTrust::revoke(&file, &workdir).unwrap();
+    rt.update(|s, _| {
+        s.code_assistant.begin_turn("Rename it.");
+        s.apply_code_update(RunnerUpdate::Finished(Err(AssistantError::Config(
+            CodeModeRefusal::Untrusted.sentence().to_string(),
+        ))));
+    });
+    frames(&mut rt);
+    for _ in 0..2 {
+        rt.update(|s, _| s.toggle_assistant_mode());
+        frames(&mut rt);
+        assert!(!rt.state.code_mode());
+    }
+    assert!(rt.find(CODE_TRUST_KEY).is_some());
 }
 
 #[test]
@@ -30840,10 +31008,14 @@ fn a_file_the_agent_puts_back_stays_on_screen_and_an_earlier_change_is_not_its_d
     std::fs::write(fx.config.repo_path.join("src/pricing.rs"), "// mine\n").unwrap();
     rt.update(|s, _| s.look_at_shown_file(None));
     frames(&mut rt);
-    agent_edits_pricing(&mut rt, &fx, "// mine\n// and more\n");
+    rt.update(|s, _| s.look_at_shown_file(s.agent_at_work()));
+    frames(&mut rt);
     let drawn = drawn_text(&rt);
     assert!(drawn.contains("Changes detected"), "{drawn}");
-    assert!(!drawn.contains("opencode changed"), "{drawn}");
+    assert!(!drawn.contains("while opencode was working"), "{drawn}");
+    // An edit of its own names it after all.
+    agent_edits_pricing(&mut rt, &fx, "// mine\n// and more\n");
+    assert!(drawn_text(&rt).contains("opencode changed pricing.rs"));
 }
 
 #[test]
@@ -30854,8 +31026,8 @@ fn a_look_at_the_file_that_waits_for_a_load_is_taken_when_the_load_has_ended() {
     let edit = |fx: &Fixture| {
         std::fs::write(fx.config.repo_path.join("src/pricing.rs"), "// new\n").unwrap();
     };
-    // Who the looks asked for while the file is on its way lay a change on, and whether the
-    // banner then names the agent. The first look says it: nobody, before the agent started.
+    // Who was at work for each look asked for while the file is on its way, and whether the
+    // banner then says so. The first look counts: nobody was, before the agent started.
     for (looks, names_agent) in [
         (vec![None], false),
         (vec![None, AGENT], false),

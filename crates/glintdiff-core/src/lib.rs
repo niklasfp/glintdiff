@@ -695,11 +695,9 @@ impl ReviewWorkspace {
             } else {
                 None
             };
-        // The view carries the row with its stats. A row the list had pending gets them
-        // here, a moment before the content is read below. One whose old side is what was last
-        // reviewed names that side nowhere, so its stats come from the content itself.
-        let from_content = stat.stats_pending && snapshot_bytes.is_some();
-        let mut stat = if from_content {
+        // A row of files on disk may be of an older version than the one read below: its stats
+        // come from what was read. Any other row names its content, so its stats are its own.
+        let mut stat = if self.stats_from_content(stat) {
             stat.clone()
         } else {
             self.completed_stat(stat)?.into_owned()
@@ -714,9 +712,7 @@ impl ReviewWorkspace {
             allow_large,
             snapshot_bytes.as_deref(),
         )?;
-        if from_content {
-            stat.apply_stats(blobs.stats_of(&stat));
-        }
+        self.apply_content_stats(&mut stat, &blobs, snapshot_bytes.is_some())?;
         Ok(ReadFile {
             stat,
             blobs: Arc::new(blobs),
@@ -725,8 +721,42 @@ impl ReviewWorkspace {
         })
     }
 
+    /// Whether the stats of a loaded file are computed from its content: in a review that
+    /// includes the working tree, where the file moves on without its row.
+    fn stats_from_content(&self, stat: &FileChangeStat) -> bool {
+        self.target.includes_working_tree() && !stat.is_submodule()
+    }
+
+    /// Gives `stat` the stats of `blobs`, the two sides that are shown, so that a mark is
+    /// stored for what the reviewer has in front of them, however old the row was that the
+    /// file was asked for with. `since_snapshot`: the old side is what was last reviewed.
+    fn apply_content_stats(
+        &self,
+        stat: &mut FileChangeStat,
+        blobs: &FileBlobs,
+        since_snapshot: bool,
+    ) -> Result<()> {
+        if !self.stats_from_content(stat) {
+            return Ok(());
+        }
+        stat.apply_stats(blobs.stats_of(stat));
+        // Nothing has changed since the review: this is the version that was reviewed, whose
+        // mark is stored against what the file was compared with then.
+        if since_snapshot
+            && blobs.old_bytes == blobs.new_bytes
+            && let Some(saved) = self
+                .store
+                .list_file_reviews(self.session.id)?
+                .remove(&stat.path)
+            && saved.status == ReviewStatus::Reviewed
+        {
+            stat.net_diff_hash = saved.net_diff_hash;
+        }
+        Ok(())
+    }
+
     /// [`Self::read_changed_file`], but with the content of `shown` where the file has another
-    /// one by now ([`shown_file`]).
+    /// one by now ([`shown_file`]). Either way the row is the one of the content.
     fn read_or_keep(
         &self,
         stat: &FileChangeStat,
@@ -753,15 +783,20 @@ impl ReviewWorkspace {
         let same_new = read.blobs.new_bytes.as_deref() == shown.content();
         Ok(match shown {
             // What was last reviewed is the reviewer's own doing: only the file's side is kept.
-            ShownFile::Diff { stat, blobs } if read.since_snapshot && !same_new => ReadFile {
-                stat: (**stat).clone(),
-                blobs: Arc::new(FileBlobs::of_sides(
+            ShownFile::Diff { stat, blobs } if read.since_snapshot && !same_new => {
+                let blobs = FileBlobs::of_sides(
                     (read.blobs.old_bytes.clone(), read.blobs.old_size),
                     (blobs.new_bytes.clone(), blobs.new_size),
-                )),
-                since_snapshot: true,
-                behind: true,
-            },
+                );
+                let mut stat = (**stat).clone();
+                self.apply_content_stats(&mut stat, &blobs, true)?;
+                ReadFile {
+                    stat,
+                    blobs: Arc::new(blobs),
+                    since_snapshot: true,
+                    behind: true,
+                }
+            }
             ShownFile::Diff { stat, blobs }
                 if !read.since_snapshot
                     && !(same_new && read.blobs.old_bytes == blobs.old_bytes) =>
@@ -788,7 +823,7 @@ impl ReviewWorkspace {
                     // Deleted since: the version shown is still there.
                     stat.kind = git::FileChangeKind::Modified;
                 }
-                stat.apply_stats(blobs.stats_of(&stat));
+                self.apply_content_stats(&mut stat, &blobs, read.since_snapshot)?;
                 ReadFile {
                     stat,
                     blobs: Arc::new(blobs),

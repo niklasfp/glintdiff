@@ -405,7 +405,7 @@ pub fn look_at_shown_file(
     effects: &mut Vec<Effect>,
 ) {
     // A file on its way is looked at once it is there; it may have been read before the change.
-    // The look asked for first says who a change is laid on: before the agent started, nobody.
+    // The look asked for first says whether the agent was at work.
     if model.loading_file {
         model.look_after_load.get_or_insert(agent);
         return;

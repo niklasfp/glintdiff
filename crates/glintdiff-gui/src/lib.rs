@@ -117,7 +117,7 @@ use crate::worker::{AfterReload, Background};
 use glintdiff_core::preview::PreviewKind;
 
 /// What the status bar says while a `g` waits for its second key.
-const G_CHORD_HINT: &str = "g... (g: top, d: definition, b: blamed commit, p: blame its parent, t/T: side panel tab, c: commits, w: worktrees, v: review/repo, /: search, f: find in file, r: references, F: filter files, a: ask/code, y: the agent's request)";
+const G_CHORD_HINT: &str = "g: g top, d definition, b blame, p parent, t/T tab, c commits, w worktree, v view, / search, f find, r references, F filter, a ask/code, y request";
 
 pub const DEFAULT_NAV_WIDTH: f32 = 290.0;
 pub const MIN_NAV_WIDTH: f32 = 180.0;
@@ -798,7 +798,7 @@ pub struct AppState {
     /// pane holds stays with it from one view to the other ([`Self::shown_version`]).
     pub(crate) shown_as: Option<(MainViewMode, DiffTarget)>,
     /// The file in the pane is to be compared with the one on disk once the load on its way has
-    /// ended, and the agent a change is then laid on: `None` inside for nobody.
+    /// ended, and the agent that was at work: `None` inside for none.
     pub(crate) look_after_load: Option<Option<&'static str>>,
     /// The agent of the Code Mode turn that runs or ran last. Settings can name another one
     /// while it runs.
@@ -7612,7 +7612,8 @@ pub const SCENES: &[SceneDef] = &[
         s.switch_workspace_view(WorkspaceView::Review, None);
         s.show_inspector_tab(InspectorTab::Assistant);
         if let Some(path) = s.shown_path().map(str::to_string) {
-            s.reading.compared(&path, true, Some(s.code_agent_name()));
+            let by = glintdiff_core::shown_file::ChangedBy::Agent(s.code_agent_name());
+            s.reading.compared(&path, true, by);
         }
         s.dirty_banner = true;
         s.status_message = None;

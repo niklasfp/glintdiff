@@ -417,6 +417,9 @@ impl AppState {
             }
             RunnerUpdate::Finished(result) => {
                 self.code_assistant.finish(result.as_ref().err());
+                if result.is_err() {
+                    self.code_disk.forget();
+                }
                 self.look_at_shown_file(Some(self.code_agent_name()));
                 self.refresh_entries();
                 self.status_message = Some(match &result {

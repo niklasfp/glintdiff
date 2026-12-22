@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use glintdiff_core::comment_location::{self, Anchor};
 use glintdiff_core::git::{DiffTarget, FileChangeStat};
 use glintdiff_core::nav::{DefinitionMatch, PeekSnippet};
-use glintdiff_core::shown_file::ShownFile;
+use glintdiff_core::shown_file::{ChangedBy, ShownFile};
 use glintdiff_core::stats_fill::{
     FIRST_STATS_BATCH, StatsProgress, keep_known_stats, later_batch_size,
 };
@@ -772,17 +772,16 @@ impl AppState {
         }
     }
 
-    /// What the banner says when the agent changed the file in the pane.
+    /// What the banner says when the file in the pane changed while the agent was at work.
     pub fn changed_file_notice(&self) -> Option<String> {
         self.reading.notice(self.shown_path()?)
     }
 
     /// Asks the worker whether the file in the pane has changed under the reader; `agent` is
-    /// who a change found now is laid on.
+    /// the one at work, if the change can be from then.
     pub(crate) fn look_at_shown_file(&mut self, agent: Option<&'static str>) {
         // A file on its way is looked at once it is there; it may have been read before the
-        // change. The look asked for first says who a change is laid on: before the agent
-        // started, nobody.
+        // change. The look asked for first says whether the agent was at work.
         if self.background.load.is_some() || self.background.reload.is_some() {
             self.look_after_load.get_or_insert(agent);
             return;
@@ -803,8 +802,8 @@ impl AppState {
 
     /// Takes note of what a load of the file at `path` said about its version.
     fn file_version_loaded(&mut self, seq: u64, path: &str, behind: bool) {
-        let agent = self.agent_at_work();
-        self.reading.loaded(seq, path, behind, agent);
+        let by = ChangedBy::of(self.agent_at_work(), &self.code_assistant, path);
+        self.reading.loaded(seq, path, behind, by);
         self.dirty_banner |= behind;
     }
 
@@ -867,19 +866,10 @@ impl AppState {
         );
         let req = match load.view {
             MainViewMode::Diff => {
-                let Some(mut stat) = self.row_to_load(&load.path) else {
+                let Some(stat) = self.row_to_load(&load.path) else {
                     self.background.load = None;
                     return;
                 };
-                // While the list is behind the files, the row of a file that is opened now may
-                // be of an older version: its stats are computed with the content it shows, so
-                // a mark is stored for what was read.
-                if self.dirty_banner
-                    && !stat.is_submodule()
-                    && self.shown_path() != Some(load.path.as_str())
-                {
-                    stat.stats_pending = true;
-                }
                 WorkerReq::LoadFile {
                     seq,
                     shown,
@@ -1895,7 +1885,8 @@ impl AppState {
             } => {
                 // A file asked for since then says itself which version it is.
                 if seq == self.background.file_seq && self.shown_path() == Some(path.as_str()) {
-                    self.reading.compared(&path, changed, agent);
+                    let by = ChangedBy::of(agent, &self.code_assistant, &path);
+                    self.reading.compared(&path, changed, by);
                     self.dirty_banner |= changed;
                 }
             }

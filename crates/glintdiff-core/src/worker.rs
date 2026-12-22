@@ -141,8 +141,8 @@ pub enum WorkerReq<F: WorkerFrontend> {
         seq: u64,
         target: DiffTarget,
         shown: ShownFile,
-        /// The agent a change found now is laid on, given back with the answer; `None` for
-        /// the look before an agent starts.
+        /// The agent at work, given back with the answer; `None` for the look before one
+        /// starts.
         agent: Option<&'static str>,
     },
     SyncExternal {

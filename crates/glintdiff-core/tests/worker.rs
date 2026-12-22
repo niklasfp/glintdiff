@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use glintdiff_core::diff::DiffOptions;
-use glintdiff_core::git::{DiffTarget, FileChangeKind};
+use glintdiff_core::git::{DiffTarget, FileChangeKind, FileChangeStat};
 use glintdiff_core::pull_request::PullRequestKey;
 use glintdiff_core::search::{SearchEvent, SearchQuery, SearchRequest};
 use glintdiff_core::shown_file::ShownFile;
@@ -17,7 +17,7 @@ use glintdiff_core::store::{DerivedStatus, DiffSide, ReviewStatus};
 use glintdiff_core::worker::{
     WorkerFrontend, WorkerHandle, WorkerRecvError, WorkerReq, WorkerResp, WorkerTask,
 };
-use glintdiff_core::{FocusedFileView, ReviewWorkspace};
+use glintdiff_core::{FocusedFileView, ReviewWorkspace, ReviewedFileEntry};
 
 /// A job that takes long enough to still be running when the test looks.
 const SLOW_JOB: u32 = u32::MAX;
@@ -486,6 +486,115 @@ fn since_the_last_review_a_row_with_pending_stats_gets_those_of_the_list() {
         .load_focused_file(&pending, &DiffOptions::default(), false)
         .unwrap();
     assert_eq!(view.stat.net_diff_hash, listed.net_diff_hash);
+}
+
+/// Every way a frontend loads the diff of a file that is on screen as `view`: again as it is,
+/// after the Source view, and with nothing held.
+fn load_in_every_way(
+    ws: &ReviewWorkspace,
+    row: &FileChangeStat,
+    view: &FocusedFileView,
+) -> Vec<(&'static str, FocusedFileView)> {
+    let opts = DiffOptions::default();
+    let wide = DiffOptions {
+        context_lines: 50,
+        ..DiffOptions::default()
+    };
+    let diff = ShownFile::of_diff(view).unwrap();
+    let (source, _) = ws.load_shown_source("lib.rs", false, Some(&diff)).unwrap();
+    let source = ShownFile::of_source(&source).unwrap();
+    let load = |opts: &DiffOptions, whole: bool, shown: Option<&ShownFile>| {
+        ws.load_shown_file(row, opts, whole, shown).unwrap().0
+    };
+    vec![
+        ("again", load(&opts, false, Some(&diff))),
+        ("with more context", load(&wide, false, Some(&diff))),
+        ("whole", load(&opts, true, Some(&diff))),
+        ("after the Source view", load(&opts, false, Some(&source))),
+        ("with nothing held", load(&opts, false, None)),
+    ]
+}
+
+/// The row of `lib.rs` as `ws` lists it now.
+fn listed_lib(ws: &ReviewWorkspace) -> Option<ReviewedFileEntry> {
+    let (entries, _) = ws.load_file_entries().unwrap();
+    entries.into_iter().find(|e| e.stat.path == "lib.rs")
+}
+
+fn mark_reviewed(ws: &ReviewWorkspace, view: &FocusedFileView) {
+    ws.mark_file_status(
+        &view.stat,
+        Some(&view.diff),
+        view.blobs.new_bytes.as_deref(),
+        ReviewStatus::Reviewed,
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_mark_is_of_the_content_shown_however_old_the_row_it_was_loaded_with() {
+    const BEFORE: &str = "pub fn before() {}\n";
+    const AFTER: &str = "pub fn after() {}\npub fn more() {}\n";
+    for target in [
+        DiffTarget::BranchAndWorkingTree,
+        DiffTarget::UncommittedOnly,
+        DiffTarget::SinceLastReview,
+    ] {
+        let mut way = 0;
+        loop {
+            let dir = repo();
+            let path = dir.path().join("lib.rs");
+            std::fs::write(&path, BEFORE).unwrap();
+            let ws = ReviewWorkspace::open(dir.path(), None, target.clone()).unwrap();
+            let old_row = listed_lib(&ws).unwrap().stat;
+
+            // The file changes after it was listed, and is opened with the row of the list.
+            std::fs::write(&path, AFTER).unwrap();
+            let first = ws
+                .load_focused_file(&old_row, &DiffOptions::default(), false)
+                .unwrap();
+            let mut ways = load_in_every_way(&ws, &old_row, &first);
+            let count = ways.len();
+            let (name, view) = ways.swap_remove(way);
+            assert_eq!(view.blobs.new_text, AFTER, "{name}, {target:?}");
+            let now = listed_lib(&ws).unwrap().stat;
+            assert_eq!(
+                (&view.stat.net_diff_hash, view.stat.additions),
+                (&now.net_diff_hash, now.additions),
+                "{name}, {target:?}"
+            );
+
+            // Marked, it is reviewed at once, however it is loaded again, and in the list.
+            mark_reviewed(&ws, &view);
+            for (again, view) in load_in_every_way(&ws, &old_row, &view) {
+                assert_eq!(
+                    view.file_status,
+                    DerivedStatus::Reviewed,
+                    "{name}, then {again}, {target:?}"
+                );
+            }
+            match listed_lib(&ws) {
+                Some(entry) => {
+                    assert_eq!(entry.status, DerivedStatus::Reviewed, "{name}, {target:?}");
+                }
+                None => assert_eq!(target, DiffTarget::SinceLastReview, "{name}"),
+            }
+
+            // What it was before was never read: it must not count as reviewed.
+            std::fs::write(&path, BEFORE).unwrap();
+            let entry = listed_lib(&ws).expect("changed since it was reviewed");
+            assert_eq!(entry.status, DerivedStatus::Stale, "{name}, {target:?}");
+            let view = ws
+                .load_focused_file(&entry.stat, &DiffOptions::default(), false)
+                .unwrap();
+            assert_eq!(view.file_status, DerivedStatus::Stale, "{name}, {target:?}");
+
+            way += 1;
+            if way == count {
+                break;
+            }
+        }
+    }
 }
 
 #[test]

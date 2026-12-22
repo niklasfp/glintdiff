@@ -1,10 +1,12 @@
 //! Frontend-neutral view model of the assistant conversation, shared by the TUI and GUI so both
 //! show the same transcript, quick actions, and citations.
 
+use std::path::Path;
+
 use crate::store::{CommentProposal, DiffSide};
 use crate::workspace_view::WorkspaceView;
 
-use super::code_mode::{AssistantMode, PermissionDecision, PermissionPrompt};
+use super::code_mode::{AssistantMode, PermissionDecision, PermissionKind, PermissionPrompt};
 use super::message::{AssistantError, ChatMessage, ContentPart, Role};
 use super::session::AssistantEvent;
 use super::tools::describe_tool_call;
@@ -251,6 +253,43 @@ impl AssistantChat {
                 decision: None,
             } => Some(prompt),
             _ => None,
+        })
+    }
+
+    /// Code Mode: whether the agent finished a call since the reviewer's last question that they
+    /// had allowed to change the file at `path`: an edit, deletion or move that named it. A
+    /// command names no file, and an edit that ran without a request (edits are allowed until
+    /// the reviewer leaves the worktree) is not in the transcript with its path, so neither
+    /// counts: this says yes only to what is known.
+    pub fn wrote_file(&self, path: &str) -> bool {
+        let start = self
+            .entries
+            .iter()
+            .rposition(|entry| matches!(entry, ChatEntry::User { .. }))
+            .unwrap_or(0);
+        let turn = &self.entries[start..];
+        let finished = |call: &str| {
+            turn.iter().any(|entry| {
+                matches!(entry, ChatEntry::Tool { id, status: ToolStatus::Done, .. } if id == call)
+            })
+        };
+        turn.iter().any(|entry| match entry {
+            ChatEntry::Permission {
+                prompt,
+                decision: Some(decision),
+            } => {
+                decision.allows()
+                    && matches!(
+                        prompt.kind,
+                        PermissionKind::Edit | PermissionKind::Delete | PermissionKind::Move
+                    )
+                    && prompt
+                        .targets
+                        .iter()
+                        .any(|target| Path::new(target) == Path::new(path))
+                    && finished(&prompt.tool_call_id)
+            }
+            _ => false,
         })
     }
 
@@ -738,6 +777,62 @@ mod tests {
             ]
         );
         assert_eq!(chat.last_answer(), Some("See a.rs:3."));
+    }
+
+    #[test]
+    fn a_file_counts_as_written_only_by_an_allowed_edit_that_finished_in_this_turn() {
+        use PermissionDecision as D;
+        use PermissionKind as K;
+        // One request for `src/a.rs`, its answer, and how its call ended (`None`: still running).
+        let after = |kind: K, decision: D, ended: Option<bool>| {
+            let mut chat = AssistantChat::default();
+            chat.begin_turn("Fix it");
+            chat.apply(&started("c1", "edit"));
+            chat.apply(&AssistantEvent::PermissionRequested(PermissionPrompt {
+                id: 1,
+                tool_call_id: "c1".into(),
+                kind,
+                title: "edit".into(),
+                targets: vec!["src/a.rs".into()],
+                session_eligible: true,
+            }));
+            assert!(!chat.wrote_file("src/a.rs"));
+            chat.resolve_permission(1, decision);
+            if let Some(is_error) = ended {
+                chat.apply(&AssistantEvent::ToolCallFinished {
+                    id: "c1".into(),
+                    is_error,
+                });
+            }
+            chat
+        };
+        for (kind, decision, ended, wrote) in [
+            (K::Edit, D::AllowOnce, Some(false), true),
+            (K::Edit, D::AllowEditsInRepo, Some(false), true),
+            (K::Delete, D::AllowOnce, Some(false), true),
+            (K::Move, D::AllowOnce, Some(false), true),
+            (K::Edit, D::AllowOnce, None, false),
+            (K::Edit, D::AllowOnce, Some(true), false),
+            (K::Edit, D::Reject, Some(false), false),
+            (K::Edit, D::Cancelled, Some(false), false),
+            (K::Read, D::AllowOnce, Some(false), false),
+            (K::Execute, D::AllowOnce, Some(false), false),
+        ] {
+            let chat = after(kind, decision, ended);
+            assert_eq!(
+                chat.wrote_file("src/a.rs"),
+                wrote,
+                "{kind:?} {decision:?} {ended:?}"
+            );
+            assert!(!chat.wrote_file("a.rs"));
+        }
+
+        // An edit of an earlier turn says nothing about a change during this one.
+        let mut chat = after(K::Edit, D::AllowOnce, Some(false));
+        chat.finish(None);
+        assert!(chat.wrote_file("src/a.rs"));
+        chat.begin_turn("And now?");
+        assert!(!chat.wrote_file("src/a.rs"));
     }
 
     #[test]
