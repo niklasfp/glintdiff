@@ -11762,6 +11762,8 @@ fn gg_goes_to_the_top_and_another_file_starts_at_its_top() {
     assert_eq!(offset(&rt), 900.0);
 
     // Another file starts at its top, whatever the file before it was scrolled to.
+    // The frame while it loads takes no answer, however soon the worker has one.
+    rt.poll = None;
     rt.update(|s, _| s.select_file(LONG));
     rt.frame(1.0 / 60.0);
     assert_eq!(
@@ -11769,6 +11771,7 @@ fn gg_goes_to_the_top_and_another_file_starts_at_its_top() {
         900.0,
         "the pane keeps its place while the file loads"
     );
+    rt.poll = Some(crate::poll_state);
     rt.update(|s, _| s.settle());
     settle_frames(&mut rt);
     assert_eq!(focused_path(&rt.state), Some(LONG));
