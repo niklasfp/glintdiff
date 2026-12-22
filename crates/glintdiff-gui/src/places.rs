@@ -127,9 +127,10 @@ impl AppState {
     /// loaded when it is not in the pane, and the rest follows when it has arrived.
     ///
     /// Returns whether the review has the file: a changed file that is no change any more has
-    /// no diff to return to.
+    /// no diff to return to, unless its text from before is still being read.
     pub(crate) fn open_place(&mut self, place: MainPlace) -> bool {
-        let changed = self.entries.iter().any(|e| e.stat.path == place.path);
+        let changed = self.entries.iter().any(|e| e.stat.path == place.path)
+            || self.still_read_change(&place.path).is_some();
         if place.view == MainViewMode::Diff && (!changed || self.view() != WorkspaceView::Review) {
             return false;
         }

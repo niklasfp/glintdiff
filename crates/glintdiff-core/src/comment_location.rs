@@ -196,14 +196,24 @@ pub fn anchor_state(c: &ReviewComment, in_changes: impl Fn(&str) -> bool) -> Anc
 /// review with no changes) has no hunk to anchor to and no place in a pull request review, so
 /// it gets no new comment. A comment on the branch needs no file and is always allowed.
 /// Editing, replying to and resolving a comment that exists already are not new comments.
+///
+/// `shows_diff_of` says whether the pane shows the diff of a path. A file that is no change
+/// can only be there as it was read before it was put back, and is refused too: the comment
+/// would be on a change that is gone. The sentence then says so.
 pub fn new_comment_refusal(
     path: Option<&str>,
     in_changes: impl Fn(&str) -> bool,
+    shows_diff_of: impl Fn(&str) -> bool,
 ) -> Option<String> {
-    match path {
-        Some(path) if !in_changes(path) => Some(unchanged_file_message(path)),
-        _ => None,
-    }
+    let path = path.filter(|path| !in_changes(path))?;
+    Some(if shows_diff_of(path) {
+        format!(
+            "{path} is not changed any more: you are reading the text from before. Comments can \
+             only be added to changed files. Press r to reload."
+        )
+    } else {
+        unchanged_file_message(path)
+    })
 }
 
 /// The line of the loaded `diff` of a comment's file that a jump to the comment puts the
@@ -468,17 +478,30 @@ mod tests {
     #[test]
     fn a_new_comment_is_refused_on_a_file_outside_the_changes() {
         let changed = |p: &str| p == "src/lib.rs";
-        assert_eq!(new_comment_refusal(Some("src/lib.rs"), changed), None);
+        let refusal = |path, shown: Option<&str>| {
+            new_comment_refusal(path, changed, |p: &str| shown == Some(p))
+        };
+        assert_eq!(refusal(Some("src/lib.rs"), None), None);
+        assert_eq!(refusal(Some("src/lib.rs"), Some("src/lib.rs")), None);
         assert_eq!(
-            new_comment_refusal(Some("README.md"), changed).as_deref(),
+            refusal(Some("README.md"), Some("src/lib.rs")).as_deref(),
             Some(
                 "README.md is not changed in this review. Comments can only be added to \
                  changed files."
             )
         );
+        // The file was a change, and its diff from then is still being read.
+        assert_eq!(
+            refusal(Some("README.md"), Some("README.md")).as_deref(),
+            Some(
+                "README.md is not changed any more: you are reading the text from before. \
+                 Comments can only be added to changed files. Press r to reload."
+            )
+        );
         // A review with no changes refuses every file, never the branch.
-        assert!(new_comment_refusal(Some("src/lib.rs"), |_| false).is_some());
-        assert_eq!(new_comment_refusal(None, |_| false), None);
+        let none = |_: &str| false;
+        assert!(new_comment_refusal(Some("src/lib.rs"), none, none).is_some());
+        assert_eq!(new_comment_refusal(None, none, none), None);
     }
 
     #[test]

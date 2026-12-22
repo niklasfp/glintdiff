@@ -23,6 +23,7 @@ use glintdiff_core::review_queue::view_settings::{self as view_settings, ViewFor
 use glintdiff_core::settings_changes::{
     ChangeTracker, Scope, Section, SettingId, SettingState, SettingsChanges,
 };
+use glintdiff_core::trusted_worktrees::{self, TrustedList};
 
 use crate::state::AppModel;
 use crate::theme::TuiTheme;
@@ -31,6 +32,7 @@ use crate::view::{border_track, render_scrollbar};
 mod fonts;
 mod labels;
 mod patterns;
+mod trusted;
 mod views;
 
 pub use labels::LabelCursor;
@@ -230,6 +232,9 @@ pub struct SettingsOverlayState {
     /// The Review Queue view being added or edited, and what the last action did. The views
     /// themselves are `draft.review_queue.views`.
     pub views: ViewForm,
+    /// The worktrees trusted for Code Mode, as last read. Not part of `draft`: "Stop
+    /// trusting" is written at once.
+    pub trusted: TrustedList,
     pub validation_errors: Vec<ValidationIssue>,
     /// Whether saving would write anything, as counted by `tracker`.
     pub dirty: bool,
@@ -274,6 +279,7 @@ impl SettingsOverlayState {
             confirm_remove: None,
             labels: LabelForm::default(),
             views: ViewForm::default(),
+            trusted: model.trusted.list().clone(),
             validation_errors: Vec::new(),
             dirty: false,
         };
@@ -297,6 +303,7 @@ impl SettingsOverlayState {
             SettingsSection::Patterns => patterns::row_count(&self.patterns),
             SettingsSection::Assistant => {
                 assistant_setup::visible_fields(&self.draft.assistant).len()
+                    + self.trusted.rows().len()
             }
         }
     }
@@ -1039,6 +1046,9 @@ pub fn render_settings_overlay(
                         // A section outside the draft has nothing to reset or revert.
                         match settings.section {
                             SettingsSection::Patterns => "[d: Remove pattern]",
+                            SettingsSection::Assistant if settings.selected_trusted().is_some() => {
+                                "[d: Stop trusting]  [D: Reset section]  [R: Reset all]"
+                            }
                             SettingsSection::Comments => {
                                 "[d: Remove label]  [u: Revert labels]  [D: Reset section]  [R: Reset all]"
                             }
@@ -1086,9 +1096,18 @@ pub fn render_settings_overlay(
 fn line_search_keywords(line: &Line<'_>, section: SettingsSection) -> &'static str {
     if !matches!(
         section,
-        SettingsSection::General | SettingsSection::Appearance
+        SettingsSection::General | SettingsSection::Appearance | SettingsSection::Assistant
     ) {
         return "";
+    }
+    // A trusted worktree is named by its path, so it is known by its action.
+    if section == SettingsSection::Assistant
+        && line
+            .spans
+            .get(2)
+            .is_some_and(|value| value.content.contains(trusted_worktrees::STOP_LABEL))
+    {
+        return trusted_worktrees::SEARCH_TERMS;
     }
     let Some(label_span) = line.spans.get(1) else {
         return "";
@@ -1100,6 +1119,9 @@ fn line_search_keywords(line: &Line<'_>, section: SettingsSection) -> &'static s
     match label {
         "Side panel open" => "window workspace",
         "Remember recent repositories" => "window workspace history",
+        label if label == AssistantField::AllowCodeMode.info().label => {
+            assistant_setup::CODE_MODE_SEARCH_TERMS
+        }
         "Update checks" | "Release channel" | "Check now" => "updates releases version",
         _ => {
             for (role, field) in glintdiff_core::font_settings::font_rows() {
@@ -1529,8 +1551,36 @@ fn build_section_lines<'a>(
                         info.hint.to_string(),
                     ),
                 };
-                lines.push(field_row(idx, info.label, value, &hint));
+                // What Code Mode may do is said below the row, where it also shows while the
+                // row says how it changed.
+                let below = field == AssistantField::AllowCodeMode;
+                lines.push(field_row(
+                    idx,
+                    info.label,
+                    value,
+                    if below { "" } else { &hint },
+                ));
+                if below {
+                    lines.push(Line::styled(
+                        format!("     {hint}"),
+                        Style::default().fg(t.muted),
+                    ));
+                }
+                if let Some(note) = assistant_setup::note(cfg, field) {
+                    lines.push(Line::styled(
+                        format!("     ! {note}"),
+                        Style::default().fg(t.warn),
+                    ));
+                }
             }
+            lines.push(Line::raw(""));
+            trusted::push_lines(
+                &mut lines,
+                &settings.trusted,
+                assistant_setup::visible_fields(cfg).len(),
+                t,
+                &field_row,
+            );
             lines.push(Line::raw(""));
             lines.push(Line::styled(
                 format!("   {}", assistant_setup::help(cfg)),

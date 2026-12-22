@@ -1,6 +1,7 @@
-//! Code Mode in Repo View's `AI` tab, as the terminal draws it: the `[Ask | Code]` toggle and
-//! the `Read-only` badge, the question before a worktree's first use, the permission card the
-//! agent's requests wait on, and the files-modified chip. The same parts and keys as the
+//! Code Mode in the `AI` tab, as the terminal draws it: the `[Ask | Code]` toggle and the
+//! `Read-only` badge, the question before a worktree's first use, the permission card the
+//! agent's requests wait on, the line that leads to it from anywhere else, and the
+//! files-modified chip. The same parts and keys as the
 //! desktop app's `code_mode_ui.rs`; what is allowed and why comes from
 //! `glintdiff_core::assistant::code_mode`.
 
@@ -14,10 +15,12 @@ use glintdiff_core::assistant::code_mode::{
     ALLOW_EDITS_LABEL, ALLOW_ONCE_LABEL, AssistantMode, CHECKING_WORKTREE, CODE_MODE_BADGE,
     CodeAgent, CodeModeFacts, CodeModeRefusal, CodeModeState, DiskAnswer, HELD_KEY_GAP,
     PermissionDecision, PermissionKind, PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL,
-    TOO_SOON_MESSAGE, WorktreePresence, code_mode_agent, code_mode_state, files_modified_chip,
+    TOO_SOON_MESSAGE, WorktreePresence, agent_in_sentence, code_mode_agent, code_mode_state,
+    files_modified_chip, waiting_sentence,
 };
 use glintdiff_core::code_mode_trust::{TRUST_CANCEL_LABEL, TRUST_CONFIRM_LABEL, trust_question};
 use glintdiff_core::git::DiffTarget;
+use glintdiff_core::trusted_worktrees::TrustAnswer;
 
 use crate::mouse::Action;
 use std::path::Path;
@@ -40,10 +43,6 @@ pub fn toggle(model: &mut AppModel, effects: &mut Vec<Effect>) {
         model.status_message = Some(CodeModeRefusal::NotAllowed.sentence().to_string());
         return;
     }
-    if model.view() != WorkspaceView::Repo {
-        model.status_message = Some(CodeModeRefusal::ReviewView.sentence().to_string());
-        return;
-    }
     if model.assistant.busy {
         model.status_message = Some(
             "The assistant is still answering in Ask mode. Wait for it, or stop it with Esc, \
@@ -62,7 +61,6 @@ pub fn state(model: &AppModel) -> CodeModeState {
     code_mode_state(
         &CodeModeFacts {
             allow_code_mode: model.config.assistant.allow_code_mode,
-            view: model.view(),
             target: &model.target,
             browse: model.browse_ref(),
             workdir: Some(workdir),
@@ -88,12 +86,11 @@ pub fn check_now(model: &mut AppModel) -> Option<Msg> {
     }
 }
 
-/// Keeps what Code Mode needs from the disk read while Repo View shows and Code Mode is
-/// allowed, on a thread of its own; forgets it otherwise, so it is read again when Repo View
-/// opens. Called by the runtime before each frame.
+/// Keeps what Code Mode needs from the disk read while it is allowed and the review is of the
+/// checked-out worktree, on a thread of its own; forgets it otherwise, so it is read again.
+/// Called by the runtime before each frame.
 pub fn keep_disk(model: &mut AppModel) {
-    let shows = model.view() == WorkspaceView::Repo && model.config.assistant.allow_code_mode;
-    if !shows {
+    if !model.config.assistant.allow_code_mode || !model.target.is_checked_out() {
         model.code_wanted = false;
         model.code_disk.keep(None, None, || {});
         return;
@@ -131,14 +128,38 @@ pub fn disk_answered(model: &mut AppModel, answer: DiskAnswer) {
     }
 }
 
+/// The trusted worktrees were read, or one was taken off the list: Settings shows them. When
+/// one was, what is known of the open worktree's trust is read again, so Code Mode asks its
+/// question there the next time.
+pub fn trusted_answered(model: &mut AppModel, answer: TrustAnswer, effects: &mut Vec<Effect>) {
+    if let Some(row) = answer.stopped {
+        if row.open {
+            leave(model, effects);
+        }
+        model.code_wanted = false;
+        model.code_disk.keep(None, None, || {});
+    }
+    show_trusted(model);
+}
+
+/// Hands the open Settings dialog the list as it is now; without one, what the last change
+/// came to goes to the status line.
+pub fn show_trusted(model: &mut AppModel) {
+    let list = model.trusted.list().clone();
+    if let Overlay::Settings(st) = &mut model.overlay {
+        st.set_trusted(list);
+    } else if let Some(notice) = list.notice() {
+        model.status_message = Some(notice.text.clone());
+    }
+}
+
 /// What the runtime found about starting Code Mode here.
 pub fn checked(model: &mut AppModel, refusal: Option<CodeModeRefusal>) {
-    // The view may have changed while the check ran: only Repo View gets Code Mode.
-    if model.view() != WorkspaceView::Repo {
-        return;
-    }
     match refusal {
-        // Nor may it start on a ref that is browsed since.
+        // What is shown may have changed while the check ran.
+        None if !model.target.is_checked_out() => {
+            model.status_message = Some(CodeModeRefusal::Snapshot.sentence().to_string());
+        }
         None if model.is_read_only_browse() => {
             model.status_message = Some(CodeModeRefusal::BrowsingRevision.sentence().to_string());
         }
@@ -175,12 +196,12 @@ pub fn checked(model: &mut AppModel, refusal: Option<CodeModeRefusal>) {
 
 /// Why Code Mode cannot run with the assistant as it is set up, when the reviewer asked for it
 /// and that is still so: the backend is not an ACP agent, the agent is not one Code Mode is
-/// offered for, or its command has a switch Code Mode refuses. The `AI` tab says so in a note with the way to Settings → Assistant
-/// ([`note_rows`]), until the reviewer changes the agent or leaves Repo View.
+/// offered for, or its command has a switch Code Mode refuses. The `AI` tab says so in a note
+/// with the way to Settings → Assistant ([`note_rows`]), until the reviewer changes the agent.
 pub fn agent_note(model: &AppModel) -> Option<CodeModeRefusal> {
     if !model.code_mode_note
         || model.code_mode()
-        || model.view() != WorkspaceView::Repo
+        || !model.target.is_checked_out()
         || !model.config.assistant.allow_code_mode
     {
         return None;
@@ -247,8 +268,14 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
-/// Code Mode is left: back to Ask, and the runtime stops what Code Mode started.
+/// Code Mode is left: back to Ask, and the runtime stops what Code Mode started. A Code Mode
+/// that was asked for and waits for the disk to be read does not start any more either.
 pub fn leave(model: &mut AppModel, effects: &mut Vec<Effect>) {
+    if std::mem::take(&mut model.code_wanted)
+        && model.status_message.as_deref() == Some(CHECKING_WORKTREE)
+    {
+        model.status_message = None;
+    }
     if !model.code_mode() {
         return;
     }
@@ -266,7 +293,7 @@ pub fn answer(model: &mut AppModel, decision: PermissionDecision, effects: &mut 
     };
     if decision == PermissionDecision::AllowEditsInRepo && !prompt.session_eligible {
         model.status_message = Some(
-            "Allowing edits for the session covers only edits of files inside this worktree. \
+            "Allowing edits until you leave this worktree covers only edits of files inside it. \
              Allow this one once, or reject it."
                 .to_string(),
         );
@@ -348,41 +375,108 @@ pub fn review_changes(model: &mut AppModel, effects: &mut Vec<Effect>) {
         _ => DiffTarget::UncommittedOnly,
     };
     model.switch_workspace_view(WorkspaceView::Review, effects);
-    if model.target == target {
-        model.reload_seq += 1;
-        effects.push(Effect::RequestReload);
-    } else {
-        model.request_review_switch(
-            target,
-            None,
-            Some("Showing what the Code Mode agent changed.".to_string()),
-            None,
-            effects,
-        );
+    if !model.target.same_review(&target) {
+        model.request_review_switch(target, None, None, None, effects);
+        return;
+    }
+    // Other changes of the same review: the agent goes on.
+    model.target = target;
+    model.reload_seq += 1;
+    model.reading.ask_to_reread();
+    model.status_message = Some("Showing what the Code Mode agent changed.".to_string());
+    effects.push(Effect::RequestReload);
+}
+
+/// The agent of the turn that runs or ran last, as a sentence names it.
+pub fn agent_name(model: &AppModel) -> &'static str {
+    agent_in_sentence(model.code_agent)
+}
+
+/// The agent at work, for a change found on disk now.
+pub fn agent_at_work(model: &AppModel) -> Option<&'static str> {
+    model.code_assistant.busy.then(|| agent_name(model))
+}
+
+/// Asks the worker whether the file on screen has changed under the reader, once something the
+/// agent did may have changed it.
+pub fn look_at_shown_file(
+    model: &mut AppModel,
+    agent: Option<&'static str>,
+    effects: &mut Vec<Effect>,
+) {
+    // A file on its way is looked at once it is there; it may have been read before the change.
+    // The look asked for first says whether the agent was at work.
+    if model.loading_file {
+        model.look_after_load.get_or_insert(agent);
+        return;
+    }
+    if model.shown_version().is_some() && model.repo_target().includes_working_tree() {
+        effects.push(Effect::CompareShown { agent });
     }
 }
 
-/// What the status line says when a request starts to wait: the keys of the answers it may
-/// get, "Allow edits in repo (session)" only where the call may be allowed for the session.
-pub fn waiting_status(model: &AppModel, prompt: &PermissionPrompt) -> String {
+/// The key that leads to the request that waits: `gy`.
+pub const SHOW_REQUEST_KEYS: &str = "gy";
+
+/// What the footer says while a request waits and its card is not on screen, whatever else it
+/// says: who asks for what, and the way there. `None` while the card shows, which says it
+/// itself. Asked after the workspace of the frame was drawn.
+pub fn waiting_line(model: &AppModel) -> Option<String> {
+    let prompt = model
+        .code_assistant
+        .waiting_permission()
+        .filter(|_| model.code_mode())?;
+    let covered = !matches!(
+        model.overlay,
+        Overlay::None | Overlay::AssistantPrompt { .. }
+    );
+    if model.permission_card_drawn.get().is_some() && !covered {
+        return None;
+    }
+    let sentence = waiting_sentence(agent_name(model), prompt);
+    Some(if covered {
+        format!(" ⚠ {sentence} ")
+    } else {
+        format!(" ⚠ {sentence} · {SHOW_REQUEST_KEYS}: answer ")
+    })
+}
+
+/// `gy` or a press on the footer's line: the side panel's `AI` tab with the keyboard, where
+/// the card is.
+pub fn show_request(model: &mut AppModel) {
+    if !model.code_mode() || model.code_assistant.waiting_permission().is_none() {
+        model.status_message = Some("No request of the agent waits for an answer.".to_string());
+        return;
+    }
+    model.inspector_open = true;
+    model.inspector_tab = InspectorTab::Assistant;
+    model.focus = FocusPane::Inspector;
+    model.assistant_scroll = 0;
+}
+
+/// What the status line says when a request starts to wait and its card is on screen: the keys
+/// of the answers it may get, "Allow edits until you leave this worktree" only where the call
+/// may be allowed so. `None` while the tab is not shown: [`waiting_line`] says it then, for as
+/// long as the request waits.
+pub fn waiting_status(model: &AppModel, prompt: &PermissionPrompt) -> Option<String> {
     let what = prompt.kind.label();
-    let answerable = model.focus == FocusPane::Inspector
-        && model.inspector_open
-        && model.inspector_tab == InspectorTab::Assistant;
-    if !answerable {
-        return format!(
-            "The agent asks: {what}. Answer it in the side panel's AI tab (i, then Tab)."
-        );
+    if !model.inspector_open || model.inspector_tab != InspectorTab::Assistant {
+        return None;
+    }
+    if model.focus != FocusPane::Inspector {
+        return Some(format!(
+            "The agent asks: {what}. {SHOW_REQUEST_KEYS}: go to its card in the AI tab."
+        ));
     }
     let session = if prompt.session_eligible {
         format!(" · {ALLOW_EDITS_KEY}: {ALLOW_EDITS_LABEL}")
     } else {
         String::new()
     };
-    format!(
+    Some(format!(
         "The agent asks: {what}. {ALLOW_ONCE_KEY}: {ALLOW_ONCE_LABEL}{session} · {REJECT_KEY}: \
          {REJECT_LABEL}"
-    )
+    ))
 }
 
 /// Whether a permission key reaches the card: Code Mode, a request waiting, and the side
@@ -412,14 +506,15 @@ pub fn permission_key(ch: char) -> Option<PermissionDecision> {
     }
 }
 
-/// The first row of the `AI` tab: the `[Ask | Code]` toggle in Repo View, the `Read-only`
-/// badge in Review View, while Code Mode is allowed. `None` while it is not.
+/// The first row of the `AI` tab while Code Mode is allowed: the `[Ask | Code]` toggle, or the
+/// `Read-only` badge in either view of a review read from the repository's history. `None`
+/// while Code Mode is not allowed.
 pub fn mode_row(model: &AppModel) -> Option<(Line<'static>, Vec<Segment>)> {
     if !model.config.assistant.allow_code_mode {
         return None;
     }
     let t = &model.tui_theme;
-    if model.view() != WorkspaceView::Repo {
+    if !model.code_mode_offered() {
         let badge = format!(" {READ_ONLY_BADGE} ");
         return Some((
             Line::from(vec![

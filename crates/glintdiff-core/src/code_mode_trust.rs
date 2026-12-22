@@ -13,9 +13,12 @@
 //! - Reading is tolerant: a file that is missing, too large, damaged or of another version
 //!   trusts nothing.
 //! - A change reads the file again, changes that entry, and writes a temporary file next to it
-//!   that is renamed over it, readable by its owner only.
+//!   that is renamed over it, readable by its owner only. A lock file next to it is held from
+//!   the reading to the writing, so two running GlintDiffs keep each other's changes.
 
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -63,6 +66,91 @@ pub struct CodeModeTrust {
 /// directory cannot be resolved (it is gone), which is never trusted.
 pub fn trust_key(workdir: &Path) -> Option<PathBuf> {
     workdir.canonicalize().ok()
+}
+
+/// The path the worktree whose working tree is `workdir` is listed as, also when its folder is
+/// gone: what is still there of the path is resolved, also a link that leads to nothing any
+/// more, and the rest is taken as it is written.
+pub(crate) fn listed_key(workdir: &Path) -> PathBuf {
+    resolve_what_is_left(workdir, MAX_DEAD_LINKS)
+}
+
+/// The most links to a folder that is gone that are followed for one path, as many as Linux
+/// follows for one: links can lead in a circle.
+const MAX_DEAD_LINKS: usize = 40;
+
+fn resolve_what_is_left(path: &Path, links: usize) -> PathBuf {
+    if let Some(key) = trust_key(path) {
+        return key;
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return path.to_path_buf();
+    };
+    if parent.as_os_str().is_empty() {
+        return path.to_path_buf();
+    }
+    let parent = resolve_what_is_left(parent, links);
+    let resolved = parent.join(name);
+    match std::fs::read_link(&resolved) {
+        // A link's target is written from the folder the link is in.
+        Ok(target) if links > 0 => resolve_what_is_left(&parent.join(target), links - 1),
+        _ => resolved,
+    }
+}
+
+/// How long a change waits for another one that is being written, before it gives up. A change
+/// takes milliseconds; it waits on a thread of its own, never on a UI thread.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// The file next to the list that is locked while the list is changed. The list itself is
+/// replaced by each write, so a lock on it would not hold.
+fn lock_file(file: &Path) -> PathBuf {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    file.with_file_name(format!(".{name}.lock"))
+}
+
+/// Held from reading the list to writing it, so a trust and a "Stop trusting" never write over
+/// each other, on two threads of this process or in two running GlintDiffs. The system lets go
+/// of it with the process that holds it.
+#[derive(Debug)]
+struct Writing {
+    _file: File,
+}
+
+fn lock_writes(file: &Path) -> Result<Writing> {
+    lock_writes_within(file, LOCK_WAIT)
+}
+
+fn lock_writes_within(file: &Path, wait: Duration) -> Result<Writing> {
+    let lock = lock_file(file);
+    if let Some(parent) = lock.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let opened = options.open(&lock)?;
+    let until = Instant::now() + wait;
+    loop {
+        match opened.try_lock() {
+            Ok(()) => return Ok(Writing { _file: opened }),
+            Err(TryLockError::WouldBlock) if Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(CoreError::InvalidOperation(
+                    "Another GlintDiff is changing the list of trusted worktrees. Try again."
+                        .to_string(),
+                ));
+            }
+            // A file system without locks: the change is made as it would be without one.
+            Err(TryLockError::Error(_)) => return Ok(Writing { _file: opened }),
+        }
+    }
 }
 
 impl CodeModeTrust {
@@ -129,6 +217,7 @@ impl CodeModeTrust {
                 key.display()
             )));
         }
+        let _writing = lock_writes(file)?;
         let mut list = Self::load(file);
         list.worktrees.retain(|w| w.path != key);
         list.worktrees.insert(
@@ -145,10 +234,16 @@ impl CodeModeTrust {
 
     /// Takes the worktree whose working tree is `workdir` out of the list kept in `file`.
     pub fn revoke(file: &Path, workdir: &Path) -> Result<Self> {
+        Self::revoke_listed(file, &listed_key(workdir))
+    }
+
+    /// Takes the entry listed as `path` out of the list kept in `file`, by the path the file
+    /// has: the folder may be gone, or lead somewhere else by now.
+    pub fn revoke_listed(file: &Path, path: &Path) -> Result<Self> {
+        let _writing = lock_writes(file)?;
         let mut list = Self::load(file);
-        let key = trust_key(workdir).unwrap_or_else(|| workdir.to_path_buf());
         let before = list.worktrees.len();
-        list.worktrees.retain(|w| w.path != key);
+        list.worktrees.retain(|w| w.path != path);
         if list.worktrees.len() != before {
             list.write(file)?;
         }
@@ -339,6 +434,56 @@ mod tests {
         let gone = scratch.path().join("gone");
         assert!(!CodeModeTrust::is_trusted_in(Some(&file), &gone));
         assert!(CodeModeTrust::trust(&file, &gone, now).is_err());
+    }
+
+    #[test]
+    fn a_change_waits_for_another_glintdiff_that_is_writing_the_list() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("code_mode_trust.json");
+        let dir = |name: &str| {
+            let dir = scratch.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            dir
+        };
+        let (first, second) = (dir("first"), dir("second"));
+        CodeModeTrust::trust(&file, &first, Utc::now()).unwrap();
+
+        // Another process between reading the list and writing it: it holds the lock through
+        // an opening of its own, as this one does.
+        let other = std::fs::OpenOptions::new()
+            .write(true)
+            .open(lock_file(&file))
+            .unwrap();
+        other.lock().unwrap();
+        let read_by_other = CodeModeTrust::load(&file);
+        let (send, done) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn({
+            let (file, second) = (file.clone(), second.clone());
+            move || {
+                let written = CodeModeTrust::trust(&file, &second, Utc::now());
+                send.send(()).unwrap();
+                written.unwrap();
+            }
+        });
+        let early = done.recv_timeout(std::time::Duration::from_millis(200));
+        assert!(early.is_err(), "it wrote while the other one held the lock");
+        read_by_other.write(&file).unwrap();
+        other.unlock().unwrap();
+        thread.join().unwrap();
+        for worktree in [&first, &second] {
+            assert!(CodeModeTrust::is_trusted_in(Some(&file), worktree));
+        }
+
+        // One that never lets go is not waited for without end, and nothing is written.
+        other.lock().unwrap();
+        let error = lock_writes_within(&file, std::time::Duration::from_millis(50)).unwrap_err();
+        assert!(error.to_string().contains("Another GlintDiff"), "{error}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(lock_file(&file)).unwrap().permissions();
+            assert_eq!(mode.mode() & 0o777, 0o600);
+        }
     }
 
     #[test]

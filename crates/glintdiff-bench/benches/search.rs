@@ -127,7 +127,7 @@ fn in_file_find(c: &mut Criterion) {
         .filter_map(|path| ws.load_source_file(path, false).ok())
         .filter(|source| !source.blob.is_binary && !source.blob.truncated)
         .max_by_key(|source| source.blob.text.len())
-        .map(|source| source.blob.text)
+        .map(|source| source.blob.text.clone())
         .expect("a readable file");
     let matcher = SearchQuery::new("HashMap").matcher().expect("matcher");
 

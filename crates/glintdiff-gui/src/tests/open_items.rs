@@ -154,7 +154,7 @@ fn a_pull_request_and_the_checked_out_branch_are_two_items_of_one_repository() {
     // The branch has its own part of the work on screen, which is still one item.
     press(&mut rt, Key::Text("1".into()), command());
     settle(&mut rt);
-    rt.update(|s, _| s.show_part(DiffTarget::UncommittedOnly));
+    rt.update(|s, _| s.request_target_switch(DiffTarget::UncommittedOnly));
     settle(&mut rt);
     assert_eq!(rt.state.open_items.items().len(), 2);
     text_key(&mut rt, "1");
@@ -275,7 +275,7 @@ fn unsent_text_is_asked_about_before_another_item_shows() {
     settle(&mut rt);
     rt.update(|s, _| s.assistant_input = rune::TextEdit::new("not yet sent"));
     settle(&mut rt);
-    rt.update(|s, _| s.show_part(DiffTarget::CommittedOnly));
+    rt.update(|s, _| s.request_target_switch(DiffTarget::CommittedOnly));
     settle(&mut rt);
     assert!(rt.state.switch_awaits_answer());
     assert_eq!(rt.state.config.target, key.target());

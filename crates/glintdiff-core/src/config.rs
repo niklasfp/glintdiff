@@ -1334,10 +1334,9 @@ pub struct AssistantConfig {
     /// Keeps the conversation in `.git/glintdiff.db` so it survives reloads and is shared
     /// between the TUI and GUI.
     pub persist_history: bool,
-    /// Offers the assistant's Code Mode in Repo View: an opencode agent that works in the
+    /// Offers the assistant's Code Mode: an agent that works in the
     /// checked-out working tree and asks before every edit, command and web fetch. Off by
-    /// default; each worktree is trusted on its own before its first use. Kept in the file only:
-    /// no Settings row turns it on.
+    /// default; each worktree is trusted on its own before its first use.
     pub allow_code_mode: bool,
     /// Tool-call rounds allowed for one question before the assistant must answer.
     pub max_tool_rounds: u32,

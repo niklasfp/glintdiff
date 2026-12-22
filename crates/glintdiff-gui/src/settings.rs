@@ -25,12 +25,13 @@ use rune::{Color, Cursor, El, Icon, KeyEvent, ScrollSpec, TextEdit, Tx, col, el,
 use rune_kit::{Kit, SegmentedControl, Slider, Switch, TextInput};
 
 use crate::AppState;
-use crate::assistant_ui::{ASSISTANT_SEARCH_TERMS, append_assistant_groups, assistant_text_fields};
+use crate::assistant_ui::{append_assistant_groups, assistant_haystack, assistant_text_fields};
 use crate::theme::{GuiTheme, from_rgb};
 
 pub mod fonts;
 pub mod labels;
 pub mod patterns;
+pub mod trusted;
 pub mod views;
 
 /// Focus key for the Settings sidebar search input (`⌘F` / `/`).
@@ -738,9 +739,14 @@ fn section_match_count(
                 assistant_setup::visible_fields(&s.settings.draft.assistant)
                     .into_iter()
                     .filter(|field| {
-                        marks.shows(SettingId::Assistant(*field), query, ASSISTANT_SEARCH_TERMS)
+                        marks.shows(
+                            SettingId::Assistant(*field),
+                            query,
+                            &assistant_haystack(*field),
+                        )
                     })
                     .count()
+                    + trusted::match_count(s, marks, query)
             }
         }
 }
@@ -963,6 +969,10 @@ fn render_sidebar(s: &AppState, theme: &GuiTheme, kit: &Kit, query: &str, marks:
                 // Another process may have changed the patterns since they were read.
                 if sec == SettingsSection::Patterns {
                     st.reload_patterns();
+                }
+                // Or the trusted worktrees.
+                if sec == SettingsSection::Assistant {
+                    st.refresh_trusted();
                 }
             })
             .child(section_mark(

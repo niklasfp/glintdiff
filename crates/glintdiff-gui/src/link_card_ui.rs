@@ -83,7 +83,7 @@ impl AppState {
     }
 
     /// What a link's details are fetched with: the review's, or with no review open (the
-    /// Review Queue page over Home) the settings alone, and then only in a state that asks
+    /// details on Home) the settings alone, and then only in a state that asks
     /// hosts (a window, or a test with its own providers), never in a headless render.
     pub(crate) fn link_fetch_setup(&self) -> Option<FetchSetup> {
         match &self.workspace {

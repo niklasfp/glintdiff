@@ -220,7 +220,7 @@ fn settings_views_restore_the_builtins_and_reset_and_revert_the_list() {
     assert!(rt.state.settings.draft.review_queue.views.is_empty());
 }
 
-/// The Review Queue page over Home, with the sample rows: Save as view and Edit views
+/// Home on the Review Queue, with the sample rows: Save as view and Edit views
 /// are the page's.
 fn page_with_rows(cfg_path: &Path) -> Runtime<AppState> {
     let mut state = AppState::from_config(create_fixture().config, false);
@@ -313,7 +313,7 @@ fn save_as_view_keeps_the_view_with_the_filter_and_its_rows_are_the_ones_on_scre
     );
 }
 
-/// The Review Queue page over Home with the scene's queue, in a window that takes keys,
+/// Home on the Review Queue with the scene's queue, in a window that takes keys,
 /// with `providers` counting every time a host would be asked.
 fn page_window_counting(cfg_path: &Path) -> (Runtime<AppState>, Arc<AtomicUsize>) {
     let mut state = AppState::from_config(create_fixture().config, false);
