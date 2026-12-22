@@ -61,17 +61,17 @@ const INLINE_IMAGE_POINTS: f32 = 2048.0;
 /// Size in points of one square of the checkerboard behind a transparent image.
 const CHECKER_SQUARE: f32 = 8.0;
 
-pub(crate) static ZOOM_IN: Icon = Icon {
+static ZOOM_IN: Icon = Icon {
     name: "glintdiff-zoom-in",
     view: 20.0,
     body: r#"<path d="M10 5V15M5 10H15" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>"#,
 };
-pub(crate) static ZOOM_OUT: Icon = Icon {
+static ZOOM_OUT: Icon = Icon {
     name: "glintdiff-zoom-out",
     view: 20.0,
     body: r#"<path d="M5 10H15" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>"#,
 };
-pub(crate) static ZOOM_FIT: Icon = Icon {
+static ZOOM_FIT: Icon = Icon {
     name: "glintdiff-zoom-fit",
     view: 20.0,
     body: r#"<path d="M5 8V5H8M12 5H15V8M15 12V15H12M8 15H5V12" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
@@ -190,8 +190,6 @@ pub struct PreviewUi {
     pub new: Option<Picture>,
     pub old_zoom: StageZoom,
     pub new_zoom: StageZoom,
-    /// Laid-out size in points of the old and the new image stage.
-    pub stage_sizes: [[f32; 2]; 2],
     /// How the two pictures of a changed image are compared.
     pub compare: CompareUi,
     /// The Markdown preview of the focused file, once it was loaded: the file is parsed
@@ -239,7 +237,6 @@ impl PreviewUi {
             new: None,
             old_zoom: StageZoom::default(),
             new_zoom: StageZoom::default(),
-            stage_sizes: [[0.0; 2]; 2],
             compare: CompareUi::default(),
             markdown: None,
             mermaid: None,
@@ -471,8 +468,8 @@ impl PreviewUi {
     fn clear_file(&mut self, keep_diagram_view: bool) {
         self.old = None;
         self.new = None;
-        self.old_zoom = StageZoom::default();
-        self.new_zoom = StageZoom::default();
+        start_fitted(&mut self.old_zoom);
+        start_fitted(&mut self.new_zoom);
         self.markdown = None;
         self.mermaid = None;
         self.html = None;
@@ -517,13 +514,63 @@ impl PreviewUi {
     }
 }
 
-/// The scale that fits a picture of `natural` points into a stage of `size` points, as the
-/// stage computes it: with room to spare, and never enlarging a picture made of pixels.
-fn fit_scale([w, h]: [f32; 2], size: [f32; 2], scalable: bool) -> f32 {
-    let limit = if scalable { f32::INFINITY } else { 1.0 };
-    limit
-        .min((size[0] - 48.0).max(1.0) / w.max(1.0))
-        .min((size[1] - 48.0).max(1.0) / h.max(1.0))
+/// Back to the fit for another file. The zoom keeps the size it measured its stage at: the
+/// stage can stay where it is while the file in it changes, and is then not measured again.
+pub(crate) fn start_fitted(zoom: &mut StageZoom) {
+    // What the zoom asks of a handler's commit is to land at once, and there is none here.
+    zoom.fit(&mut Tx::default());
+}
+
+/// Shows one image pixel per point, from the middle of the picture.
+fn show_actual_size(zoom: &mut StageZoom, picture: Option<([f32; 2], bool)>, tx: &mut Tx) {
+    zoom.fit(tx);
+    let Some((natural, scalable)) = picture else {
+        return;
+    };
+    // The picture can be newer than the last view, which is what the zoom knows the fit of.
+    if let Some(size) = zoom.measured_size() {
+        zoom.measure(size, natural, scalable);
+    }
+    zoom.actual_size(tx);
+}
+
+/// The zoomable stage of one picture of `natural` points (or of two on one canvas), filling the
+/// room it gets. The stage measures that room itself, which only layout knows.
+pub(crate) fn picture_stage(
+    lens: impl for<'a> Fn(&'a mut AppState) -> &'a mut StageZoom + 'static,
+    zoom: &StageZoom,
+    natural: [f32; 2],
+    scalable: bool,
+    picture: El,
+    kit: &Kit,
+) -> El {
+    // The first frame, before the stage has been measured: the picture is drawn over it at its
+    // own size (or the room there is), so no frame lacks it.
+    let (staged, unmeasured) = match zoom.measured_size() {
+        Some(_) => (picture, None),
+        None => (el(), Some(picture)),
+    };
+    let stage = Stage::new(lens, natural, staged)
+        .grows(scalable)
+        .icons(&ZOOM_IN, &ZOOM_OUT, &ZOOM_FIT)
+        .build_auto(zoom, kit);
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(stage)
+        .children(unmeasured.map(|picture| {
+            col()
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .padding(24.0)
+                .center()
+                .child(
+                    picture
+                        .w_full()
+                        .max_w(natural[0])
+                        .aspect_ratio(natural[0] / natural[1].max(1.0)),
+                )
+        }))
 }
 
 /// How far down a viewport is scrolled, from 0 (top) to 1 (bottom).
@@ -687,50 +734,34 @@ impl AppState {
     /// Steps the zoom of the image stages: the one both pictures share while they are
     /// compared on one stage, else the stage of each side.
     pub fn zoom_preview(&mut self, step: ZoomStep, tx: &mut Tx) {
-        let step_zoom = |zoom: &mut StageZoom, fit: Option<f32>, tx: &mut Tx| match step {
-            ZoomStep::In => zoom.zoom_by(1.25, tx),
-            ZoomStep::Out => zoom.zoom_by(1.0 / 1.25, tx),
-            ZoomStep::Fit => zoom.reset(tx),
-            ZoomStep::ActualSize => {
-                // From the fit, the factor that shows one image pixel per point.
-                zoom.reset(tx);
-                if let Some(fit) = fit.filter(|f| *f > 0.0) {
-                    zoom.zoom_by(1.0 / fit, tx);
-                }
-            }
-        };
-        if self.comparison_is_stacked() {
-            let fit = self.shared_stage_fit();
-            step_zoom(&mut self.preview.compare.zoom, fit, tx);
-            return;
-        }
-        let fits = [self.stage_fit(DiffSide::Old), self.stage_fit(DiffSide::New)];
+        let step_zoom =
+            |zoom: &mut StageZoom, picture: Option<([f32; 2], bool)>, tx: &mut Tx| match step {
+                ZoomStep::In => zoom.zoom_in(tx),
+                ZoomStep::Out => zoom.zoom_out(tx),
+                ZoomStep::Fit => zoom.fit(tx),
+                ZoomStep::ActualSize => show_actual_size(zoom, picture, tx),
+            };
+        let stacked = self.comparison_is_stacked();
         let preview = &mut self.preview;
-        for (zoom, fit) in [&mut preview.old_zoom, &mut preview.new_zoom]
-            .into_iter()
-            .zip(fits)
-        {
-            step_zoom(zoom, fit, tx);
-        }
-    }
-
-    /// The scale that fits one side's picture into its stage, as the stage computes it.
-    fn stage_fit(&self, side: DiffSide) -> Option<f32> {
-        let (picture, size) = match side {
-            DiffSide::Old => (self.preview.old.as_ref()?, self.preview.stage_sizes[0]),
-            DiffSide::New => (self.preview.new.as_ref()?, self.preview.stage_sizes[1]),
+        let staged = |picture: &Option<Picture>| {
+            let picture = picture.as_ref()?;
+            Some((picture.natural_size()?, picture.scalable))
         };
-        Some(fit_scale(picture.natural_size()?, size, picture.scalable))
-    }
-
-    /// The scale that fits both pictures together into the stage they share.
-    fn shared_stage_fit(&self) -> Option<f32> {
-        let (old, new) = (self.preview.old.as_ref()?, self.preview.new.as_ref()?);
-        Some(fit_scale(
-            compare_ui::canvas_size(old.natural_size()?, new.natural_size()?),
-            self.preview.compare.stage_size,
-            old.scalable && new.scalable,
-        ))
+        let (old, new) = (staged(&preview.old), staged(&preview.new));
+        if stacked {
+            let both = old
+                .zip(new)
+                .map(|((old, old_scalable), (new, new_scalable))| {
+                    (
+                        compare_ui::canvas_size(old, new),
+                        old_scalable && new_scalable,
+                    )
+                });
+            step_zoom(&mut preview.compare.zoom, both, tx);
+        } else {
+            step_zoom(&mut preview.old_zoom, old, tx);
+            step_zoom(&mut preview.new_zoom, new, tx);
+        }
     }
 
     /// Whether a rendered document or table preview is what the main pane shows (so the keys
@@ -2015,7 +2046,6 @@ fn render_stage(
         (None, None) => note("No preview.".to_string(), theme.muted),
         (None, Some(picture)) => match picture.natural_size() {
             Some(natural) if picture.image.is_ready() => {
-                let size = s.preview.stage_sizes[index];
                 let (tile, tile_side) = checkerboard_tile(theme.dark);
                 let mut image = el()
                     .key(format!("preview-image-{name}"))
@@ -2026,54 +2056,36 @@ fn render_stage(
                     // Around the picture, not over its outermost pixels.
                     image = image.outline(1.0, 0.0, color);
                 }
-                if size[0] <= 0.0 || size[1] <= 0.0 {
-                    // The first frame, before layout has measured the stage: draw the
-                    // picture at its own size (or the room there is) so no frame lacks it.
-                    col()
-                        .w_full()
-                        .grow(1.0)
-                        .min_h(0.0)
-                        .padding(24.0)
-                        .center()
-                        .child(
-                            image
-                                .w_full()
-                                .max_w(natural[0])
-                                .aspect_ratio(natural[0] / natural[1].max(1.0)),
-                        )
-                } else {
-                    let zoom = match side {
-                        DiffSide::Old => &s.preview.old_zoom,
-                        DiffSide::New => &s.preview.new_zoom,
-                    };
-                    let stage = match side {
-                        DiffSide::Old => {
-                            Stage::new(|st: &mut AppState| &mut st.preview.old_zoom, natural, image)
-                        }
-                        DiffSide::New => {
-                            Stage::new(|st: &mut AppState| &mut st.preview.new_zoom, natural, image)
-                        }
-                    }
-                    .grows(picture.scalable)
-                    .icons(&ZOOM_IN, &ZOOM_OUT, &ZOOM_FIT)
-                    .build(zoom, kit, size);
-                    col().w_full().grow(1.0).min_h(0.0).child(stage)
+                let scalable = picture.scalable;
+                match side {
+                    DiffSide::Old => picture_stage(
+                        |st| &mut st.preview.old_zoom,
+                        &s.preview.old_zoom,
+                        natural,
+                        scalable,
+                        image,
+                        kit,
+                    ),
+                    DiffSide::New => picture_stage(
+                        |st| &mut st.preview.new_zoom,
+                        &s.preview.new_zoom,
+                        natural,
+                        scalable,
+                        image,
+                        kit,
+                    ),
                 }
             }
             _ => note("Decoding image…".to_string(), theme.muted),
         },
     };
 
-    // The stage fits the image to its own size, which only layout knows.
     column.child(
         col()
             .key(format!("preview-stage-{name}"))
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .on_layout(move |st: &mut AppState, [_, _, w, h]| {
-                st.preview.stage_sizes[index] = [w, h];
-            })
             .child(content),
     )
 }

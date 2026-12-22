@@ -4084,7 +4084,16 @@ fn a_changed_image_shows_old_and_new_side_by_side_and_zooms() {
     ] {
         assert!(rt.find(key).is_some(), "missing {key}");
     }
-    let [old_size, new_size] = rt.state.preview.stage_sizes;
+    let measured = |zoom: &rune_kit::StageZoom| zoom.measured_size().expect("a measured stage");
+    let old_size = measured(&rt.state.preview.old_zoom);
+    let new_size = measured(&rt.state.preview.new_zoom);
+    for (size, key) in [
+        (old_size, "preview-stage-old"),
+        (new_size, "preview-stage-new"),
+    ] {
+        let [_, _, w, h] = rect_of_key(&rt, key);
+        assert_eq!(size, [w, h], "{key}: the stage fills its side");
+    }
     assert!(
         old_size[0] > 100.0 && new_size[0] > 100.0,
         "{old_size:?} {new_size:?}"
@@ -13543,6 +13552,204 @@ fn the_stacked_modes_share_one_zoom_and_the_stage_keeps_its_place() {
     });
     settle_frames(&mut rt);
     assert!(!zoomed(&rt));
+}
+
+/// Where a picture of `natural` points lies in the stage at `stage`, `scale` times its fit and
+/// `pan` points from the middle: the fit leaves 24 points on every side and never enlarges.
+fn picture_in_stage(stage: [f32; 4], natural: [f32; 2], scale: f32, pan: [f32; 2]) -> [f32; 4] {
+    let fit = 1.0f32
+        .min((stage[2] - 48.0) / natural[0])
+        .min((stage[3] - 48.0) / natural[1]);
+    let (w, h) = (natural[0] * fit * scale, natural[1] * fit * scale);
+    [
+        stage[0] + (stage[2] - w) / 2.0 + pan[0],
+        stage[1] + (stage[3] - h) / 2.0 + pan[1],
+        w,
+        h,
+    ]
+}
+
+#[track_caller]
+fn assert_rect_near(actual: [f32; 4], expected: [f32; 4], what: &str) {
+    assert!(
+        actual
+            .iter()
+            .zip(expected)
+            .all(|(a, e)| (a - e).abs() < 1.0),
+        "{what}: {actual:?} for {expected:?}"
+    );
+}
+
+/// The picture of a preview and of a stacked comparison, at every step of the zoom: fitted,
+/// stepped, at 100%, panned, and back. The one picture and the pair behave the same.
+#[test]
+fn a_picture_is_fitted_stepped_shown_at_its_own_size_and_panned_about_the_middle() {
+    use crate::compare_ui::COMPARE_CANVAS_KEY;
+
+    const PHOTO: &str = "assets/logo.png";
+    const NATURAL: [f32; 2] = [2000.0, 1500.0];
+
+    let fx = create_preview_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.inspector_open = false;
+    state.select_file(PHOTO);
+    state.preview.wait_for_images();
+    let mut rt = window_runtime(state);
+    settle_frames(&mut rt);
+
+    for (segment, stage_key, picture_key) in [
+        (0, "preview-stage-new", "preview-image-new"),
+        (1, "compare-stage", COMPARE_CANVAS_KEY),
+    ] {
+        click(&mut rt, &format!("compare-modes/segment{segment}"));
+        settle_frames(&mut rt);
+        let stage = rect_of_key(&rt, stage_key);
+        let shows = |rt: &mut Runtime<AppState>, scale: f32, pan: [f32; 2], what: &str| {
+            settle_frames(rt);
+            let picture = rt.presented(picture_key).expect(picture_key).0;
+            assert_rect_near(
+                picture,
+                picture_in_stage(stage, NATURAL, scale, pan),
+                &format!("{stage_key}, {what}"),
+            );
+        };
+        let own_size = NATURAL[0] / picture_in_stage(stage, NATURAL, 1.0, [0.0; 2])[2];
+        assert!(own_size > 1.5, "the photo is larger than the pane");
+        shows(&mut rt, 1.0, [0.0; 2], "opens fitted");
+
+        // Steps, in and out.
+        window_key(&mut rt, Key::Text("+".into()), shift());
+        shows(&mut rt, 1.25, [0.0; 2], "a step in");
+        window_key(&mut rt, Key::Text("+".into()), shift());
+        shows(&mut rt, 1.5625, [0.0; 2], "two steps in");
+        window_key(&mut rt, Key::Text("-".into()), plain());
+        shows(&mut rt, 1.25, [0.0; 2], "a step back");
+
+        // A drag moves the zoomed picture with the pointer. In Swipe the middle is the
+        // divider's, so it starts beside it.
+        let [x, y] = rect_center(stage);
+        let x = x + 80.0;
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 20.0, y + 15.0);
+        rt.pointer_move(x + 40.0, y + 30.0);
+        rt.pointer_up(x + 40.0, y + 30.0);
+        shows(&mut rt, 1.25, [40.0, 30.0], "panned");
+
+        // 100% is one pixel per point, whatever was zoomed or panned before, and in the middle.
+        window_key(&mut rt, Key::Text("1".into()), plain());
+        shows(&mut rt, own_size, [0.0; 2], "at its own size");
+        window_key(&mut rt, Key::Text("1".into()), plain());
+        shows(&mut rt, own_size, [0.0; 2], "at its own size again");
+        window_key(&mut rt, Key::Text("0".into()), plain());
+        shows(&mut rt, 1.0, [0.0; 2], "fitted again");
+
+        // Smaller than the fit, down to a quarter of it.
+        for _ in 0..12 {
+            window_key(&mut rt, Key::Text("-".into()), plain());
+        }
+        shows(&mut rt, 0.25, [0.0; 2], "as small as it goes");
+        click(&mut rt, "btn-zoom-actual");
+        shows(&mut rt, own_size, [0.0; 2], "100% from the bar");
+        click(&mut rt, "btn-zoom-fit");
+        shows(&mut rt, 1.0, [0.0; 2], "fit from the bar");
+
+        // Another width of the pane fits the picture to it.
+        rt.update(|s, _| s.nav_open = false);
+        settle_frames(&mut rt);
+        let wider = rect_of_key(&rt, stage_key);
+        assert!(wider[2] > stage[2] + 50.0, "{wider:?} {stage:?}");
+        rest(&mut rt);
+        assert_rect_near(
+            rt.presented(picture_key).expect(picture_key).0,
+            picture_in_stage(rect_of_key(&rt, stage_key), NATURAL, 1.0, [0.0; 2]),
+            "fitted to the wider pane",
+        );
+        rt.update(|s, _| s.nav_open = true);
+        rest(&mut rt);
+    }
+}
+
+/// No frame lacks the picture: neither the first one of the window, when nothing has been
+/// measured, nor the first one of another file, which starts fitted. `1` right after the switch
+/// is about the picture that is there now.
+#[test]
+fn a_picture_shows_in_its_first_frame_and_another_file_starts_fitted() {
+    let fx = create_compare_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.inspector_open = false;
+    state.select_file(RESIZED);
+    state.preview.wait_for_images();
+    // `runtime` draws one frame.
+    let mut rt = window_runtime(state);
+    let seen = |rt: &Runtime<AppState>, stage: &str, picture: &str| {
+        let (stage, picture) = (rect_of_key(rt, stage), rect_of_key(rt, picture));
+        assert!(picture[2] >= 4.0 && picture[3] >= 4.0, "{picture:?}");
+        assert!(
+            picture[0] >= stage[0] && picture[0] + picture[2] <= stage[0] + stage[2],
+            "{picture:?} in {stage:?}"
+        );
+    };
+    for side in ["old", "new"] {
+        seen(
+            &rt,
+            &format!("preview-stage-{side}"),
+            &format!("preview-image-{side}"),
+        );
+    }
+    settle_frames(&mut rt);
+    window_key(&mut rt, Key::Text("+".into()), shift());
+    assert!(rt.state.preview.new_zoom.zoomed());
+
+    // The next file: fitted in the first frame that shows it.
+    rt.update(|s, _| {
+        s.select_file(SHOT);
+        s.preview.wait_for_images();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.preview.new_zoom.zoomed());
+    let natural = rt
+        .state
+        .preview
+        .new
+        .as_ref()
+        .unwrap()
+        .natural_size()
+        .unwrap();
+    assert_eq!(rt.state.preview.new_zoom.level(), 100, "{natural:?} fits");
+    seen(&rt, "preview-stage-new", "preview-image-new");
+
+    // The first frame of the stage the stacked modes share.
+    rt.update(|s, _| s.set_compare_mode(CompareMode::OnionSkin));
+    rt.frame(1.0 / 60.0);
+    seen(&rt, "compare-stage", crate::compare_ui::COMPARE_CANVAS_KEY);
+}
+
+#[test]
+fn actual_size_right_after_a_switch_is_about_the_new_picture() {
+    let fx = create_preview_fixture();
+    std::fs::write(
+        fx.config.repo_path.join("assets/photo.png"),
+        png_bytes(2000, 1500, [0, 0, 255, 255]),
+    )
+    .unwrap();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.select_file("assets/new.png");
+    state.preview.wait_for_images();
+    let mut rt = window_runtime(state);
+    settle_frames(&mut rt);
+    // The small picture is at its own size when it is fitted.
+    assert_eq!(rt.state.preview.new_zoom.level(), 100);
+
+    // Both in one frame, so no view has measured the large one yet.
+    rt.update(|s, tx| {
+        s.select_file("assets/photo.png");
+        s.preview.wait_for_images();
+        s.zoom_preview(crate::preview::ZoomStep::ActualSize, tx);
+    });
+    settle_frames(&mut rt);
+    assert!(rt.state.preview.new_zoom.zoomed());
+    let picture = rt.presented("preview-image-new").expect("the picture").0;
+    assert!((picture[2] - 2000.0).abs() < 1.0, "{picture:?}");
 }
 
 #[test]

@@ -25,9 +25,9 @@ use glintdiff_core::image_diff::{
 };
 use glintdiff_core::preview::BlobPreview;
 use rune::{Color, Cursor, Drag, El, ImageFilter, Phase, Pixels, Tx, Waker, col, el, row, text};
-use rune_kit::{Kit, SegmentedControl, Slider, Stage, StageZoom};
+use rune_kit::{Kit, SegmentedControl, Slider, StageZoom};
 
-use crate::preview::{Picture, checkerboard_tile};
+use crate::preview::{Picture, checkerboard_tile, picture_stage, start_fitted};
 use crate::theme::GuiTheme;
 use crate::{AppState, MainViewMode};
 
@@ -152,8 +152,6 @@ pub struct CompareUi {
     onion: f32,
     /// Zoom and pan of the stage Swipe, Onion Skin and Difference share.
     pub zoom: StageZoom,
-    /// Laid-out size in points of that stage.
-    pub stage_size: [f32; 2],
     difference: Option<Difference>,
     /// The difference image of the version of this file that was in the pane before a reload,
     /// which stays on screen until the one of the version now in the pane is computed.
@@ -167,7 +165,6 @@ impl Default for CompareUi {
             swipe: 0.5,
             onion: 0.5,
             zoom: StageZoom::default(),
-            stage_size: [0.0; 2],
             difference: None,
             until_compared: None,
         }
@@ -243,7 +240,7 @@ impl CompareUi {
     /// Forgets what belongs to the file that was in the pane. The mode and the positions of
     /// the divider and the slider stay: they are the reader's, not the file's.
     pub(crate) fn clear_file(&mut self) {
-        self.zoom = StageZoom::default();
+        start_fitted(&mut self.zoom);
         self.drop_difference();
     }
 
@@ -701,7 +698,6 @@ fn stage_note(message: String, color: Color, theme: &GuiTheme, kit: &Kit) -> El 
 /// The stage Swipe, Onion Skin and Difference share: both pictures at one zoom and pan.
 pub fn render_stage(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let content = stage_content(s, theme, kit);
-    // The stage fits the pictures to its own size, which only layout knows.
     col()
         .key("compare-stage")
         .w_full()
@@ -711,9 +707,6 @@ pub fn render_stage(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         // opacity that eases in or a picture that grows into its size would show the reader
         // something neither picture holds.
         .instant_changes()
-        .on_layout(move |st: &mut AppState, [_, _, w, h]| {
-            st.preview.compare.stage_size = [w, h];
-        })
         .child(content)
 }
 
@@ -765,32 +758,14 @@ fn stage_content(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         CompareMode::Swipe | CompareMode::TwoUp => swipe_canvas(&pair, compare.swipe, theme),
     };
 
-    let size = compare.stage_size;
-    let [w, h] = pair.canvas;
-    if size[0] <= 0.0 || size[1] <= 0.0 {
-        // The first frame, before layout has measured the stage: draw the pictures at their
-        // own size (or the room there is) so no frame lacks them.
-        return col()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .padding(24.0)
-            .center()
-            .child(canvas.w_full().max_w(w).aspect_ratio(w / h.max(1.0)));
-    }
-    let stage = Stage::new(
-        |st: &mut AppState| &mut st.preview.compare.zoom,
+    picture_stage(
+        |st| &mut st.preview.compare.zoom,
+        &compare.zoom,
         pair.canvas,
+        old.scalable && new.scalable,
         canvas,
+        kit,
     )
-    .grows(old.scalable && new.scalable)
-    .icons(
-        &crate::preview::ZOOM_IN,
-        &crate::preview::ZOOM_OUT,
-        &crate::preview::ZOOM_FIT,
-    )
-    .build(&compare.zoom, kit, size);
-    col().w_full().grow(1.0).min_h(0.0).child(stage)
 }
 
 /// The size in points of the area both pictures cover together, aligned at the top left.
