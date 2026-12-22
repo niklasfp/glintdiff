@@ -84,6 +84,10 @@ pub(crate) fn mount(
         .key("about-tabs")
         .role("tablist")
         .label("About, Credits, Diagnostics")
+        // One Tab stop, the tab that shows, where the keyboard is when the dialog opens. The
+        // arrow keys and `Enter` stay `handle_key`'s.
+        .focus_group()
+        .focus_group_active(tab_key(s.about_tab))
         .px(3.0)
         .py(3.0)
         .gap(2.0)
@@ -154,13 +158,20 @@ pub(crate) fn mount(
     overlays.push(layer);
 }
 
+pub(crate) fn tab_key(tab: AboutTab) -> String {
+    format!("about-tab-{}", tab.index())
+}
+
 fn tab_button(s: &AppState, tab: AboutTab, theme: &GuiTheme, kit: &Kit) -> El {
     let selected = s.about_tab == tab;
     row()
-        .key(format!("about-tab-{}", tab.index()))
+        .key(tab_key(tab))
         .role("tab")
         .label(tab.label())
         .checked(selected)
+        .focusable(true)
+        .keyboard_focus_only()
+        .focus_ring(1.0, 0.0, theme.border_focus)
         .px(12.0)
         .py(3.0)
         .radius(6.0)
@@ -641,7 +652,8 @@ fn close_button(theme: &GuiTheme, kit: &Kit) -> El {
                 .child(
                     text("esc")
                         .font(theme.mono_small(kit))
-                        .color(theme.on_accent.alpha(0.65)),
+                        .color(theme.on_accent.alpha(0.65))
+                        .a11y_hidden(),
                 ),
         )
 }

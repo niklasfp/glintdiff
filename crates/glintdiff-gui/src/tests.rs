@@ -30976,6 +30976,41 @@ fn the_about_dialog_switches_its_tabs_by_key_and_press() {
 }
 
 #[test]
+fn the_tabs_of_the_about_dialog_take_the_keyboard() {
+    use glintdiff_core::about::AboutTab;
+
+    let fx = create_fixture();
+    let case = dialog_cases(std::path::Path::new("."))
+        .into_iter()
+        .find(|case| case.name == "about")
+        .unwrap();
+    let (mut rt, _) = window_with_dialog(&fx, &case);
+    let on_tab = |rt: &Runtime<AppState>, tab: AboutTab| {
+        assert_eq!(rt.state.about_tab, tab);
+        assert_eq!(
+            focused_element_path(rt),
+            element_path(rt, &format!("about-tab-{}", tab.index()))
+        );
+    };
+
+    // The keyboard starts on the tab that shows, the one stop of the row, and goes with the
+    // arrow keys to the next one.
+    on_tab(&rt, AboutTab::About);
+    press(&mut rt, Key::Right, plain());
+    on_tab(&rt, AboutTab::Credits);
+    press(&mut rt, Key::Tab, plain());
+    on_tab(&rt, AboutTab::Credits);
+    press(&mut rt, Key::Right, plain());
+    on_tab(&rt, AboutTab::Diagnostics);
+    press(&mut rt, Key::Right, plain());
+    on_tab(&rt, AboutTab::About);
+    press(&mut rt, Key::Left, plain());
+    on_tab(&rt, AboutTab::Diagnostics);
+    press(&mut rt, Key::Enter, plain());
+    assert!(!rt.state.about_open);
+}
+
+#[test]
 fn copy_diagnostics_from_the_about_dialog_puts_markdown_on_the_clipboard() {
     let fx = create_fixture();
     let case = dialog_cases(std::path::Path::new("."))
@@ -33323,34 +33358,26 @@ fn all_registered_scenes_have_no_overflow_warnings() {
 }
 
 /// Whether a finding of the accessibility audit is one the app means to have.
-fn audit_finding_is_meant(rule: rune::A11yAuditRule, key: &str) -> bool {
-    let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| key.starts_with(prefix));
-    match rule {
-        // The panes hold the keyboard themselves and are named groups. The controls of the
-        // comment composer and the tabs of the About dialog are picked with the dialog's own
-        // keys while its text field or its card keeps the keyboard, and `control` is the box of
-        // a task in rendered Markdown, which only shows a state.
-        rune::A11yAuditRule::FocusRoleMismatch => starts(&[
-            "diff-pane",
-            "file-navigator",
-            "inspector-drawer",
-            "overview-rail",
-            "composer-tag-",
-            "composer-blocking-toggle",
-            "about-tab-",
-            "control",
-        ]),
-        // A row is named by what it opens and not by every figure in it, and a button by its
-        // word without the key shown beside it.
-        rune::A11yAuditRule::LabelInNameMismatch => starts(&[
-            "start-recent-",
-            "start-queue-row-",
-            "about-close",
-            "start-back-to-review",
-            "start-open-repository",
-            "start-queue-page",
-            "start-queue-snooze-cancel",
-        ]),
+fn audit_finding_is_meant(issue: &rune::A11yIssue) -> bool {
+    let key = issue.key.as_deref().unwrap_or("");
+    match issue.rule {
+        rune::A11yAuditRule::FocusRoleMismatch => match key {
+            // The panes hold the keyboard themselves and are named groups.
+            "diff-pane" | "diff-pane-empty" | "file-navigator" | "inspector-drawer"
+            | "overview-rail" => true,
+            // Picked with the composer's own keys while its text field keeps the keyboard.
+            "composer-blocking-toggle" => true,
+            _ if key.starts_with("composer-tag-") => true,
+            // The box of a task in rendered Markdown, which only shows a state.
+            "control" => issue.role == "check-box",
+            _ => false,
+        },
+        // A row is named by what it opens and not by every figure and button in it.
+        rune::A11yAuditRule::LabelInNameMismatch => {
+            let recent = key.strip_prefix("start-recent-");
+            recent.is_some_and(|index| index.parse::<usize>().is_ok())
+                || (key.starts_with("start-queue-row-") && !key.ends_with("-snooze"))
+        }
         _ => false,
     }
 }
@@ -33365,8 +33392,8 @@ fn every_scene_passes_the_accessibility_audit() {
     // The structure does not depend on the theme, so one is enough.
     for_each_scene(&fx, true, |scene, rt| {
         for issue in rt.a11y_audit_with(&options) {
-            let key = issue.key.as_deref().unwrap_or("(no key)");
-            if !audit_finding_is_meant(issue.rule, key) {
+            if !audit_finding_is_meant(&issue) {
+                let key = issue.key.as_deref().unwrap_or("(no key)");
                 let finding = format!("{} {} {key}: {}", issue.rule, issue.role, issue.detail);
                 findings.entry(finding).or_default().push(scene);
             }
@@ -34008,17 +34035,76 @@ fn a_preview_that_panics_while_it_is_prepared_shows_the_note() {
         if !s.preview.active {
             s.toggle_preview();
         }
-        let prepared: usize = s.guard_preview(|_| panic!("a parser gave up"));
-        assert_eq!(prepared, 0);
-        assert_eq!(s.preview.markdown_body(), None);
+        assert!(s.markdown_preview_showing());
+        s.preview.panics_when_prepared = true;
+        s.reload_repo();
     });
     settle_frames(&mut rt);
     assert!(failure_note(&rt).is_some());
-    // Closing and opening it tries again.
-    window_key(&mut rt, Key::Text("M".into()), shift());
-    window_key(&mut rt, Key::Text("M".into()), shift());
-    assert!(rt.state.preview.markdown_body().is_some());
+    assert_eq!(rt.state.preview.markdown_body(), None);
+    assert!(!rt.state.markdown_preview_showing());
+
+    // It is not tried again in every frame, but with another theme it is.
+    rt.update(|s, _| s.preview.panics_when_prepared = false);
+    settle_frames(&mut rt);
+    assert!(failure_note(&rt).is_some());
+    rt.update(|s, _| s.cycle_theme(true));
+    settle_frames(&mut rt);
     assert_eq!(failure_note(&rt), None);
+    assert!(rt.state.preview.markdown_body().is_some());
+
+    // So is closing and opening it.
+    rt.update(|s, _| {
+        s.preview.panics_when_prepared = true;
+        s.reload_repo();
+    });
+    settle_frames(&mut rt);
+    assert!(failure_note(&rt).is_some());
+    rt.update(|s, _| s.preview.panics_when_prepared = false);
+    window_key(&mut rt, Key::Text("M".into()), shift());
+    window_key(&mut rt, Key::Text("M".into()), shift());
+    assert_eq!(failure_note(&rt), None);
+    assert!(rt.state.preview.markdown_body().is_some());
+}
+
+/// A picture that failed gives its keys back to the window, and leaves no comparison behind.
+#[test]
+fn a_changed_image_whose_preview_fails_gives_its_keys_back() {
+    let fx = create_compare_fixture();
+    let mut rt = compare_runtime(&fx, SHOT);
+    rt.update(|s, _| s.set_compare_mode(CompareMode::Difference));
+    settle_comparison(&mut rt);
+    assert!(rt.state.comparison_showing());
+    assert!(rt.state.preview.compare.holds_difference());
+
+    // Drawing it fails: another way to compare it is another try.
+    rt.update(|s, _| s.preview.panics_when_drawn = true);
+    settle_frames(&mut rt);
+    assert!(failure_note(&rt).is_some());
+    rt.update(|s, _| s.preview.panics_when_drawn = false);
+    settle_frames(&mut rt);
+    assert!(failure_note(&rt).is_some());
+    window_key(&mut rt, Key::Text("I".into()), shift());
+    settle_frames(&mut rt);
+    assert_eq!(failure_note(&rt), None);
+
+    // Preparing it fails.
+    rt.update(|s, _| {
+        s.set_compare_mode(CompareMode::Difference);
+        s.preview.panics_when_prepared = true;
+        s.reload_repo();
+    });
+    settle_frames(&mut rt);
+    assert!(failure_note(&rt).is_some());
+    assert!(!rt.state.comparison_showing());
+    assert!(!rt.state.preview.compare.holds_difference());
+    window_key(&mut rt, Key::Text("2".into()), plain());
+    window_key(&mut rt, Key::Text("1".into()), plain());
+    assert_eq!(
+        rt.state.inspector_tab,
+        glintdiff_core::workspace_view::InspectorTab::Comments
+    );
+    assert!(rt.state.inspector_open);
 }
 
 fn quit_window_runtime(state: AppState) -> Runtime<AppState> {

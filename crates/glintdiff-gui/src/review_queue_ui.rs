@@ -2450,7 +2450,7 @@ fn snooze_question(pending: &PendingSnooze, theme: &GuiTheme, kit: &Kit) -> El {
                     row()
                         .key(QUEUE_SNOOZE_CANCEL_KEY)
                         .role("button")
-                        .label("Cancel")
+                        .label("Cancel (Esc)")
                         .px(10.0)
                         .py(4.0)
                         .radius(5.0)

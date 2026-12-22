@@ -53,12 +53,28 @@ fn child_catches_panics() {
     };
     let dir = PathBuf::from(std::env::var_os(DIR_ENV).unwrap());
     crash::install("glintdiff-test", Some(dir), None);
-    for _ in 0..5 {
-        let _ = std::panic::catch_unwind(|| panic!("caught"));
-    }
+    let catch = |message: &'static str| {
+        assert!(std::panic::catch_unwind(|| panic!("{message}")).is_err());
+    };
     if mode == "shown-to-the-user" {
-        assert!(crash::keep_reports_of_this_run());
-        assert!(crash::keep_reports_of_this_run());
+        assert!(!crash::keep_report_of_caught_panic(), "nothing panicked");
+        catch("shown");
+        // A panic of another thread is not the one this thread caught.
+        assert!(std::thread::spawn(|| panic!("elsewhere")).join().is_err());
+        assert!(crash::keep_report_of_caught_panic());
+        assert!(
+            !crash::keep_report_of_caught_panic(),
+            "asked once per panic"
+        );
+    }
+    if mode == "shown-after-the-cap" {
+        catch("first");
+        catch("second");
+        catch("shown");
+        assert!(!crash::keep_report_of_caught_panic(), "it left no report");
+    }
+    for _ in 0..5 {
+        catch("caught");
     }
     if mode != "crash" {
         crash::discard_reports_of_this_run();
@@ -144,9 +160,14 @@ fn a_panic_leaves_a_redacted_report_and_the_default_message() {
 }
 
 #[test]
-fn caught_panics_write_at_most_two_reports_kept_after_a_normal_exit_only_when_shown() {
+fn caught_panics_write_at_most_two_reports_and_a_normal_exit_keeps_only_one_that_was_shown() {
     let scratch = tempfile::tempdir().unwrap();
-    for (mode, expected) in [("crash", 2), ("normal-exit", 0), ("shown-to-the-user", 2)] {
+    for (mode, expected) in [
+        ("crash", 2),
+        ("normal-exit", 0),
+        ("shown-to-the-user", 1),
+        ("shown-after-the-cap", 0),
+    ] {
         let dir = scratch.path().join(mode);
         let out = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -166,5 +187,9 @@ fn caught_panics_write_at_most_two_reports_kept_after_a_normal_exit_only_when_sh
         );
         let unread = crash::unread_reports(&dir, "glintdiff-test");
         assert_eq!(unread.paths().len(), expected, "{mode}");
+        if mode == "shown-to-the-user" {
+            let report = unread.newest.expect("a report").text;
+            assert!(report.contains("Message:\nshown\n"), "{report}");
+        }
     }
 }

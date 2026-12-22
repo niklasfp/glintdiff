@@ -4750,6 +4750,9 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 let step = if e.key == Key::Left { -1 } else { 1 };
                 s.about_tab = s.about_tab.step(step);
                 s.about_copied_at = None;
+                if tx.focus_within("about-tabs") {
+                    tx.focus(about_ui::tab_key(s.about_tab), true);
+                }
                 true
             }
             _ => false,
