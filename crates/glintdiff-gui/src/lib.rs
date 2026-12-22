@@ -11,6 +11,7 @@ pub mod blame_ui;
 pub mod branches_ui;
 pub mod cli;
 pub mod code_mode_ui;
+pub(crate) mod cold_trim;
 pub mod comments_ui;
 pub mod compare_ui;
 pub mod copy_ui;
@@ -580,6 +581,8 @@ pub struct AppState {
     /// What opens, replaces and closes the repository in this window: the question asked
     /// before unsaved text is given up, and which repository a frame was last built for.
     pub(crate) repository: repository_ui::RepositoryUi,
+    /// Whether something was left that is worth a trim of Rune's caches.
+    pub(crate) cold_trim: cold_trim::ColdTrim,
     /// Pending quit or update-restart confirmation while unsaved drafts or active assistant tasks
     /// exist.
     pub(crate) quit_confirm: Option<quit_ui::PendingQuit>,
@@ -1048,6 +1051,7 @@ impl AppState {
             link_card: Default::default(),
             crash: crash_ui::CrashUi::default(),
             repository: repository_ui::RepositoryUi::default(),
+            cold_trim: cold_trim::ColdTrim::default(),
             quit_confirm: None,
             entries: Vec::new(),
             summary: ReviewProgressSummary::default(),
@@ -7397,7 +7401,6 @@ pub const SCENES: &[SceneDef] = &[
             .unwrap_or(0.5);
         s.overview_rail.set_hover_for_scene_fraction(
             hover_fraction,
-            716.0,
             format!(
                 "Comment, line {}",
                 glintdiff_core::overview_rail::format_line(sample.comment_line)
@@ -8165,6 +8168,8 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     // A scroll or cursor jump can move the visible window for syntax highlighting and blame.
     s.sync_syntax_viewport();
     s.blame_ensure_visible();
+    // Everything that can replace what the window shows has run.
+    s.trim_what_was_left(tx);
     // An answer can make the main pane another element (its first file arrived).
     s.keep_pane_focus(held, tx);
     changed

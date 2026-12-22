@@ -4084,7 +4084,16 @@ fn a_changed_image_shows_old_and_new_side_by_side_and_zooms() {
     ] {
         assert!(rt.find(key).is_some(), "missing {key}");
     }
-    let [old_size, new_size] = rt.state.preview.stage_sizes;
+    let measured = |zoom: &rune_kit::StageZoom| zoom.measured_size().expect("a measured stage");
+    let old_size = measured(&rt.state.preview.old_zoom);
+    let new_size = measured(&rt.state.preview.new_zoom);
+    for (size, key) in [
+        (old_size, "preview-stage-old"),
+        (new_size, "preview-stage-new"),
+    ] {
+        let [_, _, w, h] = rect_of_key(&rt, key);
+        assert_eq!(size, [w, h], "{key}: the stage fills its side");
+    }
     assert!(
         old_size[0] > 100.0 && new_size[0] > 100.0,
         "{old_size:?} {new_size:?}"
@@ -12347,6 +12356,155 @@ fn a_truncated_file_shows_its_comments_under_the_notice_until_it_is_loaded_whole
     assert_eq!(count_of_key(&rt, &card(on_line)), 1);
 }
 
+// ----- What is left behind is given back ------------------------------------------------------
+
+/// A file the branch adds that is over [`crate::cold_trim::LARGE_FILE_BYTES`], and one just
+/// under it.
+const TRIM_LARGE: &str = "large.txt";
+const TRIM_ORDINARY: &str = "ordinary.txt";
+
+/// A window over the fixture with [`TRIM_LARGE`] and [`TRIM_ORDINARY`] among its changes.
+fn trim_runtime() -> (Fixture, Runtime<AppState>) {
+    let fx = create_fixture();
+    let line = "a line of a file that is long enough to scroll\n";
+    let limit = crate::cold_trim::LARGE_FILE_BYTES;
+    for (path, bytes) in [
+        (TRIM_LARGE, limit + 2 * line.len()),
+        (TRIM_ORDINARY, limit - 2 * line.len()),
+    ] {
+        std::fs::write(
+            fx.config.repo_path.join(path),
+            line.repeat(bytes / line.len()),
+        )
+        .unwrap();
+    }
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = window_runtime(state);
+    rt.poll = Some(crate::poll_state);
+    settle_frames(&mut rt);
+    (fx, rt)
+}
+
+fn trims(rt: &Runtime<AppState>) -> usize {
+    rt.state.cold_trim.requests
+}
+
+#[test]
+fn leaving_a_large_file_gives_back_what_it_kept_and_an_ordinary_switch_does_not() {
+    let (_fx, mut rt) = trim_runtime();
+    let select = |rt: &mut Runtime<AppState>, path: &str| {
+        rt.update(|s, _| s.select_file(path));
+        settle_frames(rt);
+        assert_eq!(rt.state.shown_path(), Some(path));
+    };
+
+    // From file to file, and to a large one: nothing large was left.
+    select(&mut rt, TRIM_ORDINARY);
+    select(&mut rt, "src/pricing.rs");
+    select(&mut rt, TRIM_ORDINARY);
+    select(&mut rt, TRIM_LARGE);
+    assert_eq!(trims(&rt), 0);
+
+    // The same file is not left by scrolling it, loading it again or showing its source.
+    rt.update(|s, tx| tx.scroll_to_instant(s.main_scroll_key(), 0.0, 20_000.0));
+    settle_frames(&mut rt);
+    rt.update(|s, _| s.reload_repo());
+    settle_frames(&mut rt);
+    rt.update(|s, _| s.toggle_diff_source_mode());
+    settle_frames(&mut rt);
+    assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Source);
+    assert_eq!(rt.state.shown_path(), Some(TRIM_LARGE));
+    assert_eq!(trims(&rt), 0);
+    rt.update(|s, _| s.toggle_diff_source_mode());
+    settle_frames(&mut rt);
+    assert_eq!(trims(&rt), 0);
+
+    // Leaving it asks once, and the frames and switches after it do not ask again.
+    select(&mut rt, TRIM_ORDINARY);
+    assert_eq!(trims(&rt), 1);
+    select(&mut rt, "src/pricing.rs");
+    assert_eq!(trims(&rt), 1);
+
+    // Every time it is left, also from the Source view.
+    rt.update(|s, _| s.open_repo_file(TRIM_LARGE, true));
+    settle_frames(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some(TRIM_LARGE));
+    rt.update(|s, _| s.open_repo_file("src/pricing.rs", true));
+    settle_frames(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some("src/pricing.rs"));
+    assert_eq!(trims(&rt), 2);
+}
+
+#[test]
+fn a_large_file_is_left_when_its_replacement_shows_and_not_while_it_loads() {
+    let (fx, _) = trim_runtime();
+    let state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    let mut rt = window_runtime(state);
+    rt.poll = Some(crate::poll_state);
+    rt.update(|s, _| {
+        s.select_file(TRIM_LARGE);
+        s.settle();
+    });
+    settle_frames(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some(TRIM_LARGE));
+    rt.update(|s, tx| {
+        s.select_file("src/pricing.rs");
+        // The pane keeps the file it has until the other one is there.
+        assert_eq!(s.shown_path(), Some(TRIM_LARGE));
+        s.trim_what_was_left(tx);
+        assert_eq!(s.cold_trim.requests, 0);
+        s.settle();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.shown_path(), Some("src/pricing.rs"));
+    assert_eq!(trims(&rt), 1);
+}
+
+#[test]
+fn closing_or_replacing_the_repository_gives_back_what_its_review_kept() {
+    let (fx, mut rt) = trim_runtime();
+    assert_ne!(rt.state.shown_path(), Some(TRIM_LARGE));
+    rt.update(|s, _| s.close_repository());
+    settle_frames(&mut rt);
+    assert!(rt.state.no_repository);
+    assert_eq!(trims(&rt), 1, "once, however many frames follow");
+
+    // Opening one from the start page leaves no repository behind; replacing the one on
+    // screen does.
+    rt.update(|s, _| s.open_repository(fx.config.repo_path.clone()));
+    settle_frames(&mut rt);
+    assert!(rt.state.workspace.is_some());
+    assert_eq!(trims(&rt), 1);
+    rt.update(|s, _| s.select_file(TRIM_LARGE));
+    settle_frames(&mut rt);
+    let other = create_fixture();
+    rt.update(|s, _| s.open_repository(other.config.repo_path.clone()));
+    settle_frames(&mut rt);
+    assert_eq!(
+        open_repository_path(&rt.state),
+        Some(canonical(&other.config.repo_path))
+    );
+    assert_eq!(trims(&rt), 2, "the large file and its repository");
+}
+
+/// What a large file kept is given back when another file shows, also when the last thing
+/// loaded of it was small.
+#[test]
+fn a_large_file_that_became_small_is_still_left() {
+    let (fx, mut rt) = trim_runtime();
+    rt.update(|s, _| s.select_file(TRIM_LARGE));
+    settle_frames(&mut rt);
+    std::fs::write(fx.config.repo_path.join(TRIM_LARGE), "one line\n").unwrap();
+    rt.update(|s, _| s.reload_repo());
+    settle_frames(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some(TRIM_LARGE));
+    assert_eq!(trims(&rt), 0);
+    rt.update(|s, _| s.select_file("src/pricing.rs"));
+    settle_frames(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some("src/pricing.rs"));
+    assert_eq!(trims(&rt), 1);
+}
+
 // ----- "Load anyway" holds for the file -----------------------------------------------------
 
 /// A file over the load limit the branch changes in many places.
@@ -13412,6 +13570,232 @@ fn the_stacked_modes_share_one_zoom_and_the_stage_keeps_its_place() {
     });
     settle_frames(&mut rt);
     assert!(!zoomed(&rt));
+}
+
+/// Where a picture of `natural` points lies in the stage at `stage`, `scale` times its fit and
+/// `pan` points from the middle: the fit leaves 24 points on every side and never enlarges.
+fn picture_in_stage(stage: [f32; 4], natural: [f32; 2], scale: f32, pan: [f32; 2]) -> [f32; 4] {
+    let fit = 1.0f32
+        .min((stage[2] - 48.0) / natural[0])
+        .min((stage[3] - 48.0) / natural[1]);
+    let (w, h) = (natural[0] * fit * scale, natural[1] * fit * scale);
+    [
+        stage[0] + (stage[2] - w) / 2.0 + pan[0],
+        stage[1] + (stage[3] - h) / 2.0 + pan[1],
+        w,
+        h,
+    ]
+}
+
+#[track_caller]
+fn assert_rect_near(actual: [f32; 4], expected: [f32; 4], what: &str) {
+    assert!(
+        actual
+            .iter()
+            .zip(expected)
+            .all(|(a, e)| (a - e).abs() < 1.0),
+        "{what}: {actual:?} for {expected:?}"
+    );
+}
+
+/// The picture of a preview and of a stacked comparison, at every step of the zoom: fitted,
+/// stepped, at 100%, panned, and back. The one picture and the pair behave the same.
+#[test]
+fn a_picture_is_fitted_stepped_shown_at_its_own_size_and_panned_about_the_middle() {
+    use crate::compare_ui::COMPARE_CANVAS_KEY;
+
+    const PHOTO: &str = "assets/logo.png";
+    const NATURAL: [f32; 2] = [2000.0, 1500.0];
+
+    let fx = create_preview_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.inspector_open = false;
+    state.select_file(PHOTO);
+    state.preview.wait_for_images();
+    let mut rt = window_runtime(state);
+    settle_frames(&mut rt);
+
+    for (segment, stage_key, picture_key) in [
+        (0, "preview-stage-new", "preview-image-new"),
+        (1, "compare-stage", COMPARE_CANVAS_KEY),
+    ] {
+        click(&mut rt, &format!("compare-modes/segment{segment}"));
+        settle_frames(&mut rt);
+        let stage = rect_of_key(&rt, stage_key);
+        let shows = |rt: &mut Runtime<AppState>, scale: f32, pan: [f32; 2], what: &str| {
+            settle_frames(rt);
+            let picture = rt.presented(picture_key).expect(picture_key).0;
+            assert_rect_near(
+                picture,
+                picture_in_stage(stage, NATURAL, scale, pan),
+                &format!("{stage_key}, {what}"),
+            );
+        };
+        let own_size = NATURAL[0] / picture_in_stage(stage, NATURAL, 1.0, [0.0; 2])[2];
+        assert!(own_size > 1.5, "the photo is larger than the pane");
+        shows(&mut rt, 1.0, [0.0; 2], "opens fitted");
+
+        // Steps, in and out.
+        window_key(&mut rt, Key::Text("+".into()), shift());
+        shows(&mut rt, 1.25, [0.0; 2], "a step in");
+        window_key(&mut rt, Key::Text("+".into()), shift());
+        shows(&mut rt, 1.5625, [0.0; 2], "two steps in");
+        window_key(&mut rt, Key::Text("-".into()), plain());
+        shows(&mut rt, 1.25, [0.0; 2], "a step back");
+
+        // A drag moves the zoomed picture with the pointer. In Swipe the middle is the
+        // divider's, so it starts beside it.
+        let [x, y] = rect_center(stage);
+        let x = x + 80.0;
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 20.0, y + 15.0);
+        rt.pointer_move(x + 40.0, y + 30.0);
+        rt.pointer_up(x + 40.0, y + 30.0);
+        shows(&mut rt, 1.25, [40.0, 30.0], "panned");
+
+        // 100% is one pixel per point, whatever was zoomed or panned before, and in the middle.
+        window_key(&mut rt, Key::Text("1".into()), plain());
+        shows(&mut rt, own_size, [0.0; 2], "at its own size");
+        window_key(&mut rt, Key::Text("1".into()), plain());
+        shows(&mut rt, own_size, [0.0; 2], "at its own size again");
+        window_key(&mut rt, Key::Text("0".into()), plain());
+        shows(&mut rt, 1.0, [0.0; 2], "fitted again");
+
+        // Smaller than the fit, down to a quarter of it.
+        for _ in 0..12 {
+            window_key(&mut rt, Key::Text("-".into()), plain());
+        }
+        shows(&mut rt, 0.25, [0.0; 2], "as small as it goes");
+        click(&mut rt, "btn-zoom-actual");
+        shows(&mut rt, own_size, [0.0; 2], "100% from the bar");
+        click(&mut rt, "btn-zoom-fit");
+        shows(&mut rt, 1.0, [0.0; 2], "fit from the bar");
+
+        // Another width of the pane fits the picture to it.
+        rt.update(|s, _| s.nav_open = false);
+        settle_frames(&mut rt);
+        let wider = rect_of_key(&rt, stage_key);
+        assert!(wider[2] > stage[2] + 50.0, "{wider:?} {stage:?}");
+        rest(&mut rt);
+        assert_rect_near(
+            rt.presented(picture_key).expect(picture_key).0,
+            picture_in_stage(rect_of_key(&rt, stage_key), NATURAL, 1.0, [0.0; 2]),
+            "fitted to the wider pane",
+        );
+        rt.update(|s, _| s.nav_open = true);
+        rest(&mut rt);
+    }
+}
+
+/// No frame lacks the picture: neither the first one of the window, when nothing has been
+/// measured, nor the first one of another file, which starts fitted. `1` right after the switch
+/// is about the picture that is there now.
+#[test]
+fn a_picture_shows_in_its_first_frame_and_another_file_starts_fitted() {
+    let fx = create_compare_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.inspector_open = false;
+    state.select_file(RESIZED);
+    state.preview.wait_for_images();
+    // `runtime` draws one frame.
+    let mut rt = window_runtime(state);
+    let seen = |rt: &Runtime<AppState>, stage: &str, picture: &str| {
+        let (stage, picture) = (rect_of_key(rt, stage), rect_of_key(rt, picture));
+        assert!(picture[2] >= 4.0 && picture[3] >= 4.0, "{picture:?}");
+        assert!(
+            picture[0] >= stage[0] && picture[0] + picture[2] <= stage[0] + stage[2],
+            "{picture:?} in {stage:?}"
+        );
+    };
+    for side in ["old", "new"] {
+        seen(
+            &rt,
+            &format!("preview-stage-{side}"),
+            &format!("preview-image-{side}"),
+        );
+    }
+    settle_frames(&mut rt);
+    window_key(&mut rt, Key::Text("+".into()), shift());
+    assert!(rt.state.preview.new_zoom.zoomed());
+
+    // The next file: fitted in the first frame that shows it.
+    rt.update(|s, _| {
+        s.select_file(SHOT);
+        s.preview.wait_for_images();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.preview.new_zoom.zoomed());
+    let natural = rt
+        .state
+        .preview
+        .new
+        .as_ref()
+        .unwrap()
+        .natural_size()
+        .unwrap();
+    assert_eq!(rt.state.preview.new_zoom.level(), 100, "{natural:?} fits");
+    seen(&rt, "preview-stage-new", "preview-image-new");
+
+    // The first frame of the stage the stacked modes share.
+    rt.update(|s, _| s.set_compare_mode(CompareMode::OnionSkin));
+    rt.frame(1.0 / 60.0);
+    seen(&rt, "compare-stage", crate::compare_ui::COMPARE_CANVAS_KEY);
+}
+
+/// Also when it is taller than the pane: it does not reach over the zoom buttons or the bar.
+#[test]
+fn a_tall_picture_stays_in_its_stage_in_the_first_frame() {
+    let fx = create_preview_fixture();
+    std::fs::write(
+        fx.config.repo_path.join("assets/tall.png"),
+        png_bytes(600, 1600, [0, 0, 255, 255]),
+    )
+    .unwrap();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.select_file("assets/tall.png");
+    state.preview.wait_for_images();
+    // `runtime` draws one frame.
+    let rt = window_runtime(state);
+    let stage = rect_of_key(&rt, "preview-stage-new");
+    let picture = rect_of_key(&rt, "preview-image-new");
+    // It keeps its shape and is cut at the edge: above the stage is what is there without it.
+    let ratio = picture[2] / picture[3];
+    assert!((ratio - 600.0 / 1600.0).abs() < 0.01, "{picture:?}");
+    assert!(picture[1] < stage[1], "taller than the stage: {picture:?}");
+    let x = stage[0] + stage[2] / 2.0;
+    let drawn_at = |y: f32| rt.element_at(x, y).map(|picked| picked.path().to_string());
+    let inside = drawn_at(stage[1] + 40.0).expect("the picture");
+    assert!(inside.contains("preview-image-new"), "{inside}");
+    let above = drawn_at(stage[1] - 6.0).expect("the caption or the bar");
+    assert!(!above.contains("preview-image-new"), "{above}");
+}
+
+#[test]
+fn actual_size_right_after_a_switch_is_about_the_new_picture() {
+    let fx = create_preview_fixture();
+    std::fs::write(
+        fx.config.repo_path.join("assets/photo.png"),
+        png_bytes(2000, 1500, [0, 0, 255, 255]),
+    )
+    .unwrap();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.select_file("assets/new.png");
+    state.preview.wait_for_images();
+    let mut rt = window_runtime(state);
+    settle_frames(&mut rt);
+    // The small picture is at its own size when it is fitted.
+    assert_eq!(rt.state.preview.new_zoom.level(), 100);
+
+    // Both in one frame, so no view has measured the large one yet.
+    rt.update(|s, tx| {
+        s.select_file("assets/photo.png");
+        s.preview.wait_for_images();
+        s.zoom_preview(crate::preview::ZoomStep::ActualSize, tx);
+    });
+    settle_frames(&mut rt);
+    assert!(rt.state.preview.new_zoom.zoomed());
+    let picture = rt.presented("preview-image-new").expect("the picture").0;
+    assert!((picture[2] - 2000.0).abs() < 1.0, "{picture:?}");
 }
 
 #[test]
@@ -17719,6 +18103,166 @@ fn the_markdown_preview_selects_across_its_blocks_like_a_page() {
     let link = rt.find("NOTES.md").expect("the link");
     click_times(&mut rt, link, 1);
     assert_eq!(rt.state.selected_path.as_deref(), Some("NOTES.md"));
+}
+
+/// Body rows of the table in [`long_table_md`]: far more than fit in a pane.
+const LONG_TABLE_ROWS: usize = 240;
+/// The row of that table whose first cell starts with a picture.
+const LONG_TABLE_IMAGE_ROW: usize = 200;
+
+/// A document with everything the preview treats apart from the text (front matter, a callout,
+/// a picture in a cell, a Mermaid fence) around a table with many rows, some of which wrap.
+fn long_table_md() -> String {
+    let mut md = String::from(
+        "---\ntitle: Long table\n---\n\nFirst paragraph.\n\n> [!NOTE]\n> Inside the note.\n\n\
+         | Name | Meaning |\n|------|---------|\n",
+    );
+    for row in 0..LONG_TABLE_ROWS {
+        let picture = if row == LONG_TABLE_IMAGE_ROW {
+            "![Logo](assets/new.png) "
+        } else {
+            ""
+        };
+        let meaning = if row % 7 == 3 {
+            LONG_TABLE_WRAPS
+        } else {
+            "short"
+        };
+        md.push_str(&format!("| {picture}name {row} | {meaning} {row} |\n"));
+    }
+    md.push_str("\n```mermaid\nflowchart LR\n  A[Ingest] --> B[Render]\n```\n\nLast paragraph.\n");
+    md
+}
+
+/// A cell that is wider than its column, so its row is taller than the others.
+const LONG_TABLE_WRAPS: &str = "a meaning that goes on for much longer than the column is wide, \
+     so that the cell needs a second line and perhaps a third one before it has said all of it, \
+     which is what makes the rows of this table differ in height";
+
+fn long_table_runtime(fx: &Fixture) -> Runtime<AppState> {
+    std::fs::write(fx.config.repo_path.join("TABLE.md"), long_table_md()).unwrap();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.open_repo_file("TABLE.md", true);
+    state.toggle_preview();
+    state.preview.wait_for_images();
+    let mut rt = window_runtime(state);
+    settle_frames(&mut rt);
+    assert!(rt.state.preview.active);
+    rt
+}
+
+/// The rows of the previewed table that are built, by the number in their first cell.
+fn built_table_rows(rt: &Runtime<AppState>) -> Vec<usize> {
+    rt.elements()
+        .into_iter()
+        .filter(|e| !e.exiting)
+        .filter_map(|e| {
+            let text = e.text?;
+            text.rsplit_once("name ")?.1.parse().ok()
+        })
+        .collect()
+}
+
+#[test]
+fn a_long_table_in_the_markdown_preview_builds_only_the_rows_around_the_viewport() {
+    use crate::front_matter_ui::CARD_KEY;
+    use crate::preview::PREVIEW_SCROLL_KEY;
+
+    let fx = create_preview_fixture();
+    let mut rt = long_table_runtime(&fx);
+    let scroll_to = |rt: &mut Runtime<AppState>, y: f32| {
+        rt.update(|_, tx| tx.scroll_to_instant(PREVIEW_SCROLL_KEY, 0.0, y));
+        settle_frames(rt);
+    };
+    let on_screen = |rt: &Runtime<AppState>, shown: &str| {
+        let (pane, row) = (rect_of_key(rt, PREVIEW_SCROLL_KEY), rect_of_text(rt, shown));
+        row[1] >= pane[1] - 0.5 && row[1] + row[3] <= pane[1] + pane[3] + 0.5
+    };
+
+    // At the top: what stands above the table is drawn as ever, and the table starts.
+    assert!(rt.find(CARD_KEY).is_some());
+    assert_eq!(drawn_alerts(&rt), ["Note"]);
+    assert!(on_screen(&rt, "First paragraph."));
+    assert!(on_screen(&rt, "Meaning"));
+    let top = built_table_rows(&rt);
+    assert_eq!(top.first(), Some(&0));
+    assert!(top.len() < LONG_TABLE_ROWS / 2, "{} rows built", top.len());
+
+    // At the end: the last rows, the diagram and the text after the table, however far the
+    // heights of the rows nobody has seen were misjudged.
+    scroll_to(&mut rt, 1_000_000.0);
+    let bottom = built_table_rows(&rt);
+    assert_eq!(bottom.last(), Some(&(LONG_TABLE_ROWS - 1)), "{bottom:?}");
+    assert!(!bottom.contains(&0), "{bottom:?}");
+    assert!(
+        bottom.len() < LONG_TABLE_ROWS / 2,
+        "{} rows built",
+        bottom.len()
+    );
+    assert!(on_screen(&rt, "Last paragraph."));
+    assert!(on_screen(&rt, "Ingest"), "the diagram is drawn");
+    assert_eq!(
+        rt.elements()
+            .iter()
+            .filter(|e| !e.exiting && e.role == "figure")
+            .count(),
+        1
+    );
+
+    // On the way back every row is there once, in order, and none is skipped.
+    let mut seen = std::collections::BTreeSet::new();
+    let mut y = rt.state.preview.preview_scroll_pos().offset[1];
+    while y > 0.0 {
+        let rows = built_table_rows(&rt);
+        assert!(
+            rows.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "{rows:?}"
+        );
+        seen.extend(rows);
+        y -= 300.0;
+        scroll_to(&mut rt, y.max(0.0));
+    }
+    seen.extend(built_table_rows(&rt));
+    assert_eq!(seen.len(), LONG_TABLE_ROWS);
+    assert!(on_screen(&rt, "First paragraph."));
+    assert_eq!(built_table_rows(&rt).first(), Some(&0));
+}
+
+#[test]
+fn copying_all_of_a_markdown_preview_takes_the_rows_that_are_not_built() {
+    let fx = create_preview_fixture();
+    let mut rt = long_table_runtime(&fx);
+    let first = rect_of_text(&rt, "First paragraph.");
+    click_times(&mut rt, (first[0] + 10.0, first[1] + first[3] / 2.0), 1);
+    window_key(&mut rt, Key::Command('a'), cmd());
+    let copied = copy_text(&mut rt).expect("the document");
+
+    let mut expected = String::from(
+        "title\tLong table\n\nFirst paragraph.\n\nNote\n\nInside the note.\n\nName\tMeaning\n",
+    );
+    for row in 0..LONG_TABLE_ROWS {
+        let picture = if row == LONG_TABLE_IMAGE_ROW {
+            ":glintdiffimg0: "
+        } else {
+            ""
+        };
+        let meaning = if row % 7 == 3 {
+            LONG_TABLE_WRAPS
+        } else {
+            "short"
+        };
+        expected.push_str(&format!("{picture}name {row}\t{meaning} {row}\n"));
+    }
+    let (table, after) = copied
+        .split_at_checked(expected.len())
+        .unwrap_or((copied.as_str(), ""));
+    assert_eq!(table, expected);
+    assert!(after.trim_end().ends_with("Last paragraph."), "{after:?}");
+    let built = built_table_rows(&rt);
+    assert!(
+        !built.contains(&(LONG_TABLE_ROWS - 1)),
+        "copying built every row: {built:?}"
+    );
 }
 
 #[test]
@@ -31731,6 +32275,160 @@ fn overview_rail_press_drag_hover_cover_top_middle_and_bottom() {
         rt.find(OVERVIEW_RAIL_TOOLTIP_KEY).is_none(),
         "tooltip should disappear when pointer leaves rail"
     );
+}
+
+/// A window whose main pane shows the overview rail's sample diff, with the interface text at
+/// `ui_size` points and the window at `window`.
+fn rail_tooltip_runtime(fx: &Fixture, ui_size: f32, window: (f32, f32)) -> Runtime<AppState> {
+    let sample = glintdiff_core::overview_rail::sample::overview_rail_scene();
+    let mut config = glintdiff_core::config::AppConfig::default();
+    config.ui.fonts.interface.size = ui_size;
+    let mut state = font_app(fx, config);
+    state.diff_layout = DiffLayoutMode::Unified;
+    state.inspector_open = false;
+    state.nav_open = false;
+    state.selected_path = Some(sample.focused.stat.path.clone());
+    state.all_comments = sample.focused.comments.clone();
+    state.focused = Some(sample.focused);
+    state.set_external(sample.external);
+    state.main_file_changed();
+    let mut rt = Runtime::new(state, view, window, Env::new(true, 2.0));
+    rt.on_key = Some(handle_key);
+    settle_frames(&mut rt);
+    rt
+}
+
+/// The hover tooltip of the overview rail, when one shows.
+fn rail_tooltip(rt: &Runtime<AppState>) -> Option<rune::ElementInfo> {
+    rt.elements().into_iter().find(|e| {
+        !e.exiting && e.key.as_deref() == Some(crate::overview_rail_ui::OVERVIEW_RAIL_TOOLTIP_KEY)
+    })
+}
+
+#[test]
+fn the_rail_tooltip_stays_whole_inside_the_pane_beside_its_mark() {
+    use crate::overview_rail_ui::{OVERVIEW_RAIL_KEY, RailHover};
+
+    let fx = create_preview_fixture();
+    // The tooltip is as tall as its text, which follows the interface font.
+    for ui_size in [12.5, 24.0] {
+        let mut rt = rail_tooltip_runtime(&fx, ui_size, (1320.0, 820.0));
+        let rail = rect_of_key(&rt, OVERVIEW_RAIL_KEY);
+        let mut heights = Vec::new();
+        for (fraction, tooltip) in [
+            (0.0, "Hunk 1, line 1"),
+            (0.5, "Hunk 2, line 700 and 3 more"),
+            (1.0, "Hunk 3, line 1,400"),
+        ] {
+            // One that is up, or still fading out, glides to the next mark; each of these is a
+            // tooltip of its own.
+            rt.update(|s, _| s.overview_rail.hover = None);
+            rest(&mut rt);
+            assert!(rail_tooltip(&rt).is_none());
+            rt.update(|s, _| {
+                s.overview_rail.hover = Some(RailHover {
+                    bucket: 0,
+                    y_fraction: fraction,
+                    tooltip: tooltip.to_string(),
+                });
+            });
+            // The frame that shows it first shows it in its place, and it stays there.
+            rt.frame(1.0 / 60.0);
+            let tip = rail_tooltip(&rt).expect("the tooltip");
+            settle_frames(&mut rt);
+            let rested = rail_tooltip(&rt).expect("the tooltip");
+            assert_eq!(tip.rect, rested.rect, "{ui_size} {fraction}: no jump");
+            assert_eq!(tip.role, "tooltip");
+            assert_eq!(tip.label.as_deref(), Some(tooltip));
+
+            let [_, y, _, h] = tip.rect;
+            let (top, bottom) = (rail[1] + 4.0, rail[1] + rail[3] - 4.0);
+            assert!(
+                y >= top - 0.01 && y + h <= bottom + 0.01,
+                "{ui_size} {fraction}: {:?} in {rail:?}",
+                tip.rect
+            );
+            // Centered on the mark, unless an edge keeps it from that.
+            let centered = rail[1] + fraction * rail[3] - h / 2.0;
+            let expected = centered.clamp(top, bottom - h);
+            assert!((y - expected).abs() < 1.0, "{y} for {expected}");
+            assert!((tip.rect[0] + tip.rect[2] - (rail[0] - 6.0)).abs() < 0.6);
+            // All of its text is in it.
+            let text = rect_of_text(&rt, tooltip);
+            assert!(text[1] >= y && text[1] + text[3] <= y + h, "{text:?}");
+            heights.push(h);
+        }
+        assert!(heights.iter().all(|h| *h == heights[0]), "{heights:?}");
+
+        // On its way from the last mark to the first it is in the pane at every frame.
+        rt.update(|s, _| {
+            if let Some(hover) = &mut s.overview_rail.hover {
+                hover.y_fraction = 0.0;
+            }
+        });
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+            let [_, y, _, h] = rail_tooltip(&rt).expect("the tooltip").rect;
+            assert!(y >= rail[1] && y + h <= rail[1] + rail[3], "{y} {h}");
+        }
+    }
+}
+
+#[test]
+fn the_rail_tooltip_never_takes_the_pointer_from_the_rail() {
+    use crate::overview_rail_ui::{OVERVIEW_RAIL_KEY, OVERVIEW_RAIL_TOOLTIP_KEY, RailHover};
+
+    let fx = create_preview_fixture();
+    let mut rt = rail_tooltip_runtime(&fx, 12.5, (1320.0, 820.0));
+    let rail = rect_of_key(&rt, OVERVIEW_RAIL_KEY);
+    let cx = rail[0] + rail[2] / 2.0;
+    // Down the whole rail: a tooltip that shows is beside the pointer, and the next point is
+    // still the rail's.
+    let mut shown = 0;
+    let mut y = rail[1] + 1.0;
+    while y < rail[1] + rail[3] {
+        rt.pointer_move(cx, y);
+        rt.frame(1.0 / 60.0);
+        if let Some(tip) = rail_tooltip(&rt) {
+            shown += 1;
+            assert!(tip.rect[0] + tip.rect[2] <= rail[0], "{:?}", tip.rect);
+        }
+        y += 7.0;
+    }
+    assert!(shown > 3, "{shown} tooltips");
+
+    // A press while one shows is the rail's.
+    let top = rt.state.preview.text_scroll_offset();
+    rt.pointer_down(cx, rail[1] + rail[3] - 2.0);
+    rt.pointer_up(cx, rail[1] + rail[3] - 2.0);
+    settle_frames(&mut rt);
+    assert!(rt.state.preview.text_scroll_offset() > top);
+
+    // In a pane too narrow for the text in one line the tooltip still ends beside the rail,
+    // and says all of it.
+    let long = "Comment, line 412 and 2 more marks on lines 413, 415 and 420 of this file";
+    let mut rt = rail_tooltip_runtime(&fx, 12.5, (300.0, 500.0));
+    rt.update(|s, _| {
+        s.overview_rail.hover = Some(RailHover {
+            bucket: 0,
+            y_fraction: 1.0,
+            tooltip: long.to_string(),
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    let (rail, pane) = (
+        rect_of_key(&rt, OVERVIEW_RAIL_KEY),
+        rect_of_key(&rt, "overview-rail-wrapper"),
+    );
+    let tip = rect_of_key(&rt, OVERVIEW_RAIL_TOOLTIP_KEY);
+    assert!(tip[0] >= pane[0] && tip[0] + tip[2] <= rail[0], "{tip:?}");
+    assert!(tip[1] >= pane[1] && tip[1] + tip[3] <= pane[1] + pane[3]);
+    let text = rect_of_text(&rt, long);
+    assert!(
+        text[0] >= tip[0] && text[0] + text[2] <= tip[0] + tip[2],
+        "{text:?} in {tip:?}"
+    );
+    assert!(text[1] >= tip[1] && text[1] + text[3] <= tip[1] + tip[3]);
 }
 
 #[test]

@@ -17,8 +17,8 @@ use glintdiff_core::overview_rail::{
 use glintdiff_core::review_threads::{self, ThreadPlace};
 use glintdiff_core::store::{CommentState, DerivedStatus, DiffSide};
 use rune::{
-    Color, Cursor, Drag, El, Key, KeyEvent, LiveRegion, LiveRev, Phase, PointerEvent, ScrollPos,
-    Tx, el, row, text,
+    Align, Color, Cursor, Drag, El, Key, KeyEvent, LiveRegion, LiveRev, Phase, PointerEvent,
+    ScrollPos, Side, Tx, col, el, row, text,
 };
 use rune_kit::Kit;
 
@@ -38,8 +38,10 @@ const TICK_HEIGHT: f32 = 3.0;
 /// Minimum height of a drawn hunk bar in logical points so single-line hunks stay visible.
 const MIN_HUNK_BAR_HEIGHT: f32 = 2.0;
 
-/// Approximate height of the hover tooltip pill, used to clamp it inside the rail's height.
-const TOOLTIP_ESTIMATED_HEIGHT: f32 = 24.0;
+/// The point of the rail the hover tooltip stands beside.
+const TOOLTIP_ANCHOR_KEY: &str = "overview-rail-tooltip-anchor";
+/// The pane and its rail: what the hover tooltip stays inside.
+const RAIL_PANE_KEY: &str = "overview-rail-wrapper";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OverviewInputsKey {
@@ -53,10 +55,9 @@ struct OverviewInputsKey {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RailHover {
     pub bucket: usize,
-    pub y: f32,
-    /// When set by a headless scene, resolves `y` as `fraction * rail_height` so the tooltip
-    /// stays aligned to its mark at any window height.
-    pub y_fraction: Option<f32>,
+    /// How far down the rail the mark is (`0.0..=1.0`), so the tooltip stays beside it at any
+    /// height of the pane.
+    pub y_fraction: f32,
     pub tooltip: String,
 }
 
@@ -239,8 +240,7 @@ impl OverviewRailUi {
                 buckets.hover_bucket(idx).and_then(|(hit_idx, bucket)| {
                     bucket.tooltip().map(|tooltip| RailHover {
                         bucket: hit_idx,
-                        y: hit_idx as f32 + 0.5,
-                        y_fraction: None,
+                        y_fraction: (hit_idx as f32 + 0.5) / height,
                         tooltip,
                     })
                 })
@@ -311,19 +311,11 @@ impl OverviewRailUi {
     }
 
     /// Seeds a deterministic hover tooltip at `fraction` (`0.0..=1.0`) of the rail's height for
-    /// headless scenes and visual snapshots (`fallback_height` positions frame 1 before layout
-    /// reports the measured height).
-    pub fn set_hover_for_scene_fraction(
-        &mut self,
-        fraction: f32,
-        fallback_height: f32,
-        tooltip: impl Into<String>,
-    ) {
-        let frac = fraction.clamp(0.0, 1.0);
+    /// headless scenes and visual snapshots.
+    pub fn set_hover_for_scene_fraction(&mut self, fraction: f32, tooltip: impl Into<String>) {
         self.hover = Some(RailHover {
             bucket: 0,
-            y: frac * fallback_height.max(1.0),
-            y_fraction: Some(frac),
+            y_fraction: fraction.clamp(0.0, 1.0),
             tooltip: tooltip.into(),
         });
     }
@@ -856,17 +848,8 @@ pub(crate) fn with_overview_rail(
         .keyboard_focus_only()
         .wheel_scrolls(scroll_key)
         .on_layout_tx(|st: &mut AppState, rect, tx: &mut Tx| {
-            let prev = st.overview_rail.height();
             st.overview_rail.set_height(rect[3]);
-            let needs_tooltip_reposition = st
-                .overview_rail
-                .hover
-                .as_ref()
-                .is_some_and(|h| h.y_fraction.is_some())
-                && (st.overview_rail.height() - prev).abs() > 0.25;
-            if !needs_tooltip_reposition {
-                tx.live_only();
-            }
+            tx.live_only();
         })
         .on_drag(move |st: &mut AppState, d: &mut Drag, tx: &mut Tx| {
             st.overview_rail.set_height(d.h);
@@ -970,43 +953,35 @@ pub(crate) fn with_overview_rail(
         )
         .child(hunk_canvas)
         .child(viewport_canvas)
-        .child(ticks_canvas);
+        .child(ticks_canvas)
+        .children(s.overview_rail.hover.as_ref().map(|hover| {
+            el().key(TOOLTIP_ANCHOR_KEY)
+                .pin(Some(0.0), None, Some(0.0), None)
+                .top_frac(hover.y_fraction)
+                .h(0.0)
+                .a11y_hidden()
+        }));
 
-    let mut wrapper = row()
-        .key("overview-rail-wrapper")
+    let mut pane = row()
+        .key(RAIL_PANE_KEY)
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .child(viewport)
         .child(rail);
-
     if let Some(hover) = &s.overview_rail.hover {
-        wrapper = wrapper.child(render_rail_tooltip(
-            hover,
-            s.overview_rail.height(),
-            theme,
-            kit,
-        ));
+        pane = pane.child(render_rail_tooltip(hover, theme, kit));
     }
-    wrapper
+    pane
 }
 
-/// Edge-safe hover tooltip anchored cleanly to the left of the right-edge overview rail.
-/// Kept isolated so adopting `HoverCard::boundary(...)` / `PointerEdgePolicy::Flip` in a future
-/// Rune bump is a one-line swap here.
-fn render_rail_tooltip(hover: &RailHover, rail_height: f32, theme: &GuiTheme, kit: &Kit) -> El {
-    let resolved_y = match hover.y_fraction {
-        Some(fraction) if rail_height > 0.0 => fraction * rail_height,
-        _ => hover.y,
-    };
-    let top = if rail_height > 0.0 {
-        let max_y = (rail_height - TOOLTIP_ESTIMATED_HEIGHT - 4.0).max(4.0);
-        (resolved_y - TOOLTIP_ESTIMATED_HEIGHT * 0.5).clamp(4.0, max_y)
-    } else {
-        (resolved_y - TOOLTIP_ESTIMATED_HEIGHT * 0.5).max(4.0)
-    };
-    el().key(OVERVIEW_RAIL_TOOLTIP_KEY)
-        .pin(None, Some(top), Some(DESKTOP_RAIL_WIDTH + 6.0), None)
+/// The hover tooltip, left of its mark on the rail. Rune places it in the layout that measures
+/// it: centered on the mark, whole inside the pane at both ends of the rail whatever the
+/// interface font, and never over the rail, whose pointer it would take (a text too wide for
+/// the pane wraps instead).
+fn render_rail_tooltip(hover: &RailHover, theme: &GuiTheme, kit: &Kit) -> El {
+    col()
+        .key(OVERVIEW_RAIL_TOOLTIP_KEY)
         .px(8.0)
         .py(4.0)
         .radius(5.0)
@@ -1016,7 +991,11 @@ fn render_rail_tooltip(hover: &RailHover, rail_height: f32, theme: &GuiTheme, ki
         .label(hover.tooltip.clone())
         .child(
             text(hover.tooltip.clone())
+                .wrap()
                 .font(theme.small(kit))
                 .color(theme.ink),
         )
+        .anchored_fit(TOOLTIP_ANCHOR_KEY, Side::Left, Align::Center, 6.0)
+        .anchored_in(RAIL_PANE_KEY)
+        .anchored_margin(4.0)
 }
