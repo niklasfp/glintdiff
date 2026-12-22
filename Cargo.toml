@@ -7,9 +7,9 @@ members = [
     "crates/glintdiff-cli",
     "crates/glintdiff-bench",
 ]
-# `glintdiff-gui` pins the pre-release Anomaly Rune toolkit from Git along with its
-# `[patch.crates-io]` table; keeping it in its own workspace keeps the core crates
-# publishable to crates.io and avoids pulling GPU UI crates into `glintdiff`.
+# `glintdiff-gui` pins the pre-release Anomaly Rune toolkit from Git; keeping it in its
+# own workspace keeps the core crates publishable to crates.io and avoids pulling GPU UI
+# crates into `glintdiff`.
 exclude = ["crates/glintdiff-gui"]
 
 [workspace.package]

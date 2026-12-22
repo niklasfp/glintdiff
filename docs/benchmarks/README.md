@@ -84,7 +84,7 @@ are and exit.
 | `glintdiff-bench core` | `core` | `glintdiff-core` only: the startup steps both frontends share, and the file watcher |
 | `bench_tui` (bench target in `glintdiff-tui`) | `tui` | The real model, background worker and renderer, drawing into a `ratatui` `TestBackend` of 160x45 cells |
 | `bench_gui` (bench target in `glintdiff-gui`) | `gui` | The real application state, key handler, background worker and view in a headless `rune::Runtime` at 1320x820, scale 2. Frames run the `poll` hook, the view, layout and paint-list building; nothing is rasterised |
-| `glintdiff-gui --snap` | `gui-app` | The real desktop executable rendering one frame to a PNG, which is the only measurement that includes GPU setup and rasterisation. Rune compiles `--snap` into release builds only with its `tooling` feature, so `run.sh` builds this one executable with `--features tooling` |
+| `glintdiff-gui --snap` | `gui-app` | The real desktop executable rendering one frame to a PNG, which is the only measurement that includes GPU setup and rasterisation. Rune has `--snap` only in a build with its `tooling` feature, so `run.sh` builds this one executable with `--features tooling` |
 
 Every measured process runs with GlintDiff's built-in settings, so results do not depend on
 who runs the benchmark: the runner points `GLINTDIFF_CONFIG` at a file that does not exist, and

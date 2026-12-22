@@ -369,10 +369,6 @@ jobs:
         shell: bash
         run: df -h
 
-      - name: Install Linux desktop link libraries
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev
-
       - name: Run Clippy
         run: cargo clippy --manifest-path crates/glintdiff-gui/Cargo.toml --locked --all-targets -- -D warnings
 

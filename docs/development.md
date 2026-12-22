@@ -16,7 +16,7 @@ repeat them.
 
 ## Workspace layout
 
-GlintDiff uses two Cargo workspaces so the pre-release Anomaly Rune GPU stack and its `[patch.crates-io]` table stay isolated from `glintdiff` CLI/TUI builds:
+GlintDiff uses two Cargo workspaces so the pre-release Anomaly Rune GPU stack, pinned to one Git commit, stays isolated from `glintdiff` CLI/TUI builds:
 
 ```text
 glintdiff/
@@ -337,8 +337,8 @@ has would need a second target built on a runner that has it, which is not part 
 Both apps render named scenes without a terminal or a window, for visual checks and for the
 documentation. `--list-scenes` prints the scene names of each; the commands are in
 [AGENTS.md](../AGENTS.md#commands--verification). `glintdiff-gui` does it through Rune's
-headless screenshot tooling (`--snap` / `--scene`), the terminal UI through the `snap_tui`
-example, which writes an SVG.
+headless screenshot tooling (`--snap` / `--scene`), which a build has only with
+`--features tooling`, the terminal UI through the `snap_tui` example, which writes an SVG.
 
 A terminal frame becomes a PNG in one way, for a pull request and for the README alike:
 

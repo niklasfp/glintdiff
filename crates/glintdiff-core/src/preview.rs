@@ -80,8 +80,8 @@ impl ImageFormat {
     }
 
     /// Whether `glintdiff-core` can decode this format to RGBA pixels itself (for terminal image
-    /// previews and pixel-by-pixel diffs). AVIF is header-probed in core and decoded natively by
-    /// Rune in `glintdiff-gui`.
+    /// previews and pixel-by-pixel diffs). AVIF is header-probed in core and decoded by the
+    /// system's decoder, through Rune, in `glintdiff-gui`.
     pub fn supports_pixel_decode(self) -> bool {
         self != Self::Avif
     }

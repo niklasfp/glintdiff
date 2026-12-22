@@ -1109,3 +1109,160 @@ fn embedded_key_check_names_what_a_build_is_missing() {
     assert_eq!(empty.kind, UpdateErrorKind::Format);
     assert!(trust::check_keys_present(&[a], "not-a-key").is_err());
 }
+
+/// Answers each connection with the next of `answers`, whose pieces are sent `pause` apart, and
+/// gives back what was asked.
+fn raw_server(
+    answers: Vec<Vec<Vec<u8>>>,
+    pause: Duration,
+) -> (String, thread::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let base = format!("http://{}", listener.local_addr().expect("local_addr"));
+    let server = thread::spawn(move || {
+        let mut asked = Vec::new();
+        for pieces in answers {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            asked.push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+            for (i, piece) in pieces.iter().enumerate() {
+                if i > 0 {
+                    thread::sleep(pause);
+                }
+                if stream
+                    .write_all(piece)
+                    .and_then(|()| stream.flush())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+        asked
+    });
+    (base, server)
+}
+
+fn body_of(answer: super::UpdateResponse) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut body = answer.body;
+    body.read_to_end(&mut bytes).map(|_| bytes)
+}
+
+#[test]
+fn the_updater_gets_every_answer_as_the_server_gave_it() {
+    let (base, server) = raw_server(
+        vec![
+            vec![b"HTTP/1.1 200 OK\r\nETag: \"a1\"\r\nContent-Length: 5\r\nConnection: close\r\n\r\nbytes".to_vec()],
+            vec![b"HTTP/1.1 304 Not Modified\r\nETag: \"a1\"\r\nConnection: close\r\n\r\n".to_vec()],
+            vec![b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()],
+        ],
+        Duration::ZERO,
+    );
+    let http = UpdateHttp::new().unwrap();
+    let minute = Duration::from_secs(60);
+    let headers = [
+        ("User-Agent".to_string(), "GlintDiff/1".to_string()),
+        ("If-None-Match".to_string(), "\"a1\"".to_string()),
+    ];
+    let url = format!("{base}/latest.json");
+
+    let first = http.get(&url, &headers[..1], minute).unwrap();
+    assert_eq!(first.status, 200);
+    assert!(
+        first
+            .headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("etag") && value == "\"a1\"")
+    );
+    assert_eq!(body_of(first).unwrap(), b"bytes");
+    assert_eq!(http.get(&url, &headers, minute).unwrap().status, 304);
+    assert_eq!(http.get(&url, &[], minute).unwrap().status, 404);
+
+    let asked = server.join().unwrap();
+    assert!(
+        asked[0].contains("user-agent: glintdiff/1\r\n"),
+        "{}",
+        asked[0]
+    );
+    assert!(
+        asked[1].contains("if-none-match: \"a1\"\r\n"),
+        "{}",
+        asked[1]
+    );
+}
+
+#[test]
+fn the_updater_is_refused_what_a_check_is_refused() {
+    let http = UpdateHttp::new().unwrap();
+    let minute = Duration::from_secs(60);
+    for url in [
+        "http://example.com/latest.json",
+        "https://user:secret@example.com/latest.json",
+        "file:///etc/hosts",
+        "https://example.com/a\\b",
+        "",
+    ] {
+        let err = http.get(url, &[], minute).err().expect("refused");
+        assert_eq!(err.kind, UpdateErrorKind::Verification, "{url}: {err}");
+    }
+    let bad_header = [("X-Test".to_string(), "a\r\nb: c".to_string())];
+    assert!(
+        http.get("https://example.com/", &bad_header, minute)
+            .is_err()
+    );
+
+    let (base, server) = raw_server(
+        vec![vec![
+            b"HTTP/1.1 302 Found\r\nLocation: https://example.com/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        ]],
+        Duration::ZERO,
+    );
+    let err = http.get(&base, &[], minute).err().expect("refused");
+    assert_eq!(err.kind, UpdateErrorKind::Verification, "{err}");
+    server.join().unwrap();
+}
+
+#[test]
+fn a_download_outlasts_the_stall_limit_but_not_a_stall_or_its_deadline() {
+    let answer = || {
+        let mut pieces =
+            vec![b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\n".to_vec()];
+        pieces.extend((0..6).map(|_| b"x".to_vec()));
+        pieces
+    };
+    let pause = Duration::from_millis(150);
+    let get = |stall: Duration, timeout: Duration| {
+        let (base, server) = raw_server(vec![answer()], pause);
+        let http = UpdateHttp::with_stall_timeout(stall).unwrap();
+        let read = body_of(http.get(&base, &[], timeout).unwrap());
+        server.join().unwrap();
+        read
+    };
+    let minute = Duration::from_secs(60);
+    // About 900 ms in all, never 600 ms without a byte.
+    assert_eq!(get(Duration::from_millis(600), minute).unwrap(), b"xxxxxx");
+    assert!(get(Duration::from_millis(50), minute).is_err(), "a stall");
+    assert!(get(minute, Duration::from_millis(300)).is_err(), "too long");
+}
+
+#[test]
+fn a_server_that_goes_quiet_is_not_waited_for_past_the_timeout() {
+    let head = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n".to_vec();
+    let pause = Duration::from_millis(1500);
+    for (when, pieces) in [
+        ("before the answer", vec![Vec::new(), head.clone()]),
+        ("before the body", vec![head, b"x".to_vec()]),
+    ] {
+        let (base, server) = raw_server(vec![pieces], pause);
+        let http = UpdateHttp::new().unwrap();
+        let begun = std::time::Instant::now();
+        let read = http
+            .get(&base, &[], Duration::from_millis(200))
+            .map(body_of);
+        let took = begun.elapsed();
+        assert!(!matches!(read, Ok(Ok(_))), "{when}");
+        assert!(took < Duration::from_millis(1200), "{when}: {took:?}");
+        server.join().unwrap();
+    }
+}

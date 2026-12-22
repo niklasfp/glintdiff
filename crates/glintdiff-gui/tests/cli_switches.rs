@@ -133,7 +133,7 @@ fn help_lists_the_shared_switches_and_version_names_the_app() {
         "--theme <THEME>",
         "- since-last-review:",
         "--mcp",
-        "Headless tooling (passed to Rune):",
+        "Headless tooling (passed to Rune, only in a build with its `tooling` feature):",
     ] {
         assert!(help.contains(needle), "{needle:?} missing from:\n{help}");
     }

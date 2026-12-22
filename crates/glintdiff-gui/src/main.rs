@@ -5,7 +5,7 @@
 //!
 //! `--repo`, `--base`, `--mode`, `--commit`, `--pr` and `--theme` are shared with `glintdiff`.
 //!
-//! Headless snapshot examples:
+//! Headless snapshot examples (only in a build with `--features tooling`):
 //!   glintdiff-gui --repo . --snap diff.png --scene diff --theme dark --size 1320x820 --scale 2
 //!   glintdiff-gui --repo . --snap inspector.png --scene inspector --theme light --size 1320x820 --scale 2
 #![forbid(unsafe_code)]
@@ -22,7 +22,7 @@ use glintdiff_gui::cli::{self, Invocation};
 use glintdiff_gui::renderer::RendererChoice;
 use glintdiff_gui::repository_ui::{FileMenu, menu_items};
 use glintdiff_gui::{
-    AppState, GuiConfig, app_spec, code_mode_ui, login_env, nav_modifiers, quit_ui,
+    AppState, GuiConfig, TEXT_DRAG, app_spec, code_mode_ui, login_env, nav_modifiers, quit_ui,
 };
 use rune::{App, Titlebar};
 
@@ -224,7 +224,9 @@ fn main() {
             .unwrap_or_default();
         RendererChoice::for_process(renderer, setting)
     });
-    let mut app = App::new(app_spec(empty_init)).titlebar(Titlebar::new(40.0));
+    let mut app = App::new(app_spec(empty_init))
+        .titlebar(Titlebar::new(40.0))
+        .text_drag_and_drop(TEXT_DRAG);
     if let Some(choice) = &renderer {
         app = app.cpu_first(choice.cpu_first);
     }

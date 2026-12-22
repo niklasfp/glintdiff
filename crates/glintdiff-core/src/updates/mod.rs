@@ -23,7 +23,9 @@ pub mod trust;
 
 use std::fmt;
 
-pub use fetch::{UpdateCheckRequest, UpdateEndpoints, check_for_updates};
+pub use fetch::{
+    UpdateCheckRequest, UpdateEndpoints, UpdateHttp, UpdateResponse, check_for_updates,
+};
 pub use manifest::{
     ManifestBuildInput, ManifestTarget, ReleaseManifest, ReleaseSpec, TargetBuildInput,
     allowed_update_url, build_and_sign_manifest, collect_release_targets, compare_semver,

@@ -14,7 +14,7 @@ use glintdiff_core::config::Renderer;
 static VERSION: LazyLock<String> = LazyLock::new(glintdiff_core::app_version_with_sha);
 
 const RUNE_HELP: &str = "\
-Headless tooling (passed to Rune):
+Headless tooling (passed to Rune, only in a build with its `tooling` feature):
       --snap <FILE.png>  Render a headless PNG screenshot
       --scene <NAME>     Scene to render (see --list-scenes)
       --list-scenes      Print the scene names
@@ -421,7 +421,7 @@ mod tests {
             "--commit <REV>",
             "--theme <THEME>",
             "--mcp",
-            "Headless tooling (passed to Rune):",
+            "Headless tooling (passed to Rune, only in a build with its `tooling` feature):",
             "--snap <FILE.png>",
         ] {
             assert!(help.contains(needle), "{needle:?} missing from:\n{help}");
