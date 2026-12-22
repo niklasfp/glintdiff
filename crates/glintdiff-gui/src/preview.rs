@@ -545,7 +545,7 @@ pub(crate) fn picture_stage(
     kit: &Kit,
 ) -> El {
     // The first frame, before the stage has been measured: the picture is drawn over it at its
-    // own size (or the room there is), so no frame lacks it.
+    // own size (or the width there is, cut at the stage's edge), so no frame lacks it.
     let (staged, unmeasured) = match zoom.measured_size() {
         Some(_) => (picture, None),
         None => (el(), Some(picture)),
@@ -564,6 +564,7 @@ pub(crate) fn picture_stage(
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .padding(24.0)
                 .center()
+                .clip_soft(0.0)
                 .child(
                     picture
                         .w_full()

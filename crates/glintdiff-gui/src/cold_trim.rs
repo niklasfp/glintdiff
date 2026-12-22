@@ -29,16 +29,15 @@ pub(crate) struct ColdTrim {
 }
 
 impl ColdTrim {
-    /// The state for the window's next repository, which owes a trim for the one left behind.
-    pub(crate) fn repository_left(mut self) -> Self {
+    /// The window is about to show another repository, or none: a trim is owed for this one.
+    pub(crate) fn repository_left(&mut self) {
         self.repository_left = true;
         self.large_shown = None;
-        self
     }
 
     /// Takes in what the main pane shows now (its path and how much of it is loaded) and says
     /// whether something was left that is worth a trim. The same file loaded again, or shown in
-    /// its other view, has not been left.
+    /// its other view, has not been left, also when what is loaded of it now is small.
     fn settle(&mut self, shown: Option<(&str, usize)>) -> bool {
         let left_large = self
             .large_shown
@@ -50,6 +49,7 @@ impl ColdTrim {
                     self.large_shown = Some(path.to_string());
                 }
             }
+            Some((path, _)) if self.large_shown.as_deref() == Some(path) => {}
             _ => self.large_shown = None,
         }
         std::mem::take(&mut self.repository_left) || left_large

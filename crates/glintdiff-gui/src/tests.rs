@@ -12469,12 +12469,12 @@ fn closing_or_replacing_the_repository_gives_back_what_its_review_kept() {
     assert!(rt.state.no_repository);
     assert_eq!(trims(&rt), 1, "once, however many frames follow");
 
-    // Opening one from the start page leaves nothing worth it but the page; replacing the
-    // repository on screen is a close as well. Both go through the same switch.
+    // Opening one from the start page leaves no repository behind; replacing the one on
+    // screen does.
     rt.update(|s, _| s.open_repository(fx.config.repo_path.clone()));
     settle_frames(&mut rt);
     assert!(rt.state.workspace.is_some());
-    let opened = trims(&rt);
+    assert_eq!(trims(&rt), 1);
     rt.update(|s, _| s.select_file(TRIM_LARGE));
     settle_frames(&mut rt);
     let other = create_fixture();
@@ -12484,7 +12484,25 @@ fn closing_or_replacing_the_repository_gives_back_what_its_review_kept() {
         open_repository_path(&rt.state),
         Some(canonical(&other.config.repo_path))
     );
-    assert_eq!(trims(&rt), opened + 1, "the large file and its repository");
+    assert_eq!(trims(&rt), 2, "the large file and its repository");
+}
+
+/// What a large file kept is given back when another file shows, also when the last thing
+/// loaded of it was small.
+#[test]
+fn a_large_file_that_became_small_is_still_left() {
+    let (fx, mut rt) = trim_runtime();
+    rt.update(|s, _| s.select_file(TRIM_LARGE));
+    settle_frames(&mut rt);
+    std::fs::write(fx.config.repo_path.join(TRIM_LARGE), "one line\n").unwrap();
+    rt.update(|s, _| s.reload_repo());
+    settle_frames(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some(TRIM_LARGE));
+    assert_eq!(trims(&rt), 0);
+    rt.update(|s, _| s.select_file("src/pricing.rs"));
+    settle_frames(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some("src/pricing.rs"));
+    assert_eq!(trims(&rt), 1);
 }
 
 // ----- "Load anyway" holds for the file -----------------------------------------------------
@@ -13722,6 +13740,34 @@ fn a_picture_shows_in_its_first_frame_and_another_file_starts_fitted() {
     rt.update(|s, _| s.set_compare_mode(CompareMode::OnionSkin));
     rt.frame(1.0 / 60.0);
     seen(&rt, "compare-stage", crate::compare_ui::COMPARE_CANVAS_KEY);
+}
+
+/// Also when it is taller than the pane: it does not reach over the zoom buttons or the bar.
+#[test]
+fn a_tall_picture_stays_in_its_stage_in_the_first_frame() {
+    let fx = create_preview_fixture();
+    std::fs::write(
+        fx.config.repo_path.join("assets/tall.png"),
+        png_bytes(600, 1600, [0, 0, 255, 255]),
+    )
+    .unwrap();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.select_file("assets/tall.png");
+    state.preview.wait_for_images();
+    // `runtime` draws one frame.
+    let rt = window_runtime(state);
+    let stage = rect_of_key(&rt, "preview-stage-new");
+    let picture = rect_of_key(&rt, "preview-image-new");
+    // It keeps its shape and is cut at the edge: above the stage is what is there without it.
+    let ratio = picture[2] / picture[3];
+    assert!((ratio - 600.0 / 1600.0).abs() < 0.01, "{picture:?}");
+    assert!(picture[1] < stage[1], "taller than the stage: {picture:?}");
+    let x = stage[0] + stage[2] / 2.0;
+    let drawn_at = |y: f32| rt.element_at(x, y).map(|picked| picked.path().to_string());
+    let inside = drawn_at(stage[1] + 40.0).expect("the picture");
+    assert!(inside.contains("preview-image-new"), "{inside}");
+    let above = drawn_at(stage[1] - 6.0).expect("the caption or the bar");
+    assert!(!above.contains("preview-image-new"), "{above}");
 }
 
 #[test]
