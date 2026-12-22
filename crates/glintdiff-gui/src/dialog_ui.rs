@@ -77,7 +77,7 @@ impl AppState {
         self.palette_open
             || self.search_open
             || self.composer_open
-            || self.publish_open
+            || self.changes.scope.is_some()
             || self.thread_dialog.is_some()
             || self.open_pr.open
             || (self.queue.snooze.is_some() && self.queue_on_screen())

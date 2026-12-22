@@ -7,6 +7,7 @@ use glintdiff_core::assistant::runner::HeldAssistantTurn;
 use glintdiff_core::assistant::{RunnerUpdate, TurnSummary};
 use glintdiff_core::refs::BrowseRef;
 
+use super::changes::choose_part;
 use super::open_items::{active, open_work_fixture};
 use super::*;
 use crate::code_mode_ui::{PERMISSION_CARD_KEY, REQUEST_LINE_KEY};
@@ -101,16 +102,15 @@ fn the_agent_goes_on_through_the_tabs_and_whatever_shows_its_worktree() {
     // Another part of the same work, and a commit of History opened in Changes.
     text_key(&mut rt, "2");
     settle(&mut rt);
-    for (chip, target) in [
-        ("mode-committed", DiffTarget::CommittedOnly),
-        ("mode-uncommitted", DiffTarget::UncommittedOnly),
-        ("mode-since", DiffTarget::SinceLastReview),
-        ("mode-branch", DiffTarget::BranchAndWorkingTree),
+    for (part, target) in [
+        ("Committed", DiffTarget::CommittedOnly),
+        ("Uncommitted", DiffTarget::UncommittedOnly),
+        ("Since your last review", DiffTarget::SinceLastReview),
+        ("All changes", DiffTarget::BranchAndWorkingTree),
     ] {
-        click(&mut rt, chip);
-        settle(&mut rt);
+        choose_part(&mut rt, part);
         assert_eq!(rt.state.config.target, target);
-        goes_on(&rt, &turn, chip);
+        goes_on(&rt, &turn, part);
     }
     text_key(&mut rt, "4");
     settle(&mut rt);
@@ -344,6 +344,33 @@ fn a_request_is_named_on_every_tab_and_leads_to_the_card_without_an_answer() {
             }
         }
     }
+}
+
+/// The form beside the diff takes the place of the panel, and with it of the card.
+#[test]
+fn a_request_is_named_while_hand_off_shows_and_leads_to_the_card() {
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut rt = window(&fx, home.path());
+    let turn = agent_works(&mut rt);
+    rt.update(|s, _| {
+        s.show_inspector_tab(InspectorTab::Assistant);
+        s.open_hand_off();
+        s.apply_code_update(RunnerUpdate::Event(edit_request(1, true)));
+    });
+    settle(&mut rt);
+    assert!(rt.find(PERMISSION_CARD_KEY).is_none());
+    assert!(rt.find(REQUEST_LINE_KEY).is_some());
+    text_key(&mut rt, "y");
+    assert!(request_waits(&rt.state));
+
+    click(&mut rt, REQUEST_LINE_KEY);
+    settle(&mut rt);
+    assert!(rt.state.side_form().is_none());
+    assert!(rt.find(PERMISSION_CARD_KEY).is_some());
+    assert!(rt.find(REQUEST_LINE_KEY).is_none());
+    assert!(request_waits(&rt.state));
+    goes_on(&rt, &turn, "Hand off");
 }
 
 #[test]

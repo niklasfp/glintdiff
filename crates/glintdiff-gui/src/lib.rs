@@ -9,6 +9,7 @@ pub mod activity_ui;
 pub mod assistant_ui;
 pub mod blame_ui;
 pub mod branches_ui;
+pub mod changes_ui;
 pub mod cli;
 pub mod code_mode_ui;
 pub(crate) mod cold_trim;
@@ -18,6 +19,7 @@ pub mod copy_ui;
 pub mod crash_ui;
 pub mod description_ui;
 pub mod dialog_ui;
+pub mod finish_ui;
 pub mod focus_ui;
 pub mod frame_ui;
 pub mod front_matter_ui;
@@ -38,6 +40,7 @@ pub mod queue_page_ui;
 pub mod quit_ui;
 pub mod renderer;
 pub mod repository_ui;
+pub mod review_bar;
 pub mod review_queue_ui;
 pub mod rows;
 pub mod settings;
@@ -88,7 +91,7 @@ use glintdiff_core::font_settings::ResolvedFonts;
 use glintdiff_core::git::{DiffTarget, FlatTreeRow, GitRepository, flatten_directory_tree};
 use glintdiff_core::link_preview::sample::SampleCard;
 use glintdiff_core::nav::{DefinitionMatch, JumpHistory, JumpLocation, PeekSnippet};
-use glintdiff_core::providers::{ExternalReviewContext, PublishDefaults, ReviewVerdict};
+use glintdiff_core::providers::ExternalReviewContext;
 use glintdiff_core::pull_request::{PullRequestRef, review_title};
 use glintdiff_core::references::IssuePin;
 use glintdiff_core::review_threads::{CommentFilter, CommentKey, ThreadFolds};
@@ -399,6 +402,10 @@ pub enum PaletteAction {
     OpenCommentComposer,
     SyncExternal,
     OpenPublishModal,
+    /// Hands the open comments off to a coding agent, or exports them.
+    HandOff,
+    /// Opens the list of what the Changes tab can show.
+    ChooseScope,
     OpenPullRequest,
     OpenAssistant,
     AssistantQuickAction(QuickAction),
@@ -662,6 +669,8 @@ pub struct AppState {
     pub(crate) pending_nav_scroll: Option<usize>,
     /// The tabs of the window, the panes beside the main one, and where each tab was left.
     pub frame: frame_ui::FrameUi,
+    /// The Changes tab: the part of the review it shows, its bar and its panel.
+    pub changes: changes_ui::ChangesUi,
     /// The work the strip on the left lists.
     pub open_items: open_items::OpenItems,
     /// The row at the top of the main pane, as its list last said.
@@ -840,10 +849,8 @@ pub struct AppState {
     /// fixed one in tests and headless scenes.
     pub clock: Clock,
 
+    /// Finish review is open beside the diff, and what was typed into it (`finish_ui.rs`).
     pub publish_open: bool,
-    pub publish_verdict: ReviewVerdict,
-    /// The verdict the publish dialog opened with and how many of the comments it sends block.
-    pub publish_defaults: PublishDefaults,
     pub publish_summary: TextEdit,
 
     /// Thread actions on GitHub: the one on its way and the replies kept per thread.
@@ -1125,6 +1132,7 @@ impl AppState {
             source_identifiers: Vec::new(),
             pending_nav_scroll: None,
             frame: frame_ui::FrameUi::default(),
+            changes: changes_ui::ChangesUi::default(),
             open_items: open_items::OpenItems::default(),
             top_row: places::TopRow::default(),
             returning_to: None,
@@ -1218,8 +1226,6 @@ impl AppState {
             composer_snippet: None,
             composer_body: TextEdit::default(),
             publish_open: false,
-            publish_verdict: ReviewVerdict::Comment,
-            publish_defaults: PublishDefaults::for_comments(&[]),
             publish_summary: TextEdit::default(),
             thread_actions: Default::default(),
             thread_dialog: None,
@@ -1421,7 +1427,7 @@ impl AppState {
                 Some(format!("bucket:{}", bucket.label()))
             }
             Some(focus_ui::NavHeading::Dir(dir)) => Some(format!("dir:{dir}")),
-            None => self.selected_path.clone(),
+            Some(focus_ui::NavHeading::Symbol(_)) | None => self.selected_path.clone(),
         }
     }
 
@@ -2344,13 +2350,18 @@ impl AppState {
         if !self.acts_on_drawn_repository() {
             return;
         }
-        // A draft whose file the review no longer changes becomes no comment.
-        let path = self
+        let proposal = self
             .assistant
             .proposals
             .iter()
-            .find(|p| p.id == proposal_id)
-            .and_then(|p| p.path.clone());
+            .find(|p| p.id == proposal_id);
+        let path = proposal.and_then(|p| p.path.clone());
+        let side = proposal.and_then(|p| p.start_line.map(|_| p.side));
+        // Nor does one on a line of a version that is neither end of the review.
+        if self.part_refuses_comment(side) {
+            return;
+        }
+        // A draft whose file the review no longer changes becomes no comment.
         if let Some(refusal) = self.new_comment_refusal(path.as_deref()) {
             self.status_message = Some(refusal);
             return;
@@ -2494,39 +2505,6 @@ impl AppState {
         }
     }
 
-    /// Opens the explicit human-confirmation modal for publishing a GitHub PR review.
-    pub fn open_publish_modal(&mut self) {
-        if self.browsing_is_read_only() {
-            return;
-        }
-        if self.is_publishing() {
-            // One review at a time: the one on its way is answered first.
-            self.status_message = Some("A review is already being published.".to_string());
-            return;
-        }
-        if self.is_reloading() {
-            // The dialog would be for the review that is on its way out, and the answer of a
-            // switch closes it with what was typed.
-            self.status_message =
-                Some("The review is being reloaded. Publish when it is done.".to_string());
-            return;
-        }
-        if self.external.pull_request.is_some() {
-            self.palette_open = false;
-            self.composer_open = false;
-            self.theme_picker_open = false;
-            self.about_open = false;
-            self.publish_open = true;
-            self.publish_defaults = PublishDefaults::for_comments(&self.all_comments);
-            self.publish_verdict = self.publish_defaults.verdict;
-            self.publish_summary = TextEdit::default();
-            self.pending_focus = Some(PUBLISH_INPUT_KEY);
-        } else {
-            self.status_message =
-                Some("No cached PR for this branch — press S to sync GitHub PR first.".to_string());
-        }
-    }
-
     /// Opens the command palette and schedules auto-focus on its search input.
     pub fn open_palette(&mut self) {
         if self.composer_open && !self.composer_body.text.trim().is_empty() {
@@ -2536,16 +2514,8 @@ impl AppState {
             );
             return;
         }
-        if self.publish_open && !self.publish_summary.text.trim().is_empty() {
-            self.status_message = Some(
-                "Finish or cancel the review summary you are writing before opening the palette."
-                    .to_string(),
-            );
-            return;
-        }
         self.ensure_repo_files_loaded();
         self.composer_open = false;
-        self.publish_open = false;
         self.theme_picker_open = false;
         self.about_open = false;
         self.palette_open = true;
@@ -2622,7 +2592,6 @@ impl AppState {
     pub fn open_about_modal(&mut self) {
         self.palette_open = false;
         self.composer_open = false;
-        self.publish_open = false;
         self.theme_picker_open = false;
         self.about_open = true;
         self.about_tab = glintdiff_core::about::AboutTab::About;
@@ -2726,7 +2695,6 @@ impl AppState {
     pub fn open_theme_picker(&mut self, system_dark: bool) {
         self.palette_open = false;
         self.composer_open = false;
-        self.publish_open = false;
         self.about_open = false;
         self.theme_picker_saved_spec = Some(self.theme_spec.clone());
         let entries = self.theme_picker_entries(system_dark);
@@ -2868,31 +2836,50 @@ impl AppState {
         if self.shown_path().is_none() || !self.acts_on_shown_file() {
             return;
         }
-        let Some(path) = self.selected_path.clone() else {
-            return;
+        let reviewed = self
+            .shown_change()
+            .is_some_and(|change| change.status == DerivedStatus::Reviewed);
+        let next = if reviewed {
+            ReviewStatus::Unreviewed
+        } else {
+            ReviewStatus::Reviewed
         };
-        let stored = match (self.shown_change(), &self.workspace) {
-            (Some(change), Some(ws)) => {
-                let next = match change.status {
-                    DerivedStatus::Reviewed => ReviewStatus::Unreviewed,
-                    _ => ReviewStatus::Reviewed,
-                };
-                ws.mark_shown_file(&change, next)
-                    .map_err(|e| format!("Save failed: {e}"))
-            }
-            (None, _) => Err(glintdiff_core::shown_file::mark_refusal(
-                &path,
+        if self.mark_shown_file(next) {
+            self.reload_shown_file();
+        }
+    }
+
+    /// Stores `status` for the file in the pane, for the version on screen, and asks for the
+    /// list again. The status bar says why it cannot be; the pane is not loaded again.
+    pub(crate) fn mark_shown_file(&mut self, status: ReviewStatus) -> bool {
+        if self.browsing_is_read_only() || !self.acts_on_shown_file() || self.part_refuses_mark() {
+            return false;
+        }
+        let Some(ws) = &self.workspace else {
+            return false;
+        };
+        let Some(change) = self.shown_change() else {
+            let path = self.selected_path.as_deref().unwrap_or_default();
+            self.status_message = Some(glintdiff_core::shown_file::mark_refusal(
+                path,
                 self.source_rev.is_some(),
                 self.entries.iter().any(|entry| entry.stat.path == path),
-            )),
-            (Some(_), None) => return,
+            ));
+            return false;
         };
-        if let Err(sentence) = stored {
-            self.status_message = Some(sentence);
-            return;
+        let outcome = ws.mark_shown_file(&change, status);
+        let stored = self.mark_stored(outcome);
+        if stored {
+            self.refresh_entries();
         }
-        self.refresh_entries();
-        self.load_again(&path);
+        stored
+    }
+
+    /// Loads the file in the pane again, for the marks that were just stored.
+    pub(crate) fn reload_shown_file(&mut self) {
+        if let Some(path) = self.shown_path().map(str::to_string) {
+            self.load_again(&path);
+        }
     }
 
     /// Marks a single hunk Reviewed (or toggles back to Unreviewed).
@@ -2904,10 +2891,10 @@ impl AppState {
             self.status_message = Some("Switching to the commit…".to_string());
             return;
         }
-        if self.focused.is_none() || !self.acts_on_focused_diff() {
+        if self.focused.is_none() || !self.acts_on_focused_diff() || self.part_refuses_mark() {
             return;
         }
-        let Some(focused) = self.focused.clone() else {
+        let Some((ws, focused)) = self.workspace.as_ref().zip(self.focused.as_ref()) else {
             return;
         };
         let cur = focused
@@ -2920,12 +2907,10 @@ impl AppState {
         } else {
             ReviewStatus::Reviewed
         };
-        if let Some(ws) = &self.workspace {
-            let _ = ws.mark_shown_hunk(&focused.change(), hunk_index, next);
-        }
+        let outcome = ws.mark_shown_hunk(&focused.change(), hunk_index, next);
+        self.mark_stored(outcome);
         self.refresh_entries();
-        let path = focused.stat.path;
-        self.select_file(&path);
+        self.reload_shown_file();
     }
 
     /// Expands `+20` lines of context around a hidden gap in the focused file. Repo View
@@ -3014,7 +2999,7 @@ impl AppState {
         if self.selected_path.is_some() && !self.acts_on_shown_file() {
             return;
         }
-        if self.refuses_new_comment() {
+        if self.refuses_new_comment() || self.part_refuses_comment(anchor.map(|(side, _)| side)) {
             return;
         }
         let hunk_hash = self
@@ -3032,7 +3017,6 @@ impl AppState {
         self.composer_side = anchor.map_or(DiffSide::New, |(side, _)| side);
 
         self.palette_open = false;
-        self.publish_open = false;
         self.theme_picker_open = false;
         self.about_open = false;
         self.composer_open = true;
@@ -3121,7 +3105,6 @@ impl AppState {
         self.composer_label = label;
         self.composer_editing = Some(editing);
         self.palette_open = false;
-        self.publish_open = false;
         self.theme_picker_open = false;
         self.about_open = false;
         self.composer_open = true;
@@ -3181,7 +3164,8 @@ impl AppState {
         }
         // The change list can have dropped the file while the composer was open; the draft
         // stays in the composer.
-        if self.refuses_new_comment() {
+        let side = self.composer_line.map(|_| self.composer_side);
+        if self.refuses_new_comment() || self.part_refuses_comment(side) {
             return;
         }
         let Some(ws) = &self.workspace else {
@@ -3751,6 +3735,11 @@ impl AppState {
         if has_repo {
             commands.extend([
                 (
+                    "Choose What Is Shown of the Changes…",
+                    Some("m"),
+                    PaletteAction::ChooseScope,
+                ),
+                (
                     "Mode: Branch + Working Tree",
                     Some("default"),
                     PaletteAction::SetTarget(DiffTarget::BranchAndWorkingTree),
@@ -3924,6 +3913,11 @@ impl AppState {
                     "Finish Review… (Publish to the Pull Request)",
                     Some("P"),
                     PaletteAction::OpenPublishModal,
+                ),
+                (
+                    "Hand Off Comments… (Copy as Prompt, Export)",
+                    None,
+                    PaletteAction::HandOff,
                 ),
                 (
                     "Ask Review Assistant",
@@ -4208,6 +4202,11 @@ impl AppState {
             PaletteAction::OpenCommentComposer => self.open_composer(None, None),
             PaletteAction::SyncExternal => self.sync_external(),
             PaletteAction::OpenPublishModal => self.open_publish_modal(),
+            PaletteAction::HandOff => self.open_hand_off(),
+            PaletteAction::ChooseScope => {
+                self.show_tab(frame_ui::WindowTab::Changes, None);
+                self.toggle_scope_menu();
+            }
             PaletteAction::OpenAssistant => self.open_assistant(),
             PaletteAction::AssistantQuickAction(action) => {
                 self.run_assistant_quick_action(action);
@@ -4326,7 +4325,6 @@ impl AppState {
     pub fn open_settings(&mut self) {
         self.palette_open = false;
         self.composer_open = false;
-        self.publish_open = false;
         self.theme_picker_open = false;
         self.about_open = false;
 
@@ -4773,22 +4771,6 @@ pub fn composer_key(s: &mut AppState, e: &KeyEvent) -> bool {
     true
 }
 
-/// Keys of the Publish Review confirmation: `Esc` closes it and `Tab` cycles the verdict, from
-/// the focused summary field as well, as in [`composer_key`].
-pub fn publish_key(s: &mut AppState, e: &KeyEvent) -> bool {
-    match e.key {
-        Key::Escape => {
-            s.publish_open = false;
-            s.publish_summary = TextEdit::default();
-        }
-        Key::Tab if s.publish_summary.preedit().is_none() => {
-            s.publish_verdict = s.publish_verdict.next();
-        }
-        _ => return false,
-    }
-    true
-}
-
 /// `Esc` on a typed Settings search clears it; with nothing typed the key is not taken. The
 /// search row installs it as its key preview too, so the first `Esc` clears the search from the
 /// focused field, which would otherwise only lose the focus.
@@ -5039,6 +5021,12 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return palette_key(s, e, tx);
     }
 
+    if s.changes.scope.is_some() {
+        s.pending_g = false;
+        // Nothing behind the list takes a key while it is open.
+        changes_ui::scope_menu_key(s, e, tx);
+        return true;
+    }
     if s.def_picker.is_some() {
         s.pending_g = false;
         return match &e.key {
@@ -5146,11 +5134,6 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return composer_key(s, e);
     }
 
-    if s.publish_open {
-        s.pending_g = false;
-        return publish_key(s, e);
-    }
-
     if s.thread_dialog.is_some() {
         s.pending_g = false;
         return thread_actions_ui::thread_dialog_key(s, e);
@@ -5188,12 +5171,8 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
 
     // `⌘F` / `Ctrl-F` finds in the file the Source view shows; with Shift it searches the
     // whole repository. A dialog that holds text of its own keeps the key.
-    let dialog_holds_text = s.palette_open
-        || s.composer_open
-        || s.publish_open
-        || s.theme_picker_open
-        || s.about_open
-        || s.search_open;
+    let dialog_holds_text =
+        s.palette_open || s.composer_open || s.theme_picker_open || s.about_open || s.search_open;
     if chord_char == Some('f') && !dialog_holds_text {
         s.pending_g = false;
         if e.mods.shift {
@@ -5392,8 +5371,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if let Key::Text(t) = &e.key
         && !cmd
         && t == "H"
-        && s.panel_shown()
-        && s.inspector_tab == InspectorTab::Comments
+        && s.shows_panel_tab(InspectorTab::Comments)
     {
         s.cycle_comment_filter();
         return true;
@@ -5404,7 +5382,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if let Key::Text(t) = &e.key
         && !cmd
         && s.focused_pane() == FocusPane::Inspector
-        && s.inspector_tab == InspectorTab::Comments
+        && s.panel_tab() == Some(InspectorTab::Comments)
     {
         match t.as_str() {
             "R" => {
@@ -5522,10 +5500,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             "P" => {
-                s.open_publish_modal();
-                if s.publish_open {
-                    tx.focus_when_shown(PUBLISH_INPUT_KEY, false);
-                }
+                s.open_primary_action(tx);
+                true
+            }
+            "m" => {
+                s.toggle_scope_menu();
                 true
             }
             "#" => {
@@ -6626,35 +6605,30 @@ pub const SCENES: &[SceneDef] = &[
         s.set_external(context);
         show_pr_tab(s);
     }),
-    ("publish", |s| {
-        s.show_inspector_tab(InspectorTab::PrAndIssues);
-        s.palette_open = false;
-        s.composer_open = false;
-        s.theme_picker_open = false;
-        s.about_open = false;
-        s.peek_snippet = None;
-        s.def_picker = None;
-        if s.external.pull_request.is_some() {
-            s.open_publish_modal();
-        }
-    }),
-    ("publish-blocking", |s| {
-        s.clock = glintdiff_core::comment_time::sample_clock();
-        // The dialog as it opens on a review with a blocking comment (`blocker`) among the
-        // open ones it sends.
-        s.show_inspector_tab(InspectorTab::PrAndIssues);
-        s.palette_open = false;
-        s.composer_open = false;
-        s.theme_picker_open = false;
-        s.about_open = false;
-        s.peek_snippet = None;
-        s.def_picker = None;
-        s.set_external(glintdiff_core::providers::sample_review_context());
-        if let Some(path) = s.focused.as_ref().map(|f| f.stat.path.clone()) {
-            let comments = glintdiff_core::store::sample_located_comments(&path, 1);
-            s.all_comments.splice(0..0, comments);
-        }
+    ("finish-review", |s| {
+        changes_ui::changes_scene(s, true);
         s.open_publish_modal();
+    }),
+    ("hand-off", |s| {
+        changes_ui::changes_scene(s, false);
+        s.open_hand_off();
+    }),
+    ("changes-scopes", |s| {
+        changes_ui::changes_scene(s, false);
+        s.toggle_scope_menu();
+    }),
+    ("changes-next-file", |s| {
+        // A file whose end is in view.
+        changes_ui::changes_scene(s, false);
+        let shortest = s
+            .entries
+            .iter()
+            .filter(|e| !e.stat.is_binary && e.stat.additions > 0)
+            .min_by_key(|e| e.stat.additions + e.stat.deletions)
+            .map(|e| e.stat.path.clone());
+        if let Some(path) = shortest {
+            s.select_file(&path);
+        }
     }),
     ("comment-edited", |s| comment_edit_scene(s, false)),
     ("comment-edit", |s| comment_edit_scene(s, true)),
@@ -7887,6 +7861,11 @@ pub const SCENES: &[SceneDef] = &[
     (STARTING_SCENE, |s| {
         s.inspector_open = false;
         s.show_as_starting();
+    }),
+    // Last, because the scenes after it would show the same part.
+    ("changes-part", |s| {
+        changes_ui::changes_scene(s, false);
+        s.set_target(DiffTarget::SinceLastReview);
     }),
 ];
 

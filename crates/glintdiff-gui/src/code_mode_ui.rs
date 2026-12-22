@@ -494,7 +494,7 @@ impl AppState {
     pub(crate) fn takes_permission_keys(&self) -> bool {
         self.code_mode()
             && self.panel_shown()
-            && self.inspector_tab == InspectorTab::Assistant
+            && self.panel_tab() == Some(InspectorTab::Assistant)
             && self.focused_pane() == FocusPane::Inspector
             && self.code_assistant.waiting_permission().is_some()
     }
@@ -505,7 +505,7 @@ impl AppState {
 /// the request waits.
 fn waiting_status(s: &AppState, prompt: &PermissionPrompt) -> Option<String> {
     let what = prompt.kind.label();
-    if !(s.panel_shown() && s.inspector_tab == InspectorTab::Assistant) {
+    if !s.shows_panel_tab(InspectorTab::Assistant) {
         return None;
     }
     let session = if prompt.session_eligible {

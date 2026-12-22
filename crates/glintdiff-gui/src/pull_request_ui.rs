@@ -130,17 +130,8 @@ impl AppState {
             );
             return false;
         }
-        if self.publish_open && !self.publish_summary.text.trim().is_empty() {
-            self.status_message = Some(
-                "Finish or cancel the review summary you are writing before opening something \
-                 else."
-                    .to_string(),
-            );
-            return false;
-        }
         self.palette_open = false;
         self.composer_open = false;
-        self.publish_open = false;
         self.theme_picker_open = false;
         self.about_open = false;
         self.open_pr.open = true;

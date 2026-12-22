@@ -12,13 +12,16 @@
 //! citations make (`AppState::navigate_to_comment` in `worker.rs`): there is no second way of
 //! moving the main pane here. The same goes for a pull request thread of the `PR & Jira` tab.
 
+use std::borrow::Cow;
+use std::rc::Rc;
+
 use glintdiff_core::comment_fold;
 use glintdiff_core::comment_location::{self, Anchor, AnchorState};
 use glintdiff_core::providers::PrReviewThread;
-use glintdiff_core::review_threads::{self, CommentItem, CommentKey};
+use glintdiff_core::review_threads::{self, CommentItem, CommentKey, ShownThread};
 use glintdiff_core::store::{CommentState, ReviewComment};
 use glintdiff_core::thread_actions::ThreadAction;
-use rune::{Cursor, El, Tx, col, row, text};
+use rune::{Cursor, El, Tx, col, el, row, text};
 use rune_kit::Kit;
 
 use crate::AppState;
@@ -332,19 +335,33 @@ fn path_chars(width: f32, size: f32) -> usize {
     ((room / (size * 0.58).max(1.0)) as usize).max(12)
 }
 
+/// One card of the tab as its row finds it again: by index, never by reference, because a row
+/// is built from the state when it comes into view.
+#[derive(Clone, Copy)]
+enum CardRow {
+    /// A comment of the reviewer's, in `AppState::all_comments`.
+    Local(usize),
+    /// A thread of the pull request, in `AppState::pr_threads`, with the comment it copies.
+    GitHub { at: usize, copy_of: Option<i64> },
+}
+
+/// How tall a card is taken to be until it has been laid out.
+const CARD_ESTIMATE: f32 = 120.0;
+
 /// The Comments tab: the filter chips when the review has threads from GitHub, then the
-/// cards, each under the line that says where its comment or thread is.
+/// cards, each under the line that says where its comment or thread is. Only the cards in
+/// view are built.
 pub fn render_comments_tab(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let mut list = col().key("comments-list").w_full().gap(6.0);
+    let mut tab = col().w_full().gap(6.0);
     // Worked out once for the frame: the chips, the cards and the cursor all read it.
     let comments = s.comment_list();
     if let Some(chips) = crate::github_ui::render_filter_chips(s, &comments, theme, kit) {
-        list = list.child(chips);
+        tab = tab.child(chips);
     }
     let entries = &comments.items;
     if entries.is_empty() {
         // Without GitHub threads the filter is All, and this says the review has no comments.
-        return list.child(
+        return tab.child(
             text(comments.filter.empty_sentence())
                 .key("comments-empty")
                 .wrap()
@@ -352,109 +369,188 @@ pub fn render_comments_tab(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 .color(theme.muted),
         );
     }
-    let syn = crate::syntax::syntax_theme(theme, kit);
     let cursor = s.cursor_index_in(entries);
-    let panel_has_keys = s.focused_pane() == glintdiff_core::focus::FocusPane::Inspector;
-    let mono = theme.mono_small(kit);
-    let budget = path_chars(s.panel_width(), mono.size);
-    // Once per frame, not once per card: a review can change many files.
-    let changed: std::collections::HashSet<&str> =
-        s.entries.iter().map(|e| e.stat.path.as_str()).collect();
-    let in_changes = |p: &str| changed.contains(p);
-    for (index, entry) in entries.iter().enumerate() {
-        let selected = cursor == Some(index);
-        let ring = match (selected, panel_has_keys) {
-            (true, true) => theme.border_focus,
-            (true, false) => theme.accent.alpha(0.5),
-            (false, _) => theme.border_subtle,
-        };
-        let frame = |key: String| {
-            col()
-                .key(key)
-                .w_full()
-                .min_w(0.0)
-                .gap(4.0)
-                .padding(4.0)
-                .radius(6.0)
-                .border(if selected { 2.0 } else { 1.0 }, ring)
-                .fill(if selected {
-                    theme.selected_bg
-                } else {
-                    theme.panel
-                })
-                .cursor(Cursor::Pointer)
-        };
-        let card = match entry {
-            CommentItem::Local(at) => {
-                let Some(c) = s.all_comments.get(*at) else {
-                    continue;
-                };
-                let id = c.id;
-                frame(comment_card_key(id))
-                    .on_background_press(move |st: &mut AppState, tx: &mut Tx| {
-                        // An id is one of the repository the card was drawn for.
-                        if st.acts_on_drawn_repository() {
-                            st.jump_to_comment(id, Some(tx));
-                        }
-                    })
-                    .child(comment_location_row(c, budget, &in_changes, theme, kit))
-                    .child(crate::views::render_inline_comment_card(
-                        s,
-                        c,
-                        theme,
-                        kit,
-                        &syn,
-                        crate::views::CardPlace::CommentsTab,
-                    ))
-            }
+    let thread_at: std::collections::HashMap<&str, usize> = s
+        .pr_threads()
+        .iter()
+        .enumerate()
+        .map(|(at, thread)| (thread.id.as_str(), at))
+        .collect();
+    let cards: Vec<CardRow> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            CommentItem::Local(at) => Some(CardRow::Local(*at)),
             CommentItem::GitHub(shown) => {
-                let thread = shown.thread;
-                let id = thread.id.clone();
-                let outdated = !in_changes(&thread.path);
-                let label = review_threads::location_label_within(thread, budget);
-                let mut location = row()
-                    .key(format!("thread-location-{id}"))
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(6.0)
-                    .center_y()
-                    .child(col().min_w(0.0).shrink().clip_rounded(0.0).child(
-                        text(label).truncate().font(mono).color(if outdated {
-                            theme.muted
-                        } else {
-                            theme.accent
-                        }),
-                    ));
-                if outdated {
-                    location = location.child(
-                        text("not in this diff")
-                            .key(format!("thread-not-in-diff-{id}"))
-                            .font(theme.small(kit))
-                            .color(theme.warn),
-                    );
-                }
-                let jump = id.clone();
-                frame(crate::github_ui::thread_card_key(&id))
-                    .on_background_press(move |st: &mut AppState, tx: &mut Tx| {
-                        if st.acts_on_drawn_repository() {
-                            st.jump_to_thread(&jump, Some(tx));
-                        }
+                thread_at
+                    .get(shown.thread.id.as_str())
+                    .map(|&at| CardRow::GitHub {
+                        at,
+                        copy_of: shown.copy_of,
                     })
-                    .child(location)
-                    .child(crate::github_ui::render_thread_card(
-                        s,
-                        *shown,
-                        None,
-                        theme,
-                        kit,
-                        &syn,
-                        crate::views::CardPlace::CommentsTab,
-                    ))
             }
-        };
-        list = list.child(card);
+        })
+        .collect();
+    let count = cards.len();
+    let cards = Rc::new(cards);
+    let keys = cards.clone();
+    let style = CardStyle {
+        budget: path_chars(s.panel_width(), theme.mono_small(kit).size),
+        syn: crate::syntax::syntax_theme(theme, kit),
+        theme: theme.clone(),
+        kit: kit.clone(),
+    };
+    tab.child(
+        col()
+            .key("comments-list")
+            .w_full()
+            .growth(crate::views::rows_land_at_once())
+            .virtual_rows(
+                count,
+                CARD_ESTIMATE,
+                move |st: &AppState, index| {
+                    let key = keys.get(index).and_then(|card| match *card {
+                        CardRow::Local(at) => {
+                            st.all_comments.get(at).map(|c| comment_card_key(c.id))
+                        }
+                        CardRow::GitHub { at, .. } => st
+                            .pr_threads()
+                            .get(at)
+                            .map(|t| crate::github_ui::thread_card_key(&t.id)),
+                    });
+                    Cow::Owned(key.unwrap_or_default())
+                },
+                move |st: &AppState, index| {
+                    let selected = cursor == Some(index);
+                    let card = match cards.get(index) {
+                        Some(CardRow::Local(at)) => st
+                            .all_comments
+                            .get(*at)
+                            .map(|c| comment_card(st, c, selected, &style)),
+                        Some(CardRow::GitHub { at, copy_of }) => {
+                            st.pr_threads().get(*at).map(|thread| {
+                                let shown = ShownThread {
+                                    thread,
+                                    copy_of: *copy_of,
+                                };
+                                thread_card(st, shown, selected, &style)
+                            })
+                        }
+                        None => None,
+                    };
+                    match card {
+                        Some(card) => col().w_full().pb(6.0).child(card),
+                        None => el(),
+                    }
+                },
+            ),
+    )
+}
+
+/// What every card of the tab is drawn with, the same for all of a frame.
+struct CardStyle {
+    budget: usize,
+    syn: rune_kit::syntax::SyntaxTheme,
+    theme: GuiTheme,
+    kit: Kit,
+}
+
+/// The frame of a card: its ring and fill say whether the cursor is on it.
+fn card_frame(s: &AppState, selected: bool, theme: &GuiTheme) -> El {
+    let panel_has_keys = s.focused_pane() == glintdiff_core::focus::FocusPane::Inspector;
+    let ring = match (selected, panel_has_keys) {
+        (true, true) => theme.border_focus,
+        (true, false) => theme.accent.alpha(0.5),
+        (false, _) => theme.border_subtle,
+    };
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .padding(4.0)
+        .radius(6.0)
+        .border(if selected { 2.0 } else { 1.0 }, ring)
+        .fill(if selected {
+            theme.selected_bg
+        } else {
+            theme.panel
+        })
+        .cursor(Cursor::Pointer)
+}
+
+fn comment_card(s: &AppState, c: &ReviewComment, selected: bool, style: &CardStyle) -> El {
+    let (theme, kit) = (&style.theme, &style.kit);
+    let id = c.id;
+    let in_changes = |p: &str| s.entries.iter().any(|e| e.stat.path == p);
+    card_frame(s, selected, theme)
+        .key(format!("comment-frame-{id}"))
+        .on_background_press(move |st: &mut AppState, tx: &mut Tx| {
+            // An id is one of the repository the card was drawn for.
+            if st.acts_on_drawn_repository() {
+                st.jump_to_comment(id, Some(tx));
+            }
+        })
+        .child(comment_location_row(
+            c,
+            style.budget,
+            &in_changes,
+            theme,
+            kit,
+        ))
+        .child(crate::views::render_inline_comment_card(
+            s,
+            c,
+            theme,
+            kit,
+            &style.syn,
+            crate::views::CardPlace::CommentsTab,
+        ))
+}
+
+fn thread_card(s: &AppState, shown: ShownThread<'_>, selected: bool, style: &CardStyle) -> El {
+    let (theme, kit) = (&style.theme, &style.kit);
+    let thread = shown.thread;
+    let id = thread.id.clone();
+    let outdated = !s.entries.iter().any(|e| e.stat.path == thread.path);
+    let label = review_threads::location_label_within(thread, style.budget);
+    let mut location = row()
+        .key(format!("thread-location-{id}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            col().min_w(0.0).shrink().clip_rounded(0.0).child(
+                text(label)
+                    .truncate()
+                    .font(theme.mono_small(kit))
+                    .color(if outdated { theme.muted } else { theme.accent }),
+            ),
+        );
+    if outdated {
+        location = location.child(
+            text("not in this diff")
+                .key(format!("thread-not-in-diff-{id}"))
+                .font(theme.small(kit))
+                .color(theme.warn),
+        );
     }
-    list
+    card_frame(s, selected, theme)
+        .key(format!("thread-frame-{id}"))
+        .on_background_press(move |st: &mut AppState, tx: &mut Tx| {
+            if st.acts_on_drawn_repository() {
+                st.jump_to_thread(&id, Some(tx));
+            }
+        })
+        .child(location)
+        .child(crate::github_ui::render_thread_card(
+            s,
+            shown,
+            None,
+            theme,
+            kit,
+            &style.syn,
+            crate::views::CardPlace::CommentsTab,
+        ))
 }
 
 /// The line over a comment's card in the tab: its file, shortened from the left to what the

@@ -15,6 +15,7 @@ use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use tempfile::TempDir;
 
 mod agent;
+mod changes;
 mod frame;
 mod late_answers;
 mod open_items;
@@ -478,7 +479,7 @@ fn pr_and_jira_inspector_and_publish_confirmation_modal() {
     assert!(rt.find("issue-card-0").is_some());
     assert!(rt.find("issue-0-doc-0").is_some());
 
-    // Press `P` to open explicit human-confirmation publish modal, `Tab` to cycle verdict, `Esc` to cancel.
+    // `P` opens Finish review beside the diff, on the Changes tab, and `Esc` puts it away.
     let press = |rt: &mut Runtime<AppState>, key: Key| {
         let ev = KeyEvent {
             key,
@@ -492,17 +493,16 @@ fn pr_and_jira_inspector_and_publish_confirmation_modal() {
 
     press(&mut rt, Key::Text("P".into()));
     assert!(rt.state.publish_open);
-    assert!(rt.find("publish-review-dialog").is_some());
-    assert_eq!(rt.state.publish_verdict, ReviewVerdict::Comment);
+    assert!(rt.find(crate::finish_ui::VERDICTS_KEY).is_some());
+    assert_eq!(rt.state.publish_verdict(), ReviewVerdict::Comment);
+    rt.update(|s, tx| {
+        s.publish_open = false;
+        tx.blur();
+    });
+    rt.frame(1.0 / 60.0);
 
-    press(&mut rt, Key::Tab);
-    assert_eq!(rt.state.publish_verdict, ReviewVerdict::Approve);
-
-    press(&mut rt, Key::Escape);
-    assert!(!rt.state.publish_open);
-
-    // The same keys as the window delivers them, with the summary field focused: `Tab` still
-    // cycles the verdict and one `Esc` closes.
+    // The keys as the window delivers them: the summary has the keyboard, `Tab` goes on to
+    // the verdict, whose arrows change it, and one `Esc` closes.
     rt.on_key = Some(handle_key);
     window_key(&mut rt, Key::Text("P".into()), plain());
     assert!(rt.state.publish_open);
@@ -510,11 +510,13 @@ fn pr_and_jira_inspector_and_publish_confirmation_modal() {
     window_key(&mut rt, Key::Text("ok".into()), plain());
     assert_eq!(rt.state.publish_summary.text, "ok");
     window_key(&mut rt, Key::Tab, plain());
-    assert_eq!(rt.state.publish_verdict, ReviewVerdict::Approve);
-    assert!(field_has_focus(&rt, crate::PUBLISH_INPUT_KEY));
-    assert_eq!(rt.state.publish_summary.text, "ok");
+    assert!(!field_has_focus(&rt, crate::PUBLISH_INPUT_KEY));
+    window_key(&mut rt, Key::Down, plain());
+    assert_eq!(rt.state.publish_verdict(), ReviewVerdict::Approve);
     window_key(&mut rt, Key::Escape, plain());
     assert!(!rt.state.publish_open);
+    // What was typed is there the next time.
+    assert_eq!(rt.state.publish_summary.text, "ok");
 }
 
 #[test]
@@ -3174,7 +3176,9 @@ fn the_icons_of_the_page_bar_show_and_hide_both_side_panels() {
     let side = SidePanel::Inspector.toggle_key();
 
     let fx = create_fixture();
-    let state = app_with_default_config(&fx);
+    let mut state = app_with_default_config(&fx);
+    // Changes has the buttons of its panel in place of the right icon.
+    state.show_tab(crate::frame_ui::WindowTab::Code, None);
     assert!(state.nav_open && !state.inspector_open);
     let mut rt = runtime(state, true);
 
@@ -3182,14 +3186,13 @@ fn the_icons_of_the_page_bar_show_and_hide_both_side_panels() {
     let [nav_x, _, nav_w, _] = rect_of_key(&rt, nav);
     let [side_x, _, side_w, _] = rect_of_key(&rt, side);
     let bar = rect_of_key(&rt, crate::frame_ui::PAGE_BAR_KEY);
-    for other in ["mode-branch", "btn-layout", "btn-ws"] {
-        let [x, _, w, _] = rect_of_key(&rt, other);
-        assert!(nav_x + nav_w <= x, "{other} starts left of the list's icon");
-        assert!(
-            x + w <= side_x,
-            "{other} ends right of the side panel's icon"
-        );
-    }
+    let other = "repo-review-chip";
+    let [x, _, w, _] = rect_of_key(&rt, other);
+    assert!(nav_x + nav_w <= x, "{other} starts left of the list's icon");
+    assert!(
+        x + w <= side_x,
+        "{other} ends right of the side panel's icon"
+    );
     assert!(nav_x - bar[0] < 20.0, "the list's icon is at the left end");
     assert!(
         bar[0] + bar[2] - (side_x + side_w) < 20.0,
@@ -3296,6 +3299,9 @@ fn the_icons_of_the_page_bar_show_and_hide_both_side_panels() {
     rt.update(|s, _| {
         s.palette_open = false;
         scene(s);
+        s.show_tab(crate::frame_ui::WindowTab::Code, None);
+        s.nav_open = false;
+        s.inspector_open = false;
     });
     rt.frame(6.0);
     assert!(rt.find("nav-splitter").is_none() && rt.find("inspector-drawer").is_none());
@@ -3317,7 +3323,7 @@ fn home_has_no_tabs_and_no_page_bar() {
         TABS_KEY,
         PAGE_BAR_KEY,
         SidePanel::Navigator.toggle_key(),
-        SidePanel::Inspector.toggle_key(),
+        crate::changes_ui::COMMENTS_BUTTON_KEY,
     ];
     for key in frame {
         assert!(rt.find(key).is_some(), "{key:?} is on a review's page");
@@ -3354,7 +3360,15 @@ fn the_side_panel_icon_starts_from_the_inspector_open_setting() {
     let state = font_app(&fx, config);
     assert!(state.inspector_open);
     let mut rt = runtime(state, true);
+    assert_eq!(
+        help_of_key(&rt, crate::changes_ui::COMMENTS_BUTTON_KEY).as_deref(),
+        Some("Comments (i)")
+    );
+    let shown = accessible(&rt, crate::changes_ui::COMMENTS_BUTTON_KEY).2;
+    assert_eq!(shown, ["expanded"]);
     assert!(rt.find("inspector-drawer").is_some());
+    rt.update(|s, _| s.show_tab(crate::frame_ui::WindowTab::Code, None));
+    rt.frame(0.5);
     assert_eq!(
         accessible(&rt, SidePanel::Inspector.toggle_key()).2,
         ["checked"]
@@ -3516,9 +3530,11 @@ fn side_panel_icons_follow_the_font_size_and_the_theme() {
     large.ui.fonts.interface.size = 20.0;
     let mut heights = Vec::new();
     for config in [glintdiff_core::config::AppConfig::default(), large] {
-        let rt = runtime(font_app(&fx, config), true);
+        let mut state = font_app(&fx, config);
+        state.show_tab(crate::frame_ui::WindowTab::Code, None);
+        let rt = runtime(state, true);
         let height = rect_of_key(&rt, side)[3];
-        assert_eq!(height, rect_of_key(&rt, "btn-ws")[3]);
+        assert_eq!(height, rect_of_key(&rt, "repo-review-chip")[3]);
         assert_eq!(
             rect_of_key(&rt, SidePanel::Navigator.toggle_key())[3],
             height
@@ -3583,10 +3599,8 @@ fn repo_browsing_collapsible_tree_and_source_view_in_the_desktop_app() {
     rt.frame(3.0 / 60.0);
     assert!(rt.find("tree-file-src/pricing.rs").is_some());
 
-    // 3. Open Source view on a Rust file and verify full-file AST outline + `Diff` toggle.
+    // 3. Open Source view on a Rust file and verify `Diff` toggle.
     rt.update(|s, _| {
-        s.inspector_open = true;
-        s.inspector_tab = crate::InspectorTab::AstSymbols;
         s.open_repo_file("src/pricing.rs", true);
     });
     rt.frame(4.0 / 60.0);
@@ -3594,7 +3608,6 @@ fn repo_browsing_collapsible_tree_and_source_view_in_the_desktop_app() {
     assert!(rt.find("source-file-header").is_some());
     assert!(rt.find("source-scroll").is_some());
     assert!(rt.find("btn-view-diff").is_some());
-    assert!(rt.find("src-ast-sym-0").is_some());
 
     // 4. Toggle back to Diff view with `o`.
     let o_key = KeyEvent {
@@ -3607,6 +3620,15 @@ fn repo_browsing_collapsible_tree_and_source_view_in_the_desktop_app() {
     rt.frame(5.0 / 60.0);
     assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Diff);
     assert!(rt.find("diff-file-header").is_some());
+
+    // 5. The outline of the whole file is beside its source on the Code tab.
+    rt.update(|s, _| {
+        s.show_tab(crate::frame_ui::WindowTab::Code, None);
+        s.show_inspector_tab(crate::InspectorTab::AstSymbols);
+        s.open_repo_file("src/pricing.rs", true);
+    });
+    rt.frame(6.0 / 60.0);
+    assert!(rt.find("src-ast-sym-0").is_some());
 }
 
 const POINTER_1: &str = "1111111111111111111111111111111111111111";
@@ -3808,7 +3830,7 @@ fn submodule_pointers_are_rows_with_a_body_and_no_file_behind_them() {
     });
     rt.frame(1.0 / 60.0);
     let screen = drawn_text(&rt);
-    assert!(screen.contains("Stale / Flagged (1)"), "{screen}");
+    assert!(screen.contains("Look again (1)"), "{screen}");
     assert!(
         screen.contains("Submodule bumped 1111111..3333333"),
         "{screen}"
@@ -6470,7 +6492,7 @@ fn assistant_tab_streams_drafts_citations_and_shared_settings() {
     assert!(rt.state.inspector_open);
     assert_eq!(rt.state.inspector_tab, InspectorTab::Assistant);
     for key in [
-        "tab-assistant",
+        crate::changes_ui::ASK_BUTTON_KEY,
         "assistant-body",
         "assistant-empty",
         "assistant-input",
@@ -8448,7 +8470,7 @@ fn the_review_progress_is_not_cut_with_a_pull_request_and_an_issue() {
         .find(|e| !e.exiting && e.key.as_deref() == Some("toolbar-progress-text"))
         .expect("the progress text");
     let text = progress.text.expect("progress text");
-    assert_eq!(text, "1/9 reviewed · 1 stale · 3 notes");
+    assert_eq!(text, "1/9 reviewed");
     assert!(!progress.text_cut, "the progress text was cut: {text}");
 }
 
@@ -8467,7 +8489,7 @@ fn no_repository_is_opened_while_a_review_is_being_published() {
     state.external.pull_request = Some(sample_pull_request());
     state.open_publish_modal();
     state.publish_summary = rune::TextEdit::new("Looks good.");
-    state.submit_publish_review();
+    state.send_review(state.publish_verdict());
     assert!(state.is_publishing());
 
     state.open_repository(platform.clone());
@@ -8492,8 +8514,11 @@ fn no_repository_is_opened_while_a_review_is_being_published() {
             .ends_with("then close the repository.")
     );
 
-    // Once the outcome is in, it opens.
+    // Once the outcome is in, it opens. The summary did not get to the host and is back in
+    // its form, which would be asked about.
     state.settle();
+    assert_eq!(state.publish_summary.text, "Looks good.");
+    state.publish_summary = rune::TextEdit::default();
     assert!(!state.is_publishing());
     state.open_repository(platform.clone());
     state.wait_for_repository_open();
@@ -9439,8 +9464,8 @@ fn commit_mode_from_the_command_line_is_named_in_the_status_bar() {
     assert_eq!(rt.state.summary.total_files, 2);
     assert_eq!(text_of_key(&rt, "status-target"), "Commit HEAD");
 
-    // Leaving the mode removes the label: the toolbar buttons name every other mode.
-    click(&mut rt, "mode-branch");
+    // Leaving the mode removes the label.
+    click(&mut rt, "scope-show-all");
     rt.frame(16.0);
     assert_eq!(rt.state.config.target, DiffTarget::BranchAndWorkingTree);
     assert_eq!(rt.state.summary.total_files, 3);
@@ -9943,15 +9968,24 @@ fn many_comments_made_to_be_slow_do_not_stop_the_window_together() {
     state.inspector_tab = crate::InspectorTab::Comments;
     // About a second in all. When each comment has a limit of its own it is over this one.
     let started = std::time::Instant::now();
-    let rt = runtime(state, true);
-    let took = started.elapsed();
-    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
-    let drawn = drawn_text(&rt);
-    for n in 0..40 {
+    let mut rt = window_runtime(state);
+    // From one end of the list to the other, so every comment has been drawn.
+    let ids: Vec<i64> = rt.state.all_comments.iter().map(|c| c.id).collect();
+    for (n, id) in ids.iter().enumerate().take(40) {
+        let card = crate::comments_ui::comment_card_key(*id);
+        rt.update(|_, tx| tx.scroll_into_view_in(crate::focus_ui::SIDE_PANEL_SCROLL_KEY, card));
+        rt.frame(1.0);
+        rt.frame(1.0);
         let start = format!("{n} ");
         let shows = |line: &str| line.starts_with(&start) && line.contains("https://a<");
-        assert!(drawn.lines().any(shows), "comment {n}");
+        assert!(drawn_text(&rt).lines().any(shows), "comment {n}");
     }
+    let last = crate::comments_ui::comment_card_key(ids[40]);
+    rt.update(|_, tx| tx.scroll_into_view_in(crate::focus_ui::SIDE_PANEL_SCROLL_KEY, last));
+    rt.frame(1.0);
+    rt.frame(1.0);
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
     let bodies = rt.state.all_comments.iter().map(|c| c.body.as_str());
     let searched = bodies.filter(|body| {
         let prepared = rt.state.comment_bodies.get(body).unwrap();
@@ -10687,7 +10721,6 @@ fn an_opened_pull_request_is_reviewed_from_git_and_the_branch_modes_lead_back() 
     // The checked-out branch's review has an assistant conversation of its own.
     let key = fetch_pull_request_locally(&fx);
     let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
-    assert!(rt.find("mode-pull-request").is_none());
     let branch_session = rt.state.workspace.as_ref().unwrap().session.id;
     assert_eq!(
         rt.state.workspace.as_ref().unwrap().context.branch_name,
@@ -10719,7 +10752,9 @@ fn an_opened_pull_request_is_reviewed_from_git_and_the_branch_modes_lead_back() 
     assert_eq!(ws.context.branch_name, "PR #7 (origin)");
     assert_eq!(ws.context.base_ref, "main");
     assert_ne!(ws.session.id, branch_session);
-    assert!(rt.find("mode-pull-request").is_some());
+    let main_button =
+        |rt: &Runtime<AppState>| accessible(rt, crate::frame_ui::PRIMARY_ACTION_KEY).1;
+    assert_eq!(main_button(&rt), "Finish review");
     assert!(rt.find(crate::switcher_ui::SWITCHER_KEY).is_none());
 
     // The files are the pull request's two, read from its head: the local edit to the same
@@ -10772,18 +10807,18 @@ fn an_opened_pull_request_is_reviewed_from_git_and_the_branch_modes_lead_back() 
     );
     rt.update(|s, _| s.close_open_pull_request());
 
-    // A mode button of the checked-out branch leaves the pull request.
+    // A mode of the checked-out branch leaves the pull request.
     rt.update(|s, _| s.set_target(DiffTarget::CommittedOnly));
     assert_eq!(rt.state.config.target, DiffTarget::CommittedOnly);
     rt.frame(1.0 / 60.0);
     let ws = rt.state.workspace.as_ref().unwrap();
     assert_eq!(ws.context.branch_name, "main");
     assert_eq!(ws.session.id, branch_session);
-    assert!(rt.find("mode-pull-request").is_none());
     assert!(
         rt.state.source_view.is_none(),
         "the other review's file view is gone"
     );
+    assert_eq!(main_button(&rt), "Hand off");
     assert!(rt.state.external.pull_request.is_none());
 }
 
@@ -11667,10 +11702,15 @@ fn create_symbols_fixture() -> Fixture {
     }
 }
 
-/// A runtime showing `path` with the AST Symbols tab open, in Source view when `source`.
+/// A runtime showing `path`: on the Code tab with the AST Symbols tab open when `source`, else
+/// its diff on the Changes tab.
 fn symbols_runtime(fx: &Fixture, path: &str, source: bool) -> Runtime<AppState> {
     let mut state = AppState::from_config(fx.config.clone(), false);
     assert!(state.startup_error.is_none(), "{:?}", state.startup_error);
+    if source {
+        // The side panel has the outline of a file on the Code tab.
+        state.show_tab(crate::frame_ui::WindowTab::Code, None);
+    }
     state.inspector_open = true;
     state.inspector_tab = crate::InspectorTab::AstSymbols;
     state.open_repo_file(path, source);
@@ -11687,6 +11727,16 @@ fn symbol_item(rt: &Runtime<AppState>, name: &str) -> usize {
         .iter()
         .position(|item| item.name == name)
         .unwrap_or_else(|| panic!("no symbol named {name}"))
+}
+
+/// The key of the row under the file in the list of Changes for its changed symbol `name`.
+fn changed_symbol(rt: &Runtime<AppState>, name: &str) -> String {
+    let symbols = rt.state.file_symbols().expect("the symbols of the file");
+    let at = symbols.items().iter().position(|item| item.name == name);
+    format!(
+        "nav-symbol-{}",
+        at.unwrap_or_else(|| panic!("no changed symbol {name}"))
+    )
 }
 
 fn visible_symbol_names(rt: &Runtime<AppState>) -> Vec<String> {
@@ -11794,19 +11844,23 @@ fn clicking_a_symbol_scrolls_the_code_to_it_in_both_views_and_back_returns() {
         Some(area)
     );
 
-    // Diff view: the changed symbols. A removed one goes to its line on the old side.
-    rt.update(|s, _| s.open_repo_file("src/shapes.rs", false));
+    // Changes: the changed symbols are under the file in the list. A removed one goes to its
+    // line on the old side.
+    rt.update(|s, _| {
+        s.show_tab(crate::frame_ui::WindowTab::Changes, None);
+        s.open_repo_file("src/shapes.rs", false);
+    });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Diff);
     assert_eq!(
         visible_symbol_names(&rt),
         ["area", "diagonal_squared", "legacy_scale"]
     );
-    let legacy = symbol_item(&rt, "legacy_scale");
-    click_then_frame(&mut rt, &format!("ast-sym-{legacy}"));
+    let legacy = changed_symbol(&rt, "legacy_scale");
+    click_then_frame(&mut rt, &legacy);
     assert_eq!(cursor_line(&rt), Some((DiffSide::Old, 13)));
-    let added = symbol_item(&rt, "diagonal_squared");
-    click_then_frame(&mut rt, &format!("ast-sym-{added}"));
+    let added = changed_symbol(&rt, "diagonal_squared");
+    click_then_frame(&mut rt, &added);
     assert_eq!(cursor_line(&rt), Some((DiffSide::New, 13)));
     rt.update(|s, tx| s.jump_back(Some(tx)));
     rt.frame(1.0 / 60.0);
@@ -11855,7 +11909,10 @@ fn back_returns_to_a_file_that_is_not_in_the_diff_and_an_old_line_to_the_diff() 
 
     // From a changed file, back opens the unchanged one in Source view at the line left,
     // and leaves no mark of it on the file that was on screen.
-    rt.update(|s, _| s.select_file("src/shapes.rs"));
+    rt.update(|s, _| {
+        s.show_tab(crate::frame_ui::WindowTab::Changes, None);
+        s.select_file("src/shapes.rs");
+    });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Diff);
     rt.update(|s, tx| s.jump_back(Some(tx)));
@@ -11868,13 +11925,16 @@ fn back_returns_to_a_file_that_is_not_in_the_diff_and_an_old_line_to_the_diff() 
 
     // An old-side line is not in the Source view. Jump to the removed `legacy_scale` (old
     // line 13), on to `area`, switch to Source view: back goes to the diff.
-    rt.update(|s, _| s.select_file("src/shapes.rs"));
+    rt.update(|s, _| {
+        s.show_tab(crate::frame_ui::WindowTab::Changes, None);
+        s.select_file("src/shapes.rs");
+    });
     rt.frame(1.0 / 60.0);
-    let legacy = symbol_item(&rt, "legacy_scale");
-    click_then_frame(&mut rt, &format!("ast-sym-{legacy}"));
+    let legacy = changed_symbol(&rt, "legacy_scale");
+    click_then_frame(&mut rt, &legacy);
     assert_eq!(cursor_line(&rt), Some((DiffSide::Old, 13)));
-    let area = symbol_item(&rt, "area");
-    click_then_frame(&mut rt, &format!("ast-sym-{area}"));
+    let area = changed_symbol(&rt, "area");
+    click_then_frame(&mut rt, &area);
     rt.update(|s, _| s.open_repo_file("src/shapes.rs", true));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Source);
@@ -11916,12 +11976,13 @@ fn the_symbol_filter_narrows_the_list_and_enter_jumps_to_the_first_match() {
     assert!(rt.state.symbol_filter.focused);
 
     // Typing narrows the list and leaves the main pane where it was.
+    let highlighted = rt.state.highlighted_line.clone();
     send_text(&mut rt, "per");
     assert_eq!(rt.state.symbol_filter.text, "per");
     assert_eq!(rt.state.symbols.query(), "per");
     assert_eq!(visible_symbol_names(&rt), ["perimeter"]);
     assert_eq!(cursor_line(&rt), Some((DiffSide::New, 1)));
-    assert_eq!(rt.state.highlighted_line, None);
+    assert_eq!(rt.state.highlighted_line, highlighted);
     let perimeter = symbol_item(&rt, "perimeter");
     let area = symbol_item(&rt, "area");
     assert!(rt.find(&format!("src-ast-sym-{perimeter}")).is_some());
@@ -11977,11 +12038,10 @@ fn the_symbol_filter_narrows_the_list_and_enter_jumps_to_the_first_match() {
     assert_eq!(rt.state.symbols.query(), "");
     assert_eq!(rt.state.symbol_filter.text, "");
 
-    // The filter is cleared when another file is focused, and kept by the other view of the
-    // same file.
+    // The filter is cleared when another file is focused, and kept by the same one.
     rt.update(|s, _| s.set_symbol_filter("area"));
     rt.frame(1.0 / 60.0);
-    rt.update(|s, _| s.open_repo_file("src/shapes.rs", false));
+    rt.update(|s, _| s.open_repo_file("src/shapes.rs", true));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.symbols.query(), "area");
     assert_eq!(visible_symbol_names(&rt), ["area"]);
@@ -12059,7 +12119,7 @@ fn a_symbol_filter_without_matches_says_so_and_enter_does_nothing() {
     use crate::symbols_ui::SYMBOL_LIST_KEY;
 
     let fx = create_symbols_fixture();
-    let mut rt = symbols_runtime(&fx, "src/shapes.rs", false);
+    let mut rt = symbols_runtime(&fx, "src/shapes.rs", true);
     let before = cursor_line(&rt);
     assert!(rt.find("ast-symbols-empty").is_none());
 
@@ -12073,7 +12133,7 @@ fn a_symbol_filter_without_matches_says_so_and_enter_does_nothing() {
         Some("No symbols match \"zzz\".")
     );
     assert!(rt.find("ast-symbols-empty").is_some());
-    assert!(rt.find("ast-sym-0").is_none());
+    assert!(rt.find("src-ast-sym-0").is_none());
 
     send_key(&mut rt, Key::Enter);
     assert_eq!(cursor_line(&rt), before);
@@ -12082,7 +12142,7 @@ fn a_symbol_filter_without_matches_says_so_and_enter_does_nothing() {
 
     send_key(&mut rt, Key::Escape);
     assert!(rt.find("ast-symbols-empty").is_none());
-    assert!(rt.find("ast-sym-0").is_some());
+    assert!(rt.find("src-ast-sym-0").is_some());
 
     // A file without symbols says that instead of showing an empty panel.
     rt.update(|s, _| s.symbols.show_changed("src/shapes.rs", &[]));
@@ -14696,7 +14756,7 @@ fn the_comparison_keys_are_text_in_a_field_and_the_difference_follows_the_file()
         assert_eq!(rt.state.preview.compare.swipe(), 0.5);
     };
 
-    // In the command palette, the comment composer and the filter of the symbol list the
+    // In the command palette, the comment composer and the summary of a review the
     // keys are what they type.
     press(&mut rt, Key::Command('k'), command());
     assert!(rt.state.palette_open);
@@ -14719,20 +14779,20 @@ fn the_comparison_keys_are_text_in_a_field_and_the_difference_follows_the_file()
     assert!(!rt.state.composer_open);
 
     rt.update(|s, _| {
-        s.inspector_open = true;
-        s.inspector_tab = crate::InspectorTab::AstSymbols;
+        s.external.pull_request = Some(sample_pull_request());
+        s.open_publish_modal();
     });
     rt.frame(1.0 / 60.0);
-    rt.update(|_, tx| tx.focus(crate::symbols_ui::SYMBOL_FILTER_INPUT_KEY, false));
+    rt.update(|_, tx| tx.focus(crate::PUBLISH_INPUT_KEY, false));
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.symbol_filter.focused);
     for key in ["I", "<", ">"] {
         text_key(&mut rt, key);
     }
-    assert_eq!(rt.state.symbol_filter.text, "I<>");
+    assert_eq!(rt.state.publish_summary.text, "I<>");
     untouched(&rt);
     rt.update(|s, tx| {
-        s.set_symbol_filter("");
+        s.publish_summary = rune::TextEdit::default();
+        s.close_side_form();
         s.inspector_open = false;
         tx.blur();
     });
@@ -15369,6 +15429,7 @@ fn navigator_rows_show_their_file_as_it_is_now_and_move_only_when_asked() {
     rt.update(|s, _| {
         let entry = s.entries.iter_mut().find(|e| e.stat.path == last).unwrap();
         entry.stat.additions = 98_765;
+        s.nav_values_changed();
     });
     settle_frames(&mut rt);
     assert!(drawn_text(&rt).contains("+98765"));
@@ -15963,17 +16024,17 @@ fn a_review_is_published_once_and_the_sync_runs_once() {
         state.status_message
     );
 
-    // Publishing needs the explicit confirmation of the dialog, as before.
+    // Publishing needs the button of the form.
     state.external.pull_request = Some(sample_pull_request());
     state.open_publish_modal();
     assert!(state.publish_open);
     state.publish_summary = rune::TextEdit::new("Looks good.");
-    state.submit_publish_review();
+    state.send_review(state.publish_verdict());
     assert!(state.is_publishing());
     assert!(!state.publish_open);
     assert_eq!(state.outstanding_requests(), 1);
 
-    // While that review is on its way the dialog does not open and nothing is sent again.
+    // While that review is on its way the form does not open and nothing is sent again.
     state.open_publish_modal();
     assert!(!state.publish_open);
     assert_eq!(
@@ -15981,9 +16042,9 @@ fn a_review_is_published_once_and_the_sync_runs_once() {
         Some("A review is already being published.")
     );
     state.publish_open = true;
-    state.submit_publish_review();
+    state.send_review(state.publish_verdict());
     assert_eq!(state.outstanding_requests(), 1, "one review, sent once");
-    assert!(!state.publish_open);
+    state.publish_open = false;
 
     // The outcome is reported as before. The fixture has no remote, so nothing leaves the
     // machine: the provider refuses before any request.
@@ -15993,12 +16054,13 @@ fn a_review_is_published_once_and_the_sync_runs_once() {
         state.status_message.as_deref(),
         Some(
             "Publish failed: config error: repository has no Git remote configured for PR \
-             publishing"
+             publishing · Your summary is kept (P)."
         )
     );
-    // After the answer the dialog opens again.
+    // After the answer the form opens again, with the text that did not get there.
     state.open_publish_modal();
     assert!(state.publish_open);
+    assert_eq!(state.publish_summary.text, "Looks good.");
 }
 
 #[test]
@@ -16489,7 +16551,7 @@ fn the_change_list_asked_for_during_a_reload_comes_with_the_reload() {
     assert!(!state.publish_open);
     assert_eq!(
         state.status_message.as_deref(),
-        Some("The review is being reloaded. Publish when it is done.")
+        Some("The review is being reloaded. Finish it when that is done.")
     );
     state.settle();
 
@@ -17120,8 +17182,12 @@ fn tab_cycles_the_keyboard_through_the_panes_that_show() {
     }
 
     // On the AST Symbols tab the list is the control that takes the keyboard.
-    rt.update(|s, _| s.inspector_tab = crate::InspectorTab::AstSymbols);
-    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| {
+        s.show_tab(crate::frame_ui::WindowTab::Code, None);
+        s.show_inspector_tab(crate::InspectorTab::AstSymbols);
+        s.focus = FocusPane::Files;
+    });
+    rest(&mut rt);
     press(&mut rt, Key::Tab, shift());
     assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
     assert_eq!(
@@ -17135,8 +17201,14 @@ fn tab_cycles_the_keyboard_through_the_panes_that_show() {
     press(&mut rt, Key::Tab, shift());
     assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
 
-    rt.update(|s, _| s.inspector_tab = crate::InspectorTab::Comments);
+    rt.update(|s, _| {
+        s.show_tab(crate::frame_ui::WindowTab::Changes, None);
+        s.show_inspector_tab(crate::InspectorTab::Comments);
+        s.focus = FocusPane::Files;
+    });
     rest(&mut rt);
+    press(&mut rt, Key::Tab, shift());
+    assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
     // A pane that is hidden while it has the keyboard hands it to the main pane, and does
     // not take it back when it shows again.
     text_key(&mut rt, "i");
@@ -17204,11 +17276,9 @@ fn a_click_in_a_pane_gives_it_the_keyboard() {
     assert_eq!(cursor_line(&rt), Some((DiffSide::New, 3)));
     assert_cursor_is_marked(&rt, Some(DiffLayoutMode::SideBySide));
 
-    // A click on a control of the side panel: the control does what it does, and the panel
-    // has the keyboard.
-    click(&mut rt, "tab-ast");
+    // A click on the side panel gives it the keyboard.
+    click(&mut rt, "panel-heading");
     rest(&mut rt);
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
     assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
     assert_eq!(ringed_panes(&rt), [SIDE_PANEL_KEY]);
 
@@ -17995,9 +18065,10 @@ fn c_comments_on_the_cursor_line_and_brings_it_into_view() {
 fn n_p_and_the_keys_that_move_are_text_in_a_field() {
     let fx = create_symbols_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
+    state.show_tab(crate::frame_ui::WindowTab::Code, None);
     state.inspector_open = true;
     state.inspector_tab = crate::InspectorTab::AstSymbols;
-    state.select_file("src/shapes.rs");
+    state.open_repo_file("src/shapes.rs", true);
     let mut rt = window_runtime(state);
     rt.poll = Some(crate::poll_state);
     rest(&mut rt);
@@ -18025,6 +18096,14 @@ fn n_p_and_the_keys_that_move_are_text_in_a_field() {
     rt.frame(1.0 / 60.0);
 
     // The comment composer.
+    rt.update(|s, _| s.show_tab(crate::frame_ui::WindowTab::Changes, None));
+    rest(&mut rt);
+    let cursor = cursor_line(&rt);
+    let selected = rt.state.selected_path.clone();
+    let untouched = |rt: &Runtime<AppState>| {
+        assert_eq!(cursor_line(rt), cursor);
+        assert_eq!(rt.state.selected_path, selected);
+    };
     text_key(&mut rt, "c");
     assert!(rt.state.composer_open);
     for key in ["n", "p", "j", "k", "x"] {
@@ -18069,7 +18148,10 @@ fn the_side_panel_takes_the_keys_of_its_tab() {
 
     // The side panel has the keyboard and Rune has focused nothing in it, as after a dialog
     // closed: the keys still reach the list of the AST Symbols tab.
-    rt.update(|s, _| s.focus = FocusPane::Inspector);
+    rt.update(|s, tx| {
+        s.focus = FocusPane::Inspector;
+        tx.blur();
+    });
     rt.frame(1.0 / 60.0);
     assert_eq!(rune_focus(&rt), None);
     assert_eq!(rt.state.symbols.cursor(), 0);
@@ -21221,74 +21303,6 @@ fn a_paste_into_the_empty_composer_takes_its_label_and_elsewhere_stays_text() {
 }
 
 #[test]
-fn the_publish_dialog_requests_changes_for_a_blocking_comment_and_warns_on_approve() {
-    use glintdiff_core::providers::ReviewVerdict;
-    let fx = create_fixture();
-    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
-    rt.update(|s, _| {
-        s.set_external(glintdiff_core::providers::sample_review_context());
-        let path = s.focused.as_ref().unwrap().stat.path.clone();
-        s.all_comments.splice(
-            0..0,
-            glintdiff_core::store::sample_located_comments(&path, 1),
-        );
-        s.open_publish_modal();
-    });
-    rt.frame(1.0 / 60.0);
-
-    assert_eq!(rt.state.publish_verdict, ReviewVerdict::RequestChanges);
-    assert_eq!(
-        text_of_key(&rt, "publish-blocking-reason"),
-        "1 blocking comment"
-    );
-    assert!(!key_shown(&rt, "publish-approve-warning"));
-
-    // RequestChanges -> Comment -> Approve.
-    window_key(&mut rt, Key::Tab, plain());
-    window_key(&mut rt, Key::Tab, plain());
-    assert_eq!(rt.state.publish_verdict, ReviewVerdict::Approve);
-    assert_eq!(
-        text_of_key(&rt, "publish-approve-warning"),
-        "Approving with 1 blocking comment open."
-    );
-}
-
-#[test]
-fn the_publish_dialog_leaves_out_comments_that_are_on_github_already() {
-    use glintdiff_core::providers::ReviewVerdict;
-    let fx = create_fixture();
-    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
-    rt.update(|s, _| {
-        s.set_external(glintdiff_core::providers::sample_review_context());
-        let path = s.focused.as_ref().unwrap().stat.path.clone();
-        s.all_comments = glintdiff_core::store::sample_located_comments(&path, 1);
-        s.open_publish_modal();
-    });
-    rt.frame(1.0 / 60.0);
-    let sends = text_of_key(&rt, "publish-sending");
-    assert!(sends.contains(" — Sends "), "{sends}");
-    assert!(!sends.contains("on GitHub already"), "{sends}");
-
-    // Once every one of them went out in an earlier review, none is sent or counted again.
-    rt.update(|s, _| {
-        s.publish_open = false;
-        for c in &mut s.all_comments {
-            c.github_comment_id = Some("https://github.com/acme/platform/pull/7".into());
-        }
-        s.open_publish_modal();
-    });
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.publish_verdict, ReviewVerdict::Comment);
-    assert!(!key_shown(&rt, "publish-blocking-reason"));
-    let sends = text_of_key(&rt, "publish-sending");
-    assert!(
-        sends.contains("No comments to send: only the verdict and the summary."),
-        "{sends}"
-    );
-    assert!(sends.contains("on GitHub already and"), "{sends}");
-}
-
-#[test]
 fn many_custom_labels_wrap_inside_the_composer() {
     use glintdiff_core::comment_labels::{CustomLabel, LabelIcon};
     let fx = create_fixture();
@@ -21358,8 +21372,9 @@ fn the_side_panel_opens_on_comments_before_ast_symbols() {
     assert_eq!(state.inspector_tab, crate::InspectorTab::Comments);
     state.inspector_open = true;
     let rt = runtime(state, true);
-    // The tab bar shows them in that order, `1` before `2`.
-    assert!(rect_of_key(&rt, "tab-comments")[0] < rect_of_key(&rt, "tab-ast")[0]);
+    assert!(rt.find("comments-empty").is_some());
+    let comments = rect_of_key(&rt, crate::changes_ui::COMMENTS_BUTTON_KEY);
+    assert!(comments[0] < rect_of_key(&rt, crate::changes_ui::ASK_BUTTON_KEY)[0]);
 }
 
 #[test]
@@ -21367,7 +21382,7 @@ fn digit_keys_pick_a_tab_of_the_window_and_the_side_panel_stays_as_it_was() {
     use crate::frame_ui::WindowTab;
     let fx = create_fixture();
     let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
-    rt.update(|s, _| s.show_inspector_tab(crate::InspectorTab::AstSymbols));
+    rt.update(|s, _| s.show_inspector_tab(crate::InspectorTab::Assistant));
     rt.frame(1.0 / 60.0);
     for (digit, tab) in [
         ("1", WindowTab::Overview),
@@ -21382,7 +21397,7 @@ fn digit_keys_pick_a_tab_of_the_window_and_the_side_panel_stays_as_it_was() {
         assert!(!field_has_focus(&rt, crate::ASSISTANT_INPUT_KEY), "{digit}");
     }
     assert!(rt.state.panel_shown());
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Assistant);
 
     // Other digits are no keys.
     window_key(&mut rt, Key::Text("5".into()), plain());
@@ -21409,11 +21424,12 @@ fn gt_and_g_shift_t_step_through_the_side_panel_tabs_and_wrap() {
     assert!(hint.contains("t/T tab"), "{hint}");
     window_key(&mut rt, Key::Text("t".into()), plain());
     assert!(rt.state.inspector_open, "gt opens the side panel");
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Assistant);
     assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
     assert_eq!(rt.state.nav_mode, nav_mode, "gt is not t");
 
     for tab in [
+        crate::InspectorTab::Comments,
         crate::InspectorTab::Assistant,
         crate::InspectorTab::Comments,
     ] {
@@ -21430,23 +21446,21 @@ fn gt_and_g_shift_t_step_through_the_side_panel_tabs_and_wrap() {
     assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Assistant);
     assert_eq!(rt.state.theme_spec, theme, "gT is not T");
     for tab in [
-        crate::InspectorTab::AstSymbols,
         crate::InspectorTab::Comments,
+        crate::InspectorTab::Assistant,
     ] {
         window_key(&mut rt, Key::Text("g".into()), plain());
         window_key(&mut rt, Key::Text("T".into()), shift());
         assert_eq!(rt.state.inspector_tab, tab);
     }
 
-    rt.update(|s, _| s.inspector_tab = crate::InspectorTab::AstSymbols);
-
     // Alone, `t` cycles the navigator view and `T` the theme.
     window_key(&mut rt, Key::Text("t".into()), plain());
     assert_ne!(rt.state.nav_mode, nav_mode);
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Assistant);
     window_key(&mut rt, Key::Text("T".into()), shift());
     assert_ne!(rt.state.theme_spec, theme);
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Assistant);
 }
 
 #[test]
@@ -21464,7 +21478,7 @@ fn a_g_chord_ends_with_its_hint_and_does_not_outlive_a_dialog() {
     window_key(&mut rt, Key::Text("g".into()), plain());
     assert!(rt.state.status_message.is_some());
     window_key(&mut rt, Key::Text("t".into()), plain());
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Assistant);
     assert_eq!(rt.state.status_message, None);
 
     // A `g` before Settings opens is forgotten: after it closes, `t` is the navigator view.
@@ -21477,7 +21491,7 @@ fn a_g_chord_ends_with_its_hint_and_does_not_outlive_a_dialog() {
     assert!(!rt.state.settings.open);
     window_key(&mut rt, Key::Text("t".into()), plain());
     assert_ne!(rt.state.nav_mode, nav_mode);
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Assistant);
 }
 
 #[test]
@@ -21510,7 +21524,7 @@ fn side_panel_tab_keys_are_typed_while_a_text_field_has_the_keyboard() {
     let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
     rt.update(|s, _| {
         s.inspector_open = false;
-        s.inspector_tab = crate::InspectorTab::AstSymbols;
+        s.inspector_tab = crate::InspectorTab::Comments;
     });
     rt.frame(1.0 / 60.0);
 
@@ -21523,12 +21537,15 @@ fn side_panel_tab_keys_are_typed_while_a_text_field_has_the_keyboard() {
     }
     assert_eq!(rt.state.composer_body.text, "12gtgT]4");
     assert!(!rt.state.inspector_open);
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
     window_key(&mut rt, Key::Escape, plain());
     assert!(!rt.state.composer_open);
 
     // The filter field of the AST Symbols tab.
-    rt.update(|s, _| s.inspector_open = true);
+    rt.update(|s, _| {
+        s.show_tab(crate::frame_ui::WindowTab::Code, None);
+        s.show_inspector_tab(crate::InspectorTab::AstSymbols);
+    });
     rt.frame(1.0 / 60.0);
     rt.update(|_, tx| tx.focus(crate::symbols_ui::SYMBOL_FILTER_INPUT_KEY, false));
     rt.frame(1.0 / 60.0);
@@ -30449,6 +30466,7 @@ fn code_mode_is_offered_in_both_views_of_a_worktree_and_starts_after_it_is_trust
         base: "main".to_string(),
         head: "feat/safe-discount".to_string(),
         name: None,
+        part: glintdiff_core::review_scope::RangePart::All,
     });
     state.inspector_tab = InspectorTab::Assistant;
     let mut rt = polled_window(state);
@@ -30641,6 +30659,7 @@ fn what_leaves_the_worktree_stops_the_agent_that_works_there() {
                 base: "main".to_string(),
                 head: "feat/safe-discount".to_string(),
                 name: Some("PR #7 (origin)".to_string()),
+                part: glintdiff_core::review_scope::RangePart::All,
             });
         }),
         ("closing the repository", |s| {
@@ -31427,6 +31446,7 @@ fn code_mode_with_an_agent_that_has_none_says_so_in_the_ai_tab_and_opens_setting
             base: "main".to_string(),
             head: "feat/safe-discount".to_string(),
             name: None,
+            part: glintdiff_core::review_scope::RangePart::All,
         });
     });
     frames(&mut rt);
@@ -32428,13 +32448,10 @@ fn dialog_cases(elsewhere: &std::path::Path) -> Vec<DialogCase> {
             closes_outside: true,
         },
         DialogCase {
-            name: "publish",
-            card: "publish-review-dialog",
-            open: Box::new(|s| {
-                s.external.pull_request = Some(sample_pull_request());
-                s.open_publish_modal();
-            }),
-            is_open: |s| s.publish_open,
+            name: "scopes",
+            card: crate::changes_ui::SCOPE_MENU_KEY,
+            open: Box::new(AppState::toggle_scope_menu),
+            is_open: |s| s.changes.scope.is_some(),
             closes_outside: true,
         },
         DialogCase {
@@ -36611,7 +36628,7 @@ fn quit_confirm_allows_follow_up_quit_once_active_task_finishes_and_restores_pub
     let mut rt = quit_window_runtime(AppState::from_config(fx.config.clone(), false));
     settle(&mut rt);
 
-    // 1. Focus returns to publish summary input when cancelling quit over the publish dialog.
+    // 1. Focus returns to publish summary input when cancelling quit over Finish review.
     rt.update(|s, _| {
         s.external.pull_request = Some(sample_pull_request());
         s.open_publish_modal();

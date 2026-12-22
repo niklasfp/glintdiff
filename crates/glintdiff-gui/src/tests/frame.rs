@@ -535,10 +535,17 @@ fn the_next_file_is_the_one_after_the_one_on_screen() {
         text_key(&mut rt, "v");
         settle(&mut rt);
     }
+    // From the last one it goes round to the first that is not reviewed. With nothing left it
+    // says so.
     open(&mut rt, "src/e.rs");
     text_key(&mut rt, "v");
     settle(&mut rt);
-    assert_eq!(next(&mut rt), "src/e.rs");
+    for path in ["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs"] {
+        assert_eq!(next(&mut rt), path);
+        text_key(&mut rt, "v");
+        settle(&mut rt);
+    }
+    assert_eq!(next(&mut rt), "src/d.rs");
     let said = |rt: &Runtime<AppState>| rt.state.status_message.clone().unwrap_or_default();
     assert_eq!(said(&rt), "That was the last file of the list.");
 

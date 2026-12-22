@@ -13,14 +13,14 @@
 use std::cell::Cell;
 
 use glintdiff_core::focus::FocusPane;
-use glintdiff_core::git::{DiffTarget, FileChangeKind};
+use glintdiff_core::git::FileChangeKind;
 use glintdiff_core::history::{FileHistory, HistorySubView};
-use glintdiff_core::providers::publish_sends;
 use glintdiff_core::pull_request::{review_phrase, review_title};
 use glintdiff_core::store::{DerivedStatus, DiffSide};
 use rune::{ChromeInsets, Cursor, El, Icon, ScrollAnchor, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
+use crate::finish_ui::SideForm;
 use crate::focus_ui::{NAV_SCROLL_KEY, OVERVIEW_SCROLL_KEY};
 use crate::history_ui::{COMMIT_INSPECTOR_KEY, COMMIT_SCROLL_KEY, CommitInspector};
 use crate::links_ui::link_label;
@@ -32,7 +32,7 @@ use crate::strip_ui::{OpenKind, STRIP_WIDTH};
 use crate::theme::GuiTheme;
 use crate::{
     AppState, InspectorTab, MIN_INSPECTOR_WIDTH, MIN_NAV_WIDTH, MainViewMode, NavScope,
-    NavViewMode, PALETTE_INPUT_KEY, PUBLISH_INPUT_KEY, WorkspaceView,
+    NavViewMode, PALETTE_INPUT_KEY, WorkspaceView,
 };
 
 /// The button with the name of what is open, which opens the switcher.
@@ -41,10 +41,8 @@ pub const NAME_BUTTON_KEY: &str = "titlebar-name";
 pub const TABS_KEY: &str = "window-tabs";
 /// The bar at the top of a tab's page.
 pub const PAGE_BAR_KEY: &str = "page-bar";
-/// The main button of what is open: Finish review, for a pull request.
+/// The main button of what is open: Finish review for a pull request, else Hand off.
 pub const PRIMARY_ACTION_KEY: &str = "btn-primary-action";
-/// What the main button of a pull request says.
-const FINISH_REVIEW: &str = "Finish review";
 
 /// The narrowest the main pane gets before a pane beside it folds away.
 const MIN_MAIN_WIDTH: f32 = 340.0;
@@ -104,11 +102,8 @@ impl WindowTab {
     /// and History have no side panel.
     pub const fn panel_tabs(self) -> &'static [InspectorTab] {
         match self {
-            Self::Changes => &[
-                InspectorTab::Comments,
-                InspectorTab::AstSymbols,
-                InspectorTab::Assistant,
-            ],
+            // Its symbols are in the list, under their file.
+            Self::Changes => &[InspectorTab::Comments, InspectorTab::Assistant],
             Self::Code => &[
                 InspectorTab::AstSymbols,
                 InspectorTab::FileInfo,
@@ -226,6 +221,11 @@ impl FrameUi {
             overview_again: Some(0.0),
             ..Self::default()
         }
+    }
+
+    /// What tells the noted place of the selected file in the list from another one.
+    pub(crate) fn list_place_key(&self) -> Option<(u64, usize)> {
+        self.list_place.as_ref().map(|was| (was.version, was.row))
     }
 
     /// How far down the Overview is, or was when it was last on screen.
@@ -827,7 +827,7 @@ impl AppState {
         };
         let (list, panel) = match self.tab() {
             WindowTab::Overview => (false, false),
-            WindowTab::Changes | WindowTab::Code => (self.nav_open, self.inspector_open),
+            WindowTab::Changes | WindowTab::Code => (self.nav_open, self.panel_wanted()),
             WindowTab::History => (!self.frame.history_list_hidden, false),
         };
         fit_panes(
@@ -864,6 +864,12 @@ impl AppState {
         self.panes().list.is_some()
     }
 
+    /// Whether something is to show beside the main pane where there is room: the side panel,
+    /// or a form in its place, which leaves the panel open or closed as it was.
+    fn panel_wanted(&self) -> bool {
+        self.inspector_open || self.side_form().is_some()
+    }
+
     /// Whether the side panel is on screen.
     pub fn panel_shown(&self) -> bool {
         self.panes().panel.is_some()
@@ -884,7 +890,7 @@ impl AppState {
                 if !self.list_shown() {
                     self.nav_open = true;
                     self.frame.list_brought_out = true;
-                } else if self.inspector_open && !self.panel_shown() {
+                } else if self.panel_wanted() && !self.panel_shown() {
                     self.frame.list_brought_out = false;
                 } else {
                     self.nav_open = false;
@@ -899,6 +905,7 @@ impl AppState {
         if !self.tab_shows_file() {
             self.show_panel(InspectorTab::Comments);
         } else if self.panel_shown() {
+            self.close_side_form();
             self.inspector_open = false;
         } else {
             self.inspector_open = true;
@@ -911,9 +918,7 @@ impl AppState {
     /// `i`: the comments beside the changes, or away with them. Code has no comments: there it
     /// is the side panel.
     pub fn toggle_comments(&mut self) {
-        if self.tab() == WindowTab::Changes
-            && !(self.panel_shown() && self.inspector_tab == InspectorTab::Comments)
-        {
+        if self.tab() == WindowTab::Changes && !self.shows_panel_tab(InspectorTab::Comments) {
             self.show_panel(InspectorTab::Comments);
         } else {
             self.toggle_side_panel();
@@ -934,10 +939,24 @@ impl AppState {
             WindowTab::History => self.show_tab(WindowTab::Code, None),
             WindowTab::Changes | WindowTab::Code => {}
         }
+        if self.tab() == WindowTab::Changes && tab == InspectorTab::AstSymbols {
+            // They are in the list there, under the file in the pane.
+            if !self.list_shown() {
+                self.nav_open = true;
+                self.frame.list_brought_out = true;
+            }
+            return;
+        }
         let tabs = self.tab().panel_tabs();
+        self.close_side_form();
         self.inspector_open = true;
-        self.frame.list_brought_out = false;
+        self.give_panel_its_place();
         self.inspector_tab = if tabs.contains(&tab) { tab } else { tabs[0] };
+    }
+
+    /// In a window with room for one of them, the panel shows and not the list.
+    pub(crate) fn give_panel_its_place(&mut self) {
+        self.frame.list_brought_out = false;
     }
 
     /// The side panel tab after or before the one that shows (`gt`, `gT`).
@@ -947,7 +966,8 @@ impl AppState {
             self.status_message = Some(format!("{} has no side panel.", self.tab().label()));
             return;
         };
-        let at = tabs.iter().position(|t| *t == self.inspector_tab);
+        let shown = self.panel_tab();
+        let at = tabs.iter().position(|t| Some(*t) == shown);
         let to = match (at, back) {
             (None, _) => 0,
             (Some(at), false) => (at + 1) % tabs.len(),
@@ -959,8 +979,8 @@ impl AppState {
 
     // ----- The next file ------------------------------------------------------------------
 
-    /// `]`: opens the file after the selected one in the list, on Overview the one the review
-    /// goes on with.
+    /// `]`: opens the next file: on Changes the one [`AppState::next_file`] names, on Code the
+    /// one after it in the list. On Overview it goes back to the review.
     pub fn open_next_file(&mut self, tx: &mut Tx) {
         match self.tab() {
             WindowTab::Overview => {
@@ -971,13 +991,19 @@ impl AppState {
                 self.acts_on_tab_file();
                 return;
             }
-            WindowTab::Changes | WindowTab::Code => {}
+            WindowTab::Changes => {
+                match self.next_file() {
+                    Some(next) => self.open_changed_file(&next.path, tx),
+                    None => self.status_message = Some(self.no_next_file_sentence()),
+                }
+                return;
+            }
+            WindowTab::Code => {}
         }
         let rows = self.nav_rows();
-        let next = self.next_file_row(&rows);
-        match next {
+        match self.next_file_row(&rows) {
             Some(row) => self.set_nav_cursor(row, &rows, tx),
-            None => self.status_message = Some("That was the last file of the list.".to_string()),
+            None => self.status_message = Some(self.no_next_file_sentence()),
         }
     }
 
@@ -985,7 +1011,7 @@ impl AppState {
     ///
     /// A mark can take the selected file out of the list, or to another place in it. The next
     /// file then is the one that followed it before.
-    fn next_file_row(&self, rows: &NavRows) -> Option<usize> {
+    pub(crate) fn next_file_row(&self, rows: &NavRows) -> Option<usize> {
         let row_of = |path: &str| {
             (0..rows.len()).find(|&row| rows.file_path(row, &self.entries) == Some(path))
         };
@@ -1046,17 +1072,6 @@ impl AppState {
             row,
             next,
         });
-    }
-
-    // ----- What the title bar says --------------------------------------------------------
-
-    /// How many comments the pull request's Finish review sends: the ones that are not on the
-    /// host yet.
-    fn comments_to_send(&self) -> usize {
-        self.all_comments
-            .iter()
-            .filter(|comment| publish_sends(comment))
-            .count()
     }
 }
 
@@ -1215,14 +1230,12 @@ fn title_bar_width(s: &AppState, theme: &GuiTheme, kit: &Kit) -> f32 {
         + TAB_GAP * (WindowTab::ALL.len() - 1) as f32
         + count(s.summary.total_files, 6.0);
     let palette = theme.fonts.ui.line_height + 10.0;
-    let mut width = 2.0 * TITLE_BAR_PADDING + NAME_MIN_WIDTH + tabs + palette;
-    // Between the name, the tabs, the space, the palette and the insets at both ends.
-    let mut gaps = 5.0;
-    if s.external.pull_request.is_some() {
-        width += strong(FINISH_REVIEW) + 2.0 * TAB_PADDING + count(s.comments_to_send(), 8.0);
-        gaps += 1.0;
-    }
-    width + gaps * TITLE_BAR_GAP
+    let action =
+        strong(s.primary_action_label()) + 2.0 * TAB_PADDING + count(primary_action_count(s), 8.0);
+    // Between the name, the tabs, the space, the palette, the action and the insets at both
+    // ends.
+    let gaps = 6.0 * TITLE_BAR_GAP;
+    2.0 * TITLE_BAR_PADDING + NAME_MIN_WIDTH + tabs + palette + action + gaps
 }
 
 /// The name of what is open, or of the page over it. A press opens the switcher.
@@ -1412,16 +1425,21 @@ fn palette_button(s: &AppState, theme: &GuiTheme) -> El {
         )
 }
 
-/// The one main button of what is open: Finish review for a pull request. Local work has none
-/// yet; what it gets goes here.
+/// What the main button counts: the comments that finishing sends, or that are handed off.
+fn primary_action_count(s: &AppState) -> usize {
+    s.form_comments(s.primary_form()).len()
+}
+
+/// The one main button of what is open: Finish review for a pull request, Hand off for work
+/// that is only on this machine.
 fn primary_action(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
-    if s.covers_review() {
+    if s.covers_review() || s.workspace.is_none() {
         return None;
     }
-    s.external.pull_request.as_ref()?;
-    let count = s.comments_to_send();
+    let name = s.primary_action_label();
+    let count = primary_action_count(s);
     let mut label = row().gap(8.0).center_y().child(
-        text(FINISH_REVIEW)
+        text(name)
             .font(theme.ui_semibold(kit))
             .color(theme.on_accent),
     );
@@ -1432,6 +1450,10 @@ fn primary_action(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
                 .color(theme.on_accent),
         );
     }
+    let what = match s.primary_form() {
+        SideForm::Finish => "to send",
+        SideForm::HandOff => "open",
+    };
     Some(
         row()
             .key(PRIMARY_ACTION_KEY)
@@ -1440,22 +1462,17 @@ fn primary_action(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
             .keyboard_focus_only()
             .press_on_return()
             .label(match count {
-                0 => "Finish review".to_string(),
-                1 => "Finish review, 1 comment to send".to_string(),
-                n => format!("Finish review, {n} comments to send"),
+                0 => name.to_string(),
+                1 => format!("{name}, 1 comment {what}"),
+                n => format!("{name}, {n} comments {what}"),
             })
-            .help("Finish review (P)")
+            .help(format!("{name} (P)"))
             .px(TAB_PADDING)
             .py(5.0)
             .radius(6.0)
             .fill(theme.accent)
             .cursor(Cursor::Pointer)
-            .on_press(|st: &mut AppState, tx: &mut Tx| {
-                st.open_publish_modal();
-                if st.publish_open {
-                    tx.focus_when_shown(PUBLISH_INPUT_KEY, false);
-                }
-            })
+            .on_press(AppState::open_primary_action)
             .child(label),
     )
 }
@@ -1483,7 +1500,7 @@ pub(crate) fn page_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .flex_wrap();
     let controls = match s.tab() {
         WindowTab::Overview => overview_bar(controls, s, theme, kit),
-        WindowTab::Changes => changes_bar(controls, s, theme, kit),
+        WindowTab::Changes => crate::changes_ui::page_controls(controls, s, theme, kit),
         WindowTab::Code => code_bar(controls, s, theme, kit),
         WindowTab::History => history_bar(controls, s, theme, kit),
     };
@@ -1500,14 +1517,15 @@ pub(crate) fn page_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         bar = bar.child(toggle_button(SidePanel::Navigator, s, theme));
     }
     bar = bar.child(controls);
-    if s.tab_shows_file() {
-        bar = bar.child(toggle_button(SidePanel::Inspector, s, theme));
+    match s.tab() {
+        WindowTab::Changes => bar.child(crate::changes_ui::panel_buttons(s, theme, kit)),
+        WindowTab::Code => bar.child(toggle_button(SidePanel::Inspector, s, theme)),
+        WindowTab::Overview | WindowTab::History => bar,
     }
-    bar
 }
 
 /// A button of a page's bar.
-fn bar_button(
+pub(crate) fn bar_button(
     key: &'static str,
     label: impl Into<String>,
     active: bool,
@@ -1589,58 +1607,6 @@ fn progress_text(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 
 fn overview_bar(controls: El, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     review_facts(controls, s, theme, kit).child(progress_text(s, theme, kit))
-}
-
-/// The bar of Changes: what is compared, the progress, what part of the work the list holds,
-/// and how a diff is drawn.
-fn changes_bar(controls: El, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let mut controls = review_facts(controls, s, theme, kit)
-        .child(progress_text(s, theme, kit))
-        .child(el().grow(1.0).min_w(0.0).h(1.0));
-    // A pull request or a comparison is not one of the checked-out branch's modes: it has its
-    // own pill, and the mode buttons next to it go back to the checked-out branch.
-    if !s.config.target.is_checked_out() {
-        controls = controls.child(
-            row()
-                .key("mode-pull-request")
-                .px(8.0)
-                .py(4.0)
-                .radius(5.0)
-                .fill(theme.selected_bg)
-                .border(1.0, theme.accent)
-                .child(
-                    text(s.config.target.label())
-                        .font(theme.small(kit))
-                        .color(theme.accent),
-                ),
-        );
-    }
-    for (key, label, target) in [
-        ("mode-branch", "Branch+WT", DiffTarget::BranchAndWorkingTree),
-        ("mode-committed", "Committed", DiffTarget::CommittedOnly),
-        (
-            "mode-uncommitted",
-            "Uncommitted",
-            DiffTarget::UncommittedOnly,
-        ),
-        ("mode-since", "Since Review", DiffTarget::SinceLastReview),
-    ] {
-        let active = s.config.target == target;
-        controls = controls.child(bar_button(key, label, active, theme, kit).on_press(
-            move |st: &mut AppState| {
-                st.request_target_switch(target.clone());
-            },
-        ));
-    }
-    controls
-        .child(
-            bar_button("btn-layout", s.diff_layout.label(), false, theme, kit)
-                .on_press(|st: &mut AppState| st.diff_layout = st.diff_layout.toggle()),
-        )
-        .child(
-            bar_button("btn-ws", "-w", s.diff_opts.ignore_whitespace, theme, kit)
-                .on_press(|st: &mut AppState| st.toggle_whitespace()),
-        )
 }
 
 /// Says that the files are read from the object database, for a review that is not of the
