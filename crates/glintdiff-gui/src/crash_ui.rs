@@ -279,22 +279,25 @@ pub fn mount_crash_report(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &
                 .color(theme.muted),
         )
         .child(
-            col()
-                .w_full()
-                .max_h(420.0)
-                .radius(6.0)
-                .fill(theme.panel)
-                .border(1.0, theme.border_subtle)
-                .scroll(ScrollSpec::default())
-                .child(
-                    text(report.text.clone())
-                        .key(CRASH_TEXT_KEY)
-                        .wrap()
-                        .selectable(true)
-                        .padding(10.0)
-                        .font(theme.mono_small(kit))
-                        .color(theme.ink),
-                ),
+            kit.scroll_bar(
+                col()
+                    .key("crash-report-scroll")
+                    .w_full()
+                    .max_h(420.0)
+                    .radius(6.0)
+                    .fill(theme.panel)
+                    .border(1.0, theme.border_subtle)
+                    .scroll(ScrollSpec::default())
+                    .child(
+                        text(report.text.clone())
+                            .key(CRASH_TEXT_KEY)
+                            .wrap()
+                            .selectable(true)
+                            .padding(10.0)
+                            .font(theme.mono_small(kit))
+                            .color(theme.ink),
+                    ),
+            ),
         )
         .child(
             text(crash::REDACTION_NOTE)
