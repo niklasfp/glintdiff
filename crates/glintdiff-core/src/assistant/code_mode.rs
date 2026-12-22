@@ -1,18 +1,19 @@
-//! Code Mode: the assistant as a coding agent in Repo View, the one narrow exception to the
-//! read-only assistant (Core Invariants #2 and #8 in `AGENTS.md`).
+//! Code Mode: the assistant as a coding agent in the open worktree, the one narrow exception to
+//! the read-only assistant (Core Invariants #2 and #8 in `AGENTS.md`).
 //!
 //! Everywhere else the assistant reviews: its agent runs in a private directory of its own,
 //! every permission request that is not for a review tool is refused, and an edit or command
 //! that completes without asking stops it. In Code Mode an agent runs in the checked-out
 //! working tree of the open worktree, and every edit, command or network fetch it asks for is
 //! shown to the reviewer, who decides. This module holds what both frontends and the launch
-//! share about it:
+//! share about it. It runs in both views of the workspace, and goes on while the reviewer stays
+//! in the worktree.
 //!
 //! - when Code Mode may run at all ([`code_mode_refusal`], the one check, with the sentence the
 //!   reviewer is told);
 //! - the permission channel between the agent's request and the reviewer's answer
 //!   ([`PermissionPrompt`], [`PermissionDecision`], [`PermissionBroker`]);
-//! - the reviewer's "Allow edits in repo (session)" ([`SessionAllowlist`]) and the rule for
+//! - the reviewer's "Allow edits until you leave this worktree" ([`SessionAllowlist`]) and the rule for
 //!   which calls it may answer ([`session_covers`], with the files it never covers,
 //!   [`kept_from_session`]);
 //! - what a turn changed in the working tree ([`WorkingTreeSnapshot`]).
@@ -30,14 +31,14 @@ use tokio::sync::oneshot;
 
 use crate::config::{AssistantBackend, AssistantConfig};
 use crate::git::{DiffTarget, GitRepository};
+use crate::link_preview::card_line;
 use crate::refs::{BrowseRef, is_read_only_browse};
-use crate::workspace_view::WorkspaceView;
+use crate::shown_file::file_name;
 
 /// What the assistant may do: review read-only, or work on the code with approvals.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum AssistantMode {
-    /// The read-only review assistant of Review View and of Repo View's Ask: every rule of
-    /// Core Invariant #8, unchanged.
+    /// The read-only review assistant: every rule of Core Invariant #8, unchanged.
     #[default]
     ReviewReadOnly,
     /// Code Mode: an agent in the working tree, every change approved by the reviewer.
@@ -65,8 +66,9 @@ impl AssistantMode {
 /// The badge Code Mode is shown under, in the warning colour of the theme.
 pub const CODE_MODE_BADGE: &str = "CODE MODE";
 
-/// The badge Review View's `AI` tab shows while Code Mode is allowed: the assistant there is
-/// the read-only one, whatever Repo View does.
+/// The badge Review View's `AI` tab shows in place of the `[Ask | Code]` toggle while Code Mode
+/// is allowed and the review is read from the repository's history: there is no working tree of
+/// it to change.
 pub const READ_ONLY_BADGE: &str = "Read-only";
 
 /// The question box's placeholder in Code Mode, so it never reads like the review assistant's.
@@ -84,8 +86,6 @@ pub fn files_modified_chip(count: usize) -> String {
 pub enum CodeModeRefusal {
     /// `[assistant] allow_code_mode` is off.
     NotAllowed,
-    /// The workspace shows Review View.
-    ReviewView,
     /// The review is a snapshot read from the object database (a pull request or a
     /// comparison), not the checked-out working tree.
     Snapshot,
@@ -118,11 +118,7 @@ impl CodeModeRefusal {
     pub fn sentence(self) -> Cow<'static, str> {
         let sentence = match self {
             Self::NotAllowed => {
-                "Code Mode is off. Set allow_code_mode = true in the [assistant] section of \
-                 config.toml to offer it in Repo View."
-            }
-            Self::ReviewView => {
-                "Code Mode runs in Repo View only. The assistant in Review View is read-only."
+                "Code Mode is off. Turn on Allow Code Mode under Settings → Assistant to offer it."
             }
             Self::Snapshot => {
                 "Code Mode works on the checked-out working tree only, and this review is read \
@@ -164,7 +160,7 @@ impl CodeModeRefusal {
             }
             Self::Untrusted => "This worktree has not been trusted for Code Mode yet.",
             Self::Unchecked => {
-                "Could not look at this worktree, so Code Mode stays off. Open Repo View again \
+                "Could not look at this worktree, so Code Mode stays off. Open the worktree again \
                  to try once more."
             }
         };
@@ -315,7 +311,6 @@ impl WorktreePresence {
 pub struct CodeModeFacts<'a> {
     /// `[assistant] allow_code_mode`.
     pub allow_code_mode: bool,
-    pub view: WorkspaceView,
     pub target: &'a DiffTarget,
     /// The branch, tag or commit Repo View browses instead of the working tree. Any one
     /// refuses Code Mode ([`is_read_only_browse`]), also the commit that is checked out.
@@ -335,9 +330,6 @@ pub struct CodeModeFacts<'a> {
 pub fn code_mode_refusal(facts: &CodeModeFacts<'_>) -> Option<CodeModeRefusal> {
     if !facts.allow_code_mode {
         return Some(CodeModeRefusal::NotAllowed);
-    }
-    if facts.view != WorkspaceView::Repo {
-        return Some(CodeModeRefusal::ReviewView);
     }
     if !facts.target.is_checked_out() {
         return Some(CodeModeRefusal::Snapshot);
@@ -444,9 +436,10 @@ struct DiskLook {
 /// The [`DiskFacts`] of the working tree a frontend shows, read on a thread of their own
 /// (`glintdiff-code-mode-check`), never on the UI thread. One per frontend: it looks when it
 /// is asked to keep the facts of a working tree it does not have ([`CodeModeDisk::keep`],
-/// called while Repo View shows; leaving it forgets them, so they are read again when it
-/// opens), and after the reviewer trusted one ([`CodeModeDisk::trust`]). The launch reads them
-/// once more on the turn's own thread.
+/// called while Code Mode is allowed and the review is of the checked-out worktree; anything
+/// else forgets them, and so does a turn that ended with an error ([`CodeModeDisk::forget`]), so
+/// they are read again), and after the reviewer trusted one ([`CodeModeDisk::trust`]). The
+/// launch reads them once more on the turn's own thread.
 #[derive(Debug, Default)]
 pub struct CodeModeDisk {
     known: Option<(PathBuf, Option<DiskFacts>)>,
@@ -488,6 +481,13 @@ impl CodeModeDisk {
         if self.facts(workdir).is_none() && !looking {
             self.start(workdir, trust_file.map(Path::to_path_buf), None, notify);
         }
+    }
+
+    /// The facts may not hold any more, so [`Self::keep`] reads them again: a turn was refused
+    /// or failed, and the trust may have been taken back in another GlintDiff. A look on its
+    /// way goes on.
+    pub fn forget(&mut self) {
+        self.known = None;
     }
 
     /// Records the reviewer's trust of `workdir` in `trust_file` and reads its facts again, on
@@ -632,6 +632,14 @@ impl CodeAgent {
             Self::ClaudeAgent => "Claude Code (ACP adapter)",
         }
     }
+
+    /// The agent as the subject of a sentence: what it asks for, what it changed.
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Self::ClaudeAgent => "Claude Code",
+            other => other.name(),
+        }
+    }
 }
 
 /// The agent Code Mode would start: the ACP backend with a command whose program is one of
@@ -726,9 +734,51 @@ pub struct PermissionPrompt {
     pub title: String,
     /// What the call acts on: its paths, its command line, or the address it fetches.
     pub targets: Vec<String>,
-    /// Whether "Allow edits in repo (session)" may be offered: an edit whose every path is
+    /// Whether "Allow edits until you leave this worktree" may be offered: an edit whose every path is
     /// inside the working tree ([`edit_paths_inside`]).
     pub session_eligible: bool,
+}
+
+/// What a sentence that starts with the agent calls one whose name is not known.
+pub const UNNAMED_AGENT: &str = "The agent";
+
+/// The agent of a turn as a sentence names it. A turn keeps the agent it was started with:
+/// Settings can name another one while it runs.
+pub fn agent_in_sentence(agent: Option<CodeAgent>) -> &'static str {
+    agent.map_or(UNNAMED_AGENT, CodeAgent::short_name)
+}
+
+/// The most characters of a command or an address the status line shows.
+const MAX_WAITING_TARGET_CHARS: usize = 60;
+
+/// What the status line says while a request waits and its card is not on screen: who asks to do
+/// what, `opencode asks to edit client.rs`. The card says it whole; this leads to it.
+pub fn waiting_sentence(agent: &str, prompt: &PermissionPrompt) -> String {
+    let files = || match prompt.targets.as_slice() {
+        [] => "a file".to_string(),
+        [one] => file_name(one),
+        [first, rest @ ..] => {
+            let noun = if rest.len() == 1 { "file" } else { "files" };
+            format!("{} and {} more {noun}", file_name(first), rest.len())
+        }
+    };
+    let text = |what: &str| match prompt.targets.first() {
+        Some(target) => card_line(target, MAX_WAITING_TARGET_CHARS),
+        None => what.to_string(),
+    };
+    let does = match prompt.kind {
+        PermissionKind::Edit => format!("edit {}", files()),
+        PermissionKind::Delete => format!("delete {}", files()),
+        PermissionKind::Move => format!("move {}", files()),
+        PermissionKind::Read => format!("open {}", files()),
+        PermissionKind::Execute => format!("run {}", text("a command")),
+        PermissionKind::Fetch => format!("fetch {}", text("an address")),
+        PermissionKind::Search => format!("search {}", text("the worktree")),
+        PermissionKind::Other => {
+            format!("use {}", card_line(&prompt.title, MAX_WAITING_TARGET_CHARS))
+        }
+    };
+    format!("{agent} asks to {does}")
 }
 
 /// The reviewer's answer to a [`PermissionPrompt`].
@@ -736,10 +786,10 @@ pub struct PermissionPrompt {
 pub enum PermissionDecision {
     /// This call, once.
     AllowOnce,
-    /// This call, once, and every later edit inside the working tree in this session.
+    /// This call, once, and every later edit inside the working tree while Code Mode stays on.
     AllowEditsInRepo,
     Reject,
-    /// Nobody answered: the turn was stopped, the view or worktree left, or the app quit.
+    /// Nobody answered: the turn was stopped, the worktree or Code Mode left, or the app quit.
     Cancelled,
 }
 
@@ -752,7 +802,7 @@ impl PermissionDecision {
     pub fn outcome_label(self) -> &'static str {
         match self {
             Self::AllowOnce => "Allowed once",
-            Self::AllowEditsInRepo => "Allowed (edits in repo for this session)",
+            Self::AllowEditsInRepo => "Allowed (edits until you leave this worktree)",
             Self::Reject => "Rejected",
             Self::Cancelled => "Cancelled",
         }
@@ -761,7 +811,7 @@ impl PermissionDecision {
 
 /// The labels of a permission card's buttons, in order.
 pub const ALLOW_ONCE_LABEL: &str = "Allow once";
-pub const ALLOW_EDITS_LABEL: &str = "Allow edits in repo (session)";
+pub const ALLOW_EDITS_LABEL: &str = "Allow edits until you leave this worktree";
 pub const REJECT_LABEL: &str = "Reject";
 
 #[derive(Default)]
@@ -891,8 +941,8 @@ pub const HELD_KEY_GAP: std::time::Duration = std::time::Duration::from_millis(2
 pub const TOO_SOON_MESSAGE: &str =
     "The agent's request has just appeared. Read it, then press the key again to answer.";
 
-/// The reviewer's "Allow edits in repo (session)": in memory only, for one working tree, until
-/// Code Mode is left or another worktree is opened.
+/// The reviewer's "Allow edits until you leave this worktree": in memory only, for one working
+/// tree, until Code Mode is left or another worktree is opened.
 #[derive(Clone, Default)]
 pub struct SessionAllowlist {
     workdir: Arc<Mutex<Option<PathBuf>>>,
@@ -1167,7 +1217,7 @@ fn hooks_dir_inside(root: &Path) -> Option<PathBuf> {
     part_inside(root, &path)
 }
 
-/// Whether the reviewer's "Allow edits in repo (session)" covers an edit of every one of
+/// Whether the reviewer's "Allow edits until you leave this worktree" covers an edit of every one of
 /// `paths`: each inside the working tree ([`edit_paths_inside`]) and none kept from the
 /// session ([`kept_from_session`]).
 pub fn session_covers(workdir: &Path, paths: &[PathBuf]) -> bool {
@@ -1603,7 +1653,6 @@ mod tests {
     ) -> CodeModeFacts<'a> {
         CodeModeFacts {
             allow_code_mode: true,
-            view: WorkspaceView::Repo,
             target,
             browse: None,
             workdir: Some(workdir),
@@ -1644,13 +1693,6 @@ mod tests {
                     ..ok
                 },
                 CodeModeRefusal::NotAllowed,
-            ),
-            (
-                CodeModeFacts {
-                    view: WorkspaceView::Review,
-                    ..ok
-                },
-                CodeModeRefusal::ReviewView,
             ),
             (
                 CodeModeFacts {
@@ -1707,14 +1749,14 @@ mod tests {
             assert!(!refusal.sentence().is_empty());
             assert!(!refusal.sentence().contains("docs/"), "{refusal:?}");
         }
-        // Trust is asked last: an untrusted worktree in Review View is refused for the view.
+        // Trust is asked last: an untrusted worktree's comparison is refused for what it is.
         assert_eq!(
             code_mode_refusal(&CodeModeFacts {
                 trusted: false,
-                view: WorkspaceView::Review,
+                target: &range,
                 ..ok
             }),
-            Some(CodeModeRefusal::ReviewView)
+            Some(CodeModeRefusal::Snapshot)
         );
     }
 
@@ -2551,11 +2593,55 @@ mod tests {
             CodeModeState::Refused(CodeModeRefusal::Unchecked)
         );
         // What refuses it without the disk is said at once.
-        ask.view = WorkspaceView::Review;
+        ask.allow_code_mode = false;
         assert_eq!(
             code_mode_state(&ask, None),
-            CodeModeState::Refused(CodeModeRefusal::ReviewView)
+            CodeModeState::Refused(CodeModeRefusal::NotAllowed)
         );
+    }
+
+    #[test]
+    fn a_request_out_of_sight_is_named_in_one_line() {
+        let ask = |kind, targets: &[&str]| {
+            waiting_sentence(
+                "opencode",
+                &PermissionPrompt {
+                    id: 1,
+                    tool_call_id: "call-1".to_string(),
+                    kind,
+                    title: "Some\ntool".to_string(),
+                    targets: targets.iter().map(|t| t.to_string()).collect(),
+                    session_eligible: false,
+                },
+            )
+        };
+        use PermissionKind as K;
+        for (kind, targets, sentence) in [
+            (K::Edit, &["src/net/client.rs"][..], "edit client.rs"),
+            (K::Edit, &["a/b.rs", "c.rs"], "edit b.rs and 1 more file"),
+            (K::Edit, &["a", "b", "c"], "edit a and 2 more files"),
+            (K::Edit, &[], "edit a file"),
+            (K::Delete, &["old.rs"], "delete old.rs"),
+            (
+                K::Move,
+                &["old.rs", "new.rs"],
+                "move old.rs and 1 more file",
+            ),
+            (K::Read, &[".env"], "open .env"),
+            (K::Execute, &["cargo test\n  --all"], "run cargo test --all"),
+            (K::Execute, &[], "run a command"),
+            (
+                K::Fetch,
+                &["https://example.com"],
+                "fetch https://example.com",
+            ),
+            (K::Search, &[], "search the worktree"),
+            (K::Other, &[], "use Some tool"),
+        ] {
+            assert_eq!(ask(kind, targets), format!("opencode asks to {sentence}"));
+        }
+        let long = "x".repeat(400);
+        assert!(ask(K::Execute, &[&long]).chars().count() < 90);
     }
 
     #[test]
@@ -2610,7 +2696,19 @@ mod tests {
             &repo
         ));
 
-        // Another working tree is not known; leaving Repo View forgets everything.
+        // The trust is taken back elsewhere, which nothing here notices until the facts are
+        // forgotten.
+        crate::code_mode_trust::CodeModeTrust::revoke(&trust_file, &repo).unwrap();
+        disk.keep(Some(&repo), Some(&trust_file), || panic!("looked again"));
+        disk.forget();
+        disk.keep(Some(&repo), Some(&trust_file), notify.clone());
+        assert_eq!(disk.wait().unwrap().facts, Some(untrusted));
+        // Forgetting does not drop a look that records a trust.
+        disk.trust(&repo, &trust_file, chrono::Utc::now(), notify.clone());
+        disk.forget();
+        assert!(disk.wait().unwrap().trusted_now);
+
+        // Another working tree is not known; keeping none forgets everything.
         assert_eq!(disk.facts(scratch.path()), None);
         disk.keep(None, None, || {});
         assert_eq!(disk.facts(&repo), None);

@@ -1398,7 +1398,7 @@ pub mod sample {
 
         let focused = FocusedFileView {
             stat,
-            blobs,
+            blobs: blobs.into(),
             diff,
             hunk_statuses,
             hunk_progress: FileHunkProgress {

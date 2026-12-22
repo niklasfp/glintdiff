@@ -88,6 +88,8 @@ const SCENES: &[&str] = &[
     "settings-comment-labels",
     "settings-queue-views",
     "settings-home-suggestions",
+    "settings-code-mode",
+    "settings-code-mode-refused",
     "fonts",
     "help",
     "about",
@@ -146,6 +148,8 @@ const SCENES: &[&str] = &[
     "repo-code-mode",
     "repo-permission-prompt",
     "repo-permission-read",
+    "code-mode-request-away",
+    "code-mode-file-changed",
     "repo-code-mode-trust",
     "repo-code-mode-trust-scrolled",
     "repo-code-mode-trust-codex",
@@ -807,6 +811,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
+        "code-mode-request-away" | "code-mode-file-changed" => {
+            // The agent goes on in Review View of its worktree: its request while the side
+            // panel shows another tab, and the file on screen it changed. Nothing is started.
+            use glintdiff_core::assistant::AssistantEvent;
+            use glintdiff_core::assistant::code_mode::{
+                CodeAgent, PermissionDecision, PermissionKind, PermissionPrompt,
+            };
+            use glintdiff_core::workspace_view::InspectorTab;
+            model.config.assistant.backend = glintdiff_core::config::AssistantBackend::Acp;
+            model.config.assistant.acp.command = "opencode acp".to_string();
+            model.config.assistant.allow_code_mode = true;
+            let _ = update(&mut model, Msg::CodeModeChecked(None));
+            model.code_agent = Some(CodeAgent::Opencode);
+            model
+                .code_assistant
+                .begin_turn("Return an error instead of saturating.");
+            model.inspector_open = true;
+            model.focus = glintdiff_tui::FocusPane::Diff;
+            let path = model.shown_path().unwrap_or("src/lib.rs").to_string();
+            let request = AssistantEvent::PermissionRequested(PermissionPrompt {
+                id: 1,
+                tool_call_id: "call-1".to_string(),
+                kind: PermissionKind::Edit,
+                title: format!("Edit {path}"),
+                targets: vec![path.clone()],
+                session_eligible: true,
+            });
+            if scene == "code-mode-request-away" {
+                model.inspector_tab = InspectorTab::Comments;
+                let _ = update(&mut model, Msg::CodeEvent(request));
+            } else {
+                model.inspector_tab = InspectorTab::Assistant;
+                for event in [
+                    AssistantEvent::ToolCallStarted {
+                        id: "call-1".into(),
+                        name: "edit".into(),
+                        summary: format!("edit {path}"),
+                    },
+                    request,
+                    AssistantEvent::PermissionResolved {
+                        id: 1,
+                        decision: PermissionDecision::AllowOnce,
+                    },
+                    AssistantEvent::ToolCallFinished {
+                        id: "call-1".into(),
+                        is_error: false,
+                    },
+                ] {
+                    let _ = update(&mut model, Msg::CodeEvent(event));
+                }
+                model
+                    .reading
+                    .compared(&path, true, Some("opencode"), &model.code_assistant);
+                model.dirty_banner = true;
+            }
+            model.status_message = None;
+        }
         "symbols" | "symbols-filter" | "symbols-empty" => {
             // The outline of a whole file in Source view: the first file with enough symbols
             // to fill the list, or failing that the one with the most.
@@ -1078,15 +1139,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             model.set_external(sample.external);
             model.apply_loaded_source(
                 glintdiff_core::SourceFileView {
+                    change: None,
                     path: path.clone(),
                     blob: glintdiff_core::git::SourceFileBlob {
+                        from_disk: true,
                         path,
                         bytes: Some(new_text.as_bytes().to_vec()),
                         size: new_text.len() as u64,
                         text: new_text,
                         is_binary: false,
                         truncated: false,
-                    },
+                    }
+                    .into(),
                     symbols: Vec::new(),
                     comments,
                     preview: None,
@@ -1336,6 +1400,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let _ = update(&mut model, Msg::SettingsResetField);
         }
+        "settings-code-mode" | "settings-code-mode-refused" => {
+            // Settings → Review Assistant: the Code Mode switch and the trusted worktrees. The
+            // rows are set here, so no trust file is read. "refused" has an assistant without
+            // Code Mode, and no worktree trusted.
+            let refused = scene == "settings-code-mode-refused";
+            model.config.assistant.backend = if refused {
+                glintdiff_core::config::AssistantBackend::ClaudeCode
+            } else {
+                glintdiff_core::config::AssistantBackend::Acp
+            };
+            model.config.assistant.acp.command = "opencode acp".to_string();
+            model.config.assistant.allow_code_mode = !refused;
+            let _ = update(&mut model, Msg::OpenAssistantSettings);
+            if let glintdiff_tui::Overlay::Settings(settings) = &mut model.overlay {
+                settings.set_trusted(if refused {
+                    glintdiff_core::trusted_worktrees::TrustedList::none()
+                } else {
+                    glintdiff_core::trusted_worktrees::TrustedList::sample()
+                });
+            }
+            // The cursor: on the switch, or on the first trusted worktree.
+            for _ in 0..if refused { 4 } else { 6 } {
+                let _ = update(&mut model, Msg::MoveDown);
+            }
+        }
         "settings-patterns" => {
             // Settings → Issue Tracker Patterns. The rows are set here instead of being read
             // from the repository, so the scene shows the same patterns anywhere and never
@@ -1521,6 +1610,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             focused: Box::new(focused),
                             old_syntax,
                             new_syntax,
+                            behind: false,
                         },
                     );
                 }
@@ -1590,15 +1680,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             model.apply_loaded_source(
                 glintdiff_core::SourceFileView {
+                    change: None,
                     path: "docs/release-report.html".to_string(),
                     blob: glintdiff_core::git::SourceFileBlob {
+                        from_disk: true,
                         path: "docs/release-report.html".to_string(),
                         bytes: Some(bytes),
                         text: sample.to_string(),
                         is_binary: false,
                         truncated: false,
                         size: sample.len() as u64,
-                    },
+                    }
+                    .into(),
                     symbols: Vec::new(),
                     comments: Vec::new(),
                     preview,
@@ -1623,15 +1716,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             model.apply_loaded_source(
                 glintdiff_core::SourceFileView {
+                    change: None,
                     path: "data/service-metrics.csv".to_string(),
                     blob: glintdiff_core::git::SourceFileBlob {
+                        from_disk: true,
                         path: "data/service-metrics.csv".to_string(),
                         bytes: Some(bytes),
                         text: sample.to_string(),
                         is_binary: false,
                         truncated: false,
                         size: sample.len() as u64,
-                    },
+                    }
+                    .into(),
                     symbols: Vec::new(),
                     comments: Vec::new(),
                     preview,
@@ -1716,7 +1812,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     truncated: false,
                     old_size,
                     new_size,
-                },
+                }
+                .into(),
                 diff: FileDiff {
                     path: path.to_string(),
                     old_path: None,

@@ -323,11 +323,14 @@ fn render_header(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
         ]));
     }
     if model.dirty_banner {
-        let text = " Changes detected — press r to reload ";
+        let text = match model.changed_file_notice() {
+            Some(notice) => format!(" {notice} Press r to show the change. "),
+            None => " Changes detected — press r to reload ".to_string(),
+        };
         let y = area.y.saturating_add(lines.len() as u16);
         model
             .hits
-            .add_segments(area.x, y, area.right(), &[(text, Some(Action::Reload))]);
+            .add_segments(area.x, y, area.right(), &[(&text, Some(Action::Reload))]);
         lines.push(Line::from(vec![Span::styled(text, t.banner_style())]));
     }
 
@@ -2682,10 +2685,21 @@ fn render_footer(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
             model.theme.short_label()
         )
     };
+    // A request of the Code Mode agent whose card is not on screen comes before everything: it
+    // waits for as long as nobody answers it.
+    let waiting = crate::code_mode_view::waiting_line(model);
+    if let Some(waiting) = &waiting {
+        model.hits.add_segments(
+            area.x,
+            area.y,
+            area.right(),
+            &[(waiting, Some(Action::ShowPermissionRequest))],
+        );
+    }
     // External work on its way comes first, so it shows however long the message is; the
     // key hints give way to it.
     let activities = model.activities();
-    let line = match activities.first() {
+    let mut line = match activities.first() {
         Some(first) => {
             let mut spans = crate::activity_view::spans(first, activities.len() - 1, model.spin, t);
             if let Some(ref msg) = model.status_message {
@@ -2696,6 +2710,10 @@ fn render_footer(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
         }
         None => Line::styled(text, t.bar_style()),
     };
+    if let Some(waiting) = waiting {
+        line.spans
+            .insert(0, Span::styled(waiting, t.banner_style()));
+    }
     frame.render_widget(Paragraph::new(line).style(t.bar_style()), area);
 }
 
@@ -3189,7 +3207,7 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     " Assistant:  A Ask (Tab: quick actions)   Enter Accept draft / jump to citation   x Dismiss draft  Esc Stop  C Clear",
                 ),
                 Line::raw(
-                    " Code Mode:    ga Ask / Code   y Allow once   Y Allow edits in repo (session)   n Reject   (Repo View, AI tab)",
+                    " Code Mode:    ga Ask / Code   gy Go to the agent's request   y Allow once   Y Allow edits until you leave this worktree   n Reject",
                 ),
                 Line::raw(
                     "               Trust question: j/k PgUp/PgDn g/G Scroll its text   Enter / y Trust   Esc / n / q Cancel",

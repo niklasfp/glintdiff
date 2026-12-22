@@ -778,11 +778,24 @@ fn event_loop(
                     focused,
                     old_syntax,
                     new_syntax,
+                    behind,
                 } => Msg::WorkerFileLoaded {
                     seq,
                     focused,
                     old_syntax,
                     new_syntax,
+                    behind,
+                },
+                WorkerResp::ShownCompared {
+                    seq,
+                    path,
+                    changed,
+                    agent,
+                } => Msg::WorkerShownCompared {
+                    seq,
+                    path,
+                    changed,
+                    agent,
                 },
                 WorkerResp::StatsCompleted { seq, stats, error } => {
                     Msg::WorkerStatsCompleted { seq, stats, error }
@@ -801,11 +814,13 @@ fn event_loop(
                     source,
                     syntax,
                     gutter,
+                    behind,
                 } => Msg::WorkerSourceLoaded {
                     seq,
                     source,
                     syntax,
                     gutter,
+                    behind,
                 },
                 WorkerResp::ExternalSynced { report } => Msg::WorkerExternalSynced { report },
                 WorkerResp::ReviewPublished { message } => Msg::WorkerReviewPublished { message },
@@ -976,11 +991,21 @@ fn event_loop(
             }
         }
 
-        // 1c'. What Code Mode needs from the disk, read on a thread of its own while Repo View
-        // shows.
+        // 1c'. What Code Mode needs from the disk, read on a thread of its own while it can run.
         crate::code_mode_view::keep_disk(model);
         if let Some(answer) = model.code_disk.poll() {
             let effects = update(model, Msg::CodeModeDiskAnswered(answer));
+            match execute_effects(
+                effects, model, workspace, worker, watcher, assistant, queue_runs, terminal,
+            )? {
+                Flow::Continue => {}
+                flow => return Ok(flow),
+            }
+        }
+
+        // 1c''. The trusted worktrees Settings lists, read and changed on a thread of their own.
+        if let Some(answer) = model.trusted.poll() {
+            let effects = update(model, Msg::TrustedAnswered(answer));
             match execute_effects(
                 effects, model, workspace, worker, watcher, assistant, queue_runs, terminal,
             )? {
@@ -1035,7 +1060,13 @@ fn event_loop(
                 // its head can move.
                 w.clear();
             } else {
-                let _ = update(model, Msg::WatcherDirty);
+                let effects = update(model, Msg::WatcherDirty);
+                match execute_effects(
+                    effects, model, workspace, worker, watcher, assistant, queue_runs, terminal,
+                )? {
+                    Flow::Continue => {}
+                    flow => return Ok(flow),
+                }
             }
         }
 
@@ -1417,6 +1448,15 @@ pub fn map_key(key: KeyEvent, model: &AppModel, half_page: usize) -> Option<Msg>
         && crate::link_card::peeks_here(model)
     {
         return Some(Msg::PeekLinkCard);
+    }
+    // `gy` goes to the request of the Code Mode agent that waits: never its answer, also where
+    // `y` alone is one.
+    if model.overlay == Overlay::None
+        && model.pending_g
+        && key.modifiers.is_empty()
+        && key.code == KeyCode::Char('y')
+    {
+        return Some(Msg::ShowPermissionRequest);
     }
     // While a Code Mode request waits and the side panel has the keyboard, `y`, `Y` and `n`
     // answer it; a held key's repeat, where the terminal marks one, never does.
@@ -1979,23 +2019,16 @@ fn execute_effects(
                 allow_large,
                 rev,
             } => {
-                let gutter = if model.view() == WorkspaceView::Repo && !model.is_read_only_browse()
-                {
-                    model
-                        .entries
-                        .iter()
-                        .find(|entry| entry.stat.path == path)
-                        .map(|entry| Box::new(entry.stat.clone()))
-                } else {
-                    None
-                };
+                let shown = model.version_to_keep(&path);
                 worker.send(WorkerReq::LoadSource {
                     seq: model.file_seq,
+                    shown,
+                    changed: model.changed_row(&path).map(Box::new),
+                    gutter: model.view() == WorkspaceView::Repo,
                     path,
                     target: model.repo_target(),
                     allow_large,
                     rev,
-                    gutter,
                     diff_opts: model.diff_opts.clone(),
                 });
             }
@@ -2024,24 +2057,32 @@ fn execute_effects(
             Effect::RequestLoadFile { stat, allow_large } => {
                 worker.send(WorkerReq::LoadFile {
                     seq: model.file_seq,
+                    shown: model.version_to_keep(&stat.path),
                     stat: Box::new(stat),
                     target: model.target.clone(),
                     diff_opts: model.diff_opts.clone(),
                     allow_large,
                 });
             }
+            Effect::CompareShown { agent } => {
+                if let Some(shown) = model.shown_version() {
+                    worker.send(WorkerReq::CompareShown {
+                        seq: model.file_seq,
+                        target: model.repo_target(),
+                        shown,
+                        agent,
+                    });
+                }
+            }
             Effect::PersistFileStatus { stat, status } => {
-                let diff_ref = model
-                    .focused
-                    .as_ref()
-                    .filter(|f| f.stat.path == stat.path)
-                    .map(|f| &f.diff);
-                let snap_ref = model
-                    .focused
-                    .as_ref()
-                    .filter(|f| f.stat.path == stat.path)
-                    .and_then(|f| f.blobs.new_bytes.as_deref());
-                if let Err(e) = workspace.mark_file_status(&stat, diff_ref, snap_ref, status) {
+                // Asked for the file on screen: its row, diff and text are of one version.
+                let Some(change) = model
+                    .shown_change()
+                    .filter(|change| change.stat.path == stat.path)
+                else {
+                    continue;
+                };
+                if let Err(e) = workspace.mark_shown_file(&change, status) {
                     model.status_message = Some(format!("Save failed: {e}"));
                 } else {
                     model.reload_seq += 1;
@@ -2058,13 +2099,8 @@ fn execute_effects(
                 status,
             } => {
                 if let Some(focused) = model.focused.as_ref().filter(|f| f.stat.path == stat.path) {
-                    if let Err(e) = workspace.mark_hunk_status(
-                        &stat,
-                        &focused.diff,
-                        hunk_index,
-                        focused.blobs.new_bytes.as_deref(),
-                        status,
-                    ) {
+                    if let Err(e) = workspace.mark_shown_hunk(&focused.change(), hunk_index, status)
+                    {
                         model.status_message = Some(format!("Save hunk failed: {e}"));
                     } else {
                         model.reload_seq += 1;
@@ -2229,7 +2265,6 @@ fn execute_effects(
             Effect::CodeSend { message } => {
                 let launch = turn_launch(model, workspace, *message);
                 let code = CodeLaunch {
-                    view: model.view(),
                     browse: model.browse_ref().cloned(),
                     trust_file: model
                         .config_paths
@@ -2366,6 +2401,22 @@ fn execute_effects(
                 }
             }
             Effect::LoadPatterns => model.load_patterns(&workspace.store),
+            Effect::LoadTrusted { opening } => {
+                let workdir = Some(model.context.workdir.as_path());
+                if opening {
+                    model.trusted.open(&model.config_paths, workdir, || {});
+                } else {
+                    model.trusted.refresh(&model.config_paths, workdir, || {});
+                }
+                crate::code_mode_view::show_trusted(model);
+            }
+            Effect::StopTrusting { path } => {
+                let workdir = Some(model.context.workdir.as_path());
+                model
+                    .trusted
+                    .stop_trusting(&model.config_paths, workdir, &path, || {});
+                crate::code_mode_view::show_trusted(model);
+            }
             Effect::ApplyPatternChange(change) => {
                 // The links and the primary issue come from the stored patterns.
                 if model.commit_pattern_change(&workspace.store, &change) {
@@ -2381,7 +2432,15 @@ fn execute_effects(
             Effect::CheckForUpdates { seq, channel } => {
                 start_update_check(model, queue_runs, seq, channel);
             }
-            Effect::SaveConfig(cfg) => model.save_config(&cfg),
+            Effect::SaveConfig(cfg) => {
+                let more = model.save_config(&cfg);
+                let flow = execute_effects(
+                    more, model, workspace, worker, watcher, assistant, queue_runs, terminal,
+                )?;
+                if !matches!(flow, Flow::Continue) {
+                    return Ok(flow);
+                }
+            }
         }
     }
     Ok(Flow::Continue)

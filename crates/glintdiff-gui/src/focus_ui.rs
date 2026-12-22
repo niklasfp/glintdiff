@@ -44,6 +44,8 @@ pub const NAV_SCROLL_KEY: &str = "nav-scroll";
 /// The scroll viewport of the side panel's tabs.
 pub const SIDE_PANEL_SCROLL_KEY: &str = "inspector-scroll";
 
+/// What a key or button for a hunk says while the pane shows none.
+pub(crate) const HUNKS_IN_DIFF_VIEW: &str = "Hunks are marked in the Diff view.";
 /// Width of the ring around the pane that has the keyboard.
 const FOCUS_RING_WIDTH: f32 = 2.0;
 /// What a line of text is taken to be tall where a panel is scrolled by lines.
@@ -727,7 +729,7 @@ impl AppState {
             return None;
         }
         if self.main_view_mode != MainViewMode::Diff || self.preview.active {
-            self.status_message = Some("Hunks are marked in the Diff view.".to_string());
+            self.status_message = Some(HUNKS_IN_DIFF_VIEW.to_string());
             return None;
         }
         let Some((row, hunk)) = self
@@ -778,13 +780,7 @@ impl AppState {
             return;
         };
         if let Some(ws) = &self.workspace {
-            let _ = ws.mark_hunk_status(
-                &focused.stat,
-                &focused.diff,
-                hunk,
-                focused.blobs.new_bytes.as_deref(),
-                ReviewStatus::Flagged,
-            );
+            let _ = ws.mark_shown_hunk(&focused.change(), hunk, ReviewStatus::Flagged);
         }
         self.refresh_entries();
         let path = focused.stat.path;

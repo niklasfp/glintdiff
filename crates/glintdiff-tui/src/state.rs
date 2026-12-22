@@ -51,6 +51,7 @@ use glintdiff_core::review_threads::{
     ThreadPlace,
 };
 use glintdiff_core::search::{InFileFind, SearchMatch, SearchQuery, SearchRequest, SearchView};
+use glintdiff_core::shown_file::{Reading, ShownChange, ShownFile, mark_refusal};
 use glintdiff_core::stats_fill::{
     FIRST_STATS_BATCH, StatsProgress, all_counts_known, keep_known_stats, later_batch_size,
 };
@@ -64,6 +65,7 @@ use glintdiff_core::thread_actions::{
     PendingThreadAction, PublishedFollow, RUNNING_MESSAGE, ThreadAction, ThreadActions,
     ThreadOutcome,
 };
+use glintdiff_core::trusted_worktrees;
 use glintdiff_core::whole_files::WholeFiles;
 use glintdiff_core::worker::{NavTarget, WorkerTask};
 use glintdiff_core::workspace_view::{RepoFileInfo, SourceDiffGutter, TreeFilters, WorkspaceViews};
@@ -584,6 +586,11 @@ pub enum Effect {
         /// The commit whose version to read, for a blame peeled back to a parent.
         rev: Option<String>,
     },
+    /// Compare the file in the pane with the version it shows. `agent` is the one at
+    /// work.
+    CompareShown {
+        agent: Option<&'static str>,
+    },
     /// Ask for the blame of the lines around the cursor of the file in the pane. The review's
     /// context and target travel with the request: the worker's copy is the one of the review
     /// the runtime opened, not the one the reloads and view switches leave on the screen.
@@ -673,6 +680,8 @@ pub enum Effect {
         seq: u64,
         target: Box<DefinitionMatch>,
     },
+    /// Write the settings file; the outcome comes back as [`Msg::ConfigSaved`], and only then
+    /// do the settings hold.
     SaveConfig(Box<AppConfig>),
     /// Open a link in the system browser.
     OpenUrl(String),
@@ -695,6 +704,16 @@ pub enum Effect {
     /// Read the repository's issue tracker patterns into the open Settings dialog. Reads the
     /// review database only.
     LoadPatterns,
+    /// Read the worktrees trusted for Code Mode into the open Settings dialog, on a thread of
+    /// their own ([`Msg::TrustedAnswered`]). `opening` when the dialog has just opened.
+    LoadTrusted {
+        opening: bool,
+    },
+    /// "Stop trusting": take the worktree listed as `path` off the list, at once, on that
+    /// thread. Code Mode has been left before, when it is the open worktree.
+    StopTrusting {
+        path: PathBuf,
+    },
     /// Write a change to the stored issue tracker patterns, then reload the review's links.
     ApplyPatternChange(PatternChange),
     /// Copy the GitHub repository's autolink references into the stored patterns, on the
@@ -956,14 +975,18 @@ pub struct AppModel {
     pub assistant: AssistantChat,
     /// Lines the assistant transcript is scrolled up from its end (0 follows new output).
     pub assistant_scroll: usize,
-    /// Ask or Code in Repo View's `AI` tab. Code only in Repo View, while `[assistant]
-    /// allow_code_mode` is on, and only after the checks of Code Mode found nothing to refuse.
+    /// Ask or Code in the `AI` tab. Code only on the checked-out working tree, while
+    /// `[assistant] allow_code_mode` is on, and only after the checks of Code Mode found nothing
+    /// to refuse.
     pub assistant_mode: AssistantMode,
     /// The Code Mode conversation, apart from the read-only assistant's.
     pub code_assistant: AssistantChat,
     /// What Code Mode needs from the disk (the worktree's directory, the trust), read on a
-    /// thread of its own while Repo View shows (`code_mode_view::keep_disk`).
+    /// thread of its own while it can run here (`code_mode_view::keep_disk`).
     pub code_disk: glintdiff_core::assistant::code_mode::CodeModeDisk,
+    /// The worktrees trusted for Code Mode as Settings lists them, and the thread that reads
+    /// and changes them.
+    pub trusted: glintdiff_core::trusted_worktrees::TrustedWorktrees,
     /// The reviewer asked for Code Mode (or trusted the worktree) while the disk was still
     /// being read: the answer decides, when it comes.
     pub code_wanted: bool,
@@ -992,7 +1015,21 @@ pub struct AppModel {
     /// The terminal's `$TERM`, read when the app starts. `None` in a test or a headless
     /// render, whose diagnostics then say so.
     pub terminal_term: Option<String>,
+    /// Files changed since they were listed or read. It stands until the reviewer rereads:
+    /// a reload for a mark or a comment lists the changes again, but the text in the pane may
+    /// still be the one from before ([`Self::reading`]).
     pub dirty_banner: bool,
+    /// Which version of the file in the pane is shown, and who changed the file since.
+    pub reading: Reading,
+    /// Whether the Source view was the last to be loaded, and for which target: the version the
+    /// pane holds stays with it from one view to the other ([`Self::shown_version`]).
+    shown_as: Option<(MainViewMode, DiffTarget)>,
+    /// The file in the pane is to be compared with the one on disk once the load on its way has
+    /// ended, and the agent that was at work: `None` inside for none.
+    pub(crate) look_after_load: Option<Option<&'static str>>,
+    /// The agent of the Code Mode turn that runs or ran last. Settings can name another one
+    /// while it runs.
+    pub code_agent: Option<glintdiff_core::assistant::code_mode::CodeAgent>,
     /// The notice about a crash of an earlier run, while it stands (`crash_view`).
     pub crash: Option<glintdiff_core::crash::CrashNotice>,
     pub status_message: Option<String>,
@@ -1531,25 +1568,29 @@ impl AppModel {
         }
     }
 
-    /// Writes `config` to the settings file of [`Self::config_paths`] and puts the outcome in
-    /// the status line: where it was saved (and, for the save that moves the settings out of
-    /// the old macOS file, that the old file was left in place), or why it was not.
-    pub fn save_config(&mut self, config: &AppConfig) {
-        self.status_message = Some(match self.config_paths.save(config) {
-            Ok(saved) => {
-                if !config.ui.remember_recent_repositories
-                    && let Some(file) = self.config_paths.recent_file()
-                {
-                    let _ = glintdiff_core::recent::RecentRepositories::clear(file);
-                }
-                // The queue is off: the listings and snoozes it kept are not kept any more.
-                if !config.review_queue.enabled {
-                    crate::queue_runs::delete_queue_files(&self.config_paths);
-                }
-                saved.message()
+    /// Writes `config` to the settings file of [`Self::config_paths`] and applies the outcome
+    /// ([`Msg::ConfigSaved`]): written, the settings hold and the status line says where they
+    /// were saved (and, for the save that moves the settings out of the old macOS file, that the
+    /// old file was left in place). Not written, it says why and nothing else changes. Returns
+    /// what is left to do.
+    pub fn save_config(&mut self, config: &AppConfig) -> Vec<Effect> {
+        let outcome = self
+            .config_paths
+            .save(config)
+            .map(|saved| saved.message())
+            .map_err(|e| e.to_string());
+        if outcome.is_ok() {
+            if !config.ui.remember_recent_repositories
+                && let Some(file) = self.config_paths.recent_file()
+            {
+                let _ = glintdiff_core::recent::RecentRepositories::clear(file);
             }
-            Err(e) => format!("Failed to save settings: {e}"),
-        });
+            // The queue is off: the listings and snoozes it kept are not kept any more.
+            if !config.review_queue.enabled {
+                crate::queue_runs::delete_queue_files(&self.config_paths);
+            }
+        }
+        update(self, Msg::ConfigSaved(Box::new(config.clone()), outcome))
     }
 
     /// Initializes an `AppModel` synchronously from a `ReviewWorkspace` with deterministic
@@ -1635,13 +1676,11 @@ impl AppModel {
         let (entries, summary) = listed.unwrap_or_default();
         let all_comments = ws.store.list_comments(ws.session.id, None)?;
         let external = ws.load_cached_external_context().unwrap_or_default();
-        let assistant = AssistantChat {
-            proposals: ws
-                .store
-                .list_comment_proposals(ws.session.id, true)
-                .unwrap_or_default(),
-            ..AssistantChat::default()
-        };
+        let mut assistant = AssistantChat::default();
+        assistant.proposals = ws
+            .store
+            .list_comment_proposals(ws.session.id, true)
+            .unwrap_or_default();
 
         let mut collapsed_buckets = HashSet::new();
         collapsed_buckets.insert(TriageBucket::GeneratedOrBinary);
@@ -1757,6 +1796,7 @@ impl AppModel {
             assistant_mode: AssistantMode::default(),
             code_assistant: AssistantChat::default(),
             code_disk: Default::default(),
+            trusted: Default::default(),
             code_wanted: false,
             code_mode_note: false,
             permission_arming: Default::default(),
@@ -1767,6 +1807,10 @@ impl AppModel {
             about: crate::about_view::AboutState::default(),
             terminal_term: None,
             dirty_banner: false,
+            reading: Reading::default(),
+            shown_as: None,
+            look_after_load: None,
+            code_agent: None,
             crash: None,
             status_message: initial_status,
             config_paths: paths.clone(),
@@ -1889,20 +1933,50 @@ impl AppModel {
         })
     }
 
-    /// The row to store review state against for the file at `path`, or what to tell the
-    /// reviewer instead. The loaded file's row is the one whose stats belong to the content
-    /// on screen; a row whose stats have not arrived cannot be marked yet.
-    fn stat_to_mark(&self, listed: &FileChangeStat) -> Result<FileChangeStat, String> {
-        if let Some(focused) = self.focused.as_ref().filter(|f| f.stat.path == listed.path) {
-            return Ok(focused.stat.clone());
+    /// What a mark of the file under the cursor is stored for, or what to tell the reviewer
+    /// instead: a mark is for the version on screen, so the file must be the one in the pane.
+    /// `None` when there is no file to mark.
+    fn change_to_mark(&self) -> Option<Result<ShownChange<'_>, String>> {
+        let listed = self.selected_entry().map(|entry| entry.stat.path.as_str());
+        let path = listed.or(self.focused_path.as_deref())?;
+        let row = self.entries.iter().find(|entry| entry.stat.path == path);
+        let shown = self.shown_path() == Some(path);
+        if shown && let Some(change) = self.shown_change() {
+            return Some(Ok(change));
         }
-        if listed.stats_pending {
-            return Err(format!(
-                "Still counting the changes of {}. Try again in a moment.",
-                listed.path
-            ));
+        Some(Err(if shown && !self.loading_file {
+            mark_refusal(path, self.source_rev.is_some(), row.is_some())
+        } else if row.is_some_and(|row| row.stat.stats_pending) {
+            format!("Still counting the changes of {path}. Try again in a moment.")
+        } else if self.loading_file {
+            format!("Still loading {path}.")
+        } else {
+            format!("{path} is not loaded.")
+        }))
+    }
+
+    /// Marks the file on screen with what `next` makes of its status, or says why not.
+    fn mark_shown_file(
+        &mut self,
+        next: impl Fn(DerivedStatus) -> ReviewStatus,
+        effects: &mut Vec<Effect>,
+    ) {
+        if self.switching_review {
+            self.status_message = Some("Switching to the commit…".to_string());
+            return;
         }
-        Ok(listed.clone())
+        let refusal = match self.change_to_mark() {
+            None => return,
+            Some(Ok(change)) => {
+                effects.push(Effect::PersistFileStatus {
+                    stat: change.stat.clone(),
+                    status: next(change.status),
+                });
+                return;
+            }
+            Some(Err(refusal)) => refusal,
+        };
+        self.status_message = Some(refusal);
     }
 
     /// The view the workspace shows.
@@ -2805,6 +2879,66 @@ impl AppModel {
         }
     }
 
+    /// Why no new comment can be written on `path` (`None`: on the branch), if it cannot.
+    pub fn new_comment_refusal(&self, path: Option<&str>) -> Option<String> {
+        comment_location::new_comment_refusal(
+            path,
+            |p| self.entries.iter().any(|e| e.stat.path == p),
+            |p| self.shows_diff_of(p),
+        )
+    }
+
+    /// The version of the file the pane holds, as it was loaded last: `None` for another
+    /// commit's version, and while another ref or set of changes is shown than it was read for.
+    pub fn shown_version(&self) -> Option<ShownFile> {
+        let (view, target) = self.shown_as.as_ref()?;
+        if self.source_rev.is_some() || *target != self.repo_target() {
+            return None;
+        }
+        match view {
+            MainViewMode::Diff => self.focused.as_ref().and_then(ShownFile::of_diff),
+            MainViewMode::Source => self.source_view.as_ref().and_then(ShownFile::of_source),
+        }
+    }
+
+    /// The version to send with a load of the file at `path`, so that the text in the pane does
+    /// not change under the reader.
+    pub fn version_to_keep(&self, path: &str) -> Option<ShownFile> {
+        let other_commit = matches!(&self.source_rev_pending, Some((_, Some(_))));
+        self.reading
+            .hold(path, self.shown_version().filter(|_| !other_commit))
+    }
+
+    /// What the banner says when the agent changed the file in the pane.
+    pub fn changed_file_notice(&self) -> Option<String> {
+        self.reading.notice(self.shown_path()?)
+    }
+
+    /// Takes note of what a load of the file at `path` said about its version.
+    fn file_version_loaded(&mut self, path: &str, behind: bool) {
+        let agent = crate::code_mode_view::agent_at_work(self);
+        self.reading
+            .loaded(self.file_seq, path, behind, agent, &self.code_assistant);
+        self.dirty_banner |= behind;
+    }
+
+    /// The row of the file at `path`, when the review changes it and its files are what is
+    /// browsed: what its Source view is compared by.
+    pub fn changed_row(&self, path: &str) -> Option<FileChangeStat> {
+        let row = self.entries.iter().find(|entry| entry.stat.path == path);
+        row.filter(|_| !self.is_read_only_browse())
+            .map(|entry| entry.stat.clone())
+    }
+
+    /// The change of the file in the pane, of the version on screen: what a mark of it is
+    /// stored for. `None` when what is shown is no change of the review.
+    pub fn shown_change(&self) -> Option<ShownChange<'_>> {
+        match self.main_view_mode {
+            MainViewMode::Diff => self.focused.as_ref().map(FocusedFileView::change),
+            MainViewMode::Source => self.source_view.as_ref()?.change(),
+        }
+    }
+
     /// The request for the Source view of the file at `path`.
     pub fn load_source_effect(&mut self, path: String) -> Effect {
         self.source_rev_pending = Some((path.clone(), None));
@@ -2835,7 +2969,7 @@ impl AppModel {
     ) -> glintdiff_core::error::Result<()> {
         self.source_rev = None;
         self.source_rev_pending = None;
-        let sv = match self.repo_target() {
+        let mut sv = match self.repo_target() {
             DiffTarget::SingleCommit { rev } => {
                 ws.load_source_file_at_rev(path, &rev, allow_large)?
             }
@@ -2846,14 +2980,10 @@ impl AppModel {
         } else {
             tokenize_lines(&sv.path, &sv.blob.text)
         };
-        let gutter = if self.is_read_only_browse() {
-            None
-        } else {
-            self.entries
-                .iter()
-                .find(|entry| entry.stat.path == path)
-                .and_then(|entry| ws.load_source_gutter(&entry.stat, &self.diff_opts).ok())
-        };
+        let gutter = self.changed_row(path).and_then(|stat| {
+            ws.compare_source(&mut sv, &stat, &self.diff_opts, allow_large)
+                .ok()
+        });
         self.apply_loaded_source(sv, syntax);
         self.source_gutter = gutter;
         self.rebuild_overview_rail();
@@ -2923,6 +3053,7 @@ impl AppModel {
         };
         let is_binary = source.blob.is_binary;
         self.source_view = Some(source);
+        self.shown_as = Some((MainViewMode::Source, self.repo_target()));
         crate::history_view::rebuild_file_info(self);
         if is_binary {
             self.diff_rows.extend(crate::preview::notice_rows(self));
@@ -2957,6 +3088,7 @@ impl AppModel {
         let preview_kept = self.preview.active && self.shows_diff_of(&focused.stat.path);
         self.focused_path = Some(focused.stat.path.clone());
         self.focused = Some(focused);
+        self.shown_as = Some((MainViewMode::Diff, self.target.clone()));
         self.source_gutter = None;
         self.old_syntax = old_syntax;
         self.new_syntax = new_syntax;
@@ -3757,10 +3889,10 @@ impl AppModel {
         }
     }
 
-    /// Whether the `[Ask | Code]` toggle is offered: in Repo View while `[assistant]
-    /// allow_code_mode` is on.
+    /// Whether the `[Ask | Code]` toggle is offered: while `[assistant] allow_code_mode` is on
+    /// and the review is of the checked-out worktree, in either view.
     pub fn code_mode_offered(&self) -> bool {
-        self.config.assistant.allow_code_mode && self.view() == WorkspaceView::Repo
+        self.config.assistant.allow_code_mode && self.target.is_checked_out()
     }
 
     /// Whether the files-modified chip is a row of the `AI` tab, before the drafts.
@@ -4501,6 +4633,9 @@ pub enum Msg {
     /// The settings file was asked to turn the Review Queue on: the sentence the save
     /// reports, or why the queue stays off (the file could not be read or written).
     QueueTurnedOn(Result<String, String>),
+    /// The settings of [`Effect::SaveConfig`] were written, with the sentence the save reports,
+    /// or were not, with why.
+    ConfigSaved(Box<AppConfig>, Result<String, String>),
     /// The settings file was asked to add the view of Save as view: the form after the
     /// change, and what was saved or why nothing was.
     QueueViewSaved(Box<ViewForm>, Result<Option<SavedViews>, String>),
@@ -4534,10 +4669,14 @@ pub enum Msg {
     ToggleSearchRegex,
     /// Switch the `AI` tab between Ask and Code Mode (`ga`, or the toggle).
     ToggleAssistantMode,
+    /// Go to the request of the Code Mode agent that waits (`gy`, or the footer's line).
+    ShowPermissionRequest,
     /// What the runtime found about starting Code Mode here: `None` when nothing refuses it.
     CodeModeChecked(Option<CodeModeRefusal>),
     /// The disk was read for Code Mode (and the trust recorded, when asked).
     CodeModeDiskAnswered(glintdiff_core::assistant::code_mode::DiskAnswer),
+    /// The trusted worktrees were read, or one was taken off the list.
+    TrustedAnswered(glintdiff_core::trusted_worktrees::TrustAnswer),
     /// Answer the Code Mode permission request that waits (a button).
     AnswerPermission(PermissionDecision),
     /// `y`, `Y` or `n` on the card of the request that waits: answers it once the card has
@@ -4596,6 +4735,15 @@ pub enum Msg {
         focused: Box<FocusedFileView>,
         old_syntax: Vec<Vec<SyntaxSpan>>,
         new_syntax: Vec<Vec<SyntaxSpan>>,
+        /// The view is of the version that was on screen; the file has another one.
+        behind: bool,
+    },
+    /// The answer to [`Effect::CompareShown`].
+    WorkerShownCompared {
+        seq: u64,
+        path: String,
+        changed: bool,
+        agent: Option<&'static str>,
     },
     WorkerRepoFilesLoaded {
         seq: u64,
@@ -4607,6 +4755,7 @@ pub enum Msg {
         source: Box<SourceFileView>,
         syntax: Vec<Vec<SyntaxSpan>>,
         gutter: Option<Box<SourceDiffGutter>>,
+        behind: bool,
     },
     WorkerExternalSynced {
         report: Box<SyncReport>,
@@ -4727,13 +4876,13 @@ pub fn update(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.status_message = Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
         }
     }
-    // Code Mode exists only in Repo View, on the checked-out working tree, while it is
-    // allowed: whatever took the workspace elsewhere leaves it, and so does a switch to another
-    // review (another worktree, a pull request, a comparison). Its agent is stopped first, so
-    // before the session is replaced.
-    if model.code_mode()
-        && (model.view() != WorkspaceView::Repo
-            || model.is_read_only_browse()
+    // Code Mode exists only on the checked-out working tree, while it is allowed: whatever took
+    // the workspace elsewhere leaves it, and so does a switch to another review (another
+    // worktree, a pull request, a comparison). Its agent is stopped first, so before the
+    // session is replaced. Another view, or other changes of the same review, are the same
+    // worktree: the agent goes on.
+    if (model.code_mode() || model.code_wanted)
+        && (model.is_read_only_browse()
             || !model.target.is_checked_out()
             || !model.config.assistant.allow_code_mode
             || effects
@@ -4743,6 +4892,14 @@ pub fn update(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         let mut leave = Vec::new();
         crate::code_mode_view::leave(model, &mut leave);
         effects.splice(0..0, leave);
+    }
+
+    // A look at the file in the pane that waited for a load is taken once no load is on its way
+    // any more, also when the load failed or was dropped: it is of whatever the pane shows then.
+    if !model.loading_file
+        && let Some(agent) = model.look_after_load.take()
+    {
+        crate::code_mode_view::look_at_shown_file(model, agent, &mut effects);
     }
 
     // A pull request is read from Git, not from the files on disk: the working tree holds the
@@ -4760,6 +4917,46 @@ pub fn update(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
     }
     // A scroll can take the cursor out of the lines the gutter holds: the range widens.
     effects.extend(crate::blame_view::after_update(model));
+    effects
+}
+
+/// The settings file was written with `saved`: Settings closes and the settings hold from now on.
+fn settings_saved(model: &mut AppModel, saved: AppConfig, message: String) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    if matches!(model.overlay, Overlay::Settings(_)) {
+        model.overlay = Overlay::None;
+    }
+    // A saved default replaces what the session remembered.
+    if model.config.diff.preview != saved.diff.preview {
+        model.preview.modes = saved.diff.preview;
+    }
+    let queue_was_on = model.config.review_queue.enabled;
+    let github_changed = model.config.github != saved.github;
+    model.config = saved.clone();
+    model.follow_update_channel();
+    model.comment_labels = model.config.comments.labels();
+    // A sign-in or another backend can answer what could not be fetched.
+    model.link_card.previews.clear_cache();
+    if queue_was_on && !model.config.review_queue.enabled {
+        // Turned off: the runs stop and the listings go; saving deleted the snapshot.
+        effects.push(Effect::StopQueueRuns);
+        let clock = model.queue.clock;
+        model.queue = QueuePanel::new(Default::default(), &model.config.review_queue);
+        model.queue.clock = clock;
+    } else {
+        if github_changed {
+            model.queue.queue.reset_freshness();
+            // Another sign-in can answer what could not be read.
+            model.queue.details.forget_failures();
+        }
+        model.queue.configure(&model.config.review_queue);
+        // A view that went took its listing along: the snapshot follows.
+        if std::mem::take(&mut model.queue.snapshot_dirty) {
+            effects.push(Effect::SaveQueueSnapshot);
+        }
+    }
+    model.apply_settings_preview(&saved, &mut effects);
+    model.status_message = Some(message);
     effects
 }
 
@@ -4861,6 +5058,23 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
     match msg {
         Msg::WatcherDirty => {
             model.dirty_banner = true;
+            let agent = crate::code_mode_view::agent_at_work(model);
+            crate::code_mode_view::look_at_shown_file(model, agent, &mut effects);
+            return effects;
+        }
+        Msg::WorkerShownCompared {
+            seq,
+            path,
+            changed,
+            agent,
+        } => {
+            // The file on its way since then says itself which version it is.
+            if seq == model.file_seq && !model.loading_file && model.shown_path() == Some(&path) {
+                model
+                    .reading
+                    .compared(&path, changed, agent, &model.code_assistant);
+                model.dirty_banner |= changed;
+            }
             return effects;
         }
         Msg::TerminalFocus(focused) => {
@@ -4900,6 +5114,13 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         }
         Msg::Queue(queue_msg) => return queue_update(model, queue_msg),
         // A settings file that could not be read is not overwritten, and the queue stays off.
+        Msg::ConfigSaved(saved, Ok(message)) => {
+            return settings_saved(model, *saved, message);
+        }
+        Msg::ConfigSaved(_, Err(why)) => {
+            model.status_message = Some(format!("Failed to save settings: {why}"));
+            return effects;
+        }
         Msg::QueueTurnedOn(Err(sentence)) => {
             model.queue.notice = Some(sentence);
             return effects;
@@ -5039,7 +5260,12 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.all_comments = all_comments;
             model.set_external(*external);
             model.keep_comment_cursor(comment_cursor);
-            model.dirty_banner = false;
+            // The text in the pane is read again only when the reviewer asked for it, or for
+            // other changes; until then the banner stands.
+            let rereads = model.reading.list_arrived(model.file_seq + 1);
+            if rereads {
+                model.dirty_banner = false;
+            }
             model.rebuild_nav_rows();
             // The first list of a start that did not wait for it: the cursor goes where a
             // start that waited puts it, on the first file.
@@ -5085,6 +5311,18 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 model.file_seq += 1;
                 model.loading_file = true;
                 effects.push(model.load_file_effect(entry.stat.clone()));
+            // The file is no change any more, but its text is still being read.
+            } else if !rereads
+                && model.dirty_banner
+                && model.main_view_mode == MainViewMode::Diff
+                && let Some(focused) = &model.focused
+                && model.focused_path.as_deref() == Some(focused.stat.path.as_str())
+                && model.shown_version().is_some()
+            {
+                let stat = focused.stat.clone();
+                model.file_seq += 1;
+                model.loading_file = true;
+                effects.push(model.load_file_effect(stat));
             } else if let Some(entry) = model.selected_entry().cloned() {
                 model.file_seq += 1;
                 model.loading_file = true;
@@ -5185,6 +5423,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             focused,
             old_syntax,
             new_syntax,
+            behind,
         } => {
             if seq < model.file_seq {
                 return effects;
@@ -5195,6 +5434,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             // for, so it names this file also when the pane shows another one.
             let read_again = model.shows_diff_of(&loaded_path);
             model.apply_loaded_file(*focused, old_syntax, new_syntax, read_again);
+            model.file_version_loaded(&loaded_path, behind);
 
             if let Some((target_path, target_line, target_side, scroll_override)) =
                 model.pending_jump.clone()
@@ -5452,6 +5692,12 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 }
                 model.repo_files_pending_target = None;
             }
+            // The pane goes on with the text it shows, and the banner with what it said of it.
+            if matches!(task, WorkerTask::Reload | WorkerTask::Open) {
+                model.reading.reread_failed();
+                let behind = |path| model.reading.is_behind(path);
+                model.dirty_banner |= model.shown_path().is_some_and(behind);
+            }
             // Each indicator ends with its own task's failure, or with the worker's.
             if matches!(task, WorkerTask::Publish | WorkerTask::Open) {
                 model.publishing_review = None;
@@ -5522,6 +5768,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             source,
             syntax,
             gutter,
+            behind,
         } => {
             if seq >= model.file_seq {
                 let loaded_path = source.path.clone();
@@ -5531,6 +5778,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     model.source_rev = rev;
                 }
                 model.apply_loaded_source(*source, syntax);
+                model.file_version_loaded(&loaded_path, behind);
                 model.source_gutter = gutter.map(|gutter| *gutter);
                 model.rebuild_overview_rail();
                 // A comment on a hunk and a thread are shown in the diff only: their jumps
@@ -5568,14 +5816,27 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             return effects;
         }
         Msg::CodeEvent(event) => {
-            if let AssistantEvent::PermissionRequested(prompt) = &event {
-                model.status_message = Some(crate::code_mode_view::waiting_status(model, prompt));
+            if let AssistantEvent::PermissionRequested(prompt) = &event
+                && let Some(status) = crate::code_mode_view::waiting_status(model, prompt)
+            {
+                model.status_message = Some(status);
             }
             model.code_assistant.apply(&event);
+            // What the agent did may have changed the file in the pane.
+            if matches!(
+                event,
+                AssistantEvent::ToolCallFinished { .. } | AssistantEvent::FilesModified(_)
+            ) {
+                let agent = crate::code_mode_view::agent_name(model);
+                crate::code_mode_view::look_at_shown_file(model, Some(agent), &mut effects);
+            }
             return effects;
         }
         Msg::CodeFinished(result) => {
             model.code_assistant.finish(result.as_ref().err());
+            if result.is_err() {
+                model.code_disk.forget();
+            }
             model.status_message = Some(match &result {
                 Ok(summary) => match summary.files_modified.filter(|n| *n > 0) {
                     Some(count) => format!(
@@ -5587,6 +5848,8 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 Err(AssistantError::Cancelled) => "Code Mode stopped.".to_string(),
                 Err(e) => format!("Code Mode: {e}"),
             });
+            let agent = crate::code_mode_view::agent_name(model);
+            crate::code_mode_view::look_at_shown_file(model, Some(agent), &mut effects);
             if result.is_ok_and(|summary| summary.comments_changed) {
                 model.reload_seq += 1;
                 effects.push(Effect::RequestReload);
@@ -5599,6 +5862,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         }
         Msg::CodeModeDiskAnswered(answer) => {
             crate::code_mode_view::disk_answered(model, answer);
+            return effects;
+        }
+        Msg::TrustedAnswered(answer) => {
+            crate::code_mode_view::trusted_answered(model, answer, &mut effects);
             return effects;
         }
         Msg::AssistantFinished(result) => {
@@ -5641,10 +5908,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 Msg::JumpTop
             } else {
                 model.pending_g = true;
-                model.status_message = Some(
-                    "g... (g: top, d: definition, b: blamed commit, p: blame its parent, t/T: side panel tab, c: commits, w: worktrees, v: review/repo, /: search, f: find in file, r: references, F: file filters, a: ask/code, ?: About)"
-                        .to_string(),
-                );
+                model.status_message = Some(G_CHORD_HINT.to_string());
                 return effects;
             }
         }
@@ -5849,6 +6113,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
         }
         Msg::ToggleAssistantMode => crate::code_mode_view::toggle(model, &mut effects),
+        Msg::ShowPermissionRequest => crate::code_mode_view::show_request(model),
         Msg::AnswerPermission(decision) => {
             crate::code_mode_view::answer(model, decision, &mut effects);
         }
@@ -6302,9 +6567,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                             Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
                     } else if let Some(proposal) = model.shown_assistant().proposals.get(cursor) {
                         // A draft whose file the review no longer changes becomes no comment.
-                        match comment_location::new_comment_refusal(proposal.path.as_deref(), |p| {
-                            model.entries.iter().any(|e| e.stat.path == p)
-                        }) {
+                        match model.new_comment_refusal(proposal.path.as_deref()) {
                             Some(refusal) => model.status_message = Some(refusal),
                             None => effects.push(Effect::AcceptProposal { id: proposal.id }),
                         }
@@ -6356,54 +6619,25 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 }
             },
         },
-        Msg::ToggleFileReviewed => {
-            if model.switching_review {
-                model.status_message = Some("Switching to the commit…".to_string());
-                return effects;
-            }
-            if let Some(entry) = model.selected_entry().cloned().or_else(|| {
-                model
-                    .focused_path
-                    .as_deref()
-                    .and_then(|p| model.entries.iter().find(|e| e.stat.path == p).cloned())
-            }) {
-                let next = if entry.status == DerivedStatus::Reviewed {
-                    ReviewStatus::Unreviewed
-                } else {
-                    ReviewStatus::Reviewed
-                };
-                match model.stat_to_mark(&entry.stat) {
-                    Ok(stat) => effects.push(Effect::PersistFileStatus { stat, status: next }),
-                    Err(wait) => model.status_message = Some(wait),
-                }
-            }
-        }
-        Msg::CycleFileStatus => {
-            if model.switching_review {
-                model.status_message = Some("Switching to the commit…".to_string());
-                return effects;
-            }
-            if let Some(entry) = model.selected_entry().cloned().or_else(|| {
-                model
-                    .focused_path
-                    .as_deref()
-                    .and_then(|p| model.entries.iter().find(|e| e.stat.path == p).cloned())
-            }) {
-                let cur = match entry.status {
+        Msg::ToggleFileReviewed => model.mark_shown_file(
+            |status| match status {
+                DerivedStatus::Reviewed => ReviewStatus::Unreviewed,
+                _ => ReviewStatus::Reviewed,
+            },
+            &mut effects,
+        ),
+        Msg::CycleFileStatus => model.mark_shown_file(
+            |status| {
+                match status {
                     DerivedStatus::Unreviewed | DerivedStatus::Stale => ReviewStatus::Unreviewed,
                     DerivedStatus::Reviewed => ReviewStatus::Reviewed,
                     DerivedStatus::Flagged => ReviewStatus::Flagged,
                     DerivedStatus::Question => ReviewStatus::Question,
-                };
-                match model.stat_to_mark(&entry.stat) {
-                    Ok(stat) => effects.push(Effect::PersistFileStatus {
-                        stat,
-                        status: cur.next(),
-                    }),
-                    Err(wait) => model.status_message = Some(wait),
                 }
-            }
-        }
+                .next()
+            },
+            &mut effects,
+        ),
         Msg::ToggleHunkReviewed
             if model.focus == FocusPane::Inspector
                 && model.inspector_tab == InspectorTab::Assistant =>
@@ -6640,9 +6874,14 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
             let path = model.focused_path.clone();
             // The line and the hunk are of the file in the pane. While the selected file is
-            // another one, they would anchor the comment in a file the rows are not of.
+            // another one, they would anchor the comment in a file the rows are not of. Nor are
+            // they the review's while the pane still shows the version of another commit or of
+            // a ref that was browsed.
+            let read_for = model.shown_as.as_ref().map(|(_, target)| target);
+            let other_commit = model.main_view_mode == MainViewMode::Source
+                && (model.source_rev.is_some() || read_for.is_some_and(|t| *t != model.target));
             if let Some(selected) = &path
-                && model.shown_path() != Some(selected.as_str())
+                && (other_commit || model.shown_path() != Some(selected.as_str()))
             {
                 model.status_message = Some(if model.loading_file {
                     format!("Still loading {selected}.")
@@ -6653,9 +6892,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
             // Only a file the review changes takes a new comment; browsing the rest of the
             // repository (All files) stays read-only.
-            if let Some(refusal) = comment_location::new_comment_refusal(path.as_deref(), |p| {
-                model.entries.iter().any(|e| e.stat.path == p)
-            }) {
+            if let Some(refusal) = model.new_comment_refusal(path.as_deref()) {
                 model.status_message = Some(refusal);
                 return effects;
             }
@@ -6908,12 +7145,14 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
             model.overlay = Overlay::Settings(Box::new(st));
             effects.push(Effect::LoadPatterns);
+            effects.push(Effect::LoadTrusted { opening: true });
         }
         Msg::OpenAssistantSettings => {
             let mut st = SettingsOverlayState::from_model(model);
             st.section = SettingsSection::Assistant;
             model.overlay = Overlay::Settings(Box::new(st));
             effects.push(Effect::LoadPatterns);
+            effects.push(Effect::LoadTrusted { opening: true });
         }
         Msg::OpenInEditor if model.shows_submodule_path() => {
             model.status_message =
@@ -6930,6 +7169,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         }
         Msg::RequestReload => {
             model.reload_seq += 1;
+            model.reading.ask_to_reread();
             model.dirty_banner = false;
             model.status_message = Some("Reloading repository...".to_string());
             effects.push(Effect::RequestReload);
@@ -7161,6 +7401,7 @@ fn apply_queue_effect(model: &mut AppModel, effect: QueueEffect, effects: &mut V
             st.show_queue_views();
             model.overlay = Overlay::Settings(Box::new(st));
             effects.push(Effect::LoadPatterns);
+            effects.push(Effect::LoadTrusted { opening: true });
         }
         QueueEffect::ReadDetail(request) => effects.push(Effect::ReadQueueDetail(request)),
         QueueEffect::Close => {
@@ -7534,6 +7775,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     } else {
                         model.target = target;
                         model.reload_seq += 1;
+                        model.reading.ask_to_reread();
                         effects.push(Effect::RequestReload);
                     }
                 }
@@ -7844,9 +8086,14 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 } else if let Some(refusal) = editing
                     .is_none()
                     .then(|| {
-                        comment_location::new_comment_refusal(path.as_deref(), |p| {
-                            model.entries.iter().any(|e| e.stat.path == p)
-                        })
+                        comment_location::new_comment_refusal(
+                            path.as_deref(),
+                            |p| model.entries.iter().any(|e| e.stat.path == p),
+                            |p| {
+                                model.main_view_mode == MainViewMode::Diff
+                                    && model.focused.as_ref().is_some_and(|f| f.stat.path == p)
+                            },
+                        )
                     })
                     .flatten()
                 {
@@ -8204,15 +8451,18 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     } else if model.focused.is_some() {
                         model.rebuild_diff_rows();
                     }
-                    model.status_message = Some(if st.patterns.changed {
-                        // Patterns are stored when they are changed: Cancel leaves them.
-                        format!(
-                            "Settings canceled (changes reverted). {}",
-                            autolink_settings::CANCEL_NOTE
-                        )
-                    } else {
-                        "Settings canceled (changes reverted).".to_string()
-                    });
+                    // Patterns and trust are stored when they are changed: Cancel leaves them.
+                    let mut said = "Settings canceled (changes reverted).".to_string();
+                    for (changed, note) in [
+                        (st.patterns.changed, autolink_settings::CANCEL_NOTE),
+                        (st.trusted.changed(), trusted_worktrees::CANCEL_NOTE),
+                    ] {
+                        if changed {
+                            said.push(' ');
+                            said.push_str(note);
+                        }
+                    }
+                    model.status_message = Some(said);
                     return effects;
                 }
                 Msg::OverlayTab | Msg::OverlayBackTab => {
@@ -8226,6 +8476,27 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     if st.section == SettingsSection::Patterns {
                         effects.push(Effect::LoadPatterns);
                     }
+                    // Or the trusted worktrees.
+                    if st.section == SettingsSection::Assistant {
+                        effects.push(Effect::LoadTrusted { opening: false });
+                    }
+                }
+                // A trusted worktree is no setting: "Stop trusting" is written at once.
+                Msg::OverlayConfirm | Msg::SelectOrActivate | Msg::SettingsResetField
+                    if st.selected_trusted().is_some() =>
+                {
+                    if let Some(row) = st.selected_trusted().filter(|_| !st.trusted.is_stopping()) {
+                        // The agent of the open worktree is stopped before anything else.
+                        if row.open {
+                            crate::code_mode_view::leave(model, &mut effects);
+                        }
+                        effects.push(Effect::StopTrusting {
+                            path: row.path.clone(),
+                        });
+                    }
+                }
+                Msg::SettingsRevertField if st.selected_trusted().is_some() => {
+                    model.status_message = Some(trusted_worktrees::RESET_NOTE.to_string());
                 }
                 // The patterns section is outside the draft: its keys write to the
                 // repository, or say why the draft's own actions do nothing here.
@@ -8364,42 +8635,9 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                             first_err.field, first_err.message
                         ));
                     } else {
-                        let saved = st.draft.clone();
-                        // A saved default replaces what the session remembered.
-                        if model.config.diff.preview != saved.diff.preview {
-                            model.preview.modes = saved.diff.preview;
-                        }
-                        let queue_was_on = model.config.review_queue.enabled;
-                        let github_changed = model.config.github != saved.github;
-                        model.config = saved.clone();
-                        model.follow_update_channel();
-                        model.comment_labels = model.config.comments.labels();
-                        // A sign-in or another backend can answer what could not be fetched.
-                        model.link_card.previews.clear_cache();
-                        if queue_was_on && !model.config.review_queue.enabled {
-                            // Turned off: the runs stop and the listings go; saving deletes
-                            // the snapshot.
-                            effects.push(Effect::StopQueueRuns);
-                            let clock = model.queue.clock;
-                            model.queue =
-                                QueuePanel::new(Default::default(), &model.config.review_queue);
-                            model.queue.clock = clock;
-                        } else {
-                            if github_changed {
-                                model.queue.queue.reset_freshness();
-                                // Another sign-in can answer what could not be read.
-                                model.queue.details.forget_failures();
-                            }
-                            model.queue.configure(&model.config.review_queue);
-                            // A view that went took its listing along: the snapshot follows.
-                            if std::mem::take(&mut model.queue.snapshot_dirty) {
-                                effects.push(Effect::SaveQueueSnapshot);
-                            }
-                        }
-                        model.apply_settings_preview(&saved, &mut effects);
-                        model.status_message = Some("Saving settings...".to_string());
-                        effects.push(Effect::SaveConfig(Box::new(saved)));
-                        return effects;
+                        // Nothing changes before it is written: a save that fails leaves
+                        // Settings open on its draft, and a running agent as it is.
+                        effects.push(Effect::SaveConfig(Box::new(st.draft.clone())));
                     }
                 }
                 _ => {}
@@ -8529,6 +8767,12 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     model.code_assistant.begin_turn(&question);
                     model.assistant_scroll = 0;
                     model.status_message = Some("Asking the Code Mode agent...".to_string());
+                    model.code_agent = glintdiff_core::assistant::code_mode::code_mode_agent(
+                        &model.config.assistant,
+                    )
+                    .ok();
+                    // What changed before the agent started is not its doing.
+                    crate::code_mode_view::look_at_shown_file(model, None, &mut effects);
                     effects.push(Effect::CodeSend {
                         message: Box::new(message),
                     });
@@ -8980,6 +9224,10 @@ fn inspector_len(model: &AppModel) -> usize {
 fn blame_keys_act(model: &AppModel) -> bool {
     model.view() == WorkspaceView::Repo && model.main_view_mode == MainViewMode::Source
 }
+
+/// What the footer says while a `g` waits for its second key: every key there is, in a line
+/// that fits a terminal of 156 columns.
+const G_CHORD_HINT: &str = "g: g top, d definition, b blame, p parent, t/T tab, c commits, w worktree, v view, / search, f find, r references, F filter, a ask/code, y request, ? About";
 
 /// What the status line says when `U` finds no comment to edit.
 pub const EDIT_KEY_HINT: &str = "U edits a comment: the one under the cursor in the Comments tab, or the card the diff cursor is on.";

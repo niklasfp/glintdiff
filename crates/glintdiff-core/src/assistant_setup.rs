@@ -5,6 +5,9 @@
 //! choices and write identical config. Each backend keeps its own values, so switching back and
 //! forth never loses what was typed.
 
+use std::borrow::Cow;
+
+use crate::assistant::code_mode::code_mode_agent;
 use crate::config::{
     ACP_AGENT_PRESETS, AssistantBackend, AssistantConfig, AssistantEffort,
     DEFAULT_ANTHROPIC_API_KEY_ENV, DEFAULT_ANTHROPIC_MODEL, DEFAULT_CLAUDE_CODE_COMMAND,
@@ -33,6 +36,7 @@ pub enum AssistantField {
     AcpCommand,
     AcpModel,
     PersistHistory,
+    AllowCodeMode,
 }
 
 /// Label of the [`AssistantField::AcpAgent`] option for a command that matches no preset.
@@ -99,6 +103,7 @@ impl AssistantField {
             Self::AcpCommand => "acp-command",
             Self::AcpModel => "acp-model",
             Self::PersistHistory => "persist-history",
+            Self::AllowCodeMode => "allow-code-mode",
         }
     }
 
@@ -107,7 +112,9 @@ impl AssistantField {
             Self::Backend | Self::AnthropicEffort | Self::OpenAiApi | Self::AcpAgent => {
                 FieldKind::Choice
             }
-            Self::AnthropicRefusalFallback | Self::PersistHistory => FieldKind::Toggle,
+            Self::AnthropicRefusalFallback | Self::PersistHistory | Self::AllowCodeMode => {
+                FieldKind::Toggle
+            }
             Self::AnthropicApiKey | Self::OpenAiApiKey => FieldKind::Secret,
             _ => FieldKind::Text,
         }
@@ -177,6 +184,12 @@ impl AssistantField {
                 "store the chat in .git/glintdiff.db, shared by TUI and GUI",
                 "",
             ),
+            Self::AllowCodeMode => (
+                "Allow Code Mode",
+                "In a worktree you trust, the agent may edit files and run commands. It asks \
+                 before each one.",
+                "",
+            ),
         };
         FieldInfo {
             label,
@@ -186,12 +199,27 @@ impl AssistantField {
     }
 }
 
-/// Rows to show for the selected backend, starting with the backend picker.
+/// Words a settings search finds the "Allow Code Mode" row by, next to what it says.
+pub const CODE_MODE_SEARCH_TERMS: &str = "allow code mode agent edit files run commands";
+
+/// Why a row has no effect with the assistant as it is set up, when that is so: "Allow Code
+/// Mode" while the chosen assistant has none. The row can be changed all the same.
+pub fn note(cfg: &AssistantConfig, field: AssistantField) -> Option<Cow<'static, str>> {
+    match field {
+        AssistantField::AllowCodeMode => {
+            code_mode_agent(cfg).err().map(|refusal| refusal.sentence())
+        }
+        _ => None,
+    }
+}
+
+/// Rows to show for the selected backend, starting with the backend picker. "Allow Code Mode"
+/// is last, for every backend, so it can be found whichever assistant is chosen.
 pub fn visible_fields(cfg: &AssistantConfig) -> Vec<AssistantField> {
     use AssistantField as F;
     let mut fields = vec![F::Backend];
     match cfg.backend {
-        AssistantBackend::Off => return fields,
+        AssistantBackend::Off => {}
         AssistantBackend::ClaudeCode => fields.extend([F::ClaudeCommand, F::ClaudeModel]),
         AssistantBackend::Anthropic => fields.extend([
             F::AnthropicModel,
@@ -210,7 +238,10 @@ pub fn visible_fields(cfg: &AssistantConfig) -> Vec<AssistantField> {
         ]),
         AssistantBackend::Acp => fields.extend([F::AcpAgent, F::AcpCommand, F::AcpModel]),
     }
-    fields.push(F::PersistHistory);
+    if cfg.backend != AssistantBackend::Off {
+        fields.push(F::PersistHistory);
+    }
+    fields.push(F::AllowCodeMode);
     fields
 }
 
@@ -320,6 +351,7 @@ pub fn toggle_value(cfg: &AssistantConfig, field: AssistantField) -> bool {
     match field {
         AssistantField::AnthropicRefusalFallback => cfg.anthropic.refusal_fallback,
         AssistantField::PersistHistory => cfg.persist_history,
+        AssistantField::AllowCodeMode => cfg.allow_code_mode,
         _ => false,
     }
 }
@@ -328,6 +360,7 @@ pub fn set_toggle(cfg: &mut AssistantConfig, field: AssistantField, on: bool) {
     match field {
         AssistantField::AnthropicRefusalFallback => cfg.anthropic.refusal_fallback = on,
         AssistantField::PersistHistory => cfg.persist_history = on,
+        AssistantField::AllowCodeMode => cfg.allow_code_mode = on,
         _ => {}
     }
 }
@@ -358,12 +391,14 @@ pub fn value(cfg: &AssistantConfig, field: AssistantField) -> String {
         F::AcpAgent => choices(field)[choice_index(cfg, field)].to_string(),
         F::AcpCommand => cfg.acp.command.clone(),
         F::AcpModel => opt(&cfg.acp.model),
-        F::AnthropicRefusalFallback | F::PersistHistory => if toggle_value(cfg, field) {
-            "On"
-        } else {
-            "Off"
+        F::AnthropicRefusalFallback | F::PersistHistory | F::AllowCodeMode => {
+            if toggle_value(cfg, field) {
+                "On"
+            } else {
+                "Off"
+            }
+            .to_string()
         }
-        .to_string(),
     }
 }
 
@@ -413,7 +448,8 @@ pub fn set_text(
         | F::AnthropicEffort
         | F::OpenAiApi
         | F::AnthropicRefusalFallback
-        | F::PersistHistory => {}
+        | F::PersistHistory
+        | F::AllowCodeMode => {}
     }
     Ok(())
 }
@@ -517,7 +553,7 @@ mod tests {
     #[test]
     fn visible_rows_follow_the_selected_backend() {
         let mut cfg = AssistantConfig::default();
-        assert_eq!(visible_fields(&cfg), vec![F::Backend]);
+        assert_eq!(visible_fields(&cfg), vec![F::Backend, F::AllowCodeMode]);
         assert!(help(&cfg).contains("off"));
 
         cycle(&mut cfg, F::Backend, 1);
@@ -528,14 +564,15 @@ mod tests {
                 F::Backend,
                 F::ClaudeCommand,
                 F::ClaudeModel,
-                F::PersistHistory
+                F::PersistHistory,
+                F::AllowCodeMode
             ]
         );
         assert!(help(&cfg).contains("claude -p"));
 
         cycle(&mut cfg, F::Backend, 1);
         assert_eq!(cfg.backend, AssistantBackend::Anthropic);
-        assert_eq!(visible_fields(&cfg).len(), 8);
+        assert_eq!(visible_fields(&cfg).len(), 9);
         assert!(visible_fields(&cfg).contains(&F::AnthropicEffort));
 
         cycle(&mut cfg, F::Backend, 1);
@@ -552,7 +589,8 @@ mod tests {
                 F::AcpAgent,
                 F::AcpCommand,
                 F::AcpModel,
-                F::PersistHistory
+                F::PersistHistory,
+                F::AllowCodeMode
             ]
         );
         assert!(help(&cfg).contains("Agent Client Protocol"));
@@ -584,6 +622,27 @@ mod tests {
         assert_eq!(cfg.backend, AssistantBackend::ClaudeCode);
         set_choice_index(&mut cfg, F::Backend, 99);
         assert_eq!(cfg.backend, AssistantBackend::ClaudeCode);
+    }
+
+    #[test]
+    fn allow_code_mode_is_a_switch_for_every_backend_and_says_when_it_has_no_effect() {
+        let mut cfg = AssistantConfig::default();
+        assert_eq!(value(&cfg, F::AllowCodeMode), "Off");
+        assert_eq!(F::AllowCodeMode.kind(), FieldKind::Toggle);
+        for backend in AssistantBackend::ALL {
+            cfg.backend = backend;
+            assert_eq!(visible_fields(&cfg).last(), Some(&F::AllowCodeMode));
+            let refusal = code_mode_agent(&cfg).unwrap_err();
+            assert_eq!(note(&cfg, F::AllowCodeMode), Some(refusal.sentence()));
+            cycle(&mut cfg, F::AllowCodeMode, 1);
+        }
+        // Five changes from off.
+        assert!(cfg.allow_code_mode);
+        assert_eq!(value(&cfg, F::AllowCodeMode), "On");
+        cfg.backend = AssistantBackend::Acp;
+        cfg.acp.command = "opencode acp".to_string();
+        assert_eq!(note(&cfg, F::AllowCodeMode), None);
+        assert_eq!(note(&cfg, F::Backend), None);
     }
 
     #[test]

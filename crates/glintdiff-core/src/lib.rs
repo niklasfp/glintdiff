@@ -55,6 +55,7 @@ pub mod review_queue;
 pub mod review_threads;
 pub mod search;
 pub mod settings_changes;
+pub mod shown_file;
 pub mod stats_fill;
 pub mod store;
 pub mod symbol_list;
@@ -62,6 +63,7 @@ pub mod symbol_list;
 mod test_support;
 pub mod theme;
 pub mod thread_actions;
+pub mod trusted_worktrees;
 pub mod updates;
 pub mod watch;
 pub mod whole_files;
@@ -71,6 +73,7 @@ pub mod workspace_view;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::ast::{AstSymbol, ChangedSymbol, extract_changed_symbols, extract_symbols};
 use crate::autolinks::{Autolink, ImportStats, template_host};
@@ -97,6 +100,7 @@ use crate::pull_request::{PRUNE_AFTER_DAYS, PullRequestKey, review_branch};
 use crate::references::{
     IssuePin, IssueReference, IssueRoute, LinkResolver, collect_references, is_github_host,
 };
+use crate::shown_file::{ShownChange, ShownFile};
 use crate::store::{
     CommentState, DerivedStatus, FileHunkProgress, FileReviewRecord, ReviewComment, ReviewSession,
     ReviewStatus, ReviewStore, derive_file_status, derive_hunk_statuses,
@@ -183,7 +187,8 @@ impl ReviewedFileEntry {
 #[derive(Clone, Debug)]
 pub struct FocusedFileView {
     pub stat: FileChangeStat,
-    pub blobs: FileBlobs,
+    /// Shared with [`ShownFile`](shown_file::ShownFile), which keeps this version on screen.
+    pub blobs: Arc<FileBlobs>,
     pub diff: FileDiff,
     pub hunk_statuses: Vec<DerivedStatus>,
     pub hunk_progress: FileHunkProgress,
@@ -195,6 +200,16 @@ pub struct FocusedFileView {
 }
 
 impl FocusedFileView {
+    /// What a mark of the file is stored for while its diff is on screen.
+    pub fn change(&self) -> ShownChange<'_> {
+        ShownChange {
+            stat: &self.stat,
+            diff: &self.diff,
+            content: self.blobs.new_bytes.as_deref(),
+            status: self.file_status,
+        }
+    }
+
     /// Whether the row has no lines to show: a binary file, a file over the size cap that was
     /// not loaded whole, or a submodule pointer. A frontend shows a notice in place of the
     /// lines and every comment of the row under it, whatever the comment is anchored to, and
@@ -224,15 +239,51 @@ impl FocusedFileView {
     }
 }
 
+/// The two sides of a changed file as a view is made from them.
+struct ReadFile {
+    stat: FileChangeStat,
+    blobs: Arc<FileBlobs>,
+    /// The old side is what was last reviewed.
+    since_snapshot: bool,
+    /// The sides are the ones on screen, and the file has others by now.
+    behind: bool,
+}
+
 /// Read-only view data for browsing any repository file (changed or unchanged).
 #[derive(Clone, Debug)]
 pub struct SourceFileView {
     pub path: String,
-    pub blob: SourceFileBlob,
+    pub blob: Arc<SourceFileBlob>,
     pub symbols: Vec<AstSymbol>,
     pub comments: Vec<ReviewComment>,
     /// What the file can be previewed as (an image, rendered Markdown), if anything.
     pub preview: Option<BlobPreview>,
+    /// What the review changes in the file, computed from the text of `blob`
+    /// ([`ReviewWorkspace::compare_source`]). `None` for a file the review does not change,
+    /// for the version of another commit, and when it could not be computed.
+    pub change: Option<Box<SourceChange>>,
+}
+
+/// The change of the file a [`SourceFileView`] shows.
+#[derive(Clone, Debug)]
+pub struct SourceChange {
+    pub stat: FileChangeStat,
+    pub diff: FileDiff,
+    pub file_status: DerivedStatus,
+    /// The change has no new content: the text shown is the last one of a deleted file.
+    deleted: bool,
+}
+
+impl SourceFileView {
+    /// What a mark of the file is stored for while its text is on screen.
+    pub fn change(&self) -> Option<ShownChange<'_>> {
+        self.change.as_deref().map(|change| ShownChange {
+            stat: &change.stat,
+            diff: &change.diff,
+            content: self.blob.bytes.as_deref().filter(|_| !change.deleted),
+            status: change.file_status,
+        })
+    }
 }
 
 /// High-level summary counters displayed in the navigator header and `glintdiff summary`.
@@ -663,10 +714,12 @@ impl ReviewWorkspace {
         diff_opts: &DiffOptions,
         allow_large: bool,
     ) -> Result<FocusedFileView> {
-        // The view carries the row with its stats. A row the list had pending gets them
-        // here, a moment before the content is read below.
-        let stat = self.completed_stat(stat)?;
-        let stat = stat.as_ref();
+        self.load_shown_file(stat, diff_opts, allow_large, None)
+            .map(|(view, _)| view)
+    }
+
+    /// The content of a changed row as it is now, for its diff.
+    fn read_changed_file(&self, stat: &FileChangeStat, allow_large: bool) -> Result<ReadFile> {
         // A row with a submodule pointer is listed whole in "Since Last Review" (see
         // `GitRepository::list_changes`), so its body is not an interdiff either.
         let snapshot_bytes =
@@ -678,18 +731,155 @@ impl ReviewWorkspace {
             } else {
                 None
             };
+        // The row may be of another version than the one read below: its stats come from what
+        // was read. Only a submodule pointer has no content, and its stats are its own.
+        let mut stat = if stat.is_submodule() {
+            self.completed_stat(stat)?.into_owned()
+        } else {
+            stat.clone()
+        };
 
-        // A submodule row comes back with empty blobs, read from nowhere: the diff below has
-        // no hunks, no symbols and no preview.
+        // A submodule row comes back with empty blobs, read from nowhere: its diff has no
+        // hunks, no symbols and no preview.
         let blobs = self.git.load_file_blobs(
             &self.context,
             &self.target,
-            stat,
+            &stat,
             allow_large,
             snapshot_bytes.as_deref(),
         )?;
+        self.apply_content_stats(&mut stat, &blobs, snapshot_bytes.is_some())?;
+        Ok(ReadFile {
+            stat,
+            blobs: Arc::new(blobs),
+            since_snapshot: snapshot_bytes.is_some(),
+            behind: false,
+        })
+    }
 
-        let mut file_diff = if blobs.is_binary || blobs.truncated {
+    /// Whether the text of `blob` is the last one a deleted file had. Only a review that
+    /// includes the working tree shows that: in the others such a file has no text.
+    fn is_last_text(&self, blob: &SourceFileBlob) -> bool {
+        self.target.includes_working_tree() && !blob.from_disk
+    }
+
+    /// Gives `stat` the stats of `blobs`, the two sides that are shown, so that a mark is
+    /// stored for what the reviewer has in front of them, whatever row the file was asked for
+    /// with. Every load goes through here, in every mode: the file on disk moves on without
+    /// its row, and a branch or `HEAD` moves on without the text on screen. `since_snapshot`:
+    /// the old side is what was last reviewed.
+    fn apply_content_stats(
+        &self,
+        stat: &mut FileChangeStat,
+        blobs: &FileBlobs,
+        since_snapshot: bool,
+    ) -> Result<()> {
+        if stat.is_submodule() {
+            return Ok(());
+        }
+        stat.apply_stats(blobs.stats_of(stat));
+        // Nothing has changed since the review: this is the version that was reviewed, whose
+        // mark is stored against what the file was compared with then.
+        if since_snapshot
+            && blobs.old_bytes == blobs.new_bytes
+            && let Some(saved) = self
+                .store
+                .list_file_reviews(self.session.id)?
+                .remove(&stat.path)
+            && saved.status == ReviewStatus::Reviewed
+        {
+            stat.net_diff_hash = saved.net_diff_hash;
+        }
+        Ok(())
+    }
+
+    /// [`Self::read_changed_file`], but with the content of `shown` where the file has another
+    /// one by now ([`shown_file`]). Either way the row is the one of the content.
+    fn read_or_keep(
+        &self,
+        stat: &FileChangeStat,
+        allow_large: bool,
+        shown: Option<&ShownFile>,
+    ) -> Result<ReadFile> {
+        let read = self.read_changed_file(stat, allow_large);
+        let Some(shown) = shown.filter(|shown| shown.path() == stat.path) else {
+            return read;
+        };
+        let read = match (read, shown) {
+            (Ok(read), _) => read,
+            // The file cannot be read any more; what is on screen still can.
+            (Err(_), ShownFile::Diff { stat, blobs }) => {
+                return Ok(ReadFile {
+                    stat: (**stat).clone(),
+                    blobs: Arc::clone(blobs),
+                    since_snapshot: false,
+                    behind: true,
+                });
+            }
+            (Err(e), ShownFile::Source(_)) => return Err(e),
+        };
+        let same_new = read.blobs.new_bytes.as_deref() == shown.content();
+        Ok(match shown {
+            // What was last reviewed is the reviewer's own doing: only the file's side is kept.
+            ShownFile::Diff { stat, blobs } if read.since_snapshot && !same_new => {
+                let blobs = FileBlobs::of_sides(
+                    (read.blobs.old_bytes.clone(), read.blobs.old_size),
+                    (blobs.new_bytes.clone(), blobs.new_size),
+                );
+                let mut stat = (**stat).clone();
+                self.apply_content_stats(&mut stat, &blobs, true)?;
+                ReadFile {
+                    stat,
+                    blobs: Arc::new(blobs),
+                    since_snapshot: true,
+                    behind: true,
+                }
+            }
+            ShownFile::Diff { stat, blobs }
+                if !read.since_snapshot
+                    && !(same_new && read.blobs.old_bytes == blobs.old_bytes) =>
+            {
+                ReadFile {
+                    stat: (**stat).clone(),
+                    blobs: Arc::clone(blobs),
+                    since_snapshot: false,
+                    behind: true,
+                }
+            }
+            // The Source view of a file that was deleted before it was opened shows its last
+            // version, which is not what the file has become.
+            ShownFile::Source(blob)
+                if !same_new
+                    && !(read.stat.kind == git::FileChangeKind::Deleted
+                        && self.is_last_text(blob)) =>
+            {
+                let blobs = FileBlobs::of_sides(
+                    (read.blobs.old_bytes.clone(), read.blobs.old_size),
+                    (blob.bytes.clone(), blob.size),
+                );
+                let mut stat = read.stat;
+                if stat.kind == git::FileChangeKind::Deleted {
+                    // Deleted since: the version shown is still there.
+                    stat.kind = git::FileChangeKind::Modified;
+                }
+                self.apply_content_stats(&mut stat, &blobs, read.since_snapshot)?;
+                // The blob the row names is what the file has become, not the text shown.
+                stat.new_oid = None;
+                ReadFile {
+                    stat,
+                    blobs: Arc::new(blobs),
+                    since_snapshot: read.since_snapshot,
+                    behind: true,
+                }
+            }
+            _ => read,
+        })
+    }
+
+    /// The hunks of what was read.
+    fn diff_of(read: &ReadFile, diff_opts: &DiffOptions) -> FileDiff {
+        let (stat, blobs) = (&read.stat, &read.blobs);
+        let mut diff = if blobs.is_binary || blobs.truncated {
             FileDiff {
                 path: stat.path.clone(),
                 old_path: stat.old_path.clone(),
@@ -702,7 +892,7 @@ impl ReviewWorkspace {
                 hunks: Vec::new(),
                 hidden_after: 0,
             }
-        } else if self.target == DiffTarget::SinceLastReview && snapshot_bytes.is_some() {
+        } else if read.since_snapshot {
             compute_interdiff(&stat.path, &blobs.old_text, &blobs.new_text, diff_opts)
         } else {
             compute_file_diff(
@@ -713,8 +903,29 @@ impl ReviewWorkspace {
                 diff_opts,
             )
         };
-        file_diff.is_binary = blobs.is_binary;
-        file_diff.truncated = blobs.truncated;
+        diff.is_binary = blobs.is_binary;
+        diff.truncated = blobs.truncated;
+        diff
+    }
+
+    /// [`Self::load_focused_file`] of a file that is on screen as `shown`: when its content is
+    /// another one by now, the view is of the version shown, with the review state and comments
+    /// stored since. The second value says whether it is behind the file.
+    pub fn load_shown_file(
+        &self,
+        stat: &FileChangeStat,
+        diff_opts: &DiffOptions,
+        allow_large: bool,
+        shown: Option<&ShownFile>,
+    ) -> Result<(FocusedFileView, bool)> {
+        let read = self.read_or_keep(stat, allow_large, shown)?;
+        let file_diff = Self::diff_of(&read, diff_opts);
+        let ReadFile {
+            stat,
+            blobs,
+            behind,
+            ..
+        } = read;
 
         let file_reviews = self.store.list_file_reviews(self.session.id)?;
         let file_saved: Option<&FileReviewRecord> = file_reviews.get(&stat.path);
@@ -768,9 +979,9 @@ impl ReviewWorkspace {
             preview.old = None;
         }
 
-        Ok(FocusedFileView {
+        let view = FocusedFileView {
             preview,
-            stat: stat.clone(),
+            stat,
             blobs,
             diff: file_diff,
             hunk_statuses,
@@ -778,7 +989,8 @@ impl ReviewWorkspace {
             changed_symbols,
             file_status,
             comments,
-        })
+        };
+        Ok((view, behind))
     }
 
     /// Lists all repository file paths visible under the active `DiffTarget`, respecting `.gitignore`.
@@ -793,61 +1005,52 @@ impl ReviewWorkspace {
             .list_repo_files_bounded(&self.context, &self.target)
     }
 
-    /// [`WorkspaceView::Repo`](crate::workspace_view::WorkspaceView) source gutter for a
-    /// changed file: only the two blobs, the diff and the review's comments are read. No AST
-    /// outline, changed symbols or hunk review state is computed.
-    pub fn load_source_gutter(
+    /// Works out what the review changes in the file whose text `source` shows: its
+    /// [`change`](SourceFileView::change), which a mark is stored for, and the gutter
+    /// [`WorkspaceView::Repo`](crate::workspace_view::WorkspaceView) draws beside the text.
+    /// Both are of that very text, also when the file has another one by now. `stat` is the
+    /// changed row of the file, and `allow_large` what `source` was read with. No AST outline,
+    /// changed symbols or hunk review state is computed.
+    pub fn compare_source(
         &self,
+        source: &mut SourceFileView,
         stat: &FileChangeStat,
         diff_opts: &DiffOptions,
+        allow_large: bool,
     ) -> Result<crate::workspace_view::SourceDiffGutter> {
-        let stat = self.completed_stat(stat)?;
-        let stat = stat.as_ref();
-        let snapshot_bytes =
-            if self.target == DiffTarget::SinceLastReview && stat.submodule.is_none() {
-                self.store
-                    .load_file_snapshot(self.session.id, &stat.path)?
-                    .filter(|snapshot| !is_submodule_snapshot(snapshot))
-            } else {
-                None
-            };
-        let blobs = self.git.load_file_blobs(
-            &self.context,
-            &self.target,
-            stat,
-            false,
-            snapshot_bytes.as_deref(),
-        )?;
-        let diff = if blobs.is_binary || blobs.truncated {
-            FileDiff {
-                path: stat.path.clone(),
-                old_path: stat.old_path.clone(),
-                is_binary: blobs.is_binary,
-                truncated: blobs.truncated,
-                total_old_lines: 0,
-                total_new_lines: 0,
-                additions: 0,
-                deletions: 0,
-                hunks: Vec::new(),
-                hidden_after: 0,
+        let shown = ShownFile::of_source(source).filter(|_| !stat.is_submodule());
+        let read = self.read_or_keep(stat, allow_large, shown.as_ref())?;
+        let diff = Self::diff_of(&read, diff_opts);
+        let gutter = crate::workspace_view::SourceDiffGutter::compute(
+            &read.stat.path,
+            &diff,
+            &source.comments,
+        );
+        // A text that is shown cut off is no version to compare with, so the file was read once
+        // more: it is marked only if that gave the same.
+        let blob = &source.blob;
+        let same = match (read.blobs.new_bytes.as_deref(), blob.bytes.as_deref()) {
+            (Some(read), Some(shown)) => read == shown,
+            (None, None) => read.blobs.new_size == blob.size,
+            (None, Some(_)) => {
+                read.stat.kind == git::FileChangeKind::Deleted && self.is_last_text(blob)
             }
-        } else if self.target == DiffTarget::SinceLastReview && snapshot_bytes.is_some() {
-            compute_interdiff(&stat.path, &blobs.old_text, &blobs.new_text, diff_opts)
-        } else {
-            compute_file_diff(
-                &stat.path,
-                stat.old_path.as_deref(),
-                &blobs.old_text,
-                &blobs.new_text,
-                diff_opts,
-            )
+            (Some(_), None) => false,
         };
-        let comments = self
-            .store
-            .list_comments(self.session.id, Some(&stat.path))?;
-        Ok(crate::workspace_view::SourceDiffGutter::compute(
-            &stat.path, &diff, &comments,
-        ))
+        source.change = if same {
+            let reviews = self.store.list_file_reviews(self.session.id)?;
+            let file_status =
+                derive_file_status(reviews.get(&read.stat.path), &read.stat.net_diff_hash);
+            Some(Box::new(SourceChange {
+                deleted: read.blobs.new_bytes.is_none(),
+                stat: read.stat,
+                diff,
+                file_status,
+            }))
+        } else {
+            None
+        };
+        Ok(gutter)
     }
 
     /// Blames `request` for the file in the pane: which commit last changed each line of the
@@ -881,18 +1084,45 @@ impl ReviewWorkspace {
         Ok(SourceFileView {
             preview,
             path: path.to_string(),
-            blob,
+            blob: Arc::new(blob),
             symbols,
             comments: Vec::new(),
+            change: None,
         })
     }
 
     /// Lazily loads a read-only source file view (full text, full-file AST symbol outline, and
     /// any comments anchored to `path`), respecting `MAX_SYNTAX_HIGHLIGHT_BYTES` and `MAX_FILE_BYTES`.
     pub fn load_source_file(&self, path: &str, allow_large: bool) -> Result<SourceFileView> {
-        let blob = self
+        self.load_shown_source(path, allow_large, None)
+            .map(|(view, _)| view)
+    }
+
+    /// [`Self::load_source_file`] of a file that is on screen as `shown`, as
+    /// [`Self::load_shown_file`] keeps it.
+    pub fn load_shown_source(
+        &self,
+        path: &str,
+        allow_large: bool,
+        shown: Option<&ShownFile>,
+    ) -> Result<(SourceFileView, bool)> {
+        let read = self
             .git
-            .read_repo_file(&self.context, &self.target, path, allow_large)?;
+            .read_repo_file(&self.context, &self.target, path, allow_large);
+        let kept = shown
+            .filter(|shown| shown.path() == path)
+            .filter(|shown| {
+                read.as_ref()
+                    .map_or(true, |now| shown.is_behind_source(now, &self.target))
+            })
+            .and_then(|shown| Some((shown.content()?, shown.is_from_disk(&self.target))));
+        let behind = kept.is_some();
+        let blob = match kept {
+            Some((content, from_disk)) => {
+                SourceFileBlob::of_content(path, content.to_vec(), from_disk)
+            }
+            None => read?,
+        };
         let symbols = if blob.is_binary || blob.truncated {
             Vec::new()
         } else {
@@ -902,39 +1132,41 @@ impl ReviewWorkspace {
         // Bytes that were read are whole: only a file with none was cut off.
         let cut = blob.truncated && blob.bytes.is_none();
         let preview = inspect_blob(path, blob.bytes.as_deref(), blob.size, cut);
-        Ok(SourceFileView {
+        let view = SourceFileView {
             preview,
             path: path.to_string(),
-            blob,
+            blob: Arc::new(blob),
             symbols,
             comments,
-        })
+            change: None,
+        };
+        Ok((view, behind))
     }
 
-    /// Marks an entire file with `status`, persisting all current hunk hashes and a compressed
-    /// blob snapshot (when marking `Reviewed`) for `Since Last Review Pass`.
+    /// Whether the file on screen as `shown` has another content by now
+    /// ([`GitRepository::shown_file_changed`]).
+    pub fn shown_file_changed(&self, shown: &ShownFile) -> bool {
+        self.git
+            .shown_file_changed(&self.context, &self.target, shown)
+    }
+
+    /// Marks the file in a pane with `status`, for the version `change` shows of it
+    /// ([`FocusedFileView::change`], [`SourceFileView::change`]), persisting all its hunk hashes
+    /// and, when marking `Reviewed`, a compressed snapshot for `Since Last Review Pass`.
     ///
-    /// The hash stored is the one of `stat`: the file is reviewed as long as its change
-    /// hashes to that. A row whose stats are still pending is refused with an error and
-    /// nothing is stored. When the file is loaded, pass the row of its view
-    /// ([`FocusedFileView::stat`]), which always has its stats: those the list had, or, for
-    /// a row the list had pending, the ones computed right before the file's content was
-    /// read. Either way the stats are from an earlier moment than the content shown, so a
-    /// file that changed in between is stored with the earlier hash and shows as stale.
-    pub fn mark_file_status(
-        &self,
-        stat: &FileChangeStat,
-        diff: Option<&FileDiff>,
-        snapshot_bytes: Option<&[u8]>,
-        status: ReviewStatus,
-    ) -> Result<()> {
+    /// The hash stored is the one of the content shown: the file is reviewed as long as its
+    /// change hashes to that. A loaded file is the only thing that can be marked, never a row
+    /// of the change list, which need not be of the version on screen; a view whose row was
+    /// replaced by one without stats is refused with an error and nothing is stored.
+    pub fn mark_shown_file(&self, change: &ShownChange<'_>, status: ReviewStatus) -> Result<()> {
+        let stat = change.stat;
         Self::require_stats(stat)?;
         // A submodule row has no file content: what is kept for "Since Last Review" is the
         // commit it pointed at.
         let pointer = stat.submodule.as_ref().filter(|_| stat.is_submodule());
         let pointer_snapshot = pointer.map(submodule_snapshot);
         let snap = if status == ReviewStatus::Reviewed {
-            pointer_snapshot.as_deref().or(snapshot_bytes)
+            pointer_snapshot.as_deref().or(change.content)
         } else {
             None
         };
@@ -946,26 +1178,22 @@ impl ReviewWorkspace {
             stat.new_oid.as_deref(),
             snap,
         )?;
-
-        if let Some(d) = diff {
-            let hashes: Vec<&str> = d.hunks.iter().map(|h| h.hunk_hash.as_str()).collect();
-            self.store
-                .set_all_hunks_review(self.session.id, &stat.path, &hashes, status)?;
-        }
-        Ok(())
+        let hunks = &change.diff.hunks;
+        let hashes: Vec<&str> = hunks.iter().map(|h| h.hunk_hash.as_str()).collect();
+        self.store
+            .set_all_hunks_review(self.session.id, &stat.path, &hashes, status)
     }
 
-    /// Marks a single hunk with `status`, and promotes the file to `Reviewed` automatically
-    /// if all hunks in the file are now `Reviewed`. Which row to pass is as for
-    /// [`Self::mark_file_status`].
-    pub fn mark_hunk_status(
+    /// Marks a single hunk of the change shown with `status`, and promotes the file to
+    /// `Reviewed` automatically if all its hunks are now `Reviewed`. What can be marked is as
+    /// for [`Self::mark_shown_file`].
+    pub fn mark_shown_hunk(
         &self,
-        stat: &FileChangeStat,
-        diff: &FileDiff,
+        change: &ShownChange<'_>,
         hunk_index: usize,
-        snapshot_bytes: Option<&[u8]>,
         status: ReviewStatus,
     ) -> Result<()> {
+        let (stat, diff) = (change.stat, change.diff);
         let Some(hunk) = diff.hunks.get(hunk_index) else {
             return Ok(());
         };
@@ -987,7 +1215,7 @@ impl ReviewWorkspace {
                 ReviewStatus::Reviewed,
                 &stat.net_diff_hash,
                 stat.new_oid.as_deref(),
-                snapshot_bytes,
+                change.content,
             )?;
         } else if status == ReviewStatus::Flagged {
             self.store.set_file_review(

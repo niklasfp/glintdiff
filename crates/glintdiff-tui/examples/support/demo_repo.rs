@@ -121,12 +121,7 @@ fn mark_reviewed(ws: &ReviewWorkspace, path: &str) -> DemoResult<()> {
         .find(|entry| entry.stat.path == path)
         .ok_or_else(|| format!("{path} is not a changed file of the demo"))?;
     let focused = ws.load_focused_file(&entry.stat, &DiffOptions::default(), false)?;
-    ws.mark_file_status(
-        &entry.stat,
-        Some(&focused.diff),
-        focused.blobs.new_bytes.as_deref(),
-        ReviewStatus::Reviewed,
-    )?;
+    ws.mark_shown_file(&focused.change(), ReviewStatus::Reviewed)?;
     Ok(())
 }
 

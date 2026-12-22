@@ -657,7 +657,8 @@ impl AppState {
     }
 
     /// Shows another review of the repository in place of this one (a comparison with another
-    /// worktree's branch), asking first when text or an answer would be lost.
+    /// worktree's branch), asking first when text or an answer would be lost. Other changes of
+    /// the review on screen are shown at once.
     pub(crate) fn request_target_switch(&mut self, target: DiffTarget) {
         self.request_target_switch_with(target, AfterReload::Switched);
     }
@@ -673,6 +674,11 @@ impl AppState {
     /// they are what its item comes back to, and what stays when the new one does not resolve.
     pub(crate) fn request_target_switch_with(&mut self, target: DiffTarget, then: AfterReload) {
         if self.repository.confirm.is_some() || self.quit_awaits_answer() {
+            return;
+        }
+        if target.same_review(&self.config.target) {
+            // Other changes of the review on screen: nothing of it is left.
+            self.switch_target(target, then);
             return;
         }
         let switch = Switch::Target { target, then };

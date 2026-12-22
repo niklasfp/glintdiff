@@ -412,7 +412,7 @@ impl AppState {
         if self.start_page_open {
             self.close_start_page();
         } else {
-            // Home covers Repo View, and with it the requests of a Code Mode agent.
+            // Home covers every tab, and with it the requests of a Code Mode agent.
             self.leave_code_mode();
             self.note_covered();
             self.start_page_open = true;

@@ -122,7 +122,7 @@ use crate::worker::{AfterReload, Background};
 use glintdiff_core::preview::PreviewKind;
 
 /// What the status bar says while a `g` waits for its second key.
-const G_CHORD_HINT: &str = "g... (g: top, d: definition, b: blamed commit, p: blame its parent, t/T: side panel tab, c: commits, w: switch to, v: changes/code, /: search, f: find in file, r: references, F: filter files, a: ask/code)";
+const G_CHORD_HINT: &str = "g: g top, d definition, b blame, p parent, t/T tab, c commits, w switch to, v changes/code, / search, f find, r references, F filter, a ask/code, y request";
 
 pub const DEFAULT_NAV_WIDTH: f32 = 290.0;
 pub const MIN_NAV_WIDTH: f32 = 180.0;
@@ -408,6 +408,8 @@ pub enum PaletteAction {
     /// Show the Worktree Switcher: the main and linked worktrees of the repository.
     SwitchWorktree,
     ToggleAssistantMode,
+    /// Go to the request of the Code Mode agent that waits (`gy`).
+    ShowPermissionRequest,
     /// A repository of the recent list.
     OpenRecent(PathBuf),
     ClearRecent,
@@ -802,7 +804,21 @@ pub struct AppState {
     /// When Copy diagnostics copied the tab, for how long its confirmation stays.
     pub(crate) about_copied_at: Option<f64>,
     pub pending_focus: Option<&'static str>,
+    /// Files changed since they were listed or read. It stands until the reviewer rereads:
+    /// a list that is read again after a mark or a comment says nothing about the text in the
+    /// pane, which may still be the one from before ([`Self::reading`]).
     pub dirty_banner: bool,
+    /// Which version of the file in the pane is shown, and who changed the file since.
+    pub reading: glintdiff_core::shown_file::Reading,
+    /// The view the file in the pane was loaded for last, and for which target: the version the
+    /// pane holds stays with it from one view to the other ([`Self::shown_version`]).
+    pub(crate) shown_as: Option<(MainViewMode, DiffTarget)>,
+    /// The file in the pane is to be compared with the one on disk once the load on its way has
+    /// ended, and the agent that was at work: `None` inside for none.
+    pub(crate) look_after_load: Option<Option<&'static str>>,
+    /// The agent of the Code Mode turn that runs or ran last. Settings can name another one
+    /// while it runs.
+    pub code_agent: Option<glintdiff_core::assistant::code_mode::CodeAgent>,
     pub status_message: Option<String>,
 
     pub palette_open: bool,
@@ -843,7 +859,7 @@ pub struct AppState {
     /// Ask, one for Code Mode, whose turns never overlap.
     pub assistant_runners: AssistantRunners,
     pub assistant_input: TextEdit,
-    /// Ask (read-only) or Code Mode, in Repo View's `AI` tab.
+    /// Ask (read-only) or Code Mode, in the `AI` tab.
     pub assistant_mode: AssistantMode,
     /// The Code Mode conversation, kept apart from the read-only one.
     pub code_assistant: AssistantChat,
@@ -853,8 +869,11 @@ pub struct AppState {
     /// shows a short window's question at its end, since a scene cannot scroll.
     pub code_trust_opens_at_end: bool,
     /// What Code Mode needs from the disk (the worktree's directory, the trust), read on a
-    /// thread of its own while Repo View shows ([`AppState::poll_code_disk`]).
+    /// thread of its own while it can run here ([`AppState::poll_code_disk`]).
     pub code_disk: glintdiff_core::assistant::code_mode::CodeModeDisk,
+    /// The worktrees trusted for Code Mode as Settings lists them, and the thread that reads
+    /// and changes them. Not part of the Settings draft.
+    pub trusted: glintdiff_core::trusted_worktrees::TrustedWorktrees,
     /// The reviewer asked for Code Mode (or trusted the worktree) while the disk was still
     /// being read: the answer decides, when it comes.
     pub code_wanted: bool,
@@ -1181,6 +1200,10 @@ impl AppState {
             about_copied_at: None,
             pending_focus: None,
             dirty_banner: false,
+            reading: Default::default(),
+            shown_as: None,
+            look_after_load: None,
+            code_agent: None,
             status_message: initial_status,
             palette_open: false,
             palette_query: TextEdit::default(),
@@ -1209,6 +1232,7 @@ impl AppState {
             code_trust: None,
             code_trust_opens_at_end: false,
             code_disk: Default::default(),
+            trusted: Default::default(),
             code_wanted: false,
             code_mode_note: false,
             permission_arming: Default::default(),
@@ -1512,13 +1536,16 @@ impl AppState {
         if self.view() == view {
             return;
         }
-        // Code Mode belongs to Repo View: its agent is stopped before another view shows.
-        self.leave_code_mode();
         self.remember_view_state();
         self.leave_history();
         // A commit read over the source belongs to Repo View; another view closes it.
         self.history.close_commit();
         self.views.set_active(view);
+        // Another tab of the worktree leaves Code Mode as it is, but a ref Repo View remembers is
+        // not the worktree: the agent is stopped before anything of it shows.
+        if self.is_read_only_browse() {
+            self.leave_code_mode();
+        }
         self.restore_view_state();
         self.frame.overview = false;
         self.pending_repo_handoff = None;
@@ -2323,10 +2350,7 @@ impl AppState {
             .iter()
             .find(|p| p.id == proposal_id)
             .and_then(|p| p.path.clone());
-        let entries = &self.entries;
-        if let Some(refusal) = comment_location::new_comment_refusal(path.as_deref(), |p| {
-            entries.iter().any(|e| e.stat.path == p)
-        }) {
+        if let Some(refusal) = self.new_comment_refusal(path.as_deref()) {
             self.status_message = Some(refusal);
             return;
         }
@@ -2769,16 +2793,6 @@ impl AppState {
         self.switch_target(target, AfterReload::Switched);
     }
 
-    /// Compares another part of the work that is checked out. From a pull request or a
-    /// comparison that is another review, so text that is not sent is asked about.
-    pub(crate) fn show_part(&mut self, target: DiffTarget) {
-        if target.same_review(&self.config.target) {
-            self.set_target(target);
-        } else {
-            self.request_target_switch(target);
-        }
-    }
-
     pub(crate) fn switch_target(&mut self, target: DiffTarget, then: AfterReload) {
         // Another review is not the worktree Code Mode works in: its agent is stopped first.
         if !target.same_review(&self.config.target) {
@@ -2840,7 +2854,8 @@ impl AppState {
         self.open_repo_file(&next_path, false);
     }
 
-    /// Marks the currently focused file Reviewed (or toggles back to Unreviewed).
+    /// Marks the file in the pane Reviewed (or toggles back to Unreviewed), for the version on
+    /// screen, in the diff and in the Source view alike.
     pub fn toggle_focused_file_reviewed(&mut self) {
         if self.browsing_is_read_only() {
             return;
@@ -2849,28 +2864,34 @@ impl AppState {
             self.status_message = Some("Switching to the commit…".to_string());
             return;
         }
-        if self.focused.is_none() || !self.acts_on_focused_diff() {
+        if self.shown_path().is_none() || !self.acts_on_shown_file() {
             return;
         }
-        let Some(focused) = self.focused.clone() else {
+        let Some(path) = self.selected_path.clone() else {
             return;
         };
-        let next = if focused.file_status == DerivedStatus::Reviewed {
-            ReviewStatus::Unreviewed
-        } else {
-            ReviewStatus::Reviewed
+        let stored = match (self.shown_change(), &self.workspace) {
+            (Some(change), Some(ws)) => {
+                let next = match change.status {
+                    DerivedStatus::Reviewed => ReviewStatus::Unreviewed,
+                    _ => ReviewStatus::Reviewed,
+                };
+                ws.mark_shown_file(&change, next)
+                    .map_err(|e| format!("Save failed: {e}"))
+            }
+            (None, _) => Err(glintdiff_core::shown_file::mark_refusal(
+                &path,
+                self.source_rev.is_some(),
+                self.entries.iter().any(|entry| entry.stat.path == path),
+            )),
+            (Some(_), None) => return,
         };
-        if let Some(ws) = &self.workspace {
-            let _ = ws.mark_file_status(
-                &focused.stat,
-                Some(&focused.diff),
-                focused.blobs.new_bytes.as_deref(),
-                next,
-            );
+        if let Err(sentence) = stored {
+            self.status_message = Some(sentence);
+            return;
         }
         self.refresh_entries();
-        let path = focused.stat.path;
-        self.select_file(&path);
+        self.load_again(&path);
     }
 
     /// Marks a single hunk Reviewed (or toggles back to Unreviewed).
@@ -2899,13 +2920,7 @@ impl AppState {
             ReviewStatus::Reviewed
         };
         if let Some(ws) = &self.workspace {
-            let _ = ws.mark_hunk_status(
-                &focused.stat,
-                &focused.diff,
-                hunk_index,
-                focused.blobs.new_bytes.as_deref(),
-                next,
-            );
+            let _ = ws.mark_shown_hunk(&focused.change(), hunk_index, next);
         }
         self.refresh_entries();
         let path = focused.stat.path;
@@ -2963,6 +2978,18 @@ impl AppState {
     /// the first line the hunk (the first hunk, when none is given) shows. The `c` key
     /// anchors at the cursor instead ([`Self::open_composer_at_cursor`]).
     pub fn open_composer(&mut self, line: Option<u32>, hunk_index: Option<usize>) {
+        // A preview shows neither lines nor hunks: the comment is on the file.
+        if self.preview.active && line.is_none() && hunk_index.is_none() {
+            return self.open_composer_on(None, None);
+        }
+        if self.main_view_mode == MainViewMode::Source {
+            // `focused` is the diff that was loaded last, which may be another file's or an
+            // older version's: the comment is on the line of the text the cursor is on.
+            let line = line.or_else(|| self.cursor_line().map(|(_, line)| line));
+            let count = self.source_lines().len() as u32;
+            let line = line.filter(|_| count > 0).map(|line| line.clamp(1, count));
+            return self.open_composer_on(line.map(|line| (DiffSide::New, line)), None);
+        }
         let h_idx = hunk_index.unwrap_or(0);
         // Without a line, the first one the hunk shows: on the old side in a deleted file.
         let anchor = line.map(|line| (DiffSide::New, line)).or_else(|| {
@@ -3033,15 +3060,23 @@ impl AppState {
         true
     }
 
+    /// Why no new comment can be written on `path` (`None`: on the branch), if it cannot.
+    pub(crate) fn new_comment_refusal(&self, path: Option<&str>) -> Option<String> {
+        comment_location::new_comment_refusal(
+            path,
+            |p| self.entries.iter().any(|e| e.stat.path == p),
+            |p| {
+                self.main_view_mode == MainViewMode::Diff
+                    && self.focused.as_ref().is_some_and(|f| f.stat.path == p)
+            },
+        )
+    }
+
     /// Whether a new comment on the selected file is refused because the review does not
     /// change it (a file browsed in All Files, any file of a review with no changes); the
     /// status bar says why. Reading, copying and code navigation on that file stay as they are.
     pub(crate) fn refuses_new_comment(&mut self) -> bool {
-        let entries = &self.entries;
-        let refusal = comment_location::new_comment_refusal(self.selected_path.as_deref(), |p| {
-            entries.iter().any(|e| e.stat.path == p)
-        });
-        match refusal {
+        match self.new_comment_refusal(self.selected_path.as_deref()) {
             Some(sentence) => {
                 self.status_message = Some(sentence);
                 true
@@ -3825,8 +3860,8 @@ impl AppState {
                     PaletteAction::ClearFileFilters,
                 ),
             ]);
-            // Code Mode is offered only where it can be: Repo View, while it is allowed.
-            if self.app_config.assistant.allow_code_mode && self.view() == WorkspaceView::Repo {
+            // Code Mode is offered only where it can be.
+            if self.code_mode_offered() {
                 commands.push((
                     if self.code_mode() {
                         "Assistant: Back to Ask (read-only)"
@@ -3835,6 +3870,13 @@ impl AppState {
                     },
                     Some("ga"),
                     PaletteAction::ToggleAssistantMode,
+                ));
+            }
+            if self.code_mode() && self.code_assistant.waiting_permission().is_some() {
+                commands.push((
+                    "Go to the Agent's Request",
+                    Some(code_mode_ui::SHOW_REQUEST_KEYS),
+                    PaletteAction::ShowPermissionRequest,
                 ));
             }
         }
@@ -4145,7 +4187,7 @@ impl AppState {
             }
             PaletteAction::SwitchToItem(id) => self.switch_to_item(id),
             PaletteAction::CloseItem(id) => self.close_item(id),
-            PaletteAction::SetTarget(target) => self.show_part(target),
+            PaletteAction::SetTarget(target) => self.request_target_switch(target),
             PaletteAction::OpenPullRequest => self.open_pull_request_prompt(),
             PaletteAction::ToggleLayout => self.diff_layout = self.diff_layout.toggle(),
             PaletteAction::ToggleWhitespace => self.toggle_whitespace(),
@@ -4204,6 +4246,7 @@ impl AppState {
                 }
             }
             PaletteAction::ToggleAssistantMode => self.toggle_assistant_mode(),
+            PaletteAction::ShowPermissionRequest => self.show_permission_request(),
             PaletteAction::OpenRecent(path) => self.open_recent(&path),
             PaletteAction::ClearRecent => self.clear_recents(),
             PaletteAction::CloseRepository => self.close_repository(),
@@ -4263,6 +4306,7 @@ impl AppState {
                 return false;
             }
             self.dirty_banner = true;
+            self.look_at_shown_file(self.agent_at_work());
             return true;
         }
         false
@@ -4309,6 +4353,7 @@ impl AppState {
         let fonts = self.settings.draft.ui.fonts.clone();
         self.fonts_ui.sync_from(&fonts);
         self.open_patterns();
+        self.open_trusted();
         self.open_comment_labels();
         self.open_queue_views();
         self.settings.open = true;
@@ -4369,15 +4414,24 @@ impl AppState {
         {
             self.select_file(&path);
         }
-        self.status_message = Some(if self.patterns_ui.form.changed {
-            // Patterns are stored when they are changed: Cancel leaves them.
-            format!(
-                "Settings canceled (changes reverted). {}",
-                glintdiff_core::autolink_settings::CANCEL_NOTE
-            )
-        } else {
-            "Settings canceled (changes reverted).".to_string()
-        });
+        // Patterns and trust are stored when they are changed: Cancel leaves them.
+        let mut said = "Settings canceled (changes reverted).".to_string();
+        for (changed, note) in [
+            (
+                self.patterns_ui.form.changed,
+                glintdiff_core::autolink_settings::CANCEL_NOTE,
+            ),
+            (
+                self.trusted.list().changed(),
+                glintdiff_core::trusted_worktrees::CANCEL_NOTE,
+            ),
+        ] {
+            if changed {
+                said.push(' ');
+                said.push_str(note);
+            }
+        }
+        self.status_message = Some(said);
     }
 
     /// Resets the Settings draft to `AppConfig::default()` with live preview.
@@ -4524,6 +4578,8 @@ impl AppState {
                 let queue_was = self.app_config.review_queue.clone();
                 let queue_changed = queue_was != to_save.review_queue;
                 self.app_config = to_save;
+                // Code Mode turned off stops its agent before anything else.
+                self.keep_code_mode_valid();
                 self.updates.sync_config(&self.app_config);
                 self.comment_labels = self.app_config.comments.labels();
                 // A sign-in or another backend can answer what could not be fetched.
@@ -5211,6 +5267,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         if t == "a" && s.pending_g {
             s.end_g_chord();
             s.toggle_assistant_mode();
+            return true;
+        }
+        if t == "y" && s.pending_g {
+            s.end_g_chord();
+            s.show_permission_request();
             return true;
         }
         if (t == "t" || t == "T") && s.pending_g {
@@ -6044,7 +6105,8 @@ fn sample_raster_scene(
             truncated: false,
             old_size,
             new_size,
-        },
+        }
+        .into(),
         diff: FileDiff {
             path: path.to_string(),
             old_path: None,
@@ -6276,15 +6338,18 @@ kanban\n\
     s.main_view_mode = MainViewMode::Source;
     s.selected_path = Some("docs/pipeline.md".to_string());
     s.source_view = Some(glintdiff_core::SourceFileView {
+        change: None,
         path: "docs/pipeline.md".to_string(),
         blob: glintdiff_core::git::SourceFileBlob {
+            from_disk: true,
             path: "docs/pipeline.md".to_string(),
             bytes: Some(bytes),
             text: SAMPLE_MERMAID_DOC.to_string(),
             is_binary: false,
             truncated: false,
             size: SAMPLE_MERMAID_DOC.len() as u64,
-        },
+        }
+        .into(),
         symbols: Vec::new(),
         comments: Vec::new(),
         preview,
@@ -6699,6 +6764,25 @@ pub const SCENES: &[SceneDef] = &[
             true,
         );
         s.pending_scroll_key = Some("settings-font-code-preview".to_string());
+    }),
+    // Settings → Assistant, down at the Code Mode switch and the trusted worktrees. The list
+    // is set here, so no trust file is read.
+    ("settings-code-mode", |s| {
+        allow_code_mode(s);
+        s.open_assistant_settings();
+        s.trusted
+            .set_for_scene(glintdiff_core::trusted_worktrees::TrustedList::sample());
+        s.pending_scroll_key = Some(settings::trusted::stop_key(2));
+    }),
+    // The same with an assistant that has no Code Mode, and no worktree trusted.
+    ("settings-code-mode-refused", |s| {
+        allow_code_mode(s);
+        s.app_config.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
+        s.app_config.assistant.allow_code_mode = false;
+        s.open_assistant_settings();
+        s.trusted
+            .set_for_scene(glintdiff_core::trusted_worktrees::TrustedList::none());
+        s.pending_scroll_key = Some(settings::trusted::TRUSTED_EMPTY_KEY.to_string());
     }),
     ("settings-patterns", |s| {
         // Settings → Issue Tracker Patterns. The rows are set here instead of being read
@@ -7278,15 +7362,18 @@ pub const SCENES: &[SceneDef] = &[
             s.main_view_mode = MainViewMode::Source;
             s.selected_path = Some("docs/review-state.mmd".to_string());
             s.source_view = Some(glintdiff_core::SourceFileView {
+                change: None,
                 path: "docs/review-state.mmd".to_string(),
                 blob: glintdiff_core::git::SourceFileBlob {
+                    from_disk: true,
                     path: "docs/review-state.mmd".to_string(),
                     bytes: Some(bytes),
                     text: SAMPLE_MMD.to_string(),
                     is_binary: false,
                     truncated: false,
                     size: SAMPLE_MMD.len() as u64,
-                },
+                }
+                .into(),
                 symbols: Vec::new(),
                 comments: Vec::new(),
                 preview,
@@ -7319,15 +7406,18 @@ pub const SCENES: &[SceneDef] = &[
         s.main_view_mode = MainViewMode::Source;
         s.selected_path = Some("docs/release-report.html".to_string());
         s.source_view = Some(glintdiff_core::SourceFileView {
+            change: None,
             path: "docs/release-report.html".to_string(),
             blob: glintdiff_core::git::SourceFileBlob {
+                from_disk: true,
                 path: "docs/release-report.html".to_string(),
                 bytes: Some(bytes),
                 text: sample.to_string(),
                 is_binary: false,
                 truncated: false,
                 size: sample.len() as u64,
-            },
+            }
+            .into(),
             symbols: Vec::new(),
             comments: Vec::new(),
             preview,
@@ -7359,15 +7449,18 @@ pub const SCENES: &[SceneDef] = &[
         s.main_view_mode = MainViewMode::Source;
         s.selected_path = Some("data/service-metrics.csv".to_string());
         s.source_view = Some(glintdiff_core::SourceFileView {
+            change: None,
             path: "data/service-metrics.csv".to_string(),
             blob: glintdiff_core::git::SourceFileBlob {
+                from_disk: true,
                 path: "data/service-metrics.csv".to_string(),
                 bytes: Some(bytes),
                 text: sample.to_string(),
                 is_binary: false,
                 truncated: false,
                 size: sample.len() as u64,
-            },
+            }
+            .into(),
             symbols: Vec::new(),
             comments: Vec::new(),
             preview,
@@ -7648,15 +7741,18 @@ pub const SCENES: &[SceneDef] = &[
         s.set_external(sample.external);
         s.source_rev = None;
         s.source_view = Some(glintdiff_core::SourceFileView {
+            change: None,
             path: path.clone(),
             blob: glintdiff_core::git::SourceFileBlob {
+                from_disk: true,
                 path,
                 bytes: Some(new_text.as_bytes().to_vec()),
                 size: new_text.len() as u64,
                 text: new_text,
                 is_binary: false,
                 truncated: false,
-            },
+            }
+            .into(),
             symbols: Vec::new(),
             comments,
             preview: None,
@@ -7691,6 +7787,25 @@ pub const SCENES: &[SceneDef] = &[
         code_mode_scene(s, true, false)
     }),
     ("repo-permission-read", |s| code_mode_scene(s, true, true)),
+    // The agent goes on in Review View of its worktree: its request while the side panel shows
+    // another tab, and the file on screen it changed.
+    ("code-mode-request-away", |s| {
+        code_mode_scene(s, true, false);
+        s.switch_workspace_view(WorkspaceView::Review, None);
+        s.show_inspector_tab(InspectorTab::Comments);
+        s.status_message = None;
+    }),
+    ("code-mode-file-changed", |s| {
+        code_mode_scene(s, false, false);
+        s.switch_workspace_view(WorkspaceView::Review, None);
+        s.show_inspector_tab(InspectorTab::Assistant);
+        if let Some(path) = s.shown_path().map(str::to_string) {
+            let by = glintdiff_core::shown_file::ChangedBy::Agent(s.code_agent_name());
+            s.reading.note_change(&path, by);
+        }
+        s.dirty_banner = true;
+        s.status_message = None;
+    }),
     ("repo-code-mode-trust", |s| {
         code_trust_scene(s, "opencode acp")
     }),
@@ -8222,6 +8337,7 @@ fn code_mode_scene(s: &mut AppState, waiting: bool, read: bool) {
     repo_view_scene(s, false);
     allow_code_mode(s);
     s.enter_code_mode();
+    s.code_agent = Some(glintdiff_core::assistant::code_mode::CodeAgent::Opencode);
     s.status_message = None;
     s.code_assistant = AssistantChat::default();
     let path = s.selected_path.clone().unwrap_or_default();
@@ -8345,6 +8461,8 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.keep_code_mode_valid();
     // What Code Mode needs from the disk is read on a thread of its own.
     changed |= s.poll_code_disk();
+    // So are the trusted worktrees Settings lists.
+    changed |= s.poll_trusted();
     // A pull request being fetched for review reports back from its own thread.
     changed |= s.poll_open_pull_request();
     // An import of issue tracker patterns asked GitHub from its own thread.

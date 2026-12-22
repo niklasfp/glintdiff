@@ -91,7 +91,7 @@ pub fn render_app(
         page = page.child(banner);
     }
     if s.dirty_banner && !s.covers_review() {
-        page = page.child(render_dirty_banner(theme, kit));
+        page = page.child(render_dirty_banner(s, theme, kit));
     }
 
     if s.workspace.is_some() {
@@ -362,7 +362,13 @@ fn render_browse_banner(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El>
     )
 }
 
-fn render_dirty_banner(theme: &GuiTheme, kit: &Kit) -> El {
+fn render_dirty_banner(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    let said = match s.changed_file_notice() {
+        Some(notice) => text(format!("{notice} Press r to show the change."))
+            .truncate()
+            .min_w(0.0),
+        None => text("Changes detected — press r to reload"),
+    };
     row()
         .key("dirty-banner")
         .w_full()
@@ -372,11 +378,7 @@ fn render_dirty_banner(theme: &GuiTheme, kit: &Kit) -> El {
         .center_y()
         .fill(theme.warn.alpha(0.22))
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.warn)
-        .child(
-            text("Changes detected — press r to reload")
-                .font(theme.ui_semibold(kit))
-                .color(theme.warn),
-        )
+        .child(said.font(theme.ui_semibold(kit)).color(theme.warn))
         .child(el().grow(1.0))
         .child(
             row()
@@ -3294,6 +3296,11 @@ fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .py(4.0)
         .fill(theme.bar)
         .border_sides([1.0, 0.0, 0.0, 0.0], theme.border);
+    // A request of the Code Mode agent whose card is not on screen comes before everything: it
+    // waits for as long as nobody answers it.
+    if let Some(line) = crate::code_mode_ui::render_request_line(s, theme, kit) {
+        bar = bar.gap(12.0).center_y().child(line);
+    }
     // External work on its way comes first; the key hints give way to it.
     bar = match crate::activity_ui::status_indicator(s, theme, kit) {
         Some(indicator) => {

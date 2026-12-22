@@ -31,6 +31,7 @@ use crate::providers::{ExternalReviewContext, PublishReviewRequest, SyncReport};
 use crate::pull_request::{OpenedPullRequest, PullRequestOpening, PullRequestRef};
 use crate::references::LinkResolver;
 use crate::search::{SearchEvent, SearchRequest, SearchRun};
+use crate::shown_file::ShownFile;
 use crate::store::{DiffSide, ReviewComment, ReviewSession};
 use crate::thread_actions::{ThreadAction, ThreadOutcome};
 use crate::{
@@ -112,6 +113,9 @@ pub enum WorkerReq<F: WorkerFrontend> {
         target: DiffTarget,
         diff_opts: DiffOptions,
         allow_large: bool,
+        /// The version of the file on screen, which the answer keeps to when the file has
+        /// changed since ([`crate::shown_file`]); `None` shows the file as it is now.
+        shown: Option<ShownFile>,
     },
     LoadSource {
         seq: u64,
@@ -121,11 +125,28 @@ pub enum WorkerReq<F: WorkerFrontend> {
         /// The commit whose version of the file to read, for a blame peeled back to a parent;
         /// `None` reads the file the target shows.
         rev: Option<String>,
-        /// The changed row of `path`, when it is one: the source is then loaded with its
-        /// [`SourceDiffGutter`](crate::workspace_view::SourceDiffGutter).
-        gutter: Option<Box<FileChangeStat>>,
+        /// The changed row of `path`, when the review changes it: the source is then loaded
+        /// with its [`change`](crate::SourceFileView::change), which a mark is stored for.
+        changed: Option<Box<FileChangeStat>>,
+        /// Whether the answer brings the
+        /// [`SourceDiffGutter`](crate::workspace_view::SourceDiffGutter) of that change.
+        gutter: bool,
         /// The diff options the review shows, so the gutter marks the same lines as the diff.
         diff_opts: DiffOptions,
+        /// As for [`WorkerReq::LoadFile`]; ignored for a file read at `rev`.
+        shown: Option<ShownFile>,
+    },
+    /// Look whether the file on screen has another content by now. Reads the file and
+    /// computes nothing. Answered with [`WorkerResp::ShownCompared`].
+    CompareShown {
+        /// The load the version came from, so an answer about a version that has been
+        /// replaced is dropped.
+        seq: u64,
+        target: DiffTarget,
+        shown: ShownFile,
+        /// The agent at work, given back with the answer; `None` for the look before one
+        /// starts.
+        agent: Option<&'static str>,
     },
     SyncExternal {
         config: Box<AppConfig>,
@@ -256,6 +277,8 @@ pub enum WorkerResp<F: WorkerFrontend> {
         focused: Box<FocusedFileView>,
         old_syntax: F::Syntax,
         new_syntax: F::Syntax,
+        /// The view is of the version that was on screen, and the file has changed since.
+        behind: bool,
     },
     /// The rows of a [`WorkerReq::CompleteStats`], in its order, with their stats. A row
     /// that could not be read is still pending, and `error` says why for the first of them.
@@ -280,6 +303,14 @@ pub enum WorkerResp<F: WorkerFrontend> {
         /// Where the source file changed and where its new-side comments are, when it is a
         /// file of the active diff target.
         gutter: Option<Box<crate::workspace_view::SourceDiffGutter>>,
+        /// As for [`WorkerResp::FileLoaded`].
+        behind: bool,
+    },
+    ShownCompared {
+        seq: u64,
+        path: String,
+        changed: bool,
+        agent: Option<&'static str>,
     },
     ExternalSynced {
         report: Box<SyncReport>,
@@ -534,33 +565,42 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
             target,
             allow_large,
             rev,
+            changed,
             gutter,
             diff_opts,
+            shown,
         } => {
             ws.target = target;
             let loaded = match &rev {
-                Some(rev) => ws.load_source_file_at_rev(&path, rev, allow_large),
-                None => ws.load_source_file(&path, allow_large),
+                Some(rev) => ws
+                    .load_source_file_at_rev(&path, rev, allow_large)
+                    .map(|source| (source, false)),
+                None => ws.load_shown_source(&path, allow_large, shown.as_ref()),
             };
             match loaded {
-                Ok(source) => {
+                Ok((mut source, behind)) => {
                     let syntax = if source.blob.is_binary || source.blob.truncated {
                         F::Syntax::default()
                     } else {
                         F::highlight(&source.path, &source.blob.text)
                     };
-                    // The gutter is worked out here, on the worker thread: a frontend never
+                    // The change is worked out here, on the worker thread: a frontend never
                     // diffs a file while it draws. A version of another commit is not a
                     // changed file of the review.
-                    let gutter = gutter
+                    let gutter = changed
                         .filter(|_| rev.is_none())
-                        .and_then(|stat| ws.load_source_gutter(&stat, &diff_opts).ok())
+                        .and_then(|stat| {
+                            ws.compare_source(&mut source, &stat, &diff_opts, allow_large)
+                                .ok()
+                        })
+                        .filter(|_| gutter)
                         .map(Box::new);
                     WorkerResp::SourceLoaded {
                         seq,
                         source: Box::new(source),
                         syntax,
                         gutter,
+                        behind,
                     }
                 }
                 Err(e) => failed(seq, WorkerTask::Source, e),
@@ -572,10 +612,11 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
             target,
             diff_opts,
             allow_large,
+            shown,
         } => {
             ws.target = target;
-            match ws.load_focused_file(&stat, &diff_opts, allow_large) {
-                Ok(focused) => {
+            match ws.load_shown_file(&stat, &diff_opts, allow_large, shown.as_ref()) {
+                Ok((focused, behind)) => {
                     let (old_syntax, new_syntax) =
                         if focused.blobs.is_binary || focused.blobs.truncated {
                             (F::Syntax::default(), F::Syntax::default())
@@ -590,9 +631,24 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
                         focused: Box::new(focused),
                         old_syntax,
                         new_syntax,
+                        behind,
                     }
                 }
                 Err(e) => failed(seq, WorkerTask::File, e),
+            }
+        }
+        WorkerReq::CompareShown {
+            seq,
+            target,
+            shown,
+            agent,
+        } => {
+            ws.target = target;
+            WorkerResp::ShownCompared {
+                seq,
+                path: shown.path().to_string(),
+                changed: ws.shown_file_changed(&shown),
+                agent,
             }
         }
         WorkerReq::ResolveDefinition {

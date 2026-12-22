@@ -1626,10 +1626,11 @@ fn changes_bar(controls: El, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         ("mode-since", "Since Review", DiffTarget::SinceLastReview),
     ] {
         let active = s.config.target == target;
-        controls = controls.child(
-            bar_button(key, label, active, theme, kit)
-                .on_press(move |st: &mut AppState| st.show_part(target.clone())),
-        );
+        controls = controls.child(bar_button(key, label, active, theme, kit).on_press(
+            move |st: &mut AppState| {
+                st.request_target_switch(target.clone());
+            },
+        ));
     }
     controls
         .child(
