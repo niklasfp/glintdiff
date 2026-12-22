@@ -19104,8 +19104,9 @@ fn a_selection_keeps_its_side_when_the_rows_around_it_change() {
     rt.pointer_up(at.0, at.1);
     drag_select(&mut rt, at, to);
     assert_eq!(rt.state.code_selection_side, Some(DiffSide::Old));
+    // On Windows a word is selected with the space after it.
     assert_eq!(
-        copy_text(&mut rt).as_deref(),
+        copy_text(&mut rt).as_deref().map(str::trim_end),
         Some("    let line_99 = 99;\n    let line_100 = 100;\n    let line_101")
     );
 }
