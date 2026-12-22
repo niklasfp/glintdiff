@@ -521,6 +521,7 @@ pub struct ChangeTracker {
     default_providers: ProviderSetups,
     saved_providers: ProviderSetups,
     scope: Scope,
+    command_line: Vec<SettingId>,
 }
 
 impl Default for ChangeTracker {
@@ -548,7 +549,49 @@ impl ChangeTracker {
             saved: saved.clone(),
             opened: opened.clone(),
             scope,
+            command_line: Vec::new(),
         }
+    }
+
+    /// Names the settings a switch on the command line decides for this run (`--theme`). As
+    /// long as nobody edits such a row, it stands for what is saved and is never written.
+    pub fn given_on_command_line(mut self, ids: impl IntoIterator<Item = SettingId>) -> Self {
+        self.command_line.extend(ids);
+        self
+    }
+
+    /// Whether the row of `id` shows what the command line said and nobody has edited it.
+    pub fn is_from_command_line(&self, draft: &AppConfig, id: SettingId) -> bool {
+        self.command_line.contains(&id) && same_setting(id, draft, &self.opened)
+    }
+
+    /// What the row of a setting says while the command line decides it.
+    pub fn switch_note(&self, draft: &AppConfig, id: SettingId) -> Option<String> {
+        self.is_from_command_line(draft, id).then(|| {
+            format!(
+                "From the command line for this run · saved is {}",
+                self.saved_value_label(id)
+            )
+        })
+    }
+
+    /// The configuration a save of `draft` is about: the draft without what only the command
+    /// line said.
+    pub fn to_save(&self, draft: &AppConfig) -> AppConfig {
+        let mut config = draft.clone();
+        for id in &self.command_line {
+            if self.is_from_command_line(draft, *id) {
+                let mut providers = self.saved_providers.clone();
+                copy_setting(
+                    *id,
+                    &self.saved,
+                    &self.saved_providers,
+                    &mut config,
+                    &mut providers,
+                );
+            }
+        }
+        config
     }
 
     pub fn scope(&self) -> Scope {
@@ -631,6 +674,11 @@ impl ChangeTracker {
     }
 
     fn plain_state(&self, draft: &AppConfig, id: SettingId) -> SettingState {
+        if self.is_from_command_line(draft, id) {
+            // The switch is not a change of the file.
+            let saved_is_default = same_setting(id, &self.saved, &self.default);
+            return SettingState::classify(true, saved_is_default, false, false);
+        }
         let draft_is_saved = same_setting(id, draft, &self.saved);
         let session_override = !draft_is_saved
             && same_setting(id, draft, &self.opened)
@@ -1233,6 +1281,40 @@ mod tests {
             saved.clone(),
             ProviderSetups::from_config(saved),
         )
+    }
+
+    #[test]
+    fn what_the_command_line_decides_counts_as_saved_until_its_row_is_edited() {
+        let mut saved = AppConfig::default();
+        saved.ui.theme = "nord".to_string();
+        let mut opened = saved.clone();
+        opened.ui.theme = "light".to_string();
+        let tracker = ChangeTracker::new(&saved, &opened).given_on_command_line([SettingId::Theme]);
+        let providers = ProviderSetups::from_config(&opened);
+        let mut draft = opened.clone();
+        draft.diff.context_lines = 9;
+        assert_eq!(
+            tracker.state(&draft, &providers, SettingId::Theme),
+            SettingState::Modified,
+            "nord is not the default"
+        );
+        assert_eq!(
+            tracker.switch_note(&draft, SettingId::Theme).as_deref(),
+            Some("From the command line for this run · saved is nord")
+        );
+        let mut expected = saved.clone();
+        expected.diff.context_lines = 9;
+        assert_eq!(tracker.to_save(&draft), expected);
+
+        draft.ui.theme = "dracula".to_string();
+        assert!(!tracker.is_from_command_line(&draft, SettingId::Theme));
+        assert_eq!(tracker.switch_note(&draft, SettingId::Theme), None);
+        assert!(
+            tracker
+                .state(&draft, &providers, SettingId::Theme)
+                .is_unsaved()
+        );
+        assert_eq!(tracker.to_save(&draft), draft);
     }
 
     #[test]

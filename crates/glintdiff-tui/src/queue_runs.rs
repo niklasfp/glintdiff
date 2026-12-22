@@ -15,6 +15,7 @@ use chrono::{DateTime, Utc};
 
 use glintdiff_core::config::AppConfig;
 use glintdiff_core::config_paths::ConfigPaths;
+use glintdiff_core::config_write::ConfigWriter;
 use glintdiff_core::providers::github_queue::queue_providers;
 use glintdiff_core::pull_request::RepositorySearch;
 use glintdiff_core::recent::RecentRepositories;
@@ -22,10 +23,10 @@ use glintdiff_core::review_queue::QueueItemKey;
 use glintdiff_core::review_queue::detail::{DetailFetch, DetailRequest};
 use glintdiff_core::review_queue::local::LocalScan;
 use glintdiff_core::review_queue::run::{LocalRequest, QueueEvent, QueueRequest, ReviewQueueRun};
-use glintdiff_core::review_queue::view_settings::{self, SavedViews, ViewForm};
 use glintdiff_core::review_queue::{ReviewQueue, Snoozes};
 use glintdiff_core::worker::WorkerNotify;
 
+use crate::config_save::{WriteJob, Written};
 use crate::queue_view::QueueMsg;
 
 /// The runs of the queue on their way, and the search for a row's clone.
@@ -39,6 +40,9 @@ pub(crate) struct QueueRuns {
     /// The reading of pull request details, started on the first request. It builds its
     /// providers from the settings it started with, and is dropped with the runs.
     detail: Option<DetailFetch>,
+    /// The thread settings are written on, started with the first write. It outlives the runs:
+    /// leaving the queue takes no write back.
+    writer: Option<ConfigWriter<Written>>,
 }
 
 impl QueueRuns {
@@ -50,7 +54,27 @@ impl QueueRuns {
             local: None,
             search: None,
             detail: None,
+            writer: None,
         }
+    }
+
+    /// Asks for a write of settings; the answer comes back from [`Self::written`].
+    pub(crate) fn write(&mut self, job: WriteJob, paths: &ConfigPaths) {
+        let notify = Arc::clone(&self.notify);
+        let failed = job.failed();
+        self.writer
+            .get_or_insert_with(|| ConfigWriter::new(paths.clone(), move || notify()))
+            .run(move |paths| job.run(paths), failed);
+    }
+
+    /// The answer to a write, when one is there.
+    pub(crate) fn written(&mut self) -> Option<Written> {
+        self.writer.as_mut()?.poll()
+    }
+
+    /// Takes over the writes `other` still waits for.
+    pub(crate) fn keep_writes_of(&mut self, other: &mut Self) {
+        self.writer = other.writer.take();
     }
 
     /// Returns a wake callback that sets the event loop's ready flag when background work lands.
@@ -253,39 +277,6 @@ pub(crate) fn delete_queue_files(paths: &ConfigPaths) {
     }
 }
 
-/// Turns the queue on in the settings file: the file is read again and only
-/// `[review_queue] enabled` is changed, so nothing else held in memory (a `--theme` of this
-/// session, say) is written with it. A file that cannot be read or parsed is not overwritten:
-/// the answer is then the sentence that says so, and the queue stays off. `Ok` is the sentence
-/// the save reports.
-pub(crate) fn turn_queue_on(paths: &ConfigPaths) -> Result<String, String> {
-    let mut saved = paths.load().map_err(|e| {
-        let file = paths
-            .read_file()
-            .map(|file| paths.display(file))
-            .unwrap_or_else(|| "The settings file".to_string());
-        format!(
-            "The Review Queue stays off: {file} cannot be read, and turning the queue on would \
-             overwrite it. Correct the file, then turn the queue on again. ({e})"
-        )
-    })?;
-    saved.review_queue.enabled = true;
-    paths
-        .save(&saved)
-        .map(|saved| saved.message())
-        .map_err(|e| format!("The Review Queue stays off: the settings could not be saved. ({e})"))
-}
-
-/// Adds the draft of the queue's Save as view to the views of the settings file, read again
-/// first: only `[[review_queue.views]]` changes, and a file that cannot be read is refused with
-/// a sentence and never overwritten. The one way either host saves a view from the queue.
-pub(crate) fn save_view(
-    paths: &ConfigPaths,
-    form: &mut ViewForm,
-) -> Result<Option<SavedViews>, String> {
-    view_settings::save_views(paths, form, |form, views| form.submit(views))
-}
-
 /// Puts `repository` first among the recent repositories, when they are remembered, so the
 /// queue finds it as a clone. A relative path (`--repo .`) is made absolute first: the list
 /// keeps absolute paths only.
@@ -348,40 +339,5 @@ mod tests {
         config.ui.remember_recent_repositories = false;
         record_recent(Path::new("."), &config, &paths);
         assert!(!paths.recent_file().unwrap().exists());
-    }
-
-    #[test]
-    fn a_settings_file_that_cannot_be_parsed_is_not_overwritten_by_turning_the_queue_on() {
-        let home = tempfile::tempdir().unwrap();
-        let paths = paths_in(home.path());
-        let file = paths.file().unwrap().to_path_buf();
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        let broken = "[ui]\ntheme = \"nord\"\n[diff\ncontext_lines = 9\n";
-        std::fs::write(&file, broken).unwrap();
-
-        let sentence = turn_queue_on(&paths).unwrap_err();
-        assert!(
-            sentence.starts_with("The Review Queue stays off: "),
-            "{sentence}"
-        );
-        assert!(sentence.contains("config.toml"), "{sentence}");
-        assert!(sentence.contains("cannot be read"), "{sentence}");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
-    }
-
-    #[test]
-    fn turning_the_queue_on_changes_only_its_switch_in_the_file() {
-        let home = tempfile::tempdir().unwrap();
-        let paths = paths_in(home.path());
-        let mut saved = AppConfig::default();
-        saved.ui.theme = "nord".to_string();
-        saved.diff.context_lines = 9;
-        paths.save(&saved).unwrap();
-
-        turn_queue_on(&paths).unwrap();
-        let after = paths.load().unwrap();
-        assert!(after.review_queue.enabled);
-        saved.review_queue.enabled = true;
-        assert_eq!(after, saved);
     }
 }

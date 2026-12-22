@@ -5,9 +5,7 @@
 //! and are never persisted inside `.git/glintdiff.db`.
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -124,9 +122,6 @@ pub const MIN_REVIEW_QUEUE_REFRESH_MINUTES: u32 = 1;
 
 /// Maximum allowed minutes between Review Queue refreshes.
 pub const MAX_REVIEW_QUEUE_REFRESH_MINUTES: u32 = 1440;
-
-/// Counter for unique sibling temp files during atomic `config.toml` writes.
-static ATOMIC_SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Root configuration loaded from `config.toml` ([`crate::config_paths::ConfigPaths::load`]).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1566,7 +1561,8 @@ impl AppConfig {
             return Ok(Self::default());
         }
         let raw = std::fs::read_to_string(path)?;
-        toml::from_str(&raw).map_err(|e| CoreError::Config(format!("{}: {e}", path.display())))
+        crate::config_write::parse(&raw)
+            .map_err(|problem| CoreError::Config(format!("{}: {problem}", path.display())))
     }
 
     /// Loads the user's configuration from where [`ConfigPaths`] finds it for this process, and
@@ -1874,57 +1870,10 @@ impl AppConfig {
         issues
     }
 
-    /// Validates and atomically persists this configuration to `path` using write-and-rename,
-    /// creating parent directories if needed so partial writes never corrupt `config.toml`.
-    /// Problems in `[review_queue]` do not block the save: they are reported at start and
-    /// edited in `config.toml`.
+    /// Makes the settings file at `path` say what this configuration says, in place
+    /// ([`crate::config_write`]).
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        let issues = self.validate(None);
-        if let Some(first) = issues.iter().find(|issue| blocks_settings_save(issue)) {
-            return Err(CoreError::Config(format!(
-                "invalid configuration ({}): {}",
-                first.field, first.message
-            )));
-        }
-
-        let serialized = toml::to_string_pretty(self)
-            .map_err(|e| CoreError::Config(format!("failed to serialize config: {e}")))?;
-
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)?;
-
-        let file_name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("config.toml");
-        let pid = std::process::id();
-        let seq = ATOMIC_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
-
-        let write_result = (|| -> std::io::Result<()> {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            file.write_all(serialized.as_bytes())?;
-            file.sync_all()?;
-            Ok(())
-        })();
-
-        if let Err(err) = write_result {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(CoreError::Io(err));
-        }
-
-        if let Err(err) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(CoreError::Io(err));
-        }
-
-        Ok(())
+        ConfigPaths::for_file(path).save(self).map(|_| ())
     }
 
     /// Resolves the command + arguments to open `file` at 1-based `line` in the user's editor.
@@ -2946,12 +2895,11 @@ line_height = 1.5
         assert!(raw.contains("letter_spacing = -0.2\n"), "{raw}");
         assert!(raw.contains("size = 14.5\n"), "{raw}");
 
-        // A default config round-trips too, including the off-grid default multipliers.
+        // What is at its default again is not written.
         let defaults = AppConfig::default();
         defaults.save_to(&path).expect("default save succeeds");
         let raw = std::fs::read_to_string(&path).unwrap();
-        assert!(raw.contains("line_height = 1.36\n"), "{raw}");
-        assert!(raw.contains("line_height = 1.42\n"), "{raw}");
+        assert!(!raw.contains('='), "{raw}");
         assert_eq!(AppConfig::load_from(&path).unwrap(), defaults);
     }
 

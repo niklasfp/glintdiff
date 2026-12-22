@@ -4540,10 +4540,8 @@ fn a_save_that_fails_says_which_file_and_leaves_the_old_settings_in_effect() {
     model.save_config(&config);
     let status = model.status_message.clone().unwrap();
     assert!(
-        status.starts_with(
-            "Failed to save settings: config error: cannot write \
-             ~/.config/glintdiff/config.toml: "
-        ),
+        status
+            .starts_with("Failed to save settings: cannot write ~/.config/glintdiff/config.toml: "),
         "{status}"
     );
     assert_eq!(paths.load().unwrap(), config, "the old file is still read");
@@ -5707,6 +5705,144 @@ fn settings_label_session_overrides_and_keep_them_unsaved() {
     let screen = render_to_string(&mut model, 150, 36);
     assert!(screen.contains("┌ Settings [1 unsaved]"), "{screen}");
     assert!(!screen.contains(" Appearance ✱"), "{screen}");
+}
+
+/// Starts on the settings of a home directory of the test's own, whose `config.toml` holds
+/// `text`.
+fn model_on_settings(
+    ws: &ReviewWorkspace,
+    home: &std::path::Path,
+    text: &str,
+    theme: Option<&str>,
+) -> (AppModel, std::path::PathBuf) {
+    let paths = scratch_state(home);
+    let file = paths.file().unwrap().to_path_buf();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, text).unwrap();
+    let mut model = AppModel::from_workspace_with_theme(
+        ws,
+        paths.load().unwrap(),
+        None,
+        theme.map(str::to_string),
+        true,
+        glintdiff_tui::ColorSupport::TrueColor,
+        &paths,
+    )
+    .unwrap();
+    model.command_line_theme = theme.map(str::to_string);
+    (model, file)
+}
+
+/// Turns the mouse in the terminal app off or on in the open Settings and presses Save.
+fn save_with_the_mouse_changed(model: &mut AppModel) -> AppConfig {
+    let Overlay::Settings(st) = &mut model.overlay else {
+        panic!("settings closed");
+    };
+    st.draft.ui.terminal_mouse = !st.draft.ui.terminal_mouse;
+    let effects = update(model, Msg::SettingsSave);
+    let [Effect::SaveConfig(draft)] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    (**draft).clone()
+}
+
+#[test]
+fn a_save_writes_only_what_the_draft_changed_into_the_file_as_it_is() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (mut model, file) = model_on_settings(
+        &ws,
+        home.path(),
+        "# mine\n[diff]\ncontext_lines = 7 # enough\n",
+        None,
+    );
+    let _ = update(&mut model, Msg::OpenSettings);
+    // Another GlintDiff, or an editor, writes while Settings is open.
+    let meanwhile =
+        "# mine\n[diff]\ncontext_lines = 9 # more\nfuture = true\n\n[ui]\ntheme = \"nord\"\n";
+    std::fs::write(&file, meanwhile).unwrap();
+
+    let draft = save_with_the_mouse_changed(&mut model);
+    model.save_config(&draft);
+    assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        format!("{meanwhile}terminal_mouse = false\n")
+    );
+    // What runs here stays as it was: the other app's change shows after the next start.
+    assert_eq!(model.config.diff.context_lines, 7);
+    assert!(!model.config.ui.terminal_mouse);
+}
+
+#[test]
+fn a_theme_given_on_the_command_line_is_named_in_its_row_and_never_saved() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (mut model, file) =
+        model_on_settings(&ws, home.path(), "[ui]\ntheme = \"nord\"\n", Some("light"));
+    let _ = update(&mut model, Msg::OpenSettings);
+    let _ = update(&mut model, Msg::OverlayTab); // Appearance
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(
+        screen.contains("From the command line for this run · saved is nord"),
+        "{screen}"
+    );
+    assert!(!screen.contains("unsaved]"), "{screen}");
+
+    let draft = save_with_the_mouse_changed(&mut model);
+    model.save_config(&draft);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "[ui]\ntheme = \"nord\"\nterminal_mouse = false\n"
+    );
+    assert_eq!(model.theme_spec, "light", "this run keeps what it was told");
+    assert_eq!(model.config.ui.theme, "nord");
+
+    // Chosen in Settings, the theme is a change like any other.
+    let _ = update(&mut model, Msg::OpenSettings);
+    let _ = update(&mut model, Msg::OverlayTab);
+    let _ = update(&mut model, Msg::MoveRight);
+    let chosen = model.theme_spec.clone();
+    assert_ne!(chosen, "light");
+    let draft = save_with_the_mouse_changed(&mut model);
+    model.save_config(&draft);
+    assert_eq!(
+        AppConfig::load_from(&file).unwrap().ui.theme,
+        chosen,
+        "{}",
+        std::fs::read_to_string(&file).unwrap()
+    );
+}
+
+#[test]
+fn a_damaged_settings_file_stays_as_it_is_and_the_draft_stays_open() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (mut model, file) = model_on_settings(&ws, home.path(), "", None);
+    let _ = update(&mut model, Msg::OpenSettings);
+    let damaged = "[ui\ntheme = \"nord\"\n";
+    std::fs::write(&file, damaged).unwrap();
+
+    let draft = save_with_the_mouse_changed(&mut model);
+    // Until the answer is there the draft that is written is the one that shows.
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    let _ = update(&mut model, Msg::OverlayCancel);
+    assert!(settings_state(&model).saving);
+    assert_eq!(settings_state(&model).draft, draft);
+
+    model.save_config(&draft);
+    let status = model.status_message.clone().unwrap();
+    assert!(
+        status.starts_with("Failed to save settings: ~/.config/glintdiff/config.toml"),
+        "{status}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), damaged);
+    assert!(!settings_state(&model).saving);
+    assert_eq!(settings_state(&model).draft, draft);
+    assert!(model.config.ui.terminal_mouse);
 }
 
 #[test]
