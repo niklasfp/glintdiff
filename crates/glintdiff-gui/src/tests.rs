@@ -19058,6 +19058,11 @@ fn a_copy_keeps_blank_lines_and_the_side_a_drag_started_on_at_its_edge() {
         drag_select(&mut rt, from, to);
         assert_eq!(rt.state.code_selection_side, Some(side));
         assert_eq!(copy_text(&mut rt), None, "{side:?}");
+        assert_eq!(
+            rt.state.status_message.as_deref(),
+            Some("No code is selected"),
+            "{side:?}"
+        );
     }
 }
 
@@ -19140,11 +19145,8 @@ fn a_selection_made_longer_stays_on_the_side_it_started_on() {
     drag_select(&mut rt, from, to);
     for _ in 0..4 {
         window_key(&mut rt, Key::Up, shift);
-        assert!(
-            matches!(rt.state.code_selection_side, None | Some(DiffSide::Old)),
-            "{:?}",
-            rt.selected_text()
-        );
+        assert!(rt.selected_text().is_some());
+        assert_eq!(rt.state.code_selection_side, Some(DiffSide::Old));
     }
 }
 

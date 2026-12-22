@@ -234,7 +234,11 @@ fn copy_selection(s: &mut AppState, tx: &mut Tx) -> bool {
     }) else {
         // Only lines of the other side, of which nothing is drawn as selected: Rune would copy
         // them all the same.
-        return !code_texts(selection).is_empty();
+        let undrawn = !code_texts(selection).is_empty();
+        if undrawn {
+            s.status_message = Some("No code is selected".into());
+        }
+        return undrawn;
     };
     s.status_message = Some(copy.message());
     tx.copy(copy.text);
