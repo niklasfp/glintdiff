@@ -204,8 +204,8 @@ impl AppState {
         }
     }
 
-    /// `Q`, the title bar's button and the palette's "Review Queue": the page over whatever
-    /// shows, with the selected row's details. Nothing underneath is closed.
+    /// `Q` on Home, the **Review Queue** action there and the palette's "Review Queue": the page
+    /// over whatever shows, with the selected row's details. Nothing underneath is closed.
     pub fn open_review_queue_page(&mut self) {
         if self.queue.page.open {
             self.pending_focus = Some(QUEUE_PAGE_KEY);
@@ -250,7 +250,7 @@ impl AppState {
         });
     }
 
-    /// Home over the page (the title bar's Home button, the palette's "Show Start Page"):
+    /// Home over the page (the Home button of the strip, the palette's "Show Start Page"):
     /// Home comes first, so the queue stays on screen and its run on its way, forced or not,
     /// goes on.
     pub fn show_home_from_queue_page(&mut self) {
@@ -258,15 +258,6 @@ impl AppState {
             self.toggle_start_page();
         }
         self.close_review_queue_page();
-    }
-
-    /// The title bar's button: the page, or back from it.
-    pub fn toggle_review_queue_page(&mut self) {
-        if self.queue.page.open {
-            self.close_review_queue_page();
-        } else {
-            self.open_review_queue_page();
-        }
     }
 
     /// `⌘\` / `Ctrl+\` (or `⌘B` / `Ctrl+B`) and the button: the views fold or unfold, and

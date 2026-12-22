@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use super::frame::{commit_reading, commit_with_long_message, overview_offset, read_long_commit};
 use super::*;
 use crate::frame_ui::WindowTab;
 use crate::open_items::OpenItem;
@@ -465,4 +466,367 @@ fn an_agent_that_waits_shows_on_its_item() {
 fn an_item_is_a_name_and_a_few_numbers() {
     // What an item keeps does not grow with its review: no file, diff or list of changes.
     assert!(std::mem::size_of::<OpenItem>() < 2_048);
+}
+
+/// A fetched pull request whose description is far longer than the window, with an open
+/// review thread.
+fn long_pull_request(fx: &Fixture) -> glintdiff_core::pull_request::PullRequestKey {
+    use glintdiff_core::providers::{PrReviewThread, PrThreadComment};
+
+    let key = fetch_pull_request_locally(fx);
+    let mut pull_request = rt_pull_request(fx, &key);
+    pull_request.body = (1..=200)
+        .map(|i| format!("Paragraph {i} of the description.\n\n"))
+        .collect();
+    pull_request.threads = vec![PrReviewThread {
+        id: "PRRT_1".into(),
+        path: PRICING.into(),
+        line: Some(2),
+        comments: vec![PrThreadComment {
+            id: "PRRC_1".into(),
+            author: "reviewer".into(),
+            body: "Why clamp it here?".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }];
+    let ws = glintdiff_core::ReviewWorkspace::open(&fx.config.repo_path, None, key.target())
+        .expect("the pull request opens");
+    ws.store
+        .upsert_pr_cache(ws.session.id, &pull_request)
+        .unwrap();
+    key
+}
+
+/// A window with Changes far down the long file and Code on another one, on `tab`.
+fn reading_two_files(fx: &Fixture, tab: WindowTab) -> (Runtime<AppState>, [Reading; 2]) {
+    use crate::preview::DIFF_SCROLL_KEY;
+
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    read_at(&mut rt, DIFF_SCROLL_KEY, 220);
+    let changes = reading(&rt);
+    text_key(&mut rt, "3");
+    settle(&mut rt);
+    rt.update(|s, _| s.open_repo_file(PRICING_TEST, true));
+    settle(&mut rt);
+    let code = reading(&rt);
+    assert_ne!(changes.0, code.0);
+    text_key(&mut rt, tab.digit());
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), tab);
+    (rt, [changes, code])
+}
+
+/// Checks that the item on screen is on `tab`, with Changes and Code where `places` says.
+fn is_back(rt: &mut Runtime<AppState>, tab: WindowTab, places: &[Reading; 2]) {
+    assert_eq!(rt.state.tab(), tab);
+    let order = match tab {
+        WindowTab::Code => [("3", 1), ("2", 0)],
+        _ => [("2", 0), ("3", 1)],
+    };
+    for (digit, at) in order {
+        text_key(rt, digit);
+        settle(rt);
+        assert_eq!(reading(rt), places[at], "{digit} from {tab:?}");
+    }
+}
+
+#[test]
+fn a_comparison_leaves_the_item_at_the_tab_and_the_files_it_was_on() {
+    let (fx, _linked) = open_work_fixture();
+    for tab in WindowTab::ALL {
+        let (mut rt, places) = reading_two_files(&fx, tab);
+        // The worktree's row of the switcher, compared.
+        press(&mut rt, Key::Text("l".into()), command());
+        rt.update(|s, _| s.open_pr.input = rune::TextEdit::new("linked"));
+        settle(&mut rt);
+        press(&mut rt, Key::Enter, command());
+        settle(&mut rt);
+        assert_eq!(active(&rt.state).title.kind, OpenKind::Comparison);
+        assert_eq!(rt.state.tab(), WindowTab::Changes, "from {tab:?}");
+        press(&mut rt, Key::Text("1".into()), command());
+        settle(&mut rt);
+        assert_eq!(active(&rt.state).title.name, "feat/safe-discount");
+        is_back(&mut rt, tab, &places);
+    }
+}
+
+#[test]
+fn a_comparison_that_is_not_found_moves_nothing() {
+    let (fx, _linked) = open_work_fixture();
+    for tab in WindowTab::ALL {
+        let (mut rt, places) = reading_two_files(&fx, tab);
+        rt.update(|s, _| {
+            s.compare_in_review(
+                DiffTarget::Range {
+                    base: "main".into(),
+                    head: "refs/heads/not-there".into(),
+                    name: Some("not-there".into()),
+                },
+                "Comparing not-there with main.".into(),
+            );
+        });
+        settle(&mut rt);
+        let status = rt.state.status_message.clone().unwrap_or_default();
+        assert!(status.starts_with("Reload failed"), "{status}");
+        assert_eq!(rt.state.open_items.items().len(), 1);
+        assert_eq!(rt.state.config.target, DiffTarget::BranchAndWorkingTree);
+        is_back(&mut rt, tab, &places);
+    }
+}
+
+#[test]
+fn a_commit_opened_from_a_comparison_asks_and_leaves_it_where_it_was() {
+    let (fx, _linked) = open_work_fixture();
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    let key = rt
+        .state
+        .worktrees
+        .iter()
+        .find(|worktree| !worktree.is_current)
+        .map(|worktree| worktree.key())
+        .expect("the linked worktree");
+    rt.update(move |s, _| s.compare_worktree(&key));
+    settle(&mut rt);
+    text_key(&mut rt, "4");
+    settle(&mut rt);
+    press(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    let oid = rt
+        .state
+        .history
+        .inspector
+        .as_ref()
+        .expect("a commit")
+        .detail
+        .oid
+        .clone();
+    rt.update(|s, _| s.assistant_input = rune::TextEdit::new("not yet sent"));
+
+    // The commit is a part of the checked-out work, which is another review.
+    rt.update(|s, _| s.commit_open_in_review());
+    settle(&mut rt);
+    assert!(rt.state.switch_awaits_answer());
+    assert_eq!(rt.state.tab(), WindowTab::History);
+    press(&mut rt, Key::Escape, plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.assistant_input.text, "not yet sent");
+    assert_eq!(rt.state.tab(), WindowTab::History);
+
+    rt.update(|s, _| s.open_commit_in_review_at(oid.clone(), Some(PRICING.into())));
+    settle(&mut rt);
+    rt.update(|s, _| s.confirm_switch());
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.config.target,
+        DiffTarget::SingleCommit { rev: oid.clone() }
+    );
+    assert_eq!(rt.state.tab(), WindowTab::Changes);
+    assert_eq!(rt.state.shown_path(), Some(PRICING));
+
+    // The comparison still has its commit open.
+    press(&mut rt, Key::Text("2".into()), command());
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::History);
+    let opened = rt
+        .state
+        .history
+        .inspector
+        .as_ref()
+        .map(|c| c.detail.oid.clone());
+    assert_eq!(opened, Some(oid));
+}
+
+#[test]
+fn a_reply_that_was_put_aside_is_asked_about_before_its_review_is_left() {
+    use crate::thread_actions_ui::THREAD_REPLY_INPUT_KEY;
+    const REPLY: &str = "The reply to a GitHub thread you are writing";
+
+    let fx = create_fixture();
+    let key = long_pull_request(&fx);
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    let target = key.target();
+    rt.update(move |s, _| s.request_target_switch(target));
+    settle(&mut rt);
+    rt.update(|s, _| s.open_thread_reply("PRRT_1"));
+    settle(&mut rt);
+    assert!(rt.find(THREAD_REPLY_INPUT_KEY).is_some());
+    rt.update(|s, _| s.thread_reply = rune::TextEdit::new("Because callers pass 120."));
+    press(&mut rt, Key::Escape, plain());
+    rt.update(|s, _| s.cancel_thread_dialog());
+    settle(&mut rt);
+    assert!(rt.state.thread_dialog.is_none());
+    assert_eq!(rt.state.unsaved_drafts(), [REPLY]);
+
+    // Keeping it keeps the review and the reply.
+    press(&mut rt, Key::Text("1".into()), command());
+    settle(&mut rt);
+    assert!(rt.state.switch_awaits_answer());
+    press(&mut rt, Key::Escape, plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.config.target, key.target());
+    assert_eq!(
+        rt.state.thread_actions.kept_reply("PRRT_1"),
+        Some("Because callers pass 120.")
+    );
+
+    // Closing its item asks as well, and so does quitting.
+    let id = active(&rt.state).id;
+    rt.update(move |s, _| s.close_item(id));
+    settle(&mut rt);
+    assert!(rt.state.switch_awaits_answer());
+    press(&mut rt, Key::Escape, plain());
+    settle(&mut rt);
+    rt.update(|s, tx| {
+        let answer = s.handle_quit_request(rune::QuitReason::User, tx);
+        assert_eq!(answer, rune::QuitResponse::Defer);
+        s.confirm_quit(tx);
+    });
+    assert!(rt.state.unsaved_drafts().is_empty());
+}
+
+#[test]
+fn a_reply_on_its_way_to_github_is_asked_about() {
+    use glintdiff_core::thread_actions::{PendingThreadAction, ThreadAction};
+
+    let (fx, _linked) = open_work_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    let pending = |action| PendingThreadAction {
+        thread_id: "PRRT_1".into(),
+        action,
+    };
+    state.thread_actions.start(pending(ThreadAction::Resolve));
+    assert!(state.unsaved_drafts().is_empty(), "no text is in it");
+    state
+        .thread_actions
+        .start(pending(ThreadAction::Reply("Done.".into())));
+    assert_eq!(
+        state.unsaved_drafts(),
+        ["The reply GitHub has not taken yet"]
+    );
+}
+
+#[test]
+fn text_typed_into_a_form_of_settings_is_asked_about() {
+    let (fx, _linked) = open_work_fixture();
+    for form in ["view", "label"] {
+        let mut state = AppState::from_config(fx.config.clone(), false);
+        state.theme_spec = state.app_config.ui.theme.clone();
+        state.open_settings();
+        assert!(state.unsaved_drafts().is_empty());
+        match form {
+            "view" => state.settings.views.draft.query = "is:open review-requested:@me".into(),
+            _ => state.settings.labels.draft.name = "typo".into(),
+        }
+        assert_eq!(
+            state.unsaved_drafts(),
+            ["The settings you changed and have not saved"],
+            "{form}"
+        );
+    }
+}
+
+#[test]
+fn the_overview_and_an_open_commit_come_back_where_they_were_scrolled() {
+    use crate::focus_ui::OVERVIEW_SCROLL_KEY;
+
+    let fx = create_fixture();
+    let key = long_pull_request(&fx);
+    commit_with_long_message(&fx.config.repo_path);
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    let target = key.target();
+    rt.update(move |s, _| s.request_target_switch(target));
+    settle(&mut rt);
+
+    // The description of the pull request, and a commit of the branch.
+    text_key(&mut rt, "1");
+    settle(&mut rt);
+    let [x, y] = rect_center(element_rect(&rt, OVERVIEW_SCROLL_KEY));
+    rt.wheel(x, y, -900.0);
+    settle(&mut rt);
+    let overview = overview_offset(&rt);
+    assert!(overview > 800.0, "{overview}");
+    press(&mut rt, Key::Text("1".into()), command());
+    settle(&mut rt);
+    let commit = read_long_commit(&mut rt);
+
+    for _ in 0..2 {
+        press(&mut rt, Key::Text("2".into()), command());
+        settle(&mut rt);
+        assert_eq!(rt.state.tab(), WindowTab::Overview);
+        assert_eq!(overview_offset(&rt), overview);
+        press(&mut rt, Key::Text("1".into()), command());
+        settle(&mut rt);
+        assert_eq!(rt.state.tab(), WindowTab::History);
+        assert_eq!(commit_reading(&rt), commit);
+    }
+
+    // Left on another tab, both are there when their tab is shown, also after the item was
+    // left again without showing them.
+    text_key(&mut rt, "2");
+    settle(&mut rt);
+    press(&mut rt, Key::Text("2".into()), command());
+    settle(&mut rt);
+    text_key(&mut rt, "3");
+    settle(&mut rt);
+    for digit in ["1", "2"] {
+        press(&mut rt, Key::Text(digit.into()), command());
+        settle(&mut rt);
+    }
+    press(&mut rt, Key::Text("1".into()), command());
+    settle(&mut rt);
+    text_key(&mut rt, "4");
+    settle(&mut rt);
+    assert_eq!(commit_reading(&rt), commit);
+    press(&mut rt, Key::Text("2".into()), command());
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::Code);
+    text_key(&mut rt, "1");
+    settle(&mut rt);
+    assert_eq!(overview_offset(&rt), overview);
+}
+
+#[test]
+fn a_pull_request_that_is_not_shown_is_not_what_next_goes_on_from() {
+    let fx = create_fixture();
+    let key = fetch_pull_request_locally(&fx);
+    let row = glintdiff_core::review_queue::QueueItemKey {
+        host: "github.com".into(),
+        repo_path: "acme/app".into(),
+        number: 7,
+    };
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    let answer = opened(&fx, &key);
+    let again = answer.clone();
+    let opening = row.clone();
+    rt.update(move |s, _| {
+        s.assistant_input = rune::TextEdit::new("not yet sent");
+        s.queue.opening = Some(("Needs review".into(), opening));
+        s.open_pr.fetching = Some("#7".into());
+        s.finish_open_pull_request(Ok(answer));
+    });
+    settle(&mut rt);
+    assert!(rt.state.switch_awaits_answer());
+    assert!(rt.state.queue.opened.is_none());
+    press(&mut rt, Key::Escape, plain());
+    settle(&mut rt);
+    assert!(rt.state.queue.opened.is_none());
+    assert!(rt.state.queue.opening.is_none());
+
+    // Shown, it is.
+    let opening = row.clone();
+    rt.update(move |s, _| {
+        s.queue.opening = Some(("Needs review".into(), opening));
+        s.open_pr.fetching = Some("#7".into());
+        s.finish_open_pull_request(Ok(again));
+        s.confirm_switch();
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.config.target, key.target());
+    assert_eq!(rt.state.queue.opened.as_ref().map(|o| &o.key), Some(&row));
 }

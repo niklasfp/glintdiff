@@ -4,6 +4,7 @@
 use super::*;
 use crate::frame_ui::WindowTab;
 use crate::preview::{DIFF_SCROLL_KEY, SOURCE_SCROLL_KEY};
+use crate::{NavFilter, NavViewMode};
 
 const QUIET: &str = "src/quiet.rs";
 const GONE: &str = "src/gone.rs";
@@ -326,4 +327,281 @@ fn the_tabs_and_the_strip_have_names_roles_and_a_press_from_the_keyboard() {
     frames(&mut rt);
     window_key(&mut rt, Key::Enter, plain());
     assert!(rt.state.start_page_open);
+}
+
+/// Adds a commit whose message has 120 lines to the branch that is checked out.
+pub(super) fn commit_with_long_message(repo: &Path) {
+    let message: String = (1..=120).map(|i| format!("Line {i} of it.\n")).collect();
+    let out = Command::new("git")
+        .args(["-c", "user.name=Reviewer"])
+        .args(["-c", "user.email=reviewer@example.com"])
+        .args([
+            "commit",
+            "--allow-empty",
+            "-m",
+            "docs: explain",
+            "-m",
+            &message,
+        ])
+        .current_dir(repo)
+        .output()
+        .expect("git");
+    assert!(out.status.success());
+}
+
+/// How far down the Overview is.
+pub(super) fn overview_offset(rt: &Runtime<AppState>) -> f32 {
+    rt.state.frame.overview_scroll.get().offset[1]
+}
+
+/// The open commit: the row of its cursor, and where that row is drawn.
+pub(super) fn commit_reading(rt: &Runtime<AppState>) -> (usize, f32) {
+    let cursor = rt
+        .state
+        .history
+        .inspector
+        .as_ref()
+        .expect("a commit")
+        .cursor;
+    let key = format!("commit-line-{cursor}");
+    assert!(rt.find(&key).is_some(), "row {cursor} is not in the pane");
+    (cursor, element_rect(rt, &key)[1])
+}
+
+/// Opens the newest commit in History and reads down to its row 80, scrolled a little past.
+pub(super) fn read_long_commit(rt: &mut Runtime<AppState>) -> (usize, f32) {
+    text_key(rt, "4");
+    settle(rt);
+    rt.update(|s, _| {
+        s.history.cursor = 0;
+        s.history_activate();
+    });
+    settle(rt);
+    for _ in 0..8 {
+        rt.update(|s, tx| {
+            s.focus = FocusPane::Diff;
+            s.history_move(crate::focus_ui::Move::PageDown, tx);
+        });
+        settle(rt);
+    }
+    let [x, y] = rect_center(element_rect(rt, crate::focus_ui::MAIN_PANE_KEY));
+    rt.wheel(x, y, -37.0);
+    settle(rt);
+    let reading = commit_reading(rt);
+    assert_eq!(reading.0, 80);
+    reading
+}
+
+#[test]
+fn the_overview_and_an_open_commit_keep_their_scroll_position() {
+    let fx = crossing_fixture();
+    commit_with_long_message(&fx.config.repo_path);
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    let commit = read_long_commit(&mut rt);
+    let mut context = rt.state.external.clone();
+    context.pull_request = Some(glintdiff_core::providers::PullRequestInfo {
+        number: 7,
+        body: (1..=200).map(|i| format!("Paragraph {i}.\n\n")).collect(),
+        ..Default::default()
+    });
+    rt.update(|s, _| s.set_external(context));
+    text_key(&mut rt, "1");
+    settle(&mut rt);
+    let [x, y] = rect_center(element_rect(&rt, crate::focus_ui::OVERVIEW_SCROLL_KEY));
+    rt.wheel(x, y, -900.0);
+    settle(&mut rt);
+    let overview = overview_offset(&rt);
+    assert!(overview > 800.0, "{overview}");
+    for others in ["2", "3", "Q"] {
+        for (digit, tab) in [("1", WindowTab::Overview), ("4", WindowTab::History)] {
+            text_key(&mut rt, digit);
+            settle(&mut rt);
+            // Home covers the tab, and `Esc` goes back to it.
+            text_key(&mut rt, others);
+            settle(&mut rt);
+            if others == "Q" {
+                press(&mut rt, Key::Escape, plain());
+            } else {
+                text_key(&mut rt, digit);
+            }
+            settle(&mut rt);
+            assert_eq!(rt.state.tab(), tab);
+            match tab {
+                WindowTab::Overview => assert_eq!(overview_offset(&rt), overview, "{others}"),
+                _ => assert_eq!(commit_reading(&rt), commit, "{others}"),
+            }
+        }
+    }
+    // Another commit starts at its top.
+    rt.update(|s, _| {
+        s.history.cursor = 1;
+        s.history_activate();
+    });
+    settle(&mut rt);
+    assert!(rt.find("commit-line-0").is_some());
+    assert_eq!(rt.state.history.inspector.as_ref().unwrap().cursor, 0);
+}
+
+#[test]
+fn each_tab_keeps_the_pane_that_had_the_keyboard() {
+    let fx = crossing_fixture();
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    let show = |rt: &mut Runtime<AppState>, digit: &str| {
+        text_key(rt, digit);
+        settle(rt);
+        rt.state.focused_pane()
+    };
+    rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+    settle(&mut rt);
+    for digit in ["1", "4", "3"] {
+        show(&mut rt, digit);
+        assert_eq!(show(&mut rt, "2"), FocusPane::Files, "after {digit}");
+    }
+    show(&mut rt, "3");
+    rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
+    settle(&mut rt);
+    assert_eq!(show(&mut rt, "2"), FocusPane::Files);
+    assert_eq!(show(&mut rt, "3"), FocusPane::Diff);
+    assert_eq!(
+        show(&mut rt, "4"),
+        FocusPane::Files,
+        "History starts at its list"
+    );
+}
+
+/// A window on the changed file `path` of a branch that changes `src/a.rs` to `src/e.rs`.
+fn five_files() -> (Fixture, Runtime<AppState>) {
+    let fx = crossing_fixture();
+    let repo = &fx.config.repo_path;
+    for name in ["a", "b", "c", "d", "e"] {
+        std::fs::write(repo.join(format!("src/{name}.rs")), "pub fn new() {}\n").unwrap();
+    }
+    for changed in [PRICING, GONE] {
+        let out = Command::new("git")
+            .args(["checkout", "main", "--", changed])
+            .current_dir(repo)
+            .output()
+            .expect("git");
+        assert!(out.status.success());
+    }
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    (fx, rt)
+}
+
+#[test]
+fn the_next_file_is_the_one_after_the_one_on_screen() {
+    let (_fx, mut rt) = five_files();
+    let open = |rt: &mut Runtime<AppState>, path: &'static str| {
+        rt.update(move |s, _| s.select_file(path));
+        settle(rt);
+    };
+    let next = |rt: &mut Runtime<AppState>| {
+        text_key(rt, "]");
+        settle(rt);
+        rt.state.shown_path().unwrap_or_default().to_string()
+    };
+    open(&mut rt, "src/a.rs");
+    assert_eq!(next(&mut rt), "src/b.rs");
+    assert_eq!(next(&mut rt), "src/c.rs");
+
+    // A file that is reviewed leaves the list: it goes on from the place it had there, in
+    // every order of the list.
+    for mode in [
+        NavViewMode::TriageGroups,
+        NavViewMode::DirectoryTree,
+        NavViewMode::FlatChurn,
+        NavViewMode::FlatPath,
+        NavViewMode::FlatUnreviewed,
+    ] {
+        rt.update(move |s, _| {
+            s.nav_mode = mode;
+            s.nav_filter = NavFilter::UnreviewedOnly;
+            s.nav_rows_changed();
+        });
+        open(&mut rt, "src/c.rs");
+        text_key(&mut rt, "v");
+        settle(&mut rt);
+        assert_eq!(rt.state.shown_path(), Some("src/c.rs"));
+        let rows = rt.state.nav_rows();
+        assert!(
+            (0..rows.len()).all(|i| rows.file_path(i, &rt.state.entries) != Some("src/c.rs")),
+            "{mode:?}"
+        );
+        assert_eq!(next(&mut rt), "src/d.rs", "{mode:?}");
+        open(&mut rt, "src/c.rs");
+        text_key(&mut rt, "v");
+        settle(&mut rt);
+    }
+    open(&mut rt, "src/e.rs");
+    text_key(&mut rt, "v");
+    settle(&mut rt);
+    assert_eq!(next(&mut rt), "src/e.rs");
+    let said = |rt: &Runtime<AppState>| rt.state.status_message.clone().unwrap_or_default();
+    assert_eq!(said(&rt), "That was the last file of the list.");
+
+    // Overview goes on with the changes, and History has no file to go on from.
+    text_key(&mut rt, "1");
+    settle(&mut rt);
+    text_key(&mut rt, "]");
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::Changes);
+    text_key(&mut rt, "4");
+    settle(&mut rt);
+    text_key(&mut rt, "]");
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::History);
+    assert!(
+        said(&rt).starts_with("History shows no file"),
+        "{}",
+        said(&rt)
+    );
+}
+
+#[test]
+fn a_file_of_code_that_is_gone_says_so() {
+    let fx = crossing_fixture();
+    let note = "src/note.txt";
+    let on_disk = fx.config.repo_path.join(note);
+    std::fs::write(&on_disk, "one\ntwo\n").unwrap();
+    std::fs::write(fx.config.repo_path.join("src/empty.txt"), "").unwrap();
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    text_key(&mut rt, "3");
+    settle(&mut rt);
+    rt.update(move |s, _| s.open_repo_file(note, true));
+    settle(&mut rt);
+    assert!(rt.find(crate::views::GONE_FILE_KEY).is_none());
+    text_key(&mut rt, "2");
+    settle(&mut rt);
+    std::fs::remove_file(&on_disk).unwrap();
+    rt.update(|s, _| s.reload_repo());
+    settle(&mut rt);
+    text_key(&mut rt, "3");
+    settle(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some(note));
+    let said = accessible(&rt, crate::views::GONE_FILE_KEY).1;
+    assert!(said.contains(note) && said.contains("no longer"), "{said}");
+    let shown: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(
+        !shown.iter().any(|text| text.contains("0 lines")),
+        "{shown:?}"
+    );
+
+    // A file with nothing in it is still a file, and one the review deletes is not.
+    rt.update(|s, _| s.open_repo_file("src/empty.txt", true));
+    settle(&mut rt);
+    assert!(rt.find(crate::views::GONE_FILE_KEY).is_none());
+    rt.update(|s, _| s.open_repo_file(QUIET, true));
+    settle(&mut rt);
+    text_key(&mut rt, "2");
+    settle(&mut rt);
+    std::fs::remove_file(fx.config.repo_path.join(QUIET)).unwrap();
+    rt.update(|s, _| s.reload_repo());
+    settle(&mut rt);
+    text_key(&mut rt, "3");
+    settle(&mut rt);
+    let said = accessible(&rt, crate::views::GONE_FILE_KEY).1;
+    assert!(said.contains(QUIET) && said.contains("no longer"), "{said}");
 }

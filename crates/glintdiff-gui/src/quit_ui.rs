@@ -154,6 +154,8 @@ impl AppState {
         self.publish_summary = TextEdit::default();
         self.thread_dialog = None;
         self.thread_reply = TextEdit::default();
+        // The replies kept for their threads, and one GitHub has not taken yet.
+        self.thread_actions.review_changed();
         self.assistant_input = TextEdit::default();
         if self.settings.open {
             self.cancel_settings();

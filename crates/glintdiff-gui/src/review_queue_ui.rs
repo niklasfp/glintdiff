@@ -1330,9 +1330,18 @@ impl AppState {
         self.find_repository_for(reference);
     }
 
-    /// A pull request was fetched for review: when it is the row being opened from the queue,
-    /// it is what "Next in Review Queue" goes on from.
-    pub(crate) fn queue_pull_request_fetched(&mut self, review: &PullRequestKey) {
+    /// Another review is on screen. When it is the pull request of the row being opened from
+    /// the queue, that row is what "Next in Review Queue" goes on from. A pull request that was
+    /// fetched and is not shown after all, because text was kept, changes nothing.
+    pub(crate) fn queue_review_shown(&mut self) {
+        if self.is_fetching_pull_request() || self.is_opening_repository() {
+            // The row is still on its way: this is another review.
+            return;
+        }
+        let Some(review) = PullRequestKey::from_target(&self.config.target) else {
+            self.queue_opening_ended();
+            return;
+        };
         let home = std::mem::take(&mut self.queue.opening_home);
         let Some((view, key)) = self.queue.opening.take() else {
             return;
@@ -1341,7 +1350,7 @@ impl AppState {
             self.queue.opened = Some(OpenedFrom {
                 view,
                 key,
-                review: review.clone(),
+                review,
                 clone: self.config.repo_path.clone(),
                 home,
             });

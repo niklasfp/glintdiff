@@ -1438,6 +1438,7 @@ impl AppState {
         memory.last_path = last_path;
         memory.last_line = last_line;
         memory.main_view_mode = mode;
+        self.keep_keyboard();
         if self.tab_shows_file() {
             let place = self.main_place();
             match self.view() {
@@ -1477,8 +1478,7 @@ impl AppState {
         self.remember_view_state();
         self.leave_history();
         // A commit read over the source belongs to Repo View; another view closes it.
-        self.history.inspector = None;
-        self.history.inspector_seq += 1;
+        self.history.close_commit();
         self.views.set_active(view);
         self.restore_view_state();
         self.frame.overview = false;
@@ -4167,7 +4167,7 @@ impl AppState {
             PaletteAction::ClearRecent => self.clear_recents(),
             PaletteAction::CloseRepository => self.close_repository(),
             PaletteAction::ShowStartPage => {
-                // Home is under the page: the page goes, as with the title bar's button.
+                // Home is under the page: the page goes, as with the strip's Home button.
                 if self.queue.page.open {
                     self.show_home_from_queue_page();
                 } else if !self.start_page_open {
@@ -5232,8 +5232,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         && e.key == Key::Escape
         && s.focused_pane() != FocusPane::Inspector
     {
-        s.history.inspector = None;
-        s.history.inspector_seq += 1;
+        s.history.close_commit();
         s.status_message = Some("Back to the commit list.".to_string());
         return true;
     }
@@ -8287,6 +8286,7 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     // What was built by now is what the frame before showed.
     s.frame_begins();
     s.track_top_row(tx);
+    s.track_list_place();
     let mut changed = s.poll_watcher();
     // A pane that was hidden no longer has the keyboard.
     s.settle_focus();
@@ -8332,6 +8332,7 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.preview.apply_pending_scroll(tx);
     changed |= s.apply_pending_scroll(tx);
     changed |= s.apply_queue_page_scroll(tx);
+    changed |= s.keep_tab_scroll(tx);
     changed |= s.clear_left_selection(tx);
     if let Some(index) = s.pending_nav_scroll.take() {
         let rows = s.nav_rows();

@@ -883,6 +883,8 @@ pub const LOADING_LABEL_KEY: &str = "main-pane-loading";
 pub const DIFF_ROWS_KEY: &str = "diff-rows";
 /// Key of the list of lines of the Source view: one selection of code.
 pub const SOURCE_ROWS_KEY: &str = "source-rows";
+/// What the Source view says in place of a file that is not there any more.
+pub const GONE_FILE_KEY: &str = "source-gone";
 
 /// "Loading <file>..." for the header of the main pane, which keeps showing what it has until
 /// the file that was asked for arrives. The name only: the navigator shows the whole path on
@@ -1336,6 +1338,29 @@ fn render_find_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         )
 }
 
+/// What the Source view says when the file it is of is not there: it was deleted or moved after
+/// the reader opened it. A file with nothing in it is there, and has content of no bytes.
+///
+/// For a file that Git still has in the last commit the core reads that version. Changes shows
+/// it as the old source; Code shows the files as they are, so there it is gone.
+fn gone_file_sentence(s: &AppState, sv: &glintdiff_core::SourceFileView) -> Option<String> {
+    let path = &sv.path;
+    let nothing_read = sv.blob.bytes.is_none() && !sv.blob.truncated && !sv.blob.is_binary;
+    let of_review = s.source_rev.is_none() && !s.is_read_only_browse();
+    let change = s.entries.iter().filter(|_| of_review).find_map(|e| {
+        let deleted = e.stat.kind == glintdiff_core::git::FileChangeKind::Deleted;
+        if e.stat.path == *path && deleted {
+            Some(" It is deleted here: Changes (2) shows what was in it.".to_string())
+        } else if let glintdiff_core::git::FileChangeKind::Renamed { from, .. } = &e.stat.kind {
+            (from == path).then(|| format!(" It is {} now.", e.stat.path))
+        } else {
+            None
+        }
+    });
+    let gone = nothing_read || (change.is_some() && s.view() == WorkspaceView::Repo);
+    gone.then(|| format!("{path} is no longer there.{}", change.unwrap_or_default()))
+}
+
 fn render_source_pane(
     s: &AppState,
     sv: &glintdiff_core::SourceFileView,
@@ -1344,6 +1369,7 @@ fn render_source_pane(
     syn: &SyntaxTheme,
 ) -> El {
     let is_changed = s.entries.iter().any(|e| e.stat.path == sv.path);
+    let gone = gone_file_sentence(s, sv);
     let (lines, lines_version) = s.source_lines_versioned();
     let line_count = lines.len();
 
@@ -1378,12 +1404,14 @@ fn render_source_pane(
                     .color(theme.ink),
             ),
         )
-        .children(loading_label(s, theme, kit))
-        .child(
+        .children(loading_label(s, theme, kit));
+    if gone.is_none() {
+        header = header.child(
             text(format!("{line_count} lines · {} B", sv.blob.size))
                 .font(theme.small(kit))
                 .color(theme.muted),
         );
+    }
 
     if is_changed && s.view() == WorkspaceView::Review {
         header = header.child(
@@ -1399,7 +1427,7 @@ fn render_source_pane(
                 .child(text("Diff").font(theme.small(kit)).color(theme.accent)),
         );
     }
-    if s.view() == WorkspaceView::Repo {
+    if s.view() == WorkspaceView::Repo && gone.is_none() {
         let (label, color, fill) = if s.blame.shown {
             ("Blame on", theme.on_accent, theme.accent)
         } else {
@@ -1430,7 +1458,7 @@ fn render_source_pane(
     }
     header = header.children(crate::preview::toggle_button(s, theme, kit));
 
-    if s.config.target.is_checked_out() {
+    if s.config.target.is_checked_out() && gone.is_none() {
         header = header.child(
             row()
                 .key("btn-source-editor")
@@ -1447,7 +1475,15 @@ fn render_source_pane(
 
     let mut content = main_content("source-content", 0.0);
 
-    if sv.blob.is_binary {
+    if let Some(sentence) = gone {
+        content = content.child(
+            text(sentence)
+                .key(GONE_FILE_KEY)
+                .wrap()
+                .font(theme.ui(kit))
+                .color(theme.muted),
+        );
+    } else if sv.blob.is_binary {
         content = content.child(
             text(format!("Binary file ({} bytes)", sv.blob.size))
                 .font(theme.ui(kit))

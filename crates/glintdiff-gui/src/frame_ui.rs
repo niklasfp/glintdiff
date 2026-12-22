@@ -17,20 +17,22 @@ use glintdiff_core::git::{DiffTarget, FileChangeKind};
 use glintdiff_core::history::{FileHistory, HistorySubView};
 use glintdiff_core::providers::publish_sends;
 use glintdiff_core::pull_request::{review_phrase, review_title};
-use glintdiff_core::store::DiffSide;
-use rune::{ChromeInsets, Cursor, El, Icon, Tx, col, el, icon, row, text};
+use glintdiff_core::store::{DerivedStatus, DiffSide};
+use rune::{ChromeInsets, Cursor, El, Icon, ScrollAnchor, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
-use crate::history_ui::CommitInspector;
+use crate::focus_ui::{NAV_SCROLL_KEY, OVERVIEW_SCROLL_KEY};
+use crate::history_ui::{COMMIT_INSPECTOR_KEY, COMMIT_SCROLL_KEY, CommitInspector};
 use crate::links_ui::link_label;
 use crate::open_items::HistoryPlace;
 use crate::panel_toggle::{SidePanel, toggle_button};
 use crate::places::MainPlace;
+use crate::rows::NavRows;
 use crate::strip_ui::{OpenKind, STRIP_WIDTH};
 use crate::theme::GuiTheme;
 use crate::{
     AppState, InspectorTab, MIN_INSPECTOR_WIDTH, MIN_NAV_WIDTH, MainViewMode, NavScope,
-    PALETTE_INPUT_KEY, PUBLISH_INPUT_KEY, WorkspaceView,
+    NavViewMode, PALETTE_INPUT_KEY, PUBLISH_INPUT_KEY, WorkspaceView,
 };
 
 /// The button with the name of what is open, which opens the switcher.
@@ -41,6 +43,8 @@ pub const TABS_KEY: &str = "window-tabs";
 pub const PAGE_BAR_KEY: &str = "page-bar";
 /// The main button of what is open: Finish review, for a pull request.
 pub const PRIMARY_ACTION_KEY: &str = "btn-primary-action";
+/// What the main button of a pull request says.
+const FINISH_REVIEW: &str = "Finish review";
 
 /// The narrowest the main pane gets before a pane beside it folds away.
 const MIN_MAIN_WIDTH: f32 = 340.0;
@@ -124,6 +128,38 @@ struct Crossing {
     landed: (String, u32),
 }
 
+/// Where in the file list the selected file was, and the file after it.
+#[derive(Clone, Debug)]
+struct ListPlace {
+    /// The rows it is of ([`AppState::nav_rows_versioned`]).
+    version: u64,
+    path: String,
+    /// The review status it was listed with; a file that is not a change has none.
+    status: Option<DerivedStatus>,
+    row: usize,
+    next: Option<String>,
+}
+
+/// The pane of each tab that had the keyboard when the tab was left.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TabKeyboard([Option<FocusPane>; WindowTab::ALL.len()]);
+
+impl TabKeyboard {
+    fn keep(&mut self, tab: WindowTab, pane: FocusPane) {
+        self.0[tab as usize] = Some(pane);
+    }
+
+    /// The pane that gets the keyboard when `tab` shows. The first time that is the one with
+    /// what the tab is for; Changes and Code have it in all three and keep `before`.
+    fn pane_of(&self, tab: WindowTab, before: FocusPane) -> FocusPane {
+        self.0[tab as usize].unwrap_or(match tab {
+            WindowTab::Overview => FocusPane::Diff,
+            WindowTab::History => FocusPane::Files,
+            WindowTab::Changes | WindowTab::Code => before,
+        })
+    }
+}
+
 /// What the frame knows beyond the view on screen.
 #[derive(Default)]
 pub struct FrameUi {
@@ -149,8 +185,26 @@ pub struct FrameUi {
     pub(crate) changes_place: Option<MainPlace>,
     pub(crate) code_place: Option<MainPlace>,
     crossing: Option<Crossing>,
-    /// How far the Overview is scrolled.
+    /// The pane that had the keyboard on each tab.
+    pub(crate) keyboard: TabKeyboard,
+    /// How far the Overview is scrolled. Once it is gone from the screen this says nothing of
+    /// it any more: `overview_again` does.
     pub(crate) overview_scroll: crate::focus_ui::TrackedScroll,
+    /// How far the Overview is to be scrolled when it is on screen the next time.
+    pub(crate) overview_again: Option<f32>,
+    overview_on_screen: bool,
+    /// How far the commit of History is scrolled.
+    pub(crate) commit_scroll: crate::focus_ui::TrackedScroll,
+    /// The commit in the pane, by the number of its rows, and the scroll offset at which its
+    /// list was last asked for the row at the top.
+    commit_on_screen: Option<u64>,
+    commit_asked_at: Option<f32>,
+    /// The next polls ask in any case: the app moved the pane, and Rune does not always report
+    /// a scroll the app asked for.
+    commit_ask_again: u8,
+    /// The cursor's row of History's list is brought into view when the list is on screen.
+    history_list_again: bool,
+    list_place: Option<ListPlace>,
 }
 
 impl FrameUi {
@@ -161,8 +215,21 @@ impl FrameUi {
             window_width: self.window_width.clone(),
             list_brought_out: self.list_brought_out,
             history_list_hidden: self.history_list_hidden,
+            // The element of the Overview is the same one: the new review starts at its top.
+            overview_again: Some(0.0),
             ..Self::default()
         }
+    }
+
+    /// How far down the Overview is, or was when it was last on screen.
+    pub(crate) fn overview_offset(&self) -> f32 {
+        self.overview_again
+            .unwrap_or_else(|| self.overview_scroll.get().offset[1])
+    }
+
+    /// The app moves the open commit: which row is at its top is asked in any case.
+    pub(crate) fn commit_was_moved(&mut self) {
+        self.commit_ask_again = 2;
     }
 
     #[cfg(test)]
@@ -241,19 +308,31 @@ impl AppState {
             return;
         }
         self.frame.crossing = None;
+        self.keep_keyboard();
         match (from, tab) {
             (WindowTab::Overview, WindowTab::Changes) => {
                 self.frame.overview = false;
-                self.show_changes_place_again();
+                if self.frame.changes_place.is_none() && self.main_view_mode == MainViewMode::Source
+                {
+                    // Overview came after Code, and Changes has not been shown yet.
+                    let shown = self.shown_path().map(str::to_string);
+                    self.return_to_changes(shown, tx);
+                } else {
+                    self.show_changes_place_again();
+                }
             }
             (WindowTab::Changes, WindowTab::Overview) => {
                 self.remember_view_state();
                 self.frame.overview = true;
             }
-            (_, WindowTab::Overview | WindowTab::Changes) => {
+            (_, WindowTab::Overview) => {
+                // No file is read for a tab that shows none: Changes opens its own.
+                self.enter_view(WorkspaceView::Review);
+                self.frame.overview = true;
+            }
+            (_, WindowTab::Changes) => {
                 let shown = self.shown_path().map(str::to_string);
                 self.enter_view(WorkspaceView::Review);
-                self.frame.overview = tab == WindowTab::Overview;
                 self.return_to_changes(shown, tx);
             }
             (WindowTab::Code, WindowTab::History) => self.enter_history(),
@@ -279,13 +358,103 @@ impl AppState {
                 }
             }
         }
-        self.focus = match tab {
-            WindowTab::Overview => FocusPane::Diff,
-            WindowTab::History => FocusPane::Files,
-            _ => self.focused_pane(),
-        };
+        self.focus_kept_pane();
         self.pending_focus = Some(self.pane_element_key(self.focused_pane()));
         self.request_dossier_if_wanted();
+    }
+
+    /// The tab on screen is about to be left: its pane that has the keyboard gets it again.
+    pub(crate) fn keep_keyboard(&mut self) {
+        let (tab, pane) = (self.tab(), self.focused_pane());
+        self.frame.keyboard.keep(tab, pane);
+    }
+
+    /// The tab on screen has just come there: the pane it was left in gets the keyboard.
+    pub(crate) fn focus_kept_pane(&mut self) {
+        let tab = self.tab();
+        let pane = self.frame.keyboard.pane_of(tab, self.focused_pane());
+        // Without a commit there is nothing beside History's list to have it in.
+        let no_commit = self.history.inspector.is_none() && self.history.opening.is_none();
+        self.focus = if tab == WindowTab::History && no_commit {
+            FocusPane::Files
+        } else {
+            pane
+        };
+    }
+
+    // ----- Where Overview and History are scrolled ----------------------------------------
+
+    /// Puts the Overview and the open commit back where they were scrolled when they come on
+    /// screen again, and notes where they are while they show. Called by the poll of every
+    /// frame, so nothing that shows or covers a tab has to think of it.
+    pub(crate) fn keep_tab_scroll(&mut self, tx: &mut Tx) -> bool {
+        let tab = (self.workspace.is_some() && !self.covers_review()).then(|| self.tab());
+        let mut moved = false;
+        if tab == Some(WindowTab::Overview) {
+            self.frame.overview_on_screen = true;
+            if let Some(offset) = self.frame.overview_again.take() {
+                tx.scroll_to_instant(OVERVIEW_SCROLL_KEY, 0.0, offset);
+                moved = true;
+            }
+        } else if std::mem::take(&mut self.frame.overview_on_screen) {
+            self.frame.overview_again = Some(self.frame.overview_offset());
+        }
+        if tab == Some(WindowTab::History) && self.history.inspector.is_some() {
+            moved |= self.keep_commit_scroll(tx);
+        } else {
+            self.frame.commit_on_screen = None;
+        }
+        if tab == Some(WindowTab::History)
+            && self.frame.history_list_again
+            && let Some(row) = self.history_cursor_row_key()
+        {
+            self.frame.history_list_again = false;
+            tx.scroll_into_view_in(NAV_SCROLL_KEY, row);
+            moved = true;
+        }
+        moved
+    }
+
+    /// The key of the cursor's row in History's list, once the list has rows.
+    fn history_cursor_row_key(&self) -> Option<String> {
+        if self.history_is_commits() {
+            return (!self.history.is_empty()).then(|| self.history_row_key(self.history.cursor));
+        }
+        let rows = self.branch_rows();
+        (self.branches.cursor < rows.len()).then(|| rows.key(self.branches.cursor, self))
+    }
+
+    /// The part of [`Self::keep_tab_scroll`] for the commit in the pane.
+    fn keep_commit_scroll(&mut self, tx: &mut Tx) -> bool {
+        let Some(commit) = &self.history.inspector else {
+            return false;
+        };
+        let shown = commit.version;
+        if self.frame.commit_on_screen != Some(shown) {
+            // It comes into the pane, which may still be scrolled as the one before was.
+            self.frame.commit_on_screen = Some(shown);
+            self.frame.commit_was_moved();
+            match commit.top.clone() {
+                Some((row, into)) => tx.scroll_to_anchor(ScrollAnchor::new(row, into)),
+                None => tx.scroll_to_instant(COMMIT_SCROLL_KEY, 0.0, 0.0),
+            }
+            return true;
+        }
+        let offset = self.frame.commit_scroll.get().offset[1];
+        if self.frame.commit_asked_at == Some(offset) && self.frame.commit_ask_again == 0 {
+            return false;
+        }
+        self.frame.commit_asked_at = Some(offset);
+        self.frame.commit_ask_again = self.frame.commit_ask_again.saturating_sub(1);
+        tx.read_anchors(COMMIT_INSPECTOR_KEY, 1, move |s: &mut AppState, rows, _| {
+            // Another commit came into the pane between the question and the answer.
+            if let Some(commit) = s.history.inspector.as_mut().filter(|c| c.version == shown)
+                && let Some(row) = rows.into_iter().next()
+            {
+                commit.top = Some((row.key, row.local_offset));
+            }
+        });
+        false
     }
 
     /// The file of Changes again, in the scroll position the pane had when it was left.
@@ -348,26 +517,32 @@ impl AppState {
         if commit.is_some() {
             self.history.inspector = commit;
         }
+        self.frame.history_list_again = true;
         self.show_history_again();
     }
 
     /// Where History is, or was when another tab came on screen.
     pub(crate) fn history_place(&self) -> HistoryPlace {
-        let oid = |commit: &Option<CommitInspector>| commit.as_ref().map(|c| c.detail.oid.clone());
+        // What History was left at, when its tab has not been shown since.
+        if let Some(place) = &self.frame.history_again {
+            return place.clone();
+        }
+        let read = |commit: &Option<CommitInspector>| commit.as_ref().map(CommitInspector::place);
         let path = |file: &Option<FileHistory>| file.as_ref().map(|f| f.path.clone());
         if self.tab() == WindowTab::History {
             HistoryPlace {
                 list: Some(self.history.sub_view),
                 cursor: self.history.cursor,
                 file: path(&self.history.file),
-                commit: oid(&self.history.inspector),
+                // One that is on its way is what the reader asked for last.
+                commit: (self.history.opening.clone()).or_else(|| read(&self.history.inspector)),
             }
         } else {
             HistoryPlace {
                 list: self.frame.history_list,
                 cursor: self.frame.history_cursor,
                 file: path(&self.frame.history_file),
-                commit: oid(&self.frame.history_commit),
+                commit: read(&self.frame.history_commit),
             }
         }
     }
@@ -394,8 +569,8 @@ impl AppState {
         } else {
             self.history.cursor = place.cursor.min(self.history.len() - 1);
         }
-        if let Some(oid) = place.commit {
-            self.open_commit(oid);
+        if let Some(commit) = place.commit {
+            self.open_commit_at(commit);
         }
     }
 
@@ -404,6 +579,12 @@ impl AppState {
     pub(crate) fn leave_history(&mut self) {
         if self.view() != WorkspaceView::Repo || self.history.sub_view == HistorySubView::Files {
             return;
+        }
+        self.keep_keyboard();
+        if self.history.opening.is_some() {
+            // Its answer is not waited for: it is asked for again when the tab is back.
+            self.frame.history_again = Some(self.history_place());
+            self.history.opening = None;
         }
         self.frame.history_list = Some(self.history.sub_view);
         self.frame.history_cursor = self.history.cursor;
@@ -419,6 +600,7 @@ impl AppState {
     pub(crate) fn show_file_tab(&mut self) {
         match self.tab() {
             WindowTab::Overview => {
+                self.keep_keyboard();
                 self.frame.overview = false;
                 self.pending_nav_scroll = Some(self.views.memory().nav_scroll);
             }
@@ -722,16 +904,78 @@ impl AppState {
             WindowTab::Changes | WindowTab::Code => {}
         }
         let rows = self.nav_rows();
-        let selected = self.selected_path.as_deref();
-        let at = selected.and_then(|path| {
-            (0..rows.len()).find(|&row| rows.file_path(row, &self.entries) == Some(path))
-        });
-        let from = at.map_or(0, |at| at + 1);
-        let next = (from..rows.len()).find(|&row| rows.file_path(row, &self.entries).is_some());
+        let next = self.next_file_row(&rows);
         match next {
             Some(row) => self.set_nav_cursor(row, &rows, tx),
             None => self.status_message = Some("That was the last file of the list.".to_string()),
         }
+    }
+
+    /// The row of the file that follows the selected one in the list.
+    ///
+    /// A mark can take the selected file out of the list, or to another place in it. The next
+    /// file then is the one that followed it before.
+    fn next_file_row(&self, rows: &NavRows) -> Option<usize> {
+        let row_of = |path: &str| {
+            (0..rows.len()).find(|&row| rows.file_path(row, &self.entries) == Some(path))
+        };
+        let first_from =
+            |from: usize| (from..rows.len()).find(|&r| rows.file_path(r, &self.entries).is_some());
+        let selected = self.selected_path.as_deref()?;
+        let at = row_of(selected);
+        let was = self.frame.list_place.as_ref().filter(|was| {
+            let moved = self.nav_mode == NavViewMode::FlatUnreviewed
+                && was.status != self.status_of(selected);
+            was.path == selected && (at.is_none() || moved)
+        });
+        match (was, at) {
+            (Some(was), _) => {
+                let next = was.next.as_deref()?;
+                // Without it, what stands in its place now.
+                row_of(next).or_else(|| first_from(was.row))
+            }
+            (None, Some(at)) => first_from(at + 1),
+            (None, None) => first_from(0),
+        }
+    }
+
+    fn status_of(&self, path: &str) -> Option<DerivedStatus> {
+        let entry = self.entries.iter().find(|entry| entry.stat.path == path)?;
+        Some(entry.status)
+    }
+
+    /// Notes where in the list the selected file is and what follows it, for as long as it has
+    /// the status it was selected with. Called by the poll of every frame; it looks again only
+    /// when the list or the selection has changed.
+    pub(crate) fn track_list_place(&mut self) {
+        let Some(path) = self.selected_path.clone().filter(|_| self.tab_shows_file()) else {
+            return;
+        };
+        let (rows, version) = self.nav_rows_versioned();
+        let before = self
+            .frame
+            .list_place
+            .as_ref()
+            .filter(|was| was.path == path);
+        if before.is_some_and(|was| was.version == version) {
+            return;
+        }
+        let status = self.status_of(&path);
+        if before.is_some_and(|was| was.status != status) {
+            return;
+        }
+        let file = |row: usize| rows.file_path(row, &self.entries);
+        let Some(row) = (0..rows.len()).find(|&row| file(row) == Some(&path)) else {
+            return;
+        };
+        let next = (row + 1..rows.len()).find_map(file).map(str::to_string);
+        self.frame.list_place = Some(ListPlace {
+            version,
+            path,
+            status,
+            row,
+            next,
+        });
     }
 
     // ----- What the title bar says --------------------------------------------------------
@@ -803,60 +1047,112 @@ pub(crate) fn shortcut(key: &str) -> String {
 
 // ----- The title bar ----------------------------------------------------------------------
 
-/// The title bar: the name of what is open, its tabs, the palette and the main button.
+/// The least room the name of what is open keeps; a longer one is cut.
+const NAME_MIN_WIDTH: f32 = 90.0;
+/// The room at both ends of the title bar and between its parts.
+const TITLE_BAR_PADDING: f32 = 8.0;
+const TITLE_BAR_GAP: f32 = 8.0;
+/// The room inside a tab and inside the main button, on each side of its label.
+const TAB_PADDING: f32 = 12.0;
+/// The room between two tabs.
+const TAB_GAP: f32 = 2.0;
+
+/// The title bar: the name of what is open, its tabs, the palette and the main button. Where
+/// they do not fit side by side, with large fonts in a narrow window, the tabs have a line of
+/// their own below the rest.
 pub(crate) fn render_title_bar(
     s: &AppState,
     theme: &GuiTheme,
     kit: &Kit,
     insets: ChromeInsets,
 ) -> El {
-    let mut bar = row()
-        .key("top-toolbar")
+    // Clear of the macOS window controls, and of the caption buttons Rune draws at the other
+    // end on Windows and Linux.
+    let (leading, trailing) = (insets.leading.max(0.0), insets.trailing.max(0.0));
+    let inset = |key: &'static str, width: f32| {
+        (width > 0.0).then(|| el().key(key).w(width).h(1.0).window_drag())
+    };
+    let tabs = (s.workspace.is_some() && !s.covers_review()).then(|| tabs(s, theme, kit));
+    let window = s.frame.window_width.get();
+    let one_line = window <= 0.0 || title_bar_width(s, theme, kit) + leading + trailing <= window;
+    let slot = |key: &'static str, child: El| col().key(key).pb(6.0).child(child);
+
+    let mut line = row()
+        .key("titlebar-line")
         .w_full()
         .min_h(insets.height.max(40.0))
-        .px(8.0)
-        .gap(8.0)
+        .px(TITLE_BAR_PADDING)
+        .gap(TITLE_BAR_GAP)
         .items_end()
         .window_drag()
+        .children(inset("titlebar-leading-inset", leading))
+        .child(
+            slot("titlebar-name-slot", name_button(s, theme, kit))
+                .min_w(NAME_MIN_WIDTH)
+                .shrink()
+                .window_drag(),
+        );
+    let mut below = None;
+    match tabs {
+        Some(tabs) if one_line => line = line.child(tabs),
+        Some(tabs) => {
+            below = Some(
+                row()
+                    .key("titlebar-tabs-line")
+                    .w_full()
+                    .px(TITLE_BAR_PADDING)
+                    .items_end()
+                    .window_drag()
+                    .child(tabs),
+            );
+        }
+        None => {}
+    }
+    line = line
+        .child(
+            el().key("titlebar-space")
+                .grow(1.0)
+                .min_w(0.0)
+                .h(1.0)
+                .window_drag(),
+        )
+        .child(slot("titlebar-palette-slot", palette_button(s, theme)))
+        .children(primary_action(s, theme, kit).map(|action| slot("titlebar-action-slot", action)))
+        .children(inset("titlebar-trailing-inset", trailing));
+    col()
+        .key("top-toolbar")
+        .w_full()
+        .window_drag()
         .fill(theme.bar)
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border);
-    // Clear of the macOS window controls, and at least over the strip.
-    let leading = insets.leading.max(0.0);
-    if leading > 0.0 {
-        bar = bar.child(
-            el().key("titlebar-leading-inset")
-                .w(leading)
-                .h(1.0)
-                .window_drag(),
-        );
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+        .child(line)
+        .children(below)
+}
+
+/// The width the parts of the title bar need side by side, without the window's own controls.
+/// Every tab counts as the active one, whose label is bolder, so that the bar does not change
+/// its shape with the tab.
+fn title_bar_width(s: &AppState, theme: &GuiTheme, kit: &Kit) -> f32 {
+    let strong = |label: &str| rune::text::advance(label, theme.ui_semibold(kit));
+    let count = |n: usize, gap: f32| match n {
+        0 => 0.0,
+        n => gap + rune::text::advance(&n.to_string(), theme.small(kit)),
+    };
+    let tabs: f32 = WindowTab::ALL
+        .map(|tab| strong(tab.label()) + 2.0 * TAB_PADDING)
+        .iter()
+        .sum::<f32>()
+        + TAB_GAP * (WindowTab::ALL.len() - 1) as f32
+        + count(s.summary.total_files, 6.0);
+    let palette = theme.fonts.ui.line_height + 10.0;
+    let mut width = 2.0 * TITLE_BAR_PADDING + NAME_MIN_WIDTH + tabs + palette;
+    // Between the name, the tabs, the space, the palette and the insets at both ends.
+    let mut gaps = 5.0;
+    if s.external.pull_request.is_some() {
+        width += strong(FINISH_REVIEW) + 2.0 * TAB_PADDING + count(s.comments_to_send(), 8.0);
+        gaps += 1.0;
     }
-    let centred = |child: El| col().pb(6.0).child(child);
-    bar = bar.child(
-        centred(name_button(s, theme, kit))
-            .min_w(90.0)
-            .shrink()
-            .window_drag(),
-    );
-    if s.workspace.is_some() && !s.covers_review() {
-        bar = bar.child(tabs(s, theme, kit));
-    }
-    bar = bar
-        .child(el().grow(1.0).min_w(0.0).h(1.0).window_drag())
-        .child(centred(palette_button(s, theme)));
-    if let Some(action) = primary_action(s, theme, kit) {
-        bar = bar.child(centred(action));
-    }
-    // Clear of the caption buttons Rune draws at this end on Windows and Linux.
-    let trailing = insets.trailing.max(0.0);
-    if trailing > 0.0 {
-        bar = bar.child(
-            el().key("titlebar-trailing-inset")
-                .w(trailing)
-                .h(1.0)
-                .window_drag(),
-        );
-    }
-    bar
+    width + gaps * TITLE_BAR_GAP
 }
 
 /// The name of what is open, or of the page over it. A press opens the switcher.
@@ -957,7 +1253,7 @@ fn tabs(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .label("Overview, Changes, Code, History")
         .focus_group()
         .focus_group_active(shown.key())
-        .gap(2.0)
+        .gap(TAB_GAP)
         .items_end();
     for tab in WindowTab::ALL {
         let active = tab == shown;
@@ -995,7 +1291,7 @@ fn tabs(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             .label(spoken)
             .a11y_selected(active)
             .help(format!("{} ({})", tab.label(), tab.digit()))
-            .px(12.0)
+            .px(TAB_PADDING)
             .py(7.0)
             .radius(7.0)
             .cursor(Cursor::Pointer)
@@ -1055,7 +1351,7 @@ fn primary_action(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
     s.external.pull_request.as_ref()?;
     let count = s.comments_to_send();
     let mut label = row().gap(8.0).center_y().child(
-        text("Finish review")
+        text(FINISH_REVIEW)
             .font(theme.ui_semibold(kit))
             .color(theme.on_accent),
     );
@@ -1079,7 +1375,7 @@ fn primary_action(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
                 n => format!("Finish review, {n} comments to send"),
             })
             .help("Finish review (P)")
-            .px(12.0)
+            .px(TAB_PADDING)
             .py(5.0)
             .radius(6.0)
             .fill(theme.accent)

@@ -302,6 +302,16 @@ impl ThreadActions {
         self.running.as_ref()
     }
 
+    /// Whether a reply of the review on screen is on its way. Until GitHub has taken it, leaving
+    /// the review loses its text: a refusal keeps it only for a thread that is still shown.
+    pub fn reply_on_its_way(&self) -> bool {
+        !self.running_elsewhere
+            && self
+                .running
+                .as_ref()
+                .is_some_and(|running| matches!(running.action, ThreadAction::Reply(_)))
+    }
+
     /// The reply to `thread_id` GitHub did not take, or that was put aside unsent.
     pub fn kept_reply(&self, thread_id: &str) -> Option<&str> {
         self.kept_replies.get(thread_id).map(String::as_str)
@@ -510,6 +520,27 @@ mod tests {
         let done = actions.finish("PRRT_1", reply.clone(), ThreadOutcome::Done(Box::default()));
         assert!(done.report.is_some());
         assert_eq!(done.message, "Replied on GitHub.");
+    }
+
+    #[test]
+    fn only_a_reply_of_the_review_on_screen_is_text_on_its_way() {
+        let open = thread("PRRT_1", false);
+        let reply = ThreadAction::Reply("Done.".into());
+        let mut actions = ThreadActions::default();
+        assert!(!actions.reply_on_its_way());
+        actions.start(actions.ask(&open, ThreadAction::Resolve).unwrap());
+        assert!(!actions.reply_on_its_way(), "nothing was typed for it");
+        actions.finish(
+            "PRRT_1",
+            ThreadAction::Resolve,
+            ThreadOutcome::Failed("offline".into()),
+        );
+        actions.start(actions.ask(&open, reply.clone()).unwrap());
+        assert!(actions.reply_on_its_way());
+        actions.review_changed();
+        assert!(!actions.reply_on_its_way(), "its review was left");
+        actions.finish("PRRT_1", reply, ThreadOutcome::Failed("offline".into()));
+        assert!(!actions.reply_on_its_way());
     }
 
     #[test]

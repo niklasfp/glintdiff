@@ -167,7 +167,7 @@ On Linux and Windows `Ctrl` takes the place of `⌘`.
 | --- | --- |
 | `1` / `2` / `3` / `4` | Show **Overview**, **Changes**, **Code** or **History**, each at the file, the line and the scroll position it was left at |
 | `\` / `gv` | From Changes to the same file and line in Code, and back. From a deleted line it goes to the line that took its place, and back to the deleted line while you have not moved. A file the review does not change opens in Changes as its source, and a line outside the diff opens with the whole file as context. From Overview it goes to Changes, from History to Code |
-| `]` | Next file of the list |
+| `]` | Next file of the list. After a mark took the file out of the list, the one that followed it |
 | `i` | Show or hide the comments beside the changes. In Code it shows or hides the panel on the right |
 | `A` | Show the assistant beside the changes or the code, with the keyboard in its question box |
 | `gt` / `gT` | Next / previous tab of the panel on the right |

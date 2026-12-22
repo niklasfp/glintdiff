@@ -96,6 +96,9 @@ pub(crate) enum AfterReload {
     Switched,
     /// A pull request that was just fetched: `notice` says what was fetched.
     PullRequest { notice: String },
+    /// A commit opened from another review: its changes show, with `file` in the pane when the
+    /// commit changes it.
+    Commit { file: Option<String> },
     /// After a reload that failed: the worker resolves the review on screen once more, so
     /// that it works on what is shown. Says nothing when it succeeds.
     Restore,
@@ -716,6 +719,7 @@ impl AppState {
                 Some(ws) => {
                     self.config.target = ws.target.clone();
                     self.open_pr.fetching = None;
+                    self.queue_opening_ended();
                     self.status_message = Some(
                         "Repository work has stopped. Restart GlintDiff to switch or reload."
                             .to_string(),
@@ -837,8 +841,7 @@ impl AppState {
             self.nav_cursor = None;
         }
         // Another file is selected: the commit inspector is about the one before it.
-        self.history.inspector = None;
-        self.history.inspector_seq += 1;
+        self.history.close_commit();
         self.selected_path = Some(path.to_string());
     }
 
@@ -912,6 +915,12 @@ impl AppState {
             self.select_file(path);
             return;
         }
+        self.load_source(path);
+    }
+
+    /// Loads the source of `path` into the main pane, also of a file that is not there any
+    /// more: the pane then says so.
+    pub(crate) fn load_source(&mut self, path: &str) {
         if !self.has_worker() {
             return;
         }
@@ -2029,6 +2038,7 @@ impl AppState {
             WorkerTask::CommitDetail => {
                 if seq == self.history.inspector_seq {
                     self.history.inspector = None;
+                    self.history.opening = None;
                     self.status_message = Some(format!("Commit: {message}"));
                 }
             }
@@ -2098,7 +2108,7 @@ impl AppState {
         let restored = pending.then == AfterReload::Restore;
         if matches!(
             pending.then,
-            AfterReload::Switched | AfterReload::PullRequest { .. }
+            AfterReload::Switched | AfterReload::PullRequest { .. } | AfterReload::Commit { .. }
         ) {
             // Expanded context belongs to the target that was left; the file asked for below
             // is loaded without it.
@@ -2144,6 +2154,10 @@ impl AppState {
             self.request_branches();
         }
 
+        if pending.switches_review || matches!(pending.then, AfterReload::PullRequest { .. }) {
+            self.queue_review_shown();
+        }
+
         match pending.then {
             AfterReload::Reloaded => {
                 self.status_message = Some("Reloaded repository.".to_string());
@@ -2152,6 +2166,13 @@ impl AppState {
             AfterReload::PullRequest { notice } => {
                 self.open_pr = Default::default();
                 self.status_message = Some(notice);
+            }
+            AfterReload::Commit { file } => {
+                self.show_tab(WindowTab::Changes, None);
+                if let Some(path) = file.filter(|path| in_diff(self, path)) {
+                    self.select_file(&path);
+                }
+                self.status_message = Some("Reviewing the commit.".to_string());
             }
             // The status bar keeps saying why the review did not change.
             AfterReload::Restore => {}
@@ -2199,6 +2220,7 @@ impl AppState {
         if matches!(pending.then, AfterReload::PullRequest { .. }) {
             self.open_pr.fetching = None;
             self.open_pr.error = Some(status.clone());
+            self.queue_opening_ended();
         }
         if pending.then == AfterReload::Restore {
             // The review on screen does not resolve any more either. Nothing else to go

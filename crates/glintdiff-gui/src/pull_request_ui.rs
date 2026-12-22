@@ -302,6 +302,11 @@ impl AppState {
         self.open_pr.opening.as_ref().map(PullRequestOpening::stage)
     }
 
+    /// Whether the repository of a pull request is looked for, or the pull request fetched.
+    pub(crate) fn is_fetching_pull_request(&self) -> bool {
+        self.open_pr.opening.is_some() || self.open_pr.search.is_some()
+    }
+
     /// The worker stopped: a fetched pull request that waited for it to switch the review
     /// will not be switched to, so the prompt stops saying it is being opened. A fetch still
     /// on its own thread is not the worker's and goes on.
@@ -315,7 +320,9 @@ impl AppState {
     /// `Esc`, Cancel, or a click outside: closes the prompt and stops a fetch in progress.
     /// A pull request that is already fetched and being switched to is not stopped.
     pub fn close_open_pull_request(&mut self) {
-        if self.open_pr.fetching.take().is_some() && !self.is_switching_to_pull_request() {
+        // One that is resolved now is shown whether the prompt is open or not.
+        let arrives = self.is_switching_to_pull_request();
+        if self.open_pr.fetching.take().is_some() && !arrives {
             // Dropping the fetch cancels it.
             self.open_pr.opening = None;
             self.open_pr.shown_stage = None;
@@ -330,8 +337,9 @@ impl AppState {
         self.open_pr.open = false;
         self.open_pr.error = None;
         self.open_pr.unmatched = None;
-        // A pull request already fetched was recorded when it was; anything else stopped.
-        self.queue_opening_ended();
+        if !arrives {
+            self.queue_opening_ended();
+        }
     }
 
     /// Picks up the outcome of the background search and of the background fetch. Returns
@@ -364,6 +372,7 @@ impl AppState {
     pub(crate) fn fetched_pull_request_dropped(&mut self) {
         if self.open_pr.fetching.is_some() && self.open_pr.opening.is_none() {
             self.item_stays();
+            self.queue_opening_ended();
             self.open_pr = Default::default();
             self.status_message = Some("The pull request was fetched but not opened.".to_string());
         }
@@ -378,7 +387,6 @@ impl AppState {
     pub fn finish_open_pull_request(&mut self, outcome: Result<OpenedPullRequest, String>) {
         match outcome {
             Ok(opened) => {
-                self.queue_pull_request_fetched(&opened.key);
                 let mut notice = opened.summary();
                 // A repository that was opened for it is named: the reviewer did not pick it.
                 if let Some(repository) = self.open_pr.opened_in.take() {

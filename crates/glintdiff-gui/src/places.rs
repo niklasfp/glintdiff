@@ -147,7 +147,7 @@ impl AppState {
             (MainViewMode::Source, Some(rev)) => {
                 self.open_repo_file_at_rev(&place.path, rev, place.line);
             }
-            (MainViewMode::Source, None) => self.open_repo_file(&place.path, true),
+            (MainViewMode::Source, None) => self.load_source(&place.path),
         }
         true
     }

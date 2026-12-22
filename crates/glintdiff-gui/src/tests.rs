@@ -3247,10 +3247,21 @@ fn a_narrow_window_cuts_nothing_of_its_frame_off() {
     use crate::frame_ui::WindowTab;
 
     let fx = create_issue_fixture();
-    let mut large = glintdiff_core::config::AppConfig::default();
-    large.ui.fonts.interface.size = 18.0;
-    let default = glintdiff_core::config::AppConfig::default();
-    for (width, config) in [(760.0, default), (1000.0, large)] {
+    let mut macos = rune::ChromeInsets::default();
+    macos.leading = 78.0;
+    let mut windows = rune::ChromeInsets::default();
+    windows.trailing = 138.0;
+    windows.height = 40.0;
+    let largest = glintdiff_core::config::MAX_INTERFACE_FONT_SIZE;
+    let cases = [None, Some(16.0), Some(18.0), Some(20.0), Some(largest)]
+        .into_iter()
+        .flat_map(|size| [(size, macos), (size, windows)]);
+    for (size, insets) in cases {
+        let width = 760.0;
+        let mut config = glintdiff_core::config::AppConfig::default();
+        if let Some(size) = size {
+            config.ui.fonts.interface.size = size;
+        }
         let mut rt = Runtime::new(
             font_app(&fx, config),
             view,
@@ -3258,16 +3269,21 @@ fn a_narrow_window_cuts_nothing_of_its_frame_off() {
             Env::new(true, 2.0),
         );
         rt.on_key = Some(handle_key);
-        // The window controls of macOS take the most room beside the name.
-        rt.set_titlebar_inset(78.0);
+        rt.set_titlebar_inset(insets.leading);
+        rt.set_chrome_insets(insets);
+        let width = format!("{width} at {size:?}, {insets:?}");
         rt.frame(0.0);
         for tab in WindowTab::ALL {
             rt.update(|s, tx| s.show_tab(tab, Some(tx)));
             settle(&mut rt);
             let controls = frame_controls(&rt);
+            let bar = rect_of_key(&rt, "top-toolbar");
+            let in_title_bar =
+                |e: &rune::ElementInfo| e.rect[0] >= bar[0] && e.rect[1] < bar[1] + bar[3];
             for needed in [
                 "titlebar-name",
                 "btn-palette",
+                crate::frame_ui::PRIMARY_ACTION_KEY,
                 "btn-start-page",
                 "btn-settings",
             ]
@@ -3288,7 +3304,16 @@ fn a_narrow_window_cuts_nothing_of_its_frame_off() {
                     control.visible,
                     control.rect
                 );
-                assert!(x >= 0.0 && x + w <= width && y >= 0.0);
+                assert!(x >= 0.0 && x + w <= 760.0 && y >= 0.0);
+                // The window's own buttons are over the first line of the title bar.
+                let first_line = y < insets.height.max(40.0);
+                assert!(
+                    !first_line
+                        || (x >= insets.leading && x + w <= 760.0 - insets.trailing)
+                        || !in_title_bar(control),
+                    "{width}, {tab:?}: {:?} is under the window's buttons",
+                    control.key
+                );
             }
             // The main pane keeps its room whatever shows beside it.
             let main = rect_of_key(&rt, rt.state.pane_element_key(FocusPane::Diff));
@@ -28470,10 +28495,17 @@ fn an_unchanged_file_of_code_shows_as_its_source_in_changes_and_goes_back() {
     assert_eq!(rt.state.view(), WorkspaceView::Repo);
     assert_eq!(rt.state.selected_path.as_deref(), Some("a.rs"));
 
-    // The tab itself comes back with the changed file it showed.
     window_key(&mut rt, Key::Text("\\".into()), plain());
-    window_key(&mut rt, Key::Text("O".into()), shift());
     settle(&mut rt);
+    assert_eq!(rt.state.view(), WorkspaceView::Review);
+    // The tab itself comes back with the file it showed last, as it showed it.
+    for tab in ["4", "2"] {
+        window_key(&mut rt, Key::Text(tab.into()), plain());
+        settle(&mut rt);
+    }
+    assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::Changes);
+    assert_eq!(rt.state.shown_path(), Some("a.rs"));
+    assert_eq!(rt.state.main_view_mode, MainViewMode::Source);
 }
 
 #[test]
@@ -29204,18 +29236,17 @@ fn the_branch_keys_are_plain_and_leave_the_command_chords_alone() {
 
     // Plain `c` is the ref's comparison, as the Branches navigator documents.
     window_key(&mut rt, Key::Text("c".to_string()), plain());
-    settle(&mut rt);
-    assert_eq!(rt.state.views.active(), WorkspaceView::Review);
     assert!(matches!(rt.state.config.target, DiffTarget::Range { .. }));
 }
 
 #[test]
-fn c_compares_the_selected_ref_in_review_view() {
+fn c_asks_for_the_comparison_of_the_selected_ref() {
     let (_fx, mut state) = branches_state();
     select_branch(&mut state, "feat/repo-view");
     let base = state.review_base();
     state.branch_compare();
-    assert_eq!(state.views.active(), WorkspaceView::Review);
+    // The branch is still being resolved: what is on screen stays until it is.
+    assert_eq!(state.tab(), crate::frame_ui::WindowTab::History);
     assert_eq!(
         state.config.target,
         DiffTarget::Range {
@@ -29430,8 +29461,8 @@ fn comparing_a_ref_asks_before_it_gives_up_a_draft() {
         "the view does not move while the question is open"
     );
     state.confirm_switch();
-    assert_eq!(state.views.active(), WorkspaceView::Review);
     assert!(matches!(state.config.target, DiffTarget::Range { .. }));
+    assert!(state.composer_body.text.is_empty());
 }
 
 #[test]
@@ -30981,7 +31012,6 @@ fn comparing_a_ref_leaves_code_mode() {
         assert!(!s.code_mode());
     });
     frames(&mut rt);
-    assert_eq!(rt.state.view(), WorkspaceView::Review);
     assert!(!rt.state.code_mode());
 }
 

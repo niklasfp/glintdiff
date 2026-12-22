@@ -20,6 +20,7 @@ use rune::{Cursor, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Kit, TextInput};
 
 use crate::focus_ui::Move;
+use crate::frame_ui::WindowTab;
 use crate::rows::{BranchRow, BranchRows};
 use crate::theme::GuiTheme;
 use crate::{AppState, FocusPane, WorkspaceView};
@@ -398,8 +399,7 @@ impl AppState {
         self.history.log = CommitLog::new(scope);
         self.history.cursor = 0;
         self.history.version += 1;
-        self.history.inspector = None;
-        self.history.inspector_seq += 1;
+        self.history.close_commit();
         self.nav_scope = crate::NavScope::AllFiles;
         self.focus = FocusPane::Files;
         self.reload_commit_log();
@@ -582,12 +582,20 @@ impl AppState {
         self.status_message = Some("Back to the working tree.".to_string());
     }
 
-    /// Switches to the comparison in Review View once the worker has resolved it.
+    /// Shows the comparison once the worker has resolved it, asking first when text would be
+    /// lost. It is a piece of work of its own: it opens at its changes, or where it was left.
+    /// The one that is on screen already shows its changes.
     pub(crate) fn compare_in_review(&mut self, target: DiffTarget, notice: String) {
-        // Through the same question the worktree comparison asks: a draft is never lost to a
-        // comparison.
-        self.request_target_switch_in_view(target, WorkspaceView::Review);
-        self.status_message = Some(notice);
+        if target.same_review(&self.config.target) && !self.is_switching_review() {
+            self.show_tab(WindowTab::Changes, None);
+            self.set_target(target.clone());
+        } else {
+            self.request_target_switch(target.clone());
+        }
+        // Not while the question is open, nor over the reason it could not be resolved.
+        if self.config.target == target {
+            self.status_message = Some(notice);
+        }
     }
 }
 

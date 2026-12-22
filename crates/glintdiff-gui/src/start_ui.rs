@@ -1,5 +1,5 @@
 //! The start page, Home: what the window shows while no repository is open, and over a review
-//! from the title bar's Home button. A summary at the top (what waits in the Review Queue,
+//! from the strip's Home button. A summary at the top (what waits in the Review Queue,
 //! reviews under way, and Open Repository, Open Pull Request and Review Queue), then two
 //! cards side by side, or one above the other in a narrow window: Suggested reviews, the first
 //! rows of one view of the Review Queue (`review_queue_ui.rs`), and the repositories opened
@@ -402,7 +402,7 @@ impl AppState {
         self.workspace.is_none() || self.start_page_open
     }
 
-    /// The title bar's Home button: over an open review it shows the start page without
+    /// The strip's Home button: over an open review it shows the start page without
     /// closing anything, and a second press goes back to the review. Without a repository
     /// there is nothing to toggle.
     pub fn toggle_start_page(&mut self) {

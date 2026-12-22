@@ -18,12 +18,11 @@
 
 use std::path::{Path, PathBuf};
 
-use glintdiff_core::focus::FocusPane;
 use glintdiff_core::git::{DiffTarget, RepoContext};
 use glintdiff_core::history::HistorySubView;
 use glintdiff_core::workspace_view::WorkspaceViews;
 
-use crate::frame_ui::{WindowTab, nav_scope_of, shortcut};
+use crate::frame_ui::{TabKeyboard, WindowTab, nav_scope_of, shortcut};
 use crate::places::MainPlace;
 use crate::strip_ui::{OpenKind, OpenTitle};
 use crate::{AppState, MainViewMode, PaletteAction, WorkspaceView};
@@ -37,6 +36,10 @@ pub(crate) struct ReviewPlace {
     pub(crate) changes: Option<MainPlace>,
     pub(crate) code: Option<MainPlace>,
     pub(crate) history: HistoryPlace,
+    /// How far the Overview was scrolled.
+    pub(crate) overview: f32,
+    /// The pane each tab had the keyboard in.
+    pub(crate) keyboard: TabKeyboard,
 }
 
 /// Where History was: its list, the row the cursor was on, the file the commits were of and
@@ -46,7 +49,16 @@ pub(crate) struct HistoryPlace {
     pub(crate) list: Option<HistorySubView>,
     pub(crate) cursor: usize,
     pub(crate) file: Option<String>,
-    pub(crate) commit: Option<String>,
+    pub(crate) commit: Option<CommitPlace>,
+}
+
+/// Where a commit was read: the row of the cursor, and the row at the top of the pane by its
+/// key with how far the pane was scrolled into it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CommitPlace {
+    pub(crate) oid: String,
+    pub(crate) cursor: usize,
+    pub(crate) top: Option<(String, f64)>,
 }
 
 /// One piece of open work.
@@ -237,6 +249,8 @@ impl AppState {
             changes: self.frame.changes_place.clone(),
             code: self.frame.code_place.clone(),
             history: self.history_place(),
+            overview: self.frame.overview_offset(),
+            keyboard: self.frame.keyboard,
         }
     }
 
@@ -386,15 +400,14 @@ impl AppState {
             changes,
             code,
             history,
+            overview,
+            keyboard,
         } = place;
         self.frame.changes_place = changes;
         self.frame.code_place = code;
         self.keep_history_place(history);
-        self.focus = match tab {
-            WindowTab::Overview => FocusPane::Diff,
-            WindowTab::History => FocusPane::Files,
-            WindowTab::Changes | WindowTab::Code => self.focus,
-        };
+        self.frame.overview_again = Some(overview);
+        self.frame.keyboard = keyboard;
         match tab {
             WindowTab::Overview => self.frame.overview = true,
             WindowTab::Changes => self.show_changes_place_again(),
@@ -405,6 +418,7 @@ impl AppState {
                 self.frame.code_place = code_place;
             }
         }
+        self.focus_kept_pane();
     }
 
     // ----- Going to an item ---------------------------------------------------------------

@@ -19,6 +19,7 @@ use rune_kit::{Kit, TextInput};
 use crate::AppState;
 use crate::focus_ui::Move;
 use crate::frame_ui::WindowTab;
+use crate::open_items::CommitPlace;
 use crate::theme::GuiTheme;
 use glintdiff_core::focus::FocusPane;
 
@@ -28,6 +29,8 @@ pub const COMMIT_FILTER_KEY: &str = "commit-filter";
 pub const COMMIT_LIST_KEY: &str = "commit-list";
 /// The key of the commit inspector's list.
 pub const COMMIT_INSPECTOR_KEY: &str = "commit-inspector";
+/// The viewport the rows of an open commit scroll in.
+pub const COMMIT_SCROLL_KEY: &str = "commit-inspector-scroll";
 
 /// What the commits navigator and the commit inspector hold.
 pub struct HistoryUi {
@@ -48,6 +51,8 @@ pub struct HistoryUi {
     pub file_head: Option<String>,
     pub inspector: Option<CommitInspector>,
     pub inspector_seq: u64,
+    /// The commit that was asked for and is not here yet, and where in it the reader was.
+    pub(crate) opening: Option<CommitPlace>,
     /// Changes whenever the rows do, so the virtual list is built again.
     pub version: u64,
     /// The rows of the list and of the inspector that the last frame showed.
@@ -76,10 +81,19 @@ impl HistoryUi {
             file_head: None,
             inspector: None,
             inspector_seq: 0,
+            opening: None,
             version: 0,
             list_in_view: 0..0,
             inspector_in_view: 0..0,
         }
+    }
+
+    /// Nothing is read in the main pane: the open commit goes, and so does the answer of one
+    /// that is on its way.
+    pub(crate) fn close_commit(&mut self) {
+        self.inspector = None;
+        self.opening = None;
+        self.inspector_seq += 1;
     }
 
     pub fn is_commits(&self) -> bool {
@@ -137,6 +151,9 @@ pub struct CommitInspector {
     pub detail: CommitDetail,
     pub rows: Vec<InspectorRow>,
     pub cursor: usize,
+    /// The row at the top of the pane by its key, and how far the pane is scrolled into it.
+    pub(crate) top: Option<(String, f64)>,
+    /// Tells the rows of one commit from those of another.
     pub version: u64,
 }
 
@@ -164,7 +181,17 @@ impl CommitInspector {
             detail,
             rows,
             cursor: 0,
+            top: None,
             version: 0,
+        }
+    }
+
+    /// Where the reader is in it.
+    pub(crate) fn place(&self) -> CommitPlace {
+        CommitPlace {
+            oid: self.detail.oid.clone(),
+            cursor: self.cursor,
+            top: self.top.clone(),
         }
     }
 
@@ -332,8 +359,7 @@ impl AppState {
             HistorySubView::Branches => {
                 self.nav_scope = crate::NavScope::AllFiles;
                 self.history.file = None;
-                self.history.inspector = None;
-                self.history.inspector_seq += 1;
+                self.history.close_commit();
                 self.request_branches();
             }
             HistorySubView::Files => {}
@@ -495,9 +521,20 @@ impl AppState {
 
     /// Opens a commit in the inspector.
     pub fn open_commit(&mut self, rev: String) {
+        self.open_commit_at(CommitPlace {
+            oid: rev,
+            cursor: 0,
+            top: None,
+        });
+    }
+
+    /// Opens a commit where it was read before.
+    pub(crate) fn open_commit_at(&mut self, place: CommitPlace) {
         if !self.has_worker() {
             return;
         }
+        let rev = place.oid.clone();
+        self.history.opening = Some(place);
         self.history.inspector_seq += 1;
         let seq = self.history.inspector_seq;
         self.send_worker(crate::worker::WorkerReq::LoadCommitDetail {
@@ -551,12 +588,20 @@ impl AppState {
     }
 
     /// Opens commit `rev`'s review, with `file` in the pane when one is named.
+    ///
+    /// A commit is a part of the work that is checked out. From a pull request or a comparison
+    /// that is another review: text that is not sent is asked about, and what is on screen
+    /// stays as it is until the commit is resolved.
     pub(crate) fn open_commit_in_review_at(&mut self, rev: String, file: Option<String>) {
-        self.history.inspector = None;
-        self.history.inspector_seq += 1;
+        let target = glintdiff_core::git::DiffTarget::SingleCommit { rev };
+        if !target.same_review(&self.config.target) || self.is_switching_review() {
+            self.request_target_switch_with(target, crate::worker::AfterReload::Commit { file });
+            return;
+        }
+        self.history.close_commit();
         self.switch_workspace_view(crate::WorkspaceView::Review, None);
         self.clear_pending_jump();
-        self.config.target = glintdiff_core::git::DiffTarget::SingleCommit { rev };
+        self.config.target = target;
         self.switching_review = true;
         if let Some(path) = &file {
             self.selected_path = Some(path.clone());
@@ -593,7 +638,8 @@ impl AppState {
                 Move::Left | Move::Right => return false,
             }
             let index = self.history.inspector.as_ref().map_or(0, |i| i.cursor);
-            tx.scroll_into_view_in("commit-inspector-scroll", format!("commit-line-{index}"));
+            tx.scroll_into_view_in(COMMIT_SCROLL_KEY, format!("commit-line-{index}"));
+            self.frame.commit_was_moved();
             return true;
         }
         let page = self.history.list_in_view.len().max(1);
@@ -709,8 +755,18 @@ impl AppState {
                 if seq != self.history.inspector_seq || self.view() != crate::WorkspaceView::Repo {
                     return;
                 }
-                self.history.inspector = Some(CommitInspector::new(*detail));
-                self.focus = FocusPane::Diff;
+                let mut commit = CommitInspector::new(*detail);
+                commit.version = seq;
+                let place = self.history.opening.take();
+                if let Some(place) = &place {
+                    commit.cursor = place.cursor.min(commit.len().saturating_sub(1));
+                    commit.top.clone_from(&place.top);
+                }
+                // One that is opened again leaves the keyboard in the pane that has it.
+                if place.is_none_or(|place| place.top.is_none()) {
+                    self.focus = FocusPane::Diff;
+                }
+                self.history.inspector = Some(commit);
                 self.status_message = None;
             }
             WorkerResp::FileHistoryLoaded {
@@ -1195,6 +1251,7 @@ pub fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit, _syn: &Syntax
         );
 
     let estimate = theme.fonts.small.line_height + 10.0;
+    let into = s.frame.commit_scroll.clone();
     let len = inspector.len();
     let cursor = inspector.cursor;
     let (row_theme, row_kit) = (theme.clone(), kit.clone());
@@ -1226,11 +1283,12 @@ pub fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit, _syn: &Syntax
         .child(
             kit.scroll_bar(
                 col()
-                    .key("commit-inspector-scroll")
+                    .key(COMMIT_SCROLL_KEY)
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)
                     .scroll(Default::default())
+                    .on_scroll_offset(move |pos| into.set(pos))
                     .child(list),
             ),
         );

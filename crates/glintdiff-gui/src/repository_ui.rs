@@ -187,9 +187,6 @@ pub(crate) struct RepositoryUi {
     pick: Option<Option<PullRequestRef>>,
     /// The switch that waits for an answer about unsaved text.
     pub(crate) confirm: Option<PendingSwitch>,
-    /// The view the review opens in once the pending target switch is made (a comparison
-    /// asked from Repo View opens in Review View).
-    switch_to_view: Option<WorkspaceView>,
     /// Background probe or open in progress for a repository switch. Dropping it cancels
     /// applying its result.
     job: Option<RepoJob>,
@@ -581,8 +578,16 @@ impl AppState {
             Some(crate::thread_actions_ui::ThreadDialog::Confirm { pending, .. })
                 if matches!(pending.action, glintdiff_core::thread_actions::ThreadAction::Reply(_))
         );
-        if typed(&self.thread_reply) || reply_confirming {
+        // One put aside, or one GitHub refused, waits for its thread's composer to open again.
+        let reply_kept = self
+            .pr_threads()
+            .iter()
+            .any(|thread| self.thread_actions.kept_reply(&thread.id).is_some());
+        if typed(&self.thread_reply) || reply_confirming || reply_kept {
             drafts.push("The reply to a GitHub thread you are writing");
+        }
+        if self.thread_actions.reply_on_its_way() {
+            drafts.push("The reply GitHub has not taken yet");
         }
         if typed(&self.assistant_input) {
             drafts.push("The question to the assistant you have not sent");
@@ -596,7 +601,9 @@ impl AppState {
         if self.assistant_runners.is_busy(AssistantMode::Code) {
             drafts.push("The change the Code Mode agent is still making");
         }
-        if self.settings.open && self.settings.is_dirty() {
+        let settings = &self.settings;
+        let half_typed = !settings.views.draft.is_blank() || !settings.labels.draft.is_blank();
+        if settings.open && (settings.is_dirty() || half_typed) {
             drafts.push("The settings you changed and have not saved");
         }
         if !self.patterns_ui.form.draft.is_blank() {
@@ -612,7 +619,6 @@ impl AppState {
         if self.repository.confirm.take().is_none() {
             return;
         }
-        self.repository.switch_to_view = None;
         self.item_not_closed();
         // A pull request that was fetched and is not shown after all.
         self.fetched_pull_request_dropped();
@@ -649,35 +655,22 @@ impl AppState {
     /// Shows another review of the repository in place of this one (a comparison with another
     /// worktree's branch), asking first when text or an answer would be lost.
     pub(crate) fn request_target_switch(&mut self, target: DiffTarget) {
-        self.request_target_switch_with(target, None, AfterReload::Switched);
-    }
-
-    /// [`Self::request_target_switch`] that shows `view` once the switch is made: a
-    /// comparison asked for from Repo View opens in Review View, after the same question.
-    pub(crate) fn request_target_switch_in_view(
-        &mut self,
-        target: DiffTarget,
-        view: WorkspaceView,
-    ) {
-        self.request_target_switch_with(target, Some(view), AfterReload::Switched);
+        self.request_target_switch_with(target, AfterReload::Switched);
     }
 
     /// Shows a pull request that was fetched, after the same question. `notice` says what was
     /// fetched.
     pub(crate) fn request_pull_request_switch(&mut self, target: DiffTarget, notice: String) {
-        self.request_target_switch_with(target, None, AfterReload::PullRequest { notice });
+        self.request_target_switch_with(target, AfterReload::PullRequest { notice });
     }
 
-    fn request_target_switch_with(
-        &mut self,
-        target: DiffTarget,
-        view: Option<WorkspaceView>,
-        then: AfterReload,
-    ) {
+    /// [`Self::request_target_switch`] that ends with `then` once the new review is resolved.
+    /// Until that answer is here the review on screen keeps its tab, its files and its place:
+    /// they are what its item comes back to, and what stays when the new one does not resolve.
+    pub(crate) fn request_target_switch_with(&mut self, target: DiffTarget, then: AfterReload) {
         if self.repository.confirm.is_some() || self.quit_awaits_answer() {
             return;
         }
-        self.repository.switch_to_view = view;
         let switch = Switch::Target { target, then };
         let drafts = self.unsaved_drafts();
         if drafts.is_empty() {
@@ -733,9 +726,6 @@ impl AppState {
             Switch::Target { target, then } => {
                 // The agent of Code Mode is stopped before another view or review shows.
                 self.leave_code_mode();
-                if let Some(view) = self.repository.switch_to_view.take() {
-                    self.switch_workspace_view(view, None);
-                }
                 // The drafts the question was about go with the review they were written in.
                 self.assistant_runners.cancel();
                 self.assistant_input = rune::TextEdit::default();
