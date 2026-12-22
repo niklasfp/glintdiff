@@ -1,0 +1,545 @@
+//! The work that is open: what the strip on the left lists, what each item remembers, and going
+//! from one to another.
+//!
+//! **One review is loaded at a time.** The review on screen is the active item, and everything
+//! that belongs to it is in [`AppState`]. The other items are a name, what it takes to open
+//! them again and a [`ReviewPlace`]: a tab, two places in a file and what each view remembers,
+//! which are paths and numbers, never a file, a diff or a list of changes. An item more
+//! therefore costs next to no memory.
+//!
+//! **An item follows the review, not the other way round.** Whatever changes the review on
+//! screen (the switcher, a comparison from the Branches list, a pull request, a folder dropped
+//! on the window, `--pr`) goes through the same two moments: [`AppState::leave_item`] while the
+//! review left behind is still there, and [`AppState::follow_review`] once the new one is. So
+//! nothing that opens a review has to know the strip, and a review that is opened again some
+//! other way comes back to where it was as well.
+//!
+//! The list lives as long as the window. It is not stored: a start begins with an empty strip.
+
+use std::path::{Path, PathBuf};
+
+use glintdiff_core::focus::FocusPane;
+use glintdiff_core::git::{DiffTarget, RepoContext};
+use glintdiff_core::history::HistorySubView;
+use glintdiff_core::workspace_view::WorkspaceViews;
+
+use crate::frame_ui::{WindowTab, nav_scope_of, shortcut};
+use crate::places::MainPlace;
+use crate::strip_ui::{OpenKind, OpenTitle};
+use crate::{AppState, MainViewMode, PaletteAction, WorkspaceView};
+
+/// Where the reader was in a review that is not on screen.
+#[derive(Clone, Debug)]
+pub(crate) struct ReviewPlace {
+    pub(crate) tab: WindowTab,
+    /// What Changes and Code remember: the side panel's tab, the navigator, a browsed ref.
+    pub(crate) views: WorkspaceViews,
+    pub(crate) changes: Option<MainPlace>,
+    pub(crate) code: Option<MainPlace>,
+    pub(crate) history: HistoryPlace,
+}
+
+/// Where History was: its list, the row the cursor was on, the file the commits were of and
+/// the commit that was open.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HistoryPlace {
+    pub(crate) list: Option<HistorySubView>,
+    pub(crate) cursor: usize,
+    pub(crate) file: Option<String>,
+    pub(crate) commit: Option<String>,
+}
+
+/// One piece of open work.
+///
+/// The work checked out in a working tree is one item, whichever part of it is compared. A
+/// review that is read from Git (a pull request, a comparison) is one item under its name
+/// within the repository, and any worktree of the repository can show it.
+#[derive(Clone, Debug)]
+pub struct OpenItem {
+    pub id: u64,
+    pub title: OpenTitle,
+    /// The working tree it is opened from, as it was opened and with its links resolved.
+    workdir: PathBuf,
+    tree: PathBuf,
+    /// The repository, which its worktrees share: its common Git directory, resolved.
+    repository: PathBuf,
+    /// The name of the review ([`RepoContext::branch_name`]).
+    review: String,
+    target: DiffTarget,
+    cli_base: Option<String>,
+    /// How far it had come when it was left. [`AppState::item_status`] has it for every item,
+    /// the one on screen too.
+    status: ItemStatus,
+    /// Where the reader was. `None` for the active item, and for one that was never left.
+    place: Option<ReviewPlace>,
+}
+
+/// How far the review of an item has come, and whether it needs the reviewer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ItemStatus {
+    /// How many of its files are reviewed, and how many it has.
+    pub reviewed: usize,
+    pub total: usize,
+    /// An agent waits for the reviewer there.
+    pub waiting: bool,
+}
+
+impl ItemStatus {
+    /// How far the review has come, from 0 to 1. Without a file there is nothing to do.
+    pub fn progress(&self) -> f32 {
+        if self.total == 0 {
+            return 0.0;
+        }
+        self.reviewed as f32 / self.total as f32
+    }
+
+    /// The status in words, each after a comma, to follow the item's name.
+    pub fn spoken(&self) -> String {
+        let mut words = String::new();
+        if self.total > 0 {
+            words.push_str(&format!(
+                ", {} of {} files reviewed",
+                self.reviewed, self.total
+            ));
+        }
+        if self.waiting {
+            words.push_str(", an agent waits for your answer");
+        }
+        words
+    }
+}
+
+impl OpenItem {
+    /// Whether it is the review `context` of `target`, opened in `tree` of `repository`.
+    fn is_review(
+        &self,
+        target: &DiffTarget,
+        context: &RepoContext,
+        tree: &Path,
+        repository: &Path,
+    ) -> bool {
+        match (self.target.is_checked_out(), target.is_checked_out()) {
+            (true, true) => self.tree == tree,
+            (false, false) => self.repository == repository && self.review == context.branch_name,
+            _ => false,
+        }
+    }
+
+    pub fn workdir(&self) -> &Path {
+        &self.workdir
+    }
+}
+
+/// The items of the strip, in the order they were opened.
+#[derive(Default)]
+pub struct OpenItems {
+    items: Vec<OpenItem>,
+    active: Option<u64>,
+    last_id: u64,
+    /// The active item goes away when it is left: it is being closed.
+    closing: Option<u64>,
+    /// The active item is only on the way to a pull request of its repository: nobody asked
+    /// for the branch that is checked out there.
+    passing: Option<u64>,
+    /// The active item was not in the strip before this review was opened.
+    new: Option<u64>,
+    /// Where the reader was in the item that is being opened, until its changes are listed.
+    arriving: Option<ReviewPlace>,
+    /// Counts the changes to which items there are and what they are called.
+    version: u64,
+}
+
+impl OpenItems {
+    pub fn items(&self) -> &[OpenItem] {
+        &self.items
+    }
+
+    /// The item on screen, or under Home while it covers the review.
+    pub fn active(&self) -> Option<u64> {
+        self.active
+    }
+
+    pub fn get(&self, id: u64) -> Option<&OpenItem> {
+        self.items.iter().find(|item| item.id == id)
+    }
+
+    /// Another number after every change to which items there are and what they are called.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    fn active_mut(&mut self) -> Option<&mut OpenItem> {
+        let id = self.active?;
+        self.items.iter_mut().find(|item| item.id == id)
+    }
+}
+
+/// What it takes to open an item again, handed to the thread that opens its repository.
+#[derive(Clone, Debug)]
+pub(crate) struct ItemTarget {
+    pub(crate) target: DiffTarget,
+    pub(crate) cli_base: Option<String>,
+}
+
+impl AppState {
+    // ----- Following the review -----------------------------------------------------------
+
+    /// The review on screen is about to be replaced: where the reader is in it is put aside.
+    /// Called while everything of it is still there. An item that is being closed goes away
+    /// instead, and so does one that was only on the way to a pull request.
+    pub(crate) fn leave_item(&mut self, for_pull_request: bool) {
+        let Some(id) = self.open_items.active.take() else {
+            return;
+        };
+        self.open_items.new = None;
+        let passed = self.open_items.passing.take() == Some(id) && for_pull_request;
+        let closed = self.open_items.closing.take() == Some(id);
+        if passed || closed {
+            self.open_items.items.retain(|item| item.id != id);
+            self.open_items.version += 1;
+            return;
+        }
+        let status = ItemStatus {
+            // An agent of it is stopped with the review: nothing waits there any more.
+            waiting: false,
+            ..self.status_on_screen()
+        };
+        // A review that is left before its changes were listed was not returned to yet.
+        let listed = self.changes_are_listed() && self.open_items.arriving.is_none();
+        let place = match self.open_items.arriving.take() {
+            Some(place) => place,
+            None => self.review_place(),
+        };
+        if let Some(item) = self.open_items.items.iter_mut().find(|item| item.id == id) {
+            item.place = Some(place);
+            if listed {
+                item.status = status;
+            }
+        }
+    }
+
+    /// Where the reader is in the review on screen.
+    fn review_place(&mut self) -> ReviewPlace {
+        let tab = self.tab();
+        self.remember_view_state();
+        ReviewPlace {
+            tab,
+            views: self.views.clone(),
+            changes: self.frame.changes_place.clone(),
+            code: self.frame.code_place.clone(),
+            history: self.history_place(),
+        }
+    }
+
+    /// The review on screen is `self.workspace` now: its item becomes the active one, new at
+    /// the end of the strip when it was not open. What was put aside when it was left is kept
+    /// for [`Self::arrive`]. While the review stays the same this only brings the item's name
+    /// and target up to date.
+    pub(crate) fn follow_review(&mut self) {
+        let (Some(ws), Some(title)) = (&self.workspace, self.open_title()) else {
+            return;
+        };
+        let target = ws.target.clone();
+        let context = &ws.context;
+        let workdir = ws.git.workdir();
+        let known = self.open_items.active_mut().filter(|item| {
+            item.workdir == workdir
+                && item.target.same_review(&target)
+                && (target.is_checked_out() || item.review == context.branch_name)
+        });
+        if let Some(item) = known {
+            let renamed = item.title != title;
+            item.title = title;
+            item.review.clone_from(&context.branch_name);
+            item.target = target;
+            self.open_items.version += u64::from(renamed);
+            return;
+        }
+        // A path that cannot be resolved is compared as it is written.
+        let resolved = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let (tree, repository) = (resolved(workdir), resolved(&context.git_common_dir));
+        let open = self
+            .open_items
+            .items
+            .iter()
+            .position(|item| item.is_review(&target, context, &tree, &repository));
+        let mut item = OpenItem {
+            id: self.open_items.last_id + 1,
+            title,
+            workdir: workdir.to_path_buf(),
+            tree,
+            repository,
+            review: context.branch_name.clone(),
+            target,
+            cli_base: self.config.cli_base.clone(),
+            status: ItemStatus::default(),
+            place: None,
+        };
+        let items = &mut self.open_items;
+        items.active = Some(item.id);
+        items.version += 1;
+        match open {
+            Some(at) => {
+                let before = &mut items.items[at];
+                item.id = before.id;
+                item.status = before.status;
+                items.active = Some(item.id);
+                items.arriving = before.place.take();
+                *before = item;
+            }
+            None => {
+                items.last_id = item.id;
+                items.new = Some(item.id);
+                items.arriving = None;
+                items.items.push(item);
+            }
+        }
+    }
+
+    /// How far `item` has come: what the review on screen says for the active one, and what it
+    /// had come to when it was left for the others.
+    pub fn item_status(&self, item: &OpenItem) -> ItemStatus {
+        if self.open_items.active != Some(item.id) {
+            return item.status;
+        }
+        let on_screen = self.status_on_screen();
+        if self.changes_are_listed() {
+            on_screen
+        } else {
+            // It is opened again: until its changes are listed it says what it said before.
+            ItemStatus {
+                waiting: on_screen.waiting,
+                ..item.status
+            }
+        }
+    }
+
+    fn status_on_screen(&self) -> ItemStatus {
+        ItemStatus {
+            reviewed: self.summary.reviewed_files,
+            total: self.summary.total_files,
+            waiting: self.code_assistant.waiting_permission().is_some(),
+        }
+    }
+
+    /// The repository was only opened for a pull request of it, which is being fetched. A
+    /// branch that was open already stays.
+    pub(crate) fn item_is_passing(&mut self) {
+        self.open_items.passing = self.open_items.new;
+    }
+
+    /// The pull request did not come: the branch that is checked out is what is open.
+    pub(crate) fn item_stays(&mut self) {
+        self.open_items.passing = None;
+    }
+
+    // ----- Coming back --------------------------------------------------------------------
+
+    /// Both views as the item that is being opened left them, before any of its files show. A
+    /// review that is new here starts at its changes, with the side panel the reader had.
+    pub(crate) fn views_of_arriving_item(&mut self) {
+        let views = match &self.open_items.arriving {
+            Some(place) => place.views.clone(),
+            None => self.views_for_new_item(),
+        };
+        self.views = views;
+        self.nav_scope = nav_scope_of(self.view());
+        self.main_view_mode = match self.view() {
+            WorkspaceView::Review => MainViewMode::Diff,
+            WorkspaceView::Repo => MainViewMode::Source,
+        };
+        self.restore_view_state();
+        self.nav_rows_changed();
+    }
+
+    /// The views of a review nobody has been in yet. Which tab the side panel shows is the
+    /// reader's habit, so it is the one thing taken over.
+    pub(crate) fn views_for_new_item(&self) -> WorkspaceViews {
+        let mut views = WorkspaceViews::new();
+        for view in [WorkspaceView::Review, WorkspaceView::Repo] {
+            views.memory_of_mut(view).inspector_tab = self.views.memory_of(view).inspector_tab;
+        }
+        views
+    }
+
+    /// The changes of the item that was opened are listed: the tab, file, line and scroll
+    /// position it was left at. One that is new here shows its first file.
+    pub(crate) fn arrive(&mut self) {
+        let Some(place) = self.open_items.arriving.take() else {
+            if self.tab() == WindowTab::Changes {
+                self.show_first_file();
+            }
+            return;
+        };
+        let ReviewPlace {
+            tab,
+            views: _,
+            changes,
+            code,
+            history,
+        } = place;
+        self.frame.changes_place = changes;
+        self.frame.code_place = code;
+        self.keep_history_place(history);
+        self.focus = match tab {
+            WindowTab::Overview => FocusPane::Diff,
+            WindowTab::History => FocusPane::Files,
+            WindowTab::Changes | WindowTab::Code => self.focus,
+        };
+        match tab {
+            WindowTab::Overview => self.frame.overview = true,
+            WindowTab::Changes => self.show_changes_place_again(),
+            WindowTab::Code => self.return_to_code(None, None),
+            WindowTab::History => {
+                let code_place = self.frame.code_place.take();
+                self.enter_history();
+                self.frame.code_place = code_place;
+            }
+        }
+    }
+
+    // ----- Going to an item ---------------------------------------------------------------
+
+    /// Shows the item `id`: back from Home when it is the one open, else its review in place of
+    /// the one on screen. Asks first when text would be lost.
+    pub fn switch_to_item(&mut self, id: u64) {
+        self.open_items.closing = None;
+        self.go_to_item(id);
+    }
+
+    fn go_to_item(&mut self, id: u64) {
+        if self.switch_awaits_answer() || self.quit_awaits_answer() {
+            return;
+        }
+        let Some(item) = self.open_items.get(id).cloned() else {
+            return;
+        };
+        if self.open_items.active == Some(id) && !self.is_leaving_review() {
+            self.close_review_queue_page();
+            self.close_start_page();
+            return;
+        }
+        let again = ItemTarget {
+            target: item.target,
+            cli_base: item.cli_base,
+        };
+        // Another review of the repository that is open needs no other worker.
+        let checked_out = again.target.is_checked_out();
+        let same_repository = self
+            .open_items
+            .active
+            .and_then(|active| self.open_items.get(active))
+            .is_some_and(|open| {
+                if checked_out {
+                    open.tree == item.tree
+                } else {
+                    open.repository == item.repository
+                }
+            });
+        if same_repository && !self.is_opening_repository() {
+            if checked_out {
+                self.config.cli_base = again.cli_base;
+            }
+            self.request_target_switch(again.target);
+        } else {
+            self.open_item_repository(item.workdir, again);
+        }
+    }
+
+    /// Whether another review is on its way in place of the one on screen.
+    fn is_leaving_review(&self) -> bool {
+        self.is_opening_repository() || self.is_switching_review()
+    }
+
+    /// `⌘1`–`⌘9`: the item at `place` of the strip, counted from one.
+    pub fn switch_to_item_at(&mut self, place: usize) {
+        let item = place
+            .checked_sub(1)
+            .and_then(|at| self.open_items.items.get(at));
+        match item.map(|item| item.id) {
+            Some(id) => self.switch_to_item(id),
+            None => {
+                self.status_message = Some(match self.open_items.items.len() {
+                    0 => "Nothing is open yet.".to_string(),
+                    1 => "One item is open.".to_string(),
+                    n => format!("{n} items are open."),
+                });
+            }
+        }
+    }
+
+    /// The commands of the palette that show and close the open items.
+    pub(crate) fn item_palette_entries(&self) -> Vec<(String, Option<String>, PaletteAction)> {
+        let items = self.open_items.items();
+        let on_screen = self.open_items.active.filter(|_| !self.covers_review());
+        let show = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| on_screen != Some(item.id))
+            .map(|(at, item)| {
+                let key = (at < 9).then(|| shortcut(&(at + 1).to_string()));
+                let label = format!("Switch to {}", item.title.spoken());
+                (label, key, PaletteAction::SwitchToItem(item.id))
+            });
+        let close = items.iter().map(|item| {
+            let label = format!("Close {}", item.title.spoken());
+            (label, None, PaletteAction::CloseItem(item.id))
+        });
+        show.chain(close).collect()
+    }
+
+    // ----- Closing an item ----------------------------------------------------------------
+
+    /// Takes an item out of the strip. Nothing else happens to it: its review, comments and
+    /// branch stay as they are. When it is the one on screen, the item beside it shows, or Home
+    /// after the last one.
+    pub fn close_item(&mut self, id: u64) {
+        if self.switch_awaits_answer() || self.quit_awaits_answer() {
+            return;
+        }
+        let items = &mut self.open_items.items;
+        let Some(at) = items.iter().position(|item| item.id == id) else {
+            return;
+        };
+        if self.open_items.active != Some(id) {
+            items.remove(at);
+            self.open_items.version += 1;
+            return;
+        }
+        let beside = items
+            .get(at + 1)
+            .or_else(|| at.checked_sub(1).map(|at| &items[at]));
+        match beside.map(|item| item.id) {
+            Some(beside) => {
+                self.open_items.closing = Some(id);
+                self.go_to_item(beside);
+                if !self.switch_awaits_answer() && !self.is_leaving_review() {
+                    // The switch was refused, or is done already.
+                    self.open_items.closing = None;
+                }
+            }
+            None => self.close_repository(),
+        }
+    }
+
+    /// The review on screen is closed for good: its item goes with it.
+    pub(crate) fn closing_active_item(&mut self) {
+        self.open_items.closing = self.open_items.active;
+    }
+
+    /// The switch the item was to be closed by did not happen: it stays.
+    pub(crate) fn item_not_closed(&mut self) {
+        self.open_items.closing = None;
+    }
+}
+
+/// The name of an item as its tile has room for: the last part of a branch.
+pub(crate) fn short_name(title: &OpenTitle) -> String {
+    match title.kind {
+        OpenKind::PullRequest(number) => number.to_string(),
+        OpenKind::Worktree | OpenKind::Comparison => {
+            let name = title.name.trim_end_matches('/');
+            name.rsplit('/').next().unwrap_or(name).to_string()
+        }
+    }
+}

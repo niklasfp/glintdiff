@@ -304,7 +304,7 @@ fn symbol_rows(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 symbol_row_el(st, index, current == Some(index), &theme, &kit)
             },
         )
-        .virtual_rows_version(s.symbols.revision())
+        .virtual_rows_version(s.list_version(s.symbols.revision()))
 }
 
 /// Points a row is indented by per symbol around it.

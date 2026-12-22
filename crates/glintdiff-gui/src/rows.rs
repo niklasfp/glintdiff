@@ -1260,6 +1260,9 @@ impl RowCache {
             nav_rev: self.nav_rev + 1,
             nav_values_rev: self.nav_values_rev + 1,
             file_epoch: self.file_epoch + 1,
+            // The versions of the lists count on as well: Rune keeps the rows of a list that is
+            // off the screen, and shows them again for a version it knows.
+            builds: self.builds.clone(),
             ..Self::default()
         }
     }

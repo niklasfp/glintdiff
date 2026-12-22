@@ -1,0 +1,484 @@
+//! The strip's open items: what is listed, going from one to another and back to where the
+//! reader was, and closing them.
+
+use std::path::PathBuf;
+
+use super::*;
+use crate::frame_ui::WindowTab;
+use crate::open_items::OpenItem;
+use crate::strip_ui::{CLOSE_ITEM, OpenKind, SHOW_ITEM, open_item_key};
+
+/// A repository with a long changed file, checked out on a branch, and a worktree of it on
+/// `feat/linked` with the same long file changed.
+fn open_work_fixture() -> (Fixture, PathBuf) {
+    let fx = create_worktree_fixture();
+    let linked = fx._dir.path().join("linked");
+    let mut long = String::from("pub fn discount(price: i64, pct: i64) -> i64 {\n");
+    for i in 0..400 {
+        long.push_str(&format!("    let step_{i} = price + {i};\n"));
+    }
+    long.push_str("    price\n}\n");
+    std::fs::write(fx.config.repo_path.join(PRICING), &long).unwrap();
+    std::fs::write(linked.join(PRICING), &long).unwrap();
+    (fx, linked)
+}
+
+fn command() -> Mods {
+    if cfg!(target_os = "macos") {
+        Mods {
+            cmd: true,
+            logo: true,
+            ..Mods::default()
+        }
+    } else {
+        Mods {
+            ctrl: true,
+            cmd: true,
+            ..Mods::default()
+        }
+    }
+}
+
+/// The answer to fetching `key`, which the fixture has fetched already.
+fn opened(
+    fx: &Fixture,
+    key: &glintdiff_core::pull_request::PullRequestKey,
+) -> glintdiff_core::pull_request::OpenedPullRequest {
+    glintdiff_core::pull_request::OpenedPullRequest {
+        key: key.clone(),
+        target: key.target(),
+        pull_request: rt_pull_request(fx, key),
+        head_oid: "0123456789abcdef0123456789abcdef01234567".into(),
+        head_in_fork: false,
+        notices: Vec::new(),
+    }
+}
+
+fn names(s: &AppState) -> Vec<String> {
+    s.open_items
+        .items()
+        .iter()
+        .map(|item| item.title.name.clone())
+        .collect()
+}
+
+fn active(s: &AppState) -> &OpenItem {
+    let id = s.open_items.active().expect("an item is on screen");
+    s.open_items.get(id).expect("the active item is listed")
+}
+
+fn id_of(s: &AppState, name: &str) -> u64 {
+    s.open_items
+        .items()
+        .iter()
+        .find(|item| item.title.name == name)
+        .unwrap_or_else(|| panic!("no item {name}: {:?}", names(s)))
+        .id
+}
+
+/// Where the pane is: its file, the cursor's line, and the row at its top with how far it is
+/// scrolled into it.
+type Reading = (String, Option<(DiffSide, u32)>, Option<(String, f64)>);
+
+fn reading(rt: &Runtime<AppState>) -> Reading {
+    let place = rt.state.main_place().expect("a file is in the pane");
+    (place.path.clone(), rt.state.cursor_line(), place.top)
+}
+
+/// Puts the cursor on `line` and scrolls the pane a little past where that left it.
+fn read_at(rt: &mut Runtime<AppState>, scroll: &'static str, line: u32) {
+    let path = rt.state.shown_path().expect("a file").to_string();
+    rt.update(move |s, tx| s.navigate_to_target(path, line, DiffSide::New, true, Some(tx)));
+    settle(rt);
+    let [x, y] = rect_center(element_rect(rt, scroll));
+    rt.wheel(x, y, -57.0);
+    settle(rt);
+}
+
+#[test]
+fn an_item_comes_back_at_its_tab_file_line_and_scroll_position() {
+    use crate::preview::{DIFF_SCROLL_KEY, SOURCE_SCROLL_KEY};
+
+    let (fx, linked) = open_work_fixture();
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    assert_eq!(names(&rt.state), ["feat/safe-discount"]);
+
+    // Changes, far down a long diff.
+    read_at(&mut rt, DIFF_SCROLL_KEY, 220);
+    let first = reading(&rt);
+    assert_eq!(first.1, Some((DiffSide::New, 220)));
+    assert!(first.2.as_ref().is_some_and(|(_, into)| *into > 0.0));
+
+    // Another worktree opens as an item of its own, at its changes, and is read in Code.
+    rt.update(|s, _| s.open_worktree_repository(linked.clone()));
+    settle(&mut rt);
+    assert_eq!(names(&rt.state), ["feat/safe-discount", "feat/linked"]);
+    assert_eq!(active(&rt.state).title.kind, OpenKind::Worktree);
+    assert_eq!(rt.state.tab(), WindowTab::Changes);
+    text_key(&mut rt, "3");
+    settle(&mut rt);
+    read_at(&mut rt, SOURCE_SCROLL_KEY, 310);
+    let second = reading(&rt);
+
+    // `⌘1` and `⌘2` go back and forth, each to where it was.
+    for _ in 0..2 {
+        press(&mut rt, Key::Text("1".into()), command());
+        settle(&mut rt);
+        assert_eq!(active(&rt.state).title.name, "feat/safe-discount");
+        assert_eq!(rt.state.tab(), WindowTab::Changes);
+        assert_eq!(reading(&rt), first);
+        press(&mut rt, Key::Text("2".into()), command());
+        settle(&mut rt);
+        assert_eq!(active(&rt.state).title.name, "feat/linked");
+        assert_eq!(rt.state.tab(), WindowTab::Code);
+        assert_eq!(reading(&rt), second);
+    }
+    assert_eq!(rt.state.open_items.items().len(), 2, "nothing opened twice");
+
+    // The tab that was not on screen keeps its place as well.
+    text_key(&mut rt, "2");
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::Changes);
+    assert_eq!(rt.state.shown_path(), Some(PRICING));
+}
+
+#[test]
+fn a_pull_request_and_the_checked_out_branch_are_two_items_of_one_repository() {
+    let fx = create_fixture();
+    let key = fetch_pull_request_locally(&fx);
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    rt.update(|s, _| s.request_target_switch(key.target()));
+    settle(&mut rt);
+
+    let item = active(&rt.state);
+    assert_eq!(item.title.kind, OpenKind::PullRequest(7));
+    assert_eq!(item.title.name, "feat: clamp discount percentage");
+    let status = rt.state.item_status(item);
+    assert_eq!((status.reviewed, status.total), (0, 2));
+
+    // One file is reviewed there, and the other one is on screen.
+    rt.update(|s, _| s.select_file(PRICING_TEST));
+    settle(&mut rt);
+    text_key(&mut rt, "v");
+    settle(&mut rt);
+    assert_eq!(rt.state.item_status(active(&rt.state)).reviewed, 1);
+    let shown = rt.state.shown_path().map(str::to_string);
+
+    // The branch has its own part of the work on screen, which is still one item.
+    press(&mut rt, Key::Text("1".into()), command());
+    settle(&mut rt);
+    rt.update(|s, _| s.show_part(DiffTarget::UncommittedOnly));
+    settle(&mut rt);
+    assert_eq!(rt.state.open_items.items().len(), 2);
+    text_key(&mut rt, "1");
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::Overview);
+
+    // The strip goes on saying how far the pull request has come while it is not loaded.
+    let tile = open_item_key(id_of(&rt.state, "feat: clamp discount percentage"));
+    let label = labelled(&rt, &tile);
+    assert!(
+        label.contains("#7") && label.contains("1 of 2 files"),
+        "{label}"
+    );
+    click(&mut rt, &tile);
+    settle(&mut rt);
+    assert_eq!(rt.state.config.target, key.target());
+    assert_eq!(rt.state.shown_path().map(str::to_string), shown);
+
+    // Back on the branch: its Overview, and the part of the work that was compared.
+    press(&mut rt, Key::Text("1".into()), command());
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::Overview);
+    assert_eq!(rt.state.config.target, DiffTarget::UncommittedOnly);
+    text_key(&mut rt, "2");
+    settle(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some(PRICING), "a file shows");
+}
+
+fn labelled(rt: &Runtime<AppState>, key: &str) -> String {
+    accessible(rt, key).1
+}
+
+#[test]
+fn history_comes_back_with_its_commit_and_the_row_of_the_list() {
+    let (fx, linked) = open_work_fixture();
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    text_key(&mut rt, "4");
+    settle(&mut rt);
+    text_key(&mut rt, "j");
+    press(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    let commit = |s: &AppState| s.history.inspector.as_ref().map(|c| c.detail.oid.clone());
+    let opened = commit(&rt.state);
+    assert!(opened.is_some());
+    assert_eq!(rt.state.history.cursor, 1);
+
+    rt.update(|s, _| s.open_worktree_repository(linked));
+    settle(&mut rt);
+    assert!(rt.state.history.is_empty(), "the other history is let go");
+    press(&mut rt, Key::Text("1".into()), command());
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::History);
+    assert_eq!(rt.state.history.cursor, 1);
+    assert_eq!(commit(&rt.state), opened);
+
+    // Left again from another tab, History still has its place.
+    text_key(&mut rt, "2");
+    settle(&mut rt);
+    press(&mut rt, Key::Text("2".into()), command());
+    settle(&mut rt);
+    press(&mut rt, Key::Text("1".into()), command());
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::Changes);
+    text_key(&mut rt, "4");
+    settle(&mut rt);
+    assert_eq!(rt.state.history.cursor, 1);
+    assert_eq!(commit(&rt.state), opened);
+}
+
+#[test]
+fn unsent_text_is_asked_about_before_another_item_shows() {
+    let (fx, linked) = open_work_fixture();
+    {
+        let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+        settle(&mut rt);
+        rt.update(|s, _| s.open_worktree_repository(linked));
+        settle(&mut rt);
+        rt.update(|s, _| s.assistant_input = rune::TextEdit::new("a question not yet sent"));
+        settle(&mut rt);
+
+        // Another working tree: the question comes, and keeping the text changes nothing.
+        press(&mut rt, Key::Text("1".into()), command());
+        settle(&mut rt);
+        assert!(rt.state.switch_awaits_answer());
+        press(&mut rt, Key::Escape, plain());
+        settle(&mut rt);
+        assert_eq!(active(&rt.state).title.name, "feat/linked");
+        assert_eq!(rt.state.assistant_input.text, "a question not yet sent");
+
+        // Closing the item asks as well, and it stays when the text is kept.
+        let id = active(&rt.state).id;
+        rt.update(|s, _| s.close_item(id));
+        settle(&mut rt);
+        assert!(rt.state.switch_awaits_answer());
+        press(&mut rt, Key::Escape, plain());
+        settle(&mut rt);
+        press(&mut rt, Key::Text("1".into()), command());
+        settle(&mut rt);
+        press(&mut rt, Key::Tab, plain());
+        press(&mut rt, Key::Enter, plain());
+        settle(&mut rt);
+        assert_eq!(active(&rt.state).title.name, "feat/safe-discount");
+        assert!(rt.state.assistant_input.text.is_empty());
+        assert_eq!(rt.state.open_items.items().len(), 2, "it was not closed");
+    }
+
+    // From a pull request the parts of the checked-out work are another review.
+    let fx = create_fixture();
+    let key = fetch_pull_request_locally(&fx);
+    let mut rt = window_runtime(AppState::from_config(
+        GuiConfig {
+            target: key.target(),
+            ..fx.config.clone()
+        },
+        false,
+    ));
+    settle(&mut rt);
+    rt.update(|s, _| s.assistant_input = rune::TextEdit::new("not yet sent"));
+    settle(&mut rt);
+    rt.update(|s, _| s.show_part(DiffTarget::CommittedOnly));
+    settle(&mut rt);
+    assert!(rt.state.switch_awaits_answer());
+    assert_eq!(rt.state.config.target, key.target());
+    assert_eq!(rt.state.assistant_input.text, "not yet sent");
+}
+
+#[test]
+fn a_fetched_pull_request_asks_before_it_replaces_a_review_with_unsent_text() {
+    let fx = create_fixture();
+    let key = fetch_pull_request_locally(&fx);
+    let opened = || opened(&fx, &key);
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    rt.update(|s, _| {
+        s.assistant_input = rune::TextEdit::new("not yet sent");
+        s.open_pull_request_prompt();
+        s.open_pr.fetching = Some("#7".into());
+        s.finish_open_pull_request(Ok(opened()));
+    });
+    settle(&mut rt);
+    assert!(rt.state.switch_awaits_answer());
+    press(&mut rt, Key::Escape, plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.config.target, DiffTarget::BranchAndWorkingTree);
+    assert_eq!(rt.state.assistant_input.text, "not yet sent");
+    assert!(rt.state.open_pr.fetching.is_none());
+    assert_eq!(rt.state.open_items.items().len(), 1);
+
+    rt.update(|s, _| s.finish_open_pull_request(Ok(opened())));
+    settle(&mut rt);
+    press(&mut rt, Key::Tab, plain());
+    press(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.config.target, key.target());
+    assert_eq!(rt.state.open_items.items().len(), 2);
+}
+
+#[test]
+fn closing_an_item_takes_it_out_of_the_strip_and_shows_the_one_beside_it() {
+    let (fx, linked) = open_work_fixture();
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    rt.update(|s, _| s.open_worktree_repository(linked.clone()));
+    settle(&mut rt);
+    let (first, second) = (
+        id_of(&rt.state, "feat/safe-discount"),
+        id_of(&rt.state, "feat/linked"),
+    );
+
+    // One that is not on screen just goes, from the menu of a right click.
+    let [x, y] = rect_center(element_rect(&rt, &open_item_key(first)));
+    secondary_click_at(&mut rt, (x, y));
+    let menu = rt.popup_menu().expect("the item's menu");
+    assert!(menu.find(SHOW_ITEM).is_some());
+    assert!(menu.find(CLOSE_ITEM).is_some());
+    rt.resolve_popup(Some(CLOSE_ITEM)).unwrap();
+    settle(&mut rt);
+    assert_eq!(names(&rt.state), ["feat/linked"]);
+    assert_eq!(rt.state.open_items.active(), Some(second));
+    assert!(fx.config.repo_path.join(PRICING).exists());
+
+    // The one on screen gives way to the one beside it.
+    rt.update(|s, _| s.open_repository(fx.config.repo_path.clone()));
+    settle(&mut rt);
+    let first = id_of(&rt.state, "feat/safe-discount");
+    rt.update(|s, _| s.close_item(first));
+    settle(&mut rt);
+    assert_eq!(names(&rt.state), ["feat/linked"]);
+    assert_eq!(rt.state.open_items.active(), Some(second));
+    assert!(rt.state.workspace.is_some());
+
+    // After the last one Home shows, with an empty strip.
+    rt.update(|s, _| s.close_item(second));
+    settle(&mut rt);
+    assert!(rt.state.open_items.items().is_empty());
+    assert!(rt.state.workspace.is_none());
+    assert!(rt.state.shows_start_page());
+    assert!(linked.join(PRICING).exists());
+}
+
+#[test]
+fn closing_the_repository_keeps_the_other_items_and_home_goes_back_to_them() {
+    let (fx, linked) = open_work_fixture();
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    rt.update(|s, _| s.open_worktree_repository(linked));
+    settle(&mut rt);
+    rt.update(|s, _| s.close_repository());
+    settle(&mut rt);
+    assert_eq!(names(&rt.state), ["feat/safe-discount"]);
+    assert_eq!(rt.state.open_items.active(), None);
+    press(&mut rt, Key::Text("1".into()), command());
+    settle(&mut rt);
+    assert_eq!(active(&rt.state).title.name, "feat/safe-discount");
+    assert_eq!(rt.state.shown_path(), Some(PRICING));
+
+    // Under Home the item is still open: its tile is the way back.
+    text_key(&mut rt, "Q");
+    settle(&mut rt);
+    assert!(rt.state.shows_start_page());
+    let tile = open_item_key(active(&rt.state).id);
+    click(&mut rt, &tile);
+    settle(&mut rt);
+    assert!(!rt.state.shows_start_page());
+}
+
+#[test]
+fn an_item_whose_folder_is_gone_says_so_and_the_review_stays() {
+    let (fx, linked) = open_work_fixture();
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    rt.update(|s, _| s.open_worktree_repository(linked.clone()));
+    settle(&mut rt);
+    press(&mut rt, Key::Text("1".into()), command());
+    settle(&mut rt);
+    std::fs::rename(&linked, linked.with_extension("moved")).unwrap();
+
+    press(&mut rt, Key::Text("2".into()), command());
+    settle(&mut rt);
+    let status = rt.state.status_message.clone().unwrap_or_default();
+    assert!(status.contains("Close it in the strip"), "{status}");
+    assert_eq!(active(&rt.state).title.name, "feat/safe-discount");
+    // Closing the one on screen would lead there: it stays open instead.
+    let first = active(&rt.state).id;
+    rt.update(|s, _| s.close_item(first));
+    settle(&mut rt);
+    assert_eq!(rt.state.open_items.items().len(), 2);
+    assert_eq!(rt.state.open_items.active(), Some(first));
+}
+
+#[test]
+fn an_item_left_before_its_changes_are_listed_keeps_its_place() {
+    let (fx, linked) = open_work_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.select_file(PRICING_TEST);
+    state.open_worktree_repository(linked);
+    let (first, second) = (id_of(&state, "feat/safe-discount"), active(&state).id);
+    let mut state = state.load_in_background();
+
+    // There and away again before the worker has said anything.
+    state.switch_to_item(first);
+    state.wait_for_repository_open();
+    assert_eq!(state.open_items.active(), Some(first));
+    assert!(state.entries.is_empty(), "nothing is listed yet");
+    state.switch_to_item(second);
+    state.wait_for_repository_open();
+    state.settle();
+    state.switch_to_item(first);
+    state.wait_for_repository_open();
+    state.settle();
+    assert_eq!(state.shown_path(), Some(PRICING_TEST));
+}
+
+#[test]
+fn a_repository_opened_for_a_pull_request_leaves_no_item_of_its_own() {
+    let fx = create_fixture();
+    let key = fetch_pull_request_locally(&fx);
+    let other = create_fixture();
+    let mut state = AppState::from_config(other.config.clone(), false);
+    state.open_pr.starter = offline_opening;
+    state.open_repository_for(fx.config.repo_path.clone(), "7".parse().unwrap());
+    assert_eq!(names(&state), ["feat/safe-discount", "main"]);
+    let opened = opened(&fx, &key);
+    state.finish_open_pull_request(Ok(opened));
+    assert_eq!(
+        names(&state),
+        ["feat/safe-discount", "feat: clamp discount percentage"]
+    );
+}
+
+#[test]
+fn an_agent_that_waits_shows_on_its_item() {
+    let fx = create_fixture();
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    let tile = open_item_key(active(&rt.state).id);
+    assert!(!labelled(&rt, &tile).contains("agent waits"));
+    rt.update(|s, _| {
+        s.code_assistant.begin_turn("Rename the function.");
+        s.code_assistant.apply(&edit_request(1, true));
+    });
+    settle(&mut rt);
+    assert!(rt.state.item_status(active(&rt.state)).waiting);
+    assert!(labelled(&rt, &tile).contains("an agent waits for your answer"));
+}
+
+#[test]
+fn an_item_is_a_name_and_a_few_numbers() {
+    // What an item keeps does not grow with its review: no file, diff or list of changes.
+    assert!(std::mem::size_of::<OpenItem>() < 2_048);
+}

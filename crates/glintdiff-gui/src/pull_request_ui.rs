@@ -31,7 +31,6 @@ use rune_kit::{Kit, TextInput};
 
 use crate::AppState;
 use crate::theme::GuiTheme;
-use crate::worker::AfterReload;
 
 /// Rune key of the prompt's text input, for focusing it when the prompt opens.
 pub const OPEN_PR_INPUT_KEY: &str = "open-pr-input";
@@ -308,6 +307,7 @@ impl AppState {
             // Dropping the fetch cancels it.
             self.open_pr.opening = None;
             self.open_pr.shown_stage = None;
+            self.item_stays();
             self.status_message = Some("Stopped fetching the pull request.".to_string());
         }
         if self.open_pr.search.take().is_some() {
@@ -347,6 +347,16 @@ impl AppState {
         true
     }
 
+    /// The reviewer kept the text of the review on screen instead of going to the pull request
+    /// that was fetched. It stays fetched; the prompt closes.
+    pub(crate) fn fetched_pull_request_dropped(&mut self) {
+        if self.open_pr.fetching.is_some() && self.open_pr.opening.is_none() {
+            self.item_stays();
+            self.open_pr = Default::default();
+            self.status_message = Some("The pull request was fetched but not opened.".to_string());
+        }
+    }
+
     /// Applies the outcome of a fetch: the review switches to the pull request, or the prompt
     /// stays open with what went wrong, ready for another try.
     ///
@@ -362,10 +372,11 @@ impl AppState {
                 if let Some(repository) = self.open_pr.opened_in.take() {
                     notice.push_str(&format!(" · opened in {repository}"));
                 }
-                self.switch_target(opened.target, AfterReload::PullRequest { notice });
+                self.request_pull_request_switch(opened.target, notice);
             }
             Err(message) => {
                 self.queue_opening_ended();
+                self.item_stays();
                 self.open_pr.fetching = None;
                 self.open_pr.opened_in = None;
                 if self.open_pr.open {

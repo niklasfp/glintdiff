@@ -14,6 +14,8 @@ use glintdiff_core::store::{AnchorKind, DiffSide, NewComment};
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use tempfile::TempDir;
 
+mod open_items;
+
 use crate::compare_ui::CompareMode;
 use crate::{
     AppState, DiffLayoutMode, GuiConfig, InspectorTab, MainViewMode, SCENES, WorkspaceView,
@@ -7694,7 +7696,9 @@ fn another_repository_replaces_the_review_and_keeps_nothing_of_the_one_before() 
             .any(|t| t.starts_with("feature/proj-97-retry-webhooks")),
         "{texts:?}"
     );
-    assert!(texts.iter().all(|t| !t.contains("proj-128")), "{texts:?}");
+    // Only its item in the strip still names the one before.
+    let before: Vec<&String> = texts.iter().filter(|t| t.contains("proj-128")).collect();
+    assert_eq!(before, ["proj-128-csv-export"], "{texts:?}");
     // How the window is laid out stays the reviewer's.
     assert!(s.inspector_open);
     assert_eq!(s.nav_width, 333.0);
@@ -26051,7 +26055,7 @@ fn a_comparison_over_unsent_text_asks_first_and_discard_applies_it() {
     assert!(rt.state.switch_awaits_answer());
     assert_eq!(rt.state.config.target, before, "nothing was switched yet");
 
-    // `Tab` picks "Discard and compare"; `Enter` goes on.
+    // `Tab` picks "Discard and show"; `Enter` goes on.
     window_key(&mut rt, Key::Tab, plain());
     window_key(&mut rt, Key::Enter, plain());
     settle(&mut rt);
@@ -27668,7 +27672,7 @@ fn repo_view_refuses_comments_and_gd_reads_an_unchanged_source() {
 }
 
 #[test]
-fn repo_view_successor_lists_its_tree() {
+fn code_of_another_repository_lists_its_tree() {
     let fx = create_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
     state.switch_workspace_view(WorkspaceView::Repo, None);
@@ -27677,7 +27681,8 @@ fn repo_view_successor_lists_its_tree() {
     let other = create_fixture();
     state.open_repository(other.config.repo_path.clone());
     state.wait_for_repository_open();
-    assert_eq!(state.view(), WorkspaceView::Repo);
+    assert_eq!(state.view(), WorkspaceView::Review, "it opens at Changes");
+    state.switch_workspace_view(WorkspaceView::Repo, None);
     assert_eq!(state.nav_scope, crate::NavScope::AllFiles);
     assert_eq!(state.main_view_mode, MainViewMode::Source);
     assert!(state.repo_files_loaded, "the new repository lists its tree");
@@ -27996,6 +28001,14 @@ fn gui_browse_review_compare_and_back_keeps_the_refs_tree() {
     state.branch_compare();
     drain_answers(&mut state);
     assert_eq!(state.views.active(), WorkspaceView::Review);
+    assert!(
+        state.browse_ref().is_none(),
+        "the comparison browses nothing"
+    );
+    // Back in the review the ref was browsed from, its Code still shows that ref.
+    let first = state.open_items.items()[0].id;
+    state.switch_to_item(first);
+    drain_answers(&mut state);
     state.switch_workspace_view(WorkspaceView::Repo, None);
     drain_answers(&mut state);
     assert!(state.repo_files.contains(&"src/refonly.rs".to_string()));

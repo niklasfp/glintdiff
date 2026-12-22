@@ -36,6 +36,8 @@ pub struct HistoryUi {
     /// One file's history, while the current-file toggle is on.
     pub file: Option<FileHistory>,
     pub cursor: usize,
+    /// The row the cursor goes to when the first page of a list that is read again is there.
+    pub(crate) cursor_again: Option<usize>,
     /// The text filter typed into the navigator's field.
     pub filter: TextEdit,
     pub log_seq: u64,
@@ -66,6 +68,7 @@ impl HistoryUi {
             log: CommitLog::new(CommitScope::Head),
             file: None,
             cursor: 0,
+            cursor_again: None,
             filter: TextEdit::default(),
             log_seq: 0,
             file_seq: 0,
@@ -381,6 +384,15 @@ impl AppState {
         });
     }
 
+    /// Another review: its history is another one. Answers that are on their way are dropped.
+    pub(crate) fn forget_history(&mut self) {
+        let before = std::mem::take(&mut self.history);
+        self.history.log_seq = before.log_seq + 1;
+        self.history.file_seq = before.file_seq + 1;
+        self.history.inspector_seq = before.inspector_seq + 1;
+        self.history.version = before.version + 1;
+    }
+
     /// Asks for the next page of the log.
     pub fn load_more_commits(&mut self) {
         let Some(query) = self.history.log.more() else {
@@ -686,7 +698,9 @@ impl AppState {
                     self.history.log.append(*page);
                 } else {
                     self.history.log.replace(*page);
-                    self.history.cursor = 0;
+                    if self.history.file.is_none() {
+                        self.history.cursor = self.history.cursor_again.take().unwrap_or(0);
+                    }
                 }
                 self.clamp_history_cursor();
                 self.history.version += 1;
@@ -715,7 +729,7 @@ impl AppState {
                     history.append(*page);
                 } else {
                     history.replace(*page);
-                    self.history.cursor = 0;
+                    self.history.cursor = self.history.cursor_again.take().unwrap_or(0);
                 }
                 self.clamp_history_cursor();
                 self.history.version += 1;
@@ -974,7 +988,7 @@ pub fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                     commit_row_el(st, index, cursor, file_only, &theme, &kit)
                 },
             )
-            .virtual_rows_version(s.history.version)
+            .virtual_rows_version(s.list_version(s.history.version))
             .no_scroll_anchor()
             .on_visible_rows(|st: &mut AppState, in_view| {
                 st.history.list_in_view = in_view;
@@ -1196,7 +1210,7 @@ pub fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit, _syn: &Syntax
             move |_: &AppState, index| Cow::Owned(format!("commit-line-{index}")),
             move |st: &AppState, index| inspector_row_el(st, index, cursor, &row_theme, &row_kit),
         )
-        .virtual_rows_version(inspector.version)
+        .virtual_rows_version(s.list_version(inspector.version))
         .on_visible_rows(|st: &mut AppState, in_view| {
             st.history.inspector_in_view = in_view;
             false

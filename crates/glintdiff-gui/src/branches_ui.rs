@@ -736,7 +736,7 @@ pub fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 move |st: &AppState, index| Cow::Owned(keys.key(index, st)),
                 move |st: &AppState, index| branch_row_el(st, &rows, index, cursor, &theme, &kit),
             )
-            .virtual_rows_version(s.branches.version)
+            .virtual_rows_version(s.list_version(s.branches.version))
             .no_scroll_anchor()
             .on_visible_rows(|st: &mut AppState, in_view| {
                 st.branches.list_in_view = in_view;

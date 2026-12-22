@@ -422,6 +422,19 @@ impl AppState {
         self.background.reload.is_some()
     }
 
+    /// The review is being resolved again and the answer is of another review.
+    pub(crate) fn is_switching_review(&self) -> bool {
+        self.background
+            .reload
+            .as_ref()
+            .is_some_and(|r| r.switches_review)
+    }
+
+    /// The changes of the review on screen have been listed at least once.
+    pub(crate) fn changes_are_listed(&self) -> bool {
+        !self.background.first_list
+    }
+
     /// A sync of the pull request and its issues is running.
     pub fn is_syncing_external(&self) -> bool {
         self.background.syncing
@@ -1579,6 +1592,11 @@ impl AppState {
                     return;
                 }
                 let pending = self.background.reload.take();
+                if let Some(pending) = pending.as_ref().filter(|p| p.switches_review) {
+                    // Everything of the review left behind is still there.
+                    let for_pull_request = matches!(pending.then, AfterReload::PullRequest { .. });
+                    self.leave_item(for_pull_request);
+                }
                 // Another review (a pull request, the branch again, another branch checked
                 // out under the app): nothing the reviewer asked to see whole in the one it
                 // left holds here, and neither do its threads, their dialog and its replies.
@@ -1614,12 +1632,9 @@ impl AppState {
                 let first_list = std::mem::take(&mut self.background.first_list);
                 match pending {
                     Some(pending) => self.finish_reload(pending),
-                    // The first list of this start: its first file is opened.
-                    None if first_list && self.view() == WorkspaceView::Review => {
-                        if let Some(first_path) = self.first_visible_path() {
-                            self.select_file(&first_path);
-                        }
-                    }
+                    // The first list of this start: its first file is opened, or the one the
+                    // reader was in when this review was left.
+                    None if first_list => self.arrive(),
                     None => {}
                 }
                 if self.view() == WorkspaceView::Repo {
@@ -2038,8 +2053,6 @@ impl AppState {
     /// back while it was on its way.
     fn finish_reload(&mut self, pending: PendingReload) {
         if pending.switches_review {
-            // It is another piece of work, and its changes are what shows of it.
-            self.enter_view(WorkspaceView::Review);
             // Everything that belongs to the review left behind is dropped, also the file in
             // the pane: it is not a file of this review.
             self.selected_path = None;
@@ -2060,6 +2073,10 @@ impl AppState {
             self.frame = self.frame.for_another_review();
             self.returning_to = None;
             self.place_scroll = None;
+            self.pending_repo_handoff = None;
+            self.forget_history();
+            // It is another piece of work: its views as it was left, or its changes.
+            self.views_of_arriving_item();
             // Nor is a file the reviewer asked to see whole there asked for here, also when
             // the two reviews share a session.
             self.background.whole_files.review_changed();
@@ -2107,6 +2124,7 @@ impl AppState {
             Some(load) if in_diff(self, &load.path) => {
                 self.select_file(&load.path);
             }
+            _ if pending.switches_review => self.arrive(),
             // Back on the review that never left the screen: the pane is left as it is.
             _ if restored && self.shows_selected_file() => {}
             _ => self.show_selected_again(),
@@ -2147,15 +2165,20 @@ impl AppState {
                 self.open_repo_file(&path, true);
             }
             Some(path) if in_diff(self, &path) => self.select_file(&path),
-            _ => match self.first_visible_path() {
-                Some(first) => self.select_file(&first),
-                None => {
-                    self.focused = None;
-                    self.clear_syntax();
-                    self.main_file_changed();
-                    self.selected_path = None;
-                }
-            },
+            _ => self.show_first_file(),
+        }
+    }
+
+    /// The first file of the list comes into the pane, or none when there is none.
+    pub(crate) fn show_first_file(&mut self) {
+        match self.first_visible_path() {
+            Some(first) => self.select_file(&first),
+            None => {
+                self.focused = None;
+                self.clear_syntax();
+                self.main_file_changed();
+                self.selected_path = None;
+            }
         }
     }
 
@@ -2171,6 +2194,7 @@ impl AppState {
     /// listed. What was held back is asked for when that answer is there.
     fn reload_failed(&mut self, pending: PendingReload, message: &str) {
         self.config.target = pending.previous;
+        self.item_not_closed();
         let status = format!("Reload failed: {message}");
         if matches!(pending.then, AfterReload::PullRequest { .. }) {
             self.open_pr.fetching = None;

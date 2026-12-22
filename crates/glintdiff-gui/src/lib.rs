@@ -28,6 +28,7 @@ pub mod links_ui;
 pub mod login_env;
 pub mod markdown_ui;
 pub mod mermaid_ui;
+pub mod open_items;
 pub mod overview_rail_ui;
 pub mod panel_toggle;
 pub mod places;
@@ -378,6 +379,9 @@ pub enum PaletteAction {
         line: u32,
     },
     SetTarget(DiffTarget),
+    /// Shows an item of the strip, or takes it out of the strip.
+    SwitchToItem(u64),
+    CloseItem(u64),
     ToggleLayout,
     ToggleWhitespace,
     TogglePreview,
@@ -655,6 +659,8 @@ pub struct AppState {
     pub(crate) pending_nav_scroll: Option<usize>,
     /// The tabs of the window, the panes beside the main one, and where each tab was left.
     pub frame: frame_ui::FrameUi,
+    /// The work the strip on the left lists.
+    pub open_items: open_items::OpenItems,
     /// The row at the top of the main pane, as its list last said.
     pub(crate) top_row: places::TopRow,
     /// The place in a file that is on its way back into the main pane.
@@ -1099,6 +1105,7 @@ impl AppState {
             source_identifiers: Vec::new(),
             pending_nav_scroll: None,
             frame: frame_ui::FrameUi::default(),
+            open_items: open_items::OpenItems::default(),
             top_row: places::TopRow::default(),
             returning_to: None,
             place_scroll: None,
@@ -1239,6 +1246,7 @@ impl AppState {
         self.workspace = Some(ws);
         self.startup_error = None;
         self.no_repository = false;
+        self.follow_review();
         self.start_worker();
         self.list_changes_at_start();
         if self.view() == WorkspaceView::Repo {
@@ -1256,6 +1264,8 @@ impl AppState {
         self.workspace = Some(opened.workspace);
         self.startup_error = None;
         self.no_repository = false;
+        self.follow_review();
+        self.views_of_arriving_item();
         self.start_worker();
         self.list_changes_at_start();
         if self.view() == WorkspaceView::Repo {
@@ -1273,6 +1283,7 @@ impl AppState {
             return;
         };
         if self.workspace.is_some() {
+            self.item_is_passing();
             self.fetch_pull_request_here(reference);
         } else {
             // No repository to fetch it into yet: the prompt has it typed, and Enter settles
@@ -1403,7 +1414,7 @@ impl AppState {
         }
     }
 
-    fn remember_view_state(&mut self) {
+    pub(crate) fn remember_view_state(&mut self) {
         let tab = self.inspector_tab;
         let cursor = self.nav_cursor_key();
         let collapsed: std::collections::BTreeSet<String> =
@@ -1435,7 +1446,7 @@ impl AppState {
         }
     }
 
-    fn restore_view_state(&mut self) {
+    pub(crate) fn restore_view_state(&mut self) {
         let view = self.view();
         let tabs = match view {
             WorkspaceView::Review => frame_ui::WindowTab::Changes,
@@ -2342,6 +2353,8 @@ impl AppState {
         if threads_changed {
             self.main_rows_changed();
         }
+        // A pull request's title is the name of its item.
+        self.follow_review();
     }
 
     /// Prepares the comment, reply and review thread bodies that are shown and not prepared
@@ -2713,6 +2726,16 @@ impl AppState {
     /// left behind is dropped.
     pub fn set_target(&mut self, target: DiffTarget) {
         self.switch_target(target, AfterReload::Switched);
+    }
+
+    /// Compares another part of the work that is checked out. From a pull request or a
+    /// comparison that is another review, so text that is not sent is asked about.
+    pub(crate) fn show_part(&mut self, target: DiffTarget) {
+        if target.same_review(&self.config.target) {
+            self.set_target(target);
+        } else {
+            self.request_target_switch(target);
+        }
     }
 
     pub(crate) fn switch_target(&mut self, target: DiffTarget, then: AfterReload) {
@@ -3327,6 +3350,7 @@ impl AppState {
     /// either.
     pub(crate) fn apply_pending_scroll(&mut self, tx: &mut Tx) -> bool {
         if self.apply_place_scroll(tx) {
+            self.main_pane_was_moved();
             return true;
         }
         let top = std::mem::take(&mut self.pending_scroll_top);
@@ -3343,6 +3367,7 @@ impl AppState {
             None if top => tx.scroll_to_instant(self.main_scroll_key(), 0.0, 0.0),
             None => return false,
         }
+        self.main_pane_was_moved();
         true
     }
 
@@ -3859,6 +3884,17 @@ impl AppState {
             PaletteAction::OpenPullRequest,
         ));
 
+        for (label, hint, action) in self.item_palette_entries() {
+            if q.is_empty() || label.to_lowercase().contains(&q) {
+                out.push(PaletteEntry {
+                    group: PaletteGroup::Commands,
+                    label,
+                    hint,
+                    action,
+                });
+            }
+        }
+
         for (label, hint, action) in commands {
             if repo_view && repo_view_palette_action(&action) {
                 continue;
@@ -4063,9 +4099,9 @@ impl AppState {
             PaletteAction::JumpToSymbol { path, line } => {
                 self.navigate_to_target(path, line, DiffSide::New, true, None);
             }
-            PaletteAction::SetTarget(target) => {
-                self.set_target(target);
-            }
+            PaletteAction::SwitchToItem(id) => self.switch_to_item(id),
+            PaletteAction::CloseItem(id) => self.close_item(id),
+            PaletteAction::SetTarget(target) => self.show_part(target),
             PaletteAction::OpenPullRequest => self.open_pull_request_prompt(),
             PaletteAction::ToggleLayout => self.diff_layout = self.diff_layout.toggle(),
             PaletteAction::ToggleWhitespace => self.toggle_whitespace(),
@@ -4788,6 +4824,15 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             s.zoom_code_font(steps);
             return true;
         }
+    }
+
+    // `⌘1`–`⌘9`: the items of the strip, also from Home and the Review Queue page.
+    if let Some(place) = chord_char.and_then(|c| c.to_digit(10)).filter(|n| *n > 0)
+        && !s.dialog_open()
+    {
+        s.pending_g = false;
+        s.switch_to_item_at(place as usize);
+        return true;
     }
 
     // `⌘B` / `Ctrl+B`: the file list. The Review Queue page has its own list on the left, and

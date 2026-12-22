@@ -21,7 +21,9 @@ use glintdiff_core::store::DiffSide;
 use rune::{ChromeInsets, Cursor, El, Icon, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
+use crate::history_ui::CommitInspector;
 use crate::links_ui::link_label;
+use crate::open_items::HistoryPlace;
 use crate::panel_toggle::{SidePanel, toggle_button};
 use crate::places::MainPlace;
 use crate::strip_ui::{OpenKind, STRIP_WIDTH};
@@ -137,10 +139,12 @@ pub struct FrameUi {
     /// The list History showed last: commits or branches.
     history_list: Option<HistorySubView>,
     /// The commit History showed, while another tab does.
-    history_commit: Option<crate::history_ui::CommitInspector>,
+    history_commit: Option<CommitInspector>,
     /// The cursor of History's list and the file its commits are of, while another tab shows.
     history_cursor: usize,
     history_file: Option<FileHistory>,
+    /// What History showed when this review was left for another one, until its tab is shown.
+    history_again: Option<HistoryPlace>,
     /// Where the main pane was when Changes or Code was left.
     pub(crate) changes_place: Option<MainPlace>,
     pub(crate) code_place: Option<MainPlace>,
@@ -162,7 +166,7 @@ impl FrameUi {
     }
 
     #[cfg(test)]
-    pub(crate) fn take_history_commit(&mut self) -> Option<crate::history_ui::CommitInspector> {
+    pub(crate) fn take_history_commit(&mut self) -> Option<CommitInspector> {
         self.history_commit.take()
     }
 }
@@ -285,10 +289,14 @@ impl AppState {
     }
 
     /// The file of Changes again, in the scroll position the pane had when it was left.
-    fn show_changes_place_again(&mut self) {
+    pub(crate) fn show_changes_place_again(&mut self) {
         self.pending_nav_scroll = Some(self.views.memory().nav_scroll);
-        if let Some(place) = self.frame.changes_place.take() {
-            self.open_place(place);
+        let returned = match self.frame.changes_place.take() {
+            Some(place) => self.open_place(place),
+            None => false,
+        };
+        if !returned && self.shown_path().is_none() {
+            self.show_first_file();
         }
     }
 
@@ -313,7 +321,7 @@ impl AppState {
 
     /// Code comes back from another tab: the file it showed, or the first time the one that was
     /// on screen (`shown`).
-    fn return_to_code(&mut self, shown: Option<(String, u32)>, tx: Option<&mut Tx>) {
+    pub(crate) fn return_to_code(&mut self, shown: Option<(String, u32)>, tx: Option<&mut Tx>) {
         self.main_view_mode = MainViewMode::Source;
         let place = self.frame.code_place.take();
         self.pending_repo_handoff = match place {
@@ -327,7 +335,7 @@ impl AppState {
     }
 
     /// The list and commit History showed come back; the first time it is the commits.
-    fn enter_history(&mut self) {
+    pub(crate) fn enter_history(&mut self) {
         let list = self.frame.history_list.unwrap_or(HistorySubView::Commits);
         let commit = self.frame.history_commit.take();
         let cursor = std::mem::take(&mut self.frame.history_cursor);
@@ -338,6 +346,55 @@ impl AppState {
         self.history.cursor = cursor.min(self.history.len().saturating_sub(1));
         if commit.is_some() {
             self.history.inspector = commit;
+        }
+        self.show_history_again();
+    }
+
+    /// Where History is, or was when another tab came on screen.
+    pub(crate) fn history_place(&self) -> HistoryPlace {
+        let oid = |commit: &Option<CommitInspector>| commit.as_ref().map(|c| c.detail.oid.clone());
+        let path = |file: &Option<FileHistory>| file.as_ref().map(|f| f.path.clone());
+        if self.tab() == WindowTab::History {
+            HistoryPlace {
+                list: Some(self.history.sub_view),
+                cursor: self.history.cursor,
+                file: path(&self.history.file),
+                commit: oid(&self.history.inspector),
+            }
+        } else {
+            HistoryPlace {
+                list: self.frame.history_list,
+                cursor: self.frame.history_cursor,
+                file: path(&self.frame.history_file),
+                commit: oid(&self.frame.history_commit),
+            }
+        }
+    }
+
+    /// History as it was in a review that is opened again, for when its tab is shown. The
+    /// commits are read then.
+    pub(crate) fn keep_history_place(&mut self, place: HistoryPlace) {
+        self.frame.history_list = place.list;
+        self.frame.history_again = Some(place);
+    }
+
+    /// What History showed when the review was left is asked for: the history of the file it
+    /// was of, and the commit that was open. The cursor goes to its row when the list is there.
+    fn show_history_again(&mut self) {
+        let Some(place) = self.frame.history_again.take() else {
+            return;
+        };
+        if let Some(path) = place.file {
+            self.history.file = Some(FileHistory::new(path.clone()));
+            self.request_file_history(path, None, false);
+        }
+        if self.history.is_empty() {
+            self.history.cursor_again = Some(place.cursor);
+        } else {
+            self.history.cursor = place.cursor.min(self.history.len() - 1);
+        }
+        if let Some(oid) = place.commit {
+            self.open_commit(oid);
         }
     }
 
@@ -1183,7 +1240,7 @@ fn changes_bar(controls: El, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         let active = s.config.target == target;
         controls = controls.child(
             bar_button(key, label, active, theme, kit)
-                .on_press(move |st: &mut AppState| st.set_target(target.clone())),
+                .on_press(move |st: &mut AppState| st.show_part(target.clone())),
         );
     }
     controls

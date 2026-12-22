@@ -46,13 +46,9 @@ pub struct MainPlace {
 pub(crate) struct TopRow {
     anchor: Option<(String, f64)>,
     asked_at: Option<(u64, f32)>,
-}
-
-/// The key a row has within its file, without the mark of the file ([`AppState::main_row_key`]).
-fn row_key_in_file(key: &str) -> Option<&str> {
-    let (mark, key) = key.split_once('-')?;
-    let count = mark.strip_prefix('f')?;
-    (!count.is_empty() && count.bytes().all(|b| b.is_ascii_digit())).then_some(key)
+    /// The next polls ask in any case: the app moved the pane, and Rune does not always report
+    /// a scroll the app asked for.
+    ask_again: u8,
 }
 
 impl AppState {
@@ -64,9 +60,10 @@ impl AppState {
             return;
         }
         let now = (self.main_rows_stamp(), self.preview.text_scroll_offset());
-        if self.top_row.asked_at == Some(now) {
+        if self.top_row.asked_at == Some(now) && self.top_row.ask_again == 0 {
             return;
         }
+        self.top_row.ask_again = self.top_row.ask_again.saturating_sub(1);
         self.top_row.asked_at = Some(now);
         let list = match self.main_view_mode {
             MainViewMode::Diff => DIFF_ROWS_KEY,
@@ -77,11 +74,19 @@ impl AppState {
             if s.main_rows_stamp() != now.0 {
                 return;
             }
+            // The list can still be the one of the file that was in the pane before: its rows
+            // carry another mark.
+            let mark = s.main_row_key("");
             s.top_row.anchor = anchors
                 .into_iter()
                 .next()
-                .and_then(|a| Some((row_key_in_file(&a.key)?.to_string(), a.local_offset)));
+                .and_then(|a| Some((a.key.strip_prefix(&mark)?.to_string(), a.local_offset)));
         });
+    }
+
+    /// The app moves the main pane: which row is at its top then is asked in any case.
+    pub(crate) fn main_pane_was_moved(&mut self) {
+        self.top_row.ask_again = 2;
     }
 
     /// What the main pane shows and where, or `None` while it shows no file.
@@ -224,18 +229,5 @@ impl AppState {
         self.pending_scroll_key = None;
         self.pending_scroll_then = None;
         true
-    }
-}
-
-#[cfg(test)]
-mod place_tests {
-    use super::row_key_in_file;
-
-    #[test]
-    fn a_row_is_known_by_its_key_within_the_file() {
-        assert_eq!(row_key_in_file("f12-source-line-3"), Some("source-line-3"));
-        assert_eq!(row_key_in_file("f0-diff-gap-top"), Some("diff-gap-top"));
-        assert_eq!(row_key_in_file("diff-line-u-new-3"), None);
-        assert_eq!(row_key_in_file("f-diff"), None);
     }
 }

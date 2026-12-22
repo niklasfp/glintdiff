@@ -1706,7 +1706,7 @@ fn render_table(s: &AppState, format: TableFormat, theme: &GuiTheme, kit: &Kit) 
     // Virtualized body rows: `El::virtual_rows` inside `.scroll_x()` binds to the enclosing
     // vertical viewport (`PREVIEW_SCROLL_KEY`) and mounts only visible rows + overscan.
     let row_count = table.row_count();
-    let version = state.version;
+    let version = s.list_version(state.version);
     let table_for_rows = Rc::clone(&table);
     let widths_for_rows = Rc::clone(&col_px_widths);
     let vrows = col()

@@ -41,12 +41,14 @@ use rune::{
 };
 use rune_kit::Kit;
 
+use crate::WorkspaceView;
 use crate::focus_ui::MAIN_PANE_EMPTY_KEY;
+use crate::open_items::ItemTarget;
 use crate::pull_request_ui::repository_label;
 use crate::start_ui::START_PAGE_KEY;
 use crate::theme::GuiTheme;
+use crate::worker::AfterReload;
 use crate::{AppState, COMPOSER_INPUT_KEY, GuiConfig, PUBLISH_INPUT_KEY};
-use crate::{MainViewMode, NavScope, WorkspaceView};
 
 /// Rune key of the dialog that asks before unsaved text is given up. It takes the keyboard
 /// while it is open.
@@ -66,16 +68,21 @@ pub(crate) struct OpenedRepository {
     pub(crate) recent: Option<Result<RecentRepositories, String>>,
 }
 
+/// What a repository is opened for, besides itself.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum OpenFor {
+    #[default]
+    Nothing,
+    /// A pull request of it, which is fetched once the repository is open.
+    PullRequest(PullRequestRef),
+    /// An item of the strip: the review it was.
+    Item(ItemTarget),
+}
+
 /// Outcome of probing a folder off the UI thread (strictly read-only; writes no database).
 enum ProbeOutcome {
-    AlreadyOpen {
-        root: PathBuf,
-        pull_request: Option<PullRequestRef>,
-    },
-    Ready {
-        root: PathBuf,
-        pull_request: Option<PullRequestRef>,
-    },
+    AlreadyOpen { root: PathBuf, open_for: OpenFor },
+    Ready { root: PathBuf, open_for: OpenFor },
     Error(String),
 }
 
@@ -91,18 +98,18 @@ enum RepoJob {
 
 /// What a switch does to the repository of the window.
 pub(crate) enum Switch {
-    /// Opens the repository whose working tree is `path`, and then the pull request, when
-    /// one was handed along.
-    Open {
-        path: PathBuf,
-        pull_request: Option<PullRequestRef>,
-    },
+    /// Opens the repository whose working tree is `path`, and what it was opened for.
+    Open { path: PathBuf, open_for: OpenFor },
     /// Applies a repository that already finished opening off the UI thread while a draft
     /// appeared.
     Apply(Box<OpenedRepository>),
-    /// Shows another review of the repository already open: a comparison with another
-    /// worktree's branch. It replaces what belongs to the review on screen, so it asks first.
-    Target(DiffTarget),
+    /// Shows another review of the repository already open: a comparison, a pull request that
+    /// was fetched, another item of the strip. It replaces what belongs to the review on
+    /// screen, so it asks first.
+    Target {
+        target: DiffTarget,
+        then: AfterReload,
+    },
     /// Closes the repository: the window shows the start page.
     Close,
 }
@@ -121,7 +128,7 @@ impl PendingSwitch {
     pub(crate) fn title(&self) -> &'static str {
         match self.switch {
             Switch::Open { .. } | Switch::Apply(_) => "Open another repository?",
-            Switch::Target(_) => "Show another review?",
+            Switch::Target { .. } => "Show another review?",
             Switch::Close => "Close the repository?",
         }
     }
@@ -130,7 +137,7 @@ impl PendingSwitch {
     pub(crate) fn discard_label(&self) -> &'static str {
         match self.switch {
             Switch::Open { .. } | Switch::Apply(_) => "Discard and open",
-            Switch::Target(_) => "Discard and compare",
+            Switch::Target { .. } => "Discard and show",
             Switch::Close => "Discard and close",
         }
     }
@@ -209,7 +216,9 @@ impl RepositoryUi {
 /// When `exact_workdir` is true (an entry from the recent list), `folder` itself must be the
 /// repository's working tree: a subfolder whose own `.git` was removed must not silently open
 /// a parent repository.
-fn repository_root(folder: &Path, exact_workdir: bool) -> Result<PathBuf, String> {
+///
+/// `remedy` is what a sentence about a folder that is gone tells the reviewer to do.
+fn repository_root(folder: &Path, exact_workdir: bool, remedy: &str) -> Result<PathBuf, String> {
     let shown = folder.display();
     let Ok(folder) = std::path::absolute(folder) else {
         return Err(format!("{shown} is not a folder that can be opened."));
@@ -217,8 +226,7 @@ fn repository_root(folder: &Path, exact_workdir: bool) -> Result<PathBuf, String
     if !folder.is_dir() {
         if exact_workdir {
             return Err(format!(
-                "{shown} cannot be opened. Missing: the folder is not there any more. Remove \
-                 it from the list with x."
+                "{shown} cannot be opened. Missing: the folder is not there any more. {remedy}"
             ));
         }
         return Err(format!(
@@ -229,7 +237,7 @@ fn repository_root(folder: &Path, exact_workdir: bool) -> Result<PathBuf, String
         if exact_workdir {
             format!(
                 "{shown} cannot be opened. Missing: the folder is no Git repository any more. \
-                 Remove it from the list with x."
+                 {remedy}"
             )
         } else {
             format!(
@@ -243,7 +251,7 @@ fn repository_root(folder: &Path, exact_workdir: bool) -> Result<PathBuf, String
     if exact_workdir && !same_folder(&folder, &workdir) {
         return Err(format!(
             "{shown} cannot be opened. Missing: the folder is no Git repository any more. \
-             Remove it from the list with x."
+             {remedy}"
         ));
     }
     Ok(workdir)
@@ -261,18 +269,22 @@ fn same_folder(a: &Path, b: &Path) -> bool {
 /// Strictly read-only: writes no database.
 fn probe_folder(
     folder: &Path,
-    pull_request: Option<PullRequestRef>,
+    open_for: OpenFor,
     exact_workdir: bool,
     current_open: Option<&Path>,
 ) -> ProbeOutcome {
-    let root = match repository_root(folder, exact_workdir) {
+    let remedy = match open_for {
+        OpenFor::Item(_) => "Close it in the strip on the left.",
+        _ => "Remove it from the list with x.",
+    };
+    let root = match repository_root(folder, exact_workdir, remedy) {
         Ok(root) => root,
         Err(why) => return ProbeOutcome::Error(why),
     };
     if current_open.is_some_and(|open| same_folder(open, &root)) {
-        ProbeOutcome::AlreadyOpen { root, pull_request }
+        ProbeOutcome::AlreadyOpen { root, open_for }
     } else {
-        ProbeOutcome::Ready { root, pull_request }
+        ProbeOutcome::Ready { root, open_for }
     }
 }
 
@@ -285,8 +297,12 @@ fn open_repository_off_thread(
     recent_file: Option<&Path>,
     display_path: &str,
 ) -> Result<OpenedRepository, String> {
-    let workspace = ReviewWorkspace::open(&config.repo_path, None, config.target.clone())
-        .map_err(|e| format!("{display_path} could not be opened: {e}"))?;
+    let workspace = ReviewWorkspace::open(
+        &config.repo_path,
+        config.cli_base.as_deref(),
+        config.target.clone(),
+    )
+    .map_err(|e| format!("{display_path} could not be opened: {e}"))?;
     let watcher = if watch {
         DirtyWatcher::start(
             workspace.git.workdir(),
@@ -327,18 +343,18 @@ impl AppState {
     /// Opens the repository `folder` is, or lies in, in place of what the window shows. The
     /// reviewer is asked first when text would be lost.
     pub fn open_repository(&mut self, folder: impl Into<PathBuf>) {
-        self.start_probe(folder.into(), None, false);
+        self.start_probe(folder.into(), OpenFor::Nothing, false);
     }
 
     /// Opens a repository from the recent list: the folder itself must still be the working
     /// tree of its repository (never walking up into a parent repository).
     pub(crate) fn open_recent_repository(&mut self, folder: PathBuf) {
-        self.start_probe(folder, None, true);
+        self.start_probe(folder, OpenFor::Nothing, true);
     }
 
     /// [`Self::open_repository`], and then `reference` is opened in it.
     pub(crate) fn open_repository_for(&mut self, folder: PathBuf, reference: PullRequestRef) {
-        self.start_probe(folder, Some(reference), false);
+        self.start_probe(folder, OpenFor::PullRequest(reference), false);
     }
 
     /// [`Self::open_recent_repository`], and then `reference` is opened in it.
@@ -347,14 +363,19 @@ impl AppState {
         folder: PathBuf,
         reference: PullRequestRef,
     ) {
-        self.start_probe(folder, Some(reference), true);
+        self.start_probe(folder, OpenFor::PullRequest(reference), true);
     }
 
     /// A worktree of this repository is opened as its own working tree: the folder must still
     /// be one, and the probe never walks up to a parent repository when its `.git` file is
     /// gone (a worktree that was removed).
     pub(crate) fn open_worktree_repository(&mut self, folder: PathBuf) {
-        self.start_probe(folder, None, true);
+        self.start_probe(folder, OpenFor::Nothing, true);
+    }
+
+    /// An item of the strip is opened again: its folder must still be the working tree it was.
+    pub(crate) fn open_item_repository(&mut self, folder: PathBuf, item: ItemTarget) {
+        self.start_probe(folder, OpenFor::Item(item), true);
     }
 
     /// Close Repository: the window goes back to the start page. The reviewer is asked first
@@ -400,7 +421,9 @@ impl AppState {
             .name("glintdiff-probe-repo".to_string())
             .spawn(move || {
                 let outcome = match paths.iter().find(|p| p.is_dir()) {
-                    Some(folder) => probe_folder(folder, None, false, current.as_deref()),
+                    Some(folder) => {
+                        probe_folder(folder, OpenFor::Nothing, false, current.as_deref())
+                    }
                     None => ProbeOutcome::Error(
                         "Drop the folder of a Git repository to open it.".to_string(),
                     ),
@@ -419,12 +442,7 @@ impl AppState {
         }
     }
 
-    fn start_probe(
-        &mut self,
-        path: PathBuf,
-        pull_request: Option<PullRequestRef>,
-        exact_workdir: bool,
-    ) {
+    fn start_probe(&mut self, path: PathBuf, open_for: OpenFor, exact_workdir: bool) {
         if self.repository.confirm.is_some() || self.quit_awaits_answer() {
             // One question at a time: the one on screen is answered first.
             return;
@@ -447,7 +465,7 @@ impl AppState {
         let _ = thread::Builder::new()
             .name("glintdiff-probe-repo".to_string())
             .spawn(move || {
-                let outcome = probe_folder(&path, pull_request, exact_workdir, current.as_deref());
+                let outcome = probe_folder(&path, open_for, exact_workdir, current.as_deref());
                 let _ = tx.send(outcome);
                 if let Some(notify) = waker {
                     notify();
@@ -477,11 +495,13 @@ impl AppState {
         }
         match outcome {
             ProbeOutcome::Error(why) => {
+                self.item_not_closed();
                 self.status_message = Some(why);
             }
-            ProbeOutcome::AlreadyOpen { root, pull_request } => match pull_request {
-                Some(reference) => self.fetch_pull_request_here(reference),
-                None => {
+            ProbeOutcome::AlreadyOpen { root, open_for } => match open_for {
+                OpenFor::PullRequest(reference) => self.fetch_pull_request_here(reference),
+                OpenFor::Item(item) => self.request_target_switch(item.target),
+                OpenFor::Nothing => {
                     let already = format!("{} is already open.", repository_name(&root));
                     // The repository asked for is the one open behind Home or the page: the
                     // press is a way back to that review, not a switch.
@@ -492,10 +512,10 @@ impl AppState {
                     self.status_message = Some(already);
                 }
             },
-            ProbeOutcome::Ready { root, pull_request } => {
+            ProbeOutcome::Ready { root, open_for } => {
                 let switch = Switch::Open {
                     path: root,
-                    pull_request,
+                    open_for,
                 };
                 let drafts = self.unsaved_drafts();
                 if drafts.is_empty() {
@@ -593,6 +613,9 @@ impl AppState {
             return;
         }
         self.repository.switch_to_view = None;
+        self.item_not_closed();
+        // A pull request that was fetched and is not shown after all.
+        self.fetched_pull_request_dropped();
         // Back to the text, when it is in a dialog of its own.
         if self.composer_open {
             self.pending_focus = Some(COMPOSER_INPUT_KEY);
@@ -626,7 +649,7 @@ impl AppState {
     /// Shows another review of the repository in place of this one (a comparison with another
     /// worktree's branch), asking first when text or an answer would be lost.
     pub(crate) fn request_target_switch(&mut self, target: DiffTarget) {
-        self.request_target_switch_with(target, None);
+        self.request_target_switch_with(target, None, AfterReload::Switched);
     }
 
     /// [`Self::request_target_switch`] that shows `view` once the switch is made: a
@@ -636,16 +659,27 @@ impl AppState {
         target: DiffTarget,
         view: WorkspaceView,
     ) {
-        self.request_target_switch_with(target, Some(view));
+        self.request_target_switch_with(target, Some(view), AfterReload::Switched);
     }
 
-    fn request_target_switch_with(&mut self, target: DiffTarget, view: Option<WorkspaceView>) {
+    /// Shows a pull request that was fetched, after the same question. `notice` says what was
+    /// fetched.
+    pub(crate) fn request_pull_request_switch(&mut self, target: DiffTarget, notice: String) {
+        self.request_target_switch_with(target, None, AfterReload::PullRequest { notice });
+    }
+
+    fn request_target_switch_with(
+        &mut self,
+        target: DiffTarget,
+        view: Option<WorkspaceView>,
+        then: AfterReload,
+    ) {
         if self.repository.confirm.is_some() || self.quit_awaits_answer() {
             return;
         }
         self.worktree_ui.open = false;
         self.repository.switch_to_view = view;
-        let switch = Switch::Target(target);
+        let switch = Switch::Target { target, then };
         let drafts = self.unsaved_drafts();
         if drafts.is_empty() {
             self.switch_now(switch, false);
@@ -665,6 +699,7 @@ impl AppState {
     fn switch_now(&mut self, switch: Switch, confirmed: bool) {
         match switch {
             Switch::Close => {
+                self.closing_active_item();
                 // Dropping any in-flight open cancels it.
                 self.repository.job = None;
                 let stopped_fetch = self.open_pr.fetching.is_some();
@@ -696,7 +731,7 @@ impl AppState {
             Switch::Apply(opened) => {
                 self.apply_opened(*opened);
             }
-            Switch::Target(target) => {
+            Switch::Target { target, then } => {
                 // The agent of Code Mode is stopped before another view or review shows.
                 self.leave_code_mode();
                 if let Some(view) = self.repository.switch_to_view.take() {
@@ -711,14 +746,22 @@ impl AppState {
                 self.publish_summary = rune::TextEdit::default();
                 self.thread_dialog = None;
                 self.thread_reply = rune::TextEdit::default();
-                self.set_target(target);
+                self.switch_target(target, then);
             }
-            Switch::Open { path, pull_request } => {
+            Switch::Open { path, open_for } => {
+                // `--base` and `--mode` were given for the repository of the start: only the
+                // item of that start has them.
+                let (pull_request, item) = match open_for {
+                    OpenFor::Nothing => (None, None),
+                    OpenFor::PullRequest(reference) => (Some(reference), None),
+                    OpenFor::Item(item) => (None, Some(item)),
+                };
+                let (target, cli_base) =
+                    item.map_or((DiffTarget::default(), None), |i| (i.target, i.cli_base));
                 let config = GuiConfig {
                     repo_path: path.clone(),
-                    // `--base` and `--mode` were given for the repository of the start.
-                    cli_base: None,
-                    target: DiffTarget::BranchAndWorkingTree,
+                    cli_base,
+                    target,
                     cli_theme: self.config.cli_theme.clone(),
                     open_pr: pull_request,
                     view: WorkspaceView::Review,
@@ -786,6 +829,7 @@ impl AppState {
                 }
             }
             Err(why) => {
+                self.item_not_closed();
                 self.status_message = Some(why);
             }
         }
@@ -824,6 +868,7 @@ impl AppState {
         if self.theme_picker_open {
             self.cancel_theme_picker();
         }
+        self.leave_item(false);
         let mut next = Self::shell(config, self.app_config.clone(), self.theme_registry.clone());
         // A warning of the start (a theme that could not be loaded) was said then.
         next.status_message = None;
@@ -841,18 +886,10 @@ impl AppState {
         next.inspector_width = self.inspector_width;
         next.inspector_tab = self.inspector_tab;
         next.frame = self.frame.for_another_review();
-        // Both views' remembered state and the view on screen belong to the window, not to the
-        // review that is left behind.
-        next.views = self.views.clone();
-        next.views.memory_of_mut(WorkspaceView::Repo).browse_ref = None;
-        next.nav_scope = if next.view() == WorkspaceView::Repo {
-            NavScope::AllFiles
-        } else {
-            NavScope::Changed
-        };
-        if next.view() == WorkspaceView::Repo {
-            next.main_view_mode = MainViewMode::Source;
-        }
+        // The strip lists the open work of the window. Where the reader was in the review left
+        // behind is with its item, and the new one starts with views of its own.
+        next.open_items = std::mem::take(&mut self.open_items);
+        next.views = self.views_for_new_item();
         next.diff_layout = self.diff_layout;
         next.diff_opts.ignore_whitespace = self.diff_opts.ignore_whitespace;
         next.nav_modifier_held = self.nav_modifier_held;
@@ -900,6 +937,13 @@ impl AppState {
         }
         self.status_message = Some("Another repository was opened. Try again.".to_string());
         false
+    }
+
+    /// The version of a list whose own count starts over with each repository, for
+    /// `virtual_rows_version`: Rune keeps the rows of a list that is off the screen, and would
+    /// show those of the repository before for a version it knows.
+    pub(crate) fn list_version(&self, version: u64) -> (u64, u64) {
+        (self.repository.epoch, version)
     }
 
     /// The view is being built for the repository that is open now.

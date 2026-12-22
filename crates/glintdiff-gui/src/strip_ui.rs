@@ -5,11 +5,14 @@ use std::path::Component;
 
 use glintdiff_core::git::{DiffTarget, RepoContext};
 use glintdiff_core::pull_request::{PullRequestKey, review_title};
-use rune::{Cursor, El, Icon, col, el, icon, row, text};
+use rune::{
+    Cursor, El, Icon, PointerPress, PopupItem, PopupMenu, ScrollSpec, Tx, col, el, icon, row, text,
+};
 use rune_kit::Kit;
 
 use crate::AppState;
 use crate::frame_ui::{BRANCH_ICON, COMPARE_ICON, PULL_REQUEST_ICON, shortcut};
+use crate::open_items::{ItemStatus, OpenItem, short_name};
 use crate::theme::GuiTheme;
 
 /// How wide the strip is.
@@ -225,9 +228,154 @@ fn home_tile(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     )
 }
 
+/// The element of an item's tile.
+pub fn open_item_key(id: u64) -> String {
+    format!("open-item-{id}")
+}
+
+/// The menu of an item: what a right click on its tile offers.
+fn item_menu(item: &OpenItem) -> PopupMenu {
+    let name = match item.title.kind {
+        OpenKind::PullRequest(number) => format!("#{number}"),
+        _ => item.title.name.clone(),
+    };
+    PopupMenu::new()
+        .item(PopupItem::new(SHOW_ITEM, format!("Show {name}")))
+        .separator()
+        .item(PopupItem::new(CLOSE_ITEM, format!("Close {name}")))
+}
+
+/// The items of an item's menu.
+pub const SHOW_ITEM: &str = "show-item";
+pub const CLOSE_ITEM: &str = "close-item";
+
+/// How far a review has come, as a thin bar.
+fn progress_bar(status: ItemStatus, theme: &GuiTheme) -> El {
+    const WIDTH: f32 = 28.0;
+    row()
+        .w(WIDTH)
+        .h(3.0)
+        .radius(1.5)
+        .fill(theme.border)
+        .a11y_hidden()
+        .child(
+            el().w((WIDTH * status.progress()).round())
+                .h(3.0)
+                .radius(1.5)
+                .fill(theme.good),
+        )
+}
+
+/// The tile of an open item: a pull request's number, or a branch with its short name, and how
+/// far the review has come. `place` is its position from one, for the key that shows it.
+fn item_tile(
+    item: &OpenItem,
+    status: ItemStatus,
+    place: usize,
+    active: bool,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
+    let id = item.id;
+    let spoken = format!("{}{}", item.title.spoken(), status.spoken());
+    let ink = if active {
+        theme.ink
+    } else {
+        theme.ink_secondary
+    };
+    let mut help = spoken.clone();
+    if place <= 9 {
+        help.push_str(&format!(" ({})", shortcut(&place.to_string())));
+    }
+    let name = text(short_name(&item.title))
+        .font(theme.small(kit))
+        .color(ink)
+        .max_w(STRIP_WIDTH - 8.0)
+        .truncate()
+        .a11y_hidden();
+    let mut tile = col()
+        .key(open_item_key(id))
+        .role("button")
+        .label(spoken)
+        .help(help)
+        .checked(active)
+        .w(STRIP_WIDTH - 6.0)
+        .py(6.0)
+        .gap(3.0)
+        .items_center()
+        .radius(8.0)
+        .fill(if active { theme.selected_bg } else { theme.bar })
+        .hover(theme.hover)
+        .cursor(Cursor::Pointer)
+        .child(
+            icon(item.title.kind.icon(), 16.0)
+                .color(if active { theme.accent } else { ink })
+                .a11y_hidden(),
+        )
+        .child(name)
+        .child(progress_bar(status, theme))
+        .on_press(move |st: &mut AppState| st.switch_to_item(id))
+        .on_middle_press(move |st: &mut AppState| st.close_item(id))
+        .on_secondary_press(move |st: &mut AppState, at: PointerPress, tx: &mut Tx| {
+            let Some(item) = st.open_items.get(id) else {
+                return;
+            };
+            tx.popup_menu(
+                item_menu(item),
+                at,
+                move |st: &mut AppState, picked, _| match picked {
+                    Some(SHOW_ITEM) => st.switch_to_item(id),
+                    Some(CLOSE_ITEM) => st.close_item(id),
+                    _ => {}
+                },
+            );
+        });
+    if active {
+        tile = tile.child(
+            el().pin(Some(0.0), Some(8.0), None, Some(8.0))
+                .w(3.0)
+                .radius(1.5)
+                .fill(theme.accent)
+                .a11y_hidden(),
+        );
+    }
+    if status.waiting {
+        tile = tile.child(
+            el().pin(None, Some(4.0), Some(4.0), None)
+                .w(9.0)
+                .h(9.0)
+                .radius(4.5)
+                .fill(theme.warn)
+                .a11y_hidden(),
+        );
+    }
+    tile
+}
+
+/// What is open, one tile each. A window that is too low for all of them scrolls them.
+fn item_tiles(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    // Home and the Review Queue page cover the review: nothing of it is what shows.
+    let active = s.open_items.active().filter(|_| !s.covers_review());
+    let mut tiles = col().w_full().gap(4.0).items_center();
+    for (at, item) in s.open_items.items().iter().enumerate() {
+        let status = s.item_status(item);
+        let shown = active == Some(item.id);
+        tiles = tiles.child(item_tile(item, status, at + 1, shown, theme, kit));
+    }
+    col()
+        .key("open-items")
+        .role("group")
+        .label("Open items")
+        .w_full()
+        .min_h(0.0)
+        .shrink()
+        .scroll(ScrollSpec::default())
+        .child(tiles)
+}
+
 /// The strip: Home, what is open, **+** and, at the bottom, Settings.
 pub(crate) fn render_strip(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    col()
+    let strip = col()
         .key(STRIP_KEY)
         .role("navigation")
         .label("Open work")
@@ -239,7 +387,13 @@ pub(crate) fn render_strip(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .fill(theme.bar)
         .border_sides([0.0, 1.0, 0.0, 0.0], theme.border)
         .child(home_tile(s, theme, kit))
-        .child(el().w(24.0).h(1.0).fill(theme.border))
+        .child(el().w(24.0).h(1.0).fill(theme.border));
+    let strip = if s.open_items.items().is_empty() {
+        strip
+    } else {
+        strip.child(item_tiles(s, theme, kit))
+    };
+    strip
         .child(
             icon_tile(
                 "btn-open-more",
