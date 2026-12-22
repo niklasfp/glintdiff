@@ -805,6 +805,8 @@ mod tests {
                 title: "edit".into(),
                 targets: vec!["src/a.rs".into()],
                 session_eligible: true,
+                more: Vec::new(),
+                change: None,
             }));
             assert!(!chat.wrote_file("src/a.rs", 0));
             chat.resolve_permission(1, decision);
@@ -860,6 +862,8 @@ mod tests {
             title: "edit".into(),
             targets: vec!["src/a.rs".into()],
             session_eligible: true,
+            more: Vec::new(),
+            change: None,
         }));
         chat.resolve_permission(1, PermissionDecision::AllowOnce);
         let end = |chat: &mut AssistantChat, id: &str| {

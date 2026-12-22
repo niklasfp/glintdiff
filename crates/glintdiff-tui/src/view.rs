@@ -45,6 +45,8 @@ pub fn render(model: &mut AppModel, frame: &mut Frame<'_>) {
     model.hits.begin_frame(area);
     // And the permission card of Code Mode, which counts from the first frame that shows it.
     model.permission_card_drawn.set(None);
+    model.permission_no_room.set(None);
+    model.permission_scroll_max.set(0);
 
     // Paint the base canvas so light, high-contrast, and custom themes stay legible
     // regardless of the host terminal's default background color.
@@ -66,6 +68,7 @@ pub fn render(model: &mut AppModel, frame: &mut Frame<'_>) {
 
     render_header(model, frame, v_chunks[0]);
     render_workspace(model, frame, v_chunks[1]);
+    crate::code_mode_view::status_for_room(model);
     render_footer(model, frame, v_chunks[2]);
 
     if model.overlay != Overlay::None {
@@ -3207,7 +3210,10 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     " Assistant:  A Ask (Tab: quick actions)   Enter Accept draft / jump to citation   x Dismiss draft  Esc Stop  C Clear",
                 ),
                 Line::raw(
-                    " Code Mode:    ga Ask / Code   gy Go to the agent's request   y Allow once   Y Allow edits until you leave this worktree   n Reject",
+                    " Code Mode:    ga Ask / Code   y Allow once   Y Allow edits until you leave this worktree   n Reject",
+                ),
+                Line::raw(
+                    "               gy Go to the agent's request   Ctrl-d/u Scroll one that is longer than its card",
                 ),
                 Line::raw(
                     "               Trust question: j/k PgUp/PgDn g/G Scroll its text   Enter / y Trust   Esc / n / q Cancel",

@@ -14,16 +14,24 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use glintdiff_core::assistant::code_mode::{
     ALLOW_EDITS_LABEL, ALLOW_ONCE_LABEL, AssistantMode, CHECKING_WORKTREE, CODE_MODE_BADGE,
     CodeAgent, CodeModeFacts, CodeModeRefusal, CodeModeState, DiskAnswer, HELD_KEY_GAP,
-    PermissionDecision, PermissionKind, PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL,
-    TOO_SOON_MESSAGE, WorktreePresence, agent_in_sentence, code_mode_agent, code_mode_state,
-    files_modified_chip, waiting_sentence,
+    PermissionDecision, PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL, TOO_SOON_MESSAGE,
+    WorktreePresence, agent_in_sentence, code_mode_agent, code_mode_state, files_modified_chip,
+    waiting_sentence,
 };
+use glintdiff_core::assistant::permission_change::{
+    AS_THE_AGENT_DESCRIBES_IT, ChangeLine, ChangeRow, ProposedChange,
+};
+use glintdiff_core::assistant::permission_request::Detail;
 use glintdiff_core::code_mode_trust::{TRUST_CANCEL_LABEL, TRUST_CONFIRM_LABEL, trust_question};
+use glintdiff_core::diff::DiffLineKind;
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::trusted_worktrees::TrustAnswer;
 
-use crate::mouse::Action;
+use crate::cells::{self, clip, wrap_words};
+use crate::mouse::{Action, Hit};
+use crate::theme::TuiTheme;
 use std::path::Path;
+use std::rc::Rc;
 
 use crate::state::{AppModel, Effect, FocusPane, InspectorTab, Msg, Overlay, WorkspaceView};
 
@@ -31,6 +39,14 @@ use crate::state::{AppModel, Effect, FocusPane, InspectorTab, Msg, Overlay, Work
 pub const ALLOW_ONCE_KEY: char = 'y';
 pub const ALLOW_EDITS_KEY: char = 'Y';
 pub const REJECT_KEY: char = 'n';
+
+/// What a card says in place of a request it has no rows for.
+const REQUEST_DOES_NOT_FIT: &str = "No room to show this request. Make the terminal larger.";
+/// The answer to a key that allows it all the same.
+const NOT_ALLOWED_UNREAD: &str = "There is no room to show this request, so it can only be rejected. Make the terminal larger \
+     to read it.";
+/// The rows of the transcript that a card leaves, unless the request needs them.
+pub const TRANSCRIPT_ROWS: usize = 2;
 
 /// `ga` or the toggle: Ask → Code once nothing refuses it, Code → Ask at once.
 pub fn toggle(model: &mut AppModel, effects: &mut Vec<Effect>) {
@@ -247,27 +263,6 @@ pub fn note_rows(model: &AppModel, width: usize) -> Vec<(Line<'static>, Vec<Segm
     rows
 }
 
-/// `text` in rows of at most `width` columns, broken between words.
-fn wrap_words(text: &str, width: usize) -> Vec<String> {
-    use unicode_width::UnicodeWidthStr;
-    let width = width.max(8);
-    let mut rows = Vec::new();
-    let mut row = String::new();
-    for word in text.split_whitespace() {
-        if !row.is_empty() && row.width() + 1 + word.width() > width {
-            rows.push(std::mem::take(&mut row));
-        }
-        if !row.is_empty() {
-            row.push(' ');
-        }
-        row.push_str(word);
-    }
-    if !row.is_empty() {
-        rows.push(row);
-    }
-    rows
-}
-
 /// Code Mode is left: back to Ask, and the runtime stops what Code Mode started. A Code Mode
 /// that was asked for and waits for the disk to be read does not start any more either.
 pub fn leave(model: &mut AppModel, effects: &mut Vec<Effect>) {
@@ -299,6 +294,10 @@ pub fn answer(model: &mut AppModel, decision: PermissionDecision, effects: &mut 
         );
         return;
     }
+    if decision.allows() && model.permission_no_room.get() == Some(prompt.id) {
+        model.status_message = Some(NOT_ALLOWED_UNREAD.to_string());
+        return;
+    }
     model.code_assistant.resolve_permission(prompt.id, decision);
     model.status_message = Some(format!("{}: {}", decision.outcome_label(), prompt.title));
     effects.push(Effect::RespondPermission {
@@ -309,8 +308,12 @@ pub fn answer(model: &mut AppModel, decision: PermissionDecision, effects: &mut 
 
 /// After a frame: the card it showed counts from the first frame that showed it, and one it did
 /// not show (another tab, a dialog over it, a terminal without the keyboard) counts again from
-/// when it is seen.
+/// when it is seen. So does one that had no room for its request until now.
 pub fn card_drawn(model: &mut AppModel, now: std::time::Instant) {
+    let no_room = model.permission_no_room.get();
+    if std::mem::replace(&mut model.permission_had_no_room, no_room) != no_room {
+        model.permission_arming.hide();
+    }
     let visible = model.permission_card_drawn.get().filter(|_| {
         model.terminal_focused
             && matches!(
@@ -331,6 +334,30 @@ pub fn card_drawn(model: &mut AppModel, now: std::time::Instant) {
 pub fn terminal_focus(model: &mut AppModel, focused: bool) {
     model.terminal_focused = focused;
     model.permission_arming.hide();
+}
+
+/// Before the status line is drawn: what it says of the request that waits names the keys that
+/// allow it only while its card has room to show it.
+pub fn status_for_room(model: &mut AppModel) {
+    let Some(prompt) = model.code_assistant.waiting_permission() else {
+        return;
+    };
+    let with_room = waiting_status(model, prompt);
+    let without = format!(
+        "The agent asks: {}. {REQUEST_DOES_NOT_FIT} {REJECT_KEY}: {REJECT_LABEL}",
+        prompt.kind.label()
+    );
+    // Where the tab is not shown there is nothing to say here: the footer names the request.
+    let (is, says) = match model.permission_no_room.get() {
+        Some(_) => (with_room, Some(without)),
+        None => (Some(without), with_room),
+    };
+    if model.status_message.is_some() && model.status_message == is
+        || model.permission_no_room.get().is_none()
+            && model.status_message.as_deref() == Some(NOT_ALLOWED_UNREAD)
+    {
+        model.status_message = says;
+    }
 }
 
 /// `y`, `Y` or `n` on the card: the answer, once the card has shown for a moment; before that
@@ -587,80 +614,92 @@ pub fn chip_line(model: &AppModel, count: usize) -> Line<'static> {
     ])
 }
 
-/// The rows of the card of the request that waits, pinned above the status line, with the
-/// action each row is.
+/// The rows of the card of the request that waits, pinned above the status line, with what a
+/// click or the wheel on each row reaches. Of the `height` rows it leaves [`TRANSCRIPT_ROWS`],
+/// unless it needs them. What the request is about scrolls in the rows the answers leave; where
+/// none of it could be read, only `Reject` is offered.
 pub fn permission_card(
     model: &AppModel,
     prompt: &PermissionPrompt,
     width: usize,
-) -> Vec<(Line<'static>, Option<Action>)> {
+    height: usize,
+) -> Vec<(Line<'static>, Option<Hit>)> {
     let t = &model.tui_theme;
-    let mut rows: Vec<(Line<'static>, Option<Action>)> = Vec::new();
-    rows.push((
-        Line::from(vec![
-            Span::styled(" ⚠ The agent asks: ", Style::default().fg(t.warn)),
-            Span::styled(
-                prompt.kind.label().to_string(),
-                Style::default().fg(t.warn).add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        None,
-    ));
-    let mut details: Vec<String> = prompt.targets.clone();
-    if details.is_empty() || !details.iter().any(|target| prompt.title.contains(target)) {
-        details.insert(0, prompt.title.clone());
-    }
-    // A path keeps its file name when it is cut, a command or an address its start.
-    let paths = matches!(
-        prompt.kind,
-        PermissionKind::Edit
-            | PermissionKind::Delete
-            | PermissionKind::Move
-            | PermissionKind::Read
-            | PermissionKind::Search
-    );
-    let room = width.saturating_sub(3);
-    for (i, detail) in details.iter().take(3).enumerate() {
-        let is_title = i == 0 && !prompt.targets.iter().any(|target| target == detail);
-        let shown = if paths && !is_title {
-            glintdiff_core::comment_location::shorten_path(detail, room).into_owned()
-        } else {
-            clip(detail, room)
-        };
-        rows.push((
-            Line::styled(format!("   {shown}"), Style::default().fg(t.ink)),
-            None,
-        ));
-    }
-    let button = |key: char, label: &str, decision: PermissionDecision| {
-        (
-            Line::from(vec![
-                Span::raw("   "),
-                Span::styled(
-                    format!("[{key}]"),
-                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    clip(&format!(" {label}"), width.saturating_sub(6)),
-                    Style::default().fg(t.ink),
-                ),
-            ]),
-            Some(Action::Permission(decision)),
-        )
+    let heading = Line::from(vec![
+        Span::styled(" ⚠ The agent asks: ", Style::default().fg(t.warn)),
+        Span::styled(
+            prompt.kind.label().to_string(),
+            Style::default().fg(t.warn).add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    let answers = answer_rows(model, prompt, width, true);
+    let room = height.saturating_sub(1 + answers.len());
+    let shown = shown_request(model, prompt, width, room.saturating_sub(TRANSCRIPT_ROWS))
+        .or_else(|| shown_request(model, prompt, width, room));
+    let (request, answers) = match shown {
+        Some(rows) => (rows, answers),
+        None => {
+            model.permission_no_room.set(Some(prompt.id));
+            let style = Style::default().fg(t.warn);
+            let words = wrap_words(REQUEST_DOES_NOT_FIT, width.saturating_sub(4));
+            let rows = words
+                .into_iter()
+                .map(|row| Line::styled(format!("   {row}"), style))
+                .collect();
+            (rows, answer_rows(model, prompt, width, false))
+        }
     };
-    rows.push(button(
-        ALLOW_ONCE_KEY,
-        ALLOW_ONCE_LABEL,
-        PermissionDecision::AllowOnce,
-    ));
-    if prompt.session_eligible {
-        rows.push(button(
+    std::iter::once((heading, None))
+        .chain(
+            request
+                .into_iter()
+                .map(|line| (line, Some(Hit::PermissionRequest))),
+        )
+        .chain(answers)
+        .collect()
+}
+
+/// The answers of a card, each with its key; only `Reject` unless it can be `allowed`.
+fn answer_rows(
+    model: &AppModel,
+    prompt: &PermissionPrompt,
+    width: usize,
+    allowed: bool,
+) -> Vec<(Line<'static>, Option<Hit>)> {
+    let t = &model.tui_theme;
+    let mut rows: Vec<(Line<'static>, Option<Hit>)> = Vec::new();
+    // An answer is named whole too, in a second row where it has to be.
+    let mut button = |key: char, label: &str, decision: PermissionDecision| {
+        let label = wrap_words(label, width.saturating_sub(7).max(1));
+        for (row, words) in label.into_iter().enumerate() {
+            let mark = match row {
+                0 => format!("[{key}]"),
+                _ => "   ".to_string(),
+            };
+            let key_style = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
+            let line = Line::from(vec![
+                Span::raw("   "),
+                Span::styled(mark, key_style),
+                Span::styled(format!(" {words}"), Style::default().fg(t.ink)),
+            ]);
+            rows.push((line, Some(Hit::Action(Action::Permission(decision)))));
+        }
+    };
+    if allowed {
+        button(
+            ALLOW_ONCE_KEY,
+            ALLOW_ONCE_LABEL,
+            PermissionDecision::AllowOnce,
+        );
+    }
+    if allowed && prompt.session_eligible {
+        button(
             ALLOW_EDITS_KEY,
             ALLOW_EDITS_LABEL,
             PermissionDecision::AllowEditsInRepo,
-        ));
+        );
     }
-    rows.push(button(REJECT_KEY, REJECT_LABEL, PermissionDecision::Reject));
+    button(REJECT_KEY, REJECT_LABEL, PermissionDecision::Reject);
     if model.focus != FocusPane::Inspector {
         rows.push((
             Line::styled(
@@ -671,6 +710,267 @@ pub fn permission_card(
         ));
     }
     rows
+}
+
+/// The rows of what the request is about that show in `room` rows, from where they are scrolled
+/// to. When there are more, the last rows say which these are and what no scrolling shows. `None`
+/// when there is no room for a row of it and for that.
+fn shown_request(
+    model: &AppModel,
+    prompt: &PermissionPrompt,
+    width: usize,
+    room: usize,
+) -> Option<Vec<Line<'static>>> {
+    let t = &model.tui_theme;
+    let layout = card_layout(model, prompt, width);
+    let lines = &layout.lines;
+    if lines.len() <= room {
+        return Some(lines.clone());
+    }
+    if room < 2 {
+        return None;
+    }
+    let mut left_out = layout.left_out.as_slice();
+    if left_out.len() + 1 >= room {
+        left_out = &[];
+    }
+    let shown = room - 1 - left_out.len();
+    let max = lines.len() - shown;
+    model.permission_scroll_max.set(max);
+    model.permission_scroll_page.set(shown);
+    let from = match model.permission_scroll {
+        (scrolled, at) if scrolled == prompt.id => at.min(max),
+        _ => 0,
+    };
+    let (first, last, all) = (from + 1, from + shown, lines.len());
+    let mut position = format!("   ^d/^u · rows {first}–{last} of {all}");
+    if cells::width(&position) > width {
+        position = format!("   ^d/^u · {first}–{last}/{all}");
+    }
+    let mut window = lines[from..from + shown].to_vec();
+    window.push(Line::styled(
+        clip(&position, width),
+        Style::default().fg(t.accent),
+    ));
+    window.extend(left_out.iter().cloned());
+    Some(window)
+}
+
+/// What a request is about laid out for its card, all of its rows: made once for a request, a
+/// width and a theme, so a frame only takes the rows it shows.
+#[derive(Debug)]
+pub struct CardLayout {
+    prompt: PermissionPrompt,
+    width: usize,
+    theme: TuiTheme,
+    lines: Vec<Line<'static>>,
+    /// What no scrolling shows, for below the rows.
+    left_out: Vec<Line<'static>>,
+}
+
+fn card_layout(model: &AppModel, prompt: &PermissionPrompt, width: usize) -> Rc<CardLayout> {
+    let t = &model.tui_theme;
+    let mut kept = model.permission_layout.borrow_mut();
+    if let Some(layout) = kept.as_ref()
+        && layout.width == width
+        && layout.theme == *t
+        && layout.prompt == *prompt
+    {
+        return Rc::clone(layout);
+    }
+    let mut lines = Vec::new();
+    for detail in prompt.details() {
+        match detail {
+            Detail::Sent(text) => {
+                for line in text.split('\n') {
+                    whole_line(&mut lines, line, Style::default().fg(t.ink), t, width);
+                }
+            }
+            Detail::Note(text) => {
+                sentence(&mut lines, &text, Style::default().fg(t.info), width);
+            }
+        }
+    }
+    let mut left_out = Vec::new();
+    if let Some(change) = &prompt.change {
+        lines.extend(change_lines(change, t, width));
+        if let Some(words) = change.left_out() {
+            left_out = wrap_words(words, width.saturating_sub(4));
+        }
+    }
+    let layout = Rc::new(CardLayout {
+        prompt: prompt.clone(),
+        width,
+        theme: t.clone(),
+        lines,
+        left_out: left_out
+            .into_iter()
+            .map(|row| Line::styled(format!("   {row}"), Style::default().fg(t.warn)))
+            .collect(),
+    });
+    *kept = Some(Rc::clone(&layout));
+    layout
+}
+
+/// One line of a title, a command, an address or a name, in as many rows as it takes: nothing
+/// is cut, and a row that goes on the one above is marked, so it is not taken for a new line.
+fn whole_line(
+    lines: &mut Vec<Line<'static>>,
+    text: &str,
+    style: Style,
+    t: &TuiTheme,
+    width: usize,
+) {
+    let room = width.saturating_sub(3).max(2);
+    let pieces = cells::pieces(text, room).into_iter();
+    let rows = cells::rows(pieces.map(|piece| (piece, style)), room);
+    for (at, (mut spans, _)) in rows.into_iter().enumerate() {
+        let mark = if at == 0 { "   " } else { " ↪ " };
+        spans.insert(0, Span::styled(mark, Style::default().fg(t.muted)));
+        lines.push(Line::from(spans));
+    }
+}
+
+/// A sentence of GlintDiff's, with whatever names are in it whole.
+fn sentence(lines: &mut Vec<Line<'static>>, text: &str, style: Style, width: usize) {
+    for row in wrap_words(text, width.saturating_sub(4)) {
+        lines.push(Line::styled(format!("   {row}"), style));
+    }
+}
+
+/// The change as rows of `width` cells. Nothing is cut at the edge: a long line goes on in the
+/// next row, so no part of it is out of sight.
+fn change_lines(change: &ProposedChange, t: &TuiTheme, width: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if change.shows_text() {
+        sentence(
+            &mut lines,
+            AS_THE_AGENT_DESCRIBES_IT,
+            Style::default().fg(t.muted),
+            width,
+        );
+    }
+    let digits = change
+        .rows
+        .iter()
+        .filter_map(|row| match row {
+            ChangeRow::Line(line) => line.number,
+            _ => None,
+        })
+        .max()
+        .map_or(0, |number| number.to_string().len());
+    for row in &change.rows {
+        match row {
+            ChangeRow::File { path, counts } => {
+                let counts = counts
+                    .map(|(added, removed)| (format!(" +{added}"), format!(" −{removed}")))
+                    .unwrap_or_default();
+                let name = Style::default().fg(t.ink).add_modifier(Modifier::BOLD);
+                whole_line(&mut lines, path, name, t, width);
+                // Beside the name where there is room, else below it.
+                let used = lines.last().map_or(width, cells::line_width);
+                if used + cells::width(&counts.0) + cells::width(&counts.1) > width {
+                    lines.push(Line::raw("  "));
+                }
+                if let Some(last) = lines.last_mut() {
+                    last.push_span(Span::styled(counts.0, Style::default().fg(t.add_sign)));
+                    last.push_span(Span::styled(counts.1, Style::default().fg(t.del_sign)));
+                }
+            }
+            ChangeRow::Note(text) => sentence(&mut lines, text, Style::default().fg(t.info), width),
+            ChangeRow::LeftOut(text) => {
+                sentence(&mut lines, text, Style::default().fg(t.warn), width)
+            }
+            ChangeRow::Gap => lines.push(Line::styled(
+                format!(" {:digits$} ⋯", ""),
+                Style::default().fg(t.muted),
+            )),
+            ChangeRow::Line(line) => change_line(&mut lines, line, digits, t, width),
+        }
+    }
+    lines
+}
+
+/// One line of the change, in as many rows as it takes.
+fn change_line(
+    lines: &mut Vec<Line<'static>>,
+    line: &ChangeLine,
+    digits: usize,
+    t: &TuiTheme,
+    width: usize,
+) {
+    let (sign, bg, emph_bg, sign_color) = match line.kind {
+        DiffLineKind::Context => (" ", t.bg, t.bg, t.muted),
+        DiffLineKind::Added => ("+", t.add_bg, t.add_emph_bg, t.add_sign),
+        DiffLineKind::Deleted => ("-", t.del_bg, t.del_emph_bg, t.del_sign),
+    };
+    let number = line.number.map(|n| n.to_string()).unwrap_or_default();
+    let gutter = |number: &str, sign: &'static str| {
+        vec![
+            Span::styled(
+                format!(" {number:>digits$} "),
+                Style::default().fg(t.muted).bg(t.bg),
+            ),
+            Span::styled(format!("{sign} "), Style::default().fg(sign_color).bg(bg)),
+        ]
+    };
+    let room = width.saturating_sub(digits + 4).max(8);
+    let plain = Style::default().fg(t.ink).bg(bg);
+    let emphasized = Style::default().fg(t.ink).bg(emph_bg);
+    let note = Style::default().fg(t.warn).bg(bg);
+    // The ranges are in the order of the text, so one pass over both finds what is in them. A
+    // piece is marked when any part of it is.
+    let mut ranges = line.emphasis.iter().peekable();
+    let text = cells::pieces(&line.text, room).into_iter().map(|piece| {
+        while ranges
+            .next_if(|range| range.end <= piece.at.start)
+            .is_some()
+        {}
+        let changed = ranges
+            .peek()
+            .is_some_and(|range| range.start < piece.at.end);
+        (piece, if changed { emphasized } else { plain })
+    });
+    let cut = line.cut.as_deref().unwrap_or_default();
+    let cut = cells::pieces(cut, room)
+        .into_iter()
+        .map(|piece| (piece, note));
+    let rows = cells::rows(text.chain(cut), room);
+    let last = rows.len() - 1;
+    for (at, (row, used)) in rows.into_iter().enumerate() {
+        let mut spans = match at {
+            0 => gutter(&number, sign),
+            _ => gutter("", " "),
+        };
+        spans.extend(row);
+        if at == last {
+            // The line's color goes to the edge, as in the diff.
+            spans.push(Span::styled(" ".repeat(room.saturating_sub(used)), plain));
+        }
+        lines.push(Line::from(spans));
+    }
+}
+
+/// Scrolls what the card of the request that waits is about, when not all of it shows, and never
+/// by more than shows, so no row is passed over. Whether it did: the keys that scroll the
+/// transcript scroll the card first.
+pub fn scroll_request(model: &mut AppModel, rows: usize, down: bool) -> bool {
+    let max = model.permission_scroll_max.get();
+    let Some(id) = model.permission_card_drawn.get().filter(|_| max > 0) else {
+        return false;
+    };
+    let at = match model.permission_scroll {
+        (scrolled, at) if scrolled == id => at.min(max),
+        _ => 0,
+    };
+    let rows = rows.min(model.permission_scroll_page.get()).max(1);
+    let to = if down {
+        (at + rows).min(max)
+    } else {
+        at.saturating_sub(rows)
+    };
+    model.permission_scroll = (id, to);
+    true
 }
 
 /// A permission request in the transcript: what was asked and, once answered, the answer.
@@ -879,24 +1179,4 @@ pub fn render_trust_dialog(
         max_scroll,
         page,
     }
-}
-
-/// Cuts `text` to `max` columns with an ellipsis.
-fn clip(text: &str, max: usize) -> String {
-    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-    if text.width() <= max {
-        return text.to_string();
-    }
-    let mut out = String::new();
-    let mut used = 0;
-    for ch in text.chars() {
-        let w = ch.width().unwrap_or(0);
-        if used + w + 1 > max {
-            break;
-        }
-        out.push(ch);
-        used += w;
-    }
-    out.push('…');
-    out
 }
