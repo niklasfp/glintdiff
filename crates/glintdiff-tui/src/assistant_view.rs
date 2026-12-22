@@ -13,6 +13,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use glintdiff_core::assistant::{ChatEntry, ToolStatus};
 use glintdiff_core::comment_labels::display_name;
 
+use crate::cells::clip;
 use crate::links::link_span;
 use crate::state::{AppModel, FocusPane};
 
@@ -160,14 +161,16 @@ pub fn render_assistant_tab(model: &AppModel, frame: &mut Frame<'_>, area: Rect)
         }
     }
     // The request that waits for the reviewer, with its buttons, above the status line.
-    let mut card_actions: Vec<(usize, crate::mouse::Action)> = Vec::new();
+    let mut card_hits: Vec<(usize, crate::mouse::Hit)> = Vec::new();
     if model.code_mode()
         && let Some(prompt) = chat.waiting_permission()
     {
         model.permission_card_drawn.set(Some(prompt.id));
-        for (line, action) in crate::code_mode_view::permission_card(model, prompt, width) {
-            if let Some(action) = action {
-                card_actions.push((bottom.len(), action));
+        // The status line keeps its row.
+        let room = height.saturating_sub(bottom.len() + 1);
+        for (line, hit) in crate::code_mode_view::permission_card(model, prompt, width, room) {
+            if let Some(hit) = hit {
+                card_hits.push((bottom.len(), hit));
             }
             bottom.push(line);
         }
@@ -182,13 +185,11 @@ pub fn render_assistant_tab(model: &AppModel, frame: &mut Frame<'_>, area: Rect)
         .filter(|_| height > bottom.len());
     let note_row = usize::from(note.is_some());
     let transcript_height = height.saturating_sub(bottom.len() + note_row);
-    for (row, action) in &card_actions {
+    for (row, hit) in card_hits {
         let y = area
             .y
             .saturating_add((transcript_height + note_row + row) as u16);
-        model
-            .hits
-            .add_row(area, y, 1, crate::mouse::Hit::Action(*action));
+        model.hits.add_row(area, y, 1, hit);
     }
     // The header row comes first, after the transcript and the note, then a row per draft or
     // citation.
@@ -609,25 +610,6 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Cuts `text` to at most `max` terminal columns, marking the cut with an ellipsis.
-fn clip(text: &str, max: usize) -> String {
-    if text.width() <= max {
-        return text.to_string();
-    }
-    let mut out = String::new();
-    let mut used = 0;
-    for ch in text.chars() {
-        let w = ch.width().unwrap_or(0);
-        if used + w + 1 > max {
-            break;
-        }
-        out.push(ch);
-        used += w;
-    }
-    out.push('…');
-    out
-}
-
 /// Greedy word wrap to `width` terminal columns; words longer than a line are split.
 fn wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
@@ -668,15 +650,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wrap_and_clip_respect_terminal_width() {
+    fn wrap_respects_terminal_width() {
         assert_eq!(
             wrap("the quick brown fox", 10),
             vec!["the quick", "brown fox"]
         );
         assert_eq!(wrap("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
         assert_eq!(wrap("", 10), vec![""]);
-        assert_eq!(clip("short", 10), "short");
-        assert_eq!(clip("a long sentence", 8), "a long …");
         assert_eq!(one_line("a\n  b\tc"), "a b c");
     }
 }
