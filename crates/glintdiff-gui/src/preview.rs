@@ -1148,9 +1148,10 @@ impl AppState {
     }
 
     /// Re-prepares any loaded Mermaid diagrams if the active theme or font metrics changed, and
-    /// a preview that failed, since a diagram is laid out for a theme and a font.
-    /// Returns whether anything was rebuilt. Called on theme/font mutations and in `poll_state`
-    /// when the OS appearance flips under `auto`, never during `view`.
+    /// a preview that failed, since a diagram is laid out for a theme and a font. Returns
+    /// whether the pane shows something else now, also that the preview failed. Called on
+    /// theme/font mutations and in `poll_state` when the OS appearance flips under `auto`,
+    /// never during `view`.
     pub(crate) fn refresh_mermaid_theme(&mut self, system_dark: bool) -> bool {
         let has_markdown_mermaid = self
             .preview
@@ -1171,7 +1172,8 @@ impl AppState {
             self.load_preview_content();
             return true;
         }
-        self.guard_preview(|s| s.prepare_mermaid_again(system_dark))
+        let rebuilt = self.guard_preview(|s| s.prepare_mermaid_again(system_dark));
+        rebuilt || self.preview.failed
     }
 
     /// Lays the loaded Mermaid diagrams out for the theme and fonts there are now. Returns

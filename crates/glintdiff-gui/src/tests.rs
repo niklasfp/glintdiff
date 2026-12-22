@@ -31502,6 +31502,18 @@ fn mermaid_diagrams_follow_dark_and_light_themes() {
             .iter()
             .any(|e| !e.exiting && e.role == "figure" && e.label.as_deref() == Some("Flowchart"))
     );
+
+    // One that fails for the new theme asks for a frame too: the pane has to say so.
+    let system_dark = rt.state.system_dark.get();
+    rt.state.theme_spec = "dark".to_string();
+    rt.state.preview.panics_when_prepared = true;
+    assert!(rt.state.refresh_mermaid_theme(system_dark));
+    rt.frame(2.0 / 60.0);
+    assert!(failure_note(&rt).is_some());
+    assert!(
+        !rt.state.refresh_mermaid_theme(system_dark),
+        "asked once a theme"
+    );
 }
 
 #[test]
