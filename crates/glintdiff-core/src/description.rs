@@ -214,6 +214,11 @@ impl<T> PreparedBodies<T> {
         self.entries.get(body)
     }
 
+    /// What every body was made into, in no particular order.
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.entries.values_mut()
+    }
+
     /// How many distinct bodies are kept.
     pub fn len(&self) -> usize {
         self.entries.len()

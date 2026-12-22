@@ -9551,6 +9551,246 @@ fn pr_tab_with_description(fx: &Fixture, body: &str) -> Runtime<AppState> {
     runtime(state, true)
 }
 
+/// Addresses in inline code, and the ones that must stay text: an address with a gap to fill
+/// in, one that is no web address, one in a code block, and one whose link goes elsewhere.
+const CODE_ADDRESSES_MD: &str = "\
+## See `https://example.com/heading`
+
+Open `https://example.com/alone` first.
+
+Then run `curl -fsSL https://example.com/install.sh | sh` here.
+
+> [!NOTE]
+> Or `https://example.com/callout`.
+
+| Page |
+| --- |
+| `https://example.com/cell` |
+
+The page is [`https://example.com/shown`](https://example.com/target).
+
+Leave `https://example.com/items/<id>` and `ftp://example.com/file` alone.
+
+```sh
+curl https://example.com/fenced
+```
+";
+
+/// The addresses of the links that are drawn, in the order they are drawn.
+fn drawn_link_addresses(rt: &Runtime<AppState>) -> Vec<String> {
+    rt.elements()
+        .iter()
+        .filter(|e| e.role == "link")
+        .filter_map(|e| e.key.as_deref())
+        .filter(|key| key.contains("://example.com"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// What `CODE_ADDRESSES_MD` links to, wherever it is drawn.
+#[track_caller]
+fn assert_code_addresses_are_links(rt: &mut Runtime<AppState>) {
+    let expected = [
+        "https://example.com/heading",
+        "https://example.com/alone",
+        "https://example.com/install.sh",
+        "https://example.com/callout",
+        "https://example.com/cell",
+        "https://example.com/target",
+    ];
+    assert_eq!(drawn_link_addresses(rt), expected);
+    for address in expected {
+        assert_eq!(click_for_urls(rt, address), [address]);
+    }
+    // Still inline code: the command is one text with its address in it.
+    assert!(
+        drawn_text(rt).contains("curl -fsSL https://example.com/install.sh | sh"),
+        "{}",
+        drawn_text(rt)
+    );
+}
+
+#[test]
+fn an_address_in_inline_code_is_a_link_in_a_description() {
+    let fx = create_issue_fixture();
+    let mut rt = pr_tab_with_description(&fx, CODE_ADDRESSES_MD);
+    assert_code_addresses_are_links(&mut rt);
+}
+
+#[test]
+fn an_address_in_inline_code_is_a_link_in_a_comment() {
+    let fx = create_issue_fixture();
+    {
+        let ws = glintdiff_core::ReviewWorkspace::open(
+            &fx.config.repo_path,
+            None,
+            DiffTarget::BranchAndWorkingTree,
+        )
+        .unwrap();
+        ws.store
+            .add_comment(&NewComment {
+                session_id: ws.session.id,
+                path: None,
+                anchor_kind: AnchorKind::Branch,
+                side: DiffSide::New,
+                start_line: None,
+                end_line: None,
+                hunk_hash: None,
+                label: "comment".into(),
+                blocking: false,
+                body: CODE_ADDRESSES_MD.into(),
+                snippet: None,
+            })
+            .unwrap();
+    }
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.inspector_open = true;
+    state.inspector_tab = crate::InspectorTab::Comments;
+    let mut rt = runtime(state, true);
+    settle_frames(&mut rt);
+    assert_code_addresses_are_links(&mut rt);
+}
+
+#[test]
+fn an_address_in_inline_code_is_a_link_in_a_previewed_file() {
+    let fx = create_preview_fixture();
+    std::fs::write(fx.config.repo_path.join("LINKS.md"), CODE_ADDRESSES_MD).unwrap();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.open_repo_file("LINKS.md", true);
+    state.toggle_preview();
+    assert!(state.preview.active);
+    let mut rt = runtime(state, true);
+    settle_frames(&mut rt);
+    assert_code_addresses_are_links(&mut rt);
+
+    // The scheme of an address is read without regard to case.
+    rt.update(|s, tx| s.open_preview_link("HTTPS://example.com/upper", tx));
+    assert_eq!(rt.take_url_requests(), ["https://example.com/upper"]);
+
+    // Inline code can hold what no address has. Pressing that says why nothing opens.
+    for follow in [AppState::open_link, AppState::open_preview_link] {
+        rt.state.status_message = None;
+        rt.update(|s, tx| follow(s, "https://example.com/install.sh|sh", tx));
+        assert!(rt.take_url_requests().is_empty());
+        assert_eq!(
+            rt.state.status_message.as_deref(),
+            Some("Not opening https://example.com/install.sh|sh: not a valid web address")
+        );
+    }
+}
+
+/// Text the search for web addresses reads over and over: a word of about `bytes` bytes.
+fn slow_words(bytes: usize) -> Vec<String> {
+    let long_host = format!("https://{}/", "a".repeat(bytes / 2));
+    [
+        ("https://example.com/", ")", bytes),
+        ("https://example.com/", ");", bytes),
+        (&long_host, ":", bytes / 2),
+        ("", "https://a<", bytes),
+        ("", "https://a<b>", bytes),
+        ("", "https://", bytes),
+        ("", "'https://a", bytes),
+        ("", "www.a_b)", bytes),
+    ]
+    .into_iter()
+    .map(|(start, unit, bytes)| format!("{start}{}", unit.repeat(bytes / unit.len())))
+    .collect()
+}
+
+#[test]
+fn a_text_made_to_be_slow_does_not_stop_the_window() {
+    let fx = create_issue_fixture();
+    // Each is drawn in well under a second. When addresses are looked for all the same, at least
+    // three of them take longer than this limit in each of the three places.
+    let in_time = |what: &str, draw: &dyn Fn() -> Runtime<AppState>| {
+        let started = std::time::Instant::now();
+        let rt = draw();
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(10),
+            "{what}: {took:?}"
+        );
+        assert!(drawn_text(&rt).contains("Read this."), "{what}");
+        assert!(drawn_link_addresses(&rt).is_empty(), "{what}");
+        rt
+    };
+    for (index, word) in slow_words(48 * 1024).into_iter().enumerate() {
+        let body = format!("Read this.\n\n`{word}`\n");
+        let rt = in_time(&format!("description {index}"), &|| {
+            pr_tab_with_description(&fx, &body)
+        });
+        assert!(rt.find("pr-description").is_some());
+
+        for (name, open, close) in [("SLOW.md", "", ""), ("slow.html", "<p>", "</p>")] {
+            // `<` starts a tag in HTML.
+            let word = word.replace('<', "&lt;");
+            let text = format!("{open}Read this.{close}\n\n{open}{word}{close}\n");
+            std::fs::write(fx.config.repo_path.join(name), text).unwrap();
+            in_time(&format!("{name} {index}"), &|| {
+                let mut state = AppState::from_config(fx.config.clone(), false);
+                state.open_repo_file(name, true);
+                state.toggle_preview();
+                assert!(state.preview.active, "{name}");
+                runtime(state, true)
+            });
+        }
+    }
+}
+
+#[test]
+fn many_comments_made_to_be_slow_do_not_stop_the_window_together() {
+    let fx = create_issue_fixture();
+    {
+        let ws = glintdiff_core::ReviewWorkspace::open(
+            &fx.config.repo_path,
+            None,
+            DiffTarget::BranchAndWorkingTree,
+        )
+        .unwrap();
+        // Each alone is quick enough to be searched. The number makes each another text.
+        let slow = (0..40).map(|n| format!("{n} `{}`", "https://a<".repeat(1700)));
+        for body in slow.chain(["Open `https://example.com/kept`.".to_string()]) {
+            ws.store
+                .add_comment(&NewComment {
+                    session_id: ws.session.id,
+                    path: None,
+                    anchor_kind: AnchorKind::Branch,
+                    side: DiffSide::New,
+                    start_line: None,
+                    end_line: None,
+                    hunk_hash: None,
+                    label: "comment".into(),
+                    blocking: false,
+                    body,
+                    snippet: None,
+                })
+                .unwrap();
+        }
+    }
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.inspector_open = true;
+    state.inspector_tab = crate::InspectorTab::Comments;
+    // About a second in all. When each comment has a limit of its own it is over this one.
+    let started = std::time::Instant::now();
+    let rt = runtime(state, true);
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    let drawn = drawn_text(&rt);
+    for n in 0..40 {
+        let start = format!("{n} ");
+        let shows = |line: &str| line.starts_with(&start) && line.contains("https://a<");
+        assert!(drawn.lines().any(shows), "comment {n}");
+    }
+    let bodies = rt.state.all_comments.iter().map(|c| c.body.as_str());
+    let searched = bodies.filter(|body| {
+        let prepared = rt.state.comment_bodies.get(body).unwrap();
+        prepared.document.look_for_addresses()
+    });
+    assert_eq!(searched.count(), 1);
+    // The comment of someone else keeps its link.
+    assert_eq!(drawn_link_addresses(&rt), ["https://example.com/kept"]);
+}
+
 /// A description is not a file: one that starts like front matter is the Markdown it always
 /// was, and the card of the file preview never shows on the PR tab.
 #[test]
