@@ -29,7 +29,7 @@ use crate::providers::atlassian::{AtlassianMcpProvider, JiraRestProvider};
 use crate::providers::github::{
     GitHubIssueProvider, GitHubMcpProvider, GitHubRepoRef, GitHubRestProvider, parse_github_remote,
 };
-use crate::pull_request::PullRequestRef;
+use crate::pull_request::{PullRequestRef, PullRequestRepo};
 use crate::references::{
     IssuePin, IssueReference, IssueRoute, LinkResolver, PrimaryIssue, is_github_host, issue_route,
     primary_issue,
@@ -479,12 +479,14 @@ impl PullRequestInfo {
     /// Whether this is a pull request of the same repository as `other`, by their addresses.
     /// `false` when an address does not say.
     pub fn is_of_repository_of(&self, other: &PullRequestInfo) -> bool {
-        let repository = |pr: &PullRequestInfo| {
-            let named: PullRequestRef = pr.url.parse().ok()?;
-            Some(named.repo?.label().to_lowercase())
-        };
-        let own = repository(self);
-        own.is_some() && own == repository(other)
+        let named = |pr: &PullRequestInfo| Some(pr.repository()?.label().to_lowercase());
+        let own = named(self);
+        own.is_some() && own == named(other)
+    }
+
+    /// The repository this is a pull request of, by its address. `None` when that does not say.
+    fn repository(&self) -> Option<PullRequestRepo> {
+        self.url.parse::<PullRequestRef>().ok()?.repo
     }
 
     /// What the host says of the pull request as a whole.
@@ -1303,6 +1305,39 @@ pub fn not_of_this_review(request: &PublishReviewRequest, own: Option<u64>) -> O
     }
 }
 
+/// Why nothing is written to pull request `number` in `sent_to`, the repository the requests
+/// go to: `stored`, the pull request as it was read, is not of that repository, or does not say
+/// which one it is of. `None` when it is. A number alone says nothing: a remote can lead to
+/// another repository by now, whose pull request of that number is somebody else's.
+pub fn not_where_it_was_read(
+    number: u64,
+    stored: Option<&PullRequestInfo>,
+    sent_to: &GitHubRepoRef,
+) -> Option<String> {
+    let read_from = stored
+        .filter(|pr| pr.number == number)
+        .and_then(PullRequestInfo::repository);
+    let Some(read_from) = read_from else {
+        return Some(format!(
+            "Nothing was sent: it is not known which repository PR #{number} is of. Sync with \
+             GitHub, then send."
+        ));
+    };
+    // GitHub's SSH server for networks that let only the port of HTTPS through.
+    let host = match sent_to.host.as_str() {
+        "ssh.github.com" => "github.com",
+        host => host,
+    };
+    let sent_to = format!("{host}/{}/{}", sent_to.owner, sent_to.repo);
+    let read_from = read_from.label();
+    (!read_from.eq_ignore_ascii_case(&sent_to)).then(|| {
+        format!(
+            "Nothing was sent: PR #{number} was read from {read_from}, and it would go to \
+             {sent_to} now. Check the address of the Git remote, sync with GitHub, then send."
+        )
+    })
+}
+
 /// What the question about unsaved text calls the words of a review that is on its way, and of
 /// one that did not get there.
 pub const REVIEW_ON_ITS_WAY: &str = "The summary of the review that is still being sent";
@@ -1387,6 +1422,17 @@ pub fn build_publish_request_from_comments(
     }
 }
 
+/// The repository a provider for `remote_url` sends its requests to: the one the URL names, at
+/// `[github] host` when that is set.
+pub(crate) fn github_repo_asked(remote_url: &str, config: &AppConfig) -> Result<GitHubRepoRef> {
+    let repo = parse_github_remote(remote_url).ok_or_else(|| {
+        CoreError::Config(format!(
+            "cannot parse GitHub owner/repo from Git remote '{remote_url}'"
+        ))
+    })?;
+    Ok(repo.at_configured_host(&config.github))
+}
+
 /// Constructs the configured GitHub [`PullRequestProvider`] for a repository remote URL.
 /// `repository` is the repository under review: an MCP server started over stdio is started
 /// outside it ([`crate::mcp_client::McpClient::connect`]).
@@ -1395,11 +1441,7 @@ pub fn build_github_provider(
     config: &AppConfig,
     repository: &Path,
 ) -> Result<Box<dyn PullRequestProvider>> {
-    let repo = parse_github_remote(remote_url).ok_or_else(|| {
-        CoreError::Config(format!(
-            "cannot parse GitHub owner/repo from Git remote '{remote_url}'"
-        ))
-    })?;
+    let repo = github_repo_asked(remote_url, config)?;
 
     match config.github.backend {
         GitHubBackend::GhCliOrRest => Ok(Box::new(GitHubRestProvider::from_config(

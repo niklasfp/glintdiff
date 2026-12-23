@@ -752,6 +752,36 @@ fn publishing_from_a_pull_request_review_targets_that_pull_request_and_the_commi
     };
     assert!(why.contains("this is the review of PR #1 now"), "{why}");
 
+    // Nor to #1 of another repository, once the remote it was fetched from leads there. That
+    // `origin` is the right one by then does not help: it is not where the review is sent.
+    for (remote, url) in [
+        ("origin", "https://github.com/acme/app.git"),
+        ("upstream", "https://github.com/someone/else.git"),
+    ] {
+        git(&fx.clone, &["remote", "set-url", remote, url]);
+    }
+    let moved = ReviewWorkspace::open(&fx.clone, None, ws.target.clone()).unwrap();
+    // No GitHub login is looked for and no host is asked: the MCP server it names is not there.
+    let mut nowhere = glintdiff_core::config::AppConfig::default();
+    nowhere.github.backend = glintdiff_core::config::GitHubBackend::Mcp;
+    let refused = moved.publish_review_to_pr(&nowhere, &request);
+    let Err(glintdiff_core::error::CoreError::NotAsConfirmed(why)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(
+        why.contains("github.com/acme/app") && why.contains("github.com/someone/else"),
+        "{why}"
+    );
+    git(
+        &fx.clone,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://example.invalid/me/fork.git",
+        ],
+    );
+
     // A branch review leaves the commit to the host: its local head need not be pushed.
     let branch = ReviewWorkspace::open(&fx.clone, None, DiffTarget::BranchAndWorkingTree).unwrap();
     assert_eq!(branch.pinned_publish_request(&request).commit_id, None);

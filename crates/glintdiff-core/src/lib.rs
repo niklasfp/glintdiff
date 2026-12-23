@@ -2262,26 +2262,23 @@ impl ReviewWorkspace {
     /// Publishes an explicitly human-confirmed review to the configured Pull Request host. What
     /// goes out is what was confirmed, or nothing ([`CoreError::NotAsConfirmed`]): the pull
     /// request has to be that of the review that is open now, since another branch can have
-    /// been checked out, and the comments are read from the store once more.
+    /// been checked out, and of the repository the remote leads to, and the comments are read
+    /// from the store once more.
     pub fn publish_review_to_pr(
         &self,
         config: &AppConfig,
         request: &PublishReviewRequest,
     ) -> Result<String> {
+        let read = self.store.get_pr_cache(self.session.id)?;
         let own = match self.pull_request_key() {
             Some(key) => Some(key.number()),
-            None => self
-                .store
-                .get_pr_cache(self.session.id)?
-                .map(|pr| pr.number),
+            None => read.as_ref().map(|pr| pr.number),
         };
         if let Some(why) = providers::not_of_this_review(request, own) {
             return Err(CoreError::NotAsConfirmed(why));
         }
-        let remote_url = self.review_remote_url().ok_or_else(|| {
-            CoreError::Config("repository has no Git remote configured for PR publishing".into())
-        })?;
-        let provider = build_github_provider(&remote_url, config, self.git.workdir())?;
+        let provider =
+            self.provider_to_write_with(config, request.pr_number, read.as_ref(), "publishing")?;
         let stored = self.store.list_comments(self.session.id, None)?;
         if let Some(why) = providers::changed_since_confirmed(request, &stored) {
             return Err(CoreError::NotAsConfirmed(why));
@@ -2319,26 +2316,34 @@ impl ReviewWorkspace {
         request
     }
 
-    /// Replies to an existing PR review thread after explicit human confirmation.
-    pub fn reply_to_pr_thread(
+    /// The provider everything that is written to pull request `number` goes through. There is
+    /// none ([`CoreError::NotAsConfirmed`]) unless the remote leads to the host and repository
+    /// `stored`, the pull request as it was read last, is of.
+    fn provider_to_write_with(
         &self,
         config: &AppConfig,
-        pr_number: u64,
-        thread_id: &str,
-        body: &str,
-    ) -> Result<String> {
+        number: u64,
+        stored: Option<&PullRequestInfo>,
+        purpose: &str,
+    ) -> Result<Box<dyn PullRequestProvider>> {
         let remote_url = self.review_remote_url().ok_or_else(|| {
-            CoreError::Config("repository has no Git remote configured for PR replies".into())
+            CoreError::Config(format!(
+                "repository has no Git remote configured for PR {purpose}"
+            ))
         })?;
-        let provider = build_github_provider(&remote_url, config, self.git.workdir())?;
-        provider.reply_to_thread(pr_number, thread_id, body)
+        let sent_to = providers::github_repo_asked(&remote_url, config)?;
+        if let Some(why) = providers::not_where_it_was_read(number, stored, &sent_to) {
+            return Err(CoreError::NotAsConfirmed(why));
+        }
+        build_github_provider(&remote_url, config, self.git.workdir())
     }
 
     /// Does `action` to the review thread `thread_id` of the review's pull request on GitHub,
     /// after explicit human confirmation, and reads the pull request again so the threads show
     /// what it did. The thread is looked up in what was last synced and the action refused
     /// there for the same reasons the apps refuse it, so a request that went stale (the thread
-    /// was resolved meanwhile, the pull request is another one) changes nothing.
+    /// was resolved meanwhile, the pull request is another one, the remote leads to another
+    /// repository) changes nothing.
     pub fn act_on_pr_thread(
         &self,
         config: &AppConfig,
@@ -2361,10 +2366,7 @@ impl ReviewWorkspace {
             if let Some(why) = action.refusal(thread) {
                 return Err(CoreError::Provider(why.to_string()));
             }
-            let remote_url = self.review_remote_url().ok_or_else(|| {
-                CoreError::Config("repository has no Git remote configured for PR writes".into())
-            })?;
-            let provider = build_github_provider(&remote_url, config, self.git.workdir())?;
+            let provider = self.provider_to_write_with(config, pr.number, Some(&pr), "writes")?;
             match action {
                 ThreadAction::Reply(body) => provider.reply_to_thread(pr.number, thread_id, body),
                 ThreadAction::Resolve => provider.set_thread_resolved(thread_id, true),
