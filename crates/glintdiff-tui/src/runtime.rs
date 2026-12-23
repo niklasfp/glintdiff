@@ -824,6 +824,7 @@ fn event_loop(
                 },
                 WorkerResp::ExternalSynced { report } => Msg::WorkerExternalSynced { report },
                 WorkerResp::ReviewPublished { message } => Msg::WorkerReviewPublished { message },
+                WorkerResp::PublishRefused { why } => Msg::WorkerPublishRefused { why },
                 WorkerResp::ThreadActed {
                     thread_id,
                     action,

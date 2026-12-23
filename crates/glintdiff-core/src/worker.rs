@@ -324,6 +324,11 @@ pub enum WorkerResp<F: WorkerFrontend> {
     ReviewPublished {
         message: String,
     },
+    /// The review was not sent: its comments are other ones than those that were confirmed.
+    /// The frontend loads them again and shows them for another confirmation.
+    PublishRefused {
+        why: String,
+    },
     /// Where a [`WorkerReq::SaveExport`] was saved, or why it was not.
     ExportSaved {
         message: String,
@@ -496,6 +501,7 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
         WorkerReq::PublishReview { config, request } => {
             match ws.publish_review_to_pr(&config, &request) {
                 Ok(message) => WorkerResp::ReviewPublished { message },
+                Err(crate::CoreError::CommentsChanged(why)) => WorkerResp::PublishRefused { why },
                 Err(e) => failed(0, WorkerTask::Publish, e),
             }
         }

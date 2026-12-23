@@ -15890,6 +15890,23 @@ fn the_publish_dialog_sends_only_what_it_showed() {
     };
     assert_eq!(request.comments.len(), 3);
     assert_eq!(request.summary_body, "H");
+
+    // One more is written before the worker sends it: the worker refuses, and the dialog is
+    // back with what was typed, counting the comments as they are now.
+    assert_eq!(model.overlay, Overlay::None);
+    comment(&ws, false, "Just now.");
+    let why = "Nothing was sent: the comments have changed.".to_string();
+    let effects = update(&mut model, Msg::WorkerPublishRefused { why });
+    assert_eq!(effects, vec![Effect::RequestReload]);
+    reload(&mut ws, &mut model);
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(screen.contains("Sends 4 inline comments"), "{screen}");
+    assert!(screen.contains("H█"), "{screen}");
+    let effects = key_effects(&mut model, KeyCode::Enter);
+    let [Effect::PublishPrReview { request }] = effects.as_slice() else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(request.comments.len(), 4);
 }
 
 #[test]

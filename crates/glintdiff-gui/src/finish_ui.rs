@@ -312,23 +312,9 @@ impl AppState {
             return;
         }
         let session = ws.session.id;
-        let request =
-            |comments: &[ReviewComment]| self.request_of(comments, &self.publish_summary.text);
-        let listed = request(&self.all_comments);
-        // The list is a moment old: a comment can have been saved, resolved or edited since,
-        // here or by another program. What is sent is what was read, or nothing.
-        let stored = match ws.store.list_comments(session, None) {
-            Ok(comments) => request(&comments),
-            Err(e) => {
-                self.status_message = Some(format!("Nothing was sent: {e}"));
-                return;
-            }
-        };
-        if let Some(why) = changed_since_shown(&listed, &stored) {
-            self.status_message = Some(why);
-            self.refresh_entries();
-            return;
-        }
+        // The list is a moment old: a comment can have been saved, resolved or edited since, by
+        // another program. The worker reads them once more before it sends this.
+        let listed = self.request_of(&self.all_comments, &self.publish_summary.text);
         if verdict != ReviewVerdict::Approve
             && listed.comments.is_empty()
             && listed.summary_body.is_empty()
@@ -376,6 +362,22 @@ impl AppState {
             self.changes.finish.failure = Some(said.clone());
         }
         self.status_message = Some(said);
+    }
+
+    /// The worker did not send the review: the comments are not the ones of the form any more.
+    /// They are loaded again, and the form the reviewer is still at shows them with the words
+    /// that were typed.
+    pub(crate) fn review_refused(&mut self, why: &str) {
+        let session = self.changes.finish.on_its_way.as_ref().map(|r| r.session);
+        self.review_not_sent(why);
+        if session.is_none() || session != self.session_id() || self.is_switching_review() {
+            return;
+        }
+        self.refresh_entries();
+        if self.tab() == WindowTab::Changes && !self.covers_review() && !self.changes.hand_off {
+            self.take_unsent_back();
+            self.publish_open = true;
+        }
     }
 
     /// Says once more what failed while the review that is shown now was on its way: the

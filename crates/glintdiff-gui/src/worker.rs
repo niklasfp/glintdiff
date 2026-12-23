@@ -2074,6 +2074,10 @@ impl AppState {
                     self.select_file(&path);
                 }
             }
+            WorkerResp::PublishRefused { why } => {
+                self.background.publishing = false;
+                self.review_refused(&why);
+            }
             WorkerResp::ThreadActed {
                 thread_id,
                 action,

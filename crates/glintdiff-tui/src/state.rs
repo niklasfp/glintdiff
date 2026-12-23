@@ -1065,6 +1065,10 @@ pub struct AppModel {
     pub update_run: Option<glintdiff_core::updates::UpdateCheckRun>,
     /// The pull request a review is being published to, while the worker publishes it.
     pub publishing_review: Option<u64>,
+    /// The dialog of that review and the session it is of, to go back to when it is refused.
+    publish_dialog: Option<(i64, Box<Overlay>)>,
+    /// The publish dialog was refused and counts the comments again with the next list.
+    publish_dialog_is_behind: bool,
     /// What the pull request being opened is doing, as the event loop last read it from the
     /// worker. `None` when none is being opened, and in a model no event loop runs.
     pub opening_activity: Option<Activity>,
@@ -1829,6 +1833,8 @@ impl AppModel {
             update_check_seq: 0,
             update_run: None,
             publishing_review: None,
+            publish_dialog: None,
+            publish_dialog_is_behind: false,
             opening_activity: None,
             spin: Spin { millis: 0, animate },
             file_seq: 0,
@@ -4783,6 +4789,10 @@ pub enum Msg {
     WorkerReviewPublished {
         message: String,
     },
+    /// The review was not sent: its comments are other ones than the dialog showed.
+    WorkerPublishRefused {
+        why: String,
+    },
     /// How a thread action ended.
     WorkerThreadActed {
         thread_id: String,
@@ -5308,6 +5318,9 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.counts_missing = !all_counts_known(&model.entries);
             model.all_comments = all_comments;
             model.set_external(*external);
+            if std::mem::take(&mut model.publish_dialog_is_behind) {
+                let _ = update_publish_dialog(model);
+            }
             model.keep_comment_cursor(comment_cursor);
             // The text in the pane is read again only when the reviewer asked for it, or for
             // other changes; until then the banner stands.
@@ -5599,8 +5612,25 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.status_message = Some(finished.message);
             return effects;
         }
+        Msg::WorkerPublishRefused { why } => {
+            model.publishing_review = None;
+            model.status_message = Some(why);
+            // Back to the dialog and what was typed there, unless the reviewer went on to
+            // something else. It counts the comments again when they are loaded.
+            if let Some((session, dialog)) = model.publish_dialog.take()
+                && session == model.session_id
+                && model.overlay == Overlay::None
+            {
+                model.overlay = *dialog;
+                model.publish_dialog_is_behind = true;
+            }
+            model.reload_seq += 1;
+            effects.push(Effect::RequestReload);
+            return effects;
+        }
         Msg::WorkerReviewPublished { message } => {
             model.publishing_review = None;
+            model.publish_dialog = None;
             let mut said = format!("Published PR review: {message}");
             // A pull request opened from the queue: the key that goes on is named, and
             // nothing opens until it is pressed.
@@ -8268,12 +8298,8 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             _ => {}
         },
         Overlay::PublishReview {
-            pr_number,
             verdict,
             summary_body,
-            shown,
-            defaults,
-            outside,
             ..
         } => match msg {
             Msg::OverlayCancel => model.overlay = Overlay::None,
@@ -8288,26 +8314,21 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
                     return effects;
                 }
-                // The comments can have been loaded again since the dialog opened.
-                let now = publish_request(
-                    *pr_number,
-                    &model.all_comments,
-                    &model.comment_labels,
-                    &model.summary.commented_outside,
-                );
-                if let Some(why) = changed_since_shown(shown, &now) {
-                    **shown = now;
-                    let new = PublishDefaults::for_comments(&model.all_comments);
-                    // A verdict that was picked stays; the one it opened on follows.
-                    if *verdict == defaults.verdict {
-                        *verdict = new.verdict;
-                    }
-                    *defaults = new;
-                    *outside =
-                        outside_sentence(&model.all_comments, &model.summary.commented_outside);
+                // The comments can have been loaded again since the dialog opened, and another
+                // program can have changed them since: the worker reads them once more.
+                if let Some(why) = update_publish_dialog(model) {
                     model.status_message = Some(why);
                     return effects;
                 }
+                let Overlay::PublishReview {
+                    pr_number,
+                    verdict,
+                    summary_body,
+                    ..
+                } = &model.overlay
+                else {
+                    return effects;
+                };
                 let request = build_publish_request_from_comments(
                     *pr_number,
                     *verdict,
@@ -8316,7 +8337,8 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     &model.comment_labels,
                     &model.summary.commented_outside,
                 );
-                model.overlay = Overlay::None;
+                let dialog = std::mem::replace(&mut model.overlay, Overlay::None);
+                model.publish_dialog = Some((model.session_id, Box::new(dialog)));
                 // The footer says the review is being published until the worker answers.
                 model.publishing_review = Some(request.pr_number);
                 model.status_message = None;
@@ -9359,6 +9381,38 @@ const REFERENCE_KEY_HINT: &str =
 /// The matcher of the `/` fuzzy jump, shared with the filter of the AST Symbols tab.
 fn fuzzy_match(haystack: &str, needle: &str) -> bool {
     glintdiff_core::symbol_list::fuzzy_matches(haystack, needle)
+}
+
+/// Has the publish dialog show the comments there are now. Says what changed since it showed
+/// them last, when something did.
+fn update_publish_dialog(model: &mut AppModel) -> Option<String> {
+    let Overlay::PublishReview {
+        pr_number,
+        verdict,
+        shown,
+        defaults,
+        outside,
+        ..
+    } = &mut model.overlay
+    else {
+        return None;
+    };
+    let now = publish_request(
+        *pr_number,
+        &model.all_comments,
+        &model.comment_labels,
+        &model.summary.commented_outside,
+    );
+    let why = changed_since_shown(shown, &now)?;
+    **shown = now;
+    let new = PublishDefaults::for_comments(&model.all_comments);
+    // A verdict that was picked stays; the one it opened on follows.
+    if *verdict == defaults.verdict {
+        *verdict = new.verdict;
+    }
+    *defaults = new;
+    *outside = outside_sentence(&model.all_comments, &model.summary.commented_outside);
+    Some(why)
 }
 
 /// The comments a review of pull request `number` would send now, without words or a verdict.
