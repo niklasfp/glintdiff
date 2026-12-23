@@ -1146,3 +1146,52 @@ fn a_version_of_a_file_and_the_line_in_it_are_answered_in_order() {
         }
     ));
 }
+
+#[test]
+fn the_diff_of_a_file_in_a_commit_leaves_the_review_as_it_is() {
+    let dir = repo();
+    std::fs::write(dir.path().join("lib.rs"), "// top\npub fn one() {}\n").unwrap();
+    let worker = spawn(dir.path());
+    let ask = |seq: u64, path: &str| WorkerReq::LoadCommitFile {
+        seq,
+        path: path.to_string(),
+        rev: "HEAD".to_string(),
+        row: None,
+        diff_opts: DiffOptions::default(),
+        allow_large: false,
+    };
+    worker.send(ask(1, "lib.rs"));
+    let Resp::FileLoaded {
+        seq: 1,
+        focused,
+        new_syntax: 7,
+        behind: false,
+        ..
+    } = next(&worker)
+    else {
+        panic!("the diff of the commit");
+    };
+    // The commit added the lines after the third one; the line on top is not in it.
+    assert_eq!((focused.stat.additions, focused.stat.deletions), (4, 0));
+    assert!(!focused.blobs.new_text.contains("// top"));
+
+    worker.send(ask(2, "gone.rs"));
+    assert!(matches!(
+        next(&worker),
+        Resp::Error {
+            seq: 2,
+            task: WorkerTask::File,
+            ..
+        }
+    ));
+
+    // What is asked next is of the review again.
+    worker.send(WorkerReq::ListRepoFiles {
+        seq: 3,
+        target: DiffTarget::BranchAndWorkingTree,
+    });
+    assert!(matches!(
+        next(&worker),
+        Resp::RepoFilesLoaded { seq: 3, .. }
+    ));
+}

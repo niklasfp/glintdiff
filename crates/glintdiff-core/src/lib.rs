@@ -1370,21 +1370,42 @@ impl ReviewWorkspace {
         let (hunk_statuses, hunk_progress) =
             derive_hunk_statuses(file_saved, file_status, &saved_hunks, &hunk_keys);
 
-        let changed_symbols = if blobs.is_binary || blobs.truncated {
-            Vec::new()
-        } else {
-            let (old_lines, new_lines) = file_diff.changed_line_sets();
-            extract_changed_symbols(
-                &stat.path,
-                &blobs.old_text,
-                &blobs.new_text,
-                &old_lines,
-                &new_lines,
-            )
-        };
-
+        let changed_symbols = Self::symbols_of(&stat, &blobs, &file_diff);
         let comments = self.comments_of_part(&stat.path)?;
+        let preview = Self::preview_of(&stat, &blobs);
 
+        let view = FocusedFileView {
+            preview,
+            stat,
+            blobs,
+            diff: file_diff,
+            hunk_statuses,
+            hunk_progress,
+            changed_symbols,
+            file_status,
+            shown_reviewed,
+            comments,
+        };
+        Ok((view, behind))
+    }
+
+    /// The symbols the lines of `diff` are in.
+    fn symbols_of(stat: &FileChangeStat, blobs: &FileBlobs, diff: &FileDiff) -> Vec<ChangedSymbol> {
+        if blobs.is_binary || blobs.truncated {
+            return Vec::new();
+        }
+        let (old_lines, new_lines) = diff.changed_line_sets();
+        extract_changed_symbols(
+            &stat.path,
+            &blobs.old_text,
+            &blobs.new_text,
+            &old_lines,
+            &new_lines,
+        )
+    }
+
+    /// What the two sides of a changed file can be previewed as.
+    fn preview_of(stat: &FileChangeStat, blobs: &FileBlobs) -> DiffPreview {
         // A side exists when its blob does: an added file has no old side to preview. A blob
         // over its read cap has a size but no bytes, and still names what it is. Only such a
         // side counts as cut off: bytes that were read are whole, also past the load limit.
@@ -1407,20 +1428,7 @@ impl ReviewWorkspace {
         if preview.new.is_none() && exists(blobs.new_bytes.as_deref(), blobs.new_size) {
             preview.old = None;
         }
-
-        let view = FocusedFileView {
-            preview,
-            stat,
-            blobs,
-            diff: file_diff,
-            hunk_statuses,
-            hunk_progress,
-            changed_symbols,
-            file_status,
-            shown_reviewed,
-            comments,
-        };
-        Ok((view, behind))
+        preview
     }
 
     /// The comments on `path` for a view of its changes in the part of the review that is
