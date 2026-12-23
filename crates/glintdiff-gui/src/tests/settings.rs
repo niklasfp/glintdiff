@@ -1711,33 +1711,83 @@ fn a_setting_is_found_changed_and_reset_without_the_mouse() {
     );
 }
 
+/// Nothing of the page is cut off or reaches out of the window.
+fn page_fits(rt: &Runtime<AppState>, when: &str) {
+    let warnings = rt.overflow_warnings();
+    let cut: Vec<_> = warnings
+        .iter()
+        .filter(|warning| warning.path.contains(SETTINGS_PAGE_KEY))
+        .collect();
+    assert!(cut.is_empty(), "{when}: {cut:?}");
+    let width = rt.viewport.0;
+    let outside: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.path.contains(SETTINGS_PAGE_KEY))
+        .filter(|e| e.rect[2] > 0.0)
+        .filter(|e| e.rect[0] < -0.5 || e.rect[0] + e.rect[2] > width + 0.5)
+        .map(|e| e.path)
+        .collect();
+    assert!(outside.is_empty(), "{when}: {outside:?}");
+}
+
 #[test]
 fn every_page_fits_a_narrow_window() {
     let fx = create_fixture();
-    let mut state = start(&fx, &SettingsFile::missing());
-    state.app_config = everything_changed();
-    let mut rt = window_at(state, SettingsSection::General);
-    for width in [760.0, 1320.0] {
-        rt.viewport.0 = width;
-        settle(&mut rt);
-        for section in SettingsSection::ALL {
-            show(&mut rt, section);
-            let warnings = rt.overflow_warnings();
-            let cut: Vec<_> = warnings
-                .iter()
-                .filter(|warning| warning.path.contains(SETTINGS_PAGE_KEY))
-                .collect();
-            assert!(cut.is_empty(), "{width} {section:?}: {cut:?}");
-            let outside: Vec<String> = rt
-                .elements()
-                .into_iter()
-                .filter(|e| !e.exiting && e.path.contains(SETTINGS_PAGE_KEY))
-                .filter(|e| e.rect[2] > 0.0 && e.rect[0] + e.rect[2] > width + 0.5)
-                .map(|e| e.path)
-                .collect();
-            assert!(outside.is_empty(), "{width} {section:?}: {outside:?}");
+    // A folder as long as one name can be, which has no place to break a line at.
+    let long = "a-folder-with-a-long-name-".repeat(7);
+    for long_notes in [false, true] {
+        let mut state = start(&fx, &SettingsFile::missing());
+        state.app_config = everything_changed();
+        state.settings = crate::settings::GuiSettingsState::of(&state.app_config);
+        if long_notes {
+            let note = crate::settings::NotSavedNote {
+                why: format!(
+                    "Not saved: cannot write /work/{long}/glintdiff/config.toml: the file is \
+                     read-only. It lasts until GlintDiff is closed."
+                ),
+                file_says: Some(format!(
+                    "The file says /work/{long}/editor --wait {{path}}."
+                )),
+            };
+            let rows = SettingsSection::ALL.map(|section| state.changed_rows(section));
+            for row in rows.into_iter().flatten() {
+                state.settings.failed.insert(row, note.clone());
+            }
+            assert!(state.settings.failed.len() > 30);
+        }
+        let mut rt = window_at(state, SettingsSection::General);
+        for width in [760.0, 1320.0] {
+            rt.viewport.0 = width;
+            settle(&mut rt);
+            for section in SettingsSection::ALL {
+                show(&mut rt, section);
+                page_fits(
+                    &rt,
+                    &format!("{width} {section:?}, long notes: {long_notes}"),
+                );
+            }
         }
     }
+}
+
+#[test]
+fn every_scene_of_settings_fits_a_narrow_window() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = Runtime::new(state, view, (760.0, 820.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let mut seen = 0;
+    for &(scene, setup) in crate::SCENES {
+        if !scene.starts_with("settings") {
+            continue;
+        }
+        rt.update(|s, _| setup(s));
+        frames(&mut rt);
+        page_fits(&rt, scene);
+        seen += 1;
+    }
+    assert!(seen > 20, "{seen}");
 }
 
 #[test]

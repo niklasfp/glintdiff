@@ -354,7 +354,7 @@ impl AppState {
             self.show_settings_section(section);
             return;
         }
-        self.note_covered();
+        self.note_settings_opened();
         self.settings.open = true;
         self.settings.modified_only = false;
         self.settings.unsaved_only = false;
@@ -387,20 +387,18 @@ impl AppState {
         self.settings.modified_only = false;
         self.settings.unsaved_only = false;
         self.fonts_ui.picker_open = None;
-        self.pending_focus = Some(if self.shows_home() {
-            crate::home_ui::HOME_KEY
+        if self.shows_home() {
+            self.pending_focus = Some(crate::home_ui::HOME_KEY);
         } else {
-            self.pane_element_key(self.focused_pane())
-        });
+            self.keyboard_to(self.focused_pane());
+        }
     }
 
-    /// Settings was opened after the review that shows now was asked for: it is still on top.
-    pub(crate) fn settings_stay_open(&mut self) {
-        self.settings.open = true;
-        // What belongs to the repository is that of the new one.
+    /// Settings stayed on screen while the repository under it was replaced: what it shows of the
+    /// repository is that of the new one, and everything else is left alone.
+    pub(crate) fn settings_stay(&mut self) {
         self.open_patterns();
-        self.open_trusted();
-        self.pending_focus = Some(SETTINGS_PAGE_KEY);
+        self.refresh_trusted();
     }
 
     /// Quitting was confirmed: what is typed here and not applied is let go.

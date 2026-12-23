@@ -1001,6 +1001,19 @@ pub struct AppModel {
     pub permission_arming: glintdiff_core::assistant::code_mode::PermissionArming,
     /// The request whose card the frame being drawn shows, if any.
     pub permission_card_drawn: std::cell::Cell<Option<u64>>,
+    /// That request, when its card has no room to show what it is about: it can be rejected only.
+    pub permission_no_room: std::cell::Cell<Option<u64>>,
+    /// The same in the frame before.
+    pub permission_had_no_room: Option<u64>,
+    /// How far the change on that card is scrolled, for the request it was scrolled for.
+    pub permission_scroll: (u64, usize),
+    /// How far it can be scrolled in the frame drawn last: 0 when all of it shows.
+    pub permission_scroll_max: std::cell::Cell<usize>,
+    /// How many rows of it show at a time.
+    pub permission_scroll_page: std::cell::Cell<usize>,
+    /// What that card says of its request laid out as rows, kept from frame to frame.
+    pub permission_layout:
+        std::cell::RefCell<Option<std::rc::Rc<crate::code_mode_view::CardLayout>>>,
     /// When the last key of a permission card came, answered or not: a key that comes before
     /// [`glintdiff_core::assistant::code_mode::HELD_KEY_GAP`] has passed is a held key's
     /// repeat and answers nothing.
@@ -1803,6 +1816,12 @@ impl AppModel {
             code_mode_note: false,
             permission_arming: Default::default(),
             permission_card_drawn: Default::default(),
+            permission_no_room: Default::default(),
+            permission_had_no_room: None,
+            permission_scroll: (0, 0),
+            permission_scroll_max: Default::default(),
+            permission_scroll_page: Default::default(),
+            permission_layout: Default::default(),
             permission_key_at: None,
             terminal_focused: true,
             overlay: Overlay::None,
@@ -6312,7 +6331,9 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     }
                 }
                 FocusPane::Inspector if model.inspector_tab == InspectorTab::Assistant => {
-                    model.assistant_scroll = model.assistant_scroll.saturating_sub(step);
+                    if !crate::code_mode_view::scroll_request(model, step, true) {
+                        model.assistant_scroll = model.assistant_scroll.saturating_sub(step);
+                    }
                 }
                 FocusPane::Inspector if model.inspector_tab == InspectorTab::AstSymbols => {
                     model
@@ -6338,7 +6359,9 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     model.diff_cursor = model.diff_cursor.saturating_sub(step);
                 }
                 FocusPane::Inspector if model.inspector_tab == InspectorTab::Assistant => {
-                    model.assistant_scroll = model.assistant_scroll.saturating_add(step);
+                    if !crate::code_mode_view::scroll_request(model, step, false) {
+                        model.assistant_scroll = model.assistant_scroll.saturating_add(step);
+                    }
                 }
                 FocusPane::Inspector if model.inspector_tab == InspectorTab::AstSymbols => {
                     model

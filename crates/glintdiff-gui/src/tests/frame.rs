@@ -471,6 +471,38 @@ fn each_tab_keeps_the_pane_that_had_the_keyboard() {
     );
 }
 
+#[test]
+fn a_field_left_with_its_tab_does_not_take_the_keyboard_from_another_one() {
+    let fx = crossing_fixture();
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    // Code is left in its file list, with the assistant beside it.
+    text_key(&mut rt, "3");
+    rt.update(|s, tx| {
+        s.show_inspector_tab(InspectorTab::Assistant);
+        s.focus_pane(FocusPane::Files, tx);
+    });
+    settle(&mut rt);
+    text_key(&mut rt, "2");
+    rt.update(|s, tx| {
+        s.show_inspector_tab(InspectorTab::Assistant);
+        tx.focus_when_shown(crate::ASSISTANT_INPUT_KEY, false);
+    });
+    settle(&mut rt);
+    text_key(&mut rt, "3");
+    assert_eq!(rt.state.assistant_input.text, "3");
+    // The pointer goes to a tab without a side panel, and the question box is gone.
+    rt.update(|s, tx| s.show_tab(WindowTab::History, Some(tx)));
+    settle(&mut rt);
+    text_key(&mut rt, "3");
+    settle(&mut rt);
+    assert!(rt.find(crate::ASSISTANT_INPUT_KEY).is_some());
+    assert_eq!(rt.state.focused_pane(), FocusPane::Files);
+    text_key(&mut rt, "1");
+    assert_eq!(rt.state.tab(), WindowTab::Overview);
+    assert_eq!(rt.state.assistant_input.text, "3");
+}
+
 /// A window on the changed file `path` of a branch that changes `src/a.rs` to `src/e.rs`.
 fn five_files() -> (Fixture, Runtime<AppState>) {
     let fx = crossing_fixture();

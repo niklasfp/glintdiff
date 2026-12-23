@@ -287,7 +287,7 @@ impl AssistantRunner {
         let thread_cancel = Arc::clone(&cancel);
         let mut history = std::mem::take(&mut self.history);
         let mut agent_session = self.agent_session.take();
-        let code = code.map(|code| (code, self.broker.clone(), self.allowlist.clone()));
+        let code = code.map(|code| (code, self.broker.clone(), self.allowlist.for_turn()));
 
         let spawned = thread::Builder::new()
             .name("glintdiff-assistant".to_string())

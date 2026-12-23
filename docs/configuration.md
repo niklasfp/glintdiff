@@ -45,7 +45,9 @@ The `[assistant]` section is described in [Review assistant](assistant.md#settin
 
 Settings is a page over what you were looking at: the sections and a search field on the left,
 the settings of one section on the right. `Esc` or a press on the gear goes back, and everything
-is where you left it. A Code Mode agent goes on behind the page.
+is where you left it. A Code Mode agent goes on behind the page. A pull request, worktree or
+repository you asked for before you opened Settings arrives behind the page too: Settings stays
+as it is, with what you are typing.
 
 - **A change applies when you make it.** There is no Save and no Cancel. A switch or a choice
   applies at once and is written to `config.toml`; a slider applies while it moves and is

@@ -19,6 +19,7 @@ pub mod activity_view;
 pub mod assistant_view;
 pub mod blame_view;
 pub mod branches_view;
+mod cells;
 pub mod code_mode_view;
 pub mod comment_view;
 mod config_save;
