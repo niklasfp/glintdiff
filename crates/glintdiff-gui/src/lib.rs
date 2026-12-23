@@ -2119,6 +2119,7 @@ impl AppState {
         let Some(ws) = &self.workspace else {
             return false;
         };
+        let context = context.for_question(question);
         let launch = self.turn_launch(ws, context.question(question));
         self.assistant
             .begin_turn_about(question, Subject::of(&context));
