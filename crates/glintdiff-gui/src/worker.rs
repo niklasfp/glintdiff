@@ -2003,12 +2003,8 @@ impl AppState {
                     .workspace
                     .as_ref()
                     .and_then(|ws| ws.context.head_oid.clone());
-                if self.history_is_commits()
-                    && !self.history.log.is_empty()
-                    && self.history.log_head != head
-                {
-                    self.history.log_head = head.clone();
-                    self.reload_commit_log();
+                if self.history_is_commits() {
+                    self.refresh_commit_log();
                 }
                 if self.history.file.is_some()
                     && self.history.file_head != head
@@ -2401,8 +2397,7 @@ impl AppState {
                 }
             }
             WorkerTask::CommitLog => {
-                if seq == self.history.log_seq {
-                    self.history.log.loading = false;
+                if self.commit_log_failed(seq) {
                     self.status_message = Some(format!("Commits: {message}"));
                 }
             }
@@ -2412,6 +2407,10 @@ impl AppState {
                     // is back on screen.
                     self.history.inspector = None;
                     self.status_message = Some(format!("Commit: {message}"));
+                    if std::mem::take(&mut self.history.follow) {
+                        self.history.opening = None;
+                        self.follow_cursor();
+                    }
                 }
             }
             WorkerTask::FileHistory => {

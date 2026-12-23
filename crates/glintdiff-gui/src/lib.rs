@@ -24,6 +24,7 @@ pub mod focus_ui;
 pub mod frame_ui;
 pub mod front_matter_ui;
 pub mod github_ui;
+pub mod history_page;
 pub mod history_ui;
 pub mod link_card_ui;
 pub mod links_ui;
@@ -682,9 +683,9 @@ pub struct AppState {
     pub new_identifiers: Vec<Vec<LineIdentifier>>,
     /// Which workspace view is shown, and what each view remembers.
     pub views: WorkspaceViews,
-    /// Repo View's `Commits` navigator, the commit inspector and the `File Info` dossier.
+    /// The History tab: the commits it lists, the open one, and what is on its way.
     pub history: history_ui::HistoryUi,
-    /// Repo View's `Branches` navigator: the worktrees, local and remote branches and tags,
+    /// History's list on the left: the pull requests, local and remote branches and tags,
     /// with their filter and lazily counted ahead/behind.
     pub branches: branches_ui::BranchUi,
     pub file_dossier: history_ui::FileInfoUi,
@@ -3670,7 +3671,7 @@ impl AppState {
                 ("Toggle File List", Some("b"), PaletteAction::ToggleFileList),
                 ("Toggle Comments", Some("i"), PaletteAction::ToggleComments),
                 ("Toggle Side Panel", None, PaletteAction::ToggleInspector),
-                ("Browse at Ref", Some("Enter"), PaletteAction::BrowseAtRef),
+                ("Browse at Ref", Some("b"), PaletteAction::BrowseAtRef),
                 (
                     "Compare Ref with Base",
                     Some("c"),
@@ -4094,10 +4095,10 @@ impl AppState {
             PaletteAction::SwitchWorktree => self.open_switcher(),
             PaletteAction::BrowseAtRef => {
                 if self.branches_shown() {
-                    self.branch_activate();
+                    self.branch_browse();
                 } else {
                     self.status_message =
-                        Some("Open the Branches navigator to browse a ref.".to_string());
+                        Some("Choose a branch or tag in History (4) to browse it.".to_string());
                 }
             }
             PaletteAction::CompareRef => {
@@ -4105,15 +4106,16 @@ impl AppState {
                     self.branch_compare();
                 } else {
                     self.status_message =
-                        Some("Open the Branches navigator to compare a ref.".to_string());
+                        Some("Choose a branch or tag in History (4) to compare it.".to_string());
                 }
             }
             PaletteAction::ViewBranchCommits => {
                 if self.branches_shown() {
                     self.branch_view_commits();
                 } else {
-                    self.status_message =
-                        Some("Open the Branches navigator to show a branch's commits.".to_string());
+                    self.status_message = Some(
+                        "Choose a branch or tag in History (4) to see its commits.".to_string(),
+                    );
                 }
             }
             PaletteAction::ReturnToWorkingTree => {
@@ -5180,25 +5182,17 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     s.end_g_chord();
 
     // Repo View's history surfaces have keys of their own while they are shown.
-    // The commit inspector owns its keys while it is open and the main pane has the
-    // keyboard, whatever the navigator shows. `Esc` closes it before it leaves a browsed ref.
-    if s.history.inspector.is_some()
+    if history_page::history_key(s, e, tx) {
+        return true;
+    }
+    // A commit that was opened from a file of Code is over it: `Esc` closes it before it leaves
+    // a browsed ref.
+    if s.tab() == frame_ui::WindowTab::Code
+        && s.history.inspector.is_some()
         && e.key == Key::Escape
         && s.focused_pane() != FocusPane::Inspector
     {
-        s.history.close_commit();
-        // On Code the commit was opened from the file that is under it.
-        let to_file = s.tab() == frame_ui::WindowTab::Code;
-        s.keyboard_to(if to_file {
-            FocusPane::Diff
-        } else {
-            FocusPane::Files
-        });
-        let back = ["Back to the commit list.", "Back to the file."][usize::from(to_file)];
-        if to_file {
-            s.return_under_commit();
-        }
-        s.status_message = Some(back.to_string());
+        s.close_commit_over_file();
         return true;
     }
     // `Esc` takes back what Code shows on top of its files, one thing at a time: the search
@@ -5220,39 +5214,9 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         s.return_to_working_tree();
         return true;
     }
-    if s.history_is_commits()
-        && s.focused_pane() == FocusPane::Files
-        && let Key::Text(t) = &e.key
-        && !cmd
-    {
-        match t.as_str() {
-            "f" => {
-                crate::history_ui::focus_filter(tx);
-                return true;
-            }
-            "a" => {
-                s.history_cycle_scope();
-                return true;
-            }
-            "m" => {
-                s.history_toggle_merges();
-                return true;
-            }
-            "H" => {
-                s.history_toggle_file();
-                return true;
-            }
-            _ => {}
-        }
-    }
     // `y`, `Y` and `n` answer the request of the Code Mode agent while the side panel's `AI`
     // tab has the keyboard.
     if code_mode_ui::permission_key(s, e, tx.key_repeat()) {
-        return true;
-    }
-
-    // The Branches navigator's own keys: filter, compare and branch commits.
-    if crate::branches_ui::branch_key(s, e, tx) {
         return true;
     }
 
@@ -7539,7 +7503,8 @@ pub const SCENES: &[SceneDef] = &[
     }),
     ("repo-view", |s| repo_view_scene(s, false)),
     ("repo-view-preview", |s| repo_view_scene(s, true)),
-    ("repo-commits", |s| repo_commits_scene(s)),
+    ("history", |s| history_scene(s, false)),
+    ("history-commit", |s| history_scene(s, true)),
     ("repo-blame", |s| repo_blame_scene(s)),
     ("file-time", |s| file_time_scene(s)),
     ("repo-search", |s| {
@@ -7671,7 +7636,7 @@ pub const SCENES: &[SceneDef] = &[
         s.tree_filters.hide_generated = true;
         s.nav_rows_changed();
     }),
-    ("repo-branches", |s| repo_branches_scene(s, false)),
+    ("history-branches", |s| repo_branches_scene(s, false)),
     ("repo-browse-ref", |s| repo_branches_scene(s, true)),
     ("repo-code-mode", |s| {
         code_mode_scene(s, false, Some(Sample::Placed))
@@ -8006,60 +7971,29 @@ fn repo_view_scene(s: &mut AppState, preview: bool) {
     }
 }
 
-/// The commits navigator, the commit inspector and the file dossier, filled synchronously
-/// from the workspace so the scene shows them in one frame.
-fn repo_commits_scene(s: &mut AppState) {
-    use glintdiff_core::history::{CommitLogQuery, CommitScope};
-    s.switch_workspace_view(WorkspaceView::Repo, None);
-    s.ensure_repo_files_loaded();
-    if let Some(path) = s
-        .repo_files
-        .iter()
-        .find(|path| path.ends_with(".rs"))
-        .cloned()
-    {
-        s.open_repo_file(&path, true);
+/// The History page: the branches, the commits of the review and what they build on, and the
+/// commit under the cursor. With `alone`, the commit as a narrow window shows it.
+fn history_scene(s: &mut AppState, alone: bool) {
+    s.show_tab(frame_ui::WindowTab::History, None);
+    s.history.cursor = 1.min(s.history.len().saturating_sub(1));
+    if alone {
+        s.history_activate();
+        s.history.alone = true;
+    } else {
+        s.follow_cursor();
     }
-    let (page, detail, dossier) = {
-        let Some(ws) = s.workspace.as_ref() else {
-            return;
-        };
-        let links = s.external.links.clone();
-        let Ok(page) = ws.commit_log(&CommitLogQuery::first(CommitScope::Head), None, &links)
-        else {
-            return;
-        };
-        let index = page.entries.len().saturating_sub(2);
-        let detail = page
-            .entries
-            .get(index)
-            .and_then(|entry| ws.commit_detail(&entry.oid, &links).ok());
-        let dossier = s
-            .shown_path()
-            .and_then(|path| ws.file_dossier(path, None, &links).ok());
-        (page, detail, dossier)
-    };
-    s.history.sub_view = glintdiff_core::history::HistorySubView::Commits;
-    s.history.log.replace(page);
-    s.history.cursor = s.history.log.len().saturating_sub(2);
-    s.history.inspector = detail.map(crate::history_ui::CommitInspector::new);
-    s.file_dossier.path = dossier.as_ref().map(|dossier| dossier.path.clone());
-    s.file_dossier.dossier = dossier;
-    s.rebuild_file_info();
-    s.inspector_open = true;
-    s.inspector_tab = InspectorTab::FileInfo;
-    s.focus = FocusPane::Diff;
+    s.keyboard_to(FocusPane::Diff);
     s.status_message = None;
 }
 
-/// The Branches navigator, filled synchronously from the samples so the scene shows the
-/// sections, the filter and the counts in one frame; with `browse`, the banner and tree of a
+/// The list on the left of History, filled from the samples so the scene shows the sections and
+/// the counts in one frame; with `browse`, the banner and tree of a
 /// read-only ref.
 fn repo_branches_scene(s: &mut AppState, browse: bool) {
     s.switch_workspace_view(WorkspaceView::Repo, None);
     if browse {
-        // Browse a ref that is not the checked-out head, with Repo View's Files sub-view and
-        // the banner a reader reaches: the tree and the Source view come from that commit.
+        // Browse a ref that is not the checked-out head, in Code and with the banner a reader
+        // reaches: the tree and the Source view come from that commit.
         let Some(ws) = s.workspace.as_ref() else {
             return;
         };
@@ -8086,23 +8020,13 @@ fn repo_branches_scene(s: &mut AppState, browse: bool) {
         {
             s.open_repo_file(&path, true);
         }
-        s.history.sub_view = glintdiff_core::history::HistorySubView::Files;
         s.inspector_open = false;
         s.focus = FocusPane::Files;
         s.status_message = None;
         return;
     }
 
-    s.ensure_repo_files_loaded();
-    if let Some(path) = s
-        .repo_files
-        .iter()
-        .find(|path| path.ends_with(".rs"))
-        .cloned()
-    {
-        s.open_repo_file(&path, true);
-    }
-    s.history.sub_view = glintdiff_core::history::HistorySubView::Branches;
+    history_scene(s, false);
     s.worktrees = glintdiff_core::refs::sample_worktrees();
     s.branches = crate::branches_ui::sample_ui();
     s.branch_rows_changed();
@@ -8115,9 +8039,10 @@ fn repo_branches_scene(s: &mut AppState, browse: bool) {
         )
     }) {
         s.branches.cursor = position;
+        let of = rows.get(position).and_then(|row| s.history_of_row(row));
+        s.history.of = of.unwrap_or_default();
     }
-    s.inspector_open = false;
-    s.focus = FocusPane::Files;
+    s.keyboard_to(FocusPane::Files);
     s.status_message = None;
 }
 

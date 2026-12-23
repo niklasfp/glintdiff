@@ -528,6 +528,10 @@ pub struct RefList {
     pub rows: Vec<RefEntry>,
     /// More refs exist than [`MAX_REF_ROWS`] holds.
     pub truncated: bool,
+    /// The pull requests fetched into this repository. Their refs under `refs/glintdiff/` are
+    /// never rows of the branches. [`list_refs`] leaves this empty: the worker fills it from
+    /// [`crate::pull_request::fetched_pull_requests`].
+    pub pull_requests: Vec<crate::pull_request::FetchedPullRequest>,
 }
 
 impl RefList {
@@ -556,6 +560,11 @@ impl RefList {
                 row.ahead = Some(*count);
                 row.counts_unavailable = false;
             }
+            let mut requests = self.pull_requests.iter_mut();
+            if let Some(request) = requests.find(|request| request.key.head_ref() == *key) {
+                request.ahead = Some(*count);
+                request.counts_unavailable = false;
+            }
         }
     }
 
@@ -568,6 +577,11 @@ impl RefList {
                 row.counts_unavailable = true;
             }
         }
+        for request in &mut self.pull_requests {
+            if keys.contains(&request.key.head_ref()) {
+                request.counts_unavailable = true;
+            }
+        }
     }
 
     /// Marks every branch that still waits for a count as unavailable: there is no default
@@ -577,6 +591,9 @@ impl RefList {
             if row.is_branch() && row.tip_oid.is_some() && row.ahead.is_none() {
                 row.counts_unavailable = true;
             }
+        }
+        for request in &mut self.pull_requests {
+            request.counts_unavailable |= request.ahead.is_none();
         }
     }
 
@@ -657,7 +674,11 @@ pub fn list_refs_capped(git: &GitRepository, now: i64, max_rows: usize) -> crate
         rows.extend(section);
     }
 
-    Ok(RefList { rows, truncated })
+    Ok(RefList {
+        rows,
+        truncated,
+        ..RefList::default()
+    })
 }
 
 /// One row from a direct ref. A symbolic ref (other than `HEAD` in a remote, which the caller
@@ -735,7 +756,7 @@ fn is_remote_head(name: &str) -> bool {
 }
 
 /// The first non-empty line of a message, trimmed and capped.
-fn first_line(message: &str) -> String {
+pub(crate) fn first_line(message: &str) -> String {
     message
         .lines()
         .map(str::trim)
@@ -801,20 +822,11 @@ pub fn ahead_behind_with_budget(
         .resolve_commit(base)
         .and_then(|oid| oid.parse::<gix::ObjectId>().ok())
         .ok_or_else(|| crate::error::CoreError::InvalidRef(base.to_string()))?;
-    let cache = repo.commit_graph_if_enabled().ok().flatten();
-    // A shallow repository's boundary has parents it does not have, so nothing about the
-    // distance to them can be ordered by generation; a graph that cannot place a commit
-    // leaves it to the sort key as well.
-    let shallow: std::collections::HashSet<gix::ObjectId> = repo
-        .shallow_commits()
-        .ok()
-        .flatten()
-        .map(|commits| commits.iter().copied().collect())
-        .unwrap_or_default();
-    let use_generations = shallow.is_empty()
-        && cache
-            .as_ref()
-            .is_some_and(|graph| graph.generation_numbers_available());
+    let WalkSetup {
+        cache,
+        shallow,
+        use_generations,
+    } = WalkSetup::of(&repo);
 
     let mut counts = Vec::with_capacity(tips.len());
     let mut pops = 0;
@@ -840,6 +852,91 @@ pub fn ahead_behind_with_budget(
         counts.push((tip.key.clone(), count));
     }
     Ok((counts, pops))
+}
+
+/// What a two-colour walk needs to know of its repository.
+struct WalkSetup {
+    cache: Option<gix::commitgraph::Graph>,
+    /// Commits whose parents are not in this repository.
+    shallow: std::collections::HashSet<gix::ObjectId>,
+    use_generations: bool,
+}
+
+impl WalkSetup {
+    fn of(repo: &gix::Repository) -> Self {
+        let cache = repo.commit_graph_if_enabled().ok().flatten();
+        // A shallow repository's boundary has parents it does not have, so nothing about the
+        // distance to them can be ordered by generation; a graph that cannot place a commit
+        // leaves it to the sort key as well.
+        let shallow: std::collections::HashSet<gix::ObjectId> = repo
+            .shallow_commits()
+            .ok()
+            .flatten()
+            .map(|commits| commits.iter().copied().collect())
+            .unwrap_or_default();
+        let use_generations = shallow.is_empty()
+            && cache
+                .as_ref()
+                .is_some_and(|graph| graph.generation_numbers_available());
+        Self {
+            cache,
+            shallow,
+            use_generations,
+        }
+    }
+}
+
+/// The commits reachable from `tip` and not from `base`, in the order Git lists them (newest
+/// first by commit time, and never a parent before its child, also not when both were made in
+/// the same second), and whether the walk stopped at `budget` before it knew them all. It is the walk that counts
+/// ahead and behind, so it scales with how far the two are apart and not with the history they
+/// share, and a commit is told from a shared one exactly as it is counted there.
+pub(crate) fn commits_added(
+    repo: &gix::Repository,
+    tip: gix::ObjectId,
+    base: gix::ObjectId,
+    budget: usize,
+) -> (Vec<gix::ObjectId>, bool) {
+    if tip == base {
+        return (Vec::new(), false);
+    }
+    let setup = WalkSetup::of(repo);
+    let (walk, _, cut) = two_colour_walk(
+        repo,
+        setup.cache.as_ref(),
+        setup.use_generations,
+        &setup.shallow,
+        tip,
+        base,
+        budget,
+    );
+    let mut left: std::collections::HashMap<gix::ObjectId, i64> = walk
+        .counted
+        .iter()
+        .filter(|(_, (_, colour))| *colour == LEFT)
+        .map(|((key, _), (id, _))| (*id, key.time))
+        .collect();
+    let mut added = Vec::with_capacity(left.len());
+    // A commit is queued by the child that was listed: of two at the same time the one that
+    // was queued first comes first.
+    let mut queue = std::collections::BinaryHeap::new();
+    let mut queued = 0u64;
+    let mut queue_commit = |queue: &mut std::collections::BinaryHeap<_>, id: gix::ObjectId| {
+        if let Some(time) = left.remove(&id) {
+            queued += 1;
+            queue.push((time, std::cmp::Reverse(queued), id));
+        }
+    };
+    queue_commit(&mut queue, tip);
+    while let Some((_, _, id)) = queue.pop() {
+        added.push(id);
+        if let Ok(commit) = repo.find_commit(id) {
+            for parent in commit.parent_ids() {
+                queue_commit(&mut queue, parent.detach());
+            }
+        }
+    }
+    (added, cut)
 }
 
 /// The colours a commit carries: reachable from the tip (`LEFT`), the base (`RIGHT`), or both.
@@ -1099,6 +1196,37 @@ fn two_colour_count(
     cap: u32,
     budget: usize,
 ) -> (AheadBehind, usize) {
+    let (walk, pops, budget_hit) =
+        two_colour_walk(repo, cache, use_generations, shallow, tip, base, budget);
+    let cap = cap as usize;
+    let mut count = AheadBehind {
+        ahead: walk.ahead.min(cap) as u32,
+        behind: walk.behind.min(cap) as u32,
+        ahead_capped: walk.ahead >= cap,
+        behind_capped: walk.behind >= cap,
+        ahead_unknown: false,
+        behind_unknown: false,
+    };
+    if budget_hit {
+        // The walk stopped before it knew: a side that reached the cap is still `999+`, any
+        // other side is `n/a`.
+        count.ahead_unknown = !count.ahead_capped;
+        count.behind_unknown = !count.behind_capped;
+    }
+    (count, pops)
+}
+
+/// Walks until the colours of what is counted are known, or `budget` commits were read: the
+/// walk, how many it read and whether the budget ended it.
+fn two_colour_walk<'a, 'cache>(
+    repo: &'a gix::Repository,
+    cache: Option<&'cache gix::commitgraph::Graph>,
+    use_generations: bool,
+    shallow: &'a std::collections::HashSet<gix::ObjectId>,
+    tip: gix::ObjectId,
+    base: gix::ObjectId,
+    budget: usize,
+) -> (TwoColour<'a, 'cache>, usize, bool) {
     let mut walk = TwoColour::new(
         repo.revision_graph::<gix::revwalk::graph::Commit<Paint>>(cache),
         use_generations,
@@ -1124,23 +1252,7 @@ fn two_colour_count(
         pops += 1;
         walk.pop(order, id);
     }
-
-    let cap = cap as usize;
-    let mut count = AheadBehind {
-        ahead: walk.ahead.min(cap) as u32,
-        behind: walk.behind.min(cap) as u32,
-        ahead_capped: walk.ahead >= cap,
-        behind_capped: walk.behind >= cap,
-        ahead_unknown: false,
-        behind_unknown: false,
-    };
-    if budget_hit {
-        // The walk stopped before it knew: a side that reached the cap is still `999+`, any
-        // other side is `n/a`.
-        count.ahead_unknown = !count.ahead_capped;
-        count.behind_unknown = !count.behind_capped;
-    }
-    (count, pops)
+    (walk, pops, budget_hit)
 }
 
 /// A ref the repository is browsed at, in Repo View: a branch, tag or commit read from the
@@ -1220,6 +1332,33 @@ pub const BROWSE_WRITE_REFUSAL: &str =
 /// while the whole repository is browsed at that commit.
 pub const VERSION_EDITOR_REFUSAL: &str = "The file is shown as it was at an older commit, which is read-only. Go back to the current version to edit it.";
 pub const VERSION_WRITE_REFUSAL: &str = "The file is shown as it was at an older commit, which is read-only. Go back to the current version to comment on it or mark it.";
+
+/// The fetched pull requests of [`sample_refs`].
+#[doc(hidden)]
+pub fn sample_pull_requests() -> Vec<crate::pull_request::FetchedPullRequest> {
+    let of = |number, title: &str, oid: char, days: i64, ahead| {
+        let key = crate::pull_request::PullRequestKey::new("origin", number).ok()?;
+        Some(crate::pull_request::FetchedPullRequest {
+            key,
+            head_oid: oid.to_string().repeat(40),
+            title: title.to_string(),
+            base_branch: Some("main".to_string()),
+            tip_time: Some(SAMPLE_NOW - days * DAY_SECS),
+            ahead: Some(AheadBehind {
+                ahead,
+                ..AheadBehind::default()
+            }),
+            counts_unavailable: false,
+        })
+    };
+    [
+        of(142, "Renew sessions before they expire", 'a', 1, 4),
+        of(137, "Read the settings once per request", 'b', 6, 2),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
 
 /// Rows for the headless scenes and snapshots of both frontends, as a repository with local
 /// branches, remote branches and both kinds of tag would list them.
@@ -1378,6 +1517,7 @@ pub fn sample_refs() -> RefList {
     RefList {
         rows,
         truncated: false,
+        pull_requests: sample_pull_requests(),
     }
 }
 

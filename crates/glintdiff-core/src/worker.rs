@@ -534,11 +534,17 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
         WorkerReq::ListRefs { seq } => {
             let now = chrono::Utc::now().timestamp();
             match crate::refs::list_refs(&ws.git, now) {
-                Ok(refs) => WorkerResp::RefsLoaded {
-                    seq,
-                    refs,
-                    error: None,
-                },
+                Ok(mut refs) => {
+                    // The branches are worth showing without them.
+                    refs.pull_requests =
+                        crate::pull_request::fetched_pull_requests(&ws.git, Some(&ws.store))
+                            .unwrap_or_default();
+                    WorkerResp::RefsLoaded {
+                        seq,
+                        refs,
+                        error: None,
+                    }
+                }
                 Err(e) => WorkerResp::RefsLoaded {
                     seq,
                     refs: crate::refs::RefList::default(),

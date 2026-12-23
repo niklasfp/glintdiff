@@ -17,6 +17,7 @@
 //! what every write asks.
 
 use glintdiff_core::file_versions::{FileVersion, LineIn};
+use glintdiff_core::focus::FocusPane;
 use glintdiff_core::git::FileChangeKind;
 use glintdiff_core::history::{FileHistory, FileHistoryEntry, FileHistoryPage};
 use glintdiff_core::refs::BrowseRef;
@@ -369,6 +370,14 @@ impl AppState {
         if self.tab() == WindowTab::Code && self.history.inspector.is_none() {
             self.code.under_commit = self.main_place();
         }
+    }
+
+    /// Closes the commit that was opened from a file of Code.
+    pub(crate) fn close_commit_over_file(&mut self) {
+        self.history.close_commit();
+        self.keyboard_to(FocusPane::Diff);
+        self.return_under_commit();
+        self.status_message = Some("Back to the file.".to_string());
     }
 
     /// The commit over the file is closed: the file is where it was read.
@@ -854,11 +863,7 @@ impl AppState {
     /// Browses the whole repository at the commit whose version shows (`gO`).
     pub fn browse_at_version(&mut self) {
         match self.version_as_ref() {
-            Some(browse) => {
-                let said = browse.banner();
-                self.set_browse_ref(Some(browse));
-                self.status_message = Some(said);
-            }
+            Some(browse) => self.request_browse(browse),
             None => self.say_no_version(),
         }
     }

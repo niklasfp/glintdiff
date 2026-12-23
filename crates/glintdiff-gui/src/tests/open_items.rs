@@ -195,7 +195,6 @@ fn history_comes_back_with_its_commit_and_the_row_of_the_list() {
     text_key(&mut rt, "4");
     settle(&mut rt);
     text_key(&mut rt, "j");
-    press(&mut rt, Key::Enter, plain());
     settle(&mut rt);
     let commit = |s: &AppState| s.history.inspector.as_ref().map(|c| c.detail.oid.clone());
     let opened = commit(&rt.state);
@@ -591,8 +590,6 @@ fn a_commit_opened_from_a_comparison_asks_and_leaves_it_where_it_was() {
     rt.update(move |s, _| s.compare_worktree(&key));
     settle(&mut rt);
     text_key(&mut rt, "4");
-    settle(&mut rt);
-    press(&mut rt, Key::Enter, plain());
     settle(&mut rt);
     let oid = rt
         .state

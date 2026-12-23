@@ -19,11 +19,11 @@
 use std::path::{Path, PathBuf};
 
 use glintdiff_core::git::{DiffTarget, RepoContext};
-use glintdiff_core::history::HistorySubView;
 use glintdiff_core::workspace_view::WorkspaceViews;
 
 use crate::code_ui::CodePlace;
 use crate::frame_ui::{TabKeyboard, WindowTab, nav_scope_of, shortcut};
+use crate::history_ui::HistoryOf;
 use crate::places::MainPlace;
 use crate::strip_ui::{OpenKind, OpenTitle};
 use crate::worker::AfterReload;
@@ -46,11 +46,11 @@ pub(crate) struct ReviewPlace {
     pub(crate) keyboard: TabKeyboard,
 }
 
-/// Where History was: its list, the row the cursor was on, the file the commits were of and
-/// the commit that was open.
+/// Where History was: whose commits it listed, the row the cursor was on, the file the commits
+/// were of and the commit that was open.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HistoryPlace {
-    pub(crate) list: Option<HistorySubView>,
+    pub(crate) of: HistoryOf,
     pub(crate) cursor: usize,
     pub(crate) file: Option<String>,
     pub(crate) commit: Option<CommitPlace>,
@@ -63,6 +63,16 @@ pub(crate) struct CommitPlace {
     pub(crate) oid: String,
     pub(crate) cursor: usize,
     pub(crate) top: Option<(String, f64)>,
+}
+
+impl CommitPlace {
+    pub(crate) fn top_of(oid: String) -> Self {
+        Self {
+            oid,
+            cursor: 0,
+            top: None,
+        }
+    }
 }
 
 /// One piece of open work.

@@ -518,6 +518,66 @@ impl PullRequestKey {
     }
 }
 
+/// At most how many fetched pull requests are listed.
+pub const MAX_FETCHED_PULL_REQUESTS: usize = 200;
+
+/// A pull request whose commits are in this repository: it was opened here before.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchedPullRequest {
+    pub key: PullRequestKey,
+    pub head_oid: String,
+    /// Its title when a review of it read it from the host, else the subject of its head commit.
+    pub title: String,
+    /// The branch it goes into, when a review of it read it from the host.
+    pub base_branch: Option<String>,
+    /// The commit time of its head.
+    pub tip_time: Option<i64>,
+    /// How far it is from the default branch, once counted ([`crate::refs::ahead_behind`], by
+    /// the name of its head ref).
+    pub ahead: Option<crate::refs::AheadBehind>,
+    pub counts_unavailable: bool,
+}
+
+/// The pull requests fetched into `refs/glintdiff/pr/`, the newest number of each remote first,
+/// at most [`MAX_FETCHED_PULL_REQUESTS`]. Reads the refs and, where `store` has a review of one,
+/// what the host said of it. Never asks a host.
+pub fn fetched_pull_requests(
+    git: &GitRepository,
+    store: Option<&ReviewStore>,
+) -> Result<Vec<FetchedPullRequest>> {
+    let mut keys: Vec<PullRequestKey> = git
+        .ref_names_under(PR_REF_NAMESPACE)?
+        .iter()
+        .filter_map(|name| PullRequestKey::from_head_ref(name))
+        .collect();
+    keys.sort_by(|a, b| (&a.remote, b.number).cmp(&(&b.remote, a.number)));
+    keys.truncate(MAX_FETCHED_PULL_REQUESTS);
+    let repo = git.handle();
+    let read = |key: PullRequestKey| {
+        let head_oid = git.resolve_commit(&key.head_ref())?;
+        let id = head_oid.parse::<gix::ObjectId>().ok()?;
+        let commit = repo.find_commit(id).ok()?;
+        let known = store.and_then(|store| {
+            let session = store.get_session_by_branch(&key.review_name()).ok()??;
+            store.get_pr_cache(session.id).ok()?
+        });
+        let subject = || crate::refs::first_line(&commit.message_raw_sloppy().to_string());
+        let title = known.as_ref().map(|pr| pr.title.trim().to_string());
+        Some(FetchedPullRequest {
+            head_oid,
+            title: title
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(subject),
+            base_branch: known.map(|pr| pr.base_ref).filter(|base| !base.is_empty()),
+            tip_time: commit.time().ok().map(|time| time.seconds),
+            ahead: None,
+            counts_unavailable: false,
+            key,
+        })
+    };
+    Ok(keys.into_iter().filter_map(read).collect())
+}
+
 /// The branch a review is of: the checked-out branch, or the head branch of the reviewed pull
 /// request, which is empty until the host has been asked about it.
 ///

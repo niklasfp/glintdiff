@@ -466,7 +466,7 @@ fn a_commit_that_arrives_leaves_the_keyboard_in_the_filter() {
     text_key(&mut rt, "3");
     assert_eq!(rt.state.tab(), WindowTab::History);
     assert_eq!(rt.state.history.filter.text, "a3b", "the caret stays too");
-    assert_eq!(rt.state.focused_pane(), FocusPane::Files);
+    assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
 }
 
 #[test]
@@ -655,8 +655,9 @@ fn the_history_of_a_file_asked_for_before_the_changes_are_listed_shows() {
     deliver(&mut rt);
     let history = rt.state.history.file.as_ref().expect("the file's history");
     assert_eq!(history.path, PRICING_TEST);
-    assert!(!history.entries.is_empty());
-    assert!(commit(&rt.state).is_none());
+    let newest = history.entries.first().map(|entry| entry.oid.clone());
+    assert!(newest.is_some());
+    assert_eq!(commit(&rt.state), newest, "the commit under the cursor");
     text_key(&mut rt, "2");
     deliver(&mut rt);
     assert_eq!(reading(&rt), places[0]);
@@ -815,8 +816,11 @@ impl Spot {
 struct Kept {
     changes: Option<Spot>,
     code: Option<Spot>,
+    /// The commit that is open in History; `None` while it is not known which one follows.
     commit: Option<String>,
     history_of: Option<String>,
+    /// Whose commits History lists.
+    listed: crate::history_ui::HistoryOf,
     /// The commits of the file are above it in Code.
     time: bool,
     /// What the search in Code's list is for, and whether it is the side that shows.
@@ -833,7 +837,8 @@ impl Kept {
         };
         spot(&self.changes, &now.changes)
             && spot(&self.code, &now.code)
-            && self.commit == now.commit
+            && (self.commit.is_none() || self.commit == now.commit)
+            && self.listed == now.listed
             && self.history_of == now.history_of
             && self.time == now.time
             && self.search == now.search
@@ -849,6 +854,7 @@ fn kept(s: &AppState) -> Kept {
         code: code.map(Spot::of),
         commit: history.commit.map(|commit| commit.oid),
         history_of: history.file,
+        listed: history.of,
         time: s.code.time.is_some() || s.code.time_again.is_some(),
         search: s
             .search
@@ -963,6 +969,10 @@ const CODE_STEPS: [&str; 12] = [
     "end search",
     "browse",
 ];
+const HISTORY_STEPS: [&str; 12] = [
+    "commit j", "commit j", "commit j", "commit j", "commit j", "commit k", "commit k", "ref j",
+    "ref j", "ref j", "ref k", "H",
+];
 
 /// A window that is played on, and what it has to show after every single step.
 struct Play {
@@ -1015,6 +1025,9 @@ impl Play {
             item.id,
             item.kept
         );
+        if tab == WindowTab::History && item.kept.commit.is_none() {
+            item.kept.commit.clone_from(&now.commit);
+        }
         if settled {
             // What a file that was just opened starts at is known now.
             for (on, want, now) in [
@@ -1179,9 +1192,8 @@ impl Play {
         rest(&mut self.rt);
         if let Some(path) = shown {
             let item = self.item();
-            if item.tab != WindowTab::History {
-                item.kept.commit = None;
-            }
+            // The newest one of the file is not known yet.
+            item.kept.commit = None;
             item.tab = WindowTab::History;
             item.kept.history_of = Some(path);
         }
@@ -1242,6 +1254,35 @@ impl Play {
         if item.kept.code.as_ref().and_then(|code| code.rev.as_ref()) != Some(&oid) {
             item.kept.code = Some(Spot::somewhere(&path, Some(oid)));
         }
+    }
+
+    /// `j` or `k` in the commits of History: the commit beside them follows.
+    fn commit_step(&mut self, down: bool) {
+        self.rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
+        let before = self.rt.state.history.selected_oid().map(str::to_string);
+        text_key(&mut self.rt, if down { "j" } else { "k" });
+        let now = self.rt.state.history.selected_oid().map(str::to_string);
+        if now != before && now.is_some() {
+            // The one the cursor is on, or for now one it came past.
+            self.item().kept.commit = None;
+        }
+    }
+
+    /// `j` in the branches of History lists the commits of the next one.
+    fn ref_step(&mut self, down: bool) {
+        self.rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+        let before = self.rt.state.branches.cursor;
+        text_key(&mut self.rt, if down { "j" } else { "k" });
+        let s = &self.rt.state;
+        if s.branches.cursor == before {
+            return;
+        }
+        let row = s.branch_selected().expect("a row");
+        let of = s.history_of_row(&row).expect("a row with commits");
+        let kept = &mut self.item().kept;
+        kept.listed = of;
+        kept.history_of = None;
+        kept.commit = None;
     }
 
     /// Searches the repository from the keyboard, and gives the list the keyboard.
@@ -1393,6 +1434,7 @@ impl Play {
         let dialog = self.rt.state.dialog_open();
         let (home, waits) = (self.home, self.waits());
         let on_code = !home && self.rt.state.tab() == WindowTab::Code;
+        let on_history = !home && self.rt.state.tab() == WindowTab::History;
         let step = match dice.roll(46) {
             0..=7 => "answer",
             8 => "all",
@@ -1411,7 +1453,8 @@ impl Play {
             29 => "gone",
             30 if !waits => "call off",
             at @ 34..=45 if on_code => CODE_STEPS[at as usize - 34],
-            34..=45 if !home => "3",
+            at @ 34..=45 if on_history => HISTORY_STEPS[at as usize - 34],
+            34..=45 if !home => ["3", "4"][dice.roll(2) as usize],
             31.. if !home && !waits => "move",
             _ => "⌘l",
         };
@@ -1433,6 +1476,8 @@ impl Play {
             "open" => self.open_file(dice),
             "H" => self.file_history(),
             "type" => self.type_text(dice),
+            "commit j" | "commit k" => self.commit_step(step == "commit j"),
+            "ref j" | "ref k" => self.ref_step(step == "ref j"),
             "time" => self.time(),
             "<" | ">" => self.version(step == "<"),
             "search" => self.search(dice),

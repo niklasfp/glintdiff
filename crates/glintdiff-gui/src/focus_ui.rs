@@ -239,12 +239,14 @@ impl AppState {
             FocusPane::Files => NAV_PANE_KEY,
             FocusPane::Diff => match self.tab() {
                 WindowTab::Overview => OVERVIEW_PANE_KEY,
-                WindowTab::History if self.history.inspector.is_none() => MAIN_PANE_EMPTY_KEY,
                 WindowTab::Changes | WindowTab::Code if self.main_pane_is_empty() => {
                     MAIN_PANE_EMPTY_KEY
                 }
                 _ => MAIN_PANE_KEY,
             },
+            FocusPane::Inspector if self.tab() == WindowTab::History => {
+                crate::history_page::COMMIT_PANE_KEY
+            }
             // The list of the AST Symbols tab owns its keyboard.
             FocusPane::Inspector if self.inspector_tab == InspectorTab::AstSymbols => {
                 SYMBOL_LIST_KEY
@@ -313,16 +315,11 @@ impl AppState {
         // A cursor is where it was put at once: a mark that fades in behind a held key would
         // trail the cursor it marks.
         tx.instant();
-        // The Branches navigator owns the movement keys while it has the keyboard.
-        if self.view() == crate::WorkspaceView::Repo
-            && self.history.sub_view == glintdiff_core::history::HistorySubView::Branches
-            && self.focused_pane() == FocusPane::Files
-        {
+        if self.branches_shown() && self.focused_pane() == FocusPane::Files {
             self.branch_move(step, tx);
             return true;
         }
-        // The commit inspector and the commits list own the movement keys while they have
-        // the keyboard, whatever the navigator sub-view.
+        // The commits of History, and an open commit there or over a file of Code.
         if self.history_move(step, tx) {
             return true;
         }
@@ -330,6 +327,8 @@ impl AppState {
             FocusPane::Files if self.search_list_shown() => self.move_in_search(step, tx),
             FocusPane::Files => self.move_in_navigator(step, tx),
             FocusPane::Diff => self.move_in_main_pane(step, tx),
+            // Beside the commits, with no commit in it yet.
+            FocusPane::Inspector if self.tab() == WindowTab::History => return false,
             FocusPane::Inspector => return self.move_in_side_panel(step, tx),
         }
         true
@@ -551,12 +550,8 @@ impl AppState {
                 let pos = self.frame.overview_scroll.get();
                 return scroll_viewport(tx, OVERVIEW_SCROLL_KEY, pos, step);
             }
-            WindowTab::History => {
-                if step == Move::Left && self.list_shown() {
-                    self.focus_pane(FocusPane::Files, tx);
-                }
-                return;
-            }
+            // `history_move` has its keys.
+            WindowTab::History => return,
             WindowTab::Changes | WindowTab::Code => {}
         }
         match step {

@@ -104,14 +104,12 @@ pub fn render_app(
                 .child(render_navigator(s, theme, kit))
                 .child(render_nav_splitter(theme));
         }
-        panes = panes.child(match s.tab() {
-            WindowTab::Overview => render_overview(s, theme, kit),
-            WindowTab::History if s.history.inspector.is_none() => {
-                crate::frame_ui::no_commit_pane(s, theme, kit)
-            }
-            _ => render_diff_pane(s, theme, kit, &syn),
-        });
-        if shown.panel.is_some() {
+        panes = match s.tab() {
+            WindowTab::Overview => panes.child(render_overview(s, theme, kit)),
+            WindowTab::History => panes.children(crate::history_page::render_page(s, theme, kit)),
+            _ => panes.child(render_diff_pane(s, theme, kit, &syn)),
+        };
+        if s.panel_shown() {
             panes = panes
                 .child(render_inspector_splitter(theme))
                 .child(render_inspector(s, theme, kit));
@@ -465,9 +463,6 @@ fn repo_tree_filter_header(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 }
 
 fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    if s.history_is_commits() {
-        return crate::history_ui::render_navigator(s, theme, kit);
-    }
     if s.branches_shown() {
         return crate::branches_ui::render_navigator(s, theme, kit);
     }
@@ -925,7 +920,7 @@ fn path_column(narrow: bool) -> El {
 
 fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme) -> El {
     if s.view() == WorkspaceView::Repo && s.history.inspector.is_some() {
-        return crate::history_ui::render_inspector(s, theme, kit, syn);
+        return crate::history_page::render_commit(s, FocusPane::Diff, theme, kit);
     }
     if s.main_view_mode == MainViewMode::Source
         && let Some(ref sv) = s.source_view
@@ -3321,7 +3316,7 @@ fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 "1-4 tabs · j/k move · Enter open · gd/K definition · \\ this line in Changes · B blame · H file history · g/ search · gr uses · A assistant · ⌘L switch to · ⌘K palette"
             }
             WindowTab::History => {
-                "1-4 tabs · j/k move · Enter open · gc commits/branches · f filter · b list · ⌘L switch to · ⌘K palette"
+                "1-4 tabs · j/k move · Enter view changes · b browse here · gc branches/commits · f filter · a all branches · ⌘L switch to · ⌘K palette"
             }
         }
     });

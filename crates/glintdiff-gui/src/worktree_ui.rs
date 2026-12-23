@@ -167,7 +167,7 @@ impl AppState {
 }
 
 /// The statuses of one worktree: current, locked, prunable, and separately its branch review.
-fn worktree_details(worktree: &WorktreeInfo) -> (Vec<String>, Option<String>) {
+pub(crate) fn worktree_details(worktree: &WorktreeInfo) -> (Vec<String>, Option<String>) {
     let mut details = Vec::new();
     if worktree.is_current {
         details.push("current".to_string());

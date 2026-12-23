@@ -1,44 +1,39 @@
-//! Repo View's `Branches` navigator in the desktop app: the worktrees of the repository, its
-//! local and remote branches, and its tags, with their filter, section headings and lazily
-//! counted ahead/behind.
+//! History's list on the left: the review that is open, the worktrees of the repository, the pull
+//! requests fetched into it, its local and remote branches and its tags, under one filter, with
+//! lazily counted ahead/behind. The commits of the row under the cursor are listed beside it.
 //!
 //! The rows, their words and their order come from `glintdiff_core::refs`. The row model is
 //! [`crate::rows::BranchRows`], built by index and kept by [`crate::rows::RowCache`]; this
-//! module decides only what the window draws and which worker request a key makes.
+//! module decides only what the window draws and which worker request a key makes. What can be
+//! done with a row (open it as an item, compare it, browse it) is asked for here and answered by
+//! the switch and by Browse-at-Ref, which this module holds too.
 
 use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 
 use glintdiff_core::git::DiffTarget;
-use glintdiff_core::history::{CommitLog, CommitScope};
+use glintdiff_core::pull_request::FetchedPullRequest;
 use glintdiff_core::refs::{
     self, AHEAD_BEHIND_BATCH, AheadBehind, AheadBehindTip, BrowseRef, RefEntry, RefList,
     WorktreeInfo,
 };
-use rune::{Cursor, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
+use rune::{Cursor, El, Key, KeyEvent, PointerPress, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Kit, TextInput};
 
 use crate::focus_ui::Move;
 use crate::frame_ui::WindowTab;
+use crate::history_ui::HistoryOf;
 use crate::rows::{BranchRow, BranchRows};
 use crate::theme::GuiTheme;
 use crate::{AppState, FocusPane, WorkspaceView};
 
-/// What a press on a Branches row acts on, kept by identity so a row that moved under a
-/// stale frame never activates another one.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BranchTarget {
-    Worktree(String),
-    Ref(String),
-}
-
-/// The key of the Branches navigator's filter field.
+/// The key of the list's filter field.
 pub const BRANCH_FILTER_KEY: &str = "branch-filter";
-/// The key of the Branches navigator's list.
+/// The key of the list.
 pub const BRANCH_LIST_KEY: &str = "branch-list";
 
-/// What the `Branches` navigator holds: the listing, the filter, the cursor and the counts
+/// What the list holds: the listing, the filter, the cursor and the counts
 /// that are still on their way.
 pub struct BranchUi {
     pub refs: RefList,
@@ -97,10 +92,44 @@ impl BranchUi {
 }
 
 impl AppState {
-    /// Whether the `Branches` navigator is the one shown.
+    /// Whether the History tab shows, which lists the branches and tags.
     pub fn branches_shown(&self) -> bool {
-        self.view() == WorkspaceView::Repo
-            && self.history.sub_view == glintdiff_core::history::HistorySubView::Branches
+        self.tab() == WindowTab::History
+    }
+
+    /// What the review that is open is called in the list.
+    pub(crate) fn history_item_label(&self) -> &'static str {
+        let request = self.workspace.as_ref().and_then(|ws| ws.pull_request_key());
+        if self.external.pull_request.is_some() || request.is_some() {
+            "This pull request"
+        } else if self.config.target.is_checked_out() {
+            "This branch"
+        } else {
+            "This comparison"
+        }
+    }
+
+    /// Whose commits a row stands for.
+    pub(crate) fn history_of_row(&self, row: &BranchRow) -> Option<HistoryOf> {
+        let refs = &self.branches.refs;
+        Some(match row {
+            BranchRow::Item => HistoryOf::Item,
+            BranchRow::Worktree(at) => HistoryOf::Worktree(self.worktrees.get(*at)?.key()),
+            BranchRow::PullRequest(at) => {
+                HistoryOf::PullRequest(refs.pull_requests.get(*at)?.key.clone())
+            }
+            BranchRow::Ref(at) => HistoryOf::Ref(refs.rows.get(*at)?.full_name.clone()),
+            BranchRow::Section(_) | BranchRow::Note(_) => return None,
+        })
+    }
+
+    /// The row that stands for `of`.
+    fn branch_row_of(&self, of: &HistoryOf) -> Option<usize> {
+        let rows = self.branch_rows();
+        (0..rows.len()).find(|at| {
+            let row = rows.get(*at).and_then(|row| self.history_of_row(row));
+            row.as_ref() == Some(of)
+        })
     }
 
     /// The Branches rows as they are now.
@@ -147,6 +176,8 @@ impl AppState {
         self.branches.pending_keys.clear();
         self.branches.base = None;
         self.branch_rows_changed();
+        let of = self.history.of.clone();
+        self.branches.cursor = self.branch_row_of(&of).unwrap_or(self.branches.cursor);
         self.place_branch_cursor(None);
         self.request_branch_counts();
     }
@@ -194,14 +225,10 @@ impl AppState {
             self.branches.list_in_view.clone()
         };
         for index in in_view {
-            if let Some(crate::rows::BranchRow::Ref(at)) = rows.get(index) {
-                self.collect_branch_tip(*at, &mut keys);
-            }
+            self.collect_branch_tip(rows.get(index), &mut keys);
         }
         for index in 0..rows.len() {
-            if let Some(crate::rows::BranchRow::Ref(at)) = rows.get(index) {
-                self.collect_branch_tip(*at, &mut keys);
-            }
+            self.collect_branch_tip(rows.get(index), &mut keys);
         }
         if keys.is_empty() {
             return;
@@ -216,14 +243,25 @@ impl AppState {
         });
     }
 
-    fn collect_branch_tip(&self, index: usize, keys: &mut Vec<AheadBehindTip>) {
-        let Some(entry) = self.branches.refs.rows.get(index) else {
-            return;
+    fn collect_branch_tip(&self, row: Option<&BranchRow>, keys: &mut Vec<AheadBehindTip>) {
+        let refs = &self.branches.refs;
+        let tip = match row {
+            Some(BranchRow::Ref(at)) => refs
+                .rows
+                .get(*at)
+                .filter(|entry| entry.ahead.is_none() && !entry.counts_unavailable)
+                .and_then(AheadBehindTip::of),
+            Some(BranchRow::PullRequest(at)) => refs
+                .pull_requests
+                .get(*at)
+                .filter(|pr| pr.ahead.is_none() && !pr.counts_unavailable)
+                .map(|pr| AheadBehindTip {
+                    key: pr.key.head_ref(),
+                    oid: pr.head_oid.clone(),
+                }),
+            _ => None,
         };
-        if entry.ahead.is_some() || entry.counts_unavailable {
-            return;
-        }
-        let Some(tip) = AheadBehindTip::of(entry) else {
+        let Some(tip) = tip else {
             return;
         };
         if !keys.iter().any(|known| known.key == tip.key) {
@@ -231,7 +269,7 @@ impl AppState {
         }
     }
 
-    /// Moves the Branches cursor, keeping the row in view.
+    /// Moves the cursor of the list, which shows the commits of the row it reaches.
     pub fn branch_move(&mut self, step: Move, tx: &mut Tx) {
         let rows = self.branch_rows();
         if rows.is_empty() {
@@ -240,25 +278,46 @@ impl AppState {
         let current = self.branches.cursor.min(rows.len().saturating_sub(1));
         let page = self.branches.list_in_view.len().max(1);
         let target = match step {
-            Move::Down => (current + 1).min(rows.len() - 1),
-            Move::Up => current.saturating_sub(1),
             Move::Top => 0,
             Move::Bottom => rows.len() - 1,
-            Move::HalfPageDown | Move::PageDown => (current + page).min(rows.len() - 1),
-            Move::HalfPageUp | Move::PageUp => current.saturating_sub(page),
-            Move::Activate => {
-                self.branch_activate();
+            Move::Activate | Move::Right => {
+                self.branch_view_commits();
                 return;
             }
-            Move::Left | Move::Right => return,
+            Move::Left => return,
+            step => match step.rows(page) {
+                Some(delta) => current
+                    .saturating_add_signed(delta)
+                    .min(rows.len().saturating_sub(1)),
+                None => return,
+            },
         };
-        let Some(at) = rows.nearest_actionable(target) else {
+        // A heading is stepped over, in the direction of the step.
+        let up = target < current;
+        let at = match up {
+            true => (0..=target).rev().find(|row| rows.is_actionable(*row)),
+            false => (target..rows.len()).find(|row| rows.is_actionable(*row)),
+        };
+        let Some(at) = at.filter(|at| *at != current) else {
             return;
         };
         self.branches.cursor = at;
-        let key = rows.key(at, self);
+        // The heading of the first row belongs to it.
+        let heading = at > 0 && !rows.is_actionable(at - 1);
+        let key = rows.key(if up && heading { at - 1 } else { at }, self);
         tx.scroll_into_view_in(crate::focus_ui::NAV_SCROLL_KEY, key);
+        self.list_row_under_cursor();
         self.request_branch_counts();
+    }
+
+    /// Lists the commits of the row the cursor is on.
+    fn list_row_under_cursor(&mut self) {
+        let of = self
+            .branch_selected()
+            .and_then(|row| self.history_of_row(&row));
+        if let Some(of) = of {
+            self.show_history_of(of);
+        }
     }
 
     /// Puts the cursor on the row whose key is `key`, else on the nearest actionable row.
@@ -270,9 +329,11 @@ impl AppState {
             .unwrap_or(0);
     }
 
-    /// `Enter` on a row: browse a ref, or switch to a worktree.
-    pub fn branch_activate(&mut self) {
+    /// `o`: shows the row as a piece of open work. A branch or tag is one as a comparison with
+    /// the review's base, read from Git with nothing checked out.
+    pub fn branch_open(&mut self) {
         match self.branch_selected() {
+            Some(BranchRow::Item) => self.show_tab(WindowTab::Changes, None),
             Some(BranchRow::Worktree(index)) => {
                 let worktree = self.worktrees.get(index).cloned();
                 match worktree {
@@ -301,26 +362,36 @@ impl AppState {
                     None => {}
                 }
             }
-            Some(BranchRow::Ref(index)) => {
-                let browse = self
-                    .branches
-                    .refs
-                    .rows
-                    .get(index)
-                    .and_then(BrowseRef::of_entry);
-                match browse {
-                    Some(browse) => {
-                        let label = browse.label.clone();
-                        self.set_browse_ref(Some(browse));
-                        self.status_message = Some(format!("Browsing {label} · read-only."));
-                    }
-                    None => {
-                        self.status_message =
-                            Some("This branch has no commit to browse yet.".to_string());
-                    }
-                }
-            }
+            Some(BranchRow::PullRequest(_) | BranchRow::Ref(_)) => self.branch_compare(),
             _ => {}
+        }
+    }
+
+    /// `b`: reads the files of the row's commit in Code, with nothing checked out.
+    pub fn branch_browse(&mut self) {
+        let row = self.branch_selected();
+        let refs = &self.branches.refs;
+        let browse = match &row {
+            Some(BranchRow::Item) => {
+                self.show_tab(WindowTab::Code, None);
+                return;
+            }
+            Some(BranchRow::Worktree(at)) => self.worktrees.get(*at).and_then(|worktree| {
+                let oid = worktree.head_oid.clone()?;
+                Some(BrowseRef::new(oid, worktree.head_label()))
+            }),
+            Some(BranchRow::PullRequest(at)) => refs
+                .pull_requests
+                .get(*at)
+                .map(|pr| BrowseRef::new(pr.head_oid.clone(), format!("#{}", pr.key.number()))),
+            Some(BranchRow::Ref(at)) => refs.rows.get(*at).and_then(BrowseRef::of_entry),
+            _ => return,
+        };
+        match browse {
+            Some(browse) => self.request_browse(browse),
+            None => {
+                self.status_message = Some("This row has no commit to browse yet.".to_string());
+            }
         }
     }
 
@@ -328,6 +399,17 @@ impl AppState {
     pub fn branch_compare(&mut self) {
         let base = self.review_base();
         match self.branch_selected() {
+            Some(BranchRow::Item) => {
+                self.status_message =
+                    Some("This is the review that is open: Changes (2) shows it.".to_string());
+            }
+            Some(BranchRow::PullRequest(index)) => {
+                let request = self.branches.refs.pull_requests.get(index);
+                if let Some(target) = request.map(|pr| pr.key.target()) {
+                    let name = target.label();
+                    self.compare_in_review(target, format!("{name}, as it was fetched."));
+                }
+            }
             Some(BranchRow::Worktree(index)) => {
                 let target = self
                     .worktrees
@@ -371,62 +453,18 @@ impl AppState {
         }
     }
 
-    /// `v`: show the commits of the selected row in the `Commits` sub-view.
+    /// `v` or `Enter`: the keyboard goes to the commits of the row, which show beside it.
     pub fn branch_view_commits(&mut self) {
-        let scope = match self.branch_selected() {
-            Some(BranchRow::Ref(index)) => self
-                .branches
-                .refs
-                .rows
-                .get(index)
-                .map(|entry| CommitScope::Ref(entry.full_name.clone())),
-            Some(BranchRow::Worktree(index)) => self.worktrees.get(index).and_then(|worktree| {
-                worktree
-                    .head_branch
-                    .as_ref()
-                    .map(|branch| CommitScope::Ref(format!("refs/heads/{branch}")))
-                    .or_else(|| worktree.head_oid.clone().map(CommitScope::Ref))
-            }),
-            _ => None,
-        };
-        let Some(scope) = scope else {
-            self.status_message =
-                Some("This row has no commit whose history can be shown.".to_string());
-            return;
-        };
-        self.history.sub_view = glintdiff_core::history::HistorySubView::Commits;
-        self.history.file = None;
-        self.history.log = CommitLog::new(scope);
-        self.history.cursor = 0;
-        self.history.cursor_again = None;
-        self.history.version += 1;
-        self.history.close_commit();
-        self.nav_scope = crate::NavScope::AllFiles;
-        self.keyboard_to(FocusPane::Files);
-        self.reload_commit_log();
+        self.list_row_under_cursor();
+        self.keyboard_to(FocusPane::Diff);
     }
 
-    /// A press on a row: the cursor goes there, and a press on an actionable row acts.
-    pub fn branch_row_pressed(&mut self, target: BranchTarget) {
-        let rows = self.branch_rows();
-        let position = (0..rows.len()).find(|index| match (rows.get(*index), &target) {
-            (Some(crate::rows::BranchRow::Worktree(at)), BranchTarget::Worktree(key)) => self
-                .worktrees
-                .get(*at)
-                .is_some_and(|worktree| worktree.key() == *key),
-            (Some(crate::rows::BranchRow::Ref(at)), BranchTarget::Ref(full_name)) => self
-                .branches
-                .refs
-                .rows
-                .get(*at)
-                .is_some_and(|entry| entry.full_name == *full_name),
-            _ => false,
-        });
-        let Some(position) = position else {
-            return;
-        };
-        self.branches.cursor = position;
-        self.branch_activate();
+    /// A press on the row of `of`: its commits show.
+    pub fn branch_row_pressed(&mut self, of: HistoryOf) {
+        if let Some(at) = self.branch_row_of(&of) {
+            self.branches.cursor = at;
+            self.list_row_under_cursor();
+        }
     }
 
     /// The filter field has the keyboard.
@@ -434,11 +472,10 @@ impl AppState {
         tx.focus_when_shown(BRANCH_FILTER_KEY, false);
     }
 
-    /// Applies the filter typed into the field and goes back to the list.
-    pub fn apply_branch_filter(&mut self, tx: &mut Tx) {
+    /// Keeps the rows in step with the filter's field.
+    pub fn sync_branch_filter(&mut self) {
         let text = self.branches.filter.text.clone();
         if text == self.branches.filter_applied {
-            tx.focus_when_shown(crate::focus_ui::NAV_PANE_KEY, false);
             return;
         }
         let key = self
@@ -447,12 +484,24 @@ impl AppState {
         self.branches.filter_applied = text;
         self.branch_rows_changed();
         self.place_branch_cursor(key);
-        tx.focus_when_shown(crate::focus_ui::NAV_PANE_KEY, false);
         self.request_branch_counts();
+    }
+
+    /// `Enter` or `Esc` in the filter: the list has the keyboard, and the commits are those of
+    /// the row its cursor is on.
+    pub fn apply_branch_filter(&mut self, tx: &mut Tx) {
+        self.sync_branch_filter();
+        self.list_row_under_cursor();
+        tx.focus_when_shown(crate::focus_ui::NAV_PANE_KEY, false);
     }
 
     fn branch_row_key(&self, row: &BranchRow) -> Option<String> {
         match row {
+            BranchRow::Item => Some("branch-item".to_string()),
+            BranchRow::PullRequest(index) => {
+                let request = self.branches.refs.pull_requests.get(*index);
+                request.map(|pr| format!("branch-pr-{}", pr.key.head_ref()))
+            }
             BranchRow::Worktree(index) => self
                 .worktrees
                 .get(*index)
@@ -610,41 +659,6 @@ impl AppState {
     }
 }
 
-/// The keys of the Branches navigator that are neither movement nor text: `f`, `c` and `v`.
-pub fn branch_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
-    if !s.branches_shown() || s.focused_pane() != FocusPane::Files {
-        return false;
-    }
-    // `Esc` is the one step back from Browse-at-Ref the banner promises.
-    if e.key == Key::Escape && s.is_read_only_browse() {
-        s.return_to_working_tree();
-        return true;
-    }
-    // Plain keys only: `⌘F` finds, `⌘C` copies, and `Alt-r` / `Alt-c` belong to the search
-    // dialogs.
-    if e.mods.cmd || e.mods.ctrl || e.mods.alt {
-        return false;
-    }
-    let Key::Text(t) = &e.key else {
-        return false;
-    };
-    match t.as_str() {
-        "f" => {
-            s.focus_branch_filter(tx);
-            true
-        }
-        "c" => {
-            s.branch_compare();
-            true
-        }
-        "v" => {
-            s.branch_view_commits();
-            true
-        }
-        _ => false,
-    }
-}
-
 /// Keys of the filter field: `Enter` applies it, `Esc` applies it and goes back to the list.
 pub fn filter_key_preview(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.branches_shown() {
@@ -659,7 +673,7 @@ pub fn filter_key_preview(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
-fn cut(text: &str, width: usize) -> String {
+pub(crate) fn cut(text: &str, width: usize) -> String {
     if text.chars().count() <= width {
         return text.to_string();
     }
@@ -668,26 +682,14 @@ fn cut(text: &str, width: usize) -> String {
     out
 }
 
-/// The `Branches` navigator: the sub-view pills, a filter field and the sections in view.
+/// The list on the left of History: the filter, and the rows in view.
 pub fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let subview = crate::history_ui::list_pills(s, theme, kit);
-
-    let base = s.branches.base.as_deref().unwrap_or("default branch");
-    let scope_text = match &s.branches.counts_error {
-        Some(error) => format!("ahead/behind: {error}"),
-        None => format!("ahead/behind vs {base}"),
-    };
-    let scope = text(scope_text)
-        .w_full()
-        .font(theme.mono_small(kit))
-        .color(theme.muted);
-
     let filter = TextInput::new(&s.branches.filter)
         .label("Branch filter")
-        .placeholder("Filter branches, remotes or tags…")
+        .placeholder("Filter branches and tags")
         .width(None)
         .on_edit(|st: &mut AppState| &mut st.branches.filter)
-        .on_change(|_: &mut AppState, _: &mut Tx| {})
+        .on_change(|st: &mut AppState, _: &mut Tx| st.sync_branch_filter())
         .on_submit(|st: &mut AppState, tx: &mut Tx| st.apply_branch_filter(tx))
         .on_key(|st: &mut AppState, e: &rune::KeyEvent, tx: &mut Tx| {
             if e.key == rune::Key::Escape {
@@ -697,72 +699,60 @@ pub fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             false
         })
         .build(kit);
-
-    let actions = row()
-        .w_full()
-        .gap(6.0)
-        .child(
-            crate::history_ui::pill("branch-browse", "Browse".to_string(), false, theme, kit)
-                .on_press(|st: &mut AppState| st.branch_activate()),
-        )
-        .child(
-            crate::history_ui::pill("branch-compare", "Compare".to_string(), false, theme, kit)
-                .on_press(|st: &mut AppState| st.branch_compare()),
-        )
-        .child(
-            crate::history_ui::pill("branch-commits", "Commits".to_string(), false, theme, kit)
-                .on_press(|st: &mut AppState| st.branch_view_commits()),
-        );
-
+    let note = |said: String, color: rune::Color| {
+        text(said)
+            .wrap()
+            .w_full()
+            .font(theme.small(kit))
+            .color(color)
+    };
+    let branches = &s.branches;
+    let notes = [
+        branches
+            .loading
+            .then(|| note("Reading branches…".to_string(), theme.muted)),
+        branches.error.clone().map(|error| note(error, theme.warn)),
+        (branches.counts_error.as_ref())
+            .map(|error| note(format!("Ahead and behind: {error}"), theme.warn)),
+    ];
     let header = col()
         .w_full()
         .padding(8.0)
         .gap(6.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
-        .child(subview)
-        .child(scope)
-        .child(actions)
-        .child(col().key(BRANCH_FILTER_KEY).w_full().child(filter));
+        .child(
+            col()
+                .key(BRANCH_FILTER_KEY)
+                .w_full()
+                .on_key_preview(filter_key_preview)
+                .child(filter),
+        )
+        .children(notes.into_iter().flatten());
 
     let rows = s.branch_rows();
-    let list = if rows.is_empty() {
-        col().w_full().padding(8.0).child(
-            text(if s.branches.loading {
-                "Loading branches...".to_string()
-            } else if let Some(error) = &s.branches.error {
-                error.clone()
-            } else {
-                "No branches or tags.".to_string()
-            })
-            .font(theme.small(kit))
-            .color(theme.muted),
+    let estimate = theme.fonts.small.line_height * 2.0 + 18.0;
+    let len = rows.len();
+    let (row_theme, row_kit) = (theme.clone(), kit.clone());
+    let keys = rows.clone();
+    let list = col()
+        .key(BRANCH_LIST_KEY)
+        .w_full()
+        .padding(6.0)
+        .gap(2.0)
+        .growth(crate::views::rows_land_at_once())
+        .virtual_rows(
+            len,
+            estimate,
+            move |st: &AppState, index| Cow::Owned(keys.key(index, st)),
+            move |st: &AppState, index| branch_row_el(st, &rows, index, &row_theme, &row_kit),
         )
-    } else {
-        let estimate = theme.fonts.small.line_height * 2.0 + 18.0;
-        let len = rows.len();
-        let cursor = s.branches.cursor;
-        let (theme, kit) = (theme.clone(), kit.clone());
-        let keys = rows.clone();
-        col()
-            .key(BRANCH_LIST_KEY)
-            .w_full()
-            .padding(6.0)
-            .gap(2.0)
-            .growth(crate::views::rows_land_at_once())
-            .virtual_rows(
-                len,
-                estimate,
-                move |st: &AppState, index| Cow::Owned(keys.key(index, st)),
-                move |st: &AppState, index| branch_row_el(st, &rows, index, cursor, &theme, &kit),
-            )
-            .virtual_rows_version(s.list_version(s.branches.version))
-            .no_scroll_anchor()
-            .on_visible_rows(|st: &mut AppState, in_view| {
-                st.branches.list_in_view = in_view;
-                st.request_branch_counts();
-                false
-            })
-    };
+        .virtual_rows_version(s.list_version(s.branches.version))
+        .no_scroll_anchor()
+        .on_visible_rows(|st: &mut AppState, in_view| {
+            st.branches.list_in_view = in_view;
+            st.request_branch_counts();
+            false
+        });
 
     let pane = col()
         .key(crate::focus_ui::NAV_PANE_KEY)
@@ -782,211 +772,232 @@ pub fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                     .child(list),
             ),
         );
-    let pane = pane.on_key_preview(|st: &mut AppState, e: &KeyEvent, tx: &mut Tx| {
-        filter_key_preview(st, e, tx)
-    });
-    crate::focus_ui::pane_region(pane, FocusPane::Files, "Branch list", s, theme)
+    crate::focus_ui::pane_region(
+        pane,
+        FocusPane::Files,
+        "Worktrees, branches and tags",
+        s,
+        theme,
+    )
 }
 
-fn branch_row_el(
-    s: &AppState,
-    rows: &BranchRows,
-    index: usize,
-    cursor: usize,
-    theme: &GuiTheme,
-    kit: &Kit,
-) -> El {
+fn branch_row_el(s: &AppState, rows: &BranchRows, index: usize, theme: &GuiTheme, kit: &Kit) -> El {
     let Some(row_content) = rows.get(index) else {
         return el();
     };
-    let selected = index == cursor && rows.is_actionable(index);
+    let refs = &s.branches.refs;
     let base = match row_content {
         BranchRow::Section(label) => {
-            return text(format!("▾ {label}"))
+            return text(label.clone())
                 .w_full()
                 .px(6.0)
-                .py(4.0)
+                .pt(10.0)
+                .pb(3.0)
                 .font(theme.section_heading(kit))
-                .color(theme.ink_secondary);
+                .color(theme.muted);
         }
         BranchRow::Note(note) => {
             return text(note.clone())
+                .wrap()
                 .w_full()
                 .px(6.0)
                 .py(4.0)
                 .font(theme.small(kit))
                 .color(theme.muted);
         }
+        BranchRow::Item => Some(item_row(s, theme, kit)),
         BranchRow::Worktree(at) => {
-            let Some(worktree) = s.worktrees.get(*at) else {
-                return el();
-            };
-            worktree_row(s, worktree, index, theme, kit)
+            (s.worktrees.get(*at)).map(|worktree| worktree_row(s, worktree, theme, kit))
         }
-        BranchRow::Ref(at) => {
-            let Some(entry) = s.branches.refs.rows.get(*at) else {
-                return el();
-            };
-            ref_row(s, entry, index, theme, kit)
+        BranchRow::PullRequest(at) => {
+            (refs.pull_requests.get(*at)).map(|pr| pull_request_row(s, pr, theme, kit))
         }
-    };
-    let target = match row_content {
-        BranchRow::Worktree(at) => s
-            .worktrees
-            .get(*at)
-            .map(|worktree| BranchTarget::Worktree(worktree.key())),
-        BranchRow::Ref(at) => s
-            .branches
-            .refs
+        BranchRow::Ref(at) => refs
             .rows
             .get(*at)
-            .map(|entry| BranchTarget::Ref(entry.full_name.clone())),
-        _ => None,
+            .map(|entry| ref_row(s, entry, theme, kit)),
     };
-    let Some(target) = target else {
-        return base;
+    let (Some(base), Some(of)) = (base, s.history_of_row(row_content)) else {
+        return el();
     };
+    let under_cursor = index == s.branches.cursor;
+    let listed = s.history.of == of && !s.history.all_branches;
+    let (pressed, opened, clicked) = (of.clone(), of.clone(), of);
     let base = base
         .w_full()
         .px(6.0)
         .py(4.0)
-        .radius(4.0)
+        .radius(5.0)
+        .role("button")
         .cursor(Cursor::Pointer)
-        .on_press(move |st: &mut AppState| st.branch_row_pressed(target.clone()));
-    if selected {
-        base.fill(theme.selected_bg).border(1.0, theme.border_focus)
+        .on_press(move |st: &mut AppState| st.branch_row_pressed(pressed.clone()))
+        .on_double_press(move |st: &mut AppState| {
+            st.branch_row_pressed(opened.clone());
+            st.branch_open();
+        })
+        .on_secondary_press(move |st: &mut AppState, at: PointerPress, tx: &mut Tx| {
+            st.branch_row_pressed(clicked.clone());
+            crate::history_page::ref_menu(st, at, tx);
+        });
+    let base = if listed {
+        base.fill(theme.selected_bg)
+    } else {
+        base
+    };
+    if under_cursor && s.focused_pane() == FocusPane::Files {
+        base.border(1.0, theme.border_focus)
     } else {
         base
     }
 }
 
-fn worktree_row(
-    s: &AppState,
-    worktree: &WorktreeInfo,
-    _index: usize,
-    theme: &GuiTheme,
-    kit: &Kit,
-) -> El {
-    let marker = if worktree.is_current { "●" } else { " " };
-    let mut marks = Vec::new();
-    if worktree.is_current {
-        marks.push("current".to_string());
-    }
-    if worktree.is_locked {
-        marks.push("locked".to_string());
-    }
-    if worktree.is_prunable {
-        marks.push("prunable".to_string());
-    }
-    let marks = marks.join(" · ");
-    let title = row()
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .child(
-            text(marker.to_string())
-                .font(theme.small(kit))
-                .color(if worktree.is_current {
-                    theme.accent
-                } else {
-                    theme.muted
-                }),
-        )
-        .child(
-            crate::links_ui::linked_text(s, &worktree.name, theme)
-                .font(theme.mono_small(kit))
-                .color(theme.ink),
-        )
-        .child(el().grow(1.0))
-        .child(
-            crate::links_ui::linked_text(s, &worktree.head_label(), theme)
-                .font(theme.mono_small(kit))
-                .color(theme.muted)
-                .min_w(0.0)
-                .truncate(),
-        );
-    let mut body = col().w_full().min_w(0.0).gap(1.0).child(title);
-    if !marks.is_empty() {
-        body = body.child(
-            text(marks)
-                .pl(14.0)
-                .font(theme.small(kit))
-                .color(theme.muted),
-        );
-    }
-    body
+/// The review that is open, at the top of the list.
+fn item_row(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    let title = s.workspace.as_ref().map(|ws| {
+        let request = s.external.pull_request.as_ref();
+        glintdiff_core::pull_request::review_title(&ws.context, request).to_string()
+    });
+    two_lines(
+        text(s.history_item_label())
+            .font(theme.small(kit))
+            .color(theme.ink),
+        None,
+        crate::links_ui::linked_text(s, &title.unwrap_or_default(), theme),
+        theme,
+        kit,
+    )
 }
 
-fn ref_row(s: &AppState, entry: &RefEntry, _index: usize, theme: &GuiTheme, kit: &Kit) -> El {
-    let marker = if entry.is_head { "●" } else { " " };
+/// A row of two lines: what it is with a word at the right end, and what is known about it.
+fn two_lines(name: El, end: Option<El>, detail: El, theme: &GuiTheme, kit: &Kit) -> El {
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(1.0)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(name.truncate().grow(1.0).min_w(0.0))
+                .children(end),
+        )
+        .child(
+            detail
+                .font(theme.small(kit))
+                .color(theme.muted)
+                .w_full()
+                .min_w(0.0)
+                .truncate(),
+        )
+}
+
+/// A fetched pull request: its number and title, its branch and how far it is ahead.
+fn pull_request_row(s: &AppState, pr: &FetchedPullRequest, theme: &GuiTheme, kit: &Kit) -> El {
+    let mut detail = Vec::new();
+    // The number alone says which one it is while there is one remote.
+    let remotes = &s.branches.refs.pull_requests;
+    if remotes
+        .iter()
+        .any(|other| other.key.remote() != pr.key.remote())
+    {
+        detail.push(pr.key.remote().to_string());
+    }
+    detail.extend(count_words(pr.ahead.as_ref(), pr.counts_unavailable, true));
+    if let Some(time) = pr.tip_time {
+        detail.push(refs::age_text(s.branches.now - time));
+    }
+    two_lines(
+        crate::links_ui::linked_text(s, &pr.title, theme)
+            .font(theme.small(kit))
+            .color(theme.ink),
+        Some(
+            text(format!("#{}", pr.key.number()))
+                .font(theme.mono_small(kit))
+                .color(theme.muted),
+        ),
+        text(detail.join(" · ")),
+        theme,
+        kit,
+    )
+}
+
+/// How far a branch is from the default branch, in the words of the core.
+fn count_words(count: Option<&AheadBehind>, unavailable: bool, is_branch: bool) -> Option<String> {
+    match count {
+        Some(count) => Some(count.label_compact()),
+        None if unavailable => Some("n/a".to_string()),
+        None => is_branch.then(|| "…".to_string()),
+    }
+}
+
+fn worktree_row(s: &AppState, worktree: &WorktreeInfo, theme: &GuiTheme, kit: &Kit) -> El {
+    let mut detail = vec![worktree.head_label()];
+    let (marks, _) = crate::worktree_ui::worktree_details(worktree);
+    detail.extend(marks);
+    two_lines(
+        crate::links_ui::linked_text(s, &worktree.name, theme)
+            .font(theme.small(kit))
+            .color(if worktree.is_prunable {
+                theme.muted
+            } else {
+                theme.ink
+            }),
+        None,
+        crate::links_ui::linked_text(s, &detail.join(" · "), theme),
+        theme,
+        kit,
+    )
+}
+
+fn ref_row(s: &AppState, entry: &RefEntry, theme: &GuiTheme, kit: &Kit) -> El {
     let mut meta = Vec::new();
+    if entry.is_head {
+        meta.push("checked out".to_string());
+    }
     if let Some(age) = entry.age_label(s.branches.now) {
         meta.push(age);
     }
     if entry.stale {
         meta.push("stale".to_string());
     }
-    match entry.ahead {
-        Some(count) => meta.push(count.label_compact()),
-        None if entry.counts_unavailable => meta.push("n/a".to_string()),
-        None if entry.is_branch() && entry.tip_oid.is_some() => meta.push("…".to_string()),
-        None => {}
-    }
+    let is_branch = entry.is_branch() && entry.tip_oid.is_some();
+    let count = count_words(entry.ahead.as_ref(), entry.counts_unavailable, is_branch);
+    let mut detail = Vec::new();
     if entry.is_tag()
         && let Some(target) = entry.target_label()
     {
-        meta.push(format!("→ {target}"));
+        detail.push(format!("→ {target}"));
     }
-    let title = row()
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .child(
-            text(marker.to_string())
-                .font(theme.small(kit))
-                .color(if entry.is_head {
-                    theme.accent
-                } else {
-                    theme.muted
-                }),
-        )
-        .child(
-            crate::links_ui::linked_text(s, &entry.short_name, theme)
-                .font(theme.mono_small(kit))
-                .color(theme.ink),
-        )
-        .child(el().grow(1.0))
-        .child(
-            text(meta.join(" · "))
-                .font(theme.mono_small(kit))
-                .color(theme.muted)
-                .min_w(0.0)
-                .truncate(),
-        );
     let subject = if entry.is_tag() {
         entry.annotation.as_deref().unwrap_or(&entry.tip_subject)
     } else {
         &entry.tip_subject
     };
-    let mut subject = cut(subject, 72);
-    if entry.is_tag()
-        && let Some(tagger) = &entry.tagger
-    {
-        subject.push_str(" · ");
-        subject.push_str(&cut(tagger, 24));
-    }
-    let mut body = col().w_full().min_w(0.0).gap(1.0).child(title);
     if !subject.is_empty() {
-        body = body.child(
-            crate::links_ui::linked_text(s, &subject, theme)
-                .pl(14.0)
-                .font(theme.small(kit))
-                .color(theme.muted)
-                .min_w(0.0)
-                .truncate(),
-        );
+        detail.push(cut(subject, 72));
     }
-    body
+    if let Some(tagger) = entry.tagger.as_ref().filter(|_| entry.is_tag()) {
+        detail.push(cut(tagger, 24));
+    }
+    meta.extend(detail);
+    // The heading says which remote it is on.
+    let name = match entry.kind {
+        glintdiff_core::refs::RefKind::RemoteBranch => entry
+            .short_name
+            .split_once('/')
+            .map_or(entry.short_name.as_str(), |(_, name)| name),
+        _ => &entry.short_name,
+    };
+    two_lines(
+        crate::links_ui::linked_text(s, name, theme)
+            .font(theme.small(kit))
+            .color(theme.ink),
+        count.map(|count| text(count).font(theme.mono_small(kit)).color(theme.muted)),
+        crate::links_ui::linked_text(s, &meta.join(" · "), theme),
+        theme,
+        kit,
+    )
 }
 
 /// Rows for the headless scenes: the sample refs of a repository, read at the sample clock.
