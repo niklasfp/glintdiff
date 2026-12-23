@@ -439,6 +439,17 @@ Up to 12 recently opened repositories are remembered: for the desktop app's Home
 
 `GLINTDIFF_CONFIG` does not move this file. It stores only absolute working-tree paths and last-opened timestamps (no review content, tokens, or branch names), is written atomically with owner-only permissions on Unix, and is deleted when `[ui] remember_recent_repositories` is turned off under **Settings → General → Workspace** (the TUI also shows and saves the setting, as both apps share `config.toml`).
 
+## The layout of the desktop window
+
+Whether the [Outline](features.md#the-outline-of-the-desktop-app) shows and how high you made it is kept in a state file of its own, next to the recent repositories, and is no setting in `config.toml`:
+
+| Platform | State file |
+| --- | --- |
+| macOS, Linux | `$XDG_STATE_HOME/glintdiff/window.json` when `XDG_STATE_HOME` is an absolute path, otherwise `~/.local/state/glintdiff/window.json` |
+| Windows | `%LOCALAPPDATA%\glintdiff\window.json` |
+
+`GLINTDIFF_CONFIG` does not move this file. With two windows open, the one that changed last is kept. A missing or damaged file shows the Outline at its usual height.
+
 ## Worktrees trusted for Code Mode
 
 [Code Mode](assistant.md#code-mode) starts in a worktree only after you trusted it, once per worktree. The trust is kept by the worktree's canonical path in a state file of its own, next to the recent repositories, never in `config.toml` or a repository's `.git/glintdiff.db`:
@@ -558,7 +569,7 @@ settings name the environment variable or Keychain entry that holds each one.
 | --- | --- |
 | `GLINTDIFF_CONFIG` | Use a settings file at another path, on every platform. The themes folder does not move with it |
 | `XDG_CONFIG_HOME` | macOS and Linux: the folder `glintdiff/` is kept in for configuration, when it is an absolute path (default `~/.config`) |
-| `XDG_STATE_HOME` | macOS and Linux: the folder `glintdiff/` is kept in for state (`recent.json`, `review_queue.json`, `review_queue_snoozed.json`, `crashes/`), when it is an absolute path (default `~/.local/state`) |
+| `XDG_STATE_HOME` | macOS and Linux: the folder `glintdiff/` is kept in for state (`recent.json`, `review_queue.json`, `review_queue_snoozed.json`, `window.json`, `crashes/`), when it is an absolute path (default `~/.local/state`) |
 | `GLINTDIFF_IMAGE_PROTOCOL` | Choose the terminal graphics protocol for image previews, or `none`: see [Images in the terminal](features.md#images-in-the-terminal) |
 | `RUNE_CPU_FIRST` | Desktop app: how the window draws, before `--renderer` and `[ui] renderer`: see [How the desktop app draws](#how-the-desktop-app-draws) |
 | `GLINTDIFF_LOGIN_ENV` | `0` stops the desktop app from asking the login shell for its environment: see [Shell environment](install.md#shell-environment) |

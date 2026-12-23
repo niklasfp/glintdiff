@@ -60,6 +60,8 @@ pub enum PaneLine {
 pub struct PaneLines {
     /// The one under the pointer, or being dragged.
     pub(crate) lit: Option<PaneLine>,
+    /// One is being dragged: its pane has no size to keep yet.
+    pub(crate) held: bool,
     /// How wide the details on Home are, once the reader has said so.
     home_details: Option<f32>,
 }
@@ -303,6 +305,7 @@ pub(crate) fn render(s: &AppState, line: PaneLine, theme: &GuiTheme) -> El {
             // A pane is as wide as it was dragged at once: one that trails the pointer is not
             // where the line is.
             tx.instant();
+            st.pane_lines.held = !matches!(d.phase, Phase::Up) && !d.cancelled();
             match d.phase {
                 Phase::Down => d.data = st.pane_line_width(line),
                 Phase::Move | Phase::Up if d.cancelled() => st.set_pane_line(line, d.data),

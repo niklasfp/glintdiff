@@ -1603,9 +1603,9 @@ pub(crate) fn tab_words(sentence: &str) -> String {
 
 // ----- The bar of a page ------------------------------------------------------------------
 
-/// The bar at the top of the tab's page, with what belongs to the page: the list's and the side
-/// panel's toggles at its ends and the tab's own controls between them, which go onto further
-/// lines in a narrow window.
+/// The bar at the top of the tab's page, with what belongs to the page: the toggles of the list,
+/// of the Outline in it and of the side panel at its ends and the tab's own controls between
+/// them, which go onto further lines in a narrow window.
 pub(crate) fn page_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let controls = row()
         .key("page-controls")
@@ -1632,6 +1632,10 @@ pub(crate) fn page_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle);
     bar = bar
         .child(toggle_button(SidePanel::Navigator, s, theme))
+        .children(
+            s.tab_shows_file()
+                .then(|| toggle_button(SidePanel::Outline, s, theme)),
+        )
         .child(controls);
     match s.tab() {
         WindowTab::Changes => bar.child(crate::changes_ui::panel_buttons(s, theme, kit)),

@@ -8,6 +8,7 @@ use super::*;
 use crate::focus_ui::{NAV_PANE_KEY, NAV_SCROLL_KEY};
 use crate::frame_ui::{SPLITTER_WIDTH, WindowTab};
 use crate::pane_line::PaneLine;
+use crate::panel_toggle::SidePanel;
 use crate::preview::{DIFF_SCROLL_KEY, SOURCE_SCROLL_KEY};
 use crate::symbols_ui::*;
 
@@ -388,7 +389,7 @@ fn the_outline_has_keys_of_its_own_and_a_ring() {
     let entries = rt.state.filtered_palette_entries();
     let commands = [
         "Go to Outline",
-        "Fold or Open Outline",
+        "Show or Hide Outline",
         "Outline: Changed or All Symbols",
     ];
     for command in commands {
@@ -398,7 +399,7 @@ fn the_outline_has_keys_of_its_own_and_a_ring() {
 }
 
 #[test]
-fn the_line_above_the_outline_and_its_heading_size_it_for_as_long_as_the_window_is_open() {
+fn the_line_above_the_outline_sizes_it_for_every_review_of_the_window() {
     let (fx, linked) = open_work_fixture();
     let mut rt = window_of(&fx);
     let line = PaneLine::Outline;
@@ -452,33 +453,185 @@ fn the_line_above_the_outline_and_its_heading_size_it_for_as_long_as_the_window_
     drag(&mut rt, -40.0);
     let chosen = height(&rt);
 
-    // Another repository in the window has the same height, and the fold goes along too.
+    // Another repository in the window has the same height, and so has the Outline when it
+    // comes back.
     rt.update(|s, _| s.open_worktree_repository(linked.clone()));
     settle(&mut rt);
     assert_eq!(active(&rt.state).title.name, "feat/linked");
     assert!((height(&rt) - chosen).abs() < 1.0);
-    go_to(&mut rt);
-    click(&mut rt, OUTLINE_HEADING_KEY);
-    settle(&mut rt);
-    assert!(!is_drawn(&rt, line.key()) && !is_drawn(&rt, SYMBOL_LIST_KEY));
-    assert!(height(&rt) < 40.0);
-    assert!(!rt.state.outline_has_keyboard(), "the files have the keys");
-    assert_eq!(ringed_panes(&rt), [NAV_PANE_KEY]);
-    assert!(
-        accessible(&rt, OUTLINE_HEADING_KEY)
-            .2
-            .contains(&"collapsed".into())
-    );
-    press(&mut rt, Key::Text("1".into()), command());
-    settle(&mut rt);
-    assert!(height(&rt) < 40.0);
-    // The key opens it again, as high as it was.
-    go_to(&mut rt);
+    for _ in 0..2 {
+        rt.update(|s, _| s.toggle_outline());
+        settle(&mut rt);
+    }
     assert!((height(&rt) - chosen).abs() < 1.0);
 
     rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::ResetPaneSizes));
     settle(&mut rt);
     assert!((height(&rt) - before).abs() < 1.0);
+}
+
+#[test]
+fn the_outline_can_be_put_away_and_nothing_of_it_is_left() {
+    let fx = cart_fixture();
+    let mut rt = cart_window(&fx);
+    let toggle = SidePanel::Outline.toggle_key();
+    let list = SidePanel::Navigator.toggle_key();
+    let pane = element_rect(&rt, NAV_PANE_KEY);
+
+    // Its icon is right beside the one of the list, and as large.
+    let [x, y, w, h] = element_rect(&rt, list);
+    let beside = element_rect(&rt, toggle);
+    assert!(beside[0] > x + w && beside[0] - (x + w) < 12.0);
+    assert_eq!([beside[1], beside[2], beside[3]], [y, w, h]);
+    assert_eq!(
+        accessible(&rt, toggle),
+        ("button".into(), "Outline".into(), vec!["checked".into()])
+    );
+    assert_eq!(help_of_key(&rt, toggle).as_deref(), Some("Hide outline"));
+
+    // By the icon: the files have the whole pane, and there is nothing to work out.
+    click(&mut rt, toggle);
+    settle(&mut rt);
+    let gone = |rt: &Runtime<AppState>| {
+        assert!(!is_drawn(rt, OUTLINE_KEY) && !is_drawn(rt, PaneLine::Outline.key()));
+        assert!((element_rect(rt, FILES_PART_KEY)[3] - pane[3]).abs() < 1.0);
+        assert!(rt.state.symbols.items().is_empty());
+        assert_eq!(accessible(rt, toggle).2, ["unchecked"]);
+    };
+    gone(&rt);
+    assert_eq!(
+        help_of_key(&rt, toggle).as_deref(),
+        Some("Show outline (gs)")
+    );
+
+    // It is one choice for Changes and Code and for every file, and stays with a reload.
+    text_key(&mut rt, "3");
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::Code);
+    gone(&rt);
+    text_key(&mut rt, "r");
+    settle(&mut rt);
+    gone(&rt);
+    text_key(&mut rt, "2");
+    settle(&mut rt);
+    gone(&rt);
+
+    // The key brings it and has the keyboard there, with the symbols of the file.
+    go_to(&mut rt);
+    assert!(rt.state.outline_has_keyboard());
+    assert_eq!(outline(&rt), ["Cart", "  add", "  legacy"]);
+
+    // By its own button: the files have the keyboard it had.
+    let (role, name, _) = accessible(&rt, OUTLINE_CLOSE_KEY);
+    assert_eq!(
+        (role.as_str(), name.as_str()),
+        ("button", "Close the outline")
+    );
+    click(&mut rt, OUTLINE_CLOSE_KEY);
+    settle(&mut rt);
+    gone(&rt);
+    assert_eq!(rt.state.focused_pane(), FocusPane::Files);
+    assert_eq!(ringed_panes(&rt), [NAV_PANE_KEY]);
+    assert!(!rt.state.outline_has_keyboard());
+    // So they have it when the caret was in its search.
+    go_to(&mut rt);
+    text_key(&mut rt, "/");
+    settle(&mut rt);
+    rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::ToggleOutline));
+    settle(&mut rt);
+    gone(&rt);
+    assert_eq!(rt.state.focused_pane(), FocusPane::Files);
+    text_key(&mut rt, "b");
+    settle(&mut rt);
+    assert!(!rt.state.list_shown(), "the keys go to the window");
+
+    // With the list hidden the icon shows the list with it.
+    assert_eq!(accessible(&rt, toggle).2, ["unchecked"]);
+    click(&mut rt, toggle);
+    settle(&mut rt);
+    assert!(rt.state.list_shown() && is_drawn(&rt, SYMBOL_LIST_KEY));
+    // Hiding the list does not put it away.
+    text_key(&mut rt, "b");
+    settle(&mut rt);
+    assert_eq!(accessible(&rt, toggle).2, ["unchecked"]);
+    text_key(&mut rt, "b");
+    settle(&mut rt);
+    assert!(is_drawn(&rt, SYMBOL_LIST_KEY));
+
+    // A tab without a file has no icon for it.
+    for tab in ["1", "4"] {
+        text_key(&mut rt, tab);
+        settle(&mut rt);
+        assert!(rt.find(toggle).is_none(), "tab {tab}");
+    }
+}
+
+#[test]
+fn the_outline_is_as_it_was_left_in_the_next_review_and_at_the_next_start() {
+    use glintdiff_core::config_paths::{ConfigPaths, PathEnv};
+    use glintdiff_core::window_layout::WindowLayout;
+
+    let (fx, linked) = open_work_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let paths = ConfigPaths::from_env(&PathEnv {
+        home: Some(home.path().to_path_buf()),
+        system_state_dir: Some(home.path().to_path_buf()),
+        ..PathEnv::default()
+    });
+    let file = paths.window_layout_file().unwrap().to_path_buf();
+    let start = || {
+        let mut state = AppState::from_config(fx.config.clone(), false);
+        state.config_paths = paths.clone();
+        let mut state = state.with_window_layout();
+        state.show_tab(WindowTab::Changes, None);
+        let mut rt = polled_window(state);
+        settle(&mut rt);
+        rt
+    };
+
+    // On by default, and nothing is written before something is chosen.
+    let mut rt = start();
+    assert!(rt.state.outline_shown());
+    rt.state.finish_window_layout();
+    assert!(!file.exists());
+
+    let mut rt = start();
+    rt.update(|s, _| s.set_pane_line(PaneLine::Outline, 200.0));
+    click(&mut rt, SidePanel::Outline.toggle_key());
+    settle(&mut rt);
+    rt.update(|s, _| s.open_worktree_repository(linked.clone()));
+    settle(&mut rt);
+    assert_eq!(active(&rt.state).title.name, "feat/linked");
+    assert!(!rt.state.outline_shown());
+    rt.state.finish_window_layout();
+    let left = WindowLayout::load(&file);
+    assert_eq!(
+        (left.outline_shown, left.outline_height),
+        (false, Some(200.0))
+    );
+
+    let mut rt = start();
+    assert!(!rt.state.outline_shown() && !is_drawn(&rt, OUTLINE_KEY));
+    assert!(rt.state.symbols.items().is_empty());
+    click(&mut rt, SidePanel::Outline.toggle_key());
+    settle(&mut rt);
+    assert!((height(&rt) - 200.0).abs() < 1.0);
+
+    // A height is kept once the line is let go of, not on its way.
+    let (x, y) = rt.find(PaneLine::Outline.key()).unwrap();
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x, y - 40.0);
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    let dragged = height(&rt);
+    assert!(dragged > 220.0);
+    assert!(rt.state.pane_lines.held);
+    rt.pointer_up(x, y - 40.0);
+    settle(&mut rt);
+    assert!(!rt.state.pane_lines.held);
+    rt.state.finish_window_layout();
+    assert_eq!(WindowLayout::load(&file).outline_height, Some(dragged));
 }
 
 #[test]
@@ -490,12 +643,12 @@ fn in_a_low_window_the_files_keep_their_room() {
     rt.update(|_, _| {});
     settle(&mut rt);
     rest(&mut rt);
-    // Its heading alone, and what it cannot do is said.
-    assert_eq!(rt.state.outline_height(), None);
-    assert!(height(&rt) < 40.0);
+    // It is not there, and why is said.
+    assert!(!is_drawn(&rt, OUTLINE_KEY) && !is_drawn(&rt, PaneLine::Outline.key()));
     assert!(element_rect(&rt, FILES_PART_KEY)[3] > 200.0);
     assert!(!rt.state.outline_has_keyboard());
-    click(&mut rt, OUTLINE_HEADING_KEY);
+    assert_eq!(ringed_panes(&rt), [NAV_PANE_KEY]);
+    click(&mut rt, SidePanel::Outline.toggle_key());
     settle(&mut rt);
     let said = rt.state.status_message.clone().unwrap_or_default();
     assert!(said.contains("too low"), "{said}");
@@ -534,7 +687,7 @@ fn the_outline_scenes_show_what_they_are_named_for() {
         ("outline", OUTLINE_CHANGED_KEY),
         ("outline-all", OUTLINE_ALL_KEY),
         ("outline-elsewhere", OUTLINE_SHOW_ALL_KEY),
-        ("outline-folded", OUTLINE_HEADING_KEY),
+        ("outline-off", FILES_PART_KEY),
     ] {
         let mut state = AppState::from_config(fx.config.clone(), false);
         scene_named(name)(&mut state);
@@ -543,7 +696,7 @@ fn the_outline_scenes_show_what_they_are_named_for() {
         assert!(is_drawn(&rt, tab_shows), "{name}");
         assert_eq!(
             is_drawn(&rt, SYMBOL_LIST_KEY),
-            name != "outline-folded",
+            name != "outline-off",
             "{name}"
         );
     }

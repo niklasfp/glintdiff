@@ -75,6 +75,7 @@ pub mod trusted_worktrees;
 pub mod updates;
 pub mod watch;
 pub mod whole_files;
+pub mod window_layout;
 pub mod worker;
 pub mod workspace_view;
 

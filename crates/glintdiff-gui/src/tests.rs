@@ -1998,7 +1998,8 @@ fn views_that_scroll_have_a_scroll_bar() {
         (
             crate::code_ui::FILE_FACTS_SCROLL_KEY,
             scene("repo-view"),
-            (1320.0, 420.0),
+            // The facts have the panel to themselves, and there are few of them here.
+            (1320.0, 240.0),
         ),
         (
             crate::history_ui::COMMITS_SCROLL_KEY,
@@ -6642,7 +6643,11 @@ fn the_strip_toggles_home_over_the_review() {
         help_of_key(&rt, "btn-home").as_deref(),
         Some("Back to the review (Q)")
     );
-    for panel in [SidePanel::Navigator, SidePanel::Inspector] {
+    for panel in [
+        SidePanel::Navigator,
+        SidePanel::Outline,
+        SidePanel::Inspector,
+    ] {
         let tree = accessibility_tree(&rt).to_string();
         assert!(!tree.contains(panel.toggle_key()), "{panel:?} is reachable");
     }
@@ -10002,6 +10007,8 @@ fn gg_goes_to_the_top_and_another_file_starts_at_its_top() {
     // of the pane that has it.
     scroll_main_to(&mut rt, 900.0);
     assert_eq!(offset(&rt), 900.0);
+    window_key(&mut rt, Key::Tab, plain());
+    assert!(rt.state.outline_has_keyboard());
     window_key(&mut rt, Key::Tab, plain());
     assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
     assert_eq!(offset(&rt), 900.0, "moving the focus scrolls nothing");
@@ -14576,7 +14583,7 @@ fn tab_cycles_the_keyboard_through_the_panes_that_show() {
     assert!(rt.state.inspector_open);
     assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
 
-    // A hidden pane is skipped, both ways, and so is a folded Outline.
+    // A hidden pane is skipped, both ways, and so is an Outline that was put away.
     text_key(&mut rt, "i");
     rt.update(|s, _| s.toggle_outline());
     press(&mut rt, Key::Tab, plain());
@@ -14684,6 +14691,16 @@ fn the_keys_that_move_go_to_the_pane_that_has_the_keyboard() {
     assert_eq!(focused_path(&rt.state), Some(LONG));
     let cursor = cursor_line(&rt);
     assert_eq!(cursor, Some((DiffSide::New, 100)));
+
+    // In the Outline below the files they go over its symbols: neither the selection nor the
+    // cursor line moves.
+    press(&mut rt, Key::Tab, plain());
+    assert!(rt.state.outline_has_keyboard());
+    for text in ["j", "k", "G"] {
+        text_key(&mut rt, text);
+        assert_eq!(selected(&rt), LONG);
+        assert_eq!(cursor_line(&rt), cursor);
+    }
 
     // In the main pane the same keys move the cursor line, and the selection stays.
     press(&mut rt, Key::Tab, plain());
@@ -15624,18 +15641,37 @@ fn focus_and_keys_on_a_review_without_changes() {
 
 #[test]
 fn the_focus_ring_is_drawn_over_the_whole_pane_above_what_it_holds() {
+    use crate::symbols_ui::{FILES_PART_KEY, OUTLINE_KEY};
+
     let fx = create_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
     state.inspector_open = true;
     let mut rt = runtime(state, true);
-    for (pane, key) in [
-        (FocusPane::Files, NAV_PANE_KEY),
-        (FocusPane::Diff, MAIN_PANE_KEY),
-        (FocusPane::Inspector, SIDE_PANEL_KEY),
+    // The files and the Outline each have a part of the left pane, and the files all of it
+    // once the Outline was put away.
+    for (pane, key, outline) in [
+        (FocusPane::Files, FILES_PART_KEY, true),
+        (FocusPane::Files, OUTLINE_KEY, true),
+        (FocusPane::Diff, MAIN_PANE_KEY, true),
+        (FocusPane::Inspector, SIDE_PANEL_KEY, true),
+        (FocusPane::Files, NAV_PANE_KEY, false),
     ] {
-        rt.update(|s, _| s.focus = pane);
+        rt.update(|s, _| {
+            if !outline {
+                s.hide_outline();
+            } else if key == OUTLINE_KEY {
+                s.go_to_outline();
+            } else {
+                s.leave_outline();
+            }
+            s.focus = pane;
+        });
         rest(&mut rt);
-        assert_eq!(ringed_panes(&rt), [key]);
+        let ringed = match key {
+            FILES_PART_KEY => NAV_PANE_KEY,
+            key => key,
+        };
+        assert_eq!(ringed_panes(&rt), [ringed]);
         let elements = rt.elements();
         let pane_at = elements
             .iter()
@@ -16247,7 +16283,7 @@ fn a_change_of_focus_and_a_cursor_move_leave_the_startup_notice_in_the_status_ba
     rest(&mut rt);
     assert!(rt.state.is_listing_changes());
     assert!(shows_notice(&rt));
-    for _ in 0..2 {
+    for _ in 0..3 {
         press(&mut rt, Key::Tab, plain());
         for text in ["j", "k", "G", "n", "p"] {
             text_key(&mut rt, text);
@@ -16273,6 +16309,9 @@ fn a_change_of_focus_and_a_cursor_move_leave_the_startup_notice_in_the_status_ba
     // line moved by keys and by a click.
     text_key(&mut rt, "k");
     assert!(rt.state.nav_cursor.is_some());
+    assert!(shows_notice(&rt), "{:?}", rt.state.status_message);
+    press(&mut rt, Key::Tab, plain());
+    assert!(rt.state.outline_has_keyboard());
     assert!(shows_notice(&rt), "{:?}", rt.state.status_message);
     press(&mut rt, Key::Tab, plain());
     assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
@@ -25814,8 +25853,9 @@ fn a_long_change_scrolls_on_its_card_and_leaves_the_buttons_in_place() {
     );
     window_key(&mut rt, Key::PageUp, plain());
     assert!(rt.state.code_assistant.waiting_permission().is_some());
+    // Rejecting waits for as long as the card is on screen, however fast this runs.
     rt.update(|s, _| {
-        s.permission_arming.set(PermissionArming::shown_since(
+        s.permission_on_screen.set(PermissionArming::shown_since(
             1,
             std::time::Instant::now() - PERMISSION_ARMING,
         ));

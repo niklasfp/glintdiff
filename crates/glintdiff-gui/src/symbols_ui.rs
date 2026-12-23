@@ -3,6 +3,10 @@
 //! `glintdiff_core::symbol_list::SymbolList`; this module feeds it, sizes the section and draws
 //! it.
 //!
+//! It can be put away, and then it is gone: no line of it is left and nothing is worked out for
+//! it. Whether it is shown and how high it is belongs to the window and is kept for the next
+//! start (`glintdiff_core::window_layout`).
+//!
 //! The section is one half of the left pane and has a keyboard of its own there:
 //! [`AppState::outline_has_keyboard`] says which half the keys of that pane go to. What chose
 //! the list above makes no difference to it ([`pane_with_outline`]).
@@ -13,11 +17,14 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use glintdiff_core::ast::SymbolChangeKind;
 use glintdiff_core::focus::FocusPane;
 use glintdiff_core::store::DiffSide;
 use glintdiff_core::symbol_list::SymbolItem;
+use glintdiff_core::window_layout::WindowLayout;
 use glintdiff_core::workspace_view::WorkspaceView;
 use rune::{
     Cursor, El, Key, KeyEvent, LiveRegion, ScrollSpec, Span, TextEdit, TextStyle, Tx, col, el, row,
@@ -38,9 +45,9 @@ pub const SYMBOL_FILTER_INPUT_KEY: &str = "outline-search";
 pub const SYMBOL_LIST_KEY: &str = "outline-list";
 /// The scroll viewport of the list.
 pub const SYMBOL_SCROLL_KEY: &str = "outline-scroll";
-/// The section, its heading, and the switch between what changed and the whole file.
+/// The section, the button that puts it away, and the switch between what changed and the whole file.
 pub const OUTLINE_KEY: &str = "outline";
-pub const OUTLINE_HEADING_KEY: &str = "outline-heading";
+pub const OUTLINE_CLOSE_KEY: &str = "outline-close";
 pub const OUTLINE_CHANGED_KEY: &str = "outline-changed";
 pub const OUTLINE_ALL_KEY: &str = "outline-all";
 /// The way to the whole file when nothing that changed is found.
@@ -65,10 +72,14 @@ const FIRST_WINDOW_HEIGHT: f32 = 820.0;
 
 const TOO_LOW: &str = "The window is too low to show the outline below the files.";
 
+/// How long a window that closes waits for its layout to be written.
+const LAST_WRITE: Duration = Duration::from_millis(500);
+
 /// How the section is, beyond its rows. It belongs to the window.
 #[derive(Debug, Default)]
 pub struct OutlineUi {
-    pub(crate) folded: bool,
+    /// Put away.
+    hidden: bool,
     /// How high the reader made it.
     height: Option<f32>,
     /// It has the keyboard of the left pane, by view: each tab keeps its own.
@@ -78,6 +89,40 @@ pub struct OutlineUi {
     pub(crate) window_height: Cell<f32>,
     /// Where the reader was when the list last followed.
     followed: Option<Followed>,
+    /// Keeps what is chosen here for the next start; only in a real window.
+    keeper: Option<LayoutKeeper>,
+}
+
+/// The thread that writes the layout, one after the other, so the last one is what is kept. A
+/// layout that cannot be written is not worth a word: the next start is as the last that could.
+#[derive(Debug)]
+struct LayoutKeeper {
+    layouts: mpsc::Sender<WindowLayout>,
+    /// Ends when everything is written, once `layouts` is dropped.
+    written: mpsc::Receiver<()>,
+    /// What the file says, or will.
+    kept: WindowLayout,
+}
+
+impl LayoutKeeper {
+    fn start(file: std::path::PathBuf, kept: WindowLayout) -> Option<Self> {
+        let (layouts, asked) = mpsc::channel::<WindowLayout>();
+        let (done, written) = mpsc::channel::<()>();
+        std::thread::Builder::new()
+            .name("glintdiff-window-layout".to_string())
+            .spawn(move || {
+                let _done = done;
+                for layout in asked {
+                    let _ = layout.save(&file);
+                }
+            })
+            .ok()?;
+        Some(Self {
+            layouts,
+            written,
+            kept,
+        })
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -110,9 +155,11 @@ fn view_index(view: WorkspaceView) -> usize {
 
 impl AppState {
     /// Hands the symbols of the file in the main pane to the list. Called whenever a file was
-    /// loaded or closed: another file clears the search, the same file keeps it.
+    /// loaded or closed: another file clears the search, the same file keeps it. The list is
+    /// empty while the Outline is put away.
     pub(crate) fn sync_symbol_list(&mut self) {
         match self.main_view_mode {
+            _ if self.outline.hidden => self.symbols.clear(),
             MainViewMode::Source => match &self.source_view {
                 Some(source) => {
                     let change = source.change.as_deref();
@@ -140,9 +187,9 @@ impl AppState {
 
     // ----- The section --------------------------------------------------------------------
 
-    /// Whether the section is on screen, open or folded.
+    /// Whether the section is on screen.
     pub(crate) fn outline_shown(&self) -> bool {
-        matches!(self.tab(), WindowTab::Changes | WindowTab::Code) && self.list_shown()
+        self.outline_height().is_some()
     }
 
     fn outline_room(&self) -> f32 {
@@ -161,9 +208,9 @@ impl AppState {
         (most >= MIN_OUTLINE_HEIGHT).then_some((MIN_OUTLINE_HEIGHT, most))
     }
 
-    /// How high the section is while it is open and on screen.
+    /// How high the section is while it is on screen.
     pub fn outline_height(&self) -> Option<f32> {
-        if self.outline.folded || !self.outline_shown() {
+        if self.outline.hidden || !self.tab_shows_file() || !self.list_shown() {
             return None;
         }
         let (least, most) = self.outline_range()?;
@@ -182,7 +229,7 @@ impl AppState {
     pub fn outline_has_keyboard(&self) -> bool {
         self.outline.keyboard[view_index(self.view())]
             && self.focused_pane() == FocusPane::Files
-            && self.outline_height().is_some()
+            && self.outline_shown()
     }
 
     fn set_outline_keyboard(&mut self, has: bool) {
@@ -194,31 +241,30 @@ impl AppState {
         self.set_outline_keyboard(false);
     }
 
-    /// Folds the section to its heading, or opens it.
+    /// Shows the Outline, with the list it is below, or puts it away.
     pub fn toggle_outline(&mut self) {
-        if self.outline.folded {
-            self.outline.folded = false;
-            // It was not followed while it was away.
-            self.outline.followed = None;
-            if self.outline_range().is_none() {
-                self.status_message = Some(TOO_LOW.to_string());
-            }
-            return;
+        if self.outline_shown() {
+            self.hide_outline();
+        } else {
+            self.show_outline();
         }
-        if self.outline_range().is_none() {
-            self.status_message = Some(TOO_LOW.to_string());
-            return;
-        }
+    }
+
+    /// Puts the Outline away. The files get its room, and the keyboard when it had it.
+    pub fn hide_outline(&mut self) {
         let had_keyboard = self.outline_has_keyboard();
-        self.outline.folded = true;
+        self.outline.hidden = true;
+        self.outline.keyboard = [false; 2];
+        self.outline.followed = None;
+        self.sync_symbol_list();
         if had_keyboard {
-            self.leave_outline();
             self.keyboard_to(FocusPane::Files);
         }
     }
 
-    /// `gs`: the keyboard goes to the Outline, which opens for it.
-    pub fn go_to_outline(&mut self) {
+    /// Brings the Outline on screen, on a tab that shows a file. Returns whether the window has
+    /// room for it, and says so when it has not.
+    fn show_outline(&mut self) -> bool {
         match self.tab() {
             WindowTab::Overview => self.show_tab(WindowTab::Changes, None),
             WindowTab::History => self.show_tab(WindowTab::Code, None),
@@ -227,15 +273,74 @@ impl AppState {
         if !self.list_shown() {
             self.toggle_file_list();
         }
-        if self.outline.folded {
-            self.toggle_outline();
+        if self.outline.hidden {
+            self.outline.hidden = false;
+            self.sync_symbol_list();
         }
-        if self.outline_range().is_none() {
+        let fits = self.outline_range().is_some();
+        if !fits {
             self.status_message = Some(TOO_LOW.to_string());
+        }
+        fits
+    }
+
+    /// `gs`: the keyboard goes to the Outline, which comes on screen for it.
+    pub fn go_to_outline(&mut self) {
+        if self.show_outline() {
+            self.enter_outline();
+            self.pending_focus = Some(SYMBOL_LIST_KEY);
+        }
+    }
+
+    // ----- What is kept of it -------------------------------------------------------------
+
+    fn window_layout(&self) -> WindowLayout {
+        WindowLayout {
+            outline_shown: !self.outline.hidden,
+            outline_height: self.outline.height,
+        }
+    }
+
+    /// For a start that opens a window: the Outline is as the last window left it, and what is
+    /// chosen from now on is kept for the next.
+    pub fn with_window_layout(mut self) -> Self {
+        // Read here, before the window opens, as the settings are.
+        if let Some(file) = self.config_paths.window_layout_file() {
+            let layout = WindowLayout::load(file);
+            self.outline.keeper = LayoutKeeper::start(file.to_path_buf(), layout);
+            self.outline.hidden = !layout.outline_shown;
+            self.outline.height = layout.outline_height;
+            self.sync_symbol_list();
+        }
+        self
+    }
+
+    /// Has the layout written when it is another one than the file says, and not while a line is
+    /// being dragged. Called by the poll of every frame.
+    pub(crate) fn keep_window_layout(&mut self) {
+        let layout = self.window_layout();
+        if self.pane_lines.held {
             return;
         }
-        self.enter_outline();
-        self.pending_focus = Some(SYMBOL_LIST_KEY);
+        if let Some(keeper) = &mut self.outline.keeper
+            && keeper.kept != layout
+        {
+            keeper.kept = layout;
+            let _ = keeper.layouts.send(layout);
+        }
+    }
+
+    /// The window closes: what is still to be written is, or is given up after a moment.
+    pub fn finish_window_layout(&mut self) {
+        self.pane_lines.held = false;
+        self.keep_window_layout();
+        if let Some(LayoutKeeper {
+            layouts, written, ..
+        }) = self.outline.keeper.take()
+        {
+            drop(layouts);
+            let _ = written.recv_timeout(LAST_WRITE);
+        }
     }
 
     /// The Outline gets the keys of the left pane, with its cursor on the symbol the reader is
@@ -311,6 +416,14 @@ impl AppState {
             return;
         }
         self.symbols.set_changed_only(changed_only);
+    }
+
+    /// The palette's switch between what changed and all symbols, which brings the Outline on
+    /// screen first.
+    pub(crate) fn switch_changed_symbols(&mut self) {
+        if self.outline_shown() || self.show_outline() {
+            self.show_changed_symbols(!self.symbols.changed_only());
+        }
     }
 
     // ----- Going to a symbol --------------------------------------------------------------
@@ -475,7 +588,9 @@ pub(crate) fn pane_with_outline(
         .min_h(0.0)
         .child(header)
         .child(kit.scroll_bar(list));
-    if s.focused_pane() == FocusPane::Files && !s.outline_has_keyboard() {
+    // Where there is no Outline, the pane as a whole has the ring.
+    let in_parts = s.outline_shown();
+    if in_parts && s.focused_pane() == FocusPane::Files && !s.outline_has_keyboard() {
         files = files.child(pane_ring(theme));
     }
     let height = s.outline_height();
@@ -494,12 +609,12 @@ pub(crate) fn pane_with_outline(
         })
         .child(files)
         .children(height.map(|_| crate::pane_line::render(s, PaneLine::Outline, theme)))
-        .child(render_outline(s, height, theme, kit));
+        .children(height.map(|height| render_outline(s, height, theme, kit)));
     pane_region(pane, FocusPane::Files, label, s, theme)
 }
 
-/// The section, `height` high, or its heading alone.
-fn render_outline(s: &AppState, height: Option<f32>, theme: &GuiTheme, kit: &Kit) -> El {
+/// The section, `height` high.
+fn render_outline(s: &AppState, height: f32, theme: &GuiTheme, kit: &Kit) -> El {
     let section = col()
         .key(OUTLINE_KEY)
         .role("group")
@@ -514,12 +629,8 @@ fn render_outline(s: &AppState, height: Option<f32>, theme: &GuiTheme, kit: &Kit
                 st.leave_outline();
             }
         })
-        .child(heading(s, height.is_some(), theme, kit));
-    let Some(height) = height else {
-        return section.border_sides([1.0, 0.0, 0.0, 0.0], theme.border);
-    };
-    let section = section
         .h(height)
+        .child(heading(s, theme, kit))
         .child(search_field(s, theme, kit))
         .child(symbol_list(s, theme, kit));
     if s.outline_has_keyboard() {
@@ -529,31 +640,38 @@ fn render_outline(s: &AppState, height: Option<f32>, theme: &GuiTheme, kit: &Kit
     }
 }
 
-fn heading(s: &AppState, open: bool, theme: &GuiTheme, kit: &Kit) -> El {
-    let fold = row()
-        .key(OUTLINE_HEADING_KEY)
+fn heading(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    let title = text("OUTLINE")
+        .grow(1.0)
+        .min_w(0.0)
+        .truncate()
+        .font(theme.section_heading(kit))
+        .color(theme.muted)
+        .a11y_hidden();
+    let line = row()
+        .w_full()
+        .px(8.0)
+        .py(5.0)
+        .gap(4.0)
+        .center_y()
+        .child(title);
+    let close = row()
+        .key(OUTLINE_CLOSE_KEY)
         .role("button")
-        .label("Outline")
-        .help("Fold or open the outline")
-        .expanded(open)
+        .label("Close the outline")
+        .help("Close the outline")
         .focusable(true)
         .keyboard_focus_only()
         .press_on_return()
-        .grow(1.0)
-        .min_w(0.0)
-        .py(5.0)
+        .px(6.0)
+        .py(2.0)
         .radius(4.0)
         .cursor(Cursor::Pointer)
-        .on_press(|st: &mut AppState| st.toggle_outline())
-        .child(
-            text(if open { "▾ OUTLINE" } else { "▸ OUTLINE" })
-                .font(theme.section_heading(kit))
-                .color(theme.muted)
-                .a11y_hidden(),
-        );
-    let line = row().w_full().px(8.0).gap(4.0).center_y().child(fold);
-    if !open || !s.symbols.is_changed_file() {
-        return line;
+        .hover(theme.hover)
+        .on_press(|st: &mut AppState| st.hide_outline())
+        .child(text("×").font(theme.ui(kit)).color(theme.muted));
+    if !s.symbols.is_changed_file() {
+        return line.child(close);
     }
     let choice = |key: &'static str, label: &'static str, spoken: &'static str, changed: bool| {
         let on = s.symbols.changed_only() == changed;
@@ -590,6 +708,7 @@ fn heading(s: &AppState, open: bool, theme: &GuiTheme, kit: &Kit) -> El {
         "All symbols of the file",
         false,
     ))
+    .child(close)
 }
 
 fn search_field(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {

@@ -469,7 +469,7 @@ pub enum PaletteAction {
     ToggleFileList,
     ResetPaneSizes,
     GoToOutline,
-    FoldOutline,
+    ToggleOutline,
     ChangedOrAllSymbols,
     /// Show the comments beside the changes, or hide them.
     ToggleComments,
@@ -3624,7 +3624,7 @@ impl AppState {
                 ("Toggle File List", Some("b"), PaletteAction::ToggleFileList),
                 ("Reset Pane Sizes", None, PaletteAction::ResetPaneSizes),
                 ("Go to Outline", Some("gs"), PaletteAction::GoToOutline),
-                ("Fold or Open Outline", None, PaletteAction::FoldOutline),
+                ("Show or Hide Outline", None, PaletteAction::ToggleOutline),
                 (
                     "Outline: Changed or All Symbols",
                     Some("a"),
@@ -4003,7 +4003,7 @@ impl AppState {
                 | PaletteAction::RefreshReviewQueue
                 | PaletteAction::ResetPaneSizes
                 | PaletteAction::GoToOutline
-                | PaletteAction::FoldOutline
+                | PaletteAction::ToggleOutline
                 | PaletteAction::ChangedOrAllSymbols
         );
         if !stays_on_page {
@@ -4052,9 +4052,9 @@ impl AppState {
             PaletteAction::ToggleFileList => self.toggle_file_list(),
             PaletteAction::ResetPaneSizes => self.reset_pane_lines(),
             PaletteAction::GoToOutline => self.go_to_outline(),
-            PaletteAction::FoldOutline => self.toggle_outline(),
+            PaletteAction::ToggleOutline => self.toggle_outline(),
             PaletteAction::ChangedOrAllSymbols => {
-                self.show_changed_symbols(!self.symbols.changed_only());
+                self.switch_changed_symbols();
             }
             PaletteAction::ShowTab(tab) => self.show_tab(tab, None),
             PaletteAction::CrossOver => self.cross_over(None),
@@ -5918,7 +5918,7 @@ pub const SCENES: &[SceneDef] = &[
     ("outline-elsewhere", |s| {
         outline_scene(s, OutlineScene::Elsewhere)
     }),
-    ("outline-folded", |s| outline_scene(s, OutlineScene::Folded)),
+    ("outline-off", |s| outline_scene(s, OutlineScene::Off)),
     ("comments", |s| {
         s.inspector_open = true;
         s.inspector_tab = InspectorTab::Comments;
@@ -7777,7 +7777,7 @@ enum OutlineScene {
     All,
     /// A search that finds nothing among what changed and something in the whole file.
     Elsewhere,
-    Folded,
+    Off,
 }
 
 /// The Outline below the changed files, with the keyboard in it.
@@ -7830,7 +7830,7 @@ fn outline_scene(s: &mut AppState, scene: OutlineScene) {
                 }
             }
         }
-        OutlineScene::Folded => s.toggle_outline(),
+        OutlineScene::Off => s.toggle_outline(),
     }
     s.status_message = None;
 }
@@ -8414,6 +8414,7 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.preview.apply_pending_scroll(tx);
     changed |= s.apply_pending_scroll(tx);
     changed |= s.follow_reader_in_outline(tx);
+    s.keep_window_layout();
     changed |= s.apply_home_scroll(tx);
     changed |= s.apply_settings_scroll(tx);
     changed |= s.keep_tab_scroll(tx);

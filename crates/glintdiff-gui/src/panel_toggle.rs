@@ -1,5 +1,5 @@
-//! The two toggles at the ends of a page's bar: the file list on the left (`b`) and the side
-//! panel with the comments, symbols, file info and assistant on the right (`i`).
+//! The toggles at the ends of a page's bar: the file list on the left (`b`), the Outline below
+//! it, and the side panel with the comments, file info and assistant on the right (`i`).
 //!
 //! Each is an icon of a window with the pane it controls marked: a line where the pane begins
 //! while the panel is hidden, the pane filled in while it is shown. The icons are vector
@@ -11,11 +11,13 @@ use rune::{El, Icon, icon, row};
 use crate::AppState;
 use crate::theme::GuiTheme;
 
-/// One of the two panels beside the diff.
+/// One of the panels beside the diff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidePanel {
     /// The file navigator, on the left.
     Navigator,
+    /// The symbols of the file, below the navigator.
+    Outline,
     /// The side panel, on the right.
     Inspector,
 }
@@ -45,6 +47,14 @@ static NAVIGATOR_SHOWN: Icon = window_icon!(
     "glintdiff-navigator-shown",
     r#"<path d="M4 2.5H5.5V12.5H4A2.5 2.5 0 0 1 1.5 10V5A2.5 2.5 0 0 1 4 2.5Z" fill="currentColor"/>"#
 );
+static OUTLINE_HIDDEN: Icon = window_icon!(
+    "glintdiff-outline-hidden",
+    r#"<path d="M5.5 2.5V12.5M1.5 7.5H5.5" stroke="currentColor" stroke-width="1" fill="none"/>"#
+);
+static OUTLINE_SHOWN: Icon = window_icon!(
+    "glintdiff-outline-shown",
+    r#"<path d="M5.5 2.5V12.5" stroke="currentColor" stroke-width="1"/><path d="M1.5 7H6V12.5H4A2.5 2.5 0 0 1 1.5 10Z" fill="currentColor"/>"#
+);
 static INSPECTOR_HIDDEN: Icon = window_icon!(
     "glintdiff-side-panel-hidden",
     r#"<path d="M9.5 2.5V12.5" stroke="currentColor" stroke-width="1"/>"#
@@ -59,6 +69,7 @@ impl SidePanel {
     pub const fn toggle_key(self) -> &'static str {
         match self {
             Self::Navigator => "btn-nav-panel",
+            Self::Outline => "btn-outline",
             Self::Inspector => "btn-side-panel",
         }
     }
@@ -67,14 +78,16 @@ impl SidePanel {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Navigator => "File navigator",
+            Self::Outline => "Outline",
             Self::Inspector => "Side panel",
         }
     }
 
-    /// The key that toggles the panel.
+    /// The key that toggles the panel, or goes to it.
     pub const fn shortcut(self) -> &'static str {
         match self {
             Self::Navigator => "b",
+            Self::Outline => "gs",
             Self::Inspector => "i",
         }
     }
@@ -82,16 +95,18 @@ impl SidePanel {
     /// The toggle's tooltip: what a press does to the panel, and the key that does the same.
     pub fn tooltip(self, open: bool) -> String {
         let verb = if open { "Hide" } else { "Show" };
-        format!(
-            "{verb} {} ({})",
-            self.name().to_lowercase(),
-            self.shortcut()
-        )
+        let name = self.name().to_lowercase();
+        if self == Self::Outline && open {
+            // Its key goes to it and does not put it away.
+            return format!("{verb} {name}");
+        }
+        format!("{verb} {name} ({})", self.shortcut())
     }
 
     pub fn is_open(self, s: &AppState) -> bool {
         match self {
             Self::Navigator => s.list_shown(),
+            Self::Outline => s.outline_shown(),
             Self::Inspector => s.panel_shown(),
         }
     }
@@ -99,6 +114,7 @@ impl SidePanel {
     pub fn toggle(self, s: &mut AppState) {
         match self {
             Self::Navigator => s.toggle_file_list(),
+            Self::Outline => s.toggle_outline(),
             Self::Inspector => s.toggle_side_panel(),
         }
     }
@@ -107,6 +123,8 @@ impl SidePanel {
         match (self, open) {
             (Self::Navigator, false) => &NAVIGATOR_HIDDEN,
             (Self::Navigator, true) => &NAVIGATOR_SHOWN,
+            (Self::Outline, false) => &OUTLINE_HIDDEN,
+            (Self::Outline, true) => &OUTLINE_SHOWN,
             (Self::Inspector, false) => &INSPECTOR_HIDDEN,
             (Self::Inspector, true) => &INSPECTOR_SHOWN,
         }
@@ -118,7 +136,7 @@ impl SidePanel {
 pub fn toggle_button(panel: SidePanel, s: &AppState, theme: &GuiTheme) -> El {
     let in_history =
         panel == SidePanel::Navigator && s.tab() == crate::frame_ui::WindowTab::History;
-    // On Home neither panel is shown and there is nothing to hide or show, so the
+    // On Home no panel is shown and there is nothing to hide or show, so the
     // toggle keeps its place but is drawn as the closed, unavailable control it is.
     let disabled = s.covers_review();
     let open = !disabled && panel.is_open(s);

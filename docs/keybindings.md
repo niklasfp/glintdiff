@@ -179,7 +179,7 @@ On Linux and Windows `Ctrl` takes the place of `⌘`.
 | `⌘B` / `b` | Show or hide the list on the left: the files, or the branches in History, where only `⌘B` does it. In a window too narrow for both the list and the panel on the right, the list folds away and `b` shows it in the panel's place |
 | `⌥←` / `⌥→` (`Alt`) | Move the line beside the pane that has the keyboard to the left / right: the one of the list, of the panel on the right, of a commit in History or of the details on Home. From the main pane it is the line of the list, or of the panel while the list is hidden. **Reset Pane Sizes** in the command palette puts them all back |
 | `⌥↑` / `⌥↓` (`Alt`) | Move the line between the files and the Outline up / down |
-| `gs` | Go to the Outline below the files. It comes out when it is folded or the list is hidden |
+| `gs` | Go to the Outline below the files. It comes on screen when it is put away or the list is hidden |
 | `a` in the Outline | Only the symbols that changed / all symbols of the file |
 | `/`, `Esc` in the Outline | Search it as you type: `↓` / `↑` move through the matches, `Enter` goes to the first / take the search away |
 | `gc` | From Code to the commits, then to the branches beside them, then back to the files |

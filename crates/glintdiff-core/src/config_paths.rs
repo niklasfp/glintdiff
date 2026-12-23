@@ -44,7 +44,9 @@
 //! the pull requests snoozed in it ([`ConfigPaths::review_queue_snooze_file`], read and
 //! written by [`crate::review_queue::Snoozes`]). And `code_mode_trust.json`, the worktrees trusted for the
 //! assistant's Code Mode ([`ConfigPaths::code_mode_trust_file`], read and written by
-//! [`crate::code_mode_trust`]). `GLINTDIFF_CONFIG` does not move it.
+//! [`crate::code_mode_trust`]). And `window.json`, how the desktop app's window was left
+//! ([`ConfigPaths::window_layout_file`], read and written by [`crate::window_layout`]).
+//! `GLINTDIFF_CONFIG` does not move it.
 //!
 //! [`ConfigPaths::resolve`] reads the process environment and does not touch the file system;
 //! what depends on which files exist is asked when it is needed, because a save, or another
@@ -80,6 +82,9 @@ const REVIEW_QUEUE_SNOOZE_FILE: &str = "review_queue_snoozed.json";
 
 /// The file the worktrees trusted for Code Mode are kept in, in the state directory.
 const CODE_MODE_TRUST_FILE: &str = "code_mode_trust.json";
+
+/// The file in the state directory that keeps how the desktop app's window was left.
+const WINDOW_LAYOUT_FILE: &str = "window.json";
 
 /// The file that persists update verification state (monotonic sequence high-water mark), in
 /// the state directory.
@@ -179,6 +184,7 @@ pub struct ConfigPaths {
     review_queue_file: Option<PathBuf>,
     review_queue_snooze_file: Option<PathBuf>,
     code_mode_trust_file: Option<PathBuf>,
+    window_layout_file: Option<PathBuf>,
     updates_state_file: Option<PathBuf>,
     updates_dir: Option<PathBuf>,
 }
@@ -235,6 +241,8 @@ impl ConfigPaths {
                 .map(|base| base.join(APP_DIR).join(REVIEW_QUEUE_SNOOZE_FILE)),
             code_mode_trust_file: state_base_dir(env)
                 .map(|base| base.join(APP_DIR).join(CODE_MODE_TRUST_FILE)),
+            window_layout_file: state_base_dir(env)
+                .map(|base| base.join(APP_DIR).join(WINDOW_LAYOUT_FILE)),
             updates_state_file: state_base_dir(env)
                 .map(|base| base.join(APP_DIR).join(UPDATES_STATE_FILE)),
             updates_dir: state_base_dir(env).map(|base| base.join(APP_DIR).join(UPDATES_DIR)),
@@ -298,6 +306,13 @@ impl ConfigPaths {
     /// [`Self::recent_file`] is: then no worktree is trusted and Code Mode is not offered.
     pub fn code_mode_trust_file(&self) -> Option<&Path> {
         self.code_mode_trust_file.as_deref()
+    }
+
+    /// The file that keeps how the desktop app's window was left, in the state directory next
+    /// to [`Self::recent_file`] ([`crate::window_layout::WindowLayout`]). `None` exactly when
+    /// [`Self::recent_file`] is: then every start is as the first.
+    pub fn window_layout_file(&self) -> Option<&Path> {
+        self.window_layout_file.as_deref()
     }
 
     /// The file that persists update verification state (monotonic release sequence high-water
@@ -1142,6 +1157,10 @@ mod tests {
                     "/home/ada/.local/state/glintdiff/code_mode_trust.json"
                 ))
             );
+            assert_eq!(
+                paths.window_layout_file(),
+                Some(Path::new("/home/ada/.local/state/glintdiff/window.json"))
+            );
             // `XDG_STATE_HOME` moves it when it is an absolute path, and only then.
             let paths = ConfigPaths::from_env(&PathEnv {
                 xdg_state_home: Some("/var/state/ada".into()),
@@ -1209,6 +1228,7 @@ mod tests {
         assert_eq!(homeless.review_queue_file(), None);
         assert_eq!(homeless.review_queue_snooze_file(), None);
         assert_eq!(homeless.code_mode_trust_file(), None);
+        assert_eq!(homeless.window_layout_file(), None);
         assert_eq!(ConfigPaths::default().code_mode_trust_file(), None);
         assert_eq!(
             ConfigPaths::for_file("custom.toml").code_mode_trust_file(),

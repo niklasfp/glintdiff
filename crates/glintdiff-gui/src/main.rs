@@ -269,6 +269,7 @@ fn main() {
         // native menu bar.
         if !headless {
             state = state
+                .with_window_layout()
                 .with_recent_repositories()
                 .with_review_queue()
                 .with_crash_check()
@@ -289,6 +290,7 @@ fn main() {
     .on_quit(|s: &mut AppState, _| {
         s.assistant_runners.cancel();
         s.finish_settings_writes();
+        s.finish_window_layout();
         s.quitting_updater();
         crash::discard_reports_of_this_run();
     })
