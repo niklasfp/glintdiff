@@ -293,10 +293,7 @@ impl AssistantChat {
                         prompt.kind,
                         PermissionKind::Edit | PermissionKind::Delete | PermissionKind::Move
                     )
-                    && prompt
-                        .targets
-                        .iter()
-                        .any(|target| Path::new(target) == Path::new(path))
+                    && prompt.files.iter().any(|file| file == Path::new(path))
                     && finished.contains(&prompt.tool_call_id)
             }
             _ => false,
@@ -804,7 +801,10 @@ mod tests {
                 kind,
                 title: "edit".into(),
                 targets: vec!["src/a.rs".into()],
+                files: vec!["src/a.rs".into()],
                 session_eligible: true,
+                more: Vec::new(),
+                change: None,
             }));
             assert!(!chat.wrote_file("src/a.rs", 0));
             chat.resolve_permission(1, decision);
@@ -859,7 +859,10 @@ mod tests {
             kind: PermissionKind::Edit,
             title: "edit".into(),
             targets: vec!["src/a.rs".into()],
+            files: vec!["src/a.rs".into()],
             session_eligible: true,
+            more: Vec::new(),
+            change: None,
         }));
         chat.resolve_permission(1, PermissionDecision::AllowOnce);
         let end = |chat: &mut AssistantChat, id: &str| {

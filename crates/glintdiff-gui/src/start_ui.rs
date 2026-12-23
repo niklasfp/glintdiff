@@ -438,8 +438,7 @@ impl AppState {
             self.stop_review_queue();
         }
         if self.workspace.is_some() && !self.queue.page.open {
-            let pane = self.focused_pane();
-            self.pending_focus = Some(self.pane_element_key(pane));
+            self.keyboard_to(self.focused_pane());
         }
     }
 

@@ -1299,7 +1299,9 @@ type BarOrderKey = (u64, WorkspaceView, NavScope, NavViewMode);
 /// What that bar shows: the values of its files, the version of the file in the pane, and what
 /// the next file depends on, which includes the list.
 type BarKey = (u64, u64, NextKey);
-type PaletteKey = (String, String, usize, u64, u64, u64);
+type PaletteKey = (String, String, usize, u64, u64, u64, OfferedItems);
+/// The open items and the one on screen, which the palette does not offer to switch to.
+type OfferedItems = (u64, Option<u64>);
 /// The run and the number of matches its list holds.
 type SearchKey = (u64, usize);
 
@@ -1752,6 +1754,7 @@ impl AppState {
             self.rows.main_rev,
             self.rows.nav_rev,
             self.rows.nav_values_rev,
+            (self.open_items.version(), self.item_on_screen()),
         );
         self.rows.palette.get(
             key,

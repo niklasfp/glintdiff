@@ -2,7 +2,8 @@
 //! goes on through, what stops it, the way to a request of its from a tab without a side
 //! panel, and the file on screen it changes.
 
-use glintdiff_core::assistant::code_mode::AssistantMode;
+use glintdiff_core::assistant::code_mode::{AssistantMode, PERMISSION_ARMING, PermissionArming};
+use glintdiff_core::assistant::permission_change::sample::Sample;
 use glintdiff_core::assistant::runner::HeldAssistantTurn;
 use glintdiff_core::assistant::{RunnerUpdate, TurnSummary};
 use glintdiff_core::refs::BrowseRef;
@@ -10,7 +11,7 @@ use glintdiff_core::refs::BrowseRef;
 use super::changes::choose_part;
 use super::open_items::{active, open_work_fixture};
 use super::*;
-use crate::code_mode_ui::{PERMISSION_CARD_KEY, REQUEST_LINE_KEY};
+use crate::code_mode_ui::{PERMISSION_CARD_KEY, REQUEST_LINE_KEY, SCROLL_THE_CHANGE};
 use crate::frame_ui::WindowTab;
 use crate::strip_ui::open_item_key;
 
@@ -371,6 +372,164 @@ fn a_request_is_named_while_hand_off_shows_and_leads_to_the_card() {
     assert!(rt.find(REQUEST_LINE_KEY).is_none());
     assert!(request_waits(&rt.state));
     goes_on(&rt, &turn, "Hand off");
+}
+
+/// Whether the card shows the long change of [`card_window`] from its top, and says what no
+/// scrolling shows of it.
+fn shows_long_change(rt: &Runtime<AppState>) -> bool {
+    let drawn = drawn_text(rt);
+    let more = format!("{SCROLL_THE_CHANGE} 60 more lines are left out (+60 −0).");
+    rt.find(PERMISSION_CARD_KEY).is_some()
+        && drawn.contains("pub const STEP_1: u32 = 1;")
+        && drawn.contains(&more)
+}
+
+fn shown_since(rt: &Runtime<AppState>, since: std::time::Instant) {
+    let arming = PermissionArming::shown_since(1, since);
+    rt.state.permission_arming.set(arming);
+}
+
+/// The agent goes on wherever its worktree shows, and so does what its card shows: from every
+/// tab, page and dialog the same card comes back with its change, and its keys count anew.
+#[test]
+fn a_card_left_for_another_tab_comes_back_with_its_change_and_counts_anew() {
+    type Step = fn(&mut Runtime<AppState>);
+    let key =
+        |rt: &mut Runtime<AppState>, key: &str| window_key(rt, Key::Text(key.into()), plain());
+    let ways: [(&str, Step, Step); 7] = [
+        ("Overview", |rt| text_key(rt, "1"), |rt| text_key(rt, "3")),
+        ("History", |rt| text_key(rt, "4"), |rt| text_key(rt, "3")),
+        (
+            "Overview and History",
+            |rt| {
+                text_key(rt, "1");
+                text_key(rt, "4");
+            },
+            |rt| text_key(rt, "3"),
+        ),
+        (
+            "Changes with its comments",
+            |rt| {
+                text_key(rt, "2");
+                rt.update(|s, _| s.show_inspector_tab(InspectorTab::Comments));
+            },
+            |rt| text_key(rt, "3"),
+        ),
+        (
+            "another tab of the side panel",
+            |rt| rt.update(|s, _| s.show_inspector_tab(InspectorTab::AstSymbols)),
+            |rt| rt.update(|s, _| s.show_inspector_tab(InspectorTab::Assistant)),
+        ),
+        (
+            "the Review Queue page, and back by its own item in the strip",
+            |rt| {
+                rt.update(|s, _| {
+                    s.app_config.review_queue.enabled = true;
+                    s.open_review_queue_page();
+                });
+            },
+            |rt| {
+                let tile = open_item_key(active(&rt.state).id);
+                click(rt, &tile);
+            },
+        ),
+        (
+            "the switcher",
+            |rt| press(rt, Key::Text("l".into()), command()),
+            |rt| press(rt, Key::Escape, plain()),
+        ),
+    ];
+    let fx = create_fixture();
+    for (what, away, back) in ways {
+        // Back the way the reader went, and by the line that names the request.
+        for by_line in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let mut rt = card_window(&fx, home.path(), Sample::Long);
+            let what = format!("{what}, by the line: {by_line}");
+            rt.state.code_agent = Some(glintdiff_core::assistant::code_mode::CodeAgent::Opencode);
+            assert!(shows_long_change(&rt), "{what}: {}", drawn_text(&rt));
+            shown_since(&rt, std::time::Instant::now() - PERMISSION_ARMING);
+
+            away(&mut rt);
+            frames(&mut rt);
+            settle(&mut rt);
+            let later = std::time::Instant::now() + PERMISSION_ARMING;
+            assert!(!rt.state.permission_arming.get().armed(1, later), "{what}");
+            assert!(rt.state.code_mode() && request_waits(&rt.state), "{what}");
+            let covered = rt.state.dialog_open();
+            if !covered {
+                // The page lies over the panel, which stays as it is under it.
+                let under = rt.state.covers_review();
+                assert_eq!(rt.find(PERMISSION_CARD_KEY).is_some(), under, "{what}");
+                let (_, name, _) = accessible(&rt, REQUEST_LINE_KEY);
+                assert!(
+                    name.starts_with("opencode asks to edit pricing.rs"),
+                    "{what}: {name}"
+                );
+            }
+
+            if by_line && !covered {
+                click(&mut rt, REQUEST_LINE_KEY);
+            } else {
+                back(&mut rt);
+                rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
+            }
+            frames(&mut rt);
+            settle(&mut rt);
+            assert!(shows_long_change(&rt), "{what}: {}", drawn_text(&rt));
+            assert_eq!(rt.state.focused_pane(), FocusPane::Inspector, "{what}");
+            // As if the card had come up this moment, however long the frames took.
+            shown_since(&rt, std::time::Instant::now() + PERMISSION_ARMING);
+            key(&mut rt, "y");
+            assert!(request_waits(&rt.state), "{what}");
+            shown_since(&rt, std::time::Instant::now() - PERMISSION_ARMING);
+            key(&mut rt, "y");
+            assert!(!request_waits(&rt.state), "{what}");
+        }
+    }
+}
+
+/// Home stops the agent, so the request it waited with is gone when the review is back.
+#[test]
+fn home_takes_the_waiting_card_with_its_change_away() {
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut rt = card_window(&fx, home.path(), Sample::Long);
+    rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+    text_key(&mut rt, "Q");
+    settle(&mut rt);
+    assert!(rt.state.start_page_open && !rt.state.code_mode());
+    let own = Key::Text("1".into());
+    press(&mut rt, own, command());
+    settle(&mut rt);
+    assert!(!rt.state.start_page_open);
+    assert!(rt.find(PERMISSION_CARD_KEY).is_none());
+    assert!(rt.find(REQUEST_LINE_KEY).is_none());
+    assert!(!rt.state.takes_permission_keys());
+}
+
+/// An answer given while the change on the card has the keyboard leaves it in the side panel,
+/// not in a field where the next key would be text.
+#[test]
+fn the_answer_from_inside_the_change_leaves_the_keyboard_in_the_side_panel() {
+    let fx = create_fixture();
+    for area in ["code-permission-change-1", PERMISSION_CARD_KEY] {
+        let home = tempfile::tempdir().unwrap();
+        let mut rt = card_window(&fx, home.path(), Sample::Long);
+        rt.update(move |_, tx| tx.focus_when_shown(area, false));
+        frames(&mut rt);
+        assert_eq!(focused_element(&rt).as_deref(), Some(area));
+        shown_since(&rt, std::time::Instant::now() - PERMISSION_ARMING);
+        window_key(&mut rt, Key::Text("n".into()), plain());
+        settle(&mut rt);
+        assert!(!request_waits(&rt.state), "{area}");
+        assert_eq!(rt.state.focused_pane(), FocusPane::Inspector, "{area}");
+        let drawer = rt.state.pane_element_key(FocusPane::Inspector);
+        assert_eq!(focused_element(&rt).as_deref(), Some(drawer), "{area}");
+        text_key(&mut rt, "1");
+        assert_eq!(rt.state.tab(), WindowTab::Overview, "{area}");
+        assert_eq!(rt.state.assistant_input.text, "", "{area}");
+    }
 }
 
 #[test]

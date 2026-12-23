@@ -62,6 +62,8 @@ pub enum Hit {
     QueueView(usize),
     /// The filter line of the Review Queue.
     QueueFilter,
+    /// What the card of a Code Mode request is about: the wheel scrolls it.
+    PermissionRequest,
     /// The details of the Review Queue's selected pull request: the wheel scrolls them.
     QueueDetail,
 }
@@ -428,6 +430,7 @@ pub(crate) fn click(model: &mut AppModel, column: u16, row: u16) -> Vec<Effect> 
         | Hit::Action(_)
         | Hit::QueueView(_)
         | Hit::QueueFilter
+        | Hit::PermissionRequest
         | Hit::QueueDetail => {}
     }
     effects
@@ -585,32 +588,29 @@ pub(crate) fn wheel(model: &mut AppModel, column: u16, row: u16, down: bool) -> 
             scroll_diff(model, down);
             Vec::new()
         }
+        // The assistant's transcript scrolls from the bottom, and what the card of a request
+        // that waits is about on its own, whichever of them the pointer is on.
+        FocusPane::Inspector if model.inspector_tab == InspectorTab::Assistant => {
+            if hits.contains(&Hit::PermissionRequest) {
+                crate::code_mode_view::scroll_request(model, WHEEL_ROWS, down);
+            } else if down {
+                model.assistant_scroll = model.assistant_scroll.saturating_sub(WHEEL_ROWS);
+            } else {
+                model.assistant_scroll = model.assistant_scroll.saturating_add(WHEEL_ROWS);
+            }
+            Vec::new()
+        }
         // The preview and the side panel's tabs scroll as their keys scroll them, with the
         // keyboard lent to them for the turn.
         FocusPane::Diff | FocusPane::Inspector => {
-            let step = match (pane, model.inspector_tab, down) {
-                // The assistant's transcript scrolls by its half-page keys, from the bottom.
-                (FocusPane::Inspector, InspectorTab::Assistant, true) => {
-                    Msg::HalfPageDown(WHEEL_ROWS)
-                }
-                (FocusPane::Inspector, InspectorTab::Assistant, false) => {
-                    Msg::HalfPageUp(WHEEL_ROWS)
-                }
-                (_, _, true) => Msg::MoveDown,
-                (_, _, false) => Msg::MoveUp,
-            };
-            let times = if matches!(step, Msg::HalfPageDown(_) | Msg::HalfPageUp(_)) {
-                1
-            } else {
-                WHEEL_ROWS
-            };
+            let step = if down { Msg::MoveDown } else { Msg::MoveUp };
             if pane == FocusPane::Inspector && model.symbol_filter_has_keyboard() {
                 return Vec::new();
             }
             let focus = model.focus;
             model.focus = pane;
             let mut effects = Vec::new();
-            for _ in 0..times {
+            for _ in 0..WHEEL_ROWS {
                 effects.extend(crate::state::update(model, step.clone()));
             }
             model.focus = focus;

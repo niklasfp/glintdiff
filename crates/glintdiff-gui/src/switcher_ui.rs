@@ -792,7 +792,8 @@ fn item_row(s: &AppState, item: &OpenItem, theme: &GuiTheme, kit: &Kit) -> El {
         .label(format!("Close {}", title.spoken()))
         .help("Takes it out of the strip. Nothing else happens to it.")
         .on_press(move |st: &mut AppState| {
-            if st.open_items.active() == Some(id) {
+            // Another item shows in place of the one on screen, and of the one on its way.
+            if st.open_items.active() == Some(id) || st.asked_for_item(id).is_some() {
                 st.close_open_pull_request();
             } else {
                 st.pending_focus = Some(OPEN_PR_INPUT_KEY);

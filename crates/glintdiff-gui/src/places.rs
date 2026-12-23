@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 
+use glintdiff_core::FocusedFileView;
 use glintdiff_core::store::DiffSide;
 use rune::{ScrollAnchor, Tx};
 
@@ -26,7 +27,8 @@ pub struct MainPlace {
     pub path: String,
     /// The diff of the file, or its source.
     pub view: MainViewMode,
-    /// The cursor's line: its side and number.
+    /// The cursor's line: its side and number. `0` in a file that has not been in the pane yet:
+    /// it starts wherever a file that is opened starts.
     pub side: DiffSide,
     pub line: u32,
     /// The row at the top of the pane by its key within the file, and how far the pane was
@@ -36,6 +38,9 @@ pub struct MainPlace {
     pub(crate) preview: Option<f32>,
     /// The commit whose version of the source was in the pane.
     pub(crate) rev: Option<String>,
+    /// The source of a file on Changes that shows because the review does not change the file,
+    /// and not because the reader asked for the source: once it is a change, its diff shows.
+    pub(crate) unchanged: bool,
     /// The context of the diff that was expanded.
     pub(crate) expanded_gaps: BTreeMap<usize, usize>,
     pub(crate) expand_all_context: bool,
@@ -116,19 +121,27 @@ impl AppState {
         let Some((key, into)) = &self.top_row.anchor else {
             return;
         };
-        let threads = self.threads_in_pane();
-        let old = DiffRows::build_with_threads(Some(focused), before, &threads, self.pr_threads());
-        let line = (0..old.len())
-            .find(|&row| old.key(row, focused) == *key)
-            .and_then(|row| old.line_at(row, focused));
         // A row that is no line, a hunk's header or a comment, has one key in both layouts.
-        let rows = self.diff_rows();
-        let key = line
-            .and_then(|(side, line)| rows.row_of_line(side, line))
-            .map_or_else(|| key.clone(), |row| rows.key(row, focused));
-        let top = (key, *into);
+        let now = self.row_from_layout(key, before, focused);
+        let top = (now.unwrap_or_else(|| key.clone()), *into);
         self.top_row.anchor = Some(top.clone());
         self.place_scroll = Some(top);
+    }
+
+    /// The row of the diff in the pane that shows the line the row `key` shows in the layout
+    /// `before`. `None` when that row is no line, or not of this diff.
+    fn row_from_layout(
+        &self,
+        key: &str,
+        before: DiffLayoutMode,
+        focused: &FocusedFileView,
+    ) -> Option<String> {
+        let threads = self.threads_in_pane();
+        let old = DiffRows::build_with_threads(Some(focused), before, &threads, self.pr_threads());
+        let row = (0..old.len()).find(|&row| old.key(row, focused) == key)?;
+        let (side, line) = old.line_at(row, focused)?;
+        let rows = self.diff_rows();
+        Some(rows.key(rows.row_of_line(side, line)?, focused))
     }
 
     /// The app moves the main pane: which row is at its top then is asked in any case.
@@ -136,11 +149,15 @@ impl AppState {
         self.top_row.ask_again = 2;
     }
 
-    /// What the main pane shows and where, or `None` while it shows no file.
+    /// What the main pane shows and where, or the file on its way into it. `None` while there is
+    /// neither.
     pub fn main_place(&self) -> Option<MainPlace> {
         // While a place is being returned to, it is still where the reader is.
         if let Some(place) = &self.returning_to {
             return Some(place.clone());
+        }
+        if let Some(place) = self.place_on_its_way() {
+            return Some(place);
         }
         let path = self.shown_path()?.to_string();
         let (side, line, _) = self.active_diff_cursor.unwrap_or((DiffSide::New, 1, None));
@@ -149,11 +166,21 @@ impl AppState {
             view: self.main_view_mode,
             side,
             line,
-            top: self.top_row.anchor.clone().filter(|_| {
-                self.top_row.asked_at.map(|(rev, _)| rev) == Some(self.main_rows_stamp())
+            // A row the pane is about to go to, else the one it was last seen at.
+            top: self.place_scroll.clone().or_else(|| {
+                let seen = self.top_row.asked_at.map(|(rows, _)| rows);
+                let anchor = self.top_row.anchor.clone();
+                anchor.filter(|_| seen == Some(self.main_rows_stamp()))
             }),
             preview: self.preview.active.then(|| self.preview.preview_fraction()),
             rev: self.source_rev.clone(),
+            unchanged: self.main_view_mode == MainViewMode::Source
+                && self.view() == WorkspaceView::Review
+                && self.source_rev.is_none()
+                && self
+                    .source_view
+                    .as_ref()
+                    .is_some_and(|s| s.change.is_none()),
             expanded_gaps: self.diff_opts.expanded_gaps.clone(),
             expand_all_context: self.diff_opts.expand_all_context,
         })
@@ -165,6 +192,7 @@ impl AppState {
         self.shows_selected_file()
             && self.shown_path() == Some(place.path.as_str())
             && self.main_view_mode == place.view
+            && self.pane_holds(place.view)
             && self.source_rev == place.rev
             && self.pending_load().is_none()
             && !self.is_reloading()
@@ -176,10 +204,25 @@ impl AppState {
     /// Returns whether the review has the file: a changed file that is no change any more has
     /// no diff to return to, unless its text from before is still being read.
     pub(crate) fn open_place(&mut self, place: MainPlace) -> bool {
-        let changed = self.entries.iter().any(|e| e.stat.path == place.path)
-            || self.still_read_change(&place.path).is_some();
+        let changed = self.is_change(&place.path) || self.still_read_change(&place.path).is_some();
         if place.view == MainViewMode::Diff && (!changed || self.view() != WorkspaceView::Review) {
             return false;
+        }
+        if place.unchanged && changed {
+            match place.line {
+                0 => self.select_file(&place.path),
+                line => {
+                    self.navigate_to_diff_target(
+                        place.path,
+                        line,
+                        DiffSide::New,
+                        false,
+                        false,
+                        None,
+                    );
+                }
+            }
+            return true;
         }
         self.clear_pending_jump();
         if self.pane_shows(&place) {
@@ -206,7 +249,7 @@ impl AppState {
         let Some(place) = self.returning_to.take() else {
             return;
         };
-        if place.path != loaded || place.view != self.main_view_mode {
+        if place.path != loaded || place.view != self.main_view_mode || place.line == 0 {
             return;
         }
         let line = match place.view {
@@ -245,18 +288,27 @@ impl AppState {
         }
     }
 
-    /// Whether the file in the pane still has the row `key`.
-    fn pane_has_row(&self, key: &str) -> bool {
+    /// The row `key` as the file in the pane has it. The diff can be drawn in another layout
+    /// than when the place was taken: then it is the row of the same line. `None` when the
+    /// file does not have it any more.
+    fn row_in_pane(&self, key: String) -> Option<String> {
         match self.main_view_mode {
             MainViewMode::Source => key
                 .strip_prefix("source-line-")
                 .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| (1..=self.source_lines().len()).contains(&n)),
+                .is_some_and(|n| (1..=self.source_lines().len()).contains(&n))
+                .then_some(key),
             MainViewMode::Diff => {
+                let focused = self.focused.as_ref()?;
                 let rows = self.diff_rows();
-                self.focused
-                    .as_ref()
-                    .is_some_and(|f| (0..rows.len()).any(|row| rows.key(row, f) == key))
+                if (0..rows.len()).any(|row| rows.key(row, focused) == key) {
+                    return Some(key);
+                }
+                let other = match self.shown_layout() {
+                    DiffLayoutMode::Unified => DiffLayoutMode::SideBySide,
+                    DiffLayoutMode::SideBySide => DiffLayoutMode::Unified,
+                };
+                self.row_from_layout(&key, other, focused)
             }
         }
     }
@@ -267,12 +319,15 @@ impl AppState {
         let Some((key, into)) = self.place_scroll.take() else {
             return false;
         };
-        if !self.pane_has_row(&key) {
+        let Some(key) = self.row_in_pane(key) else {
             // The row is gone from the file: the cursor's line is what is left of the place.
             self.scroll_to_cursor_line();
             return false;
-        }
+        };
         tx.scroll_to_anchor(ScrollAnchor::new(self.main_row_key(&key), into));
+        // The pane is asked in the next frame. A reader who leaves before was here.
+        self.top_row.asked_at = Some((self.main_rows_stamp(), f32::NAN));
+        self.top_row.anchor = Some((key, into));
         self.pending_scroll_top = false;
         self.pending_scroll_key = None;
         self.pending_scroll_then = None;

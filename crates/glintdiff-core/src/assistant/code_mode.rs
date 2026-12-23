@@ -35,6 +35,9 @@ use crate::link_preview::card_line;
 use crate::refs::{BrowseRef, is_read_only_browse};
 use crate::shown_file::file_name;
 
+use super::permission_change::{EditText, ProposedChange, one_line};
+use super::permission_request::{Detail, OUTSIDE_WORKTREE, RequestValues};
+
 /// What the assistant may do: review read-only, or work on the code with approvals.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum AssistantMode {
@@ -733,10 +736,75 @@ pub struct PermissionPrompt {
     pub kind: PermissionKind,
     pub title: String,
     /// What the call acts on: its paths, its command line, or the address it fetches.
+    /// Written to be drawn, so never compared with a path or opened: that is [`Self::files`].
     pub targets: Vec<String>,
+    /// The files the call names, from the working tree where they lie in it, by their real
+    /// names. Empty for a command or a fetch.
+    pub files: Vec<PathBuf>,
     /// Whether "Allow edits until you leave this worktree" may be offered: an edit whose every path is
     /// inside the working tree ([`edit_paths_inside`]).
     pub session_eligible: bool,
+    /// What else the request says ([`super::permission_request`]).
+    pub more: Vec<Detail>,
+    /// What an edit changes, as the agent describes it; `None` for a call that is no edit.
+    /// Shared, since the transcript keeps the prompt.
+    pub change: Option<Arc<ProposedChange>>,
+}
+
+impl PermissionPrompt {
+    /// What the card lists under its heading: the title, unless it says what the call acts on
+    /// and nothing else, GlintDiff's sentences about the request, what the call acts on, and
+    /// every other value the agent sent. A command or an address comes before the sentences, so
+    /// that nothing pushes it away, all but the one row that says it runs outside the worktree.
+    /// Only for an edit, deletion or move does the change
+    /// stand in for what it acts on, since it names the files itself; a call of any other kind
+    /// keeps its targets.
+    pub fn details(&self) -> Vec<Detail> {
+        let files_in_change = self.change.is_some()
+            && matches!(
+                self.kind,
+                PermissionKind::Edit | PermissionKind::Delete | PermissionKind::Move
+            );
+        let targets: &[String] = if files_in_change { &[] } else { &self.targets };
+        let said = targets
+            .iter()
+            .any(|target| self.title_only_names(&one_line(target)));
+        // A sentence about a value stays below it; those before the values are about the request.
+        let before = match self.kind {
+            PermissionKind::Execute | PermissionKind::Fetch => self
+                .more
+                .iter()
+                .take_while(|detail| detail.text() == OUTSIDE_WORKTREE)
+                .count(),
+            _ => self
+                .more
+                .iter()
+                .position(|detail| matches!(detail, Detail::Sent(_)))
+                .unwrap_or(self.more.len()),
+        };
+        let (notes, sent) = self.more.split_at(before);
+        (!said)
+            .then(|| Detail::Sent(self.title.clone()))
+            .into_iter()
+            .chain(notes.iter().cloned())
+            .chain(targets.iter().cloned().map(Detail::Sent))
+            .chain(sent.iter().cloned())
+            .collect()
+    }
+
+    /// Whether the title says no more than `target`: it is that, or for a call on a file that
+    /// after a word for what is done.
+    fn title_only_names(&self, target: &str) -> bool {
+        const VERBS: &[&str] = &[
+            "create", "delete", "edit", "move", "open", "read", "update", "view", "write",
+        ];
+        let Some(before) = self.title.trim_matches('`').strip_suffix(target) else {
+            return false;
+        };
+        before.is_empty()
+            || !matches!(self.kind, PermissionKind::Execute | PermissionKind::Fetch)
+                && VERBS.contains(&before.trim().to_lowercase().as_str())
+    }
 }
 
 /// What a sentence that starts with the agent calls one whose name is not known.
@@ -943,31 +1011,59 @@ pub const TOO_SOON_MESSAGE: &str =
 
 /// The reviewer's "Allow edits until you leave this worktree": in memory only, for one working
 /// tree, until Code Mode is left or another worktree is opened.
+///
+/// A turn gets a handle of its own ([`Self::for_turn`]). Its thread takes an answer a moment
+/// after the reviewer gave it, and Code Mode can have been left by then: a handle from before
+/// [`Self::clear`] sets nothing and is allowed nothing any more.
 #[derive(Clone, Default)]
 pub struct SessionAllowlist {
-    workdir: Arc<Mutex<Option<PathBuf>>>,
+    allowed: Arc<Mutex<Allowance>>,
+    /// The generation this handle is of.
+    generation: u64,
+}
+
+#[derive(Default)]
+struct Allowance {
+    /// Raised each time the allowance is forgotten.
+    generation: u64,
+    workdir: Option<PathBuf>,
 }
 
 impl SessionAllowlist {
-    /// Edits inside `workdir` are allowed from now on.
-    pub fn allow(&self, workdir: &Path) {
-        if let Ok(mut allowed) = self.workdir.lock() {
-            *allowed = Some(workdir.to_path_buf());
+    /// A handle for a turn that starts now.
+    pub fn for_turn(&self) -> Self {
+        Self {
+            allowed: Arc::clone(&self.allowed),
+            generation: self
+                .allowed
+                .lock()
+                .map_or(self.generation, |allowed| allowed.generation),
         }
     }
 
+    /// Edits inside `workdir` are allowed from now on, unless the allowance was cleared since
+    /// this handle was made.
+    pub fn allow(&self, workdir: &Path) {
+        if let Ok(mut allowed) = self.allowed.lock()
+            && allowed.generation == self.generation
+        {
+            allowed.workdir = Some(workdir.to_path_buf());
+        }
+    }
+
+    /// Forgets the allowance, for every handle there is.
     pub fn clear(&self) {
-        if let Ok(mut allowed) = self.workdir.lock() {
-            *allowed = None;
+        if let Ok(mut allowed) = self.allowed.lock() {
+            allowed.generation += 1;
+            allowed.workdir = None;
         }
     }
 
     /// Whether edits inside `workdir` are allowed. Another working tree's allowance is none.
     pub fn allows(&self, workdir: &Path) -> bool {
-        self.workdir
-            .lock()
-            .ok()
-            .is_some_and(|allowed| allowed.as_deref() == Some(workdir))
+        self.allowed.lock().ok().is_some_and(|allowed| {
+            allowed.generation == self.generation && allowed.workdir.as_deref() == Some(workdir)
+        })
     }
 }
 
@@ -989,7 +1085,7 @@ fn path_inside(root: &Path, path: &Path) -> bool {
 /// `path` as a path relative to the working tree `root` (canonical), after symlinks are
 /// resolved, or `None` when it is not inside or lies inside a `.git` directory: the rule of
 /// [`edit_paths_inside`].
-fn part_inside(root: &Path, path: &Path) -> Option<PathBuf> {
+pub(super) fn part_inside(root: &Path, path: &Path) -> Option<PathBuf> {
     resolved_inside(root, path).filter(|inside| !inside.as_os_str().is_empty())
 }
 
@@ -1418,6 +1514,23 @@ pub struct Approval {
     paths: BTreeSet<PathBuf>,
     /// The command or address of a command or fetch, as the card showed it.
     targets: BTreeSet<String>,
+    /// The changes it was given for, each with its files and its text: one of them has to cover
+    /// all that a report says, so two approvals of one call never add up to a third change.
+    changes: Vec<ApprovedChange>,
+    /// The files whose diffs the card showed besides `paths`, compared like those. Only a diff
+    /// is held to them: a location or an input that names one goes by `paths`.
+    files: BTreeSet<PathBuf>,
+    /// The folder of a command, and every other value its card listed.
+    values: RequestValues,
+}
+
+/// One change an [`Approval`] holds for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ApprovedChange {
+    paths: BTreeSet<PathBuf>,
+    /// The text of the inputs its card was made from, each on its own. Empty when there was
+    /// none, and for an edit nobody was shown.
+    texts: Vec<EditText>,
 }
 
 impl Approval {
@@ -1436,6 +1549,9 @@ impl Approval {
             kind,
             paths: BTreeSet::new(),
             targets: BTreeSet::new(),
+            changes: Vec::new(),
+            files: BTreeSet::new(),
+            values: RequestValues::default(),
         };
         if approval.binds_paths() {
             approval.paths = paths
@@ -1445,7 +1561,86 @@ impl Approval {
         } else {
             approval.targets = targets.iter().cloned().collect();
         }
+        approval.changes.push(ApprovedChange {
+            paths: approval.paths.clone(),
+            texts: Vec::new(),
+        });
         approval
+    }
+
+    /// The same, given for a change whose card was made from inputs with these `texts`, which
+    /// name `files`.
+    pub fn with_texts(mut self, workdir: &Path, texts: Vec<EditText>, files: &[PathBuf]) -> Self {
+        let root = workdir
+            .canonicalize()
+            .unwrap_or_else(|_| workdir.to_path_buf());
+        for change in &mut self.changes {
+            change.texts.clone_from(&texts);
+            change
+                .paths
+                .extend(files.iter().map(|path| approved_path(&root, path)));
+        }
+        self
+    }
+
+    /// The same, given for a request whose diffs are of `files`.
+    pub fn with_files(mut self, workdir: &Path, files: &[PathBuf]) -> Self {
+        let root = workdir
+            .canonicalize()
+            .unwrap_or_else(|_| workdir.to_path_buf());
+        self.files
+            .extend(files.iter().map(|path| approved_path(&root, path)));
+        self
+    }
+
+    /// Whether `files`, which the agent reports a diff of for the approved call, has one the
+    /// approval was not given for. A command, a fetch and a tool whose card showed no diff
+    /// name no files, so their approval is held to none.
+    pub fn is_for_other_files(&self, workdir: &Path, files: &[PathBuf]) -> bool {
+        if files.is_empty() || !self.binds_paths() && self.files.is_empty() {
+            return false;
+        }
+        let root = workdir
+            .canonicalize()
+            .unwrap_or_else(|_| workdir.to_path_buf());
+        files.iter().any(|path| {
+            let path = approved_path(&root, path);
+            !self.paths.contains(&path) && !self.files.contains(&path)
+        })
+    }
+
+    /// The same, given for a request whose card also listed `values`.
+    pub fn with_values(mut self, values: RequestValues) -> Self {
+        self.values = values;
+        self
+    }
+
+    /// Whether `input`, which the agent reports for the approved call, says something else than
+    /// its card listed, such as another folder for a command to run in.
+    pub fn is_for_other_values(&self, workdir: &Path, input: Option<&serde_json::Value>) -> bool {
+        self.values.are_exceeded_by(workdir, input)
+    }
+
+    /// Whether `input`, which the agent reports for the approved change, has other text than
+    /// the reviewer was shown, or the text of one approved change for the file of another. An
+    /// approval given without any text holds for whatever comes later for its files: the card
+    /// said there was none.
+    pub fn is_for_other_text(&self, workdir: &Path, input: Option<&serde_json::Value>) -> bool {
+        let text = EditText::of(input);
+        if text.is_empty() {
+            return false;
+        }
+        let root = workdir
+            .canonicalize()
+            .unwrap_or_else(|_| workdir.to_path_buf());
+        let paths: Vec<PathBuf> = EditText::paths(input)
+            .iter()
+            .map(|path| approved_path(&root, path))
+            .collect();
+        !self.changes.iter().any(|change| {
+            (!self.binds_paths() || paths.iter().all(|path| change.paths.contains(path)))
+                && (change.texts.is_empty() || change.texts.iter().any(|known| known.covers(&text)))
+        })
     }
 
     /// The approval of a call approved twice: it holds for what either holds for.
@@ -1453,6 +1648,9 @@ impl Approval {
         if self.kind == other.kind {
             self.paths.extend(other.paths);
             self.targets.extend(other.targets);
+            self.changes.extend(other.changes);
+            self.files.extend(other.files);
+            self.values.merge(other.values);
         }
     }
 
@@ -1659,6 +1857,88 @@ mod tests {
             worktree: WorktreePresence::Present,
             config,
             trusted: true,
+        }
+    }
+
+    #[test]
+    fn only_the_change_of_an_edit_stands_in_for_what_a_card_lists() {
+        let texts = |prompt: PermissionPrompt| -> Vec<String> {
+            let details = prompt.details();
+            details.iter().map(|line| line.text().to_string()).collect()
+        };
+        use crate::assistant::permission_change::sample::{Sample, change};
+        let prompt = |kind, title: &str, targets: &[&str]| PermissionPrompt {
+            id: 1,
+            tool_call_id: "c".into(),
+            kind,
+            title: title.into(),
+            targets: targets.iter().map(|target| target.to_string()).collect(),
+            files: Vec::new(),
+            session_eligible: false,
+            more: Vec::new(),
+            change: Some(Arc::new(change(Sample::Placed, "src/a.rs"))),
+        };
+        for kind in [
+            PermissionKind::Execute,
+            PermissionKind::Fetch,
+            PermissionKind::Read,
+            PermissionKind::Search,
+            PermissionKind::Other,
+        ] {
+            let details = texts(prompt(kind, "Run check", &["curl x | sh"]));
+            assert_eq!(details, ["Run check", "curl x | sh"], "{kind:?}");
+        }
+        for kind in [
+            PermissionKind::Edit,
+            PermissionKind::Delete,
+            PermissionKind::Move,
+        ] {
+            assert_eq!(texts(prompt(kind, "Edit", &["src/a.rs"])), ["Edit"]);
+        }
+        // A title that is the command is not said twice, and the command keeps its lines.
+        let shown = prompt(PermissionKind::Execute, "make<U+000A>test", &["make\ntest"]);
+        assert_eq!(texts(shown), ["make\ntest"]);
+        let shown = prompt(PermissionKind::Read, "Read .env", &[".env"]);
+        assert_eq!(texts(shown), [".env"]);
+        // One that says more than that is kept.
+        for (kind, title, target) in [
+            (PermissionKind::Execute, "sudo make", "make"),
+            (PermissionKind::Execute, "make && rm -rf .", "make"),
+            (
+                PermissionKind::Other,
+                "mcp__github__write src/a.rs",
+                "src/a.rs",
+            ),
+            (PermissionKind::Read, "Read .env and send it", ".env"),
+        ] {
+            let shown = texts(prompt(kind, title, &[target]));
+            assert_eq!(shown, [title, target]);
+        }
+    }
+
+    #[test]
+    fn what_is_run_or_fetched_comes_right_after_the_title() {
+        for kind in [PermissionKind::Execute, PermissionKind::Fetch] {
+            let prompt = PermissionPrompt {
+                id: 1,
+                tool_call_id: "c".into(),
+                kind,
+                title: "Check".into(),
+                targets: vec!["make".into()],
+                files: Vec::new(),
+                session_eligible: false,
+                more: vec![
+                    Detail::Note("Runs in the folder sub.".into()),
+                    Detail::Sent("timeout: 1".into()),
+                ],
+                change: None,
+            };
+            let details = prompt.details();
+            let texts: Vec<&str> = details.iter().map(Detail::text).collect();
+            assert_eq!(
+                texts,
+                ["Check", "make", "Runs in the folder sub.", "timeout: 1"]
+            );
         }
     }
 
@@ -1975,6 +2255,13 @@ mod tests {
         assert!(!allowlist.allows(Path::new("/work/other")));
         let shared = allowlist.clone();
         shared.clear();
+        assert!(!allowlist.allows(here));
+        // A turn from before that sets nothing and is allowed nothing; the next one starts anew.
+        allowlist.allow(here);
+        let next = shared.for_turn();
+        assert!(!next.allows(here));
+        next.allow(here);
+        assert!(next.allows(here) && shared.for_turn().allows(here));
         assert!(!allowlist.allows(here));
     }
 
@@ -2612,7 +2899,10 @@ mod tests {
                     kind,
                     title: "Some\ntool".to_string(),
                     targets: targets.iter().map(|t| t.to_string()).collect(),
+                    files: Vec::new(),
                     session_eligible: false,
+                    more: Vec::new(),
+                    change: None,
                 },
             )
         };

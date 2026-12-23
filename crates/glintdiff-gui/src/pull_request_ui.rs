@@ -191,6 +191,7 @@ impl AppState {
                 return;
             }
         };
+        self.ask(None);
         self.open_pr.error = None;
         self.open_pr.unmatched = None;
         if reference.repo.is_some() {
@@ -321,7 +322,6 @@ impl AppState {
             // Dropping the fetch cancels it.
             self.open_pr.opening = None;
             self.open_pr.shown_stage = None;
-            self.item_stays();
             self.status_message = Some("Stopped fetching the pull request.".to_string());
         }
         if self.open_pr.search.take().is_some() {
@@ -333,6 +333,8 @@ impl AppState {
         self.open_pr.error = None;
         self.open_pr.unmatched = None;
         if !arrives {
+            // It was asked for along with the pull request that is not opened now.
+            self.open_pr.part = RangePart::All;
             self.queue_opening_ended();
         }
     }
@@ -366,7 +368,6 @@ impl AppState {
     /// that was fetched. It stays fetched; the prompt closes.
     pub(crate) fn fetched_pull_request_dropped(&mut self) {
         if self.open_pr.fetching.is_some() && self.open_pr.opening.is_none() {
-            self.item_stays();
             self.queue_opening_ended();
             self.open_pr = Default::default();
             self.status_message = Some("The pull request was fetched but not opened.".to_string());
@@ -392,7 +393,6 @@ impl AppState {
             }
             Err(message) => {
                 self.queue_opening_ended();
-                self.item_stays();
                 self.open_pr.fetching = None;
                 self.open_pr.opened_in = None;
                 self.open_pr.part = RangePart::All;

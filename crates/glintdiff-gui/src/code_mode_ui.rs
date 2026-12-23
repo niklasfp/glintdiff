@@ -5,21 +5,28 @@
 //! TUI's `code_mode_view.rs`; what is allowed and why comes from
 //! `glintdiff_core::assistant::code_mode`.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
 
 use glintdiff_core::assistant::code_mode::{
     ALLOW_EDITS_LABEL, ALLOW_ONCE_LABEL, AssistantMode, CHECKING_WORKTREE, CODE_MODE_BADGE,
     CodeAgent, CodeModeFacts, CodeModeRefusal, CodeModeState, DiskAnswer, PermissionDecision,
-    PermissionKind, PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL, TOO_SOON_MESSAGE,
-    WorktreePresence, agent_in_sentence, code_mode_agent, code_mode_state, files_modified_chip,
-    waiting_sentence,
+    PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL, TOO_SOON_MESSAGE, WorktreePresence,
+    agent_in_sentence, code_mode_agent, code_mode_state, files_modified_chip, waiting_sentence,
 };
+use glintdiff_core::assistant::permission_change::{
+    AS_THE_AGENT_DESCRIBES_IT, ChangeLine, ChangeRow, ProposedChange,
+};
+use glintdiff_core::assistant::permission_request::Detail;
 use glintdiff_core::assistant::runner::CodeLaunch;
 use glintdiff_core::assistant::{AssistantChat, AssistantError, AssistantEvent, RunnerUpdate};
 use glintdiff_core::code_mode_trust::{TRUST_CANCEL_LABEL, TRUST_CONFIRM_LABEL, trust_question};
+use glintdiff_core::diff::DiffLineKind;
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::workspace_view::{InspectorTab, WorkspaceView};
-use rune::{Cursor, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
+use rune::{Cursor, El, Key, KeyEvent, ScrollPos, ScrollSpec, Span, Tx, col, el, rich, row, text};
 use rune_kit::Kit;
 
 use crate::AppState;
@@ -48,6 +55,30 @@ pub const PERMISSION_CARD_KEY: &str = "code-permission-card";
 pub const PERMISSION_ALLOW_ONCE_KEY: &str = "code-permission-allow-once";
 pub const PERMISSION_ALLOW_EDITS_KEY: &str = "code-permission-allow-edits";
 pub const PERMISSION_REJECT_KEY: &str = "code-permission-reject";
+/// Rune key of the change on the card of the request `id`: a scroll view of its own, so a long
+/// change leaves the buttons under it where they are, and under a key of its own, so the change
+/// of the next request starts at its top.
+pub fn permission_change_key(id: u64) -> String {
+    format!("code-permission-change-{id}")
+}
+/// The tallest the change on a card gets: the whole card, with each answer in a row of its own,
+/// fits a side panel of an ordinary window.
+const CHANGE_MAX_HEIGHT: f32 = 184.0;
+/// What a card says under a change that does not show whole.
+pub const SCROLL_THE_CHANGE: &str = "Scroll the change to see the rest of it.";
+/// Rune key of what the request `id` is about: a scroll view of its own like the change, so a
+/// long command can be read to its end with the buttons in place.
+pub fn permission_request_key(id: u64) -> String {
+    format!("code-permission-request-{id}")
+}
+/// The tallest that gets, and above a change, which needs the room more.
+const REQUEST_MAX_HEIGHT: f32 = 120.0;
+const REQUEST_ABOVE_CHANGE_MAX_HEIGHT: f32 = 72.0;
+/// What a card says under it when it does not show whole.
+pub const SCROLL_THE_REQUEST: &str = "Scroll the request to see the rest of it.";
+/// The most characters of a line that are laid out in one row: a longer line goes on in the
+/// next, which is marked.
+const REQUEST_ROW_CHARS: usize = 2_000;
 /// Rune key of the note that says why Code Mode cannot run with the assistant's agent.
 pub const CODE_AGENT_NOTE_KEY: &str = "code-mode-agent-note";
 /// Rune key of the note's button that opens Settings at the Assistant section.
@@ -451,6 +482,11 @@ impl AppState {
             return;
         }
         self.code_assistant.resolve_permission(prompt.id, decision);
+        if self.focused_pane() == FocusPane::Inspector {
+            // The card goes away, and with it what had the keyboard when that was in it. Rune
+            // would hand it to a neighbour, where the next key is text.
+            self.keyboard_to(FocusPane::Inspector);
+        }
         if !self
             .assistant_runners
             .respond_permission(prompt.id, decision)
@@ -843,10 +879,6 @@ pub fn render_permission_card(
 ) -> El {
     s.permission_card_built.set(Some(prompt.id));
     let small = theme.small(kit);
-    let mut details: Vec<String> = prompt.targets.clone();
-    if details.is_empty() || !details.iter().any(|target| prompt.title.contains(target)) {
-        details.insert(0, prompt.title.clone());
-    }
     let mut card = col()
         .key(PERMISSION_CARD_KEY)
         .role("dialog")
@@ -871,26 +903,32 @@ pub fn render_permission_card(
                         .color(theme.warn),
                 ),
         );
-    let paths = matches!(
-        prompt.kind,
-        PermissionKind::Edit
-            | PermissionKind::Delete
-            | PermissionKind::Move
-            | PermissionKind::Read
-            | PermissionKind::Search
-    );
-    for (i, detail) in details.iter().take(3).enumerate() {
-        let body = text(detail.clone())
-            .font(theme.mono_small(kit))
-            .color(theme.ink);
+    card = card.child(render_request(s, prompt, theme, kit));
+    if s.permission_request_scrolls == Some((prompt.id, true)) {
         card = card.child(
-            col()
-                .key(format!("code-permission-target-{i}"))
-                .w_full()
-                .min_w(0.0)
-                .clip_rounded(0.0)
-                .child(if paths { body.truncate() } else { body.wrap() }),
+            text(SCROLL_THE_REQUEST)
+                .wrap()
+                .font(small)
+                .color(theme.warn),
         );
+    }
+    if let Some(change) = &prompt.change {
+        if change.shows_text() {
+            card = card.child(
+                text(AS_THE_AGENT_DESCRIBES_IT)
+                    .wrap()
+                    .font(small)
+                    .color(theme.ink_secondary),
+            );
+        }
+        card = card.child(render_change(prompt.id, change, theme, kit));
+        if s.permission_change_scrolls == Some((prompt.id, true)) {
+            let mut words = SCROLL_THE_CHANGE.to_string();
+            if let Some(left_out) = change.left_out() {
+                words = format!("{words} {left_out}");
+            }
+            card = card.child(text(words).wrap().font(small).color(theme.warn));
+        }
     }
     let mut buttons = row().w_full().gap(6.0).flex_wrap().child(button(
         PERMISSION_ALLOW_ONCE_KEY,
@@ -931,6 +969,269 @@ pub fn render_permission_card(
         );
     }
     card
+}
+
+/// What a request is about, as the rows its card builds: one for each line, or more for a line
+/// that is very long.
+pub(crate) struct RequestRows {
+    /// The whole request: what is listed of it depends on more than its title and targets.
+    prompt: PermissionPrompt,
+    rows: Vec<RequestRow>,
+}
+
+struct RequestRow {
+    words: String,
+    /// It goes on the line of the row above.
+    goes_on: bool,
+    /// A sentence of GlintDiff's and not the agent's words.
+    note: bool,
+}
+
+/// The rows for `prompt`, made once for a request and not in every frame.
+fn request_rows(s: &AppState, prompt: &PermissionPrompt) -> Rc<RequestRows> {
+    let mut kept = s.permission_request_rows.borrow_mut();
+    if let Some(rows) = kept.as_ref()
+        && rows.prompt == *prompt
+    {
+        return Rc::clone(rows);
+    }
+    let mut rows = Vec::new();
+    for detail in prompt.details() {
+        let note = matches!(detail, Detail::Note(_));
+        for mut line in detail.text().split('\n') {
+            let mut goes_on = false;
+            while let Some((at, _)) = line.char_indices().nth(REQUEST_ROW_CHARS) {
+                let (part, rest) = line.split_at(at);
+                rows.push(RequestRow {
+                    words: part.to_string(),
+                    goes_on,
+                    note,
+                });
+                line = rest;
+                goes_on = true;
+            }
+            rows.push(RequestRow {
+                words: line.to_string(),
+                goes_on,
+                note,
+            });
+        }
+    }
+    let rows = Rc::new(RequestRows {
+        prompt: prompt.clone(),
+        rows,
+    });
+    *kept = Some(Rc::clone(&rows));
+    rows
+}
+
+/// The title, command, address or names of a request, whole: every line wraps, and what is too
+/// tall for the card scrolls.
+fn render_request(s: &AppState, prompt: &PermissionPrompt, theme: &GuiTheme, kit: &Kit) -> El {
+    let id = prompt.id;
+    let request = request_rows(s, prompt);
+    let scrolls = s.permission_request_scrolls == Some((id, true));
+    let (count, row_theme, row_kit) = (request.rows.len(), theme.clone(), kit.clone());
+    let mut area = col()
+        .key(permission_request_key(id))
+        .role("group")
+        .label("What the agent asks for")
+        .focusable(scrolls)
+        .w_full()
+        .max_h(match prompt.change {
+            Some(_) => REQUEST_ABOVE_CHANGE_MAX_HEIGHT,
+            None => REQUEST_MAX_HEIGHT,
+        })
+        .clip_rounded(0.0)
+        .scroll(ScrollSpec::default())
+        .on_scroll_offset_state(move |st: &mut AppState, at: ScrollPos, tx: &mut Tx| {
+            note_scrolls(&mut st.permission_request_scrolls, id, at, tx);
+        });
+    area = area.child(
+        col()
+            .w_full()
+            .growth(crate::views::rows_land_at_once())
+            .virtual_rows(
+                count,
+                theme.mono_small(kit).line_height + 4.0,
+                move |_: &AppState, index| {
+                    Cow::Owned(format!("code-permission-request-{id}-row-{index}"))
+                },
+                move |_: &AppState, index| match request.rows.get(index) {
+                    Some(row) => request_row(row, &row_theme, &row_kit),
+                    None => el(),
+                },
+            )
+            .virtual_rows_version(id),
+    );
+    kit.scroll_bar(area)
+}
+
+fn request_row(of: &RequestRow, theme: &GuiTheme, kit: &Kit) -> El {
+    let font = theme.mono_small(kit);
+    let mut cells = row().w_full().py(2.0).gap(4.0);
+    if of.goes_on {
+        cells = cells.child(text("↪").font(font).color(theme.muted));
+    }
+    cells.child(
+        text(of.words.clone())
+            .grow(1.0)
+            .min_w(0.0)
+            .wrap_anywhere()
+            .font(if of.note { theme.small(kit) } else { font })
+            .color(if of.note { theme.info } else { theme.ink }),
+    )
+}
+
+/// Keeps whether the scroll view of the request `id` has more than shows.
+fn note_scrolls(kept: &mut Option<(u64, bool)>, id: u64, at: ScrollPos, tx: &mut Tx) {
+    let scrolls = Some((id, at.max[1] > 0.5));
+    if *kept == scrolls {
+        tx.live_only();
+    } else {
+        *kept = scrolls;
+    }
+}
+
+/// The change a request describes, in the colors of the diff: rows by index, since a card can
+/// hold some hundred of them. A long line goes on below, so no part of it is out of sight.
+fn render_change(id: u64, change: &Arc<ProposedChange>, theme: &GuiTheme, kit: &Kit) -> El {
+    let digits = change
+        .rows
+        .iter()
+        .filter_map(|row| match row {
+            ChangeRow::Line(line) => line.number,
+            _ => None,
+        })
+        .max()
+        .map_or(0, |number| number.to_string().len());
+    let (rows, row_theme, row_kit) = (change.clone(), theme.clone(), kit.clone());
+    kit.scroll_bar(
+        col()
+            .key(permission_change_key(id))
+            .role("group")
+            .label("The change the agent describes")
+            .focusable(true)
+            .w_full()
+            .max_h(CHANGE_MAX_HEIGHT)
+            .radius(4.0)
+            .fill(theme.bg)
+            .border(1.0, theme.border_subtle)
+            .clip_rounded(4.0)
+            .scroll(ScrollSpec::default())
+            .on_scroll_offset_state(move |st: &mut AppState, at: ScrollPos, tx: &mut Tx| {
+                note_scrolls(&mut st.permission_change_scrolls, id, at, tx);
+            })
+            .child(
+                col()
+                    .w_full()
+                    .py(4.0)
+                    .growth(crate::views::rows_land_at_once())
+                    .virtual_rows(
+                        change.rows.len(),
+                        theme.mono_small(kit).line_height + 2.0,
+                        move |_: &AppState, index| {
+                            Cow::Owned(format!("code-permission-change-{id}-row-{index}"))
+                        },
+                        move |_: &AppState, index| match rows.rows.get(index) {
+                            Some(row) => change_row(row, digits, &row_theme, &row_kit),
+                            None => el(),
+                        },
+                    )
+                    .virtual_rows_version(id),
+            ),
+    )
+}
+
+fn change_row(change: &ChangeRow, digits: usize, theme: &GuiTheme, kit: &Kit) -> El {
+    let sentence = |words: &str, color| {
+        row().w_full().px(8.0).py(2.0).child(
+            text(words.to_string())
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap_anywhere()
+                .font(theme.small(kit))
+                .color(color),
+        )
+    };
+    match change {
+        ChangeRow::File { path, counts } => {
+            let mut heading = row().w_full().px(8.0).py(3.0).gap(6.0).child(
+                text(path.clone())
+                    .shrink()
+                    .min_w(0.0)
+                    .wrap_anywhere()
+                    .font(theme.mono_small(kit))
+                    .color(theme.ink),
+            );
+            if let Some((added, removed)) = counts {
+                heading = heading
+                    .child(
+                        text(format!("+{added}"))
+                            .font(theme.mono_small(kit))
+                            .color(theme.add_sign),
+                    )
+                    .child(
+                        text(format!("−{removed}"))
+                            .font(theme.mono_small(kit))
+                            .color(theme.del_sign),
+                    );
+            }
+            heading
+        }
+        ChangeRow::Note(words) => sentence(words, theme.info),
+        ChangeRow::LeftOut(words) => sentence(words, theme.warn),
+        ChangeRow::Gap => row()
+            .w_full()
+            .px(8.0)
+            .child(text("⋯").font(theme.mono_small(kit)).color(theme.muted)),
+        ChangeRow::Line(line) => change_line(line, digits, theme, kit),
+    }
+}
+
+fn change_line(line: &ChangeLine, digits: usize, theme: &GuiTheme, kit: &Kit) -> El {
+    let font = theme.mono_small(kit);
+    let (sign, bg, emph_bg, sign_color) = match line.kind {
+        DiffLineKind::Context => (" ", theme.bg, theme.bg, theme.muted),
+        DiffLineKind::Added => ("+", theme.add_bg, theme.add_emph_bg, theme.add_sign),
+        DiffLineKind::Deleted => ("-", theme.del_bg, theme.del_emph_bg, theme.del_sign),
+    };
+    let mut shown = line.text.clone();
+    let mut spans: Vec<Span> = line
+        .emphasis
+        .iter()
+        .map(|range| {
+            let mut span = Span::new(range.start, range.end);
+            span.bg = Some(emph_bg);
+            span
+        })
+        .collect();
+    if let Some(cut) = &line.cut {
+        let start = shown.len();
+        shown.push_str(cut);
+        spans.push(Span::new(start, shown.len()).color(theme.warn));
+    }
+    let code = if spans.is_empty() {
+        text(shown)
+    } else {
+        rich(shown, spans)
+    };
+    let number = line.number.map(|n| n.to_string()).unwrap_or_default();
+    let mut cells = row().w_full().px(8.0).py(1.0).gap(6.0).fill(bg);
+    if digits > 0 {
+        cells = cells.child(
+            text(format!("{number:>digits$}"))
+                .font(font)
+                .color(theme.muted),
+        );
+    }
+    cells.child(text(sign).font(font).color(sign_color)).child(
+        code.grow(1.0)
+            .min_w(0.0)
+            .wrap_anywhere()
+            .font(font)
+            .color(theme.ink),
+    )
 }
 
 /// A request in the transcript: what was asked and how it was answered.

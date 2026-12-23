@@ -10,6 +10,7 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 
+use glintdiff_core::ReviewWorkspace;
 use glintdiff_core::focus::FocusPane;
 use glintdiff_core::font_settings::ResolvedFonts;
 use glintdiff_core::git::DiffTarget;
@@ -329,9 +330,20 @@ impl AppState {
 
     // ----- The part of the review ---------------------------------------------------------
 
+    /// What is asked for of the review on screen. While another review is on its way,
+    /// `config.target` is that one, and the page still shows this one.
+    fn part_target<'a>(&'a self, ws: &'a ReviewWorkspace) -> &'a DiffTarget {
+        let asked = &self.config.target;
+        if asked.same_review(&ws.target) {
+            asked
+        } else {
+            &ws.target
+        }
+    }
+
     pub(crate) fn scopes(&self) -> Vec<Scope> {
         self.workspace.as_ref().map_or_else(Vec::new, |ws| {
-            review_scope::scopes(&self.config.target, &ws.context, MAX_SCOPE_COMMITS)
+            review_scope::scopes(self.part_target(ws), &ws.context, MAX_SCOPE_COMMITS)
         })
     }
 
@@ -339,6 +351,9 @@ impl AppState {
     /// id than the list's.
     fn is_scope_shown(&self, scope: &Scope) -> bool {
         use glintdiff_core::review_scope::RangePart;
+        let Some(target) = self.workspace.as_ref().map(|ws| self.part_target(ws)) else {
+            return false;
+        };
         let of_commit = |target: &DiffTarget| match target {
             DiffTarget::SingleCommit { rev } => Some(rev.clone()),
             DiffTarget::Range {
@@ -347,9 +362,9 @@ impl AppState {
             } => Some(rev.clone()),
             _ => None,
         };
-        match (of_commit(&scope.target), of_commit(&self.config.target)) {
+        match (of_commit(&scope.target), of_commit(target)) {
             (Some(listed), Some(shown)) => listed.starts_with(&shown),
-            _ => scope.target == self.config.target,
+            _ => scope.target == *target,
         }
     }
 
@@ -651,7 +666,7 @@ pub(crate) fn panel_heading(
 /// The button above the list: which part of the review it shows.
 pub(crate) fn scope_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
     let ws = s.workspace.as_ref()?;
-    let name = review_scope::scope_name(&s.config.target, &ws.context);
+    let name = review_scope::scope_name(s.part_target(ws), &ws.context);
     Some(
         row()
             .key(SCOPE_BUTTON_KEY)
@@ -701,7 +716,7 @@ pub(crate) fn scope_note(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El
         return None;
     }
     let ws = s.workspace.as_ref()?;
-    let note = review_scope::scope_note(&s.config.target, &ws.context, &s.summary)?;
+    let note = review_scope::scope_note(s.part_target(ws), &ws.context, &s.summary)?;
     Some(
         row()
             .key(SCOPE_NOTE_KEY)

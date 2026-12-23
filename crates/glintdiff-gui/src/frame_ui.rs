@@ -17,12 +17,14 @@ use glintdiff_core::git::FileChangeKind;
 use glintdiff_core::history::{FileHistory, HistorySubView};
 use glintdiff_core::pull_request::{review_phrase, review_title};
 use glintdiff_core::store::{DerivedStatus, DiffSide};
-use rune::{ChromeInsets, Cursor, El, Icon, ScrollAnchor, Tx, col, el, icon, row, text};
+use rune::{ChromeInsets, Cursor, El, Icon, ScrollAnchor, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
 use crate::finish_ui::SideForm;
-use crate::focus_ui::{NAV_SCROLL_KEY, OVERVIEW_SCROLL_KEY};
-use crate::history_ui::{COMMIT_INSPECTOR_KEY, COMMIT_SCROLL_KEY, CommitInspector};
+use crate::focus_ui::{
+    MAIN_PANE_KEY, NAV_PANE_KEY, NAV_SCROLL_KEY, OVERVIEW_SCROLL_KEY, SIDE_PANEL_KEY,
+};
+use crate::history_ui::{COMMIT_INSPECTOR_KEY, COMMIT_SCROLL_KEY, CommitInspector, ListRow};
 use crate::links_ui::link_label;
 use crate::open_items::HistoryPlace;
 use crate::panel_toggle::{SidePanel, toggle_button};
@@ -155,15 +157,59 @@ impl TabKeyboard {
     }
 }
 
+/// A pane that is to have the keyboard.
+#[derive(Clone, Debug)]
+struct OwedKeyboard {
+    pane: FocusPane,
+    /// The text field that has it, and when that was seen: the frame after that shows whether
+    /// the field is still on screen.
+    field: Option<(&'static str, f64)>,
+}
+
+/// The text of a field.
+type FieldText = fn(&mut AppState) -> &mut TextEdit;
+
+/// The text fields of the panes: the key each has whatever review shows, and its text. A field
+/// that is not here loses the keyboard to whatever arrives while the reader types.
+pub(crate) const PANE_FIELDS: [(&str, FieldText); 7] = [
+    (crate::TREE_FILTER_INPUT_KEY, |s| &mut s.tree_filter_path),
+    (crate::history_ui::COMMIT_FILTER_KEY, |s| {
+        &mut s.history.filter
+    }),
+    (crate::branches_ui::BRANCH_FILTER_KEY, |s| {
+        &mut s.branches.filter
+    }),
+    (crate::FIND_INPUT_KEY, |s| &mut s.find_input),
+    (crate::symbols_ui::SYMBOL_FILTER_INPUT_KEY, |s| {
+        &mut s.symbol_filter
+    }),
+    (crate::ASSISTANT_INPUT_KEY, |s| &mut s.assistant_input),
+    (crate::PUBLISH_INPUT_KEY, |s| &mut s.publish_summary),
+];
+
+/// The field of a pane that has the keyboard. The field of a dialog is none.
+fn field_with_keyboard(tx: &Tx) -> Option<&'static str> {
+    let keys = PANE_FIELDS.iter().map(|(key, _)| *key);
+    keys.filter(|_| tx.text_focused())
+        .find(|key| tx.focus_within(key))
+}
+
+/// The pane that holds what has the keyboard.
+fn pane_with_keyboard(tx: &Tx) -> Option<FocusPane> {
+    [
+        (NAV_PANE_KEY, FocusPane::Files),
+        (MAIN_PANE_KEY, FocusPane::Diff),
+        (SIDE_PANEL_KEY, FocusPane::Inspector),
+    ]
+    .into_iter()
+    .find_map(|(key, pane)| tx.focus_within(key).then_some(pane))
+}
+
 /// What the frame knows beyond the view on screen.
 #[derive(Default)]
 pub struct FrameUi {
     /// Review View shows the Overview instead of the changes.
     pub(crate) overview: bool,
-    /// The review was opened from the strip or the switcher and its changes are not listed yet.
-    /// A tab shows at once, but nothing is loaded for it: every place stays where it is kept,
-    /// and [`AppState::arrive`] returns to the one of the tab that shows then.
-    pub(crate) awaits_changes: bool,
     /// The width of the window, as the last view was built for it. `0.0` before the first.
     pub(crate) window_width: Cell<f32>,
     /// The file list was brought back in a window that has no room for it beside the side
@@ -176,7 +222,7 @@ pub struct FrameUi {
     /// The commit History showed, while another tab does.
     history_commit: Option<CommitInspector>,
     /// The cursor of History's list and the file its commits are of, while another tab shows.
-    history_cursor: usize,
+    history_cursor: ListRow,
     history_file: Option<FileHistory>,
     /// What History showed when this review was left for another one, until its tab is shown.
     history_again: Option<HistoryPlace>,
@@ -184,9 +230,12 @@ pub struct FrameUi {
     pub(crate) changes_place: Option<MainPlace>,
     pub(crate) code_place: Option<MainPlace>,
     crossing: Option<Crossing>,
-    /// The focused pane gets the keyboard once nothing covers it any more. What a dialog gives
-    /// it back to can be gone by then: another tab or another review shows.
-    keyboard_owed: bool,
+    /// A pane is to get the keyboard ([`AppState::give_owed_keyboard`]).
+    keyboard_owed: Option<OwedKeyboard>,
+    /// The field of a pane that had the keyboard in the last poll, and the one that had it when
+    /// the dialog that is open now was opened over it.
+    field: Option<&'static str>,
+    field_below_dialog: Option<&'static str>,
     /// The pane that had the keyboard on each tab.
     pub(crate) keyboard: TabKeyboard,
     /// How far the Overview is scrolled. Once it is gone from the screen this says nothing of
@@ -217,6 +266,8 @@ impl FrameUi {
             window_width: self.window_width.clone(),
             list_brought_out: self.list_brought_out,
             history_list_hidden: self.history_list_hidden,
+            field: self.field,
+            field_below_dialog: self.field_below_dialog,
             // The element of the Overview is the same one: the new review starts at its top.
             overview_again: Some(0.0),
             ..Self::default()
@@ -397,26 +448,77 @@ impl AppState {
         });
     }
 
-    /// `pane` gets the keyboard. While a dialog is open or something covers the tab, what is on
-    /// top keeps it, and the pane has it afterwards.
+    /// `pane` is to have the keyboard, for whatever reason but a press or a key that says so
+    /// ([`Self::focus_pane`]): a tab, a commit or a review came on screen, or what covered them
+    /// is gone. Whether it gets it, and when, is for [`Self::give_owed_keyboard`] to say.
+    ///
+    /// It overtakes what was asked for by name before, also for something that is gone by now:
+    /// the page gives the keyboard to Home below it, and Home can be closed in the same moment.
+    /// While something is on top, what was asked for is on top too and stays asked for.
     pub(crate) fn keyboard_to(&mut self, pane: FocusPane) {
-        self.focus = pane;
-        self.frame.keyboard_owed = self.dialog_open() || self.covers_review();
-        if !self.frame.keyboard_owed {
-            self.pending_focus = Some(self.pane_element_key(self.focused_pane()));
+        if !self.dialog_open() && !self.covers_review() {
+            self.pending_focus = None;
         }
+        self.focus = pane;
+        self.frame.keyboard_owed = Some(OwedKeyboard { pane, field: None });
     }
 
-    /// The part of [`Self::keyboard_to`] that waits for what is on top to go. Called by the poll
-    /// of every frame.
-    pub(crate) fn give_owed_keyboard(&mut self) {
-        if self.frame.keyboard_owed && !self.dialog_open() && !self.covers_review() {
-            self.frame.keyboard_owed = false;
-            // A field that was asked for in the meantime comes first.
-            if self.pending_focus.is_none() {
-                self.pending_focus = Some(self.pane_element_key(self.focused_pane()));
-            }
+    /// Decides who has the keyboard after [`Self::keyboard_to`]. Called by the poll of every
+    /// frame, so what is on top and what has the keyboard at that moment is what counts:
+    ///
+    /// - a dialog, Home or the Review Queue page keeps it, and the pane waits until they are gone;
+    /// - a control that was asked for by name in the meantime gets it;
+    /// - a text field keeps it for as long as it is on screen: what is typed is text, whatever
+    ///   arrives meanwhile. Whether it still is shows in the next frame. The field under a
+    ///   dialog has it again when the dialog closes;
+    /// - otherwise the pane has it.
+    pub(crate) fn give_owed_keyboard(&mut self, now: f64, tx: &mut Tx) {
+        if self.covers_review() {
+            self.frame.field = None;
+            self.frame.field_below_dialog = None;
+            return;
         }
+        if self.dialog_open() {
+            let below = self.frame.field.take();
+            self.frame.field_below_dialog = self.frame.field_below_dialog.or(below);
+            return;
+        }
+        let below = self.frame.field_below_dialog.take();
+        self.frame.field = field_with_keyboard(tx);
+        let Some(owed) = self.frame.keyboard_owed.take() else {
+            return;
+        };
+        if self.pending_focus.is_some() {
+            return;
+        }
+        if let Some((field, asked_at)) = owed.field {
+            if now <= asked_at {
+                // The frame that shows whether the field is still there has not been built.
+                self.frame.keyboard_owed = Some(owed);
+                return;
+            }
+            if self.frame.field == Some(field) {
+                self.focus = pane_with_keyboard(tx).unwrap_or(owed.pane);
+                return;
+            }
+        } else if let Some(field) = self.frame.field.or(below) {
+            self.focus = pane_with_keyboard(tx).unwrap_or(owed.pane);
+            self.frame.keyboard_owed = Some(OwedKeyboard {
+                field: Some((field, now)),
+                ..owed
+            });
+            // The field of another review is another element under the same key.
+            tx.focus(field, false);
+            tx.wake_after(std::time::Duration::ZERO);
+            return;
+        }
+        // A field that was gone from the screen while it had the keyboard still says it has it,
+        // and Rune would give it the keyboard when it is back, whoever has it by then.
+        for (_, text) in PANE_FIELDS {
+            text(self).focused = false;
+        }
+        self.focus = owed.pane;
+        self.pending_focus = Some(self.pane_element_key(self.focused_pane()));
     }
 
     // ----- Where Overview and History are scrolled ----------------------------------------
@@ -497,7 +599,7 @@ impl AppState {
     /// The file of Changes again, in the scroll position the pane had when it was left.
     pub(crate) fn show_changes_place_again(&mut self) {
         self.pending_nav_scroll = Some(self.views.memory().nav_scroll);
-        if self.frame.awaits_changes {
+        if !self.changes_are_listed() {
             return;
         }
         let returned = match self.frame.changes_place.take() {
@@ -512,7 +614,8 @@ impl AppState {
     /// Changes comes back from Code or History: the file it showed, else the one Code showed
     /// (`shown`) when the review changes it, else its first one.
     pub(crate) fn return_to_changes(&mut self, shown: Option<String>, tx: Option<&mut Tx>) {
-        if self.frame.awaits_changes {
+        if !self.changes_are_listed() {
+            // It keeps its place until then ([`Self::arrive`]).
             self.main_view_mode = MainViewMode::Diff;
             return;
         }
@@ -537,9 +640,6 @@ impl AppState {
     /// on screen (`shown`).
     pub(crate) fn return_to_code(&mut self, shown: Option<(String, u32)>, tx: Option<&mut Tx>) {
         self.main_view_mode = MainViewMode::Source;
-        if self.frame.awaits_changes {
-            return;
-        }
         let place = self.frame.code_place.take();
         self.pending_repo_handoff = match place {
             Some(place) if self.open_place(place.clone()) => None,
@@ -554,18 +654,13 @@ impl AppState {
     /// The list and commit History showed come back; the first time it is the commits.
     pub(crate) fn enter_history(&mut self) {
         let list = self.frame.history_list.unwrap_or(HistorySubView::Commits);
-        if self.frame.awaits_changes {
-            self.history.sub_view = list;
-            self.history.version += 1;
-            return;
-        }
         let commit = self.frame.history_commit.take();
         let cursor = std::mem::take(&mut self.frame.history_cursor);
         let file = self.frame.history_file.take();
         self.history.close_commit();
         self.show_history_list(list);
         self.history.file = file;
-        self.history_cursor_to(cursor);
+        self.history.go_to_row(cursor);
         if commit.is_some() {
             self.history.inspector = commit;
         }
@@ -584,7 +679,9 @@ impl AppState {
         if self.tab() == WindowTab::History {
             HistoryPlace {
                 list: Some(self.history.sub_view),
-                cursor: self.history.cursor_again.unwrap_or(self.history.cursor),
+                query: self.history.log.request(),
+                filter: self.history.filter.text.clone(),
+                cursor: self.history.row(),
                 file: path(&self.history.file),
                 // One that is on its way is what the reader asked for last.
                 commit: (self.history.opening.clone()).or_else(|| read(&self.history.inspector)),
@@ -592,7 +689,9 @@ impl AppState {
         } else {
             HistoryPlace {
                 list: self.frame.history_list,
-                cursor: self.frame.history_cursor,
+                query: self.history.log.request(),
+                filter: self.history.filter.text.clone(),
+                cursor: self.frame.history_cursor.clone(),
                 file: path(&self.frame.history_file),
                 commit: read(&self.frame.history_commit),
             }
@@ -603,6 +702,8 @@ impl AppState {
     /// commits are read then.
     pub(crate) fn keep_history_place(&mut self, place: HistoryPlace) {
         self.frame.history_list = place.list;
+        self.history.log.query = place.query.clone();
+        self.history.filter = TextEdit::new(place.filter.clone());
         self.frame.history_again = Some(place);
     }
 
@@ -616,19 +717,9 @@ impl AppState {
             self.history.file = Some(FileHistory::new(path.clone()));
             self.request_file_history(path, None, false);
         }
-        self.history_cursor_to(place.cursor);
+        self.history.go_to_row(place.cursor);
         if let Some(commit) = place.commit {
             self.open_commit_at(commit);
-        }
-    }
-
-    /// The cursor of History's list goes to `row`, now or when the list has been read.
-    fn history_cursor_to(&mut self, row: usize) {
-        if self.history.is_empty() {
-            self.history.cursor_again = Some(row);
-        } else {
-            self.history.cursor = row.min(self.history.len() - 1);
-            self.history.cursor_again = None;
         }
     }
 
@@ -636,7 +727,7 @@ impl AppState {
     pub(crate) fn start_history_at(&mut self, list: HistorySubView) {
         self.frame.history_list = Some(list);
         self.frame.history_commit = None;
-        self.frame.history_cursor = 0;
+        self.frame.history_cursor = ListRow::default();
         self.frame.history_file = None;
         self.frame.history_again = None;
     }
@@ -678,8 +769,10 @@ impl AppState {
                 self.nav_rows_changed();
                 self.pending_nav_scroll = Some(self.views.memory().nav_scroll);
             }
-            WindowTab::Changes | WindowTab::Code => {}
+            WindowTab::Changes | WindowTab::Code => return,
         }
+        // The pane that had it can be gone: Overview and History have others.
+        self.keyboard_to_kept_pane();
     }
 
     /// Why a key or command that acts on the file in the pane does nothing on this tab. Returns

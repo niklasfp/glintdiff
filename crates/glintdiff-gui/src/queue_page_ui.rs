@@ -243,12 +243,11 @@ impl AppState {
             // Home shows a view of its own: it is asked for when stale, as opening Home asks.
             self.refresh_review_queue_view(false);
         }
-        self.pending_focus = Some(if self.shows_start_page() {
-            START_PAGE_KEY
+        if self.shows_start_page() {
+            self.pending_focus = Some(START_PAGE_KEY);
         } else {
-            let pane = self.focused_pane();
-            self.pane_element_key(pane)
-        });
+            self.keyboard_to(self.focused_pane());
+        }
     }
 
     /// Home over the page (the Home button of the strip, the palette's "Show Start Page"):

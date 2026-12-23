@@ -313,6 +313,36 @@ fn a_fetched_pull_request_asks_before_it_replaces_a_review_with_unsent_text() {
     assert_eq!(rt.state.open_items.items().len(), 2);
 }
 
+/// `--pr 7 --mode since-review`, stopped: the next pull request is another question.
+#[test]
+fn the_part_asked_for_with_a_pull_request_goes_when_its_fetch_is_stopped() {
+    use glintdiff_core::review_scope::RangePart;
+
+    let fx = create_fixture();
+    let key = fetch_pull_request_locally(&fx);
+    for stopped in [false, true] {
+        let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+        settle(&mut rt);
+        rt.update(|s, _| {
+            s.open_pull_request_prompt();
+            s.open_pr.part = RangePart::SinceReview;
+            s.open_pr.fetching = Some("#7".into());
+        });
+        if stopped {
+            rt.update(|s, _| s.close_open_pull_request());
+        }
+        let opened = opened(&fx, &key);
+        rt.update(|s, _| s.finish_open_pull_request(Ok(opened)));
+        settle(&mut rt);
+        let part = if stopped {
+            RangePart::All
+        } else {
+            RangePart::SinceReview
+        };
+        assert_eq!(rt.state.config.target, key.target().with_part(part));
+    }
+}
+
 #[test]
 fn closing_an_item_takes_it_out_of_the_strip_and_shows_the_one_beside_it() {
     let (fx, linked) = open_work_fixture();
@@ -830,4 +860,26 @@ fn a_pull_request_that_is_not_shown_is_not_what_next_goes_on_from() {
     settle(&mut rt);
     assert_eq!(rt.state.config.target, key.target());
     assert_eq!(rt.state.queue.opened.as_ref().map(|o| &o.key), Some(&row));
+}
+
+#[test]
+fn the_palette_offers_the_review_under_home_after_it_was_open_over_the_review() {
+    let (fx, _linked) = open_work_fixture();
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    let id = rt.state.open_items.active().expect("an item");
+    let offered = |rt: &mut Runtime<AppState>| {
+        press(rt, Key::Text("k".into()), command());
+        assert!(rt.state.palette_open);
+        let rows = rt.state.palette_rows();
+        let shows_it = |e: &crate::PaletteEntry| matches!(e.action, crate::PaletteAction::SwitchToItem(item) if item == id);
+        let found = rows.entries().iter().any(shows_it);
+        press(rt, Key::Escape, Mods::default());
+        found
+    };
+    assert!(!offered(&mut rt), "it is on screen");
+    text_key(&mut rt, "Q");
+    assert!(offered(&mut rt));
+    press(&mut rt, Key::Escape, Mods::default());
+    assert!(!offered(&mut rt));
 }
