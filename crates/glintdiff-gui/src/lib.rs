@@ -11,6 +11,7 @@ pub mod blame_ui;
 pub mod branches_ui;
 pub mod cli;
 pub mod code_mode_ui;
+pub mod code_ui;
 pub(crate) mod cold_trim;
 pub mod comments_ui;
 pub mod compare_ui;
@@ -18,6 +19,7 @@ pub mod copy_ui;
 pub mod crash_ui;
 pub mod description_ui;
 pub mod dialog_ui;
+pub mod file_time;
 pub mod focus_ui;
 pub mod frame_ui;
 pub mod front_matter_ui;
@@ -41,6 +43,7 @@ pub mod renderer;
 pub mod repository_ui;
 pub mod review_queue_ui;
 pub mod rows;
+pub mod search_ui;
 pub mod settings;
 pub mod start_ui;
 pub mod strip_ui;
@@ -97,7 +100,7 @@ use glintdiff_core::providers::{ExternalReviewContext, PublishDefaults, ReviewVe
 use glintdiff_core::pull_request::{PullRequestRef, review_title};
 use glintdiff_core::references::IssuePin;
 use glintdiff_core::review_threads::{CommentFilter, CommentKey, ThreadFolds};
-use glintdiff_core::search::{InFileFind, SearchEvent, SearchQuery, SearchRequest, SearchView};
+use glintdiff_core::search::{InFileFind, SearchEvent, SearchQuery, SearchView};
 use glintdiff_core::store::{
     AnchorKind, CommentEdit, DerivedStatus, DiffSide, EditOutcome, NewComment, ReviewComment,
     ReviewStatus,
@@ -127,7 +130,7 @@ use crate::worker::{AfterReload, Background};
 use glintdiff_core::preview::PreviewKind;
 
 /// What the status bar says while a `g` waits for its second key.
-const G_CHORD_HINT: &str = "g: g top, d definition, b blame, p parent, t/T tab, c commits, w switch to, v changes/code, / search, f find, r references, F filter, a ask/code, y request";
+const G_CHORD_HINT: &str = "g: g top, d definition, b blame, p parent, t/T tab, c commits, w switch to, v changes/code, / search, f find, r uses, F filter, o/O commit of this version, a ask/code, y request";
 
 pub const DEFAULT_NAV_WIDTH: f32 = 290.0;
 pub const MIN_NAV_WIDTH: f32 = 180.0;
@@ -461,12 +464,21 @@ pub enum PaletteAction {
     ViewBranchCommits,
     /// Leave Browse-at-Ref and show the working tree again.
     ReturnToWorkingTree,
+    /// The commits of the file in Code above it, or away again (`H`).
+    ToggleFileTime,
+    /// The version of the file before the one that shows, or after it (`<` / `>`).
+    OlderVersion,
+    NewerVersion,
+    /// The commit whose version of the file shows (`go`).
+    OpenVersionCommit,
+    /// The whole repository at the commit whose version of the file shows (`gO`).
+    BrowseAtVersion,
     /// Move keyboard focus to the diff/source overview rail (`↑`/`↓`/`j`/`k`/`n`/`p` step marks, `Esc` returns).
     FocusOverviewRail,
 }
 
 /// The commands Repo View's palette lists first, in its own group.
-fn repo_view_commands() -> [(&'static str, Option<&'static str>, PaletteAction); 8] {
+fn repo_view_commands() -> [(&'static str, Option<&'static str>, PaletteAction); 13] {
     [
         (
             "Search Repository…",
@@ -504,6 +516,31 @@ fn repo_view_commands() -> [(&'static str, Option<&'static str>, PaletteAction);
             Some("\\"),
             PaletteAction::CrossOver,
         ),
+        (
+            "Show or Hide the File's History",
+            Some("H"),
+            PaletteAction::ToggleFileTime,
+        ),
+        (
+            "Read the Version Before This One",
+            Some("<"),
+            PaletteAction::OlderVersion,
+        ),
+        (
+            "Read the Version After This One",
+            Some(">"),
+            PaletteAction::NewerVersion,
+        ),
+        (
+            "Open the Commit of This Version",
+            Some("go"),
+            PaletteAction::OpenVersionCommit,
+        ),
+        (
+            "Browse Everything at This Version's Commit",
+            Some("gO"),
+            PaletteAction::BrowseAtVersion,
+        ),
     ]
 }
 
@@ -519,6 +556,11 @@ fn repo_view_palette_action(action: &PaletteAction) -> bool {
             | PaletteAction::ToggleGeneratedFiles
             | PaletteAction::ClearFileFilters
             | PaletteAction::CrossOver
+            | PaletteAction::ToggleFileTime
+            | PaletteAction::OlderVersion
+            | PaletteAction::NewerVersion
+            | PaletteAction::OpenVersionCommit
+            | PaletteAction::BrowseAtVersion
     )
 }
 
@@ -711,14 +753,14 @@ pub struct AppState {
     pub repo_files_summary: Option<String>,
     /// The sidebar's path filter field.
     pub tree_filter_path: TextEdit,
-    /// The repository search or references list, while its dialog is open.
+    /// What Code knows beyond the file in its pane.
+    pub code: code_ui::CodeUi,
+    /// The search of the repository or the uses of a symbol, until it is ended.
     pub search: Option<SearchView>,
     /// The number of the next search run.
     pub search_seq: u64,
-    /// The search dialog's query field.
+    /// The search's query field.
     pub search_input: TextEdit,
-    /// Whether the search dialog is open.
-    pub search_open: bool,
     /// In-file find over the Source view, while its bar is open.
     pub find: Option<InFileFind>,
     /// The find bar's query field.
@@ -1166,10 +1208,10 @@ impl AppState {
             repo_files_shown: Vec::new(),
             repo_files_summary: None,
             tree_filter_path: TextEdit::default(),
+            code: code_ui::CodeUi::default(),
             search: None,
             search_seq: 0,
             search_input: TextEdit::default(),
-            search_open: false,
             find: None,
             find_input: TextEdit::default(),
             diff_layout: DiffLayoutMode::SideBySide,
@@ -1501,9 +1543,10 @@ impl AppState {
 
     /// The row at the top of the file list, or `None` while the list does not show it: another
     /// tab is on screen, the list is hidden, or it has not been brought back to its row yet.
-    fn nav_top_row(&self) -> Option<usize> {
+    pub(crate) fn nav_top_row(&self) -> Option<usize> {
         let in_view = self.nav_rows_in_view();
-        let shows = self.tab_shows_file() && self.pending_nav_scroll.is_none();
+        let shows =
+            self.tab_shows_file() && self.pending_nav_scroll.is_none() && !self.search_list_shown();
         (shows && !in_view.is_empty()).then_some(in_view.start)
     }
 
@@ -1518,7 +1561,11 @@ impl AppState {
             frame_ui::WindowTab::Code => self.repo_files_loaded,
             frame_ui::WindowTab::Overview | frame_ui::WindowTab::History => false,
         };
-        if !listed || self.covers_review() || self.panes().list.is_none() {
+        if !listed
+            || self.covers_review()
+            || self.panes().list.is_none()
+            || self.search_list_shown()
+        {
             return false;
         }
         self.pending_nav_scroll = None;
@@ -1557,6 +1604,9 @@ impl AppState {
             return;
         }
         self.remember_view_state();
+        if self.view() == WorkspaceView::Repo {
+            self.frame.code_place = self.code_place_kept();
+        }
         self.leave_history();
         // A commit read over the source belongs to Repo View; another view closes it.
         self.history.close_commit();
@@ -1644,7 +1694,7 @@ impl AppState {
         };
         if self.repo_files.iter().any(|listed| listed == &path) {
             self.expand_parents_of(&path);
-            self.navigate_to_target(path, line, DiffSide::New, false, tx);
+            self.navigate_to_line_now(path, line, None, false, tx);
             return;
         }
         if self
@@ -1755,6 +1805,7 @@ impl AppState {
         if !self.list_shown() {
             self.toggle_file_list();
         }
+        self.show_code_list(search_ui::CodeList::Files);
         self.focus = FocusPane::Files;
         self.pending_focus = Some(TREE_FILTER_INPUT_KEY);
     }
@@ -1783,7 +1834,7 @@ impl AppState {
     }
 
     /// The identifier under the cursor in the file the main pane shows, for `gr`.
-    fn identifier_at_cursor(
+    pub(crate) fn identifier_at_cursor(
         &mut self,
     ) -> Option<(String, Option<glintdiff_core::ast::AstLanguage>)> {
         let (side, line, col) = self.active_diff_cursor?;
@@ -1829,180 +1880,6 @@ impl AppState {
             (focused.stat.path.clone(), pick(identifiers, col)?)
         };
         Some((name, glintdiff_core::ast::AstLanguage::from_path(&path)))
-    }
-
-    /// Opens the repository-wide search (`⇧⌘F`). Nothing is scanned until `Enter`.
-    pub fn open_repo_search(&mut self) {
-        if self.search_open {
-            return;
-        }
-        self.search_seq += 1;
-        self.search = Some(SearchView::text(self.search_seq, SearchQuery::default()));
-        self.search_input = TextEdit::default();
-        self.search_open = true;
-        self.pending_focus = Some(crate::SEARCH_INPUT_KEY);
-        self.palette_open = false;
-    }
-
-    /// Opens `gr`: the textual references of the symbol under the cursor, scanned at once.
-    pub fn open_references(&mut self, tx: Option<&mut Tx>) {
-        if !self.acts_on_tab_file() {
-            return;
-        }
-        let Some((name, language)) = self.identifier_at_cursor() else {
-            self.status_message =
-                Some("No symbol under the cursor to find references of.".to_string());
-            return;
-        };
-        self.search_seq += 1;
-        let search = SearchView::references(self.search_seq, name, language);
-        let (seq, request) = (search.seq, search.request.clone());
-        self.search = Some(search);
-        self.search_input = TextEdit::default();
-        self.search_open = true;
-        self.palette_open = false;
-        self.start_search(seq, request, tx);
-    }
-
-    /// Closes the search or references list and stops its run.
-    pub fn close_search(&mut self) {
-        let was_running = self.search.as_ref().is_some_and(|search| search.running);
-        self.search = None;
-        self.search_open = false;
-        if was_running {
-            self.background.cancel_search();
-        }
-    }
-
-    /// Keeps the dialog's query in step with its field. A changed query drops the old rows:
-    /// they answer a question that is no longer asked.
-    pub fn sync_search_input(&mut self) {
-        let typed = self.search_input.text.clone();
-        let Some(search) = &mut self.search else {
-            return;
-        };
-        if search.query().is_some_and(|query| query.text == typed) {
-            return;
-        }
-        let mut query = search.query().cloned().unwrap_or_default();
-        query.text = typed;
-        search.set_query(query);
-        self.background.cancel_search();
-    }
-
-    /// Starts the query of the search dialog, as run `seq`.
-    pub fn start_search(&mut self, seq: u64, request: SearchRequest, _tx: Option<&mut Tx>) {
-        if request.is_empty() {
-            self.status_message = Some("Type what to search for first.".to_string());
-            return;
-        }
-        if self.search.as_ref().is_none_or(|search| search.seq != seq) {
-            return;
-        }
-        if let Some(search) = &mut self.search {
-            search.restart(seq);
-        }
-        let (repo, context) = match &self.workspace {
-            Some(ws) => (ws.git.clone(), ws.context.clone()),
-            None => return,
-        };
-        // On the search's own threads, also in a test or a headless render: the dialog fills
-        // in as its answers arrive.
-        self.background.start_search(
-            repo,
-            context,
-            self.repo_target(),
-            DiffSide::New,
-            request,
-            seq,
-        );
-    }
-
-    /// Starts the dialog's query again as a new run.
-    pub fn restart_search(&mut self, tx: Option<&mut Tx>) {
-        let Some(search) = &self.search else {
-            return;
-        };
-        let request = search.request.clone();
-        self.search_seq += 1;
-        let seq = self.search_seq;
-        if let Some(search) = &mut self.search {
-            search.restart(seq);
-        }
-        self.start_search(seq, request, tx);
-    }
-
-    /// One event of a search run.
-    pub fn apply_search_event(&mut self, seq: u64, event: SearchEvent) {
-        if !self.search_open {
-            return;
-        }
-        if let Some(search) = &mut self.search {
-            search.apply(seq, event);
-        }
-    }
-
-    /// Selects the result of `path:line:column` and opens it: what a press on a result row
-    /// does. The row names the match, not its place in the list.
-    pub fn select_search_result(&mut self, path: &str, line: u32, column: usize) {
-        let Some(search) = &mut self.search else {
-            return;
-        };
-        let Some(index) = search
-            .results
-            .iter()
-            .position(|found| found.path == path && found.line == line && found.column == column)
-        else {
-            return;
-        };
-        search.selected = index;
-        self.jump_to_search_match(None);
-    }
-
-    /// Opens the match the search list's cursor is on in Repo View's Source view, through the
-    /// jump history.
-    pub fn jump_to_search_match(&mut self, tx: Option<&mut Tx>) {
-        let Some(found) = self
-            .search
-            .as_ref()
-            .and_then(SearchView::selected_match)
-            .cloned()
-        else {
-            return;
-        };
-        // Where the reviewer was is recorded before the switch, so `Ctrl-o` goes back to the
-        // review and not to the Repo View that is opening.
-        let record = self.view() == WorkspaceView::Repo;
-        if !record {
-            if let Some(current) = self.current_jump_location() {
-                self.jump_history.push(current);
-            }
-            // A ref remembered in Repo View would show its version of the file, not the one
-            // the review was searched.
-            self.forget_browse_ref();
-            self.switch_workspace_view(WorkspaceView::Repo, None);
-            self.pending_repo_handoff = None;
-        }
-        self.close_search();
-        self.expand_parents_of(&found.path);
-        // The jump, not the load, puts the cursor on the line: a file that still has to be
-        // read finishes through `continue_jump_after_load`, as a symbol's jump does. A match
-        // is an exact line, so this is the exact jump (`nearest: false`), never the nearest
-        // line the Review <-> Repo handoff takes, and its column is kept.
-        let status_before = self.status_message.clone();
-        self.navigate_to_target_at(
-            found.path.clone(),
-            found.line,
-            Some(found.column),
-            DiffSide::New,
-            record,
-            tx,
-        );
-        // The jump says why it could not land ("line not there", "the review is being
-        // reloaded"); the match's place is only for a jump that did not.
-        if self.status_message == status_before {
-            self.status_message = Some(format!("{}:{}", found.path, found.line));
-        }
     }
 
     /// Opens in-file find (`⌘F` / `Ctrl-f`) over the Source view.
@@ -2076,45 +1953,6 @@ impl AppState {
             .map(|source| (source.path.clone(), found.line, DiffSide::New));
     }
 
-    /// Keys of the search and references dialog: `Esc` closes, `Enter` searches or opens,
-    /// `↑` / `↓`, `Tab` / `Shift-Tab` move the selection, and `Alt-r` / `Alt-c` switch the
-    /// regular expression and matching case. The query field keeps its own keys.
-    pub fn search_key(&mut self, e: &KeyEvent, tx: &mut Tx) -> bool {
-        if let Some(regex) = search_setting_key(e) {
-            toggle_search_option(self, regex);
-            return true;
-        }
-        let Some(key) = ListKey::from_event(e) else {
-            return false;
-        };
-        match key {
-            ListKey::Dismiss => self.close_search(),
-            ListKey::Next | ListKey::Previous => {
-                let delta = if key == ListKey::Next { 1 } else { -1 };
-                let mut revealed = None;
-                if let Some(search) = &mut self.search {
-                    search.move_selection(delta);
-                    revealed = search.selected_match().map(crate::rows::search_result_key);
-                }
-                if let Some(key) = revealed {
-                    tx.scroll_into_view_in(crate::SEARCH_SCROLL_KEY, key);
-                }
-            }
-            ListKey::Accept => {
-                let has_match = self
-                    .search
-                    .as_ref()
-                    .is_some_and(|search| search.selected_match().is_some());
-                if has_match {
-                    self.jump_to_search_match(Some(tx));
-                } else {
-                    self.restart_search(Some(tx));
-                }
-            }
-        }
-        true
-    }
-
     /// Keys of the find bar: `Esc` closes, `Enter` / `Tab` go to the next match and
     /// `Shift-Tab` to the previous one, and `Alt-r` / `Alt-c` switch the regular expression and
     /// matching case.
@@ -2182,7 +2020,7 @@ impl AppState {
     }
 
     /// Opens every folder above `path` in the navigator's tree.
-    fn expand_parents_of(&mut self, path: &str) {
+    pub(crate) fn expand_parents_of(&mut self, path: &str) {
         let mut parent = std::path::Path::new(path)
             .parent()
             .map(std::path::Path::to_path_buf);
@@ -2829,13 +2667,18 @@ impl AppState {
         self.request_reload(then);
     }
 
-    /// Whether Repo View is reading a ref that is not the checked-out tree, refusing a write
+    /// Whether Code is reading a ref that is not the checked-out tree, or a file as an older
+    /// commit has it, refusing a write
     /// with the sentence in core. The one answer both the keys and the assistant drafts use.
     pub(crate) fn browsing_is_read_only(&mut self) -> bool {
-        if !self.is_read_only_browse() {
+        let refusal = if self.is_read_only_browse() {
+            glintdiff_core::refs::BROWSE_WRITE_REFUSAL
+        } else if self.reads_old_version() {
+            glintdiff_core::refs::VERSION_WRITE_REFUSAL
+        } else {
             return false;
-        }
-        self.status_message = Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
+        };
+        self.status_message = Some(refusal.to_string());
         true
     }
 
@@ -2844,6 +2687,10 @@ impl AppState {
     fn editor_unavailable(&mut self) -> bool {
         if self.is_read_only_browse() {
             self.status_message = Some(glintdiff_core::refs::BROWSE_EDITOR_REFUSAL.to_string());
+            return true;
+        }
+        if self.reads_old_version() {
+            self.status_message = Some(glintdiff_core::refs::VERSION_EDITOR_REFUSAL.to_string());
             return true;
         }
         if self.config.target.is_checked_out() {
@@ -2988,7 +2835,7 @@ impl AppState {
         self.diff_opts.ignore_whitespace = !self.diff_opts.ignore_whitespace;
         if self.view() == WorkspaceView::Repo {
             if let Some(path) = self.source_view.as_ref().map(|view| view.path.clone()) {
-                self.open_repo_file(&path, true);
+                self.load_again(&path);
             }
         } else if let Some(path) = self.selected_path.clone() {
             self.select_file(&path);
@@ -3074,6 +2921,8 @@ impl AppState {
         self.status_message = Some(crate::frame_ui::tab_words(
             if glintdiff_core::refs::is_read_only_browse(self.browse_ref()) {
                 glintdiff_core::refs::BROWSE_WRITE_REFUSAL
+            } else if self.reads_old_version() {
+                glintdiff_core::refs::VERSION_WRITE_REFUSAL
             } else {
                 glintdiff_core::workspace_view::REPO_VIEW_COMMENT_REFUSAL
             },
@@ -3288,14 +3137,6 @@ impl AppState {
     /// Opens the focused file at `line` in a desktop-aware external editor (detached, null stdio).
     pub fn open_in_editor(&mut self, line: u32) {
         // `line` is a line of the file in the pane.
-        if self.source_rev.is_some() {
-            self.status_message = Some(
-                "This is another commit's version of the file: the editor opens only the file \
-                 on disk. Ctrl-o returns to it."
-                    .to_string(),
-            );
-            return;
-        }
         if self.editor_unavailable()
             || !self.acts_on_shown_file()
             || self.refuse_editor_at_submodule()
@@ -3558,7 +3399,10 @@ impl AppState {
             self.restore_workspace_view(prev.view);
             if prev.main_view_mode == MainViewMode::Source {
                 match prev.source_rev.clone() {
-                    Some(rev) => self.open_repo_file_at_rev(&prev.path, &rev, prev.line),
+                    Some(rev) => {
+                        self.jumps_to_version();
+                        self.open_repo_file_at_rev(&prev.path, &rev, prev.line);
+                    }
                     // Repo View reads one text: the jump's own machinery keeps the line when
                     // the file still has to be loaded, as it does for a symbol. A pane on
                     // another commit's version reads the file on disk again below.
@@ -3593,7 +3437,10 @@ impl AppState {
             self.restore_workspace_view(next.view);
             if next.main_view_mode == MainViewMode::Source {
                 match next.source_rev.clone() {
-                    Some(rev) => self.open_repo_file_at_rev(&next.path, &rev, next.line),
+                    Some(rev) => {
+                        self.jumps_to_version();
+                        self.open_repo_file_at_rev(&next.path, &rev, next.line);
+                    }
                     // Repo View reads one text: the jump's own machinery keeps the line when
                     // the file still has to be loaded, as it does for a symbol. A pane on
                     // another commit's version reads the file on disk again below.
@@ -4193,6 +4040,11 @@ impl AppState {
                 | PaletteAction::FindInFile
                 | PaletteAction::FindReferences
                 | PaletteAction::FocusOverviewRail
+                | PaletteAction::ToggleFileTime
+                | PaletteAction::OlderVersion
+                | PaletteAction::NewerVersion
+                | PaletteAction::OpenVersionCommit
+                | PaletteAction::BrowseAtVersion
         );
         if acts_on_file && !self.acts_on_tab_file() {
             return;
@@ -4218,6 +4070,11 @@ impl AppState {
             PaletteAction::ToggleFileList => self.toggle_file_list(),
             PaletteAction::ShowTab(tab) => self.show_tab(tab, None),
             PaletteAction::CrossOver => self.cross_over(None),
+            PaletteAction::ToggleFileTime => self.toggle_file_time(),
+            PaletteAction::OlderVersion => self.step_file_time(true),
+            PaletteAction::NewerVersion => self.step_file_time(false),
+            PaletteAction::OpenVersionCommit => self.open_commit_of_version(),
+            PaletteAction::BrowseAtVersion => self.browse_at_version(),
             PaletteAction::CycleTheme => self.cycle_theme(true),
             PaletteAction::OpenThemePicker => self.open_theme_picker(true),
             PaletteAction::SelectTheme(spec) => self.set_theme(spec, true),
@@ -4685,24 +4542,6 @@ pub fn search_setting_key(e: &KeyEvent) -> Option<bool> {
     }
 }
 
-/// Flips one setting of the search dialog's query (`regex` or case) and stops the run its old
-/// rows came from.
-pub fn toggle_search_option(s: &mut AppState, regex: bool) {
-    let Some(search) = &mut s.search else {
-        return;
-    };
-    let Some(mut query) = search.query().cloned() else {
-        return;
-    };
-    if regex {
-        query.options.regex = !query.options.regex;
-    } else {
-        query.options.case_sensitive = !query.options.case_sensitive;
-    }
-    search.set_query(query);
-    s.background.cancel_search();
-}
-
 /// Flips one setting of the find bar's query and finds its matches again.
 pub fn toggle_find_option(s: &mut AppState, regex: bool) {
     let Some(find) = &mut s.find else {
@@ -4714,12 +4553,6 @@ pub fn toggle_find_option(s: &mut AppState, regex: bool) {
         find.query.options.case_sensitive = !find.query.options.case_sensitive;
     }
     s.recompute_find();
-}
-
-/// The keys of the repository search and references dialog, for its `on_key_preview` and for
-/// [`handle_key`], exactly as [`palette_key`] is.
-pub fn search_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
-    s.search_key(e, tx)
 }
 
 /// The keys of the find bar, for its `on_key_preview` and for [`handle_key`].
@@ -4879,9 +4712,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
 
     if chord_char == Some('k') {
         s.pending_g = false;
-        if s.search_open {
-            s.close_search();
-        } else if s.palette_open {
+        if s.palette_open {
             s.palette_open = false;
         } else if !s.dialog_open() {
             s.open_palette();
@@ -5049,11 +4880,6 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         };
     }
 
-    if s.search_open {
-        s.pending_g = false;
-        return s.search_key(e, tx);
-    }
-
     if s.palette_open {
         s.pending_g = false;
         return palette_key(s, e, tx);
@@ -5208,12 +5034,8 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
 
     // `⌘F` / `Ctrl-F` finds in the file the Source view shows; with Shift it searches the
     // whole repository. A dialog that holds text of its own keeps the key.
-    let dialog_holds_text = s.palette_open
-        || s.composer_open
-        || s.publish_open
-        || s.theme_picker_open
-        || s.about_open
-        || s.search_open;
+    let dialog_holds_text =
+        s.palette_open || s.composer_open || s.publish_open || s.theme_picker_open || s.about_open;
     if chord_char == Some('f') && !dialog_holds_text {
         s.pending_g = false;
         if e.mods.shift {
@@ -5315,6 +5137,15 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             s.open_references(Some(tx));
             return true;
         }
+        if (t == "o" || t == "O") && s.pending_g && s.tab() == frame_ui::WindowTab::Code {
+            s.end_g_chord();
+            if t == "o" {
+                s.open_commit_of_version();
+            } else {
+                s.browse_at_version();
+            }
+            return true;
+        }
         if t == "/" && s.pending_g {
             s.end_g_chord();
             s.open_repo_search();
@@ -5356,8 +5187,32 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         && s.focused_pane() != FocusPane::Inspector
     {
         s.history.close_commit();
-        s.keyboard_to(FocusPane::Files);
-        s.status_message = Some("Back to the commit list.".to_string());
+        // On Code the commit was opened from the file that is under it.
+        let to_file = s.tab() == frame_ui::WindowTab::Code;
+        s.keyboard_to(if to_file {
+            FocusPane::Diff
+        } else {
+            FocusPane::Files
+        });
+        let back = ["Back to the commit list.", "Back to the file."][usize::from(to_file)];
+        if to_file {
+            s.return_under_commit();
+        }
+        s.status_message = Some(back.to_string());
+        return true;
+    }
+    // `Esc` takes back what Code shows on top of its files, one thing at a time: the search
+    // that has the keyboard, then the commits above the file with the older version they led to.
+    if e.key == Key::Escape && s.focused_pane() == FocusPane::Files && s.search_list_shown() {
+        s.close_search();
+        return true;
+    }
+    if e.key == Key::Escape
+        && s.focused_pane() != FocusPane::Inspector
+        && s.tab() == frame_ui::WindowTab::Code
+        && (s.file_time_open() || s.reads_old_version())
+    {
+        s.close_file_time();
         return true;
     }
     // `Esc` is the one step back from Browse-at-Ref the banner promises.
@@ -5406,6 +5261,24 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     // `Space`.
     if let Some(step) = Move::from_event(e) {
         return s.move_in_focused_pane(step, tx);
+    }
+
+    // `H` puts the commits of the file above it on Code; `<` and `>` go through them.
+    if let Key::Text(t) = &e.key
+        && !cmd
+        && s.tab() == frame_ui::WindowTab::Code
+    {
+        match t.as_str() {
+            "H" => {
+                s.toggle_file_time();
+                return true;
+            }
+            "<" | ">" if s.file_time_open() && !s.comparison_showing() => {
+                s.step_file_time(t == "<");
+                return true;
+            }
+            _ => {}
+        }
     }
 
     // `H` cycles which comments the Comments tab lists, while the tab is shown.
@@ -6280,7 +6153,6 @@ fn quit_confirm_scene(s: &mut AppState, reason: rune::QuitReason) {
     s.diff_layout = DiffLayoutMode::SideBySide;
     s.inspector_open = false;
     s.palette_open = false;
-    s.search_open = false;
     s.composer_open = false;
     s.publish_open = false;
     s.thread_dialog = None;
@@ -7669,12 +7541,11 @@ pub const SCENES: &[SceneDef] = &[
     ("repo-view-preview", |s| repo_view_scene(s, true)),
     ("repo-commits", |s| repo_commits_scene(s)),
     ("repo-blame", |s| repo_blame_scene(s)),
+    ("file-time", |s| file_time_scene(s)),
     ("repo-search", |s| {
         repo_view_scene(s, false);
         s.status_message = None;
-        s.open_repo_search();
-        s.search_input = TextEdit::new("SourceDiffGutter");
-        s.search = Some(finished_search(SearchView::text(
+        s.show_search_for_scene(finished_search(SearchView::text(
             1,
             SearchQuery::new("SourceDiffGutter"),
         )));
@@ -7682,12 +7553,11 @@ pub const SCENES: &[SceneDef] = &[
     ("repo-references", |s| {
         repo_view_scene(s, false);
         s.status_message = None;
-        s.search = Some(finished_search(SearchView::references(
+        s.show_search_for_scene(finished_search(SearchView::references(
             1,
             "SourceDiffGutter",
             Some(glintdiff_core::ast::AstLanguage::Rust),
         )));
-        s.search_open = true;
     }),
     ("find-in-file", |s| {
         repo_view_scene(s, false);
@@ -8287,13 +8157,24 @@ fn repo_blame_scene(s: &mut AppState) {
     }
     s.focus = FocusPane::Diff;
     s.status_message = None;
+    s.highlighted_line = None;
     s.main_rows_changed();
+}
+
+/// A changed file through time, at the commit before the last one that changed it.
+fn file_time_scene(s: &mut AppState) {
+    repo_view_scene(s, false);
+    s.open_file_time();
+    s.step_file_time(true);
+    s.step_file_time(true);
+    s.status_message = None;
 }
 
 /// The search list the search scene shows: sample matches of a query, as a finished run of
 /// `files` files would have found them. Drawn from this rather than from a scan of the
 /// repository the screenshot is taken in, so the picture does not depend on it.
 fn finished_search(mut search: SearchView) -> SearchView {
+    let text = search.is_text();
     let found = |path: &str, line: u32, column: usize, line_text: &str| {
         glintdiff_core::search::SearchMatch {
             path: path.to_string(),
@@ -8301,7 +8182,7 @@ fn finished_search(mut search: SearchView) -> SearchView {
             column,
             length: 16,
             line_text: line_text.to_string(),
-            is_definition: false,
+            is_definition: !text && line_text.starts_with("pub struct"),
         }
     };
     let seq = search.seq;
@@ -8309,6 +8190,12 @@ fn finished_search(mut search: SearchView) -> SearchView {
         seq,
         SearchEvent::Batch {
             matches: vec![
+                found(
+                    "crates/glintdiff-core/src/workspace_view.rs",
+                    296,
+                    11,
+                    "pub struct SourceDiffGutter {",
+                ),
                 found(
                     "crates/glintdiff-core/src/workspace_view.rs",
                     303,
@@ -8582,6 +8469,9 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         tx.focus_when_shown(key, false);
         changed = true;
     }
+    changed |= s.keep_search_current(tx);
+    changed |= s.reopen_file_time();
+    changed |= s.reveal_in_file_time(tx);
     // A scroll or cursor jump can move the visible window for syntax highlighting and blame.
     s.sync_syntax_viewport();
     s.blame_ensure_visible();

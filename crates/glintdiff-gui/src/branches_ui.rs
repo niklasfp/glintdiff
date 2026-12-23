@@ -514,7 +514,7 @@ impl AppState {
         if browse.is_some() {
             self.leave_code_mode();
         }
-        let keep = self.selected_path.clone();
+        let keep = self.place_in_tree(browse.as_ref().map(|browse| browse.rev.as_str()));
         let browsing = browse.is_some();
         self.views.memory_mut().browse_ref = browse;
         self.source_view = None;
@@ -534,14 +534,21 @@ impl AppState {
         // applied to it: a stale one would show the working tree's files while browsing.
         self.repo_file_info.clear();
         self.repo_files_loaded = false;
-        self.pending_repo_handoff = keep.map(|path| (path, 1));
+        self.code.time = None;
+        self.code.time_again = None;
+        self.code.now = None;
+        self.open_in_tree(keep);
         // Where Code was belongs to the tree that is being left as well.
         self.frame.code_place = None;
         self.returning_to = None;
         if browsing {
+            // From a file of Code the reader goes on in it, from History in the files.
+            let from_code = self.tab() == WindowTab::Code;
             self.leave_history();
             self.main_view_mode = crate::MainViewMode::Source;
-            self.focus = FocusPane::Files;
+            if !from_code {
+                self.keyboard_to(FocusPane::Files);
+            }
             self.nav_scope = crate::NavScope::AllFiles;
         }
         self.main_rows_changed();
@@ -563,6 +570,9 @@ impl AppState {
             return;
         }
         self.views.memory_of_mut(WorkspaceView::Repo).browse_ref = None;
+        self.code.time = None;
+        self.code.time_again = None;
+        self.code.now = None;
         self.source_view = None;
         self.clear_syntax();
         self.source_rev = None;

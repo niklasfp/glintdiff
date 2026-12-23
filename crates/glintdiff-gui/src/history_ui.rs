@@ -45,6 +45,9 @@ pub struct HistoryUi {
     pub filter: TextEdit,
     pub log_seq: u64,
     pub file_seq: u64,
+    /// How many times a file's history was asked for, here or for the row of commits above a
+    /// file on Code: the answers to both are told apart by it.
+    pub(crate) file_asked: u64,
     /// The review's head the log was read at: `r` reads it again only when it moved.
     pub log_head: Option<String>,
     /// The head a file's history was read at, for the same reason.
@@ -77,6 +80,7 @@ impl HistoryUi {
             filter: TextEdit::default(),
             log_seq: 0,
             file_seq: 0,
+            file_asked: 0,
             log_head: None,
             file_head: None,
             inspector: None,
@@ -491,8 +495,9 @@ impl AppState {
             .workspace
             .as_ref()
             .and_then(|ws| ws.context.head_oid.clone());
-        self.history.file_seq += 1;
-        let seq = self.history.file_seq;
+        self.history.file_asked += 1;
+        let seq = self.history.file_asked;
+        self.history.file_seq = seq;
         if let Some(history) = &mut self.history.file {
             history.loading = true;
         }
@@ -693,19 +698,18 @@ impl AppState {
         if !self.panel_shown() || self.view() != crate::WorkspaceView::Repo {
             return;
         }
-        if self.inspector_tab != crate::InspectorTab::FileInfo {
+        // On Code the outline and the facts are one page.
+        if !crate::code_ui::shows_file_page(self) {
             return;
         }
-        let Some(path) = self.shown_path().map(str::to_string) else {
+        let Some(path) = self.path_now() else {
             self.file_dossier.dossier = None;
             self.file_dossier.path = None;
             self.rebuild_file_info();
             return;
         };
-        let head = self
-            .workspace
-            .as_ref()
-            .and_then(|ws| ws.context.head_oid.clone());
+        let browsed = self.browse_ref().map(|browse| browse.rev.clone());
+        let head = self.dossier_head();
         let ready = self.file_dossier.path.as_deref() == Some(path.as_str())
             && self.file_dossier.head == head
             && self.file_dossier.dossier.is_some();
@@ -726,9 +730,16 @@ impl AppState {
         self.send_worker(crate::worker::WorkerReq::LoadFileDossier {
             seq,
             path,
-            rev: None,
+            rev: browsed,
             links: Box::new(self.external.links.clone()),
         });
+    }
+
+    /// The commit the facts about a file are read at.
+    fn dossier_head(&self) -> Option<String> {
+        let head = || self.workspace.as_ref()?.context.head_oid.clone();
+        let browsed = self.browse_ref().map(|browse| browse.rev.clone());
+        browsed.or_else(head)
     }
 
     pub(crate) fn apply_history_resp(&mut self, resp: crate::worker::WorkerResp) {
@@ -770,6 +781,7 @@ impl AppState {
                     commit.cursor = place.cursor.min(commit.len().saturating_sub(1));
                     commit.top.clone_from(&place.top);
                 }
+                self.remember_under_commit();
                 self.history.inspector = Some(commit);
                 // One that is opened again leaves the keyboard in the pane that has it.
                 if place.is_none_or(|place| place.top.is_none()) {
@@ -783,6 +795,13 @@ impl AppState {
                 append,
                 page,
             } => {
+                let mut page = Some(*page);
+                if self.file_time_arrived(seq, append, &mut page) {
+                    return;
+                }
+                let Some(page) = page else {
+                    return;
+                };
                 if seq != self.history.file_seq {
                     return;
                 }
@@ -790,9 +809,9 @@ impl AppState {
                     return;
                 };
                 if append {
-                    history.append(*page);
+                    history.append(page);
                 } else {
-                    history.replace(*page);
+                    history.replace(page);
                     self.history.cursor = self.history.cursor_again.take().unwrap_or(0);
                 }
                 self.clamp_history_cursor();
@@ -804,10 +823,7 @@ impl AppState {
                 }
                 self.file_dossier.loading = false;
                 self.file_dossier.path = Some(path);
-                self.file_dossier.head = self
-                    .workspace
-                    .as_ref()
-                    .and_then(|ws| ws.context.head_oid.clone());
+                self.file_dossier.head = self.dossier_head();
                 self.file_dossier.dossier = Some(*dossier);
                 self.file_dossier.error = None;
                 self.rebuild_file_info();
@@ -831,8 +847,12 @@ impl AppState {
             .filter(|_| self.source_rev.is_none());
         let mut rows =
             glintdiff_core::workspace_view::file_info_rows(source, entry.map(|entry| &entry.stat));
+        if self.source_rev.is_some() {
+            // Whether the review changes the file is not a fact about this version of it.
+            rows.retain(|row| row.label != "Change");
+        }
         if let Some(dossier) = &self.file_dossier.dossier
-            && dossier.path == source.path
+            && Some(&dossier.path) == self.path_now().as_ref()
         {
             rows.extend(glintdiff_core::history::dossier_rows(dossier));
         }
@@ -865,7 +885,7 @@ impl AppState {
             return;
         };
         if row.file_history {
-            self.show_file_history();
+            self.open_file_time();
             return;
         }
         if row.blame {
@@ -883,12 +903,15 @@ impl AppState {
         // Of one on its way into the pane, too, or of the one the tab waits to show again: it is
         // the file the reader was in last.
         let waiting = match self.tab() {
-            WindowTab::Changes => self.frame.changes_place.as_ref(),
-            WindowTab::Code => self.frame.code_place.as_ref(),
+            WindowTab::Changes => self.frame.changes_place.clone(),
+            WindowTab::Code => self.code_place_kept(),
             WindowTab::Overview | WindowTab::History => None,
         };
-        let place = self.main_place().or_else(|| waiting.cloned());
-        let Some(path) = place.map(|place| place.path) else {
+        let place = self.main_place().or(waiting);
+        // The commits of an older version are the ones of the file as it is called now.
+        let now = self.code.now.as_ref().filter(|_| self.reads_old_version());
+        let path = now.map(|now| now.path()).or(place.map(|place| place.path));
+        let Some(path) = path else {
             self.status_message = Some("Open a file to see its history.".to_string());
             return;
         };

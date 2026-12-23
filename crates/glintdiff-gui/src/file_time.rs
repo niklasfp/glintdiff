@@ -1,0 +1,1198 @@
+//! One file through time, on the Code tab: `H` puts a row of the file's commits above its text,
+//! the oldest on the left and the version of now at the right end. Choosing one shows the file
+//! as that commit has it, with the lines it changed marked.
+//!
+//! What is known here is small: the commits ([`FileTime`], pages of
+//! [`glintdiff_core::history::FileHistory`]) and where the reader was in the version of now
+//! ([`NowPlace`]). Which commit is chosen is not kept: it is the version in the pane, or the one
+//! on its way there. A version that was reached another way (`gp`, `Ctrl-o`) is named by the
+//! same strip, without the row of commits.
+//!
+//! The reader stays on the line. Which line of another version that is comes from comparing the
+//! two texts on the worker ([`WorkerReq::FindLine`]), asked for just before the version itself,
+//! so that the cursor is put there once. A reader who has not moved since gets back exactly to
+//! where they were in the version of now, however much the versions between differ.
+//!
+//! A file at an older commit is read-only, like a browsed ref: `AppState::reads_old_version` is
+//! what every write asks.
+
+use glintdiff_core::file_versions::{FileVersion, LineIn};
+use glintdiff_core::git::FileChangeKind;
+use glintdiff_core::history::{FileHistory, FileHistoryEntry, FileHistoryPage};
+use glintdiff_core::refs::BrowseRef;
+use glintdiff_core::shown_file::ShownFile;
+use rune::{Cursor, El, TextStyle, Tx, col, el, row, text};
+use rune_kit::Kit;
+
+use crate::frame_ui::WindowTab;
+use crate::places::MainPlace;
+use crate::theme::GuiTheme;
+use crate::worker::WorkerReq;
+use crate::{AppState, MainViewMode, WorkspaceView};
+
+/// The strip above the file: the version that shows and, while the history is open, the row.
+pub const TIME_STRIP_KEY: &str = "file-time";
+/// The row of commits, which scrolls sideways.
+pub const TIME_ROW_KEY: &str = "file-time-row";
+/// The version of now, at the right end of the row.
+pub const TIME_NOW_KEY: &str = "file-time-now";
+/// Reads the commits before the oldest one of the row.
+const TIME_OLDER_KEY: &str = "file-time-older";
+/// How wide a commit of the row is.
+const COMMIT_WIDTH: f32 = 84.0;
+
+/// The key of the commit `oid` in the row.
+pub fn time_commit_key(oid: &str) -> String {
+    format!("file-time-{oid}")
+}
+
+/// A line of a version of a file: of the commit `rev`, or of the version of now.
+#[derive(Clone, Debug, PartialEq)]
+struct VersionLine {
+    path: String,
+    rev: Option<String>,
+    line: u32,
+}
+
+/// The way back from an older version: where the reader was in the version of now.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NowPlace {
+    place: MainPlace,
+    /// The reader has been on the same line since, whichever versions they looked at.
+    stayed: bool,
+    /// Where they came to in the version that is in the pane.
+    landed: Option<VersionLine>,
+    /// The line the version on its way is opened at is worked out from this one.
+    from: VersionLine,
+    /// The path of the version that was asked for last.
+    reads: String,
+}
+
+impl NowPlace {
+    /// The path of the file in the version of now.
+    pub(crate) fn path(&self) -> String {
+        self.place.path.clone()
+    }
+}
+
+/// The row of commits above the file.
+#[derive(Debug)]
+pub struct FileTime {
+    /// The path of the file now.
+    path: String,
+    /// Its commits, newest first, back through its renames.
+    pub history: FileHistory,
+    seq: u64,
+    /// The commit that is browsed: the history is of the file as that commit has it.
+    rev: Option<String>,
+    head: Option<String>,
+    /// `<` at the oldest commit asked for the ones before it, and goes on to the next of them.
+    step_on: bool,
+    /// The commit to bring into view, by its key.
+    reveal: Option<String>,
+    /// Changes with the commits.
+    version: u64,
+}
+
+/// What the line a version is asked for is for.
+#[derive(Clone, Debug, PartialEq)]
+enum LineFor {
+    /// The version on its way into the pane opens there.
+    Load,
+    /// The same line in Changes (`\`).
+    Changes { path: String },
+    /// The file opens there once the files of the other tree are listed.
+    Tree { path: String },
+}
+
+/// The file that opens in another tree of Code ([`AppState::open_in_tree`]).
+#[derive(Clone, Debug)]
+pub(crate) struct TreePlace {
+    path: String,
+    line: u32,
+    /// The text the line is counted in, when it is another one than the tree has.
+    text: Option<LineIn>,
+}
+
+/// A question about a line that has not been answered.
+#[derive(Clone, Debug)]
+pub(crate) struct LineAsked {
+    seq: u64,
+    what: LineFor,
+    /// The same number, where the versions cannot be compared.
+    otherwise: u32,
+}
+
+impl AppState {
+    // ----- Which version shows ------------------------------------------------------------
+
+    /// The commit whose version of the file Code shows, or is about to show. `None` for the
+    /// file as the item that is open has it.
+    pub fn version_shown(&self) -> Option<&str> {
+        if self.view() != WorkspaceView::Repo {
+            return None;
+        }
+        match self.pending_load() {
+            Some(load) if load.view == MainViewMode::Source => load.version(),
+            _ => self.source_rev.as_deref(),
+        }
+    }
+
+    /// Whether one file is read as an older commit has it: like a browsed ref it is read-only.
+    pub fn reads_old_version(&self) -> bool {
+        self.version_shown().is_some()
+    }
+
+    /// The version of the file in the pane as a ref that is browsed, for the checks that ask
+    /// about one: the same holds for one file at a commit.
+    pub(crate) fn version_as_ref(&self) -> Option<BrowseRef> {
+        self.version_shown().map(BrowseRef::of_commit)
+    }
+
+    /// The path the file in the pane has now, when it shows a version with another name.
+    pub(crate) fn path_now(&self) -> Option<String> {
+        let shown = self.shown_path()?;
+        if self.source_rev.is_some()
+            && let Some(now) = &self.code.now
+        {
+            return Some(now.place.path.clone());
+        }
+        Some(self.path_in_review(shown))
+    }
+
+    /// The path the review has for the file `path` of an older tree: its new name when the
+    /// review renames it.
+    fn path_in_review(&self, path: &str) -> String {
+        let renamed = |from: &str| {
+            let renamed = self.entries.iter();
+            let mut renamed = renamed.filter(|e| e.stat.old_path.as_deref() == Some(from));
+            renamed.next().map(|e| e.stat.path.clone())
+        };
+        let changed = self.entries.iter().any(|e| e.stat.path == path);
+        let renamed = (!changed).then(|| renamed(path)).flatten();
+        renamed.unwrap_or_else(|| path.to_string())
+    }
+
+    /// Where the cursor is in the version in the pane.
+    fn line_in_pane(&self) -> Option<VersionLine> {
+        Some(VersionLine {
+            path: self.shown_path()?.to_string(),
+            rev: self.source_rev.clone(),
+            line: self.cursor_line().map_or(1, |(_, line)| line),
+        })
+    }
+
+    /// The line of the version of now the reader is on, when it is known without comparing
+    /// versions: they are in that version, or have not moved since they left it.
+    pub(crate) fn line_now(&self) -> Option<u32> {
+        if self.is_read_only_browse() {
+            return None;
+        }
+        let here = self.line_in_pane()?;
+        if here.rev.is_none() {
+            return Some(here.line);
+        }
+        let now = self.code.now.as_ref()?;
+        let stayed = now.stayed && now.landed.as_ref() == Some(&here);
+        stayed.then_some(now.place.line)
+    }
+
+    // ----- Going to a version -------------------------------------------------------------
+
+    /// Shows the file as `rev` has it, where it can be at another path, or as it is now. The
+    /// reader stays on their line. Returns whether it was asked for.
+    pub fn read_version(&mut self, path: &str, rev: Option<&str>) -> bool {
+        if !self.has_worker() || self.tab() != WindowTab::Code {
+            return false;
+        }
+        let Some(from) = self.leave_version(path) else {
+            return false;
+        };
+        self.returning_to = None;
+        self.load_version_from(path, rev, from);
+        true
+    }
+
+    /// Takes note of where the reader is before the version of `path` comes into the pane, and
+    /// says which line its own is worked out from.
+    fn leave_version(&mut self, path: &str) -> Option<VersionLine> {
+        if self.code.now.is_none() {
+            // The file can still be on its way into the pane: the reader is where it opens.
+            let place = self.main_place()?;
+            if place.view != MainViewMode::Source {
+                return None;
+            }
+            let here = VersionLine {
+                path: place.path.clone(),
+                rev: place.rev.clone(),
+                line: place.line.max(1),
+            };
+            let place = if here.rev.is_none() {
+                place
+            } else {
+                self.place_not_known(here.path.clone())
+            };
+            self.code.now = Some(NowPlace {
+                stayed: place.line > 0,
+                place,
+                landed: None,
+                from: here.clone(),
+                reads: path.to_string(),
+            });
+            return Some(here);
+        }
+        let here = self.line_in_pane()?;
+        let now = self.code.now.as_mut()?;
+        now.stayed &= now.landed.as_ref().is_none_or(|landed| *landed == here);
+        now.from = if now.stayed {
+            VersionLine {
+                path: now.place.path.clone(),
+                rev: None,
+                line: now.place.line,
+            }
+        } else if now.landed.is_some() {
+            here
+        } else {
+            now.from.clone()
+        };
+        now.reads = path.to_string();
+        Some(now.from.clone())
+    }
+
+    /// The version of now of the file at `path`, for a reader who came to an older one without
+    /// having been in it.
+    fn place_not_known(&self, path: String) -> MainPlace {
+        MainPlace::in_source(self.path_in_review(&path), 0)
+    }
+
+    fn load_version_from(&mut self, path: &str, rev: Option<&str>, from: VersionLine) {
+        let line = from.line;
+        let to = FileVersion {
+            path: path.to_string(),
+            rev: rev.map(str::to_string),
+            target: self.repo_target(),
+        };
+        // Before the version itself: the worker answers in order, so the line is known when the
+        // text arrives.
+        self.code.found = None;
+        self.ask_for_line(from, to, LineFor::Load);
+        let asked = self.code.asked.take();
+        let line = self.code.found.take().unwrap_or(line);
+        self.load_version(path, rev, line);
+        if self.pending_load().is_some() {
+            self.code.asked = asked;
+        }
+    }
+
+    /// Asks the worker which line of `to` the line `from` is.
+    fn ask_for_line(&mut self, from: VersionLine, to: FileVersion, what: LineFor) {
+        let shown = (self.line_in_pane().as_ref() == Some(&from))
+            .then(|| self.source_view.as_ref().and_then(ShownFile::of_source))
+            .flatten();
+        let otherwise = from.line;
+        let from = match shown {
+            Some(shown) => LineIn::Shown(shown),
+            None => LineIn::Version(FileVersion {
+                path: from.path,
+                rev: from.rev,
+                target: self.repo_target(),
+            }),
+        };
+        self.send_line_question(from, otherwise, to, what);
+    }
+
+    fn send_line_question(&mut self, from: LineIn, line: u32, to: FileVersion, what: LineFor) {
+        self.code.line_seq += 1;
+        let seq = self.code.line_seq;
+        self.code.asked = Some(LineAsked {
+            seq,
+            what,
+            otherwise: line,
+        });
+        self.send_worker(WorkerReq::FindLine {
+            seq,
+            from: Box::new(from),
+            line,
+            to: Box::new(to),
+        });
+    }
+
+    /// The worker said which line it is. An answer to a question that was replaced, or whose
+    /// reason is gone, changes nothing.
+    pub(crate) fn line_found(&mut self, seq: u64, line: Option<u32>) {
+        let Some(asked) = self.code.asked.take_if(|asked| asked.seq == seq) else {
+            return;
+        };
+        let line = line.unwrap_or(asked.otherwise);
+        match asked.what {
+            LineFor::Load => {
+                if !self.version_opens_at(line) {
+                    // The answer was there before the version was asked for.
+                    self.code.found = Some(line);
+                }
+            }
+            // Home or the queue came over the file since: the reader is not sent anywhere.
+            LineFor::Changes { .. } if self.covers_review() => {}
+            LineFor::Changes { path } => self.cross_to_changes(path, line, None),
+            LineFor::Tree { path } => {
+                if let Some((waiting, at)) = &mut self.pending_repo_handoff
+                    && *waiting == path
+                {
+                    *at = line;
+                }
+            }
+        }
+    }
+
+    /// Whether the line of the version on its way is still being worked out.
+    pub(crate) fn line_is_asked(&self) -> bool {
+        (self.code.asked.as_ref()).is_some_and(|asked| asked.what == LineFor::Load)
+    }
+
+    /// The reader asked for something else than the line of a question was for.
+    pub(crate) fn forget_line_asked(&mut self) {
+        self.code.asked = None;
+    }
+
+    /// The tab is left: the answer to a question that is open is not waited for. A version on its
+    /// way is kept as one whose line is not known, so that it is worked out when the tab shows
+    /// again.
+    pub(crate) fn leave_line_open(&mut self) {
+        if self.line_is_asked() {
+            self.version_opens_at(0);
+        }
+        self.forget_line_asked();
+    }
+
+    /// A commit is about to take the place of the file on Code.
+    pub(crate) fn remember_under_commit(&mut self) {
+        if self.tab() == WindowTab::Code && self.history.inspector.is_none() {
+            self.code.under_commit = self.main_place();
+        }
+    }
+
+    /// The commit over the file is closed: the file is where it was read.
+    pub(crate) fn return_under_commit(&mut self) {
+        if let Some(place) = self.code.under_commit.take()
+            && self.shown_path() == Some(place.path.as_str())
+            && self.source_rev == place.rev
+        {
+            self.open_place(place);
+        }
+    }
+
+    /// `\` from a version whose line is not known in the version of now: Changes shows it when
+    /// the worker has found it.
+    pub(crate) fn ask_line_for_changes(&mut self, path: String) {
+        let Some(from) = self.line_in_pane() else {
+            return;
+        };
+        let to = FileVersion {
+            path: path.clone(),
+            rev: None,
+            target: self.config.target.clone(),
+        };
+        self.ask_for_line(from, to, LineFor::Changes { path });
+    }
+
+    /// Code is about to show another tree: which file opens there, the line it is on now and
+    /// the text that line is counted in. `rev` is the commit that will be browsed, `None` for
+    /// the item's own tree.
+    pub(crate) fn place_in_tree(&self, rev: Option<&str>) -> Option<TreePlace> {
+        let version = |path: &str, rev: &Option<String>| {
+            LineIn::Version(FileVersion {
+                path: path.to_string(),
+                rev: rev.clone(),
+                target: self.repo_target(),
+            })
+        };
+        let (path, line, at, text) = match self.line_in_pane() {
+            Some(here) if self.tab() == WindowTab::Code => {
+                let shown = self.source_view.as_ref().and_then(ShownFile::of_source);
+                let text = shown.map_or_else(|| version(&here.path, &here.rev), LineIn::Shown);
+                (here.path, here.line, here.rev, Some(text))
+            }
+            _ => match &self.frame.code_place {
+                Some(place) if place.line > 0 => (
+                    place.path.clone(),
+                    place.line,
+                    place.rev.clone(),
+                    Some(version(&place.path, &place.rev)),
+                ),
+                _ => (self.selected_path.clone()?, 1, None, None),
+            },
+        };
+        // The very commit whose version it is: the line is the line.
+        let same = rev.is_some() && rev == at.as_deref();
+        let path = match (&self.code.now, rev) {
+            (Some(now), None) if at.is_some() => now.place.path.clone(),
+            (_, None) => self.path_in_review(&path),
+            _ => path,
+        };
+        Some(TreePlace {
+            path,
+            line,
+            text: text.filter(|_| !same),
+        })
+    }
+
+    /// The file of the tree Code shows from here on opens at `place`: at the line there that
+    /// is the one the reader was on.
+    pub(crate) fn open_in_tree(&mut self, place: Option<TreePlace>) {
+        let Some(place) = place else {
+            self.pending_repo_handoff = None;
+            return;
+        };
+        self.pending_repo_handoff = Some((place.path.clone(), place.line));
+        let Some(text) = place.text.filter(|_| self.has_worker()) else {
+            return;
+        };
+        let to = FileVersion {
+            path: place.path.clone(),
+            rev: None,
+            target: self.repo_target(),
+        };
+        // Answered before the listing the file waits for.
+        let what = LineFor::Tree { path: place.path };
+        self.send_line_question(text, place.line, to, what);
+    }
+
+    /// An older version is about to come into the pane at a line that is known: "Blame parent
+    /// commit" names it.
+    pub(crate) fn leave_for_version(&mut self, path: &str) {
+        self.leave_version(path);
+    }
+
+    /// The jump history leads to an older version: the line there is not the one the reader
+    /// left the version of now on.
+    pub(crate) fn jumps_to_version(&mut self) {
+        if let Some(now) = &mut self.code.now {
+            now.stayed = false;
+        }
+    }
+
+    /// The version `path` at `place`'s commit is asked for again, whose line was still being
+    /// worked out when the reader left. Returns whether that is what `place` is.
+    pub(crate) fn reads_version_again(&mut self, place: &MainPlace) -> bool {
+        if place.line > 0 || self.tab() != WindowTab::Code {
+            return false;
+        }
+        let Some(from) = self
+            .code
+            .now
+            .as_ref()
+            .filter(|now| now.reads == place.path && now.from.line > 0)
+            .map(|now| now.from.clone())
+        else {
+            return false;
+        };
+        self.load_version_from(&place.path, place.rev.as_deref(), from);
+        true
+    }
+
+    /// Code is about to load `path`, of the commit `rev` or of now. The commits of another file
+    /// and the way back to it go.
+    pub(crate) fn file_goes_on(&mut self, path: &str, rev: Option<&str>) {
+        let now = self.code.now.as_ref();
+        let of_now = now.is_some_and(|now| now.place.path == path);
+        let of_time = self.code.time.as_ref().is_some_and(|time| {
+            time.path == path || time.history.entries.iter().any(|entry| entry.path == path)
+        });
+        let read = rev.is_some() && now.is_some_and(|now| now.reads == path);
+        if !of_now && !read {
+            self.code.now = None;
+        }
+        if !of_now && !read && !of_time {
+            self.code.time = None;
+        }
+        if !of_now && !read && self.code.time_again.as_deref() != Some(path) {
+            self.code.time_again = None;
+        }
+    }
+
+    /// A version of a file has come into the pane, and the cursor is where it opens.
+    pub(crate) fn version_arrived(&mut self) {
+        if self.view() != WorkspaceView::Repo {
+            return;
+        }
+        if self.source_rev.is_none() {
+            self.code.now = None;
+            return;
+        }
+        let Some(here) = self.line_in_pane() else {
+            return;
+        };
+        if self.code.now.is_none() {
+            let place = self.place_not_known(here.path.clone());
+            self.code.now = Some(NowPlace {
+                place,
+                stayed: false,
+                landed: None,
+                from: here.clone(),
+                reads: here.path.clone(),
+            });
+        }
+        if let Some(now) = &mut self.code.now {
+            // The same version read again: the reader can have moved in it since.
+            let again = (now.landed.as_ref())
+                .is_some_and(|landed| landed.path == here.path && landed.rev == here.rev);
+            if !again {
+                now.landed = Some(here);
+            }
+        }
+    }
+
+    /// An older version could not be read: the pane stays on the version it has.
+    pub(crate) fn version_not_read(&mut self) {
+        self.code.asked = None;
+        if self.source_rev.is_none() {
+            self.code.now = None;
+        }
+    }
+
+    /// Back to the file as it is now: exactly where the reader was in it, or the line they have
+    /// gone to since.
+    pub fn read_now(&mut self) {
+        if !self.reads_old_version() {
+            return;
+        }
+        let here = self.line_in_pane();
+        let exact = self.code.now.as_ref().filter(|now| {
+            let stayed = now.landed.is_none() || now.landed == here;
+            now.stayed && stayed && now.place.line > 0
+        });
+        if let Some(place) = exact.map(|now| now.place.clone()) {
+            self.open_place(place);
+            return;
+        }
+        let path = match (&self.code.now, &here) {
+            (Some(now), _) => now.place.path.clone(),
+            (None, Some(here)) => self.path_in_review(&here.path),
+            (None, None) => return,
+        };
+        self.read_version(&path, None);
+    }
+
+    // ----- The row of commits -------------------------------------------------------------
+
+    /// Whether the commits of the file are above it.
+    pub fn file_time_open(&self) -> bool {
+        self.tab() == WindowTab::Code && self.code.time.is_some()
+    }
+
+    /// The file whose commits are above it.
+    pub(crate) fn file_time_path(&self) -> Option<String> {
+        self.code.time.as_ref().map(|time| time.path.clone())
+    }
+
+    /// The commits that were open when the item was left are read again once their file is in
+    /// the pane. Called when a file arrives and by the poll of every frame.
+    pub(crate) fn reopen_file_time(&mut self) -> bool {
+        if self.code.time_again.is_none()
+            || self.tab() != WindowTab::Code
+            || self.shown_path().is_none()
+            || self.main_view_mode != MainViewMode::Source
+            || self.pending_load().is_some()
+        {
+            return false;
+        }
+        let path = self.code.time_again.take();
+        if path == self.path_now() {
+            self.open_file_time();
+        }
+        true
+    }
+
+    /// `H` on Code and the **History** button.
+    pub fn toggle_file_time(&mut self) {
+        let waits = self.code.time_again.take().is_some();
+        if self.file_time_open() || waits {
+            self.close_file_time();
+        } else {
+            self.open_file_time();
+        }
+    }
+
+    /// Puts the commits of the file in the pane above it.
+    pub fn open_file_time(&mut self) {
+        let place = self.main_place().map(|place| place.path);
+        let path = if self.source_rev.is_some() {
+            self.path_now()
+        } else {
+            place
+        };
+        let Some(path) = path.filter(|_| self.tab() == WindowTab::Code) else {
+            self.status_message = Some("Open a file to see its history.".to_string());
+            return;
+        };
+        if !self.has_worker() {
+            return;
+        }
+        self.code.time = Some(FileTime {
+            history: FileHistory::new(path.clone()),
+            path: path.clone(),
+            seq: 0,
+            rev: self.browse_ref().map(|browse| browse.rev.clone()),
+            head: None,
+            step_on: false,
+            reveal: Some(TIME_NOW_KEY.to_string()),
+            version: 0,
+        });
+        self.ask_for_file_time(path, false);
+    }
+
+    fn ask_for_file_time(&mut self, path: String, more: bool) {
+        let head = self.review_head();
+        self.history.file_asked += 1;
+        let seq = self.history.file_asked;
+        let Some(time) = &mut self.code.time else {
+            return;
+        };
+        let cursor = more.then(|| time.history.more()).flatten();
+        if more && cursor.is_none() {
+            return;
+        }
+        time.seq = seq;
+        time.head = head;
+        time.history.loading = true;
+        let rev = time.rev.clone();
+        self.send_worker(WorkerReq::LoadFileHistory {
+            seq,
+            path,
+            cursor,
+            append: more,
+            rev,
+            links: Box::new(self.external.links.clone()),
+        });
+    }
+
+    fn review_head(&self) -> Option<String> {
+        let ws = self.workspace.as_ref()?;
+        ws.context.head_oid.clone()
+    }
+
+    /// The review was read again: so are the commits when its head has moved.
+    pub(crate) fn refresh_file_time(&mut self) {
+        let head = self.review_head();
+        let Some(time) = &self.code.time else {
+            return;
+        };
+        if time.rev.is_none() && time.head != head {
+            let path = time.path.clone();
+            self.ask_for_file_time(path, false);
+        }
+    }
+
+    /// A page of commits. Returns whether the row above the file had asked for it.
+    pub(crate) fn file_time_arrived(
+        &mut self,
+        seq: u64,
+        append: bool,
+        page: &mut Option<FileHistoryPage>,
+    ) -> bool {
+        // A file that is renamed and not committed has its commits under the name it had.
+        let named_before = (self.code.time.as_ref())
+            .and_then(|time| {
+                self.entries
+                    .iter()
+                    .find(|entry| entry.stat.path == time.path)
+            })
+            .and_then(|entry| entry.stat.old_path.clone());
+        let Some(time) = self.code.time.as_mut().filter(|time| time.seq == seq) else {
+            return false;
+        };
+        let Some(page) = page.take() else {
+            return false;
+        };
+        if append {
+            let oldest = time.history.entries.last().map(|entry| entry.oid.clone());
+            time.history.append(page);
+            time.reveal = oldest.map(|oid| time_commit_key(&oid));
+        } else {
+            time.history.replace(page);
+        }
+        time.version += 1;
+        let nothing = time.history.is_empty() && !time.history.can_load_more();
+        let before = named_before.filter(|before| nothing && *before != time.history.path);
+        let goes_on = std::mem::take(&mut time.step_on);
+        if let Some(path) = before {
+            self.ask_for_file_time(path, false);
+        } else if goes_on {
+            self.step_file_time(true);
+        } else if !append {
+            self.reveal_version();
+        }
+        true
+    }
+
+    /// The commits could not be read. Returns whether the row had asked for them.
+    pub(crate) fn file_time_failed(&mut self, seq: u64) -> bool {
+        let Some(time) = self.code.time.as_mut().filter(|time| time.seq == seq) else {
+            return false;
+        };
+        time.history.loading = false;
+        time.step_on = false;
+        true
+    }
+
+    fn reveal_version(&mut self) {
+        let key = match self.version_shown() {
+            Some(oid) => time_commit_key(oid),
+            None => TIME_NOW_KEY.to_string(),
+        };
+        if let Some(time) = &mut self.code.time {
+            time.reveal = Some(key);
+        }
+    }
+
+    /// Takes the commits away. A reader who looks at an older version is back in the version of
+    /// now, on the line they were on when they left it.
+    pub fn close_file_time(&mut self) {
+        self.code.time = None;
+        if !self.reads_old_version() {
+            return;
+        }
+        let now = self.code.now.as_ref().map(|now| now.place.clone());
+        match now.filter(|place| place.line > 0) {
+            Some(place) => {
+                self.open_place(place);
+            }
+            None => self.read_now(),
+        }
+        self.status_message = Some("Back to the file as it is now.".to_string());
+    }
+
+    /// The commit of the row whose version shows: its place in the history, newest first.
+    fn time_position(&self) -> Option<usize> {
+        let shown = self.version_shown()?;
+        let entries = &self.code.time.as_ref()?.history.entries;
+        entries.iter().position(|entry| entry.oid == shown)
+    }
+
+    /// Shows the file as the commit `oid` of the row has it.
+    pub fn choose_version(&mut self, oid: &str) {
+        let Some(entry) = self
+            .code
+            .time
+            .as_ref()
+            .and_then(|time| time.history.entries.iter().find(|entry| entry.oid == oid))
+        else {
+            return;
+        };
+        let path = entry.path.clone();
+        let said = format!("{} {}", entry.short_oid, entry.subject);
+        if self.read_version(&path, Some(oid)) {
+            self.status_message = Some(said);
+            self.reveal_version();
+        }
+    }
+
+    /// `<` and `>`: the version before the one that shows, or after it.
+    pub fn step_file_time(&mut self, older: bool) {
+        let at = self.time_position();
+        let on_now = !self.reads_old_version();
+        let Some(time) = &mut self.code.time else {
+            return;
+        };
+        let count = time.history.len();
+        let to = match (at, older) {
+            (Some(at), true) => at + 1,
+            (None, true) => 0,
+            (Some(0) | None, false) if !on_now => {
+                self.read_now();
+                self.status_message = Some("The file as it is now.".to_string());
+                self.reveal_now();
+                return;
+            }
+            (Some(at), false) => at - 1,
+            (None, false) => {
+                self.status_message = Some("This is the file as it is now.".to_string());
+                return;
+            }
+        };
+        if to < count {
+            let oid = time.history.entries[to].oid.clone();
+            self.choose_version(&oid);
+        } else if time.history.can_load_more() {
+            time.step_on = true;
+            self.read_older_versions();
+        } else {
+            self.status_message = Some(match time.history.loading {
+                true => "The commits of the file are being read.".to_string(),
+                false => "This is the oldest version of the file there is.".to_string(),
+            });
+        }
+    }
+
+    fn reveal_now(&mut self) {
+        if let Some(time) = &mut self.code.time {
+            time.reveal = Some(TIME_NOW_KEY.to_string());
+        }
+    }
+
+    /// Reads the commits before the oldest one of the row.
+    pub fn read_older_versions(&mut self) {
+        let Some(time) = &self.code.time else {
+            return;
+        };
+        if time.history.loading || !time.history.can_load_more() {
+            return;
+        }
+        let path = time.history.path.clone();
+        self.status_message = Some("Reading older commits…".to_string());
+        self.ask_for_file_time(path, true);
+    }
+
+    /// Opens the commit whose version shows (`go`).
+    pub fn open_commit_of_version(&mut self) {
+        match self.version_shown().map(str::to_string) {
+            Some(oid) => self.open_commit(oid),
+            None => self.say_no_version(),
+        }
+    }
+
+    /// Browses the whole repository at the commit whose version shows (`gO`).
+    pub fn browse_at_version(&mut self) {
+        match self.version_as_ref() {
+            Some(browse) => {
+                let said = browse.banner();
+                self.set_browse_ref(Some(browse));
+                self.status_message = Some(said);
+            }
+            None => self.say_no_version(),
+        }
+    }
+
+    fn say_no_version(&mut self) {
+        self.status_message = Some(
+            "This is the file as it is now. Open its history (H) and choose a commit first."
+                .to_string(),
+        );
+    }
+
+    /// Brings the chosen commit into view in the row, when it is asked for. Called by the poll
+    /// of every frame.
+    pub(crate) fn reveal_in_file_time(&mut self, tx: &mut Tx) -> bool {
+        if !self.file_time_open() || self.covers_review() {
+            return false;
+        }
+        let Some(key) = self.code.time.as_mut().and_then(|time| time.reveal.take()) else {
+            return false;
+        };
+        tx.scroll_into_view_in(TIME_ROW_KEY, key);
+        true
+    }
+}
+
+// ----- Drawing ----------------------------------------------------------------------------
+
+fn said_at(s: &AppState, seconds: i64) -> String {
+    chrono::DateTime::from_timestamp(seconds, 0)
+        .map(|at| s.clock.short(at))
+        .unwrap_or_default()
+}
+
+/// The **History** button above the file.
+pub(crate) fn history_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    crate::code_ui::header_toggle(
+        "btn-source-history",
+        "History",
+        s.file_time_open(),
+        "The file through time (H)",
+        |st: &mut AppState| st.toggle_file_time(),
+        theme,
+        kit,
+    )
+}
+
+/// The strip between the header of the file and its text: which version shows and what can be
+/// done with it, and the commits while they are open.
+pub(crate) fn render_strip(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
+    if s.tab() != WindowTab::Code || !(s.file_time_open() || s.reads_old_version()) {
+        return None;
+    }
+    let mut strip = col()
+        .key(TIME_STRIP_KEY)
+        .role("group")
+        .label("The file through time")
+        .w_full()
+        .fill(theme.panel)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
+        .child(version_line(s, theme, kit));
+    if let Some(time) = &s.code.time {
+        strip = strip.children(commits(s, time, theme, kit));
+    }
+    Some(strip)
+}
+
+/// What shows and, for an older version, what can be done from there.
+fn version_line(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    let shown = s.version_shown();
+    let entry = s.time_position().and_then(|at| {
+        let time = s.code.time.as_ref()?;
+        time.history.get(at)
+    });
+    let semibold = TextStyle {
+        weight: 600.0,
+        ..theme.small(kit)
+    };
+    let (heading, about) = match (shown, entry) {
+        (Some(_), Some(entry)) => (entry.subject.clone(), about_commit(s, entry)),
+        (Some(_), None) => ("An older version of the file".to_string(), String::new()),
+        (None, _) => ("The file as it is now".to_string(), String::new()),
+    };
+    let line = col().w_full().px(12.0).py(6.0).gap(6.0).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(heading)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0)
+                    .font(semibold)
+                    .color(theme.ink),
+            )
+            .child(text(about).font(theme.small(kit)).color(theme.muted)),
+    );
+    let Some(oid) = shown else {
+        return line;
+    };
+    let short = glintdiff_core::history::short_id(oid);
+    let action = |key: &'static str, label: &'static str, help: &'static str| {
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .help(help)
+            .px(8.0)
+            .py(3.0)
+            .radius(5.0)
+            .fill(theme.bar)
+            .border(1.0, theme.border_subtle)
+            .cursor(Cursor::Pointer)
+            .child(text(label).font(theme.small(kit)).color(theme.ink))
+    };
+    let actions = row()
+        .w_full()
+        .flex_wrap()
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(format!("At {short} · read-only"))
+                .key("file-time-version")
+                .font(theme.small(kit))
+                .color(theme.info),
+        )
+        .child(
+            action(
+                "file-time-open-commit",
+                "Open commit",
+                "Show what this commit changed (go)",
+            )
+            .on_press(|st: &mut AppState| st.open_commit_of_version()),
+        )
+        .child(
+            action(
+                "file-time-browse",
+                "Browse everything here",
+                "Read the whole repository as this commit has it (gO)",
+            )
+            .on_press(|st: &mut AppState| st.browse_at_version()),
+        )
+        .child(
+            action(
+                "file-time-back",
+                "Back to now",
+                "Show the file as it is now, on the line you were on (Esc)",
+            )
+            .on_press(|st: &mut AppState| st.close_file_time()),
+        );
+    line.child(actions)
+}
+
+fn about_commit(s: &AppState, entry: &FileHistoryEntry) -> String {
+    let mut about = format!("{} · {}", entry.author_name, said_at(s, entry.authored_at));
+    match (&entry.kind, &entry.old_path) {
+        (FileChangeKind::Renamed { from, .. }, _) => about += &format!(" · renamed from {from}"),
+        (_, Some(from)) => about += &format!(" · renamed from {from}"),
+        (FileChangeKind::Added, None) => about += " · added the file",
+        _ => {}
+    }
+    about
+}
+
+/// The commits, oldest first, or the sentence that says why there are none yet.
+fn commits(s: &AppState, time: &FileTime, theme: &GuiTheme, kit: &Kit) -> Vec<El> {
+    let history = &time.history;
+    let note = |said: &'static str| {
+        text(said)
+            .key("file-time-note")
+            .px(12.0)
+            .pb(6.0)
+            .wrap()
+            .font(theme.small(kit))
+            .color(theme.muted)
+    };
+    if history.is_empty() {
+        return vec![note(if history.loading {
+            "Reading the commits of the file…"
+        } else if history.truncated || history.can_load_more() {
+            "No commit of this file among the newest ones."
+        } else {
+            "No commit has this file yet."
+        })];
+    }
+    let older = usize::from(history.can_load_more());
+    let count = history.len() + older + 1;
+    let height = theme.fonts.small.line_height * 2.0 + 26.0;
+    let (look, kit_) = (theme.clone(), kit.clone());
+    let row = row()
+        .key(TIME_ROW_KEY)
+        .w_full()
+        .h(height)
+        .px(8.0)
+        .scroll_x()
+        .child(
+            rune::row()
+                .key("file-time-commits")
+                .h_full()
+                .virtual_cols(
+                    count,
+                    COMMIT_WIDTH,
+                    |st: &AppState, index| column_key(st, index).into(),
+                    move |st: &AppState, index| column_el(st, index, &look, &kit_),
+                )
+                .virtual_rows_version(s.list_version(time.version)),
+        );
+    let mut parts = vec![kit.scroll_bar(row)];
+    if history.truncated {
+        parts.push(note(
+            "The history goes on past the commits that were looked through.",
+        ));
+    }
+    parts
+}
+
+/// What column `index` of the row is.
+enum Column<'a> {
+    Older,
+    Commit(&'a FileHistoryEntry),
+    Now,
+}
+
+fn column(s: &AppState, index: usize) -> Column<'_> {
+    let Some(time) = &s.code.time else {
+        return Column::Now;
+    };
+    let older = usize::from(time.history.can_load_more());
+    if index < older {
+        return Column::Older;
+    }
+    // The history has the newest first.
+    let from_oldest = index - older;
+    let at = time.history.len().checked_sub(from_oldest + 1);
+    at.and_then(|at| time.history.get(at))
+        .map_or(Column::Now, Column::Commit)
+}
+
+fn column_key(s: &AppState, index: usize) -> String {
+    match column(s, index) {
+        Column::Older => TIME_OLDER_KEY.to_string(),
+        Column::Commit(entry) => time_commit_key(&entry.oid),
+        Column::Now => TIME_NOW_KEY.to_string(),
+    }
+}
+
+fn column_el(s: &AppState, index: usize, theme: &GuiTheme, kit: &Kit) -> El {
+    let shown = s.version_shown();
+    let (name, when, spoken, chosen) = match column(s, index) {
+        Column::Older => (
+            "Older…".to_string(),
+            String::new(),
+            "Read older commits".to_string(),
+            false,
+        ),
+        Column::Commit(entry) => {
+            let when = said_at(s, entry.authored_at);
+            let first = entry.author_name.split_whitespace().next();
+            (
+                first.unwrap_or_default().to_string(),
+                when.clone(),
+                format!("{}, {}, {when}", entry.subject, entry.author_name),
+                shown == Some(entry.oid.as_str()),
+            )
+        }
+        Column::Now => {
+            let name = s.browse_ref().map(|browse| browse.label.clone());
+            (
+                name.unwrap_or_else(|| "Now".to_string()),
+                String::new(),
+                "The file as it is now".to_string(),
+                shown.is_none(),
+            )
+        }
+    };
+    let ink = if chosen { theme.accent } else { theme.muted };
+    let line = |drawn: bool| {
+        let line = el().h(2.0).grow(1.0);
+        if drawn { line.fill(theme.border) } else { line }
+    };
+    let last = matches!(column(s, index), Column::Now);
+    let dot = el()
+        .w(10.0)
+        .h(10.0)
+        .radius(5.0)
+        .fill(if chosen { theme.accent } else { theme.panel })
+        .border(2.0, if chosen { theme.accent } else { theme.muted });
+    let label = |said: String, style: TextStyle| {
+        text(said)
+            .max_w(COMMIT_WIDTH - 8.0)
+            .truncate()
+            .font(style)
+            .color(ink)
+    };
+    let name_style = if chosen {
+        TextStyle {
+            weight: 600.0,
+            ..theme.small(kit)
+        }
+    } else {
+        theme.small(kit)
+    };
+    let column_ = col()
+        .key(format!("{}-column", column_key(s, index)))
+        .w(COMMIT_WIDTH)
+        .h_full()
+        .items_center()
+        .gap(2.0)
+        .role("button")
+        .label(spoken.clone())
+        .checked(chosen)
+        .help(spoken)
+        .cursor(Cursor::Pointer)
+        .hover(theme.hover)
+        .radius(5.0)
+        .child(label(name, name_style))
+        .child(label(when, theme.small(kit)))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(line(index > 0))
+                .child(dot)
+                .child(line(!last)),
+        );
+    match column(s, index) {
+        Column::Older => column_.on_press(|st: &mut AppState| st.read_older_versions()),
+        Column::Now => column_.on_press(|st: &mut AppState| {
+            st.read_now();
+            st.reveal_now();
+        }),
+        Column::Commit(entry) => {
+            let oid = entry.oid.clone();
+            column_.on_press(move |st: &mut AppState| st.choose_version(&oid))
+        }
+    }
+}

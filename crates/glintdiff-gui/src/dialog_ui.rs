@@ -75,7 +75,6 @@ impl AppState {
     /// copying the diff's cursor line) does nothing.
     pub fn dialog_open(&self) -> bool {
         self.palette_open
-            || self.search_open
             || self.composer_open
             || self.publish_open
             || self.thread_dialog.is_some()

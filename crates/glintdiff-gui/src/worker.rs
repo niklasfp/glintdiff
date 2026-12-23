@@ -88,6 +88,15 @@ pub struct PendingLoad {
     cursor_carries: bool,
     /// The commit whose version of the file to read, for a blame peeled back to a parent.
     rev: Option<String>,
+    /// The line it opens at, for a version of the file that was on screen in another one.
+    line: Option<u32>,
+}
+
+impl PendingLoad {
+    /// The commit whose version of the file it is.
+    pub(crate) fn version(&self) -> Option<&str> {
+        self.rev.as_deref()
+    }
 }
 
 /// What is known of the changes of the review on screen.
@@ -501,6 +510,7 @@ impl AppState {
             preview_kept: false,
             cursor_carries: false,
             rev: None,
+            line: None,
         });
     }
 
@@ -584,7 +594,8 @@ impl AppState {
                     seq: None,
                     preview_kept,
                     cursor_carries: true,
-                    rev: None,
+                    rev: self.source_rev.clone(),
+                    line: None,
                 });
             }
         }
@@ -810,6 +821,7 @@ impl AppState {
     /// before is overtaken, and nothing else is asked until the answer is there: it would be
     /// answered against a review the pane does not show yet.
     pub(crate) fn request_reload(&mut self, then: AfterReload) {
+        self.forget_line_asked();
         if let Some(w) = &self.watcher {
             w.clear();
         }
@@ -974,6 +986,14 @@ impl AppState {
         {
             self.returning_to = None;
         }
+        self.forget_line_asked();
+        if self.tab() == WindowTab::Code {
+            self.file_goes_on(&load.path, load.rev.as_deref());
+        }
+        // Reading a file as an older commit has it is read-only: no agent is at work in it.
+        if load.rev.is_some() {
+            self.leave_code_mode();
+        }
         let b = &mut self.background;
         b.file_seq += 1;
         // A definition that was being looked up belongs to the file the reviewer just left.
@@ -1010,13 +1030,20 @@ impl AppState {
                     allow_large,
                 }
             }
+            MainViewMode::Source if load.rev.is_some() => WorkerReq::LoadFileVersion {
+                seq,
+                path: load.path.clone(),
+                rev: load.rev.clone().unwrap_or_default(),
+                target: self.repo_target(),
+                allow_large,
+            },
             MainViewMode::Source => WorkerReq::LoadSource {
                 seq,
                 shown,
                 path: load.path.clone(),
                 target: self.repo_target(),
                 allow_large,
-                rev: load.rev.clone(),
+                rev: None,
                 changed: (!glintdiff_core::refs::is_read_only_browse(self.browse_ref()))
                     .then(|| {
                         self.entries
@@ -1063,6 +1090,7 @@ impl AppState {
             preview_kept,
             cursor_carries: false,
             rev: None,
+            line: None,
         });
     }
 
@@ -1070,6 +1098,11 @@ impl AppState {
     /// the cursor on `line`. The file is read from the object database: the working tree holds
     /// another version.
     pub fn open_repo_file_at_rev(&mut self, path: &str, rev: &str, line: u32) {
+        self.load_version(path, Some(rev), line);
+    }
+
+    /// Loads the version of `path` that the commit `rev` has, or the one of now, at `line`.
+    pub(crate) fn load_version(&mut self, path: &str, rev: Option<&str>, line: u32) {
         if !self.has_worker() {
             return;
         }
@@ -1081,10 +1114,27 @@ impl AppState {
             seq: None,
             preview_kept,
             cursor_carries: false,
-            rev: Some(rev.to_string()),
+            rev: rev.map(str::to_string),
+            line: Some(line),
         });
-        self.active_diff_cursor = Some((DiffSide::New, line, None));
-        self.pending_scroll_key = Some(self.source_line_key(line));
+    }
+
+    /// The line the version on its way into the pane opens at has been worked out. Returns
+    /// whether there is one.
+    pub(crate) fn version_opens_at(&mut self, line: u32) -> bool {
+        let load = self.background.load.as_mut();
+        let load = load.filter(|load| load.line.is_some());
+        load.map(|load| load.line = Some(line)).is_some()
+    }
+
+    /// The version of the file in the pane once more, as it is on disk by now or as the same
+    /// older commit has it.
+    fn read_source_again(&mut self, path: &str) {
+        if self.source_rev.is_some() && self.shown_path() == Some(path) {
+            self.load_again(path);
+        } else {
+            self.open_repo_file(path, true);
+        }
     }
 
     /// Opens any repository file (changed or unchanged). Changed files default to `Diff` view
@@ -1093,7 +1143,8 @@ impl AppState {
         // Repo View always shows the one text of a file, changed or not.
         let prefer_source = prefer_source || self.view() == WorkspaceView::Repo;
         let changed = self.entries.iter().find(|e| e.stat.path == path);
-        if self.view() == WorkspaceView::Repo {
+        // What the review did to a file says nothing about the tree of a ref that is browsed.
+        if self.view() == WorkspaceView::Repo && !self.is_read_only_browse() {
             if changed.is_some_and(|e| e.stat.kind == glintdiff_core::git::FileChangeKind::Deleted)
             {
                 self.status_message = Some(format!(
@@ -1140,6 +1191,7 @@ impl AppState {
             preview_kept,
             cursor_carries,
             rev: None,
+            line: None,
         });
     }
 
@@ -1149,7 +1201,7 @@ impl AppState {
     pub fn load_whole(&mut self, path: &str, view: MainViewMode) {
         self.background.whole_files.ask(path);
         match view {
-            MainViewMode::Source => self.open_repo_file(path, true),
+            MainViewMode::Source => self.read_source_again(path),
             MainViewMode::Diff => self.select_file(path),
         }
     }
@@ -1164,6 +1216,7 @@ impl AppState {
     /// Drops the file load on its way, and any jump that waited for it: whatever asked for
     /// them belongs to another target.
     pub(crate) fn forget_load(&mut self) {
+        self.forget_line_asked();
         self.background.file_seq += 1;
         self.background.nav_seq += 1;
         self.background.load = None;
@@ -1172,6 +1225,7 @@ impl AppState {
 
     /// The tab whose file is on its way is left. The pane keeps what it shows.
     pub(crate) fn drop_load(&mut self) {
+        self.forget_line_asked();
         self.returning_to = None;
         self.background.jump = None;
         if self.background.load.take().is_some() {
@@ -1191,11 +1245,14 @@ impl AppState {
         if shown && jump.is_none() {
             return None;
         }
-        let kept = self.cursor_line();
-        let kept = kept.filter(|_| load.cursor_carries || load.rev.is_some());
+        let kept = self.cursor_line().filter(|_| load.cursor_carries);
+        // Which line of the version it is can still be on its way as well.
+        let opens_at = load.line.filter(|_| !self.line_is_asked());
+        let opens_at = opens_at.map(|line| (DiffSide::New, line));
         let (side, line) = jump
             .map(|jump| (jump.side, jump.line))
-            .or(kept)
+            .or(opens_at)
+            .or(kept.filter(|_| load.line.is_none()))
             .unwrap_or((DiffSide::New, 0));
         Some(MainPlace {
             path: load.path.clone(),
@@ -1450,6 +1507,29 @@ impl AppState {
         self.start_jump(jump, record_history, tx);
     }
 
+    /// Goes to a match of a search, or to the line another tab was at. Both are of the file as
+    /// the item that is open has it: another commit's version in the pane gives way to it.
+    pub(crate) fn navigate_to_line_now(
+        &mut self,
+        path: String,
+        line: u32,
+        column: Option<usize>,
+        record_history: bool,
+        tx: Option<&mut Tx>,
+    ) {
+        let jump = PendingJump {
+            path,
+            line,
+            column,
+            side: DiffSide::New,
+            comment: None,
+            thread: None,
+            in_diff: false,
+            nearest: false,
+        };
+        self.start_jump_in(jump, true, record_history, tx);
+    }
+
     /// A jump that opens a changed file as its diff, also when its Source view is on screen.
     /// `nearest` is for the Review ↔ Repo handoff, which lands on the nearest line the diff
     /// shows; a jump history position keeps its exact line and expands context when it has to.
@@ -1512,6 +1592,18 @@ impl AppState {
     }
 
     fn start_jump(&mut self, jump: PendingJump, record_history: bool, tx: Option<&mut Tx>) {
+        self.start_jump_in(jump, false, record_history, tx);
+    }
+
+    /// [`Self::start_jump`]; `of_now` says that the line is one of the file as it is now, not
+    /// of whichever version is in the pane.
+    fn start_jump_in(
+        &mut self,
+        jump: PendingJump,
+        of_now: bool,
+        record_history: bool,
+        tx: Option<&mut Tx>,
+    ) {
         if record_history && let Some(cur) = self.current_jump_location() {
             self.jump_history.push(cur);
         }
@@ -1524,7 +1616,8 @@ impl AppState {
         // Repo View reads one text: a definition opens its file there, at the line, changed or
         // not. Nothing switches to a diff.
         if self.view() == WorkspaceView::Repo {
-            if self.source_view_shows(path) {
+            let other_version = of_now && (self.source_rev.is_some() || self.reads_old_version());
+            if self.source_view_shows(path) && !other_version {
                 self.finish_source_jump(&jump);
             } else {
                 self.background.jump = Some(jump.clone());
@@ -1925,6 +2018,7 @@ impl AppState {
                     self.history.file_head = head;
                     self.request_file_history(path, None, false);
                 }
+                self.refresh_file_time();
                 self.file_dossier.requested = None;
                 self.file_dossier.dossier = None;
                 self.request_dossier_if_wanted();
@@ -2048,18 +2142,27 @@ impl AppState {
                 self.main_view_mode = MainViewMode::Source;
                 self.shown_as = Some((MainViewMode::Source, self.repo_target()));
                 self.file_version_loaded(seq, &load.path, behind);
-                self.active_diff_cursor = self.source_cursor_after_load(
+                let opens_at = load.line.map(|line| (DiffSide::New, line, None));
+                self.active_diff_cursor = self.source_cursor_after_load(opens_at.or_else(|| {
                     self.active_diff_cursor
-                        .filter(|_| same_file || load.cursor_carries),
-                );
+                        .filter(|_| same_file || load.cursor_carries)
+                }));
+                if load.line.is_some()
+                    && let Some((_, line, _)) = self.active_diff_cursor
+                {
+                    self.pending_scroll_key = Some(self.source_line_key(line));
+                }
                 self.sync_symbol_list();
                 self.sync_preview_after_load(load.preview_kept);
                 self.continue_jump_after_load(&load.path);
                 self.arrive_at_place(&load.path);
+                self.version_arrived();
+                self.reopen_file_time();
                 self.start_syntax_for_source(same_file);
                 self.request_dossier_if_wanted();
                 self.blame_after_source_loaded();
             }
+            WorkerResp::LineFound { seq, line } => self.line_found(seq, line),
             WorkerResp::ShownCompared {
                 seq,
                 path,
@@ -2266,6 +2369,7 @@ impl AppState {
                 };
                 self.background.jump = None;
                 self.returning_to = None;
+                self.version_not_read();
                 self.status_message = Some(format!("Failed to read {}: {message}", load.path));
                 self.resume_syntax_if_interrupted();
             }
@@ -2311,7 +2415,9 @@ impl AppState {
                 }
             }
             WorkerTask::FileHistory => {
-                if seq == self.history.file_seq {
+                if self.file_time_failed(seq) {
+                    self.status_message = Some(format!("File history: {message}"));
+                } else if seq == self.history.file_seq {
                     if let Some(history) = &mut self.history.file {
                         history.loading = false;
                     }
@@ -2484,7 +2590,7 @@ impl AppState {
         let in_diff = |s: &Self, path: &str| s.entries.iter().any(|e| e.stat.path == path);
         match self.selected_path.clone() {
             Some(path) if self.main_view_mode == MainViewMode::Source => {
-                self.open_repo_file(&path, true);
+                self.read_source_again(&path);
             }
             Some(path) if in_diff(self, &path) => self.select_file(&path),
             // Code shows no diff: without a file of its own it stays empty.

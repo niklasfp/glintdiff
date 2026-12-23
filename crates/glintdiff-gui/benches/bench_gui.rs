@@ -405,6 +405,17 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
         gui.act(&mut rec, "blame_toggle_off", |s, _| s.toggle_blame());
     }
 
+    // The file through time: its commits above it, two versions back, and away again.
+    gui.text_key(&mut rec, "file_time_open", "H");
+    gui.settle(&mut rec);
+    for _ in 0..2 {
+        gui.text_key(&mut rec, "file_time_older", "<");
+        gui.settle(&mut rec);
+    }
+    gui.frames(&mut rec, "file_time_drawn", 10);
+    gui.text_key(&mut rec, "file_time_close", "H");
+    gui.settle(&mut rec);
+
     // Repo View's commits: the list, its filters, the next page and a commit's inspector.
     gui.text_key(&mut rec, "open_commits_g", "g");
     gui.text_key(&mut rec, "open_commits_c", "c");
@@ -425,7 +436,7 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
     });
     gui.frames(&mut rec, "commit_inspector", 10);
     // Repository search, textual references, in-file find and the tree filters. The lists are
-    // answered with a fixed result set, so the step measures the dialogs and their rows;
+    // answered with a fixed result set, so the step measures the list and its rows;
     // `glintdiff-bench --bench search` measures the scanner itself.
     gui.act(&mut rec, "open_repo_search", |s, _| s.open_repo_search());
     gui.act(&mut rec, "type_repo_search", |s, _| {

@@ -15,6 +15,7 @@ use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use tempfile::TempDir;
 
 mod agent;
+mod code;
 mod frame;
 mod late_answers;
 mod open_items;
@@ -26844,16 +26845,11 @@ fn the_file_info_history_action_opens_the_file_history_in_the_window() {
     }
     press(&mut rt, Key::Enter, plain());
     settle(&mut rt);
-    assert!(rt.state.history.is_commits());
-    assert!(rt.state.history.file_only());
-    assert_eq!(
-        rt.state
-            .history
-            .file
-            .as_ref()
-            .map(|history| history.path.as_str()),
-        Some("src/pricing.rs")
-    );
+    assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::Code);
+    assert!(rt.state.file_time_open());
+    let time = rt.state.code.time.as_ref().unwrap();
+    assert_eq!(time.history.path, "src/pricing.rs");
+    assert!(!time.history.is_empty());
 }
 
 #[test]
@@ -27368,7 +27364,7 @@ fn e_refuses_another_commits_version_with_a_sentence() {
 
     rt.update(|s, _| s.open_in_editor(1));
     let said = rt.state.status_message.clone().unwrap_or_default();
-    assert!(said.contains("another commit's version"), "{said}");
+    assert_eq!(said, glintdiff_core::refs::VERSION_EDITOR_REFUSAL);
 }
 
 #[test]
@@ -28126,14 +28122,14 @@ fn ref_and_tree_words_fixture() -> Fixture {
     }
 }
 
-/// Opens the search dialog, types `text`, runs it on the search threads and waits for the end.
+/// Opens the search, types `text`, runs it on the search threads and waits for the end.
 fn search_for(rt: &mut Runtime<AppState>, text: &str) {
     rt.update(|s, _| s.open_repo_search());
     rt.update(|s, _| {
         s.search_input = rune::TextEdit::new(text);
         s.sync_search_input();
     });
-    rt.update(|s, tx| s.restart_search(Some(tx)));
+    rt.update(|s, _| s.restart_search());
     wait_for_search(rt);
 }
 
@@ -28313,7 +28309,7 @@ fn gui_a_search_reads_the_browsed_ref_and_not_the_working_tree() {
     settle(&mut rt);
     rt.update(|s, _| s.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main"))));
 
-    // The dialog names the ref whose files it reads.
+    // The list names the ref whose files it reads.
     rt.update(|s, _| s.open_repo_search());
     settle(&mut rt);
     assert!(
@@ -28393,7 +28389,7 @@ fn gui_a_search_result_found_in_review_view_clears_a_remembered_browse() {
     // A match of the review's own working tree opens the file that was searched.
     search_for(&mut rt, "treeonly");
     assert!(!rt.state.search.as_ref().unwrap().results.is_empty());
-    rt.update(|s, tx| s.jump_to_search_match(Some(tx)));
+    rt.update(|s, tx| s.show_search_match(Some(tx)));
     settle(&mut rt);
     assert_eq!(rt.state.view(), WorkspaceView::Repo);
     assert!(
@@ -28864,7 +28860,7 @@ fn command_shift_f_searches_the_repository_and_a_result_opens_in_repo_view() {
 
     window_key(&mut rt, Key::Text("f".into()), command_shift());
     settle(&mut rt);
-    assert!(rt.state.search_open);
+    assert!(rt.state.search_list_shown());
     window_key(&mut rt, Key::Text("p".into()), plain());
     settle(&mut rt);
     window_key(&mut rt, Key::Enter, plain());
@@ -28892,16 +28888,25 @@ fn command_shift_f_searches_the_repository_and_a_result_opens_in_repo_view() {
             .map(|e| e.path)
             .collect::<Vec<_>>()
     );
+    // The first press shows the match the cursor starts on, the next one the match after it.
+    window_key(&mut rt, Key::Down, plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.search.as_ref().unwrap().selected, 0);
     window_key(&mut rt, Key::Down, plain());
     settle(&mut rt);
     assert_eq!(rt.state.search.as_ref().unwrap().selected, 1);
+    // `Tab` takes the keyboard to the list, where `j` goes on.
     window_key(&mut rt, Key::Tab, plain());
+    settle(&mut rt);
+    assert!(!field_has_focus(&rt, crate::SEARCH_INPUT_KEY));
+    window_key(&mut rt, Key::Text("j".into()), plain());
     settle(&mut rt);
     assert_eq!(rt.state.search.as_ref().unwrap().selected, 2);
 
     window_key(&mut rt, Key::Enter, plain());
     settle(&mut rt);
-    assert!(!rt.state.search_open);
+    assert!(rt.state.search_list_shown(), "the matches stay in the list");
+    assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
     assert_eq!(rt.state.view(), WorkspaceView::Repo);
     assert_eq!(rt.state.main_view_mode, MainViewMode::Source);
     assert_eq!(rt.state.shown_path(), Some("src/pricing.rs"));
@@ -28927,7 +28932,7 @@ fn g_r_lists_the_textual_references_of_the_symbol_under_the_cursor() {
     settle(&mut rt);
     wait_for_search(&mut rt);
     settle(&mut rt);
-    assert!(rt.state.search_open);
+    assert!(rt.state.search_list_shown());
     let search = rt.state.search.as_ref().unwrap();
     assert!(search.heading().contains("Textual references"));
     assert!(search.heading().contains("same language family"));
@@ -29005,9 +29010,11 @@ fn an_overtaken_search_and_a_cancelled_one_do_not_answer_the_next() {
     settle(&mut rt);
     window_key(&mut rt, Key::Enter, plain());
     let first = rt.state.search.as_ref().unwrap().seq;
-    // The new query replaces the run through the worker, before any answer was taken.
-    rt.state.search_input = rune::TextEdit::new("clamp");
-    rt.update(|s, _| s.sync_search_input());
+    // The new query replaces the run, before any answer was taken.
+    window_key(&mut rt, Key::Text("a".into()), command());
+    window_key(&mut rt, Key::Text("clamp".into()), plain());
+    assert_eq!(rt.state.search_input.text, "clamp");
+    assert!(field_has_focus(&rt, crate::SEARCH_INPUT_KEY));
     window_key(&mut rt, Key::Enter, plain());
     let second = rt.state.search.as_ref().unwrap().seq;
     assert!(second > first, "a new run takes a new number");
@@ -29051,9 +29058,7 @@ fn an_overtaken_search_and_a_cancelled_one_do_not_answer_the_next() {
             .all(|found| found.path != "stale.txt")
     );
 
-    // Closing the dialog stops the run on its way: nothing of it is left to poll. It is
-    // closed through the runtime, so the window takes the dialog down and the keyboard is
-    // no longer in its field.
+    // Ending the search stops the run on its way: nothing of it is left to poll.
     rt.update(|s, _| s.close_search());
     assert!(rt.state.background.poll_search().is_empty());
 
@@ -30930,8 +30935,7 @@ fn a_mark_on_another_commits_version_of_a_file_is_refused() {
     assert_eq!(rt.state.summary.reviewed_files, 0);
     assert_eq!(
         rt.state.status_message.as_deref().unwrap(),
-        "This is another commit's version of pricing.rs: only the version in this review can be \
-         marked."
+        glintdiff_core::refs::VERSION_WRITE_REFUSAL
     );
 }
 
@@ -32961,13 +32965,6 @@ fn dialog_cases(elsewhere: &std::path::Path) -> Vec<DialogCase> {
             closes_outside: true,
         },
         DialogCase {
-            name: "repo-search",
-            card: "repo-search",
-            open: scene("repo-search"),
-            is_open: |s| s.search_open,
-            closes_outside: true,
-        },
-        DialogCase {
             name: "composer",
             card: "comment-composer",
             open: scene("composer"),
@@ -33435,7 +33432,7 @@ fn the_windows_chords_and_menu_do_nothing_behind_a_dialog() {
         assert_eq!(rt.state.app_config.ui.fonts.code.size, size, "{name}: zoom");
         assert!((case.is_open)(&rt.state), "{name}: a chord closed it");
 
-        let palette_was_open = rt.state.palette_open || rt.state.search_open;
+        let palette_was_open = rt.state.palette_open;
         window_key(&mut rt, Key::Command('k'), command());
         if palette_was_open {
             assert!(

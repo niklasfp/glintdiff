@@ -1198,21 +1198,120 @@ pub fn search_result_key(found: &SearchMatch) -> String {
     )
 }
 
-/// The rows of the search and references list, by their keys.
+/// A row of the search in Code's list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchRow {
+    /// The heading above the places a symbol is defined.
+    Heading(&'static str),
+    /// A file with matches, and how many it has.
+    File { path: String, places: usize },
+    /// A match, by its index in [`SearchView::results`](glintdiff_core::search::SearchView).
+    Match { result: usize, definition: bool },
+}
+
+/// The rows of the search and references list: where the symbol is defined first, then each
+/// file with its matches, in the order they were found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SearchRows {
+    rows: Vec<SearchRow>,
     keys: Vec<String>,
 }
 
 impl SearchRows {
     pub fn build(results: &[SearchMatch]) -> Self {
-        Self {
-            keys: results.iter().map(search_result_key).collect(),
+        let mut built = Self::default();
+        let of = |definition: bool| {
+            let all = results.iter().enumerate();
+            all.filter(move |(_, found)| found.is_definition == definition)
+        };
+        for (result, found) in of(true) {
+            if built.rows.is_empty() {
+                built.push(
+                    SearchRow::Heading("Defined in"),
+                    "search-defined".to_string(),
+                );
+            }
+            let row = SearchRow::Match {
+                result,
+                definition: true,
+            };
+            built.push(row, search_result_key(found));
+        }
+        // A scan reports its matches file by file.
+        let mut file: Option<usize> = None;
+        for (result, found) in of(false) {
+            let open = file.filter(
+                |at| matches!(&built.rows[*at], SearchRow::File { path, .. } if *path == found.path),
+            );
+            let at = open.unwrap_or_else(|| {
+                let row = SearchRow::File {
+                    path: found.path.clone(),
+                    places: 0,
+                };
+                built.push(row, format!("search-file-{}", found.path));
+                built.rows.len() - 1
+            });
+            file = Some(at);
+            if let SearchRow::File { places, .. } = &mut built.rows[at] {
+                *places += 1;
+            }
+            let row = SearchRow::Match {
+                result,
+                definition: false,
+            };
+            built.push(row, search_result_key(found));
+        }
+        built
+    }
+
+    fn push(&mut self, row: SearchRow, key: String) {
+        self.rows.push(row);
+        self.keys.push(key);
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn get(&self, row: usize) -> Option<&SearchRow> {
+        self.rows.get(row)
+    }
+
+    pub fn key(&self, row: usize) -> &str {
+        self.keys.get(row).map_or("", String::as_str)
+    }
+
+    /// The match row `row` is.
+    pub fn result(&self, row: usize) -> Option<usize> {
+        match self.rows.get(row)? {
+            SearchRow::Match { result, .. } => Some(*result),
+            SearchRow::Heading(_) | SearchRow::File { .. } => None,
         }
     }
 
-    pub fn key(&self, row: usize) -> Option<&str> {
-        self.keys.get(row).map(String::as_str)
+    /// The first row at or below `from` that is a match.
+    pub fn match_from(&self, from: usize) -> Option<usize> {
+        (from..self.len()).find(|&row| self.result(row).is_some())
+    }
+
+    pub fn last_match(&self) -> Option<usize> {
+        (0..self.len()).rfind(|&row| self.result(row).is_some())
+    }
+
+    /// The match `delta` matches away from the one in row `at`, or the last one that way.
+    pub fn step(&self, at: usize, delta: isize) -> usize {
+        let is_match = |row: &usize| self.result(*row).is_some();
+        let steps = delta.unsigned_abs();
+        let to = if delta < 0 {
+            (0..at).rev().filter(is_match).take(steps).last()
+        } else {
+            (at + 1..self.len()).filter(is_match).take(steps).last()
+        };
+        to.unwrap_or(at)
     }
 }
 

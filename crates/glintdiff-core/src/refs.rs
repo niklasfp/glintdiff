@@ -1215,6 +1215,12 @@ pub const BROWSE_EDITOR_REFUSAL: &str = "Browsing another ref is read-only, so t
 pub const BROWSE_WRITE_REFUSAL: &str =
     "Browsing another ref is read-only; return to the working tree to change the review.";
 
+/// The refusals of `e`, and of any change to the review, while one file is read as a commit has
+/// it. The text in the pane is then not the file of the working tree or of the review, just as
+/// while the whole repository is browsed at that commit.
+pub const VERSION_EDITOR_REFUSAL: &str = "The file is shown as it was at an older commit, which is read-only. Go back to the current version to edit it.";
+pub const VERSION_WRITE_REFUSAL: &str = "The file is shown as it was at an older commit, which is read-only. Go back to the current version to comment on it or mark it.";
+
 /// Rows for the headless scenes and snapshots of both frontends, as a repository with local
 /// branches, remote branches and both kinds of tag would list them.
 #[doc(hidden)]

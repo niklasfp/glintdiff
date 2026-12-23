@@ -22,6 +22,7 @@ use std::time::Duration;
 use crate::autolink_settings::{self, ImportReport};
 use crate::config::AppConfig;
 use crate::diff::DiffOptions;
+use crate::file_versions::{FileVersion, LineIn};
 use crate::git::{DiffTarget, FileChangeStat, RepoContext};
 use crate::history::{
     CommitDetail, CommitLogPage, CommitLogQuery, FileDossier, FileHistoryPage, HistoryCursor,
@@ -135,6 +136,24 @@ pub enum WorkerReq<F: WorkerFrontend> {
         diff_opts: DiffOptions,
         /// As for [`WorkerReq::LoadFile`]; ignored for a file read at `rev`.
         shown: Option<ShownFile>,
+    },
+    /// Load the source of a file as the commit `rev` has it, with the lines that commit changed
+    /// as its gutter. Answered with [`WorkerResp::SourceLoaded`].
+    LoadFileVersion {
+        seq: u64,
+        path: String,
+        rev: String,
+        /// The changes the review is of, for the requests after this one.
+        target: DiffTarget,
+        allow_large: bool,
+    },
+    /// Find the line of `to` that line `line` of `from` is ([`crate::file_versions`]).
+    /// Answered with [`WorkerResp::LineFound`].
+    FindLine {
+        seq: u64,
+        from: Box<LineIn>,
+        line: u32,
+        to: Box<FileVersion>,
     },
     /// Look whether the file on screen has another content by now. Reads the file and
     /// computes nothing. Answered with [`WorkerResp::ShownCompared`].
@@ -305,6 +324,11 @@ pub enum WorkerResp<F: WorkerFrontend> {
         gutter: Option<Box<crate::workspace_view::SourceDiffGutter>>,
         /// As for [`WorkerResp::FileLoaded`].
         behind: bool,
+    },
+    /// The line a [`WorkerReq::FindLine`] asked for; `None` when that version could not be read.
+    LineFound {
+        seq: u64,
+        line: Option<u32>,
     },
     ShownCompared {
         seq: u64,
@@ -606,6 +630,38 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
                 Err(e) => failed(seq, WorkerTask::Source, e),
             }
         }
+        WorkerReq::LoadFileVersion {
+            seq,
+            path,
+            rev,
+            target,
+            allow_large,
+        } => {
+            ws.target = target;
+            match ws.load_file_version(&path, &rev, allow_large) {
+                Ok((source, gutter)) => WorkerResp::SourceLoaded {
+                    seq,
+                    syntax: if source.blob.is_binary || source.blob.truncated {
+                        F::Syntax::default()
+                    } else {
+                        F::highlight(&source.path, &source.blob.text)
+                    },
+                    source: Box::new(source),
+                    gutter: Some(Box::new(gutter)),
+                    behind: false,
+                },
+                Err(e) => failed(seq, WorkerTask::Source, e),
+            }
+        }
+        WorkerReq::FindLine {
+            seq,
+            from,
+            line,
+            to,
+        } => WorkerResp::LineFound {
+            seq,
+            line: ws.line_in_version(&from, line, &to).ok(),
+        },
         WorkerReq::LoadFile {
             seq,
             stat,

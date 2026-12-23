@@ -416,6 +416,9 @@ impl FileHistory {
     }
 }
 
+/// The heading of the contributors in [`dossier_rows`].
+pub const CONTRIBUTORS_HEADING: &str = "Contributors";
+
 /// The rows a file's dossier adds to the `File Info` tab, below the rows the source file
 /// itself gives (`workspace_view::file_info_rows`). The commit rows open their commit.
 pub fn dossier_rows(dossier: &FileDossier) -> Vec<crate::workspace_view::FileInfoRow> {
@@ -454,7 +457,7 @@ pub fn dossier_rows(dossier: &FileDossier) -> Vec<crate::workspace_view::FileInf
         if dossier.commits_truncated {
             rows.push(FileInfoRow::new("History", "the newest commits are shown"));
         }
-        rows.push(FileInfoRow::heading("Contributors"));
+        rows.push(FileInfoRow::heading(CONTRIBUTORS_HEADING));
         for contributor in &dossier.contributors {
             rows.push(FileInfoRow::new(
                 "Author",
@@ -1480,6 +1483,31 @@ fn decorate(
 fn entry_id(tree: &gix::Tree<'_>, path: &str) -> Option<gix::ObjectId> {
     let entry = tree.lookup_entry_by_path(path).ok().flatten()?;
     (!entry.mode().is_tree() && !entry.mode().is_commit()).then(|| entry.object_id())
+}
+
+/// Where the file `path` of commit `rev` was before that commit: its first parent, and the path
+/// it had there, which is another one when the commit renamed it. `None` for the first commit
+/// and for a file the commit added.
+pub(crate) fn in_first_parent(
+    git: &GitRepository,
+    rev: &str,
+    path: &str,
+) -> Option<(String, String)> {
+    let repo = git.handle();
+    let commit = repo.find_commit(resolve_commit(&repo, rev)?).ok()?;
+    let id = commit.id;
+    let parent = commit.parent_ids().next()?.detach();
+    let before = repo.find_commit(parent).ok()?.tree().ok()?;
+    let was = match entry_id(&before, path) {
+        Some(_) => path.to_string(),
+        // Only such a commit reads the whole tree, as in `file_history`.
+        None => {
+            change_of(git, context_of(git, Some(parent), Some(id)), path)
+                .ok()??
+                .old_path?
+        }
+    };
+    Some((parent.to_string(), was))
 }
 
 /// The change row of `path` in `context`, when the commit changes it.

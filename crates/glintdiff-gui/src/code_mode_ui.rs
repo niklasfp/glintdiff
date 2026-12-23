@@ -115,11 +115,13 @@ impl AppState {
             return CodeModeState::Refused(CodeModeRefusal::NoWorkingTree);
         };
         let workdir = ws.context.workdir.as_path();
+        // One file read as an older commit has it is as read-only as a ref that is browsed.
+        let version = self.version_as_ref();
         code_mode_state(
             &CodeModeFacts {
                 allow_code_mode: self.app_config.assistant.allow_code_mode,
                 target: &self.config.target,
-                browse: self.browse_ref(),
+                browse: self.browse_ref().or(version.as_ref()),
                 workdir: Some(workdir),
                 worktree: WorktreePresence::Present,
                 config: &self.app_config.assistant,

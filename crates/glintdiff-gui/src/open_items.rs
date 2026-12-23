@@ -22,6 +22,7 @@ use glintdiff_core::git::{DiffTarget, RepoContext};
 use glintdiff_core::history::HistorySubView;
 use glintdiff_core::workspace_view::WorkspaceViews;
 
+use crate::code_ui::CodePlace;
 use crate::frame_ui::{TabKeyboard, WindowTab, nav_scope_of, shortcut};
 use crate::places::MainPlace;
 use crate::strip_ui::{OpenKind, OpenTitle};
@@ -36,6 +37,8 @@ pub(crate) struct ReviewPlace {
     pub(crate) views: WorkspaceViews,
     pub(crate) changes: Option<MainPlace>,
     pub(crate) code: Option<MainPlace>,
+    /// What Code showed beside its file: the search in its list.
+    pub(crate) page: CodePlace,
     pub(crate) history: HistoryPlace,
     /// How far the Overview was scrolled.
     pub(crate) overview: f32,
@@ -242,11 +245,21 @@ impl AppState {
             tab,
             views: self.views.clone(),
             changes: self.frame.changes_place.clone(),
-            code: self.frame.code_place.clone(),
+            code: self.code_place_kept(),
+            page: self.code_page_place(),
             history: self.history_place(),
             overview: self.frame.overview_offset(),
             keyboard: self.frame.keyboard,
         }
+    }
+
+    /// Where Code was left, or the file it opens once the files of its tree are listed.
+    pub(crate) fn code_place_kept(&self) -> Option<MainPlace> {
+        let waiting = || {
+            let (path, line) = self.pending_repo_handoff.clone()?;
+            Some(MainPlace::in_source(path, line))
+        };
+        self.frame.code_place.clone().or_else(waiting)
     }
 
     /// The places of the review on screen as they are kept now. Reading them keeps nothing: a
@@ -259,7 +272,7 @@ impl AppState {
         };
         (
             of(WindowTab::Changes, &self.frame.changes_place),
-            of(WindowTab::Code, &self.frame.code_place),
+            of(WindowTab::Code, &self.code_place_kept()),
             self.history_place(),
         )
     }
@@ -380,6 +393,8 @@ impl AppState {
             WorkspaceView::Repo => MainViewMode::Source,
         };
         self.restore_view_state();
+        let page = arriving.as_ref().map(|place| place.page.clone());
+        self.restore_code_page(page.unwrap_or_default());
         if let Some(place) = arriving {
             self.frame.changes_place = place.changes;
             self.frame.code_place = place.code;

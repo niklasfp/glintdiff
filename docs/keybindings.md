@@ -176,6 +176,12 @@ On Linux and Windows `Ctrl` takes the place of `⌘`.
 | `gt` / `gT` | Next / previous tab of the panel on the right |
 | `⌘B` / `b` | Show or hide the list on the left: the files, or the commits and branches in History. In a window too narrow for both the list and the panel on the right, the list folds away and `b` shows it in the panel's place |
 | `gc` | From Code to the commits, then the branches, then back to the files |
+| `g/` / `⇧⌘F` | Search the repository in Code's list. `Enter` in the field searches, then opens the match under the cursor; `↓` / `↑` show the next / previous match; `Tab` gives the list the keyboard; `Alt-r` and `Alt-c` switch the regular expression and matching case; `Esc` ends the search and shows the files |
+| `gr` | The uses of the symbol under the cursor in Code's list, found by name. The list has the keyboard |
+| `j` / `k`, `Enter`, `]`, `Esc` in the matches | Show the next / previous match in the main pane / give the main pane the keyboard / first match of the next file / end the search |
+| `H` in Code | Show the commits of the file above it, and put them away again, back on the line you were on |
+| `<` / `>` in Code, with the commits above the file | The version before / after the one that shows, on the same line |
+| `go` / `gO` in Code, in an older version | Open the commit the version is of / browse the whole repository at it |
 | `⌘L` / `gw` | Open the switcher: what is open, the worktrees and branches of this repository, and pull requests. The name in the title bar and **+** in the strip open it too |
 | `#` | Open the switcher for a pull request number, `owner/repo#123` or a URL |
 | `⌘1` – `⌘9` | Go to an open item of the strip, by its place. It comes back at the tab, file, line and scroll position you left |
@@ -220,8 +226,8 @@ title bar take the keyboard from assistive technology, and `Enter` or `Space` pr
     the `AST` tab moves its list cursor (`Enter` / `Space` jump to the symbol); the other
     tabs scroll. `h` / `←` goes back to the main pane.
 - `D` in Code, or a press on a line's gutter mark, opens that file and line in Changes.
-- `B` (or **Blame** in the Source view's header) shows the blame gutter of the Source view in Code; `gb` or `Enter` on a blamed line opens its commit, a press on the gutter does too, and `gp` blames the parent commit (`Ctrl-o` comes back). The `File Info` tab's **Blame** row turns the gutter on as `B` does.
-- History's **Commits** and **Branches** each have keys of their own while the list has the keyboard. In `Commits`, `a`, `f`, `m` and `H` scope, filter, hide merges and show the file's history, and `Enter` opens the commit under the cursor or loads more. In `Branches`, `j` / `k` move over the worktrees, local and remote branches and tags, `f` filters, `Enter` browses a ref read-only (`Esc`, or **Return to working tree**, goes back), `c` compares it with the base in Changes, and `v` shows its commits; the **Browse at Ref**, **Compare Ref with Base**, **View Branch Commits** and **Return to Working Tree** palette commands do the same. In the commit inspector `Enter` on **Open commit in Changes** reviews the commit and `Enter` on a file shows its diff, and the commit is still open when you come back to History; `Esc` closes it and goes back to the list. In the `File Info` tab `j` / `k` move over the rows and recent commits, `Enter` opens one, and the **File history** row opens the file's history; a press does the same. The **Blame** row turns the gutter on.
+- `B` (or **Blame** in the Source view's header) shows the blame gutter of the Source view in Code; `gb` or `Enter` on a blamed line opens its commit, a press on the gutter does too, and `gp` blames the parent commit (`Ctrl-o` comes back). The **Blame** row of the facts about the file turns the gutter on as `B` does.
+- History's **Commits** and **Branches** each have keys of their own while the list has the keyboard. In `Commits`, `a`, `f`, `m` and `H` scope, filter, hide merges and show the file's history, and `Enter` opens the commit under the cursor or loads more. In `Branches`, `j` / `k` move over the worktrees, local and remote branches and tags, `f` filters, `Enter` browses a ref read-only (`Esc`, or **Return to working tree**, goes back), `c` compares it with the base in Changes, and `v` shows its commits; the **Browse at Ref**, **Compare Ref with Base**, **View Branch Commits** and **Return to Working Tree** palette commands do the same. In the commit inspector `Enter` on **Open commit in Changes** reviews the commit and `Enter` on a file shows its diff, and the commit is still open when you come back to History; `Esc` closes it and goes back to the list. In Code, `j` / `k` in **About this file** move over the rows and recent commits, `Enter` opens one, and the **File history** row does what `H` does; a press does the same. `gt` / `gT` go between the outline, the facts and the assistant.
 - `n` / `p` go to the next / previous hunk from any pane.
 - `x` / `X` mark / flag the hunk the cursor is in, `E` shows 20 more lines of the context
   hidden around it, `F` toggles the whole file, `c` comments on the cursor line, on the
@@ -241,7 +247,7 @@ title bar take the keyboard from assistive technology, and `Enter` or `Space` pr
   has, the editor opens at the line that follows it there.
 - Where the first table says Review View, the desktop app has Changes; where it says Repo View,
   it has Code and History; and its `PR & Jira` tab is Overview.
-- `v`, `s`, `w`, `o`, `M`, `t`, `a`, `T`, `S`, `P`, `r`, `N`, `/`, `g/`, `gf`, `gr`, `gF`, `ga`
+- `v`, `s`, `w`, `o`, `M`, `t`, `a`, `T`, `S`, `P`, `r`, `N`, `/`, `gf`, `gF`, `ga`
   and `gy` do what the first table says (`gy` goes to Changes or Code when the page has no side
   panel), and `y` / `Y` / `n` answer a request of the Code Mode agent while the side panel has the
   keyboard. While the Code Mode trust question is open its text has the keyboard: `↑` / `↓`,
@@ -257,6 +263,8 @@ title bar take the keyboard from assistive technology, and `Enter` or `Space` pr
   away from the main pane, and dragging moves the viewport continuously.
 - `Esc` takes down the preview card the pointer opened over an issue or pull request link
   before it does anything else.
+- `Esc` in Code takes back one thing at a time: an open commit, the search that has the keyboard,
+  the commits above the file with the older version, then the commit or branch that is browsed.
 - `I`, `<` and `>` while the preview of a changed image shows, from any pane. Everywhere else
   they do nothing.
 - `⌘C` / `Ctrl+C` copies the text selected with the mouse: in the diff and the Source view the

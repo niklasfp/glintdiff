@@ -28,6 +28,7 @@ pub mod diff;
 mod emoji;
 pub mod error;
 pub mod export;
+pub mod file_versions;
 pub mod focus;
 pub mod font_settings;
 pub mod front_matter;

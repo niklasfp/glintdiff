@@ -41,6 +41,23 @@ pub struct MainPlace {
     pub(crate) expand_all_context: bool,
 }
 
+impl MainPlace {
+    /// Line `line` of the source of `path`, not scrolled and with nothing else known.
+    pub(crate) fn in_source(path: String, line: u32) -> Self {
+        Self {
+            path,
+            view: MainViewMode::Source,
+            side: DiffSide::New,
+            line,
+            top: None,
+            preview: None,
+            rev: None,
+            expanded_gaps: BTreeMap::new(),
+            expand_all_context: false,
+        }
+    }
+}
+
 /// What the main pane's list last said about its top row, and the scroll offset it was at then:
 /// it is asked again only once the pane has moved.
 #[derive(Debug, Default)]
@@ -151,6 +168,9 @@ impl AppState {
         self.diff_opts.expanded_gaps = place.expanded_gaps.clone();
         self.diff_opts.expand_all_context = place.expand_all_context;
         self.returning_to = Some(place.clone());
+        if self.reads_version_again(&place) {
+            return true;
+        }
         match (place.view, &place.rev) {
             (MainViewMode::Diff, _) => self.select_file(&place.path),
             (MainViewMode::Source, Some(rev)) => {

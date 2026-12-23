@@ -172,8 +172,9 @@ struct OwedKeyboard {
 }
 
 /// The text fields of the panes, by the key each has whatever review shows.
-const PANE_FIELDS: [&str; 6] = [
+const PANE_FIELDS: [&str; 7] = [
     crate::TREE_FILTER_INPUT_KEY,
+    crate::SEARCH_INPUT_KEY,
     crate::history_ui::COMMIT_FILTER_KEY,
     crate::branches_ui::BRANCH_FILTER_KEY,
     crate::FIND_INPUT_KEY,
@@ -348,6 +349,7 @@ impl AppState {
             return;
         }
         self.frame.crossing = None;
+        self.leave_line_open();
         self.keep_keyboard();
         match (from, tab) {
             (WindowTab::Overview, WindowTab::Changes) => {
@@ -480,6 +482,7 @@ impl AppState {
         // and Rune would give it the keyboard when it is back, whoever has it by then.
         for field in [
             &mut self.tree_filter_path,
+            &mut self.search_input,
             &mut self.history.filter,
             &mut self.branches.filter,
             &mut self.find_input,
@@ -776,14 +779,10 @@ impl AppState {
 
     /// Goes back to where the last `\` started, when the reader is still on the line it went
     /// to. Returns whether it did.
-    fn cross_back(&mut self, to: WindowTab) -> bool {
+    fn cross_back(&mut self, to: WindowTab, here: Option<(String, u32)>) -> bool {
         let Some(crossing) = self.frame.crossing.take() else {
             return false;
         };
-        let here = self
-            .shown_path()
-            .map(str::to_string)
-            .zip(self.cursor_line().map(|(_, line)| line));
         if crossing.from != to || here.as_ref() != Some(&crossing.landed) {
             return false;
         }
@@ -835,7 +834,8 @@ impl AppState {
                 return;
             }
         }
-        if self.cross_back(WindowTab::Code) {
+        let line = self.cursor_line().map(|(_, line)| line);
+        if self.cross_back(WindowTab::Code, Some(path.clone()).zip(line)) {
             return;
         }
         let origin = self.main_place();
@@ -863,15 +863,25 @@ impl AppState {
     /// Opens the file and line of Code in Changes: the diff of a changed file, with more
     /// context when the line is outside it, or the source of an unchanged one.
     pub(crate) fn see_in_changes(&mut self, tx: Option<&mut Tx>) {
-        let Some(path) = self.shown_path().map(str::to_string) else {
+        let Some(path) = self.path_now() else {
             self.show_tab(WindowTab::Changes, tx);
             return;
         };
-        if self.cross_back(WindowTab::Changes) {
+        match self.line_now() {
+            Some(line) => self.cross_to_changes(path, line, tx),
+            // Another version of the file is in the pane: the line is worked out first.
+            None => self.ask_line_for_changes(path),
+        }
+    }
+
+    /// Shows line `line` of the file at `path`, as the review has it, in Changes.
+    pub(crate) fn cross_to_changes(&mut self, path: String, line: u32, tx: Option<&mut Tx>) {
+        if self.tab() != WindowTab::Code
+            || self.cross_back(WindowTab::Changes, Some((path.clone(), line)))
+        {
             return;
         }
         let origin = self.main_place();
-        let line = self.cursor_line().map_or(1, |(_, line)| line);
         self.enter_view(WorkspaceView::Review);
         self.navigate_to_diff_target(path.clone(), line, DiffSide::New, false, false, tx);
         self.frame.crossing = origin.map(|origin| Crossing {
@@ -1037,6 +1047,7 @@ impl AppState {
                 self.acts_on_tab_file();
                 return;
             }
+            WindowTab::Code if self.search_list_shown() => return self.next_file_of_search(tx),
             WindowTab::Changes | WindowTab::Code => {}
         }
         let rows = self.nav_rows();

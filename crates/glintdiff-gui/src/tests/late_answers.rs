@@ -771,14 +771,28 @@ struct Spot {
     path: String,
     line: Option<u32>,
     top: Option<(String, f64)>,
+    /// The commit whose version of the file it is.
+    rev: Option<String>,
 }
 
 impl Spot {
     fn of(place: crate::places::MainPlace) -> Self {
         Self {
             path: place.path,
-            line: Some(place.line),
+            // `0` stands for a line that is still being worked out.
+            line: Some(place.line).filter(|line| *line > 0),
             top: place.top,
+            rev: place.rev,
+        }
+    }
+
+    /// `path` at a line and a scroll position that are known when it is there.
+    fn somewhere(path: &str, rev: Option<String>) -> Self {
+        Self {
+            path: path.to_string(),
+            line: None,
+            top: None,
+            rev,
         }
     }
 
@@ -786,6 +800,7 @@ impl Spot {
     fn is(&self, now: &Self) -> bool {
         let top = |a: &(String, f64), b: &(String, f64)| a.0 == b.0 && (a.1 - b.1).abs() < 1.0;
         self.path == now.path
+            && self.rev == now.rev
             && (self.line.is_none() || self.line == now.line)
             && self
                 .top
@@ -802,6 +817,12 @@ struct Kept {
     code: Option<Spot>,
     commit: Option<String>,
     history_of: Option<String>,
+    /// The commits of the file are above it in Code.
+    time: bool,
+    /// What the search in Code's list is for, and whether it is the side that shows.
+    search: Option<(String, bool)>,
+    /// The commit that is browsed.
+    browse: Option<String>,
 }
 
 impl Kept {
@@ -814,6 +835,9 @@ impl Kept {
             && spot(&self.code, &now.code)
             && self.commit == now.commit
             && self.history_of == now.history_of
+            && self.time == now.time
+            && self.search == now.search
+            && self.browse == now.browse
     }
 }
 
@@ -825,6 +849,21 @@ fn kept(s: &AppState) -> Kept {
         code: code.map(Spot::of),
         commit: history.commit.map(|commit| commit.oid),
         history_of: history.file,
+        time: s.code.time.is_some() || s.code.time_again.is_some(),
+        search: s
+            .search
+            .as_ref()
+            .and_then(|search| search.query())
+            .map(|query| {
+                let shows = s.code.list == crate::search_ui::CodeList::Search;
+                (query.text.clone(), shows)
+            }),
+        browse: s
+            .views
+            .memory_of(WorkspaceView::Repo)
+            .browse_ref
+            .as_ref()
+            .map(|browse| browse.rev.clone()),
     }
 }
 
@@ -832,6 +871,18 @@ struct Expected {
     id: u64,
     tab: WindowTab,
     kept: Kept,
+    /// Where Code was in the version of now when an older one was asked for.
+    now: Option<Spot>,
+}
+
+impl Expected {
+    /// `path` comes into the pane of Code as the item has it.
+    fn code_shows(&mut self, spot: Spot) {
+        let before = self.kept.code.as_ref().map(|code| code.path.clone());
+        self.kept.time &= before.as_deref() == Some(spot.path.as_str());
+        self.kept.code = Some(spot);
+        self.now = None;
+    }
 }
 
 /// Scrolls the main pane a little past where it is.
@@ -890,11 +941,28 @@ fn three_items() -> (Fixture, Runtime<AppState>, Vec<Expected>) {
             id: active(&rt.state).id,
             tab: WindowTab::History,
             kept,
+            now: None,
         });
     }
     rt.update(|s, _| s.hold_answers());
     (fx, rt, expected)
 }
+
+/// The steps of a tab of its own, as often as each is here.
+const CODE_STEPS: [&str; 12] = [
+    "time",
+    "time",
+    "<",
+    "<",
+    "<",
+    ">",
+    "search",
+    "search",
+    "match",
+    "match",
+    "end search",
+    "browse",
+];
 
 /// A window that is played on, and what it has to show after every single step.
 struct Play {
@@ -1042,11 +1110,8 @@ impl Play {
                 settle(&mut self.rt);
                 if self.waits() {
                     // The file is read again to show that line, which it may not have.
-                    let spot = Some(Spot {
-                        path,
-                        line: None,
-                        top: None,
-                    });
+                    let rev = self.rt.state.main_place().and_then(|place| place.rev);
+                    let spot = Some(Spot::somewhere(&path, rev));
                     match self.rt.state.tab() {
                         WindowTab::Changes => self.item().kept.changes = spot,
                         _ => self.item().kept.code = spot,
@@ -1069,13 +1134,22 @@ impl Play {
         let line = dice.roll(4) as u32 + 1;
         match self.rt.state.tab() {
             WindowTab::Code => {
-                let path = [PRICING, PRICING_TEST][dice.roll(2) as usize];
-                open_match(&mut self.rt, path, line);
-                self.item().kept.code = Some(Spot {
-                    path: path.to_string(),
-                    line: Some(line),
-                    top: None,
+                // The commits that are browsed do not have the test.
+                let count = if self.item().kept.browse.is_some() {
+                    1
+                } else {
+                    2
+                };
+                let path = [PRICING, PRICING_TEST][dice.roll(count) as usize];
+                self.rt.update(move |s, tx| {
+                    s.navigate_to_line_now(path.into(), line, None, true, Some(tx));
                 });
+                rest(&mut self.rt);
+                let spot = Spot {
+                    line: Some(line),
+                    ..Spot::somewhere(path, None)
+                };
+                self.item().code_shows(spot);
             }
             WindowTab::Changes if !self.rt.state.entries.is_empty() => {
                 let at = dice.roll(self.rt.state.entries.len() as u64) as usize;
@@ -1085,11 +1159,7 @@ impl Play {
                 self.rt.update(move |s, _| s.select_file(&file));
                 rest(&mut self.rt);
                 if !same {
-                    self.item().kept.changes = Some(Spot {
-                        path,
-                        line: None,
-                        top: None,
-                    });
+                    self.item().kept.changes = Some(Spot::somewhere(&path, None));
                 }
             }
             _ => {}
@@ -1117,13 +1187,153 @@ impl Play {
         }
     }
 
+    /// `H` on Code: the commits of the file above it, or away again with the older version.
+    fn time(&mut self) {
+        let shown = self.rt.state.main_place().is_some();
+        text_key(&mut self.rt, "H");
+        let item = self.item();
+        if !item.kept.time {
+            item.kept.time = shown;
+            return;
+        }
+        item.kept.time = false;
+        if item
+            .kept
+            .code
+            .as_ref()
+            .is_some_and(|code| code.rev.is_some())
+        {
+            item.kept.code = item.now.take();
+        }
+    }
+
+    /// `<` or `>` on Code, with the commits above the file.
+    fn version(&mut self, older: bool) {
+        let commits: Vec<(String, String)> = {
+            let time = self.rt.state.code.time.as_ref();
+            let entries = time.map(|time| time.history.entries.iter());
+            let entries = entries.into_iter().flatten();
+            entries.map(|e| (e.oid.clone(), e.path.clone())).collect()
+        };
+        text_key(&mut self.rt, if older { "<" } else { ">" });
+        let item = self.item();
+        let Some(code) = item.kept.code.clone().filter(|_| item.kept.time) else {
+            return;
+        };
+        let at = (code.rev.as_ref()).map(|rev| commits.iter().position(|(oid, _)| oid == rev));
+        let to = match (at, older) {
+            (None, true) => Some(0),
+            (Some(Some(at)), true) => Some(at + 1),
+            (Some(Some(at)), false) if at > 0 => Some(at - 1),
+            // Of a version whose commit is not read yet the version of now is the one after.
+            (Some(_), false) => {
+                item.kept.code = item.now.take().map(|now| Spot::somewhere(&now.path, None));
+                return;
+            }
+            (Some(None), true) => Some(0),
+            (None, false) => None,
+        };
+        let Some((oid, path)) = to.and_then(|to| commits.get(to).cloned()) else {
+            return;
+        };
+        if code.rev.is_none() {
+            item.now = Some(code);
+        }
+        if item.kept.code.as_ref().and_then(|code| code.rev.as_ref()) != Some(&oid) {
+            item.kept.code = Some(Spot::somewhere(&path, Some(oid)));
+        }
+    }
+
+    /// Searches the repository from the keyboard, and gives the list the keyboard.
+    fn search(&mut self, dice: &mut Dice) {
+        // `Enter` on the query that was asked last opens a match instead.
+        let asked = self
+            .item()
+            .kept
+            .search
+            .as_ref()
+            .map(|(query, _)| query.clone());
+        let mut query = ["price", "discount"][dice.roll(2) as usize];
+        if asked.as_deref() == Some(query) {
+            query = "clamp";
+        }
+        text_key(&mut self.rt, "g");
+        text_key(&mut self.rt, "/");
+        if !field_has_focus(&self.rt, crate::SEARCH_INPUT_KEY) {
+            settle(&mut self.rt);
+        }
+        press(&mut self.rt, Key::Text("a".into()), command());
+        text_key(&mut self.rt, query);
+        press(&mut self.rt, Key::Enter, plain());
+        self.rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+        rest(&mut self.rt);
+        self.item().kept.search = Some((query.to_string(), true));
+    }
+
+    /// The next match of the search, once it has any.
+    fn next_match(&mut self) {
+        // The answers of the search are held back like the worker's.
+        if self.rt.state.search.as_ref().is_some_and(|s| s.running) {
+            wait_for_search(&mut self.rt);
+            rest(&mut self.rt);
+        }
+        let any = |s: &AppState| s.search.as_ref().is_some_and(|s| !s.results.is_empty());
+        if !self.rt.state.search_list_shown() || !any(&self.rt.state) {
+            return;
+        }
+        self.rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+        text_key(&mut self.rt, "j");
+        let found = self.rt.state.search.as_ref().unwrap();
+        let found = found.selected_match().unwrap();
+        let spot = Spot {
+            line: Some(found.line),
+            ..Spot::somewhere(&found.path.clone(), None)
+        };
+        self.item().code_shows(spot);
+    }
+
+    fn close_search(&mut self) {
+        if self.rt.state.search_list_shown() {
+            self.rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+            press(&mut self.rt, Key::Escape, plain());
+            self.item().kept.search = None;
+        }
+    }
+
+    /// Browses the repository at the commit whose version of the file shows, or goes back to
+    /// the work itself.
+    fn browse(&mut self) {
+        let item = self.item();
+        let (rev, path) = match &item.kept.code {
+            Some(code) if item.kept.browse.is_none() => (code.rev.clone(), code.path.clone()),
+            Some(code) => (None, code.path.clone()),
+            None => return,
+        };
+        if rev.is_none() && item.kept.browse.is_none() {
+            return;
+        }
+        item.kept.time = false;
+        item.now = None;
+        item.kept.code = Some(Spot::somewhere(&path, None));
+        item.kept.browse.clone_from(&rev);
+        if rev.is_some() {
+            text_key(&mut self.rt, "g");
+            text_key(&mut self.rt, "O");
+        } else {
+            self.rt.update(|s, _| s.return_to_working_tree());
+            rest(&mut self.rt);
+        }
+    }
+
     /// Types into a field of the tab while an answer arrives. What is typed is text, also in the
     /// field of the review that arrives, for as long as the field is on screen.
     fn type_text(&mut self, dice: &mut Dice) {
         let field = match self.rt.state.tab() {
             WindowTab::Overview => return,
             WindowTab::History => crate::history_ui::COMMIT_FILTER_KEY,
-            WindowTab::Code if dice.roll(2) == 0 => crate::TREE_FILTER_INPUT_KEY,
+            WindowTab::Code if dice.roll(2) == 0 && !self.rt.state.search_list_shown() => {
+                crate::TREE_FILTER_INPUT_KEY
+            }
             WindowTab::Changes | WindowTab::Code => {
                 self.rt
                     .update(|s, _| s.show_inspector_tab(InspectorTab::Assistant));
@@ -1182,7 +1392,8 @@ impl Play {
     fn step(&mut self, dice: &mut Dice) {
         let dialog = self.rt.state.dialog_open();
         let (home, waits) = (self.home, self.waits());
-        let step = match dice.roll(34) {
+        let on_code = !home && self.rt.state.tab() == WindowTab::Code;
+        let step = match dice.roll(46) {
             0..=7 => "answer",
             8 => "all",
             _ if dialog => "Esc",
@@ -1199,6 +1410,8 @@ impl Play {
             26..=28 if !home => "type",
             29 => "gone",
             30 if !waits => "call off",
+            at @ 34..=45 if on_code => CODE_STEPS[at as usize - 34],
+            34..=45 if !home => "3",
             31.. if !home && !waits => "move",
             _ => "⌘l",
         };
@@ -1220,6 +1433,12 @@ impl Play {
             "open" => self.open_file(dice),
             "H" => self.file_history(),
             "type" => self.type_text(dice),
+            "time" => self.time(),
+            "<" | ">" => self.version(step == "<"),
+            "search" => self.search(dice),
+            "match" => self.next_match(),
+            "end search" => self.close_search(),
+            "browse" => self.browse(),
             "gone" => {
                 self.rt
                     .update(|s, _| s.open_recent(Path::new("/nowhere/at/all")));

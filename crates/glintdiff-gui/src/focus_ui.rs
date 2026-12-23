@@ -327,6 +327,7 @@ impl AppState {
             return true;
         }
         match self.focused_pane() {
+            FocusPane::Files if self.search_list_shown() => self.move_in_search(step, tx),
             FocusPane::Files => self.move_in_navigator(step, tx),
             FocusPane::Diff => self.move_in_main_pane(step, tx),
             FocusPane::Inspector => return self.move_in_side_panel(step, tx),
@@ -766,6 +767,9 @@ impl AppState {
 
     /// `x`: marks the hunk under the cursor Reviewed, or Unreviewed again.
     pub fn toggle_cursor_hunk_reviewed(&mut self, tx: &mut Tx) {
+        if self.browsing_is_read_only() {
+            return;
+        }
         if let Some(hunk) = self.hunk_for_key(tx) {
             self.toggle_hunk_reviewed(hunk);
         }
@@ -949,7 +953,7 @@ impl AppState {
                 Move::Right => return false,
             }
             let key = format!("file-info-row-{}", self.file_info_cursor);
-            tx.scroll_into_view_in(SIDE_PANEL_SCROLL_KEY, key);
+            tx.scroll_into_view_in(crate::code_ui::FILE_FACTS_SCROLL_KEY, key);
             return true;
         }
         if matches!(step, Move::Right | Move::Activate) {
