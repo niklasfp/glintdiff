@@ -65,8 +65,6 @@ pub enum NavHeading {
     Bucket(TriageBucket),
     /// A folder of the directory tree, by its path.
     Dir(String),
-    /// A changed symbol under the selected file.
-    Symbol(usize),
 }
 
 /// A step of the cursor of the pane that has the keyboard.
@@ -189,19 +187,23 @@ pub fn pane_region(
                 st.focus = pane;
             }
         });
-    if focus_mark_shows(s, pane) {
-        // The ring is a child laid over the pane, last, so it is drawn above what the pane
-        // holds: as the pane's own border it would be drawn under its children, and a header
-        // or a row with a fill of its own would hide an edge of it.
-        el.child(
-            rune::el()
-                .key(PANE_RING_KEY)
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .border(FOCUS_RING_WIDTH, theme.border_focus),
-        )
+    // The list on the left and the Outline below it each have a ring of their own.
+    let in_parts = pane == FocusPane::Files && s.outline_shown();
+    if focus_mark_shows(s, pane) && !in_parts {
+        el.child(pane_ring(theme))
     } else {
         el
     }
+}
+
+/// The ring around a pane, or a part of one, that has the keyboard. It is a child laid over the
+/// pane, last, so it is drawn above what the pane holds: as the pane's own border it would be
+/// drawn under its children, and a header or a row with a fill of its own would hide an edge.
+pub(crate) fn pane_ring(theme: &GuiTheme) -> El {
+    rune::el()
+        .key(PANE_RING_KEY)
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .border(FOCUS_RING_WIDTH, theme.border_focus)
 }
 
 /// The key of the ring drawn over the pane that has the keyboard.
@@ -254,6 +256,8 @@ impl AppState {
     /// The key of the element that is `pane` now.
     pub(crate) fn pane_element_key(&self, pane: FocusPane) -> &'static str {
         match pane {
+            // The Outline takes the keys of its half of the pane.
+            FocusPane::Files if self.outline_has_keyboard() => SYMBOL_LIST_KEY,
             FocusPane::Files => NAV_PANE_KEY,
             FocusPane::Diff => match self.tab() {
                 WindowTab::Overview => OVERVIEW_PANE_KEY,
@@ -264,10 +268,6 @@ impl AppState {
             },
             FocusPane::Inspector if self.tab() == WindowTab::History => {
                 crate::history_page::COMMIT_PANE_KEY
-            }
-            // The list of the AST Symbols tab owns its keyboard.
-            FocusPane::Inspector if self.panel_tab() == Some(InspectorTab::AstSymbols) => {
-                SYMBOL_LIST_KEY
             }
             FocusPane::Inspector => SIDE_PANEL_KEY,
         }
@@ -305,16 +305,30 @@ impl AppState {
         !shows_source && self.focused.is_none()
     }
 
-    /// Gives `pane` the keyboard (the main pane, when `pane` is hidden). Nothing scrolls.
+    /// Gives `pane` the keyboard (the main pane, when `pane` is hidden). Nothing scrolls. Of
+    /// the left pane it is the list, not the Outline below it.
     pub fn focus_pane(&mut self, pane: FocusPane, tx: &mut Tx) {
         self.focus = pane;
         self.settle_focus();
+        if self.focus == FocusPane::Files {
+            self.leave_outline();
+        }
         tx.focus(self.pane_element_key(self.focus), false);
     }
 
-    /// `Tab` / `Shift-Tab`: the keyboard goes to the next or the previous pane that shows.
+    /// `Tab` / `Shift-Tab`: the keyboard goes to the next or the previous pane that shows. The
+    /// Outline is one, after the list it is below.
     pub fn cycle_focus(&mut self, back: bool, tx: &mut Tx) {
         let from = self.focused_pane();
+        let outline = self.outline_height().is_some();
+        let in_outline = self.outline_has_keyboard();
+        if from == FocusPane::Files && outline && in_outline == back {
+            return if back {
+                self.focus_pane(FocusPane::Files, tx);
+            } else {
+                self.focus_outline(tx);
+            };
+        }
         let shown = self.panes();
         let (list, panel) = (shown.list.is_some(), shown.panel.is_some());
         let to = if back {
@@ -322,7 +336,16 @@ impl AppState {
         } else {
             from.next(list, panel)
         };
-        self.focus_pane(to, tx);
+        if back && to == FocusPane::Files && outline {
+            self.focus_outline(tx);
+        } else {
+            self.focus_pane(to, tx);
+        }
+    }
+
+    fn focus_outline(&mut self, tx: &mut Tx) {
+        self.enter_outline();
+        tx.focus(self.pane_element_key(FocusPane::Files), false);
     }
 
     // ----- The keys of the pane that has the keyboard -------------------------------------
@@ -342,6 +365,9 @@ impl AppState {
             return true;
         }
         match self.focused_pane() {
+            FocusPane::Files if self.outline_has_keyboard() => {
+                return self.move_in_symbol_list(step, tx);
+            }
             FocusPane::Files if self.search_list_shown() => self.move_in_search(step, tx),
             FocusPane::Files => self.move_in_navigator(step, tx),
             FocusPane::Diff => self.move_in_main_pane(step, tx),
@@ -367,7 +393,6 @@ impl AppState {
                     },
                     NavHeading::Dir(at),
                 ) => dir_path == at,
-                (NavRow::Symbol { item }, NavHeading::Symbol(at)) => item == at,
                 _ => false,
             })
         });
@@ -394,9 +419,6 @@ impl AppState {
                 row: FlatTreeRow::Dir { dir_path, .. },
                 ..
             }) => self.nav_cursor = Some(NavHeading::Dir(dir_path.clone())),
-            Some(NavRow::Symbol { item }) => {
-                self.nav_cursor = Some(NavHeading::Symbol(*item));
-            }
             Some(_) => {
                 self.nav_cursor = None;
                 if let Some(path) = rows.file_path(row, &self.entries).map(str::to_string)
@@ -425,14 +447,14 @@ impl AppState {
         };
         let to = match (step, at) {
             (Move::Top, _) => 0,
-            (Move::Bottom, _) => rows.step_over_symbols(last, 0),
+            (Move::Bottom, _) => last,
             (Move::Left, Some(at)) => return self.nav_left(at, &rows, tx),
             (Move::Right, Some(at)) => return self.nav_right(at, &rows, tx),
             (Move::Activate, Some(at)) => return self.nav_activate(at, &rows, tx),
             // No row has the cursor yet: it starts on the first one.
             (_, None) => 0,
             (step, Some(at)) => match step.rows(page) {
-                Some(delta) => rows.step_over_symbols(at, delta),
+                Some(delta) => at.saturating_add_signed(delta).min(last),
                 None => return,
             },
         };
@@ -476,10 +498,6 @@ impl AppState {
                 row: FlatTreeRow::Dir { parent_dir, .. } | FlatTreeRow::File { parent_dir, .. },
                 ..
             }) => parent_dir.clone(),
-            Some(NavRow::Symbol { item }) => {
-                // The file it is in.
-                return self.set_nav_cursor(at - item - 1, rows, tx);
-            }
             _ => None,
         };
         if let Some(row) = parent.and_then(|dir| Self::nav_dir_row(rows, &dir)) {
@@ -514,13 +532,6 @@ impl AppState {
                     self.set_nav_cursor(at + 1, rows, tx);
                 }
             }
-            // A file whose changed symbols show under it opens onto them.
-            Some(row)
-                if !matches!(row, NavRow::Symbol { .. })
-                    && matches!(rows.get(at + 1), Some(NavRow::Symbol { .. })) =>
-            {
-                self.set_nav_cursor(at + 1, rows, tx);
-            }
             Some(_) => self.focus_pane(FocusPane::Diff, tx),
             None => {}
         }
@@ -537,10 +548,6 @@ impl AppState {
             }) => {
                 let dir = dir_path.clone();
                 self.toggle_dir_collapsed(&dir);
-            }
-            Some(NavRow::Symbol { item }) => {
-                self.open_file_symbol(*item, tx);
-                self.focus_pane(FocusPane::Diff, tx);
             }
             Some(_) => self.focus_pane(FocusPane::Diff, tx),
             None => {}
@@ -942,17 +949,14 @@ impl AppState {
 
     // ----- The side panel -----------------------------------------------------------------
 
-    /// The side panel's keys: the AST Symbols list and the Comments tab have their own, and
-    /// the other tabs scroll. `Enter` and `Space` are left to the controls of those tabs.
+    /// The side panel's keys: the Comments tab has its own, and the other tabs scroll. `Enter`
+    /// and `Space` are left to the controls of those tabs.
     fn move_in_side_panel(&mut self, step: Move, tx: &mut Tx) -> bool {
         if step == Move::Left {
             self.focus_pane(FocusPane::Diff, tx);
             return true;
         }
         let tab = self.panel_tab();
-        if tab == Some(InspectorTab::AstSymbols) {
-            return self.move_in_symbol_list(step, tx);
-        }
         if tab == Some(InspectorTab::Comments) {
             return self.move_in_comments(step, tx);
         }

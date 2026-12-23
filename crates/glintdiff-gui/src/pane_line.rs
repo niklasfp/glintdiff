@@ -1,11 +1,12 @@
 //! The line between two panes that is dragged to resize them: one drawing and one set of
-//! gestures for the panes of a review, a commit beside the commits, and Home.
+//! gestures for the panes of a review, the Outline below the files, a commit beside the
+//! commits, and Home.
 //!
 //! The line has a strip of its own in the layout, wider than what is drawn of it, so the
 //! pointer finds it and it never lies over a scroll bar beside it. It is drawn in the accent
 //! colour while the pointer is on it and as long as it is dragged. A double press puts the
-//! width back. From the keyboard `⌥←` / `⌥→` (`Alt`) move the line beside the pane that has the
-//! keyboard ([`AppState::step_pane_line`]).
+//! size back. From the keyboard `⌥←` / `⌥→` (`Alt`) move the line beside the pane that has the
+//! keyboard, and `⌥↑` / `⌥↓` the one above the Outline ([`AppState::step_pane_line`]).
 
 use glintdiff_core::focus::FocusPane;
 use rune::{Cursor, Drag, El, Key, KeyEvent, Orientation, Phase, Tx, col, el};
@@ -33,6 +34,11 @@ pub const PANE_LINE_KEYS: &str = if cfg!(target_os = "macos") {
 } else {
     "Alt+← / Alt+→"
 };
+pub const OUTLINE_LINE_KEYS: &str = if cfg!(target_os = "macos") {
+    "⌥↑ / ⌥↓"
+} else {
+    "Alt+↑ / Alt+↓"
+};
 
 /// The line beside a pane, which it resizes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +51,8 @@ pub enum PaneLine {
     Commit,
     /// Left of the details on Home.
     HomeDetails,
+    /// Between the files and the Outline. It lies across the pane and changes a height.
+    Outline,
 }
 
 /// What the window remembers of its lines.
@@ -57,7 +65,13 @@ pub struct PaneLines {
 }
 
 impl PaneLine {
-    pub const ALL: [Self; 4] = [Self::List, Self::Panel, Self::Commit, Self::HomeDetails];
+    pub const ALL: [Self; 5] = [
+        Self::List,
+        Self::Panel,
+        Self::Commit,
+        Self::HomeDetails,
+        Self::Outline,
+    ];
 
     pub fn key(self) -> &'static str {
         match self {
@@ -65,6 +79,7 @@ impl PaneLine {
             Self::Panel => "inspector-splitter",
             Self::Commit => "commit-splitter",
             Self::HomeDetails => "home-splitter",
+            Self::Outline => "outline-splitter",
         }
     }
 
@@ -74,20 +89,29 @@ impl PaneLine {
             Self::Panel => "Width of the side panel",
             Self::Commit => "Width of the commit",
             Self::HomeDetails => "Width of the details",
+            Self::Outline => "Height of the outline",
         }
     }
 
-    /// What its pane gains when the line goes one point to the right.
+    fn keys(self) -> &'static str {
+        match self {
+            Self::Outline => OUTLINE_LINE_KEYS,
+            _ => PANE_LINE_KEYS,
+        }
+    }
+
+    /// What its pane gains when the line goes one point to the right, or down.
     fn direction(self) -> f32 {
         match self {
             Self::List => 1.0,
-            Self::Panel | Self::Commit | Self::HomeDetails => -1.0,
+            Self::Panel | Self::Commit | Self::HomeDetails | Self::Outline => -1.0,
         }
     }
 }
 
 impl AppState {
-    /// The width of the pane beside `line`, as it shows or would show.
+    /// The width of the pane beside `line`, or the height of the Outline below it, as it shows
+    /// or would show.
     pub fn pane_line_width(&self, line: PaneLine) -> f32 {
         match line {
             PaneLine::List => self.list_width(),
@@ -100,6 +124,7 @@ impl AppState {
                     .unwrap_or_else(|| self.home.details_width())
                     .clamp(least, most)
             }
+            PaneLine::Outline => self.outline_height().unwrap_or(0.0),
         }
     }
 
@@ -111,6 +136,7 @@ impl AppState {
             PaneLine::Panel => (MIN_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH),
             PaneLine::Commit => (MIN_COMMIT_WIDTH, MAX_COMMIT_WIDTH),
             PaneLine::HomeDetails => return self.home.details_range(),
+            PaneLine::Outline => return self.outline_range().unwrap_or_default(),
         };
         let beside = match self.tab() {
             WindowTab::History => LIST_BESIDE_COMMIT,
@@ -132,6 +158,7 @@ impl AppState {
             PaneLine::Panel => self.inspector_width = width,
             PaneLine::Commit => self.frame.commit_width = Some(width),
             PaneLine::HomeDetails => self.pane_lines.home_details = Some(width),
+            PaneLine::Outline => self.set_outline_height(Some(width)),
         }
     }
 
@@ -142,18 +169,19 @@ impl AppState {
             PaneLine::Panel => self.inspector_width = DEFAULT_INSPECTOR_WIDTH,
             PaneLine::Commit => self.frame.commit_width = None,
             PaneLine::HomeDetails => self.pane_lines.home_details = None,
+            PaneLine::Outline => self.set_outline_height(None),
         }
     }
 
-    /// The palette's "Reset Pane Widths".
+    /// The palette's "Reset Pane Sizes".
     pub(crate) fn reset_pane_lines(&mut self) {
         for line in PaneLine::ALL {
             self.reset_pane_line(line);
         }
-        self.status_message = Some("The panes have the widths they start with.".to_string());
+        self.status_message = Some("The panes have the sizes they start with.".to_string());
     }
 
-    /// Moves `line` by `steps` steps, to the right for a positive number.
+    /// Moves `line` by `steps` steps, to the right or down for a positive number.
     fn move_pane_line(&mut self, line: PaneLine, steps: f32) {
         // From the width it has, which a narrow window can have taken some of.
         let width = self.pane_line_width(line) + line.direction() * steps * KEY_STEP;
@@ -184,17 +212,26 @@ impl AppState {
     }
 
     /// `⌥←` and `⌥→`: the line beside the pane that has the keyboard goes to the left or to
-    /// the right. Returns whether the key was one of them.
+    /// the right. `⌥↑` and `⌥↓`: the line above the Outline goes up or down. Returns whether the
+    /// key was one of them.
     pub(crate) fn step_pane_line(&mut self, e: &KeyEvent) -> bool {
-        let steps = match e.key {
-            Key::Left => -1.0,
-            Key::Right => 1.0,
+        let (steps, across) = match e.key {
+            Key::Left => (-1.0, false),
+            Key::Right => (1.0, false),
+            Key::Up => (-1.0, true),
+            Key::Down => (1.0, true),
             _ => return false,
         };
         if !e.mods.alt || e.mods.cmd || e.mods.ctrl || e.mods.shift {
             return false;
         }
-        match self.keyboard_pane_line() {
+        let line = if across {
+            let shows = !self.settings.open && !self.shows_home();
+            (shows && self.outline_height().is_some()).then_some(PaneLine::Outline)
+        } else {
+            self.keyboard_pane_line()
+        };
+        match line {
             Some(line) => self.move_pane_line(line, steps),
             None => {
                 self.status_message = Some("There is no line between panes to move.".to_string());
@@ -204,13 +241,18 @@ impl AppState {
     }
 }
 
-fn line_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
+fn line_key(s: &mut AppState, line: PaneLine, e: &KeyEvent, tx: &mut Tx) -> bool {
     let plain = !(e.mods.alt || e.mods.cmd || e.mods.ctrl);
-    // Its own arrows go to `on_step`.
-    if plain && matches!(e.key, Key::Left | Key::Right | Key::Up | Key::Down) {
-        return false;
+    match e.key {
+        // The line above the Outline is in a pane, which would take them.
+        Key::Up | Key::Down if plain && line == PaneLine::Outline => {
+            s.move_pane_line(line, if e.key == Key::Up { -1.0 } else { 1.0 });
+            true
+        }
+        // Its own arrows go to `on_step`.
+        Key::Left | Key::Right | Key::Up | Key::Down if plain => false,
+        _ => crate::handle_key(s, e, tx),
     }
-    crate::handle_key(s, e, tx)
 }
 
 /// `line`, as an element between its two panes.
@@ -220,6 +262,7 @@ pub(crate) fn render(s: &AppState, line: PaneLine, theme: &GuiTheme) -> El {
         true => (theme.accent, LINE_LIT),
         false => (theme.pane_line, LINE),
     };
+    let across = line == PaneLine::Outline;
     let (least, most) = s.pane_line_range(line);
     let over = |content: El| {
         col()
@@ -230,9 +273,12 @@ pub(crate) fn render(s: &AppState, line: PaneLine, theme: &GuiTheme) -> El {
     let mut strip = el()
         .key(line.key())
         .role("separator")
-        .orientation(Orientation::Vertical)
+        .orientation(match across {
+            true => Orientation::Horizontal,
+            false => Orientation::Vertical,
+        })
         .label(line.label())
-        .description(format!("Drag, or {PANE_LINE_KEYS} · double press resets"))
+        .description(format!("Drag, or {} · double press resets", line.keys()))
         .range_value(
             f64::from(s.pane_line_width(line)),
             f64::from(least),
@@ -242,14 +288,17 @@ pub(crate) fn render(s: &AppState, line: PaneLine, theme: &GuiTheme) -> El {
         .focusable(true)
         .keyboard_focus_only()
         .focus_ring(1.0, 0.0, theme.border_focus)
-        .on_key(line_key)
+        .on_key(move |s: &mut AppState, e: &KeyEvent, tx: &mut Tx| line_key(s, line, e, tx))
         .on_step(move |st: &mut AppState, steps, _tx: &mut Tx| {
+            // One more is the arrow to the right, and the one up.
+            let steps = if across { -steps } else { steps };
             st.move_pane_line(line, steps as f32);
         })
-        .w(SPLITTER_WIDTH)
-        .h_full()
         .fill(theme.bg)
-        .cursor(Cursor::ResizeColumn)
+        .cursor(match across {
+            true => Cursor::ResizeRow,
+            false => Cursor::ResizeColumn,
+        })
         .on_drag(move |st: &mut AppState, d: &mut Drag, tx: &mut Tx| {
             // A pane is as wide as it was dragged at once: one that trails the pointer is not
             // where the line is.
@@ -258,7 +307,8 @@ pub(crate) fn render(s: &AppState, line: PaneLine, theme: &GuiTheme) -> El {
                 Phase::Down => d.data = st.pane_line_width(line),
                 Phase::Move | Phase::Up if d.cancelled() => st.set_pane_line(line, d.data),
                 Phase::Move | Phase::Up => {
-                    st.set_pane_line(line, d.data + line.direction() * d.dx);
+                    let by = if across { d.dy } else { d.dx };
+                    st.set_pane_line(line, d.data + line.direction() * by);
                 }
             }
         })
@@ -272,13 +322,21 @@ pub(crate) fn render(s: &AppState, line: PaneLine, theme: &GuiTheme) -> El {
                 tx.live_only();
             }
         })
-        .child(over(el().w(width).h_full().fill(color)));
+        .child(over(match across {
+            true => el().h(width).w_full().fill(color),
+            false => el().w(width).h_full().fill(color),
+        }));
+    strip = match across {
+        true => strip.h(SPLITTER_WIDTH).w_full(),
+        false => strip.w(SPLITTER_WIDTH).h_full(),
+    };
     if !lit {
-        strip = strip.child(over(
-            el().size(GRIP[0], GRIP[1])
-                .radius(GRIP[0] / 2.0)
-                .fill(color),
-        ));
+        let [thick, long] = GRIP;
+        let grip = match across {
+            true => el().size(long, thick),
+            false => el().size(thick, long),
+        };
+        strip = strip.child(over(grip.radius(thick / 2.0).fill(color)));
     }
     strip
 }

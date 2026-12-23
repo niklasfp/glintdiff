@@ -65,6 +65,7 @@ pub mod shown_file;
 pub mod stats_fill;
 pub mod store;
 pub mod symbol_list;
+mod symbol_tree;
 #[cfg(all(test, unix))]
 mod test_support;
 pub mod theme;
@@ -81,7 +82,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::ast::{AstSymbol, ChangedSymbol, extract_changed_symbols, extract_symbols};
+use crate::ast::{AstSymbol, ChangedSymbol, changed_symbols_against, extract_symbols};
 use crate::autolinks::{Autolink, ImportStats, template_host};
 use crate::classify::{GitAttributes, TriageBucket, classify_change};
 use crate::config::AppConfig;
@@ -227,6 +228,8 @@ pub struct FocusedFileView {
     pub diff: FileDiff,
     pub hunk_statuses: Vec<DerivedStatus>,
     pub hunk_progress: FileHunkProgress,
+    /// The outline of the new version, as [`SourceFileView::symbols`].
+    pub symbols: Vec<AstSymbol>,
     pub changed_symbols: Vec<ChangedSymbol>,
     pub file_status: DerivedStatus,
     /// As [`ReviewedFileEntry::shown_reviewed`].
@@ -310,6 +313,9 @@ pub struct SourceChange {
     pub file_status: DerivedStatus,
     /// As [`ReviewedFileEntry::shown_reviewed`].
     pub shown_reviewed: bool,
+    /// The symbols of the text that changed and those that were removed. `None` for the last
+    /// text of a deleted file and one without symbols, a binary or cut off one.
+    pub changed_symbols: Option<Vec<ChangedSymbol>>,
     /// The change has no new content: the text shown is the last one of a deleted file.
     deleted: bool,
 }
@@ -1370,17 +1376,18 @@ impl ReviewWorkspace {
         let (hunk_statuses, hunk_progress) =
             derive_hunk_statuses(file_saved, file_status, &saved_hunks, &hunk_keys);
 
-        let changed_symbols = if blobs.is_binary || blobs.truncated {
-            Vec::new()
+        let (symbols, changed_symbols) = if blobs.is_binary || blobs.truncated {
+            (Vec::new(), Vec::new())
         } else {
-            let (old_lines, new_lines) = file_diff.changed_line_sets();
-            extract_changed_symbols(
+            let symbols = extract_symbols(&stat.path, &blobs.new_text);
+            let changed = Self::changed_symbols_in(
                 &stat.path,
+                &file_diff,
                 &blobs.old_text,
                 &blobs.new_text,
-                &old_lines,
-                &new_lines,
-            )
+                &symbols,
+            );
+            (symbols, changed)
         };
 
         let comments = self.comments_of_part(&stat.path)?;
@@ -1415,12 +1422,25 @@ impl ReviewWorkspace {
             diff: file_diff,
             hunk_statuses,
             hunk_progress,
+            symbols,
             changed_symbols,
             file_status,
             shown_reviewed,
             comments,
         };
         Ok((view, behind))
+    }
+
+    /// What `diff` changed among `symbols`, those of the new text, and what it removed.
+    fn changed_symbols_in(
+        path: &str,
+        diff: &FileDiff,
+        old_text: &str,
+        new_text: &str,
+        symbols: &[AstSymbol],
+    ) -> Vec<ChangedSymbol> {
+        let (old_lines, new_lines) = diff.changed_line_sets();
+        changed_symbols_against(path, old_text, (new_text, symbols), &old_lines, &new_lines)
     }
 
     /// The comments on `path` for a view of its changes in the part of the review that is
@@ -1449,8 +1469,8 @@ impl ReviewWorkspace {
     /// [`change`](SourceFileView::change), which a mark is stored for, and the gutter
     /// [`WorkspaceView::Repo`](crate::workspace_view::WorkspaceView) draws beside the text.
     /// Both are of that very text, also when the file has another one by now. `stat` is the
-    /// changed row of the file, and `allow_large` what `source` was read with. No AST outline,
-    /// changed symbols or hunk review state is computed.
+    /// changed row of the file, and `allow_large` what `source` was read with. No hunk review
+    /// state is computed.
     pub fn compare_source(
         &self,
         source: &mut SourceFileView,
@@ -1478,6 +1498,18 @@ impl ReviewWorkspace {
             (Some(_), None) => false,
         };
         source.change = if same {
+            let deleted = read.blobs.new_bytes.is_none();
+            // The text of a deleted file is all that was removed, so nothing in it stands out.
+            let changed_symbols = (!deleted && !read.blobs.is_binary && !read.blobs.truncated)
+                .then(|| {
+                    Self::changed_symbols_in(
+                        &read.stat.path,
+                        &diff,
+                        &read.blobs.old_text,
+                        &read.blobs.new_text,
+                        &source.symbols,
+                    )
+                });
             let (stat, marks) = self.ready_for_standing(read.stat)?;
             let Standing {
                 status: file_status,
@@ -1486,7 +1518,8 @@ impl ReviewWorkspace {
             } = self.standing(&stat, &marks);
             Some(Box::new(SourceChange {
                 shown_reviewed,
-                deleted: read.blobs.new_bytes.is_none(),
+                deleted,
+                changed_symbols,
                 stat,
                 diff,
                 file_status,

@@ -25,7 +25,7 @@ use rune::{
 };
 use rune_kit::{Kit, TextInput};
 
-use crate::focus_ui::{Move, NAV_PANE_KEY, pane_region};
+use crate::focus_ui::Move;
 use crate::frame_ui::WindowTab;
 use crate::rows::{SearchRow, SearchRows};
 use crate::theme::GuiTheme;
@@ -734,25 +734,14 @@ pub(crate) fn render_search_list(s: &AppState, theme: &GuiTheme, kit: &Kit) -> E
         header = header.children(search_header(s, search, theme, kit));
         list = search_rows_el(s, list, theme, kit);
     }
-    let pane = col()
-        .key(NAV_PANE_KEY)
-        .w(s.list_width())
-        .h_full()
-        .fill(theme.panel)
-        .border_sides([0.0, 1.0, 0.0, 0.0], theme.border)
-        .child(header)
-        .child(
-            kit.scroll_bar(
-                col()
-                    .key(SEARCH_SCROLL_KEY)
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(ScrollSpec::default())
-                    .child(list),
-            ),
-        );
-    pane_region(pane, FocusPane::Files, "Search results", s, theme)
+    let list = col()
+        .key(SEARCH_SCROLL_KEY)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(list);
+    crate::symbols_ui::pane_with_outline(s, "Search results", header, list, theme, kit)
 }
 
 /// What is searched for, with the way to end it, and what the search says of itself.

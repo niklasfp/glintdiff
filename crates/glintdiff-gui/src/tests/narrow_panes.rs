@@ -238,27 +238,19 @@ fn a_selection_of_code_that_a_change_of_layout_ends_is_said() {
     assert!(said.contains("nothing is selected any more"), "{said}");
 }
 
-/// Going to another file changes the symbols under it and no other row of the list.
+/// Going to another file changes the Outline and no row of the list.
 #[test]
 fn the_list_is_not_built_again_for_another_file_in_the_pane() {
     let fx = create_fixture();
     let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
     settle(&mut rt);
-    let listed = |rt: &Runtime<AppState>| rt.state.nav_listed_versioned().1;
-    // Where the symbols are in the list.
-    let symbols = |rt: &Runtime<AppState>| {
-        let rows = rt.state.nav_rows();
-        let is_symbol =
-            |row: &crate::rows::NavRow| matches!(row, crate::rows::NavRow::Symbol { .. });
-        rows.rows().position(is_symbol)
-    };
+    let listed = |rt: &Runtime<AppState>| rt.state.nav_rows_versioned().1;
     let (before, mut seen) = (listed(&rt), Vec::new());
     for _ in 0..rt.state.entries.len() {
-        seen.push(symbols(&rt));
+        seen.push(rt.state.symbols.path().map(str::to_string));
         text_key(&mut rt, "]");
         settle(&mut rt);
     }
-    assert!(seen.iter().flatten().count() > 0, "{seen:?}");
     assert!(seen.windows(2).any(|w| w[0] != w[1]), "{seen:?}");
     assert_eq!(listed(&rt), before);
 }

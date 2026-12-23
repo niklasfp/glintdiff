@@ -425,6 +425,8 @@ fn a_question_keeps_the_file_it_was_about() {
     let name = rt
         .elements()
         .into_iter()
+        // It is in the lists on the left too.
+        .filter(|e| e.rect[0] >= row[0])
         .find(|e| e.text.as_deref() == Some("pricing.rs") && e.rect[1] >= row[1] - 0.5)
         .expect("the file's name on the question");
     assert!(name.rect[1] <= row[1] + row[3]);

@@ -28,7 +28,7 @@ use rune_kit::{Kit, TextInput};
 use crate::changes_ui::bucket_title;
 use crate::description_ui::render_comment_body;
 use crate::focus_ui::{
-    MAIN_PANE_EMPTY_KEY, MAIN_PANE_KEY, NAV_PANE_KEY, NAV_SCROLL_KEY, NavHeading, SIDE_PANEL_KEY,
+    MAIN_PANE_EMPTY_KEY, MAIN_PANE_KEY, NAV_SCROLL_KEY, NavHeading, SIDE_PANEL_KEY,
     SIDE_PANEL_SCROLL_KEY, pane_region, track_side_panel_scroll,
 };
 use crate::frame_ui::WindowTab;
@@ -42,7 +42,6 @@ use crate::rows::{
     unified_line_anchor,
 };
 use crate::submodule_ui::{change_labels, pointer_card};
-use crate::symbols_ui::render_symbols_tab;
 use crate::syntax::{diff_code_el, diff_code_el_interactive, syntax_theme};
 use crate::theme::{GuiTheme, from_rgb};
 use crate::{
@@ -281,16 +280,6 @@ pub(crate) fn wrap_when_enlarged(controls: El, theme: &GuiTheme) -> El {
     }
 }
 
-/// A row mixing code-font and interface-font text. The two fonts are sized independently, so
-/// once they differ from the defaults the row centres them instead of top-aligning.
-pub(crate) fn symbol_row(theme: &GuiTheme) -> El {
-    if theme.fonts == ResolvedFonts::default() {
-        row()
-    } else {
-        row().center_y()
-    }
-}
-
 /// The banner of Browse-at-Ref: what is read, that it is read-only, and the one step back.
 fn render_browse_banner(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
     let browse = s.browse_ref()?;
@@ -453,25 +442,14 @@ fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             })
     };
 
-    let pane = col()
-        .key(NAV_PANE_KEY)
-        .w(s.list_width())
-        .h_full()
-        .fill(theme.panel)
-        .border_sides([0.0, 1.0, 0.0, 0.0], theme.border)
-        .child(header)
-        .child(
-            kit.scroll_bar(
-                col()
-                    .key(NAV_SCROLL_KEY)
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(ScrollSpec::default())
-                    .child(list),
-            ),
-        );
-    pane_region(pane, FocusPane::Files, "File navigator", s, theme)
+    let list = col()
+        .key(NAV_SCROLL_KEY)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(list);
+    crate::symbols_ui::pane_with_outline(s, "File navigator", header, list, theme, kit)
 }
 
 /// Row `index` of the file navigator. What a row shows is read from `entries` here, when
@@ -506,7 +484,6 @@ fn nav_row_el(s: &AppState, rows: &NavRows, index: usize, theme: &GuiTheme, kit:
                 );
             nav_cursor_mark(heading, s, &NavHeading::Bucket(bucket), theme)
         }
-        Some(NavRow::Symbol { item }) => crate::changes_ui::symbol_row(s, *item, theme, kit),
         Some(NavRow::Entry { entry }) => match s.entries.get(*entry) {
             Some(entry) => render_file_row(entry, s.selected_path.as_deref(), theme, kit),
             None => el(),
@@ -3196,8 +3173,8 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 
     let mut body = col().w_full().padding(8.0).gap(6.0);
     match shown {
-        // The symbols tab pins its filter above its own scrolling list. The pull request is
-        // no tab here: it is the Overview.
+        // The symbols are in the Outline, below the list of files. The pull request is no tab
+        // here: it is the Overview.
         // The assistant keeps its question box in view below its conversation.
         InspectorTab::AstSymbols | InspectorTab::PrAndIssues | InspectorTab::Assistant => {}
         InspectorTab::Comments => {
@@ -3216,7 +3193,6 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     );
     let file_page = crate::code_ui::shows_file_page(s);
     if s.tab() == crate::frame_ui::WindowTab::Code {
-        // The outline and the facts are one page, whose headings are inside.
         tab_row = tab_row
             .child(crate::code_ui::file_page_button(s, theme, kit))
             .child(tab_btn(
@@ -3261,7 +3237,6 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .child(tab_row)
         .child(match shown {
             _ if file_page => crate::code_ui::render_file_page(s, theme, kit),
-            InspectorTab::AstSymbols => render_symbols_tab(s, theme, kit),
             InspectorTab::Assistant => {
                 crate::assistant_panel_ui::render_assistant_tab(s, theme, kit)
             }

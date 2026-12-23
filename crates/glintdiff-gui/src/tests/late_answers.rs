@@ -826,9 +826,8 @@ fn the_file_list_stays_at_its_row_however_often_the_tabs_are_visited() {
     scroll(&mut rt, -2600.0);
     let changes = list_top(&rt);
     assert!(changes.contains("notes/n0"), "{changes}");
-    // The symbols under the file in the pane are above it, and are not there when the list
-    // comes back.
-    assert!(rt.state.file_symbols().is_some_and(|s| s.rows().len() > 5));
+    // The Outline below the list has symbols in the tabs that show it.
+    assert!(rt.state.symbols.rows().len() > 5);
     visit(&mut rt, "3");
     scroll(&mut rt, -1900.0);
     let code = list_top(&rt);

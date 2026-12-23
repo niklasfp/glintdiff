@@ -1,8 +1,10 @@
-//! The list of the `AST Symbols` tab as both frontends show it: the rows of the focused file,
-//! the filter typed above them, the cursor, and the symbol the reader is in.
+//! The symbols of the focused file as both frontends list them: the rows, the filter typed
+//! above them, the cursor, and the symbol the reader is in. The terminal app shows them in its
+//! `AST Symbols` tab, flat, the desktop app under its list of files, as a tree.
 //!
-//! The list is built from symbols that were already extracted (the outline of a whole file in
-//! Source view, the changed symbols in Diff view). Filtering only walks those rows: it never
+//! The list is built from symbols that were already extracted: the outline of a whole file in
+//! Source view and the changed symbols in Diff view ([`SymbolList::show_outline`],
+//! [`SymbolList::show_changed`]), or both at once ([`SymbolList::show_file`]). Filtering only walks those rows: it never
 //! reads or parses the file again. The frontends draw [`SymbolList::rows`], which holds one
 //! index per visible row, so a renderer builds the rows in its viewport and nothing else.
 
@@ -10,6 +12,7 @@ use std::ops::Range;
 
 use crate::ast::{AstLanguage, AstSymbol, ChangedSymbol, SymbolChangeKind, SymbolKind};
 use crate::store::DiffSide;
+use crate::symbol_tree::SymbolTree;
 
 /// Finds `needle` in `haystack` without regard to case and returns the char indices of
 /// `haystack` that matched, or `None` when it does not match.
@@ -74,7 +77,8 @@ pub fn fuzzy_matches(haystack: &str, needle: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SymbolItem {
     pub kind: SymbolKind,
-    /// How the symbol changed. `None` in the outline of a whole file.
+    /// How the symbol changed. `None` in the outline of a whole file and for a symbol of the
+    /// tree that did not.
     pub change: Option<SymbolChangeKind>,
     pub name: String,
     /// First line of the symbol in the old version of the file, when it exists there.
@@ -82,8 +86,10 @@ pub struct SymbolItem {
     /// First line of the symbol in the new version of the file (the only version of an
     /// outline), when it exists there.
     pub new_line: Option<u32>,
-    /// Last line of the symbol. Known for outline rows only.
+    /// Last line of the symbol in the new version. Known for the symbols of an outline only.
     pub end_line: Option<u32>,
+    /// Last line of the symbol in the old version, for one that changed or was removed.
+    pub old_end_line: Option<u32>,
     /// The type, module or namespace the symbol is a member of (`AstSymbol::container`).
     pub container: Option<String>,
     /// How many symbols enclose this one (`AstSymbol::depth`).
@@ -91,7 +97,7 @@ pub struct SymbolItem {
 }
 
 impl SymbolItem {
-    fn outline(symbol: &AstSymbol) -> Self {
+    pub(crate) fn outline(symbol: &AstSymbol) -> Self {
         Self {
             kind: symbol.kind,
             change: None,
@@ -99,12 +105,13 @@ impl SymbolItem {
             old_line: None,
             new_line: Some(symbol.start_line),
             end_line: Some(symbol.end_line),
+            old_end_line: None,
             container: symbol.container.clone(),
             depth: symbol.depth,
         }
     }
 
-    fn changed(symbol: &ChangedSymbol) -> Self {
+    pub(crate) fn changed(symbol: &ChangedSymbol) -> Self {
         Self {
             kind: symbol.kind,
             change: Some(symbol.change),
@@ -112,6 +119,7 @@ impl SymbolItem {
             old_line: symbol.old_line,
             new_line: symbol.new_line,
             end_line: None,
+            old_end_line: symbol.old_end_line,
             container: symbol.container.clone(),
             depth: symbol.depth,
         }
@@ -138,9 +146,16 @@ impl SymbolItem {
             DiffSide::New => self.new_line,
         }
     }
+
+    fn end_on(&self, side: DiffSide) -> Option<u32> {
+        match side {
+            DiffSide::Old => self.old_end_line,
+            DiffSide::New => self.end_line,
+        }
+    }
 }
 
-/// A visible row: a symbol that passed the filter.
+/// A visible row: a symbol that passed the filter, or in a tree one that such a symbol is in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SymbolRow {
     /// Index of the symbol in [`SymbolList::items`]. It stays the same while the filter
@@ -148,6 +163,8 @@ pub struct SymbolRow {
     pub item: usize,
     /// Char indices of the symbol's name that the filter matched, in ascending order.
     pub matched: Vec<usize>,
+    /// The symbol did not pass the filter. It shows where the ones inside it belong.
+    pub context: bool,
 }
 
 impl SymbolRow {
@@ -180,9 +197,11 @@ pub enum SymbolSource {
     Outline,
     /// The symbols the diff touches (Diff view).
     Changed,
+    /// Every symbol of the file as a tree, with what changed marked and what was removed.
+    File,
 }
 
-/// The `AST Symbols` tab: symbols of the focused file, the filter, and the cursor.
+/// The symbols of the focused file, the filter, and the cursor.
 #[derive(Clone, Debug, Default)]
 pub struct SymbolList {
     path: Option<String>,
@@ -191,8 +210,20 @@ pub struct SymbolList {
     /// Per item, whether it shows under the symbol it is a member of: the nearest row above it
     /// at a lower depth is one level up and is its container (see [`nested_under_container`]).
     nested: Vec<bool>,
+    /// Per item of a tree, the item it is inside of. Empty when the list is flat.
+    parents: Vec<Option<usize>>,
+    /// The file of the tree is a changed one, so its symbols can be narrowed to what changed.
+    is_changed_file: bool,
+    /// The reader asked for all symbols of that file.
+    whole_file: bool,
     query: String,
     rows: Vec<SymbolRow>,
+    /// How many rows passed the filter.
+    matches: usize,
+    /// How many there would be without the filter.
+    listable: usize,
+    /// How many symbols of the whole file the filter finds, when it finds none that changed.
+    matches_elsewhere: usize,
     cursor: usize,
     revision: u64,
 }
@@ -201,13 +232,52 @@ impl SymbolList {
     /// Shows the outline of the whole file at `path` (Source view).
     pub fn show_outline(&mut self, path: &str, symbols: &[AstSymbol]) {
         let items = symbols.iter().map(SymbolItem::outline).collect();
-        self.replace(path, SymbolSource::Outline, items);
+        self.replace(path, SymbolSource::Outline, items, Vec::new());
     }
 
     /// Shows the changed symbols of the file at `path` (Diff view).
     pub fn show_changed(&mut self, path: &str, symbols: &[ChangedSymbol]) {
         let items = symbols.iter().map(SymbolItem::changed).collect();
-        self.replace(path, SymbolSource::Changed, items);
+        self.replace(path, SymbolSource::Changed, items, Vec::new());
+    }
+
+    /// Shows the symbols of the file at `path` as a tree. `changed` is what the review changed
+    /// among them, `None` for a file it does not change. A changed file opens on those.
+    pub fn show_file(
+        &mut self,
+        path: &str,
+        outline: &[AstSymbol],
+        changed: Option<&[ChangedSymbol]>,
+    ) {
+        let tree = SymbolTree::of(outline, changed.unwrap_or_default());
+        self.is_changed_file = changed.is_some();
+        if self.path.as_deref() != Some(path) {
+            self.whole_file = false;
+        }
+        self.replace(path, SymbolSource::File, tree.items, tree.parents);
+    }
+
+    /// Whether the tree can be narrowed to what changed ([`Self::set_changed_only`]).
+    pub fn is_changed_file(&self) -> bool {
+        self.is_changed_file
+    }
+
+    /// Whether the tree shows only what changed.
+    pub fn changed_only(&self) -> bool {
+        self.is_changed_file && !self.whole_file
+    }
+
+    /// Shows what changed in the file, or all its symbols. The cursor stays on its symbol while
+    /// that shows.
+    pub fn set_changed_only(&mut self, changed_only: bool) {
+        if self.is_changed_file && self.whole_file == changed_only {
+            let item = self.rows.get(self.cursor).map(|row| row.item);
+            self.whole_file = !changed_only;
+            self.refilter();
+            if !item.is_some_and(|item| self.select_item(item)) {
+                self.cursor = self.first_match();
+            }
+        }
     }
 
     /// Empties the list: no file is focused.
@@ -220,19 +290,27 @@ impl SymbolList {
 
     /// Another file clears the filter. The same file loaded again (a reload, more context, the
     /// other view) keeps it, and keeps the cursor when the rows are still the same kind.
-    fn replace(&mut self, path: &str, source: SymbolSource, items: Vec<SymbolItem>) {
+    fn replace(
+        &mut self,
+        path: &str,
+        source: SymbolSource,
+        items: Vec<SymbolItem>,
+        parents: Vec<Option<usize>>,
+    ) {
         let same_file = self.path.as_deref() == Some(path);
         if !same_file {
             self.query.clear();
             self.path = Some(path.to_string());
         }
-        if !same_file || self.source != source {
-            self.cursor = 0;
-        }
+        let same_rows = same_file && self.source == source;
         self.source = source;
         self.nested = nested_under_container(&items);
         self.items = items;
+        self.parents = parents;
         self.refilter();
+        if !same_rows {
+            self.cursor = self.first_match();
+        }
     }
 
     /// The file the symbols belong to.
@@ -261,11 +339,17 @@ impl SymbolList {
     }
 
     /// How many steps a visible row is indented: one per symbol around it, at most
-    /// [`MAX_INDENT`]. A filtered list is not indented, because the symbols around a match may
-    /// not be shown, and neither is a member whose type is not the row it would hang under (a
-    /// removed member placed among the members of another type in Diff view, a member whose
-    /// type did not change); [`Self::qualifier`] names its container instead.
+    /// [`MAX_INDENT`]. In a tree those always show. A filtered flat list is not indented,
+    /// because the symbols around a match may not be shown, and neither is a member whose type
+    /// is not the row it would hang under (a removed member placed among the members of another
+    /// type in Diff view, a member whose type did not change); [`Self::qualifier`] names its
+    /// container instead.
     pub fn indent(&self, row: usize) -> usize {
+        if self.source == SymbolSource::File {
+            return self
+                .item(row)
+                .map_or(0, |item| (item.depth as usize).min(MAX_INDENT));
+        }
         if self.is_filtered() {
             return 0;
         }
@@ -281,10 +365,15 @@ impl SymbolList {
     /// What a row shows before the name so a member is not cut off from its type: the container
     /// and the language's separator (`Pricer::`, `Invoice.`). Every member in a filtered list,
     /// and a member that is not indented under its type in an unfiltered one; `None` where
-    /// indentation shows the nesting, and for a symbol at the top level.
+    /// indentation shows the nesting, and for a symbol at the top level. In a tree, only a
+    /// member whose type the file does not have.
     pub fn qualifier(&self, row: usize) -> Option<String> {
         let item = self.rows.get(row)?.item;
-        if !self.is_filtered() && self.nested.get(item).copied().unwrap_or(true) {
+        let shows_nesting = match self.source {
+            SymbolSource::File => self.parents[item].is_some(),
+            _ => !self.is_filtered() && self.nested.get(item).copied().unwrap_or(true),
+        };
+        if shows_nesting {
             return None;
         }
         let container = self.items[item].container.as_deref()?;
@@ -293,6 +382,12 @@ impl SymbolList {
             _ => ".",
         };
         Some(format!("{container}{separator}"))
+    }
+
+    /// The row of what the symbol of `row` is inside of, in a tree.
+    pub fn parent_row(&self, row: usize) -> Option<usize> {
+        let parent = (*self.parents.get(self.rows.get(row)?.item)?)?;
+        self.rows.binary_search_by_key(&parent, |r| r.item).ok()
     }
 
     /// The symbol of a visible row.
@@ -317,24 +412,59 @@ impl SymbolList {
             return;
         }
         self.query = query.to_string();
-        self.cursor = 0;
         self.refilter();
+        self.cursor = self.first_match();
+    }
+
+    /// The first row that is not only there for what is inside it.
+    fn first_match(&self) -> usize {
+        self.rows.iter().position(|row| !row.context).unwrap_or(0)
     }
 
     fn refilter(&mut self) {
         let (kind, text) = split_kind_prefix(self.query.trim());
-        self.rows = self
+        let changed_only = self.changed_only();
+        self.matches_elsewhere = 0;
+        let mut found: Vec<Option<SymbolRow>> = self
             .items
             .iter()
             .enumerate()
-            .filter(|(_, item)| kind.is_none_or(|k| item.kind == k))
-            .filter_map(|(index, item)| {
-                fuzzy_positions(&item.name, text).map(|matched| SymbolRow {
-                    item: index,
+            .map(|(item, symbol)| {
+                if kind.is_some_and(|kind| symbol.kind != kind) {
+                    return None;
+                }
+                let matched = fuzzy_positions(&symbol.name, text)?;
+                if changed_only && symbol.change.is_none() {
+                    self.matches_elsewhere += 1;
+                    return None;
+                }
+                Some(SymbolRow {
+                    item,
                     matched,
+                    context: false,
                 })
             })
             .collect();
+        self.matches = found.iter().flatten().count();
+        self.listable = match changed_only {
+            true => self.items.iter().filter(|i| i.change.is_some()).count(),
+            false => self.items.len(),
+        };
+        // A symbol comes before what is inside it, so from the end up each parent is there by
+        // the time its own is looked for.
+        for item in (0..self.parents.len()).rev() {
+            if let Some(parent) = self.parents[item]
+                && found[item].is_some()
+                && found[parent].is_none()
+            {
+                found[parent] = Some(SymbolRow {
+                    item: parent,
+                    matched: Vec::new(),
+                    context: true,
+                });
+            }
+        }
+        self.rows = found.into_iter().flatten().collect();
         self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
         self.revision = self.revision.wrapping_add(1);
     }
@@ -370,35 +500,38 @@ impl SymbolList {
     }
 
     /// The visible row of the symbol the reader is in, for a reading position at `line` on
-    /// `side`. `None` when that symbol is filtered out or the position is in no symbol.
+    /// `side`. `None` when that symbol is filtered out or the position is in no symbol. In a
+    /// tree, the innermost one around the position that shows.
     pub fn current_row(&self, side: DiffSide, line: u32) -> Option<usize> {
-        let item = self.current_item(side, line)?;
-        self.rows.binary_search_by_key(&item, |row| row.item).ok()
+        let mut item = self.current_item(side, line)?;
+        loop {
+            if let Ok(row) = self.rows.binary_search_by_key(&item, |row| row.item) {
+                return Some(row);
+            }
+            item = (*self.parents.get(item)?)?;
+        }
     }
 
-    /// The symbol the reader is in. An outline knows where each symbol ends, so it is the
-    /// innermost symbol around the line. A changed symbol carries only its first line, so in
+    /// The symbol the reader is in. An outline and a tree know where each symbol ends, so it is
+    /// the innermost symbol around the line. A changed symbol carries only its first line, so in
     /// Diff view it is the last one that starts at or above the line on that side.
     fn current_item(&self, side: DiffSide, line: u32) -> Option<usize> {
         match self.source {
             SymbolSource::None => None,
-            SymbolSource::Outline => {
-                if side != DiffSide::New {
-                    return None;
-                }
-                self.items
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, item)| {
-                        let start = item.new_line?;
-                        let end = item.end_line?;
-                        (start <= line && line <= end).then_some((start, index))
-                    })
-                    // The symbol that starts last is the innermost one; among symbols that
-                    // start on the same line, the first listed is.
-                    .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)))
-                    .map(|(_, index)| index)
-            }
+            SymbolSource::Outline if side != DiffSide::New => None,
+            SymbolSource::Outline | SymbolSource::File => self
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| {
+                    let start = item.line_on(side)?;
+                    let end = item.end_on(side)?;
+                    (start <= line && line <= end).then_some((start, index))
+                })
+                // The symbol that starts last is the innermost one; among symbols that
+                // start on the same line, the first listed is.
+                .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)))
+                .map(|(_, index)| index),
             SymbolSource::Changed => self
                 .items
                 .iter()
@@ -417,6 +550,9 @@ impl SymbolList {
         if !self.rows.is_empty() {
             return None;
         }
+        if self.changed_only() && !self.items.is_empty() {
+            return Some(self.nothing_changed_message());
+        }
         Some(if !self.items.is_empty() {
             format!("No symbols match \"{}\".", self.query.trim())
         } else {
@@ -424,14 +560,40 @@ impl SymbolList {
                 SymbolSource::None => "No file is focused.".to_string(),
                 SymbolSource::Outline => "No AST symbols in this file.".to_string(),
                 SymbolSource::Changed => "No changed AST symbols in this file.".to_string(),
+                SymbolSource::File => "No symbols in this file.".to_string(),
             }
         })
+    }
+
+    /// Why nothing shows of a changed file that is narrowed to what changed, and what the whole
+    /// file has.
+    fn nothing_changed_message(&self) -> String {
+        let query = self.query.trim();
+        match (self.is_filtered(), self.matches_elsewhere) {
+            (false, count) => format!("No symbol changed. The file has {count}."),
+            (true, 0) => format!("No symbol of the file matches \"{query}\"."),
+            (true, 1) => {
+                format!("No changed symbol matches \"{query}\". 1 in the whole file does.")
+            }
+            (true, count) => {
+                format!("No changed symbol matches \"{query}\". {count} in the whole file do.")
+            }
+        }
+    }
+
+    /// How many symbols the whole file has for the filter, when none that changed passes it.
+    pub fn matches_elsewhere(&self) -> usize {
+        if self.rows.is_empty() {
+            self.matches_elsewhere
+        } else {
+            0
+        }
     }
 
     /// `3 of 120` while a filter narrows the list, for the filter row.
     pub fn match_count_label(&self) -> Option<String> {
         self.is_filtered()
-            .then(|| format!("{} of {}", self.rows.len(), self.items.len()))
+            .then(|| format!("{} of {}", self.matches, self.listable))
     }
 }
 
@@ -536,6 +698,7 @@ mod tests {
             signature: None,
             container: None,
             depth: 0,
+            old_end_line: None,
         }
     }
 
@@ -756,6 +919,7 @@ mod tests {
             signature: None,
             container: container.map(str::to_string),
             depth,
+            old_end_line: None,
         };
         let symbols = vec![
             ChangedSymbol {
@@ -935,6 +1099,7 @@ mod tests {
     fn matched_chars_become_joined_byte_ranges() {
         let row = |matched: &[usize]| SymbolRow {
             item: 0,
+            context: false,
             matched: matched.to_vec(),
         };
         assert_eq!(row(&[]).matched_ranges("area"), Vec::<Range<usize>>::new());
@@ -977,5 +1142,163 @@ mod tests {
         assert_eq!(list.cursor(), 1);
         assert!(!list.select_item(0));
         assert_eq!(list.cursor(), 1);
+    }
+
+    /// A class whose second method changed and whose third was removed, and a function that
+    /// did not change, as the tree of a changed file.
+    fn changed_file() -> SymbolList {
+        let outline = [
+            outline("Invoice", SymbolKind::Class, 1, 20),
+            member("total", SymbolKind::Method, 2, "Invoice"),
+            AstSymbol {
+                end_line: 9,
+                ..member("send", SymbolKind::Method, 5, "Invoice")
+            },
+            outline("round", SymbolKind::Function, 30, 40),
+            outline("resend", SymbolKind::Function, 50, 60),
+        ];
+        let in_class = |name: &str, change, old: u32, new| ChangedSymbol {
+            kind: SymbolKind::Method,
+            container: Some("Invoice".to_string()),
+            depth: 1,
+            old_end_line: Some(old + 2),
+            ..changed(name, change, Some(old), new)
+        };
+        let mut list = SymbolList::default();
+        list.show_file(
+            "src/invoice.ts",
+            &outline,
+            Some(&[
+                in_class("send", SymbolChangeKind::Modified, 5, Some(5)),
+                in_class("gone", SymbolChangeKind::Removed, 10, None),
+            ]),
+        );
+        list
+    }
+
+    #[test]
+    fn a_changed_file_opens_on_what_changed_inside_what_it_is_in() {
+        let mut list = changed_file();
+        assert!(list.changed_only());
+        assert_eq!(names(&list), ["Invoice", "send", "gone"]);
+        assert_eq!(
+            list.rows().iter().map(|r| r.context).collect::<Vec<_>>(),
+            [true, false, false]
+        );
+        assert_eq!(
+            (0..3).map(|row| list.indent(row)).collect::<Vec<_>>(),
+            [0, 1, 1]
+        );
+        // The cursor starts on what changed, not on the class around it.
+        assert_eq!(list.selected().unwrap().name, "send");
+
+        list.set_changed_only(false);
+        assert_eq!(
+            names(&list),
+            ["Invoice", "total", "send", "gone", "round", "resend"]
+        );
+        assert_eq!(list.selected().unwrap().name, "send");
+        let marks: Vec<_> = list.items().iter().map(|i| i.change).collect();
+        assert_eq!(
+            marks,
+            [
+                None,
+                None,
+                Some(SymbolChangeKind::Modified),
+                Some(SymbolChangeKind::Removed),
+                None,
+                None
+            ]
+        );
+        // The file loaded again keeps the choice, another starts on its changes.
+        let again = changed_file();
+        list.show_file("src/invoice.ts", &pricing_outline(), Some(&[]));
+        assert!(!list.changed_only());
+        list.show_file("src/other.ts", &pricing_outline(), Some(&[]));
+        assert!(list.changed_only());
+        assert!(again.changed_only());
+        // A file the review does not change has nothing to choose.
+        list.show_file("src/plain.ts", &pricing_outline(), None);
+        assert!(!list.is_changed_file() && !list.changed_only());
+        assert_eq!(list.rows().len(), 5);
+        list.set_changed_only(true);
+        assert_eq!(list.rows().len(), 5);
+    }
+
+    #[test]
+    fn a_match_in_a_tree_keeps_what_it_is_in_and_the_count_leaves_that_out() {
+        let mut list = changed_file();
+        list.set_changed_only(false);
+        list.set_query("send");
+        assert_eq!(names(&list), ["Invoice", "send", "resend"]);
+        assert!(list.rows()[0].context && list.rows()[0].matched.is_empty());
+        assert_eq!(list.selected().unwrap().name, "send");
+        assert_eq!(list.indent(1), 1);
+        assert_eq!(list.match_count_label().as_deref(), Some("2 of 6"));
+        // One that matches itself is a match, whatever is inside it.
+        list.set_query("inv");
+        assert_eq!(names(&list), ["Invoice"]);
+        assert!(!list.rows()[0].context);
+
+        list.set_changed_only(true);
+        list.set_query("send");
+        assert_eq!(names(&list), ["Invoice", "send"]);
+        assert_eq!(list.match_count_label().as_deref(), Some("1 of 2"));
+    }
+
+    #[test]
+    fn a_search_that_no_change_matches_says_what_the_whole_file_has() {
+        let mut list = changed_file();
+        let said = |list: &mut SymbolList, query: &str| {
+            list.set_query(query);
+            (list.empty_message(), list.matches_elsewhere())
+        };
+        assert_eq!(said(&mut list, "send"), (None, 0));
+        assert_eq!(
+            said(&mut list, "round"),
+            (
+                Some("No changed symbol matches \"round\". 1 in the whole file does.".into()),
+                1
+            )
+        );
+        assert_eq!(
+            said(&mut list, "fn:"),
+            (
+                Some("No changed symbol matches \"fn:\". 2 in the whole file do.".into()),
+                2
+            )
+        );
+        assert_eq!(
+            said(&mut list, "zzz"),
+            (Some("No symbol of the file matches \"zzz\".".into()), 0)
+        );
+        list.show_file("src/imports.ts", &pricing_outline(), Some(&[]));
+        assert_eq!(
+            said(&mut list, ""),
+            (Some("No symbol changed. The file has 5.".into()), 5)
+        );
+        list.show_file("README.md", &[], Some(&[]));
+        assert_eq!(
+            said(&mut list, ""),
+            (Some("No symbols in this file.".into()), 0)
+        );
+    }
+
+    #[test]
+    fn the_reader_is_in_the_innermost_symbol_of_the_tree_that_shows() {
+        let mut list = changed_file();
+        let at = |list: &SymbolList, side, line| {
+            let row = list.current_row(side, line)?;
+            Some(list.item(row)?.name.clone())
+        };
+        assert_eq!(at(&list, DiffSide::New, 6).as_deref(), Some("send"));
+        // `total` did not change: its class stands for it.
+        assert_eq!(at(&list, DiffSide::New, 2).as_deref(), Some("Invoice"));
+        assert_eq!(at(&list, DiffSide::New, 35), None);
+        assert_eq!(at(&list, DiffSide::Old, 11).as_deref(), Some("gone"));
+        assert_eq!(at(&list, DiffSide::Old, 14), None);
+        list.set_changed_only(false);
+        assert_eq!(at(&list, DiffSide::New, 2).as_deref(), Some("total"));
+        assert_eq!(at(&list, DiffSide::New, 35).as_deref(), Some("round"));
     }
 }

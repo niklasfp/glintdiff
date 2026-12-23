@@ -1413,6 +1413,7 @@ pub mod sample {
                 flagged_hunks: 0,
                 question_hunks: 0,
             },
+            symbols: Vec::new(),
             changed_symbols: Vec::new(),
             file_status: DerivedStatus::Unreviewed,
             shown_reviewed: false,

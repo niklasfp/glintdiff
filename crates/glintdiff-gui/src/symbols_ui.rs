@@ -1,53 +1,135 @@
-//! The AST Symbols tab: a filter field pinned above the symbols of the focused file. The rows,
-//! the filter and the cursor are `glintdiff_core::symbol_list::SymbolList`, shared with the
-//! TUI; this module feeds it and draws it.
+//! Outline: the symbols of the file in the main pane, as a section below the list of files on
+//! the left, on every tab that shows a file. The tree, the search in it and the cursor are
+//! `glintdiff_core::symbol_list::SymbolList`; this module feeds it, sizes the section and draws
+//! it.
 //!
-//! The list is a control that owns its keyboard: a click in it or `Tab` gives it the focus,
-//! and then `j` / `k`, the arrows, `Enter`, `Space`, `/` and `Esc` are its keys. The rows are
-//! built by index for the part of the list in view (`El::virtual_rows`), from the list's
-//! visible rows, so a long outline costs what is on screen.
+//! The section is one half of the left pane and has a keyboard of its own there:
+//! [`AppState::outline_has_keyboard`] says which half the keys of that pane go to. What chose
+//! the list above makes no difference to it ([`pane_with_outline`]).
+//!
+//! The rows are built by index for the part of the list in view (`El::virtual_rows`), and the
+//! symbol the reader is in is looked for when the reader or the list has moved and not in a
+//! frame ([`AppState::follow_reader_in_outline`]), so a long outline costs what is on screen.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 
 use glintdiff_core::ast::SymbolChangeKind;
 use glintdiff_core::focus::FocusPane;
-use glintdiff_core::symbol_list::{SymbolItem, SymbolSource};
+use glintdiff_core::store::DiffSide;
+use glintdiff_core::symbol_list::SymbolItem;
+use glintdiff_core::workspace_view::WorkspaceView;
 use rune::{
-    Cursor, El, GrowthSpec, Key, KeyEvent, ScrollSpec, Span, TextEdit, TextStyle, Tx, col, el, row,
+    Cursor, El, Key, KeyEvent, LiveRegion, ScrollSpec, Span, TextEdit, TextStyle, Tx, col, el, row,
     text,
 };
 use rune_kit::{Kit, TextInput};
 
-use crate::focus_ui::Move;
+use crate::focus_ui::{Move, NAV_PANE_KEY, pane_region, pane_ring};
+use crate::frame_ui::WindowTab;
+use crate::pane_line::PaneLine;
 use crate::theme::GuiTheme;
-use crate::views::symbol_row;
+use crate::views::rows_land_at_once;
 use crate::{AppState, MainViewMode};
 
-/// The filter field. `Tx::focus` with this key puts the caret in it.
-pub const SYMBOL_FILTER_INPUT_KEY: &str = "ast-symbol-filter";
+/// The search field. `Tx::focus` with this key puts the caret in it.
+pub const SYMBOL_FILTER_INPUT_KEY: &str = "outline-search";
 /// The list, which takes the keyboard focus as a whole.
-pub const SYMBOL_LIST_KEY: &str = "ast-symbol-list";
-/// The scroll viewport of the list (the key the inspector's other tabs scroll under too).
-const SYMBOL_SCROLL_KEY: &str = "inspector-scroll";
-/// Height a row is assumed to have until it has been laid out.
-const SYMBOL_ROW_HEIGHT: f32 = 32.0;
+pub const SYMBOL_LIST_KEY: &str = "outline-list";
+/// The scroll viewport of the list.
+pub const SYMBOL_SCROLL_KEY: &str = "outline-scroll";
+/// The section, its heading, and the switch between what changed and the whole file.
+pub const OUTLINE_KEY: &str = "outline";
+pub const OUTLINE_HEADING_KEY: &str = "outline-heading";
+pub const OUTLINE_CHANGED_KEY: &str = "outline-changed";
+pub const OUTLINE_ALL_KEY: &str = "outline-all";
+/// The way to the whole file when nothing that changed is found.
+pub const OUTLINE_SHOW_ALL_KEY: &str = "outline-show-all";
+/// The list of files and its header, above the section.
+pub(crate) const FILES_PART_KEY: &str = "files-part";
 /// Rows the page keys move the list cursor by.
 const SYMBOL_PAGE_ROWS: isize = 10;
+/// Points a row is indented by per symbol around it.
+const INDENT_STEP: f32 = 12.0;
+
+/// The least the files keep of the pane, with their header, before the Outline gets anything.
+const MIN_FILES_HEIGHT: f32 = 260.0;
+/// The least the Outline is open with: its heading, its search and a few rows.
+const MIN_OUTLINE_HEIGHT: f32 = 140.0;
+/// The part of the pane it has until the reader has moved the line above it.
+const OUTLINE_SHARE: f32 = 0.4;
+/// What is above and below the left pane in the window, until the pane has been laid out.
+const AROUND_PANE: f32 = 110.0;
+/// How high the window is taken to be until its first frame.
+const FIRST_WINDOW_HEIGHT: f32 = 820.0;
+
+const TOO_LOW: &str = "The window is too low to show the outline below the files.";
+
+/// How the section is, beyond its rows. It belongs to the window.
+#[derive(Debug, Default)]
+pub struct OutlineUi {
+    pub(crate) folded: bool,
+    /// How high the reader made it.
+    height: Option<f32>,
+    /// It has the keyboard of the left pane, by view: each tab keeps its own.
+    keyboard: [bool; 2],
+    /// How high the left pane is, once it was laid out, and the window.
+    room: Cell<Option<f32>>,
+    pub(crate) window_height: Cell<f32>,
+    /// Where the reader was when the list last followed.
+    followed: Option<Followed>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Followed {
+    path: Option<String>,
+    revision: u64,
+    line: Option<(DiffSide, u32)>,
+    /// The symbol the reader is in and its row.
+    item: Option<usize>,
+    row: Option<usize>,
+}
+
+impl OutlineUi {
+    /// The section of the next review in the window: as it was, for another file.
+    pub(crate) fn for_another_review(&mut self) -> Self {
+        Self {
+            keyboard: [false; 2],
+            followed: None,
+            ..std::mem::take(self)
+        }
+    }
+}
+
+fn view_index(view: WorkspaceView) -> usize {
+    match view {
+        WorkspaceView::Review => 0,
+        WorkspaceView::Repo => 1,
+    }
+}
 
 impl AppState {
     /// Hands the symbols of the file in the main pane to the list. Called whenever a file was
-    /// loaded or closed: another file clears the filter, the same file keeps it.
+    /// loaded or closed: another file clears the search, the same file keeps it.
     pub(crate) fn sync_symbol_list(&mut self) {
-        self.sync_file_symbols();
         match self.main_view_mode {
             MainViewMode::Source => match &self.source_view {
-                Some(source) => self.symbols.show_outline(&source.path, &source.symbols),
+                Some(source) => {
+                    let change = source.change.as_deref();
+                    self.symbols.show_file(
+                        &source.path,
+                        &source.symbols,
+                        change.and_then(|change| change.changed_symbols.as_deref()),
+                    );
+                }
                 None => self.symbols.clear(),
             },
             MainViewMode::Diff => match &self.focused {
-                Some(focused) => self
-                    .symbols
-                    .show_changed(&focused.stat.path, &focused.changed_symbols),
+                Some(focused) => self.symbols.show_file(
+                    &focused.stat.path,
+                    &focused.symbols,
+                    Some(&focused.changed_symbols),
+                ),
                 None => self.symbols.clear(),
             },
         }
@@ -56,15 +138,186 @@ impl AppState {
         }
     }
 
-    /// Sets the filter of the AST Symbols tab, as typing `text` into its field does.
+    // ----- The section --------------------------------------------------------------------
+
+    /// Whether the section is on screen, open or folded.
+    pub(crate) fn outline_shown(&self) -> bool {
+        matches!(self.tab(), WindowTab::Changes | WindowTab::Code) && self.list_shown()
+    }
+
+    fn outline_room(&self) -> f32 {
+        let window = || match self.outline.window_height.get() {
+            0.0 => FIRST_WINDOW_HEIGHT,
+            height => height,
+        };
+        let room = self.outline.room.get();
+        room.unwrap_or_else(|| window() - AROUND_PANE)
+    }
+
+    /// The least and the most the section can have, so that the files keep their room. `None`
+    /// in a window too low for both.
+    pub(crate) fn outline_range(&self) -> Option<(f32, f32)> {
+        let most = self.outline_room() - MIN_FILES_HEIGHT;
+        (most >= MIN_OUTLINE_HEIGHT).then_some((MIN_OUTLINE_HEIGHT, most))
+    }
+
+    /// How high the section is while it is open and on screen.
+    pub fn outline_height(&self) -> Option<f32> {
+        if self.outline.folded || !self.outline_shown() {
+            return None;
+        }
+        let (least, most) = self.outline_range()?;
+        let wanted = self
+            .outline
+            .height
+            .unwrap_or_else(|| (self.outline_room() * OUTLINE_SHARE).round());
+        Some(wanted.clamp(least, most))
+    }
+
+    pub(crate) fn set_outline_height(&mut self, height: Option<f32>) {
+        self.outline.height = height;
+    }
+
+    /// Whether the keys of the left pane go to the Outline and not to the files above it.
+    pub fn outline_has_keyboard(&self) -> bool {
+        self.outline.keyboard[view_index(self.view())]
+            && self.focused_pane() == FocusPane::Files
+            && self.outline_height().is_some()
+    }
+
+    fn set_outline_keyboard(&mut self, has: bool) {
+        self.outline.keyboard[view_index(self.view())] = has;
+    }
+
+    /// The files get the keys of the left pane.
+    pub(crate) fn leave_outline(&mut self) {
+        self.set_outline_keyboard(false);
+    }
+
+    /// Folds the section to its heading, or opens it.
+    pub fn toggle_outline(&mut self) {
+        if self.outline.folded {
+            self.outline.folded = false;
+            // It was not followed while it was away.
+            self.outline.followed = None;
+            if self.outline_range().is_none() {
+                self.status_message = Some(TOO_LOW.to_string());
+            }
+            return;
+        }
+        if self.outline_range().is_none() {
+            self.status_message = Some(TOO_LOW.to_string());
+            return;
+        }
+        let had_keyboard = self.outline_has_keyboard();
+        self.outline.folded = true;
+        if had_keyboard {
+            self.leave_outline();
+            self.keyboard_to(FocusPane::Files);
+        }
+    }
+
+    /// `gs`: the keyboard goes to the Outline, which opens for it.
+    pub fn go_to_outline(&mut self) {
+        match self.tab() {
+            WindowTab::Overview => self.show_tab(WindowTab::Changes, None),
+            WindowTab::History => self.show_tab(WindowTab::Code, None),
+            WindowTab::Changes | WindowTab::Code => {}
+        }
+        if !self.list_shown() {
+            self.toggle_file_list();
+        }
+        if self.outline.folded {
+            self.toggle_outline();
+        }
+        if self.outline_range().is_none() {
+            self.status_message = Some(TOO_LOW.to_string());
+            return;
+        }
+        self.enter_outline();
+        self.pending_focus = Some(SYMBOL_LIST_KEY);
+    }
+
+    /// The Outline gets the keys of the left pane, with its cursor on the symbol the reader is
+    /// in.
+    pub(crate) fn enter_outline(&mut self) {
+        self.focus = FocusPane::Files;
+        self.set_outline_keyboard(true);
+        if let Some(row) = self
+            .cursor_line()
+            .and_then(|(side, line)| self.symbols.current_row(side, line))
+        {
+            self.symbols.set_cursor(row);
+        }
+    }
+
+    /// Finds the symbol the reader is in once the reader or the list has moved, and brings it
+    /// into view when it is another one. While the Outline has the keyboard it stays where the
+    /// reader has it. Called by the poll of every frame.
+    pub(crate) fn follow_reader_in_outline(&mut self, tx: &mut Tx) -> bool {
+        if self.outline_height().is_none() {
+            return false;
+        }
+        let line = self.cursor_line();
+        let before = self.outline.followed.as_ref();
+        let same_file = before.is_some_and(|f| f.path.as_deref() == self.symbols.path());
+        if same_file
+            && before.is_some_and(|f| f.revision == self.symbols.revision() && f.line == line)
+        {
+            return false;
+        }
+        let row = line.and_then(|(side, line)| self.symbols.current_row(side, line));
+        let now = Followed {
+            path: self.symbols.path().map(str::to_string),
+            revision: self.symbols.revision(),
+            line,
+            item: row
+                .and_then(|row| self.symbols.rows().get(row))
+                .map(|r| r.item),
+            row,
+        };
+        let moved = before.is_none_or(|before| before.item != now.item || before.row != now.row);
+        let another = before.is_none_or(|before| before.item != now.item);
+        if !same_file || (another && !self.outline_has_keyboard()) {
+            match now.item {
+                Some(item) => tx.scroll_into_view_in(SYMBOL_LIST_KEY, symbol_row_key(item)),
+                None if !same_file => tx.scroll_to_y(SYMBOL_SCROLL_KEY, 0.0),
+                None => {}
+            }
+        }
+        self.outline.followed = Some(now);
+        moved || !same_file
+    }
+
+    // ----- What it lists ------------------------------------------------------------------
+
+    /// Sets the search of the Outline, as typing `text` into its field does.
     pub fn set_symbol_filter(&mut self, text: &str) {
         self.symbol_filter = TextEdit::new(text);
         self.symbols.set_query(text);
     }
 
+    /// Takes the search away. The field keeps the keyboard when it has it.
+    fn clear_symbol_filter(&mut self) {
+        self.symbol_filter.clear();
+        self.symbols.set_query("");
+    }
+
+    /// Shows what changed in the file, or all its symbols.
+    pub fn show_changed_symbols(&mut self, changed_only: bool) {
+        if !self.symbols.is_changed_file() {
+            self.status_message =
+                Some("The review does not change this file: all its symbols show.".to_string());
+            return;
+        }
+        self.symbols.set_changed_only(changed_only);
+    }
+
+    // ----- Going to a symbol --------------------------------------------------------------
+
     /// Jumps the main pane to the symbol at `item` of the list, through the navigation that
     /// records the jump history, so `Ctrl-o` returns to where the reader was.
-    pub fn activate_symbol(&mut self, item: usize, tx: Option<&mut Tx>) {
+    pub fn activate_symbol(&mut self, item: usize, mut tx: Option<&mut Tx>) {
         let Some((side, line)) = self.symbols.items().get(item).and_then(SymbolItem::target) else {
             return;
         };
@@ -72,10 +325,19 @@ impl AppState {
             return;
         };
         self.symbols.select_item(item);
+        if side == DiffSide::Old && self.view() == WorkspaceView::Repo {
+            // Code shows the file as it is: what was removed from it is in the changes.
+            if let Some(here) = self.current_jump_location() {
+                self.jump_history.push(here);
+            }
+            self.enter_view(WorkspaceView::Review);
+            self.navigate_to_diff_target(path, line, side, false, false, tx.as_deref_mut());
+            return;
+        }
         self.navigate_to_target(path, line, side, true, tx);
     }
 
-    /// [`Self::activate_symbol`] for the row under the cursor: the first match of a filter
+    /// [`Self::activate_symbol`] for the row under the cursor: the first match of a search
     /// unless the arrows moved it. Returns whether there was a row.
     pub fn activate_selected_symbol(&mut self, tx: Option<&mut Tx>) -> bool {
         let Some(item) = self
@@ -94,10 +356,12 @@ impl AppState {
     fn move_symbol_cursor(&mut self, delta: isize, tx: &mut Tx) {
         self.symbols.move_cursor(delta);
         self.reveal_symbol_cursor(tx);
+        if let Some(item) = self.symbols.selected() {
+            tx.announce(spoken(item), LiveRegion::Polite);
+        }
     }
 
-    /// A step of the list cursor from the window's keys, which get them while the side panel
-    /// has the keyboard and the list itself is not focused. Returns whether the list took it.
+    /// A step of the cursor while the Outline has the keyboard.
     pub(crate) fn move_in_symbol_list(&mut self, step: Move, tx: &mut Tx) -> bool {
         let page = SYMBOL_PAGE_ROWS;
         match step {
@@ -110,63 +374,74 @@ impl AppState {
             Move::Top => self.move_symbol_cursor(isize::MIN, tx),
             Move::Bottom => self.move_symbol_cursor(isize::MAX, tx),
             Move::Activate => return self.activate_selected_symbol(Some(tx)),
-            Move::Left | Move::Right => return false,
+            // What the symbol is in.
+            Move::Left => {
+                if let Some(row) = self.symbols.parent_row(self.symbols.cursor()) {
+                    self.symbols.set_cursor(row);
+                    self.move_symbol_cursor(0, tx);
+                }
+            }
+            Move::Right => self.focus_pane(FocusPane::Diff, tx),
         }
         true
     }
 
     fn reveal_symbol_cursor(&self, tx: &mut Tx) {
         if let Some(row) = self.symbols.rows().get(self.symbols.cursor()) {
-            tx.scroll_into_view_in(
-                SYMBOL_LIST_KEY,
-                symbol_row_key(self.symbols.source(), row.item),
-            );
+            tx.scroll_into_view_in(SYMBOL_LIST_KEY, symbol_row_key(row.item));
         }
     }
 }
 
 /// Key of the row of the symbol at `item`. It follows the symbol, not the row's position, so
-/// it stays the same while a filter comes and goes.
-pub fn symbol_row_key(source: SymbolSource, item: usize) -> String {
-    match source {
-        SymbolSource::Outline => format!("src-ast-sym-{item}"),
-        SymbolSource::Changed | SymbolSource::None => format!("ast-sym-{item}"),
-    }
+/// it stays the same while a search comes and goes.
+pub fn symbol_row_key(item: usize) -> String {
+    format!("outline-row-{item}")
 }
 
-/// The keys of the list while it has the focus. Anything else goes on to the window's keys.
-fn list_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+/// What a row is, in words.
+fn spoken(item: &SymbolItem) -> String {
+    let change = match item.change {
+        Some(SymbolChangeKind::Added) => "added ",
+        Some(SymbolChangeKind::Modified) => "changed ",
+        Some(SymbolChangeKind::Removed) => "removed ",
+        None => "",
+    };
+    let inside = item
+        .container
+        .as_deref()
+        .map(|name| format!(" in {name}"))
+        .unwrap_or_default();
+    let line = item
+        .target()
+        .map(|(_, line)| format!(", line {line}"))
+        .unwrap_or_default();
+    let kind = item.kind.short_label();
+    format!("{change}{kind} {}{inside}{line}", item.name)
+}
+
+/// The keys the Outline has beside those that move a cursor.
+pub(crate) fn outline_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if !s.outline_has_keyboard() || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
         return false;
     }
     match &ev.key {
-        Key::Down => s.move_symbol_cursor(1, tx),
-        Key::Up => s.move_symbol_cursor(-1, tx),
-        Key::Enter => {
-            s.activate_selected_symbol(Some(tx));
-        }
         Key::Escape if s.symbols.is_filtered() => {
-            s.set_symbol_filter("");
+            s.clear_symbol_filter();
             s.reveal_symbol_cursor(tx);
         }
-        // Without a filter to clear, Esc hands the keyboard back to the window.
-        Key::Escape => tx.blur(),
-        Key::Text(t) => match t.as_str() {
-            "j" => s.move_symbol_cursor(1, tx),
-            "k" => s.move_symbol_cursor(-1, tx),
-            " " => {
-                s.activate_selected_symbol(Some(tx));
-            }
-            "/" => tx.focus(SYMBOL_FILTER_INPUT_KEY, false),
-            _ => return false,
-        },
+        Key::Text(t) if t == "/" => tx.focus(SYMBOL_FILTER_INPUT_KEY, false),
+        Key::Text(t) if t == "a" => {
+            s.show_changed_symbols(!s.symbols.changed_only());
+            s.reveal_symbol_cursor(tx);
+        }
         _ => return false,
     }
     true
 }
 
-/// The keys the filter field does not type: the arrows move through the matches and `Esc`
-/// clears the filter and returns to the list. `Enter` is the field's submit.
+/// The keys the search field does not type: the arrows move through the matches and `Esc`
+/// takes the search away and returns to the list. `Enter` is the field's submit.
 fn filter_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match ev.key {
         Key::Down => s.move_symbol_cursor(1, tx),
@@ -181,80 +456,203 @@ fn filter_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-/// The AST Symbols tab: filter field, then the list or the sentence that stands in for it.
-pub fn render_symbols_tab(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let input = TextInput::new(&s.symbol_filter)
-        .label("Filter symbols")
-        .placeholder("Filter symbols (/)")
+// ----- The pane ---------------------------------------------------------------------------
+
+/// The left pane of a tab that shows a file: `header` and `list`, whichever list it is, and the
+/// Outline below them.
+pub(crate) fn pane_with_outline(
+    s: &AppState,
+    label: &'static str,
+    header: El,
+    list: El,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
+    let mut files = col()
+        .key(FILES_PART_KEY)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(header)
+        .child(kit.scroll_bar(list));
+    if s.focused_pane() == FocusPane::Files && !s.outline_has_keyboard() {
+        files = files.child(pane_ring(theme));
+    }
+    let height = s.outline_height();
+    let pane = col()
+        .key(NAV_PANE_KEY)
+        .w(s.list_width())
+        .h_full()
+        .fill(theme.panel)
+        .border_sides([0.0, 1.0, 0.0, 0.0], theme.border)
+        .on_layout_tx(|st: &mut AppState, rect, tx: &mut Tx| {
+            let before = st.outline_height();
+            st.outline.room.set(Some(rect[3]));
+            if st.outline_height() == before {
+                tx.live_only();
+            }
+        })
+        .child(files)
+        .children(height.map(|_| crate::pane_line::render(s, PaneLine::Outline, theme)))
+        .child(render_outline(s, height, theme, kit));
+    pane_region(pane, FocusPane::Files, label, s, theme)
+}
+
+/// The section, `height` high, or its heading alone.
+fn render_outline(s: &AppState, height: Option<f32>, theme: &GuiTheme, kit: &Kit) -> El {
+    let section = col()
+        .key(OUTLINE_KEY)
+        .role("group")
+        .label("Outline")
+        .w_full()
+        .on_focus_within_change(|st: &mut AppState, within, tx: &mut Tx| {
+            if within {
+                st.set_outline_keyboard(true);
+            } else if tx.focus_within(NAV_PANE_KEY) {
+                // The files above have it. Where nothing has it, as while a dialog is open, it
+                // is still the Outline's.
+                st.leave_outline();
+            }
+        })
+        .child(heading(s, height.is_some(), theme, kit));
+    let Some(height) = height else {
+        return section.border_sides([1.0, 0.0, 0.0, 0.0], theme.border);
+    };
+    let section = section
+        .h(height)
+        .child(search_field(s, theme, kit))
+        .child(symbol_list(s, theme, kit));
+    if s.outline_has_keyboard() {
+        section.child(pane_ring(theme))
+    } else {
+        section
+    }
+}
+
+fn heading(s: &AppState, open: bool, theme: &GuiTheme, kit: &Kit) -> El {
+    let fold = row()
+        .key(OUTLINE_HEADING_KEY)
+        .role("button")
+        .label("Outline")
+        .help("Fold or open the outline")
+        .expanded(open)
+        .focusable(true)
+        .keyboard_focus_only()
+        .press_on_return()
+        .grow(1.0)
+        .min_w(0.0)
+        .py(5.0)
+        .radius(4.0)
+        .cursor(Cursor::Pointer)
+        .on_press(|st: &mut AppState| st.toggle_outline())
+        .child(
+            text(if open { "▾ OUTLINE" } else { "▸ OUTLINE" })
+                .font(theme.section_heading(kit))
+                .color(theme.muted)
+                .a11y_hidden(),
+        );
+    let line = row().w_full().px(8.0).gap(4.0).center_y().child(fold);
+    if !open || !s.symbols.is_changed_file() {
+        return line;
+    }
+    let choice = |key: &'static str, label: &'static str, spoken: &'static str, changed: bool| {
+        let on = s.symbols.changed_only() == changed;
+        row()
+            .key(key)
+            .role("button")
+            .label(spoken)
+            .checked(on)
+            .help(format!("{spoken} (a)"))
+            .focusable(true)
+            .keyboard_focus_only()
+            .press_on_return()
+            .px(6.0)
+            .py(2.0)
+            .radius(4.0)
+            .cursor(Cursor::Pointer)
+            .fill(if on { theme.selected_bg } else { theme.panel })
+            .on_press(move |st: &mut AppState| st.show_changed_symbols(changed))
+            .child(text(label).font(theme.small(kit)).color(if on {
+                theme.accent
+            } else {
+                theme.muted
+            }))
+    };
+    line.child(choice(
+        OUTLINE_CHANGED_KEY,
+        "Changed",
+        "Only symbols that changed",
+        true,
+    ))
+    .child(choice(
+        OUTLINE_ALL_KEY,
+        "All",
+        "All symbols of the file",
+        false,
+    ))
+}
+
+fn search_field(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    let mut field = TextInput::new(&s.symbol_filter)
+        .label("Search the outline")
+        .placeholder("Search symbols…")
         .width(None)
         .on_edit(|st: &mut AppState| &mut st.symbol_filter)
-        .on_change(|st: &mut AppState, tx| {
+        .on_change(|st: &mut AppState, tx: &mut Tx| {
             st.symbols.set_query(&st.symbol_filter.text);
             st.reveal_symbol_cursor(tx);
+            let said = st.symbols.empty_message();
+            if let Some(said) = said.or_else(|| st.symbols.match_count_label()) {
+                tx.announce(said, LiveRegion::Polite);
+            }
         })
         .on_submit(|st: &mut AppState, tx| {
             // The first match, and the keyboard goes to the list it is in.
             if st.activate_selected_symbol(Some(tx)) {
                 tx.focus(SYMBOL_LIST_KEY, true);
             }
-        })
-        .build(kit)
-        .key(SYMBOL_FILTER_INPUT_KEY);
-
-    let mut filter_row = row()
-        .key("ast-symbol-filter-row")
-        .w_full()
-        .px(8.0)
-        .pt(8.0)
-        .gap(6.0)
-        .center_y()
-        .on_key_preview(filter_key)
-        .child(col().grow(1.0).min_w(0.0).child(input));
+        });
     if let Some(count) = s.symbols.match_count_label() {
-        filter_row = filter_row
-            .child(
+        field = field
+            .trailing(
                 text(count)
-                    .key("ast-symbol-count")
-                    .font(theme.small(kit))
+                    .key("outline-count")
+                    .font(theme.mono_small(kit))
                     .color(theme.muted),
             )
-            .child(
-                row()
-                    .key("ast-symbol-filter-clear")
-                    .px(6.0)
-                    .py(4.0)
-                    .radius(5.0)
-                    .cursor(Cursor::Pointer)
-                    .fill(theme.bg)
-                    .border(1.0, theme.border_subtle)
-                    .on_press(|st: &mut AppState| st.set_symbol_filter(""))
-                    .child(text("×").font(theme.small(kit)).color(theme.muted)),
-            );
+            .clear_button()
+            .clear_button_label("Clear the search (Esc)")
+            .on_action(|st: &mut AppState, tx: &mut Tx| {
+                st.clear_symbol_filter();
+                tx.focus(SYMBOL_FILTER_INPUT_KEY, false);
+            });
     }
+    col()
+        .key(SYMBOL_FILTER_INPUT_KEY)
+        .w_full()
+        .px(8.0)
+        .pb(6.0)
+        .on_key_preview(filter_key)
+        .child(field.build(kit))
+}
 
+/// The list, or the sentence that stands in for it.
+fn symbol_list(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let body = match s.symbols.empty_message() {
-        Some(message) => col().w_full().padding(8.0).child(
-            text(message)
-                .key("ast-symbols-empty")
-                .wrap()
-                .font(theme.small(kit))
-                .color(theme.muted),
-        ),
-        None => col()
-            .w_full()
-            .padding(8.0)
-            .child(symbol_rows(s, theme, kit)),
+        Some(message) => nothing_listed(s, message, theme, kit),
+        None => symbol_rows(s, theme, kit),
     };
-
-    let list = col()
+    col()
         .key(SYMBOL_LIST_KEY)
         .role("listbox")
-        .label("AST symbols")
+        .label("Symbols of the file")
         .focusable(true)
-        // The side panel's ring says it has the keyboard and the cursor row is outlined;
-        // the system's own ring would be a third mark, cut off by the panel's edge.
+        // The section's ring says it has the keyboard and the cursor row is marked.
         .no_focus_ring()
-        .on_key(list_key)
+        // Rune gives a press the control around it that takes keys.
+        .on_key(|s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
+            !s.pending_g && outline_key(s, ev, tx)
+        })
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -266,55 +664,81 @@ pub fn render_symbols_tab(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                     .grow(1.0)
                     .min_h(0.0)
                     .scroll(ScrollSpec::default())
-                    .child(body),
+                    .child(col().w_full().px(6.0).pb(6.0).child(body)),
             ),
-        );
+        )
+}
 
-    col()
-        .key("ast-symbols")
+fn nothing_listed(s: &AppState, message: String, theme: &GuiTheme, kit: &Kit) -> El {
+    let words = text(message)
+        .key("outline-empty")
+        .wrap()
+        .font(theme.small(kit))
+        .color(theme.ink_secondary);
+    let body = col()
         .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .on_focus_within_change(|st: &mut AppState, within, _tx: &mut Tx| {
-            st.symbol_list_focused = within;
-        })
-        .child(filter_row)
-        .child(list)
+        .px(8.0)
+        .py(4.0)
+        .gap(8.0)
+        .items_start()
+        .child(words);
+    if s.symbols.matches_elsewhere() == 0 {
+        return body;
+    }
+    body.child(
+        row()
+            .key(OUTLINE_SHOW_ALL_KEY)
+            .role("button")
+            .label("Show the whole file")
+            .focusable(true)
+            .keyboard_focus_only()
+            .press_on_return()
+            .px(8.0)
+            .py(4.0)
+            .radius(5.0)
+            .fill(theme.bar)
+            .border(1.0, theme.border)
+            .cursor(Cursor::Pointer)
+            .on_press(|st: &mut AppState, tx: &mut Tx| {
+                st.show_changed_symbols(false);
+                tx.focus(SYMBOL_LIST_KEY, false);
+            })
+            .child(
+                text("Show the whole file")
+                    .font(theme.small(kit))
+                    .color(theme.ink),
+            ),
+    )
 }
 
 /// The rows, built by index for the part of the list in view.
 fn symbol_rows(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    // The symbol the reader is in is found once per frame, not once per row.
-    let current = s
-        .active_diff_cursor
-        .and_then(|(side, line, _)| s.symbols.current_row(side, line));
-    let theme = theme.clone();
-    let kit = kit.clone();
+    let estimate = theme.fonts.small.line_height + 2.0 * ROW_PADDING;
+    let (theme, kit) = (theme.clone(), kit.clone());
     col()
-        .key("ast-symbol-rows")
+        .key("outline-rows")
         .w_full()
-        .growth(GrowthSpec::default())
+        .growth(rows_land_at_once())
         .virtual_rows(
             s.symbols.rows().len(),
-            SYMBOL_ROW_HEIGHT,
+            estimate,
             |st: &AppState, index| match st.symbols.rows().get(index) {
-                Some(row) => Cow::Owned(symbol_row_key(st.symbols.source(), row.item)),
+                Some(row) => Cow::Owned(symbol_row_key(row.item)),
                 None => Cow::Borrowed(""),
             },
-            move |st: &AppState, index| {
-                symbol_row_el(st, index, current == Some(index), &theme, &kit)
-            },
+            move |st: &AppState, index| symbol_row_el(st, index, &theme, &kit),
         )
         .virtual_rows_version(s.list_version(s.symbols.revision()))
+        .no_scroll_anchor()
 }
 
-/// Points a row is indented by per symbol around it.
-const INDENT_STEP: f32 = 12.0;
+const ROW_PADDING: f32 = 3.0;
+/// The bar at the start of the row of the symbol the reader is in.
+const HERE_BAR: f32 = 3.0;
 
-/// One row: a mark when the reader is in this symbol, the indentation of a member, the change
-/// badge in Diff view, the kind, the container in a filtered list, the name with the chars the
-/// filter matched picked out, and the line.
-fn symbol_row_el(s: &AppState, index: usize, current: bool, theme: &GuiTheme, kit: &Kit) -> El {
+/// One row, indented under what it is in: how the symbol changed, what it is, and its name with
+/// what the search found picked out.
+fn symbol_row_el(s: &AppState, index: usize, theme: &GuiTheme, kit: &Kit) -> El {
     let Some((row_data, item)) = s
         .symbols
         .rows()
@@ -323,10 +747,13 @@ fn symbol_row_el(s: &AppState, index: usize, current: bool, theme: &GuiTheme, ki
     else {
         return el();
     };
-    let item_index = row_data.item;
-    // The cursor row shows while the keyboard is in the tab; the reader's symbol always.
-    let under_cursor = (s.symbol_list_focused || s.focused_pane() == FocusPane::Inspector)
-        && index == s.symbols.cursor();
+    let at = row_data.item;
+    let here = s
+        .outline
+        .followed
+        .as_ref()
+        .is_some_and(|followed| followed.row == Some(index));
+    let under_cursor = s.outline_has_keyboard() && index == s.symbols.cursor();
 
     let matched: Vec<Span> = row_data
         .matched_ranges(&item.name)
@@ -336,58 +763,61 @@ fn symbol_row_el(s: &AppState, index: usize, current: bool, theme: &GuiTheme, ki
             ..Span::new(range.start, range.end).color(theme.accent).bold()
         })
         .collect();
+    let small = theme.small(kit);
     let name = text(item.name.clone())
         .spans(matched)
+        .grow(1.0)
+        .min_w(0.0)
         .truncate()
-        .font(if current {
+        .font(if here {
             TextStyle {
                 weight: 600.0,
-                ..theme.small(kit)
+                ..small
             }
         } else {
-            theme.small(kit)
+            small
         })
-        .color(theme.ink);
+        .color(match (here, row_data.context) {
+            (true, _) => theme.accent,
+            // Only there for what is inside it.
+            (_, true) => theme.muted,
+            _ => theme.ink,
+        });
 
-    let mut line = symbol_row(theme)
-        .key(format!(
-            "{}-card",
-            symbol_row_key(s.symbols.source(), item_index)
-        ))
+    // The row's file can be another one by the time the press arrives.
+    let (is, target) = (item.name.clone(), item.target());
+    let mut line = row()
+        .key(symbol_row_key(at))
+        .role("option")
+        .label(spoken(item))
+        .a11y_selected(here)
         .w_full()
-        .px(8.0)
-        .py(5.0)
+        .pl(8.0 + s.symbols.indent(index) as f32 * INDENT_STEP)
+        .pr(8.0)
+        .py(ROW_PADDING)
         .gap(6.0)
-        .radius(4.0)
+        .center_y()
+        .radius(5.0)
         .cursor(Cursor::Pointer)
-        .fill(if under_cursor {
-            theme.selected_bg
-        } else {
-            theme.bg
-        })
-        .hover_fill(theme.selected_bg)
-        .border(
-            1.0,
-            if under_cursor || current {
-                theme.accent
-            } else {
-                theme.border_subtle
-            },
-        )
-        .hover_border(theme.accent)
-        .on_press(move |st: &mut AppState, tx: &mut Tx| st.activate_symbol(item_index, Some(tx)));
-
-    if let Some(change) = item.change {
-        let color = match change {
-            SymbolChangeKind::Added => theme.good,
-            SymbolChangeKind::Modified => theme.warn,
-            SymbolChangeKind::Removed => theme.crit,
+        .hover(theme.hover)
+        .on_press(move |st: &mut AppState, tx: &mut Tx| {
+            let still = st.symbols.items().get(at);
+            if still.is_some_and(|item| item.name == is && item.target() == target) {
+                st.activate_symbol(at, Some(tx));
+            }
+        });
+    if under_cursor {
+        line = line.fill(theme.selected_bg).border(1.0, theme.border_focus);
+    }
+    if s.symbols.is_changed_file() {
+        let (badge, color) = match item.change {
+            Some(change @ SymbolChangeKind::Added) => (change.badge(), theme.good),
+            Some(change @ SymbolChangeKind::Modified) => (change.badge(), theme.warn),
+            Some(change @ SymbolChangeKind::Removed) => (change.badge(), theme.crit),
+            // The names stay in line.
+            None => (" ", theme.muted),
         };
-        line = line.child(
-            text(change.badge())
-                .font(theme.mono_small(kit))
-                .color(color),
-        );
+        line = line.child(text(badge).font(theme.mono_small(kit)).color(color));
     }
     line = line.child(
         text(item.kind.short_label())
@@ -397,19 +827,14 @@ fn symbol_row_el(s: &AppState, index: usize, current: bool, theme: &GuiTheme, ki
     if let Some(qualifier) = s.symbols.qualifier(index) {
         line = line.child(text(qualifier).font(theme.small(kit)).color(theme.muted));
     }
-    line = line
-        .child(col().grow(1.0).min_w(0.0).clip_rounded(0.0).child(name))
-        .child(
-            text(item.line_label())
-                .font(theme.mono_small(kit))
-                .color(theme.accent),
+    line = line.child(name);
+    if here {
+        line = line.child(
+            el().pin(Some(0.0), Some(3.0), None, Some(3.0))
+                .w(HERE_BAR)
+                .radius(HERE_BAR / 2.0)
+                .fill(theme.accent),
         );
-
-    // The gap between rows belongs to the row, so the list can place rows it has not built.
-    // A member is indented under its type by the room left of its card.
-    col()
-        .w_full()
-        .pb(6.0)
-        .pl(s.symbols.indent(index) as f32 * INDENT_STEP)
-        .child(line)
+    }
+    line
 }

@@ -660,37 +660,7 @@ fn files_the_filter_hides_are_said_to_be_left_at_the_end() {
     assert_eq!(listed_files(&rt.state).len(), rt.state.entries.len());
 }
 
-// ----- The file: its symbols and hunks ----------------------------------------------------
-
-#[test]
-fn the_symbols_under_the_open_file_take_the_mouse_and_the_keyboard() {
-    let fx = create_fixture();
-    let mut rt = window_of(&fx);
-    select(&mut rt, PRICING);
-    let symbol = changed_symbol(&rt, "discount");
-    let target = rt.state.changes.symbols.items()[0].target().unwrap();
-    click(&mut rt, &symbol);
-    settle(&mut rt);
-    assert_eq!(rt.state.cursor_line(), Some(target));
-
-    // `l` on the file goes in, `h` out again, and `Enter` to the line.
-    select(&mut rt, PRICING);
-    rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
-    settle(&mut rt);
-    text_key(&mut rt, "l");
-    let on_symbol = crate::focus_ui::NavHeading::Symbol(0);
-    assert_eq!(rt.state.nav_cursor, Some(on_symbol.clone()));
-    text_key(&mut rt, "h");
-    assert_ne!(rt.state.nav_cursor, Some(on_symbol));
-    text_key(&mut rt, "l");
-    press(&mut rt, Key::Enter, plain());
-    assert_eq!(rt.state.cursor_line(), Some(target));
-
-    // Only the open file has them.
-    select(&mut rt, PRICING_TEST);
-    let of_test = rt.state.file_symbols().unwrap().path().map(str::to_string);
-    assert_eq!(of_test.as_deref(), Some(PRICING_TEST));
-}
+// ----- The file: its hunks ----------------------------------------------------
 
 #[test]
 fn the_box_of_a_hunk_marks_it_and_fills_the_bar() {

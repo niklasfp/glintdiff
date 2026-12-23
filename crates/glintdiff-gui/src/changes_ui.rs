@@ -1,5 +1,5 @@
-//! The Changes tab: what part of the review its list holds, which file is next, the changed
-//! symbols under the file in the pane, and what its panel on the right shows.
+//! The Changes tab: what part of the review its list holds, which file is next, and what its
+//! panel on the right shows.
 //!
 //! The parts of a review and what each says come from `glintdiff_core::review_scope`. The bar
 //! of every file is `review_bar`, and the panel's Finish review and Hand off are `finish_ui`.
@@ -17,12 +17,10 @@ use glintdiff_core::git::DiffTarget;
 use glintdiff_core::review_scope::MarkOutcome;
 use glintdiff_core::review_scope::{self, Scope};
 use glintdiff_core::store::{DiffSide, ReviewStatus};
-use glintdiff_core::symbol_list::SymbolList;
 use rune::{Cursor, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::Kit;
 
 use crate::finish_ui::{FinishUi, SideForm};
-use crate::focus_ui::NavHeading;
 use crate::frame_ui::WindowTab;
 use crate::review_bar::BarUi;
 use crate::rows::NavRows;
@@ -52,9 +50,6 @@ const SCOPE_MENU_HEIGHT: f32 = 420.0;
 /// What the Changes tab knows beyond the review.
 #[derive(Default)]
 pub struct ChangesUi {
-    /// The changed symbols of the file in the pane. Unlike the side panel's list of Code it
-    /// holds them also while the pane shows the whole file.
-    pub(crate) symbols: SymbolList,
     /// The list of parts is open, with its cursor on this one.
     pub(crate) scope: Option<usize>,
     /// Where the button that opens it was last drawn.
@@ -289,45 +284,6 @@ impl AppState {
         self.collapsed_buckets.clear();
         self.collapsed_dirs.clear();
         self.nav_rows_changed();
-    }
-
-    // ----- The symbols of the file in the pane --------------------------------------------
-
-    /// The changed symbols listed under the selected file, on the Changes tab.
-    pub(crate) fn file_symbols(&self) -> Option<&SymbolList> {
-        let symbols = &self.changes.symbols;
-        (self.view() == WorkspaceView::Review
-            && symbols.path().is_some()
-            && symbols.path() == self.selected_path.as_deref())
-        .then_some(symbols)
-    }
-
-    /// Follows the file in the pane. Called with [`AppState::sync_symbol_list`].
-    pub(crate) fn sync_file_symbols(&mut self) {
-        match &self.focused {
-            Some(focused) => self
-                .changes
-                .symbols
-                .show_changed(&focused.stat.path, &focused.changed_symbols),
-            None => self.changes.symbols.clear(),
-        }
-        if matches!(self.nav_cursor, Some(NavHeading::Symbol(item))
-            if item >= self.changes.symbols.items().len())
-        {
-            self.nav_cursor = None;
-        }
-    }
-
-    /// Goes to the line of a symbol under the selected file.
-    pub(crate) fn open_file_symbol(&mut self, item: usize, tx: &mut Tx) {
-        let Some(symbols) = self.file_symbols() else {
-            return;
-        };
-        let target = symbols.items().get(item).and_then(|item| item.target());
-        let path = symbols.path().map(str::to_string);
-        if let Some(((side, line), path)) = target.zip(path) {
-            self.navigate_to_target(path, line, side, true, Some(tx));
-        }
     }
 
     // ----- The part of the review ---------------------------------------------------------
@@ -924,69 +880,6 @@ pub(crate) fn bucket_title(bucket: glintdiff_core::classify::TriageBucket) -> &'
         glintdiff_core::classify::TriageBucket::StaleOrFlagged => "Look again",
         other => other.label(),
     }
-}
-
-/// A changed symbol under its file: how it changed, what it is and its name. A press goes to
-/// its line.
-pub(crate) fn symbol_row(s: &AppState, item: usize, theme: &GuiTheme, kit: &Kit) -> El {
-    use glintdiff_core::ast::SymbolChangeKind;
-    let symbols = &s.changes.symbols;
-    let Some(symbol) = symbols.items().get(item) else {
-        return el();
-    };
-    let here = s
-        .cursor_line()
-        .and_then(|(side, line)| symbols.current_row(side, line))
-        == Some(item);
-    let heading = NavHeading::Symbol(item);
-    let under_cursor = s.focused_pane() == FocusPane::Files && s.nav_cursor_is_on(&heading);
-    let mut line = row()
-        .key(format!("nav-symbol-{item}"))
-        .w_full()
-        .pl(26.0 + symbols.indent(item) as f32 * 12.0)
-        .pr(8.0)
-        .py(3.0)
-        .gap(6.0)
-        .center_y()
-        .radius(5.0)
-        .cursor(Cursor::Pointer)
-        .hover(theme.hover)
-        .on_press(move |st: &mut AppState, tx: &mut Tx| {
-            st.nav_cursor = Some(NavHeading::Symbol(item));
-            st.open_file_symbol(item, tx);
-        });
-    if under_cursor {
-        line = line.fill(theme.selected_bg).border(1.0, theme.border_focus);
-    }
-    if let Some(change) = symbol.change {
-        let color = match change {
-            SymbolChangeKind::Added => theme.good,
-            SymbolChangeKind::Modified => theme.warn,
-            SymbolChangeKind::Removed => theme.crit,
-        };
-        line = line.child(
-            text(change.badge())
-                .font(theme.mono_small(kit))
-                .color(color),
-        );
-    }
-    line.child(
-        text(symbol.kind.short_label())
-            .font(theme.mono_small(kit))
-            .color(theme.muted),
-    )
-    .child(
-        text(symbol.name.clone())
-            .grow(1.0)
-            .min_w(0.0)
-            .truncate()
-            .font(theme.small(kit))
-            .color(if here {
-                theme.accent
-            } else {
-                theme.ink_secondary
-            }),
-    )
 }
 
 // ----- The end of a file ------------------------------------------------------------------
