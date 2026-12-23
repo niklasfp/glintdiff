@@ -248,8 +248,7 @@ impl AppState {
         self.queue_details_dropped();
         if self.workspace.is_some() {
             self.stop_review_queue();
-            let pane = self.focused_pane();
-            self.pending_focus = Some(self.pane_element_key(pane));
+            self.keyboard_to(self.focused_pane());
         }
     }
 
@@ -269,6 +268,14 @@ impl AppState {
         self.home.cursor = self.home.cursor.min(last);
         self.home.scroll.selection_after_mount = true;
         self.home.scroll.place_after_mount = true;
+        self.sync_queue_detail();
+    }
+
+    /// Home stayed on screen while the review under it was replaced: only what it lists of the
+    /// repository that is open is asked for, and the reader's place is left alone.
+    pub(crate) fn home_stays(&mut self) {
+        self.repositories_shown();
+        self.review_queue_home_shown();
         self.sync_queue_detail();
     }
 

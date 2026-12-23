@@ -30,6 +30,7 @@ pub mod links_ui;
 pub mod login_env;
 pub mod markdown_ui;
 pub mod mermaid_ui;
+pub mod on_its_way;
 pub mod open_items;
 pub mod overview_rail_ui;
 pub mod panel_toggle;
@@ -59,13 +60,17 @@ pub mod worktree_ui;
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use glintdiff_core::assistant::ChatMessage;
 use glintdiff_core::assistant::code_mode::AssistantMode;
+use glintdiff_core::assistant::permission_change::sample::Sample;
 use glintdiff_core::assistant::runner::AssistantRunners;
 use glintdiff_core::assistant::{
     AssistantChat, Citation, PromptContext, QuickAction, RunnerUpdate, TurnLaunch,
@@ -663,6 +668,8 @@ pub struct AppState {
     pub frame: frame_ui::FrameUi,
     /// The work the strip on the left lists.
     pub open_items: open_items::OpenItems,
+    /// What was asked for that is not on screen yet.
+    on_its_way: Option<on_its_way::OnItsWay>,
     /// The row at the top of the main pane, as its list last said.
     pub(crate) top_row: places::TopRow,
     /// The place in a file that is on its way back into the main pane.
@@ -749,8 +756,6 @@ pub struct AppState {
     pub nav_cursor: Option<focus_ui::NavHeading>,
     /// The row the `File Info` tab's cursor rests on.
     pub file_info_cursor: usize,
-    /// A commit's review is being resolved: no mark belongs to the review still on screen.
-    pub switching_review: bool,
     /// Where the side panel's tabs are scrolled to, as their viewport last reported.
     pub(crate) side_panel_scroll: focus_ui::TrackedScroll,
 
@@ -885,6 +890,13 @@ pub struct AppState {
     pub permission_arming: std::cell::Cell<glintdiff_core::assistant::code_mode::PermissionArming>,
     /// The request whose card the frame being built shows, if any.
     pub permission_card_built: std::cell::Cell<Option<u64>>,
+    /// Whether the change on a card has more than shows without scrolling, as its scroll view
+    /// last said, and the request that is about.
+    pub permission_change_scrolls: Option<(u64, bool)>,
+    /// The same of what the request is about, above the change.
+    pub permission_request_scrolls: Option<(u64, bool)>,
+    /// The rows of that, kept from frame to frame.
+    permission_request_rows: RefCell<Option<Rc<code_mode_ui::RequestRows>>>,
     /// Whether the window is on screen, as the window last said ([`code_mode_ui::window_visibility`]).
     /// A permission card counts as seen only while it is and the window has the keyboard.
     pub window_visible: bool,
@@ -1125,6 +1137,7 @@ impl AppState {
             pending_nav_scroll: None,
             frame: frame_ui::FrameUi::default(),
             open_items: open_items::OpenItems::default(),
+            on_its_way: None,
             top_row: places::TopRow::default(),
             returning_to: None,
             place_scroll: None,
@@ -1169,7 +1182,6 @@ impl AppState {
             focus: FocusPane::default(),
             nav_cursor: None,
             file_info_cursor: 0,
-            switching_review: false,
             side_panel_scroll: focus_ui::TrackedScroll::default(),
             active_diff_cursor: None,
             highlighted_line: None,
@@ -1236,6 +1248,9 @@ impl AppState {
             code_mode_note: false,
             permission_arming: Default::default(),
             permission_card_built: Default::default(),
+            permission_change_scrolls: None,
+            permission_request_scrolls: None,
+            permission_request_rows: RefCell::new(None),
             window_visible: true,
             window_focused: true,
             settings: GuiSettingsState::default(),
@@ -1289,8 +1304,8 @@ impl AppState {
         self.startup_error = None;
         self.no_repository = false;
         self.follow_review();
-        self.show_arriving_item();
         self.start_worker();
+        self.show_arriving_item();
         self.list_changes_at_start();
         if self.view() == WorkspaceView::Repo {
             self.ensure_repo_files_loaded();
@@ -1441,7 +1456,8 @@ impl AppState {
     pub(crate) fn remember_view_state(&mut self) {
         let tab = self.inspector_tab;
         self.keep_keyboard();
-        if self.frame.awaits_changes && self.main_place().is_none() {
+        let place = self.main_place();
+        if !self.changes_are_listed() && place.is_none() {
             // Nothing of the view is on screen yet: what is remembered of it still holds.
             self.views.memory_mut().inspector_tab = Some(tab);
             return;
@@ -1469,12 +1485,13 @@ impl AppState {
         memory.last_path = last_path;
         memory.last_line = last_line;
         memory.main_view_mode = mode;
-        if self.tab_shows_file() {
-            let place = self.main_place();
+        if self.tab_shows_file() && place.is_some() {
             match self.view() {
                 WorkspaceView::Review => self.frame.changes_place = place,
                 WorkspaceView::Repo => self.frame.code_place = place,
             }
+            // A file on its way is in that place: the tab asks for it again when it is back.
+            self.drop_load();
         }
     }
 
@@ -1493,7 +1510,7 @@ impl AppState {
             return false;
         };
         let listed = match self.tab() {
-            frame_ui::WindowTab::Changes => !self.frame.awaits_changes && self.changes_are_listed(),
+            frame_ui::WindowTab::Changes => self.changes_are_listed(),
             frame_ui::WindowTab::Code => self.repo_files_loaded,
             frame_ui::WindowTab::Overview | frame_ui::WindowTab::History => false,
         };
@@ -1569,6 +1586,7 @@ impl AppState {
             .map(|(_, line, _)| line)
             .unwrap_or(1);
         self.enter_view(view);
+        self.keyboard_to_kept_pane();
         match view {
             WorkspaceView::Repo => {
                 // Repo View shows one text and never a diff. The file opens when the listing
@@ -2789,6 +2807,7 @@ impl AppState {
     /// checked-out branch again) with its own session: everything that belongs to the review
     /// left behind is dropped.
     pub fn set_target(&mut self, target: DiffTarget) {
+        self.ask_for_target(&target);
         self.switch_target(target, AfterReload::Switched);
     }
 
@@ -2798,10 +2817,9 @@ impl AppState {
         if another {
             self.leave_code_mode();
         }
-        // What was asked for from Home is what shows. Another review is not resolved yet, and
-        // Home gives way when it is ([`Self::uncover_review`]): the one underneath is not it.
-        if !another || self.workspace.is_none() || !self.has_worker() {
-            self.uncover_review();
+        // What was asked for from Home is what shows, not Home. One that was opened since stays.
+        if !self.covered_since_asked() {
+            self.close_home();
         }
         self.config.target = target;
         self.request_reload(then);
@@ -2859,10 +2877,6 @@ impl AppState {
         if self.browsing_is_read_only() {
             return;
         }
-        if self.switching_review {
-            self.status_message = Some("Switching to the commit…".to_string());
-            return;
-        }
         if self.shown_path().is_none() || !self.acts_on_shown_file() {
             return;
         }
@@ -2896,10 +2910,6 @@ impl AppState {
     /// Marks a single hunk Reviewed (or toggles back to Unreviewed).
     pub fn toggle_hunk_reviewed(&mut self, hunk_index: usize) {
         if self.browsing_is_read_only() {
-            return;
-        }
-        if self.switching_review {
-            self.status_message = Some("Switching to the commit…".to_string());
             return;
         }
         if self.focused.is_none() || !self.acts_on_focused_diff() {
@@ -3491,6 +3501,7 @@ impl AppState {
     /// Whether the main pane shows the Source view of `path`.
     fn source_view_shows(&self, path: &str) -> bool {
         self.main_view_mode == MainViewMode::Source
+            && self.pane_holds(MainViewMode::Source)
             && self.selected_path.as_deref() == Some(path)
             && self.source_view.as_ref().is_some_and(|sv| sv.path == path)
     }
@@ -7721,21 +7732,45 @@ pub const SCENES: &[SceneDef] = &[
     }),
     ("repo-branches", |s| repo_branches_scene(s, false)),
     ("repo-browse-ref", |s| repo_branches_scene(s, true)),
-    ("repo-code-mode", |s| code_mode_scene(s, false, false)),
-    ("repo-permission-prompt", |s| {
-        code_mode_scene(s, true, false)
+    ("repo-code-mode", |s| {
+        code_mode_scene(s, false, Some(Sample::Placed))
     }),
-    ("repo-permission-read", |s| code_mode_scene(s, true, true)),
+    ("repo-permission-prompt", |s| {
+        code_mode_scene(s, true, Some(Sample::Placed))
+    }),
+    // The change as the agent sent it, one with more lines than a card holds, and none.
+    ("repo-permission-as-sent", |s| {
+        code_mode_scene(s, true, Some(Sample::AsSent))
+    }),
+    ("repo-permission-long", |s| {
+        code_mode_scene(s, true, Some(Sample::Long))
+    }),
+    ("repo-permission-no-text", |s| {
+        code_mode_scene(s, true, Some(Sample::NoText))
+    }),
+    ("repo-permission-read", |s| code_mode_scene(s, true, None)),
+    // A command that is longer than the card shows at once, and runs in another folder.
+    ("repo-permission-command", |s| {
+        use glintdiff_core::assistant::permission_request::sample;
+        code_request_scene(s, sample::command(2));
+        s.permission_request_scrolls = Some((2, true));
+    }),
+    // A tool that is no edit of a file here, with all it was given.
+    ("repo-permission-tool", |s| {
+        use glintdiff_core::assistant::permission_request::sample;
+        code_request_scene(s, sample::tool(2));
+        s.permission_request_scrolls = Some((2, true));
+    }),
     // The agent goes on in Review View of its worktree: its request while the side panel shows
     // another tab, and the file on screen it changed.
     ("code-mode-request-away", |s| {
-        code_mode_scene(s, true, false);
+        code_mode_scene(s, true, Some(Sample::Placed));
         s.switch_workspace_view(WorkspaceView::Review, None);
         s.show_inspector_tab(InspectorTab::Comments);
         s.status_message = None;
     }),
     ("code-mode-file-changed", |s| {
-        code_mode_scene(s, false, false);
+        code_mode_scene(s, false, Some(Sample::Placed));
         s.switch_workspace_view(WorkspaceView::Review, None);
         s.show_inspector_tab(InspectorTab::Assistant);
         if let Some(path) = s.shown_path().map(str::to_string) {
@@ -8265,15 +8300,40 @@ fn code_trust_scene(s: &mut AppState, command: &str) {
     s.status_message = None;
 }
 
+/// Code Mode with `prompt` waiting on its card.
+fn code_request_scene(
+    s: &mut AppState,
+    prompt: glintdiff_core::assistant::code_mode::PermissionPrompt,
+) {
+    use glintdiff_core::assistant::AssistantEvent;
+    use glintdiff_core::assistant::code_mode::PermissionDecision;
+
+    code_mode_scene(s, true, None);
+    for event in [
+        AssistantEvent::PermissionResolved {
+            id: 1,
+            decision: PermissionDecision::Reject,
+        },
+        AssistantEvent::PermissionRequested(prompt),
+    ] {
+        s.code_assistant.apply(&event);
+    }
+}
+
 /// Code Mode in Repo View's `AI` tab with a canned turn: nothing is started, no trust is read
 /// or recorded, and no agent is asked. `waiting` leaves the agent's request on screen, which is
-/// one to open a file the agent asks about with `read`, else an edit.
-fn code_mode_scene(s: &mut AppState, waiting: bool, read: bool) {
+/// an edit with the change `edit`, or without one to open a file the agent asks about.
+fn code_mode_scene(s: &mut AppState, waiting: bool, edit: Option<Sample>) {
     use glintdiff_core::assistant::AssistantEvent;
     use glintdiff_core::assistant::code_mode::{
         PermissionDecision, PermissionKind, PermissionPrompt,
     };
+    let read = edit.is_none();
     repo_view_scene(s, false);
+    // A still frame has no earlier layout to know from that not all of the change shows.
+    if matches!(edit, Some(Sample::Placed | Sample::Long)) {
+        s.permission_change_scrolls = Some((1, true));
+    }
     allow_code_mode(s);
     s.enter_code_mode();
     s.code_agent = Some(glintdiff_core::assistant::code_mode::CodeAgent::Opencode);
@@ -8313,7 +8373,18 @@ fn code_mode_scene(s: &mut AppState, waiting: bool, read: bool) {
             } else {
                 path.clone()
             }],
+            files: vec![if read {
+                ".env.local".into()
+            } else {
+                path.clone().into()
+            }],
             session_eligible: !read,
+            more: Vec::new(),
+            change: edit.map(|sample| {
+                Arc::new(
+                    glintdiff_core::assistant::permission_change::sample::change(sample, &path),
+                )
+            }),
         }),
     ];
     if !waiting {
@@ -8434,7 +8505,8 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.keep_tab_scroll(tx);
     changed |= s.clear_left_selection(tx);
     changed |= s.apply_nav_scroll(tx);
-    s.give_owed_keyboard();
+    s.settle_on_its_way();
+    s.give_owed_keyboard(now, tx);
     if let Some(key) = s.pending_focus.take() {
         tx.focus_when_shown(key, false);
         changed = true;

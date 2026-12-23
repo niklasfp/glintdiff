@@ -9,17 +9,22 @@ use crate::frame_ui::WindowTab;
 use crate::home_ui::HOME_KEY;
 use crate::preview::{DIFF_SCROLL_KEY, SOURCE_SCROLL_KEY};
 
+mod asked_since;
+mod pane;
+
 /// Lets the next answer in. Returns whether there was one.
 fn answer(rt: &mut Runtime<AppState>) -> bool {
     let mut any = false;
     rt.update(|s, _| any = s.release_answer());
     rest(rt);
+    assert!(!rt.state.takes_answer(), "an answer that nothing takes");
     any
 }
 
 /// Lets every answer in, with the frames in between that a window has.
 fn deliver(rt: &mut Runtime<AppState>) {
-    while answer(rt) {}
+    let answers = (0..500).take_while(|_| answer(rt)).count();
+    assert!(answers < 500, "the answers do not end");
     settle(rt);
 }
 
@@ -345,14 +350,6 @@ fn until_fetched(rt: &mut Runtime<AppState>) {
     settle(rt);
 }
 
-/// Lets the answers in that open a repository or switch the review, up to the first after which
-/// Home is gone.
-fn until_home_is_gone(rt: &mut Runtime<AppState>) {
-    while rt.state.home.open {
-        assert!(answer(rt), "Home never gave way");
-    }
-}
-
 #[test]
 fn a_row_opened_from_home_shows_its_overview_when_it_is_there_and_not_before() {
     let fx = create_fixture();
@@ -368,11 +365,14 @@ fn a_row_opened_from_home_shows_its_overview_when_it_is_there_and_not_before() {
     rt.update(|s, _| s.hold_answers());
     press(&mut rt, Key::Enter, plain());
     until_fetched(&mut rt);
-    // Fetched, and its changes not resolved yet: Home and the review under it are as they were.
-    assert!(rt.state.home.open);
+    // Fetched, and its changes not resolved yet: Home has made room for it, and the review that
+    // was under it is as it was.
+    assert!(!rt.state.home.open);
     assert_eq!(review(&rt), before);
     assert_eq!(rt.state.tab(), WindowTab::Code);
-    until_home_is_gone(&mut rt);
+    while review(&rt) == before {
+        assert!(answer(&mut rt), "the pull request never showed");
+    }
     assert_eq!(rt.state.tab(), WindowTab::Overview);
     // A tab key before the rest of it is there is the reader's choice.
     text_key(&mut rt, "2");
@@ -389,9 +389,7 @@ fn home_opened_again_while_a_row_of_it_opens_stays() {
     press(&mut rt, Key::Enter, plain());
     until_fetched(&mut rt);
     let before = rt.state.open_items.items().len();
-    // Back to the review, and to Home again: that was asked for after the row.
-    rt.update(|s, _| s.toggle_home());
-    settle(&mut rt);
+    // Home again: that was asked for after the row.
     assert!(!rt.state.home.open);
     rt.update(|s, _| s.toggle_home());
     assert!(rt.state.home.open);
@@ -426,6 +424,361 @@ fn a_worktree_opened_from_home_comes_back_where_it_was_left() {
     deliver(&mut rt);
     assert!(!rt.state.home.open);
     has_every_place(&mut rt, &places, &open, "from Repositories");
+}
+
+// ----- What was asked for and does not come, or comes to something else ----------------------
+
+/// Types `text` into the field keyed `field` as a person does, one key after another.
+fn type_into(rt: &mut Runtime<AppState>, field: &'static str) {
+    rt.update(move |_, tx| tx.focus_when_shown(field, false));
+    rest(rt);
+    assert!(field_has_focus(rt, field), "{field}");
+}
+
+/// Opens `path` at `line`, as a search match does.
+fn open_match(rt: &mut Runtime<AppState>, path: &'static str, line: u32) {
+    rt.update(move |s, tx| s.navigate_to_target(path.into(), line, DiffSide::New, true, Some(tx)));
+    rest(rt);
+}
+
+#[test]
+fn a_file_opened_before_the_changes_are_listed_is_the_place_of_its_own_tab() {
+    let (_fx, mut rt, places, _) = two_items();
+    for (at, on_the_way) in [&[][..], &["1"], &["4"], &["1", "4"]].iter().enumerate() {
+        let when = format!("by way of {on_the_way:?}");
+        text_key(&mut rt, "3");
+        deliver(&mut rt);
+        go_there_and_back(&mut rt);
+        open_only(&mut rt);
+        let line = 1 + at as u32;
+        open_match(&mut rt, PRICING_TEST, line);
+        for key in *on_the_way {
+            text_key(&mut rt, key);
+        }
+        text_key(&mut rt, "2");
+        deliver(&mut rt);
+        assert_eq!(rt.state.main_view_mode, MainViewMode::Diff, "{when}");
+        assert_eq!(reading(&rt), places[0], "{when}");
+        text_key(&mut rt, "3");
+        deliver(&mut rt);
+        let code = reading(&rt);
+        assert_eq!(code.0, PRICING_TEST, "{when}");
+        assert_eq!(code.1, Some((DiffSide::New, line)), "{when}");
+        text_key(&mut rt, "2");
+        deliver(&mut rt);
+        assert_eq!(reading(&rt), places[0], "again {when}");
+    }
+}
+
+#[test]
+fn a_file_opened_before_the_changes_are_listed_shows_what_changed_in_it() {
+    let (_fx, mut rt, ..) = two_items();
+    text_key(&mut rt, "3");
+    deliver(&mut rt);
+    go_there_and_back(&mut rt);
+    open_only(&mut rt);
+    open_match(&mut rt, PRICING_TEST, 1);
+    deliver(&mut rt);
+    let source = rt.state.source_view.as_ref().expect("the file");
+    assert_eq!(source.path, PRICING_TEST);
+    assert!(source.change.is_some());
+}
+
+#[test]
+fn a_reload_before_the_changes_are_listed_leaves_every_tab_working() {
+    let (_fx, mut rt, places, open) = two_items();
+    for tab in WindowTab::ALL {
+        let when = format!("reloaded on {tab:?}");
+        text_key(&mut rt, tab.digit());
+        deliver(&mut rt);
+        go_there_and_back(&mut rt);
+        open_only(&mut rt);
+        text_key(&mut rt, "r");
+        deliver(&mut rt);
+        has_every_place(&mut rt, &places, &open, &when);
+    }
+    // With a file on its way as well.
+    text_key(&mut rt, "3");
+    deliver(&mut rt);
+    go_there_and_back(&mut rt);
+    open_only(&mut rt);
+    open_match(&mut rt, PRICING_TEST, 3);
+    text_key(&mut rt, "r");
+    deliver(&mut rt);
+    assert_eq!(reading(&rt).0, PRICING_TEST);
+    text_key(&mut rt, "2");
+    deliver(&mut rt);
+    assert_eq!(reading(&rt), places[0]);
+    text_key(&mut rt, "4");
+    deliver(&mut rt);
+    assert_eq!(commit(&rt.state).as_deref(), Some(open.as_str()));
+    assert!(!rt.state.history.is_empty());
+}
+
+#[test]
+fn changes_that_cannot_be_listed_keep_every_place() {
+    let (fx, mut rt, places, open) = two_items();
+    let index = fx.config.repo_path.join(".git/index");
+    let whole = std::fs::read(&index).unwrap();
+    for tab in WindowTab::ALL {
+        let when = format!("back on {tab:?}");
+        text_key(&mut rt, tab.digit());
+        deliver(&mut rt);
+        item_key(&mut rt, "2");
+        deliver(&mut rt);
+        std::fs::write(&index, b"no index").unwrap();
+        item_key(&mut rt, "1");
+        deliver(&mut rt);
+        assert_eq!(active(&rt.state).title.name, "feat/safe-discount");
+        assert!(rt.state.entries.is_empty(), "{when}");
+        // Code does not need the list. History does not either, but this damage keeps it from
+        // reading the commit.
+        text_key(&mut rt, "3");
+        deliver(&mut rt);
+        assert_eq!(reading(&rt), places[1], "{when}");
+        text_key(&mut rt, "4");
+        deliver(&mut rt);
+        assert!(!rt.state.history.is_empty(), "{when}");
+        text_key(&mut rt, "2");
+        deliver(&mut rt);
+        assert!(rt.state.shown_path().is_none(), "{when}");
+        std::fs::write(&index, &whole).unwrap();
+        text_key(&mut rt, "r");
+        deliver(&mut rt);
+        has_every_place(&mut rt, &places, &open, &when);
+    }
+}
+
+#[test]
+fn a_commit_that_arrives_leaves_the_keyboard_in_the_filter() {
+    use crate::history_ui::COMMIT_FILTER_KEY;
+    let (_fx, mut rt, _, _) = two_items();
+    rt.update(|s, _| {
+        s.history.cursor = 0;
+        s.history_activate();
+    });
+    type_into(&mut rt, COMMIT_FILTER_KEY);
+    text_key(&mut rt, "a");
+    text_key(&mut rt, "b");
+    press(&mut rt, Key::Left, plain());
+    deliver(&mut rt);
+    assert!(field_has_focus(&rt, COMMIT_FILTER_KEY));
+    text_key(&mut rt, "3");
+    assert_eq!(rt.state.tab(), WindowTab::History);
+    assert_eq!(rt.state.history.filter.text, "a3b", "the caret stays too");
+    assert_eq!(rt.state.focused_pane(), FocusPane::Files);
+}
+
+#[test]
+fn a_review_that_arrives_leaves_the_keyboard_in_the_question_box() {
+    let (_fx, mut rt, items) = three_items();
+    for number in ["1", "3"] {
+        item_key(&mut rt, number);
+        deliver(&mut rt);
+        text_key(&mut rt, "2");
+        rt.update(|s, _| s.show_inspector_tab(InspectorTab::Assistant));
+        deliver(&mut rt);
+    }
+    item_key(&mut rt, "1");
+    type_into(&mut rt, crate::ASSISTANT_INPUT_KEY);
+    text_key(&mut rt, "a");
+    deliver(&mut rt);
+    assert_eq!(active(&rt.state).id, items[0].id);
+    assert!(field_has_focus(&rt, crate::ASSISTANT_INPUT_KEY));
+    text_key(&mut rt, "3");
+    assert_eq!(rt.state.tab(), WindowTab::Changes);
+    assert_eq!(rt.state.assistant_input.text, "a3");
+}
+
+#[test]
+fn a_repository_that_arrives_leaves_the_keyboard_in_the_field_it_shows_too() {
+    let (_fx, mut rt, _, _) = two_items();
+    for number in ["2", "1"] {
+        item_key(&mut rt, number);
+        deliver(&mut rt);
+        text_key(&mut rt, "3");
+        deliver(&mut rt);
+    }
+    item_key(&mut rt, "2");
+    type_into(&mut rt, crate::TREE_FILTER_INPUT_KEY);
+    text_key(&mut rt, "s");
+    deliver(&mut rt);
+    assert_eq!(active(&rt.state).title.name, "feat/linked");
+    text_key(&mut rt, "2");
+    assert_eq!(rt.state.tab(), WindowTab::Code, "typed, not a tab key");
+    // A field that is gone gives the keyboard to the pane.
+    rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+    text_key(&mut rt, "1");
+    deliver(&mut rt);
+    item_key(&mut rt, "1");
+    deliver(&mut rt);
+    item_key(&mut rt, "2");
+    type_into(&mut rt, crate::TREE_FILTER_INPUT_KEY);
+    text_key(&mut rt, "s");
+    deliver(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::Overview);
+    keyboard_is_in_its_pane(&rt, "after the field is gone");
+}
+
+/// Home is over the first item while another working tree opens, and that opening ends with
+/// no switch. What is asked for from Home then shows.
+fn home_gives_way_after(end: impl Fn(&Fixture, &mut Runtime<AppState>)) {
+    let (fx, mut rt, items) = three_items();
+    item_key(&mut rt, "1");
+    deliver(&mut rt);
+    end(&fx, &mut rt);
+    assert!(!rt.state.dialog_open());
+    assert_eq!(active(&rt.state).id, items[0].id);
+    assert!(rt.state.home.open, "nothing came: Home stays");
+    item_key(&mut rt, "3");
+    deliver(&mut rt);
+    assert_eq!(active(&rt.state).id, items[2].id);
+    assert!(!rt.state.home.open, "it was asked for from Home");
+}
+
+#[test]
+fn home_gives_way_after_an_opening_that_failed() {
+    home_gives_way_after(|fx, rt| {
+        let linked = fx._dir.path().join("linked");
+        std::fs::rename(&linked, fx._dir.path().join("away")).unwrap();
+        item_key(rt, "2");
+        text_key(rt, "Q");
+        deliver(rt);
+    });
+}
+
+#[test]
+fn home_gives_way_after_an_opening_that_was_called_off() {
+    home_gives_way_after(|_, rt| {
+        rt.update(|s, _| s.assistant_input = rune::TextEdit::new("Why?".to_string()));
+        item_key(rt, "2");
+        text_key(rt, "Q");
+        deliver(rt);
+        assert!(rt.state.switch_awaits_answer());
+        press(rt, Key::Escape, plain());
+        rt.update(|s, _| s.assistant_input = rune::TextEdit::default());
+    });
+}
+
+#[test]
+fn home_gives_way_after_a_folder_that_was_open_already() {
+    home_gives_way_after(|fx, rt| {
+        let open = fx.config.repo_path.clone();
+        rt.update(move |s, _| s.open_recent(&open));
+        text_key(rt, "Q");
+        deliver(rt);
+    });
+}
+
+#[test]
+fn home_gives_way_when_the_review_under_it_is_asked_for() {
+    let (_fx, mut rt, items) = three_items();
+    // The first item is under Home while the comparison is resolved, or the other working tree
+    // is opened. Then the first one is asked for again, before or after an answer or two.
+    for other in ["3", "2"] {
+        for answers in 0..3 {
+            let when = format!("{other} was on its way, {answers} answers");
+            item_key(&mut rt, "1");
+            deliver(&mut rt);
+            item_key(&mut rt, other);
+            text_key(&mut rt, "Q");
+            assert!(rt.state.home.open, "{when}");
+            for _ in 0..answers {
+                answer(&mut rt);
+            }
+            assert!(rt.state.home.open, "it was opened since, {when}");
+            item_key(&mut rt, "1");
+            deliver(&mut rt);
+            assert_eq!(active(&rt.state).id, items[0].id, "{when}");
+            assert!(!rt.state.home.open, "{when}");
+            keyboard_is_in_its_pane(&rt, &when);
+        }
+    }
+}
+
+#[test]
+fn an_item_that_was_not_closed_after_all_is_left_as_any_other() {
+    let (fx, mut rt, items) = three_items();
+    item_key(&mut rt, "1");
+    deliver(&mut rt);
+    let linked = fx._dir.path().join("linked");
+    std::fs::rename(&linked, fx._dir.path().join("away")).unwrap();
+    let id = items[0].id;
+    rt.update(move |s, _| s.close_item(id));
+    deliver(&mut rt);
+    assert_eq!(active(&rt.state).id, id, "the one beside it is gone");
+    item_key(&mut rt, "3");
+    deliver(&mut rt);
+    assert_eq!(rt.state.open_items.items().len(), 3);
+}
+
+#[test]
+fn home_opened_while_the_repository_of_a_pull_request_opens_stays() {
+    let fx = create_fixture();
+    fetch_pull_request_locally(&fx);
+    let other = create_fixture();
+    let mut rt = polled_window(AppState::from_config(other.config.clone(), false));
+    settle(&mut rt);
+    let repository = fx.config.repo_path.clone();
+    rt.update(|s, _| {
+        s.hold_answers();
+        s.open_pr.starter = offline_opening;
+        s.open_repository_for(repository, "7".parse().unwrap());
+    });
+    text_key(&mut rt, "Q");
+    assert!(rt.state.home.open);
+    open_only(&mut rt);
+    let repository = fx.config.repo_path.canonicalize().unwrap();
+    assert_eq!(
+        rt.state.config.repo_path.canonicalize().unwrap(),
+        repository
+    );
+    assert!(rt.state.open_pr.open, "the pull request is fetched now");
+    assert!(rt.state.home.open, "Home was asked for after it");
+    assert!(field_has_focus(
+        &rt,
+        crate::pull_request_ui::OPEN_PR_INPUT_KEY
+    ));
+}
+
+#[test]
+fn the_history_of_a_file_asked_for_before_the_changes_are_listed_shows() {
+    let (_fx, mut rt, places, _) = two_items();
+    text_key(&mut rt, "3");
+    deliver(&mut rt);
+    go_there_and_back(&mut rt);
+    open_only(&mut rt);
+    open_match(&mut rt, PRICING_TEST, 3);
+    rt.update(|s, _| s.show_file_history());
+    rest(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::History);
+    deliver(&mut rt);
+    let history = rt.state.history.file.as_ref().expect("the file's history");
+    assert_eq!(history.path, PRICING_TEST);
+    assert!(!history.entries.is_empty());
+    assert!(commit(&rt.state).is_none());
+    text_key(&mut rt, "2");
+    deliver(&mut rt);
+    assert_eq!(reading(&rt), places[0]);
+}
+
+#[test]
+fn the_history_of_the_file_of_changes_shows_before_the_changes_are_listed() {
+    let (_fx, mut rt, places, _) = two_items();
+    text_key(&mut rt, "2");
+    deliver(&mut rt);
+    let path = rt.state.main_place().expect("a file").path;
+    go_there_and_back(&mut rt);
+    open_only(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::Changes);
+    rt.update(|s, _| s.show_file_history());
+    rest(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::History);
+    let history = rt.state.history.file.as_ref().expect("the file's history");
+    assert_eq!(history.path, path);
+    text_key(&mut rt, "2");
+    deliver(&mut rt);
+    assert_eq!(reading(&rt), places[0]);
 }
 
 // ----- Random sequences ----------------------------------------------------------------------
@@ -512,23 +865,66 @@ impl Dice {
     }
 }
 
-/// What an item has to come back with: the file and line of Changes and of Code, and the commit
-/// that is open in History.
-#[derive(Clone, Debug, PartialEq)]
-struct Kept {
-    changes: Option<(String, u32)>,
-    code: Option<(String, u32)>,
-    commit: Option<String>,
+/// Where the reader is in a file. What is `None` is not known until the file has been shown.
+#[derive(Clone, Debug)]
+struct Spot {
+    path: String,
+    line: Option<u32>,
+    top: Option<(String, f64)>,
 }
 
-/// The same of the review on screen, wherever it is kept at the moment.
-fn kept(s: &mut AppState) -> Kept {
-    let place = s.place_for_test();
-    let line = |place: Option<crate::places::MainPlace>| place.map(|p| (p.path, p.line));
+impl Spot {
+    fn of(place: crate::places::MainPlace) -> Self {
+        Self {
+            path: place.path,
+            line: Some(place.line),
+            top: place.top,
+        }
+    }
+
+    /// Whether `now` is where this says, as far as it is known.
+    fn is(&self, now: &Self) -> bool {
+        let top = |a: &(String, f64), b: &(String, f64)| a.0 == b.0 && (a.1 - b.1).abs() < 1.0;
+        self.path == now.path
+            && (self.line.is_none() || self.line == now.line)
+            && self
+                .top
+                .as_ref()
+                .is_none_or(|want| now.top.as_ref().is_some_and(|now| top(want, now)))
+    }
+}
+
+/// What an item has to come back with: the file, line and scroll position of Changes and of
+/// Code, and in History the commit that is open and the file the commits are of.
+#[derive(Clone, Debug)]
+struct Kept {
+    changes: Option<Spot>,
+    code: Option<Spot>,
+    commit: Option<String>,
+    history_of: Option<String>,
+}
+
+impl Kept {
+    fn is(&self, now: &Self) -> bool {
+        let spot = |want: &Option<Spot>, now: &Option<Spot>| match (want, now) {
+            (Some(want), Some(now)) => want.is(now),
+            (want, now) => want.is_none() && now.is_none(),
+        };
+        spot(&self.changes, &now.changes)
+            && spot(&self.code, &now.code)
+            && self.commit == now.commit
+            && self.history_of == now.history_of
+    }
+}
+
+/// The same of the review on screen, wherever it is kept at the moment. Only reads.
+fn kept(s: &AppState) -> Kept {
+    let (changes, code, history) = s.places_now();
     Kept {
-        changes: line(place.changes),
-        code: line(place.code),
-        commit: place.history.commit.map(|commit| commit.oid),
+        changes: changes.map(Spot::of),
+        code: code.map(Spot::of),
+        commit: history.commit.map(|commit| commit.oid),
+        history_of: history.file,
     }
 }
 
@@ -536,6 +932,17 @@ struct Expected {
     id: u64,
     tab: WindowTab,
     kept: Kept,
+}
+
+/// Scrolls the main pane a little past where it is.
+fn scroll_on(rt: &mut Runtime<AppState>, by: f32) {
+    let pane = match rt.state.main_view_mode {
+        MainViewMode::Diff => DIFF_SCROLL_KEY,
+        MainViewMode::Source => SOURCE_SCROLL_KEY,
+    };
+    let [x, y] = rect_center(element_rect(rt, pane));
+    rt.wheel(x, y, by);
+    settle(rt);
 }
 
 /// A window on two working trees and a comparison, each with a place in every tab.
@@ -562,17 +969,23 @@ fn three_items() -> (Fixture, Runtime<AppState>, Vec<Expected>) {
             s.navigate_to_target(path, line, DiffSide::New, true, Some(tx));
         });
         settle(&mut rt);
+        scroll_on(&mut rt, -40.0);
         text_key(&mut rt, "3");
         settle(&mut rt);
-        rt.update(|s, _| s.open_repo_file(PRICING_TEST, true));
+        rt.update(|s, _| s.open_repo_file(if at == 3 { PRICING_TEST } else { PRICING }, true));
         settle(&mut rt);
+        rt.update(|s, tx| {
+            let path = s.shown_path().unwrap().to_string();
+            s.navigate_to_target(path, 60 * at as u32, DiffSide::New, true, Some(tx));
+        });
+        settle(&mut rt);
+        scroll_on(&mut rt, -30.0);
         text_key(&mut rt, "4");
         settle(&mut rt);
         open_commit_row(&mut rt, at % 2);
-        let mut now = None;
-        rt.update(|s, _| now = Some(kept(s)));
-        let kept = now.unwrap();
-        assert!(kept.changes.is_some() && kept.code.is_some() && kept.commit.is_some());
+        let kept = kept(&rt.state);
+        let known = |spot: &Option<Spot>| spot.as_ref().is_some_and(|s| s.top.is_some());
+        assert!(known(&kept.changes) && known(&kept.code) && kept.commit.is_some());
         expected.push(Expected {
             id: active(&rt.state).id,
             tab: WindowTab::History,
@@ -588,172 +1001,418 @@ fn three_items() -> (Fixture, Runtime<AppState>, Vec<Expected>) {
     (fx, rt, expected)
 }
 
-/// The last steps, for the message of a check that fails.
-fn last(steps: &[String]) -> String {
-    let from = steps.len().saturating_sub(12);
-    format!("step {}: {}", steps.len(), steps[from..].join(" "))
+/// A window that is played on, and what it has to show after every single step.
+struct Play {
+    rt: Runtime<AppState>,
+    items: Vec<Expected>,
+    steps: Vec<String>,
+    /// The item that was asked for last, and the one the review on its way is of.
+    wanted: usize,
+    reload_of: usize,
+    /// Home shows. It is opened by `Q` and closed by `Esc`. What is asked for from it closes
+    /// it too, also the review it covers and whatever was asked for before Home was opened: a
+    /// review of the open repository at once, another repository when it is there, unless Home
+    /// was opened again since. Nothing else closes it, and nothing opens it.
+    home: bool,
+    home_until_open: bool,
+    /// Where Home is and the row it chose. Only its own keys change them.
+    at_home: AtHome,
 }
 
-/// The window is what `items` say, after every single step.
-fn as_expected(rt: &mut Runtime<AppState>, items: &[Expected], home: bool, steps: &[String]) {
-    let id = active(&rt.state).id;
-    let item = items.iter().find(|item| item.id == id).unwrap();
-    assert_eq!(
-        rt.state.open_items.items().len(),
-        items.len(),
-        "{}",
-        last(steps)
-    );
-    assert_eq!(rt.state.tab(), item.tab, "item {id}, {}", last(steps));
-    let mut now = None;
-    rt.update(|s, _| now = Some(kept(s)));
-    assert_eq!(now.as_ref(), Some(&item.kept), "item {id}, {}", last(steps));
-    assert_eq!(rt.state.home.open, home, "Home, {}", last(steps));
-    if rt.state.dialog_open() {
-        return;
-    }
-    if home {
-        let focused = focused_key(rt);
-        assert_eq!(focused.as_deref(), Some(HOME_KEY), "{}", last(steps));
-    } else {
-        keyboard_is_in_its_pane(rt, &format!("item {id}, {}", last(steps)));
-    }
+type AtHome = (
+    crate::home_ui::HomePlace,
+    usize,
+    Option<glintdiff_core::review_queue::QueueItemKey>,
+);
+
+fn at_home(s: &AppState) -> AtHome {
+    (s.home_place(), s.queue.view_index(), s.home_anchor())
 }
 
-/// Another line of the file in the pane, or another commit.
-fn read_on(rt: &mut Runtime<AppState>, line: u32) {
-    match rt.state.tab() {
-        WindowTab::Overview => {}
-        WindowTab::Changes | WindowTab::Code => {
-            let path = rt.state.shown_path().expect("a file").to_string();
-            rt.update(|s, tx| s.navigate_to_target(path, line, DiffSide::New, true, Some(tx)));
-            settle(rt);
+impl Play {
+    /// The last steps, for the message of a check that fails.
+    fn last(&self) -> String {
+        let from = self.steps.len().saturating_sub(12);
+        format!(
+            "step {}: {}",
+            self.steps.len(),
+            self.steps[from..].join(" ")
+        )
+    }
+
+    fn item(&mut self) -> &mut Expected {
+        let id = active(&self.rt.state).id;
+        self.items.iter_mut().find(|item| item.id == id).unwrap()
+    }
+
+    fn waits(&self) -> bool {
+        self.rt.state.is_loading() || self.rt.state.is_opening_repository()
+    }
+
+    fn check(&mut self) {
+        let last = self.last();
+        let now = kept(&self.rt.state);
+        assert_eq!(self.rt.state.home.open, self.home, "Home, {last}");
+        assert_eq!(at_home(&self.rt.state), self.at_home, "{last}");
+        assert_eq!(self.rt.state.open_items.items().len(), 3, "{last}");
+        let tab = self.rt.state.tab();
+        let settled = !self.waits() && self.rt.state.shown_file_is_current();
+        let item = self.item();
+        assert_eq!(tab, item.tab, "item {}, {last}", item.id);
+        assert!(
+            item.kept.is(&now),
+            "item {} has {now:#?}\nnot {:#?}\n{last}",
+            item.id,
+            item.kept
+        );
+        if settled {
+            // What a file that was just opened starts at is known now.
+            for (on, want, now) in [
+                (WindowTab::Changes, &mut item.kept.changes, now.changes),
+                (WindowTab::Code, &mut item.kept.code, now.code),
+            ] {
+                if on == tab
+                    && want
+                        .as_ref()
+                        .is_some_and(|w| w.top.is_none() || w.line.is_none())
+                {
+                    *want = now;
+                }
+            }
         }
-        WindowTab::History => {
-            open_commit_row(rt, line as usize % 2);
+        if self.rt.state.dialog_open() {
+            return;
         }
+        if self.home {
+            assert_eq!(focused_key(&self.rt).as_deref(), Some(HOME_KEY), "{last}");
+        } else {
+            keyboard_is_in_its_pane(&self.rt, &last);
+        }
+    }
+
+    /// One answer, or none, arrived.
+    fn answered(&mut self) {
+        // Settings that show what holds for this session only count as unsaved, so the question
+        // can come with the repository. The answer is no.
+        if self.rt.state.switch_awaits_answer() {
+            press(&mut self.rt, Key::Escape, plain());
+            self.does_not_come();
+        }
+        if self.home_until_open && !self.rt.state.is_opening_repository() {
+            self.home = false;
+            self.home_until_open = false;
+        }
+    }
+
+    fn all_answers(&mut self) {
+        deliver(&mut self.rt);
+        self.answered();
+        deliver(&mut self.rt);
+        let last = self.last();
+        let s = &self.rt.state;
+        assert_eq!(active(s).id, self.items[self.wanted].id, "{last}");
+        match s.tab() {
+            WindowTab::Changes => assert_eq!(s.main_view_mode, MainViewMode::Diff, "{last}"),
+            WindowTab::Code => assert_eq!(s.main_view_mode, MainViewMode::Source, "{last}"),
+            WindowTab::Overview | WindowTab::History => return,
+        }
+        assert!(s.shown_path().is_some(), "{last}");
+        assert!(s.shown_file_is_current(), "{last}");
+        assert_eq!(pane::fault_in_pane(s), None, "{last}");
+    }
+
+    /// The repository on its way does not come: the review stays, or the one that is resolved.
+    fn does_not_come(&mut self) {
+        self.home_until_open = false;
+        self.wanted = if self.rt.state.is_switching_review() {
+            self.reload_of
+        } else {
+            let id = active(&self.rt.state).id;
+            self.items.iter().position(|item| item.id == id).unwrap()
+        };
+    }
+
+    fn item_key(&mut self, at: usize) {
+        item_key(&mut self.rt, &(at + 1).to_string());
+        self.wanted = at;
+        if self.rt.state.switch_awaits_answer() {
+            return;
+        }
+        self.home_until_open = self.home && self.rt.state.is_opening_repository();
+        self.home &= self.home_until_open;
+        if self.rt.state.is_switching_review() && !self.rt.state.is_opening_repository() {
+            self.reload_of = at;
+        }
+    }
+
+    /// Home on top of whatever shows.
+    fn go_home(&mut self) {
+        text_key(&mut self.rt, "Q");
+        self.home = true;
+        self.home_until_open = false;
+    }
+
+    /// Another line of the file in the pane, or another commit.
+    fn read_on(&mut self, dice: &mut Dice) {
+        match self.rt.state.tab() {
+            WindowTab::Overview => {}
+            WindowTab::Changes | WindowTab::Code => {
+                let path = self.rt.state.shown_path().expect("a file").to_string();
+                let line = dice.roll(100) as u32 + 1;
+                let at = path.clone();
+                self.rt.update(|s, tx| {
+                    s.navigate_to_target(at, line, DiffSide::New, true, Some(tx));
+                });
+                settle(&mut self.rt);
+                if self.waits() {
+                    // The file is read again to show that line, which it may not have.
+                    let spot = Some(Spot {
+                        path,
+                        line: None,
+                        top: None,
+                    });
+                    match self.rt.state.tab() {
+                        WindowTab::Changes => self.item().kept.changes = spot,
+                        _ => self.item().kept.code = spot,
+                    }
+                    return;
+                }
+                scroll_on(&mut self.rt, -(dice.roll(60) as f32));
+            }
+            WindowTab::History => {
+                let rows = self.rt.state.history.len().clamp(1, 2) as u64;
+                open_commit_row(&mut self.rt, dice.roll(rows) as usize);
+            }
+        }
+        let now = kept(&self.rt.state);
+        self.item().kept = now;
+    }
+
+    /// Opens a file, whatever is on its way.
+    fn open_file(&mut self, dice: &mut Dice) {
+        let line = dice.roll(4) as u32 + 1;
+        match self.rt.state.tab() {
+            WindowTab::Code => {
+                let path = [PRICING, PRICING_TEST][dice.roll(2) as usize];
+                open_match(&mut self.rt, path, line);
+                self.item().kept.code = Some(Spot {
+                    path: path.to_string(),
+                    line: Some(line),
+                    top: None,
+                });
+            }
+            WindowTab::Changes if !self.rt.state.entries.is_empty() => {
+                let at = dice.roll(self.rt.state.entries.len() as u64) as usize;
+                let path = self.rt.state.entries[at].stat.path.clone();
+                let same = kept(&self.rt.state).changes.is_some_and(|c| c.path == path);
+                let file = path.clone();
+                self.rt.update(move |s, _| s.select_file(&file));
+                rest(&mut self.rt);
+                if !same {
+                    self.item().kept.changes = Some(Spot {
+                        path,
+                        line: None,
+                        top: None,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The commits of the file in the pane.
+    fn file_history(&mut self) {
+        let of_overview = self.rt.state.main_place().map(|place| place.path);
+        let item = self.item();
+        let shown = match item.tab {
+            WindowTab::Changes => item.kept.changes.as_ref().map(|spot| spot.path.clone()),
+            WindowTab::Code => item.kept.code.as_ref().map(|spot| spot.path.clone()),
+            WindowTab::Overview | WindowTab::History => of_overview,
+        };
+        self.rt.update(|s, _| s.show_file_history());
+        rest(&mut self.rt);
+        if let Some(path) = shown {
+            let item = self.item();
+            if item.tab != WindowTab::History {
+                item.kept.commit = None;
+            }
+            item.tab = WindowTab::History;
+            item.kept.history_of = Some(path);
+        }
+    }
+
+    /// Types into a field of the tab while an answer arrives. What is typed is text, also in the
+    /// field of the review that arrives, for as long as the field is on screen.
+    fn type_text(&mut self, dice: &mut Dice) {
+        let field = match self.rt.state.tab() {
+            WindowTab::Overview => return,
+            WindowTab::History => crate::history_ui::COMMIT_FILTER_KEY,
+            WindowTab::Code if dice.roll(2) == 0 => crate::TREE_FILTER_INPUT_KEY,
+            WindowTab::Changes | WindowTab::Code => {
+                self.rt
+                    .update(|s, _| s.show_inspector_tab(InspectorTab::Assistant));
+                rest(&mut self.rt);
+                crate::ASSISTANT_INPUT_KEY
+            }
+        };
+        type_into(&mut self.rt, field);
+        text_key(&mut self.rt, "a");
+        for _ in 0..=dice.roll(3) {
+            answer(&mut self.rt);
+            self.answered();
+            if self.rt.state.dialog_open() || self.rt.find(field).is_none() {
+                break;
+            }
+            let last = self.last();
+            assert!(field_has_focus(&self.rt, field), "{field}, {last}");
+            let tab = self.rt.state.tab();
+            text_key(&mut self.rt, "3");
+            assert_eq!(
+                self.rt.state.tab(),
+                tab,
+                "a letter ran as a command, {last}"
+            );
+        }
+        self.rt.update(|s, tx| {
+            s.tree_filter_path.clear();
+            s.sync_tree_filter_path();
+            s.history.filter.clear();
+            s.assistant_input.clear();
+            let pane = s.focused_pane();
+            s.focus_pane(pane, tx);
+        });
+        rest(&mut self.rt);
+    }
+
+    /// Asks for another item with text that is not sent, and keeps the text.
+    fn call_off(&mut self, dice: &mut Dice) {
+        self.rt
+            .update(|s, _| s.assistant_input = rune::TextEdit::new("Why?".to_string()));
+        let at = (self.wanted + 1 + dice.roll(2) as usize) % 3;
+        self.item_key(at);
+        if !self.home && !self.rt.state.dialog_open() && dice.roll(2) == 0 {
+            self.go_home();
+        }
+        while !self.rt.state.switch_awaits_answer() {
+            assert!(answer(&mut self.rt), "{}", self.last());
+        }
+        press(&mut self.rt, Key::Escape, plain());
+        self.does_not_come();
+        self.rt
+            .update(|s, _| s.assistant_input = rune::TextEdit::default());
+        rest(&mut self.rt);
+    }
+
+    fn step(&mut self, dice: &mut Dice) {
+        let dialog = self.rt.state.dialog_open();
+        let (home, waits) = (self.home, self.waits());
+        let step = match dice.roll(34) {
+            0..=7 => "answer",
+            8 => "all",
+            _ if dialog => "Esc",
+            9..=13 if !home => WindowTab::ALL[dice.roll(4) as usize].digit(),
+            9..=11 => ["j", "k", "]", "["][dice.roll(4) as usize],
+            12..=13 => "⌘b",
+            14..=16 => ["⌘1", "⌘2", "⌘3"][dice.roll(3) as usize],
+            17 if home => "Esc",
+            17 => "Q",
+            18 if !home => "Tab",
+            19 => "⌘k",
+            20 => "⌘,",
+            21..=22 if !home => "r",
+            23..=24 if !home => "open",
+            25 if !home => "H",
+            26..=28 if !home => "type",
+            29 => "gone",
+            30 if !waits => "call off",
+            31.. if !home && !waits => "move",
+            _ => "⌘l",
+        };
+        self.steps.push(step.to_string());
+        match step {
+            "answer" => {
+                answer(&mut self.rt);
+                self.answered();
+            }
+            "all" => self.all_answers(),
+            "Esc" => {
+                press(&mut self.rt, Key::Escape, plain());
+                self.home &= dialog;
+                self.home_until_open &= self.home;
+            }
+            "Q" => self.go_home(),
+            "j" | "k" | "]" | "[" => {
+                text_key(&mut self.rt, step);
+                self.at_home = at_home(&self.rt.state);
+            }
+            "Tab" => press(&mut self.rt, Key::Tab, plain()),
+            "r" => text_key(&mut self.rt, "r"),
+            "open" => self.open_file(dice),
+            "H" => self.file_history(),
+            "type" => self.type_text(dice),
+            "gone" => {
+                self.rt
+                    .update(|s, _| s.open_recent(Path::new("/nowhere/at/all")));
+                rest(&mut self.rt);
+                self.does_not_come();
+            }
+            "call off" => self.call_off(dice),
+            "move" => self.read_on(dice),
+            digit @ ("1" | "2" | "3" | "4") => {
+                text_key(&mut self.rt, digit);
+                self.item().tab = WindowTab::from_digit(digit).unwrap();
+            }
+            chord => {
+                let key = chord.trim_start_matches('⌘');
+                match key.parse::<usize>() {
+                    Ok(number) => self.item_key(number - 1),
+                    Err(_) => press(&mut self.rt, Key::Text(key.into()), command()),
+                }
+            }
+        }
+        self.check();
     }
 }
 
 fn play(seed: u64, count: usize) {
-    let (_fx, mut rt, mut items) = three_items();
+    let (_fx, rt, items) = three_items();
     let mut dice = Dice(seed);
-    let mut steps: Vec<String> = Vec::new();
-    // Where Home is, and the row it chose: only its own keys change them.
-    let at_home = |s: &AppState| (s.home_place(), s.queue.view_index(), s.home_anchor());
-    // The item that was asked for last, and whether Home shows.
-    let (mut wanted, mut home) = (2, false);
+    let mut play = Play {
+        at_home: at_home(&rt.state),
+        rt,
+        items,
+        steps: Vec::new(),
+        wanted: 2,
+        reload_of: 2,
+        home: false,
+        home_until_open: false,
+    };
     for _ in 0..count {
-        let dialog = rt.state.dialog_open();
-        let waits = rt.state.is_loading() || rt.state.is_opening_repository();
-        let step = match dice.roll(24) {
-            0..=6 => "answer".to_string(),
-            7 => "all answers".to_string(),
-            _ if dialog => "Esc".to_string(),
-            8..=10 if home => ["j", "k", "]", "["][dice.roll(4) as usize].to_string(),
-            11 | 12 if home => "⌘b".to_string(),
-            8..=12 if !home => WindowTab::ALL[dice.roll(4) as usize].digit().to_string(),
-            13..=15 => format!("⌘{}", dice.roll(3) + 1),
-            16 => if home { "Esc" } else { "Q" }.to_string(),
-            17 if !home => "Tab".to_string(),
-            18 => "⌘k".to_string(),
-            20 if !home => "r".to_string(),
-            21.. if !home && !waits => "move".to_string(),
-            19 => "⌘,".to_string(),
-            _ => "⌘l".to_string(),
-        };
-        steps.push(step.clone());
-        let id = active(&rt.state).id;
-        let home_before = at_home(&rt.state);
-        let walks_home = home && matches!(step.as_str(), "j" | "k" | "[" | "]");
-        match step.as_str() {
-            "j" | "k" | "[" | "]" => text_key(&mut rt, &step),
-            "⌘b" => press(&mut rt, Key::Text("b".into()), command()),
-            "answer" => {
-                answer(&mut rt);
-            }
-            "all answers" => {
-                deliver(&mut rt);
-                assert_eq!(active(&rt.state).id, items[wanted].id, "{}", last(&steps));
-                if rt.state.tab_shows_file() {
-                    let changes = rt.state.tab() == WindowTab::Changes;
-                    let mode = if changes {
-                        MainViewMode::Diff
-                    } else {
-                        MainViewMode::Source
-                    };
-                    assert_eq!(rt.state.main_view_mode, mode, "{}", last(&steps));
-                    assert!(rt.state.shown_file_is_current(), "{}", last(&steps));
-                }
-            }
-            "Esc" => {
-                press(&mut rt, Key::Escape, plain());
-                home &= dialog;
-            }
-            "Q" => {
-                text_key(&mut rt, "Q");
-                home = true;
-            }
-            "Tab" => press(&mut rt, Key::Tab, plain()),
-            "r" => text_key(&mut rt, "r"),
-            "move" => {
-                read_on(&mut rt, dice.roll(100) as u32 + 1);
-                let mut now = None;
-                rt.update(|s, _| now = Some(kept(s)));
-                items.iter_mut().find(|item| item.id == id).unwrap().kept = now.unwrap();
-            }
-            digit @ ("1" | "2" | "3" | "4") => {
-                text_key(&mut rt, digit);
-                let item = items.iter_mut().find(|item| item.id == id).unwrap();
-                item.tab = WindowTab::from_digit(digit).unwrap();
-            }
-            command_key => {
-                let key = command_key.trim_start_matches('⌘').to_string();
-                press(&mut rt, Key::Text(key.as_str().into()), command());
-                if let Ok(number) = key.parse::<usize>() {
-                    wanted = number - 1;
-                    // What was asked for from Home takes its place once it is there.
-                    home = rt.state.home.open;
-                    if active(&rt.state).id == items[wanted].id
-                        && !rt.state.is_opening_repository()
-                        && !rt.state.is_switching_review()
-                    {
-                        assert!(!home, "{}", last(&steps));
-                    }
-                }
-            }
-        }
-        if step.contains("answer") && home {
-            // Home gives way only to what was asked for from there.
-            home = rt.state.home.open;
-            let left = active(&rt.state).id != id;
-            assert!(home || left, "an answer closed Home, {}", last(&steps));
-        }
-        if !walks_home {
-            assert_eq!(at_home(&rt.state), home_before, "{}", last(&steps));
-        }
-        as_expected(&mut rt, &items, home, &steps);
+        play.step(&mut dice);
     }
-    while rt.state.dialog_open() {
-        press(&mut rt, Key::Escape, plain());
+    while play.rt.state.dialog_open() {
+        press(&mut play.rt, Key::Escape, plain());
     }
-    deliver(&mut rt);
-    assert_eq!(active(&rt.state).id, items[wanted].id, "{}", last(&steps));
-    let home = rt.state.home.open;
-    as_expected(&mut rt, &items, home, &steps);
+    play.all_answers();
+    play.check();
 }
 
 #[test]
 fn random_keys_and_late_answers_lose_no_place() {
-    play(0x9e37_79b9, 70);
+    play(0x9e37_79b9, 90);
 }
 
 #[test]
 fn other_random_keys_and_late_answers_lose_no_place() {
-    play(0x1234_5678, 70);
+    play(0x1234_5678, 90);
 }
 
 #[test]
 fn more_random_keys_and_late_answers_lose_no_place() {
-    play(0xdead_beef, 70);
+    play(0xdead_beef, 90);
+}
+
+#[test]
+fn still_more_random_keys_and_late_answers_lose_no_place() {
+    play(0x0bad_cafe, 90);
 }

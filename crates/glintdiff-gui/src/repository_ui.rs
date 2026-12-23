@@ -190,9 +190,6 @@ pub(crate) struct RepositoryUi {
     /// Background probe or open in progress for a repository switch. Dropping it cancels
     /// applying its result.
     job: Option<RepoJob>,
-    /// Home was opened after the repository on its way was asked for:
-    /// it stays when the repository comes.
-    pub(crate) covered_since: bool,
     /// Replaces the items of the menu bar, where there is one.
     menu_hook: Option<MenuHook>,
     /// The menu the menu bar shows now.
@@ -343,16 +340,19 @@ impl AppState {
     /// Opens the repository `folder` is, or lies in, in place of what the window shows. The
     /// reviewer is asked first when text would be lost.
     pub fn open_repository(&mut self, folder: impl Into<PathBuf>) {
+        self.ask(None);
         self.start_probe(folder.into(), OpenFor::Nothing, false);
     }
 
     /// Opens a repository from the recent list: the folder itself must still be the working
     /// tree of its repository (never walking up into a parent repository).
     pub(crate) fn open_recent_repository(&mut self, folder: PathBuf) {
+        self.ask(None);
         self.start_probe(folder, OpenFor::Nothing, true);
     }
 
-    /// [`Self::open_repository`], and then `reference` is opened in it.
+    /// [`Self::open_repository`], and then `reference` is opened in it: a step on the way to
+    /// the pull request the reader asked for.
     pub(crate) fn open_repository_for(&mut self, folder: PathBuf, reference: PullRequestRef) {
         self.start_probe(folder, OpenFor::PullRequest(reference), false);
     }
@@ -370,6 +370,7 @@ impl AppState {
     /// be one, and the probe never walks up to a parent repository when its `.git` file is
     /// gone (a worktree that was removed).
     pub(crate) fn open_worktree_repository(&mut self, folder: PathBuf) {
+        self.ask(None);
         self.start_probe(folder, OpenFor::Nothing, true);
     }
 
@@ -387,6 +388,11 @@ impl AppState {
     /// Whether Close Repository can act.
     pub fn can_close_repository(&self) -> bool {
         self.workspace.is_some() || (self.startup_error.is_some() && !self.no_repository)
+    }
+
+    /// The repository on its way, if there is one, does not come: dropping the job cancels it.
+    pub(crate) fn stop_opening_repository(&mut self) {
+        self.repository.job = None;
     }
 
     /// Whether a repository probe or open is running on a background thread.
@@ -410,7 +416,7 @@ impl AppState {
             );
             return;
         }
-        self.repository.covered_since = false;
+        self.ask(None);
         let paths = paths.to_vec();
         let current = self
             .workspace
@@ -460,7 +466,6 @@ impl AppState {
             .workspace
             .as_ref()
             .map(|ws| ws.git.workdir().to_path_buf());
-        self.repository.covered_since = false;
         let name = repository_name(&path);
         let waker = self.repository.waker();
         let (tx, rx) = mpsc::channel();
@@ -496,18 +501,19 @@ impl AppState {
             return;
         }
         match outcome {
-            ProbeOutcome::Error(why) => {
-                self.item_not_closed();
-                self.status_message = Some(why);
-            }
+            ProbeOutcome::Error(why) => self.status_message = Some(why),
             ProbeOutcome::AlreadyOpen { root, open_for } => match open_for {
                 OpenFor::PullRequest(reference) => self.fetch_pull_request_here(reference),
-                OpenFor::Item(item) => self.request_target_switch(item.target),
+                OpenFor::Item(item) => {
+                    self.request_target_switch_with(item.target, AfterReload::Switched);
+                }
                 OpenFor::Nothing => {
                     let already = format!("{} is already open.", repository_name(&root));
                     // The repository asked for is the one open behind Home: the press is a way
                     // back to that review, not a switch.
-                    self.uncover_review();
+                    if !self.covered_since_asked() {
+                        self.close_home();
+                    }
                     self.status_message = Some(already);
                 }
             },
@@ -619,7 +625,6 @@ impl AppState {
         if self.repository.confirm.take().is_none() {
             return;
         }
-        self.item_not_closed();
         // A pull request that was fetched and is not shown after all.
         self.fetched_pull_request_dropped();
         // Back to the text, when it is in a dialog of its own.
@@ -643,7 +648,10 @@ impl AppState {
     /// "Discard and open" / "Discard and close": the switch goes on.
     pub fn confirm_switch(&mut self) {
         if let Some(pending) = self.repository.confirm.take() {
-            self.repository.covered_since = false;
+            // The question was answered on top of Home: this is what the reader wants to see.
+            if let Some(asked) = &mut self.on_its_way {
+                asked.covered = false;
+            }
             self.switch_now(pending.switch, true);
         }
     }
@@ -655,9 +663,20 @@ impl AppState {
 
     /// Shows another review of the repository in place of this one (a comparison with another
     /// worktree's branch), asking first when text or an answer would be lost. Other changes of
-    /// the review on screen are shown at once.
+    /// the review on screen are shown at once, and Home closes for them.
     pub(crate) fn request_target_switch(&mut self, target: DiffTarget) {
+        self.ask_for_target(&target);
         self.request_target_switch_with(target, AfterReload::Switched);
+    }
+
+    /// The reader asks for `target`. Other changes of the review on screen are there at once:
+    /// they overtake nothing that is on its way.
+    pub(crate) fn ask_for_target(&mut self, target: &DiffTarget) {
+        if !target.same_review(&self.config.target) {
+            self.ask(None);
+        } else if !self.switch_awaits_answer() && !self.quit_awaits_answer() {
+            self.close_home();
+        }
     }
 
     /// Shows a pull request that was fetched, after the same question. `notice` says what was
@@ -698,9 +717,8 @@ impl AppState {
     fn switch_now(&mut self, switch: Switch, confirmed: bool) {
         match switch {
             Switch::Close => {
-                self.closing_active_item();
-                // Dropping any in-flight open cancels it.
-                self.repository.job = None;
+                let closes = self.open_items.active();
+                self.ask(closes);
                 let stopped_fetch = self.open_pr.fetching.is_some();
                 let name = self
                     .workspace
@@ -824,18 +842,18 @@ impl AppState {
                     self.pending_focus = Some(SWITCH_DIALOG_KEY);
                 }
             }
-            Err(why) => {
-                self.item_not_closed();
-                self.status_message = Some(why);
-            }
+            Err(why) => self.status_message = Some(why),
         }
     }
 
     fn apply_opened(&mut self, opened: OpenedRepository) {
         let stopped_fetch = self.open_pr.fetching.is_some();
-        let home = self.repository.covered_since && self.home.open;
         let mut next = self.successor(opened.config.clone());
         next.attach_opened(opened);
+        // What was opened on top since stayed there. It lists the repository that is open now.
+        if next.home.open {
+            next.home_stays();
+        }
         if let Some(reference) = &next.config.open_pr {
             // The reviewer named the pull request, not the repository:
             // which one was opened for it is said.
@@ -849,23 +867,6 @@ impl AppState {
         }
         next.open_pull_request_of_config();
         *self = next;
-        if home && !self.is_fetching_pull_request() {
-            self.toggle_home();
-        }
-        self.repository.covered_since = false;
-    }
-
-    /// Home comes on screen.
-    pub(crate) fn note_covered(&mut self) {
-        self.repository.covered_since |= self.is_opening_repository() || self.is_switching_review();
-    }
-
-    /// The review that was asked for is there: Home gives way to it, unless Home was asked for
-    /// after it.
-    pub(crate) fn uncover_review(&mut self) {
-        if !std::mem::take(&mut self.repository.covered_since) {
-            self.close_home();
-        }
     }
 
     /// The state of the window for another repository (or none): everything that belongs to
@@ -916,17 +917,24 @@ impl AppState {
         // Stamps and keys of rows go on counting, so none of the repository left behind
         // names a row of the new one.
         next.rows = self.rows.continued();
+        let stays = self.covered_since_asked() && self.covers_review();
         // Home, the repositories opened before and the Review Queue belong to the window, not to
         // a review.
         next.home = std::mem::take(&mut self.home);
         next.repositories = std::mem::take(&mut self.repositories);
         next.queue = std::mem::take(&mut self.queue);
-        // Home covered the review left behind: the new one is what shows, with no question or
-        // card of the queue's left to come back on the next Home.
-        next.home.open = false;
-        next.repositories_left();
-        next.leave_home_questions();
-        next.queue_details_dropped();
+        if stays {
+            // Home was opened after the new review was asked for: it stays as it is, with what
+            // is typed there and the keyboard where it was.
+            next.pending_focus = self.pending_focus.take();
+        } else {
+            // It covered the review left behind: the new one is what shows, with no question
+            // or card of the queue's left to come back on the next Home.
+            next.home.open = false;
+            next.repositories_left();
+            next.leave_home_questions();
+            next.queue_details_dropped();
+        }
         // The notice about an earlier crash is about the app, not the review: it stays, and so
         // does a check that has not answered yet.
         next.crash = std::mem::take(&mut self.crash);
@@ -936,6 +944,7 @@ impl AppState {
         if self.workspace.is_some() {
             next.cold_trim.repository_left();
         }
+        next.on_its_way = self.on_its_way.take();
         next.repository = std::mem::take(&mut self.repository);
         next.repository.epoch += 1;
         next.repository.confirm = None;
@@ -999,14 +1008,15 @@ impl AppState {
         }
         #[cfg(test)]
         if self.holds_answers() {
-            let next = self.is_opening_repository() && self.takes_answer();
+            let next = self.repository_is_next() && self.takes_answer();
             if next {
                 self.wait_for_repository_open();
             }
             return next;
         }
         let mut changed = false;
-        if let Some(job) = self.repository.job.take() {
+        let waits = self.repository_waits_for_dialog();
+        if let Some(job) = self.repository.job.take_if(|_| !waits) {
             match job {
                 RepoJob::Probe(rx) => match rx.try_recv() {
                     Ok(outcome) => {
@@ -1059,7 +1069,10 @@ impl AppState {
     fn folder_chosen(&mut self, answer: FileDialogResult, pull_request: Option<PullRequestRef>) {
         match answer {
             Ok(Some(folder)) => match pull_request {
-                Some(reference) => self.open_repository_for(folder, reference),
+                Some(reference) => {
+                    self.ask(None);
+                    self.open_repository_for(folder, reference);
+                }
                 None => self.open_repository(folder),
             },
             // Cancelled: nothing was asked for.

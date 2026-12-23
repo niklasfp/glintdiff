@@ -830,3 +830,25 @@ fn a_pull_request_that_is_not_shown_is_not_what_next_goes_on_from() {
     assert_eq!(rt.state.config.target, key.target());
     assert_eq!(rt.state.queue.opened.as_ref().map(|o| &o.key), Some(&row));
 }
+
+#[test]
+fn the_palette_offers_the_review_under_home_after_it_was_open_over_the_review() {
+    let (fx, _linked) = open_work_fixture();
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    let id = rt.state.open_items.active().expect("an item");
+    let offered = |rt: &mut Runtime<AppState>| {
+        press(rt, Key::Text("k".into()), command());
+        assert!(rt.state.palette_open);
+        let rows = rt.state.palette_rows();
+        let shows_it = |e: &crate::PaletteEntry| matches!(e.action, crate::PaletteAction::SwitchToItem(item) if item == id);
+        let found = rows.entries().iter().any(shows_it);
+        press(rt, Key::Escape, Mods::default());
+        found
+    };
+    assert!(!offered(&mut rt), "it is on screen");
+    text_key(&mut rt, "Q");
+    assert!(offered(&mut rt));
+    press(&mut rt, Key::Escape, Mods::default());
+    assert!(!offered(&mut rt));
+}

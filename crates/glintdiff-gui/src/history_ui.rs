@@ -32,6 +32,14 @@ pub const COMMIT_INSPECTOR_KEY: &str = "commit-inspector";
 /// The viewport the rows of an open commit scroll in.
 pub const COMMIT_SCROLL_KEY: &str = "commit-inspector-scroll";
 
+/// A row of the commits list: its commit, which finds it again when others were added above
+/// it, and its place for when the commit is not listed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ListRow {
+    at: usize,
+    oid: Option<String>,
+}
+
 /// What the commits navigator and the commit inspector hold.
 pub struct HistoryUi {
     pub sub_view: HistorySubView,
@@ -40,7 +48,7 @@ pub struct HistoryUi {
     pub file: Option<FileHistory>,
     pub cursor: usize,
     /// The row the cursor goes to when the first page of a list that is read again is there.
-    pub(crate) cursor_again: Option<usize>,
+    pub(crate) cursor_again: Option<ListRow>,
     /// The text filter typed into the navigator's field.
     pub filter: TextEdit,
     pub log_seq: u64,
@@ -143,6 +151,42 @@ impl HistoryUi {
             return;
         }
         self.cursor = (self.cursor as isize + delta).clamp(0, len as isize - 1) as usize;
+    }
+
+    /// The row the cursor is on, or goes to once the list is there.
+    pub(crate) fn row(&self) -> ListRow {
+        self.cursor_again.clone().unwrap_or_else(|| ListRow {
+            at: self.cursor,
+            oid: self.selected_oid().map(str::to_string),
+        })
+    }
+
+    /// The cursor goes to `row`, now or when the list has been read.
+    pub(crate) fn go_to_row(&mut self, row: ListRow) {
+        if self.is_empty() {
+            self.cursor_again = Some(row);
+            return;
+        }
+        let place = row.oid.and_then(|oid| self.row_of(&oid));
+        self.cursor = place.unwrap_or(row.at).min(self.len() - 1);
+        self.cursor_again = None;
+    }
+
+    /// The first page of the list has been read: the cursor goes where it was asked to be, or
+    /// to the first row.
+    fn list_was_read(&mut self) {
+        self.cursor = 0;
+        if let Some(row) = self.cursor_again.take().filter(|_| !self.is_empty()) {
+            self.go_to_row(row);
+        }
+    }
+
+    /// The row of the commit `oid`, when it is listed.
+    fn row_of(&self, oid: &str) -> Option<usize> {
+        match &self.file {
+            Some(history) => history.entries.iter().position(|entry| entry.oid == oid),
+            None => self.log.entries.iter().position(|entry| entry.oid == oid),
+        }
     }
 }
 
@@ -345,12 +389,7 @@ impl AppState {
         if self.history.sub_view == view {
             return;
         }
-        if self.frame.awaits_changes {
-            self.start_history_at(view);
-            self.enter_history();
-        } else {
-            self.show_history_list(view);
-        }
+        self.show_history_list(view);
         self.keyboard_to(FocusPane::Files);
     }
 
@@ -397,6 +436,7 @@ impl AppState {
         self.history.log.next = None;
         self.history.log.truncated = false;
         self.history.cursor = 0;
+        self.history.cursor_again = None;
         self.history.version += 1;
     }
 
@@ -607,6 +647,7 @@ impl AppState {
     pub(crate) fn open_commit_in_review_at(&mut self, rev: String, file: Option<String>) {
         let target = glintdiff_core::git::DiffTarget::SingleCommit { rev };
         if !target.same_review(&self.config.target) || self.is_switching_review() {
+            self.ask_for_target(&target);
             self.request_target_switch_with(target, crate::worker::AfterReload::Commit { file });
             return;
         }
@@ -614,7 +655,6 @@ impl AppState {
         self.switch_workspace_view(crate::WorkspaceView::Review, None);
         self.clear_pending_jump();
         self.config.target = target;
-        self.switching_review = true;
         if let Some(path) = &file {
             self.selected_path = Some(path.clone());
             self.nav_cursor = None;
@@ -757,7 +797,7 @@ impl AppState {
                 } else {
                     self.history.log.replace(*page);
                     if self.history.file.is_none() {
-                        self.history.cursor = self.history.cursor_again.take().unwrap_or(0);
+                        self.history.list_was_read();
                     }
                 }
                 self.clamp_history_cursor();
@@ -797,7 +837,7 @@ impl AppState {
                     history.append(*page);
                 } else {
                     history.replace(*page);
-                    self.history.cursor = self.history.cursor_again.take().unwrap_or(0);
+                    self.history.list_was_read();
                 }
                 self.clamp_history_cursor();
                 self.history.version += 1;
@@ -845,20 +885,8 @@ impl AppState {
 
     /// Puts the commits list's cursor on the row of `oid`.
     pub fn history_cursor_to_oid(&mut self, oid: &str) {
-        if self.history.file_only() {
-            if let Some(history) = &self.history.file
-                && let Some(index) = history.entries.iter().position(|entry| entry.oid == oid)
-            {
-                self.history.cursor = index;
-            }
-        } else if let Some(index) = self
-            .history
-            .log
-            .entries
-            .iter()
-            .position(|entry| entry.oid == oid)
-        {
-            self.history.cursor = index;
+        if let Some(row) = self.history.row_of(oid) {
+            self.history.cursor = row;
         }
     }
 
@@ -884,7 +912,15 @@ impl AppState {
 
     /// Shows the commits list on the history of the file in the pane.
     pub fn show_file_history(&mut self) {
-        let Some(path) = self.shown_path().map(str::to_string) else {
+        // Of one on its way into the pane, too, or of the one the tab waits to show again: it is
+        // the file the reader was in last.
+        let waiting = match self.tab() {
+            WindowTab::Changes => self.frame.changes_place.as_ref(),
+            WindowTab::Code => self.frame.code_place.as_ref(),
+            WindowTab::Overview | WindowTab::History => None,
+        };
+        let place = self.main_place().or_else(|| waiting.cloned());
+        let Some(path) = place.map(|place| place.path) else {
             self.status_message = Some("Open a file to see its history.".to_string());
             return;
         };
