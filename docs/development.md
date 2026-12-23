@@ -101,7 +101,8 @@ range has two commits, so every version of a file has a blob id, and its marks g
 file's record says that its whole change up to one version was reviewed. A mark in a part moves
 the record on when the file was reviewed at the part's start; otherwise it holds only for what
 was shown. `range_marks.rs` has the rules and `range_marks` (the table) what the older
-`file_reviews` row cannot say.
+`file_reviews` row cannot say. When the base's version changed, a clean three-way merge has to
+give the version there is now.
 
 Each reviewed file also stores the blob it was reviewed at, which is what
 `Since Last Review Pass` diffs the working tree against. Review state belongs to a session: a
