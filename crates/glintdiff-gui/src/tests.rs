@@ -15670,12 +15670,17 @@ fn a_very_long_line_is_drawn_to_a_limit_and_says_when_the_rest_is_changed() {
     rt.update(|s, _| s.open_repo_file(BUNDLE, true));
     settle_frames(&mut rt);
     assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Source);
-    assert_eq!(
-        cut_line_notes(&rt),
-        [(limit, plain.clone()), (limit, plain.clone())]
-    );
-    // The short line between them is drawn as ever.
+    assert_eq!(cut_line_notes(&rt), [(limit, plain.clone())]);
+    // The first line is one name that goes on over many lines, so the others are below the pane:
+    // the short one, drawn as ever, and the other long one.
+    let below = rt.state.source_line_key(2);
+    rt.update(|_, tx| tx.scroll_into_view(below));
+    settle_frames(&mut rt);
     assert!(drawn_text(&rt).contains("let version = 2;"));
+    let below = rt.state.source_line_key(3);
+    rt.update(|_, tx| tx.scroll_into_view(below));
+    settle_frames(&mut rt);
+    assert!(cut_line_notes(&rt).contains(&(limit, plain)));
 }
 
 fn sample_pull_request() -> glintdiff_core::providers::PullRequestInfo {

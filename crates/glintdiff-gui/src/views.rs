@@ -1007,6 +1007,8 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
     let file_header =
         row()
             .key("diff-file-header")
+            // Another height lands at once here and in the code below, which would slide otherwise.
+            .instant_changes()
             .w_full()
             .px(12.0)
             .py(8.0)
@@ -1262,7 +1264,7 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
                 .child(content),
             s,
         );
-        if show_rail {
+        let body = if show_rail {
             let columns = match s.shown_layout() {
                 DiffLayoutMode::Unified => code_wrap_columns(s, theme, UNIFIED_GUTTER, 1.0),
                 DiffLayoutMode::SideBySide => code_wrap_columns(s, theme, SPLIT_GUTTER, 2.0),
@@ -1277,7 +1279,8 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
             )
         } else {
             kit.scroll_bar(viewport.w_full())
-        }
+        };
+        body.instant_changes()
     });
     // A pane without the rows of a diff has no last row to go on from.
     let no_rows = s.preview.active || focused.has_no_lines();
@@ -1431,6 +1434,8 @@ fn render_source_pane(
     let narrow = s.main_pane_is_narrow(theme);
     let mut header = row()
         .key("source-file-header")
+        // Another height lands at once here and in the code below, which would slide otherwise.
+        .instant_changes()
         .w_full()
         .px(12.0)
         .py(8.0)
@@ -1638,7 +1643,7 @@ fn render_source_pane(
                 .child(content),
             s,
         );
-        if show_rail {
+        let body = if show_rail {
             let columns = code_wrap_columns(
                 s,
                 theme,
@@ -1663,7 +1668,8 @@ fn render_source_pane(
             )
         } else {
             kit.scroll_bar(viewport.w_full())
-        }
+        };
+        body.instant_changes()
     });
     if let Some(strip) = blame_strip_el(s, theme, kit) {
         pane = pane.child(strip);
@@ -1700,9 +1706,15 @@ pub(crate) fn rows_land_at_once() -> GrowthSpec {
 }
 
 /// The column in a main pane's scroll view: the rows of its list, or what stands in for
-/// them.
+/// them. The scroll view takes its place under the header at once; what is in here keeps its
+/// own motion.
 fn main_content(key: &'static str, gap: f32) -> El {
-    col().key(key).w_full().padding(10.0).gap(gap)
+    col()
+        .key(key)
+        .animated_changes()
+        .w_full()
+        .padding(10.0)
+        .gap(gap)
 }
 
 /// Space between the blocks of the diff pane (file comments, gap rows, hunk cards).

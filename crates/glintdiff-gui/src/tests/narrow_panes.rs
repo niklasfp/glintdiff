@@ -4,7 +4,7 @@
 use super::open_items::{read_at, reading};
 use super::*;
 use crate::changes_ui::COMMENTS_BUTTON_KEY;
-use crate::preview::DIFF_SCROLL_KEY;
+use crate::preview::{DIFF_SCROLL_KEY, SOURCE_SCROLL_KEY};
 use crate::views::{FILE_PATH_COLUMN_KEY, FILE_PATH_KEY};
 
 const SPLIT: DiffLayoutMode = DiffLayoutMode::SideBySide;
@@ -179,4 +179,33 @@ fn a_name_longer_than_its_line_is_drawn_whole() {
     };
     assert_eq!(layout_drawn(&rt), SPLIT);
     assert!(height(&rt, 1) > 50.0, "{}", height(&rt, 1));
+}
+
+/// A header whose buttons take another line pushes the code down once, and it does not slide.
+#[test]
+fn the_code_does_not_slide_when_the_file_header_takes_another_line() {
+    let fx = create_fixture();
+    for (tab, scroll) in [("2", DIFF_SCROLL_KEY), ("3", SOURCE_SCROLL_KEY)] {
+        let mut state = AppState::from_config(fx.config.clone(), false);
+        state.select_file(PRICING);
+        let mut rt = Runtime::new(state, view, (900.0, 820.0), Env::new(true, 2.0));
+        rt.on_key = Some(handle_key);
+        rt.poll = Some(crate::poll_state);
+        settle(&mut rt);
+        text_key(&mut rt, tab);
+        rt.update(|s, _| {
+            s.nav_open = false;
+            s.inspector_open = false;
+        });
+        settle(&mut rt);
+        let top = |rt: &Runtime<AppState>| element_rect(rt, scroll)[1];
+        let before = top(&rt);
+        rt.update(|s, _| s.inspector_open = true);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let landed = top(&rt);
+        settle(&mut rt);
+        assert!(landed > before + 10.0, "tab {tab}: {before} to {landed}");
+        assert_eq!(top(&rt), landed, "tab {tab}");
+    }
 }
