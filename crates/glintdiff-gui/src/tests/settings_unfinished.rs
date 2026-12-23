@@ -246,6 +246,99 @@ fn a_server_stays_in_the_file_when_another_way_to_connect_is_chosen() {
     }
 }
 
+const SERVER: &str = "settings-github-mcp-server";
+const SERVER_LOGIN: &str = "[github]\nbackend = \"mcp\"\n\n# mine\n[mcp_servers.github]\n\
+    transport = \"streamable_http\"\nurl = \"https://one.example.com/mcp\"\n\
+    bearer_token_env = \"ONE_TOKEN\"\n\n[mcp_servers.github.headers]\nX-Key = \"secret of one\"\n";
+
+#[test]
+fn another_address_gets_no_login_and_undo_brings_both_back() {
+    let fx = create_fixture();
+    let file = SettingsFile::new(SERVER_LOGIN);
+    let mut rt = window_at(start(&fx, &file), SettingsSection::Providers);
+    let before = file.config();
+    type_and_enter(&mut rt, SERVER, "https://two.example.com/mcp");
+    let said = text_of_key(&rt, &format!("{SERVER}-notice"));
+    assert_eq!(
+        said,
+        "✓ The headers and the token for one.example.com were removed."
+    );
+    for gone in ["one.example.com", "ONE_TOKEN", "secret of one"] {
+        assert!(!file.text().contains(gone), "{}", file.text());
+    }
+    assert_eq!(rt.state.app_config, file.config());
+    assert_eq!(rt.state.settings.providers.github.mcp_token, "");
+    assert!(!drawn_text(&rt).contains("ONE_TOKEN"));
+
+    click_shown(&mut rt, UNDO);
+    assert_eq!(file.config(), before);
+    let form = &rt.state.settings.providers.github;
+    assert_eq!(form.mcp_server, "https://one.example.com/mcp");
+    assert_eq!(form.mcp_token, "ONE_TOKEN");
+    assert!(rt.find(UNDO).is_none());
+    assert!(field_has_focus(&rt, SERVER));
+
+    // A token that is entered after the address is for that address.
+    type_and_enter(&mut rt, SERVER, "https://two.example.com/mcp");
+    type_and_enter(&mut rt, "settings-github-mcp-token", "TWO_TOKEN");
+    let McpServerConfig::StreamableHttp {
+        url,
+        bearer_token_env,
+        headers,
+    } = file.config().mcp_servers["github"].clone()
+    else {
+        panic!("{}", file.text());
+    };
+    assert_eq!(url, "https://two.example.com/mcp");
+    assert_eq!(bearer_token_env.as_deref(), Some("TWO_TOKEN"));
+    assert!(headers.is_empty());
+}
+
+#[test]
+fn another_path_of_the_same_address_keeps_the_login() {
+    let fx = create_fixture();
+    let file = SettingsFile::new(SERVER_LOGIN);
+    let mut rt = window_at(start(&fx, &file), SettingsSection::Providers);
+    type_and_enter(&mut rt, SERVER, "https://one.example.com/v2");
+    assert_eq!(
+        file.text(),
+        SERVER_LOGIN.replace("one.example.com/mcp", "one.example.com/v2")
+    );
+    assert!(rt.find(&format!("{SERVER}-notice")).is_none());
+    assert!(rt.find(UNDO).is_none());
+}
+
+/// Leaving the page applies what is typed: what that took out is still said, and can be undone.
+#[test]
+fn a_login_removed_by_leaving_the_page_can_be_brought_back() {
+    let fx = create_fixture();
+    for closes in [false, true] {
+        let file = SettingsFile::new(SERVER_LOGIN);
+        let mut rt = window_at(start(&fx, &file), SettingsSection::Providers);
+        let before = file.config();
+        retype(
+            &mut rt,
+            &format!("{SERVER}-input"),
+            "https://two.example.com",
+        );
+        if closes {
+            rt.update(|s, _| s.close_settings());
+            settle(&mut rt);
+        } else {
+            click_shown(&mut rt, SettingsSection::Editor.key_id());
+        }
+        assert_ne!(file.config(), before);
+        assert_eq!(
+            rt.state.status_message.as_deref(),
+            Some("The headers and the token for one.example.com were removed.")
+        );
+        show(&mut rt, SettingsSection::Providers);
+        click_shown(&mut rt, UNDO);
+        assert_eq!(file.config(), before);
+        assert_eq!(rt.state.status_message, None);
+    }
+}
+
 /// Jira over REST, with an email and without the address it needs.
 fn begin_jira(rt: &mut Runtime<AppState>) {
     show(rt, SettingsSection::Providers);

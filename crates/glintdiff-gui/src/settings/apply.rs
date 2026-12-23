@@ -524,11 +524,25 @@ impl AppState {
             return false;
         }
         *self.settings.providers.get_mut(kind) = form.clone();
+        let server = RowRef::from(SettingId::Provider(kind, SetupField::McpServer));
+        let before = Undoable::of(&server, &self.app_config);
         if form.problem().is_some() {
             self.settings.problems.remove(&id.into());
         } else if !self.change_setting(id, |c| form.apply(c)) {
             *self.settings.providers.get_mut(kind) = old;
             return false;
+        } else if let Some(said) = form.removed_login()
+            && let Some(before) = before
+            && let Some(after) = Undoable::of(&server, &self.app_config)
+        {
+            // The page may be gone by now, and with it the row that says so.
+            self.status_message = Some(said.clone());
+            self.settings.undo = Some(Undo {
+                of: server,
+                said,
+                before,
+                after,
+            });
         }
         self.sync_setting_texts();
         true
@@ -775,6 +789,9 @@ impl AppState {
         }
         self.settings.labels.notice = None;
         self.settings.views.notice = None;
+        if self.status_message.as_ref() == Some(&undo.said) {
+            self.status_message = None;
+        }
         self.settings.choosing_agent &= !matches!(undo.before, Undoable::Agent(..));
         self.change_settings(std::slice::from_ref(&undo.of), |c| {
             undo.before.put_into(c);
@@ -782,6 +799,9 @@ impl AppState {
         self.sync_setting_texts();
         Some(match &undo.of {
             RowRef::Setting(SettingId::CommentLabels) => super::labels::ADD_LABEL_KEY.to_string(),
+            RowRef::Setting(SettingId::Provider(kind, _)) => {
+                super::providers::server_input_key(*kind)
+            }
             RowRef::Setting(SettingId::Assistant(_)) => super::assistant::command_input_key(),
             RowRef::Setting(_) => super::views::ADD_VIEW_KEY.to_string(),
             RowRef::Entry(table, name) => super::page::entry_remove_key(*table, name),

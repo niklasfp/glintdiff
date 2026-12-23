@@ -16,7 +16,7 @@ use glintdiff_core::assistant_setup::AssistantField;
 use glintdiff_core::config::{
     AppConfig, AssistantBackend, CommentsConfig, McpServerConfig, ReviewQueueConfig,
 };
-use glintdiff_core::provider_setup::ProviderSetups;
+use glintdiff_core::provider_setup::{ProviderSetup, ProviderSetups, SetupField};
 use glintdiff_core::settings_changes::{Section, SettingId};
 use glintdiff_core::theme::ThemeOverride;
 use rune::{Key, KeyEvent, TextEdit, Tx};
@@ -147,6 +147,8 @@ enum Undoable {
     Views(ReviewQueueConfig),
     /// Who answers, and the command of the agent.
     Agent(AssistantBackend, String),
+    /// The entry of the MCP server a provider connects to, by its name.
+    Server(String, Option<McpServerConfig>),
     /// The custom themes, the theme overrides and the MCP servers.
     Entries(
         BTreeMap<String, ThemeOverride>,
@@ -170,6 +172,12 @@ impl Undoable {
                 config.assistant.backend,
                 config.assistant.acp.command.clone(),
             )),
+            RowRef::Setting(SettingId::Provider(kind, SetupField::McpServer)) => {
+                let form = ProviderSetup::from_config(*kind, config);
+                let name = form.server_name().to_string();
+                let entry = config.mcp_servers.get(&name).cloned();
+                Some(Self::Server(name, entry))
+            }
             RowRef::Setting(_) => None,
             RowRef::Entry(..) => Some(Self::Entries(
                 config.themes.clone(),
@@ -189,6 +197,12 @@ impl Undoable {
             Self::Agent(backend, command) => {
                 config.assistant.backend = backend;
                 config.assistant.acp.command = command;
+            }
+            Self::Server(name, Some(entry)) => {
+                config.mcp_servers.insert(name, entry);
+            }
+            Self::Server(name, None) => {
+                config.mcp_servers.remove(&name);
             }
             Self::Entries(themes, overrides, servers) => {
                 config.themes = themes;
@@ -346,7 +360,7 @@ impl AppState {
         self.settings.unsaved_only = false;
         self.settings.search_query = TextEdit::default();
         self.settings.section = section;
-        self.settings.undo = None;
+        self.forget_undo();
         self.settings.reset_question = None;
         self.settings.scroll_top = true;
         self.fonts_ui.picker_open = None;
@@ -368,7 +382,7 @@ impl AppState {
         self.settings.open = false;
         self.settings.reset_question = None;
         self.settings.home_select = SelectState::default();
-        self.settings.undo = None;
+        self.forget_undo();
         self.settings.search_query = TextEdit::default();
         self.settings.modified_only = false;
         self.settings.unsaved_only = false;
@@ -413,7 +427,7 @@ impl AppState {
         self.finish_slide();
         self.commit_setting_texts();
         self.clear_settings_filter();
-        self.settings.undo = None;
+        self.forget_undo();
         self.settings.home_select = SelectState::default();
         self.settings.section = section;
         self.settings.scroll_top = true;
@@ -423,6 +437,18 @@ impl AppState {
             SettingsSection::Assistant => self.refresh_trusted(),
             _ => {}
         }
+    }
+
+    /// Another page: what can be undone there is over. A login that was removed stays, because
+    /// leaving the page can be what applied the new address.
+    fn forget_undo(&mut self) {
+        let is_login = |undo: &Undo| {
+            matches!(
+                undo.of,
+                RowRef::Setting(SettingId::Provider(_, SetupField::McpServer))
+            )
+        };
+        self.settings.undo = self.settings.undo.take().filter(is_login);
     }
 
     pub(crate) fn clear_settings_filter(&mut self) {

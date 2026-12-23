@@ -6572,6 +6572,28 @@ pub const SCENES: &[SceneDef] = &[
             .insert(SettingId::EditorCommand.into(), note);
     }),
     ("settings-not-saved", |s| not_saved_scene(s)),
+    ("settings-server-login", |s| {
+        // An MCP server got another address: its login does not go along.
+        use glintdiff_core::config::{GitHubBackend, McpServerConfig};
+        use glintdiff_core::provider_setup::{ProviderKind, SetupField};
+        settings_scene(s, settings::SettingsSection::Providers, |c| {
+            c.github.backend = GitHubBackend::Mcp;
+            let server = McpServerConfig::StreamableHttp {
+                url: "https://mcp.example.com/github".to_string(),
+                bearer_token_env: Some("GITHUB_TOKEN".to_string()),
+                headers: [("X-Team".to_string(), "review".to_string())].into(),
+            };
+            c.mcp_servers.insert("github".to_string(), server);
+        });
+        let id = glintdiff_core::settings_changes::SettingId::Provider(
+            ProviderKind::GitHub,
+            SetupField::McpServer,
+        );
+        s.change_provider(ProviderKind::GitHub, id, |form| {
+            form.set_value(SetupField::McpServer, "https://github.example.org/mcp");
+        });
+        s.settings.failed.clear();
+    }),
     ("settings-not-saved-all", |s| {
         // The way to them: every row that is not saved, of every section.
         not_saved_scene(s);

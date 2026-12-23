@@ -6,7 +6,9 @@ use glintdiff_core::settings_changes::SettingId;
 use rune::{El, col, row};
 
 use super::apply::RAW_SECRET;
-use super::page::{Cx, Group, Line, Row, Tone, about, choice, note_el, secret_badge, text_field};
+use super::page::{
+    Cx, Group, Line, Row, Tone, about, choice, list_notice, note_el, secret_badge, text_field,
+};
 
 /// The width of a text field beside its title.
 const FIELD_WIDTH: f32 = 270.0;
@@ -98,6 +100,15 @@ fn help(cx: &Cx<'_>, kind: ProviderKind) -> El {
     ))
 }
 
+/// Key of the field of the MCP server.
+pub(super) fn server_input_key(kind: ProviderKind) -> String {
+    format!(
+        "settings-{}-{}-input",
+        kind.key(),
+        SetupField::McpServer.key()
+    )
+}
+
 fn text_row(cx: &Cx<'_>, kind: ProviderKind, field: SetupField) -> El {
     let form = cx.s.settings.providers.get(kind);
     let info = form.field_info(field);
@@ -117,12 +128,17 @@ fn text_row(cx: &Cx<'_>, kind: ProviderKind, field: SetupField) -> El {
     } else {
         (input, FIELD_WIDTH)
     };
+    // What a new address of the server took out.
+    let notice = list_notice(cx, id, &format!("{key}-notice"), None);
     let mut line = Line::new(key, info.label)
         .about(info.hint)
         .of(id)
         .control(control, width);
     if field.is_secret() && form.secret_status(field) == SecretStatus::Invalid {
         line = line.note("raw", RAW_SECRET, Tone::Problem);
+    }
+    if let Some(notice) = notice {
+        line = line.under(notice);
     }
     line.draw(cx)
 }

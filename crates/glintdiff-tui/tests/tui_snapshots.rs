@@ -5083,6 +5083,66 @@ fn settings_providers_show_only_fields_for_the_chosen_connection() {
     }
 }
 
+/// The login of a hosted server stays with its address: another one is saved without it, the
+/// draft says so, and the old address brings it back.
+#[test]
+fn settings_providers_take_the_login_out_with_the_address_of_a_server() {
+    use glintdiff_core::config::{GitHubBackend, McpServerConfig};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut config = AppConfig::default();
+    config.github.backend = GitHubBackend::Mcp;
+    let old = "https://one.example.com/mcp";
+    let entry = McpServerConfig::StreamableHttp {
+        url: old.into(),
+        bearer_token_env: Some("ONE_TOKEN".into()),
+        headers: [("X-Key".to_string(), "secret of one".to_string())].into(),
+    };
+    config.mcp_servers.insert("github".into(), entry.clone());
+    let mut model = AppModel::from_workspace(&ws, config, None).unwrap();
+    let _ = update(&mut model, Msg::OpenSettings);
+    for _ in 0..4 {
+        let _ = update(&mut model, Msg::OverlayBackTab);
+    }
+    let _ = update(&mut model, Msg::MoveDown);
+    let type_server = |model: &mut AppModel, value: &str, clear: &str| {
+        let _ = update(model, Msg::OverlayConfirm);
+        for _ in clear.chars() {
+            let _ = update(model, Msg::OverlayBackspace);
+        }
+        for ch in value.chars() {
+            let _ = update(model, Msg::OverlayChar(ch));
+        }
+        let _ = update(model, Msg::OverlayConfirm);
+    };
+    let said = "The headers and the token for one.example.com were removed.";
+    let new = "https://two.example.com/mcp";
+    type_server(&mut model, new, old);
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(
+        screen.contains(said) && !screen.contains("ONE_TOKEN"),
+        "{screen}"
+    );
+    type_server(&mut model, old, new);
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(
+        !screen.contains(said) && screen.contains("ONE_TOKEN"),
+        "{screen}"
+    );
+
+    type_server(&mut model, new, old);
+    let saved = save_settings(&mut model);
+    assert_eq!(
+        saved.mcp_servers["github"],
+        McpServerConfig::StreamableHttp {
+            url: new.into(),
+            bearer_token_env: None,
+            headers: Default::default(),
+        }
+    );
+}
+
 /// A branch with enough changed files and a long enough diff to overflow every pane.
 fn setup_overflowing_repo() -> tempfile::TempDir {
     let dir = setup_repo();

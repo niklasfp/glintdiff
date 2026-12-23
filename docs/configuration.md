@@ -63,6 +63,11 @@ is where you left it. A Code Mode agent goes on behind the page.
 - **Undo** brings back what cannot be typed again in a moment: a removed label, view, MCP server
   or other entry of the file, and a command of your own that a known agent took the place of. It
   is there until the next such change or until you go to another section.
+- **A login stays with its server.** When you give the MCP server of a provider an address with
+  another scheme, host or port, its `headers` and its token are taken out with the change. The
+  row says so, and **Undo** brings the old address back together with them, also after you left
+  the section. A token you enter afterwards is for the new address. Another path on the same
+  server keeps both.
 - **The search field** (`⌘F` / `Ctrl+F` or `/`) finds a setting in any section by its name, what
   it does or a related word.
 - **The keyboard:** `↑` / `↓` or `j` / `k` go through the sections, `Tab` goes to the settings
@@ -103,7 +108,9 @@ tried once more then, except where the file has another value by now.
 The terminal app shows a draft: a changed row is marked unsaved, **Save** writes what you
 changed and applies it, and **Cancel** drops it. **Revert** puts a row back to what is saved,
 **Reset** to its default, **Reset Section** does so for the section it is pressed on, and
-**Reset to Defaults** for all of them ([keys](keybindings.md)). When the file cannot be written
+**Reset to Defaults** for all of them ([keys](keybindings.md)). A new address for the MCP server
+of a provider takes its login out of the draft here too, and the row says so until **Save**;
+**Revert** brings it back. When the file cannot be written
 or read, Settings stays open with your changes, says why, and nothing is applied.
 
 ## How `config.toml` is written
