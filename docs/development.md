@@ -95,10 +95,13 @@ after a follow-up edit or a new commit, untouched files and hunks stay reviewed 
 hunks whose changed lines differ become stale. A submodule pointer row is hashed from its path
 and the two commit ids, with an input no file hash can produce.
 
-For a range the store also keeps the heads it was reviewed at (`reviewed_heads`), which is what
-"since your last review" starts from (`review_scope.rs`). The part shown is not the change that
-is marked: a row of a part carries the file's row in the whole range, and marks are stored and
-compared by that row's hash.
+For a range the store also keeps the heads it was reviewed at and what each was compared with
+(`reviewed_heads`), which is what "since your last review" starts from (`review_scope.rs`). A
+range has two commits, so every version of a file has a blob id, and its marks go by those: a
+file's record says that its whole change up to one version was reviewed. A mark in a part moves
+the record on when the file was reviewed at the part's start; otherwise it holds only for what
+was shown. `range_marks.rs` has the rules and `range_marks` (the table) what the older
+`file_reviews` row cannot say.
 
 Each reviewed file also stores the blob it was reviewed at, which is what
 `Since Last Review Pass` diffs the working tree against. Review state belongs to a session: a
