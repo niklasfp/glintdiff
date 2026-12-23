@@ -146,3 +146,42 @@ fn a_file_that_changed_since_it_was_marked_counts_nowhere_while_its_review_is_op
     let texts = on_home(&mut rt);
     assert!(texts.contains("1 file marked reviewed"), "{texts}");
 }
+
+#[test]
+fn the_count_of_a_detached_worktree_is_not_said_of_another_commit() {
+    let home = tempfile::tempdir().unwrap();
+    let repos = tempfile::tempdir().unwrap();
+    let branch = "feature/proj-128-csv-export";
+    let app = scratch_repository(repos.path(), "example-app", branch, APP_FILE, None);
+    let run = |args: &[&str]| {
+        let out = Command::new("git").args(args).current_dir(&app).output();
+        assert!(out.unwrap().status.success(), "git {args:?}");
+    };
+    run(&["checkout", "--detach"]);
+    let mut rt = polled_window(home_app(home.path()));
+    rt.update(|s, _| s.open_repository(app.clone()));
+    frames(&mut rt);
+    rt.update(|s, _| s.toggle_focused_file_reviewed());
+    frames(&mut rt);
+    let row = worktree_key(&app.canonicalize().unwrap());
+    let on_home = |rt: &mut Runtime<AppState>| {
+        rt.update(|s, _| {
+            s.toggle_home();
+            s.show_home_place(HomePlace::Repositories);
+        });
+        frames(rt);
+        texts_in(rt, &row)
+    };
+    let count = "1 of 1 file reviewed";
+    let texts = on_home(&mut rt);
+    assert!(texts.contains(count), "{texts}");
+
+    // Another commit is checked out there, and the review on screen is still of the first.
+    rt.update(|s, _| s.close_home());
+    frames(&mut rt);
+    run(&["checkout", "main"]);
+    run(&["checkout", "--detach"]);
+    let texts = on_home(&mut rt);
+    assert!(texts.contains("detached @"), "{texts}");
+    assert!(!texts.contains(count), "{texts}");
+}

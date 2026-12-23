@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use glintdiff_core::git::{DiffTarget, RepoContext};
 use glintdiff_core::history::{CommitLogQuery, HistorySubView};
 use glintdiff_core::pull_request::PullRequestKey;
-use glintdiff_core::refs::WorktreeInfo;
+use glintdiff_core::refs::{WorktreeInfo, review_name};
 use glintdiff_core::review_queue::{Known, QueueRow};
 use glintdiff_core::review_scope::RangePart;
 use glintdiff_core::store::FilesDone;
@@ -403,11 +403,11 @@ impl AppState {
     pub(crate) fn worktree_files_done(&self, worktree: &WorktreeInfo) -> Option<FilesDone> {
         let id = self.open_items.of_worktree(worktree.path.as_deref()?)?;
         let item = self.open_items.get(id)?;
-        // Another branch was checked out since: the item is still about the one before.
-        let same = worktree
-            .head_branch
-            .as_ref()
-            .is_none_or(|branch| *branch == item.review);
+        // Another branch or commit was checked out since: the item is still about the one before.
+        let same = match &worktree.head_branch {
+            Some(branch) => *branch == item.review,
+            None => review_name(None, worktree.head_oid.as_deref()) == item.review,
+        };
         same.then(|| self.item_status(item).files_done())
     }
 
