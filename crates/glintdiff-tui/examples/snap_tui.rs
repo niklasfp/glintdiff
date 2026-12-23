@@ -77,6 +77,7 @@ const SCENES: &[&str] = &[
     "comment-edit",
     "comment-collapsed",
     "assistant",
+    "assistant-answer",
     "assistant-ask",
     "assistant-settings",
     "assistant-acp",
@@ -153,6 +154,7 @@ const SCENES: &[&str] = &[
     "repo-permission-read",
     "repo-permission-command",
     "repo-permission-tool",
+    "repo-permission-not-ready",
     "code-mode-request-away",
     "code-mode-file-changed",
     "repo-code-mode-trust",
@@ -739,7 +741,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         | "repo-permission-no-text"
         | "repo-permission-read"
         | "repo-permission-command"
-        | "repo-permission-tool" => {
+        | "repo-permission-tool"
+        | "repo-permission-not-ready" => {
             // Code Mode in Repo View's AI tab with a canned turn: nothing is started, no
             // trust is recorded, and no agent is asked.
             use glintdiff_core::assistant::code_mode::{PermissionKind, PermissionPrompt};
@@ -827,6 +830,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             for event in events {
                 let _ = update(&mut model, Msg::CodeEvent(event));
+            }
+            // The card has shown for long enough to be allowed.
+            if scene != "repo-permission-not-ready" {
+                use glintdiff_core::assistant::code_mode::{PERMISSION_ARMING, PermissionArming};
+                let since = model.card_clock.now() - PERMISSION_ARMING;
+                model.permission_arming = PermissionArming::shown_since(1, since);
             }
             if scene == "repo-code-mode" {
                 let _ = update(
@@ -1327,6 +1336,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = update(&mut model, Msg::AssistantEvent(event));
             }
             model.assistant.finish(None);
+        }
+        "assistant-answer" => {
+            // An answer with one of each kind of Markdown a model writes.
+            use glintdiff_core::assistant::{AssistantEvent, answer};
+            model.config.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
+            model.inspector_open = true;
+            model.inspector_tab = InspectorTab::Assistant;
+            let path = model.focused_path.clone().unwrap_or_default();
+            model.assistant.begin_turn("Is this change safe?");
+            let event = AssistantEvent::TextDelta(answer::sample(&path));
+            let _ = update(&mut model, Msg::AssistantEvent(event));
+            let _ = update(&mut model, Msg::AssistantFinished(Ok(Default::default())));
         }
         "assistant-ask" => {
             // The question box with a quick action selected.

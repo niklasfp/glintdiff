@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Opening tag of the review-context preamble attached to user questions.
-const CONTEXT_OPEN: &str = "<review_context>";
+pub(super) const CONTEXT_OPEN: &str = "<review_context>";
 /// Closing tag of the review-context preamble attached to user questions.
-const CONTEXT_CLOSE: &str = "</review_context>";
+pub(super) const CONTEXT_CLOSE: &str = "</review_context>";
 
 /// Who authored a conversation message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

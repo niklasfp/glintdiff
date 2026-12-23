@@ -22,6 +22,7 @@ use glintdiff_core::git::FlatTreeRow;
 use glintdiff_core::store::{DerivedStatus, DiffSide, ReviewStatus};
 use rune::{El, Key, KeyEvent, ScrollPos, Tx};
 
+use crate::assistant_panel_ui::conversation_key;
 use crate::frame_ui::WindowTab;
 use crate::rows::{NavRow, NavRows};
 use crate::symbols_ui::SYMBOL_LIST_KEY;
@@ -990,6 +991,12 @@ impl AppState {
         }
         if matches!(step, Move::Right | Move::Activate) {
             return false;
+        }
+        if tab == Some(InspectorTab::Assistant) {
+            let code = self.code_mode();
+            let pos = self.assistant_panel.scroll(code);
+            scroll_viewport(tx, conversation_key(code), pos, step);
+            return true;
         }
         let pos = self.side_panel_scroll.get();
         scroll_viewport(tx, SIDE_PANEL_SCROLL_KEY, pos, step);

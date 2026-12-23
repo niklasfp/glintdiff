@@ -51,6 +51,12 @@ fn is_now_on(rt: &Runtime<AppState>, constant: u32, when: &str) {
     is_on(rt, constant, when);
 }
 
+/// Presses the place the answer names.
+fn press_citation(fx: &Fixture, rt: &mut Runtime<AppState>) {
+    let place = format!("#place:{PARSER}:{}:4", line_on_disk(fx, 120));
+    assert!(click_for_urls(rt, &place).is_empty());
+}
+
 /// An answer of the assistant that cites `line` of the parser, in the side panel.
 fn cite(rt: &mut Runtime<AppState>, line: u32) {
     use glintdiff_core::assistant::AssistantEvent;
@@ -84,7 +90,7 @@ fn a_citation_goes_to_the_line_of_the_file_as_it_is_now() {
             } else {
                 versions_back(&mut rt, steps);
             }
-            click(&mut rt, "assistant-cite-0");
+            press_citation(&fx, &mut rt);
             deliver(&mut rt);
             is_now_on(&rt, 120, &when);
             assert_eq!(rt.state.tab(), WindowTab::Code, "{when}");
@@ -109,7 +115,7 @@ fn a_citation_is_of_the_review_also_while_a_commit_is_browsed() {
     assert!(rt.state.is_read_only_browse());
     is_on(&rt, 250, "browsing");
 
-    click(&mut rt, "assistant-cite-0");
+    press_citation(&fx, &mut rt);
     settle(&mut rt);
     assert_eq!(rt.state.tab(), WindowTab::Changes);
     assert_eq!(rt.state.shown_path(), Some(PARSER));
@@ -122,6 +128,48 @@ fn a_citation_is_of_the_review_also_while_a_commit_is_browsed() {
         "the commit is still browsed"
     );
     is_on(&rt, 250, "one step back");
+}
+
+/// A comment the assistant suggests is about the review and has its card in the diff, whichever
+/// version of the file or of the repository Code shows.
+#[test]
+fn a_suggestion_leads_from_code_to_its_line_in_changes() {
+    use glintdiff_core::store::sample_suggestion;
+    let fx = versions_fixture();
+    for browsed in [false, true] {
+        for whole_file in [false, true] {
+            let when = format!("browsed: {browsed}, the file as a whole: {whole_file}");
+            let mut rt = code_on(&fx, 250);
+            versions_back(&mut rt, 3);
+            if browsed {
+                text_key(&mut rt, "g");
+                text_key(&mut rt, "O");
+                settle(&mut rt);
+            }
+            let mut draft = sample_suggestion(PARSER, line_on_disk(&fx, 120));
+            if whole_file {
+                draft.start_line = None;
+                draft.end_line = None;
+            }
+            rt.update(move |s, _| {
+                s.set_suggestions(vec![draft]);
+                s.show_inspector_tab(InspectorTab::Assistant);
+            });
+            settle(&mut rt);
+            click(&mut rt, "assistant-proposal-place--1");
+            settle(&mut rt);
+            assert_eq!(rt.state.tab(), WindowTab::Changes, "{when}");
+            assert_eq!(rt.state.main_view_mode, MainViewMode::Diff, "{when}");
+            assert_eq!(rt.state.shown_path(), Some(PARSER), "{when}");
+            if !whole_file {
+                is_on(&rt, 120, &when);
+            }
+            press(&mut rt, Key::Text("o".into()), ctrl());
+            settle(&mut rt);
+            assert_eq!(rt.state.tab(), WindowTab::Code, "{when}");
+            is_on(&rt, 250, &when);
+        }
+    }
 }
 
 #[test]

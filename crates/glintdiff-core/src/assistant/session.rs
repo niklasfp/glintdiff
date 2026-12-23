@@ -76,6 +76,12 @@ pub enum AssistantEvent {
     /// Code Mode: the agent asks to do something only the reviewer can allow. Answered through
     /// [`super::runner::AssistantRunners::respond_permission`] with the prompt's id.
     PermissionRequested(PermissionPrompt),
+    /// Code Mode: the reviewer allowed the request `before`, but a file it is about had changed
+    /// since its card was made. Nothing was allowed; `prompt` stands in its place and waits.
+    PermissionRenewed {
+        before: u64,
+        prompt: PermissionPrompt,
+    },
     /// Code Mode: the request `id` was answered, by the reviewer or because the turn ended.
     PermissionResolved {
         id: u64,

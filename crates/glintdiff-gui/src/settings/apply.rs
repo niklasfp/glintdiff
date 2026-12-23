@@ -23,7 +23,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
-use glintdiff_core::assistant_setup::{self, AssistantField, FieldKind};
+use glintdiff_core::assistant_setup::{self, AGENT_CHANGED_MESSAGE, AssistantField, FieldKind};
 use glintdiff_core::config::{
     AppConfig, AssistantBackend, AssistantConfig, SecretStatus, blocks_settings_save,
 };
@@ -800,7 +800,7 @@ impl AppState {
         let now = self.app_config.clone();
         // Code Mode turned off stops its agent before anything else.
         self.keep_code_mode_valid();
-        if agent_of(before) != agent_of(&now) {
+        if before.assistant.agent() != now.assistant.agent() {
             self.assistant_agent_changed();
         }
         if before.ui.theme != now.ui.theme && self.theme_from_command_line().is_none() {
@@ -874,8 +874,7 @@ impl AppState {
         self.leave_code_mode();
         self.cancel_assistant();
         if busy || code {
-            self.status_message =
-                Some("Stopped the agent: the assistant was changed in Settings.".to_string());
+            self.status_message = Some(AGENT_CHANGED_MESSAGE.to_string());
         }
     }
 
@@ -1251,15 +1250,4 @@ fn file_says(row: &RowRef, file: &AppConfig) -> String {
         },
         RowRef::Entry(..) => "The file says something else.".to_string(),
     }
-}
-
-/// The assistant and the program it runs, as far as a change of them ends what is running.
-fn agent_of(config: &AppConfig) -> (AssistantBackend, &str) {
-    let assistant = &config.assistant;
-    let command = match assistant.backend {
-        AssistantBackend::ClaudeCode => assistant.claude_code.command.as_str(),
-        AssistantBackend::Acp => assistant.acp.command.as_str(),
-        _ => "",
-    };
-    (assistant.backend, command)
 }

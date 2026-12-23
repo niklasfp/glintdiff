@@ -12,6 +12,7 @@ use glintdiff_core::assistant::{
     AssistantChat, AssistantError, AssistantEvent, ChatMessage, Citation, PromptContext,
     QuickAction, TurnSummary,
 };
+use glintdiff_core::assistant_setup::AGENT_CHANGED_MESSAGE;
 use glintdiff_core::ast::{
     AstLanguage, AstSymbol, ChangedSymbol, SyntaxSpan, extract_identifier_at, tokenize_lines,
 };
@@ -989,6 +990,9 @@ pub struct AppModel {
     pub assistant_mode: AssistantMode,
     /// The Code Mode conversation, apart from the read-only assistant's.
     pub code_assistant: AssistantChat,
+    /// The answers of both conversations as they are drawn ([`AppModel::refresh_answers`]).
+    pub assistant_answers: crate::assistant_view::AnswerBodies,
+    pub code_answers: crate::assistant_view::AnswerBodies,
     /// What Code Mode needs from the disk (the worktree's directory, the trust), read on a
     /// thread of its own while it can run here (`code_mode_view::keep_disk`).
     pub code_disk: glintdiff_core::assistant::code_mode::CodeModeDisk,
@@ -1005,6 +1009,8 @@ pub struct AppModel {
     /// When the card of the request that waits became visible: its keys count only a moment
     /// later. Kept by the frames that draw it ([`crate::code_mode_view::card_drawn`]).
     pub permission_arming: glintdiff_core::assistant::code_mode::PermissionArming,
+    /// The time that is counted by.
+    pub card_clock: glintdiff_core::assistant::code_mode::CardClock,
     /// The request whose card the frame being drawn shows, if any.
     pub permission_card_drawn: std::cell::Cell<Option<u64>>,
     /// That request, when its card has no room to show what it is about: it can be rejected only.
@@ -1330,6 +1336,24 @@ impl AppModel {
             bodies,
             crate::comment_view::CommentBody::new,
         );
+    }
+
+    /// Prepares what is new in the assistant's answers. Called after every message, never while
+    /// a frame is drawn; what was prepared before is kept.
+    pub fn refresh_answers(&mut self) {
+        // The citations under an answer lead to its places here, so none is made a link.
+        let no_places = |_: &str| None;
+        for (chat, answers) in [
+            (&self.assistant, &mut self.assistant_answers),
+            (&self.code_assistant, &mut self.code_answers),
+        ] {
+            answers.refresh(
+                &chat.entries,
+                &self.external.links,
+                &no_places,
+                &mut crate::comment_view::CommentBody::new,
+            );
+        }
     }
 
     /// How a comment body is laid out in the diff pane, `indent` cells in.
@@ -1822,11 +1846,14 @@ impl AppModel {
             assistant_scroll: 0,
             assistant_mode: AssistantMode::default(),
             code_assistant: AssistantChat::default(),
+            assistant_answers: Default::default(),
+            code_answers: Default::default(),
             code_disk: Default::default(),
             trusted: Default::default(),
             code_wanted: false,
             code_mode_note: false,
             permission_arming: Default::default(),
+            card_clock: Default::default(),
             permission_card_drawn: Default::default(),
             permission_no_room: Default::default(),
             permission_had_no_room: None,
@@ -3954,6 +3981,15 @@ impl AppModel {
         self.config.assistant.allow_code_mode && self.target.is_checked_out()
     }
 
+    /// The answers of the conversation the `AI` tab shows ([`Self::shown_assistant`]).
+    pub fn shown_answers(&self) -> &crate::assistant_view::AnswerBodies {
+        if self.code_mode() {
+            &self.code_answers
+        } else {
+            &self.assistant_answers
+        }
+    }
+
     /// Whether the files-modified chip is a row of the `AI` tab, before the drafts.
     pub fn files_chip(&self) -> Option<usize> {
         if self.code_mode() {
@@ -4738,7 +4774,10 @@ pub enum Msg {
     /// The trusted worktrees were read, or one was taken off the list.
     TrustedAnswered(glintdiff_core::trusted_worktrees::TrustAnswer),
     /// Answer the Code Mode permission request that waits (a button).
-    AnswerPermission(PermissionDecision),
+    AnswerPermission {
+        id: u64,
+        decision: PermissionDecision,
+    },
     /// `y`, `Y` or `n` on the card of the request that waits: answers it once the card has
     /// shown for a moment ([`glintdiff_core::assistant::code_mode::PERMISSION_ARMING`]).
     PermissionKey(PermissionDecision),
@@ -4903,6 +4942,12 @@ fn is_write_effect(effect: &Effect) -> bool {
 
 /// Pure MVU state reducer returning side-effects for the runtime to execute.
 pub fn update(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
+    let effects = apply(model, msg);
+    model.refresh_answers();
+    effects
+}
+
+fn apply(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
     let mut effects = reduce(model, msg);
 
     // A version from another commit is not the file on disk: `e` would open another file.
@@ -4996,6 +5041,7 @@ fn settings_saved(model: &mut AppModel, saved: AppConfig, message: String) -> Ve
     }
     let queue_was_on = model.config.review_queue.enabled;
     let github_changed = model.config.github != saved.github;
+    let agent_changed = model.config.assistant.agent() != saved.assistant.agent();
     model.config = saved.clone();
     model.follow_update_channel();
     model.comment_labels = model.config.comments.labels();
@@ -5025,7 +5071,27 @@ fn settings_saved(model: &mut AppModel, saved: AppConfig, message: String) -> Ve
     }
     model.apply_settings_preview(&shown, &mut effects);
     model.status_message = Some(message);
+    if agent_changed {
+        assistant_agent_changed(model, &mut effects);
+    }
     effects
+}
+
+/// Another assistant, or another program for it: one that is answering is stopped, before
+/// anything else that saving the settings asks for.
+fn assistant_agent_changed(model: &mut AppModel, effects: &mut Vec<Effect>) {
+    let busy = model.assistant.busy || model.code_assistant.busy;
+    let code = model.code_mode();
+    let mut stop = Vec::new();
+    crate::code_mode_view::leave(model, &mut stop);
+    if busy {
+        stop.push(Effect::AssistantCancel);
+    }
+    effects.splice(0..0, stop);
+    if busy || code {
+        let saved = model.status_message.take().unwrap_or_default();
+        model.status_message = Some(format!("{saved} {AGENT_CHANGED_MESSAGE}"));
+    }
 }
 
 /// Why no comment can be written on a line of `side` in the part of the review that is shown;
@@ -5956,6 +6022,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             {
                 model.status_message = Some(status);
             }
+            if let AssistantEvent::PermissionRenewed { .. } = &event {
+                model.status_message =
+                    Some(glintdiff_core::assistant::code_mode::CARD_RENEWED_MESSAGE.to_string());
+            }
             model.code_assistant.apply(&event);
             // What the agent did may have changed the file in the pane.
             if matches!(
@@ -6249,16 +6319,12 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         }
         Msg::ToggleAssistantMode => crate::code_mode_view::toggle(model, &mut effects),
         Msg::ShowPermissionRequest => crate::code_mode_view::show_request(model),
-        Msg::AnswerPermission(decision) => {
-            crate::code_mode_view::answer(model, decision, &mut effects);
+        Msg::AnswerPermission { id, decision } => {
+            crate::code_mode_view::press_answer(model, id, decision, &mut effects);
         }
         Msg::PermissionKey(decision) => {
-            crate::code_mode_view::key_answer(
-                model,
-                decision,
-                std::time::Instant::now(),
-                &mut effects,
-            );
+            let now = model.card_clock.now();
+            crate::code_mode_view::key_answer(model, decision, now, &mut effects);
         }
         Msg::ReviewCodeChanges => crate::code_mode_view::review_changes(model, &mut effects),
         Msg::NextPane => {

@@ -953,7 +953,7 @@ fn finish_review_says_what_is_left_and_leads_there() {
         };
         ws.store.add_comment_proposal(&draft, "assistant").unwrap();
         let proposals = ws.store.list_comment_proposals(ws.session.id, true);
-        s.assistant.proposals = proposals.unwrap();
+        s.set_suggestions(proposals.unwrap());
     });
     text_key(&mut rt, "P");
     let drawn = drawn_text(&rt);

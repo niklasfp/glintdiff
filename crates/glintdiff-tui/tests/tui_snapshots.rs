@@ -8422,7 +8422,7 @@ fn commit_subjects_and_assistant_answers_link_their_references() {
             "It implements PROJ-1234 and closes #37; UTF-8 is not an issue.".into(),
         )),
     );
-    model.assistant.finish(None);
+    let _ = update(&mut model, Msg::AssistantFinished(Ok(Default::default())));
     let screen = render_to_string(&mut model, 170, 40);
     assert!(screen.contains("It implements PROJ-1234"), "{screen}");
     let on_answer_row = |text: &str, url: &str| {
@@ -8438,6 +8438,57 @@ fn commit_subjects_and_assistant_answers_link_their_references() {
         frame_links(&model)
     );
     assert!(on_answer_row("#37", GITHUB_37));
+}
+
+#[test]
+fn an_answer_of_the_assistant_is_drawn_as_markdown_in_both_conversations() {
+    use glintdiff_core::assistant::{AssistantChat, AssistantEvent};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.config.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
+    let _ = update(&mut model, Msg::ToggleInspector);
+    model.inspector_tab = InspectorTab::Assistant;
+    model.assistant.begin_turn("Is **this** safe?");
+    let _ = update(
+        &mut model,
+        Msg::AssistantEvent(AssistantEvent::TextDelta(
+            "## Yes\n\nIt **saturates**, see `calc.rs`:\n\n- one\n- two\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n\
+             <script>x</script>![shot](https://example.com/a.png) and **open bold te"
+                .into(),
+        )),
+    );
+    let streaming = render_to_string(&mut model, 170, 40);
+    assert!(streaming.contains("open bold▍"), "{streaming}");
+    assert!(!streaming.contains("**open"), "{streaming}");
+    let _ = update(
+        &mut model,
+        Msg::AssistantEvent(AssistantEvent::TextDelta("xt**.".into())),
+    );
+    let _ = update(&mut model, Msg::AssistantFinished(Ok(Default::default())));
+    let screen = render_to_string(&mut model, 170, 40);
+    for shown in [
+        "It saturates, see calc.rs:",
+        "• one",
+        "open bold text.",
+        "image: shot",
+    ] {
+        assert!(screen.contains(shown), "{shown:?} in {screen}");
+    }
+    for gone in ["## Yes", "**saturates", "|---|", "<script>"] {
+        assert!(!screen.contains(gone), "{gone:?} in {screen}");
+    }
+    // The question stays as the reviewer typed it.
+    assert!(screen.contains("› Is **this** safe?"), "{screen}");
+
+    // Code Mode's conversation goes through the same.
+    model.code_assistant = AssistantChat::default();
+    let _ = update(
+        &mut model,
+        Msg::CodeEvent(AssistantEvent::TextDelta("Done with **both** ".into())),
+    );
+    assert!(model.code_answers.get(0).is_some());
 }
 
 #[test]
@@ -8891,7 +8942,7 @@ fn a_link_cut_at_the_edge_or_still_arriving_is_not_a_link() {
         }
     }
 
-    // An answer that is still streaming may end in half a key: nothing in it is linked yet.
+    // An answer that is still streaming may end in half a key: the word waits until it is whole.
     model.config.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
     let _ = update(&mut model, Msg::ToggleInspector);
     model.inspector_tab = InspectorTab::Assistant;
@@ -8901,7 +8952,8 @@ fn a_link_cut_at_the_edge_or_still_arriving_is_not_a_link() {
         Msg::AssistantEvent(AssistantEvent::TextDelta("It implements PROJ-12".into())),
     );
     let screen = render_to_string(&mut model, 170, 30);
-    assert!(screen.contains("It implements PROJ-12"), "{screen}");
+    assert!(screen.contains("It implements"), "{screen}");
+    assert!(!screen.contains("PROJ-12 "), "{screen}");
     assert!(
         model.links.frame.iter().all(|l| l.y == 0),
         "{:?}",
@@ -8911,7 +8963,7 @@ fn a_link_cut_at_the_edge_or_still_arriving_is_not_a_link() {
         &mut model,
         Msg::AssistantEvent(AssistantEvent::TextDelta("34.".into())),
     );
-    model.assistant.finish(None);
+    let _ = update(&mut model, Msg::AssistantFinished(Ok(Default::default())));
     let _ = render_to_string(&mut model, 170, 30);
     assert!(
         model
@@ -21930,6 +21982,81 @@ fn turning_code_mode_off_stops_the_agent_once_it_is_saved() {
     assert_eq!(model.overlay, Overlay::None);
 }
 
+/// An agent goes on for as long as it is the one the settings name: another backend or command
+/// stops it, in both modes, and a request it asked is gone. Another model is for the next turn.
+#[test]
+fn another_assistant_saved_in_settings_stops_the_agent_and_another_model_does_not() {
+    use glintdiff_core::assistant::AssistantEvent;
+    use glintdiff_core::config::AssistantBackend;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    type Change = fn(&mut AppConfig);
+    let changes: [(&str, bool, Change); 5] = [
+        ("another backend", true, |config| {
+            config.assistant.backend = AssistantBackend::ClaudeCode;
+        }),
+        ("off", true, |config| {
+            config.assistant.backend = AssistantBackend::Off;
+        }),
+        ("another command", true, |config| {
+            config.assistant.acp.command = "codex-acp".to_string();
+        }),
+        ("another model", false, |config| {
+            config.assistant.acp.model = Some("other".to_string());
+        }),
+        (
+            "the command of a backend that is not used",
+            false,
+            |config| {
+                config.assistant.claude_code.command = "other".to_string();
+            },
+        ),
+    ];
+    for (what, stops, change) in changes {
+        for code in [true, false] {
+            let what = format!("{what}, {}", if code { "Code" } else { "Ask" });
+            let mut model = code_mode_model(&ws);
+            if code {
+                let _ = update(&mut model, Msg::CodeModeChecked(None));
+                model.code_assistant.begin_turn("Rename it.");
+                let asked = AssistantEvent::PermissionRequested(edit_prompt(1, true));
+                let _ = update(&mut model, Msg::CodeEvent(asked));
+                assert!(model.code_assistant.waiting_permission().is_some());
+            } else {
+                model.assistant.begin_turn("What is this?");
+            }
+            let mut saved = model.config.clone();
+            change(&mut saved);
+            let answer = Msg::ConfigSaved(Box::new(saved), Ok("Saved settings.".to_string()));
+            let effects = update(&mut model, answer);
+            assert_eq!(model.code_mode(), code && !stops, "{what}");
+            assert_eq!(
+                effects.first() == Some(&Effect::LeaveCodeMode),
+                code && stops,
+                "{what}: {effects:?}"
+            );
+            assert_eq!(
+                effects.contains(&Effect::AssistantCancel),
+                stops,
+                "{what}: {effects:?}"
+            );
+            let said = model.status_message.clone().unwrap();
+            let stopped = "Stopped the agent: the assistant was changed in Settings.";
+            assert_eq!(said.contains(stopped), stops, "{what}: {said}");
+        }
+    }
+
+    // With nothing running there is nothing to stop.
+    let mut model = code_mode_model(&ws);
+    let mut saved = model.config.clone();
+    saved.assistant.backend = AssistantBackend::ClaudeCode;
+    let answer = Msg::ConfigSaved(Box::new(saved), Ok("Saved settings.".to_string()));
+    let effects = update(&mut model, answer);
+    assert!(!effects.contains(&Effect::AssistantCancel), "{effects:?}");
+    assert_eq!(model.status_message.as_deref(), Some("Saved settings."));
+}
+
 #[test]
 fn settings_lists_the_trusted_worktrees_and_stops_trusting_one_at_once() {
     use glintdiff_core::code_mode_trust::CodeModeTrust;
@@ -22250,6 +22377,42 @@ fn each_view_and_mode_offers_its_own_quick_actions() {
 }
 
 #[test]
+fn code_mode_says_what_each_agent_asks_about_and_reads_without_asking() {
+    use glintdiff_core::assistant::code_mode::{AssistantMode, CodeAgent, code_mode_agent};
+    use glintdiff_core::code_mode_trust::asks_and_reads;
+    // The panel's text without its frame, its rows joined.
+    let panel = |model: &mut AppModel| {
+        let screen = render_to_string(model, 200, 40);
+        let left = usize::from(cell_of(&screen, "Code Mode: ask", None).0);
+        let rows = screen.lines().map(|line| {
+            let row: String = line.chars().skip(left).collect();
+            row.trim_end_matches([' ', '│']).to_string()
+        });
+        rows.collect::<Vec<_>>().join(" ")
+    };
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = code_mode_model(&ws);
+    model.assistant_mode = AssistantMode::Code;
+    let mut late = Vec::new();
+    for command in [
+        "opencode acp",
+        "codex-acp",
+        "copilot --acp --stdio",
+        "claude-agent-acp",
+    ] {
+        model.config.assistant.acp.command = command.to_string();
+        let agent = code_mode_agent(&model.config.assistant).unwrap();
+        let shown = panel(&mut model);
+        assert!(shown.contains(asks_and_reads(agent)), "{command}: {shown}");
+        if shown.contains("only after it has read one") {
+            late.push(agent);
+        }
+    }
+    assert_eq!(late, [CodeAgent::Copilot, CodeAgent::ClaudeAgent]);
+}
+
+#[test]
 fn code_mode_with_an_agent_that_has_none_says_so_in_the_ai_tab_and_opens_settings() {
     use glintdiff_core::assistant::code_mode::{AssistantMode, CodeModeRefusal};
     use glintdiff_core::config::AssistantBackend;
@@ -22346,20 +22509,33 @@ fn an_untrusted_worktree_asks_before_code_mode_starts() {
         "{screen}"
     );
     assert!(screen.contains("Trust and start Code Mode"), "{screen}");
-    assert!(screen.contains("AGENTS.md"), "{screen}");
-    assert!(screen.contains("every Code Mode agent"), "{screen}");
+    let text = trust_dialog_text(&screen);
+    assert!(text.contains("AGENTS.md"), "{screen}");
     assert!(
-        screen.contains("caught only after it has happened"),
+        text.contains("Trust belongs to the folder, not to opencode."),
         "{screen}"
     );
-    assert!(screen.contains("again if its folder moves"), "{screen}");
+    assert!(
+        text.contains("caught only after it has happened"),
+        "{screen}"
+    );
+    assert!(
+        trust_dialog_text(&screen).contains("again if its folder moves"),
+        "{screen}"
+    );
     // With an agent whose question is longer, the words wrap onto more rows and the keys stay
     // on screen below them.
     let opencode = model.config.assistant.acp.command.clone();
     model.config.assistant.acp.command = "copilot --acp --stdio".to_string();
     let screen = render_to_string(&mut model, 156, 36);
-    assert!(screen.contains("not only GitHub Copilot CLI"), "{screen}");
-    assert!(screen.contains("again if its folder moves"), "{screen}");
+    assert!(
+        trust_dialog_text(&screen).contains("not to GitHub Copilot CLI."),
+        "{screen}"
+    );
+    assert!(
+        trust_dialog_text(&screen).contains("again if its folder moves"),
+        "{screen}"
+    );
     assert!(
         screen.contains("Enter: Trust and start Code Mode"),
         "{screen}"
@@ -22468,7 +22644,7 @@ fn the_trust_question_shows_what_holds_for_every_agent_first_and_scrolls_at_a_sm
         "copilot --acp --stdio",
         "claude-agent-acp",
     ] {
-        for (cols, rows) in [(80, 24), (100, 30)] {
+        for (cols, rows) in [(80, 24), (100, 24)] {
             let mut model = code_mode_model(&ws);
             model.config.assistant.acp.command = command.to_string();
             let workdir = std::path::PathBuf::from("/work/demo");
@@ -22477,11 +22653,11 @@ fn the_trust_question_shows_what_holds_for_every_agent_first_and_scrolls_at_a_sm
                 scroll: 0,
             };
             let sentences =
-                trust_question(&workdir, code_mode_agent(&model.config.assistant).unwrap());
+                trust_question(&workdir, code_mode_agent(&model.config.assistant).unwrap()).lines();
             let at = format!("{command} at {cols}x{rows}");
 
-            // Without scrolling: the question, the three sentences every agent shares, the keys,
-            // and the marker that there is more below.
+            // Without scrolling: the question, its folder, the two points that hold for every
+            // agent, the keys, and the marker that there is more below.
             let screen = render_to_string(&mut model, cols, rows);
             let text = trust_dialog_text(&screen);
             for sentence in &sentences[..4] {
@@ -22711,6 +22887,55 @@ fn opening_a_file_the_agent_asks_about_is_allowed_once_or_rejected() {
 }
 
 #[test]
+fn a_card_that_was_not_true_any_more_waits_again_and_its_keys_start_over() {
+    use glintdiff_core::assistant::AssistantEvent;
+    use glintdiff_core::assistant::code_mode::{
+        CARD_RENEWED_MESSAGE, HELD_KEY_GAP, PERMISSION_ARMING, PermissionArming,
+        PermissionDecision, TOO_SOON_MESSAGE,
+    };
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = code_mode_model(&ws);
+    let _ = update(&mut model, Msg::CodeModeChecked(None));
+    model.focus = glintdiff_tui::state::FocusPane::Inspector;
+    let long_ago = std::time::Instant::now() - PERMISSION_ARMING - HELD_KEY_GAP;
+    let _ = update(
+        &mut model,
+        Msg::CodeEvent(AssistantEvent::PermissionRequested(edit_prompt(1, true))),
+    );
+    model.permission_arming = PermissionArming::shown_since(1, long_ago);
+    let allow = || Msg::PermissionKey(PermissionDecision::AllowOnce);
+    assert_eq!(update(&mut model, allow()).len(), 1);
+
+    let _ = update(
+        &mut model,
+        Msg::CodeEvent(AssistantEvent::PermissionRenewed {
+            before: 1,
+            prompt: edit_prompt(2, true).renewed(),
+        }),
+    );
+    assert_eq!(model.status_message.as_deref(), Some(CARD_RENEWED_MESSAGE));
+    let screen = render_to_string(&mut model, 160, 36);
+    assert!(screen.contains("The worktree changed"), "{screen}");
+    assert!(screen.contains("Allow once"), "{screen}");
+    // The key that answered the card before does not answer this one, also when it is pressed
+    // again at once.
+    glintdiff_tui::code_mode_view::card_drawn(&mut model, std::time::Instant::now());
+    model.permission_key_at = Some(long_ago);
+    assert!(update(&mut model, allow()).is_empty());
+    assert_eq!(model.status_message.as_deref(), Some(TOO_SOON_MESSAGE));
+    model.permission_arming = PermissionArming::shown_since(2, long_ago);
+    model.permission_key_at = Some(long_ago);
+    assert_eq!(
+        update(&mut model, allow()),
+        vec![Effect::RespondPermission {
+            id: 2,
+            decision: PermissionDecision::AllowOnce
+        }]
+    );
+}
+
+#[test]
 fn a_permission_request_is_answered_by_key_and_by_button() {
     use glintdiff_core::assistant::AssistantEvent;
     use glintdiff_core::assistant::code_mode::PermissionDecision;
@@ -22793,7 +23018,10 @@ fn a_permission_request_is_answered_by_key_and_by_button() {
     assert!(
         update(
             &mut model,
-            Msg::AnswerPermission(PermissionDecision::AllowEditsInRepo)
+            Msg::AnswerPermission {
+                id: 3,
+                decision: PermissionDecision::AllowEditsInRepo
+            }
         )
         .is_empty()
     );
@@ -22806,7 +23034,10 @@ fn a_permission_request_is_answered_by_key_and_by_button() {
     model.focus = glintdiff_tui::state::FocusPane::Diff;
     let msg = glintdiff_tui::runtime::map_key(key, &model, 10);
     assert!(
-        !matches!(msg, Some(Msg::AnswerPermission(_) | Msg::PermissionKey(_))),
+        !matches!(
+            msg,
+            Some(Msg::AnswerPermission { .. } | Msg::PermissionKey(_))
+        ),
         "{msg:?}"
     );
     // So is a question being typed when the request arrives: its keys stay text.
@@ -22817,9 +23048,205 @@ fn a_permission_request_is_answered_by_key_and_by_button() {
     };
     let msg = glintdiff_tui::runtime::map_key_event(key, &model.overlay, 10);
     assert!(
-        !matches!(msg, Some(Msg::AnswerPermission(_) | Msg::PermissionKey(_))),
+        !matches!(
+            msg,
+            Some(Msg::AnswerPermission { .. } | Msg::PermissionKey(_))
+        ),
         "{msg:?}"
     );
+}
+
+/// A press answers the request it was made on, and one that allows only once the card has shown
+/// for as long as its keys need: the second press of a double click answers nothing.
+#[test]
+fn the_second_press_of_a_double_click_on_a_card_answers_nothing() {
+    use glintdiff_core::assistant::AssistantEvent;
+    use glintdiff_core::assistant::code_mode::{
+        CardClock, PERMISSION_ARMING, PermissionDecision, PermissionKind, PermissionPrompt,
+        TOO_SOON_MESSAGE,
+    };
+    use glintdiff_core::assistant::permission_change::sample::{Sample, change};
+    use std::time::Duration;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let edit = |id, sample| PermissionPrompt {
+        change: Some(std::sync::Arc::new(change(sample, "src/calc.rs"))),
+        ..edit_prompt(id, true)
+    };
+    let command = PermissionPrompt {
+        kind: PermissionKind::Execute,
+        title: "Run the tests".to_string(),
+        targets: vec!["cargo test".to_string()],
+        ..edit_prompt(1, false)
+    };
+    let asked = |prompt| Msg::CodeEvent(AssistantEvent::PermissionRequested(prompt));
+    let second = |decision| Effect::RespondPermission { id: 2, decision };
+    for what in ["renewed", "a command, then an edit", "both wait"] {
+        for (label, mark, allows) in [
+            ("Allow once", "[y]", PermissionDecision::AllowOnce),
+            ("Allow edits", "[Y]", PermissionDecision::AllowEditsInRepo),
+        ] {
+            let mut model = code_mode_model(&ws);
+            model.card_clock = CardClock::by_hand();
+            let _ = update(&mut model, Msg::CodeModeChecked(None));
+            model.focus = glintdiff_tui::state::FocusPane::Inspector;
+            let first = match what {
+                "a command, then an edit" => command.clone(),
+                _ => edit(1, Sample::Placed),
+            };
+            let _ = update(&mut model, asked(first));
+            if what == "both wait" {
+                let _ = update(&mut model, asked(edit(2, Sample::Placed)));
+            }
+            let _ = render_to_string(&mut model, 156, 36);
+            model.card_clock.advance(PERMISSION_ARMING);
+            let screen = render_to_string(&mut model, 156, 36);
+            let at = cell_of(&screen, "Allow once", Some("[y]"));
+            assert_eq!(click(&mut model, at).len(), 1, "{what}");
+            match what {
+                "renewed" => {
+                    let event = AssistantEvent::PermissionRenewed {
+                        before: 1,
+                        prompt: edit(2, Sample::AsSent).renewed(),
+                    };
+                    let _ = update(&mut model, Msg::CodeEvent(event));
+                }
+                "a command, then an edit" => {
+                    let _ = update(&mut model, asked(edit(2, Sample::Placed)));
+                }
+                _ => {}
+            }
+            // Before the next frame the press is still on the card that was answered.
+            assert!(click(&mut model, at).is_empty(), "{what}");
+            // At the same cell, and on the answer where it is now.
+            let screen = render_to_string(&mut model, 156, 36);
+            let now_at = cell_of(&screen, label, Some(mark));
+            model
+                .card_clock
+                .advance(PERMISSION_ARMING - Duration::from_millis(1));
+            let _ = render_to_string(&mut model, 156, 36);
+            assert!(click(&mut model, at).is_empty(), "{what}");
+            model.status_message = None;
+            assert!(click(&mut model, now_at).is_empty(), "{what}: {label}");
+            assert_eq!(model.status_message.as_deref(), Some(TOO_SOON_MESSAGE));
+            // Once it has shown for the time, each way of allowing it answers.
+            model.card_clock.advance(Duration::from_millis(1));
+            let _ = render_to_string(&mut model, 156, 36);
+            assert_eq!(click(&mut model, now_at), [second(allows)], "{what}");
+        }
+    }
+}
+
+/// `Reject` answers at once, and like the others only the request whose card it is on.
+#[test]
+fn a_press_answers_no_other_request_than_the_one_it_was_made_on() {
+    use glintdiff_core::assistant::AssistantEvent;
+    use glintdiff_core::assistant::code_mode::{
+        ANOTHER_REQUEST_MESSAGE, CardClock, PERMISSION_ARMING, PermissionDecision,
+    };
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = code_mode_model(&ws);
+    model.card_clock = CardClock::by_hand();
+    let _ = update(&mut model, Msg::CodeModeChecked(None));
+    for id in [1, 2] {
+        let event = AssistantEvent::PermissionRequested(edit_prompt(id, true));
+        let _ = update(&mut model, Msg::CodeEvent(event));
+    }
+    let screen = render_to_string(&mut model, 156, 36);
+    let reject = cell_of(&screen, "Reject", Some("[n]"));
+    let rejected = |id| Effect::RespondPermission {
+        id,
+        decision: PermissionDecision::Reject,
+    };
+    assert_eq!(click(&mut model, reject), [rejected(1)]);
+    // The second press comes before the frame that shows the next card.
+    assert!(click(&mut model, reject).is_empty());
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some(ANOTHER_REQUEST_MESSAGE)
+    );
+    let _ = render_to_string(&mut model, 156, 36);
+    model.card_clock.advance(PERMISSION_ARMING);
+    let msg = Msg::AnswerPermission {
+        id: 1,
+        decision: PermissionDecision::AllowOnce,
+    };
+    assert!(update(&mut model, msg).is_empty());
+    let waiting = model.code_assistant.waiting_permission();
+    assert_eq!(waiting.map(|prompt| prompt.id), Some(2));
+}
+
+/// `n` rejects without room for the request, but a held one only the request it was pressed for.
+#[test]
+fn a_held_n_rejects_only_the_request_it_was_pressed_for() {
+    use glintdiff_core::assistant::AssistantEvent;
+    use glintdiff_core::assistant::code_mode::{
+        CardClock, HELD_KEY_GAP, PERMISSION_ARMING, PermissionDecision,
+    };
+    use std::time::Duration;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    for rows in [36, 12] {
+        let mut model = code_mode_model(&ws);
+        model.card_clock = CardClock::by_hand();
+        model.focus = glintdiff_tui::state::FocusPane::Inspector;
+        let _ = update(&mut model, Msg::CodeModeChecked(None));
+        for id in [1, 2] {
+            let event = AssistantEvent::PermissionRequested(edit_prompt(id, true));
+            let _ = update(&mut model, Msg::CodeEvent(event));
+        }
+        let press = |model: &mut AppModel, after: Duration| {
+            let _ = render_to_string(model, 156, rows);
+            model.card_clock.advance(after);
+            update(model, Msg::PermissionKey(PermissionDecision::Reject))
+        };
+        let rejected = |id| Effect::RespondPermission {
+            id,
+            decision: PermissionDecision::Reject,
+        };
+        assert_eq!(press(&mut model, PERMISSION_ARMING), [rejected(1)]);
+        // The terminal repeats it after a moment, and then quickly.
+        assert!(press(&mut model, Duration::from_millis(400)).is_empty());
+        for _ in 0..40 {
+            assert!(press(&mut model, Duration::from_millis(30)).is_empty());
+        }
+        assert_eq!(press(&mut model, HELD_KEY_GAP), [rejected(2)]);
+    }
+}
+
+/// An answer that allows is muted until it answers, in the same place.
+#[test]
+fn an_answer_that_does_not_count_yet_looks_like_it() {
+    use glintdiff_core::assistant::code_mode::{CardClock, PERMISSION_ARMING};
+    use glintdiff_core::assistant::permission_change::sample::Sample;
+    use ratatui::style::Modifier;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = card_model(&ws, Sample::Placed);
+    model.card_clock = CardClock::by_hand();
+    let mut looks = || {
+        let screen = render_to_string(&mut model, 156, 36);
+        let mut terminal = Terminal::new(TestBackend::new(156, 36)).unwrap();
+        terminal.draw(|frame| render(&mut model, frame)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        model.card_clock.advance(PERMISSION_ARMING);
+        ["[y]", "[Y]", "[n]"].map(|mark| {
+            let at = cell_of(&screen, mark, None);
+            let cell = &buffer[at];
+            (at, cell.modifier.contains(Modifier::DIM), cell.fg)
+        })
+    };
+    let (before, after) = (looks(), looks());
+    assert_eq!(before.map(|b| b.1), [true, true, false]);
+    assert_eq!(after.map(|b| b.1), [false; 3]);
+    assert_eq!(before.map(|b| b.0), after.map(|b| b.0), "nothing moves");
+    assert_ne!(before[0].2, after[0].2);
+    assert_eq!(before[2], after[2]);
 }
 
 /// The `AI` tab with the card of an edit that waits and shows `sample` as its change.
@@ -23067,16 +23494,17 @@ fn a_card_with_no_room_for_the_change_says_so() {
 /// button was, until there is room for it, and its keys count anew from then.
 #[test]
 fn a_request_with_no_room_can_only_be_rejected() {
-    use glintdiff_core::assistant::code_mode::{PERMISSION_ARMING, PermissionDecision};
+    use glintdiff_core::assistant::code_mode::{CardClock, PERMISSION_ARMING, PermissionDecision};
     use glintdiff_core::assistant::permission_change::sample::Sample;
     use glintdiff_tui::code_mode_view::{answer, card_drawn, key_answer};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let dir = setup_repo();
     let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
     let waits = |model: &AppModel| model.shown_assistant().waiting_permission().is_some();
     let mut model = card_model(&ws, Sample::Long);
-    let start = Instant::now();
+    model.card_clock = CardClock::by_hand();
+    let start = model.card_clock.now();
     let screen = render_to_string(&mut model, 156, 12);
     card_drawn(&mut model, start);
     assert!(screen.contains("No room to show"), "{screen}");
@@ -23096,8 +23524,8 @@ fn a_request_with_no_room_can_only_be_rejected() {
         assert!(said.contains("larger"), "{said}");
     }
     // With room, the keys count from the first frame that shows the request.
-    std::thread::sleep(PERMISSION_ARMING);
-    let before = Instant::now();
+    model.card_clock.advance(PERMISSION_ARMING);
+    let before = model.card_clock.now();
     assert!(model.permission_arming.armed(1, before));
     let screen = render_to_string(&mut model, 156, 36);
     assert!(screen.contains("[y] Allow once"), "{screen}");
@@ -23118,7 +23546,7 @@ fn a_request_with_no_room_can_only_be_rejected() {
 #[test]
 fn a_card_left_for_another_view_comes_back_as_it_was_and_counts_anew() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use glintdiff_core::assistant::code_mode::PERMISSION_ARMING;
+    use glintdiff_core::assistant::code_mode::{CardClock, PERMISSION_ARMING};
     use glintdiff_core::assistant::permission_change::sample::Sample;
 
     let dir = setup_repo();
@@ -23141,15 +23569,16 @@ fn a_card_left_for_another_view_comes_back_as_it_was_and_counts_anew() {
     };
 
     let mut model = card_model(&ws, Sample::Long);
+    model.card_clock = CardClock::by_hand();
     model.code_agent = Some(glintdiff_core::assistant::code_mode::CodeAgent::Opencode);
     let _ = render_to_string(&mut model, 156, 36);
     let _ = press(&mut model, ctrl('d'));
     let screen = render_to_string(&mut model, 156, 36);
     assert!(screen.contains("^d/^u · rows 11–"), "{screen}");
     let left = steps(&screen);
-    std::thread::sleep(PERMISSION_ARMING);
+    model.card_clock.advance(PERMISSION_ARMING);
     assert!(
-        model.permission_arming.armed(1, std::time::Instant::now()),
+        model.permission_arming.armed(1, model.card_clock.now()),
         "the card was seen"
     );
 
@@ -23173,7 +23602,7 @@ fn a_card_left_for_another_view_comes_back_as_it_was_and_counts_anew() {
     assert_eq!(steps(&screen), left, "{screen}");
     assert!(press(&mut model, ch('y')).is_empty());
     assert!(waits(&model), "it was seen again only now");
-    std::thread::sleep(PERMISSION_ARMING);
+    model.card_clock.advance(PERMISSION_ARMING);
     let _ = render_to_string(&mut model, 156, 36);
     assert_eq!(press(&mut model, ch('y')).len(), 1);
     assert!(!waits(&model));
@@ -23565,9 +23994,11 @@ fn an_answer_that_is_wider_than_the_card_goes_on_below() {
         let answers = hits.iter().any(|hit| {
             matches!(
                 hit,
-                Hit::Action(Action::Permission(
-                    glintdiff_core::assistant::code_mode::PermissionDecision::AllowEditsInRepo
-                ))
+                Hit::Action(Action::Permission {
+                    id: 1,
+                    decision:
+                        glintdiff_core::assistant::code_mode::PermissionDecision::AllowEditsInRepo,
+                })
             )
         });
         assert!(answers, "{hits:?}");
@@ -24658,7 +25089,7 @@ mod the_file_an_agent_changes {
 #[test]
 fn a_request_out_of_sight_stands_in_the_footer_and_leads_to_its_card() {
     use glintdiff_core::assistant::AssistantEvent;
-    use glintdiff_core::assistant::code_mode::PERMISSION_ARMING;
+    use glintdiff_core::assistant::code_mode::{CardClock, PERMISSION_ARMING};
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     let dir = setup_repo();
@@ -24672,6 +25103,7 @@ fn a_request_out_of_sight_stands_in_the_footer_and_leads_to_its_card() {
     };
     let asks = "⚠ opencode asks to edit calc.rs";
     let mut model = code_mode_model(&ws);
+    model.card_clock = CardClock::by_hand();
     let _ = update(&mut model, Msg::CodeModeChecked(None));
     model.code_agent = Some(glintdiff_core::assistant::code_mode::CodeAgent::Opencode);
     let _ = update(&mut model, Msg::ToggleWorkspaceView);
@@ -24721,7 +25153,7 @@ fn a_request_out_of_sight_stands_in_the_footer_and_leads_to_its_card() {
     let effects = update(&mut model, y);
     assert!(effects.is_empty(), "{effects:?}");
     assert!(model.code_assistant.waiting_permission().is_some());
-    std::thread::sleep(PERMISSION_ARMING + std::time::Duration::from_millis(50));
+    model.card_clock.advance(PERMISSION_ARMING);
     let _ = footer(&mut model);
     let y = key(&mut model, 'y').unwrap();
     let effects = update(&mut model, y);

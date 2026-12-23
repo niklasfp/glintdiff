@@ -476,7 +476,7 @@ fn each_tab_keeps_the_pane_that_had_the_keyboard() {
 #[test]
 fn a_field_left_with_its_tab_does_not_take_the_keyboard_from_another_one() {
     let fx = crossing_fixture();
-    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    let mut rt = polled_window(with_an_assistant(fx.config.clone()));
     settle(&mut rt);
     // Code is left in its file list, with the assistant beside it.
     text_key(&mut rt, "3");

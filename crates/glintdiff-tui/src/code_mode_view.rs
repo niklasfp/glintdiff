@@ -12,17 +12,19 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use glintdiff_core::assistant::code_mode::{
-    ALLOW_EDITS_LABEL, ALLOW_ONCE_LABEL, AssistantMode, CHECKING_WORKTREE, CODE_MODE_BADGE,
-    CodeAgent, CodeModeFacts, CodeModeRefusal, CodeModeState, DiskAnswer, HELD_KEY_GAP,
-    PermissionDecision, PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL, TOO_SOON_MESSAGE,
-    WorktreePresence, agent_in_sentence, code_mode_agent, code_mode_state, files_modified_chip,
-    waiting_sentence,
+    ALLOW_EDITS_LABEL, ALLOW_ONCE_LABEL, ANOTHER_REQUEST_MESSAGE, AssistantMode, CHECKING_WORKTREE,
+    CODE_MODE_BADGE, CodeAgent, CodeModeFacts, CodeModeRefusal, CodeModeState, DiskAnswer,
+    HELD_KEY_GAP, PermissionDecision, PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL,
+    TOO_SOON_MESSAGE, WorktreePresence, agent_in_sentence, code_mode_agent, code_mode_state,
+    files_modified_chip, waiting_sentence,
 };
 use glintdiff_core::assistant::permission_change::{
     AS_THE_AGENT_DESCRIBES_IT, ChangeLine, ChangeRow, ProposedChange,
 };
 use glintdiff_core::assistant::permission_request::Detail;
-use glintdiff_core::code_mode_trust::{TRUST_CANCEL_LABEL, TRUST_CONFIRM_LABEL, trust_question};
+use glintdiff_core::code_mode_trust::{
+    TRUST_CANCEL_LABEL, TRUST_CONFIRM_LABEL, TRUST_TAKE_BACK, trust_question,
+};
 use glintdiff_core::diff::DiffLineKind;
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::trusted_worktrees::TrustAnswer;
@@ -390,6 +392,26 @@ pub fn key_answer(
     answer(model, decision, effects);
 }
 
+/// A press on an answer of the card of the request `id`, which answers that request and no
+/// other. One that allows waits as the keys do; `Reject` answers at once.
+pub fn press_answer(
+    model: &mut AppModel,
+    id: u64,
+    decision: PermissionDecision,
+    effects: &mut Vec<Effect>,
+) {
+    let waiting = model.code_assistant.waiting_permission();
+    if waiting.is_none_or(|prompt| prompt.id != id) {
+        model.status_message = Some(ANOTHER_REQUEST_MESSAGE.to_string());
+        return;
+    }
+    if decision.allows() && !model.permission_arming.armed(id, model.card_clock.now()) {
+        model.status_message = Some(TOO_SOON_MESSAGE.to_string());
+        return;
+    }
+    answer(model, decision, effects);
+}
+
 /// "Review changes →": Review View, with the mode that shows what the agent changed.
 pub fn review_changes(model: &mut AppModel, effects: &mut Vec<Effect>) {
     let target = match model.target {
@@ -672,7 +694,8 @@ pub fn permission_card(
         .collect()
 }
 
-/// The answers of a card, each with its key; only `Reject` unless it can be `allowed`.
+/// The answers of a card, each with its key; only `Reject` unless it can be `allowed`. One that
+/// does not answer yet is muted.
 fn answer_rows(
     model: &AppModel,
     prompt: &PermissionPrompt,
@@ -680,6 +703,8 @@ fn answer_rows(
     allowed: bool,
 ) -> Vec<(Line<'static>, Option<Hit>)> {
     let t = &model.tui_theme;
+    let id = prompt.id;
+    let ready = model.permission_arming.armed(id, model.card_clock.now());
     let mut rows: Vec<(Line<'static>, Option<Hit>)> = Vec::new();
     // An answer is named whole too, in a second row where it has to be.
     let mut button = |key: char, label: &str, decision: PermissionDecision| {
@@ -689,13 +714,19 @@ fn answer_rows(
                 0 => format!("[{key}]"),
                 _ => "   ".to_string(),
             };
-            let key_style = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
+            let [key_style, ink] = if decision.allows() && !ready {
+                [Style::default().fg(t.muted).add_modifier(Modifier::DIM); 2]
+            } else {
+                let key_style = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
+                [key_style, Style::default().fg(t.ink)]
+            };
             let line = Line::from(vec![
                 Span::raw("   "),
                 Span::styled(mark, key_style),
-                Span::styled(format!(" {words}"), Style::default().fg(t.ink)),
+                Span::styled(format!(" {words}"), ink),
             ]);
-            rows.push((line, Some(Hit::Action(Action::Permission(decision)))));
+            let press = Action::Permission { id, decision };
+            rows.push((line, Some(Hit::Action(press))));
         }
     };
     if allowed {
@@ -1046,19 +1077,22 @@ pub fn render_trust_dialog(
     let t = &model.tui_theme;
     let mut lines: Vec<Line<'static>> = Vec::new();
     let agent = code_mode_agent(&model.config.assistant).unwrap_or(CodeAgent::Opencode);
-    let sentences = trust_question(workdir, agent);
-    let count = sentences.len();
-    for (i, sentence) in sentences.into_iter().enumerate() {
-        let style = if i == 0 {
-            Style::default().fg(t.ink).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(t.ink)
-        };
-        lines.push(Line::styled(sentence, style));
-        if i + 1 < count {
-            lines.push(Line::raw(""));
-        }
+    let question = trust_question(workdir, agent);
+    let bold = Style::default().fg(t.ink).add_modifier(Modifier::BOLD);
+    lines.push(Line::styled(question.title, bold));
+    lines.push(Line::styled(
+        question.folder,
+        Style::default().fg(t.ink_secondary),
+    ));
+    for point in question.points {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            Span::styled(point.heading, bold),
+            Span::styled(format!(" {}", point.text), Style::default().fg(t.ink)),
+        ]));
     }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(TRUST_TAKE_BACK, Style::default().fg(t.ink)));
     let confirm = format!("Enter: {TRUST_CONFIRM_LABEL}");
     let cancel = format!("Esc: {TRUST_CANCEL_LABEL}");
     const GAP: &str = "    ";

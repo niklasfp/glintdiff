@@ -197,7 +197,7 @@ impl AnchorKind {
 }
 
 /// Diff side for line/range anchored comments.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum DiffSide {
     Old,
@@ -446,6 +446,32 @@ pub fn sample_edit_comments(path: &str) -> Vec<ReviewComment> {
     published.github_comment_id =
         Some("https://github.com/acme/platform/pull/7#pullrequestreview-1".into());
     comments
+}
+
+/// A canned suggestion of the assistant's for line `line` of `path`, for the scenes. Nothing is
+/// stored, and its id is negative, like [`sample_file_comments`].
+#[doc(hidden)]
+pub fn sample_suggestion(path: &str, line: u32) -> CommentProposal {
+    CommentProposal {
+        id: -1,
+        session_id: 0,
+        path: Some(path.to_string()),
+        anchor_kind: AnchorKind::Line,
+        side: DiffSide::New,
+        start_line: Some(line),
+        end_line: Some(line),
+        hunk_hash: None,
+        label: SystemLabel::Question.as_str().to_string(),
+        blocking: false,
+        body: "Should a value over the limit be an error here? The caller cannot tell that \
+               `min` was applied."
+            .to_string(),
+        snippet: None,
+        author_name: "assistant".to_string(),
+        state: ProposalState::Pending,
+        comment_id: None,
+        created_at: crate::comment_time::sample_written_at(),
+    }
 }
 
 /// Canned comments on `path` whose bodies are Markdown, for scenes and tests of how a body is
@@ -2014,7 +2040,25 @@ impl ReviewStore {
     /// Promotes a pending proposal to a local review comment (**human-only**). The comment stays
     /// local; publishing to a PR host is a separate, explicitly confirmed step.
     pub fn accept_comment_proposal(&self, proposal_id: i64) -> Result<ReviewComment> {
-        let proposal = self
+        self.accept_proposal(proposal_id, None)
+    }
+
+    /// Promotes a pending proposal with the text and label the reviewer gave it
+    /// (**human-only**). The comment and the decision are stored together or not at all.
+    pub fn accept_edited_proposal(
+        &self,
+        proposal_id: i64,
+        edit: &CommentEdit,
+    ) -> Result<ReviewComment> {
+        self.accept_proposal(proposal_id, Some(edit))
+    }
+
+    fn accept_proposal(
+        &self,
+        proposal_id: i64,
+        edit: Option<&CommentEdit>,
+    ) -> Result<ReviewComment> {
+        let mut proposal = self
             .conn
             .query_row(
                 "SELECT id, session_id, path, anchor_kind, side, start_line, end_line, hunk_hash,
@@ -2031,6 +2075,12 @@ impl ReviewStore {
                 "comment proposal #{proposal_id} was already {}",
                 proposal.state.as_str()
             )));
+        }
+
+        if let Some(edit) = edit {
+            proposal.label = edit.label.clone();
+            proposal.blocking = edit.blocking;
+            proposal.body = edit.body.clone();
         }
 
         let tx = self.conn.unchecked_transaction()?;
@@ -4330,6 +4380,68 @@ mod tests {
         let mut empty = draft;
         empty.body = "   ".into();
         assert!(store.add_comment_proposal(&empty, "assistant").is_err());
+    }
+
+    #[test]
+    fn a_proposal_can_be_accepted_with_another_text_and_label() {
+        let store = ReviewStore::open_in_memory().unwrap();
+        let session = store.ensure_session("feat/assistant", None, None).unwrap();
+        let draft = NewComment {
+            session_id: session.id,
+            path: Some("src/auth.rs".into()),
+            anchor_kind: AnchorKind::Line,
+            side: DiffSide::Old,
+            start_line: Some(42),
+            end_line: Some(43),
+            hunk_hash: Some("hh1".into()),
+            label: "blocker".into(),
+            blocking: true,
+            body: "Token expiry is never checked.".into(),
+            snippet: Some("-let exp = token.exp;".into()),
+        };
+        let proposal = store.add_comment_proposal(&draft, "assistant").unwrap();
+        let edit = |body: &str| CommentEdit {
+            label: "nit".into(),
+            blocking: false,
+            body: body.into(),
+        };
+
+        // A text that is no comment changes nothing: the suggestion still waits.
+        assert!(
+            store
+                .accept_edited_proposal(proposal.id, &edit("  "))
+                .is_err()
+        );
+        assert!(store.list_comments(session.id, None).unwrap().is_empty());
+        assert_eq!(
+            store
+                .list_comment_proposals(session.id, true)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let comment = store
+            .accept_edited_proposal(proposal.id, &edit("Check the expiry."))
+            .unwrap();
+        assert_eq!(
+            (
+                comment.label.as_str(),
+                comment.blocking,
+                comment.body.as_str()
+            ),
+            ("nit", false, "Check the expiry.")
+        );
+        // It stays where the assistant put it.
+        assert_eq!(comment.side, DiffSide::Old);
+        assert_eq!((comment.start_line, comment.end_line), (Some(42), Some(43)));
+        assert_eq!(comment.snippet, draft.snippet);
+        assert!(
+            store
+                .accept_edited_proposal(proposal.id, &edit("Again."))
+                .is_err()
+        );
+        assert_eq!(store.list_comments(session.id, None).unwrap().len(), 1);
     }
 
     #[test]

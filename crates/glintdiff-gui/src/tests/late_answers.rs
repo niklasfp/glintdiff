@@ -76,7 +76,7 @@ fn open_commit_row(rt: &mut Runtime<AppState>, row: usize) -> String {
 /// commit open in History, and every answer from here on is held back.
 fn two_items() -> (Fixture, Runtime<AppState>, [Reading; 2], String) {
     let (fx, linked) = open_work_fixture();
-    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    let mut rt = polled_window(with_an_assistant(fx.config.clone()));
     settle(&mut rt);
     rt.update(|s, _| s.open_worktree_repository(linked));
     settle(&mut rt);
@@ -285,7 +285,7 @@ fn home_opened_while_something_else_is_on_its_way_stays() {
     let fx = create_fixture();
     let key = long_pull_request(&fx);
     commit_with_long_message(&fx.config.repo_path);
-    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    let mut rt = polled_window(with_an_assistant(fx.config.clone()));
     settle(&mut rt);
     let target = key.target();
     rt.update(move |s, _| s.request_target_switch(target));
@@ -720,7 +720,7 @@ fn home_opened_while_the_repository_of_a_pull_request_opens_stays() {
     let fx = create_fixture();
     fetch_pull_request_locally(&fx);
     let other = create_fixture();
-    let mut rt = polled_window(AppState::from_config(other.config.clone(), false));
+    let mut rt = polled_window(with_an_assistant(other.config.clone()));
     settle(&mut rt);
     let repository = fx.config.repo_path.clone();
     rt.update(|s, _| {
@@ -812,7 +812,7 @@ fn the_file_list_stays_at_its_row_however_often_the_tabs_are_visited() {
     let mut code = std::fs::read_to_string(&pricing).unwrap();
     code.extend((0..6).map(|n| format!("\npub fn added_{n}() -> u32 {{\n    {n}\n}}\n")));
     std::fs::write(&pricing, code).unwrap();
-    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    let mut rt = polled_window(with_an_assistant(fx.config.clone()));
     settle(&mut rt);
     let scroll = |rt: &mut Runtime<AppState>, by: f32| {
         let [x, y] = rect_center(element_rect(rt, crate::focus_ui::NAV_SCROLL_KEY));
@@ -1038,7 +1038,7 @@ fn scroll_on(rt: &mut Runtime<AppState>, by: f32) {
 /// A window on two working trees and a comparison, each with a place in every tab.
 fn three_items() -> (Fixture, Runtime<AppState>, Vec<Expected>) {
     let (fx, linked) = open_work_fixture();
-    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    let mut rt = polled_window(with_an_assistant(fx.config.clone()));
     settle(&mut rt);
     rt.update(|s, _| s.open_worktree_repository(linked));
     settle(&mut rt);
