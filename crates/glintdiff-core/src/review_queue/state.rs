@@ -674,6 +674,7 @@ impl ReviewQueue {
                         row.local = Known::Known(LocalFacts {
                             clone: None,
                             remote: None,
+                            repository: None,
                             reviewed_files: 0,
                             flagged_files: 0,
                             open_comments: 0,
@@ -1687,6 +1688,7 @@ mod tests {
         let facts = LocalFacts {
             clone: None,
             remote: None,
+            repository: None,
             reviewed_files: 0,
             flagged_files: 0,
             open_comments: 0,
@@ -2127,6 +2129,7 @@ mod tests {
         let facts = LocalFacts {
             clone: None,
             remote: None,
+            repository: None,
             reviewed_files: 0,
             flagged_files: 0,
             open_comments: 1,
@@ -2322,6 +2325,7 @@ mod tests {
         let facts = LocalFacts {
             clone: None,
             remote: None,
+            repository: None,
             reviewed_files: 2,
             flagged_files: 0,
             open_comments: 0,
@@ -2380,6 +2384,7 @@ mod tests {
         LocalFacts {
             clone: clone.map(std::path::PathBuf::from),
             remote: clone.map(|_| "origin".to_string()),
+            repository: None,
             reviewed_files: 0,
             flagged_files: 0,
             open_comments: 0,
@@ -2916,6 +2921,7 @@ mod tests {
                     LocalFacts {
                         clone: Some(std::path::PathBuf::from("/repos/app")),
                         remote: Some("origin".to_string()),
+                        repository: None,
                         reviewed_files: 1,
                         flagged_files: 0,
                         open_comments: 0,

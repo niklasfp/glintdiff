@@ -973,6 +973,7 @@ fn queue_row(head: &str, opened: Option<String>) -> glintdiff_core::review_queue
         local: Known::Known(LocalFacts {
             clone: Some(PathBuf::from("/repos/app")),
             remote: Some("origin".to_string()),
+            repository: None,
             reviewed_files: 0,
             flagged_files: 0,
             open_comments: 0,

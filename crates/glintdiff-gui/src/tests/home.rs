@@ -860,6 +860,7 @@ fn after_publishing_n_opens_the_next_row_of_the_view_it_was_opened_from() {
                 LocalFacts {
                     clone: None,
                     remote: None,
+                    repository: None,
                     reviewed_files: 0,
                     flagged_files: 0,
                     open_comments: 0,
@@ -2559,7 +2560,7 @@ thread_local! {
 }
 
 /// Stands in for the fetch of a pull request that the fixture has fetched already.
-fn local_opening(
+pub(super) fn local_opening(
     _: &Path,
     reference: glintdiff_core::pull_request::PullRequestRef,
     _: &glintdiff_core::config::AppConfig,

@@ -396,6 +396,7 @@ fn sample_local_facts() -> Vec<(QueueItemKey, LocalFacts)> {
     let cloned = |reviewed_files, unpublished_comments| LocalFacts {
         clone: Some(PathBuf::from("/repos/app")),
         remote: Some("origin".to_string()),
+        repository: None,
         reviewed_files,
         flagged_files: 0,
         open_comments: unpublished_comments,
@@ -410,6 +411,7 @@ fn sample_local_facts() -> Vec<(QueueItemKey, LocalFacts)> {
             LocalFacts {
                 clone: None,
                 remote: None,
+                repository: None,
                 reviewed_files: 0,
                 flagged_files: 0,
                 open_comments: 0,
@@ -541,8 +543,8 @@ mod tests {
         assert_eq!(threads_text(&token.item.threads), "2 unresolved");
         assert_eq!(why_text(&token.item, SAMPLE_LOGIN), "you");
         assert_eq!(
-            local_line(token).as_deref(),
-            Some("3 of 6 files reviewed · 2 local drafts")
+            local_line(token, None).as_deref(),
+            Some("3 of 6 files marked reviewed · 2 local drafts")
         );
         let draft = rows[1].row;
         assert_eq!(threads_text(&draft.item.threads), "?");
@@ -550,8 +552,8 @@ mod tests {
             why_text(&draft.item, SAMPLE_LOGIN),
             "team: design · code owner"
         );
-        assert_eq!(local_line(draft), None);
-        assert_eq!(local_line(rows[3].row).as_deref(), Some("not cloned"));
+        assert_eq!(local_line(draft, None), None);
+        assert_eq!(local_line(rows[3].row, None).as_deref(), Some("not cloned"));
         assert_eq!(queue.status_line(&view, &sample_clock()), "updated 4m ago");
     }
 
@@ -595,14 +597,21 @@ mod tests {
         let labels: Vec<String> = rows.iter().map(|row| row.row.item.key.label()).collect();
         assert_eq!(labels, ["acme/app #412", "acme/app #398"]);
         assert_eq!(
-            local_line(rows[0].row).as_deref(),
-            Some("changed since you opened it · 3 of 6 files reviewed · 2 local drafts")
+            local_line(rows[0].row, None).as_deref(),
+            Some("changed since you opened it · 3 of 6 files marked reviewed · 2 local drafts")
         );
         let snoozed = ViewQuery::parse("is:snoozed").unwrap();
         let rows = queue.rows(&snoozed, None);
         let lines: Vec<Option<String>> = rows
             .iter()
-            .map(|row| second_line(row.row, queue.snooze_of(&row.row.item.key), &sample_clock()))
+            .map(|row| {
+                second_line(
+                    row.row,
+                    None,
+                    queue.snooze_of(&row.row.item.key),
+                    &sample_clock(),
+                )
+            })
             .collect();
         assert_eq!(
             lines,

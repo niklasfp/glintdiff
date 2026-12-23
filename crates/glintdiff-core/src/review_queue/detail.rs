@@ -930,7 +930,7 @@ impl DetailView {
                 Known::Unknown => "not known yet".to_string(),
                 known => text::threads_text(known),
             },
-            local: text::local_line(row),
+            local: text::local_line(row, None),
             description: prepared.map_or(Description::Empty, |p| p.description.clone()),
             linked_issues,
             notes: detail.map_or_else(Vec::new, unknown_notes),

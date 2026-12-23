@@ -16,7 +16,7 @@ use glintdiff_core::issues::StateCategory;
 use glintdiff_core::review_queue::detail::{
     CheckOutcome, DetailCache, DetailFetch, DetailRequest, DetailStatus, DetailView,
 };
-use glintdiff_core::review_queue::text::{clipped_line, one_line};
+use glintdiff_core::review_queue::text::{clipped_line, local_line, one_line};
 use rune::{Cursor, El, ScrollSpec, Tx, col, row, text};
 use rune_kit::Kit;
 use rune_kit::syntax::SyntaxTheme;
@@ -484,8 +484,16 @@ pub(crate) fn render_detail(
     facts = facts
         .child(fact("Checks", detail.checks.clone()))
         .child(fact("Threads", detail.threads.clone()));
-    if let Some(local) = &detail.local {
-        facts = facts.child(fact("Here", local.clone()));
+    // As its row says it, also while the review is open and goes on under Home.
+    let chosen = s
+        .home_selected()
+        .filter(|shown| shown.row.item.key == detail.key);
+    let here = match chosen {
+        Some(shown) => local_line(&shown.row, s.pull_request_files_done(&shown.row)),
+        None => detail.local.clone(),
+    };
+    if let Some(here) = here {
+        facts = facts.child(fact("Here", here));
     }
     if !detail.labels.is_empty() {
         facts = facts.child(fact("Labels", detail.labels.join(", ")));

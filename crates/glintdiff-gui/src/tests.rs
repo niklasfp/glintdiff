@@ -23,6 +23,7 @@ mod home_views;
 mod late_answers;
 mod narrow_panes;
 mod open_items;
+mod progress;
 mod repositories;
 mod switcher;
 

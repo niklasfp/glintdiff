@@ -3303,6 +3303,44 @@ fn diff_stat_from_row(
     })
 }
 
+/// How many files of a review are done, as far as the place that says it can know, and the one
+/// place that puts it into words. A list that shows a line about a review without opening it
+/// knows only what was stored, so it says `marked`; `reviewed` is said only of a review whose
+/// changes were compared with its marks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilesDone {
+    /// Counted in the opened review: a file that changed since it was marked is not among them.
+    Reviewed { reviewed: u64, total: u64 },
+    /// Stored `Reviewed` marks. A file that changed since still counts, and so does one that is
+    /// no longer among the changes. `total` is how many files the host says it has.
+    Marked { marked: u64, total: Option<u64> },
+}
+
+impl FilesDone {
+    /// `3 of 31 files reviewed`, `3 of 31 files marked reviewed` or `3 files marked reviewed`;
+    /// `None` when no file is marked, or the review has none.
+    pub fn text(self) -> Option<String> {
+        let files = |n: u64| if n == 1 { "file" } else { "files" };
+        match self {
+            Self::Reviewed { total: 0, .. } | Self::Marked { marked: 0, .. } => None,
+            Self::Reviewed { reviewed, total } => {
+                Some(format!("{reviewed} of {total} {} reviewed", files(total)))
+            }
+            // More marks than files: some are of files that are gone, so no part is claimed.
+            Self::Marked {
+                marked,
+                total: Some(total),
+            } if marked <= total => Some(format!(
+                "{marked} of {total} {} marked reviewed",
+                files(total)
+            )),
+            Self::Marked { marked, .. } => {
+                Some(format!("{marked} {} marked reviewed", files(marked)))
+            }
+        }
+    }
+}
+
 /// What a review database holds about the review of one branch, for a list of repositories
 /// that shows a line about each without opening any: counts of what was stored, and the cached
 /// pull request. Nothing here says how much of the branch is reviewed: that needs its change
@@ -3344,6 +3382,16 @@ impl ReviewGlance {
     /// The glance as one line, such as `3 files marked reviewed · 2 open comments · PR #12
     /// Title`; `None` when there is nothing to say.
     pub fn line(&self) -> Option<String> {
+        self.line_with(None)
+    }
+
+    /// [`Self::line`] for a review that is open in the app: `open` is how far it has come
+    /// there, said in place of the stored marks so that every place says the same.
+    pub fn line_with(&self, open: Option<FilesDone>) -> Option<String> {
+        let marked = FilesDone::Marked {
+            marked: self.reviewed_files,
+            total: None,
+        };
         let count = |n: u64, one: &str, many: &str| match n {
             0 => None,
             1 => Some(format!("1 {one}")),
@@ -3376,11 +3424,7 @@ impl ReviewGlance {
             }
         });
         let parts: Vec<String> = [
-            count(
-                self.reviewed_files,
-                "file marked reviewed",
-                "files marked reviewed",
-            ),
+            open.and_then(FilesDone::text).or_else(|| marked.text()),
             count(self.flagged_files, "flagged", "flagged"),
             count(self.open_comments, "open comment", "open comments"),
             pull_request,

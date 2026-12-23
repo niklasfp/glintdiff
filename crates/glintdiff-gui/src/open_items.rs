@@ -20,6 +20,11 @@ use std::path::{Path, PathBuf};
 
 use glintdiff_core::git::{DiffTarget, RepoContext};
 use glintdiff_core::history::{CommitLogQuery, HistorySubView};
+use glintdiff_core::pull_request::PullRequestKey;
+use glintdiff_core::refs::WorktreeInfo;
+use glintdiff_core::review_queue::{Known, QueueRow};
+use glintdiff_core::review_scope::RangePart;
+use glintdiff_core::store::FilesDone;
 use glintdiff_core::workspace_view::WorkspaceViews;
 
 use crate::frame_ui::{TabKeyboard, WindowTab, nav_scope_of, shortcut};
@@ -110,14 +115,19 @@ impl ItemStatus {
         self.reviewed as f32 / self.total as f32
     }
 
+    /// How many of its files are done, for the words about it.
+    pub fn files_done(&self) -> FilesDone {
+        FilesDone::Reviewed {
+            reviewed: self.reviewed as u64,
+            total: self.total as u64,
+        }
+    }
+
     /// The status in words, each after a comma, to follow the item's name.
     pub fn spoken(&self) -> String {
         let mut words = String::new();
-        if self.total > 0 {
-            words.push_str(&format!(
-                ", {} of {} files reviewed",
-                self.reviewed, self.total
-            ));
+        if let Some(done) = self.files_done().text() {
+            words.push_str(&format!(", {done}"));
         }
         if self.waiting {
             words.push_str(", an agent waits for your answer");
@@ -251,6 +261,27 @@ impl AppState {
         }
     }
 
+    /// The part `review`, of the repository that is open, was left at: all of it when it is not
+    /// among the open items.
+    pub(crate) fn part_left_at(&self, review: &DiffTarget) -> RangePart {
+        let items = &self.open_items;
+        let here = items.active.and_then(|id| items.get(id));
+        let left = here.and_then(|here| {
+            let mut of_repository = items
+                .items
+                .iter()
+                .filter(|item| item.repository == here.repository);
+            of_repository.find(|item| item.target.same_review(review))
+        });
+        left.map_or(RangePart::All, |item| {
+            if self.config.target.same_review(review) {
+                self.config.target.range_part()
+            } else {
+                item.target.range_part()
+            }
+        })
+    }
+
     /// Where the reader is in the review on screen.
     fn review_place(&mut self) -> ReviewPlace {
         let tab = self.tab();
@@ -362,6 +393,49 @@ impl AppState {
                 ..item.status
             }
         }
+    }
+
+    /// How far the review of what is checked out in `worktree` has come, when it is open.
+    ///
+    /// Home and the switcher list reviews by what is stored of them, which is not what a review
+    /// counts: a file that changed since it was marked is marked still. Of a review that is open
+    /// they say what its item says, so that one review never shows two numbers.
+    pub(crate) fn worktree_files_done(&self, worktree: &WorktreeInfo) -> Option<FilesDone> {
+        let id = self.open_items.of_worktree(worktree.path.as_deref()?)?;
+        let item = self.open_items.get(id)?;
+        // Another branch was checked out since: the item is still about the one before.
+        let same = worktree
+            .head_branch
+            .as_ref()
+            .is_none_or(|branch| *branch == item.review);
+        same.then(|| self.item_status(item).files_done())
+    }
+
+    /// [`Self::worktree_files_done`] for the pull request of a row of the Review Queue.
+    pub(crate) fn pull_request_files_done(&self, row: &QueueRow) -> Option<FilesDone> {
+        let Known::Known(local) = &row.local else {
+            return None;
+        };
+        let (repository, remote) = (local.repository.as_ref()?, local.remote.as_ref()?);
+        let review = PullRequestKey::new(remote, row.item.key.number).ok()?;
+        self.open_items
+            .items
+            .iter()
+            .find(|item| {
+                item.repository == *repository
+                    && PullRequestKey::from_target(&item.target).as_ref() == Some(&review)
+            })
+            .map(|item| self.item_status(item).files_done())
+    }
+
+    /// Another value whenever a list has to say something else about the open items: which they
+    /// are, or how far one has come.
+    pub(crate) fn open_items_stamp(&self) -> (u64, Vec<ItemStatus>) {
+        let items = self.open_items.items.iter();
+        (
+            self.open_items.version,
+            items.map(|item| self.item_status(item)).collect(),
+        )
     }
 
     fn status_on_screen(&self) -> ItemStatus {

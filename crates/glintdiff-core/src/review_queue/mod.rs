@@ -168,6 +168,12 @@ pub struct QueueItem {
 pub struct LocalFacts {
     pub clone: Option<PathBuf>,
     pub remote: Option<String>,
+    /// The Git directory the clone shares with its worktrees, with links resolved: whether two
+    /// working trees are of one repository.
+    pub repository: Option<PathBuf>,
+    /// Files with a `Reviewed` mark, as [`ReviewGlance::reviewed_files`] counts them.
+    ///
+    /// [`ReviewGlance::reviewed_files`]: crate::store::ReviewGlance::reviewed_files
     pub reviewed_files: u64,
     pub flagged_files: u64,
     pub open_comments: u64,
@@ -301,6 +307,7 @@ mod tests {
             local: Known::Known(LocalFacts {
                 clone: Some(PathBuf::from("/repos/app")),
                 remote: Some("origin".to_string()),
+                repository: None,
                 reviewed_files: 3,
                 flagged_files: 1,
                 open_comments: 2,
@@ -324,6 +331,7 @@ mod tests {
         let facts = LocalFacts {
             clone: None,
             remote: None,
+            repository: None,
             reviewed_files: 0,
             flagged_files: 0,
             open_comments: 0,

@@ -16217,7 +16217,7 @@ mod review_queue {
             "acme/app #412",
             "Fix token refresh race",
             "@maria",
-            "3 of 6 files reviewed · 2 local drafts",
+            "3 of 6 files marked reviewed · 2 local drafts",
             "acme/web #1203",
             "New onboarding flow",
             "acme/infra #77",
@@ -16247,7 +16247,9 @@ mod review_queue {
         assert!(!asks_a_host(&effects), "{effects:?}");
         let screen = render_to_string(&mut model, 160, 40);
         assert!(
-            screen.contains("changed since you opened it · 3 of 6 files reviewed · 2 local drafts"),
+            screen.contains(
+                "changed since you opened it · 3 of 6 files marked reviewed · 2 local drafts"
+            ),
             "{screen}"
         );
         // The two snoozed rows are not in Needs review.

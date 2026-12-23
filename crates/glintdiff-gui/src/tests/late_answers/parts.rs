@@ -195,6 +195,42 @@ fn what_is_opened_after_a_part_was_asked_for_stays() {
     }
 }
 
+/// A pull request that is open already is one item: from its row on Home it comes back at the
+/// part it was left at, as it does from the strip.
+#[test]
+fn a_row_of_home_brings_its_review_back_at_the_part_it_was_left_at() {
+    let fx = create_fixture();
+    let mut rt = super::super::home::home_with_a_fetched_row(&fx);
+    let open = |rt: &mut Runtime<AppState>| {
+        rt.update(|s, _| s.open_pr.starter = super::super::home::local_opening);
+        press(rt, Key::Enter, plain());
+        await_opening(rt);
+        settle(rt);
+        assert!(!rt.state.home.open, "{:?}", rt.state.open_pr.error);
+    };
+    open(&mut rt);
+    text_key(&mut rt, "2");
+    settle(&mut rt);
+    let part = ask_for_part(&mut rt, COMMIT);
+    settle(&mut rt);
+    shows_part(&rt, COMMIT, &part, "chosen");
+
+    // From over the review itself, and by way of the branch.
+    for by_way_of_the_branch in [false, true] {
+        let when = format!("by way of the branch: {by_way_of_the_branch}");
+        if by_way_of_the_branch {
+            item_key(&mut rt, "1");
+            settle(&mut rt);
+            assert_ne!(rt.state.config.target, part, "{when}");
+        }
+        text_key(&mut rt, "Q");
+        settle(&mut rt);
+        open(&mut rt);
+        shows_part(&rt, COMMIT, &part, &when);
+        assert_eq!(rt.state.tab(), WindowTab::Changes, "{when}");
+    }
+}
+
 /// The words of Finish review are typed in a pane: whatever arrives, they stay text, and a
 /// dialog over them gives the keyboard back.
 #[test]

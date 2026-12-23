@@ -1434,6 +1434,7 @@ fn render_detail(
 fn row_second_line(panel: &QueuePanel, row: &VisibleRow<'_>) -> Option<String> {
     second_line(
         row.row,
+        None,
         panel.queue.snooze_of(&row.row.item.key),
         &panel.clock,
     )

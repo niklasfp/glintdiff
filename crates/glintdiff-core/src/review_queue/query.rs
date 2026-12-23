@@ -940,6 +940,7 @@ mod tests {
             local: Known::Known(crate::review_queue::LocalFacts {
                 clone: Some(std::path::PathBuf::from("/repos/app")),
                 remote: Some("origin".to_string()),
+                repository: None,
                 reviewed_files: 3,
                 flagged_files: 0,
                 open_comments: 1,
@@ -1405,6 +1406,7 @@ mod tests {
         row.local = Known::Known(crate::review_queue::LocalFacts {
             clone: None,
             remote: None,
+            repository: None,
             reviewed_files: 0,
             flagged_files: 0,
             open_comments: 0,
@@ -1773,6 +1775,7 @@ mod tests {
             Known::Known(crate::review_queue::LocalFacts {
                 clone: Some(std::path::PathBuf::from("/repos/app")),
                 remote: Some("origin".to_string()),
+                repository: None,
                 reviewed_files: 0,
                 flagged_files: 0,
                 open_comments: 0,

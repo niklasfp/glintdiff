@@ -211,6 +211,7 @@ mod tests {
                     LocalFacts {
                         clone: Some("/repos/secret-clone".into()),
                         remote: Some("origin".to_string()),
+                        repository: None,
                         reviewed_files: 1,
                         flagged_files: 0,
                         open_comments: 0,
