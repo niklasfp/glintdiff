@@ -109,6 +109,17 @@ tree-sitter-xml = "0.7"
 tree-sitter-yaml = "0.7"
 unicode-width = "0.2"
 
+# Debug builds and tests. Dependencies are built at opt-level 1, which makes the tests faster;
+# the workspace members, our own crates, stay at 0 because `"*"` matches only packages
+# that are not members, so an edit to them rebuilds as fast as before. Line tables keep file and
+# line in backtraces. A `debug` key under a package would win over `CARGO_PROFILE_DEV_DEBUG`, so
+# only the profile has one. Debug assertions and overflow checks stay on for every crate.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+
 # Pure-Rust image codecs and deflate run ~40x faster with optimizations on, keeping `cargo run`
 # image previews responsive without slowing down incremental builds of workspace crates.
 [profile.dev.package.image]
