@@ -7800,8 +7800,20 @@ fn outline_scene(s: &mut AppState, scene: OutlineScene) {
         }
     }
     if let Some((_, path)) = best {
-        s.open_repo_file(&path, true);
+        s.select_file(&path);
+        // The reader is in a changed method.
+        let items = s.symbols.items();
+        let changed = |item: &SymbolItem| item.change.is_some() && item.new_line.is_some();
+        let method = (items.iter()).position(|item| changed(item) && item.depth > 0);
+        if let Some(item) = method.or_else(|| items.iter().position(changed)) {
+            s.activate_symbol(item, None);
+        }
+        // Its file is a few rows below the top of the list.
+        let row = s.nav_rows().row_of_file(&path, &s.entries);
+        s.pending_nav_scroll = row.map(|row| row.saturating_sub(4));
     }
+    // A narrow window shows the list in place of the panel, as `b` does.
+    s.frame.list_brought_out = true;
     s.go_to_outline();
     match scene {
         OutlineScene::Changed => {}

@@ -8,6 +8,7 @@ use super::*;
 use crate::focus_ui::{NAV_PANE_KEY, NAV_SCROLL_KEY};
 use crate::frame_ui::{SPLITTER_WIDTH, WindowTab};
 use crate::pane_line::PaneLine;
+use crate::preview::{DIFF_SCROLL_KEY, SOURCE_SCROLL_KEY};
 use crate::symbols_ui::*;
 
 const CART: &str = "src/cart.rs";
@@ -289,6 +290,46 @@ fn a_press_and_enter_go_to_a_symbol_and_a_removed_one_shows_in_changes() {
     rt.update(|s, tx| s.jump_back(Some(tx)));
     settle(&mut rt);
     assert_eq!(rt.state.tab(), WindowTab::Code);
+}
+
+/// The line is on screen after a press, not only the cursor on it: in the diff and in the text.
+#[test]
+fn a_press_brings_the_line_of_a_symbol_far_away_into_the_pane() {
+    let fx = create_symbols_fixture();
+    let mut rt = window_of(&fx);
+    select(&mut rt, "src/many.rs");
+    for tab in [WindowTab::Changes, WindowTab::Code] {
+        rt.update(|s, _| s.show_tab(tab, None));
+        settle(&mut rt);
+        if tab == WindowTab::Code {
+            rt.update(|s, _| s.open_repo_file("src/many.rs", true));
+            settle(&mut rt);
+        }
+        go_to(&mut rt);
+        for (key, symbol) in [("G", 399), ("g", 0)] {
+            text_key(&mut rt, key);
+            if key == "g" {
+                text_key(&mut rt, key);
+            }
+            rest(&mut rt);
+            click(&mut rt, &symbol_row_key(symbol));
+            settle(&mut rt);
+            rest(&mut rt);
+            let (side, line) = rt.state.cursor_line().unwrap();
+            assert_eq!(rt.state.symbols.selected().unwrap().new_line, Some(line));
+            let (pane, row) = match rt.state.main_view_mode {
+                crate::MainViewMode::Diff => (DIFF_SCROLL_KEY, rt.state.diff_line_key(side, line)),
+                crate::MainViewMode::Source => (SOURCE_SCROLL_KEY, rt.state.source_line_key(line)),
+            };
+            assert!(is_drawn(&rt, &row), "{tab:?}: line {line}");
+            let [_, top, _, tall] = element_rect(&rt, pane);
+            let [_, y, _, h] = element_rect(&rt, &row);
+            assert!(
+                y >= top - 0.5 && y + h <= top + tall + 0.5,
+                "{tab:?}: line {line}"
+            );
+        }
+    }
 }
 
 #[test]
