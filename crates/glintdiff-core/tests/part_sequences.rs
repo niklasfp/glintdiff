@@ -918,14 +918,19 @@ fn a_damaged_row_beside_a_record_counts_as_none() {
 }
 
 /// What a sync stores of the pull request of the branch.
-fn has_pull_request(ws: &ReviewWorkspace, number: u64) {
-    let info = glintdiff_core::providers::PullRequestInfo {
+fn pull_request(number: u64) -> glintdiff_core::providers::PullRequestInfo {
+    glintdiff_core::providers::PullRequestInfo {
         provider: "github".into(),
         number,
         url: format!("https://github.com/acme/platform/pull/{number}"),
         ..Default::default()
-    };
-    ws.store.upsert_pr_cache(ws.session.id, &info).unwrap();
+    }
+}
+
+fn has_pull_request(ws: &ReviewWorkspace, number: u64) {
+    ws.store
+        .upsert_pr_cache(ws.session.id, &pull_request(number))
+        .unwrap();
 }
 
 /// Another branch was checked out while the publish dialog was open: its comments are not sent
@@ -975,7 +980,8 @@ fn a_review_goes_to_its_own_pull_request_or_nowhere() {
             &[],
             &labels,
             &Default::default(),
-        );
+        )
+        .confirmed_for(&pull_request(7));
         let sent = ws.publish_review_to_pr(&config, &request);
         match refused {
             Some(said) => {
@@ -1095,7 +1101,8 @@ fn nothing_is_written_to_a_pull_request_of_the_same_number_in_another_repository
             &[],
             &LabelSet::system(),
             &Default::default(),
-        );
+        )
+        .confirmed_for(&info);
         let sent = ws.publish_review_to_pr(&config, &request);
         assert_eq!(host.requests().len() > before, asked, "{case}: {sent:?}");
         match sent {
@@ -1175,7 +1182,8 @@ fn a_review_whose_comments_changed_since_it_was_confirmed_is_not_sent() {
             &comments,
             &LabelSet::system(),
             &Default::default(),
-        );
+        )
+        .confirmed_for(&pull_request(1));
         change(&repo.open(RangePart::All), id);
         // Refused before anything is asked of the host.
         match ws.publish_review_to_pr(&AppConfig::default(), &request) {

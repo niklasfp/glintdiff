@@ -16267,6 +16267,53 @@ fn the_publish_dialog_closes_when_its_review_gets_another_pull_request() {
     assert_eq!(publish_dialog(&model), Some((9, "")));
 }
 
+/// The remote leads to another repository by now, and a sync that was on its way when the
+/// dialog opened read the pull request that has the same number there.
+#[test]
+fn the_publish_dialog_closes_when_its_number_is_of_another_repository() {
+    use crossterm::event::KeyCode;
+    use glintdiff_core::providers::RepositoryAddress;
+
+    let (_dir, ws, mut model, _) = published_comment_model("Rename this.");
+    key_effects(&mut model, KeyCode::Char('P'));
+    key_effects(&mut model, KeyCode::Char('H'));
+    let sync = |model: &mut AppModel, url: Option<&str>| {
+        let mut context = ws.load_cached_external_context().unwrap();
+        if let Some(url) = url {
+            context.pull_request.as_mut().unwrap().url = url.into();
+        }
+        let report = Box::new(glintdiff_core::providers::SyncReport {
+            context,
+            ..Default::default()
+        });
+        let _ = update(model, Msg::WorkerExternalSynced { report });
+    };
+    sync(&mut model, None);
+    assert_eq!(publish_dialog(&model), Some((7, "H")), "the same one again");
+
+    let other = "https://github.com/someone/else/pull/7";
+    sync(&mut model, Some(other));
+    assert_eq!(model.overlay, Overlay::None);
+    let said = model.status_message.clone().unwrap();
+    assert_eq!(
+        said,
+        "Nothing was sent to PR #7: this review belongs to PR #7 of github.com/someone/else now. \
+         The summary you typed is kept for it."
+    );
+    // The words are there again, for the pull request the dialog names now, and the request
+    // says which one that is.
+    key_effects(&mut model, KeyCode::Char('P'));
+    assert_eq!(publish_dialog(&model), Some((7, "H")));
+    let effects = key_effects(&mut model, KeyCode::Enter);
+    let [Effect::PublishPrReview { request }] = effects.as_slice() else {
+        panic!("{effects:?}");
+    };
+    let now = model.external.pull_request.as_ref().unwrap();
+    assert_eq!(now.url, other);
+    assert_eq!(request.repository, RepositoryAddress::of(now));
+    assert!(request.repository.is_some());
+}
+
 /// GitHub could not be reached, or the review was refused while another dialog was open: the
 /// next `P` shows the words and the verdict again.
 #[test]

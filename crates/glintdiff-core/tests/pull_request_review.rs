@@ -737,7 +737,8 @@ fn publishing_from_a_pull_request_review_targets_that_pull_request_and_the_commi
         &[],
         &glintdiff_core::comment_labels::LabelSet::system(),
         &Default::default(),
-    );
+    )
+    .confirmed_for(&pr);
     assert_eq!(request.commit_id, None);
     let sent = ws.pinned_publish_request(&request);
     assert_eq!(sent.pr_number, 1);

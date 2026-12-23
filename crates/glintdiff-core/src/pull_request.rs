@@ -955,19 +955,21 @@ impl ReviewWorkspace {
     }
 
     /// The URL of the remote that hosts what is reviewed: the pull request's remote in a pull
-    /// request review, else the repository's primary remote.
+    /// request review, else the repository's primary remote. Read from the configuration as it
+    /// is now: a sync and a write go where the remote leads at that moment, so a caller that
+    /// checks the address and then uses it asks once.
     pub fn review_remote_url(&self) -> Option<String> {
-        match self.pull_request_key() {
-            Some(key) => self.git.remote_url(key.remote()),
-            None => self.git.primary_remote_url(),
-        }
+        self.git
+            .current_remote_url(self.pull_request_key().as_ref().map(PullRequestKey::remote))
     }
 
     /// Looks the reviewed pull request up again, for a sync: its title, state, checks and
     /// review threads are refreshed in the review database.
     ///
     /// A sync never fetches. When the host reports a head other than the one under review, the
-    /// returned notice says so; opening the pull request again fetches it.
+    /// returned notice says so; opening the pull request again fetches it. A pull request of
+    /// another repository, where the remote leads by now, is an error and changes nothing,
+    /// unless its head is the commit under review: then the repository has a new name.
     pub fn sync_pull_request(
         &self,
         key: &PullRequestKey,
@@ -977,9 +979,18 @@ impl ReviewWorkspace {
         let lookup = provider.fetch_by_number(number)?.ok_or_else(|| {
             CoreError::PullRequest(format!("PR #{number} was not found at its host any more."))
         })?;
+        let heads = (lookup.head_sha.as_deref(), self.context.head_oid.as_deref());
+        let same_head =
+            matches!(heads, (Some(theirs), Some(ours)) if theirs.eq_ignore_ascii_case(ours));
+        let stored = self.store.get_pr_cache(self.session.id)?;
+        if let Some(why) =
+            crate::providers::not_the_fetched_one(stored.as_ref(), &lookup.info, same_head)
+        {
+            return Err(CoreError::PullRequest(why));
+        }
         let info = self.store.upsert_pr_cache(self.session.id, &lookup.info)?;
-        let moved = match (lookup.head_sha.as_deref(), self.context.head_oid.as_deref()) {
-            (Some(theirs), Some(ours)) if !theirs.eq_ignore_ascii_case(ours) => Some(format!(
+        let moved = match heads {
+            (Some(theirs), Some(_)) if !same_head => Some(format!(
                 "PR #{number} has new commits ({}): open it again to fetch them",
                 theirs.chars().take(8).collect::<String>()
             )),

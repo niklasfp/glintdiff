@@ -20,8 +20,9 @@ use glintdiff_core::export::{ExportFormat, ExportOptions, ExportProgress, render
 use glintdiff_core::focus::FocusPane;
 use glintdiff_core::git::FileChangeStat;
 use glintdiff_core::providers::{
-    PublishDefaults, PublishReviewRequest, REVIEW_NOT_SENT, REVIEW_ON_ITS_WAY, ReviewVerdict,
-    build_publish_request_from_comments, changed_since_shown, outside_sentence, publish_sends,
+    PublishDefaults, PublishReviewRequest, REVIEW_NOT_SENT, REVIEW_ON_ITS_WAY, RepositoryAddress,
+    ReviewVerdict, belongs_to_another, build_publish_request_from_comments, changed_since_shown,
+    outside_sentence, publish_sends,
 };
 use glintdiff_core::store::{CommentState, DerivedStatus, ReviewComment};
 use glintdiff_core::worker::WorkerReq;
@@ -63,6 +64,8 @@ pub enum SideForm {
 pub struct FinishUi {
     /// The verdict the reviewer picked. Until then it follows the comments.
     pub(crate) picked: Option<ReviewVerdict>,
+    /// The pull request the reviewer has read the form for: its number and its repository.
+    opened_for: Option<(u64, Option<RepositoryAddress>)>,
     /// The comment the list's cursor is on.
     pub(crate) cursor: Option<i64>,
     /// The words of the review that is on its way.
@@ -225,10 +228,31 @@ impl AppState {
         if self.tab() != WindowTab::Changes || self.covers_review() {
             self.show_tab(WindowTab::Changes, None);
         }
-        self.publish_open = form == SideForm::Finish;
+        if !(self.publish_open && form == SideForm::Finish) {
+            self.set_finish_form(form == SideForm::Finish);
+        }
         self.changes.hand_off = form == SideForm::HandOff;
         self.give_panel_its_place();
         self.focus = FocusPane::Inspector;
+    }
+
+    /// Shows Finish review for the pull request that is known now, or puts it away.
+    fn set_finish_form(&mut self, open: bool) {
+        self.publish_open = open;
+        let pr = self.external.pull_request.as_ref().filter(|_| open);
+        self.changes.finish.opened_for = pr.map(|pr| (pr.number, RepositoryAddress::of(pr)));
+    }
+
+    /// What the form says once the pull request that is known now is not the one it was opened
+    /// for. The form stays, since somebody may be typing in it, and the first press of its
+    /// button sends nothing.
+    fn finish_is_of_another(&self) -> Option<String> {
+        let (number, repository) = self.changes.finish.opened_for.as_ref()?;
+        let now = self.external.pull_request.as_ref();
+        let why = belongs_to_another(*number, repository.as_ref(), now)?;
+        Some(format!(
+            "The form was opened for PR #{number}: {why}. Look once more, then send."
+        ))
     }
 
     // ----- What goes out ------------------------------------------------------------------
@@ -264,14 +288,18 @@ impl AppState {
 
     fn request_of(&self, comments: &[ReviewComment], summary: &str) -> PublishReviewRequest {
         let pr = self.external.pull_request.as_ref();
-        build_publish_request_from_comments(
+        let request = build_publish_request_from_comments(
             pr.map_or(0, |pr| pr.number),
             self.publish_verdict(),
             summary,
             comments,
             &self.comment_labels,
             &self.summary.commented_outside,
-        )
+        );
+        match pr {
+            Some(pr) => request.confirmed_for(pr),
+            None => request,
+        }
     }
 
     /// The button of Finish review, drawn with `drawn`: sends the review. One at a time, and
@@ -307,6 +335,11 @@ impl AppState {
             return;
         }
         let session = ws.session.id;
+        if let Some(why) = self.finish_is_of_another() {
+            self.set_finish_form(true);
+            self.status_message = Some(format!("Nothing was sent. {why}"));
+            return;
+        }
         // The list is a moment old: a comment can have been saved, resolved or edited since, by
         // another program. The worker reads them once more before it sends this.
         let listed = self.request_of(&self.all_comments, &self.publish_summary.text);
@@ -359,9 +392,9 @@ impl AppState {
         self.status_message = Some(said);
     }
 
-    /// The worker did not send the review: the comments are not the ones of the form any more.
-    /// They are loaded again, and the form the reviewer is still at shows them with the words
-    /// that were typed.
+    /// The worker did not send the review: the comments, or the pull request, are not the ones
+    /// of the form any more. They are loaded again, and the form the reviewer is still at
+    /// shows them with the words that were typed.
     pub(crate) fn review_refused(&mut self, why: &str) {
         let session = self.changes.finish.on_its_way.as_ref().map(|r| r.session);
         self.review_not_sent(why);
@@ -369,9 +402,13 @@ impl AppState {
             return;
         }
         self.refresh_entries();
+        let stored = self.workspace.as_ref();
+        if let Some(Ok(stored)) = stored.map(|ws| ws.load_cached_external_context()) {
+            self.set_external(stored);
+        }
         if self.tab() == WindowTab::Changes && !self.covers_review() && !self.changes.hand_off {
             self.take_unsent_back();
-            self.publish_open = true;
+            self.set_finish_form(true);
         }
     }
 
@@ -700,6 +737,10 @@ fn finish_body(
         .w_full()
         .padding(12.0)
         .gap(12.0)
+        .children(
+            s.finish_is_of_another()
+                .map(|why| note(why, theme.warn, theme, kit).key("finish-another")),
+        )
         .child(col().key(PUBLISH_INPUT_KEY).w_full().child(input))
         .child(verdicts(s, &defaults, theme, kit))
         .children(what_is_left(s, theme, kit))

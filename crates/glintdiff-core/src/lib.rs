@@ -2263,8 +2263,9 @@ impl ReviewWorkspace {
     /// Publishes an explicitly human-confirmed review to the configured Pull Request host. What
     /// goes out is what was confirmed, or nothing ([`CoreError::NotAsConfirmed`]): the pull
     /// request has to be that of the review that is open now, since another branch can have
-    /// been checked out, and of the repository the remote leads to, and the comments are read
-    /// from the store once more.
+    /// been checked out, of the repository it was confirmed for, since a sync can have read
+    /// another one of that number, and of the repository the remote leads to, and the comments
+    /// are read from the store once more.
     pub fn publish_review_to_pr(
         &self,
         config: &AppConfig,
@@ -2275,7 +2276,7 @@ impl ReviewWorkspace {
             Some(key) => Some(key.number()),
             None => read.as_ref().map(|pr| pr.number),
         };
-        if let Some(why) = providers::not_of_this_review(request, own) {
+        if let Some(why) = providers::not_of_this_review(request, own, read.as_ref()) {
             return Err(CoreError::NotAsConfirmed(why));
         }
         let provider =
@@ -2319,7 +2320,8 @@ impl ReviewWorkspace {
 
     /// The provider everything that is written to pull request `number` goes through. There is
     /// none ([`CoreError::NotAsConfirmed`]) unless the remote leads to the host and repository
-    /// `stored`, the pull request as it was read last, is of.
+    /// `stored`, the pull request as it was read last, is of. The address of the remote is read
+    /// once, for that comparison and for the provider.
     fn provider_to_write_with(
         &self,
         config: &AppConfig,
@@ -2332,7 +2334,8 @@ impl ReviewWorkspace {
                 "repository has no Git remote configured for PR {purpose}"
             ))
         })?;
-        let sent_to = providers::github_repo_asked(&remote_url, config)?;
+        let asked = providers::github_repo_asked(&remote_url, config)?;
+        let sent_to = providers::RepositoryAddress::asked(&asked, &remote_url);
         if let Some(why) = providers::not_where_it_was_read(number, stored, &sent_to) {
             return Err(CoreError::NotAsConfirmed(why));
         }

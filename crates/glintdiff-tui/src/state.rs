@@ -39,8 +39,8 @@ use glintdiff_core::overview_rail::{
 };
 use glintdiff_core::providers::{
     ExternalReviewContext, PrReviewThread, PublishDefaults, PublishReviewRequest, REVIEW_NOT_SENT,
-    REVIEW_ON_ITS_WAY, ReviewVerdict, SyncReport, build_publish_request_from_comments,
-    changed_since_shown, outside_sentence,
+    REVIEW_ON_ITS_WAY, ReviewVerdict, SyncReport, belongs_to_another,
+    build_publish_request_from_comments, changed_since_shown, outside_sentence,
 };
 use glintdiff_core::pull_request::{
     OpenedPullRequest, PullRequestKey, PullRequestRef, reopen_reference, review_noun, review_title,
@@ -8425,12 +8425,13 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     pr_number,
                     verdict,
                     summary_body,
+                    shown,
                     ..
                 } = &model.overlay
                 else {
                     return effects;
                 };
-                let request = build_publish_request_from_comments(
+                let mut request = build_publish_request_from_comments(
                     *pr_number,
                     *verdict,
                     summary_body,
@@ -8438,6 +8439,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     &model.comment_labels,
                     &model.summary.commented_outside,
                 );
+                request.repository.clone_from(&shown.repository);
                 model.review_on_its_way = take_publish_dialog(model, model.session_id);
                 // The footer says the review is being published until the worker answers.
                 model.publishing_review = Some(request.pr_number);
@@ -9525,12 +9527,15 @@ fn open_publish_dialog(model: &mut AppModel) -> bool {
         verdict: picked.unwrap_or(defaults.verdict),
         defaults,
         summary_body: words,
-        shown: Box::new(publish_request(
-            pr.number,
-            &model.all_comments,
-            &model.comment_labels,
-            outside,
-        )),
+        shown: Box::new(
+            publish_request(
+                pr.number,
+                &model.all_comments,
+                &model.comment_labels,
+                outside,
+            )
+            .confirmed_for(pr),
+        ),
         outside: outside_sentence(&model.all_comments, outside),
     };
     true
@@ -9570,17 +9575,18 @@ fn review_not_sent(model: &mut AppModel) {
 /// another one by now or belongs to another pull request, and says so: what it would send are
 /// the comments of the review on screen. The words are kept for the review they were typed for.
 fn close_publish_dialog_of_another(model: &mut AppModel, session: i64) -> Option<String> {
-    let Overlay::PublishReview { pr_number, .. } = &model.overlay else {
+    let Overlay::PublishReview {
+        pr_number, shown, ..
+    } = &model.overlay
+    else {
         return None;
     };
     let number = *pr_number;
-    let now = model.external.pull_request.as_ref().map(|pr| pr.number);
     let why = if session != model.session_id {
-        "another review is on screen now"
-    } else if now != Some(number) {
-        "this review belongs to another pull request now"
+        "another review is on screen now".to_string()
     } else {
-        return None;
+        let now = model.external.pull_request.as_ref();
+        belongs_to_another(number, shown.repository.as_ref(), now)?
     };
     let review = take_publish_dialog(model, session)?;
     let kept = if review.words.trim().is_empty() {
@@ -9606,12 +9612,14 @@ fn update_publish_dialog(model: &mut AppModel) -> Option<String> {
     else {
         return None;
     };
-    let now = publish_request(
+    let mut now = publish_request(
         *pr_number,
         &model.all_comments,
         &model.comment_labels,
         &model.summary.commented_outside,
     );
+    // The dialog stays that of the pull request it was opened for.
+    now.repository.clone_from(&shown.repository);
     let why = changed_since_shown(shown, &now)?;
     **shown = now;
     let new = PublishDefaults::for_comments(&model.all_comments);

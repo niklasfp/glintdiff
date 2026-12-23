@@ -5,12 +5,14 @@
 //! Secrets are never stored in SQLite; write operations (`publish_review`, `reply_to_thread`,
 //! `set_thread_resolved`) are only executed after explicit human confirmation.
 
+mod address;
 pub mod atlassian;
 pub mod error;
 pub mod facts;
 pub mod github;
 pub mod github_queue;
 
+pub use address::RepositoryAddress;
 pub use error::{ProviderError, ProviderErrorKind};
 pub use facts::{ChecksRead, MergeState, PrFacts, ReviewerVerdict};
 
@@ -29,7 +31,6 @@ use crate::providers::atlassian::{AtlassianMcpProvider, JiraRestProvider};
 use crate::providers::github::{
     GitHubIssueProvider, GitHubMcpProvider, GitHubRepoRef, GitHubRestProvider, parse_github_remote,
 };
-use crate::pull_request::{PullRequestRef, PullRequestRepo};
 use crate::references::{
     IssuePin, IssueReference, IssueRoute, LinkResolver, PrimaryIssue, is_github_host, issue_route,
     primary_issue,
@@ -479,14 +480,10 @@ impl PullRequestInfo {
     /// Whether this is a pull request of the same repository as `other`, by their addresses.
     /// `false` when an address does not say.
     pub fn is_of_repository_of(&self, other: &PullRequestInfo) -> bool {
-        let named = |pr: &PullRequestInfo| Some(pr.repository()?.label().to_lowercase());
-        let own = named(self);
-        own.is_some() && own == named(other)
-    }
-
-    /// The repository this is a pull request of, by its address. `None` when that does not say.
-    fn repository(&self) -> Option<PullRequestRepo> {
-        self.url.parse::<PullRequestRef>().ok()?.repo
+        match (RepositoryAddress::of(self), RepositoryAddress::of(other)) {
+            (Some(own), Some(other)) => own.is_same(&other),
+            _ => false,
+        }
     }
 
     /// What the host says of the pull request as a whole.
@@ -622,6 +619,12 @@ pub struct PublishReviewRequest {
     /// against edits. Never sent.
     #[serde(skip)]
     pub published: Vec<PublishedComment>,
+    /// The repository of the pull request the reviewer read when they confirmed the review
+    /// ([`RepositoryAddress::of`]). What is stored can be another pull request of that number
+    /// by the time it is sent, and a review that does not say this is not sent. Never sent
+    /// itself, nor written down.
+    #[serde(skip)]
+    pub repository: Option<RepositoryAddress>,
 }
 
 /// Normalized Pull Request provider boundary (GitHub REST / `gh` CLI / GitHub MCP).
@@ -1271,6 +1274,13 @@ pub fn changed_since_shown(
     shown: &PublishReviewRequest,
     now: &PublishReviewRequest,
 ) -> Option<String> {
+    if shown.repository != now.repository {
+        return Some(other_pull_request(
+            shown.pr_number,
+            shown.repository.as_ref(),
+            now.repository.as_ref(),
+        ));
+    }
     (shown != now).then(|| comments_changed(shown.published.len(), now.published.len()))
 }
 
@@ -1289,19 +1299,74 @@ pub fn changed_since_confirmed(
     (now != request.published).then(|| comments_changed(request.published.len(), now.len()))
 }
 
-/// Why `request` is not sent when `own`, the pull request of the review it is sent from, is not
-/// the one it is addressed to, or is not known. `None` when it is.
-pub fn not_of_this_review(request: &PublishReviewRequest, own: Option<u64>) -> Option<String> {
+/// Why `request` is not sent from the review whose pull request is `own`, by its number, and
+/// `stored`, as it was read last: it was confirmed for another one, or for one that is not
+/// known. `None` when it is the same.
+pub fn not_of_this_review(
+    request: &PublishReviewRequest,
+    own: Option<u64>,
+    stored: Option<&PullRequestInfo>,
+) -> Option<String> {
     let asked = request.pr_number;
     match own {
-        Some(own) if own == asked => None,
-        Some(own) => Some(format!(
-            "Nothing was sent: this is the review of PR #{own} now, not of PR #{asked}."
-        )),
-        None => Some(format!(
-            "Nothing was sent: no pull request is known for this review, so it cannot be told \
-             that PR #{asked} is its own. Sync with GitHub, then send."
-        )),
+        Some(own) if own == asked => {}
+        Some(own) => {
+            return Some(format!(
+                "Nothing was sent: this is the review of PR #{own} now, not of PR #{asked}."
+            ));
+        }
+        None => {
+            return Some(format!(
+                "Nothing was sent: no pull request is known for this review, so it cannot be \
+                 told that PR #{asked} is its own. Sync with GitHub, then send."
+            ));
+        }
+    }
+    let stored = stored.filter(|pr| pr.number == asked);
+    let (confirmed, now) = (
+        request.repository.as_ref(),
+        stored.and_then(RepositoryAddress::of),
+    );
+    let same = confirmed
+        .zip(now.as_ref())
+        .is_some_and(|(confirmed, now)| confirmed.is_same(now));
+    (!same).then(|| other_pull_request(asked, confirmed, now.as_ref()))
+}
+
+/// Why the dialog or form of a review of PR `number` in `repository` does not stay open, when
+/// `now`, the pull request of the review on screen, is another one. `None` when it is the same.
+pub fn belongs_to_another(
+    number: u64,
+    repository: Option<&RepositoryAddress>,
+    now: Option<&PullRequestInfo>,
+) -> Option<String> {
+    let same_number = now.is_some_and(|pr| pr.number == number);
+    let address = now.and_then(RepositoryAddress::of);
+    match (repository, &address) {
+        (Some(own), Some(now)) if same_number => {
+            (!own.is_same(now)).then(|| format!("this review belongs to PR #{number} of {now} now"))
+        }
+        (None, None) if same_number => None,
+        _ => Some("this review belongs to another pull request now".to_string()),
+    }
+}
+
+/// The sentence for a review of PR `number` that was confirmed for `confirmed`, where the
+/// pull request of its review is of `now`.
+fn other_pull_request(
+    number: u64,
+    confirmed: Option<&RepositoryAddress>,
+    now: Option<&RepositoryAddress>,
+) -> String {
+    match (confirmed, now) {
+        (Some(confirmed), Some(now)) => format!(
+            "Nothing was sent: the review was confirmed for PR #{number} of {confirmed}, and it \
+             belongs to PR #{number} of {now} now. Look once more, then send."
+        ),
+        _ => format!(
+            "Nothing was sent: it is not known which repository PR #{number} is of. Sync with \
+             GitHub, then send."
+        ),
     }
 }
 
@@ -1309,33 +1374,49 @@ pub fn not_of_this_review(request: &PublishReviewRequest, own: Option<u64>) -> O
 /// go to: `stored`, the pull request as it was read, is not of that repository, or does not say
 /// which one it is of. `None` when it is. A number alone says nothing: a remote can lead to
 /// another repository by now, whose pull request of that number is somebody else's.
-pub fn not_where_it_was_read(
+pub(crate) fn not_where_it_was_read(
     number: u64,
     stored: Option<&PullRequestInfo>,
-    sent_to: &GitHubRepoRef,
+    sent_to: &RepositoryAddress,
 ) -> Option<String> {
     let read_from = stored
         .filter(|pr| pr.number == number)
-        .and_then(PullRequestInfo::repository);
+        .and_then(RepositoryAddress::of);
     let Some(read_from) = read_from else {
-        return Some(format!(
-            "Nothing was sent: it is not known which repository PR #{number} is of. Sync with \
-             GitHub, then send."
-        ));
+        return Some(other_pull_request(number, None, None));
     };
-    // GitHub's SSH server for networks that let only the port of HTTPS through.
-    let host = match sent_to.host.as_str() {
-        "ssh.github.com" => "github.com",
-        host => host,
-    };
-    let sent_to = format!("{host}/{}/{}", sent_to.owner, sent_to.repo);
-    let read_from = read_from.label();
-    (!read_from.eq_ignore_ascii_case(&sent_to)).then(|| {
+    (!read_from.is_same(sent_to)).then(|| {
         format!(
-            "Nothing was sent: PR #{number} was read from {read_from}, and it would go to \
-             {sent_to} now. Check the address of the Git remote, sync with GitHub, then send."
+            "Nothing was sent: PR #{number} was read from {read_from}, and the Git remote leads \
+             to {sent_to}. If the repository was renamed to {read_from}, give the remote that \
+             address (git remote set-url); if it was renamed to {sent_to}, sync. Then send."
         )
     })
+}
+
+/// Why what a sync read of a pull request that was fetched for review is not kept: `read` is
+/// of another repository than `stored`, the one under review, and not at the commit under
+/// review (`same_head`), which a pull request keeps when its repository is renamed.
+pub(crate) fn not_the_fetched_one(
+    stored: Option<&PullRequestInfo>,
+    read: &PullRequestInfo,
+    same_head: bool,
+) -> Option<String> {
+    let stored = stored.filter(|stored| !same_head && !read.is_of_repository_of(stored))?;
+    let named = |pr: &PullRequestInfo| {
+        RepositoryAddress::of(pr).map_or_else(
+            || "a repository its address does not name".to_string(),
+            |address| address.to_string(),
+        )
+    };
+    Some(format!(
+        "The Git remote leads to {} now, and PR #{} there is not the one under review, which is \
+         of {}. Nothing was changed. Check the address of the remote, then open the pull \
+         request again.",
+        named(read),
+        read.number,
+        named(stored)
+    ))
 }
 
 /// What the question about unsaved text calls the words of a review that is on its way, and of
@@ -1357,7 +1438,8 @@ fn comments_changed(before: usize, now: usize) -> String {
 /// comments into inline PR comments and rolling file/branch comments into the review summary.
 /// Each body is written with its label in front (`nit: trailing space`), with a
 /// `(blocking)` or `(non-blocking)` decoration where the comment differs from its label's
-/// default in `labels`.
+/// default in `labels`. It is sent only once it says which pull request it was confirmed for
+/// ([`PublishReviewRequest::confirmed_for`]).
 ///
 /// A host takes a review whole or not at all, and refuses it for one comment on a file the pull
 /// request does not change. A line comment on one of the paths in `not_in_pr`
@@ -1419,6 +1501,15 @@ pub fn build_publish_request_from_comments(
         comments: inline,
         commit_id: None,
         published,
+        repository: None,
+    }
+}
+
+impl PublishReviewRequest {
+    /// The review as it is confirmed for `pull_request`, the one the reviewer reads.
+    pub fn confirmed_for(mut self, pull_request: &PullRequestInfo) -> Self {
+        self.repository = RepositoryAddress::of(pull_request);
+        self
     }
 }
 
