@@ -1569,6 +1569,19 @@ impl ReviewStore {
         Ok(())
     }
 
+    /// How many hunks of each file are marked reviewed, for the files that have any.
+    pub fn count_marked_hunks(&self, session_id: i64) -> Result<HashMap<String, usize>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path, COUNT(*) FROM hunk_reviews
+             WHERE session_id = ?1 AND status = ?2 GROUP BY path",
+        )?;
+        let rows = stmt.query_map(
+            params![session_id, ReviewStatus::Reviewed.as_str()],
+            |row| Ok((row.get(0)?, row.get::<_, i64>(1)?.max(0) as usize)),
+        )?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
+    }
+
     /// Loads hunk review statuses for a single file, keyed by `hunk_hash`.
     pub fn list_hunk_reviews(
         &self,
@@ -3900,9 +3913,13 @@ mod tests {
                 ..Default::default()
             });
         fetched.discussion.cut.threads = true;
+        // What the host says of the pull request as a whole is kept with it.
+        fetched.discussion.facts.author = Some("carol".into());
+        fetched.discussion.facts.merge = crate::providers::MergeState::Conflicts;
         let stored = store.upsert_pr_cache(session_id, &fetched).unwrap();
         let read = store.get_pr_cache(session_id).unwrap().unwrap();
         assert_eq!(read.discussion, stored.discussion);
+        assert_eq!(read.discussion.facts, fetched.discussion.facts);
         assert_eq!(
             read.discussion.conversation,
             fetched.discussion.conversation

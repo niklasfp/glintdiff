@@ -7,10 +7,12 @@
 
 pub mod atlassian;
 pub mod error;
+pub mod facts;
 pub mod github;
 pub mod github_queue;
 
 pub use error::{ProviderError, ProviderErrorKind};
+pub use facts::{MergeState, PrFacts, ReviewerVerdict};
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -62,12 +64,15 @@ impl ReviewVerdict {
 }
 
 /// Normalized CI check status attached to a pull request.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CiCheck {
     pub name: String,
     pub status: String,
     pub conclusion: Option<String>,
     pub details_url: Option<String>,
+    /// How long it ran, when the host says when it started and ended.
+    #[serde(default)]
+    pub seconds: Option<u32>,
 }
 
 impl CiCheck {
@@ -393,6 +398,9 @@ pub struct PrDiscussion {
     /// discussion is not this one.
     #[serde(default)]
     pub fetched_at: Option<String>,
+    /// What the host says of the pull request as a whole.
+    #[serde(default)]
+    pub facts: PrFacts,
 }
 
 impl PrDiscussion {
@@ -440,6 +448,11 @@ impl PullRequestInfo {
         }
     }
 
+    /// What the host says of the pull request as a whole.
+    pub fn facts(&self) -> &PrFacts {
+        &self.discussion.facts
+    }
+
     /// Takes the parts of the discussion this fetch could not read from `cached`, what an
     /// earlier fetch of the same pull request read, so a failed request never replaces what
     /// was read before with nothing.
@@ -461,6 +474,9 @@ impl PullRequestInfo {
             self.discussion.cut.review_comments = cached.discussion.cut.review_comments;
             kept_cut |= cached.discussion.cut.threads || cached.discussion.cut.review_comments;
             kept = true;
+        }
+        if unread.reviews && self.discussion.facts.verdicts.is_none() {
+            self.discussion.facts.verdicts = cached.discussion.facts.verdicts.clone();
         }
         if unread.reviews && !cached.discussion.reviews.is_empty() {
             self.discussion.reviews = cached.discussion.reviews.clone();
@@ -586,7 +602,8 @@ pub struct ExternalReviewContext {
     /// highest-priority source first, each with its link and where it was found.
     #[serde(default)]
     pub references: Vec<IssueReference>,
-    /// The issue the review belongs to: the reviewer's pin, or the first reference.
+    /// The issue the review belongs to: the reviewer's pin, or the first reference that names
+    /// it ([`IssueReference::can_be_primary`]).
     #[serde(default)]
     pub primary_issue: Option<PrimaryIssue>,
     /// The reviewer's own choice of primary issue for this session.
@@ -610,6 +627,9 @@ pub struct IssueRow<'a> {
     pub primary: bool,
     /// The primary issue, chosen by the reviewer.
     pub pinned: bool,
+    /// Found in commit messages and nowhere else: other work it stands on or mentions more
+    /// often than what the review is about.
+    pub in_commits: bool,
     /// Title, state and description, once sync fetched them.
     pub details: Option<&'a IssueInfo>,
 }
@@ -690,6 +710,7 @@ impl ExternalReviewContext {
                 origin: primary.origin_label(),
                 primary: true,
                 pinned: primary.pinned,
+                in_commits: false,
                 details: self.issue(&primary.key),
             });
         }
@@ -699,6 +720,7 @@ impl ExternalReviewContext {
             origin: r.sources_label(),
             primary: false,
             pinned: false,
+            in_commits: r.only_in_commits(),
             details: self.issue(&r.key),
         }));
         rows
@@ -976,6 +998,7 @@ fn sample_context(description: &str) -> ExternalReviewContext {
             status: "completed".into(),
             conclusion: Some("success".into()),
             details_url: None,
+            ..Default::default()
         }],
         threads: Vec::new(),
         fetched_at: now,
@@ -1035,6 +1058,12 @@ fn sample_context(description: &str) -> ExternalReviewContext {
 pub struct SyncReport {
     pub context: ExternalReviewContext,
     pub warnings: Vec<String>,
+    /// How asking for the pull request ended.
+    #[serde(skip)]
+    pub host: crate::overview::HostState,
+    /// The issues whose details could not be read, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<crate::overview::SyncFailure>,
 }
 
 /// Whether a publish sends `comment`: it is `Open` and has not gone out in an earlier review.

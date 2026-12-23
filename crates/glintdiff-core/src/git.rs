@@ -917,6 +917,31 @@ impl GitRepository {
         Some((name, oid?.to_string()))
     }
 
+    /// The branch the local branch `name` follows, as `origin/main`, and its commit: the
+    /// configured upstream, else the branch of the same name at `origin`. `None` when `name`
+    /// is no local branch or follows nothing that is here. Read-only: nothing is fetched, so
+    /// it is where the branch was at the last fetch.
+    pub fn upstream_of(&self, name: &str) -> Option<(String, String)> {
+        let repo = self.repo.to_thread_local();
+        let local = repo
+            .try_find_reference(&format!("refs/heads/{name}"))
+            .ok()??;
+        let configured = repo
+            .branch_remote_tracking_ref_name(local.name(), gix::remote::Direction::Fetch)
+            .and_then(std::result::Result::ok)
+            .map(|name| name.as_bstr().to_str_lossy().into_owned());
+        let of_same_name = format!("refs/remotes/origin/{name}");
+        [configured, Some(of_same_name)]
+            .into_iter()
+            .flatten()
+            .find_map(|full| {
+                let mut reference = repo.try_find_reference(&full).ok()??;
+                let oid = reference.peel_to_id().ok()?.to_string();
+                let short = full.strip_prefix("refs/remotes/").unwrap_or(&full);
+                Some((short.to_string(), oid))
+            })
+    }
+
     /// The full names of the refs under `prefix` (which ends in `/`).
     pub fn ref_names_under(&self, prefix: &str) -> Result<Vec<String>> {
         let repo = self.repo.to_thread_local();

@@ -39,6 +39,7 @@ pub mod link_preview;
 pub mod markdown;
 pub mod mcp_client;
 pub mod nav;
+pub mod overview;
 pub mod overview_rail;
 pub mod preview;
 mod preview_codecs;
@@ -91,6 +92,7 @@ use crate::nav::{
     DefinitionMatch, NavSource, PeekSnippet, RepoSymbolCache, SymbolNavigator, SymbolQuery,
     TreeSitterNavigator,
 };
+use crate::overview::{HostState, SyncFailure};
 use crate::preview::{BlobPreview, DiffPreview, inspect_blob};
 use crate::providers::github::{GitHubRepoRef, parse_github_remote};
 use crate::providers::{
@@ -163,6 +165,9 @@ pub struct ReviewedFileEntry {
     /// In a part of a range: what is shown of the file is marked, and the file is not
     /// reviewed, because there is more of it that never was.
     pub shown_reviewed: bool,
+    /// How many hunks of the file were marked reviewed one by one, now or in an earlier
+    /// version of it: more than none is a file somebody started on.
+    pub marked_hunks: usize,
 }
 
 impl ReviewedFileEntry {
@@ -977,6 +982,7 @@ impl ReviewWorkspace {
             ..Default::default()
         };
 
+        let marked_hunks = self.store.count_marked_hunks(self.session.id)?;
         let mut entries = Vec::with_capacity(stats.len());
         for stat in stats {
             let saved = file_reviews.get(&stat.path);
@@ -1003,6 +1009,7 @@ impl ReviewWorkspace {
                 }
             }
             let mut entry = ReviewedFileEntry {
+                marked_hunks: marked_hunks.get(&stat.path).copied().unwrap_or(0),
                 has_snapshot: saved.is_some_and(|r| r.has_snapshot),
                 stat,
                 base_bucket,
@@ -1946,6 +1953,8 @@ impl ReviewWorkspace {
     /// other pattern is a link only.
     pub fn sync_external_context(&self, config: &AppConfig) -> Result<SyncReport> {
         let mut warnings = Vec::new();
+        let mut host = HostState::NotAsked;
+        let mut failures = Vec::new();
         let mut pull_request = self.store.get_pr_cache(self.session.id)?;
         // The remote that hosts what is reviewed: a pull request's own remote, else the primary.
         let remote_url = self.review_remote_url();
@@ -1956,12 +1965,14 @@ impl ReviewWorkspace {
         //    request.
         if let Some(remote_url) = remote_url.as_deref() {
             let mut github_answered = false;
+            let mut newer = None;
             match build_github_provider(remote_url, config, self.git.workdir()) {
                 Ok(provider) => {
                     let synced = match self.pull_request_key() {
                         Some(key) => {
                             self.sync_pull_request(&key, provider.as_ref())
                                 .map(|(pr, moved)| {
+                                    newer.clone_from(&moved);
                                     warnings.extend(moved);
                                     Some(pr)
                                 })
@@ -1979,11 +1990,21 @@ impl ReviewWorkspace {
                         Ok(found) => {
                             pull_request = found.or(pull_request);
                             github_answered = true;
+                            host = HostState::Answered {
+                                at: chrono::Utc::now(),
+                                moved: newer,
+                            };
                         }
-                        Err(e) => warnings.push(format!("GitHub sync: {e}")),
+                        Err(e) => {
+                            host = HostState::Failed(SyncFailure::of(None, &e));
+                            warnings.push(format!("GitHub sync: {e}"));
+                        }
                     }
                 }
-                Err(e) => warnings.push(format!("GitHub provider: {e}")),
+                Err(e) => {
+                    host = HostState::Failed(SyncFailure::of(None, &e));
+                    warnings.push(format!("GitHub provider: {e}"));
+                }
             }
             // Remember a GitHub host that its name does not give away, so `#123` stays a
             // link when the context is read back without the configuration.
@@ -2007,11 +2028,13 @@ impl ReviewWorkspace {
         let fetch = |provider: &dyn IssueTrackerProvider,
                      label: &str,
                      key: &str,
-                     warnings: &mut Vec<String>| {
+                     warnings: &mut Vec<String>,
+                     failures: &mut Vec<SyncFailure>| {
             match provider.fetch_issue(key) {
                 Ok(Some(issue)) => self.store.upsert_issue_cache(&issue),
                 Ok(None) => Ok(()),
                 Err(e) => {
+                    failures.push(SyncFailure::of(Some(key), &e));
                     warnings.push(format!("{label} sync ({key}): {e}"));
                     Ok(())
                 }
@@ -2024,7 +2047,13 @@ impl ReviewWorkspace {
             match build_github_issue_provider(remote_url, config) {
                 Ok(Some(provider)) => {
                     for (key, _) in to_fetch.iter().filter(|(_, route)| for_github(*route)) {
-                        fetch(provider.as_ref(), "GitHub", key, &mut warnings)?;
+                        fetch(
+                            provider.as_ref(),
+                            "GitHub",
+                            key,
+                            &mut warnings,
+                            &mut failures,
+                        )?;
                     }
                 }
                 Ok(None) => {}
@@ -2035,7 +2064,13 @@ impl ReviewWorkspace {
             match build_atlassian_provider(config, self.git.workdir()) {
                 Ok(Some(provider)) => {
                     for (key, _) in to_fetch.iter().filter(|(_, route)| for_atlassian(*route)) {
-                        fetch(provider.as_ref(), "Atlassian", key, &mut warnings)?;
+                        fetch(
+                            provider.as_ref(),
+                            "Atlassian",
+                            key,
+                            &mut warnings,
+                            &mut failures,
+                        )?;
                     }
                 }
                 Ok(None) => {}
@@ -2046,7 +2081,12 @@ impl ReviewWorkspace {
         // 4. Read everything back from the cache, so a failed fetch falls back to what was
         //    stored before.
         let context = self.external_context(pull_request, configured_host)?;
-        Ok(SyncReport { context, warnings })
+        Ok(SyncReport {
+            context,
+            warnings,
+            host,
+            failures,
+        })
     }
 
     /// Publishes an explicitly human-confirmed review to the configured Pull Request host. The

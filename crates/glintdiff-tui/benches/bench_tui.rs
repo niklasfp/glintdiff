@@ -333,7 +333,9 @@ fn worker_msg(resp: WorkerResp) -> Msg {
             })
         }
         WorkerResp::PatternsImported { outcome } => Msg::WorkerPatternsImported { outcome },
-        WorkerResp::ExportSaved { .. } => unreachable!("no benchmark saves an export"),
+        WorkerResp::ExportSaved { .. } | WorkerResp::OverviewLoaded { .. } => {
+            unreachable!("the terminal app does not ask for it")
+        }
         WorkerResp::WorktreesLoaded {
             seq,
             worktrees,
@@ -381,6 +383,7 @@ fn response_kind(resp: &WorkerResp) -> &'static str {
         | WorkerResp::ReviewPublished { .. }
         | WorkerResp::PublishRefused { .. }
         | WorkerResp::ExportSaved { .. }
+        | WorkerResp::OverviewLoaded { .. }
         | WorkerResp::ThreadActed { .. }
         | WorkerResp::PatternsImported { .. }
         | WorkerResp::WorktreesLoaded { .. }

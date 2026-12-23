@@ -3112,12 +3112,14 @@ fn pr_and_jira_inspector_tab_sync_and_publish_confirmation_modal() {
                         status: "completed".into(),
                         conclusion: Some("success".into()),
                         details_url: None,
+                        ..Default::default()
                     },
                     CiCheck {
                         name: "clippy".into(),
                         status: "completed".into(),
                         conclusion: Some("failure".into()),
                         details_url: None,
+                        ..Default::default()
                     },
                 ],
                 threads: vec![PrReviewThread {
@@ -15182,6 +15184,7 @@ fn c_on_a_github_thread_writes_a_reply_that_is_confirmed_and_kept_when_github_re
             outcome: ThreadOutcome::Done(Box::new(SyncReport {
                 context,
                 warnings: Vec::new(),
+                ..Default::default()
             })),
         },
     );
@@ -15651,6 +15654,7 @@ fn another_review_closes_a_thread_dialog_and_an_old_answer_changes_nothing_shown
             outcome: ThreadOutcome::Done(Box::new(SyncReport {
                 context: theirs,
                 warnings: Vec::new(),
+                ..Default::default()
             })),
         },
     );

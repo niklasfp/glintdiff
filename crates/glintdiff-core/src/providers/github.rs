@@ -25,11 +25,13 @@ use crate::issues::{IssueId, IssueKind, SubIssueProgress, parse_tasks};
 use crate::link_preview::{CardDetails, CardKind, CardState};
 use crate::mcp_client::{McpClient, McpToolInfo};
 use crate::providers::error::{ProviderError, ProviderErrorKind};
+use crate::providers::facts::{latest_verdicts, seconds_between};
 use crate::providers::{
     CiCheck, DiscussionCut, IssueInfo, IssueTrackerProvider, MAX_CONVERSATION_COMMENTS,
     MAX_REST_REVIEW_COMMENTS, MAX_REVIEW_SUMMARIES, MAX_REVIEW_THREADS, MAX_THREAD_COMMENTS,
-    PrDiscussion, PrReviewSummary, PrReviewThread, PrThreadComment, PublishReviewRequest,
+    PrDiscussion, PrFacts, PrReviewSummary, PrReviewThread, PrThreadComment, PublishReviewRequest,
     PullRequestInfo, PullRequestLookup, PullRequestProvider, ReviewState, ReviewVerdict,
+    ReviewerVerdict,
 };
 use crate::references::{clip_at_word, github_issue_number};
 use crate::review_queue::DiffSize;
@@ -995,26 +997,42 @@ impl GitHubRestProvider {
         Ok(Some(details))
     }
 
-    fn fetch_checks(&self, head_sha: &str) -> Vec<CiCheck> {
+    /// The checks of a commit, and whether some of them could not be read.
+    fn fetch_checks(&self, head_sha: &str) -> (Vec<CiCheck>, bool) {
         let mut checks = Vec::new();
+        let mut unread = false;
 
         let check_runs_url = format!(
             "{}/repos/{}/{}/commits/{head_sha}/check-runs?per_page=100",
             self.api_base_url, self.repo.owner, self.repo.repo
         );
-        if let Ok(val) = self.http.get_json(&check_runs_url) {
-            checks.extend(parse_check_runs(&val));
+        match self.http.get_json(&check_runs_url) {
+            Ok(val) => checks.extend(parse_check_runs(&val)),
+            Err(_) => unread = true,
         }
 
         let status_url = format!(
             "{}/repos/{}/{}/commits/{head_sha}/status",
             self.api_base_url, self.repo.owner, self.repo.repo
         );
-        if let Ok(val) = self.http.get_json(&status_url) {
-            checks.extend(parse_commit_statuses(&val));
+        match self.http.get_json(&status_url) {
+            Ok(val) => checks.extend(parse_commit_statuses(&val)),
+            Err(_) => unread = true,
         }
 
-        checks
+        (checks, unread)
+    }
+
+    /// Completes a pull request that came as a payload: its checks and its discussion.
+    fn complete(&self, pr: &mut PullRequestInfo, head_sha: Option<&str>) {
+        let (checks, checks_unread) = head_sha
+            .map(|sha| self.fetch_checks(sha))
+            .unwrap_or_default();
+        let payload = std::mem::take(&mut pr.discussion.facts);
+        (pr.threads, pr.discussion) = self.fetch_discussion(pr.number);
+        pr.checks = checks;
+        pr.discussion.facts.checks_unread = checks_unread;
+        pr.discussion.facts = std::mem::take(&mut pr.discussion.facts).with_payload(payload);
     }
 
     /// Reads the review threads and the rest of a pull request's discussion, each up to its
@@ -1050,8 +1068,9 @@ impl GitHubRestProvider {
             .map(Ok)
             .unwrap_or_else(|| self.rest_reviews(pr_number));
         match reviews {
-            Ok((reviews, cut)) => {
+            Ok((reviews, verdicts, cut)) => {
                 discussion.reviews = reviews;
+                discussion.facts.verdicts = Some(verdicts);
                 discussion.cut.reviews = cut;
             }
             Err(_) => discussion.unread.reviews = true,
@@ -1148,25 +1167,22 @@ impl GitHubRestProvider {
         Ok((threads, cut))
     }
 
-    fn graphql_reviews(&self, pr_number: u64) -> Result<(Vec<PrReviewSummary>, bool)> {
+    fn graphql_reviews(&self, pr_number: u64) -> Result<ReadReviews> {
         let (nodes, cut) = self.graphql_pages(
             REVIEWS_QUERY,
             self.graphql_vars(pr_number),
             "/data/repository/pullRequest/reviews",
             MAX_REVIEW_SUMMARIES,
         )?;
-        let reviews = nodes
-            .iter()
-            .filter_map(|node| {
-                review_summary(
-                    node,
-                    node.pointer("/author/login"),
-                    node.get("submittedAt"),
-                    node.get("url"),
-                )
-            })
-            .collect();
-        Ok((reviews, cut))
+        let (reviews, verdicts) = sort_reviews(nodes.iter().filter_map(|node| {
+            submitted_review(
+                node,
+                node.pointer("/author/login"),
+                node.get("submittedAt"),
+                node.get("url"),
+            )
+        }));
+        Ok((reviews, verdicts, cut))
     }
 
     fn graphql_conversation(&self, pr_number: u64) -> Result<(Vec<PrThreadComment>, bool)> {
@@ -1249,23 +1265,20 @@ impl GitHubRestProvider {
         Ok((threads, cut))
     }
 
-    fn rest_reviews(&self, pr_number: u64) -> Result<(Vec<PrReviewSummary>, bool)> {
+    fn rest_reviews(&self, pr_number: u64) -> Result<ReadReviews> {
         let (items, cut) = self.rest_pages(
             &format!("{}/pulls/{pr_number}/reviews", self.rest_base()),
             MAX_REVIEW_SUMMARIES,
         )?;
-        let reviews = items
-            .iter()
-            .filter_map(|item| {
-                review_summary(
-                    item,
-                    item.pointer("/user/login"),
-                    item.get("submitted_at"),
-                    item.get("html_url"),
-                )
-            })
-            .collect();
-        Ok((reviews, cut))
+        let (reviews, verdicts) = sort_reviews(items.iter().filter_map(|item| {
+            submitted_review(
+                item,
+                item.pointer("/user/login"),
+                item.get("submitted_at"),
+                item.get("html_url"),
+            )
+        }));
+        Ok((reviews, verdicts, cut))
     }
 
     fn rest_conversation(&self, pr_number: u64) -> Result<(Vec<PrThreadComment>, bool)> {
@@ -1310,11 +1323,21 @@ impl PullRequestProvider for GitHubRestProvider {
             }
         };
 
+        // A list does not say how large a pull request is or whether it still merges; the pull
+        // request itself does. Without that answer the list's is used, and both stay unknown.
+        let number = pr_val.get("number").and_then(Value::as_u64);
+        let whole = number.and_then(|number| {
+            let url = format!(
+                "{}/repos/{}/{}/pulls/{number}",
+                self.api_base_url, self.repo.owner, self.repo.repo
+            );
+            let whole = self.http.get_json(&url).ok()?;
+            (whole.get("number").and_then(Value::as_u64) == Some(number)).then_some(whole)
+        });
+        let pr_val = whole.unwrap_or(pr_val);
+
         let mut pr = normalize_github_pr(&pr_val, self.provider_name())?;
-        if let Some(sha) = pr_val.pointer("/head/sha").and_then(Value::as_str) {
-            pr.checks = self.fetch_checks(sha);
-        }
-        (pr.threads, pr.discussion) = self.fetch_discussion(pr.number);
+        self.complete(&mut pr, pr_val.pointer("/head/sha").and_then(Value::as_str));
         Ok(Some(pr))
     }
 
@@ -1356,10 +1379,7 @@ impl PullRequestProvider for GitHubRestProvider {
         let pr_val: Value =
             serde_json::from_str(&text).map_err(|_| self.http.not_its_api("GET", &url))?;
         let mut lookup = lookup_from_payload(&pr_val, self.provider_name())?;
-        if let Some(sha) = lookup.head_sha.as_deref() {
-            lookup.info.checks = self.fetch_checks(sha);
-        }
-        (lookup.info.threads, lookup.info.discussion) = self.fetch_discussion(number);
+        self.complete(&mut lookup.info, lookup.head_sha.as_deref());
         Ok(Some(lookup))
     }
 
@@ -1907,7 +1927,10 @@ fn normalize_github_pr(val: &Value, provider: &str) -> Result<PullRequestInfo> {
         checks: Vec::new(),
         threads: Vec::new(),
         fetched_at: Utc::now(),
-        discussion: PrDiscussion::default(),
+        discussion: PrDiscussion {
+            facts: PrFacts::from_payload(val),
+            ..PrDiscussion::default()
+        },
     })
 }
 
@@ -2151,6 +2174,10 @@ fn parse_check_runs(val: &Value) -> Vec<CiCheck> {
                 status,
                 conclusion,
                 details_url,
+                seconds: seconds_between(
+                    item.get("started_at").and_then(Value::as_str),
+                    item.get("completed_at").and_then(Value::as_str),
+                ),
             })
         })
         .collect()
@@ -2180,6 +2207,8 @@ fn parse_commit_statuses(val: &Value) -> Vec<CiCheck> {
                 status,
                 conclusion,
                 details_url,
+                // A status says when it was set, not how long the work took.
+                seconds: None,
             })
         })
         .collect()
@@ -2260,19 +2289,39 @@ fn rest_comment(item: &Value) -> PrThreadComment {
     }
 }
 
-/// A submitted review with a body, read over either API. A review without a body (one that
-/// only carried inline comments) says nothing of its own and is left out, and so is a review
-/// that has not been submitted.
-fn review_summary(
+/// The reviews of a pull request that have a body, the latest word of each reviewer, and
+/// whether the reading stopped at a cap.
+type ReadReviews = (Vec<PrReviewSummary>, Vec<ReviewerVerdict>, bool);
+
+/// Sorts submitted reviews into those with a body and the latest word of each reviewer. A
+/// review without a body (one that only carried inline comments, or an approval without a
+/// word) says nothing in the conversation, but its verdict counts.
+fn sort_reviews(
+    submitted: impl Iterator<Item = PrReviewSummary>,
+) -> (Vec<PrReviewSummary>, Vec<ReviewerVerdict>) {
+    let mut verdicts = Vec::new();
+    let mut reviews = Vec::new();
+    for review in submitted {
+        verdicts.push(ReviewerVerdict {
+            author: review.author.clone(),
+            state: review.state,
+            at: review.submitted_at,
+        });
+        if !review.body.trim().is_empty() {
+            reviews.push(review);
+        }
+    }
+    (reviews, latest_verdicts(verdicts))
+}
+
+/// A submitted review, read over either API. `None` for one that has not been submitted.
+fn submitted_review(
     node: &Value,
     author: Option<&Value>,
     submitted_at: Option<&Value>,
     url: Option<&Value>,
 ) -> Option<PrReviewSummary> {
     let body = node.get("body").and_then(Value::as_str).unwrap_or_default();
-    if body.trim().is_empty() {
-        return None;
-    }
     let state = ReviewState::from_github(node.get("state").and_then(Value::as_str)?)?;
     let id = match node.get("id") {
         Some(Value::String(id)) => id.clone(),
@@ -2374,6 +2423,7 @@ mod tests {
     use crate::providers::DraftPrComment;
 
     use super::*;
+    use crate::providers::MergeState;
 
     #[test]
     fn nodes_that_are_turned_down_never_make_the_reading_run_on() {
@@ -2465,7 +2515,7 @@ mod tests {
         let base_url = format!("http://{addr}");
 
         let server = thread::spawn(move || {
-            for _ in 0..8 {
+            for _ in 0..9 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
@@ -2486,12 +2536,27 @@ mod tests {
                         "head": { "ref": "feat/PROJ-123-auth", "sha": "deadbeef" }
                     }])
                     .to_string()
+                } else if first_line.starts_with("GET /repos/acme/app/pulls/42 ") {
+                    json!({
+                        "number": 42,
+                        "html_url": "https://github.com/acme/app/pull/42",
+                        "title": "PROJ-123: Harden auth flow",
+                        "state": "open",
+                        "user": { "login": "carol" },
+                        "additions": 131, "deletions": 12, "changed_files": 9,
+                        "mergeable": false, "mergeable_state": "dirty",
+                        "base": { "ref": "main" },
+                        "head": { "ref": "feat/PROJ-123-auth", "sha": "deadbeef" }
+                    })
+                    .to_string()
                 } else if first_line.contains("/commits/deadbeef/check-runs") {
                     json!({
                         "check_runs": [{
                             "name": "cargo test",
                             "status": "completed",
                             "conclusion": "success",
+                            "started_at": "2026-01-01T10:00:00Z",
+                            "completed_at": "2026-01-01T10:02:14Z",
                             "html_url": "https://github.com/acme/app/runs/1"
                         }]
                     })
@@ -2514,7 +2579,7 @@ mod tests {
                             "author": { "login": "alice" },
                             "url": "https://github.com/acme/app/pull/42#pullrequestreview-1"
                         }, {
-                            "id": "PRR_2", "state": "COMMENTED", "body": "",
+                            "id": "PRR_2", "state": "APPROVED", "body": "",
                             "submittedAt": "2026-01-01T09:30:00Z", "author": { "login": "bob" }
                         }]
                     } } } } })
@@ -2605,6 +2670,17 @@ mod tests {
         assert_eq!(pr.number, 42);
         assert_eq!(pr.base_ref, "main");
         assert_eq!(pr.checks.len(), 2);
+        assert_eq!(pr.checks[0].seconds, Some(134));
+        assert_eq!(pr.checks[1].seconds, None, "a status has no length");
+        // The list does not say these; the pull request itself does.
+        assert_eq!(pr.facts().author.as_deref(), Some("carol"));
+        assert_eq!(pr.facts().additions, Some(131));
+        assert_eq!(pr.facts().merge, MergeState::Conflicts);
+        assert!(!pr.facts().checks_unread);
+        let verdicts = pr.facts().verdicts.as_ref().unwrap();
+        assert_eq!(verdicts.len(), 2, "an approval without a word is one");
+        assert_eq!(verdicts[0].author, "bob");
+        assert_eq!(verdicts[0].state, ReviewState::Approved);
         assert_eq!(pr.threads.len(), 1);
         assert_eq!(pr.threads[0].path, "src/auth.rs");
         assert_eq!(pr.threads[0].comments[0].author, "alice");
@@ -4531,7 +4607,17 @@ mod tests {
         });
         let (threads, discussion) = rest_provider(addr, Some("t")).fetch_discussion(42);
         assert!(threads.is_empty());
-        assert_eq!(discussion, PrDiscussion::default());
+        let nobody = PrFacts {
+            verdicts: Some(Vec::new()),
+            ..PrFacts::default()
+        };
+        assert_eq!(
+            discussion,
+            PrDiscussion {
+                facts: nobody,
+                ..PrDiscussion::default()
+            }
+        );
     }
 
     /// The GraphQL query a request carries, and its variables.

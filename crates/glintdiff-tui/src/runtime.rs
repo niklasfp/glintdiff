@@ -889,7 +889,7 @@ fn event_loop(
                 }
                 WorkerResp::PatternsImported { outcome } => Msg::WorkerPatternsImported { outcome },
                 // Asked for by the desktop app only.
-                WorkerResp::ExportSaved { .. } => continue,
+                WorkerResp::ExportSaved { .. } | WorkerResp::OverviewLoaded { .. } => continue,
                 WorkerResp::WorktreesLoaded {
                     seq,
                     worktrees,
