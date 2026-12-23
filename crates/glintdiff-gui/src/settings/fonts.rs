@@ -1,4 +1,4 @@
-//! Fonts subsection of Appearance in the desktop Settings dialog and the font state behind it.
+//! The fonts of Appearance and the font state behind them.
 //!
 //! Rows, labels, hints, stepping and family suggestions come from
 //! `glintdiff_core::font_settings`, shared with the terminal UI. This module renders them and
@@ -13,15 +13,13 @@ use glintdiff_core::font_settings::{
     self, CODE_PREVIEW_LINES, FontFamilyEntry, FontField, FontRole, INTERFACE_PREVIEW_TEXT,
     MAX_FONT_CATALOG_ENTRIES, ResolvedFonts, field_info,
 };
-use rune::{Color, Cursor, El, ScrollSpec, TextEdit, Tx, col, el, row, text};
-use rune_kit::syntax::Highlighter;
-use rune_kit::{Kit, TextInput};
-
 use glintdiff_core::settings_changes::SettingId;
+use rune::{Color, Cursor, El, ScrollSpec, Tx, col, el, row, text};
+use rune_kit::syntax::Highlighter;
 
-use super::{Marks, SettingsSection, row_description, setting_row, settings_group, small_btn};
+use super::page::{Cx, Group, Line, Row, Tone, button, text_input};
+use super::{SettingsSection, text_edit_from};
 use crate::syntax::{diff_code_el, syntax_theme};
-use crate::theme::GuiTheme;
 use crate::{AppState, MainViewMode};
 
 /// Family Rune puts behind its sans slot at launch.
@@ -29,8 +27,6 @@ pub const DEFAULT_SANS_FAMILY: &str = "Inter";
 /// Family list Rune puts behind its mono slot at launch (the system monospace fonts).
 pub const DEFAULT_MONO_FAMILY: &str = "ui-monospace";
 
-const PREVIEW_KEYWORDS: &str = "fonts preview sample";
-const RESET_KEYWORDS: &str = "fonts reset defaults";
 const CATALOG_POLL: Duration = Duration::from_millis(60);
 
 /// The font families installed on this machine, listed once on a background thread.
@@ -46,8 +42,8 @@ pub enum FontCatalog {
 /// Font state of the desktop app that is not part of the saved configuration.
 #[derive(Default)]
 pub struct FontSettingsUi {
-    pub code_family: TextEdit,
-    pub interface_family: TextEdit,
+    /// The code size `⌘+` and `⌘-` chose for this session.
+    pub session_size: Option<f32>,
     /// Role whose family suggestions are expanded.
     pub picker_open: Option<FontRole>,
     pub catalog: FontCatalog,
@@ -58,32 +54,6 @@ pub struct FontSettingsUi {
 }
 
 impl FontSettingsUi {
-    pub fn family_edit(&self, role: FontRole) -> &TextEdit {
-        match role {
-            FontRole::Code => &self.code_family,
-            FontRole::Interface => &self.interface_family,
-        }
-    }
-
-    pub fn family_edit_mut(&mut self, role: FontRole) -> &mut TextEdit {
-        match role {
-            FontRole::Code => &mut self.code_family,
-            FontRole::Interface => &mut self.interface_family,
-        }
-    }
-
-    /// Shows `fonts` in the family inputs and collapses the suggestions.
-    pub fn sync_from(&mut self, fonts: &FontConfig) {
-        for role in FontRole::ALL {
-            let edit = self.family_edit_mut(role);
-            *edit = TextEdit::default();
-            edit.text = font_settings::family(fonts, role).trim().to_string();
-            edit.anchor = edit.text.len();
-            edit.focus = edit.text.len();
-        }
-        self.picker_open = None;
-    }
-
     /// Installed families, once they are known and the platform could list any.
     pub fn installed_families(&self) -> Option<&[FontFamilyEntry]> {
         match &self.catalog {
@@ -94,44 +64,37 @@ impl FontSettingsUi {
 }
 
 impl AppState {
-    /// The font configuration in effect: the live draft while Settings is open.
-    pub fn effective_fonts(&self) -> &FontConfig {
-        if self.settings.open {
-            &self.settings.draft.ui.fonts
-        } else {
-            &self.app_config.ui.fonts
+    /// The font configuration in effect: the settings, with the code size of this session.
+    pub fn effective_fonts(&self) -> FontConfig {
+        let mut fonts = self.app_config.ui.fonts.clone();
+        if let Some(size) = self.fonts_ui.session_size {
+            fonts.code.size = size;
         }
+        fonts
     }
 
-    /// Steps a numeric font row of the Settings draft with live preview.
-    pub fn step_font_setting(
-        &mut self,
-        role: FontRole,
-        field: FontField,
-        steps: i32,
-        system_dark: bool,
-    ) {
-        if font_settings::step_field(&mut self.settings.draft.ui.fonts, role, field, steps) {
-            self.apply_settings_live_preview(system_dark);
+    /// `−` and `+` of a numeric font row.
+    pub fn step_font_setting(&mut self, role: FontRole, field: FontField, steps: i32) {
+        self.change_setting(SettingId::Font(role, field), |c| {
+            font_settings::step_field(&mut c.ui.fonts, role, field, steps);
+        });
+    }
+
+    /// Picks a suggested family for a role.
+    pub fn choose_font_family(&mut self, role: FontRole, name: &str) {
+        let id = SettingId::Font(role, FontField::Family);
+        self.settings.texts.entry(id).or_default().edit = text_edit_from(Some(name));
+        self.commit_setting_text(id);
+    }
+
+    /// **Keep** on the code size: the size of this session becomes the setting.
+    pub fn keep_session_font_size(&mut self) {
+        if let Some(size) = self.fonts_ui.session_size {
+            self.change_setting(SettingId::Font(FontRole::Code, FontField::Size), |c| {
+                c.ui.fonts.code.size = size;
+            });
+            self.fonts_ui.session_size = None;
         }
-    }
-
-    /// Takes the family typed into a role's input into the Settings draft with live preview.
-    pub fn font_family_typed(&mut self, role: FontRole, system_dark: bool) {
-        let typed = self.fonts_ui.family_edit(role).text.clone();
-        font_settings::set_family(&mut self.settings.draft.ui.fonts, role, &typed);
-        self.apply_settings_live_preview(system_dark);
-    }
-
-    /// Picks a suggested family for a role with live preview.
-    pub fn choose_font_family(&mut self, role: FontRole, name: &str, system_dark: bool) {
-        font_settings::set_family(&mut self.settings.draft.ui.fonts, role, name);
-        let edit = self.fonts_ui.family_edit_mut(role);
-        *edit = TextEdit::default();
-        edit.text = name.trim().to_string();
-        edit.anchor = edit.text.len();
-        edit.focus = edit.text.len();
-        self.apply_settings_live_preview(system_dark);
     }
 
     pub fn toggle_font_picker(&mut self, role: FontRole) {
@@ -142,28 +105,22 @@ impl AppState {
         };
     }
 
-    /// Resets only the font settings of the Settings draft, with live preview.
-    pub fn reset_font_settings(&mut self, system_dark: bool) {
-        self.settings.sync_draft_from_text_edits();
-        self.settings.draft.ui.fonts = FontConfig::default();
-        self.settings_draft_restored(system_dark);
-        self.status_message = Some("Fonts reset to defaults (click Save to persist).".to_string());
-    }
-
     /// Changes the code font size outside Settings: `steps` half-points, or `None` for the
-    /// default size. Lasts for this session; saving Settings keeps it.
+    /// default size. Lasts for this session; the row of the size in Settings can keep it.
     pub fn zoom_code_font(&mut self, steps: Option<i32>) {
-        let fonts = &mut self.app_config.ui.fonts;
+        let mut fonts = self.effective_fonts();
         match steps {
             Some(steps) => {
-                font_settings::step_field(fonts, FontRole::Code, FontField::Size, steps);
+                font_settings::step_field(&mut fonts, FontRole::Code, FontField::Size, steps);
             }
             None => fonts.code.size = FontConfig::default().code.size,
         }
-        let label = font_settings::field_value_label(fonts, FontRole::Code, FontField::Size);
+        let label = font_settings::field_value_label(&fonts, FontRole::Code, FontField::Size);
         self.status_message = Some(format!(
-            "Code font size: {label} (save in Settings to keep)"
+            "Code font size: {label} for this session (keep it in Settings)"
         ));
+        let configured = self.app_config.ui.fonts.code.size;
+        self.fonts_ui.session_size = (fonts.code.size != configured).then_some(fonts.code.size);
     }
 
     /// The slot family lists Rune should switch to, when the effective families changed since
@@ -197,7 +154,7 @@ impl AppState {
             changed = true;
         }
 
-        let line_height = ResolvedFonts::from_config(self.effective_fonts())
+        let line_height = ResolvedFonts::from_config(&self.effective_fonts())
             .mono
             .line_height;
         let previous = self.fonts_ui.code_line_height.replace(line_height);
@@ -263,172 +220,145 @@ fn spawn_font_catalog() -> Receiver<Vec<FontFamilyEntry>> {
     receiver
 }
 
-/// Number of Fonts rows matching a settings search.
-pub(super) fn match_count(marks: &Marks<'_>, query: &str) -> usize {
-    font_settings::font_rows()
-        .filter(|&(role, field)| {
-            marks.shows(
-                SettingId::Font(role, field),
-                query,
-                field_info(role, field).keywords,
-            )
+/// The fonts of code, then those of the interface, each with a sample above its rows.
+pub(super) fn groups<'a>(_: &Cx<'a>) -> Vec<Group<'a>> {
+    FontRole::ALL
+        .into_iter()
+        .map(|role| {
+            let mut rows = vec![Row::note(move |cx| match role {
+                FontRole::Code => code_preview(cx),
+                FontRole::Interface => interface_preview(cx),
+            })];
+            for &field in role.fields() {
+                let info = field_info(role, field);
+                let words = format!("{} {} {}", info.keywords, info.label, info.hint);
+                rows.push(Row::setting(
+                    SettingId::Font(role, field),
+                    words,
+                    move |cx| {
+                        if field.is_text() {
+                            family_row(role, cx)
+                        } else {
+                            number_row(role, field, cx)
+                        }
+                    },
+                ));
+            }
+            Group::new(role.title(), rows)
         })
-        .count()
+        .collect()
 }
 
-/// Builds the Fonts groups: one card per role with its rows and a live preview, then reset.
-pub(super) fn font_groups(
-    s: &AppState,
-    theme: &GuiTheme,
-    kit: &Kit,
-    system_dark: bool,
-    query: &str,
-    marks: &Marks<'_>,
-) -> Vec<El> {
-    let fonts = &s.settings.draft.ui.fonts;
-    let mut groups = Vec::new();
-
-    for role in FontRole::ALL {
-        let mut rows = Vec::new();
-        for &field in role.fields() {
-            let info = field_info(role, field);
-            let id = SettingId::Font(role, field);
-            if !marks.shows(id, query, info.keywords) {
-                continue;
-            }
-            let key = format!("settings-font-{}-{}", role.key(), field.key());
-            if field.is_text() {
-                rows.push(marks.wrap(
-                    id,
-                    &key,
-                    theme,
-                    kit,
-                    family_row(s, role, theme, kit, system_dark),
-                ));
-                if s.fonts_ui.picker_open == Some(role) {
-                    rows.push(family_picker(s, role, theme, kit, system_dark));
-                }
-            } else {
-                rows.push(marks.wrap(
-                    id,
-                    &key,
-                    theme,
-                    kit,
-                    setting_row(
-                        key.clone(),
-                        info.label,
-                        info.hint,
-                        stepper(fonts, role, field, theme, kit, system_dark),
-                        theme,
-                        kit,
-                    ),
-                ));
-            }
-        }
-        if !rows.is_empty() && marks.shows_extra(query, PREVIEW_KEYWORDS) {
-            rows.push(match role {
-                FontRole::Code => code_preview(theme, kit),
-                FontRole::Interface => interface_preview(theme, kit),
-            });
-        }
-        if !rows.is_empty() {
-            groups.push(settings_group(role.title(), rows, theme, kit));
-        }
-    }
-
-    if !groups.is_empty() && marks.shows_extra(query, RESET_KEYWORDS) {
-        groups.push(row().w_full().child(small_btn(
-            "settings-font-reset",
-            "Reset fonts to defaults",
-            theme,
-            kit,
-            move |st| st.reset_font_settings(system_dark),
-        )));
-    }
-
-    groups
-}
-
-fn family_row(s: &AppState, role: FontRole, theme: &GuiTheme, kit: &Kit, system_dark: bool) -> El {
-    let info = field_info(role, FontField::Family);
-    let typed = font_settings::family(&s.settings.draft.ui.fonts, role);
-    let status = font_settings::family_status(typed, s.fonts_ui.installed_families());
-    let open = s.fonts_ui.picker_open == Some(role);
-
-    let input = TextInput::new(s.fonts_ui.family_edit(role))
-        .label(info.label)
-        .placeholder(role.default_family_label())
-        .width(Some(230.0))
-        .on_edit(move |st: &mut AppState| st.fonts_ui.family_edit_mut(role))
-        .on_change(move |st: &mut AppState, _| st.font_family_typed(role, system_dark))
-        .build(kit)
-        .key(format!("settings-font-{}-family-input", role.key()));
-
-    let browse = small_btn(
-        format!("settings-font-{}-family-browse", role.key()),
-        if open { "Hide ▴" } else { "Browse ▾" },
-        theme,
-        kit,
-        move |st| st.toggle_font_picker(role),
-    );
-
-    let mut labels = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(2.0)
-        .child(
-            text(info.label)
-                .font(theme.ui_semibold(kit))
-                .color(theme.ink),
-        )
-        .child(row_description(info.hint, theme, kit));
-    if let Some(hint) = font_settings::family_status_hint(role, status) {
-        labels = labels.child(
-            text(hint)
-                .key(format!("settings-font-{}-family-hint", role.key()))
-                .font(theme.small(kit))
-                .color(theme.warn),
+fn number_row(role: FontRole, field: FontField, cx: &Cx<'_>) -> El {
+    let info = field_info(role, field);
+    let id = SettingId::Font(role, field);
+    let key = format!("settings-font-{}-{}", role.key(), field.key());
+    let (control, width) = stepper(role, field, cx);
+    let mut line = Line::new(key.clone(), info.label)
+        .about(info.hint)
+        .of(id)
+        .control(control, width);
+    if (role, field) == (FontRole::Code, FontField::Size) && cx.s.fonts_ui.session_size.is_some() {
+        let now = font_settings::field_value_label(&cx.s.effective_fonts(), role, field);
+        line = line.under(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    text(format!("This session shows {now}."))
+                        .key(format!("{key}-session"))
+                        .font(cx.theme.small(cx.kit))
+                        .color(cx.theme.ink_secondary),
+                )
+                .child(button(
+                    &format!("{key}-keep"),
+                    "Keep it",
+                    cx,
+                    |st: &mut AppState| st.keep_session_font_size(),
+                )),
         );
     }
-
-    let family = row()
-        .key(format!("settings-font-{}-family", role.key()))
-        .w_full()
-        .px(14.0)
-        .py(11.0)
-        .gap(16.0)
-        .center_y()
-        .justify_between()
-        .child(labels)
-        .child(row().gap(8.0).center_y().child(input).child(browse));
-    // The input keeps its width, so at enlarged sizes it moves below the labels.
-    if theme.fonts.interface_scale > 1.0 {
-        family.flex_wrap()
-    } else {
-        family
-    }
+    line.draw(cx)
 }
 
-/// Suggested families for a role, bounded by `font_settings::font_choices`.
-fn family_picker(
-    s: &AppState,
-    role: FontRole,
-    theme: &GuiTheme,
-    kit: &Kit,
-    system_dark: bool,
-) -> El {
-    let typed = font_settings::family(&s.settings.draft.ui.fonts, role);
-    let listed = font_settings::font_choices(role, typed, s.fonts_ui.installed_families());
+fn family_row(role: FontRole, cx: &Cx<'_>) -> El {
+    let s = cx.s;
+    let info = field_info(role, FontField::Family);
+    let id = SettingId::Font(role, FontField::Family);
+    let key = format!("settings-font-{}-family", role.key());
+    let open = s.fonts_ui.picker_open == Some(role);
+    let input = text_input(
+        cx,
+        id,
+        &key,
+        info.label,
+        role.default_family_label(),
+        Some(220.0),
+    );
+    let browse = button(
+        &format!("{key}-browse"),
+        if open { "Hide ▴" } else { "Browse ▾" },
+        cx,
+        move |st: &mut AppState| st.toggle_font_picker(role),
+    )
+    .expanded(open);
+    let mut line = Line::new(key, info.label).about(info.hint).of(id).control(
+        row().gap(8.0).center_y().child(input).child(browse),
+        220.0 + 8.0 + 80.0,
+    );
+    let status = font_settings::family_status(
+        font_settings::family(&cx.config().ui.fonts, role),
+        s.fonts_ui.installed_families(),
+    );
+    if let Some(hint) = font_settings::family_status_hint(role, status) {
+        line = line.note("hint", hint, Tone::Warn);
+    }
+    if open {
+        line = line.under(family_picker(role, cx));
+    }
+    // The list belongs to the field: going from one to the other does not leave it.
+    line.draw(cx)
+        .on_focus_within_change(move |st: &mut AppState, within, _: &mut Tx| {
+            if !within {
+                st.commit_setting_text(id);
+            }
+        })
+}
 
-    let mut list = col().w_full().padding(6.0).gap(2.0);
+/// Suggested families for a role, for what is typed so far; bounded by
+/// `font_settings::font_choices`.
+fn family_picker(role: FontRole, cx: &Cx<'_>) -> El {
+    let (s, theme, kit) = (cx.s, cx.theme, cx.kit);
+    let id = SettingId::Font(role, FontField::Family);
+    let typed = s
+        .settings
+        .texts
+        .get(&id)
+        .map_or("", |field| field.edit.text.as_str());
+    let listed = font_settings::font_choices(role, typed, s.fonts_ui.installed_families());
+    let choice_key = |name: &str| format!("settings-font-{}-choice-{name}", role.key());
+
+    let mut list = col()
+        .role("listbox")
+        .label(format!("{} families", role.title()))
+        .focus_group()
+        .w_full()
+        .padding(6.0)
+        .gap(2.0);
+    if let Some(chosen) = listed.choices.iter().find(|choice| choice.selected) {
+        list = list.focus_group_active(choice_key(chosen.name));
+    }
     for choice in &listed.choices {
         let name = choice.name.to_string();
         let mut item = row()
-            .key(format!(
-                "settings-font-{}-choice-{}",
-                role.key(),
-                choice.name
-            ))
+            .key(choice_key(choice.name))
+            .role("option")
+            .label(name.clone())
+            .a11y_selected(choice.selected)
+            .focusable(true)
+            .keyboard_focus_only()
+            .press_on_return()
             .w_full()
             .px(8.0)
             .py(4.0)
@@ -441,7 +371,8 @@ fn family_picker(
             } else {
                 Color::TRANSPARENT
             })
-            .on_press(move |st: &mut AppState| st.choose_font_family(role, &name, system_dark))
+            .hover(theme.hover)
+            .on_press(move |st: &mut AppState| st.choose_font_family(role, &name))
             .child(
                 text(choice.name.to_string())
                     .grow(1.0)
@@ -477,6 +408,9 @@ fn family_picker(
     col()
         .key(format!("settings-font-{}-picker", role.key()))
         .w_full()
+        .radius(8.0)
+        .border(1.0, theme.border_subtle)
+        .clip_rounded(8.0)
         .fill(theme.bg)
         .child(
             kit.scroll_bar(
@@ -497,66 +431,66 @@ fn family_picker(
         )
 }
 
-fn stepper(
-    fonts: &FontConfig,
-    role: FontRole,
-    field: FontField,
-    theme: &GuiTheme,
-    kit: &Kit,
-    system_dark: bool,
-) -> El {
-    let button = |suffix: &str, glyph: &'static str, steps: i32| {
+fn stepper(role: FontRole, field: FontField, cx: &Cx<'_>) -> (El, f32) {
+    let (theme, kit) = (cx.theme, cx.kit);
+    let fonts = &cx.config().ui.fonts;
+    let info = field_info(role, field);
+    let key = format!("settings-font-{}-{}", role.key(), field.key());
+    let step = |suffix: &str, glyph: &'static str, label: &str, steps: i32| {
         let enabled = font_settings::can_step(fonts, role, field, steps);
         row()
-            .key(format!(
-                "settings-font-{}-{}-{suffix}",
-                role.key(),
-                field.key()
-            ))
+            .key(format!("{key}-{suffix}"))
+            .role("button")
+            .label(format!("{}: {label}", info.label))
+            .focusable(true)
+            .keyboard_focus_only()
+            .press_on_return()
+            .disabled(!enabled)
             .px(10.0)
             .py(3.0)
             .radius(6.0)
             .cursor(Cursor::Pointer)
-            .fill(theme.bg)
+            .fill(theme.panel)
+            .hover(theme.hover)
             .border(1.0, theme.border_subtle)
-            .on_press(move |st: &mut AppState| {
-                st.step_font_setting(role, field, steps, system_dark);
-            })
+            .on_press(move |st: &mut AppState| st.step_font_setting(role, field, steps))
             .child(text(glyph).font(theme.ui_semibold(kit)).color(if enabled {
                 theme.ink
             } else {
                 theme.muted.alpha(0.45)
             }))
     };
-
-    row()
+    let room = 96.0 * theme.fonts.interface_scale;
+    let control = row()
         .gap(8.0)
         .center_y()
-        .child(button("dec", "−", -1))
+        .child(step("dec", "−", "less", -1))
         .child(
-            row().min_w(96.0).center().child(
+            row().min_w(room).center().child(
                 text(font_settings::field_value_label(fonts, role, field))
-                    .key(format!(
-                        "settings-font-{}-{}-value",
-                        role.key(),
-                        field.key()
-                    ))
+                    .key(format!("{key}-value"))
                     .font(theme.ui(kit))
                     .color(theme.ink),
             ),
         )
-        .child(button("inc", "+", 1))
+        .child(step("inc", "+", "more", 1));
+    (control, room + 90.0)
 }
 
-/// A short diff in the draft code font with real diff colours and syntax highlighting.
-fn code_preview(theme: &GuiTheme, kit: &Kit) -> El {
+/// A short diff in the code font, with real diff colours and syntax highlighting.
+fn code_preview(cx: &Cx<'_>) -> El {
+    let (theme, kit) = (cx.theme, cx.kit);
     let syn = syntax_theme(theme, kit);
     let number = |n: Option<u32>| n.map_or_else(|| "    ".to_string(), |n| format!("{n:>4}"));
 
     let mut lines = col()
         .key("settings-font-code-preview")
         .w_full()
+        .my(8.0)
         .py(6.0)
+        .radius(8.0)
+        .border(1.0, theme.border_subtle)
+        .clip_rounded(8.0)
         .fill(theme.bg);
     for line in CODE_PREVIEW_LINES {
         let (bg, emph_bg, sign_color) = match line.sign {
@@ -606,14 +540,18 @@ fn code_preview(theme: &GuiTheme, kit: &Kit) -> El {
     lines
 }
 
-/// A sample sentence and caption in the draft interface font.
-fn interface_preview(theme: &GuiTheme, kit: &Kit) -> El {
+/// A sample sentence and caption in the interface font.
+fn interface_preview(cx: &Cx<'_>) -> El {
+    let (theme, kit) = (cx.theme, cx.kit);
     col()
         .key("settings-font-interface-preview")
         .w_full()
+        .my(8.0)
         .px(14.0)
         .py(11.0)
         .gap(3.0)
+        .radius(8.0)
+        .border(1.0, theme.border_subtle)
         .fill(theme.bg)
         .child(
             text(INTERFACE_PREVIEW_TEXT)

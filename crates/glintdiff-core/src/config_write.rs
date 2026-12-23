@@ -60,6 +60,21 @@ impl ConfigChanges {
         self.edits.extend(later.edits);
     }
 
+    /// Takes out what `later` says about the same settings, for a change that is made again
+    /// after `later` was written. A list or a server that both change keeps what this adds.
+    pub fn give_way_to(&mut self, later: &ConfigChanges) {
+        let said_later = |path: &[Step]| {
+            later.edits.iter().any(|edit| match edit {
+                Edit::Set { path: at, .. } | Edit::Remove { path: at } => path.starts_with(at),
+                _ => false,
+            })
+        };
+        self.edits.retain(|edit| match edit {
+            Edit::Set { path, .. } | Edit::Remove { path } => !said_later(path),
+            _ => true,
+        });
+    }
+
     /// `config` with these changes made to it, for the settings an app runs with.
     pub fn applied_to(&self, config: &AppConfig) -> Result<AppConfig> {
         let mut table = as_table(config);
@@ -94,6 +109,22 @@ fn as_table(config: &AppConfig) -> Table {
         .unwrap_or_default()
 }
 
+/// Every default. A section that is left out of a file while all of it is at its default is
+/// here too, or a change of one of its keys would write the others with it.
+fn defaults() -> Table {
+    let config = AppConfig::default();
+    let mut table = as_table(&config);
+    for (name, section) in [
+        ("review_queue", Table::try_from(&config.review_queue)),
+        ("updates", Table::try_from(&config.updates)),
+    ] {
+        if let Ok(section) = section {
+            table.insert(name.to_string(), toml::Value::Table(section));
+        }
+    }
+    table
+}
+
 /// What a configuration says beyond the defaults.
 fn said(config: &AppConfig) -> Table {
     fn prune(table: &mut Table, defaults: Option<&Table>) {
@@ -110,7 +141,7 @@ fn said(config: &AppConfig) -> Table {
         });
     }
     let mut table = as_table(config);
-    prune(&mut table, Some(&as_table(&AppConfig::default())));
+    prune(&mut table, Some(&defaults()));
     table
 }
 
@@ -131,6 +162,16 @@ impl ConfigPaths {
     pub fn write(&self, changes: &ConfigChanges) -> Result<WrittenConfig> {
         self.write_with(|_| Some(changes.clone()))?
             .ok_or_else(|| CoreError::Config("nothing to write".to_string()))
+    }
+
+    /// The settings as the file has them now; `None` while there is no file. A file that
+    /// cannot be read is refused with the sentence a write would give.
+    pub fn read(&self) -> Result<Option<AppConfig>> {
+        let path = self
+            .file()
+            .ok_or_else(|| CoreError::Config(NO_FILE.to_string()))?;
+        let now = self.on_disk(&crate::code_mode_trust::listed_key(path), path)?;
+        Ok((now.target.is_some() || now.moved).then_some(now.config))
     }
 
     /// Changes the settings as the file has them now, for a change that depends on them.

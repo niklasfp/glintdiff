@@ -28,7 +28,7 @@ use crate::open_items::HistoryPlace;
 use crate::panel_toggle::{SidePanel, toggle_button};
 use crate::places::MainPlace;
 use crate::rows::NavRows;
-use crate::strip_ui::{OpenKind, STRIP_WIDTH};
+use crate::strip_ui::{OpenKind, SETTINGS_ICON, STRIP_WIDTH};
 use crate::theme::GuiTheme;
 use crate::{
     AppState, InspectorTab, MIN_INSPECTOR_WIDTH, MIN_NAV_WIDTH, MainViewMode, NavScope,
@@ -1243,6 +1243,12 @@ fn name_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             .color(theme.muted)
     };
     let spoken = match s.open_title() {
+        _ if s.settings.open => {
+            name = name
+                .child(icon(&SETTINGS_ICON, side).color(theme.muted).a11y_hidden())
+                .child(strong("Settings".to_string()));
+            "Settings".to_string()
+        }
         _ if s.home.open => {
             name = name.child(strong("Home".to_string()));
             "Home".to_string()

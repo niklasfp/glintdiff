@@ -609,7 +609,7 @@ fn as_expected(rt: &mut Runtime<AppState>, items: &[Expected], home: bool, steps
     rt.update(|s, _| now = Some(kept(s)));
     assert_eq!(now.as_ref(), Some(&item.kept), "item {id}, {}", last(steps));
     assert_eq!(rt.state.home.open, home, "Home, {}", last(steps));
-    if rt.state.dialog_open() {
+    if covered(&rt.state) {
         return;
     }
     if home {
@@ -618,6 +618,11 @@ fn as_expected(rt: &mut Runtime<AppState>, items: &[Expected], home: bool, steps
     } else {
         keyboard_is_in_its_pane(rt, &format!("item {id}, {}", last(steps)));
     }
+}
+
+/// A dialog or Settings has the keyboard, over whatever the window shows.
+fn covered(s: &AppState) -> bool {
+    s.dialog_open() || s.settings.open
 }
 
 /// Another line of the file in the pane, or another commit.
@@ -644,7 +649,7 @@ fn play(seed: u64, count: usize) {
     // The item that was asked for last, and whether Home shows.
     let (mut wanted, mut home) = (2, false);
     for _ in 0..count {
-        let dialog = rt.state.dialog_open();
+        let dialog = covered(&rt.state);
         let waits = rt.state.is_loading() || rt.state.is_opening_repository();
         let step = match dice.roll(24) {
             0..=6 => "answer".to_string(),
@@ -734,7 +739,7 @@ fn play(seed: u64, count: usize) {
         }
         as_expected(&mut rt, &items, home, &steps);
     }
-    while rt.state.dialog_open() {
+    while covered(&rt.state) {
         press(&mut rt, Key::Escape, plain());
     }
     deliver(&mut rt);

@@ -4354,7 +4354,7 @@ fn settings_from_before_the_move_on_macos_are_used_named_once_and_saved_to_the_n
     assert!(
         screen.contains(
             "Settings now live in ~/.config/glintdiff/config.toml; they are read from \
-             ~/Library/Application Support/glintdiff/config.toml until you save in Settings \
+             ~/Library/Application Support/glintdiff/config.toml until you change a setting \
              (the old file is kept)."
         ),
         "{screen}"
@@ -4471,7 +4471,7 @@ fn the_moved_settings_notice_stays_while_the_first_answers_of_a_start_arrive() {
 
     const NOTICE: &str = "Settings now live in ~/.config/glintdiff/config.toml; they are read \
                           from ~/Library/Application Support/glintdiff/config.toml until you \
-                          save in Settings (the old file is kept).";
+                          change a setting (the old file is kept).";
 
     let dir = setup_repo();
     let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
@@ -17150,10 +17150,9 @@ query = "is:snoozed"
         let path = dir.path().join("saved-config.toml");
         saved.save_to(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        let block = format!(
-            "[review_queue]\nenabled = false\nrefresh_after_minutes = 5\n\n{EDITED_VIEWS_TOML}"
-        );
-        assert!(text.contains(&block), "{text}");
+        assert!(text.contains(EDITED_VIEWS_TOML), "{text}");
+        // The other settings of the section are at their defaults, and a save leaves them out.
+        assert!(!text.contains("refresh_after_minutes"), "{text}");
         let tabs: Vec<&str> = model
             .queue
             .views

@@ -40,7 +40,6 @@ use crate::rows::{
     DiffRow, DiffRows, NavRow, NavRows, PaletteRow, PaletteRows, SourceLines, comment_of_row,
     unified_line_anchor,
 };
-use crate::settings::mount_settings_modal;
 use crate::submodule_ui::{change_labels, pointer_card};
 use crate::symbols_ui::render_symbols_tab;
 use crate::syntax::{diff_code_el, diff_code_el_interactive, syntax_theme};
@@ -93,6 +92,18 @@ pub fn render_app(
         page = page.child(render_dirty_banner(s, theme, kit));
     }
 
+    // Settings, over everything the page holds.
+    let mut settings_layer = Vec::new();
+    let settings = s.settings.open.then(|| {
+        cover("settings-layer", theme).child(crate::settings::render_settings(
+            s,
+            theme,
+            kit,
+            system_dark,
+            system_reduced_motion,
+            &mut settings_layer,
+        ))
+    });
     if s.workspace.is_some() {
         // The workspace stays mounted under Home: unmounting it would drop the scroll position
         // of every pane, and Home is only a look away from the review.
@@ -126,7 +137,7 @@ pub fn render_app(
             body = body.child(render_find_bar(s, theme, kit));
         }
         body = body.child(panes);
-        if s.home.open {
+        if s.covers_review() {
             // Nothing in the covered review can be clicked, scrolled or focused, and assistive
             // technology does not read it.
             body = body.inert().a11y_hidden();
@@ -139,27 +150,27 @@ pub fn render_app(
             .child(body);
         if s.home.open {
             // An opaque layer over the whole body.
-            slot = slot.child(
-                col()
-                    .key("home-layer")
-                    .absolute(0.0, 0.0)
-                    .w_full()
-                    .h_full()
-                    .fill(theme.bg)
-                    .child(crate::home_ui::render_home(s, theme, kit, &syn)),
-            );
+            slot = slot.child(under_settings(
+                s,
+                cover("home-layer", theme).child(crate::home_ui::render_home(s, theme, kit, &syn)),
+            ));
         }
-        page = page.child(slot);
+        page = page.child(slot.children(settings));
     } else {
         // No repository is open: Home, which also says why one that was named could not be
         // opened.
         page = page.child(
             col()
-                .key("home-layer")
+                .key("home-content")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .child(crate::home_ui::render_home(s, theme, kit, &syn)),
+                .child(under_settings(
+                    s,
+                    cover("home-layer", theme)
+                        .child(crate::home_ui::render_home(s, theme, kit, &syn)),
+                ))
+                .children(settings),
         );
     }
 
@@ -198,14 +209,7 @@ pub fn render_app(
     mount_def_picker(s, theme, kit, &mut overlays);
     mount_peek_modal(s, theme, kit, &mut overlays);
     mount_theme_picker(s, theme, kit, system_dark, &mut overlays);
-    mount_settings_modal(
-        s,
-        theme,
-        kit,
-        system_dark,
-        system_reduced_motion,
-        &mut overlays,
-    );
+    crate::settings::mount_reset_question(s, theme, kit, &mut overlays);
     crate::about_ui::mount(s, theme, kit, system_reduced_motion, &mut overlays);
     crate::crash_ui::mount_crash_report(s, theme, kit, &mut overlays);
     // Above everything else: it is asked while another dialog holds the text in question.
@@ -215,9 +219,11 @@ pub fn render_app(
     // off screen or does not have the keyboard.
     crate::code_mode_ui::card_built(
         s,
-        overlays.is_empty() && !s.home.open && s.window_visible && s.window_focused,
+        overlays.is_empty() && !s.covers_review() && s.window_visible && s.window_focused,
         std::time::Instant::now(),
     );
+    // The open list of a choice in Settings.
+    overlays.extend(settings_layer);
     // A link's preview card floats over whatever the link is in.
     crate::link_card_ui::mount_link_card(s, theme, kit, &mut overlays);
 
@@ -236,6 +242,25 @@ pub fn render_app(
         layered = layered.child(ov);
     }
     layered
+}
+
+/// An opaque layer over what the window's page holds.
+fn cover(key: &'static str, theme: &GuiTheme) -> El {
+    col()
+        .key(key)
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(theme.bg)
+}
+
+/// Home while Settings covers it: as inert as the review under it.
+fn under_settings(s: &AppState, home: El) -> El {
+    if s.settings.open {
+        home.inert().a11y_hidden()
+    } else {
+        home
+    }
 }
 
 /// Whether text is larger than the default the chrome rows were laid out for.
@@ -3229,9 +3254,15 @@ fn render_overview(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 }
 
 fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let on_home =
-        (s.status_message.is_none() && s.shows_home()).then(|| crate::home_ui::home_status(s));
-    let msg = s.status_message.as_deref().or(on_home.as_deref());
+    let on_page = s.status_message.is_none().then(|| {
+        if s.settings.open {
+            Some("Esc back · ↑/↓ section · Tab setting · / search · ⌘K palette".to_string())
+        } else {
+            s.shows_home().then(|| crate::home_ui::home_status(s))
+        }
+    });
+    let on_page = on_page.flatten();
+    let msg = s.status_message.as_deref().or(on_page.as_deref());
     let msg = msg.unwrap_or(
         match s.tab() {
             WindowTab::Overview => {

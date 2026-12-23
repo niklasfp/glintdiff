@@ -46,7 +46,7 @@ use glintdiff_core::review_queue::text::{
     threads_text, unsnoozed_sentence,
 };
 use glintdiff_core::review_queue::view_settings::{
-    QueryCheck, SAVE_AS_VIEW, SAVE_FILTER_FIRST, ViewForm, save_views,
+    QueryCheck, SAVE_AS_VIEW, SAVE_FILTER_FIRST, SavedViews, ViewForm,
 };
 use glintdiff_core::review_queue::{
     AccountStatus, Known, QueueItemKey, QueueRow, QueueView, ReviewQueue, SnoozeChanges,
@@ -344,6 +344,8 @@ pub struct QueueUi {
     /// The view's query captured when Save as view opened, so copying its listing never reads
     /// another tab.
     save_view_from: Option<ViewQuery>,
+    /// That view is being written: the card waits for the answer.
+    pub(crate) save_view_writing: bool,
     /// The name input of that card.
     pub save_view_name: rune::TextEdit,
     /// Why Save as view could not start: the filter line is empty or cannot be read.
@@ -1427,103 +1429,104 @@ impl AppState {
     pub fn cancel_save_queue_view(&mut self) {
         self.queue.save_view = None;
         self.queue.save_view_from = None;
+        self.queue.save_view_writing = false;
         self.queue.save_view_name = rune::TextEdit::default();
     }
 
     /// Save on the Save as view card: the view is added to the views of `config.toml` as it is
-    /// saved, with nothing else changed. Saved, the new view is chosen and the filter, which
-    /// it now holds, is cleared, so the rows are the ones that were on screen; refused, the
-    /// card stays with the reason.
+    /// saved, with nothing else changed. The card waits for the answer
+    /// ([`Self::queue_view_saved`], [`Self::queue_view_not_saved`]).
     pub fn save_queue_view(&mut self) {
         self.save_view_name_changed();
-        let Some(mut form) = self.queue.save_view.take() else {
+        if self.queue.save_view_writing {
+            return;
+        }
+        let Some(form) = self.queue.save_view.clone() else {
             return;
         };
-        let from = self.queue.save_view_from.take();
-        let paths = match &self.settings.config_path_override {
-            Some(path) => glintdiff_core::config_paths::ConfigPaths::for_file(path),
-            None => self.config_paths.clone(),
-        };
-        match save_views(&paths, &mut form, |form, views| form.submit(views)) {
-            Ok(Some(saved)) => {
-                self.app_config.review_queue.views = saved.views.clone();
-                self.queue.save_view_name = rune::TextEdit::default();
-                self.queue.filter = rune::TextEdit::default();
-                self.queue_filter_edited();
-                let next_views = self.app_config.review_queue.usable_views();
-                // Save as view adds the view at the end of the list.
-                let name = saved.views.last().map(|view| view.name.trim().to_string());
-                let at = name.and_then(|name| {
-                    next_views
-                        .iter()
-                        .rposition(|(view, _)| view.name.trim() == name)
-                });
-                // Copy before `sync_queue_views` (`retain_views`), so an externally removed
-                // `from` view is not dropped before its listing is copied.
-                let copied = match (&from, at.and_then(|at| next_views.get(at))) {
-                    (Some(from), Some((_, to))) => self.queue.queue.copy_search_listing(from, to),
-                    _ => false,
-                };
-                let dropped = self.sync_queue_views_returning_dropped();
-                if copied || dropped {
-                    self.save_queue_snapshot();
-                }
-                if let Some(at) = at {
-                    // The rows are the ones that were on screen: the selection stays.
-                    self.choose_review_queue_view(at, false);
-                }
-                self.status_message = Some(saved.message);
-            }
-            Ok(None) => {
-                self.queue.save_view = Some(form);
-                self.queue.save_view_from = from;
-            }
-            Err(sentence) => {
-                form.fail(sentence);
-                self.queue.save_view = Some(form);
-                self.queue.save_view_from = from;
-            }
+        self.queue.save_view_writing = true;
+        self.write_saved_view(form, self.queue.save_view_from.clone());
+    }
+
+    /// The view is in the settings. It is chosen and the filter, which it now holds, is cleared,
+    /// so the rows are the ones that were on screen; when the card was closed meanwhile, the
+    /// view is only added.
+    pub(crate) fn queue_view_saved(&mut self, saved: &SavedViews, from: Option<ViewQuery>) {
+        let waited = self.queue.save_view_writing;
+        if waited {
+            self.cancel_save_queue_view();
+            self.queue.filter = rune::TextEdit::default();
+            self.queue_filter_edited();
         }
+        let next_views = self.app_config.review_queue.usable_views();
+        // Save as view adds the view at the end of the list.
+        let name = saved.views.last().map(|view| view.name.trim().to_string());
+        let at = name.and_then(|name| {
+            next_views
+                .iter()
+                .rposition(|(view, _)| view.name.trim() == name)
+        });
+        // Copy before `sync_queue_views` (`retain_views`), so an externally removed `from` view
+        // is not dropped before its listing is copied.
+        let copied = match (&from, at.and_then(|at| next_views.get(at))) {
+            (Some(from), Some((_, to))) => self.queue.queue.copy_search_listing(from, to),
+            _ => false,
+        };
+        let dropped = self.sync_queue_views_returning_dropped();
+        if copied || dropped {
+            self.save_queue_snapshot();
+        }
+        if let Some(at) = at.filter(|_| waited) {
+            // The rows are the ones that were on screen: the selection stays.
+            self.choose_review_queue_view(at, false);
+        }
+        self.status_message = Some(saved.message.clone());
+    }
+
+    /// The view was refused, or could not be written: the card stays with the reason. A card
+    /// that was closed meanwhile stays closed.
+    pub(crate) fn queue_view_not_saved(&mut self, mut form: ViewForm, why: Option<String>) {
+        if !std::mem::take(&mut self.queue.save_view_writing) {
+            self.status_message = why.or(self.status_message.take());
+            return;
+        }
+        if let Some(sentence) = why {
+            form.fail(sentence);
+        }
+        // The name as it is typed by now.
+        form.draft.name = self.queue.save_view_name.text.clone();
+        self.queue.save_view = Some(form);
+    }
+
+    /// How many rows the view `name` lists now, as Home counts them.
+    pub(crate) fn queue_view_count(&self, name: &str) -> Option<usize> {
+        let at = self
+            .queue
+            .views
+            .iter()
+            .position(|(view, _)| view.name.trim() == name.trim())?;
+        self.queue.counts.get(at).copied().flatten()
     }
 
     /// Edit views: Settings, at the Review Queue's views.
     pub fn edit_queue_views(&mut self) {
-        self.open_settings();
-        self.settings.section = crate::settings::SettingsSection::QueueViews;
-        // Past the queue's switch and refresh, which lead the section, to the views.
-        self.pending_scroll_key = Some(crate::settings::views::VIEWS_NOTE_KEY.to_string());
+        self.open_settings_at(crate::settings::SettingsSection::QueueViews);
+        // Past the queue's switch and refresh, which lead the page, to the views.
+        self.settings.scroll_to = Some(crate::settings::views::VIEWS_NOTE_KEY.to_string());
     }
 
     // ----- Settings -----------------------------------------------------------------------
 
-    /// The card's Turn on: `enabled = true` is saved, and the queue is asked for.
+    /// The card's Turn on: the same as the switch in Settings.
     pub fn turn_on_review_queue(&mut self) {
         if self.review_queue_enabled() {
             return;
         }
-        // The file as it is saved, with only the switch changed: what this session changed
-        // without saving (a font zoomed with ⌘+) stays unsaved.
-        let paths = match &self.settings.config_path_override {
-            Some(path) => glintdiff_core::config_paths::ConfigPaths::for_file(path),
-            None => self.config_paths.clone(),
-        };
-        let saved = paths.load().and_then(|mut config| {
-            config.review_queue.enabled = true;
-            paths.save(&config)
-        });
-        match saved {
-            Ok(saved) => {
-                self.app_config.review_queue.enabled = true;
-                self.status_message =
-                    Some(format!("Turned the Review Queue on. {}", saved.message()));
-                if self.shows_home() {
-                    self.review_queue_home_shown();
-                }
-            }
-            Err(e) => {
-                self.status_message = Some(format!("The Review Queue could not be turned on: {e}"));
-            }
-        }
+        self.status_message = Some("Turned the Review Queue on.".to_string());
+        self.change_setting(
+            glintdiff_core::settings_changes::SettingId::ReviewQueueEnabled,
+            |c| c.review_queue.enabled = true,
+        );
     }
 
     /// Settings saved the queue's switch or its views: turned off, the runs stop, the rows

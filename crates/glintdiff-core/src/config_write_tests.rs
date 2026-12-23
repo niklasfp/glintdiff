@@ -98,6 +98,49 @@ fn every_setting_is_written_and_removed_again() {
     assert!(!left.contains('='), "every key is gone: {left}");
 }
 
+/// The keys a file has, each with the tables it is in.
+fn keys(table: &Table, at: &[String]) -> Vec<Vec<String>> {
+    let mut found = Vec::new();
+    for (key, value) in table {
+        let path = [at, std::slice::from_ref(key)].concat();
+        match value {
+            toml::Value::Table(inner) => found.extend(keys(inner, &path)),
+            _ => found.push(path),
+        }
+    }
+    found
+}
+
+#[test]
+fn a_change_writes_its_own_key_and_no_default_next_to_it() {
+    let everything = said(&everything());
+    for section in everything.keys() {
+        // The ones without a default of their own.
+        let named = ["comments", "mcp_servers", "themes"].contains(&section.as_str());
+        assert!(named || defaults().contains_key(section), "{section}");
+    }
+    for path in keys(&everything, &[]) {
+        if path[0] == "mcp_servers" {
+            continue; // Written whole.
+        }
+        let mut value = everything[&path[0]].clone();
+        for key in &path[1..] {
+            value = value[key.as_str()].clone();
+        }
+        let only = path.iter().rev().fold(value, |inner, key| {
+            toml::Value::Table(Table::from_iter([(key.clone(), inner)]))
+        });
+        let after: AppConfig = only.try_into().unwrap();
+        let (_dir, paths, file) = scratch("");
+        paths
+            .write(&ConfigChanges::between(&AppConfig::default(), &after))
+            .unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        let written: Table = toml::from_str(&text).unwrap();
+        assert_eq!(keys(&written, &[]), [path], "{text}");
+    }
+}
+
 #[test]
 fn a_change_leaves_the_rest_of_the_file_byte_for_byte() {
     let text = "\u{feff}# My settings\r\n\r\n[ui]\r\n  theme = 'nord' # evening\r\n\
@@ -396,4 +439,36 @@ fn the_writer_answers_in_order_and_finishes_when_it_is_dropped() {
     drop(writer);
     assert_eq!(paths.load().unwrap(), AppConfig::default());
     assert_eq!(woken.load(Ordering::SeqCst), 5);
+}
+
+#[test]
+fn an_older_change_gives_way_to_what_was_written_since() {
+    let base = AppConfig::default();
+    let mut older = base.clone();
+    older.ui.theme = "light".to_string();
+    older.diff.context_lines = 7;
+    let mut newer = older.clone();
+    newer.ui.theme = "nord".to_string();
+    let mut waiting = ConfigChanges::between(&base, &older);
+    waiting.give_way_to(&ConfigChanges::between(&older, &newer));
+    let (_dir, paths, file) = scratch("[ui]\ntheme = \"nord\"\n");
+    paths.write(&waiting).unwrap();
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "[ui]\ntheme = \"nord\"\n\n[diff]\ncontext_lines = 7\n"
+    );
+}
+
+#[test]
+fn a_read_answers_like_a_write() {
+    let (_dir, paths, file) = scratch("[ui]\ntheme = \"nord\"\n");
+    assert_eq!(paths.read().unwrap().unwrap().ui.theme, "nord");
+    fs::write(&file, "[ui\n").unwrap();
+    assert_eq!(
+        paths.read().unwrap_err().to_string(),
+        paths.write(&theme("light")).unwrap_err().to_string()
+    );
+    fs::remove_file(&file).unwrap();
+    assert_eq!(paths.read().unwrap(), None);
+    assert!(ConfigPaths::default().read().is_err());
 }

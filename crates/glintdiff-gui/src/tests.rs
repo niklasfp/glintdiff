@@ -21,6 +21,8 @@ mod home_views;
 mod late_answers;
 mod open_items;
 mod repositories;
+mod settings;
+mod settings_lists;
 mod switcher;
 
 use crate::compare_ui::CompareMode;
@@ -5110,51 +5112,6 @@ fn toggling_the_preview_carries_the_reading_position_over() {
     assert!(fraction > 0.99, "{fraction}");
 }
 
-#[test]
-fn settings_list_how_each_previewable_kind_opens() {
-    use glintdiff_core::preview::{PreviewClass, PreviewMode};
-    use glintdiff_core::settings_changes::SettingId;
-
-    let fx = create_preview_fixture();
-    let dir = tempfile::tempdir().unwrap();
-    let mut state = AppState::from_config(fx.config.clone(), false);
-    state.settings.config_path_override = Some(dir.path().join("config.toml"));
-    state.open_settings();
-    state.settings.section = crate::settings::SettingsSection::Diff;
-    let mut rt = runtime(state, true);
-    for key in [
-        "settings-preview-image",
-        "settings-preview-svg",
-        "settings-preview-markdown",
-    ] {
-        assert!(rt.find(key).is_some(), "missing {key}");
-    }
-
-    // Changing the draft marks the row unsaved; saving makes it how Markdown opens.
-    rt.update(|s, _| {
-        s.settings.draft.diff.preview.markdown = PreviewMode::Preview;
-        s.apply_settings_live_preview(true);
-    });
-    assert_eq!(rt.state.preview.modes.markdown, PreviewMode::Source);
-    assert!(
-        !rt.state
-            .settings
-            .changes()
-            .state(SettingId::Preview(PreviewClass::Markdown))
-            .is_default()
-    );
-    rt.update(|s, _| {
-        assert!(s.save_settings(true));
-    });
-    assert_eq!(rt.state.preview.modes.markdown, PreviewMode::Preview);
-    assert_eq!(
-        rt.state.app_config.diff.preview.markdown,
-        PreviewMode::Preview
-    );
-    rt.update(|s, _| s.open_repo_file("NOTES.md", true));
-    assert!(rt.state.preview.active, "Markdown now opens rendered");
-}
-
 fn review_queue_problem_config() -> glintdiff_core::config::AppConfig {
     let mut config = glintdiff_core::config::AppConfig::default();
     config.review_queue.refresh_after_minutes = 0;
@@ -5163,64 +5120,6 @@ fn review_queue_problem_config() -> glintdiff_core::config::AppConfig {
         query: "milestone:done".to_string(),
     }];
     config
-}
-
-#[test]
-fn a_review_queue_problem_does_not_block_settings_save() {
-    let fx = create_fixture();
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("config.toml");
-    let mut state = app_without_cli_theme(&fx, review_queue_problem_config());
-    let status = state.status_message.clone().unwrap_or_default();
-    assert!(
-        status.ends_with("Edit [review_queue] in config.toml."),
-        "{status}"
-    );
-    state.settings.config_path_override = Some(cfg_path.clone());
-    state.open_settings();
-    let mut rt = runtime(state, true);
-    rt.frame(1.0 / 60.0);
-
-    // The footer offers Save and names no blocking validation error.
-    assert_eq!(text_of_key(&rt, "settings-save-label"), "Save");
-    assert_eq!(
-        text_of_key(&rt, "settings-footer-text"),
-        cfg_path.display().to_string()
-    );
-    assert!(rt.find("settings-save-btn").is_some());
-
-    rt.update(|s, _| assert!(s.save_settings(true)));
-    assert!(cfg_path.exists(), "the settings file was not written");
-    let status = rt.state.status_message.clone().unwrap_or_default();
-    assert!(!status.starts_with("Cannot save"), "{status}");
-    assert!(status.contains("Saved settings"), "{status}");
-}
-
-#[test]
-fn a_non_queue_problem_still_blocks_settings_save() {
-    let fx = create_fixture();
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("config.toml");
-    let mut config = review_queue_problem_config();
-    config.diff.context_lines = 99;
-    let mut state = app_without_cli_theme(&fx, config);
-    state.settings.config_path_override = Some(cfg_path.clone());
-    state.open_settings();
-    let mut rt = runtime(state, true);
-    rt.frame(1.0 / 60.0);
-
-    assert!(
-        text_of_key(&rt, "settings-footer-text").starts_with("✗ diff.context_lines:"),
-        "{}",
-        text_of_key(&rt, "settings-footer-text")
-    );
-    rt.update(|s, _| assert!(!s.save_settings(true)));
-    assert!(!cfg_path.exists());
-    let status = rt.state.status_message.clone().unwrap_or_default();
-    assert!(
-        status.starts_with("Cannot save settings (diff.context_lines)"),
-        "{status}"
-    );
 }
 
 #[test]
@@ -5246,197 +5145,6 @@ fn a_theme_warning_wins_the_start_line_over_a_review_queue_problem() {
         !status.ends_with("Edit [review_queue] in config.toml."),
         "{status}"
     );
-}
-
-#[test]
-fn settings_panel_live_preview_save_cancel_and_reduced_motion() {
-    use glintdiff_core::config::{AnimationMode, AppConfig};
-
-    let fx = create_fixture();
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("glintdiff").join("config.toml");
-
-    let mut state = AppState::from_config_with_app_config(
-        fx.config.clone(),
-        AppConfig::default(),
-        glintdiff_core::theme::ThemeRegistry::builtin(),
-        false,
-    );
-    state.settings.config_path_override = Some(cfg_path.clone());
-    // Seed an in-progress comment draft to verify Settings never discards it.
-    state.composer_body.text = "in-progress draft".to_string();
-
-    let mut rt = runtime(state, true);
-    assert!(rt.find("btn-settings").is_some());
-
-    // 1. Open Settings via `⌘,`.
-    let cmd_comma = KeyEvent {
-        key: Key::Command(','),
-        mods: Mods {
-            cmd: true,
-            ..Mods::default()
-        },
-    };
-    rt.update(|s, tx| {
-        handle_key(s, &cmd_comma, tx);
-    });
-    rt.frame(1.0 / 60.0);
-    assert!(rt.state.settings.open);
-    assert!(rt.find("settings-dialog").is_some());
-    assert!(rt.find("settings-sidebar").is_some());
-    assert!(rt.find("settings-search-input").is_some());
-
-    // 1b. Cross-section search filters rows across all sections; Esc clears search before closing.
-    rt.update(|s, _| {
-        s.settings.search_query.text = "whitespace".to_string();
-    });
-    rt.frame(1.5 / 60.0);
-    assert!(rt.find("settings-diff-ws").is_some());
-    assert!(rt.find("settings-search-clear").is_some());
-    let esc_clear = KeyEvent {
-        key: Key::Escape,
-        mods: Mods::default(),
-    };
-    rt.update(|s, tx| {
-        handle_key(s, &esc_clear, tx);
-    });
-    rt.frame(1.8 / 60.0);
-    assert!(rt.state.settings.open, "first Esc clears search query");
-    assert!(rt.state.settings.search_query.text.is_empty());
-
-    // 2. Live-preview theme change and Esc rollback preserves draft & reverts theme.
-    let initial_theme = rt.state.theme_spec.clone();
-    rt.update(|s, _| {
-        s.settings.draft.ui.theme = "nord".to_string();
-        s.apply_settings_live_preview(true);
-    });
-    rt.frame(2.0 / 60.0);
-    assert_eq!(rt.state.theme_spec, "nord");
-
-    let esc = KeyEvent {
-        key: Key::Escape,
-        mods: Mods::default(),
-    };
-    rt.update(|s, tx| {
-        handle_key(s, &esc, tx);
-    });
-    rt.frame(3.0 / 60.0);
-    assert!(!rt.state.settings.open);
-    assert_eq!(rt.state.theme_spec, initial_theme);
-    assert_eq!(rt.state.composer_body.text, "in-progress draft");
-
-    // 3. Re-open Settings, test Animations & Motion subsection under Appearance + OS reduced motion wiring.
-    rt.update(|s, _| {
-        s.open_settings();
-        s.settings.section = crate::settings::SettingsSection::Appearance;
-    });
-    rt.set_system_reduced_motion(true);
-    rt.frame(4.0 / 60.0);
-    assert!(rt.find("settings-subsection-theme-window").is_some());
-    assert!(rt.find("settings-subsection-fonts").is_some());
-    assert!(rt.find("settings-subsection-animations").is_some());
-    assert!(rt.find("settings-nav-fonts").is_none());
-    assert!(rt.find("settings-nav-animations").is_none());
-    assert!(rt.find("settings-anim-panels").is_some());
-    assert!(rt.state.effective_animations().is_reduced_motion(true));
-
-    // Explicit `On` overrides OS reduced motion; `Off` forces reduced motion even when OS is false.
-    rt.update(|s, _| {
-        s.settings.draft.ui.animations.mode = AnimationMode::On;
-        s.settings.draft.ui.animations.speed_scale = 0.5;
-        s.apply_settings_live_preview(true);
-    });
-    rt.frame(5.0 / 60.0);
-    assert!(!rt.state.effective_animations().is_reduced_motion(true));
-
-    rt.set_system_reduced_motion(false);
-    rt.update(|s, _| {
-        s.settings.draft.ui.animations.mode = AnimationMode::Off;
-        s.apply_settings_live_preview(true);
-    });
-    rt.frame(6.0 / 60.0);
-    assert!(rt.state.effective_animations().is_reduced_motion(false));
-
-    // 4. Providers section rejects raw tokens before saving, then persists atomically once fixed.
-    rt.update(|s, _| {
-        s.settings.section = crate::settings::SettingsSection::Providers;
-        s.settings
-            .provider_edits
-            .entry((ProviderKind::GitHub, SetupField::Token))
-            .or_default()
-            .text = "ghp_raw_secret_token".to_string();
-        s.settings.sync_draft_from_text_edits();
-        s.revalidate_settings();
-    });
-    rt.frame(7.0 / 60.0);
-    assert!(rt.find("settings-github-method").is_some());
-    assert!(rt.find("settings-github-token").is_some());
-    assert!(
-        rt.find("settings-atlassian-base-url").is_none(),
-        "Atlassian is off by default, so its fields stay hidden"
-    );
-    assert!(
-        !rt.state.save_settings(true),
-        "raw token must fail validation"
-    );
-    assert!(rt.state.settings.open);
-    assert!(!cfg_path.exists());
-
-    rt.update(|s, _| {
-        s.settings
-            .provider_edits
-            .entry((ProviderKind::GitHub, SetupField::Token))
-            .or_default()
-            .text = "GITHUB_TOKEN".to_string();
-        s.settings.draft.diff.context_lines = 5;
-        // Atlassian: pick "MCP" (index 1); only the server field appears.
-        s.settings.set_provider_method(ProviderKind::Atlassian, 1);
-        s.revalidate_settings();
-    });
-    rt.frame(8.0 / 60.0);
-    assert!(rt.find("settings-atlassian-mcp-server").is_some());
-    assert!(rt.find("settings-atlassian-problem").is_some());
-    assert!(rt.find("settings-atlassian-mcp-token").is_none());
-    assert!(rt.find("settings-atlassian-base-url").is_none());
-    assert!(rt.find("settings-atlassian-email").is_none());
-
-    // A URL is a hosted server: the bearer token field appears.
-    let set_server = |s: &mut AppState, value: &str| {
-        s.settings
-            .provider_edits
-            .entry((ProviderKind::Atlassian, SetupField::McpServer))
-            .or_default()
-            .text = value.to_string();
-        s.settings.sync_draft_from_text_edits();
-        s.revalidate_settings();
-    };
-    rt.update(|s, _| set_server(s, "https://mcp.atlassian.com/v1/mcp"));
-    rt.frame(9.0 / 60.0);
-    assert!(rt.find("settings-atlassian-mcp-token").is_some());
-    assert!(rt.find("settings-atlassian-problem").is_none());
-
-    // A command is a local stdio server: no token field.
-    rt.update(|s, _| set_server(s, "docker mcp gateway run --servers atlassian"));
-    rt.frame(10.0 / 60.0);
-    assert!(rt.find("settings-atlassian-mcp-token").is_none());
-    assert!(rt.state.save_settings(true), "valid settings should save");
-    assert!(!rt.state.settings.open);
-
-    let reloaded = AppConfig::load_from(&cfg_path).expect("saved config loads cleanly");
-    assert_eq!(reloaded.ui.animations.mode, AnimationMode::Off);
-    assert_eq!(reloaded.diff.context_lines, 5);
-    assert_eq!(reloaded.github.token_env.as_deref(), Some("GITHUB_TOKEN"));
-    assert_eq!(
-        reloaded.atlassian.backend,
-        glintdiff_core::config::AtlassianBackend::Mcp
-    );
-    match reloaded.mcp_servers.get("atlassian") {
-        Some(glintdiff_core::config::McpServerConfig::Stdio { command, args, .. }) => {
-            assert_eq!(command, "docker");
-            assert_eq!(args, &["mcp", "gateway", "run", "--servers", "atlassian"]);
-        }
-        other => panic!("expected docker gateway stdio entry, got {other:?}"),
-    }
 }
 
 // ── Fonts (`[ui.fonts]`) ─────────────────────────────────────────────────────────────────────
@@ -5599,299 +5307,6 @@ fn default_fonts_reproduce_the_built_in_text_styles() {
 }
 
 #[test]
-fn fonts_settings_search_live_preview_cancel_and_save() {
-    use glintdiff_core::config::{AppConfig, FontConfig};
-    use glintdiff_core::font_settings::{FontField, FontRole};
-
-    use crate::settings::SettingsSection;
-
-    let fx = create_fixture();
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("glintdiff").join("config.toml");
-
-    let mut state = font_app(&fx, AppConfig::default());
-    state.settings.config_path_override = Some(cfg_path.clone());
-    state.fonts_ui.catalog = test_font_catalog();
-    state.composer_body.text = "in-progress draft".to_string();
-    assert!(state.selected_path.is_some(), "a file is focused");
-
-    let mut rt = runtime(state, true);
-    rt.update(|s, tx| {
-        s.poll_fonts(tx);
-    });
-    assert_eq!(rt.font_families(), ("Inter", "ui-monospace"));
-    let built_in = code_style(&rt);
-    assert_eq!((built_in.size, built_in.line_height), (12.0, 17.0));
-
-    // 1. Appearance lists Theme & Window, Fonts (every row, both previews, reset button),
-    //    and Animations & Motion under a 9-section sidebar.
-    assert_eq!(SettingsSection::ALL.len(), 9);
-    rt.update(|s, _| {
-        s.open_settings();
-        s.settings.section = SettingsSection::Appearance;
-    });
-    rt.frame(1.0 / 60.0);
-    assert!(rt.find("settings-nav-fonts").is_none());
-    assert!(rt.find("settings-nav-animations").is_none());
-    for key in [
-        "settings-nav-appearance",
-        "settings-subsection-theme-window",
-        "settings-subsection-fonts",
-        "settings-subsection-animations",
-        "settings-font-code-family",
-        "settings-font-code-family-input",
-        "settings-font-code-size",
-        "settings-font-code-line-height",
-        "settings-font-code-letter-spacing",
-        "settings-font-code-bold-weight",
-        "settings-font-code-preview",
-        "settings-font-interface-family",
-        "settings-font-interface-size",
-        "settings-font-interface-line-height",
-        "settings-font-interface-letter-spacing",
-        "settings-font-interface-preview",
-        "settings-font-reset",
-        "settings-anim-mode",
-        "settings-anim-speed",
-        "settings-anim-panels",
-        "settings-anim-modals",
-        "settings-anim-scroll",
-        "settings-anim-landing",
-    ] {
-        assert!(
-            rt.find(key).is_some(),
-            "Appearance section is missing {key}"
-        );
-    }
-    assert!(rt.find("settings-font-interface-bold-weight").is_none());
-    assert_eq!(text_of_key(&rt, "settings-font-code-size-value"), "12 pt");
-    assert_eq!(
-        text_of_key(&rt, "settings-font-code-line-height-value"),
-        "1.42 (17 px)"
-    );
-    // The preview is drawn in the code font, with its emphasised heading at the bold weight.
-    assert_eq!(style_of_text(&rt, "## Review notes").size, 12.0);
-
-    // 2. Settings search reaches theme, font, and animation rows from any section with accurate
-    //    match counts on Appearance, hiding unmatched subsections.
-    rt.update(|s, _| {
-        s.settings.section = SettingsSection::Diff;
-        s.settings.search_query.text = "letter spacing".to_string();
-    });
-    rt.frame(2.0 / 60.0);
-    assert!(rt.find("settings-font-code-letter-spacing").is_some());
-    assert!(rt.find("settings-font-interface-letter-spacing").is_some());
-    assert!(rt.find("settings-font-code-size").is_none());
-    assert!(rt.find("settings-font-code-preview").is_none());
-    assert!(rt.find("settings-subsection-fonts").is_some());
-    assert!(rt.find("settings-subsection-theme-window").is_none());
-    assert!(rt.find("settings-subsection-animations").is_none());
-    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "2");
-
-    rt.update(|s, _| s.settings.search_query.text = "font".to_string());
-    rt.frame(3.0 / 60.0);
-    assert!(rt.find("settings-font-code-family").is_some());
-    assert!(rt.find("settings-font-interface-size").is_some());
-    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "9");
-
-    rt.update(|s, _| s.settings.search_query.text = "motion".to_string());
-    rt.frame(3.5 / 60.0);
-    assert!(rt.find("settings-anim-mode").is_some());
-    assert!(rt.find("settings-anim-landing").is_some());
-    assert!(rt.find("settings-subsection-animations").is_some());
-    assert!(rt.find("settings-subsection-fonts").is_none());
-    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "6");
-
-    // Searching "window" finds the side panel toggle and the renderer under Appearance, and
-    // the recent repositories under General.
-    rt.update(|s, _| s.settings.search_query.text = "window".to_string());
-    rt.frame(3.6 / 60.0);
-    assert!(rt.find("settings-toggle-inspector").is_some());
-    assert!(rt.find("settings-toggle-recent").is_some());
-    assert!(rt.find("settings-renderer").is_some());
-    assert!(rt.find("settings-subsection-theme-window").is_some());
-    assert!(rt.find("settings-subsection-fonts").is_none());
-    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "2");
-    assert_eq!(text_of_key(&rt, "settings-nav-general-badge"), "1");
-
-    // Queries that only match extra preview/reset keywords must not render an orphan Fonts
-    // subsection header, preview-only cards, or a lone Reset button.
-    for query in ["preview", "default"] {
-        rt.update(|s, _| s.settings.search_query.text = query.to_string());
-        rt.frame(3.7 / 60.0);
-        assert!(
-            rt.find("settings-subsection-fonts").is_none(),
-            "orphan Fonts subsection rendered for query {query:?}"
-        );
-        assert!(
-            rt.find("settings-font-code-preview").is_none(),
-            "orphan code preview rendered for query {query:?}"
-        );
-        assert!(
-            rt.find("settings-font-interface-preview").is_none(),
-            "orphan interface preview rendered for query {query:?}"
-        );
-        assert!(
-            rt.find("settings-font-reset").is_none(),
-            "orphan font reset button rendered for query {query:?}"
-        );
-    }
-
-    rt.update(|s, _| {
-        s.settings.search_query.text.clear();
-        s.settings.section = SettingsSection::Appearance;
-    });
-
-    // 3. Stepping the size restyles the whole app at once, without touching the saved config.
-    rt.update(|s, _| s.step_font_setting(FontRole::Code, FontField::Size, 4, true));
-    rt.frame(4.0 / 60.0);
-    let previewed = code_style(&rt);
-    assert_eq!((previewed.size, previewed.line_height), (14.0, 20.0));
-    assert_eq!(text_of_key(&rt, "settings-font-code-size-value"), "14 pt");
-    assert_eq!(style_of_text(&rt, "## Review notes").size, 14.0);
-    assert_eq!(rt.state.app_config.ui.fonts, FontConfig::default());
-
-    rt.update(|s, _| s.step_font_setting(FontRole::Interface, FontField::Size, 3, true));
-    rt.frame(5.0 / 60.0);
-    assert_eq!(style_of_text(&rt, "Changes").size, 14.0);
-    assert_eq!(
-        text_of_key(&rt, "settings-font-interface-size-value"),
-        "14 pt"
-    );
-
-    // 4. Typing a family switches Rune's font slot, falling back to the launch default.
-    rt.update(|s, tx| {
-        s.fonts_ui.code_family.text = "Menlo".to_string();
-        s.font_family_typed(FontRole::Code, true);
-        s.poll_fonts(tx);
-    });
-    rt.frame(6.0 / 60.0);
-    assert_eq!(rt.state.settings.draft.ui.fonts.code.family, "Menlo");
-    assert_eq!(rt.font_families(), ("Inter", "\"Menlo\", ui-monospace"));
-    assert!(rt.find("settings-font-code-family-hint").is_none());
-
-    // A proportional or missing family is allowed, with a non-blocking hint.
-    rt.update(|s, _| {
-        s.fonts_ui.code_family.text = "Georgia".to_string();
-        s.font_family_typed(FontRole::Code, true);
-    });
-    rt.frame(7.0 / 60.0);
-    assert!(text_of_key(&rt, "settings-font-code-family-hint").contains("monospaced"));
-    rt.update(|s, _| {
-        s.fonts_ui.code_family.text = "Definitely Not Installed Mono".to_string();
-        s.font_family_typed(FontRole::Code, true);
-    });
-    rt.frame(8.0 / 60.0);
-    assert_eq!(
-        text_of_key(&rt, "settings-font-code-family-hint"),
-        "Font not installed, using default"
-    );
-    assert!(rt.state.settings.validation_errors.is_empty());
-
-    // 5. The picker narrows to what is typed and applies a pick.
-    rt.update(|s, _| {
-        s.fonts_ui.code_family.text = "mon".to_string();
-        s.font_family_typed(FontRole::Code, true);
-        s.toggle_font_picker(FontRole::Code);
-    });
-    rt.frame(9.0 / 60.0);
-    assert!(rt.find("settings-font-code-picker").is_some());
-    assert!(rt.find("settings-font-code-choice-Monaco").is_some());
-    assert!(rt.find("settings-font-code-choice-Menlo").is_none());
-    rt.update(|s, tx| {
-        s.choose_font_family(FontRole::Code, "Monaco", true);
-        s.poll_fonts(tx);
-    });
-    rt.frame(10.0 / 60.0);
-    assert_eq!(rt.state.fonts_ui.code_family.text, "Monaco");
-    assert_eq!(rt.font_families(), ("Inter", "\"Monaco\", ui-monospace"));
-    assert!(rt.find("settings-font-code-choice-Menlo").is_some());
-
-    // 6. Esc restores the previous fonts exactly and keeps the comment draft.
-    let esc = KeyEvent {
-        key: Key::Escape,
-        mods: Mods::default(),
-    };
-    rt.update(|s, tx| {
-        handle_key(s, &esc, tx);
-        s.poll_fonts(tx);
-    });
-    rt.frame(11.0 / 60.0);
-    assert!(!rt.state.settings.open);
-    assert_eq!(rt.font_families(), ("Inter", "ui-monospace"));
-    let restored = code_style(&rt);
-    assert_eq!((restored.size, restored.line_height), (12.0, 17.0));
-    assert_eq!(style_of_text(&rt, "Changes").size, 12.5);
-    assert_eq!(rt.state.app_config.ui.fonts, FontConfig::default());
-    assert_eq!(rt.state.composer_body.text, "in-progress draft");
-    assert!(!cfg_path.exists(), "cancel must not write the config");
-
-    // 7. "Reset fonts" resets only the fonts of the draft, keeping Theme, Animations, Diff, and
-    //    unsaved text edits in other sections.
-    rt.update(|s, _| {
-        s.open_settings();
-        s.settings.section = SettingsSection::Appearance;
-        s.settings.draft.ui.theme = "nord".to_string();
-        s.settings.draft.ui.animations.smooth_scroll = false;
-        s.settings.draft.diff.context_lines = 7;
-        s.settings.editor_command.text = "nvim +{line} {path}".to_string();
-        s.step_font_setting(FontRole::Code, FontField::LineHeight, 2, true);
-        s.choose_font_family(FontRole::Interface, "Georgia", true);
-        s.reset_font_settings(true);
-    });
-    assert_eq!(rt.state.settings.draft.ui.fonts, FontConfig::default());
-    assert_eq!(rt.state.settings.draft.ui.theme, "nord");
-    assert!(!rt.state.settings.draft.ui.animations.smooth_scroll);
-    assert_eq!(rt.state.settings.draft.diff.context_lines, 7);
-    assert_eq!(
-        rt.state.settings.draft.editor.command.as_deref(),
-        Some("nvim +{line} {path}")
-    );
-    assert_eq!(rt.state.settings.editor_command.text, "nvim +{line} {path}");
-    assert!(rt.state.fonts_ui.interface_family.text.is_empty());
-
-    // 8. Save persists the fonts and keeps them applied after the dialog closes.
-    rt.update(|s, tx| {
-        s.step_font_setting(FontRole::Code, FontField::Size, 6, true);
-        s.step_font_setting(FontRole::Code, FontField::LetterSpacing, 3, true);
-        s.step_font_setting(FontRole::Code, FontField::BoldWeight, 1, true);
-        s.choose_font_family(FontRole::Code, "Menlo", true);
-        s.choose_font_family(FontRole::Interface, "Georgia", true);
-        assert!(s.save_settings(true), "valid fonts should save");
-        s.poll_fonts(tx);
-    });
-    rt.frame(12.0 / 60.0);
-    assert!(!rt.state.settings.open);
-    let reloaded = AppConfig::load_from(&cfg_path).expect("saved config loads cleanly");
-    assert_eq!(reloaded.ui.fonts.code.family, "Menlo");
-    assert_eq!(reloaded.ui.fonts.code.size, 15.0);
-    assert!((reloaded.ui.fonts.code.letter_spacing - 0.3).abs() < 1e-6);
-    assert_eq!(reloaded.ui.fonts.code.bold_weight, 700);
-    assert_eq!(reloaded.ui.fonts.interface.family, "Georgia");
-    assert_eq!(reloaded.ui.fonts, rt.state.app_config.ui.fonts);
-    assert_eq!(
-        rt.font_families(),
-        ("\"Georgia\", Inter", "\"Menlo\", ui-monospace")
-    );
-    let saved = code_style(&rt);
-    assert_eq!(saved.size, 15.0);
-    assert!((saved.tracking - built_in.tracking - 0.3).abs() < 1e-6);
-
-    // The saved file drives the next launch.
-    let relaunched = font_app(&fx, reloaded);
-    let mut rt2 = runtime(relaunched, true);
-    rt2.update(|s, tx| {
-        s.poll_fonts(tx);
-    });
-    rt2.frame(1.0 / 60.0);
-    assert_eq!(code_style(&rt2).size, 15.0);
-    assert_eq!(
-        rt2.font_families(),
-        ("\"Georgia\", Inter", "\"Menlo\", ui-monospace")
-    );
-}
-
-#[test]
 fn unknown_or_malformed_font_family_falls_back_without_error() {
     use glintdiff_core::config::AppConfig;
 
@@ -6025,7 +5440,7 @@ fn code_font_zoom_keys_keep_drafts_and_reading_position() {
         assert!(handle_key(s, &chord('='), tx));
         s.poll_fonts(tx);
     });
-    assert_eq!(rt.state.app_config.ui.fonts.code.size, 13.0);
+    assert_eq!(rt.state.effective_fonts().code.size, 13.0);
     assert!(rt.state.pending_scroll_key.is_some());
     rt.frame(1.0 / 60.0);
     assert_eq!(code_style(&rt).size, 13.0);
@@ -6042,11 +5457,11 @@ fn code_font_zoom_keys_keep_drafts_and_reading_position() {
         assert!(handle_key(s, &chord('-'), tx));
         assert!(handle_key(s, &chord('-'), tx));
     });
-    assert_eq!(rt.state.app_config.ui.fonts.code.size, 11.0);
+    assert_eq!(rt.state.effective_fonts().code.size, 11.0);
     rt.update(|s, tx| {
         assert!(handle_key(s, &chord('0'), tx));
     });
-    assert_eq!(rt.state.app_config.ui.fonts.code.size, 12.0);
+    assert_eq!(rt.state.effective_fonts().code.size, 12.0);
 
     // The size never leaves its range.
     rt.update(|s, tx| {
@@ -6054,22 +5469,23 @@ fn code_font_zoom_keys_keep_drafts_and_reading_position() {
             handle_key(s, &chord('+'), tx);
         }
     });
-    assert_eq!(rt.state.app_config.ui.fonts.code.size, 32.0);
+    assert_eq!(rt.state.effective_fonts().code.size, 32.0);
     rt.update(|s, tx| {
         for _ in 0..40 {
             handle_key(s, &chord('-'), tx);
         }
     });
-    assert_eq!(rt.state.app_config.ui.fonts.code.size, 8.0);
+    assert_eq!(rt.state.effective_fonts().code.size, 8.0);
 
-    // While Settings is open the keys leave both the saved fonts and the draft alone.
+    // Over Settings too, where the size can be kept.
     rt.update(|s, tx| {
         handle_key(s, &chord('0'), tx);
         s.open_settings();
-        assert!(!handle_key(s, &chord('='), tx));
+        assert!(handle_key(s, &chord('='), tx));
     });
+    assert_eq!(rt.state.effective_fonts().code.size, 13.0);
+    // A size the keys chose is this session's: the setting stays as it is.
     assert_eq!(rt.state.app_config.ui.fonts.code.size, 12.0);
-    assert_eq!(rt.state.settings.draft.ui.fonts.code.size, 12.0);
 }
 
 // ── Settings change markers ──────────────────────────────────────────────────────────────────
@@ -6094,332 +5510,9 @@ fn click(rt: &mut Runtime<AppState>, key: &str) {
     rt.pointer_up(x, y);
 }
 
-/// Keys of every mounted element that marks a changed row.
-fn change_marks(rt: &Runtime<AppState>) -> Vec<String> {
-    rt.elements()
-        .into_iter()
-        .filter(|e| !e.exiting)
-        .filter_map(|e| e.key)
-        .filter(|key| key.ends_with("-marked"))
-        .collect()
-}
-
-#[test]
-fn fresh_config_has_no_markers_and_an_inactive_save() {
-    use glintdiff_core::config::AppConfig;
-
-    use crate::settings::SettingsSection;
-
-    let fx = create_fixture();
-    let mut rt = runtime(app_without_cli_theme(&fx, AppConfig::default()), true);
-    rt.update(|s, _| s.open_settings());
-    rt.frame(1.0 / 60.0);
-
-    assert_eq!(
-        text_of_key(&rt, "settings-summary"),
-        "0 modified · 0 unsaved"
-    );
-    assert_eq!(text_of_key(&rt, "settings-save-label"), "Save");
-    assert!(!rt.state.settings.is_dirty());
-    for (i, section) in SettingsSection::ALL.into_iter().enumerate() {
-        rt.update(|s, _| s.settings.section = section);
-        rt.frame((2 + i) as f64 / 60.0);
-        assert!(change_marks(&rt).is_empty(), "{section:?}");
-        assert!(rt.find(&format!("{}-badge", section.key_id())).is_none());
-        assert!(rt.find(&format!("{}-unsaved", section.key_id())).is_none());
-    }
-
-    // "Modified only" with nothing modified says so instead of showing an empty pane.
-    click(&mut rt, "settings-modified-only");
-    rt.frame(10.0 / 60.0);
-    assert!(rt.state.settings.modified_only);
-    assert!(rt.find("settings-search-empty").is_some());
-    assert!(rt.find("settings-diff-ws").is_none());
-}
-
-#[test]
-fn rows_are_marked_counted_reset_and_reverted_one_at_a_time() {
-    use glintdiff_core::config::AppConfig;
-    use glintdiff_core::font_settings::{FontField, FontRole};
-    use glintdiff_core::settings_changes::Counts;
-
-    use crate::settings::SettingsSection;
-
-    let fx = create_fixture();
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("glintdiff").join("config.toml");
-    let mut state = app_without_cli_theme(&fx, AppConfig::default());
-    state.settings.config_path_override = Some(cfg_path.clone());
-    state.fonts_ui.catalog = test_font_catalog();
-    let mut rt = runtime(state, true);
-
-    // 1. Changing a value marks its row Unsaved and updates every count at once.
-    rt.update(|s, _| {
-        s.open_settings();
-        s.settings.section = SettingsSection::Appearance;
-        s.step_font_setting(FontRole::Code, FontField::Size, 4, true);
-    });
-    rt.frame(1.0 / 60.0);
-    assert_eq!(change_marks(&rt), ["settings-font-code-size-marked"]);
-    assert!(rt.find("settings-font-code-size-bar").is_some());
-    assert_eq!(
-        text_of_key(&rt, "settings-font-code-size-state-text"),
-        "✱ Unsaved · was 12 pt"
-    );
-    assert_eq!(
-        text_of_key(&rt, "settings-summary"),
-        "0 modified · 1 unsaved"
-    );
-    assert_eq!(text_of_key(&rt, "settings-save-label"), "Save (1)");
-    assert_eq!(text_of_key(&rt, "settings-nav-appearance-unsaved"), "✱1");
-    assert!(rt.find("settings-nav-appearance-badge").is_none());
-
-    // 2. Saving turns it into Modified, shown on the next open.
-    rt.update(|s, _| {
-        assert!(s.save_settings(true));
-        s.open_settings();
-        s.settings.section = SettingsSection::Appearance;
-    });
-    rt.frame(2.0 / 60.0);
-    assert_eq!(
-        text_of_key(&rt, "settings-font-code-size-state-text"),
-        "● Modified"
-    );
-    assert_eq!(
-        text_of_key(&rt, "settings-summary"),
-        "1 modified · 0 unsaved"
-    );
-    assert_eq!(text_of_key(&rt, "settings-save-label"), "Save");
-    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "1");
-    assert!(rt.find("settings-nav-appearance-unsaved").is_none());
-    assert!(rt.find("settings-font-code-size-revert").is_none());
-
-    // 3. Per-setting reset restores only that setting, with live preview.
-    //    Scroll down into the Fonts subsection inside Appearance to click its controls.
-    rt.update(|s, _| s.step_font_setting(FontRole::Interface, FontField::Size, 2, true));
-    rt.frame(3.0 / 60.0);
-    click_shown(&mut rt, "settings-font-code-size-reset");
-    assert_eq!(rt.state.settings.draft.ui.fonts.code.size, 12.0);
-    assert_eq!(rt.state.settings.draft.ui.fonts.interface.size, 13.5);
-    assert_eq!(code_style(&rt).size, 12.0, "reset previews live");
-    assert_eq!(
-        text_of_key(&rt, "settings-font-code-size-state-text"),
-        "✱ Unsaved · will reset to default on save"
-    );
-    assert!(rt.find("settings-font-code-size-reset").is_none());
-    assert_eq!(text_of_key(&rt, "settings-save-label"), "Save (2)");
-
-    // 4. "Revert" restores only that setting's saved value.
-    click_shown(&mut rt, "settings-font-code-size-revert");
-    assert_eq!(rt.state.settings.draft.ui.fonts.code.size, 14.0);
-    assert_eq!(rt.state.settings.draft.ui.fonts.interface.size, 13.5);
-    assert_eq!(
-        text_of_key(&rt, "settings-font-code-size-state-text"),
-        "● Modified"
-    );
-    assert_eq!(
-        text_of_key(&rt, "settings-font-interface-size-state-text"),
-        "✱ Unsaved · was 12.5 pt"
-    );
-    assert_eq!(
-        text_of_key(&rt, "settings-summary"),
-        "1 modified · 1 unsaved"
-    );
-    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "1");
-    assert_eq!(text_of_key(&rt, "settings-nav-appearance-unsaved"), "✱1");
-
-    // 5. "Modified only" hides default rows across sections and combines with search.
-    click(&mut rt, "settings-modified-only");
-    rt.frame(6.0 / 60.0);
-    assert!(rt.find("settings-font-code-size").is_some());
-    assert!(rt.find("settings-font-interface-size").is_some());
-    assert!(rt.find("settings-font-code-line-height").is_none());
-    assert!(rt.find("settings-font-code-preview").is_none());
-    assert!(rt.find("settings-diff-ws").is_none());
-    rt.update(|s, _| s.settings.search_query.text = "interface".to_string());
-    rt.frame(7.0 / 60.0);
-    assert!(rt.find("settings-font-interface-size").is_some());
-    assert!(rt.find("settings-font-code-size").is_none());
-    // Typing the state finds the same rows without the toggle.
-    rt.update(|s, _| {
-        s.settings.modified_only = false;
-        s.settings.search_query.text = "unsaved".to_string();
-    });
-    rt.frame(8.0 / 60.0);
-    assert!(rt.find("settings-font-interface-size").is_some());
-    assert!(rt.find("settings-font-code-size").is_none());
-    rt.update(|s, _| s.settings.search_query.text = "modified".to_string());
-    rt.frame(9.0 / 60.0);
-    assert!(rt.find("settings-font-interface-size").is_some());
-    assert!(rt.find("settings-font-code-size").is_some());
-    assert!(rt.find("settings-font-code-line-height").is_none());
-
-    // 6. Section reset on Appearance resets Theme & Window, Fonts, and Animations, leaving Diff alone;
-    //    Esc still discards every unsaved edit.
-    rt.update(|s, _| {
-        s.settings.search_query.text.clear();
-        s.settings.section = SettingsSection::Diff;
-        s.settings.draft.diff.soft_wrap = true;
-        s.settings.draft.ui.animations.smooth_scroll = false;
-        s.apply_settings_live_preview(true);
-        s.settings.section = SettingsSection::Appearance;
-    });
-    rt.frame(10.0 / 60.0);
-    click(&mut rt, "settings-reset-section-btn");
-    rt.frame(11.0 / 60.0);
-    assert_eq!(
-        rt.state.settings.draft.ui.fonts,
-        glintdiff_core::config::FontConfig::default()
-    );
-    assert_eq!(
-        rt.state.settings.draft.ui.animations,
-        glintdiff_core::config::AnimationConfig::default()
-    );
-    assert!(rt.state.settings.draft.diff.soft_wrap);
-    assert_eq!(
-        rt.state.settings.changes().total(),
-        Counts {
-            modified: 0,
-            unsaved: 2
-        }
-    );
-    let esc = KeyEvent {
-        key: Key::Escape,
-        mods: Mods::default(),
-    };
-    rt.update(|s, tx| {
-        handle_key(s, &esc, tx);
-    });
-    assert!(!rt.state.settings.open);
-    assert_eq!(rt.state.app_config.ui.fonts.code.size, 14.0);
-    assert!(!rt.state.app_config.diff.soft_wrap);
-}
-
-#[test]
-fn loaded_config_is_modified_in_every_section_and_session_overrides_are_labelled() {
-    use glintdiff_core::config::{AnimationMode, AppConfig, McpServerConfig};
-
-    use crate::settings::SettingsSection;
-
-    let fx = create_fixture();
-    let mut cfg = AppConfig::default();
-    cfg.ui.inspector_open = true;
-    cfg.ui.fonts.code.family = "Menlo".to_string();
-    cfg.ui.animations.mode = AnimationMode::Off;
-    cfg.diff.side_by_side_min_cols = 140;
-    cfg.editor.command = Some("code --goto {path}:{line}".to_string());
-    cfg.github.host = Some("ghe.example.com".to_string());
-    cfg.mcp_servers.insert(
-        "linear".to_string(),
-        McpServerConfig::Stdio {
-            command: "linear-mcp".to_string(),
-            args: Vec::new(),
-            env: Default::default(),
-        },
-    );
-    // The fixture launches with `--theme auto`; `w` is pressed before opening Settings.
-    let mut state = font_app(&fx, cfg.clone());
-    state.fonts_ui.catalog = test_font_catalog();
-    assert_eq!(state.theme_spec, "auto");
-    state.diff_opts.ignore_whitespace = true;
-    let mut rt = runtime(state, true);
-    rt.update(|s, _| {
-        s.open_settings();
-        s.settings.section = SettingsSection::Appearance;
-    });
-    rt.frame(1.0 / 60.0);
-
-    assert_eq!(
-        text_of_key(&rt, "settings-summary"),
-        "7 modified · 2 unsaved"
-    );
-    // Neither was changed in the dialog: Save would write them, so they are unsaved, but
-    // they are labelled as session overrides rather than edits.
-    assert_eq!(
-        text_of_key(&rt, "settings-theme-state-text"),
-        "✱ Session override · saved is dark"
-    );
-    // Inspector, font family, and animation mode all roll up into Appearance (3 modified + 1 unsaved).
-    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "3");
-    assert_eq!(text_of_key(&rt, "settings-nav-appearance-unsaved"), "✱1");
-    for (i, (section, marked)) in [
-        (
-            SettingsSection::Appearance,
-            "settings-toggle-inspector-marked",
-        ),
-        (
-            SettingsSection::Appearance,
-            "settings-font-code-family-marked",
-        ),
-        (SettingsSection::Appearance, "settings-anim-mode-marked"),
-        (SettingsSection::Diff, "settings-sbs-cols-marked"),
-        (SettingsSection::Editor, "settings-editor-command-marked"),
-        (SettingsSection::Providers, "settings-github-host-marked"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        rt.update(|s, _| s.settings.section = section);
-        rt.frame((2 + i) as f64 / 60.0);
-        assert!(rt.find(marked).is_some(), "{section:?} is missing {marked}");
-        assert!(
-            rt.find(&format!("{}-badge", section.key_id())).is_some(),
-            "{section:?} has no sidebar badge"
-        );
-    }
-
-    // A config table entry without an editor still gets a row, so the counts add up.
-    assert_eq!(
-        text_of_key(&rt, "settings-entry-mcp-server-linear-state-text"),
-        "● Modified · defined in config.toml"
-    );
-    assert_eq!(text_of_key(&rt, "settings-nav-providers-badge"), "2");
-
-    rt.update(|s, _| s.settings.section = SettingsSection::Diff);
-    rt.frame(9.0 / 60.0);
-    assert_eq!(
-        text_of_key(&rt, "settings-diff-ws-state-text"),
-        "✱ Session override · saved is Off"
-    );
-    assert_eq!(text_of_key(&rt, "settings-save-label"), "Save (2)");
-    assert_eq!(text_of_key(&rt, "settings-nav-diff-unsaved"), "✱1");
-
-    // Reverting it drops the override for that row only.
-    click(&mut rt, "settings-diff-ws-revert");
-    rt.frame(10.0 / 60.0);
-    assert!(!rt.state.diff_opts.ignore_whitespace);
-    assert!(rt.find("settings-diff-ws-marked").is_none());
-    assert_eq!(
-        text_of_key(&rt, "settings-summary"),
-        "7 modified · 1 unsaved"
-    );
-    rt.update(|s, _| s.settings.section = SettingsSection::Appearance);
-    rt.frame(10.5 / 60.0);
-    click_shown(&mut rt, "settings-theme-revert");
-    rt.frame(10.8 / 60.0);
-    assert_eq!(rt.state.theme_spec, "dark");
-    assert_eq!(rt.state.settings.draft, cfg);
-    assert!(!rt.state.settings.is_dirty());
-
-    // Removing the entry is one pending removal, and can be reverted.
-    rt.update(|s, _| s.settings.section = SettingsSection::Providers);
-    rt.frame(11.0 / 60.0);
-    click(&mut rt, "settings-entry-mcp-server-linear-reset");
-    rt.frame(12.0 / 60.0);
-    assert!(rt.state.settings.draft.mcp_servers.is_empty());
-    assert_eq!(
-        text_of_key(&rt, "settings-entry-mcp-server-linear-state-text"),
-        "✱ Unsaved · will be removed on save"
-    );
-    click(&mut rt, "settings-entry-mcp-server-linear-revert");
-    rt.frame(13.0 / 60.0);
-    assert_eq!(rt.state.settings.draft, cfg);
-}
-
 #[test]
 fn assistant_tab_streams_drafts_citations_and_shared_settings() {
     use glintdiff_core::assistant::{AssistantEvent, ChatEntry, ToolStatus};
-    use glintdiff_core::assistant_setup::{self, AssistantField};
     use glintdiff_core::config::{AppConfig, AssistantBackend};
     use glintdiff_core::theme::ThemeRegistry;
 
@@ -6603,298 +5696,6 @@ fn assistant_tab_streams_drafts_citations_and_shared_settings() {
     rt.frame(1.0 / 60.0);
     assert!(rt.state.assistant.entries.is_empty());
     assert!(rt.find("assistant-empty").is_some());
-
-    // 6. Settings renders the same setup form as the TUI and writes the same config.
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("config.toml");
-    rt.update(|s, _| {
-        s.settings.config_path_override = Some(cfg_path.clone());
-        s.open_settings();
-        s.settings.section = crate::settings::SettingsSection::Assistant;
-    });
-    rt.frame(1.0 / 60.0);
-    for key in [
-        "settings-nav-assistant",
-        "settings-assistant-backend",
-        "settings-assistant-claude-command",
-        "settings-assistant-claude-model",
-        "settings-assistant-persist-history",
-        "settings-assistant-help",
-    ] {
-        assert!(rt.find(key).is_some(), "missing {key}");
-    }
-    assert!(rt.find("settings-assistant-openai-model").is_none());
-
-    rt.update(|s, _| {
-        assistant_setup::set_choice_index(
-            &mut s.settings.draft.assistant,
-            AssistantField::Backend,
-            3,
-        );
-        s.revalidate_settings();
-    });
-    rt.frame(1.0 / 60.0);
-    assert!(rt.find("settings-assistant-openai-model").is_some());
-    assert!(rt.find("settings-assistant-openai-api-key").is_some());
-    assert!(rt.find("settings-assistant-claude-command").is_none());
-    assert!(
-        rt.find("settings-assistant-problem").is_some(),
-        "missing model must be flagged"
-    );
-
-    // A raw key typed into the secret-reference field blocks saving.
-    rt.update(|s, _| {
-        s.settings
-            .assistant_edits
-            .entry(AssistantField::OpenAiModel)
-            .or_default()
-            .text = "llama3.3".into();
-        s.settings
-            .assistant_edits
-            .entry(AssistantField::OpenAiApiKey)
-            .or_default()
-            .text = "sk-raw-secret".into();
-        s.settings.sync_draft_from_text_edits();
-        s.revalidate_settings();
-        assert!(!s.save_settings(true));
-    });
-    assert!(rt.state.settings.open);
-    assert!(!cfg_path.exists());
-
-    rt.update(|s, _| {
-        s.settings
-            .assistant_edits
-            .entry(AssistantField::OpenAiApiKey)
-            .or_default()
-            .text = "OPENROUTER_API_KEY".into();
-        s.settings
-            .assistant_edits
-            .entry(AssistantField::OpenAiBaseUrl)
-            .or_default()
-            .text = "https://openrouter.ai/api/v1".into();
-        s.settings.sync_draft_from_text_edits();
-        assert!(s.save_settings(true));
-    });
-    rt.frame(1.0 / 60.0);
-    assert!(rt.find("settings-assistant-problem").is_none());
-    let saved = AppConfig::load_from(&cfg_path).unwrap();
-    assert_eq!(saved.assistant.backend, AssistantBackend::OpenAi);
-    assert_eq!(saved.assistant.openai.model, "llama3.3");
-    assert_eq!(
-        saved.assistant.openai.api_key_env.as_deref(),
-        Some("OPENROUTER_API_KEY")
-    );
-    assert_eq!(
-        rt.state.app_config.assistant.backend,
-        AssistantBackend::OpenAi
-    );
-    let raw = std::fs::read_to_string(&cfg_path).unwrap();
-    assert!(!raw.contains("sk-"), "no raw key may be written to config");
-}
-
-#[test]
-fn assistant_rows_are_marked_and_reset_like_any_other_setting() {
-    use glintdiff_core::config::{AppConfig, AssistantBackend};
-
-    use crate::settings::SettingsSection;
-
-    let fx = create_fixture();
-    let mut cfg = AppConfig::default();
-    cfg.assistant.backend = AssistantBackend::ClaudeCode;
-    cfg.assistant.claude_code.model = Some("opus".to_string());
-    let mut rt = runtime(app_without_cli_theme(&fx, cfg), true);
-    rt.update(|s, _| {
-        s.open_settings();
-        s.settings.section = SettingsSection::Assistant;
-    });
-    rt.frame(1.0 / 60.0);
-    assert_eq!(
-        change_marks(&rt),
-        [
-            "settings-assistant-backend-marked",
-            "settings-assistant-claude-model-marked"
-        ]
-    );
-    assert_eq!(text_of_key(&rt, "settings-nav-assistant-badge"), "2");
-    assert_eq!(
-        text_of_key(&rt, "settings-summary"),
-        "2 modified · 0 unsaved"
-    );
-
-    // Resetting the model clears its input too, and leaves the backend alone.
-    click(&mut rt, "settings-assistant-claude-model-reset");
-    rt.frame(2.0 / 60.0);
-    assert_eq!(rt.state.settings.draft.assistant.claude_code.model, None);
-    assert_eq!(
-        rt.state.settings.draft.assistant.backend,
-        AssistantBackend::ClaudeCode
-    );
-    assert_eq!(
-        text_of_key(&rt, "settings-assistant-claude-model-state-text"),
-        "✱ Unsaved · will reset to default on save"
-    );
-    assert_eq!(text_of_key(&rt, "settings-save-label"), "Save (1)");
-}
-
-#[test]
-fn acp_agent_backend_offers_presets_and_saves_the_command() {
-    use glintdiff_core::assistant_setup::AssistantField;
-    use glintdiff_core::config::{AppConfig, AssistantBackend};
-
-    use crate::settings::SettingsSection;
-
-    let fx = create_fixture();
-    let mut cfg = AppConfig::default();
-    cfg.assistant.backend = AssistantBackend::Acp;
-    let mut rt = runtime(app_without_cli_theme(&fx, cfg), true);
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("config.toml");
-    rt.update(|s, _| {
-        s.settings.config_path_override = Some(cfg_path.clone());
-        s.open_settings();
-        s.settings.section = SettingsSection::Assistant;
-    });
-    rt.frame(1.0 / 60.0);
-    for key in [
-        "settings-assistant-backend",
-        "settings-assistant-acp-agent",
-        "settings-assistant-acp-command",
-        "settings-assistant-acp-model",
-        "settings-assistant-persist-history",
-        "settings-assistant-help",
-    ] {
-        assert!(rt.find(key).is_some(), "missing {key}");
-    }
-    assert!(rt.find("settings-assistant-claude-command").is_none());
-    // No command yet: setup is flagged and saving is refused.
-    assert!(rt.find("settings-assistant-problem").is_some());
-    rt.update(|s, _| assert!(!s.save_settings(true)));
-    assert!(!cfg_path.exists());
-
-    // Picking the opencode preset fills in the command input as well as the draft.
-    click(&mut rt, "settings-assistant-acp-agent/segment1");
-    rt.frame(2.0 / 60.0);
-    assert_eq!(
-        rt.state.settings.draft.assistant.acp.command,
-        "opencode acp"
-    );
-    assert_eq!(
-        rt.state.settings.assistant_edits[&AssistantField::AcpCommand].text,
-        "opencode acp"
-    );
-    assert!(rt.find("settings-assistant-problem").is_none());
-
-    // Typing a model and saving round-trips through config.toml.
-    rt.update(|s, _| {
-        s.settings
-            .assistant_edits
-            .entry(AssistantField::AcpModel)
-            .or_default()
-            .text = "gemini-4-neon".into();
-        s.settings.sync_draft_from_text_edits();
-        s.revalidate_settings();
-        assert!(s.save_settings(true));
-    });
-    let saved = AppConfig::load_from(&cfg_path).unwrap();
-    assert_eq!(saved.assistant.backend, AssistantBackend::Acp);
-    assert_eq!(saved.assistant.acp.command, "opencode acp");
-    assert_eq!(saved.assistant.acp.model.as_deref(), Some("gemini-4-neon"));
-    assert_eq!(
-        rt.state.app_config.assistant.summary(),
-        "ACP · opencode · gemini-4-neon"
-    );
-}
-
-/// GitHub Copilot is offered where GlintDiff can start it outside the repository: the segment
-/// comes from the shared form and fills in the command with the flag that leaves it the review
-/// tools only.
-#[cfg(unix)]
-#[test]
-fn copilot_preset_fills_in_the_command() {
-    use glintdiff_core::assistant_setup::AssistantField;
-    use glintdiff_core::config::{AppConfig, AssistantBackend, COPILOT_ACP_COMMAND};
-
-    use crate::settings::SettingsSection;
-
-    let fx = create_fixture();
-    let mut cfg = AppConfig::default();
-    cfg.assistant.backend = AssistantBackend::Acp;
-    let mut rt = runtime(app_without_cli_theme(&fx, cfg), true);
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("config.toml");
-    rt.update(|s, _| {
-        s.settings.config_path_override = Some(cfg_path.clone());
-        s.open_settings();
-        s.settings.section = SettingsSection::Assistant;
-    });
-    rt.frame(1.0 / 60.0);
-
-    // agy, opencode, Gemini, Claude, Grok, Copilot, Codex, then Custom.
-    click(&mut rt, "settings-assistant-acp-agent/segment5");
-    rt.frame(2.0 / 60.0);
-    assert_eq!(
-        rt.state.settings.draft.assistant.acp.command,
-        COPILOT_ACP_COMMAND
-    );
-    assert_eq!(
-        rt.state.settings.assistant_edits[&AssistantField::AcpCommand].text,
-        "copilot --acp --stdio --available-tools=glintdiff"
-    );
-    assert!(rt.find("settings-assistant-problem").is_none());
-    assert!(rt.find("settings-assistant-acp-agent/segment7").is_some());
-    assert!(rt.find("settings-assistant-acp-agent/segment8").is_none());
-
-    rt.update(|s, _| assert!(s.save_settings(true)));
-    let saved = AppConfig::load_from(&cfg_path).unwrap();
-    assert_eq!(saved.assistant.acp.command, COPILOT_ACP_COMMAND);
-    assert_eq!(
-        rt.state.app_config.assistant.summary(),
-        "ACP · GitHub Copilot"
-    );
-}
-
-/// Codex is offered through its ACP adapter where GlintDiff can start it outside the
-/// repository: the segment comes from the shared form and fills in the adapter's command.
-#[cfg(unix)]
-#[test]
-fn codex_preset_fills_in_the_adapter_command() {
-    use glintdiff_core::assistant_setup::AssistantField;
-    use glintdiff_core::config::{AppConfig, AssistantBackend, CODEX_ACP_COMMAND};
-
-    use crate::settings::SettingsSection;
-
-    let fx = create_fixture();
-    let mut cfg = AppConfig::default();
-    cfg.assistant.backend = AssistantBackend::Acp;
-    let mut rt = runtime(app_without_cli_theme(&fx, cfg), true);
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("config.toml");
-    rt.update(|s, _| {
-        s.settings.config_path_override = Some(cfg_path.clone());
-        s.open_settings();
-        s.settings.section = SettingsSection::Assistant;
-    });
-    rt.frame(1.0 / 60.0);
-
-    click(&mut rt, "settings-assistant-acp-agent/segment6");
-    rt.frame(2.0 / 60.0);
-    assert_eq!(
-        rt.state.settings.draft.assistant.acp.command,
-        CODEX_ACP_COMMAND
-    );
-    assert_eq!(
-        rt.state.settings.assistant_edits[&AssistantField::AcpCommand].text,
-        "codex-acp"
-    );
-    assert!(rt.find("settings-assistant-problem").is_none());
-
-    rt.update(|s, _| assert!(s.save_settings(true)));
-    let saved = AppConfig::load_from(&cfg_path).unwrap();
-    assert_eq!(saved.assistant.acp.command, CODEX_ACP_COMMAND);
-    assert_eq!(
-        rt.state.app_config.assistant.summary(),
-        "ACP · Codex (ACP adapter)"
-    );
 }
 
 /// The resource script the build script embeds on Windows; `prepare` is for build scripts only.
@@ -7021,362 +5822,6 @@ fn a_start_without_the_shell_environment_says_so_in_the_status_bar() {
     assert!(!status_bar(open(None).with_startup_notice(None)));
 }
 
-#[test]
-fn settings_choose_the_renderer_for_the_next_start() {
-    use glintdiff_core::config::{AppConfig, Renderer};
-
-    use crate::settings::{self, SettingsSection};
-
-    let fx = create_fixture();
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("glintdiff").join("config.toml");
-    let state = AppState::from_config_with_app_config(
-        fx.config.clone(),
-        AppConfig::default(),
-        glintdiff_core::theme::ThemeRegistry::builtin(),
-        false,
-    );
-    // A test makes no choice of its own: nothing to say about what comes before the setting.
-    assert_eq!(state.renderer, None);
-    let mut rt = runtime(state, true);
-    rt.update(|s, _| {
-        s.settings.config_path_override = Some(cfg_path.clone());
-        s.open_settings();
-        s.settings.section = SettingsSection::Appearance;
-    });
-    rt.frame(1.0 / 60.0);
-    assert!(rt.find("settings-renderer").is_some());
-    assert!(
-        rt.elements()
-            .into_iter()
-            .any(|e| !e.exiting && e.text.as_deref() == Some(settings::RENDERER_DESCRIPTION))
-    );
-    assert!(rt.find("settings-renderer-note-0").is_none());
-    assert!(!change_marks(&rt).contains(&"settings-renderer-marked".to_string()));
-
-    // The search finds it by what people call the problem.
-    rt.update(|s, _| s.settings.search_query.text = "graphics driver".to_string());
-    rt.frame(2.0 / 60.0);
-    assert!(rt.find("settings-renderer").is_some());
-    assert!(rt.find("settings-toggle-inspector").is_none());
-    rt.update(|s, _| s.settings.search_query.text.clear());
-    rt.frame(3.0 / 60.0);
-
-    click(&mut rt, "settings-renderer-choice/segment2");
-    rt.frame(4.0 / 60.0);
-    assert_eq!(rt.state.settings.draft.ui.renderer(), Renderer::Cpu);
-    assert!(change_marks(&rt).contains(&"settings-renderer-marked".to_string()));
-    rt.update(|s, _| assert!(s.save_settings(true)));
-    let saved = std::fs::read_to_string(&cfg_path).unwrap();
-    assert!(saved.contains("renderer = \"cpu\""), "{saved}");
-    assert_eq!(rt.state.app_config.ui.renderer(), Renderer::Cpu);
-
-    // Back to Automatic, the default, which is not written.
-    rt.update(|s, _| {
-        s.open_settings();
-        s.settings.section = SettingsSection::Appearance;
-    });
-    rt.frame(5.0 / 60.0);
-    click(&mut rt, "settings-renderer-choice/segment0");
-    rt.frame(6.0 / 60.0);
-    rt.update(|s, _| assert!(s.save_settings(true)));
-    let saved = std::fs::read_to_string(&cfg_path).unwrap();
-    assert!(!saved.contains("renderer"), "{saved}");
-}
-
-#[test]
-fn settings_say_what_comes_before_the_renderer_setting_and_name_an_unknown_one() {
-    use glintdiff_core::config::{AppConfig, Renderer};
-
-    use crate::renderer::RendererChoice;
-    use crate::settings::SettingsSection;
-
-    let fx = create_fixture();
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("glintdiff").join("config.toml");
-    let mut app_config = AppConfig::default();
-    app_config.ui.renderer = "vulkan".to_string();
-    let state = AppState::from_config_with_app_config(
-        fx.config.clone(),
-        app_config,
-        glintdiff_core::theme::ThemeRegistry::builtin(),
-        false,
-    );
-    // The start goes on, drawing as with auto, and says why.
-    assert!(state.startup_error.is_none(), "{:?}", state.startup_error);
-    let status = state.status_message.clone().unwrap_or_default();
-    assert!(status.contains("'vulkan'"), "{status}");
-    assert!(status.contains("[ui] renderer"), "{status}");
-
-    // This run was opened with `--renderer gpu` under `RUNE_CPU_FIRST=only`.
-    let choice = RendererChoice::resolve(Some("only"), Some(Renderer::Gpu), Renderer::Auto);
-    let state = state.with_renderer(choice.clone());
-    let mut rt = runtime(state, true);
-    rt.update(|s, _| {
-        s.settings.config_path_override = Some(cfg_path.clone());
-        s.open_settings();
-        s.settings.section = SettingsSection::Appearance;
-    });
-    rt.frame(1.0 / 60.0);
-    let unknown = text_of_key(&rt, "settings-renderer-note-0");
-    assert!(unknown.contains("\"vulkan\""), "{unknown}");
-    let before = text_of_key(&rt, "settings-renderer-note-1");
-    assert!(before.contains("RUNE_CPU_FIRST=only"), "{before}");
-
-    // The unknown value does not keep the other settings from being saved, and is kept.
-    rt.update(|s, _| {
-        s.settings.draft.diff.context_lines = 5;
-        assert!(s.save_settings(true), "{:?}", s.status_message);
-    });
-    let saved = std::fs::read_to_string(&cfg_path).unwrap();
-    assert!(saved.contains("renderer = \"vulkan\""), "{saved}");
-    assert!(saved.contains("context_lines = 5"), "{saved}");
-
-    // Picking one replaces it; what comes before the setting is still said.
-    rt.update(|s, _| {
-        s.open_settings();
-        s.settings.section = SettingsSection::Appearance;
-    });
-    rt.frame(2.0 / 60.0);
-    click(&mut rt, "settings-renderer-choice/segment1");
-    rt.frame(3.0 / 60.0);
-    assert_eq!(rt.state.settings.draft.ui.renderer, "gpu");
-    assert!(
-        text_of_key(&rt, "settings-renderer-note-0").contains("RUNE_CPU_FIRST=only"),
-        "the unknown value's note is gone"
-    );
-    assert!(rt.find("settings-renderer-note-1").is_none());
-
-    // Opening another repository keeps what this run's window was opened with.
-    let next = rt.state.successor(fx.config.clone());
-    assert_eq!(next.renderer, Some(choice));
-}
-
-#[cfg(unix)]
-#[test]
-fn settings_from_before_the_move_on_macos_are_used_named_and_saved_to_the_new_file() {
-    use glintdiff_core::config::AppConfig;
-    use glintdiff_core::config_paths::{ConfigPaths, PathEnv, Platform};
-
-    use crate::login_env::{Failure, TIMEOUT, failure_notice};
-
-    const NOTICE: &str = "Settings now live in ~/.config/glintdiff/config.toml; they are read \
-                          from ~/Library/Application Support/glintdiff/config.toml until you \
-                          save in Settings (the old file is kept).";
-
-    // A Mac that saved its settings before they moved: a `config.toml` and a theme in
-    // `~/Library/Application Support/glintdiff/`, under a scratch home directory. The paths
-    // are resolved for macOS on whatever host runs the test.
-    let home = tempfile::tempdir().unwrap();
-    let old_dir = home.path().join("Library/Application Support/glintdiff");
-    std::fs::create_dir_all(old_dir.join("themes")).unwrap();
-    let old_file = old_dir.join("config.toml");
-    let old_text = "[ui]\ntheme = \"oceanic\"\n\n[diff]\ncontext_lines = 7\n";
-    std::fs::write(&old_file, old_text).unwrap();
-    std::fs::write(
-        old_dir.join("themes/oceanic.toml"),
-        "extends = \"dark\"\nlabel = \"Oceanic Deep\"\n\n[chrome]\nbg = \"#102030\"\n",
-    )
-    .unwrap();
-    let new_file = home.path().join(".config/glintdiff/config.toml");
-    let paths = ConfigPaths::from_env(&PathEnv {
-        platform: Platform::MacOs,
-        home: Some(home.path().to_path_buf()),
-        ..PathEnv::default()
-    });
-
-    // No `--theme`: the theme is the configured one.
-    let fx = create_fixture();
-    let config = GuiConfig {
-        cli_theme: None,
-        ..fx.config.clone()
-    };
-    let open = || AppState::from_config_at(config.clone(), &paths, false);
-    let shows = |rt: &Runtime<AppState>, text: &str| {
-        rt.elements()
-            .into_iter()
-            .any(|e| !e.exiting && e.text.as_deref() == Some(text))
-    };
-
-    // Nothing appears reset: the start runs with the old file and the old themes directory.
-    // A headless render stops here and says nothing in its picture.
-    let headless = open();
-    assert!(
-        headless.startup_error.is_none(),
-        "{:?}",
-        headless.startup_error
-    );
-    assert_eq!(headless.status_message, None);
-    assert_eq!(
-        headless.config_paths.moved_notice().as_deref(),
-        Some(NOTICE)
-    );
-
-    // A window says in its status bar where the settings live now.
-    let state = headless.with_moved_settings_notice();
-    assert_eq!(state.app_config.diff.context_lines, 7);
-    assert_eq!(state.theme_spec, "oceanic");
-    assert_eq!(
-        state
-            .theme_registry
-            .resolve("oceanic", true, None)
-            .theme
-            .label,
-        "Oceanic Deep"
-    );
-    assert_eq!(state.status_message.as_deref(), Some(NOTICE));
-    assert!(!new_file.exists(), "a start writes nothing");
-
-    // A theme that could not be loaded is still said: first the problem, then the notice.
-    let warned = AppState::from_config_at(
-        GuiConfig {
-            cli_theme: Some("no-such-theme".to_string()),
-            ..fx.config.clone()
-        },
-        &paths,
-        false,
-    );
-    let warning = warned.status_message.clone().expect("a theme warning");
-    assert_eq!(
-        warned.with_moved_settings_notice().status_message,
-        Some(format!("{warning} · {NOTICE}"))
-    );
-
-    // The one thing that takes its place: the shell's environment could not be read. Then an
-    // `XDG_CONFIG_HOME` from the shell's startup files is missing, and the paths the notice
-    // names may not be the ones a start with it would use.
-    let shell = failure_notice(
-        std::ffi::OsStr::new("/bin/zsh"),
-        &Failure::TimedOut(TIMEOUT),
-    );
-    assert_eq!(
-        open()
-            .with_moved_settings_notice()
-            .with_startup_notice(Some(shell.clone()))
-            .status_message,
-        Some(shell)
-    );
-
-    let mut rt = runtime(state, true);
-    assert!(shows(&rt, NOTICE), "the status bar shows the notice");
-
-    // Settings names the file a save writes.
-    rt.update(|s, _| s.open_settings());
-    rt.frame(1.0 / 60.0);
-    assert!(shows(&rt, "~/.config/glintdiff/config.toml"));
-
-    // The first save writes the new file, leaves the old one as it was, and says both.
-    rt.update(|s, _| {
-        s.settings.draft.ui.inspector_open = !s.settings.draft.ui.inspector_open;
-        assert!(s.save_settings(true));
-    });
-    rt.frame(1.0 / 60.0);
-    let saved_message = "Saved settings to ~/.config/glintdiff/config.toml. The old file \
-                         ~/Library/Application Support/glintdiff/config.toml was left in place \
-                         and is no longer read.";
-    assert_eq!(rt.state.status_message.as_deref(), Some(saved_message));
-    assert!(shows(&rt, saved_message));
-    assert_eq!(std::fs::read_to_string(&old_file).unwrap(), old_text);
-    let written = AppConfig::load_from(&new_file).unwrap();
-    assert_eq!(written, rt.state.app_config);
-    assert_eq!(written.diff.context_lines, 7, "what was read is what moves");
-    assert_eq!(written.ui.theme, "oceanic");
-
-    // A second save says only where it wrote.
-    rt.update(|s, _| {
-        s.open_settings();
-        s.settings.draft.ui.inspector_open = !s.settings.draft.ui.inspector_open;
-        assert!(s.save_settings(true));
-    });
-    assert_eq!(
-        rt.state.status_message.as_deref(),
-        Some("Saved settings to ~/.config/glintdiff/config.toml")
-    );
-    assert_eq!(std::fs::read_to_string(&old_file).unwrap(), old_text);
-
-    // The next start reads the new file and has nothing to say about it; the theme that is
-    // still in the old directory is still found.
-    let next = open();
-    let next = next.with_moved_settings_notice();
-    assert_eq!(next.app_config, rt.state.app_config);
-    assert_eq!(next.status_message, None);
-    assert_eq!(
-        next.theme_registry
-            .resolve("oceanic", true, None)
-            .theme
-            .label,
-        "Oceanic Deep"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn a_save_that_cannot_write_the_new_settings_file_says_which_and_keeps_the_old_settings() {
-    use glintdiff_core::config_paths::{ConfigPaths, PathEnv, Platform};
-
-    let home = tempfile::tempdir().unwrap();
-    let old_file = home
-        .path()
-        .join("Library/Application Support/glintdiff/config.toml");
-    std::fs::create_dir_all(old_file.parent().unwrap()).unwrap();
-    let old_text = "[diff]\ncontext_lines = 7\n";
-    std::fs::write(&old_file, old_text).unwrap();
-    // `~/.config` is a file: the new location cannot be created.
-    std::fs::write(home.path().join(".config"), "in the way").unwrap();
-    let paths = ConfigPaths::from_env(&PathEnv {
-        platform: Platform::MacOs,
-        home: Some(home.path().to_path_buf()),
-        ..PathEnv::default()
-    });
-
-    let fx = create_fixture();
-    let mut state = AppState::from_config_at(fx.config.clone(), &paths, false);
-    state.open_settings();
-    state.settings.draft.ui.inspector_open = !state.settings.draft.ui.inspector_open;
-    assert!(!state.save_settings(true));
-    let status = state.status_message.clone().unwrap();
-    assert!(
-        status.starts_with(
-            "Failed to save settings: config error: cannot write \
-             ~/.config/glintdiff/config.toml: "
-        ),
-        "{status}"
-    );
-    assert!(state.settings.open, "the dialog and its draft stay");
-    assert_eq!(std::fs::read_to_string(&old_file).unwrap(), old_text);
-    // The next start still runs with the old file.
-    let next = AppState::from_config_at(fx.config.clone(), &paths, false);
-    assert_eq!(next.app_config.diff.context_lines, 7);
-}
-
-#[test]
-fn a_state_given_no_configuration_paths_reads_and_claims_none() {
-    use glintdiff_core::config_paths::ConfigPaths;
-
-    // What every other test in this file starts from.
-    let fx = create_fixture();
-    let mut state = AppState::from_config(fx.config.clone(), false);
-    assert_eq!(state.config_paths, ConfigPaths::default());
-    assert_eq!(
-        state.app_config,
-        glintdiff_core::config::AppConfig::default()
-    );
-    assert_eq!(state.status_message, None);
-    state.open_settings();
-    state.settings.draft.ui.inspector_open = !state.settings.draft.ui.inspector_open;
-    assert!(!state.save_settings(true), "there is nowhere to write");
-    let status = state.status_message.clone().unwrap();
-    assert!(status.contains("GLINTDIFF_CONFIG"), "{status}");
-    let mut rt = runtime(state, true);
-    rt.frame(1.0 / 60.0);
-    assert!(
-        rt.elements()
-            .into_iter()
-            .any(|e| e.text.as_deref() == Some("no configuration folder (set GLINTDIFF_CONFIG)")),
-        "Settings names no file it would not write"
-    );
-}
-
 /// The window draws its first frame before the change list has arrived. The notice is in the
 /// status bar of that frame, and none of the answers that follow (the list, the first file,
 /// the line counts) takes it away.
@@ -7387,7 +5832,7 @@ fn the_moved_settings_notice_stays_while_the_first_answers_of_a_start_arrive() {
 
     const NOTICE: &str = "Settings now live in ~/.config/glintdiff/config.toml; they are read \
                           from ~/Library/Application Support/glintdiff/config.toml until you \
-                          save in Settings (the old file is kept).";
+                          change a setting (the old file is kept).";
 
     let home = tempfile::tempdir().unwrap();
     let old_dir = home.path().join("Library/Application Support/glintdiff");
@@ -7927,15 +6372,6 @@ fn unsaved_text_is_not_given_up_without_asking() {
     rt.update(|s, _| {
         s.publish_open = false;
         s.publish_summary = rune::TextEdit::default();
-        s.open_settings();
-        s.settings.draft.diff.context_lines += 2;
-    });
-    assert_eq!(
-        rt.state.unsaved_drafts(),
-        ["The settings you changed and have not saved"]
-    );
-    rt.update(|s, _| {
-        s.cancel_settings();
         s.patterns_ui.form.draft.prefix = "PROJ-".into();
     });
     assert_eq!(
@@ -7943,22 +6379,17 @@ fn unsaved_text_is_not_given_up_without_asking() {
         ["The issue tracker pattern you are adding"]
     );
     rt.update(|s, _| s.patterns_ui.form.draft = Default::default());
-    // A form of Settings that only shows what is stored holds nothing to lose.
+    // What is typed in Settings belongs to the window: another review takes nothing of it.
     rt.update(|s, _| {
         s.open_settings();
-        s.theme_spec = s.app_config.ui.theme.clone();
-        let views = s.settings.draft.review_queue.views.clone();
-        assert!(s.settings.views.begin_edit(&views, 0));
+        s.add_queue_view();
+        s.settings.views.draft.query = "is:draft".into();
     });
-    assert!(!rt.state.settings.is_dirty());
     assert!(rt.state.unsaved_drafts().is_empty());
-    rt.update(|s, _| s.settings.views.draft.query.push_str(" is:draft"));
-    assert_eq!(
-        rt.state.unsaved_drafts(),
-        ["The settings you changed and have not saved"]
-    );
-    rt.update(|s, _| s.cancel_settings());
-    assert!(rt.state.unsaved_drafts().is_empty());
+    rt.update(|s, _| {
+        s.close_view_card();
+        s.close_settings();
+    });
 
     // "Discard and open" goes on: `Tab` chooses it and `Enter` presses it.
     rt.update(|s, _| {
@@ -10425,673 +8856,6 @@ fn click_shown(rt: &mut Runtime<AppState>, key: &str) {
     settle(rt);
 }
 
-/// Opens Settings on the issue tracker patterns section through the sidebar.
-fn open_patterns_section(rt: &mut Runtime<AppState>) {
-    rt.update(|s, _| s.open_settings());
-    settle(rt);
-    click(rt, "settings-nav-patterns");
-    settle(rt);
-    assert_eq!(
-        rt.state.settings.section,
-        crate::settings::SettingsSection::Patterns
-    );
-}
-
-/// Types into the two inputs of the add and edit form, as the inputs' change handler does.
-fn type_pattern(rt: &mut Runtime<AppState>, prefix: &str, template: &str) {
-    rt.update(|s, _| {
-        s.patterns_ui.prefix = rune::TextEdit::new(prefix);
-        s.patterns_ui.template = rune::TextEdit::new(template);
-        s.pattern_inputs_changed();
-    });
-    settle(rt);
-}
-
-fn pattern_notice(rt: &Runtime<AppState>) -> (String, bool) {
-    let notice = rt.state.patterns_ui.form.notice.clone().expect("a notice");
-    (notice.text, notice.is_error)
-}
-
-#[test]
-fn settings_list_add_edit_and_remove_issue_tracker_patterns() {
-    let fx = create_issue_fixture();
-    let mut rt = runtime(app_without_cli_theme(&fx, Default::default()), true);
-    open_patterns_section(&mut rt);
-
-    // The section: where patterns live, the stored pattern with what it links, no marks.
-    assert!(rt.find("settings-patterns-note").is_some());
-    let drawn = drawn_text(&rt);
-    assert!(
-        drawn.contains("Patterns belong to this repository, not to config.toml.")
-            && drawn.contains("Save, Cancel and the reset actions do not touch patterns."),
-        "{drawn}"
-    );
-    assert_eq!(text_of_key(&rt, "settings-pattern-0-prefix"), "PROJ-");
-    assert_eq!(
-        text_of_key(&rt, "settings-pattern-0-template"),
-        JIRA_TEMPLATE
-    );
-    assert_eq!(
-        text_of_key(&rt, "settings-pattern-0-detail"),
-        "PROJ-123 → https://jira.example.com/browse/PROJ-123"
-    );
-    assert!(rt.find("settings-pattern-1").is_none());
-    assert!(change_marks(&rt).is_empty());
-    assert!(rt.find("settings-patterns-notice").is_none());
-    assert_eq!(
-        text_of_key(&rt, "settings-summary"),
-        "0 modified · 0 unsaved"
-    );
-    assert!(
-        rt.find("settings-reset-section-btn").is_none(),
-        "nothing to reset in a section outside the draft"
-    );
-
-    // An invalid template says what is wrong while it is typed, and Add stores nothing.
-    type_pattern(&mut rt, "SRE-", "ftp://ops.example.com/<num>");
-    assert_eq!(
-        text_of_key(&rt, "settings-pattern-draft-message"),
-        "The URL template must be an absolute http or https URL."
-    );
-    click_shown(&mut rt, "settings-pattern-submit");
-    settle(&mut rt);
-    assert_eq!(
-        pattern_notice(&rt),
-        (
-            "The URL template must be an absolute http or https URL.".to_string(),
-            true
-        )
-    );
-    assert!(
-        text_of_key(&rt, "settings-patterns-notice").starts_with("✗ The URL template"),
-        "the refusal is shown in the section"
-    );
-    assert_eq!(stored_patterns(&rt).len(), 1);
-    assert_eq!(
-        rt.state.patterns_ui.prefix.text, "SRE-",
-        "the draft stays for correction"
-    );
-
-    // A valid one is stored at once, listed, and the inputs are cleared.
-    type_pattern(&mut rt, "SRE-", "https://ops.example.com/t/<num>");
-    assert_eq!(text_of_key(&rt, "settings-pattern-draft-message"), "");
-    click_shown(&mut rt, "settings-pattern-submit");
-    settle(&mut rt);
-    assert_eq!(
-        pattern_notice(&rt),
-        (
-            "Added pattern SRE- → https://ops.example.com/t/<num> (numeric).".to_string(),
-            false
-        )
-    );
-    assert_eq!(
-        stored_patterns(&rt),
-        [
-            ("PROJ-".to_string(), JIRA_TEMPLATE.to_string(), false),
-            (
-                "SRE-".to_string(),
-                "https://ops.example.com/t/<num>".to_string(),
-                false
-            ),
-        ]
-    );
-    assert_eq!(text_of_key(&rt, "settings-pattern-1-prefix"), "SRE-");
-    assert!(rt.state.patterns_ui.prefix.text.is_empty());
-    assert!(rt.state.patterns_ui.template.text.is_empty());
-    // Stored, not unsaved: Save has nothing to write and no row is marked.
-    assert_eq!(text_of_key(&rt, "settings-save-label"), "Save");
-    assert!(!rt.state.settings.is_dirty());
-    assert!(change_marks(&rt).is_empty());
-
-    // Edit loads the pattern into the form; storing it moves the review's links at once.
-    assert_eq!(
-        rt.state
-            .external
-            .primary_issue
-            .as_ref()
-            .unwrap()
-            .url
-            .as_deref(),
-        Some("https://jira.example.com/browse/PROJ-1234")
-    );
-    click_shown(&mut rt, "settings-pattern-0-edit");
-    settle(&mut rt);
-    assert_eq!(rt.state.patterns_ui.prefix.text, "PROJ-");
-    assert_eq!(rt.state.patterns_ui.template.text, JIRA_TEMPLATE);
-    let drawn = drawn_text(&rt);
-    assert!(
-        drawn.contains("Edit pattern PROJ-")
-            && drawn.contains("Update Pattern")
-            && drawn.contains("Cancel Edit"),
-        "{drawn}"
-    );
-    type_pattern(&mut rt, "PROJ-", TRACKER_TEMPLATE);
-    click_shown(&mut rt, "settings-pattern-submit");
-    settle(&mut rt);
-    assert_eq!(
-        stored_patterns(&rt)[0],
-        ("PROJ-".to_string(), TRACKER_TEMPLATE.to_string(), false)
-    );
-    let primary = rt.state.external.primary_issue.clone().unwrap();
-    assert_eq!(
-        (primary.key.as_str(), primary.url.as_deref()),
-        (
-            "PROJ-1234",
-            Some("https://tracker.example.com/browse/PROJ-1234")
-        )
-    );
-
-    // The Numeric / Alphanumeric control on a row writes that one value.
-    click_shown(&mut rt, "settings-pattern-0/segment1");
-    settle(&mut rt);
-    assert_eq!(
-        stored_patterns(&rt)[0],
-        ("PROJ-".to_string(), TRACKER_TEMPLATE.to_string(), true)
-    );
-    assert_eq!(
-        pattern_notice(&rt).0,
-        "Pattern PROJ- now matches alphanumeric references."
-    );
-
-    // Remove asks first: the first click stores nothing, and Keep takes the question back.
-    click_shown(&mut rt, "settings-pattern-0-remove");
-    settle(&mut rt);
-    assert_eq!(stored_patterns(&rt).len(), 2);
-    assert_eq!(
-        text_of_key(&rt, "settings-pattern-0-confirm-text"),
-        "Remove pattern PROJ- → https://tracker.example.com/browse/PROJ-<num> (alphanumeric)? \
-         A removal is stored at once and Cancel does not bring it back."
-    );
-    assert!(rt.find("settings-pattern-1-confirm").is_none());
-
-    // The answer is not where the click that asked was, nor where Save or Add is: a second
-    // click in the same place, or one by habit, removes nothing.
-    let asked_at = rt.find("settings-pattern-0-remove").unwrap();
-    let answer_at = rt.find("settings-pattern-0-confirm-remove").unwrap();
-    let save_at = rt.find("settings-save-btn").unwrap();
-    let add_at = rt.find("settings-pattern-submit");
-    assert!(
-        asked_at.0 - answer_at.0 > 300.0,
-        "{asked_at:?} {answer_at:?}"
-    );
-    for other in [Some(save_at), add_at].into_iter().flatten() {
-        assert!(
-            (other.0 - answer_at.0).abs() > 40.0 || (other.1 - answer_at.1).abs() > 40.0,
-            "{other:?} {answer_at:?}"
-        );
-        assert!(
-            (other.0 - asked_at.0).abs() > 40.0 || (other.1 - asked_at.1).abs() > 40.0,
-            "{other:?} {asked_at:?}"
-        );
-    }
-    rt.pointer_down(asked_at.0, asked_at.1);
-    rt.pointer_up(asked_at.0, asked_at.1);
-    settle(&mut rt);
-    assert_eq!(stored_patterns(&rt).len(), 2, "a double click only asks");
-
-    click_shown(&mut rt, "settings-pattern-0-confirm-keep");
-    settle(&mut rt);
-    assert!(rt.find("settings-pattern-0-confirm").is_none());
-    assert_eq!(stored_patterns(&rt).len(), 2);
-
-    // Remove, then Remove Pattern: gone, named in full, and kept in the form for undo.
-    click_shown(&mut rt, "settings-pattern-0-remove");
-    settle(&mut rt);
-    click_shown(&mut rt, "settings-pattern-0-confirm-remove");
-    settle(&mut rt);
-    assert_eq!(
-        stored_patterns(&rt),
-        [(
-            "SRE-".to_string(),
-            "https://ops.example.com/t/<num>".to_string(),
-            false
-        )]
-    );
-    assert_eq!(
-        pattern_notice(&rt),
-        (
-            "Removed pattern PROJ- → https://tracker.example.com/browse/PROJ-<num> \
-             (alphanumeric). It is kept in the add form: add it again to undo."
-                .to_string(),
-            false
-        )
-    );
-    assert_ne!(
-        rt.state
-            .external
-            .primary_issue
-            .as_ref()
-            .and_then(|p| p.url.as_deref()),
-        Some("https://tracker.example.com/browse/PROJ-1234"),
-        "the review's issue no longer links through the removed pattern"
-    );
-    assert_eq!(rt.state.patterns_ui.prefix.text, "PROJ-");
-    assert_eq!(rt.state.patterns_ui.template.text, TRACKER_TEMPLATE);
-
-    // Undo: Add Pattern stores the removed pattern again, as it was.
-    click_shown(&mut rt, "settings-pattern-submit");
-    settle(&mut rt);
-    assert_eq!(
-        stored_patterns(&rt)[0],
-        ("PROJ-".to_string(), TRACKER_TEMPLATE.to_string(), true)
-    );
-    assert_eq!(
-        rt.state
-            .external
-            .primary_issue
-            .as_ref()
-            .unwrap()
-            .url
-            .as_deref(),
-        Some("https://tracker.example.com/browse/PROJ-1234")
-    );
-
-    // A prefix stored in another case: the form says which pattern storing it replaces.
-    type_pattern(&mut rt, "sre-", "https://ops.example.com/o/<num>");
-    assert_eq!(
-        text_of_key(&rt, "settings-pattern-draft-message"),
-        "This replaces the stored pattern SRE- → https://ops.example.com/t/<num>."
-    );
-    click_shown(&mut rt, "settings-pattern-submit");
-    settle(&mut rt);
-    assert_eq!(stored_patterns(&rt).len(), 2);
-    assert_eq!(stored_patterns(&rt)[1].0, "sre-");
-
-    // Clear drops what was typed and stores nothing.
-    type_pattern(&mut rt, "TMP-", "https://tmp.example.com/<num>");
-    click_shown(&mut rt, "settings-pattern-clear");
-    settle(&mut rt);
-    assert!(rt.state.patterns_ui.prefix.text.is_empty());
-    assert!(rt.state.patterns_ui.form.draft.is_blank());
-    assert_eq!(stored_patterns(&rt).len(), 2);
-
-    // A restart shows what was stored.
-    let restarted = AppState::from_config(fx.config.clone(), false);
-    assert_eq!(
-        restarted.external.primary_issue.unwrap().url.as_deref(),
-        Some("https://tracker.example.com/browse/PROJ-1234")
-    );
-}
-
-/// Calls of [`counting_fetch`]: how often the import asked GitHub in
-/// `the_import_runs_only_when_its_button_is_pressed`, the only test that uses it.
-static IMPORT_REQUESTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-type Fetched = glintdiff_core::error::Result<(
-    glintdiff_core::providers::github::GitHubRepoRef,
-    Vec<glintdiff_core::autolinks::Autolink>,
-)>;
-
-/// Stands in for the request to GitHub: counts the call and answers with two patterns.
-fn counting_fetch(remote: &str, _: &glintdiff_core::config::AppConfig) -> Fetched {
-    use glintdiff_core::autolinks::Autolink;
-    IMPORT_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(remote, "git@github.com:acme/widgets.git");
-    Ok((
-        glintdiff_core::providers::github::GitHubRepoRef {
-            host: "github.com".into(),
-            owner: "acme".into(),
-            repo: "widgets".into(),
-        },
-        vec![
-            Autolink {
-                key_prefix: "PROJ-".into(),
-                url_template: TRACKER_TEMPLATE.into(),
-                is_alphanumeric: false,
-            },
-            Autolink {
-                key_prefix: "TICKET-".into(),
-                url_template: "https://tickets.example.com/t/<num>".into(),
-                is_alphanumeric: true,
-            },
-        ],
-    ))
-}
-
-/// Stands in for GitHub refusing someone who is not an admin of the repository.
-fn refused_fetch(_: &str, _: &glintdiff_core::config::AppConfig) -> Fetched {
-    Err(glintdiff_core::error::CoreError::AutolinkImport {
-        reason: "reading autolinks needs admin access to acme/widgets on GitHub".into(),
-        cli_hint: "ask an admin to run `gh api repos/acme/widgets/autolinks`".into(),
-    })
-}
-
-/// Waits for the import's background thread and applies its result.
-fn finish_import(rt: &mut Runtime<AppState>) {
-    for _ in 0..2000 {
-        let mut done = false;
-        rt.update(|s, _| done = s.poll_pattern_import());
-        if done {
-            settle(rt);
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    panic!("the import did not finish");
-}
-
-#[test]
-fn the_import_runs_only_when_its_button_is_pressed() {
-    use std::sync::atomic::Ordering;
-
-    let fx = create_issue_fixture();
-    let mut state = app_without_cli_theme(&fx, Default::default());
-    state.patterns_ui.fetcher = counting_fetch;
-    let mut rt = runtime(state, true);
-
-    // Opening Settings and the section, editing, toggling and polling ask GitHub nothing.
-    open_patterns_section(&mut rt);
-    type_pattern(&mut rt, "SRE-", "https://ops.example.com/t/<num>");
-    click_shown(&mut rt, "settings-pattern-submit");
-    settle(&mut rt);
-    click_shown(&mut rt, "settings-pattern-0/segment1");
-    settle(&mut rt);
-    click_shown(&mut rt, "settings-nav-providers");
-    click_shown(&mut rt, "settings-nav-patterns");
-    settle(&mut rt);
-    rt.update(|s, _| assert!(!s.poll_pattern_import()));
-    assert_eq!(IMPORT_REQUESTS.load(Ordering::SeqCst), 0);
-    assert!(!rt.state.patterns_ui.form.importing);
-    assert!(rt.find("settings-patterns-import-btn").is_some());
-
-    // The button starts it in the background: the UI thread only marks it as running.
-    click_shown(&mut rt, "settings-patterns-import-btn");
-    settle(&mut rt);
-    assert!(rt.state.patterns_ui.form.importing);
-    assert_eq!(
-        text_of_key(&rt, "settings-patterns-importing"),
-        "Importing patterns from GitHub…"
-    );
-    assert!(
-        rt.find("settings-patterns-import-btn").is_none(),
-        "no second import while one runs"
-    );
-    rt.update(|s, _| s.start_pattern_import());
-
-    // What GitHub answered is merged, listed, and the review's links follow.
-    finish_import(&mut rt);
-    assert_eq!(IMPORT_REQUESTS.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        pattern_notice(&rt),
-        (
-            "Imported 2 patterns from acme/widgets on GitHub: 1 added, 1 updated, 0 unchanged."
-                .to_string(),
-            false
-        )
-    );
-    assert_eq!(
-        stored_patterns(&rt)
-            .into_iter()
-            .map(|(prefix, _, _)| prefix)
-            .collect::<Vec<_>>(),
-        ["PROJ-", "SRE-", "TICKET-"],
-        "the pattern added by hand is kept"
-    );
-    assert_eq!(text_of_key(&rt, "settings-pattern-2-prefix"), "TICKET-");
-    assert_eq!(
-        rt.state
-            .external
-            .primary_issue
-            .as_ref()
-            .unwrap()
-            .url
-            .as_deref(),
-        Some("https://tracker.example.com/browse/PROJ-1234")
-    );
-    assert!(!rt.state.patterns_ui.form.importing);
-    assert!(rt.find("settings-patterns-import-btn").is_some());
-
-    // No admin access: said in plain words in the section, nothing changed.
-    let before = stored_patterns(&rt);
-    rt.update(|s, _| s.patterns_ui.fetcher = refused_fetch);
-    click_shown(&mut rt, "settings-patterns-import-btn");
-    finish_import(&mut rt);
-    assert_eq!(
-        pattern_notice(&rt),
-        (
-            "Nothing was imported: reading autolinks needs admin access to acme/widgets on \
-             GitHub. Patterns can be added here by hand."
-                .to_string(),
-            true
-        )
-    );
-    assert!(text_of_key(&rt, "settings-patterns-notice").starts_with("✗ Nothing was imported"));
-    assert_eq!(stored_patterns(&rt), before);
-
-    // Cancel leaves what was added and imported, and says so.
-    click_shown(&mut rt, "settings-cancel-btn");
-    settle(&mut rt);
-    assert!(!rt.state.settings.open);
-    assert_eq!(
-        rt.state.status_message.as_deref(),
-        Some(
-            "Settings canceled (changes reverted). Issue tracker patterns changed here were \
-             already stored and stay."
-        )
-    );
-    assert_eq!(stored_patterns(&rt), before);
-}
-
-#[test]
-fn an_import_from_a_remote_that_is_not_on_github_is_refused_without_a_request() {
-    // No remote at all: refused on the spot, no thread is started.
-    let fx = create_fixture();
-    let mut rt = runtime(app_without_cli_theme(&fx, Default::default()), true);
-    open_patterns_section(&mut rt);
-    assert!(rt.find("settings-patterns-empty").is_some());
-    click_shown(&mut rt, "settings-patterns-import-btn");
-    settle(&mut rt);
-    let (text, is_error) = pattern_notice(&rt);
-    assert!(is_error);
-    assert_eq!(
-        text,
-        "Nothing was imported: this repository has no Git remote to import autolinks from. \
-         Patterns can be added here by hand."
-    );
-    assert!(!rt.state.patterns_ui.form.importing);
-    rt.update(|s, _| assert!(!s.poll_pattern_import()));
-
-    // A remote on another host: the real fetch refuses it before any request is made.
-    let out = Command::new("git")
-        .args([
-            "remote",
-            "add",
-            "origin",
-            "https://gitlab.example.com/acme/widgets.git",
-        ])
-        .current_dir(&fx.config.repo_path)
-        .output()
-        .expect("git");
-    assert!(out.status.success());
-    let mut rt = runtime(app_without_cli_theme(&fx, Default::default()), true);
-    open_patterns_section(&mut rt);
-    click_shown(&mut rt, "settings-patterns-import-btn");
-    finish_import(&mut rt);
-    let (text, is_error) = pattern_notice(&rt);
-    assert!(is_error);
-    assert!(
-        text.starts_with("Nothing was imported: the Git remote")
-            && text.contains("is not on GitHub")
-            && text.ends_with("Patterns can be added here by hand.")
-            && !text.contains("glintdiff autolink"),
-        "{text}"
-    );
-    assert!(stored_patterns(&rt).is_empty());
-
-    // Neither attempt changed a pattern, so Cancel has nothing to say about patterns.
-    click_shown(&mut rt, "settings-cancel-btn");
-    assert_eq!(
-        rt.state.status_message.as_deref(),
-        Some("Settings canceled (changes reverted).")
-    );
-}
-
-#[test]
-fn patterns_are_outside_save_cancel_and_the_resets() {
-    use glintdiff_core::autolinks::Autolink;
-    use glintdiff_core::config::AppConfig;
-    use glintdiff_core::settings_changes::{Counts, Section};
-
-    use crate::settings::SettingsSection;
-
-    let fx = create_issue_fixture();
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("glintdiff").join("config.toml");
-    let mut state = app_without_cli_theme(&fx, AppConfig::default());
-    state.settings.config_path_override = Some(cfg_path.clone());
-    let mut rt = runtime(state, true);
-    open_patterns_section(&mut rt);
-
-    // One unsaved setting, then a pattern change: only the setting is counted.
-    rt.update(|s, _| {
-        s.settings.draft.diff.side_by_side_min_cols = 140;
-        s.apply_settings_live_preview(true);
-    });
-    click_shown(&mut rt, "settings-pattern-0/segment1");
-    settle(&mut rt);
-    assert_eq!(
-        stored_patterns(&rt),
-        [("PROJ-".to_string(), JIRA_TEMPLATE.to_string(), true)]
-    );
-    assert_eq!(
-        text_of_key(&rt, "settings-summary"),
-        "0 modified · 1 unsaved"
-    );
-    assert_eq!(text_of_key(&rt, "settings-save-label"), "Save (1)");
-    assert_eq!(
-        rt.state.settings.changes().counts(Section::Patterns),
-        Counts::default()
-    );
-    assert!(rt.find("settings-nav-patterns-unsaved").is_none());
-    assert!(rt.find("settings-nav-patterns-modified").is_none());
-    assert!(rt.find("settings-nav-diff-unsaved").is_some());
-
-    // Reset Section is not offered here, and does nothing if asked for anyway.
-    assert!(rt.find("settings-reset-section-btn").is_none());
-    let draft = rt.state.settings.draft.clone();
-    rt.update(|s, _| s.reset_settings_section(SettingsSection::Patterns, true));
-    assert_eq!(
-        rt.state.status_message.as_deref(),
-        Some("Issue tracker patterns are not reset from here; remove them one at a time.")
-    );
-    assert_eq!(rt.state.settings.draft, draft);
-    assert_eq!(stored_patterns(&rt).len(), 1);
-    click_shown(&mut rt, "settings-nav-diff");
-    settle(&mut rt);
-    assert!(rt.find("settings-reset-section-btn").is_some());
-
-    // Reset to Defaults resets the config draft; the patterns are not part of it.
-    click_shown(&mut rt, "settings-reset-btn");
-    settle(&mut rt);
-    assert_eq!(rt.state.settings.draft, AppConfig::default());
-    assert_eq!(
-        stored_patterns(&rt),
-        [("PROJ-".to_string(), JIRA_TEMPLATE.to_string(), true)]
-    );
-
-    // Another process changes the patterns while Settings is open: opening the section
-    // reads them again.
-    rt.state
-        .workspace
-        .as_ref()
-        .unwrap()
-        .store
-        .upsert_autolink(&Autolink {
-            key_prefix: "SRE-".into(),
-            url_template: "https://ops.example.com/t/<num>".into(),
-            is_alphanumeric: false,
-        })
-        .unwrap();
-    assert_eq!(rt.state.patterns_ui.form.rows().len(), 1, "stale");
-    click_shown(&mut rt, "settings-nav-patterns");
-    settle(&mut rt);
-    assert_eq!(rt.state.patterns_ui.form.rows().len(), 2);
-    assert_eq!(text_of_key(&rt, "settings-pattern-1-prefix"), "SRE-");
-
-    // Every search term of the section finds its rows; a prefix finds its own row only.
-    for query in ["autolink", "issue", "tracker", "pattern", "jira", "link"] {
-        rt.update(|s, _| s.settings.search_query.text = query.to_string());
-        settle(&mut rt);
-        for key in [
-            "settings-pattern-0",
-            "settings-pattern-1",
-            "settings-pattern-submit",
-            "settings-patterns-import",
-        ] {
-            assert!(rt.find(key).is_some(), "{query}: {key}");
-        }
-        assert_eq!(text_of_key(&rt, "settings-nav-patterns-badge"), "4");
-    }
-    rt.update(|s, _| s.settings.search_query.text = "sre-".to_string());
-    settle(&mut rt);
-    assert!(rt.find("settings-pattern-1").is_some());
-    assert!(rt.find("settings-pattern-0").is_none());
-    assert!(rt.find("settings-pattern-submit").is_none());
-    // No row here has a change state, so "Modified only" shows none of them.
-    rt.update(|s, _| {
-        s.settings.search_query.text.clear();
-        s.settings.modified_only = true;
-    });
-    settle(&mut rt);
-    assert!(rt.find("settings-pattern-0").is_none());
-    assert!(rt.find("settings-patterns-note").is_none());
-    rt.update(|s, _| s.settings.modified_only = false);
-
-    // Save writes config.toml and nothing about patterns; the patterns stay as they were.
-    rt.update(|s, _| {
-        s.settings.draft.diff.context_lines = 7;
-        assert!(s.save_settings(true));
-    });
-    let saved = std::fs::read_to_string(&cfg_path).unwrap();
-    assert!(saved.contains("context_lines = 7"), "{saved}");
-    assert!(
-        !saved.contains("PROJ-") && !saved.to_lowercase().contains("autolink"),
-        "{saved}"
-    );
-    assert_eq!(stored_patterns(&rt).len(), 2);
-
-    // Cancel reverts the config draft and leaves a pattern change in place.
-    open_patterns_section(&mut rt);
-    rt.update(|s, _| {
-        s.settings.draft.diff.context_lines = 11;
-        s.apply_settings_live_preview(true);
-    });
-    click_shown(&mut rt, "settings-pattern-0/segment0");
-    settle(&mut rt);
-    click_shown(&mut rt, "settings-cancel-btn");
-    settle(&mut rt);
-    assert!(!rt.state.settings.open);
-    assert_eq!(rt.state.app_config.diff.context_lines, 7);
-    assert_eq!(rt.state.diff_opts.context_lines, 7);
-    assert_eq!(
-        stored_patterns(&rt)[0],
-        ("PROJ-".to_string(), JIRA_TEMPLATE.to_string(), false),
-        "the change made before Cancel is still stored"
-    );
-    assert!(
-        rt.state
-            .status_message
-            .as_deref()
-            .unwrap()
-            .ends_with("were already stored and stay.")
-    );
-
-    // A Cancel with no pattern change says nothing about patterns, and a half-typed pattern
-    // is dropped with it.
-    open_patterns_section(&mut rt);
-    type_pattern(&mut rt, "TMP-", "https://tmp.example.com/<num>");
-    click_shown(&mut rt, "settings-cancel-btn");
-    settle(&mut rt);
-    assert_eq!(
-        rt.state.status_message.as_deref(),
-        Some("Settings canceled (changes reverted).")
-    );
-    assert_eq!(stored_patterns(&rt).len(), 2);
-    rt.update(|s, _| s.open_settings());
-    assert!(rt.state.patterns_ui.form.draft.is_blank());
-    assert!(rt.state.patterns_ui.prefix.text.is_empty());
-}
-
 const SHAPES_BASE: &str = "pub struct Shape {\n    pub sides: u32,\n}\n\npub fn area(w: u32, h: u32) -> u32 {\n    w * h\n}\n\npub fn perimeter(w: u32, h: u32) -> u32 {\n    2 * (w + h)\n}\n\npub fn legacy_scale(v: u32) -> u32 {\n    v * 2\n}\n";
 const SHAPES_BRANCH: &str = "pub struct Shape {\n    pub sides: u32,\n}\n\npub fn area(w: u32, h: u32) -> u32 {\n    w.saturating_mul(h)\n}\n\npub fn perimeter(w: u32, h: u32) -> u32 {\n    2 * (w + h)\n}\n\npub fn diagonal_squared(w: u32, h: u32) -> u32 {\n    w * w + h * h\n}\n";
 
@@ -13133,13 +10897,14 @@ fn load_anyway_holds_whatever_loads_the_file_again() {
     state.toggle_full_context();
     whole(&state, "hunks again");
 
-    // A setting previewed and taken back.
+    // A setting changed and reset.
     state.open_settings();
-    state.settings.draft.diff.context_lines += 2;
-    state.apply_settings_live_preview(false);
-    whole(&state, "a previewed setting");
-    state.cancel_settings();
-    whole(&state, "the setting taken back");
+    let lines = glintdiff_core::settings_changes::SettingId::ContextLines;
+    assert!(state.change_setting(lines, |c| c.diff.context_lines += 2));
+    whole(&state, "a changed setting");
+    state.reset_setting_row(&crate::settings::RowRef::Setting(lines));
+    state.close_settings();
+    whole(&state, "the setting reset");
 
     // Its Source view is the same file, whole; and back.
     state.toggle_diff_source_mode();
@@ -13199,13 +10964,14 @@ fn only_the_file_asked_for_is_loaded_over_the_limit_in_the_desktop_app() {
     cut_off(&state, "its source view");
     state.toggle_diff_source_mode();
 
-    // Not for a setting that is previewed or taken back either.
+    // Not for a setting that is changed or reset either.
     state.open_settings();
-    state.settings.draft.diff.context_lines += 2;
-    state.apply_settings_live_preview(false);
-    cut_off(&state, "a previewed setting");
-    state.cancel_settings();
-    cut_off(&state, "the setting taken back");
+    let lines = glintdiff_core::settings_changes::SettingId::ContextLines;
+    assert!(state.change_setting(lines, |c| c.diff.context_lines += 2));
+    cut_off(&state, "a changed setting");
+    state.reset_setting_row(&crate::settings::RowRef::Setting(lines));
+    state.close_settings();
+    cut_off(&state, "the setting reset");
 
     // And a file that is not in the change set, in Source view.
     state.open_repo_file(UNTOUCHED_LARGE, true);
@@ -18256,7 +16022,7 @@ fn a_change_of_focus_and_a_cursor_move_leave_the_startup_notice_in_the_status_ba
 
     const NOTICE: &str = "Settings now live in ~/.config/glintdiff/config.toml; they are read \
                           from ~/Library/Application Support/glintdiff/config.toml until you \
-                          save in Settings (the old file is kept).";
+                          change a setting (the old file is kept).";
 
     let home = tempfile::tempdir().unwrap();
     let old_dir = home.path().join("Library/Application Support/glintdiff");
@@ -19583,11 +17349,13 @@ fn leaving_an_update_channel_drops_what_its_check_said() {
     let fx = create_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
 
-    // Checked for the channel of the draft, which Cancel takes back: while on its way, and
-    // after it answered.
+    // Checked for a channel that is left again: while on its way, and after it answered.
+    let channel = glintdiff_core::settings_changes::SettingId::UpdatesChannel;
     for answered in [false, true] {
         state.open_settings();
-        state.settings.draft.updates.channel = UpdateChannel::Prerelease;
+        assert!(state.change_setting(channel, |c| {
+            c.updates.channel = UpdateChannel::Prerelease;
+        }));
         state
             .updates
             .run_core_check(refused_update_check(UpdateChannel::Prerelease));
@@ -19597,7 +17365,7 @@ fn leaving_an_update_channel_drops_what_its_check_said() {
                 UpdateStatus::Error { .. }
             ));
         }
-        state.cancel_settings();
+        state.reset_setting_row(&crate::settings::RowRef::Setting(channel));
         assert_eq!(state.updates.status, UpdateStatus::Idle);
         std::thread::sleep(std::time::Duration::from_millis(100));
         state.poll_updates();
@@ -21020,242 +18788,6 @@ fn side_panel_tab_keys_are_typed_while_a_text_field_has_the_keyboard() {
     assert_eq!(rt.state.symbol_filter.text, "2gt4");
     assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
     assert!(rt.state.symbol_filter.focused);
-}
-
-/// The fixture's window with `praise` saved as a custom label, saving to a scratch file.
-fn runtime_with_saved_praise(fx: &Fixture, cfg_path: &Path) -> Runtime<AppState> {
-    use glintdiff_core::comment_labels::{CustomLabel, LabelIcon};
-    let mut config = glintdiff_core::config::AppConfig::default();
-    config.comments.labels = LabelSet::with_custom([CustomLabel {
-        name: "praise".to_string(),
-        icon: LabelIcon::Star,
-        blocking: false,
-    }])
-    .to_config();
-    let mut state = app_without_cli_theme(fx, config);
-    state.settings.config_path_override = Some(cfg_path.to_path_buf());
-    window_runtime(state)
-}
-
-/// Opens Settings on the comment labels section through the sidebar.
-fn open_comment_labels_section(rt: &mut Runtime<AppState>) {
-    rt.update(|s, _| s.open_settings());
-    settle(rt);
-    click(rt, "settings-nav-comments");
-    settle(rt);
-    assert_eq!(
-        rt.state.settings.section,
-        crate::settings::SettingsSection::Comments
-    );
-}
-
-fn custom_label_names(rt: &Runtime<AppState>) -> Vec<String> {
-    glintdiff_core::comment_label_settings::rows(&rt.state.settings.draft.comments.labels)
-        .into_iter()
-        .skip(5)
-        .map(|row| row.name)
-        .collect()
-}
-
-#[test]
-fn settings_list_the_built_in_labels_without_actions_and_refuse_to_change_them() {
-    use glintdiff_core::comment_label_settings::LabelRowId;
-    use glintdiff_core::comment_labels::SystemLabel;
-    let fx = create_fixture();
-    let dir = tempfile::tempdir().unwrap();
-    let mut rt = runtime_with_saved_praise(&fx, &dir.path().join("config.toml"));
-    open_comment_labels_section(&mut rt);
-
-    for label in SystemLabel::ALL {
-        let key = format!("settings-label-{}", label.as_str());
-        assert!(rt.find(&key).is_some(), "{key}");
-        assert!(
-            text_of_key(&rt, &format!("{key}-summary")).starts_with("built-in · "),
-            "{key}"
-        );
-        for action in ["edit", "remove", "up", "down", "blocking"] {
-            assert!(
-                rt.find(&format!("{key}-{action}")).is_none(),
-                "{key}-{action}"
-            );
-        }
-    }
-    assert_eq!(
-        text_of_key(&rt, "settings-label-blocker-summary"),
-        "built-in · blocks"
-    );
-    assert_eq!(text_of_key(&rt, "settings-label-entry-0-name"), "Praise");
-    assert!(rt.find("settings-label-entry-0-remove").is_some());
-    assert!(rt.find("settings-label-entry-0-edit").is_some());
-
-    // Asked anyway, the form refuses and says so; the draft stays as saved.
-    let saved = rt.state.settings.draft.comments.clone();
-    let nit = LabelRowId::System(SystemLabel::Nit);
-    rt.update(|s, _| s.remove_comment_label(nit));
-    settle(&mut rt);
-    assert_eq!(
-        text_of_key(&rt, "settings-labels-notice"),
-        "✗ Nit is a built-in label and cannot be removed."
-    );
-    rt.update(|s, _| s.edit_comment_label(nit));
-    rt.update(|s, _| s.move_comment_label(nit, 1));
-    rt.update(|s, _| s.set_comment_label_blocking(nit, true));
-    settle(&mut rt);
-    assert!(rt.state.settings.labels.draft.editing.is_none());
-    assert_eq!(rt.state.settings.draft.comments, saved);
-    assert!(!rt.state.settings.is_dirty());
-}
-
-#[test]
-fn settings_add_move_and_remove_comment_labels_and_a_save_reaches_the_composer() {
-    let fx = create_fixture();
-    let dir = tempfile::tempdir().unwrap();
-    let cfg_path = dir.path().join("config.toml");
-    let mut rt = runtime_with_saved_praise(&fx, &cfg_path);
-    open_comment_labels_section(&mut rt);
-    assert!(change_marks(&rt).contains(&"settings-labels-list-marked".to_string()));
-
-    // A name the core rules refuse is said while it is typed, and Enter adds nothing.
-    click_shown(&mut rt, crate::settings::labels::LABEL_NAME_INPUT_KEY);
-    type_keys(&mut rt, "nit");
-    assert_eq!(
-        text_of_key(&rt, "settings-label-draft-message"),
-        "nit is a built-in label: pick another name."
-    );
-    window_key(&mut rt, Key::Enter, plain());
-    settle(&mut rt);
-    assert_eq!(custom_label_names(&rt), ["praise"]);
-
-    // A valid one is added at the end; it blocks and has the flag icon.
-    rt.update(|s, _| {
-        s.settings.label_name = rune::TextEdit::new("security");
-        s.comment_label_name_changed();
-        s.settings.labels.draft.icon = glintdiff_core::comment_labels::LabelIcon::Flag;
-        s.settings.labels.draft.blocking = true;
-    });
-    settle(&mut rt);
-    click_shown(&mut rt, "settings-label-submit");
-    assert_eq!(custom_label_names(&rt), ["praise", "security"]);
-    assert_eq!(
-        text_of_key(&rt, "settings-label-entry-1-summary"),
-        "flag · blocks"
-    );
-    assert!(rt.state.settings.is_dirty());
-    assert_eq!(text_of_key(&rt, "settings-save-label"), "Save (1)");
-
-    // ↑ moves it above praise; the blocking switch of praise makes it block.
-    click_shown(&mut rt, "settings-label-entry-1-up");
-    assert_eq!(custom_label_names(&rt), ["security", "praise"]);
-    click_shown(&mut rt, "settings-label-entry-1-blocking");
-    assert_eq!(
-        text_of_key(&rt, "settings-label-entry-1-summary"),
-        "star · blocks"
-    );
-
-    // Add idea, then remove it again.
-    click_shown(&mut rt, crate::settings::labels::LABEL_NAME_INPUT_KEY);
-    for _ in 0..3 {
-        window_key(&mut rt, Key::Backspace, plain());
-    }
-    type_keys(&mut rt, "idea");
-    window_key(&mut rt, Key::Enter, plain());
-    settle(&mut rt);
-    assert_eq!(custom_label_names(&rt), ["security", "praise", "idea"]);
-    click_shown(&mut rt, "settings-label-entry-2-remove");
-    assert_eq!(custom_label_names(&rt), ["security", "praise"]);
-
-    // Save writes the list and the composer offers it at once, in that order.
-    click_shown(&mut rt, "settings-save-btn");
-    assert!(!rt.state.settings.open);
-    let written = std::fs::read_to_string(&cfg_path).unwrap();
-    let reloaded = glintdiff_core::config::AppConfig::load_from(&cfg_path).unwrap();
-    assert_eq!(reloaded.comments, rt.state.app_config.comments, "{written}");
-    assert!(rt.state.comment_labels.default_blocking("praise"));
-    window_key(&mut rt, Key::Text("c".into()), plain());
-    assert!(rt.state.composer_open);
-    let names: Vec<String> = ["comment", "security", "praise"]
-        .iter()
-        .map(|l| text_of_key(&rt, &format!("{}-label", crate::views::composer_tag_key(l))))
-        .collect();
-    assert_eq!(names, ["Comment", "Security", "Praise"]);
-}
-
-#[test]
-fn comment_label_changes_are_reverted_reset_and_dropped_by_cancel() {
-    use glintdiff_core::comment_label_settings::LabelRowId;
-    let fx = create_fixture();
-    let dir = tempfile::tempdir().unwrap();
-    let mut rt = runtime_with_saved_praise(&fx, &dir.path().join("config.toml"));
-    open_comment_labels_section(&mut rt);
-    let saved = rt.state.app_config.comments.clone();
-
-    rt.update(|s, _| s.remove_comment_label(LabelRowId::Entry(0)));
-    settle(&mut rt);
-    assert!(rt.find("settings-labels-empty").is_some());
-    click_shown(&mut rt, "settings-labels-list-revert");
-    assert_eq!(rt.state.settings.draft.comments, saved);
-    assert!(!rt.state.settings.is_dirty());
-
-    click_shown(&mut rt, "settings-reset-section-btn");
-    assert!(rt.state.settings.draft.comments.labels.is_empty());
-    assert!(rt.state.settings.is_dirty());
-
-    click_shown(&mut rt, "settings-cancel-btn");
-    assert_eq!(rt.state.app_config.comments, saved);
-    assert!(rt.state.comment_labels.contains("praise"));
-}
-
-#[test]
-fn the_terminal_mouse_switch_is_marked_when_changed_and_found_by_search() {
-    use glintdiff_core::config::AppConfig;
-
-    let fx = create_fixture();
-    let mut rt = runtime(app_without_cli_theme(&fx, AppConfig::default()), true);
-    rt.update(|s, _| s.open_settings());
-    rt.frame(1.0 / 60.0);
-    assert!(rt.find("settings-toggle-terminal-mouse").is_some());
-    assert!(rt.find("settings-toggle-terminal-mouse-marked").is_none());
-
-    // The switch, found by its accessible name, turns the setting off in the draft.
-    let switch = rt
-        .elements()
-        .into_iter()
-        .find(|e| !e.exiting && e.label.as_deref() == Some("Mouse in the terminal app"))
-        .expect("the Mouse switch is drawn");
-    let [x, y, w, h] = switch.rect;
-    rt.pointer_down(x + w / 2.0, y + h / 2.0);
-    rt.pointer_up(x + w / 2.0, y + h / 2.0);
-    rt.frame(2.0 / 60.0);
-    assert!(!rt.state.settings.draft.ui.terminal_mouse);
-    assert!(
-        rt.state.app_config.ui.terminal_mouse,
-        "nothing is saved yet"
-    );
-    assert!(rt.find("settings-toggle-terminal-mouse-marked").is_some());
-    assert_eq!(
-        text_of_key(&rt, "settings-toggle-terminal-mouse-state-text"),
-        "✱ Unsaved · was On"
-    );
-
-    // Search finds it by the words a reader would try, and only it in its group.
-    for (i, query) in ["mouse", "wheel", "terminal", "select text"]
-        .into_iter()
-        .enumerate()
-    {
-        rt.update(|s, _| s.settings.search_query.text = query.to_string());
-        rt.frame((3 + i) as f64 / 60.0);
-        assert!(
-            rt.find("settings-toggle-terminal-mouse").is_some(),
-            "{query:?} does not find the Mouse switch"
-        );
-        assert!(
-            rt.find("settings-toggle-recent").is_none(),
-            "{query:?} also finds Remember recent repositories"
-        );
-    }
-    rt.update(|s, _| s.settings.search_query.text = "font size".to_string());
-    rt.frame(8.0 / 60.0);
-    assert!(rt.find("settings-toggle-terminal-mouse").is_none());
 }
 
 /// The canned threads, with GitHub letting the reviewer resolve the open ones and reopen the
@@ -26142,11 +23674,17 @@ fn code_mode_state(fx: &Fixture, home: &std::path::Path) -> AppState {
     state
 }
 
-/// Settings at the Assistant section, saving to a file of the test's own.
-fn open_assistant_settings(rt: &mut Runtime<AppState>, home: &std::path::Path) {
-    let file = home.join("saved-config.toml");
+/// Settings at the Assistant page.
+fn open_assistant_settings(rt: &mut Runtime<AppState>) {
     rt.update(|s, _| {
-        s.settings.config_path_override = Some(file);
+        // The file says what the test set up.
+        let config = s.app_config.clone();
+        s.config_paths
+            .update(|c| {
+                *c = config;
+                true
+            })
+            .unwrap();
         s.open_assistant_settings();
     });
     frames(rt);
@@ -26165,7 +23703,7 @@ fn settings_turns_code_mode_on_and_off_and_finds_the_row() {
     state.app_config.assistant.allow_code_mode = false;
     state.app_config.assistant.backend = AssistantBackend::ClaudeCode;
     let mut rt = polled_window(state);
-    open_assistant_settings(&mut rt, home.path());
+    open_assistant_settings(&mut rt);
     let drawn = drawn_text(&rt);
     assert!(drawn.contains("It asks before each one."), "{drawn}");
     assert!(drawn.contains("Code Mode needs an ACP agent"), "{drawn}");
@@ -26173,23 +23711,9 @@ fn settings_turns_code_mode_on_and_off_and_finds_the_row() {
     assert!(rt.find(TRUSTED_EMPTY_KEY).is_some());
     assert!(drawn.contains("No worktree is trusted."), "{drawn}");
 
-    // Without a Code Mode agent the switch still changes; nothing happens before Save.
-    rt.update(|s, _| {
-        crate::assistant_ui::toggle_setting(
-            s,
-            glintdiff_core::assistant_setup::AssistantField::AllowCodeMode,
-        );
-    });
-    frames(&mut rt);
-    assert!(rt.state.settings.draft.assistant.allow_code_mode);
-    assert!(!rt.state.app_config.assistant.allow_code_mode);
-    let id = glintdiff_core::settings_changes::SettingId::Assistant(
-        glintdiff_core::assistant_setup::AssistantField::AllowCodeMode,
-    );
-    assert!(matches!(
-        rt.state.settings.changes().state(id),
-        glintdiff_core::settings_changes::SettingState::Unsaved(_)
-    ));
+    // Without a Code Mode agent the switch still changes, at once.
+    click_shown(&mut rt, "settings-assistant-allow-code-mode-control");
+    assert!(rt.state.app_config.assistant.allow_code_mode);
     for query in ["code mode", "agent"] {
         rt.update(|s, _| s.settings.search_query = rune::TextEdit::new(query));
         frames(&mut rt);
@@ -26197,14 +23721,12 @@ fn settings_turns_code_mode_on_and_off_and_finds_the_row() {
         assert!(rt.find(NOTE).is_some(), "{query}");
     }
     rt.update(|s, _| s.settings.search_query = rune::TextEdit::default());
-    rt.update(|s, _| assert!(s.save_settings(true)));
-    assert!(rt.state.app_config.assistant.allow_code_mode);
-    let saved = std::fs::read_to_string(home.path().join("saved-config.toml")).unwrap();
+    let saved = std::fs::read_to_string(home.path().join(".config/glintdiff/config.toml")).unwrap();
     assert!(saved.contains("allow_code_mode = true"), "{saved}");
 }
 
 #[test]
-fn turning_code_mode_off_stops_the_agent_once_it_is_saved() {
+fn turning_code_mode_off_stops_the_agent_at_once() {
     let fx = create_fixture();
     let home = tempfile::tempdir().unwrap();
     let mut state = code_mode_state(&fx, home.path());
@@ -26215,16 +23737,12 @@ fn turning_code_mode_off_stops_the_agent_once_it_is_saved() {
         .runner_mut(glintdiff_core::assistant::code_mode::AssistantMode::Code)
         .hold_busy_for_tests();
     let mut rt = polled_window(state);
-    open_assistant_settings(&mut rt, home.path());
-    rt.update(|s, _| s.settings.draft.assistant.allow_code_mode = false);
-    frames(&mut rt);
-    assert!(rt.state.code_mode(), "nothing is saved yet");
+    open_assistant_settings(&mut rt);
+    assert!(rt.state.code_mode(), "it goes on under Settings");
     assert!(!held.is_cancelled());
-    rt.update(|s, _| {
-        assert!(s.save_settings(true));
-        assert!(held.is_cancelled());
-        assert!(!s.code_mode());
-    });
+    click_shown(&mut rt, "settings-assistant-allow-code-mode-control");
+    assert!(held.is_cancelled());
+    assert!(!rt.state.code_mode());
 }
 
 #[test]
@@ -26255,7 +23773,7 @@ fn settings_lists_the_trusted_worktrees_and_stops_trusting_one_at_once() {
         .runner_mut(glintdiff_core::assistant::code_mode::AssistantMode::Code)
         .hold_busy_for_tests();
     let mut rt = polled_window(state);
-    open_assistant_settings(&mut rt, home.path());
+    open_assistant_settings(&mut rt);
 
     // The missing worktree is listed as missing, and taking it off leaves the agent alone.
     let rows = rt.state.trusted.list().rows();
@@ -26287,17 +23805,8 @@ fn settings_lists_the_trusted_worktrees_and_stops_trusting_one_at_once() {
     assert!(!CodeModeTrust::is_trusted_in(Some(&file), &workdir));
     assert!(rt.find(TRUSTED_EMPTY_KEY).is_some());
 
-    // Cancel leaves it, and Code Mode asks its question here again.
-    rt.update(|s, _| s.cancel_settings());
-    assert!(
-        rt.state
-            .status_message
-            .as_deref()
-            .unwrap()
-            .ends_with("Worktrees no longer trusted stay that way."),
-        "{:?}",
-        rt.state.status_message
-    );
+    // Code Mode asks its question here again.
+    rt.update(|s, _| s.close_settings());
     drop(held);
     frames(&mut rt);
     rt.update(|s, _| s.toggle_assistant_mode());
@@ -26643,7 +24152,7 @@ fn the_agent_goes_on_through_views_settings_and_other_changes_of_its_worktree() 
             goes_on(&rt, "another tab");
         }
     }
-    open_assistant_settings(&mut rt, home.path());
+    open_assistant_settings(&mut rt);
     goes_on(&rt, "Settings");
     window_key(&mut rt, Key::Escape, plain());
     frames(&mut rt);
@@ -27461,10 +24970,7 @@ fn code_mode_with_an_agent_that_has_none_says_so_in_the_ai_tab_and_opens_setting
     assert!(text.contains("claude-agent-acp"), "{text}");
     assert!(rt.find(CODE_MODE_CODE_KEY).is_some(), "the toggle stays");
 
-    // The button opens Settings at the Assistant section.
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("config.toml");
-    rt.update(|s, _| s.settings.config_path_override = Some(cfg_path.clone()));
+    // The button opens Settings at the Assistant page.
     click(&mut rt, CODE_AGENT_SETTINGS_KEY);
     frames(&mut rt);
     assert!(rt.state.settings.open);
@@ -28588,10 +26094,10 @@ fn dialog_cases(elsewhere: &std::path::Path) -> Vec<DialogCase> {
             closes_outside: true,
         },
         DialogCase {
-            name: "settings",
-            card: crate::settings::SETTINGS_DIALOG_KEY,
-            open: scene("settings"),
-            is_open: |s| s.settings.open,
+            name: "settings-reset",
+            card: "settings-reset-dialog",
+            open: scene("settings-reset-question"),
+            is_open: |s| s.settings.reset_question.is_some(),
             closes_outside: true,
         },
         DialogCase {
@@ -28634,6 +26140,16 @@ fn dialog_cases(elsewhere: &std::path::Path) -> Vec<DialogCase> {
             closes_outside: false,
         },
     ]
+}
+
+/// A key where Settings takes only the name of one: it is not applied, and stays typed.
+fn type_a_raw_key(s: &mut AppState) {
+    s.open_settings();
+    let id = glintdiff_core::settings_changes::SettingId::Provider(
+        ProviderKind::GitHub,
+        SetupField::Token,
+    );
+    s.settings.texts.get_mut(&id).unwrap().edit = rune::TextEdit::new("ghp_raw");
 }
 
 /// The path of the element keyed `key` that is not leaving the window.
@@ -28770,6 +26286,12 @@ fn escape_closes_every_dialog_and_the_keyboard_goes_back() {
             // Home has the keyboard behind the question.
             continue;
         }
+        if case.name == "settings-reset" {
+            // The question was asked on the page, which is still there.
+            let page = element_path(&rt, crate::settings::SETTINGS_PAGE_KEY).unwrap();
+            assert!(focused_element_path(&rt).is_some_and(|f| inside(&f, &page)));
+            continue;
+        }
         let focused = focused_element_path(&rt);
         if case.name == "switch-confirm" {
             // The question was asked over the comment being written, which keeps it.
@@ -28866,29 +26388,6 @@ fn the_window_behind_a_dialog_does_not_scroll_or_copy() {
 }
 
 #[test]
-fn escape_in_a_settings_field_leaves_the_field_before_it_closes_settings() {
-    let fx = create_fixture();
-    let case = dialog_cases(std::path::Path::new("."))
-        .into_iter()
-        .find(|case| case.name == "settings")
-        .unwrap();
-    let (mut rt, card) = window_with_dialog(&fx, &case);
-    // Settings opens with the keyboard on the dialog, not in its search field.
-    assert_eq!(focused_element_path(&rt).as_deref(), Some(card.as_str()));
-
-    rt.update(|_, tx| tx.focus(crate::settings::SETTINGS_SEARCH_INPUT_KEY, false));
-    frames(&mut rt);
-    assert!(focused_element_path(&rt).is_some_and(|f| f.contains("settings-search-input")));
-    // The first `Esc` takes the keyboard out of the field and keeps Settings open.
-    window_key(&mut rt, Key::Escape, plain());
-    assert!(rt.state.settings.open);
-    assert_eq!(focused_element_path(&rt).as_deref(), Some(card.as_str()));
-    // The second closes Settings.
-    window_key(&mut rt, Key::Escape, plain());
-    assert!(!rt.state.settings.open);
-}
-
-#[test]
 fn tab_in_a_dialogs_only_field_keeps_the_keyboard_in_the_field() {
     let fx = create_fixture();
     let repos = tempfile::tempdir().unwrap();
@@ -28949,13 +26448,13 @@ fn the_windows_chords_and_menu_do_nothing_behind_a_dialog() {
         // `⌘O` opens no folder picker, `⌘K` no palette over the dialog, `⌘,` no Settings,
         // and the zoom keys leave the code font alone; each leaves the dialog open, but for
         // the dialog that is its own.
-        let size = rt.state.app_config.ui.fonts.code.size;
+        let size = rt.state.effective_fonts().code.size;
         window_key(&mut rt, Key::Command('o'), command_o);
         assert!(rt.file_dialog().is_none(), "{name}: ⌘O");
         for chord in ['=', '-', '0'] {
             window_key(&mut rt, Key::Command(chord), command());
         }
-        assert_eq!(rt.state.app_config.ui.fonts.code.size, size, "{name}: zoom");
+        assert_eq!(rt.state.effective_fonts().code.size, size, "{name}: zoom");
         assert!((case.is_open)(&rt.state), "{name}: a chord closed it");
 
         let palette_was_open = rt.state.palette_open || rt.state.search_open;
@@ -28973,7 +26472,7 @@ fn the_windows_chords_and_menu_do_nothing_behind_a_dialog() {
         let settings_was_open = rt.state.settings.open;
         window_key(&mut rt, Key::Command(','), command());
         if settings_was_open {
-            assert!(!rt.state.settings.open, "{name}: ⌘, closes Settings");
+            assert!(rt.state.settings.open, "{name}: ⌘, waits for the question");
             continue;
         }
         assert!(!rt.state.settings.open, "{name}: ⌘, opened Settings");
@@ -31454,7 +28953,7 @@ fn audit_finding_is_meant(issue: &rune::A11yIssue) -> bool {
         rune::A11yAuditRule::FocusRoleMismatch => match key {
             // The panes hold the keyboard themselves and are named groups.
             "diff-pane" | "diff-pane-empty" | "overview-pane" | "file-navigator"
-            | "inspector-drawer" | "overview-rail" | "home" => true,
+            | "inspector-drawer" | "overview-rail" | "home" | "settings-page" => true,
             // Picked with the composer's own keys while its text field keeps the keyboard.
             "composer-blocking-toggle" => true,
             _ if key.starts_with("composer-tag-") => true,
@@ -31917,7 +29416,7 @@ fn csv_and_tsv_preview_virtualizes_rows_scrolls_horizontally_and_handles_edge_ca
     rt.frame(1.0 / 60.0);
     assert!(rt.find("settings-preview-html").is_some());
     assert!(rt.find("settings-preview-table").is_some());
-    rt.update(|s, _| s.cancel_settings());
+    rt.update(|s, _| s.close_settings());
 
     // Open wide 200-row CSV and toggle Preview.
     rt.update(|s, _| {
@@ -32323,12 +29822,9 @@ fn quit_defers_for_every_unsaved_draft_kind_and_lists_it_in_the_modal() {
             },
         ),
         (
-            "dirty settings",
-            "The settings you changed and have not saved",
-            |s| {
-                s.open_settings();
-                s.settings.draft.diff.context_lines += 2;
-            },
+            "text Settings cannot use",
+            "What you typed in Settings and is not applied",
+            type_a_raw_key,
         ),
         (
             "pattern draft",
@@ -32768,15 +30264,15 @@ fn quit_confirm_discard_clears_all_unsaved_draft_kinds_for_handoff_reconsultatio
                 .runner_mut(AssistantMode::Code)
                 .hold_busy_for_tests(),
         );
-        s.open_settings();
-        s.settings.draft.diff.context_lines += 2;
+        type_a_raw_key(s);
         s.patterns_ui.form.draft.prefix = "PROJ-".into();
     });
     let held_ask = held_ask.unwrap();
     let held_code = held_code.unwrap();
     frames(&mut rt);
 
-    assert_eq!(rt.state.unsaved_drafts().len(), 8);
+    assert_eq!(rt.state.unsaved_drafts().len(), 7);
+    assert!(rt.state.settings.has_unused_text());
     assert_eq!(
         rt.request_quit(rune::QuitReason::Update),
         rune::QuitResponse::Defer
@@ -33762,148 +31258,20 @@ mod updates_loopback_tests {
             "Diagnostics note must be honest about opt-in update checks: {DIAGNOSTICS_NOTE}"
         );
 
-        // Settings -> General -> Updates exposes manual/auto and stable/prerelease controls
-        // and tracks changes through ChangeTracker.
+        // Settings -> General has both, and what is chosen there is what checks go by.
         rt.update(|s, _| {
             s.close_about_modal();
             s.open_settings();
-            s.settings.draft.updates.check = UpdateCheckMode::Auto;
-            s.settings.draft.updates.channel = UpdateChannel::Prerelease;
         });
-        frames(&mut rt);
-        assert!(
-            matches!(
-                rt.state.settings.tracker.state(
-                    &rt.state.settings.draft,
-                    &rt.state.settings.providers,
-                    glintdiff_core::settings_changes::SettingId::UpdatesCheck,
-                ),
-                glintdiff_core::settings_changes::SettingState::Unsaved(_)
-            ),
-            "UpdatesCheck should be tracked as Unsaved"
-        );
-        assert!(
-            matches!(
-                rt.state.settings.tracker.state(
-                    &rt.state.settings.draft,
-                    &rt.state.settings.providers,
-                    glintdiff_core::settings_changes::SettingId::UpdatesChannel,
-                ),
-                glintdiff_core::settings_changes::SettingState::Unsaved(_)
-            ),
-            "UpdatesChannel should be tracked as Unsaved"
+        settle(&mut rt);
+        click_shown(&mut rt, "settings-updates-check-choice/segment1");
+        click_shown(&mut rt, "settings-updates-channel-choice/segment1");
+        assert_eq!(rt.state.app_config.updates.check, UpdateCheckMode::Auto);
+        assert_eq!(
+            rt.state.app_config.updates.channel,
+            UpdateChannel::Prerelease
         );
     }
-}
-
-#[test]
-fn settings_open_at_general_with_the_updates_and_the_workspace() {
-    use crate::settings::SettingsSection;
-
-    let fx = create_fixture();
-    let state = font_app(&fx, glintdiff_core::config::AppConfig::default());
-    let mut rt = runtime(state, true);
-    rt.update(|s, _| {
-        // Another section last time: Settings still opens at General.
-        s.open_settings();
-        s.settings.section = SettingsSection::Diff;
-        s.cancel_settings();
-        s.open_settings();
-    });
-    rt.frame(1.0 / 60.0);
-    assert_eq!(SettingsSection::ALL[0], SettingsSection::General);
-    assert_eq!(rt.state.settings.section, SettingsSection::General);
-    for key in [
-        "settings-nav-general",
-        "settings-updates-check",
-        "settings-updates-channel",
-        "settings-updates-now",
-        "settings-toggle-recent",
-        "settings-toggle-terminal-mouse",
-    ] {
-        assert!(rt.find(key).is_some(), "General is missing {key}");
-    }
-    for key in [
-        "settings-toggle-inspector",
-        "settings-renderer",
-        "settings-toggle-review-queue",
-        "settings-review-queue-refresh",
-        "settings-subsection-theme-window",
-    ] {
-        assert!(rt.find(key).is_none(), "General shows {key}");
-    }
-    let shown = drawn_text(&rt);
-    assert!(
-        shown.contains("Updates") && shown.contains("Workspace"),
-        "{shown}"
-    );
-    // General's mark is the vector gear, never the text gear that draws too small.
-    assert_eq!(shown.matches('⚙').count(), 0, "{shown}");
-    assert!(SettingsSection::General.glyph().is_empty());
-
-    // Appearance keeps how the app looks; the Review Queue section starts with the queue.
-    rt.update(|s, _| s.settings.section = SettingsSection::Appearance);
-    rt.frame(2.0 / 60.0);
-    assert!(rt.find("settings-toggle-inspector").is_some());
-    assert!(rt.find("settings-renderer").is_some());
-    assert!(rt.find("settings-updates-check").is_none());
-    assert!(rt.find("settings-toggle-recent").is_none());
-    assert!(rt.find("settings-toggle-review-queue").is_none());
-    rt.update(|s, _| s.settings.section = SettingsSection::QueueViews);
-    rt.frame(3.0 / 60.0);
-    assert!(rt.find("settings-toggle-review-queue").is_some());
-    assert!(rt.find("settings-review-queue-refresh").is_some());
-    assert_eq!(
-        SettingsSection::QueueViews.label(),
-        glintdiff_core::review_queue::view_settings::SECTION_LABEL
-    );
-    assert!(drawn_text(&rt).contains("Review Queue"));
-}
-
-#[test]
-fn reset_section_resets_only_the_settings_of_that_section() {
-    use glintdiff_core::config::{AppConfig, UpdateChannel, UpdateCheckMode};
-
-    use crate::settings::SettingsSection;
-
-    let fx = create_fixture();
-    let mut rt = runtime(font_app(&fx, AppConfig::default()), true);
-    let edit = |s: &mut AppState| {
-        s.settings.draft.updates.check = UpdateCheckMode::Auto;
-        s.settings.draft.updates.channel = UpdateChannel::Prerelease;
-        s.settings.draft.ui.remember_recent_repositories = false;
-        s.settings.draft.ui.terminal_mouse = false;
-        s.settings.draft.ui.inspector_open = !s.settings.draft.ui.inspector_open;
-        s.settings.draft.review_queue.enabled = true;
-        s.settings.draft.review_queue.refresh_after_minutes = 30;
-    };
-    rt.update(|s, _| {
-        s.open_settings();
-        edit(s);
-    });
-    rt.frame(1.0 / 60.0);
-    assert_eq!(text_of_key(&rt, "settings-nav-general-unsaved"), "✱4");
-    assert_eq!(text_of_key(&rt, "settings-nav-views-unsaved"), "✱2");
-
-    // Appearance's reset leaves the updates, the recent list, the mouse and the queue alone.
-    rt.update(|s, _| s.reset_settings_section(SettingsSection::Appearance, true));
-    let draft = rt.state.settings.draft.clone();
-    assert_eq!(draft.updates.check, UpdateCheckMode::Auto);
-    assert!(!draft.ui.remember_recent_repositories && !draft.ui.terminal_mouse);
-    assert!(draft.review_queue.enabled);
-    assert_eq!(draft.review_queue.refresh_after_minutes, 30);
-
-    // General's resets those four and nothing else.
-    rt.update(|s, _| s.reset_settings_section(SettingsSection::General, true));
-    let draft = rt.state.settings.draft.clone();
-    assert_eq!(draft.updates, AppConfig::default().updates);
-    assert!(draft.ui.remember_recent_repositories && draft.ui.terminal_mouse);
-    assert!(draft.review_queue.enabled);
-
-    // The Review Queue's turns the queue off and puts the refresh back.
-    rt.update(|s, _| s.reset_settings_section(SettingsSection::QueueViews, true));
-    let draft = rt.state.settings.draft.clone();
-    assert_eq!(draft.review_queue, AppConfig::default().review_queue);
 }
 
 #[test]
@@ -33951,8 +31319,8 @@ fn the_menu_bar_opens_settings_at_general() {
     // Picking it opens Settings at General, also after another section was shown last.
     rt.update(|s, _| {
         s.open_settings();
-        s.settings.section = SettingsSection::Assistant;
-        s.cancel_settings();
+        s.show_settings_section(SettingsSection::Assistant);
+        s.close_settings();
     });
     rt.update(|s, tx| assert!(item.invoke(s, tx)));
     rt.frame(1.0 / 60.0);
@@ -33960,18 +31328,19 @@ fn the_menu_bar_opens_settings_at_general() {
     assert_eq!(rt.state.settings.section, SettingsSection::General);
     assert!(rt.find("settings-updates-check").is_some());
 
-    // While a dialog is open (Settings itself, here) the item waits, and picking it anyway
-    // changes nothing.
+    // While a dialog is open the item waits, and picking it anyway changes nothing.
+    rt.update(|s, _| {
+        s.close_settings();
+        s.open_about_modal();
+    });
     let items = menu_items(&rt.state.file_menu());
     let item = items
         .iter()
         .find(|item| item.item_id() == SETTINGS_MENU_ID)
         .unwrap();
     assert!(!item.is_enabled());
-    rt.update(|s, _| s.settings.section = SettingsSection::Diff);
     rt.update(|s, tx| {
         item.invoke(s, tx);
     });
-    assert!(rt.state.settings.open);
-    assert_eq!(rt.state.settings.section, SettingsSection::Diff);
+    assert!(!rt.state.settings.open);
 }

@@ -1,21 +1,18 @@
-//! The trusted worktrees below "Allow Code Mode" in the desktop Settings dialog.
+//! The trusted worktrees below "Allow Code Mode".
 //!
 //! Rows, sentences and what a change does come from `glintdiff_core::trusted_worktrees`, shared
-//! with the terminal UI. The list is in the state directory, not in `config.toml`, so nothing
-//! here goes through the Settings draft: "Stop trusting" is written at once, on a thread of
-//! its own, and Save, Cancel and the reset actions leave the list alone.
+//! with the terminal UI. The list is in the state directory, not in `config.toml`: "Stop
+//! trusting" is written there, on a thread of its own, and no reset touches the list.
 
 use std::path::{Path, PathBuf};
 
 use glintdiff_core::trusted_worktrees::{
-    ABOUT, MISSING_LABEL, SEARCH_TERMS, STOP_LABEL, TITLE, TrustedRow,
+    MEANING, MISSING_LABEL, SEARCH_TERMS, STOP_LABEL, TITLE, TrustedRow,
 };
-use rune::{Cursor, El, col, row, text};
-use rune_kit::Kit;
+use rune::{El, col, row, text};
 
-use super::{Marks, settings_group};
+use super::page::{Cx, Group, Row, Tone, about, button, note_el};
 use crate::AppState;
-use crate::theme::GuiTheme;
 
 /// Rune key of the note above the rows.
 pub const TRUSTED_NOTE_KEY: &str = "settings-trusted-note";
@@ -113,82 +110,50 @@ impl AppState {
     }
 }
 
-fn row_haystack(row: &TrustedRow) -> String {
-    format!("{SEARCH_TERMS} {}", row.label)
-}
-
-/// Number of rows that pass the search; with none trusted, the line that says so is one. None
-/// of them is a setting, so "Modified only" shows none.
-pub(crate) fn match_count(s: &AppState, marks: &Marks<'_>, query: &str) -> usize {
-    let rows = s.trusted.list().rows();
-    if rows.is_empty() {
-        return usize::from(marks.shows_extra(query, SEARCH_TERMS));
-    }
-    rows.iter()
-        .filter(|row| marks.shows_extra(query, &row_haystack(row)))
-        .count()
-}
-
-/// Appends the list.
-pub(crate) fn append_trusted_group(
-    s: &AppState,
-    theme: &GuiTheme,
-    kit: &Kit,
-    query: &str,
-    marks: &Marks<'_>,
-    body: El,
-) -> El {
-    if match_count(s, marks, query) == 0 {
-        return body;
-    }
-    let list = s.trusted.list();
-    let mut note = col()
-        .key(TRUSTED_NOTE_KEY)
-        .w_full()
-        .px(14.0)
-        .py(11.0)
-        .gap(4.0)
-        .child(text(ABOUT).wrap().font(theme.small(kit)).color(theme.muted));
-    if let Some(notice) = list.notice() {
-        let (mark, color) = if notice.is_error {
-            ("✗", theme.crit)
-        } else {
-            ("✓", theme.good)
-        };
-        note = note.child(
-            text(format!("{mark} {}", notice.text))
-                .key(TRUSTED_NOTICE_KEY)
-                .wrap()
-                .font(theme.small(kit))
-                .color(color),
-        );
-    }
-    let mut rows = vec![note];
-    if let Some(sentence) = list.placeholder() {
-        rows.push(
-            row().w_full().px(14.0).py(11.0).child(
-                text(sentence)
-                    .key(TRUSTED_EMPTY_KEY)
-                    .font(theme.small(kit))
-                    .color(theme.muted),
-            ),
-        );
+/// The list, below its meaning and what the last action did. None of its rows is a setting.
+pub(super) fn group<'a>(cx: &Cx<'a>) -> Group<'a> {
+    let list = cx.s.trusted.list();
+    let mut rows = vec![Row::note(note)];
+    if list.placeholder().is_some() {
+        rows.push(Row::extra(SEARCH_TERMS, |cx: &Cx<'a>| {
+            let sentence = cx.s.trusted.list().placeholder().unwrap_or_default();
+            about(TRUSTED_EMPTY_KEY, sentence, cx)
+        }));
     }
     for (index, worktree) in list.rows().iter().enumerate() {
-        if marks.shows_extra(query, &row_haystack(worktree)) {
-            rows.push(trusted_row(index, worktree, theme, kit));
-        }
+        rows.push(Row::extra(
+            format!("{SEARCH_TERMS} {}", worktree.label),
+            move |cx| trusted_row(index, worktree, cx),
+        ));
     }
-    body.child(settings_group(TITLE, rows, theme, kit))
+    Group::new(TITLE, rows)
+}
+
+fn note(cx: &Cx<'_>) -> El {
+    let note =
+        col()
+            .key(TRUSTED_NOTE_KEY)
+            .w_full()
+            .child(about("settings-trusted-about", MEANING, cx));
+    let Some(notice) = cx.s.trusted.list().notice() else {
+        return note;
+    };
+    let tone = if notice.is_error {
+        Tone::Problem
+    } else {
+        Tone::Good
+    };
+    note.pb(8.0)
+        .child(note_el(TRUSTED_NOTICE_KEY, &notice.text, tone, cx).role("status"))
 }
 
 /// One worktree: its path, whether it is missing, and the button.
-fn trusted_row(index: usize, worktree: &TrustedRow, theme: &GuiTheme, kit: &Kit) -> El {
+fn trusted_row(index: usize, worktree: &TrustedRow, cx: &Cx<'_>) -> El {
+    let (theme, kit) = (cx.theme, cx.kit);
     let path = worktree.path.clone();
     let mut line = row()
         .key(format!("settings-trusted-{index}"))
         .w_full()
-        .px(14.0)
         .py(9.0)
         .gap(12.0)
         .center_y()
@@ -196,7 +161,7 @@ fn trusted_row(index: usize, worktree: &TrustedRow, theme: &GuiTheme, kit: &Kit)
             text(worktree.label.clone())
                 .grow(1.0)
                 .min_w(0.0)
-                .wrap()
+                .wrap_anywhere()
                 .font(theme.mono_small(kit))
                 .color(if worktree.missing {
                     theme.muted
@@ -213,21 +178,12 @@ fn trusted_row(index: usize, worktree: &TrustedRow, theme: &GuiTheme, kit: &Kit)
         );
     }
     line.child(
-        row()
-            .key(stop_key(index))
-            .role("button")
-            .label(format!("{STOP_LABEL} {}", worktree.label))
-            .px(10.0)
-            .py(5.0)
-            .radius(6.0)
-            .cursor(Cursor::Pointer)
-            .fill(theme.panel)
-            .border(1.0, theme.border_subtle)
-            .on_press(move |st: &mut AppState| st.stop_trusting(&path))
-            .child(
-                text(STOP_LABEL)
-                    .font(theme.small(kit))
-                    .color(theme.ink_secondary),
-            ),
+        button(
+            &stop_key(index),
+            STOP_LABEL,
+            cx,
+            move |st: &mut AppState| st.stop_trusting(&path),
+        )
+        .label(format!("{STOP_LABEL} {}", worktree.label)),
     )
 }

@@ -354,8 +354,8 @@ impl ConfigPaths {
         let old = self.old_file_in_use()?;
         let new = self.file()?;
         Some(format!(
-            "Settings now live in {}; they are read from {} until you save in Settings (the \
-             old file is kept).",
+            "Settings now live in {}; they are read from {} until you change a setting \
+             (the old file is kept).",
             self.display(new),
             self.display(old),
         ))
@@ -804,8 +804,8 @@ mod tests {
             paths.moved_notice().as_deref(),
             Some(
                 "Settings now live in ~/.config/glintdiff/config.toml; they are read from \
-                 ~/Library/Application Support/glintdiff/config.toml until you save in \
-                 Settings (the old file is kept)."
+                 ~/Library/Application Support/glintdiff/config.toml until you change \
+                 a setting (the old file is kept)."
             )
         );
         // The file a save goes to is the new one from the start.

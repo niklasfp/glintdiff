@@ -469,6 +469,14 @@ impl<'a> SettingsChanges<'a> {
             .map_or(SettingState::Default, |(_, state)| *state)
     }
 
+    /// The settings of `section` that are not at their default, in the order of the rows.
+    pub fn changed_settings(&self, section: Section) -> impl Iterator<Item = SettingId> {
+        self.settings
+            .iter()
+            .filter(move |(id, state)| id.section() == section && !state.is_default())
+            .map(|(id, _)| *id)
+    }
+
     /// Non-default table entries shown in `section`.
     pub fn entries(&self, section: Section) -> impl Iterator<Item = &EntryChange<'a>> {
         self.entries

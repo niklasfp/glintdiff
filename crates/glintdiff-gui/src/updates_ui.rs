@@ -860,11 +860,7 @@ impl AppState {
 
     /// Explicitly checks for a newer signed release off the UI thread.
     pub fn check_for_updates(&mut self) {
-        let channel = if self.settings.open {
-            self.settings.draft.updates.channel
-        } else {
-            self.app_config.updates.channel
-        };
+        let channel = self.app_config.updates.channel;
         let state_file = self
             .config_paths
             .updates_state_file()

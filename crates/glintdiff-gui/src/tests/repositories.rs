@@ -539,8 +539,12 @@ fn remembering_repositories_can_be_turned_off() {
     // Saved turned off, the list is deleted and nothing is recorded from then on.
     rt.update(|s, _| {
         s.open_settings();
-        s.settings.draft.ui.remember_recent_repositories = false;
-        assert!(s.save_settings(true));
+        assert!(s.change_setting(
+            glintdiff_core::settings_changes::SettingId::RememberRecent,
+            |c| {
+                c.ui.remember_recent_repositories = false;
+            }
+        ));
     });
     frames(&mut rt);
     assert!(!list_file.exists());
@@ -570,8 +574,12 @@ fn remembering_repositories_can_be_turned_off() {
     let mut state = window_app(home.path(), &app);
     assert!(!list_file.exists());
     state.open_settings();
-    state.settings.draft.ui.remember_recent_repositories = true;
-    assert!(state.save_settings(true));
+    assert!(state.change_setting(
+        glintdiff_core::settings_changes::SettingId::RememberRecent,
+        |c| {
+            c.ui.remember_recent_repositories = true;
+        }
+    ));
     assert_eq!(stored_recents(home.path()), [app]);
 
     // A state that was not asked to keep a list (a headless render) keeps none.

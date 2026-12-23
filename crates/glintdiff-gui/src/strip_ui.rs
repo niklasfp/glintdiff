@@ -130,7 +130,7 @@ static PLUS_ICON: Icon = Icon {
 };
 
 /// Two sliders: the settings.
-static SETTINGS_ICON: Icon = Icon {
+pub(crate) static SETTINGS_ICON: Icon = Icon {
     name: "glintdiff-settings",
     view: 15.0,
     body: concat!(
@@ -181,7 +181,8 @@ fn icon_tile(
 /// The Home button, with how many pull requests wait in the first view of the
 /// Review Queue.
 fn home_tile(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let on_home = s.shows_home();
+    // Settings can be over Home: its own tile is the one that is on then.
+    let on_home = s.shows_home() && !s.settings.open;
     let count = if s.review_queue_enabled() {
         s.queue.counts.first().copied().flatten().unwrap_or(0)
     } else {
@@ -420,12 +421,6 @@ pub(crate) fn render_strip(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 s.settings.open,
                 theme,
             )
-            .on_press(|st: &mut AppState| {
-                if st.settings.open {
-                    st.cancel_settings();
-                } else {
-                    st.open_settings();
-                }
-            }),
+            .on_press(|st: &mut AppState| st.toggle_settings()),
         )
 }

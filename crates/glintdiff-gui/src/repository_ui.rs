@@ -601,11 +601,6 @@ impl AppState {
         if self.assistant_runners.is_busy(AssistantMode::Code) {
             drafts.push("The change the Code Mode agent is still making");
         }
-        let settings = &self.settings;
-        let half_typed = settings.views.draft_is_unsaved() || settings.labels.draft_is_unsaved();
-        if settings.open && (settings.is_dirty() || half_typed) {
-            drafts.push("The settings you changed and have not saved");
-        }
         if self.patterns_ui.form.draft_is_unsaved() {
             drafts.push("The issue tracker pattern you are adding");
         }
@@ -849,8 +844,13 @@ impl AppState {
         }
         next.open_pull_request_of_config();
         *self = next;
+        // What was opened over the review since it was asked for stays on top.
+        let settings = std::mem::take(&mut self.settings.open);
         if home && !self.is_fetching_pull_request() {
             self.toggle_home();
+        }
+        if settings {
+            self.settings_stay_open();
         }
         self.repository.covered_since = false;
     }
@@ -873,11 +873,11 @@ impl AppState {
     ///
     /// `self` is dropped by the caller right after, which ends what its review had running.
     pub(crate) fn successor(&mut self, config: GuiConfig) -> Self {
-        // Settings and the theme picker show drafts live: close them as Cancel does so an
-        // unsaved preview never leaks into the next review.
-        if self.settings.open {
-            self.cancel_settings();
+        // Settings gives way to what was asked for, unless it was opened after that.
+        if !self.repository.covered_since {
+            self.close_settings();
         }
+        // The theme picker shows a theme that is not chosen yet: it closes as Cancel does.
         if self.theme_picker_open {
             self.cancel_theme_picker();
         }
@@ -889,7 +889,9 @@ impl AppState {
         next.renderer = self.renderer.clone();
         next.theme_spec = self.theme_spec.clone();
         next.fonts_ui = std::mem::take(&mut self.fonts_ui);
-        next.settings.config_path_override = self.settings.config_path_override.clone();
+        // The settings belong to the window, with what is typed there and the writes on their
+        // way.
+        next.settings = std::mem::take(&mut self.settings);
         next.patterns_ui.fetcher = self.patterns_ui.fetcher;
         next.open_pr.starter = self.open_pr.starter;
         // How the window is laid out is the reviewer's, not the review's.

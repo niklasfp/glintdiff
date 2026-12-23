@@ -74,7 +74,13 @@ impl AppState {
             self.quit_confirm = None;
             return QuitResponse::Allow;
         }
-        let drafts = self.unsaved_drafts();
+        // What is typed in Settings and can be used is applied; the rest is asked about.
+        self.finish_slide();
+        self.commit_setting_texts();
+        let mut drafts = self.unsaved_drafts();
+        if self.settings.has_unused_text() {
+            drafts.push("What you typed in Settings and is not applied");
+        }
         if drafts.is_empty() {
             self.quit_confirm = None;
             return QuitResponse::Allow;
@@ -157,10 +163,8 @@ impl AppState {
         // The replies kept for their threads, and one GitHub has not taken yet.
         self.thread_actions.review_changed();
         self.assistant_input = TextEdit::default();
-        if self.settings.open {
-            self.cancel_settings();
-        }
-        self.clear_pattern_draft();
+        self.discard_setting_texts();
+        self.close_pattern_card();
         self.leave_code_mode();
         // Dropping the old runners cancels every active turn and closes the Code Mode permission
         // broker, while immediately clearing `is_busy(...)` for any follow-up consent check.
