@@ -689,6 +689,8 @@ pub struct AppState {
     pub pr_description: Description,
     /// That description cut at its alerts, made with it.
     pub(crate) pr_description_document: markdown_ui::Document,
+    /// What the Overview draws of a long description until the reader asks for all of it.
+    pub(crate) pr_description_start: Option<description_ui::CommentBody>,
     /// Every comment, reply and review thread body shown, prepared and cut at its alerts once
     /// ([`AppState::refresh_comment_bodies`]).
     pub(crate) comment_bodies: description_ui::CommentBodies,
@@ -1196,6 +1198,7 @@ impl AppState {
             external: ExternalReviewContext::default(),
             pr_description: Description::Empty,
             pr_description_document: markdown_ui::Document::default(),
+            pr_description_start: None,
             comment_bodies: Default::default(),
             selected_path: None,
             focused: None,
@@ -2285,6 +2288,8 @@ impl AppState {
                 None => Description::Empty,
             };
             self.pr_description_document = description_ui::document_of(&self.pr_description);
+            let start = self.pr_description.start(overview_view::FOLDED_LINES);
+            self.pr_description_start = start.map(description_ui::CommentBody::new);
         }
         let threads_changed = self.external.pull_request.as_ref().map(|pr| &pr.threads)
             != external.pull_request.as_ref().map(|pr| &pr.threads);

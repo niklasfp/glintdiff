@@ -1839,6 +1839,7 @@ mod tests {
             merge_base_oid: None,
             on_base_branch: false,
             commits: Vec::new(),
+            commits_cut: false,
             part: crate::review_scope::ResolvedPart::All,
         };
         assert_eq!(review_branch(&comparison, None), "feat/PROJ-7-login");
@@ -1890,6 +1891,7 @@ mod tests {
             merge_base_oid: None,
             on_base_branch: false,
             commits: Vec::new(),
+            commits_cut: false,
             part: crate::review_scope::ResolvedPart::All,
         };
         let pr = PullRequestInfo {

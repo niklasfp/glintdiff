@@ -27,6 +27,9 @@ use crate::shown_file::ShownFile;
 /// Maximum number of branch commits enumerated for single-commit selection.
 const MAX_BRANCH_COMMITS: usize = 200;
 
+/// Most commits looked at to tell the ones of a branch from its base's.
+const MAX_BRANCH_COMMITS_SCAN: usize = 2_000;
+
 /// The ref namespace GlintDiff owns. Fetching a pull request writes here and nowhere else, and
 /// only refs here are ever deleted.
 pub const OWNED_REF_NAMESPACE: &str = "refs/glintdiff/";
@@ -225,7 +228,12 @@ pub struct RepoContext {
     pub base_oid: Option<String>,
     pub merge_base_oid: Option<String>,
     pub on_base_branch: bool,
+    /// The commits the base does not have, newest first. How many there are is said by
+    /// [`crate::overview::commits_text`], because the list can be cut.
     pub commits: Vec<CommitSummary>,
+    /// There are more commits than `commits` holds, or it is not known that there are not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub commits_cut: bool,
     /// What the part of a [`DiffTarget::Range`] that was asked for came to. Always
     /// [`ResolvedPart::All`] for the checked-out branch.
     #[serde(default, skip_serializing_if = "is_whole")]
@@ -879,7 +887,7 @@ impl GitRepository {
         // The list of commits is cut. A commit past its end is still one of the range when
         // the head has it and the base has not.
         if listed.is_none() {
-            if ctx.commits.len() < MAX_BRANCH_COMMITS {
+            if !ctx.commits_cut {
                 return None;
             }
             let has = |tip: &str| {
@@ -1024,7 +1032,11 @@ impl GitRepository {
                 .or(Some(b)),
             None => None,
         };
-        let commits = collect_branch_commits(&repo, Some(head_id), merge_base_id);
+        let (commits, commits_cut) = if merge_base_id == Some(head_id) {
+            (Vec::new(), false)
+        } else {
+            collect_branch_commits(&repo, Some(head_id), base_id)
+        };
 
         Ok(RepoContext {
             workdir: self.workdir.clone(),
@@ -1039,6 +1051,7 @@ impl GitRepository {
             // A range is reviewed as a branch even when it has nothing ahead of its base.
             on_base_branch: false,
             commits,
+            commits_cut,
             part: ResolvedPart::All,
         })
     }
@@ -1079,7 +1092,11 @@ impl GitRepository {
             || branch_name == short_base
             || (merge_base_id.is_some() && merge_base_id == head_id);
 
-        let commits = collect_branch_commits(&repo, head_id, merge_base_id);
+        let (commits, commits_cut) = if merge_base_id == head_id {
+            (Vec::new(), false)
+        } else {
+            collect_branch_commits(&repo, head_id, base_id)
+        };
 
         Ok(RepoContext {
             workdir: self.workdir.clone(),
@@ -1093,6 +1110,7 @@ impl GitRepository {
             merge_base_oid: merge_base_id.map(|id| id.to_string()),
             on_base_branch,
             commits,
+            commits_cut,
             part: ResolvedPart::All,
         })
     }
@@ -2113,33 +2131,29 @@ fn resolve_commit_oid(repo: &gix::Repository, rev: &str) -> Result<gix::ObjectId
     Ok(commit.id)
 }
 
+/// The commits `head` has and `base` does not, newest first and at most
+/// [`MAX_BRANCH_COMMITS`], and whether there can be more. Told apart as the count of commits
+/// ahead does it, so a branch that merged its base has its own commits here and all of them.
 fn collect_branch_commits(
     repo: &gix::Repository,
-    head_id: Option<gix::ObjectId>,
-    merge_base_id: Option<gix::ObjectId>,
-) -> Vec<CommitSummary> {
-    let Some(head) = head_id else {
-        return Vec::new();
+    head: Option<gix::ObjectId>,
+    base: Option<gix::ObjectId>,
+) -> (Vec<CommitSummary>, bool) {
+    let Some(head) = head else {
+        return (Vec::new(), false);
     };
-    if Some(head) == merge_base_id {
-        return Vec::new();
-    }
-
-    let walk = match repo.rev_walk([head]).all() {
-        Ok(w) => w,
-        Err(_) => return Vec::new(),
-    };
-
-    let mut out = Vec::new();
-    for info in walk {
-        let Ok(info) = info else { break };
-        if Some(info.id) == merge_base_id {
-            break;
+    let (ids, cut) = match base {
+        Some(base) => crate::refs::commits_added(repo, head, base, MAX_BRANCH_COMMITS_SCAN),
+        None => {
+            let walk = repo.rev_walk([head]).all().into_iter().flatten();
+            let ids = walk.map_while(|info| info.ok().map(|info| info.id));
+            (ids.take(MAX_BRANCH_COMMITS + 1).collect(), false)
         }
-        let Ok(commit) = repo.find_commit(info.id) else {
-            continue;
-        };
-        let oid = info.id.to_string();
+    };
+    let cut = cut || ids.len() > MAX_BRANCH_COMMITS;
+    let read = |id: gix::ObjectId| {
+        let commit = repo.find_commit(id).ok()?;
+        let oid = id.to_string();
         let short_oid = oid[..oid.len().min(8)].to_string();
         let message = commit.message_raw_sloppy().to_str_lossy();
         let (subject, rest) = message.split_once('\n').unwrap_or((&message, ""));
@@ -2151,20 +2165,17 @@ fn collect_branch_commits(
             .map(|a| a.name.to_str_lossy().into_owned())
             .unwrap_or_default();
         let timestamp = commit.time().map(|t| t.seconds).unwrap_or(0);
-
-        out.push(CommitSummary {
+        Some(CommitSummary {
             oid,
             short_oid,
             summary,
             body,
             author,
             timestamp,
-        });
-        if out.len() >= MAX_BRANCH_COMMITS {
-            break;
-        }
-    }
-    out
+        })
+    };
+    let listed = ids.into_iter().take(MAX_BRANCH_COMMITS);
+    (listed.filter_map(read).collect(), cut)
 }
 
 /// Whether a tree entry is a file to read: a blob or a symbolic link. Directories are not

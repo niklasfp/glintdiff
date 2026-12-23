@@ -110,6 +110,25 @@ pub fn count(n: usize, one: &str, many: &str) -> String {
     }
 }
 
+/// How many commits the review has that its base does not: `3 commits`, or `more than 200
+/// commits` where the list of them was cut.
+pub fn commits_text(context: &RepoContext) -> String {
+    let listed = count(context.commits.len(), "commit", "commits");
+    match context.commits_cut {
+        true => format!("more than {listed}"),
+        false => listed,
+    }
+}
+
+/// The button that leads to all of these commits. It names their number only when that is
+/// known.
+pub fn all_commits_label(context: &RepoContext) -> String {
+    match context.commits_cut {
+        true => "Show all commits".to_string(),
+        false => format!("Show all {}", commits_text(context)),
+    }
+}
+
 // --- Which file is next -------------------------------------------------------------------
 
 /// Why a file is the one to go on with.
@@ -244,6 +263,8 @@ pub struct LastPass {
     /// Commits there are now that were not there then. `None` when the commit of then is gone,
     /// or the branch was rewritten, and the number would say nothing.
     pub landed: Option<usize>,
+    /// There are more of them than `landed` says: the count stopped there.
+    pub landed_capped: bool,
 }
 
 /// What the repository and the review database say about the review as a whole.
@@ -256,6 +277,8 @@ pub struct OverviewFacts {
     /// line counts. Only for the checked-out branch.
     pub uncommitted: Vec<FileChangeStat>,
     pub uncommitted_total: usize,
+    /// Which files are not committed could not be read: that none are listed says nothing.
+    pub uncommitted_unknown: bool,
     pub last_pass: Option<LastPass>,
     /// There is a remote to ask for a pull request.
     pub has_host: bool,
@@ -343,15 +366,16 @@ impl ReviewWorkspace {
                 .ok()
                 .flatten()
                 .is_some_and(|session| session.base_ref_override.is_some());
-            if let Ok(mut rows) =
-                self.git
-                    .list_change_rows(&self.context, &DiffTarget::UncommittedOnly, None)
-            {
-                facts.uncommitted_total = rows.len();
-                rows.truncate(MAX_UNCOMMITTED_ROWS);
-                // A row whose file cannot be read keeps its place without counts.
-                let _ = self.complete_stats(&mut rows);
-                facts.uncommitted = rows;
+            let uncommitted = DiffTarget::UncommittedOnly;
+            match self.git.list_change_rows(&self.context, &uncommitted, None) {
+                Ok(mut rows) => {
+                    facts.uncommitted_total = rows.len();
+                    rows.truncate(MAX_UNCOMMITTED_ROWS);
+                    // A row whose file cannot be read keeps its place without counts.
+                    let _ = self.complete_stats(&mut rows);
+                    facts.uncommitted = rows;
+                }
+                Err(_) => facts.uncommitted_unknown = true,
             }
         } else {
             facts.last_pass = self.last_pass();
@@ -364,8 +388,8 @@ impl ReviewWorkspace {
         let current = self.context.head_oid.as_deref()?;
         let head = since_which_head(&heads, current)?;
         let at = DateTime::from_timestamp_millis(head.finished_at.unwrap_or(head.started_at))?;
-        let landed = if head.oid == current {
-            Some(0)
+        let counted = if head.oid == current {
+            Some((0, false))
         } else {
             let tip = AheadBehindTip {
                 key: String::new(),
@@ -376,9 +400,13 @@ impl ReviewWorkspace {
                 .ok()
                 .and_then(|counts| counts.into_iter().next())
                 .filter(|(_, c)| c.behind == 0 && !c.behind_unknown && !c.ahead_unknown)
-                .map(|(_, c)| c.ahead as usize)
+                .map(|(_, c)| (c.ahead as usize, c.ahead_capped))
         };
-        Some(LastPass { at, landed })
+        Some(LastPass {
+            at,
+            landed: counted.map(|(landed, _)| landed),
+            landed_capped: counted.is_some_and(|(_, capped)| capped),
+        })
     }
 }
 
@@ -402,6 +430,10 @@ impl ProgressText {
     }
 }
 
+/// Said where the uncommitted files would be listed when they could not be read.
+pub const UNCOMMITTED_UNKNOWN: &str =
+    "Which files are uncommitted is not known: the working tree could not be read.";
+
 /// How far the review is, counted by the summary of the change list and by nothing else.
 pub fn progress_text(
     summary: &ReviewProgressSummary,
@@ -410,7 +442,11 @@ pub fn progress_text(
     clock: &Clock,
 ) -> ProgressText {
     let (all, done) = (summary.total_files, summary.reviewed_files);
+    let unknown = facts.is_some_and(|facts| facts.uncommitted_unknown);
     let counted = match (all, done) {
+        (0, _) if context.on_base_branch && unknown => {
+            format!("This is {} itself. {UNCOMMITTED_UNKNOWN}", context.branch())
+        }
         (0, _) if context.on_base_branch => format!(
             "This is {} itself, and nothing in it is uncommitted: there is nothing to review.",
             context.branch()
@@ -429,8 +465,13 @@ pub fn progress_text(
     let stale = summary.stale_files;
     let pass = facts.and_then(|facts| facts.last_pass.as_ref());
     let news = match pass {
-        Some(LastPass { at, landed }) if *landed != Some(0) => {
+        Some(LastPass {
+            at,
+            landed,
+            landed_capped,
+        }) if *landed != Some(0) => {
             let what = match landed {
+                Some(n) if *landed_capped => format!("At least {n} commits have landed"),
                 Some(1) => "1 commit has landed".to_string(),
                 Some(n) => format!("{n} commits have landed"),
                 None => "The branch was rewritten".to_string(),
@@ -1091,6 +1132,7 @@ mod tests {
             merge_base_oid: None,
             on_base_branch: false,
             commits: Vec::new(),
+            commits_cut: false,
             part: ResolvedPart::All,
         }
     }
@@ -1239,6 +1281,7 @@ mod tests {
             Some(LastPass {
                 at: clock.now() - Duration::days(2),
                 landed,
+                landed_capped: false,
             })
         };
         let day = clock.day(clock.now() - Duration::days(2));
@@ -1256,6 +1299,17 @@ mod tests {
                  {day}."
             )
         );
+        let many = pass(Some(999)).map(|pass| LastPass {
+            landed_capped: true,
+            ..pass
+        });
+        assert_eq!(
+            text(9, 3, 0, many),
+            format!(
+                "3 of 9 files are reviewed. At least 999 commits have landed since your last \
+                 pass on {day}."
+            )
+        );
         // Nothing has landed: there is no news.
         assert_eq!(text(9, 9, 0, pass(Some(0))), "All 9 files are reviewed.");
 
@@ -1266,6 +1320,12 @@ mod tests {
         };
         let text = progress_text(&summary(0, 0, 0), &on_base, None, &clock).text();
         assert!(text.starts_with("This is main itself"), "{text}");
+        let unread = OverviewFacts {
+            uncommitted_unknown: true,
+            ..OverviewFacts::default()
+        };
+        let text = progress_text(&summary(0, 0, 0), &on_base, Some(&unread), &clock).text();
+        assert_eq!(text, format!("This is main itself. {UNCOMMITTED_UNKNOWN}"));
     }
 
     #[test]

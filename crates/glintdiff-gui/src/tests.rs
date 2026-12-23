@@ -29708,9 +29708,13 @@ fn audit_finding_is_meant(issue: &rune::A11yIssue) -> bool {
             "control" => issue.role == "check-box",
             _ => false,
         },
-        // A row is named by what it opens and not by every figure and button in it.
+        // A row, or the card of a thread or a comment, is named by what it opens and not by every
+        // figure, button and line of text in it.
         rune::A11yAuditRule::LabelInNameMismatch => {
-            key.starts_with("home-row-") || key.starts_with("repository-")
+            key.starts_with("home-row-")
+                || key.starts_with("repository-")
+                || key.starts_with("overview-comment-")
+                || key.starts_with("pr-thread-")
         }
         _ => false,
     }

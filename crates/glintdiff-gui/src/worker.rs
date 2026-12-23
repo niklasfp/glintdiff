@@ -2557,6 +2557,12 @@ impl AppState {
         // The file to show: the one that was asked for while the reload was on its way, else
         // the selected one again, else the first of the list.
         let in_diff = |s: &Self, path: &str| s.entries.iter().any(|e| e.stat.path == path);
+        // A file that was asked for meanwhile and that the review does not change any more.
+        let held = self.background.load.as_ref();
+        let gone = held
+            .filter(|load| !pending.switches_review && load.view == MainViewMode::Diff)
+            .map(|load| load.path.clone())
+            .filter(|path| self.row_to_load(path).is_none());
         if pending.switches_review {
             self.background.load = None;
             self.background.jump = None;
@@ -2588,7 +2594,12 @@ impl AppState {
 
         match pending.then {
             AfterReload::Reloaded => {
-                self.status_message = Some("Reloaded repository.".to_string());
+                self.status_message = Some(match gone {
+                    Some(path) => {
+                        format!("Reloaded repository. {path} is not in the review any more.")
+                    }
+                    None => "Reloaded repository.".to_string(),
+                });
             }
             AfterReload::Switched => self.say_target_switched(),
             AfterReload::PullRequest { notice } => {

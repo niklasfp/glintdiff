@@ -69,6 +69,8 @@ The first words of the page say which of three things is under review, and what 
 
 The page has as many columns as the window has room for, and stacks them in a narrow one.
 
+A branch with more than 200 commits says so and lists the newest of them; **Show all commits** opens History, which has them all.
+
 ### The Changes tab
 
 - **The bar along the top** has a part for every file of the review, in the order of the list and as wide as its change is large. Green is reviewed, amber changed after you reviewed it, and the file in the pane fills up as you mark its hunks. A dot above a part means there are comments. Files too small to draw on their own are drawn as one part, and files a filter hides from the list stay in the bar, fainter. A press on a part opens its file; on a part with several files it opens the next of them to review. Resting the pointer on a part names its files.

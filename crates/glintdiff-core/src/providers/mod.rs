@@ -29,6 +29,7 @@ use crate::providers::atlassian::{AtlassianMcpProvider, JiraRestProvider};
 use crate::providers::github::{
     GitHubIssueProvider, GitHubMcpProvider, GitHubRepoRef, GitHubRestProvider, parse_github_remote,
 };
+use crate::pull_request::PullRequestRef;
 use crate::references::{
     IssuePin, IssueReference, IssueRoute, LinkResolver, PrimaryIssue, is_github_host, issue_route,
     primary_issue,
@@ -473,6 +474,17 @@ impl PullRequestInfo {
             Some(host) if !host.is_empty() => host.rsplit('@').next().unwrap_or(host).to_string(),
             _ => self.provider.clone(),
         }
+    }
+
+    /// Whether this is a pull request of the same repository as `other`, by their addresses.
+    /// `false` when an address does not say.
+    pub fn is_of_repository_of(&self, other: &PullRequestInfo) -> bool {
+        let repository = |pr: &PullRequestInfo| {
+            let named: PullRequestRef = pr.url.parse().ok()?;
+            Some(named.repo?.label().to_lowercase())
+        };
+        let own = repository(self);
+        own.is_some() && own == repository(other)
     }
 
     /// What the host says of the pull request as a whole.

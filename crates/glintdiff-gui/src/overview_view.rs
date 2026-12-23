@@ -52,6 +52,8 @@ const SECTION_GAP: f32 = 28.0;
 /// A description of more characters than this is cut where other sections come after it.
 const LONG_DESCRIPTION: usize = 1400;
 const CUT_DESCRIPTION_HEIGHT: f32 = 300.0;
+/// Lines that are taller than that together, in the smallest font there is.
+pub(crate) const FOLDED_LINES: usize = 40;
 /// How many checks show before the rest is asked for.
 const CHECKS_SHOWN: usize = 12;
 /// How many commits and uncommitted files a list on this page has.
@@ -542,7 +544,7 @@ fn facts_line(s: &AppState, kind: SubjectKind, page: &OverviewPage, look: &Look)
                     .child(look.name_chip(&folder.to_string_lossy())),
             );
         }
-        let commits = count(ctx.commits.len(), "commit", "commits");
+        let commits = overview::commits_text(ctx);
         let base = look.name_chip(&ctx.base_ref);
         line = if kind == SubjectKind::Comparison {
             line.child(
@@ -584,6 +586,13 @@ fn facts_line(s: &AppState, kind: SubjectKind, page: &OverviewPage, look: &Look)
                 theme.warn,
             )
             .key("overview-uncommitted-count"),
+        );
+    }
+    if s.overview_facts().is_some_and(|f| f.uncommitted_unknown) {
+        line = line.child(
+            look.small("uncommitted files not known", theme.warn)
+                .key("overview-uncommitted-count")
+                .help(overview::UNCOMMITTED_UNKNOWN),
         );
     }
     let times = s.external.pull_request.as_ref();
@@ -648,7 +657,9 @@ fn notices(s: &AppState, look: &Look) -> Vec<El> {
         let upstream = behind.upstream.clone();
         // Compared with the branch it was merged into there is nothing left to see, unless
         // something is not committed.
-        let uncommitted = s.overview_facts().is_some_and(|f| f.uncommitted_total > 0);
+        let uncommitted = s
+            .overview_facts()
+            .is_some_and(|f| f.uncommitted_total > 0 || f.uncommitted_unknown);
         let useful = behind.counts_others() || uncommitted;
         let action = look
             .button(
@@ -1101,7 +1112,9 @@ fn description(s: &AppState, cut: bool, look: &Look) -> Option<El> {
         .w_full()
         .min_w(0.0)
         .gap(8.0);
-    let Some(text) = description_ui::render(s, font, theme, &look.kit, &look.syn) else {
+    let long = cut && pr.body.len() > LONG_DESCRIPTION;
+    let whole = !long || s.overview.shows(More::Description);
+    let Some(text) = description_ui::render(s, !whole, font, theme, &look.kit, &look.syn) else {
         return Some(section.child(look.muted("This pull request has no description.")));
     };
     // One element whether it is whole or cut, so that nothing in it is another one then.
@@ -1110,10 +1123,9 @@ fn description(s: &AppState, cut: bool, look: &Look) -> Option<El> {
         .w_full()
         .min_w(0.0)
         .child(text);
-    if !cut || pr.body.len() <= LONG_DESCRIPTION {
+    if !long {
         return Some(section.child(shown));
     }
-    let whole = s.overview.shows(More::Description);
     let shown = if whole {
         shown
     } else {
@@ -1138,11 +1150,14 @@ fn more_button(key: &'static str, label: &str, more: More, look: &Look) -> El {
 
 fn uncommitted(s: &AppState, look: &Look) -> Option<El> {
     let facts = s.overview_facts()?;
+    let theme = &look.theme;
+    let mut list = look.section("overview-uncommitted", "Uncommitted");
+    if facts.uncommitted_unknown {
+        return Some(list.child(look.small(overview::UNCOMMITTED_UNKNOWN, theme.warn).wrap()));
+    }
     if facts.uncommitted_total == 0 {
         return None;
     }
-    let theme = &look.theme;
-    let mut list = look.section("overview-uncommitted", "Uncommitted");
     let mut rows = col().w_full().gap(2.0);
     for (at, stat) in facts.uncommitted.iter().take(LIST_SHOWN).enumerate() {
         let path = stat.path.clone();
@@ -1218,12 +1233,11 @@ fn commits(s: &AppState, look: &Look) -> Option<El> {
                 .children(at.map(|at| look.muted(s.clock.short(at)).help(s.clock.full(at)))),
         );
     }
-    let total = ctx.commits.len();
-    let all = (total > LIST_SHOWN).then(|| {
+    let all = (ctx.commits.len() > LIST_SHOWN).then(|| {
         row().child(
             look.button(
                 "overview-all-commits",
-                &format!("Show all {total} commits"),
+                &overview::all_commits_label(ctx),
                 Weight::Quiet,
             )
             .on_press(|st: &mut AppState, tx: &mut Tx| st.show_commits(tx)),
@@ -1354,8 +1368,27 @@ fn first_of(total: usize) -> usize {
     }
 }
 
-fn card(look: &Look) -> El {
+/// A card that opens its place: by a press beside its links and its text, and with the
+/// keyboard on it by `Enter`.
+fn card(
+    key: String,
+    name: String,
+    open: impl Fn(&mut AppState, &mut Tx) + 'static,
+    look: &Look,
+) -> El {
     col()
+        .key(key)
+        .role("button")
+        .label(name)
+        .on_background_press(move |st: &mut AppState, tx: &mut Tx| {
+            if st.acts_on_drawn_repository() {
+                open(st, tx);
+            }
+        })
+        // After the press, which takes the card out of the Tab order.
+        .focusable(true)
+        .keyboard_focus_only()
+        .press_on_return()
         .w_full()
         .px(12.0)
         .py(9.0)
@@ -1375,6 +1408,8 @@ fn thread_card(s: &AppState, at: usize, thread: &PrReviewThread, chars: usize, l
         .max(thread.comments.len())
         .saturating_sub(1);
     let id = thread.id.clone();
+    let place = overview::host_line(&review_threads::location_label(thread));
+    let name = format!("Thread by {author} on {place}");
     let mut head = row()
         .w_full()
         .gap(8.0)
@@ -1395,7 +1430,7 @@ fn thread_card(s: &AppState, at: usize, thread: &PrReviewThread, chars: usize, l
             .truncate()
             .grow(1.0)
             .min_w(0.0)
-            .help(overview::host_line(&review_threads::location_label(thread))),
+            .help(place),
         );
     if thread.is_resolved {
         head = head.child(look.small("resolved", theme.good));
@@ -1406,14 +1441,15 @@ fn thread_card(s: &AppState, at: usize, thread: &PrReviewThread, chars: usize, l
         0 => "no reply".to_string(),
         n => count(n, "reply", "replies"),
     }));
-    let mut card = card(look)
-        .key(format!("pr-thread-{at}"))
-        .on_background_press(move |st: &mut AppState, tx: &mut Tx| {
-            if st.acts_on_drawn_repository() {
-                st.jump_to_pr_thread(&id, Some(tx));
-            }
-        })
-        .child(head);
+    let mut card = card(
+        format!("pr-thread-{at}"),
+        name,
+        move |st, tx| {
+            st.jump_to_pr_thread(&id, Some(tx));
+        },
+        look,
+    )
+    .child(head);
     if let Some(first) = first {
         card = card.child(render_comment_body(
             s,
@@ -1538,23 +1574,32 @@ fn comment_card(s: &AppState, comment: &ReviewComment, chars: usize, look: &Look
     if !comment.replies.is_empty() {
         head = head.child(look.muted(count(comment.replies.len(), "reply", "replies")));
     }
-    card(look)
-        .key(format!("overview-comment-{id}"))
-        .on_background_press(move |st: &mut AppState, tx: &mut Tx| {
-            if st.acts_on_drawn_repository() {
-                st.jump_to_comment(id, Some(tx));
-            }
-        })
-        .child(head)
-        .child(render_comment_body(
-            s,
-            &comment.body,
-            "overview-comment-body",
-            theme.small(&look.kit),
-            theme,
-            &look.kit,
-            &look.syn,
-        ))
+    let name = format!(
+        "Your {} on {}",
+        match comment.label.as_str() {
+            "comment" => "comment".to_string(),
+            label => format!("comment ({})", display_name(label)),
+        },
+        comment_location::location_label(comment)
+    );
+    card(
+        format!("overview-comment-{id}"),
+        name,
+        move |st, tx| {
+            st.jump_to_comment(id, Some(tx));
+        },
+        look,
+    )
+    .child(head)
+    .child(render_comment_body(
+        s,
+        &comment.body,
+        "overview-comment-body",
+        theme.small(&look.kit),
+        theme,
+        &look.kit,
+        &look.syn,
+    ))
 }
 
 fn entry_of(s: &AppState, said: Said) -> Option<DiscussionEntry<'_>> {

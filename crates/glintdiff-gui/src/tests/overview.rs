@@ -2,6 +2,7 @@
 //! answer, which file it goes on with, and that nothing on it is cut off or built in vain.
 
 use glintdiff_core::config::AssistantBackend;
+use glintdiff_core::overview;
 use glintdiff_core::overview::sample::SamplePage;
 use glintdiff_core::providers::{ChecksRead, LinkedDocument, PullRequestInfo};
 use glintdiff_core::store::{DerivedStatus, ReviewStatus};
@@ -1323,4 +1324,198 @@ fn a_comment_and_a_file_open_as_they_are_now_beside_an_older_version_in_code() {
             is_on(&rt, 250, &format!("back in Code, {when}"));
         }
     }
+}
+
+#[test]
+fn what_was_chosen_in_history_does_not_go_without_a_word() {
+    use crate::history_ui::HistoryOf;
+
+    let fx = super::history::history_fixture(3, 4);
+    let mut rt = overview_of(&fx);
+    let gone = "These are the commits of this review: ";
+    type Leave = (Option<&'static str>, fn(&mut AppState));
+    let filter: fn(&mut AppState) = |s| {
+        s.history.filter = rune::TextEdit::new("Base".to_string());
+        s.apply_commit_filter();
+    };
+    let left: [Leave; 5] = [
+        (None, |_| {}),
+        (Some("the filter was taken out."), filter),
+        (Some("the ones chosen before were left."), |s| {
+            s.branch_row_pressed(HistoryOf::Ref("refs/heads/fix/login".into()));
+        }),
+        (Some("the ones chosen before were left."), |s| {
+            s.history_cycle_scope()
+        }),
+        (None, |s| s.history.move_cursor(2)),
+    ];
+    for (at, (said, leave)) in left.into_iter().enumerate() {
+        text_key(&mut rt, "4");
+        settle(&mut rt);
+        rt.update(move |s, _| leave(s));
+        settle(&mut rt);
+        text_key(&mut rt, "1");
+        settle(&mut rt);
+        rt.update(|s, _| s.status_message = None);
+        press_commit(&mut rt, "Own 2");
+        let said = said.map(|said| format!("{gone}{said}"));
+        assert_eq!(rt.state.status_message, said, "{at}");
+    }
+}
+
+#[test]
+fn a_file_that_is_gone_after_the_reload_it_was_pressed_in_is_said_to_be() {
+    let fx = four_files();
+    for gone in [true, false] {
+        let mut rt = overview_of(&fx);
+        let path = fx.config.repo_path.join("src/c.rs");
+        let changed = std::fs::read_to_string(&path).unwrap();
+        if gone {
+            git_in(
+                &fx.config.repo_path,
+                &["checkout", "feat/four", "--", "src/c.rs"],
+            );
+        }
+        rt.update(|s, _| s.hold_answers());
+        text_key(&mut rt, "r");
+        click_shown(&mut rt, &map_card_key("src/c.rs"));
+        assert!(rt.state.is_reloading());
+        let mut any = true;
+        while any {
+            rt.update(|s, _| any = s.release_answer());
+            settle(&mut rt);
+        }
+        std::fs::write(&path, changed).unwrap();
+        let said = rt.state.status_message.as_deref();
+        if gone {
+            let gone = "Reloaded repository. src/c.rs is not in the review any more.";
+            assert_eq!(said, Some(gone));
+            assert_eq!(rt.state.shown_path(), Some("src/a.rs"));
+        } else {
+            assert_eq!(said, Some("Reloaded repository."));
+            assert_eq!(rt.state.shown_path(), Some("src/c.rs"));
+        }
+    }
+}
+
+#[test]
+fn what_is_not_known_is_not_said_to_be_none_and_a_cut_list_names_no_number() {
+    let (_fx, mut rt) = page_of(SamplePage::Branch, SampleHost::Answered);
+    rt.update(|s, _| {
+        let context = &mut s.workspace.as_mut().unwrap().context;
+        let one = context.commits[0].clone();
+        context.commits = (0..200)
+            .map(|n| glintdiff_core::git::CommitSummary {
+                oid: format!("{n:040}"),
+                short_oid: format!("{n:08}"),
+                ..one.clone()
+            })
+            .collect();
+        context.commits_cut = true;
+        let facts = s.overview.facts.as_mut().unwrap();
+        facts.uncommitted.clear();
+        facts.uncommitted_total = 0;
+        facts.uncommitted_unknown = true;
+        s.external_changed();
+    });
+    settle(&mut rt);
+    let page = said(&rt);
+    assert!(page.contains("more than 200 commits ahead of"), "{page}");
+    assert!(!page.contains("all 200"), "{page}");
+    let all = activity_label(&rt, "overview-all-commits");
+    assert_eq!(all.as_deref(), Some("Show all commits"));
+    assert!(page.contains("uncommitted files not known"), "{page}");
+    assert!(page.contains(overview::UNCOMMITTED_UNKNOWN), "{page}");
+}
+
+#[test]
+fn the_cards_of_threads_and_comments_have_a_name_and_open_with_enter() {
+    let fx = create_fixture();
+    // The row of the list the card is in has its key too.
+    let name_of = |rt: &Runtime<AppState>, key: &str| {
+        let mut all = rt.elements().into_iter();
+        let card = all.find(|e| e.key.as_deref() == Some(key) && e.role == "button");
+        card.and_then(|card| card.label)
+            .unwrap_or_else(|| panic!("no card {key}"))
+    };
+    let mut rt = overview_of(&fx);
+    rt.update(|s, _| {
+        let ws = s.workspace.as_ref().unwrap();
+        let comment = NewComment {
+            session_id: ws.session.id,
+            path: Some(PRICING.into()),
+            anchor_kind: AnchorKind::Line,
+            side: DiffSide::New,
+            start_line: Some(2),
+            end_line: Some(2),
+            hunk_hash: None,
+            label: "question".into(),
+            blocking: false,
+            body: "Is it [this one](https://example.com/one)?".into(),
+            snippet: None,
+        };
+        ws.store.add_comment(&comment).unwrap();
+        s.request_reload(crate::worker::AfterReload::Reloaded);
+    });
+    settle(&mut rt);
+    let key = format!("overview-comment-{}", rt.state.all_comments[0].id);
+    let name = format!("Your comment (Question) on {PRICING}:2");
+    assert_eq!(name_of(&rt, &key), name);
+    rt.update(|s, _| s.select_file(PRICING_TEST));
+    text_key(&mut rt, "1");
+    settle(&mut rt);
+
+    // The link in it is a stop of its own, and Enter on it does not open the card.
+    tab_to(&mut rt, &key);
+    press(&mut rt, Key::Tab, plain());
+    let focused = rt.elements().into_iter().find(|e| e.focused && !e.exiting);
+    assert_eq!(focused.map(|e| e.role.to_string()).as_deref(), Some("link"));
+    press(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::Overview);
+    press(
+        &mut rt,
+        Key::Tab,
+        Mods {
+            shift: true,
+            ..plain()
+        },
+    );
+    assert_eq!(focused_key(&rt).as_deref(), Some(&*key));
+    press(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::Changes);
+    assert_eq!(rt.state.shown_path(), Some(PRICING));
+
+    let (_fx, mut rt) = page_of(SamplePage::PullRequest, SampleHost::Answered);
+    let first = rt.state.overview_page().open_threads[0];
+    let thread = &rt.state.external.pull_request.as_ref().unwrap().threads[first];
+    let place = glintdiff_core::review_threads::location_label(thread);
+    let expected = format!("Thread by {} on {place}", thread.comments[0].author);
+    let key = format!("pr-thread-{first}");
+    assert_eq!(name_of(&rt, &key), expected);
+    tab_to(&mut rt, &key);
+}
+
+#[test]
+fn a_folded_description_is_built_no_further_than_it_shows() {
+    let (_fx, mut rt) = page_at(760.0, SamplePage::PullRequest, SampleHost::Answered);
+    let before = rt.elements().len();
+    rt.update(|s, _| {
+        let mut external = s.external.clone();
+        let pr = external.pull_request.as_mut().unwrap();
+        pr.body = "- Bumps `a-package` to the next version\n".repeat(1500);
+        s.set_external(external);
+    });
+    settle(&mut rt);
+    let items = |rt: &Runtime<AppState>| said(rt).matches("to the next version").count();
+    let folded = items(&rt);
+    assert!((15..=60).contains(&folded), "{folded} items");
+    assert!(rt.elements().len() < before + 400);
+    let shown = element_rect(&rt, "overview-description-text")[3];
+    assert_eq!(shown, 300.0, "as tall as it was");
+    click_shown(&mut rt, "overview-description-more");
+    assert_eq!(items(&rt), 1500);
+    click_shown(&mut rt, "overview-description-more");
+    assert_eq!(items(&rt), folded);
 }

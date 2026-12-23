@@ -50,7 +50,7 @@ pub(crate) enum More {
 #[derive(Default)]
 pub struct OverviewUi {
     /// `None` until the worker answered for the review on screen.
-    facts: Option<OverviewFacts>,
+    pub(crate) facts: Option<OverviewFacts>,
     seq: u64,
     /// Asked for since the change list was read.
     asked: bool,

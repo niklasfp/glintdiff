@@ -74,16 +74,23 @@ pub fn render_answer_piece(
 }
 
 /// The description of the review's pull request, or `None` when there is nothing to show.
+/// `folded` where only its start is in sight: a long one is then no more than that.
 pub fn render(
     s: &AppState,
+    folded: bool,
     font: TextStyle,
     theme: &GuiTheme,
     kit: &Kit,
     syn: &SyntaxTheme,
 ) -> Option<El> {
+    let start = s.pr_description_start.as_ref().filter(|_| folded);
+    let (description, document) = match start {
+        Some(start) => (&start.description, &start.document),
+        None => (&s.pr_description, &s.pr_description_document),
+    };
     render_prepared(
-        &s.pr_description,
-        &s.pr_description_document,
+        description,
+        document,
         Selection::ItsOwn,
         "pr-description",
         font,

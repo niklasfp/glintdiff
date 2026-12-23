@@ -1066,8 +1066,8 @@ impl ReviewWorkspace {
     /// How many of the hunks the file of `stat` has now are marked reviewed. The marks of a file
     /// are kept by what a hunk changes and outlive the version they were made in, so only a
     /// diff says which of them are of a hunk that is still there. How much context the reader
-    /// had decides which changes were one hunk, so the other groupings are tried until one has
-    /// a mark.
+    /// had, and whether changes of whitespace alone were shown, decides which changes were one
+    /// hunk, so the other groupings are tried until one has a mark.
     fn count_marked_hunks(&self, stat: &FileChangeStat) -> Result<usize> {
         let saved = self.store.list_hunk_reviews(self.session.id, &stat.path)?;
         let read = self.read_changed_file(stat, false)?;
@@ -1077,42 +1077,61 @@ impl ReviewWorkspace {
             let marked = |key: &&String| saved.get(*key) == Some(&ReviewStatus::Reviewed);
             keys.iter().filter(marked).count()
         };
-        let context = |context_lines| DiffOptions {
-            context_lines,
-            ..DiffOptions::default()
-        };
-        let usual = count(&DiffOptions::default());
-        if usual > 0 {
-            return Ok(usual);
+        let mut before = Vec::new();
+        for ignore_whitespace in [false, true] {
+            let options = DiffOptions {
+                ignore_whitespace,
+                ..DiffOptions::default()
+            };
+            let usual = count(&options);
+            if usual > 0 {
+                return Ok(usual);
+            }
+            let with_context = |context_lines| DiffOptions {
+                context_lines,
+                ..options.clone()
+            };
+            let apart = Self::diff_of(&read, &with_context(0));
+            // Without a change of whitespace alone these are the same hunks once more.
+            let places: Vec<_> = (apart.hunks.iter())
+                .map(|h| (h.old_start, h.old_count, h.new_start, h.new_count))
+                .collect();
+            if ignore_whitespace && places == before {
+                break;
+            }
+            before = places;
+            let mut others: Vec<usize> = apart
+                .hunks
+                .windows(2)
+                .map(|pair| {
+                    let gap =
+                        |a: u32, n: u32, b: u32| b.saturating_sub(a.saturating_add(n)) as usize;
+                    let old = gap(pair[0].old_start, pair[0].old_count, pair[1].old_start);
+                    let new = gap(pair[0].new_start, pair[0].new_count, pair[1].new_start);
+                    // The least context that makes one hunk of the two.
+                    old.max(new).div_ceil(2)
+                })
+                .filter(|&lines| lines <= config::MAX_CONTEXT_LINES)
+                .chain([0])
+                .collect();
+            others.sort_unstable();
+            others.dedup();
+            others.truncate(MAX_HUNK_GROUPINGS);
+            let whole = DiffOptions {
+                expand_all_context: true,
+                ..options.clone()
+            };
+            let marked = others
+                .into_iter()
+                .map(with_context)
+                .chain([whole])
+                .map(|opts| count(&opts))
+                .find(|&marked| marked > 0);
+            if let Some(marked) = marked {
+                return Ok(marked);
+            }
         }
-        let apart = Self::diff_of(&read, &context(0));
-        let mut others: Vec<usize> = apart
-            .hunks
-            .windows(2)
-            .map(|pair| {
-                let gap = |a: u32, n: u32, b: u32| b.saturating_sub(a.saturating_add(n)) as usize;
-                let old = gap(pair[0].old_start, pair[0].old_count, pair[1].old_start);
-                let new = gap(pair[0].new_start, pair[0].new_count, pair[1].new_start);
-                // The least context that makes one hunk of the two.
-                old.max(new).div_ceil(2)
-            })
-            .filter(|&lines| lines <= config::MAX_CONTEXT_LINES)
-            .chain([0])
-            .collect();
-        others.sort_unstable();
-        others.dedup();
-        others.truncate(MAX_HUNK_GROUPINGS);
-        let whole = DiffOptions {
-            expand_all_context: true,
-            ..DiffOptions::default()
-        };
-        Ok(others
-            .into_iter()
-            .map(context)
-            .chain([whole])
-            .map(|opts| count(&opts))
-            .find(|&marked| marked > 0)
-            .unwrap_or(0))
+        Ok(0)
     }
 
     /// The files with line comments to publish that are not among the committed changes of the
@@ -2177,7 +2196,7 @@ impl ReviewWorkspace {
     /// Asks the host for the pull request of the branch and stores it. A provider can list open
     /// ones only: when it names none, the one that was stored is asked for by its number, so
     /// that it is not shown as open once it is merged. The second value says so when the host
-    /// has nothing of that number either.
+    /// has nothing of that number in the same repository either.
     fn sync_pull_request_of_branch(
         &self,
         stored: Option<&PullRequestInfo>,
@@ -2187,7 +2206,12 @@ impl ReviewWorkspace {
         let mut gone = None;
         if let (None, Some(stored)) = (&found, stored) {
             let number = stored.number;
-            found = provider.fetch_by_number(number)?.map(|lookup| lookup.info);
+            // The remote can be another repository by now, whose pull request of that number
+            // is somebody else's.
+            found = provider
+                .fetch_by_number(number)?
+                .map(|lookup| lookup.info)
+                .filter(|info| info.is_of_repository_of(stored));
             if found.is_none() {
                 gone = Some(format!(
                     "{} lists no pull request of this branch any more, so what is shown of \

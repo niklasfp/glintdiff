@@ -233,6 +233,7 @@ fn context(name: &str, commits: Vec<CommitSummary>) -> RepoContext {
         merge_base_oid: Some(BASE.into()),
         on_base_branch: false,
         commits,
+        commits_cut: false,
         part: ResolvedPart::All,
     }
 }
@@ -502,6 +503,7 @@ fn pull_request() -> SampleReview {
             last_pass: Some(LastPass {
                 at: now() - Duration::hours(60),
                 landed: Some(2),
+                landed_capped: false,
             }),
             has_host: true,
             ..OverviewFacts::default()
