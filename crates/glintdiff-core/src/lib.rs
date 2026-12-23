@@ -476,6 +476,8 @@ fn resolve_review(
             } else {
                 None
             };
+            // The files at a commit are compared with nothing, whatever the app was started with.
+            let cli_base = cli_base.filter(|_| !refs::BrowseRef::is_target(target));
             git.resolve_range_context(cli_base, base, head, &name, base_name.as_deref())
                 .map_err(|e| match (&e, &key) {
                     (CoreError::InvalidRef(rev), Some(key)) if rev == head => {

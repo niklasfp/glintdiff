@@ -166,6 +166,9 @@ pub enum WorkerReq<F: WorkerFrontend> {
         from: Box<LineIn>,
         line: u32,
         to: Box<FileVersion>,
+        /// What the file can be called there instead. Only where there is none of the name in
+        /// `to`.
+        other_name: Option<String>,
         /// The reader has the file loaded whole, also over the load limit.
         allow_large: bool,
     },
@@ -350,9 +353,11 @@ pub enum WorkerResp<F: WorkerFrontend> {
         /// As for [`WorkerResp::FileLoaded`].
         behind: bool,
     },
-    /// The line a [`WorkerReq::FindLine`] asked for; `None` when that version could not be read.
+    /// The line a [`WorkerReq::FindLine`] asked for, in the file of that name there; `None` when
+    /// that version could not be read.
     LineFound {
         seq: u64,
+        path: String,
         line: Option<u32>,
     },
     ShownCompared {
@@ -736,11 +741,17 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
             from,
             line,
             to,
+            other_name,
             allow_large,
-        } => WorkerResp::LineFound {
-            seq,
-            line: ws.line_in_version(&from, line, &to, allow_large).ok(),
-        },
+        } => {
+            let other_name = other_name.as_deref();
+            let (path, line) = ws.line_under_either_name(&from, line, &to, other_name, allow_large);
+            WorkerResp::LineFound {
+                seq,
+                path,
+                line: line.ok(),
+            }
+        }
         WorkerReq::LoadFile {
             seq,
             stat,

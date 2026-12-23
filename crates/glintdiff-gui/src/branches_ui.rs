@@ -1,6 +1,7 @@
 //! The branches and tags of the repository and the pull requests fetched into it, as the
-//! switcher lists them, with lazily counted ahead/behind; and Browse-at-Ref: reading the files
-//! of a commit, a branch or a tag with nothing checked out.
+//! switcher lists them, with lazily counted ahead/behind; and whether what is open is the files
+//! at a commit, a branch or a tag, read with nothing checked out. They are an item of their own
+//! in the strip (`open_items.rs`), beside the review they were opened from.
 //!
 //! The entries, their words and their order come from `glintdiff_core::refs`. This module holds
 //! the listing and the counts that are on their way; `switcher_ui` draws the rows and has what
@@ -9,8 +10,8 @@
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::refs::{self, AheadBehind, BrowseRef, RefList};
 
+use crate::AppState;
 use crate::frame_ui::WindowTab;
-use crate::{AppState, WorkspaceView};
 
 /// What is known of them: the listing and the counts that are still on their way.
 pub struct BranchUi {
@@ -123,8 +124,7 @@ impl AppState {
         self.request_branch_counts();
     }
 
-    /// Asks for the next batch of counts while the switcher, which shows them, is open: the
-    /// rows in view first, then the rest.
+    /// Asks for the next batch of counts while the switcher, which shows them, is open.
     pub fn request_branch_counts(&mut self) {
         if !self.open_pr.open || self.branches.counts_in_flight {
             return;
@@ -142,35 +142,32 @@ impl AppState {
         });
     }
 
-    /// Whether Repo View is reading a ref that is not the checked-out working tree.
+    /// Whether what is open is the files at a commit, a branch or a tag, and no review.
     pub fn is_read_only_browse(&self) -> bool {
-        self.view() == WorkspaceView::Repo
-            && glintdiff_core::refs::is_read_only_browse(self.browse_ref())
+        let ws = self.workspace.as_ref();
+        ws.is_some_and(|ws| BrowseRef::is_target(&ws.target))
     }
 
-    /// The ref Repo View browses, when it is not the working tree.
-    pub fn browse_ref(&self) -> Option<&BrowseRef> {
-        self.views.memory().browse_ref.as_ref()
+    /// The ref whose files are open, when that is what is open.
+    pub fn browse_ref(&self) -> Option<BrowseRef> {
+        BrowseRef::of_target(&self.workspace.as_ref()?.target)
     }
 
-    /// The target Repo View's tree, Source view, symbols, previews and blame read: the
-    /// reviewed target, or the branch, tag or commit being browsed.
+    /// The target the tree, the text of a file, its symbols, previews and blame are read at.
     pub fn repo_target(&self) -> DiffTarget {
-        if self.view() != WorkspaceView::Repo {
-            return self.config.target.clone();
-        }
-        match self.browse_ref() {
-            Some(browse) => browse.target(),
-            None => self.config.target.clone(),
-        }
+        self.config.target.clone()
     }
 
     /// The base a comparison can resolve: the ref of a checked-out review, else the commit the
-    /// app's cascade landed on.
+    /// app's cascade landed on. The files at a commit have none: it is the one of the review
+    /// they were opened from.
     pub fn review_base(&self) -> String {
         let Some(ws) = &self.workspace else {
             return self.config.target.label();
         };
+        if let Some(base) = self.base_beside_files() {
+            return base;
+        }
         if self.config.target.is_checked_out() {
             ws.context.base_ref.clone()
         } else {
@@ -181,104 +178,17 @@ impl AppState {
         }
     }
 
-    /// Browses `browse` in Repo View, or returns to the working tree with `None`. The file the
-    /// reader was in is kept when it exists there; another file opens when it does not.
-    pub fn set_browse_ref(&mut self, browse: Option<BrowseRef>) {
-        // The files of a ref are read on All files.
-        self.leave_commits_for_files();
-        // Code Mode works on the working tree only: its agent is stopped before the ref is
-        // shown, and going back does not start it again.
-        if browse.is_some() {
-            self.leave_code_mode();
-        }
-        let keep = self.place_in_tree(browse.as_ref().map(|browse| browse.rev.as_str()));
-        let browsing = browse.is_some();
-        self.views.memory_mut().browse_ref = browse;
-        self.source_view = None;
-        self.clear_syntax();
-        self.source_rev = None;
-        self.source_identifiers.clear();
-        self.source_gutter = None;
-        self.blame.ready();
-        // Whatever was asked of the tree that is being left is dropped: its answer would be
-        // another target's file, definition or dossier.
-        self.forget_load();
-        self.forget_file_dossier();
-        self.file_info.clear();
-        self.repo_files.clear();
-        self.answer_places_changed();
-        // The classified listing belongs to the tree the app just left, and the filters are
-        // applied to it: a stale one would show the working tree's files while browsing.
-        self.repo_file_info.clear();
-        self.repo_files_loaded = false;
-        self.code.time = None;
-        self.code.time_again = None;
-        self.code.now = None;
-        self.open_in_tree(keep);
-        // Where Code was belongs to the tree that is being left as well.
-        self.frame.code_place = None;
-        self.returning_to = None;
-        if browsing {
-            self.main_view_mode = crate::MainViewMode::Source;
-            self.nav_scope = crate::NavScope::AllFiles;
-        } else {
-            // The banner goes and the pane can be empty for a moment.
-            self.keyboard_to(self.focused_pane());
-        }
-        self.main_rows_changed();
-        self.nav_rows_changed();
-        // Always asked again: an answer for the tree that was shown may be on its way.
-        self.request_repo_files();
-    }
-
-    /// Forgets a ref Repo View remembered, from any view. The pane's content belongs to that
-    /// ref, so it is dropped too: the next file is read from the review.
-    pub fn forget_browse_ref(&mut self) {
-        if self
-            .views
-            .memory_of(WorkspaceView::Repo)
-            .browse_ref
-            .is_none()
-        {
-            // Nothing remembered: the pane and the listing are the review's and are kept.
-            return;
-        }
-        self.views.memory_of_mut(WorkspaceView::Repo).browse_ref = None;
-        self.code.time = None;
-        self.code.time_again = None;
-        self.code.now = None;
-        self.source_view = None;
-        self.clear_syntax();
-        self.source_rev = None;
-        self.source_identifiers.clear();
-        self.source_gutter = None;
-        self.file_info.clear();
-        self.repo_files.clear();
-        self.answer_places_changed();
-        self.repo_file_info.clear();
-        self.repo_files_loaded = false;
-        self.pending_repo_handoff = None;
-        self.main_rows_changed();
-        self.nav_rows_changed();
-    }
-
-    /// Esc from Browse-at-Ref, or the banner's button: the working tree again.
-    pub fn return_to_working_tree(&mut self) {
-        self.set_browse_ref(None);
-        self.status_message = Some("Back to the working tree.".to_string());
-    }
-
-    /// Reads the files of the branch or tag `name` (a full name) as they are at its tip, asking
-    /// first when text would be lost.
-    pub fn browse_listed_ref(&mut self, name: &str) {
-        let refs = &self.branches.refs.rows;
-        let entry = refs.iter().find(|entry| entry.full_name == name);
-        match entry.and_then(BrowseRef::of_entry) {
-            Some(browse) => self.request_browse(browse),
-            None => {
-                self.status_message = Some("This row has no commit to browse yet.".to_string());
-            }
-        }
+    /// The files at a commit have no review of their own: says so to a reader who asks for it.
+    /// Returns whether that is what is open.
+    pub(crate) fn refuses_review_of_files(&mut self) -> bool {
+        let Some(browse) = self.browse_ref() else {
+            return false;
+        };
+        self.status_message = Some(format!(
+            "These are the files at {}, with nothing to review. Esc goes back to the review.",
+            browse.label
+        ));
+        true
     }
 
     /// Shows the comparison once the worker has resolved it, asking first when text would be

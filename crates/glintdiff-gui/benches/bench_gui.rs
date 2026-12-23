@@ -25,6 +25,7 @@ use glintdiff_bench::scenario::{
 use glintdiff_core::config::AppConfig;
 use glintdiff_core::focus::FocusPane;
 use glintdiff_core::git::FlatTreeRow;
+use glintdiff_core::refs::BrowseRef;
 use glintdiff_core::store::{AnchorKind, CardFold, CommentState, DiffSide, ReviewComment};
 use glintdiff_core::theme::ThemeRegistry;
 use glintdiff_gui::frame_ui::WindowTab;
@@ -554,16 +555,16 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
     });
     gui.frames(&mut rec, "tree_filtered_drawn", 40);
 
-    // The switcher with the branches, and Browse-at-Ref.
+    // The switcher with the branches, and the files at one of them, an item of their own.
     gui.text_key(&mut rec, "open_switcher_g", "g");
     gui.text_key(&mut rec, "open_switcher_w", "w");
     gui.settle(&mut rec);
     gui.frames(&mut rec, "switcher_drawn", 10);
     gui.key(&mut rec, "close_switcher", Key::Escape, Mods::default());
     let refs = &gui.rt.state.branches.refs.rows;
-    let name = refs.first().map(|entry| entry.full_name.clone());
-    let name = name.ok_or_else(|| "the switcher has no ref to browse".to_string())?;
-    gui.act(&mut rec, "branch_browse", |s, _| s.browse_listed_ref(&name));
+    let files = refs.first().and_then(BrowseRef::of_entry);
+    let files = files.ok_or_else(|| "the switcher has no ref to browse".to_string())?;
+    gui.act(&mut rec, "branch_browse", |s, _| s.request_browse(files));
     gui.frames(&mut rec, "browse_ref_source", 10);
     gui.key(&mut rec, "branch_return", Key::Escape, Mods::default());
     gui.text_key(&mut rec, "switch_to_review_view", "\\");

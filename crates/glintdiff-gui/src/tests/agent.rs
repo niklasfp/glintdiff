@@ -149,12 +149,6 @@ fn the_end_of_a_turn_leaves_the_reader_on_the_tab_they_went_to() {
 
 #[test]
 fn what_shows_something_else_than_the_worktree_stops_its_agent() {
-    fn remembers_a_ref(s: &mut AppState) {
-        let view = s.view();
-        s.views.set_active(WorkspaceView::Repo);
-        s.views.memory_mut().browse_ref = Some(BrowseRef::new("0".repeat(40), "v1.0.0"));
-        s.views.set_active(view);
-    }
     let fx = create_fixture();
     // Home, by its key and by the strip's button.
     for by_key in [true, false] {
@@ -178,39 +172,20 @@ fn what_shows_something_else_than_the_worktree_stops_its_agent() {
             assert!(!rt.state.code_mode(), "coming back does not turn it on");
         }
     }
-    // Code and History while Code remembers a ref that is not checked out.
-    for from in ["1", "2"] {
-        for to in [WindowTab::Code, WindowTab::History] {
-            let home = tempfile::tempdir().unwrap();
-            let mut rt = window(&fx, home.path());
-            let turn = agent_works(&mut rt);
-            text_key(&mut rt, from);
-            settle(&mut rt);
-            rt.update(|s, _| remembers_a_ref(s));
-            settle(&mut rt);
-            goes_on(&rt, &turn, "the ref is only remembered");
-            // Before a frame can show anything of the ref.
-            rt.update(|s, tx| {
-                s.show_tab(to, Some(tx));
-                assert!(!s.code_mode(), "{from} to {to:?}");
-            });
-            assert!(turn.is_cancelled(), "{from} to {to:?}");
-            settle(&mut rt);
-            text_key(&mut rt, from);
-            settle(&mut rt);
-            assert!(!rt.state.code_mode(), "{from} to {to:?} and back");
-        }
-    }
 }
 
-/// The items beside the worktree: a pull request of its repository, and another worktree.
+/// The items beside the worktree: a pull request of its repository, the files of the repository
+/// at a commit, and another worktree.
 #[test]
 fn another_item_of_the_strip_stops_the_agent_after_the_question() {
     type Open = fn(&mut Runtime<AppState>, &Fixture, &std::path::Path);
-    let cases: [(&str, Open); 2] = [
+    let cases: [(&str, Open); 3] = [
         ("a pull request of the same repository", |rt, fx, _| {
             let key = fetch_pull_request_locally(fx);
             rt.update(|s, _| s.request_target_switch(key.target()));
+        }),
+        ("the files at a commit", |rt, _, _| {
+            rt.update(|s, _| s.request_browse(BrowseRef::new(head_of(s), "v1.0.0")));
         }),
         ("another worktree", |rt, _, linked| {
             let linked = linked.to_path_buf();

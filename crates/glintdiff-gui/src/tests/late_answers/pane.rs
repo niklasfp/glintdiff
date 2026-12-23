@@ -30,7 +30,10 @@ pub(super) fn fault_in_pane(s: &AppState) -> Option<String> {
         return fault_in_commit(s, path);
     }
     let is_diff = s.main_view_mode == MainViewMode::Diff;
-    if tab == WindowTab::Code && is_diff && (!s.is_change(path) || s.is_read_only_browse()) {
+    if s.is_read_only_browse() && !s.entries.is_empty() {
+        return Some("the files at a commit have changes".to_string());
+    }
+    if tab == WindowTab::Code && is_diff && !s.is_change(path) {
         return Some(format!("{path} is a diff in Code and no change"));
     }
     let ws = s.workspace.as_ref()?;

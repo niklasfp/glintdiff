@@ -3,7 +3,7 @@
 //! older version shows.
 
 use glintdiff_core::assistant::code_mode::{AssistantMode, PERMISSION_ARMING, PermissionArming};
-use glintdiff_core::refs::{BROWSE_AI_NOTE, BrowseRef, VERSION_AI_NOTE};
+use glintdiff_core::refs::{BROWSE_AI_NOTE, VERSION_AI_NOTE};
 
 use super::code::*;
 use super::late_answers::focused_key;
@@ -49,6 +49,12 @@ fn is_now_on(rt: &Runtime<AppState>, constant: u32, when: &str) {
     assert!(!rt.state.reads_old_version(), "{when}");
     assert_eq!(rt.state.shown_path(), Some(PARSER), "{when}");
     is_on(rt, constant, when);
+}
+
+/// The files at the version of the file that shows, from the keyboard.
+fn open_files_there(rt: &mut Runtime<AppState>) {
+    text_key(rt, "g");
+    text_key(rt, "O");
 }
 
 /// Presses the place the answer names.
@@ -104,34 +110,31 @@ fn a_citation_goes_to_the_line_of_the_file_as_it_is_now() {
 }
 
 #[test]
-fn a_citation_is_of_the_review_also_while_a_commit_is_browsed() {
+fn a_citation_beside_the_files_at_a_commit_goes_to_their_line() {
     let fx = versions_fixture();
     let mut rt = code_on(&fx, 250);
-    cite(&mut rt, line_on_disk(&fx, 120));
     versions_back(&mut rt, 1);
-    text_key(&mut rt, "g");
-    text_key(&mut rt, "O");
+    open_files_there(&mut rt);
     settle(&mut rt);
     assert!(rt.state.is_read_only_browse());
-    is_on(&rt, 250, "browsing");
+    is_on(&rt, 250, "the files at the commit");
 
-    press_citation(&fx, &mut rt);
-    settle(&mut rt);
-    assert_eq!(rt.state.tab(), WindowTab::Changes);
-    assert_eq!(rt.state.shown_path(), Some(PARSER));
-    is_on(&rt, 120, "in Changes");
-    press(&mut rt, Key::Text("o".into()), ctrl());
+    let text = &rt.state.source_view.as_ref().unwrap().blob.text;
+    let line = text.lines().position(|l| l.contains("LINE_120:")).unwrap() as u32 + 1;
+    cite(&mut rt, line);
+    let place = format!("#place:{PARSER}:{line}:4");
+    assert!(click_for_urls(&mut rt, &place).is_empty());
     settle(&mut rt);
     assert_eq!(rt.state.tab(), WindowTab::Code);
-    assert!(
-        rt.state.is_read_only_browse(),
-        "the commit is still browsed"
-    );
+    assert!(rt.state.is_read_only_browse(), "the same files");
+    is_on(&rt, 120, "the line it names");
+    press(&mut rt, Key::Text("o".into()), ctrl());
+    settle(&mut rt);
     is_on(&rt, 250, "one step back");
 }
 
 /// A comment the assistant suggests is about the review and has its card in the diff, whichever
-/// version of the file or of the repository Code shows.
+/// version of the file All files shows.
 #[test]
 fn a_suggestion_leads_from_code_to_its_line_in_changes() {
     use glintdiff_core::store::sample_suggestion;
@@ -142,8 +145,10 @@ fn a_suggestion_leads_from_code_to_its_line_in_changes() {
             let mut rt = code_on(&fx, 250);
             versions_back(&mut rt, 3);
             if browsed {
-                text_key(&mut rt, "g");
-                text_key(&mut rt, "O");
+                open_files_there(&mut rt);
+                settle(&mut rt);
+                assert!(rt.state.is_read_only_browse());
+                press(&mut rt, Key::Escape, plain());
                 settle(&mut rt);
             }
             let mut draft = sample_suggestion(PARSER, line_on_disk(&fx, 120));
@@ -191,10 +196,11 @@ fn an_older_version_of_a_file_the_review_leaves_alone_gives_way_to_the_review() 
             settle(&mut rt);
         }
         if browse {
-            text_key(&mut rt, "g");
-            text_key(&mut rt, "O");
+            open_files_there(&mut rt);
             settle(&mut rt);
             assert!(rt.state.is_read_only_browse());
+            press(&mut rt, Key::Escape, plain());
+            settle(&mut rt);
         }
         let text = |s: &AppState| s.source_view.as_ref().unwrap().blob.text.clone();
         assert_ne!(text(&rt.state), now);
@@ -439,61 +445,44 @@ fn a_step_back_beside_a_version_on_its_way_is_where_the_reader_is() {
     }
 }
 
-/// Code waits for the files of another tree. A tab key and `\` before they are listed are about
-/// the line the file will open at, whichever answers are there by then.
-fn keys_before_the_listing(back_to_now: bool) {
+/// The files at a commit are on their way, or the review is again: a tab key and `\\` before
+/// they are there lose no line, whichever answers are there by then.
+#[test]
+fn keys_before_the_files_at_a_commit_are_there_and_before_the_review_is_back_lose_no_line() {
     let fx = versions_fixture();
-    let mut rt = code_on(&fx, 250);
-    versions_back(&mut rt, 3);
-    // It has the file under the name of now, and the line elsewhere.
-    let older = oids(&rt.state)[1].clone();
-    text_key(&mut rt, "2");
-    settle(&mut rt);
-    rt.update(|s, _| s.hold_answers());
     for early in 0..3 {
-        for keys in ["\\", "24"] {
-            let when = format!("{keys} after {early} answers, to now: {back_to_now}");
-            // Changes is on another line than Code, and Code in the tree that is left.
-            go_to(&mut rt, 150);
-            text_key(&mut rt, "4");
-            deliver(&mut rt);
-            if rt.state.is_read_only_browse() != back_to_now {
-                let to = back_to_now.then(|| BrowseRef::of_commit(&older));
-                rt.update(|s, _| s.set_browse_ref(to));
+        for keys in ["\\", "24", "3", "4"] {
+            let when = format!("{keys} after {early} answers");
+            let mut rt = code_on(&fx, 250);
+            versions_back(&mut rt, 3);
+            rt.update(|s, _| s.hold_answers());
+            for back in [false, true] {
+                let when = format!("{when}, back: {back}");
+                if back {
+                    rt.update(|s, _| s.leave_files_at_commit());
+                } else {
+                    open_files_there(&mut rt);
+                }
+                for _ in 0..early {
+                    answer(&mut rt);
+                }
+                for key in keys.chars() {
+                    text_key(&mut rt, &key.to_string());
+                }
                 deliver(&mut rt);
+                assert_eq!(rt.state.is_read_only_browse(), !back, "{when}");
+                if rt.state.tab() == WindowTab::History {
+                    text_key(&mut rt, "4");
+                    deliver(&mut rt);
+                }
+                if !back {
+                    assert_eq!(rt.state.tab(), WindowTab::Code, "{when}");
+                    assert_eq!(rt.state.shown_path(), Some(SCANNER), "{when}");
+                }
+                is_on(&rt, 250, &when);
             }
-            go_to(&mut rt, 250);
-            deliver(&mut rt);
-            is_on(&rt, 250, &when);
-            let to = (!back_to_now).then(|| BrowseRef::of_commit(&older));
-            rt.update(|s, _| s.set_browse_ref(to));
-            for _ in 0..early {
-                answer(&mut rt);
-            }
-            for key in keys.chars() {
-                text_key(&mut rt, &key.to_string());
-            }
-            deliver(&mut rt);
-            let tab = match keys {
-                "24" => WindowTab::Code,
-                _ => WindowTab::Changes,
-            };
-            assert_eq!(rt.state.tab(), tab, "{when}");
-            is_on(&rt, 250, &when);
-            text_key(&mut rt, "2");
-            deliver(&mut rt);
         }
     }
-}
-
-#[test]
-fn keys_before_a_browsed_commit_is_listed_are_about_the_same_line() {
-    keys_before_the_listing(false);
-}
-
-#[test]
-fn keys_before_the_working_tree_is_listed_again_are_about_the_same_line() {
-    keys_before_the_listing(true);
 }
 
 /// The pane is empty until the working tree is listed again, and the banner goes: the keyboard
@@ -516,43 +505,54 @@ fn the_way_back_from_a_commit_leaves_the_keyboard_in_the_pane() {
     settle(&mut rt);
     assert_eq!(focused_key(&rt).as_deref(), Some("diff-pane"));
     rt.update(|s, _| s.hold_answers());
-    rt.update(|s, _| s.return_to_working_tree());
-    rest(&mut rt);
-    assert!(rt.state.shown_path().is_none());
-    let on = focused_key(&rt).unwrap_or_default();
-    assert!(on.starts_with("diff-pane"), "{on}");
+    rt.update(|s, _| s.leave_files_at_commit());
+    loop {
+        rest(&mut rt);
+        let on = focused_key(&rt).unwrap_or_default();
+        assert!(on.starts_with("diff-pane"), "{on}");
+        if !answer(&mut rt) {
+            break;
+        }
+    }
+    assert!(!rt.state.is_read_only_browse());
     text_key(&mut rt, "2");
     assert_eq!(rt.state.tab(), WindowTab::Changes);
 }
 
-/// A position of the jump history is a line of the tree it was saved in: a commit that was
-/// browsed has the line elsewhere.
+/// A position of the jump history is a line of the tree it was saved in: with one commit of the
+/// review shown, All files has the line elsewhere.
 #[test]
 fn a_step_back_to_another_tree_is_on_the_same_line() {
     let fx = versions_fixture();
     let mut rt = code_on(&fx, 250);
     jump_to(&mut rt, 140);
-    versions_back(&mut rt, 3);
-    text_key(&mut rt, "g");
-    text_key(&mut rt, "O");
+    // It has the file under the name of now.
+    versions_back(&mut rt, 2);
+    let rev = oids(&rt.state)[1].clone();
+    let one_commit = DiffTarget::SingleCommit { rev };
+    let of_commit = one_commit.clone();
+    rt.update(|s, _| s.request_target_switch(of_commit));
     settle(&mut rt);
-    assert_eq!(rt.state.shown_path(), Some(SCANNER));
+    rt.update(|s, _| s.open_repo_file(PARSER, true));
+    settle(&mut rt);
     go_to(&mut rt, 230);
     jump_to(&mut rt, 170);
-    rt.update(|s, _| s.return_to_working_tree());
+    rt.update(|s, _| s.request_target_switch(DiffTarget::BranchAndWorkingTree));
     settle(&mut rt);
+    rt.update(|s, _| s.open_repo_file(PARSER, true));
+    settle(&mut rt);
+    go_to(&mut rt, 170);
     is_now_on(&rt, 170, "in the working tree");
     // Saved in the commit, and then in the working tree while the commit is browsed again.
     press(&mut rt, Key::Text("o".into()), ctrl());
     settle(&mut rt);
     is_now_on(&rt, 230, "a line of the commit");
-    versions_back(&mut rt, 3);
-    text_key(&mut rt, "g");
-    text_key(&mut rt, "O");
+    rt.update(|s, _| s.request_target_switch(one_commit));
+    settle(&mut rt);
+    rt.update(|s, _| s.open_repo_file(PARSER, true));
     settle(&mut rt);
     press(&mut rt, Key::Text("o".into()), ctrl());
     settle(&mut rt);
-    assert_eq!(rt.state.shown_path(), Some(SCANNER));
     is_on(&rt, 250, "a line of the working tree");
 
     // A commit that is not there any more tells nothing: the reader is told.
@@ -1002,6 +1002,7 @@ fn the_facts_do_not_stay_on_their_way_when_the_tree_changes() {
         (false, "Change one constant"),
     ] {
         rt.update(|s, _| {
+            s.show_inspector_tab(InspectorTab::FileInfo);
             s.forget_file_dossier();
             s.request_dossier_if_wanted();
             assert!(s.file_dossier.loading);
@@ -1010,10 +1011,15 @@ fn the_facts_do_not_stay_on_their_way_when_the_tree_changes() {
             text_key(&mut rt, "g");
             text_key(&mut rt, "O");
         } else {
-            rt.update(|s, _| s.return_to_working_tree());
+            rt.update(|s, _| s.leave_files_at_commit());
         }
-        assert_eq!(rt.state.is_read_only_browse(), browse);
         deliver(&mut rt);
+        assert_eq!(rt.state.is_read_only_browse(), browse);
+        if !browse {
+            // The review is back at the older version that was left.
+            text_key(&mut rt, "H");
+            deliver(&mut rt);
+        }
         let facts = &rt.state.file_dossier;
         assert!(!facts.loading, "browsed: {browse}");
         let dossier = facts.dossier.as_ref().expect("the facts");

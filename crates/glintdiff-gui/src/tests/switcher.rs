@@ -50,7 +50,7 @@ fn it_lists_what_is_open_then_worktrees_then_branches_that_are_not_checked_out()
             SwitcherRow::Heading("WORKTREES"),
             SwitcherRow::Worktree("main".into()),
             SwitcherRow::Worktree("linked:linked".into()),
-            SwitcherRow::Heading("BRANCHES, COMPARED WITH THE BASE"),
+            SwitcherRow::Heading("BRANCHES"),
             SwitcherRow::Branch("refs/heads/feat/idle".into()),
             SwitcherRow::Branch("refs/heads/main".into()),
         ]

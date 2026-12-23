@@ -68,7 +68,7 @@ pub enum DiffRow {
     FileSuggestion { suggestion: usize },
     /// One for a line or a hunk, inside the card of hunk `hunk`.
     LineSuggestion { hunk: usize, suggestion: usize },
-    /// The last row of a file on the Changes tab: which file is next, and the button that
+    /// The last row of a file on Changed: which file is next, and the button that
     /// goes there.
     NextFile,
 }
@@ -1232,7 +1232,7 @@ type NavKey = (
 /// What the next file depends on: the files and their order in the list, the selected one and
 /// the place it had in the list before a mark took it out.
 type NextKey = (u64, u64, Option<String>, Option<(u64, usize)>);
-/// What the order of the files in the bar of the Changes tab depends on.
+/// What the order of the files in the bar of Changed depends on.
 type BarOrderKey = (u64, WorkspaceView, NavScope, NavViewMode);
 /// What that bar shows: the values of its files, the version of the file in the pane, and what
 /// the next file depends on, which includes the list.
@@ -1717,7 +1717,7 @@ impl AppState {
         self.nav_rows_versioned().0
     }
 
-    /// The bar of the Changes tab, with the number that changes when it does.
+    /// The bar of Changed, with the number that changes when it does.
     pub fn review_bar_versioned(&self) -> (Rc<ReviewBar>, u64) {
         // Like the rows of the list, the files stay where they are when a value they are
         // sorted by arrives, until `nav_rows_changed` is called.

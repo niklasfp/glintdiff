@@ -423,7 +423,7 @@ pub enum PaletteAction {
     OpenPublishModal,
     /// Hands the open comments off to a coding agent, or exports them.
     HandOff,
-    /// Opens the list of what the Changes tab can show.
+    /// Opens the list of what Changed can show.
     ChooseScope,
     OpenPullRequest,
     OpenAssistant,
@@ -474,8 +474,8 @@ pub enum PaletteAction {
     ToggleGeneratedFiles,
     /// Show the whole repository tree again.
     ClearFileFilters,
-    /// Leave Browse-at-Ref and show the working tree again.
-    ReturnToWorkingTree,
+    /// Back to the changes from whatever shows beside them.
+    BackToReview,
     /// The commits of the file in Code above it, or away again (`H`).
     ToggleFileTime,
     /// The version of the file before the one that shows, or after it (`<` / `>`).
@@ -699,10 +699,10 @@ pub struct AppState {
     pub new_identifiers: Vec<Vec<LineIdentifier>>,
     /// Which workspace view is shown, and what each view remembers.
     pub views: WorkspaceViews,
-    /// The History tab: the commits it lists, the open one, and what is on its way.
+    /// The Commits side: the commits it lists, the open one, and what is on its way.
     pub history: history_ui::HistoryUi,
-    /// History's list on the left: the pull requests, local and remote branches and tags,
-    /// with their filter and lazily counted ahead/behind.
+    /// The branches and tags the switcher lists, with their lazily counted ahead/behind, and
+    /// the pull requests fetched into the repository.
     pub branches: branches_ui::BranchUi,
     pub file_dossier: history_ui::FileInfoUi,
     pub main_view_mode: MainViewMode,
@@ -730,7 +730,7 @@ pub struct AppState {
     pub(crate) pending_nav_scroll: Option<usize>,
     /// The tabs of the window, the panes beside the main one, and where each tab was left.
     pub frame: frame_ui::FrameUi,
-    /// The Changes tab: the part of the review it shows, its bar and its panel.
+    /// The side Changed: the part of the review it shows, its bar and its panel.
     pub changes: changes_ui::ChangesUi,
     /// The work the strip on the left lists.
     pub open_items: open_items::OpenItems,
@@ -1671,7 +1671,7 @@ impl AppState {
     /// Makes `view` the one that shows, with its list, folders and side panel as they were.
     /// What the view left behind is remembered. No file is opened: the caller says which.
     pub(crate) fn enter_view(&mut self, view: WorkspaceView) {
-        if self.view() == view {
+        if self.view() == view || view == WorkspaceView::Review && self.refuses_review_of_files() {
             return;
         }
         self.remember_view_state();
@@ -1680,11 +1680,6 @@ impl AppState {
         }
         self.leave_history();
         self.views.set_active(view);
-        // Another tab of the worktree leaves Code Mode as it is, but a ref Repo View remembers is
-        // not the worktree: the agent is stopped before anything of it shows.
-        if self.is_read_only_browse() {
-            self.leave_code_mode();
-        }
         self.restore_view_state();
         self.frame.overview = false;
         self.pending_repo_handoff = None;
@@ -1697,6 +1692,9 @@ impl AppState {
     pub fn switch_workspace_view(&mut self, view: WorkspaceView, tx: Option<&mut Tx>) {
         if self.view() == view {
             self.show_file_tab();
+            return;
+        }
+        if view == WorkspaceView::Review && self.refuses_review_of_files() {
             return;
         }
         let path = self
@@ -1755,7 +1753,7 @@ impl AppState {
     /// Opens the file a switch from Review View left to hand over, once the repository listing
     /// is there. A path the listing does not hold leaves Repo View with no file and says why.
     pub(crate) fn resolve_repo_handoff(&mut self, tx: Option<&mut Tx>) {
-        // History shows no file: the handover waits for Code.
+        // Only All files shows it: the handover waits until that side does.
         if self.tab() != frame_ui::WindowTab::Code {
             return;
         }
@@ -2925,21 +2923,19 @@ impl AppState {
         if !self.reads_text_of_files() {
             return false;
         }
-        self.status_message = Some(crate::frame_ui::tab_words(
-            if glintdiff_core::refs::is_read_only_browse(self.browse_ref()) {
-                glintdiff_core::refs::BROWSE_WRITE_REFUSAL
-            } else if self.reads_old_version() {
-                glintdiff_core::refs::VERSION_WRITE_REFUSAL
-            } else if self
-                .shown_path()
-                .is_some_and(|path| self.is_no_change(path))
-            {
-                // There is no change on Changed to comment on either.
-                return self.refuses_new_comment();
-            } else {
-                glintdiff_core::workspace_view::REPO_VIEW_COMMENT_REFUSAL
-            },
-        ));
+        self.status_message = Some(crate::frame_ui::tab_words(if self.is_read_only_browse() {
+            glintdiff_core::refs::BROWSE_WRITE_REFUSAL
+        } else if self.reads_old_version() {
+            glintdiff_core::refs::VERSION_WRITE_REFUSAL
+        } else if self
+            .shown_path()
+            .is_some_and(|path| self.is_no_change(path))
+        {
+            // There is no change on Changed to comment on either.
+            return self.refuses_new_comment();
+        } else {
+            glintdiff_core::workspace_view::REPO_VIEW_COMMENT_REFUSAL
+        }));
         true
     }
 
@@ -3691,9 +3687,9 @@ impl AppState {
                 ("Toggle Comments", Some("i"), PaletteAction::ToggleComments),
                 ("Toggle Side Panel", None, PaletteAction::ToggleInspector),
                 (
-                    "Return to Working Tree",
+                    "Back to the Review",
                     Some("Esc"),
-                    PaletteAction::ReturnToWorkingTree,
+                    PaletteAction::BackToReview,
                 ),
                 (
                     "Show This Line in All Files or Back in the Review",
@@ -4110,13 +4106,7 @@ impl AppState {
             PaletteAction::Reload => self.reload_repo(),
             PaletteAction::OpenRepository => self.choose_repository(),
             PaletteAction::SwitchWorktree => self.open_switcher(),
-            PaletteAction::ReturnToWorkingTree => {
-                if self.is_read_only_browse() {
-                    self.return_to_working_tree();
-                } else {
-                    self.status_message = Some("The working tree is already shown.".to_string());
-                }
-            }
+            PaletteAction::BackToReview => self.back_to_review(None),
             PaletteAction::ToggleAssistantMode => self.toggle_assistant_mode(),
             PaletteAction::ShowPermissionRequest => self.show_permission_request(),
             PaletteAction::OpenRecent(path) => self.open_recent(&path),
@@ -4783,7 +4773,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         }
         if t == "c" && s.pending_g {
             s.end_g_chord();
-            s.toggle_history_subview();
+            s.toggle_commits();
             return true;
         }
         if t == "r" && s.pending_g {
@@ -4851,16 +4841,12 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         s.close_file_time();
         return true;
     }
-    // `Esc` is the one step back from Browse-at-Ref the banner promises.
-    if e.key == Key::Escape && s.is_read_only_browse() && s.focused_pane() != FocusPane::Inspector {
-        s.return_to_working_tree();
-        return true;
-    }
     // Nothing of its own is on top of the files any more: `Esc` leads back to the review.
     if e.key == Key::Escape
         && s.focused_pane() != FocusPane::Inspector
-        && (s.tab() == frame_ui::WindowTab::Code || s.changes_show_no_change())
-        && code_ui::has_way_back(s)
+        && (s.is_read_only_browse()
+            || code_ui::has_way_back(s)
+                && (s.tab() == frame_ui::WindowTab::Code || s.changes_show_no_change()))
     {
         s.back_to_review(Some(tx));
         return true;
@@ -6695,12 +6681,7 @@ pub const SCENES: &[SceneDef] = &[
     ("worktrees", |s| {
         // The main and linked worktrees as a repository with four linked ones lists them:
         // one current, one locked, one gone.
-        s.worktrees = glintdiff_core::refs::sample_worktrees();
-        s.worktrees_loading = false;
-        s.open_switcher();
-        // The listing the switcher asked for would replace the sample.
-        s.worktrees_seq += 1;
-        s.worktrees = glintdiff_core::refs::sample_worktrees();
+        switcher_scene(s);
         s.switcher.picked = Some(switcher_ui::SwitcherRow::Worktree(s.worktrees[1].key()));
         s.palette_open = false;
         s.composer_open = false;
@@ -7190,9 +7171,15 @@ pub const SCENES: &[SceneDef] = &[
     }),
     (SWITCHER_SCENE, |s| {
         s.sample_items_for_scene();
-        s.open_switcher();
-        s.worktrees_seq += 1;
-        s.worktrees = glintdiff_core::refs::sample_worktrees();
+        switcher_scene(s);
+    }),
+    // Filtered to a branch and the tags, with what the branch offers below the list.
+    ("switcher-refs", |s| {
+        switcher_scene(s);
+        s.open_pr.input = TextEdit::new("rele");
+        s.switcher.picked = Some(switcher_ui::SwitcherRow::Branch(
+            "refs/heads/release/1.4".to_string(),
+        ));
     }),
     // The switcher with a pull request: typed, fetching, and with the reason a fetch failed.
     ("open-pr", |s| {
@@ -7758,8 +7745,20 @@ fn commits_scene(s: &mut AppState, message: bool) {
     s.status_message = None;
 }
 
-/// All files at a ref that is not the checked-out head, with the banner a reader reaches: the
-/// tree and the source come from that commit.
+/// The files at a ref that is not the checked-out head, an item of its own beside the review,
+/// with the banner that leads back.
+/// The switcher over the sample worktrees, branches, tags and fetched pull requests.
+fn switcher_scene(s: &mut AppState) {
+    s.open_switcher();
+    // The listings the switcher asked for would replace the samples.
+    s.worktrees_seq += 1;
+    s.worktrees_loading = false;
+    s.worktrees = glintdiff_core::refs::sample_worktrees();
+    let version = s.branches.version + 1;
+    s.branches = branches_ui::sample_ui();
+    s.branches.version = version;
+}
+
 fn browse_ref_scene(s: &mut AppState) {
     s.switch_workspace_view(WorkspaceView::Repo, None);
     let Some(ws) = s.workspace.as_ref() else {
@@ -7778,7 +7777,7 @@ fn browse_ref_scene(s: &mut AppState) {
                 "HEAD",
             )
         });
-    s.set_browse_ref(Some(browse));
+    s.request_browse(browse);
     if s.source_view.is_none()
         && let Some(path) = s
             .repo_files

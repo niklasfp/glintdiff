@@ -997,8 +997,6 @@ struct Kept {
     time: bool,
     /// What the search in Code's list is for, and whether it is the side that shows.
     search: Option<(String, bool)>,
-    /// The commit that is browsed.
-    browse: Option<String>,
 }
 
 impl Kept {
@@ -1015,7 +1013,6 @@ impl Kept {
             && (self.cursor.is_none() || self.cursor == now.cursor)
             && self.time == now.time
             && self.search == now.search
-            && self.browse == now.browse
     }
 }
 
@@ -1037,12 +1034,6 @@ fn kept(s: &AppState) -> Kept {
                 let shows = s.code.list == crate::search_ui::CodeList::Search;
                 (query.text.clone(), shows)
             }),
-        browse: s
-            .views
-            .memory_of(WorkspaceView::Repo)
-            .browse_ref
-            .as_ref()
-            .map(|browse| browse.rev.clone()),
     }
 }
 
@@ -1086,6 +1077,46 @@ fn scroll_on(rt: &mut Runtime<AppState>, by: f32) {
     let [x, y] = rect_center(element_rect(rt, pane));
     rt.wheel(x, y, by);
     settle(rt);
+}
+
+/// Where the files at a commit are among the [`items`] that are played on.
+const FILES: usize = 3;
+
+/// [`three_items`], and the files at the first commit, which have no tab of a review.
+fn items() -> (Fixture, Runtime<AppState>, Vec<Expected>) {
+    let (fx, mut rt, mut expected) = three_items();
+    let first = Command::new("git")
+        .args(["rev-list", "--max-parents=0", "HEAD"])
+        .current_dir(&fx.config.repo_path)
+        .output()
+        .unwrap();
+    let first = String::from_utf8(first.stdout).unwrap().trim().to_string();
+    let browse = glintdiff_core::refs::BrowseRef::of_commit(&first);
+    // Opened from the first item, which is the one it leads back to.
+    item_key(&mut rt, "1");
+    deliver(&mut rt);
+    rt.update(move |s, _| s.request_browse(browse));
+    deliver(&mut rt);
+    rt.update(|s, _| s.open_repo_file(PRICING, true));
+    deliver(&mut rt);
+    assert!(rt.state.is_read_only_browse());
+    text_key(&mut rt, "3");
+    deliver(&mut rt);
+    open_commit_row(&mut rt, 0);
+    deliver(&mut rt);
+    text_key(&mut rt, "4");
+    deliver(&mut rt);
+    scroll_on(&mut rt, -30.0);
+    expected.push(Expected {
+        id: active(&rt.state).id,
+        tab: WindowTab::Code,
+        kept: kept(&rt.state),
+        now: None,
+        part: None,
+        part_arrives: false,
+    });
+    assert_eq!(rt.state.open_items.items().len(), 4);
+    (fx, rt, expected)
 }
 
 /// A window on two working trees and a comparison, each with a place in every tab.
@@ -1164,7 +1195,7 @@ const CODE_STEPS: [&str; 12] = [
     "match",
     "match",
     "end search",
-    "browse",
+    "back",
 ];
 const COMMITS_STEPS: [&str; 12] = [
     "commit j",
@@ -1243,7 +1274,7 @@ impl Play {
             "Settings, {last}"
         );
         assert_eq!(at_home(&self.rt.state), self.at_home, "{last}");
-        assert_eq!(self.rt.state.open_items.items().len(), 3, "{last}");
+        assert_eq!(self.rt.state.open_items.items().len(), 4, "{last}");
         let tab = self.rt.state.tab();
         let settled = !self.waits() && self.rt.state.shown_file_is_current();
         let resolved = self.rt.state.workspace.as_ref().unwrap().target.clone();
@@ -1438,15 +1469,12 @@ impl Play {
 
     /// Opens a file, whatever is on its way.
     fn open_file(&mut self, dice: &mut Dice) {
-        let line = dice.roll(4) as u32 + 1;
+        // The first commit has a short text.
+        let line = dice.roll(if self.on_files() { 3 } else { 4 }) as u32 + 1;
         match self.rt.state.tab() {
             WindowTab::Code => {
-                // The commits that are browsed do not have the test.
-                let count = if self.item().kept.browse.is_some() {
-                    1
-                } else {
-                    2
-                };
+                // Nor does it have the test.
+                let count = if self.on_files() { 1 } else { 2 };
                 let path = [PRICING, PRICING_TEST][dice.roll(count) as usize];
                 self.rt.update(move |s, tx| {
                     s.navigate_to_line_now(path.into(), line, None, true, Some(tx));
@@ -1692,27 +1720,30 @@ impl Play {
 
     /// Browses the repository at the commit whose version of the file shows, or goes back to
     /// the work itself.
-    fn browse(&mut self) {
-        let item = self.item();
-        let (rev, path) = match &item.kept.code {
-            Some(code) if item.kept.browse.is_none() => (code.rev.clone(), code.path.clone()),
-            Some(code) => (None, code.path.clone()),
-            None => return,
-        };
-        if rev.is_none() && item.kept.browse.is_none() {
+    /// `Esc` on Code: from a commit to the changes, and from the files at one to the item they
+    /// were opened from. From All files it is a step back to the changes as well, unless
+    /// something of Code is open that it closes first.
+    fn back_to_review(&mut self) {
+        let s = &self.rt.state;
+        let code = s.tab() == WindowTab::Code;
+        let closes = s.code.time.is_some() || s.search_list_shown();
+        if code && closes {
             return;
         }
-        item.kept.time = false;
-        item.now = None;
-        item.kept.code = Some(Spot::somewhere(&path, None));
-        item.kept.browse.clone_from(&rev);
-        if rev.is_some() {
-            text_key(&mut self.rt, "g");
-            text_key(&mut self.rt, "O");
+        let files = self.on_files();
+        self.rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
+        press(&mut self.rt, Key::Escape, plain());
+        if files {
+            self.wanted = 0;
+            self.reload_of = 0;
         } else {
-            self.rt.update(|s, _| s.return_to_working_tree());
-            rest(&mut self.rt);
+            self.item().tab = WindowTab::Changes;
         }
+    }
+
+    /// The files at a commit are on screen: nothing there is under review.
+    fn on_files(&self) -> bool {
+        active(&self.rt.state).id == self.items[FILES].id
     }
 
     /// Types into a field of the tab while an answer arrives. What is typed is text, also in the
@@ -1766,7 +1797,7 @@ impl Play {
     fn call_off(&mut self, dice: &mut Dice) {
         self.rt
             .update(|s, _| s.assistant_input = rune::TextEdit::new("Why?".to_string()));
-        let at = (self.wanted + 1 + dice.roll(2) as usize) % 3;
+        let at = (self.wanted + 1 + dice.roll(3) as usize) % 4;
         self.item_key(at);
         if !self.home && !self.rt.state.dialog_open() && dice.roll(2) == 0 {
             self.go_home();
@@ -1794,7 +1825,7 @@ impl Play {
             9..=13 if !home => WindowTab::ALL[dice.roll(4) as usize].digit(),
             9..=11 => ["j", "k", "]", "["][dice.roll(4) as usize],
             12..=13 => "⌘b",
-            14..=16 => ["⌘1", "⌘2", "⌘3"][dice.roll(3) as usize],
+            14..=16 => ["⌘1", "⌘2", "⌘3", "⌘4"][dice.roll(4) as usize],
             17 if home => "Esc",
             17 => "Q",
             18 if !home => "Tab",
@@ -1848,17 +1879,13 @@ impl Play {
             "commit Enter" => self.commit_enter(),
             "commit move" => self.commit_move(dice),
             "message" => text_key(&mut self.rt, "i"),
-            "back" => {
-                press(&mut self.rt, Key::Escape, plain());
-                self.item().tab = WindowTab::Changes;
-            }
+            "back" => self.back_to_review(),
             "time" => self.time(),
             "o" => self.other_view(),
             "<" | ">" => self.version(step == "<"),
             "search" => self.search(dice),
             "match" => self.next_match(),
             "end search" => self.close_search(),
-            "browse" => self.browse(),
             "gone" => {
                 self.rt
                     .update(|s, _| s.open_recent(Path::new("/nowhere/at/all")));
@@ -1868,8 +1895,11 @@ impl Play {
             "call off" => self.call_off(dice),
             "move" => self.read_on(dice),
             digit @ ("1" | "2" | "4" | "3") => {
+                let tab = WindowTab::from_digit(digit).unwrap();
                 text_key(&mut self.rt, digit);
-                self.item().tab = WindowTab::from_digit(digit).unwrap();
+                if !(self.on_files() && tab.is_of_review()) {
+                    self.item().tab = tab;
+                }
             }
             chord => {
                 let key = chord.trim_start_matches('⌘');
@@ -1889,15 +1919,15 @@ fn play(seed: u64, count: usize) {
 
 /// With `parts`, another part of the review is chosen now and then.
 fn play_on(seed: u64, count: usize, parts: bool) {
-    let (_fx, rt, items) = three_items();
+    let (_fx, rt, items) = items();
     let mut dice = Dice(seed);
     let mut play = Play {
         at_home: at_home(&rt.state),
         rt,
         items,
         steps: Vec::new(),
-        wanted: 2,
-        reload_of: 2,
+        wanted: FILES,
+        reload_of: FILES,
         home: false,
         home_until_open: false,
         settings: false,

@@ -1,4 +1,4 @@
-//! The Code tab: any file of the repository as the item that is open has it, with its search,
+//! The side All files: any file of the repository as the item that is open has it, with its search,
 //! its outline and what is known about it.
 //!
 //! What the page holds beyond the file in the main pane is in [`CodeUi`]: which side of the
@@ -78,16 +78,6 @@ impl AppState {
     pub(crate) fn reads_text_of_files(&self) -> bool {
         self.tab() == WindowTab::Code && self.main_view_mode == crate::MainViewMode::Source
     }
-
-    /// Code is about to come on screen for the review the reader is in: a ref it remembers is
-    /// left, with where the reader was in it.
-    pub(crate) fn leave_remembered_ref(&mut self) {
-        let memory = self.views.memory_of(crate::WorkspaceView::Repo);
-        if memory.browse_ref.is_some() {
-            self.forget_browse_ref();
-            self.frame.code_place = None;
-        }
-    }
 }
 
 /// A button above the file that turns something on and off.
@@ -131,7 +121,7 @@ pub(crate) fn header_toggle(
 pub const REVIEW_LINE_KEY: &str = "review-line";
 
 /// Whether there is a review to go back to from All files: one that changes something, and not
-/// the tree of a ref, which has a way back of its own.
+/// the files at a commit, whose banner has the way back.
 pub(crate) fn has_way_back(s: &AppState) -> bool {
     !s.is_read_only_browse() && !(s.entries.is_empty() && s.changes_are_listed())
 }
@@ -147,10 +137,13 @@ impl AppState {
                 .is_some_and(|path| self.is_no_change(path))
     }
 
-    /// The way back to the review: to Changed as it was left, and there from a file that is no
+    /// The way back to the review: from the files at a commit to the item they were opened from,
+    /// else to Changed as it was left, and there from a file that is no
     /// change to the first one that is.
     pub(crate) fn back_to_review(&mut self, tx: Option<&mut rune::Tx>) {
-        if self.changes_show_no_change() {
+        if self.is_read_only_browse() {
+            self.leave_files_at_commit();
+        } else if self.changes_show_no_change() {
             self.show_first_file();
         } else {
             self.show_tab(WindowTab::Changes, tx);

@@ -427,10 +427,15 @@ fn a_version_leads_to_its_commit_and_to_the_whole_repository_at_it() {
     is_on(&rt, 250, "browsing");
     assert!(!rt.state.repo_files.contains(&PARSER.to_string()));
 
-    // One step back is the work itself, on the same line under the new name.
+    // One step back is the review as it was left: at that version of the file, on the same line.
     press(&mut rt, Key::Escape, plain());
     settle(&mut rt);
     assert!(rt.state.browse_ref().is_none());
+    shows(&rt, 2);
+    is_on(&rt, 250, "back in the review");
+    // And the work itself has the line under the new name.
+    text_key(&mut rt, "H");
+    settle(&mut rt);
     assert_eq!(rt.state.shown_path(), Some(PARSER));
     is_on(&rt, 250, "back at the working tree");
 }

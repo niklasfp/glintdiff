@@ -146,12 +146,12 @@ impl AppState {
         };
         let workdir = ws.context.workdir.as_path();
         // One file read as an older commit has it is as read-only as a ref that is browsed.
-        let version = self.version_as_ref();
+        let read_only = self.browse_ref().or_else(|| self.version_as_ref());
         code_mode_state(
             &CodeModeFacts {
                 allow_code_mode: self.app_config.assistant.allow_code_mode,
                 target: &self.config.target,
-                browse: self.browse_ref().or(version.as_ref()),
+                browse: read_only.as_ref(),
                 workdir: Some(workdir),
                 worktree: WorktreePresence::Present,
                 config: &self.app_config.assistant,
@@ -408,11 +408,10 @@ impl AppState {
     }
 
     /// Leaves Code Mode, and drops the question or the wish for it, once what it needs no longer
-    /// holds: Home over the review, a ref that is browsed, a review that is not of the
+    /// holds: Home over the review, a review that is not of the
     /// checked-out working tree, or the setting turned off. Called every frame.
     pub(crate) fn keep_code_mode_valid(&mut self) -> bool {
         let holds = !self.shows_home()
-            && !self.is_read_only_browse()
             && self.app_config.assistant.allow_code_mode
             && !matches!(self.config.target, DiffTarget::Range { .. })
             && self.config.target.is_checked_out();
@@ -445,7 +444,7 @@ impl AppState {
         let context = self.assistant_context();
         let launch = self.turn_launch(ws, context.question(question));
         let code = CodeLaunch {
-            browse: self.browse_ref().cloned(),
+            browse: self.browse_ref(),
             trust_file: self
                 .config_paths
                 .code_mode_trust_file()

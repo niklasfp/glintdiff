@@ -1,4 +1,4 @@
-//! The Changes tab: what part of the review its list holds, which file is next, the changed
+//! The side Changed: what part of the review its list holds, which file is next, the changed
 //! symbols under the file in the pane, and what its panel on the right shows.
 //!
 //! The parts of a review and what each says come from `glintdiff_core::review_scope`. The bar
@@ -49,7 +49,7 @@ const MAX_SCOPE_COMMITS: usize = 500;
 const SCOPE_MENU_WIDTH: f32 = 380.0;
 const SCOPE_MENU_HEIGHT: f32 = 420.0;
 
-/// What the Changes tab knows beyond the review.
+/// What the side Changed knows beyond the review.
 #[derive(Default)]
 pub struct ChangesUi {
     /// The changed symbols of the file in the pane. Unlike the side panel's list of Code it
@@ -291,7 +291,7 @@ impl AppState {
 
     // ----- The symbols of the file in the pane --------------------------------------------
 
-    /// The changed symbols listed under the selected file, on the Changes tab.
+    /// The changed symbols listed under the selected file, on Changed.
     pub(crate) fn file_symbols(&self) -> Option<&SymbolList> {
         let symbols = &self.changes.symbols;
         (self.view() == WorkspaceView::Review
@@ -370,7 +370,7 @@ impl AppState {
 
     /// `m`: the list of parts of the review, or away with it.
     pub fn toggle_scope_menu(&mut self) {
-        if self.changes.scope.take().is_some() {
+        if self.changes.scope.take().is_some() || self.refuses_review_of_files() {
             return;
         }
         if self.tab() != WindowTab::Changes {
@@ -1096,7 +1096,7 @@ pub(crate) fn next_file_footer(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Opt
     )
 }
 
-/// The Changes tab as its scenes start: the list has the keyboard and nothing is over it, with
+/// The side Changed as its scenes start: the list has the keyboard and nothing is over it, with
 /// comments of every kind on the open file and, when `pull_request` says so, a pull request.
 pub(crate) fn changes_scene(s: &mut AppState, pull_request: bool) {
     s.clock = glintdiff_core::comment_time::sample_clock();

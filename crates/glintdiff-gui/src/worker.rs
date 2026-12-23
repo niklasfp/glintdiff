@@ -20,6 +20,7 @@ use glintdiff_core::comment_location::{self, Anchor};
 use glintdiff_core::git::{DiffTarget, FileChangeStat};
 use glintdiff_core::nav::{DefinitionMatch, PeekSnippet};
 use glintdiff_core::providers::PublishReviewRequest;
+use glintdiff_core::refs::BrowseRef;
 use glintdiff_core::shown_file::{ShownChange, ShownFile, mark_refusal};
 use glintdiff_core::stats_fill::{
     FIRST_STATS_BATCH, StatsProgress, keep_known_stats, later_batch_size,
@@ -112,8 +113,8 @@ enum ChangeList {
     /// They have been listed at least once.
     #[default]
     Listed,
-    /// They could not be listed. Changes has nothing to show and keeps its place; Code and
-    /// History do not need them.
+    /// They could not be listed. Changed has nothing to show and keeps its place; the
+    /// other two sides do not need them.
     Failed,
 }
 
@@ -1113,14 +1114,11 @@ impl AppState {
                 target: self.repo_target(),
                 allow_large,
                 rev: None,
-                changed: (!glintdiff_core::refs::is_read_only_browse(self.browse_ref()))
-                    .then(|| {
-                        self.entries
-                            .iter()
-                            .find(|entry| entry.stat.path == load.path)
-                            .map(|entry| Box::new(entry.stat.clone()))
-                    })
-                    .flatten(),
+                changed: self
+                    .entries
+                    .iter()
+                    .find(|entry| entry.stat.path == load.path)
+                    .map(|entry| Box::new(entry.stat.clone())),
                 gutter: self.view() == WorkspaceView::Repo,
                 diff_opts: self.diff_opts.clone(),
             },
@@ -1246,11 +1244,8 @@ impl AppState {
     /// unless `prefer_source` is true; unchanged files always open in read-only `Source` view,
     /// on All files, which says that they are not part of the review.
     pub fn open_repo_file(&mut self, path: &str, prefer_source: bool) {
-        // The tree of a ref that is browsed has the text of its files and no changes.
-        let prefer_source = prefer_source || self.is_read_only_browse();
         let changed = self.entries.iter().find(|e| e.stat.path == path);
-        // What the review did to a file says nothing about the tree of a ref that is browsed.
-        if self.view() == WorkspaceView::Repo && !self.is_read_only_browse() {
+        if self.view() == WorkspaceView::Repo {
             if prefer_source
                 && changed
                     .is_some_and(|e| e.stat.kind == glintdiff_core::git::FileChangeKind::Deleted)
@@ -1289,8 +1284,6 @@ impl AppState {
     /// A file the review does not change is asked for from the review: All files comes on
     /// screen for it, and Changed keeps its place.
     fn leave_review_for_files(&mut self) {
-        // A ref that side remembers has other files than the review was reading.
-        self.leave_remembered_ref();
         self.change_tab(WindowTab::Code, None);
         self.returning_to = None;
         self.pending_repo_handoff = None;
@@ -1438,6 +1431,9 @@ impl AppState {
     /// Syncs GitHub PR metadata and linked Atlassian issues into SQLite cache.
     pub fn sync_external(&mut self) {
         if !self.has_worker() {
+            return;
+        }
+        if self.refuses_review_of_files() {
             return;
         }
         if self.view() == WorkspaceView::Review {
@@ -1624,19 +1620,10 @@ impl AppState {
         self.start_jump_in(jump, true, record_history, tx);
     }
 
-    /// Goes to a line an answer of the assistant names. The assistant reads the review, so it is
-    /// a line of the file as it is now, also while Code shows an older version; while Code
-    /// browses another commit it is shown in Changes, and `Ctrl-o` returns to that commit.
+    /// Goes to a line an answer of the assistant names. The assistant reads what is open, so it
+    /// is a line of the file as it is now, also while Code shows an older version.
     pub(crate) fn go_to_cited_line(&mut self, path: String, line: u32, tx: &mut Tx) {
-        if !self.is_read_only_browse() {
-            self.navigate_to_line_now(path, line, None, true, Some(tx));
-            return;
-        }
-        if let Some(here) = self.current_jump_location() {
-            self.jump_history.push(here);
-        }
-        self.enter_view(WorkspaceView::Review);
-        self.navigate_to_diff_target(path, line, DiffSide::New, false, false, Some(tx));
+        self.navigate_to_line_now(path, line, None, true, Some(tx));
     }
 
     /// Whether the source in the pane is the file as the tab on screen reads it: not as an older
@@ -2314,7 +2301,7 @@ impl AppState {
                 self.request_dossier_if_wanted();
                 self.blame_after_source_loaded();
             }
-            WorkerResp::LineFound { seq, line } => self.line_found(seq, line),
+            WorkerResp::LineFound { seq, path, line } => self.line_found(seq, path, line),
             WorkerResp::ShownCompared {
                 seq,
                 path,
@@ -2350,7 +2337,7 @@ impl AppState {
                 self.repo_files = files.iter().map(|info| info.path.clone()).collect();
                 self.answer_places_changed();
                 self.repo_file_info = files;
-                // Browsing a ref with nothing open lands on the ref's first file.
+                // The files at a commit open at one of them, whatever the reader was in.
                 let first_browse_file = (self.is_read_only_browse()
                     && (self.pending_repo_handoff.is_none() || handoff_missing)
                     && self.source_view.is_none()
@@ -2626,6 +2613,11 @@ impl AppState {
             self.pending_repo_handoff = None;
             self.code.asked.clear();
             self.forget_history();
+            self.forget_file_dossier();
+            // The files listed are of the tree that was left.
+            self.repo_files.clear();
+            self.repo_file_info.clear();
+            self.answer_places_changed();
             // What was on its way was too. The commits ask for theirs as they come on screen.
             self.background.load = None;
             self.background.jump = None;
@@ -2833,6 +2825,10 @@ impl AppState {
     }
 
     fn say_target_switched(&mut self) {
+        if let Some(browse) = BrowseRef::of_target(&self.config.target) {
+            self.status_message = Some(format!("{}.", browse.banner()));
+            return;
+        }
         let target = &self.config.target;
         let name = match &self.workspace {
             Some(ws) if target.is_checked_out() => {

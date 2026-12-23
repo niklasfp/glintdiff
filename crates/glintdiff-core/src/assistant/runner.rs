@@ -74,6 +74,8 @@ pub fn mcp_server_command(
         repo_path.display().to_string(),
     ];
     let explicit_base = cli_base.map(str::trim).filter(|b| !b.is_empty());
+    // The files at a commit are compared with nothing, whatever the app was started with.
+    let explicit_base = explicit_base.filter(|_| !BrowseRef::is_target(target));
     let mode = match target {
         DiffTarget::BranchAndWorkingTree => "branch",
         DiffTarget::CommittedOnly => "committed",
@@ -681,6 +683,31 @@ mod tests {
             assert_eq!(answer.try_recv(), Ok(PermissionDecision::Cancelled));
             assert_eq!(broker.waiting(), 0);
         }
+    }
+
+    #[test]
+    fn mcp_server_command_opens_the_files_at_a_commit_and_no_comparison() {
+        let target = BrowseRef::new("abc123", "v1.0.0").review_target();
+        let DiffTarget::Range { name, .. } = &target else {
+            panic!("{target:?}");
+        };
+        let cmd = mcp_server_command(
+            Path::new("/opt/glintdiff"),
+            Path::new("/work/repo"),
+            Some("origin/main"),
+            &target,
+            "mcp",
+        );
+        let name = name.as_deref().unwrap();
+        let of_review = [
+            "--base",
+            "abc123",
+            "--head",
+            "abc123",
+            "--review-name",
+            name,
+        ];
+        assert_eq!(cmd[3..9], of_review);
     }
 
     #[test]

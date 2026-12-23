@@ -206,7 +206,7 @@ impl AppState {
 
     /// Opens Hand off beside the diff.
     pub fn open_hand_off(&mut self) {
-        if self.workspace.is_none() {
+        if self.workspace.is_none() || self.refuses_review_of_files() {
             return;
         }
         if self.is_reloading() {

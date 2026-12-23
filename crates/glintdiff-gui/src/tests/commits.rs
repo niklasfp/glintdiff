@@ -556,6 +556,71 @@ fn the_switch_and_the_way_back_stand_still() {
     }
 }
 
+/// The head of the list keeps room for a second button beside the one that hides the list, and
+/// cuts no name of the switch, however many files and commits there are and however narrow the
+/// list was made.
+#[test]
+fn the_switch_is_whole_beside_two_buttons_at_every_width_of_the_list() {
+    let fx = long_file_fixture();
+    let mut rt = window_of(&fx, 1320.0);
+    let keys = crate::code_sides::CODE_SIDES.map(|side| side.key());
+    let mut in_one_line = Vec::new();
+    for (files, commits) in [(3, 2), (42, 17), (4321, 512)] {
+        for list in [crate::MIN_NAV_WIDTH, 230.0, crate::DEFAULT_NAV_WIDTH, 420.0] {
+            rt.update(|s, _| {
+                s.nav_width = list;
+                s.summary.total_files = files;
+                let of = &mut s.workspace.as_mut().unwrap().context.commits;
+                let one = of[0].clone();
+                of.resize(commits, one);
+            });
+            settle(&mut rt);
+            let case = format!("{files} files, {commits} commits, {list} wide");
+            let switch = element_rect(&rt, crate::code_sides::SIDE_SWITCH_KEY);
+            let sides = keys.map(|key| element_rect(&rt, key));
+            for [x, _, w, _] in sides {
+                assert!(
+                    x + w <= switch[0] + switch[2] + 0.5,
+                    "{case}: {sides:?} in {switch:?}"
+                );
+            }
+            // What is written in it: whole in its side, and in one line only while a second
+            // button fits beside it as well.
+            let elements = rt.elements();
+            let mut written = 0.0;
+            for (key, side) in keys.iter().zip(sides) {
+                let path = &elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap()
+                    .path;
+                let texts = elements
+                    .iter()
+                    .filter(|e| e.path.starts_with(path) && e.text.is_some());
+                for text in texts {
+                    let [x, _, w, _] = text.rect;
+                    assert!(
+                        x >= side[0] && x + w <= side[0] + side[2] + 0.5,
+                        "{case}: {text:?}"
+                    );
+                    written += w + 4.0;
+                }
+            }
+            let one_line = sides.iter().all(|side| (side[1] - sides[0][1]).abs() < 1.0);
+            if one_line {
+                assert!(written + 10.0 + 64.0 + 16.0 <= list, "{case}: {written}");
+            }
+            in_one_line.push((list, one_line));
+        }
+    }
+    assert!(
+        in_one_line
+            .iter()
+            .all(|(list, one)| *one == (*list >= 260.0)),
+        "{in_one_line:?}"
+    );
+}
+
 #[test]
 fn a_diff_is_drawn_the_same_way_on_both_sides() {
     let fx = long_file_fixture();
@@ -785,7 +850,7 @@ fn a_page_of_commits_that_was_asked_for_before_the_filter_does_not_come_in() {
         s.commits_in_view(0..end);
         s.history.filter = rune::TextEdit::new("Own");
         s.apply_commit_filter();
-        s.history_toggle_merges();
+        s.toggle_merges();
     });
     assert!(rt.state.history.is_loading());
     while answer(&mut rt) {

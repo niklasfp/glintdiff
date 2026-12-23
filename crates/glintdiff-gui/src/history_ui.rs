@@ -11,8 +11,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use glintdiff_core::history::{
-    CommitDetail, CommitLog, CommitLogEntry, CommitLogQuery, CommitScope, FileDossier,
-    HistorySubView, short_id,
+    CommitDetail, CommitLog, CommitLogEntry, CommitLogQuery, CommitScope, FileDossier, short_id,
 };
 use rune::TextEdit;
 
@@ -45,7 +44,7 @@ pub(crate) enum CommitFile {
 
 /// What the Commits side holds: the commits that are listed and the one that is open.
 pub struct HistoryUi {
-    pub sub_view: HistorySubView,
+    open: bool,
     /// The commits of every branch are listed instead (`a`).
     pub all_branches: bool,
     /// The commits that are its own, listed first; `None` where there is nothing to tell them
@@ -98,7 +97,7 @@ impl Default for HistoryUi {
 impl HistoryUi {
     pub fn new() -> Self {
         Self {
-            sub_view: HistorySubView::Files,
+            open: false,
             all_branches: false,
             own: None,
             own_seq: 0,
@@ -127,12 +126,17 @@ impl HistoryUi {
 
     /// Whether the side is on screen, or would be if nothing covered it.
     pub(crate) fn is_open(&self) -> bool {
-        self.sub_view != HistorySubView::Files
+        self.open
+    }
+
+    /// The side comes on screen; what the pane shows then is the caller's to say.
+    pub(crate) fn open(&mut self) {
+        self.open = true;
     }
 
     /// The side goes from the screen; what it listed stays.
     pub(crate) fn close(&mut self) {
-        self.sub_view = HistorySubView::Files;
+        self.open = false;
     }
 
     /// Whether a page of what is listed is on its way.
@@ -347,23 +351,13 @@ fn build_rows(detail: &CommitDetail) -> Vec<InspectorRow> {
 const LOADING_COMMIT: &str = "Loading the commit…";
 
 impl AppState {
-    /// `gc`: between the commits and the files of the repository.
-    pub fn toggle_history_subview(&mut self) {
-        self.select_history_subview(match self.tab() {
-            WindowTab::History => HistorySubView::Files,
-            _ => HistorySubView::Commits,
-        });
-    }
-
-    /// Shows the commits, or every file, with the keyboard in the list.
-    pub fn select_history_subview(&mut self, view: HistorySubView) {
-        self.show_tab(
-            match view {
-                HistorySubView::Files => WindowTab::Code,
-                HistorySubView::Commits | HistorySubView::Branches => WindowTab::History,
-            },
-            None,
-        );
+    /// `gc`: to the commits, and from there to every file, with the keyboard in the list.
+    pub fn toggle_commits(&mut self) {
+        let to = match self.tab() {
+            WindowTab::History => WindowTab::Code,
+            _ => WindowTab::History,
+        };
+        self.show_tab(to, None);
         self.keyboard_to(FocusPane::Files);
     }
 
@@ -427,7 +421,7 @@ impl AppState {
 
     /// What is asked for: the commits that are its own, and the ones below them.
     fn log_scopes(&self) -> (Option<CommitScope>, CommitScope) {
-        if self.history.all_branches && self.has_no_own_commits() {
+        if self.history.all_branches && self.offers_all_branches() {
             return (None, CommitScope::AllBranches);
         }
         let context = self.workspace.as_ref().map(|ws| &ws.context);
@@ -457,6 +451,12 @@ impl AppState {
         context.is_none_or(|context| {
             context.merge_base_oid.is_none() || context.merge_base_oid == context.head_oid
         })
+    }
+
+    /// Whether Commits can list every branch: where the review has no commits of its own. The
+    /// files at a commit have its history and no other.
+    pub(crate) fn offers_all_branches(&self) -> bool {
+        self.has_no_own_commits() && !self.is_read_only_browse()
     }
 
     /// Applies the text typed into the filter field: it becomes the log's query and the
@@ -563,14 +563,14 @@ impl AppState {
     }
 
     /// `a`: the commits of every branch, or the ones of the review again.
-    pub fn history_cycle_scope(&mut self) {
+    pub fn toggle_all_branches(&mut self) {
         self.history.all_branches = !self.history.all_branches;
         self.clear_log_rows();
         self.reload_commit_log();
     }
 
     /// `m`: leaves merge commits out, or lists them again.
-    pub fn history_toggle_merges(&mut self) {
+    pub fn toggle_merges(&mut self) {
         self.history.log.query.hide_merges = !self.history.log.query.hide_merges;
         self.clear_log_rows();
         self.reload_commit_log();
@@ -871,8 +871,8 @@ impl AppState {
 
     // ----- The facts about a file ---------------------------------------------------------
 
-    /// The facts about the file are of a tree that is left: they are read again, also those
-    /// that are being read.
+    /// Another review shows: the facts about a file are read again, also those that are being
+    /// read, for it can have a file of the same path.
     pub(crate) fn forget_file_dossier(&mut self) {
         self.file_dossier = FileInfoUi {
             seq: self.file_dossier.seq + 1,
@@ -889,7 +889,7 @@ impl AppState {
         if !crate::code_ui::shows_file_page(self) {
             return;
         }
-        let Some(path) = self.path_in_shown_tree() else {
+        let Some(path) = self.path_now() else {
             self.file_dossier.dossier = None;
             self.file_dossier.path = None;
             self.rebuild_file_info();
@@ -933,7 +933,7 @@ impl AppState {
     /// is already there. The rows are the core model: the source file's own and the dossier's.
     pub(crate) fn rebuild_file_info(&mut self) {
         let facts = || match &self.file_dossier.dossier {
-            Some(dossier) if Some(&dossier.path) == self.path_in_shown_tree().as_ref() => {
+            Some(dossier) if Some(&dossier.path) == self.path_now().as_ref() => {
                 glintdiff_core::history::dossier_rows(dossier)
             }
             _ => Vec::new(),

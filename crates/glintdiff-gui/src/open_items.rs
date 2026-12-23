@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use glintdiff_core::git::{DiffTarget, RepoContext};
 use glintdiff_core::history::CommitLogQuery;
 use glintdiff_core::pull_request::PullRequestKey;
-use glintdiff_core::refs::{WorktreeInfo, review_name};
+use glintdiff_core::refs::{BrowseRef, WorktreeInfo, review_name};
 use glintdiff_core::review_queue::{Known, QueueRow};
 use glintdiff_core::review_scope::RangePart;
 use glintdiff_core::store::FilesDone;
@@ -29,6 +29,7 @@ use glintdiff_core::workspace_view::WorkspaceViews;
 
 use crate::code_ui::CodePlace;
 use crate::commits_ui::ListCursor;
+use crate::file_time::TreePlace;
 use crate::frame_ui::{TabKeyboard, WindowTab, nav_scope_of, shortcut};
 use crate::history_ui::CommitFile;
 use crate::places::MainPlace;
@@ -40,7 +41,7 @@ use crate::{AppState, MainViewMode, PaletteAction, WorkspaceView};
 #[derive(Clone, Debug)]
 pub(crate) struct ReviewPlace {
     pub(crate) tab: WindowTab,
-    /// What Changes and Code remember: the side panel's tab, the navigator, a browsed ref.
+    /// What Changes and Code remember: the side panel's tab and the navigator.
     pub(crate) views: WorkspaceViews,
     pub(crate) changes: Option<MainPlace>,
     pub(crate) code: Option<MainPlace>,
@@ -121,6 +122,22 @@ pub struct OpenItem {
     status: ItemStatus,
     /// Where the reader was. `None` for the active item, and for one that was never left.
     place: Option<ReviewPlace>,
+    /// Of the files at a commit: the item they were opened from last, which is where the way
+    /// back leads, and the base that one compares with.
+    opened_from: Option<u64>,
+    base: Option<String>,
+}
+
+/// The files at a commit that were asked for, until they are open.
+#[derive(Clone, Debug)]
+struct FilesAsked {
+    target: DiffTarget,
+    /// The file the reader was in, and whether it was asked for in the version of it that is
+    /// there: then it shows also where these files are open already, at another one.
+    place: Option<TreePlace>,
+    of_place: bool,
+    from: Option<u64>,
+    base: String,
 }
 
 /// How far the review of an item has come, and whether it needs the reviewer.
@@ -195,6 +212,8 @@ pub struct OpenItems {
     /// Where the reader was in the item that is being opened, until its tab shows
     /// ([`AppState::show_arriving_item`]).
     arriving: Option<ReviewPlace>,
+    /// What the files at a commit were asked for with.
+    files_asked: Option<FilesAsked>,
     /// Counts the changes to which items there are and what they are called.
     version: u64,
 }
@@ -402,7 +421,15 @@ impl AppState {
             cli_base: self.config.cli_base.clone(),
             status: ItemStatus::default(),
             place: None,
+            opened_from: None,
+            base: None,
         };
+        if let Some(asked) = &self.open_items.files_asked
+            && asked.target == item.target
+        {
+            item.opened_from = asked.from;
+            item.base = Some(asked.base.clone());
+        }
         let items = &mut self.open_items;
         items.active = Some(item.id);
         items.version += 1;
@@ -411,6 +438,8 @@ impl AppState {
                 let before = &mut items.items[at];
                 item.id = before.id;
                 item.status = before.status;
+                item.opened_from = item.opened_from.or(before.opened_from);
+                item.base = item.base.or_else(|| before.base.take());
                 items.active = Some(item.id);
                 items.arriving = before.place.take();
                 *before = item;
@@ -505,9 +534,18 @@ impl AppState {
     /// files. Every place it was left at goes to the frame at once and stays there until its
     /// tab shows it, so the reader can go to any tab, or leave again, without waiting for the
     /// changes to be listed. A review that is new here starts at its changes, with the side
-    /// panel the reader had. The worker has to run: History asks it for its commits at once.
+    /// panel the reader had. The worker has to run: Commits asks it for them at once.
     pub(crate) fn show_arriving_item(&mut self) {
-        let arriving = self.open_items.arriving.take();
+        let mut arriving = self.open_items.arriving.take();
+        let asked = self.open_items.files_asked.take();
+        let asked = asked.filter(|asked| asked.target == self.config.target);
+        let asked = asked.filter(|asked| arriving.is_none() || asked.of_place);
+        if let Some(place) = arriving.as_mut().filter(|_| asked.is_some()) {
+            // One of its files was asked for: it takes the place of the one it was left at.
+            place.code = None;
+            place.tab = WindowTab::Code;
+            place.views.set_active(WorkspaceView::Repo);
+        }
         self.views = match &arriving {
             Some(place) => place.views.clone(),
             None => self.views_for_new_item(),
@@ -537,6 +575,9 @@ impl AppState {
                 self.enter_history();
             }
         }
+        if let Some(asked) = asked {
+            self.open_in_tree(asked.place);
+        }
         self.nav_rows_changed();
         self.keyboard_to_kept_pane();
     }
@@ -547,6 +588,10 @@ impl AppState {
         let mut views = WorkspaceViews::new();
         for view in [WorkspaceView::Review, WorkspaceView::Repo] {
             views.memory_of_mut(view).inspector_tab = self.views.memory_of(view).inspector_tab;
+        }
+        if self.is_read_only_browse() {
+            // There is no review to start at.
+            views.set_active(WorkspaceView::Repo);
         }
         views
     }
@@ -626,6 +671,67 @@ impl AppState {
         } else {
             self.open_item_repository(item.workdir, again);
         }
+    }
+
+    // ----- The files at a commit ----------------------------------------------------------
+
+    /// Opens the files of the repository as `browse` has them, an item of its own beside the
+    /// review, which stays open; read-only, with nothing checked out. Asks first when text
+    /// would be lost. They open at the file and line the reader is at, or where they were left.
+    pub fn request_browse(&mut self, browse: BrowseRef) {
+        self.open_files_at(browse, false);
+    }
+
+    /// [`Self::request_browse`] for the very version of the file that is on screen: it shows
+    /// there, also when these files are open at another one.
+    pub(crate) fn browse_version(&mut self, browse: BrowseRef) {
+        self.open_files_at(browse, true);
+    }
+
+    fn open_files_at(&mut self, browse: BrowseRef, of_place: bool) {
+        if self.switch_awaits_answer() || self.quit_awaits_answer() {
+            return;
+        }
+        let shown = self.browse_ref().filter(|_| !self.is_switching_review());
+        if shown.is_some_and(|shown| shown.rev == browse.rev) {
+            self.show_tab(WindowTab::Code, None);
+            self.status_message = Some("These are the files of that commit.".to_string());
+            return;
+        }
+        let target = browse.review_target();
+        // The way back leads to a review, also from files that were opened from other files.
+        let from = match self.is_read_only_browse() {
+            true => self.item_beside_files(),
+            false => self.open_items.active,
+        };
+        self.open_items.files_asked = Some(FilesAsked {
+            target: target.clone(),
+            place: self.place_in_tree(&browse.rev),
+            of_place,
+            from,
+            base: self.review_base(),
+        });
+        self.request_target_switch(target);
+    }
+
+    /// From the files at a commit to the item they were opened from, or to what is checked out
+    /// when that was closed since. They stay in the strip.
+    pub(crate) fn leave_files_at_commit(&mut self) {
+        match self.item_beside_files() {
+            Some(item) => self.switch_to_item(item),
+            None => self.request_target_switch(DiffTarget::default()),
+        }
+    }
+
+    /// The item the files on screen were opened from, while it is open.
+    pub(crate) fn item_beside_files(&self) -> Option<u64> {
+        let from = self.open_items.get(self.open_items.active?)?.opened_from?;
+        self.open_items.get(from).map(|item| item.id)
+    }
+
+    /// The base the review they were opened from compares with.
+    pub(crate) fn base_beside_files(&self) -> Option<String> {
+        self.open_items.get(self.open_items.active?)?.base.clone()
     }
 
     /// A worktree on Home: what is checked out in the working tree at `path`. Its item when it is
@@ -787,6 +893,8 @@ impl AppState {
                     waiting,
                 },
                 place: None,
+                opened_from: None,
+                base: None,
             });
         }
     }

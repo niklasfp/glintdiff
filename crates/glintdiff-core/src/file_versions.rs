@@ -14,8 +14,8 @@
 
 use crate::diff::{DiffOptions, compute_file_diff, line_across};
 use crate::error::{CoreError, Result};
-use crate::git::DiffTarget;
 use crate::git::FileChangeStat;
+use crate::git::{DiffTarget, SourceFileBlob};
 use crate::history::{change_of, context_of_commit, in_first_parent, short_id};
 use crate::shown_file::ShownFile;
 use crate::store::DerivedStatus;
@@ -158,14 +158,44 @@ impl ReviewWorkspace {
         Ok(line_across(&from, &to, line))
     }
 
-    fn text_of_version(&self, version: &FileVersion, allow_large: bool) -> Result<String> {
+    /// [`Self::line_in_version`] for a file that can have another name there: `other_name`, which
+    /// counts only where the file of the first name is missing. Returns the name it has.
+    pub fn line_under_either_name(
+        &self,
+        from: &LineIn,
+        line: u32,
+        to: &FileVersion,
+        other_name: Option<&str>,
+        allow_large: bool,
+    ) -> (String, Result<u32>) {
+        let renamed = other_name.map(|name| FileVersion {
+            path: name.to_string(),
+            ..to.clone()
+        });
+        let is_there = |version: &FileVersion| {
+            let blob = self.blob_of_version(version, false);
+            // One over the load limit has no bytes and is there all the same.
+            blob.is_ok_and(|blob| blob.bytes.is_some() || blob.truncated)
+        };
+        let renamed = renamed.filter(|renamed| !is_there(to) && is_there(renamed));
+        let to = renamed.as_ref().unwrap_or(to);
+        let line = self.line_in_version(from, line, to, allow_large);
+        (to.path.clone(), line)
+    }
+
+    fn blob_of_version(&self, version: &FileVersion, allow_large: bool) -> Result<SourceFileBlob> {
         let path = &version.path;
-        let blob = match &version.rev {
+        match &version.rev {
             Some(rev) => self.git.read_repo_file_at_rev(path, rev, allow_large),
             None => self
                 .git
                 .read_repo_file(&self.context, &version.target, path, allow_large),
-        }?;
+        }
+    }
+
+    fn text_of_version(&self, version: &FileVersion, allow_large: bool) -> Result<String> {
+        let path = &version.path;
+        let blob = self.blob_of_version(version, allow_large)?;
         if blob.truncated || blob.bytes.is_none() || blob.is_binary {
             return Err(no_lines(path));
         }

@@ -246,7 +246,7 @@ impl AppState {
         let changed = self.is_change(&place.path) || self.still_read_change(&place.path).is_some();
         let shows_diff = match place.rev {
             Some(_) => self.reads_commit(),
-            None => changed && !self.reads_commit() && !self.is_read_only_browse(),
+            None => changed && !self.reads_commit(),
         };
         if place.view == MainViewMode::Diff && !shows_diff {
             return false;

@@ -308,14 +308,10 @@ fn heading(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
     })
 }
 
-/// That the panel does not read the ref that is browsed or the older version of the file, and
+/// That the panel does not read the older version of the file, and
 /// why Code Mode cannot run with this agent once the reviewer asked for it.
 fn notes(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
-    let elsewhere = if s.is_read_only_browse() {
-        Some(glintdiff_core::refs::BROWSE_AI_NOTE)
-    } else {
-        (s.reads_old_version()).then_some(glintdiff_core::refs::VERSION_AI_NOTE)
-    };
+    let elsewhere = (s.reads_old_version()).then_some(glintdiff_core::refs::VERSION_AI_NOTE);
     let browse = elsewhere.map(|note| {
         text(note)
             .key("assistant-browse-note")

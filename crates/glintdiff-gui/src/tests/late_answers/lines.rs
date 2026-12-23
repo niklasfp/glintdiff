@@ -25,12 +25,16 @@ struct At {
     /// The line of Code when an older version was asked for: `H` closes the commits and is back
     /// there, wherever the reader went in between.
     left: Option<u32>,
+    /// The item the files at a commit were opened from: there is nothing to review among them.
+    files_of: Option<usize>,
 }
 
 struct Lines {
     rt: Runtime<AppState>,
     fx: Fixture,
-    items: [At; 2],
+    items: Vec<At>,
+    /// The commits whose files are open, with their items.
+    commits: Vec<(String, usize)>,
     /// The item that was asked for last.
     on: usize,
     /// Where `Ctrl-o` leads.
@@ -96,11 +100,13 @@ impl Lines {
             code: constant,
             changes: Some(constant),
             left: None,
+            files_of: None,
         };
         Self {
             rt,
             fx,
-            items: [at(250), at(230)],
+            items: vec![at(250), at(230)],
+            commits: Vec::new(),
             on: 1,
             back: Vec::new(),
             crossing: None,
@@ -196,7 +202,8 @@ impl Lines {
             // The diff of a commit has lines of its own, and an item on its way none yet.
             || matches!(step, "\\" | "move" | "jump") && tab == WindowTab::History
             || matches!(step, "\\" | "move" | "jump" | "back") && !self.rt.state.tab_shows_file()
-            || step == "item" && self.written
+            || matches!(step, "item" | "browse") && self.written
+            || matches!(step, "\\" | "2") && self.items[self.on].files_of.is_some()
             || !matches!(step, "answer" | "all") && self.rt.state.is_switching_review()
         {
             return;
@@ -309,25 +316,27 @@ impl Lines {
                 if self.rt.state.tab() != WindowTab::Code {
                     return;
                 }
-                if self.rt.state.is_read_only_browse() {
-                    self.rt.update(|s, _| s.return_to_working_tree());
-                    rest(&mut self.rt);
-                } else if self.rt.state.source_rev.is_some()
-                    && self.rt.state.shown_path() != Some(READER)
-                {
+                let rev = self.rt.state.source_rev.clone();
+                if let Some(rev) = rev {
+                    if self.rt.state.shown_path() == Some(READER) {
+                        return;
+                    }
                     text_key(&mut self.rt, "g");
                     text_key(&mut self.rt, "O");
+                    self.opens_files_at(rev);
+                } else if let Some(from) = self.at().files_of {
+                    self.rt.update(|s, _| s.leave_files_at_commit());
+                    rest(&mut self.rt);
+                    self.goes_to(from);
                 }
             }
             "item" => {
                 if self.crossing.is_some() {
                     self.all_answers();
                 }
-                let to = 1 - self.on;
+                let to = (self.on + 1) % self.items.len();
                 item_key(&mut self.rt, &(to + 1).to_string());
-                self.on = to;
-                self.back.clear();
-                self.crossing = None;
+                self.goes_to(to);
             }
             _ => unreachable!("{step}"),
         }
@@ -341,6 +350,43 @@ impl Lines {
             WindowTab::Changes => at.changes = Some(constant),
             _ => at.code = constant,
         }
+    }
+
+    /// The item `to` was asked for. Its jumps are its own.
+    fn goes_to(&mut self, to: usize) {
+        self.on = to;
+        self.back.clear();
+        self.crossing = None;
+    }
+
+    /// The files at `rev` were asked for at the line the reader is on: an item of its own, or
+    /// the one that has them already.
+    fn opens_files_at(&mut self, rev: String) {
+        let here = *self.at();
+        let from = self.on;
+        let open = self.commits.iter().find(|(open, _)| *open == rev);
+        if let Some((_, at)) = open {
+            let at = *at;
+            self.goes_to(at);
+            let kept = self.items[at].files_of;
+            self.items[at] = At {
+                tab: WindowTab::Code,
+                code: here.code,
+                changes: None,
+                left: None,
+                files_of: kept,
+            };
+            return;
+        }
+        self.commits.push((rev, self.items.len()));
+        self.items.push(At {
+            tab: WindowTab::Code,
+            code: here.code,
+            changes: None,
+            left: None,
+            files_of: Some(from),
+        });
+        self.goes_to(self.items.len() - 1);
     }
 
     /// The file is written beside the app while an older version of it shows.
@@ -386,6 +432,6 @@ fn other_random_versions_reloads_and_late_answers_keep_the_line() {
 }
 
 #[test]
-fn random_versions_before_a_browsed_commit_is_there_keep_the_line() {
+fn random_versions_before_the_files_at_a_commit_are_there_keep_the_line() {
     play_lines(95_105, 120);
 }

@@ -117,6 +117,11 @@ impl WindowTab {
         }
     }
 
+    /// Whether the tab is about a review: the files at a commit have none.
+    pub const fn is_of_review(self) -> bool {
+        matches!(self, Self::Overview | Self::Changes)
+    }
+
     pub fn from_digit(digit: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|tab| tab.digit() == digit)
     }
@@ -373,7 +378,7 @@ impl AppState {
 
     /// Shows `tab` as it was left: its file, line and scroll position, its list and its panel.
     pub fn show_tab(&mut self, tab: WindowTab, tx: Option<&mut Tx>) {
-        if self.workspace.is_none() {
+        if self.workspace.is_none() || tab.is_of_review() && self.refuses_review_of_files() {
             return;
         }
         self.close_home();
@@ -384,7 +389,7 @@ impl AppState {
     /// for an answer that comes after the reader went there.
     pub(crate) fn change_tab(&mut self, tab: WindowTab, tx: Option<&mut Tx>) {
         let from = self.tab();
-        if from == tab {
+        if from == tab || tab.is_of_review() && self.is_read_only_browse() {
             return;
         }
         self.frame.crossing = None;
@@ -670,7 +675,7 @@ impl AppState {
     /// The commits come on screen: the list as it was left, and the diff that was in the pane.
     pub(crate) fn enter_history(&mut self) {
         self.park_pane();
-        self.history.sub_view = glintdiff_core::history::HistorySubView::Commits;
+        self.history.open();
         self.nav_scope = NavScope::AllFiles;
         self.frame.commit_list_again = true;
         self.refresh_commit_log();
@@ -788,6 +793,9 @@ impl AppState {
     /// `\`: from Changes to the same file and line in Code, and back. From the tabs without a
     /// file it goes to the one beside them.
     pub fn cross_over(&mut self, tx: Option<&mut Tx>) {
+        if self.refuses_review_of_files() {
+            return;
+        }
         match self.tab() {
             WindowTab::Changes => self.see_in_code(tx),
             WindowTab::Code => self.see_in_changes(tx),
@@ -901,16 +909,10 @@ impl AppState {
         };
         self.enter_view(WorkspaceView::Repo);
         self.main_view_mode = MainViewMode::Source;
-        if self.is_read_only_browse() {
-            self.open_line_of_changes(&path, line);
-        } else {
-            self.pending_repo_handoff = Some((path.clone(), line));
-            self.ensure_repo_files_loaded();
-            if self.repo_files_loaded
-                && self.repo_files_target.as_ref() == Some(&self.repo_target())
-            {
-                self.resolve_repo_handoff(tx);
-            }
+        self.pending_repo_handoff = Some((path.clone(), line));
+        self.ensure_repo_files_loaded();
+        if self.repo_files_loaded && self.repo_files_target.as_ref() == Some(&self.repo_target()) {
+            self.resolve_repo_handoff(tx);
         }
         self.frame.crossing = origin.map(|origin| Crossing {
             from: WindowTab::Changes,
@@ -1109,6 +1111,10 @@ impl AppState {
 
     /// Shows `tab` in the side panel, on the page that has it: this one, or the one beside it.
     pub(crate) fn show_panel(&mut self, tab: InspectorTab) {
+        let of_review = matches!(tab, InspectorTab::PrAndIssues | InspectorTab::Comments);
+        if of_review && self.refuses_review_of_files() {
+            return;
+        }
         if tab == InspectorTab::PrAndIssues {
             self.show_tab(WindowTab::Overview, None);
             return;
@@ -1294,6 +1300,16 @@ pub(crate) static BRANCH_ICON: Icon = Icon {
     ),
 };
 
+/// A label with its hole: a tag.
+pub(crate) static TAG_ICON: Icon = Icon {
+    name: "glintdiff-tag",
+    view: 15.0,
+    body: concat!(
+        r#"<path d="M2.5 3.5A1 1 0 0 1 3.5 2.5H7.6L12.5 7.4A1 1 0 0 1 12.5 8.8L8.8 12.5A1 1 0 0 1 7.4 12.5L2.5 7.6Z" stroke="currentColor" stroke-width="1" fill="none" stroke-linejoin="round"/>"#,
+        r#"<circle cx="5.3" cy="5.3" r="0.9" stroke="currentColor" stroke-width="1" fill="none"/>"#
+    ),
+};
+
 /// Two lines side by side: a comparison.
 pub(crate) static COMPARE_ICON: Icon = Icon {
     name: "glintdiff-compare",
@@ -1305,6 +1321,13 @@ pub(crate) static COMPARE_ICON: Icon = Icon {
 };
 
 /// A magnifying glass: the command palette.
+/// A folder: the files at a commit.
+pub(crate) static FILES_ICON: Icon = Icon {
+    name: "glintdiff-files",
+    view: 15.0,
+    body: r#"<path d="M1.5 12V3.5H5.8L7.3 5.2H13.5V12Z" stroke="currentColor" stroke-width="1" fill="none" stroke-linejoin="round"/>"#,
+};
+
 static SEARCH_ICON: Icon = Icon {
     name: "glintdiff-search",
     view: 15.0,
@@ -1493,9 +1516,9 @@ fn name_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 );
             }
             name = name.child(strong(title.name));
-            // A pull request is not checked out here: which worktree is open says nothing about
-            // it, and its title needs the room.
-            let here = !matches!(title.kind, OpenKind::PullRequest(_));
+            // A pull request and the files at a commit are not checked out here: which worktree
+            // is open says nothing about them, and the name needs the room.
+            let here = !matches!(title.kind, OpenKind::PullRequest(_) | OpenKind::Files);
             if let Some(badge) = s.worktree_badge().filter(|_| here) {
                 spoken = format!("{spoken}, {badge}");
                 name = name.child(
@@ -1555,6 +1578,10 @@ fn tabs(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .items_end();
     for tab in TITLE_TABS {
         let (key, name) = tab;
+        if key != CODE_TAB_KEY && s.is_read_only_browse() {
+            // The files at a commit are no review to have an overview of.
+            continue;
+        }
         let active = tab == shown;
         let label = row().gap(6.0).center_y().child(
             text(name)
@@ -1641,7 +1668,7 @@ fn primary_action_count(s: &AppState) -> usize {
 /// The one main button of what is open: Finish review for a pull request, Hand off for work
 /// that is only on this machine.
 fn primary_action(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
-    if s.covers_review() || s.workspace.is_none() {
+    if s.covers_review() || s.workspace.is_none() || s.is_read_only_browse() {
         return None;
     }
     let name = s.primary_action_label();
@@ -1803,7 +1830,8 @@ fn review_facts(controls: El, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 /// checked-out branch.
 fn snapshot_badge(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
     let ws = s.workspace.as_ref()?;
-    if s.config.target.is_checked_out() {
+    // The banner of the files at a commit says it.
+    if s.config.target.is_checked_out() || s.is_read_only_browse() {
         return None;
     }
     let phrase = review_phrase(&ws.context);
@@ -1828,7 +1856,19 @@ fn snapshot_badge(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
 fn facts_bar(controls: El, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     // As high as the button beside it: this bar has none of its own.
     let controls = controls.min_h(theme.fonts.small.line_height + 10.0);
-    let controls = review_facts(controls, s, theme, kit).children(snapshot_badge(s, theme, kit));
+    let controls = match s.browse_ref() {
+        // Nothing is compared: the files are of one commit, which the banner names by its ref.
+        Some(browse) => controls.child(
+            text(format!(
+                "Commit {}",
+                glintdiff_core::history::short_id(&browse.rev)
+            ))
+            .key("browsed-commit")
+            .font(theme.small(kit))
+            .color(theme.ink_secondary),
+        ),
+        None => review_facts(controls, s, theme, kit).children(snapshot_badge(s, theme, kit)),
+    };
     match s.tab() {
         // At the end of the line, where they are on Changed.
         WindowTab::History => controls

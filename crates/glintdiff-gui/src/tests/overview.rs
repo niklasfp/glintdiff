@@ -1180,7 +1180,7 @@ fn a_commit_opens_in_the_list_of_the_review_however_that_was_narrowed() {
             s.history.filter = rune::TextEdit::new("Own 1".to_string());
             s.apply_commit_filter();
         }),
-        ("no merges", |s| s.history_toggle_merges()),
+        ("no merges", |s| s.toggle_merges()),
         ("the earlier commits", |s| s.toggle_before()),
     ];
     for (when, leave) in left {
@@ -1298,20 +1298,23 @@ fn a_comment_and_a_file_open_as_they_are_now_beside_an_older_version_in_code() {
     let comment = format!("overview-comment-{}", rt.state.all_comments[0].id);
     for browsed in [false, true] {
         for link in [comment.as_str(), "overview-continue"] {
-            let when = format!("{link}, browsed: {browsed}");
+            let when = format!("{link}, with the files at the commit open: {browsed}");
             text_key(&mut rt, "4");
             settle(&mut rt);
-            if !rt.state.is_read_only_browse() && !rt.state.file_time_open() {
+            if !rt.state.file_time_open() {
                 text_key(&mut rt, "H");
                 settle(&mut rt);
             }
-            while !rt.state.is_read_only_browse() && !rt.state.reads_old_version() {
+            while !rt.state.reads_old_version() {
                 text_key(&mut rt, "<");
                 settle(&mut rt);
             }
-            if browsed && !rt.state.is_read_only_browse() {
+            if browsed {
                 text_key(&mut rt, "g");
                 text_key(&mut rt, "O");
+                settle(&mut rt);
+                assert!(rt.state.is_read_only_browse(), "{when}");
+                press(&mut rt, Key::Escape, plain());
                 settle(&mut rt);
             }
             text_key(&mut rt, "1");
@@ -1330,8 +1333,7 @@ fn a_comment_and_a_file_open_as_they_are_now_beside_an_older_version_in_code() {
             // Code still has the version the reader left there.
             text_key(&mut rt, "4");
             settle(&mut rt);
-            let older = rt.state.reads_old_version() || rt.state.is_read_only_browse();
-            assert!(older, "{when}");
+            assert!(rt.state.reads_old_version(), "{when}");
             is_on(&rt, 250, &format!("back in Code, {when}"));
         }
     }
@@ -1349,7 +1351,7 @@ fn a_filter_of_the_commits_does_not_go_without_a_word() {
             s.history.filter = rune::TextEdit::new("Base".to_string());
             s.apply_commit_filter();
         }),
-        (Some(gone), |s| s.history_toggle_merges()),
+        (Some(gone), |s| s.toggle_merges()),
         (None, |s| s.toggle_before()),
     ];
     for (at, (said, leave)) in left.into_iter().enumerate() {

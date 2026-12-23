@@ -326,7 +326,7 @@ impl AppState {
 
     /// `b` on a commit: reads the files of the repository as it has them.
     pub fn browse_commit(&mut self, oid: &str) {
-        self.request_browse(BrowseRef::of_commit(oid));
+        self.browse_version(BrowseRef::of_commit(oid));
     }
 
     /// `o` on the diff of a commit: the whole file as that commit has it, on All files.
@@ -610,7 +610,7 @@ pub(crate) fn commits_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if e.key == Key::Escape {
-        s.show_tab(WindowTab::Changes, Some(tx));
+        s.back_to_review(Some(tx));
         return true;
     }
     let Key::Text(t) = &e.key else {
@@ -628,8 +628,8 @@ pub(crate) fn commits_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             }
             tx.focus_when_shown(COMMIT_FILTER_KEY, false);
         }
-        "a" if s.has_no_own_commits() => s.history_cycle_scope(),
-        "m" => s.history_toggle_merges(),
+        "a" if s.offers_all_branches() => s.toggle_all_branches(),
+        "m" => s.toggle_merges(),
         "D" => s.cross_over(Some(tx)),
         // They are for the review and the list of what it changes.
         "v" | "x" | "X" | "c" | "R" | "z" | "U" | "t" => {
@@ -672,13 +672,13 @@ pub(crate) fn render_list(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .gap(4.0)
         .flex_wrap()
         // A review lists its own commits and what they build on, and no others.
-        .children(s.has_no_own_commits().then(|| {
+        .children(s.offers_all_branches().then(|| {
             toggle(
                 "hist-scope",
                 "All branches",
                 history.all_branches,
                 "List the commits of every branch (a)",
-                AppState::history_cycle_scope,
+                AppState::toggle_all_branches,
             )
         }))
         .child(toggle(
@@ -686,12 +686,12 @@ pub(crate) fn render_list(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             "Hide merges",
             history.log.query.hide_merges,
             "Leave merge commits out (m)",
-            AppState::history_toggle_merges,
+            AppState::toggle_merges,
         ));
     let header = col()
         .w_full()
         .px(8.0)
-        .pb(8.0)
+        .py(8.0)
         .gap(6.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
         .child(col().key(COMMIT_FILTER_KEY).w_full().child(filter))
@@ -1040,7 +1040,11 @@ pub(crate) fn commit_head(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<E
             .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
             // The way back keeps its place on the first line, however narrow the pane is: what
             // is said of the commit goes onto further lines beside it.
-            .child(line().child(facts).child(back_to_review(theme, kit)))
+            .child(
+                line()
+                    .child(facts)
+                    .children((!s.is_read_only_browse()).then(|| back_to_review(theme, kit))),
+            )
             // In a narrow pane the button goes below the subject.
             .child(line().flex_wrap().child(subject).child(browse)),
     )

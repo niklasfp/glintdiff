@@ -78,9 +78,7 @@ pub fn render_app(
     if let Some(notice) = crate::crash_ui::render_crash_notice(s, theme, kit) {
         page = page.child(notice);
     }
-    if s.view() == WorkspaceView::Repo
-        && s.is_read_only_browse()
-        && !s.covers_review()
+    if !s.covers_review()
         && let Some(banner) = render_browse_banner(s, theme, kit)
     {
         page = page.child(banner);
@@ -341,7 +339,8 @@ fn render_inspector_splitter(theme: &GuiTheme) -> El {
         })
 }
 
-/// The banner of Browse-at-Ref: what is read, that it is read-only, and the one step back.
+/// The banner over the files at a commit: what is read, that it is read-only, and the one step
+/// back.
 fn render_browse_banner(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
     let browse = s.browse_ref()?;
     Some(
@@ -360,21 +359,7 @@ fn render_browse_banner(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El>
                     .color(theme.info),
             )
             .child(el().grow(1.0))
-            .child(
-                row()
-                    .key("browse-ref-return")
-                    .px(8.0)
-                    .py(3.0)
-                    .radius(4.0)
-                    .fill(theme.selected_bg)
-                    .cursor(Cursor::Pointer)
-                    .on_press(|st: &mut AppState| st.return_to_working_tree())
-                    .child(
-                        text("Return to working tree")
-                            .font(theme.small(kit))
-                            .color(theme.accent),
-                    ),
-            ),
+            .child(crate::commits_ui::back_to_review(theme, kit)),
     )
 }
 
@@ -504,7 +489,7 @@ fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let mut header = col()
         .w_full()
         .px(8.0)
-        .pb(8.0)
+        .py(8.0)
         .gap(6.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
         .children(
@@ -1411,7 +1396,7 @@ fn path_spans(path: &str, theme: &GuiTheme) -> Vec<rune::Span> {
 fn gone_file_sentence(s: &AppState, sv: &glintdiff_core::SourceFileView) -> Option<String> {
     let path = &sv.path;
     let nothing_read = sv.blob.bytes.is_none() && !sv.blob.truncated && !sv.blob.is_binary;
-    let of_review = s.source_rev.is_none() && !s.is_read_only_browse();
+    let of_review = s.source_rev.is_none();
     let change = s.entries.iter().filter(|_| of_review).find_map(|e| {
         let deleted = e.stat.kind == glintdiff_core::git::FileChangeKind::Deleted;
         if e.stat.path == *path && deleted {
@@ -1474,7 +1459,7 @@ fn render_source_pane(
         );
     }
 
-    if is_changed && !s.is_read_only_browse() && s.source_rev.is_none() {
+    if is_changed && s.source_rev.is_none() {
         header = header.child(
             row()
                 .key("btn-view-diff")
@@ -3389,6 +3374,7 @@ fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     });
     let on_page = on_page.flatten();
     let msg = s.status_message.as_deref().or(on_page.as_deref());
+    let hints = msg.is_none();
     let msg = msg.unwrap_or(
         match s.tab() {
             WindowTab::Overview => crate::overview_view::status_hints(s),
@@ -3403,8 +3389,13 @@ fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             }
         },
     );
+    // The files at a commit have two of the sides.
+    let msg = match msg.strip_prefix("1-4 views") {
+        Some(rest) if hints && s.is_read_only_browse() => Cow::from(format!("3/4 views{rest}")),
+        _ => Cow::from(msg),
+    };
     let msg: Cow<'_, str> = if cfg!(target_os = "macos") || s.status_message.is_some() {
-        msg.into()
+        msg
     } else {
         msg.replace('⌘', "Ctrl+").into()
     };
