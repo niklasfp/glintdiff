@@ -575,8 +575,7 @@ impl AppState {
         // Whatever was asked of the tree that is being left is dropped: its answer would be
         // another target's file, definition or dossier.
         self.forget_load();
-        self.file_dossier.seq += 1;
-        self.file_dossier.dossier = None;
+        self.forget_file_dossier();
         self.file_info.clear();
         self.repo_files.clear();
         // The classified listing belongs to the tree the app just left, and the filters are
@@ -599,6 +598,9 @@ impl AppState {
                 self.keyboard_to(FocusPane::Files);
             }
             self.nav_scope = crate::NavScope::AllFiles;
+        } else {
+            // The banner goes and the pane can be empty for a moment.
+            self.keyboard_to(self.focused_pane());
         }
         self.main_rows_changed();
         self.nav_rows_changed();

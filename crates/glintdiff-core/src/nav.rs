@@ -967,6 +967,10 @@ pub struct JumpLocation {
     /// version again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_rev: Option<String>,
+    /// What the files were read at, which can be a commit that was browsed: the line is one of
+    /// the file there. `None` in a frontend that does not say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<crate::git::DiffTarget>,
 }
 
 /// Bounded browser/Vim-style jump history stack (`Ctrl-o` back, `Ctrl-i` forward).
@@ -1002,6 +1006,7 @@ impl JumpHistory {
                 && last.main_view_mode == current.main_view_mode
                 && last.rev == current.rev
                 && last.source_rev == current.source_rev
+                && last.tree == current.tree
         }) {
             return;
         }

@@ -276,7 +276,7 @@ impl AppState {
             (MainViewMode::Source, None) => {
                 let asked = self.ask_for_place_of_now(&place);
                 self.load_source(&place.path);
-                self.wait_for_place_of_now(asked);
+                self.wait_for_line(asked);
             }
         }
         true

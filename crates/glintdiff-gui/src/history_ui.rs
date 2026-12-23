@@ -1102,6 +1102,15 @@ impl AppState {
         }
     }
 
+    /// The facts about the file are of a tree that is left: they are read again, also those
+    /// that are being read.
+    pub(crate) fn forget_file_dossier(&mut self) {
+        self.file_dossier = FileInfoUi {
+            seq: self.file_dossier.seq + 1,
+            ..FileInfoUi::default()
+        };
+    }
+
     /// Asks for the dossier when the `File Info` tab shows a file it has none for.
     pub fn request_dossier_if_wanted(&mut self) {
         if !self.panel_shown() || self.view() != crate::WorkspaceView::Repo {

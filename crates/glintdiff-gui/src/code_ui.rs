@@ -28,8 +28,9 @@ pub struct CodeUi {
     pub time: Option<FileTime>,
     /// Where the reader was in the version of now, while an older one shows.
     pub(crate) now: Option<NowPlace>,
-    /// The line that is being worked out in another version, and the last such question.
-    pub(crate) asked: Option<LineAsked>,
+    /// The lines that are being worked out in another version, each for something else, and
+    /// the last such question.
+    pub(crate) asked: Vec<LineAsked>,
     pub(crate) line_seq: u64,
     /// The file whose commits were open when the item was left: they are read again when it is
     /// back in the pane.
@@ -71,7 +72,7 @@ impl AppState {
         self.restore_search(place.search);
         self.code.list = place.list;
         self.code.time = None;
-        self.code.asked = None;
+        self.code.asked.clear();
         self.code.now = place.now;
         self.code.time_again = place.time;
     }

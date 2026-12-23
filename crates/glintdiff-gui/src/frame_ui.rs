@@ -636,6 +636,7 @@ impl AppState {
         self.main_view_mode = MainViewMode::Source;
         let place = self.frame.code_place.take();
         self.pending_repo_handoff = match place {
+            Some(place) if self.waits_for_listing(&place) => Some((place.path, place.line)),
             Some(place) if self.open_place(place.clone()) => None,
             _ => shown.or_else(|| self.pending_repo_handoff.take()),
         };
@@ -876,10 +877,16 @@ impl AppState {
         };
         self.enter_view(WorkspaceView::Repo);
         self.main_view_mode = MainViewMode::Source;
-        self.pending_repo_handoff = Some((path.clone(), line));
-        self.ensure_repo_files_loaded();
-        if self.repo_files_loaded && self.repo_files_target.as_ref() == Some(&self.repo_target()) {
-            self.resolve_repo_handoff(tx);
+        if self.is_read_only_browse() {
+            self.open_line_of_changes(&path, line);
+        } else {
+            self.pending_repo_handoff = Some((path.clone(), line));
+            self.ensure_repo_files_loaded();
+            if self.repo_files_loaded
+                && self.repo_files_target.as_ref() == Some(&self.repo_target())
+            {
+                self.resolve_repo_handoff(tx);
+            }
         }
         self.frame.crossing = origin.map(|origin| Crossing {
             from: WindowTab::Changes,
@@ -891,15 +898,11 @@ impl AppState {
     /// Opens the file and line of Code in Changes: the diff of a changed file, with more
     /// context when the line is outside it, or the source of an unchanged one.
     pub(crate) fn see_in_changes(&mut self, tx: Option<&mut Tx>) {
-        let Some(path) = self.path_now() else {
-            self.show_tab(WindowTab::Changes, tx);
-            return;
-        };
-        // The version of now can have been written since it was left for an older one.
-        match self.line_now().filter(|_| self.source_rev.is_none()) {
-            Some(line) => self.cross_to_changes(path, line, tx),
-            // Another version of the file is in the pane: the line is worked out first.
-            None => self.ask_line_for_changes(path),
+        match self.place_for_changes() {
+            None => self.show_tab(WindowTab::Changes, tx),
+            Some((path, Some(line))) => self.cross_to_changes(path, line, tx),
+            // The line is of another version of the file: it is worked out first.
+            Some((path, None)) => self.ask_line_for_changes(path),
         }
     }
 

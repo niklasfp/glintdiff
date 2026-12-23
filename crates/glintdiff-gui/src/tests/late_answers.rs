@@ -11,6 +11,7 @@ use crate::preview::{DIFF_SCROLL_KEY, SOURCE_SCROLL_KEY};
 use crate::settings::SETTINGS_PAGE_KEY;
 
 mod asked_since;
+mod lines;
 mod pane;
 mod parts;
 
@@ -42,7 +43,7 @@ fn item_key(rt: &mut Runtime<AppState>, number: &str) {
     press(rt, Key::Text(number.into()), command());
 }
 
-fn focused_key(rt: &Runtime<AppState>) -> Option<String> {
+pub(super) fn focused_key(rt: &Runtime<AppState>) -> Option<String> {
     rt.elements()
         .into_iter()
         .find(|e| e.focused && !e.exiting)

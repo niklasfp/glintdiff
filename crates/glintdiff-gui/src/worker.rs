@@ -838,7 +838,6 @@ impl AppState {
     /// before is overtaken, and nothing else is asked until the answer is there: it would be
     /// answered against a review the pane does not show yet.
     pub(crate) fn request_reload(&mut self, then: AfterReload) {
-        self.forget_line_asked();
         if let Some(w) = &self.watcher {
             w.clear();
         }
@@ -920,6 +919,7 @@ impl AppState {
     /// Asks the worker whether the file in the pane has changed under the reader; `agent` is
     /// the one at work, if the change can be from then.
     pub(crate) fn look_at_shown_file(&mut self, agent: Option<&'static str>) {
+        self.file_of_now_can_have_moved();
         // A file on its way is looked at once it is there; it may have been read before the
         // change. The look asked for first says whether the agent was at work.
         if self.background.load.is_some() || self.background.reload.is_some() {
@@ -1015,7 +1015,8 @@ impl AppState {
         b.file_seq += 1;
         // A definition that was being looked up belongs to the file the reviewer just left.
         b.nav_seq += 1;
-        if b.jump.as_ref().is_some_and(|jump| jump.path != load.path) {
+        // Nor does a version whose line is worked out go where a jump into another one led.
+        if (b.jump.as_ref()).is_some_and(|jump| jump.path != load.path || load.line.is_some()) {
             b.jump = None;
         }
         if b.reload.is_some() || b.changes == ChangeList::Awaited {
@@ -1136,6 +1137,12 @@ impl AppState {
             line: Some(line),
             unchanged: false,
         });
+    }
+
+    /// Whether a version of the file is on its way into the pane.
+    pub(crate) fn version_comes(&self) -> bool {
+        let load = self.background.load.as_ref();
+        load.is_some_and(|load| load.line.is_some())
     }
 
     /// The line the version on its way into the pane opens at has been worked out. Returns
@@ -1264,7 +1271,8 @@ impl AppState {
         let shown = self.shown_path() == Some(load.path.as_str())
             && self.main_view_mode == load.view
             && self.source_rev == load.rev;
-        if shown && jump.is_none() {
+        // One that is asked for again opens at a line of its own.
+        if shown && jump.is_none() && load.line.is_none() {
             return None;
         }
         let kept = self.cursor_line().filter(|_| load.cursor_carries);
@@ -2232,7 +2240,8 @@ impl AppState {
                 // Browsing a ref with nothing open lands on the ref's first file.
                 let first_browse_file = (self.is_read_only_browse()
                     && (self.pending_repo_handoff.is_none() || handoff_missing)
-                    && self.source_view.is_none())
+                    && self.source_view.is_none()
+                    && self.pending_load().is_none())
                 .then(|| self.repo_files.first().cloned())
                 .flatten();
                 self.repo_files_truncated = truncated;
@@ -2249,7 +2258,7 @@ impl AppState {
                 self.repo_files_loaded = true;
                 self.clear_repo_files_request();
                 self.repo_files_arrived();
-                self.resolve_repo_handoff(None);
+                self.keeping_lines_asked(|s| s.resolve_repo_handoff(None));
             }
             WorkerResp::ExternalSynced { report } => {
                 self.background.syncing = false;
@@ -2499,6 +2508,7 @@ impl AppState {
             self.returning_to = None;
             self.place_scroll = None;
             self.pending_repo_handoff = None;
+            self.code.asked.clear();
             self.forget_history();
             // It is another piece of work: its views as it was left, or its changes.
             self.show_arriving_item();
@@ -2614,7 +2624,7 @@ impl AppState {
             }
             return true;
         }
-        self.request_load(load);
+        self.keeping_lines_asked(|s| s.request_load(load));
         true
     }
 
@@ -2647,6 +2657,10 @@ impl AppState {
     }
 
     fn show_selected_again(&mut self) {
+        self.keeping_lines_asked(Self::load_selected_again);
+    }
+
+    fn load_selected_again(&mut self) {
         let in_diff = |s: &Self, path: &str| s.entries.iter().any(|e| e.stat.path == path);
         match self.selected_path.clone() {
             Some(path) if self.main_view_mode == MainViewMode::Source => {

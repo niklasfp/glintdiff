@@ -18,9 +18,10 @@
 
 use glintdiff_core::file_versions::{FileVersion, LineIn};
 use glintdiff_core::focus::FocusPane;
-use glintdiff_core::git::FileChangeKind;
+use glintdiff_core::git::{DiffTarget, FileChangeKind};
 use glintdiff_core::history::{FileHistory, FileHistoryEntry, FileHistoryPage};
 use glintdiff_core::refs::BrowseRef;
+use glintdiff_core::review_scope::RangePart;
 use glintdiff_core::shown_file::ShownFile;
 use rune::{Cursor, El, TextStyle, Tx, col, el, row, text};
 use rune_kit::Kit;
@@ -62,6 +63,9 @@ pub(crate) struct NowPlace {
     /// The text `place` is a line of, while the item is open: the file can be written meanwhile,
     /// and then that line is another number.
     text: Option<ShownFile>,
+    /// The line of the file as it is on disk by now that is the one of `place`. `None` while
+    /// that is not known: the file was written, or can have been, since it was last compared.
+    on_disk: Option<u32>,
     /// The reader has been on the same line since, whichever versions they looked at.
     stayed: bool,
     /// Where they came to in the version that is in the pane.
@@ -80,7 +84,20 @@ impl NowPlace {
 
     /// What is kept of it for an item that is not on screen: no text of a file.
     pub(crate) fn without_text(self) -> Self {
-        Self { text: None, ..self }
+        Self {
+            text: None,
+            on_disk: None,
+            ..self
+        }
+    }
+
+    /// The line of the version of now it was left on.
+    fn line_left(&self) -> VersionLine {
+        VersionLine {
+            path: self.place.path.clone(),
+            rev: None,
+            line: self.place.line,
+        }
     }
 
     /// The text of the version of now that was left, when `line` is one of it.
@@ -110,16 +127,71 @@ pub struct FileTime {
 }
 
 /// What the line a version is asked for is for.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 enum LineFor {
     /// The version on its way into the pane opens there.
     Load,
+    /// The same for a line the reader saved: they are told when the versions cannot be compared.
+    SavedLine,
     /// The place in the version of now that is being returned to.
     Place,
     /// The same line in Changes (`\`).
     Changes { path: String },
-    /// The file opens there once the files of the other tree are listed.
-    Tree { path: String },
+    /// The file opens there once the files of the other tree are listed. `from` is the text the
+    /// line is counted in until then.
+    Tree { path: String, from: Box<LineIn> },
+    /// Which line of the file on disk the one is that the version of now at `path` was left on.
+    Now { path: String },
+}
+
+/// The questions that take each other's place. One of another kind stands beside them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineSlot {
+    /// Where the file on its way into the pane opens: it goes with that file.
+    Pane,
+    /// Where the file opens that waits for a listing: it goes with that file.
+    Listing,
+    /// Where the reader goes on in Changes: until they ask for something else.
+    Changes,
+    /// What is only kept.
+    Now,
+}
+
+impl LineFor {
+    fn slot(&self) -> LineSlot {
+        match self {
+            Self::Load | Self::SavedLine | Self::Place => LineSlot::Pane,
+            Self::Tree { .. } => LineSlot::Listing,
+            Self::Changes { .. } => LineSlot::Changes,
+            Self::Now { .. } => LineSlot::Now,
+        }
+    }
+}
+
+/// The file `path` as `tree` has it. A range is read as the review is resolved now, so the
+/// commit it was of is named.
+fn version_in(path: &str, tree: DiffTarget) -> FileVersion {
+    FileVersion {
+        path: path.to_string(),
+        rev: commit_of(&tree).or(tree.range_head()).map(str::to_string),
+        target: tree,
+    }
+}
+
+/// What is said of a line that was saved in another version of the file when the two cannot be
+/// compared.
+pub(crate) const LINE_OF_ANOTHER_VERSION: &str = "That position is from another version of the file: this is the same line number, not surely the same line.";
+
+/// The one commit whose files `target` shows, when it is one commit.
+pub(crate) fn commit_of(target: &DiffTarget) -> Option<&str> {
+    match target {
+        DiffTarget::SingleCommit { rev } => Some(rev),
+        DiffTarget::Range {
+            part: RangePart::Commit { rev },
+            ..
+        } => Some(rev),
+        _ => None,
+    }
 }
 
 /// The file that opens in another tree of Code ([`AppState::open_in_tree`]).
@@ -200,8 +272,40 @@ impl AppState {
         renamed.unwrap_or_else(|| path.to_string())
     }
 
-    /// Where the cursor is in the version in the pane.
+    /// The path the older tree that is listed has for the file `path` of the review: the one
+    /// from before when the review renames it and that is the one it has.
+    fn path_in_older_tree(&self, path: &str) -> String {
+        let is_listed = |path: &String| self.repo_files.binary_search(path).is_ok();
+        let entry = self.entries.iter().find(|entry| entry.stat.path == path);
+        let before = entry.and_then(|entry| entry.stat.old_path.clone());
+        let before = before.filter(|before| is_listed(before) && !is_listed(&path.to_string()));
+        before.unwrap_or_else(|| path.to_string())
+    }
+
+    /// Where the reader is in Code: in the version in the pane or in what is on its way there.
+    /// While its line is being worked out, the line it is worked out from.
+    fn here(&self) -> Option<VersionLine> {
+        let place = self.main_place()?;
+        if place.view != MainViewMode::Source {
+            return None;
+        }
+        match &self.code.now {
+            Some(now) if place.line == 0 => Some(now.from.clone()),
+            // A file that is opened without a line starts at its top.
+            _ => Some(VersionLine {
+                path: place.path,
+                rev: place.rev,
+                line: place.line.max(1),
+            }),
+        }
+    }
+
+    /// Where the cursor is in the version in the pane, which can be about to give way to
+    /// another. `None` while the pane still has the diff of Changes.
     fn line_in_pane(&self) -> Option<VersionLine> {
+        if self.main_view_mode != MainViewMode::Source {
+            return None;
+        }
         Some(VersionLine {
             path: self.shown_path()?.to_string(),
             rev: self.source_rev.clone(),
@@ -233,15 +337,28 @@ impl AppState {
         if !older {
             return None;
         }
-        // Without a listing it is not known that the file is gone.
+        // Without a listing it is not known that the file is gone, nor is it of a file past
+        // the end of one that was cut.
+        let past_the_cut = |path: &String| {
+            self.repo_files_truncated && self.repo_files.last().is_some_and(|last| last < path)
+        };
         let is_there = |path: &String| {
             self.is_read_only_browse()
                 || self.repo_files.is_empty()
+                || past_the_cut(path)
                 // In the order of the listing, which is sorted.
                 || self.repo_files.binary_search(path).is_ok()
         };
         let path = self.path_now().filter(is_there);
-        let line = path.as_ref().and_then(|_| self.line_now());
+        // The assistant reads the file on disk, which can have been written since.
+        let on_disk = || match &self.code.now {
+            Some(now) if self.source_rev.is_some() => now.on_disk,
+            _ => self.line_now(),
+        };
+        let line = path
+            .as_ref()
+            .and_then(|_| self.line_now())
+            .and_then(|_| on_disk());
         Some((path, line))
     }
 
@@ -314,6 +431,7 @@ impl AppState {
             let in_pane = here.rev.is_none() && self.line_in_pane().as_ref() == Some(&here);
             self.code.now = Some(NowPlace {
                 stayed: place.line > 0,
+                on_disk: Some(place.line).filter(|line| *line > 0 && in_pane),
                 place,
                 text: in_pane.then(|| self.text_in_pane()).flatten(),
                 landed: None,
@@ -322,20 +440,16 @@ impl AppState {
             });
             return Some(here);
         }
-        let here = self.line_in_pane()?;
+        let here = self.here()?;
+        // A version is on its way: the reader has been nowhere since it was asked for.
+        let comes = self.returning_to.is_none() && self.version_comes();
         let now = self.code.now.as_mut()?;
-        now.stayed &= now.landed.as_ref().is_none_or(|landed| *landed == here);
-        now.from = if now.stayed {
-            VersionLine {
-                path: now.place.path.clone(),
-                rev: None,
-                line: now.place.line,
-            }
-        } else if now.landed.is_some() {
-            here
-        } else {
-            now.from.clone()
-        };
+        let left = now.line_left();
+        if !(comes && now.stayed) {
+            let landed = now.landed.as_ref() == Some(&here);
+            now.stayed = here == left || now.stayed && landed;
+        }
+        now.from = if now.stayed { left } else { here };
         now.reads = path.to_string();
         Some(now.from.clone())
     }
@@ -357,12 +471,89 @@ impl AppState {
         // text arrives.
         self.code.found = None;
         self.ask_for_line(from, to, LineFor::Load);
-        let asked = self.code.asked.take();
+        self.load_at_line_asked(path, rev, line);
+    }
+
+    /// Loads the version whose line has just been asked for; `line` is the one without an
+    /// answer.
+    fn load_at_line_asked(&mut self, path: &str, rev: Option<&str>, line: u32) {
+        let asked = self.take_question_of_pane();
         let line = self.code.found.take().unwrap_or(line);
         self.load_version(path, rev, line);
+        self.wait_for_line(asked);
+    }
+
+    /// The jump history leads to `line` of the file `path` in `tree`, which is not the tree
+    /// Code shows any more: the file of this one opens on the line that is the same. Where
+    /// that cannot be told the reader is told so.
+    pub(crate) fn open_line_of_tree(&mut self, path: &str, line: u32, tree: DiffTarget) {
+        let here = match self.commit_of_code() {
+            Some(_) => self.path_in_older_tree(path),
+            None => self.path_in_review(path),
+        };
+        self.returning_to = None;
+        self.clear_pending_jump();
+        self.code.found = None;
+        let from = LineIn::Version(version_in(path, tree));
+        let to = FileVersion {
+            path: here.clone(),
+            rev: None,
+            target: self.repo_target(),
+        };
+        self.send_line_question(from, line, to, LineFor::SavedLine);
+        self.load_at_line_asked(&here, None, line);
+    }
+
+    fn take_question_of_pane(&mut self) -> Option<LineAsked> {
+        let of_pane = |asked: &LineAsked| asked.what.slot() == LineSlot::Pane;
+        let at = self.code.asked.iter().position(of_pane)?;
+        Some(self.code.asked.remove(at))
+    }
+
+    /// The question stands while its file is on its way.
+    pub(crate) fn wait_for_line(&mut self, asked: Option<LineAsked>) {
         if self.pending_load().is_some() {
-            self.code.asked = asked;
+            self.code.asked.extend(asked);
         }
+    }
+
+    /// Asks for files again because the review was read again. The reader has asked for
+    /// nothing else, so what is being worked out about their line still counts.
+    pub(crate) fn keeping_lines_asked<R>(&mut self, load: impl FnOnce(&mut Self) -> R) -> R {
+        let asked = std::mem::take(&mut self.code.asked);
+        let done = load(self);
+        for asked in asked {
+            let slot = asked.what.slot();
+            // The file it is for did not come after all.
+            let for_nothing = slot == LineSlot::Pane && self.pending_load().is_none();
+            if !for_nothing && self.code.asked.iter().all(|new| new.what.slot() != slot) {
+                self.code.asked.push(asked);
+            }
+        }
+        done
+    }
+
+    /// The files of the working tree can have been written: which line of the file on disk the
+    /// reader left the version of now on is worked out again.
+    pub(crate) fn file_of_now_can_have_moved(&mut self) {
+        let target = self.repo_target();
+        if !target.includes_working_tree() || !self.has_worker() {
+            return;
+        }
+        let Some(now) = self.code.now.as_mut().filter(|now| now.place.line > 0) else {
+            return;
+        };
+        now.on_disk = None;
+        let (path, line) = (now.place.path.clone(), now.place.line);
+        let Some(text) = now.text.clone() else {
+            return;
+        };
+        let to = FileVersion {
+            path: path.clone(),
+            rev: None,
+            target,
+        };
+        self.send_line_question(LineIn::Shown(text), line, to, LineFor::Now { path });
     }
 
     fn text_in_pane(&self) -> Option<ShownFile> {
@@ -393,14 +584,7 @@ impl AppState {
             target: self.repo_target(),
         };
         self.send_line_question(LineIn::Shown(text), here.line, to, LineFor::Place);
-        self.code.asked.take()
-    }
-
-    /// The question of [`Self::ask_for_place_of_now`] stands while its file is on its way.
-    pub(crate) fn wait_for_place_of_now(&mut self, asked: Option<LineAsked>) {
-        if asked.is_some() && self.pending_load().is_some() {
-            self.code.asked = asked;
-        }
+        self.take_question_of_pane()
     }
 
     /// Asks the worker which line of `to` the line `from` is.
@@ -424,7 +608,9 @@ impl AppState {
     fn send_line_question(&mut self, from: LineIn, line: u32, to: FileVersion, what: LineFor) {
         self.code.line_seq += 1;
         let seq = self.code.line_seq;
-        self.code.asked = Some(LineAsked {
+        let slot = what.slot();
+        self.code.asked.retain(|asked| asked.what.slot() != slot);
+        self.code.asked.push(LineAsked {
             seq,
             what,
             otherwise: line,
@@ -449,12 +635,17 @@ impl AppState {
     /// The worker said which line it is. An answer to a question that was replaced, or whose
     /// reason is gone, changes nothing.
     pub(crate) fn line_found(&mut self, seq: u64, line: Option<u32>) {
-        let Some(asked) = self.code.asked.take_if(|asked| asked.seq == seq) else {
+        let Some(at) = self.code.asked.iter().position(|asked| asked.seq == seq) else {
             return;
         };
+        let asked = self.code.asked.remove(at);
+        let known = line;
         let line = line.unwrap_or(asked.otherwise);
+        if matches!(asked.what, LineFor::SavedLine) && known.is_none() {
+            self.status_message = Some(LINE_OF_ANOTHER_VERSION.to_string());
+        }
         match asked.what {
-            LineFor::Load => {
+            LineFor::Load | LineFor::SavedLine => {
                 if !self.version_opens_at(line) {
                     // The answer was there before the version was asked for.
                     self.code.found = Some(line);
@@ -468,11 +659,26 @@ impl AppState {
             // Home or the queue came over the file since: the reader is not sent anywhere.
             LineFor::Changes { .. } if self.covers_review() => {}
             LineFor::Changes { path } => self.cross_to_changes(path, line, None),
-            LineFor::Tree { path } => {
-                if let Some((waiting, at)) = &mut self.pending_repo_handoff
-                    && *waiting == path
+            LineFor::Tree { path, .. } => {
+                if let Some((waiting, at)) = &mut self.pending_repo_handoff {
+                    if *waiting == path && *at == asked.otherwise {
+                        *at = line;
+                    }
+                } else if let Some(place) = &mut self.frame.code_place
+                    && place.path == path
+                    && place.rev.is_none()
+                    && place.line == asked.otherwise
                 {
-                    *at = line;
+                    // Another tab was chosen before the files were listed.
+                    place.goes_to_line(line);
+                }
+            }
+            LineFor::Now { path } => {
+                if let Some(now) = &mut self.code.now
+                    && now.place.path == path
+                    && now.place.line == asked.otherwise
+                {
+                    now.on_disk = known;
                 }
             }
         }
@@ -480,12 +686,15 @@ impl AppState {
 
     /// Whether the line of the version on its way is still being worked out.
     pub(crate) fn line_is_asked(&self) -> bool {
-        (self.code.asked.as_ref()).is_some_and(|asked| asked.what == LineFor::Load)
+        (self.code.asked.iter())
+            .any(|asked| matches!(asked.what, LineFor::Load | LineFor::SavedLine))
     }
 
     /// The reader asked for something else than the line of a question was for.
     pub(crate) fn forget_line_asked(&mut self) {
-        self.code.asked = None;
+        self.code
+            .asked
+            .retain(|asked| matches!(asked.what.slot(), LineSlot::Now | LineSlot::Listing));
     }
 
     /// The tab is left: the answer to a question that is open is not waited for. A version on its
@@ -523,24 +732,69 @@ impl AppState {
         }
     }
 
-    /// `\` from a version whose line is not known in the version of now: Changes shows it when
-    /// the worker has found it.
-    pub(crate) fn ask_line_for_changes(&mut self, path: String) {
-        let Some(here) = self.line_in_pane() else {
-            return;
+    /// `\` from Code: which file Changes shows, and the line of it when that is known. A line
+    /// of another version has to be worked out ([`Self::ask_line_for_changes`]). `None` without
+    /// a file.
+    pub(crate) fn place_for_changes(&mut self) -> Option<(String, Option<u32>)> {
+        let Some(here) = self.here() else {
+            let (path, line) = self.pending_repo_handoff.as_ref()?;
+            let known = !self.is_read_only_browse() && self.line_for_listing().is_none();
+            return Some((self.path_in_review(path), known.then_some(*line)));
         };
-        // A reader who has not moved is on the line they left the version of now on.
-        let from = self.line_now().map_or(here, |line| VersionLine {
-            path: path.clone(),
-            rev: None,
-            line,
-        });
+        let now = self.code.now.as_ref();
+        let path = now.map_or(&here.path, |now| &now.place.path);
+        let path = self.path_in_review(path);
+        // The version of now that was left can have been written since: its number is one of the
+        // text it had then.
+        let of_text_left = self.source_rev.is_some()
+            && now.is_some_and(|now| now.line_left() == here && now.text.is_some());
+        let known = here.rev.is_none() && !self.is_read_only_browse() && !of_text_left;
+        Some((path, known.then_some(here.line)))
+    }
+
+    /// Asks which line of Changes the reader is on: it shows when the worker has found it.
+    pub(crate) fn ask_line_for_changes(&mut self, path: String) {
         let to = FileVersion {
             path: path.clone(),
             rev: None,
             target: self.config.target.clone(),
         };
-        self.ask_for_line(from, to, LineFor::Changes { path });
+        let what = LineFor::Changes { path };
+        let Some(here) = self.here() else {
+            // The file of Code waits for the listing of its tree.
+            let Some((path, line)) = self.pending_repo_handoff.clone() else {
+                return;
+            };
+            let of_tree = || LineIn::Version(version_in(&path, self.repo_target()));
+            let from = self.line_for_listing().cloned().unwrap_or_else(of_tree);
+            self.send_line_question(from, line, to, what);
+            return;
+        };
+        // A reader who has not moved is on the line they left the version of now on.
+        let now = self.code.now.as_ref().filter(|now| {
+            !self.is_read_only_browse() && now.stayed && now.landed.as_ref() == Some(&here)
+        });
+        let from = now.map_or(here, NowPlace::line_left);
+        self.ask_for_line(from, to, what);
+    }
+
+    /// Whether the line of `place`, which Code comes back to, is one of the tree from before
+    /// until the files of this one are listed.
+    pub(crate) fn waits_for_listing(&self, place: &MainPlace) -> bool {
+        self.code.asked.iter().any(|asked| {
+            matches!(&asked.what, LineFor::Tree { path, .. } if *path == place.path)
+                && place.rev.is_none()
+                && place.line == asked.otherwise
+        })
+    }
+
+    /// The text the line of the file that waits for a listing is counted in, while its line in
+    /// the tree that is listed is still being worked out.
+    fn line_for_listing(&self) -> Option<&LineIn> {
+        self.code.asked.iter().find_map(|asked| match &asked.what {
+            LineFor::Tree { from, .. } => Some(&**from),
+            _ => None,
+        })
     }
 
     /// Code is about to show another tree: which file opens there, the line it is on now and
@@ -584,9 +838,28 @@ impl AppState {
         })
     }
 
+    /// `\` from Changes while Code is at another commit, which has the line elsewhere: the file
+    /// opens there on the same line, once the files of that commit are listed.
+    pub(crate) fn open_line_of_changes(&mut self, path: &str, line: u32) {
+        let of_review = self.config.target.clone();
+        if self.repo_files_loaded && self.repo_files_target.as_ref() == Some(&self.repo_target()) {
+            self.open_line_of_tree(path, line, of_review);
+            return;
+        }
+        self.open_in_tree(Some(TreePlace {
+            path: path.to_string(),
+            line,
+            text: Some(LineIn::Version(version_in(path, of_review))),
+        }));
+        // After the question: the file opens when they are listed.
+        self.ensure_repo_files_loaded();
+    }
+
     /// The file of the tree Code shows from here on opens at `place`: at the line there that
     /// is the one the reader was on.
     pub(crate) fn open_in_tree(&mut self, place: Option<TreePlace>) {
+        let of_listing = |asked: &LineAsked| asked.what.slot() == LineSlot::Listing;
+        self.code.asked.retain(|asked| !of_listing(asked));
         let Some(place) = place else {
             self.pending_repo_handoff = None;
             return;
@@ -601,7 +874,10 @@ impl AppState {
             target: self.repo_target(),
         };
         // Answered before the listing the file waits for.
-        let what = LineFor::Tree { path: place.path };
+        let what = LineFor::Tree {
+            path: place.path,
+            from: Box::new(text.clone()),
+        };
         self.send_line_question(text, place.line, to, what);
     }
 
@@ -675,6 +951,7 @@ impl AppState {
             self.code.now = Some(NowPlace {
                 place,
                 text: None,
+                on_disk: None,
                 stayed: false,
                 landed: None,
                 from: here.clone(),
@@ -693,7 +970,7 @@ impl AppState {
 
     /// An older version could not be read: the pane stays on the version it has.
     pub(crate) fn version_not_read(&mut self) {
-        self.code.asked = None;
+        self.take_question_of_pane();
         if self.source_rev.is_none() {
             self.code.now = None;
         }

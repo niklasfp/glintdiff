@@ -3,9 +3,10 @@
 //! older version shows.
 
 use glintdiff_core::assistant::code_mode::AssistantMode;
-use glintdiff_core::refs::{BROWSE_AI_NOTE, VERSION_AI_NOTE};
+use glintdiff_core::refs::{BROWSE_AI_NOTE, BrowseRef, VERSION_AI_NOTE};
 
 use super::code::*;
+use super::late_answers::focused_key;
 use super::open_items::reading;
 use super::*;
 use crate::frame_ui::WindowTab;
@@ -235,6 +236,290 @@ fn a_version_after_an_edit_outside_opens_on_the_line_that_was_read() {
 
 // ----- The search and files that change ----------------------------------------------------
 
+/// `r` and a change of version, in every order and before any answer is there: the line is worked
+/// out in one version for another, and a reload that overlaps that is no reason to take its
+/// number instead. Each case starts so many versions back and presses these keys, and the first
+/// answer comes after each of them in turn.
+fn reload_beside_a_change_of_version(written: bool, cases: &[(usize, &str)]) {
+    let fx = versions_fixture();
+    let parser = fx.config.repo_path.join(PARSER);
+    let as_it_was = std::fs::read_to_string(&parser).unwrap();
+    let mut rt = code_on(&fx, 250);
+    for (back, keys) in cases {
+        for early in 1..=keys.len() {
+            let when = format!("{keys} from {back} back, an answer after {early}");
+            std::fs::write(&parser, &as_it_was).unwrap();
+            if rt.state.file_time_open() {
+                text_key(&mut rt, "H");
+            }
+            text_key(&mut rt, "r");
+            deliver(&mut rt);
+            go_to(&mut rt, 250);
+            deliver(&mut rt);
+            text_key(&mut rt, "H");
+            deliver(&mut rt);
+            for _ in 0..*back {
+                text_key(&mut rt, "<");
+                deliver(&mut rt);
+            }
+            assert_eq!(rt.state.source_rev.is_some(), *back > 0, "{when}");
+            if written {
+                edit(&fx, more_at_the_top);
+            }
+            rt.update(|s, _| s.hold_answers());
+            for (at, key) in keys.chars().enumerate() {
+                text_key(&mut rt, &key.to_string());
+                if at + 1 == early {
+                    answer(&mut rt);
+                }
+            }
+            deliver(&mut rt);
+            assert_eq!(rt.state.tab(), WindowTab::Code, "{when}");
+            let text = line_text(&rt.state);
+            assert!(text.contains("const LINE_250:"), "{when}: on {text:?}");
+        }
+    }
+}
+
+#[test]
+fn a_reload_beside_a_change_of_version_keeps_the_line() {
+    reload_beside_a_change_of_version(
+        false,
+        &[(0, "r<"), (0, "<r"), (0, "r<<<"), (0, "<<<r"), (3, "r>")],
+    );
+}
+
+#[test]
+fn a_reload_beside_a_change_of_version_keeps_the_line_of_a_file_that_was_written() {
+    reload_beside_a_change_of_version(
+        true,
+        &[(1, "rH"), (1, "Hr"), (1, "r>"), (1, ">r"), (3, "r>>>")],
+    );
+}
+
+/// `\\` from an older version has to wait for the line of Changes, also for longer when the
+/// review is read again before or after it was pressed.
+#[test]
+fn changes_shows_the_line_also_when_the_review_is_read_again() {
+    let fx = versions_fixture();
+    for (keys, moves) in [
+        (["r", "\\"], false),
+        (["r", "\\"], true),
+        (["\\", "r"], true),
+        (["<", "\\"], true),
+    ] {
+        let when = format!("{keys:?}, moved: {moves}");
+        let mut rt = code_on(&fx, 250);
+        versions_back(&mut rt, 2);
+        let constant = if moves { 243 } else { 250 };
+        go_to(&mut rt, constant);
+        rt.update(|s, _| s.hold_answers());
+        for key in keys {
+            text_key(&mut rt, key);
+        }
+        deliver(&mut rt);
+        assert_eq!(rt.state.tab(), WindowTab::Changes, "{when}");
+        is_on(&rt, constant, &when);
+        // Code is where it was, at the version that was asked for last.
+        text_key(&mut rt, "3");
+        deliver(&mut rt);
+        assert!(rt.state.source_rev.is_some(), "{when}");
+        is_on(&rt, constant, &format!("in Code, {when}"));
+    }
+}
+
+/// A tab whose file is on its way is already the one the keys are about.
+#[test]
+fn keys_right_after_a_tab_are_about_the_line_of_that_tab() {
+    let fx = versions_fixture();
+    for older in [false, true] {
+        for key in ["\\", "<"] {
+            let mut rt = code_on(&fx, 250);
+            text_key(&mut rt, "H");
+            settle(&mut rt);
+            if older {
+                text_key(&mut rt, "<");
+                settle(&mut rt);
+            }
+            text_key(&mut rt, "2");
+            settle(&mut rt);
+            go_to(&mut rt, 150);
+            rt.update(|s, _| s.hold_answers());
+            text_key(&mut rt, "3");
+            text_key(&mut rt, key);
+            deliver(&mut rt);
+            is_on(&rt, 250, &format!("{key}, from an older version: {older}"));
+        }
+    }
+}
+
+/// Saves the line the reader is on in the jump history and goes to `LINE_<constant>`.
+fn jump_to(rt: &mut Runtime<AppState>, constant: u32) {
+    rt.update(|s, _| {
+        let here = s.current_jump_location().unwrap();
+        s.jump_history.push(here);
+    });
+    go_to(rt, constant);
+}
+
+/// `Ctrl-o` before a version is there: the next key is about the line it went back to, in the
+/// version of now and in the one the pane has.
+#[test]
+fn a_step_back_beside_a_version_on_its_way_is_where_the_reader_is() {
+    let fx = versions_fixture();
+    for (older, keys) in [(false, "<"), (true, ">"), (true, "><"), (true, "<")] {
+        let when = format!("{keys}, from an older version: {older}");
+        let mut rt = code_on(&fx, 250);
+        if older {
+            versions_back(&mut rt, 1);
+        } else {
+            text_key(&mut rt, "H");
+            settle(&mut rt);
+        }
+        jump_to(&mut rt, 180);
+        rt.update(|s, _| s.hold_answers());
+        text_key(&mut rt, "<");
+        press(&mut rt, Key::Text("o".into()), ctrl());
+        assert_eq!(rt.state.jump_history.back_len(), 0, "{when}");
+        for key in keys.chars() {
+            text_key(&mut rt, &key.to_string());
+        }
+        deliver(&mut rt);
+        is_on(&rt, 250, &when);
+    }
+}
+
+/// Code waits for the files of another tree. A tab key and `\` before they are listed are about
+/// the line the file will open at, whichever answers are there by then.
+fn keys_before_the_listing(back_to_now: bool) {
+    let fx = versions_fixture();
+    let mut rt = code_on(&fx, 250);
+    versions_back(&mut rt, 3);
+    // It has the file under the name of now, and the line elsewhere.
+    let older = oids(&rt.state)[1].clone();
+    text_key(&mut rt, "2");
+    settle(&mut rt);
+    rt.update(|s, _| s.hold_answers());
+    for early in 0..3 {
+        for keys in ["\\", "23"] {
+            let when = format!("{keys} after {early} answers, to now: {back_to_now}");
+            // Changes is on another line than Code, and Code in the tree that is left.
+            go_to(&mut rt, 150);
+            text_key(&mut rt, "3");
+            deliver(&mut rt);
+            if rt.state.is_read_only_browse() != back_to_now {
+                let to = back_to_now.then(|| BrowseRef::of_commit(&older));
+                rt.update(|s, _| s.set_browse_ref(to));
+                deliver(&mut rt);
+            }
+            go_to(&mut rt, 250);
+            deliver(&mut rt);
+            is_on(&rt, 250, &when);
+            let to = (!back_to_now).then(|| BrowseRef::of_commit(&older));
+            rt.update(|s, _| s.set_browse_ref(to));
+            for _ in 0..early {
+                answer(&mut rt);
+            }
+            for key in keys.chars() {
+                text_key(&mut rt, &key.to_string());
+            }
+            deliver(&mut rt);
+            let tab = match keys {
+                "23" => WindowTab::Code,
+                _ => WindowTab::Changes,
+            };
+            assert_eq!(rt.state.tab(), tab, "{when}");
+            is_on(&rt, 250, &when);
+            text_key(&mut rt, "2");
+            deliver(&mut rt);
+        }
+    }
+}
+
+#[test]
+fn keys_before_a_browsed_commit_is_listed_are_about_the_same_line() {
+    keys_before_the_listing(false);
+}
+
+#[test]
+fn keys_before_the_working_tree_is_listed_again_are_about_the_same_line() {
+    keys_before_the_listing(true);
+}
+
+/// The pane is empty until the working tree is listed again, and the banner goes: the keyboard
+/// stays with the pane instead of a field beside it.
+#[test]
+fn the_way_back_from_a_commit_leaves_the_keyboard_in_the_pane() {
+    let fx = versions_fixture();
+    // No diff has been in the pane either.
+    let config = GuiConfig {
+        view: WorkspaceView::Repo,
+        ..fx.config.clone()
+    };
+    let mut rt = polled_window(AppState::from_config(config, false));
+    rt.update(|s, _| s.open_repo_file(PARSER, true));
+    settle(&mut rt);
+    rt.update(|s, _| s.keyboard_to(FocusPane::Diff));
+    versions_back(&mut rt, 2);
+    text_key(&mut rt, "g");
+    text_key(&mut rt, "O");
+    settle(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("diff-pane"));
+    rt.update(|s, _| s.hold_answers());
+    rt.update(|s, _| s.return_to_working_tree());
+    rest(&mut rt);
+    assert!(rt.state.shown_path().is_none());
+    let on = focused_key(&rt).unwrap_or_default();
+    assert!(on.starts_with("diff-pane"), "{on}");
+    text_key(&mut rt, "2");
+    assert_eq!(rt.state.tab(), WindowTab::Changes);
+}
+
+/// A position of the jump history is a line of the tree it was saved in: a commit that was
+/// browsed has the line elsewhere.
+#[test]
+fn a_step_back_to_another_tree_is_on_the_same_line() {
+    let fx = versions_fixture();
+    let mut rt = code_on(&fx, 250);
+    jump_to(&mut rt, 140);
+    versions_back(&mut rt, 3);
+    text_key(&mut rt, "g");
+    text_key(&mut rt, "O");
+    settle(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some(SCANNER));
+    go_to(&mut rt, 230);
+    jump_to(&mut rt, 170);
+    rt.update(|s, _| s.return_to_working_tree());
+    settle(&mut rt);
+    is_now_on(&rt, 170, "in the working tree");
+    // Saved in the commit, and then in the working tree while the commit is browsed again.
+    press(&mut rt, Key::Text("o".into()), ctrl());
+    settle(&mut rt);
+    is_now_on(&rt, 230, "a line of the commit");
+    versions_back(&mut rt, 3);
+    text_key(&mut rt, "g");
+    text_key(&mut rt, "O");
+    settle(&mut rt);
+    press(&mut rt, Key::Text("o".into()), ctrl());
+    settle(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some(SCANNER));
+    is_on(&rt, 250, "a line of the working tree");
+
+    // A commit that is not there any more tells nothing: the reader is told.
+    rt.update(|s, _| {
+        let mut here = s.current_jump_location().unwrap();
+        let rev = "0123456789abcdef0123456789abcdef01234567".to_string();
+        here.tree = Some(DiffTarget::SingleCommit { rev });
+        here.line = 12;
+        s.jump_history.push(here);
+    });
+    press(&mut rt, Key::Text("o".into()), ctrl());
+    settle(&mut rt);
+    assert_eq!(rt.state.cursor_line().unwrap().1, 12);
+    let said = rt.state.status_message.clone().unwrap_or_default();
+    assert!(said.contains("another version of the file"), "{said}");
+}
+
 fn found(s: &AppState) -> Vec<(String, u32, String)> {
     let results = &s.search.as_ref().expect("a search").results;
     let results = results.iter();
@@ -386,6 +671,56 @@ fn the_assistant_is_told_the_line_of_now_and_the_reader_what_it_reads() {
     deliver(&mut rt);
     assert_eq!(told(&rt.state).0.as_deref(), Some(PARSER));
     assert!(!drawn_text(&rt).contains(VERSION_AI_NOTE));
+}
+
+/// The agent writes the file while an older version of it shows: the line it is told is the one
+/// of the file on disk by then, and none while that is not known.
+#[test]
+fn the_assistant_is_told_the_line_of_the_file_that_was_written_since() {
+    let fx = versions_fixture();
+    let mut rt = code_on(&fx, 250);
+    versions_back(&mut rt, 3);
+    let told = |rt: &Runtime<AppState>| {
+        let context = rt.state.assistant_context();
+        assert_eq!(context.focused_path.as_deref(), Some(PARSER));
+        context.cursor.map(|(_, line)| line)
+    };
+    let before = line_on_disk(&fx, 250);
+    assert_eq!(told(&rt), Some(before));
+    edit(&fx, more_at_the_top);
+    rt.update(|s, _| {
+        s.hold_answers();
+        s.look_at_shown_file(None);
+    });
+    assert_eq!(told(&rt), None, "not known yet");
+    deliver(&mut rt);
+    assert_eq!(told(&rt), Some(before + 7));
+    assert_eq!(told(&rt), Some(line_on_disk(&fx, 250)));
+    // And the way back is to the same line.
+    text_key(&mut rt, "H");
+    deliver(&mut rt);
+    is_now_on(&rt, 250, "back");
+}
+
+/// A listing that was cut says nothing about the files past its end.
+#[test]
+fn a_file_past_the_end_of_a_cut_listing_is_not_taken_for_gone() {
+    let fx = versions_fixture();
+    let mut rt = code_on(&fx, 250);
+    versions_back(&mut rt, 3);
+    rt.update(|s, _| {
+        s.repo_files = vec!["src/first.rs".to_string()];
+    });
+    let told = |rt: &Runtime<AppState>| rt.state.assistant_context().focused_path;
+    assert_eq!(told(&rt), None, "the listing is whole: the file is gone");
+    rt.update(|s, _| s.repo_files_truncated = true);
+    assert_eq!(told(&rt).as_deref(), Some(PARSER));
+    let (_, line) = rt.state.cursor_line().unwrap();
+    secondary_click_source(&mut rt, line);
+    pick_from_code_menu(&mut rt, "ask-assistant");
+    settle(&mut rt);
+    let asked = rt.state.assistant_input.text.clone();
+    assert!(asked.contains(PARSER), "{asked}");
 }
 
 #[test]
@@ -594,6 +929,41 @@ fn the_commits_and_the_facts_of_a_file_are_those_of_the_browsed_commit() {
     settle(&mut rt);
     let listed = rt.state.code.time.as_ref().unwrap();
     assert_eq!(listed.history.entries[0].subject, "Drop five constants");
+}
+
+/// The facts that are being read when a commit is browsed, or left, are of the tree before:
+/// those of the other one are read.
+#[test]
+fn the_facts_do_not_stay_on_their_way_when_the_tree_changes() {
+    let fx = versions_fixture();
+    let mut rt = code_on(&fx, 250);
+    rt.update(|s, _| s.show_inspector_tab(InspectorTab::FileInfo));
+    settle(&mut rt);
+    // The first commit back has the file under the path of now.
+    versions_back(&mut rt, 1);
+    rt.update(|s, _| s.hold_answers());
+    for (browse, newest) in [
+        (true, "Change one constant"),
+        (false, "Change one constant"),
+    ] {
+        rt.update(|s, _| {
+            s.forget_file_dossier();
+            s.request_dossier_if_wanted();
+            assert!(s.file_dossier.loading);
+        });
+        if browse {
+            text_key(&mut rt, "g");
+            text_key(&mut rt, "O");
+        } else {
+            rt.update(|s, _| s.return_to_working_tree());
+        }
+        assert_eq!(rt.state.is_read_only_browse(), browse);
+        deliver(&mut rt);
+        let facts = &rt.state.file_dossier;
+        assert!(!facts.loading, "browsed: {browse}");
+        let dossier = facts.dossier.as_ref().expect("the facts");
+        assert_eq!(dossier.commits[0].subject, newest, "browsed: {browse}");
+    }
 }
 
 // ----- Rules of late answers and of the list ------------------------------------------------

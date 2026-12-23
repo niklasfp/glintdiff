@@ -3320,6 +3320,7 @@ impl AppState {
             main_view_mode: self.main_view_mode,
             rev: self.config.target.range_head().map(str::to_string),
             source_rev: self.source_rev.clone(),
+            tree: Some(self.repo_target()),
         })
     }
 
@@ -3373,39 +3374,56 @@ impl AppState {
         }
     }
 
+    /// Goes to a position of the jump history.
+    fn return_to_jump(&mut self, to: JumpLocation, tx: Option<&mut Tx>) {
+        if to.rev.as_deref() != self.config.target.range_head() {
+            self.status_message =
+                Some("The review changed since that position was saved.".to_string());
+            return;
+        }
+        self.restore_workspace_view(to.view);
+        let commit = |tree: &Option<DiffTarget>| {
+            let commit = tree.as_ref().and_then(file_time::commit_of);
+            commit.map(str::to_string)
+        };
+        let other_tree = commit(&to.tree) != commit(&Some(self.repo_target()));
+        let deleted = |s: &Self| {
+            let entry = s.entries.iter().find(|e| e.stat.path == to.path);
+            entry.is_some_and(|e| e.stat.kind == glintdiff_core::git::FileChangeKind::Deleted)
+        };
+        if to.main_view_mode != MainViewMode::Source {
+            self.navigate_to_diff_target(to.path, to.line, to.side, false, false, tx);
+        } else if let Some(rev) = to.source_rev {
+            self.jumps_to_version();
+            self.open_repo_file_at_rev(&to.path, &rev, to.line);
+            return;
+        } else if self.view() != WorkspaceView::Repo {
+            self.open_repo_file(&to.path, true);
+            self.active_diff_cursor = Some((to.side, to.line, None));
+            self.pending_scroll_key = Some(self.source_line_key(to.line));
+        } else if let Some(tree) = to.tree.clone().filter(|_| other_tree && !deleted(self)) {
+            // Code read another commit then: its line is worked out for the tree of now.
+            self.open_line_of_tree(&to.path, to.line, tree);
+            return;
+        } else {
+            // Repo View reads one text: the jump's own machinery keeps the line when the file
+            // still has to be loaded, as it does for a symbol. An older version in the pane, or
+            // on its way there, gives way to the one of now.
+            self.navigate_to_line_now(to.path, to.line, None, false, tx);
+            return;
+        }
+        if other_tree {
+            self.status_message = Some(file_time::LINE_OF_ANOTHER_VERSION.to_string());
+        }
+    }
+
     /// Jumps backward in `jump_history` (`Ctrl-o`).
     pub fn jump_back(&mut self, tx: Option<&mut Tx>) {
         let Some(cur) = self.current_jump_location() else {
             return;
         };
         if let Some(prev) = self.jump_history.go_back(cur) {
-            if prev.rev.as_deref() != self.config.target.range_head() {
-                self.status_message =
-                    Some("The review changed since that position was saved.".to_string());
-                return;
-            }
-            self.restore_workspace_view(prev.view);
-            if prev.main_view_mode == MainViewMode::Source {
-                match prev.source_rev.clone() {
-                    Some(rev) => {
-                        self.jumps_to_version();
-                        self.open_repo_file_at_rev(&prev.path, &rev, prev.line);
-                    }
-                    // Repo View reads one text: the jump's own machinery keeps the line when
-                    // the file still has to be loaded, as it does for a symbol. An older
-                    // version in the pane, or on its way there, gives way to the one of now.
-                    None if self.view() == WorkspaceView::Repo => {
-                        self.navigate_to_line_now(prev.path, prev.line, None, false, tx);
-                    }
-                    None => {
-                        self.open_repo_file(&prev.path, true);
-                        self.active_diff_cursor = Some((prev.side, prev.line, None));
-                        self.pending_scroll_key = Some(self.source_line_key(prev.line));
-                    }
-                }
-            } else {
-                self.navigate_to_diff_target(prev.path, prev.line, prev.side, false, false, tx);
-            }
+            self.return_to_jump(prev, tx);
         } else {
             self.status_message = Some("Jump history: at oldest location".to_string());
         }
@@ -3417,33 +3435,7 @@ impl AppState {
             return;
         };
         if let Some(next) = self.jump_history.go_forward(cur) {
-            if next.rev.as_deref() != self.config.target.range_head() {
-                self.status_message =
-                    Some("The review changed since that position was saved.".to_string());
-                return;
-            }
-            self.restore_workspace_view(next.view);
-            if next.main_view_mode == MainViewMode::Source {
-                match next.source_rev.clone() {
-                    Some(rev) => {
-                        self.jumps_to_version();
-                        self.open_repo_file_at_rev(&next.path, &rev, next.line);
-                    }
-                    // Repo View reads one text: the jump's own machinery keeps the line when
-                    // the file still has to be loaded, as it does for a symbol. An older
-                    // version in the pane, or on its way there, gives way to the one of now.
-                    None if self.view() == WorkspaceView::Repo => {
-                        self.navigate_to_line_now(next.path, next.line, None, false, tx);
-                    }
-                    None => {
-                        self.open_repo_file(&next.path, true);
-                        self.active_diff_cursor = Some((next.side, next.line, None));
-                        self.pending_scroll_key = Some(self.source_line_key(next.line));
-                    }
-                }
-            } else {
-                self.navigate_to_diff_target(next.path, next.line, next.side, false, false, tx);
-            }
+            self.return_to_jump(next, tx);
         } else {
             self.status_message = Some("Jump history: at newest location".to_string());
         }
