@@ -4943,7 +4943,7 @@ mod tests {
     fn a_glance_counts_what_is_stored_about_one_branch() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("glintdiff.db");
-        // The database is closed again: nobody has it open, as on a start page.
+        // The database is closed again: nobody has it open, as on Home.
         drop(glance_fixture(&db_path));
 
         let glance = ReviewStore::glance(&db_path, "feature/proj-7-export").unwrap();

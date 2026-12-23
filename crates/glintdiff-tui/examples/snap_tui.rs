@@ -87,7 +87,7 @@ const SCENES: &[&str] = &[
     "settings-patterns",
     "settings-comment-labels",
     "settings-queue-views",
-    "settings-home-suggestions",
+    "settings-home-view",
     "settings-code-mode",
     "settings-code-mode-refused",
     "fonts",
@@ -1533,9 +1533,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = update(&mut model, Msg::OverlayChar(ch));
             }
         }
-        "settings-home-suggestions" => {
-            // Settings → Review Queue, at the rows of Home's Suggested reviews: from
-            // Re-review, under a filter that reads, the cursor on the filter.
+        "settings-home-view" => {
+            // Settings → Review Queue, at the view Home opens on, changed to Re-review.
             let _ = update(&mut model, Msg::OpenSettings);
             while !matches!(
                 &model.overlay,
@@ -1544,19 +1543,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ) {
                 let _ = update(&mut model, Msg::OverlayTab);
             }
-            // The queue's switch and refresh age, six built-in views, Add and Restore, then the
-            // switch of Suggested reviews.
-            for _ in 0..11 {
+            // The queue's switch and refresh age, six built-in views, Add and Restore, then
+            // the view.
+            for _ in 0..10 {
                 let _ = update(&mut model, Msg::MoveDown);
             }
             let _ = update(&mut model, Msg::MoveRight);
             let _ = update(&mut model, Msg::MoveRight);
-            let _ = update(&mut model, Msg::MoveDown);
-            let _ = update(&mut model, Msg::OverlayConfirm);
-            for ch in "-is:draft ci:passing".chars() {
-                let _ = update(&mut model, Msg::OverlayChar(ch));
-            }
-            let _ = update(&mut model, Msg::OverlayConfirm);
         }
         "fonts" => {
             let _ = update(&mut model, Msg::OpenSettings);

@@ -266,7 +266,7 @@ mod tests {
                 base_ref: "main".to_string(),
                 head_oid: "abc123".to_string(),
                 labels: vec!["needs review".to_string()],
-                assignees: vec!["niklas".to_string()],
+                assignees: vec!["acme-reviewer".to_string()],
                 size: Some(DiffSize {
                     additions: 182,
                     deletions: 40,
@@ -275,7 +275,7 @@ mod tests {
                 review_decision: Some(ReviewDecision::ReviewRequired),
                 requested: vec![
                     RequestedReviewer {
-                        who: Reviewer::User("niklas".to_string()),
+                        who: Reviewer::User("acme-reviewer".to_string()),
                         code_owner: false,
                     },
                     RequestedReviewer {

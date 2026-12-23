@@ -391,6 +391,10 @@ impl AppState {
             Some(place) => place.views.clone(),
             None => self.views_for_new_item(),
         };
+        // A pull request opened from Home starts at what it is about.
+        if arriving.is_none() && self.shows_row_being_opened() {
+            self.frame.overview = true;
+        }
         self.nav_scope = nav_scope_of(self.view());
         self.main_view_mode = match self.view() {
             WorkspaceView::Review => MainViewMode::Diff,
@@ -469,8 +473,7 @@ impl AppState {
             if stopped {
                 self.status_message = None;
             }
-            self.close_review_queue_page();
-            self.close_start_page();
+            self.close_home();
             return;
         }
         let again = ItemTarget {
@@ -500,6 +503,23 @@ impl AppState {
         }
     }
 
+    /// A worktree on Home: what is checked out in the working tree at `path`. Its item when it is
+    /// open already, else its repository as a new one.
+    pub(crate) fn open_worktree_from_home(&mut self, path: &Path) {
+        let on_screen = self
+            .open_items
+            .active
+            .and_then(|id| self.open_items.get(id));
+        if let Some(item) = self.open_items.of_worktree(path) {
+            self.switch_to_item(item);
+        } else if on_screen.is_some_and(|item| item.tree == path) {
+            // A pull request or a comparison read from this repository is on screen.
+            self.request_target_switch(DiffTarget::default());
+        } else {
+            self.open_recent(path);
+        }
+    }
+
     /// `⌘1`–`⌘9`: the item at `place` of the strip, counted from one.
     pub fn switch_to_item_at(&mut self, place: usize) {
         let item = place
@@ -517,7 +537,7 @@ impl AppState {
         }
     }
 
-    /// The item that shows, or `None` while Home or the Review Queue page covers it.
+    /// The item that shows, or `None` while Home covers it.
     pub(crate) fn item_on_screen(&self) -> Option<u64> {
         self.open_items.active.filter(|_| !self.covers_review())
     }
@@ -643,17 +663,6 @@ impl AppState {
                 },
                 place: None,
             });
-        }
-    }
-}
-
-/// The name of an item as its tile has room for: the last part of a branch.
-pub(crate) fn short_name(title: &OpenTitle) -> String {
-    match title.kind {
-        OpenKind::PullRequest(number) => number.to_string(),
-        OpenKind::Worktree | OpenKind::Comparison => {
-            let name = title.name.trim_end_matches('/');
-            name.rsplit('/').next().unwrap_or(name).to_string()
         }
     }
 }

@@ -41,7 +41,6 @@ use crate::rows::{
     unified_line_anchor,
 };
 use crate::settings::mount_settings_modal;
-use crate::start_ui::render_start_page;
 use crate::submodule_ui::{change_labels, pointer_card};
 use crate::symbols_ui::render_symbols_tab;
 use crate::syntax::{diff_code_el, diff_code_el_interactive, syntax_theme};
@@ -95,8 +94,8 @@ pub fn render_app(
     }
 
     if s.workspace.is_some() {
-        // The workspace stays mounted under the start page: unmounting it would drop the
-        // scroll position of every pane, and the page is only a look away from the review.
+        // The workspace stays mounted under Home: unmounting it would drop the scroll position
+        // of every pane, and Home is only a look away from the review.
         let mut panes = row().key("workspace-body").w_full().grow(1.0).min_h(0.0);
         let shown = s.panes();
         if shown.list.is_some() {
@@ -132,9 +131,9 @@ pub fn render_app(
         body = body
             .children(crate::changes_ui::scope_note(s, theme, kit))
             .child(panes);
-        if s.queue.page.open || s.start_page_open {
-            // A page covers the review, which stays mounted under it: nothing in it can be
-            // clicked, scrolled or focused, and assistive technology does not read it.
+        if s.home.open {
+            // Nothing in the covered review can be clicked, scrolled or focused, and assistive
+            // technology does not read it.
             body = body.inert().a11y_hidden();
         }
         let mut slot = col()
@@ -143,46 +142,30 @@ pub fn render_app(
             .grow(1.0)
             .min_h(0.0)
             .child(body);
-        if s.queue.page.open {
-            // The Review Queue page covers the review, and Home when it shows: one page at a
-            // time, so no element of Home is built under it.
-            slot = slot.child(
-                col()
-                    .key("queue-page-layer")
-                    .absolute(0.0, 0.0)
-                    .w_full()
-                    .h_full()
-                    .fill(theme.bg)
-                    .child(crate::queue_page_ui::render_queue_page(s, theme, kit, &syn)),
-            );
-        } else if s.start_page_open {
+        if s.home.open {
             // An opaque layer over the whole body.
             slot = slot.child(
                 col()
-                    .key("start-page-layer")
+                    .key("home-layer")
                     .absolute(0.0, 0.0)
                     .w_full()
                     .h_full()
                     .fill(theme.bg)
-                    .child(render_start_page(s, theme, kit)),
+                    .child(crate::home_ui::render_home(s, theme, kit, &syn)),
             );
         }
         page = page.child(slot);
     } else {
-        // No repository is open: the start page, which also says why one that was named
-        // could not be opened, or the Review Queue page over it.
-        page = if s.queue.page.open {
-            page.child(
-                col()
-                    .key("queue-page-layer")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .child(crate::queue_page_ui::render_queue_page(s, theme, kit, &syn)),
-            )
-        } else {
-            page.child(render_start_page(s, theme, kit))
-        };
+        // No repository is open: Home, which also says why one that was named could not be
+        // opened.
+        page = page.child(
+            col()
+                .key("home-layer")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(crate::home_ui::render_home(s, theme, kit, &syn)),
+        );
     }
 
     s.main_view_ends();
@@ -233,15 +216,11 @@ pub fn render_app(
     // Above everything else: it is asked while another dialog holds the text in question.
     mount_switch_confirm(s, theme, kit, &mut overlays);
     mount_quit_confirm(s, theme, kit, &mut overlays);
-    // A dialog over the permission card hides it; the start page and the Review Queue page do
-    // too, and so does a window that is off screen or does not have the keyboard.
+    // A dialog over the permission card hides it; Home does too, and so does a window that is
+    // off screen or does not have the keyboard.
     crate::code_mode_ui::card_built(
         s,
-        overlays.is_empty()
-            && !s.start_page_open
-            && !s.queue.page.open
-            && s.window_visible
-            && s.window_focused,
+        overlays.is_empty() && !s.home.open && s.window_visible && s.window_focused,
         std::time::Instant::now(),
     );
     // A link's preview card floats over whatever the link is in.
@@ -3367,25 +3346,10 @@ fn render_overview(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 }
 
 fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let msg = s.status_message.as_deref().unwrap_or(if s.queue.page.open {
-        if cfg!(target_os = "macos") {
-            "Review Queue · ↑ ↓ select · Enter open · o browser · [ ] views · f filter · r refresh · z snooze · u bring back · ⌘\\ views · Esc back"
-        } else {
-            "Review Queue · ↑ ↓ select · Enter open · o browser · [ ] views · f filter · r refresh · z snooze · u bring back · Ctrl+\\ views · Esc back"
-        }
-    } else if s.start_page_open {
-        if cfg!(target_os = "macos") {
-            "Start page · Esc back to review · o open a repository · # open a pull request · ⌘K palette"
-        } else {
-            "Start page · Esc back to review · o open a repository · # open a pull request · Ctrl+K palette"
-        }
-    } else if s.shows_start_page() {
-        if cfg!(target_os = "macos") {
-            "No repository open · o open a repository · # open a pull request · ⌘K palette"
-        } else {
-            "No repository open · o open a repository · # open a pull request · Ctrl+K palette"
-        }
-    } else {
+    let on_home =
+        (s.status_message.is_none() && s.shows_home()).then(|| crate::home_ui::home_status(s));
+    let msg = s.status_message.as_deref().or(on_home.as_deref());
+    let msg = msg.unwrap_or(
         match s.tab() {
             WindowTab::Overview => {
                 "1-4 tabs · j/k scroll · S sync · P finish review · \\ changes · Q home · ⌘L switch to · ⌘K palette · r reload"
@@ -3399,8 +3363,8 @@ fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             WindowTab::History => {
                 "1-4 tabs · j/k move · Enter open · gc commits/branches · f filter · b list · ⌘L switch to · ⌘K palette"
             }
-        }
-    });
+        },
+    );
     let msg: Cow<'_, str> = if cfg!(target_os = "macos") || s.status_message.is_some() {
         msg.into()
     } else {

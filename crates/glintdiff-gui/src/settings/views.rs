@@ -1,5 +1,5 @@
 //! Review Queue section of the desktop Settings dialog: the queue's switch and refresh
-//! interval, Home's Suggested reviews and the views.
+//! interval, the view Home opens on, and the views.
 //!
 //! Rows, sentences and what an action may change come from
 //! `glintdiff_core::review_queue::view_settings`, shared with the terminal UI. The views are
@@ -9,15 +9,13 @@
 
 use glintdiff_core::review_queue::QueueView;
 use glintdiff_core::review_queue::view_settings::{
-    ABOUT, BUILTIN_NOTE, HEADING, HOME_FILTER_EMPTY, HOME_FILTER_HINT, HOME_FILTER_READ,
-    HOME_FILTER_TITLE, HOME_HEADING, HOME_SEARCH_TERMS, HOME_SHOW_HINT, HOME_SHOW_TITLE,
-    HOME_VIEW_HINT, HOME_VIEW_TITLE, QUERY_HINT, QueryCheck, RESTORE_BUILTINS, SEARCH_TERMS,
-    ViewRow, check_home_filter, follow_home_view, home_view_label, rows, step_home_view,
-    uses_builtins,
+    ABOUT, BUILTIN_NOTE, HEADING, HOME_HEADING, HOME_SEARCH_TERMS, HOME_VIEW_HINT, HOME_VIEW_TITLE,
+    QUERY_HINT, QueryCheck, RESTORE_BUILTINS, SEARCH_TERMS, ViewRow, follow_home_view,
+    home_view_label, rows, step_home_view, uses_builtins,
 };
 use glintdiff_core::settings_changes::SettingId;
 use rune::{El, Span, col, el, row, text};
-use rune_kit::{Kit, Switch, TextInput};
+use rune_kit::{Kit, TextInput};
 
 use super::{
     Marks, review_queue_group, setting_row, setting_row_stacked, settings_group, small_btn,
@@ -34,16 +32,10 @@ pub const VIEW_NAME_INPUT_KEY: &str = "settings-view-name-input";
 pub const VIEW_QUERY_INPUT_KEY: &str = "settings-view-query-input";
 /// Key of what the draft's query does, or what is wrong with it.
 pub const VIEW_QUERY_CHECK_KEY: &str = "settings-view-query-check";
-/// Key of the row of the switch that shows or hides Home's Suggested reviews.
-pub const HOME_SUGGESTIONS_KEY: &str = "settings-home-suggestions";
-/// Key of the row of the view Suggested reviews come from.
+/// Key of the row of the view Home opens on.
 pub const HOME_VIEW_KEY: &str = "settings-home-view";
 /// Key of the name of that view as the row shows it.
 pub const HOME_VIEW_LABEL_KEY: &str = "settings-home-view-label";
-/// Key of the row of their filter.
-pub const HOME_FILTER_KEY: &str = "settings-home-filter";
-/// Key of what that filter does, or why it is left out.
-pub const HOME_FILTER_CHECK_KEY: &str = "settings-home-filter-check";
 
 impl AppState {
     /// Starts the section afresh when Settings opens: no draft and no notice.
@@ -133,7 +125,7 @@ impl AppState {
         self.views_changed_from(&before);
     }
 
-    /// The views of the draft changed from `before`: the view Suggested reviews come from
+    /// The views of the draft changed from `before`: the view Home opens on
     /// follows a rename and is let go of with its view.
     fn views_changed_from(&mut self, before: &[QueueView]) {
         let queue = &mut self.settings.draft.review_queue;
@@ -141,24 +133,10 @@ impl AppState {
         self.revalidate_settings();
     }
 
-    /// The switch that shows or hides Home's Suggested reviews.
-    pub fn toggle_home_suggestions(&mut self) {
-        let queue = &mut self.settings.draft.review_queue;
-        queue.home_suggestions = !queue.home_suggestions;
-        self.revalidate_settings();
-    }
-
-    /// ‹ / › of the view Suggested reviews come from: the first view, then each usable view.
+    /// ‹ / › of the view Home opens on: the first view, then each usable view.
     pub fn step_home_view(&mut self, forward: bool) {
         let queue = &mut self.settings.draft.review_queue;
         queue.home_view = step_home_view(&queue.home_view, &queue.views, forward);
-        self.revalidate_settings();
-    }
-
-    /// The filter of Suggested reviews was typed in.
-    pub fn home_filter_edited(&mut self) {
-        self.settings.draft.review_queue.home_filter =
-            self.settings.home_filter.text.trim().to_string();
         self.revalidate_settings();
     }
 }
@@ -177,32 +155,16 @@ fn add_haystack() -> String {
     format!("{SEARCH_TERMS} add new edit name query")
 }
 
-/// The settings of Home's Suggested reviews, each with what a search finds it by.
-fn home_settings() -> [(SettingId, String); 3] {
-    [
-        (
-            SettingId::ReviewQueueHomeSuggestions,
-            format!("{HOME_SEARCH_TERMS} show hide {HOME_SHOW_TITLE}"),
-        ),
-        (
-            SettingId::ReviewQueueHomeView,
-            format!("{HOME_SEARCH_TERMS} {HOME_VIEW_TITLE}"),
-        ),
-        (
-            SettingId::ReviewQueueHomeFilter,
-            format!("{HOME_SEARCH_TERMS} {HOME_FILTER_TITLE} query"),
-        ),
-    ]
+/// What a search finds the view Home opens on by.
+fn home_haystack() -> String {
+    format!("{HOME_SEARCH_TERMS} {HOME_VIEW_TITLE}")
 }
 
-/// Number of rows of the section that pass the search: Home's settings, the views as one
+/// Number of rows of the section that pass the search: the view Home opens on, the views as one
 /// setting, and the add form.
 pub(crate) fn match_count(s: &AppState, marks: &Marks<'_>, query: &str) -> usize {
     let all = rows(&s.settings.draft.review_queue.views);
-    let home = home_settings()
-        .iter()
-        .filter(|(id, haystack)| marks.shows(*id, query, haystack))
-        .count();
+    let home = usize::from(marks.shows(SettingId::ReviewQueueHomeView, query, &home_haystack()));
     home + usize::from(marks.shows(SettingId::ReviewQueueViews, query, &list_haystack(&all)))
         + usize::from(marks.shows_extra(query, &add_haystack()))
 }
@@ -227,10 +189,10 @@ pub(crate) fn append_views_groups(
         body = body.child(group);
     }
 
-    // 1. Home's Suggested reviews: which view and filter, or none at all.
-    let home_rows = home_rows(s, theme, kit, query, marks);
-    if !home_rows.is_empty() {
-        body = body.child(settings_group(HOME_HEADING, home_rows, theme, kit));
+    // 1. The view Home opens on.
+    if marks.shows(SettingId::ReviewQueueHomeView, query, &home_haystack()) {
+        let row = home_view_row(s, theme, kit, marks);
+        body = body.child(settings_group(HOME_HEADING, vec![row], theme, kit));
     }
 
     // 2. The views: one setting, marked as a whole when it changed.
@@ -336,108 +298,37 @@ pub(crate) fn append_views_groups(
     body
 }
 
-/// The rows of Home's Suggested reviews that pass the search: shown or not, their view, and
-/// their filter with what it does.
-fn home_rows(s: &AppState, theme: &GuiTheme, kit: &Kit, query: &str, marks: &Marks<'_>) -> Vec<El> {
+/// The view Home opens on, with the buttons that choose another.
+fn home_view_row(s: &AppState, theme: &GuiTheme, kit: &Kit, marks: &Marks<'_>) -> El {
     let queue = &s.settings.draft.review_queue;
-    let [show, view, filter] = home_settings();
-    let mut out = Vec::new();
-    if marks.shows(show.0, query, &show.1) {
-        let sw = Switch::new(queue.home_suggestions)
-            .label(HOME_SHOW_TITLE)
-            .hide_label()
-            .on_toggle(|st: &mut AppState| st.toggle_home_suggestions())
-            .build(kit);
-        out.push(marks.wrap(
-            show.0,
-            HOME_SUGGESTIONS_KEY,
-            theme,
-            kit,
-            setting_row(
-                HOME_SUGGESTIONS_KEY,
-                HOME_SHOW_TITLE,
-                HOME_SHOW_HINT,
-                sw,
-                theme,
-                kit,
-            ),
-        ));
-    }
-    if marks.shows(view.0, query, &view.1) {
-        let control = row()
-            .gap(8.0)
-            .center_y()
-            .child(small_btn(
-                "settings-home-view-prev",
-                "‹",
-                theme,
-                kit,
-                |st| st.step_home_view(false),
-            ))
-            .child(
-                text(home_view_label(&queue.home_view, &queue.views))
-                    .key(HOME_VIEW_LABEL_KEY)
-                    .font(theme.small(kit))
-                    .color(theme.ink),
-            )
-            .child(small_btn(
-                "settings-home-view-next",
-                "›",
-                theme,
-                kit,
-                |st| st.step_home_view(true),
-            ));
-        out.push(marks.wrap(
-            view.0,
+    let step = |key: &'static str, label: &'static str, forward: bool| {
+        small_btn(key, label, theme, kit, move |st| st.step_home_view(forward))
+    };
+    let control = row()
+        .gap(8.0)
+        .center_y()
+        .child(step("settings-home-view-prev", "‹", false))
+        .child(
+            text(home_view_label(&queue.home_view, &queue.views))
+                .key(HOME_VIEW_LABEL_KEY)
+                .font(theme.small(kit))
+                .color(theme.ink),
+        )
+        .child(step("settings-home-view-next", "›", true));
+    marks.wrap(
+        SettingId::ReviewQueueHomeView,
+        HOME_VIEW_KEY,
+        theme,
+        kit,
+        setting_row(
             HOME_VIEW_KEY,
+            HOME_VIEW_TITLE,
+            HOME_VIEW_HINT,
+            control,
             theme,
             kit,
-            setting_row(
-                HOME_VIEW_KEY,
-                HOME_VIEW_TITLE,
-                HOME_VIEW_HINT,
-                control,
-                theme,
-                kit,
-            ),
-        ));
-    }
-    if marks.shows(filter.0, query, &filter.1) {
-        let input = TextInput::new(&s.settings.home_filter)
-            .label("Filter of Suggested reviews")
-            .placeholder("repo:acme/app ci:passing")
-            .width(None)
-            .invalid(matches!(
-                check_home_filter(&queue.home_filter),
-                Some(Err(_))
-            ))
-            .on_edit(|st: &mut AppState| &mut st.settings.home_filter)
-            .on_change(|st: &mut AppState, _| st.home_filter_edited())
-            .build(kit);
-        let check = match check_home_filter(&queue.home_filter) {
-            None => text(HOME_FILTER_EMPTY).color(theme.muted),
-            Some(Ok(())) => text(HOME_FILTER_READ).color(theme.muted),
-            Some(Err(problem)) => text(problem.message).color(theme.crit),
-        }
-        .key(HOME_FILTER_CHECK_KEY)
-        .wrap()
-        .font(theme.small(kit));
-        out.push(marks.wrap(
-            filter.0,
-            HOME_FILTER_KEY,
-            theme,
-            kit,
-            setting_row_stacked(
-                HOME_FILTER_KEY,
-                HOME_FILTER_TITLE,
-                HOME_FILTER_HINT,
-                col().w_full().px(6.0).gap(4.0).child(input).child(check),
-                theme,
-                kit,
-            ),
-        ));
-    }
-    out
+        ),
+    )
 }
 
 /// One view: its name and kind, its query, and what is wrong with it; then up, down, Edit

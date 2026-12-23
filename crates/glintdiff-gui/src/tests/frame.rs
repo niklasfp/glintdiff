@@ -293,7 +293,7 @@ fn the_tabs_and_the_strip_have_names_roles_and_a_press_from_the_keyboard() {
         assert!(name.contains(tab.label()), "{name}");
     }
     let mut keys = vec![
-        "btn-start-page".to_string(),
+        "btn-home".to_string(),
         "btn-settings".to_string(),
         "titlebar-name".to_string(),
     ];
@@ -323,10 +323,10 @@ fn the_tabs_and_the_strip_have_names_roles_and_a_press_from_the_keyboard() {
         settle(&mut rt);
         assert_eq!(rt.state.tab(), tab);
     }
-    rt.update(|_, tx| tx.focus_when_shown("btn-start-page", true));
+    rt.update(|_, tx| tx.focus_when_shown("btn-home", true));
     frames(&mut rt);
     window_key(&mut rt, Key::Enter, plain());
-    assert!(rt.state.start_page_open);
+    assert!(rt.state.home.open);
 }
 
 /// Adds a commit whose message has 120 lines to the branch that is checked out.

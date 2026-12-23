@@ -54,6 +54,9 @@ pub struct WorktreeInfo {
     pub lock_reason: Option<String>,
     /// Its directory is gone or its registration points nowhere: Git would prune it.
     pub is_prunable: bool,
+    /// Its directory is not on disk. Also said of a locked worktree, which Git would not prune:
+    /// one on a drive that is not mounted, for example.
+    pub is_missing: bool,
     /// What the shared review database already holds about the branch. `None` when there is
     /// no database, no review of the branch, or it cannot be read right now.
     pub glance: Option<ReviewGlance>,
@@ -203,6 +206,7 @@ pub fn list_worktrees(
         let is_locked = proxy.is_locked();
         let lock_reason = proxy.lock_reason().map(|r| r.to_string());
         let is_prunable = proxy.is_prunable();
+        let is_missing = is_missing(path.as_deref());
         let name = path
             .as_deref()
             .and_then(Path::file_name)
@@ -232,6 +236,7 @@ pub fn list_worktrees(
                 is_locked,
                 lock_reason,
                 is_prunable,
+                is_missing,
                 glance: None,
                 issue_keys: Vec::new(),
             },
@@ -240,6 +245,11 @@ pub fn list_worktrees(
     }
 
     Ok(rows)
+}
+
+/// Whether the working tree at `path` is not on disk. A bare repository has none to miss.
+fn is_missing(path: Option<&Path>) -> bool {
+    path.is_some_and(|path| !path.is_dir())
 }
 
 /// One row, from an opened repository (the main one or a linked one that could be opened).
@@ -276,6 +286,7 @@ fn row(
         None => (false, None, false),
     };
     WorktreeInfo {
+        is_missing: is_missing(path.as_deref()),
         id,
         name,
         path,
@@ -1418,6 +1429,7 @@ pub fn sample_worktrees() -> Vec<WorktreeInfo> {
             is_locked: false,
             lock_reason: None,
             is_prunable: false,
+            is_missing: false,
             glance: None,
             issue_keys: Vec::new(),
         },
@@ -1432,6 +1444,7 @@ pub fn sample_worktrees() -> Vec<WorktreeInfo> {
             is_locked: false,
             lock_reason: None,
             is_prunable: false,
+            is_missing: false,
             glance: Some(glance(12, 2)),
             issue_keys: Vec::new(),
         },
@@ -1446,6 +1459,7 @@ pub fn sample_worktrees() -> Vec<WorktreeInfo> {
             is_locked: false,
             lock_reason: None,
             is_prunable: false,
+            is_missing: false,
             glance: Some(glance(3, 1)),
             issue_keys: vec!["PROJ-1234".to_string()],
         },
@@ -1460,6 +1474,7 @@ pub fn sample_worktrees() -> Vec<WorktreeInfo> {
             is_locked: true,
             lock_reason: Some("external disk".to_string()),
             is_prunable: false,
+            is_missing: false,
             glance: None,
             issue_keys: Vec::new(),
         },
@@ -1474,6 +1489,7 @@ pub fn sample_worktrees() -> Vec<WorktreeInfo> {
             is_locked: false,
             lock_reason: None,
             is_prunable: true,
+            is_missing: true,
             glance: None,
             issue_keys: Vec::new(),
         },
@@ -1613,6 +1629,15 @@ mod tests {
         assert!(locked.is_locked);
         assert_eq!(locked.lock_reason.as_deref(), Some("external disk"));
         assert!(!locked.is_prunable);
+        assert!(!locked.is_missing);
+
+        // Git keeps it when its folder is gone, and it is still said to be gone.
+        std::fs::remove_dir_all(&linked).unwrap();
+        let rows = list(&repo_dir);
+        let locked = rows.iter().find(|r| !r.is_main).unwrap();
+        assert!(!locked.is_prunable);
+        assert!(locked.is_missing);
+        assert!(!rows.iter().find(|r| r.is_main).unwrap().is_missing);
     }
 
     #[test]
@@ -1650,6 +1675,7 @@ mod tests {
             is_locked: false,
             lock_reason: None,
             is_prunable: false,
+            is_missing: false,
             glance: None,
             issue_keys: Vec::new(),
         };

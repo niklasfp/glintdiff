@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::history_ui::COMMIT_FILTER_KEY;
-use crate::review_queue_ui::QUEUE_FILTER_KEY;
+use crate::home_ui::HomePlace;
+use crate::review_queue_ui::{QUEUE_FILTER_KEY, QUEUE_SAVE_VIEW_NAME_KEY};
 
 /// `Esc` closes the palette and `field` below it has the keyboard, with what is typed next.
 fn palette_gives_back(rt: &mut Runtime<AppState>, field: &'static str, when: &str) {
@@ -147,21 +148,114 @@ fn closing_the_item_on_its_way_in_the_switcher_closes_the_switcher() {
 }
 
 #[test]
-fn a_repository_that_arrives_under_the_queue_page_leaves_it_as_it_is() {
-    let (_fx, mut rt, _, _) = two_items();
-    rt.update(|s, _| s.app_config.review_queue.enabled = true);
+fn a_repository_that_arrives_under_home_leaves_it_as_it_is() {
+    let (_fx, mut rt, _) = three_items();
+    for place in [HomePlace::Queue, HomePlace::Repositories] {
+        item_key(&mut rt, "1");
+        deliver(&mut rt);
+        item_key(&mut rt, "2");
+        text_key(&mut rt, "Q");
+        rt.update(move |s, _| s.show_home_place(place));
+        rest(&mut rt);
+        text_key(&mut rt, "j");
+        let before = at_home(&rt.state);
+        let cursor = rt.state.home.cursor;
+        assert!(rt.state.is_opening_repository());
+        while answer(&mut rt) {
+            assert!(rt.state.home.open, "{place:?}");
+            assert_eq!(at_home(&rt.state), before, "{place:?}");
+            assert_eq!(rt.state.home.cursor, cursor, "{place:?}");
+            assert_eq!(focused_key(&rt).as_deref(), Some(HOME_KEY), "{place:?}");
+        }
+        assert_eq!(active(&rt.state).title.name, "feat/linked");
+        press(&mut rt, Key::Escape, plain());
+        rest(&mut rt);
+        assert!(!rt.state.home.open);
+        keyboard_is_in_its_pane(&rt, "after Home");
+    }
+}
+
+#[test]
+fn a_repository_that_arrives_under_home_leaves_the_filter_line_as_it_is() {
+    let (_fx, mut rt, _) = three_items();
+    item_key(&mut rt, "1");
+    deliver(&mut rt);
     item_key(&mut rt, "2");
-    rt.update(|s, _| s.open_review_queue_page());
-    rest(&mut rt);
+    text_key(&mut rt, "Q");
     type_into(&mut rt, QUEUE_FILTER_KEY);
     text_key(&mut rt, "a");
     while answer(&mut rt) {
-        assert!(rt.state.queue.page.open);
+        assert!(rt.state.home.open);
         assert!(field_has_focus(&rt, QUEUE_FILTER_KEY));
     }
     text_key(&mut rt, "3");
     assert_eq!(rt.state.queue.filter.text, "a3");
     assert_eq!(active(&rt.state).title.name, "feat/linked");
+}
+
+/// Opens the question how long to snooze the chosen row, or the card that asks for the name of
+/// a view, and says whether it is open.
+type HomeQuestion = (fn(&mut Runtime<AppState>), fn(&AppState) -> bool);
+
+const HOME_QUESTIONS: [HomeQuestion; 2] = [
+    (|rt| text_key(rt, "z"), |s| s.queue.snooze.is_some()),
+    (
+        |rt| {
+            rt.update(|s, _| {
+                s.set_review_queue_filter("ci:failing");
+                s.begin_save_queue_view();
+            });
+            rest(rt);
+            type_into(rt, QUEUE_SAVE_VIEW_NAME_KEY);
+            text_key(rt, "3");
+        },
+        |s| s.queue.save_view.is_some() && s.queue.save_view_name.text == "3",
+    ),
+];
+
+#[test]
+fn a_repository_that_arrives_under_home_leaves_its_questions_open() {
+    for (ask, asks) in HOME_QUESTIONS {
+        let (_fx, mut rt, items) = three_items();
+        item_key(&mut rt, "1");
+        deliver(&mut rt);
+        item_key(&mut rt, "2");
+        text_key(&mut rt, "Q");
+        ask(&mut rt);
+        assert!(asks(&rt.state));
+        while answer(&mut rt) {
+            assert!(rt.state.home.open && asks(&rt.state));
+        }
+        press(&mut rt, Key::Escape, plain());
+        rest(&mut rt);
+        assert!(!asks(&rt.state) && rt.state.home.open);
+        deliver(&mut rt);
+        assert!(rt.state.home.open, "Home was opened since");
+        assert_eq!(active(&rt.state).id, items[1].id);
+    }
+}
+
+#[test]
+fn a_repository_asked_for_from_home_waits_for_a_question_opened_since() {
+    for (ask, asks) in HOME_QUESTIONS {
+        let (_fx, mut rt, items) = three_items();
+        item_key(&mut rt, "1");
+        deliver(&mut rt);
+        text_key(&mut rt, "Q");
+        item_key(&mut rt, "2");
+        ask(&mut rt);
+        assert!(asks(&rt.state));
+        deliver(&mut rt);
+        assert_eq!(active(&rt.state).id, items[0].id, "it waits");
+        assert!(rt.state.home.open && asks(&rt.state));
+        press(&mut rt, Key::Escape, plain());
+        rest(&mut rt);
+        assert!(!asks(&rt.state));
+        deliver(&mut rt);
+        assert_eq!(active(&rt.state).id, items[1].id);
+        assert!(!rt.state.home.open, "it was asked for from Home");
+        keyboard_is_in_its_pane(&rt, "after the question");
+    }
 }
 
 // ----- Closing an item while one is opening ---------------------------------------------------
@@ -517,7 +611,7 @@ fn every_text_field_of_a_pane_is_known_to_the_frame() {
     for_each_scene(&create_fixture(), true, |scene, rt| {
         for field in rt.elements().into_iter().filter(|e| e.role == "textbox") {
             let path = &field.path;
-            // The rest are fields of dialogs, Home and the Review Queue page.
+            // The rest are fields of dialogs and of Home.
             if !path.contains("/tab-page/") {
                 continue;
             }
@@ -558,5 +652,41 @@ fn each_field_of_a_pane_is_listed_with_its_own_text() {
         ];
         let of_key = shown.iter().find(|(shown, _)| *shown == key);
         assert_eq!(of_key.unwrap().1.text, format!("field {at}"), "{key}");
+    }
+}
+
+#[test]
+fn a_worktree_pressed_on_home_while_another_review_of_it_is_resolved_is_what_comes() {
+    let (_fx, mut rt, items) = three_items();
+    // The comparison is on screen, read from the first working tree, whose item is closed.
+    item_key(&mut rt, "1");
+    deliver(&mut rt);
+    item_key(&mut rt, "3");
+    deliver(&mut rt);
+    let id = items[0].id;
+    rt.update(move |s, _| s.close_item(id));
+    for asked_before in [false, true] {
+        if asked_before {
+            rt.update(|s, _| s.request_target_switch(DiffTarget::UncommittedOnly));
+        }
+        text_key(&mut rt, "Q");
+        let tree = canonical(&rt.state.config.repo_path);
+        rt.update(move |s, _| s.open_worktree_from_home(&tree));
+        deliver(&mut rt);
+        assert!(!rt.state.home.open, "asked before: {asked_before}");
+        assert_eq!(rt.state.config.target, DiffTarget::default());
+        assert_eq!(active(&rt.state).title.name, "feat/safe-discount");
+        item_key(&mut rt, "2");
+        deliver(&mut rt);
+        assert_eq!(active(&rt.state).id, items[2].id);
+        let branch = rt
+            .state
+            .open_items
+            .items()
+            .iter()
+            .map(|item| item.id)
+            .max()
+            .unwrap();
+        rt.update(move |s, _| s.close_item(branch));
     }
 }

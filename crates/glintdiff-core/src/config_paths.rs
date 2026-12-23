@@ -277,8 +277,8 @@ impl ConfigPaths {
         self.crash_dir.as_deref()
     }
 
-    /// The file the Review Queue keeps its last listings in, in the state directory, so a
-    /// start page can show them before anything is fetched ([`crate::review_queue::ReviewQueue`]).
+    /// The file the Review Queue keeps its last listings in, in the state directory, so
+    /// Home can show them before anything is fetched ([`crate::review_queue::ReviewQueue`]).
     /// `None` exactly when [`Self::recent_file`] is: then no listing is kept.
     pub fn review_queue_file(&self) -> Option<&Path> {
         self.review_queue_file.as_deref()

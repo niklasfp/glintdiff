@@ -370,7 +370,6 @@ impl AppState {
             self.status_message = Some("No request of the agent waits for an answer.".to_string());
             return;
         }
-        self.close_review_queue_page();
         self.show_inspector_tab(InspectorTab::Assistant);
         self.focus = FocusPane::Inspector;
         self.pending_focus = Some(PERMISSION_CARD_KEY);
@@ -380,7 +379,7 @@ impl AppState {
     /// holds: Home over the review, a ref that is browsed, a review that is not of the
     /// checked-out working tree, or the setting turned off. Called every frame.
     pub(crate) fn keep_code_mode_valid(&mut self) -> bool {
-        let holds = !self.start_page_open
+        let holds = !self.shows_home()
             && !self.is_read_only_browse()
             && self.app_config.assistant.allow_code_mode
             && !matches!(self.config.target, DiffTarget::Range { .. })
@@ -588,7 +587,7 @@ pub fn render_request_line(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<
 pub const SHOW_REQUEST_KEYS: &str = "gy";
 
 /// After the view is built: the card it showed counts from the first frame that showed it, and
-/// one it did not show, or that a dialog or the start page covers or that is in a window off
+/// one it did not show, or that a dialog or Home covers or that is in a window off
 /// screen or without the keyboard (`uncovered` false), counts again from when it is seen.
 pub fn card_built(s: &AppState, uncovered: bool, now: std::time::Instant) {
     let mut arming = s.permission_arming.get();

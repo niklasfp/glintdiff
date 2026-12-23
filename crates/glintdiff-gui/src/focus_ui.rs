@@ -142,6 +142,21 @@ impl Move {
             _ => return None,
         })
     }
+
+    /// Where the step puts a cursor that is at `at` of `count` rows, for a list on Home. `None`
+    /// for a step that moves to no row, or when there are none.
+    pub(crate) fn within(self, at: usize, count: usize) -> Option<usize> {
+        const PAGE: usize = 10;
+        let last = count.checked_sub(1)?;
+        Some(match self {
+            Self::Top => 0,
+            Self::Bottom => last,
+            step => at
+                .min(last)
+                .saturating_add_signed(step.rows(PAGE)?)
+                .min(last),
+        })
+    }
 }
 
 /// Whether the pane that has the keyboard is marked. Every way the mark could be shown less

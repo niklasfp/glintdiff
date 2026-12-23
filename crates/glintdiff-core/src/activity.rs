@@ -148,7 +148,7 @@ impl Activity {
     }
 
     /// Reading the details of the pull request `reference` (`acme/app#12`) from its host,
-    /// for the Review Queue page.
+    /// for the row chosen in the Review Queue.
     pub fn reading_details(reference: &str) -> Self {
         Self::new(
             ActivityKind::PullRequestDetails,

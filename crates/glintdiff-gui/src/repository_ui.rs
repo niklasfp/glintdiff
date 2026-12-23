@@ -43,9 +43,9 @@ use rune::{
 use rune_kit::Kit;
 
 use crate::WorkspaceView;
+use crate::home_ui::HOME_KEY;
 use crate::open_items::ItemTarget;
 use crate::pull_request_ui::repository_label;
-use crate::start_ui::START_PAGE_KEY;
 use crate::theme::GuiTheme;
 use crate::worker::AfterReload;
 use crate::{AppState, COMPOSER_INPUT_KEY, GuiConfig, PUBLISH_INPUT_KEY};
@@ -110,7 +110,7 @@ pub(crate) enum Switch {
         target: DiffTarget,
         then: AfterReload,
     },
-    /// Closes the repository: the window shows the start page.
+    /// Closes the repository: the window shows Home.
     Close,
 }
 
@@ -379,7 +379,7 @@ impl AppState {
         self.start_probe(folder, OpenFor::Item(item), true);
     }
 
-    /// Close Repository: the window goes back to the start page. The reviewer is asked first
+    /// Close Repository: the window goes back to Home. The reviewer is asked first
     /// when text would be lost.
     pub fn close_repository(&mut self) {
         self.request_close();
@@ -509,11 +509,10 @@ impl AppState {
                 }
                 OpenFor::Nothing => {
                     let already = format!("{} is already open.", repository_name(&root));
-                    // The repository asked for is the one open behind Home or the page: the
-                    // press is a way back to that review, not a switch.
+                    // The repository asked for is the one open behind Home: the press is a way
+                    // back to that review, not a switch.
                     if !self.covered_since_asked() {
-                        self.close_review_queue_page();
-                        self.close_start_page();
+                        self.close_home();
                     }
                     self.status_message = Some(already);
                 }
@@ -677,8 +676,7 @@ impl AppState {
         if !target.same_review(&self.config.target) {
             self.ask(None);
         } else if !self.switch_awaits_answer() && !self.quit_awaits_answer() {
-            self.close_start_page();
-            self.close_review_queue_page();
+            self.close_home();
         }
     }
 
@@ -746,9 +744,9 @@ impl AppState {
                     (None, true) => Some("Stopped fetching the pull request.".to_string()),
                     (None, false) => None,
                 };
-                next.pending_focus = Some(START_PAGE_KEY);
+                next.pending_focus = Some(HOME_KEY);
                 *self = next;
-                self.show_start_page();
+                self.home_shown();
             }
             Switch::Apply(opened) => {
                 self.apply_opened(*opened);
@@ -856,10 +854,8 @@ impl AppState {
         let mut next = self.successor(opened.config.clone());
         next.attach_opened(opened);
         // What was opened on top since stayed there. It lists the repository that is open now.
-        if next.start_page_open {
-            next.show_start_page();
-        } else if next.queue.page.open {
-            next.review_queue_home_shown();
+        if next.home.open {
+            next.home_stays();
         }
         if let Some(reference) = &next.config.open_pr {
             // The reviewer named the pull request, not the repository:
@@ -924,22 +920,22 @@ impl AppState {
         // Stamps and keys of rows go on counting, so none of the repository left behind
         // names a row of the new one.
         next.rows = self.rows.continued();
-        next.start = std::mem::take(&mut self.start);
-        // The Review Queue belongs to the window, not to a review.
         let stays = self.covered_since_asked() && self.covers_review();
+        // Home, the repositories opened before and the Review Queue belong to the window, not to
+        // a review.
+        next.home = std::mem::take(&mut self.home);
+        next.repositories = std::mem::take(&mut self.repositories);
         next.queue = std::mem::take(&mut self.queue);
         if stays {
-            // Home or the page was opened after the new review was asked for: it stays as it
-            // is, with what is typed there and the keyboard where it was.
-            next.start_page_open = self.start_page_open;
+            // Home was opened after the new review was asked for: it stays as it is, with what
+            // is typed there and the keyboard where it was.
             next.pending_focus = self.pending_focus.take();
         } else {
             // It covered the review left behind: the new one is what shows, with no question
             // or card of the queue's left to come back on the next Home.
-            next.queue.page.open = false;
-            next.queue.snooze = None;
-            next.cancel_save_queue_view();
-            next.queue.save_view_notice = None;
+            next.home.open = false;
+            next.repositories_left();
+            next.leave_home_questions();
             next.queue_details_dropped();
         }
         // The notice about an earlier crash is about the app, not the review: it stays, and so

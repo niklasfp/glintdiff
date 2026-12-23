@@ -265,50 +265,18 @@ pub fn rows(views: &[QueueView]) -> Vec<ViewRow> {
         .collect()
 }
 
-// ----- Home's Suggested reviews -----------------------------------------------------------
+// ----- The view Home opens on ------------------------------------------------------------
 
-/// Heading of the rows that set Home's Suggested reviews.
-pub const HOME_HEADING: &str = "Suggested reviews on Home";
-/// Words a settings search finds those rows by.
-pub const HOME_SEARCH_TERMS: &str = "home suggested reviews suggestions start page review \
-     queue view filter desktop";
-/// Title and description of the switch that shows or hides them.
-pub const HOME_SHOW_TITLE: &str = "Show Suggested reviews";
-pub const HOME_SHOW_HINT: &str =
-    "The first rows of one view on the desktop app's Home; the whole queue is on its page";
-/// Title and description of the choice of their view.
-pub const HOME_VIEW_TITLE: &str = "From the view";
-pub const HOME_VIEW_HINT: &str = "The view their rows come from; the first view unless one is \
-     chosen";
-/// Title and description of their filter.
-pub const HOME_FILTER_TITLE: &str = "Filter";
-pub const HOME_FILTER_HINT: &str =
-    "Written like a query, applied to the view's rows; empty shows them all";
-/// What the filter field says while it is empty.
-pub const HOME_FILTER_EMPTY: &str = "No filter: Suggested reviews show the view's first rows.";
-/// What the filter field says while what it holds can be read.
-pub const HOME_FILTER_READ: &str =
-    "Applied to the view's rows in memory: it asks the host nothing of its own.";
+/// Heading of the row that sets the view Home opens on.
+pub const HOME_HEADING: &str = "Home";
+/// Words a settings search finds that row by.
+pub const HOME_SEARCH_TERMS: &str = "home start page opens review queue view desktop";
+/// Title and description of the choice of that view.
+pub const HOME_VIEW_TITLE: &str = "Opens on the view";
+pub const HOME_VIEW_HINT: &str =
+    "The view the desktop app's Home shows first; the first view unless one is chosen";
 
-/// Reads Home's filter as Home does: only [`ViewQuery::parse`], since a filter needs no
-/// source of its own. `None` while it is empty, else the sentence and, when it cannot be
-/// read, its problem.
-pub fn check_home_filter(text: &str) -> Option<Result<(), QueryProblem>> {
-    if text.trim().is_empty() {
-        return None;
-    }
-    Some(
-        ViewQuery::parse(text)
-            .map(|_| ())
-            .map_err(|error| QueryProblem {
-                message: format!("Left out, it cannot be read: {}", error.message),
-                start: error.start,
-                end: error.end,
-            }),
-    )
-}
-
-/// The views Home's Suggested reviews can come from: the names of the views the queue
+/// The views Home can open on: the names of the views the queue
 /// uses for `views`, the configured views, as Home picks from them
 /// ([`crate::config::ReviewQueueConfig::usable_views`]: the built-ins while none is
 /// configured or none of them can be used), each once.
@@ -802,19 +770,6 @@ mod tests {
         let broken = vec![view("Broken", "milestone:done")];
         assert_eq!(home_view_choices(&broken), builtin_names());
         assert_eq!(home_view_label("", &broken), "First view (Needs review)");
-    }
-
-    #[test]
-    fn home_filter_is_read_as_a_filter_that_needs_no_source() {
-        assert_eq!(check_home_filter("  "), None);
-        assert_eq!(check_home_filter("repo:acme/app"), Some(Ok(())));
-        assert_eq!(check_home_filter("threads:unresolved"), Some(Ok(())));
-        let problem = check_home_filter("milestone:done").unwrap().unwrap_err();
-        assert!(
-            problem.message.starts_with("Left out, it cannot be read: "),
-            "{problem:?}"
-        );
-        assert_eq!(problem.split("milestone:done").1, "milestone:done");
     }
 
     #[test]

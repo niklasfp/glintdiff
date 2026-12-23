@@ -366,17 +366,20 @@ mod tests {
     #[test]
     fn why_text_names_only_the_viewers_own_request() {
         let mut item = item(None);
-        assert_eq!(why_text(&item, "niklas"), "");
+        assert_eq!(why_text(&item, "acme-reviewer"), "");
 
         // A team request on a row that is not requested of the viewer is not theirs.
         item.requested = vec![RequestedReviewer {
             who: Reviewer::Team("acme/platform".to_string()),
             code_owner: true,
         }];
-        assert_eq!(why_text(&item, "niklas"), "");
+        assert_eq!(why_text(&item, "acme-reviewer"), "");
 
         item.involvement.review_requested = true;
-        assert_eq!(why_text(&item, "niklas"), "team: platform · code owner");
+        assert_eq!(
+            why_text(&item, "acme-reviewer"),
+            "team: platform · code owner"
+        );
 
         // Another person's code-owner request is not the viewer's either.
         item.requested = vec![RequestedReviewer {
@@ -384,22 +387,22 @@ mod tests {
             code_owner: true,
         }];
         item.involvement.review_requested = false;
-        assert_eq!(why_text(&item, "niklas"), "");
+        assert_eq!(why_text(&item, "acme-reviewer"), "");
 
         item.requested = vec![RequestedReviewer {
-            who: Reviewer::User("niklas".to_string()),
+            who: Reviewer::User("acme-reviewer".to_string()),
             code_owner: false,
         }];
         item.involvement.review_requested = true;
-        assert_eq!(why_text(&item, "niklas"), "you");
+        assert_eq!(why_text(&item, "acme-reviewer"), "you");
 
         item.requested[0].code_owner = true;
-        assert_eq!(why_text(&item, "niklas"), "you · code owner");
+        assert_eq!(why_text(&item, "acme-reviewer"), "you · code owner");
 
         // A capped reviewer list can hide which team, but not that it was one.
         item.requested.clear();
         item.involvement.review_requested = true;
-        assert_eq!(why_text(&item, "niklas"), "team");
+        assert_eq!(why_text(&item, "acme-reviewer"), "team");
     }
 
     #[test]

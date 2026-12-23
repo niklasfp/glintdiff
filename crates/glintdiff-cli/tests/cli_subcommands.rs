@@ -1806,6 +1806,7 @@ fn a_comparison_made_from_a_pull_request_keeps_the_base_commit_the_app_resolved(
         is_locked: false,
         lock_reason: None,
         is_prunable: false,
+        is_missing: false,
         glance: None,
         issue_keys: Vec::new(),
     };

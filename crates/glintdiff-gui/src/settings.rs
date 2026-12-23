@@ -53,7 +53,7 @@ pub enum SettingsSection {
     Comments,
     Editor,
     Providers,
-    /// The Review Queue: its switch and refresh interval, Home's Suggested reviews and the
+    /// The Review Queue: its switch and refresh interval, the view Home opens on and the
     /// views, which are the built-in ones until the first change.
     QueueViews,
     /// The repository's issue tracker patterns: stored at once, outside the config draft.
@@ -176,8 +176,6 @@ pub struct GuiSettingsState {
     pub view_name: TextEdit,
     /// Text input of the draft view's query.
     pub view_query: TextEdit,
-    /// Text input of the filter of Home's Suggested reviews (`[review_queue] home_filter`).
-    pub home_filter: TextEdit,
 }
 
 impl Default for GuiSettingsState {
@@ -204,7 +202,6 @@ impl Default for GuiSettingsState {
             views: Default::default(),
             view_name: TextEdit::default(),
             view_query: TextEdit::default(),
-            home_filter: TextEdit::default(),
         }
     }
 }
@@ -212,7 +209,6 @@ impl Default for GuiSettingsState {
 impl GuiSettingsState {
     pub fn sync_text_edits_from_draft(&mut self) {
         self.editor_command = text_edit_from(self.draft.editor.command.as_deref());
-        self.home_filter = text_edit_from(Some(&self.draft.review_queue.home_filter));
         self.providers = ProviderSetups::from_config(&self.draft);
         self.provider_edits.clear();
         for kind in ProviderKind::ALL {
@@ -231,7 +227,6 @@ impl GuiSettingsState {
 
     pub fn sync_draft_from_text_edits(&mut self) {
         self.draft.editor.command = non_empty_opt(&self.editor_command.text);
-        self.draft.review_queue.home_filter = self.home_filter.text.trim().to_string();
         for ((kind, field), edit) in &self.provider_edits {
             self.providers.get_mut(*kind).set_value(*field, &edit.text);
         }
@@ -254,7 +249,6 @@ impl GuiSettingsState {
     /// are. Use after a reset or revert changed them from outside the inputs.
     pub fn sync_text_edits_from_forms(&mut self) {
         self.editor_command = text_edit_from(self.draft.editor.command.as_deref());
-        self.home_filter = text_edit_from(Some(&self.draft.review_queue.home_filter));
         for kind in ProviderKind::ALL {
             for field in SetupField::TEXT_FIELDS {
                 let value = self.providers.get(kind).value(field);
@@ -1403,7 +1397,7 @@ fn append_general_groups(
             setting_row(
                 "settings-toggle-recent",
                 "Remember recent repositories",
-                "Show on the start page and Open Recent; turning off deletes the list",
+                "Show on Home and in Open Recent; turning off deletes the list",
                 sw,
                 theme,
                 kit,

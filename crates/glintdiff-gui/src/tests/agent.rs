@@ -83,18 +83,11 @@ fn the_agent_goes_on_through_the_tabs_and_whatever_shows_its_worktree() {
         assert!(!rt.state.dialog_open(), "{key}");
         goes_on(&rt, &turn, key);
     }
-    rt.update(|s, _| {
-        s.app_config.review_queue.enabled = true;
-        s.queue.page.open = true;
-    });
-    settle(&mut rt);
-    goes_on(&rt, &turn, "the Review Queue page");
 
-    // Its own item in the strip only takes the page away.
+    // Its own item in the strip changes nothing.
     let tile = open_item_key(active(&rt.state).id);
     click(&mut rt, &tile);
     settle(&mut rt);
-    assert!(!rt.state.queue.page.open);
     goes_on(&rt, &turn, "its own item");
     press(&mut rt, Key::Text("1".into()), command());
     settle(&mut rt);
@@ -176,10 +169,10 @@ fn what_shows_something_else_than_the_worktree_stops_its_agent() {
             if by_key {
                 text_key(&mut rt, "Q");
             } else {
-                click(&mut rt, "btn-start-page");
+                click(&mut rt, "btn-home");
             }
             settle(&mut rt);
-            assert!(rt.state.start_page_open);
+            assert!(rt.state.home.open);
             assert!(turn.is_cancelled(), "Home from {tab:?}");
             press(&mut rt, Key::Escape, plain());
             settle(&mut rt);
@@ -396,7 +389,7 @@ fn a_card_left_for_another_tab_comes_back_with_its_change_and_counts_anew() {
     type Step = fn(&mut Runtime<AppState>);
     let key =
         |rt: &mut Runtime<AppState>, key: &str| window_key(rt, Key::Text(key.into()), plain());
-    let ways: [(&str, Step, Step); 7] = [
+    let ways: [(&str, Step, Step); 6] = [
         ("Overview", |rt| text_key(rt, "1"), |rt| text_key(rt, "3")),
         ("History", |rt| text_key(rt, "4"), |rt| text_key(rt, "3")),
         (
@@ -419,19 +412,6 @@ fn a_card_left_for_another_tab_comes_back_with_its_change_and_counts_anew() {
             "another tab of the side panel",
             |rt| rt.update(|s, _| s.show_inspector_tab(InspectorTab::AstSymbols)),
             |rt| rt.update(|s, _| s.show_inspector_tab(InspectorTab::Assistant)),
-        ),
-        (
-            "the Review Queue page, and back by its own item in the strip",
-            |rt| {
-                rt.update(|s, _| {
-                    s.app_config.review_queue.enabled = true;
-                    s.open_review_queue_page();
-                });
-            },
-            |rt| {
-                let tile = open_item_key(active(&rt.state).id);
-                click(rt, &tile);
-            },
         ),
         (
             "the switcher",
@@ -458,9 +438,7 @@ fn a_card_left_for_another_tab_comes_back_with_its_change_and_counts_anew() {
             assert!(rt.state.code_mode() && request_waits(&rt.state), "{what}");
             let covered = rt.state.dialog_open();
             if !covered {
-                // The page lies over the panel, which stays as it is under it.
-                let under = rt.state.covers_review();
-                assert_eq!(rt.find(PERMISSION_CARD_KEY).is_some(), under, "{what}");
+                assert!(rt.find(PERMISSION_CARD_KEY).is_none(), "{what}");
                 let (_, name, _) = accessible(&rt, REQUEST_LINE_KEY);
                 assert!(
                     name.starts_with("opencode asks to edit pricing.rs"),
@@ -498,11 +476,11 @@ fn home_takes_the_waiting_card_with_its_change_away() {
     rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
     text_key(&mut rt, "Q");
     settle(&mut rt);
-    assert!(rt.state.start_page_open && !rt.state.code_mode());
+    assert!(rt.state.home.open && !rt.state.code_mode());
     let own = Key::Text("1".into());
     press(&mut rt, own, command());
     settle(&mut rt);
-    assert!(!rt.state.start_page_open);
+    assert!(!rt.state.home.open);
     assert!(rt.find(PERMISSION_CARD_KEY).is_none());
     assert!(rt.find(REQUEST_LINE_KEY).is_none());
     assert!(!rt.state.takes_permission_keys());

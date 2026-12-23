@@ -296,7 +296,7 @@ fn keyboard_is_back_after(cover: &[&str], back: &[WayBack]) {
 }
 
 #[test]
-fn whatever_leads_back_from_home_and_the_queue_page_gives_the_keyboard_back() {
+fn whatever_leads_back_from_home_gives_the_keyboard_back() {
     let escape = |rt: &mut Runtime<AppState>, _: WindowTab| {
         while rt.state.covers_review() {
             press(rt, Key::Escape, plain());
@@ -318,7 +318,8 @@ fn whatever_leads_back_from_home_and_the_queue_page_gives_the_keyboard_back() {
         ("its tab", &tab),
         ("the folder that is open", &folder),
     ];
-    for cover in [&["Q"][..], &["Q", "Q"]] {
+    // The view of the queue it was left on, and another place.
+    for cover in [&["Q"][..], &["Q", "["]] {
         keyboard_is_back_after(cover, &back);
     }
 }

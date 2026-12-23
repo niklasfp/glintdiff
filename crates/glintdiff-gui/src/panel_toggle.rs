@@ -116,7 +116,7 @@ impl SidePanel {
 /// The button that shows and hides `panel`. It is the same size whether the panel is
 /// open or not, so it never moves under the pointer.
 pub fn toggle_button(panel: SidePanel, s: &AppState, theme: &GuiTheme) -> El {
-    // On the start page neither panel is shown and there is nothing to hide or show, so the
+    // On Home neither panel is shown and there is nothing to hide or show, so the
     // toggle keeps its place but is drawn as the closed, unavailable control it is.
     let disabled = s.covers_review();
     let open = !disabled && panel.is_open(s);

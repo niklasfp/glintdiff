@@ -382,7 +382,7 @@ fn closing_an_item_takes_it_out_of_the_strip_and_shows_the_one_beside_it() {
     settle(&mut rt);
     assert!(rt.state.open_items.items().is_empty());
     assert!(rt.state.workspace.is_none());
-    assert!(rt.state.shows_start_page());
+    assert!(rt.state.shows_home());
     assert!(linked.join(PRICING).exists());
 }
 
@@ -405,11 +405,11 @@ fn closing_the_repository_keeps_the_other_items_and_home_goes_back_to_them() {
     // Under Home the item is still open: its tile is the way back.
     text_key(&mut rt, "Q");
     settle(&mut rt);
-    assert!(rt.state.shows_start_page());
+    assert!(rt.state.shows_home());
     let tile = open_item_key(active(&rt.state).id);
     click(&mut rt, &tile);
     settle(&mut rt);
-    assert!(!rt.state.shows_start_page());
+    assert!(!rt.state.shows_home());
 }
 
 #[test]
@@ -882,4 +882,27 @@ fn the_palette_offers_the_review_under_home_after_it_was_open_over_the_review() 
     assert!(offered(&mut rt));
     press(&mut rt, Key::Escape, Mods::default());
     assert!(!offered(&mut rt));
+}
+
+#[test]
+fn a_tile_of_the_strip_shows_no_name_that_would_be_cut_off() {
+    let fx = create_worktree_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.sample_items_for_scene();
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+    let in_strip: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.rect[0] + e.rect[2] <= crate::strip_ui::STRIP_WIDTH)
+        .filter_map(|e| e.text)
+        .filter(|shown| !shown.trim().is_empty())
+        .collect();
+    // The number of the pull request is all there is to read.
+    assert_eq!(in_strip, ["412"]);
+    // Each tile still says what it is of.
+    for item in rt.state.open_items.items() {
+        let (_, name, _) = accessible(&rt, &open_item_key(item.id));
+        assert!(name.contains(&item.title.name), "{name}");
+    }
 }

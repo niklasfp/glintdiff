@@ -162,7 +162,7 @@ fn what_is_opened_after_a_part_was_asked_for_stays() {
         let part = ask_for_part(&mut rt, label);
         text_key(&mut rt, "Q");
         deliver(&mut rt);
-        assert!(rt.state.start_page_open, "{label}");
+        assert!(rt.state.home.open, "{label}");
         press(&mut rt, Key::Escape, plain());
         settle(&mut rt);
         shows_part(&rt, label, &part, "after Home");

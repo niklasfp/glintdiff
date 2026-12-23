@@ -193,8 +193,6 @@ pub enum SettingsEditTarget {
     QueueViewName,
     /// The query of the Review Queue view being added or edited.
     QueueViewQuery,
-    /// The filter of Home's Suggested reviews (`[review_queue] home_filter`).
-    HomeFilter,
 }
 
 /// Active inline text editor prompt inside the Settings modal.
@@ -388,7 +386,7 @@ impl SettingsOverlayState {
                 .then_some(SettingId::CommentLabels),
             SettingsSection::Editor => (index == 0).then_some(SettingId::EditorCommand),
             // The list is one setting: its change marker is on the Add row, after the views;
-            // the rows of Home's Suggested reviews are a setting each.
+            // the switch, the refresh age and the view Home opens on are a setting each.
             SettingsSection::QueueViews => views::setting_at(&self.draft.review_queue, index),
             SettingsSection::Providers => self
                 .providers
@@ -640,7 +638,6 @@ impl SettingsOverlayState {
             SettingsEditTarget::CommentLabel => self.commit_label_edit(edit, trimmed),
             SettingsEditTarget::QueueViewName => self.commit_view_name(edit, trimmed),
             SettingsEditTarget::QueueViewQuery => self.commit_view_query(edit, trimmed),
-            SettingsEditTarget::HomeFilter => self.commit_home_filter(trimmed),
             SettingsEditTarget::Provider { kind, field } => {
                 let setup = self.providers.get_mut(kind);
                 setup.set_value(field, &trimmed);
@@ -1302,7 +1299,7 @@ fn build_section_lines<'a>(
                 WORKSPACE_ROW,
                 "Remember recent repositories",
                 bool_badge(draft.ui.remember_recent_repositories),
-                "start page, Open Recent, Review Queue clones",
+                "Home, Open Recent, Review Queue clones",
             ));
             lines.push(field_row(
                 WORKSPACE_ROW + 1,

@@ -1,4 +1,4 @@
-//! The Review Queue's last listings on disk, so a start page shows rows before anything is
+//! The Review Queue's last listings on disk, so Home shows rows before anything is
 //! fetched.
 //!
 //! The file is state, not configuration: [`crate::config_paths::ConfigPaths::review_queue_file`]
@@ -186,14 +186,14 @@ mod tests {
         let events = [
             QueueEvent::Listed {
                 host: "github.com".to_string(),
-                login: "niklas".to_string(),
+                login: "acme-reviewer".to_string(),
                 search: None,
                 items: vec![requested.clone()],
                 truncated: true,
             },
             QueueEvent::Listed {
                 host: "github.com".to_string(),
-                login: "niklas".to_string(),
+                login: "acme-reviewer".to_string(),
                 search: Some("author:@me".to_string()),
                 items: vec![
                     item("github.com", "acme/app", 1),
@@ -355,8 +355,8 @@ mod tests {
         let text = r#"{
             "version": 1,
             "accounts": [
-                {"host": "github.com", "login": "niklas", "involvement": null, "searches": []},
-                {"host": "GitHub.com", "login": "niklas", "involvement": null, "searches": []}
+                {"host": "github.com", "login": "acme-reviewer", "involvement": null, "searches": []},
+                {"host": "GitHub.com", "login": "acme-reviewer", "involvement": null, "searches": []}
             ]
         }"#;
         std::fs::write(&file, text).unwrap();
