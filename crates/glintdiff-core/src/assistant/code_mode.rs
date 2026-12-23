@@ -752,6 +752,13 @@ pub struct PermissionPrompt {
 }
 
 impl PermissionPrompt {
+    /// The prompt with the sentence that it stands in for one the reviewer had allowed.
+    pub fn renewed(mut self) -> Self {
+        self.more
+            .insert(0, Detail::Note(CARD_RENEWED_MESSAGE.to_string()));
+        self
+    }
+
     /// What the card lists under its heading: the title, unless it says what the call acts on
     /// and nothing else, GlintDiff's sentences about the request, what the call acts on, and
     /// every other value the agent sent. A command or an address comes before the sentences, so
@@ -774,7 +781,9 @@ impl PermissionPrompt {
             PermissionKind::Execute | PermissionKind::Fetch => self
                 .more
                 .iter()
-                .take_while(|detail| detail.text() == OUTSIDE_WORKTREE)
+                .take_while(|detail| {
+                    [OUTSIDE_WORKTREE, CARD_RENEWED_MESSAGE].contains(&detail.text())
+                })
                 .count(),
             _ => self
                 .more
@@ -806,6 +815,11 @@ impl PermissionPrompt {
                 && VERBS.contains(&before.trim().to_lowercase().as_str())
     }
 }
+
+/// What the card and the status line say when an allowed request is asked about again, because
+/// what it is about had changed since its card was made.
+pub const CARD_RENEWED_MESSAGE: &str = "The worktree changed while this request waited, so \
+     nothing was allowed. This is the request as it is now: answer it again.";
 
 /// What a sentence that starts with the agent calls one whose name is not known.
 pub const UNNAMED_AGENT: &str = "The agent";

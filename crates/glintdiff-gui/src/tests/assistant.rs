@@ -113,3 +113,53 @@ fn an_answer_is_selected_and_copied_across_its_pieces() {
     assert!(copied.starts_with("First"), "{copied}");
     assert!(copied.trim_end().ends_with("words."), "{copied}");
 }
+
+#[test]
+fn a_card_that_was_not_true_any_more_waits_again_and_its_keys_start_over() {
+    use glintdiff_core::assistant::RunnerUpdate;
+    use glintdiff_core::assistant::code_mode::{
+        CARD_RENEWED_MESSAGE, PERMISSION_ARMING, PermissionArming, PermissionDecision,
+    };
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut rt = window(&fx, home.path());
+    rt.on_key = Some(handle_key);
+    rt.window_focus(true);
+    rt.update(|s, _| {
+        s.enter_code_mode();
+        s.code_assistant.begin_turn("Rename it.");
+        s.apply_code_update(RunnerUpdate::Event(edit_request(1, true)));
+        s.answer_permission(PermissionDecision::AllowOnce);
+    });
+    frames(&mut rt);
+    let AssistantEvent::PermissionRequested(prompt) = edit_request(2, true) else {
+        unreachable!()
+    };
+    rt.update(|s, tx| {
+        s.apply_code_update(RunnerUpdate::Event(AssistantEvent::PermissionRenewed {
+            before: 1,
+            prompt: prompt.renewed(),
+        }));
+        s.focus_pane(FocusPane::Inspector, tx);
+    });
+    frames(&mut rt);
+    assert_eq!(
+        rt.state.status_message.as_deref(),
+        Some(CARD_RENEWED_MESSAGE)
+    );
+    assert!(shown(&rt).contains(CARD_RENEWED_MESSAGE));
+    let waits = |rt: &Runtime<AppState>| {
+        let waiting = rt.state.code_assistant.waiting_permission();
+        waiting.map(|prompt| prompt.id)
+    };
+    // The key that answered the card before does not answer this one.
+    window_key(&mut rt, Key::Text("y".into()), plain());
+    assert_eq!(waits(&rt), Some(2));
+    rt.update(|s, _| {
+        let long_ago = std::time::Instant::now() - PERMISSION_ARMING;
+        s.permission_arming
+            .set(PermissionArming::shown_since(2, long_ago));
+    });
+    window_key(&mut rt, Key::Text("y".into()), plain());
+    assert_eq!(waits(&rt), None);
+}

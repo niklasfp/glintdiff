@@ -21949,6 +21949,55 @@ fn opening_a_file_the_agent_asks_about_is_allowed_once_or_rejected() {
 }
 
 #[test]
+fn a_card_that_was_not_true_any_more_waits_again_and_its_keys_start_over() {
+    use glintdiff_core::assistant::AssistantEvent;
+    use glintdiff_core::assistant::code_mode::{
+        CARD_RENEWED_MESSAGE, HELD_KEY_GAP, PERMISSION_ARMING, PermissionArming,
+        PermissionDecision, TOO_SOON_MESSAGE,
+    };
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = code_mode_model(&ws);
+    let _ = update(&mut model, Msg::CodeModeChecked(None));
+    model.focus = glintdiff_tui::state::FocusPane::Inspector;
+    let long_ago = std::time::Instant::now() - PERMISSION_ARMING - HELD_KEY_GAP;
+    let _ = update(
+        &mut model,
+        Msg::CodeEvent(AssistantEvent::PermissionRequested(edit_prompt(1, true))),
+    );
+    model.permission_arming = PermissionArming::shown_since(1, long_ago);
+    let allow = || Msg::PermissionKey(PermissionDecision::AllowOnce);
+    assert_eq!(update(&mut model, allow()).len(), 1);
+
+    let _ = update(
+        &mut model,
+        Msg::CodeEvent(AssistantEvent::PermissionRenewed {
+            before: 1,
+            prompt: edit_prompt(2, true).renewed(),
+        }),
+    );
+    assert_eq!(model.status_message.as_deref(), Some(CARD_RENEWED_MESSAGE));
+    let screen = render_to_string(&mut model, 160, 36);
+    assert!(screen.contains("The worktree changed"), "{screen}");
+    assert!(screen.contains("Allow once"), "{screen}");
+    // The key that answered the card before does not answer this one, also when it is pressed
+    // again at once.
+    glintdiff_tui::code_mode_view::card_drawn(&mut model, std::time::Instant::now());
+    model.permission_key_at = Some(long_ago);
+    assert!(update(&mut model, allow()).is_empty());
+    assert_eq!(model.status_message.as_deref(), Some(TOO_SOON_MESSAGE));
+    model.permission_arming = PermissionArming::shown_since(2, long_ago);
+    model.permission_key_at = Some(long_ago);
+    assert_eq!(
+        update(&mut model, allow()),
+        vec![Effect::RespondPermission {
+            id: 2,
+            decision: PermissionDecision::AllowOnce
+        }]
+    );
+}
+
+#[test]
 fn a_permission_request_is_answered_by_key_and_by_button() {
     use glintdiff_core::assistant::AssistantEvent;
     use glintdiff_core::assistant::code_mode::PermissionDecision;

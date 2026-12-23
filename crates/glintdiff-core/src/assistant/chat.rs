@@ -230,8 +230,11 @@ impl AssistantChat {
                     decision: None,
                 });
             }
+            AssistantEvent::PermissionRenewed { before, prompt } => {
+                self.renew_permission(*before, prompt.clone());
+            }
             AssistantEvent::PermissionResolved { id, decision } => {
-                self.resolve_permission(*id, *decision);
+                self.settle_permission(*id, *decision);
             }
             AssistantEvent::FilesModified(count) => {
                 self.close_streaming();
@@ -241,16 +244,46 @@ impl AssistantChat {
         }
     }
 
-    /// Records the answer to the permission request `id`, if it still waits.
+    /// Records the reviewer's answer to the permission request `id`, if it still waits. What
+    /// became of it is said by the turn ([`AssistantEvent::PermissionResolved`],
+    /// [`AssistantEvent::PermissionRenewed`]).
     pub fn resolve_permission(&mut self, id: u64, answer: PermissionDecision) {
-        for entry in self.entries.iter_mut().rev() {
-            if let ChatEntry::Permission { prompt, decision } = entry
-                && prompt.id == id
-            {
-                decision.get_or_insert(answer);
-                return;
-            }
+        if let Some((_, decision)) = self.permission_mut(id) {
+            decision.get_or_insert(answer);
         }
+    }
+
+    /// The turn says how the request `id` was answered in the end.
+    fn settle_permission(&mut self, id: u64, answer: PermissionDecision) {
+        if let Some((_, decision)) = self.permission_mut(id) {
+            *decision = Some(answer);
+        }
+    }
+
+    /// `prompt` waits in the place of the request `before`, which was not allowed after all.
+    fn renew_permission(&mut self, before: u64, prompt: PermissionPrompt) {
+        match self.permission_mut(before) {
+            Some((shown, decision)) => {
+                *shown = prompt;
+                *decision = None;
+            }
+            None => self.entries.push(ChatEntry::Permission {
+                prompt,
+                decision: None,
+            }),
+        }
+    }
+
+    fn permission_mut(
+        &mut self,
+        id: u64,
+    ) -> Option<(&mut PermissionPrompt, &mut Option<PermissionDecision>)> {
+        self.entries.iter_mut().rev().find_map(|entry| match entry {
+            ChatEntry::Permission { prompt, decision } if prompt.id == id => {
+                Some((prompt, decision))
+            }
+            _ => None,
+        })
     }
 
     /// The oldest permission request that still waits for the reviewer.
@@ -794,6 +827,49 @@ mod tests {
             ]
         );
         assert_eq!(chat.last_answer(), Some("See a.rs:3."));
+    }
+
+    #[test]
+    fn a_request_asked_about_again_waits_in_the_place_of_the_one_that_was_allowed() {
+        let prompt = |id: u64, title: &str| PermissionPrompt {
+            id,
+            tool_call_id: "c1".into(),
+            kind: PermissionKind::Edit,
+            title: title.into(),
+            targets: vec!["src/a.rs".into()],
+            files: vec!["src/a.rs".into()],
+            session_eligible: true,
+            more: Vec::new(),
+            change: None,
+        };
+        let mut chat = AssistantChat::default();
+        chat.begin_turn("Fix it");
+        chat.apply(&AssistantEvent::PermissionRequested(prompt(1, "before")));
+        chat.resolve_permission(1, PermissionDecision::AllowOnce);
+        assert!(chat.waiting_permission().is_none());
+        let entries = chat.entries.len();
+        chat.apply(&AssistantEvent::PermissionRenewed {
+            before: 1,
+            prompt: prompt(2, "now"),
+        });
+        assert_eq!(chat.entries.len(), entries);
+        assert_eq!(chat.waiting_permission(), Some(&prompt(2, "now")));
+        // An answer to the card that is gone answers nothing.
+        chat.resolve_permission(1, PermissionDecision::AllowOnce);
+        assert!(chat.waiting_permission().is_some());
+        // What the turn says became of a request stands over what was pressed.
+        chat.resolve_permission(2, PermissionDecision::AllowOnce);
+        chat.apply(&AssistantEvent::PermissionResolved {
+            id: 2,
+            decision: PermissionDecision::Cancelled,
+        });
+        assert!(matches!(
+            chat.entries.last(),
+            Some(ChatEntry::Permission {
+                decision: Some(PermissionDecision::Cancelled),
+                ..
+            })
+        ));
     }
 
     #[test]

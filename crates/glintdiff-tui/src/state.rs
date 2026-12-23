@@ -5878,6 +5878,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             {
                 model.status_message = Some(status);
             }
+            if let AssistantEvent::PermissionRenewed { .. } = &event {
+                model.status_message =
+                    Some(glintdiff_core::assistant::code_mode::CARD_RENEWED_MESSAGE.to_string());
+            }
             model.code_assistant.apply(&event);
             // What the agent did may have changed the file in the pane.
             if matches!(

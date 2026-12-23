@@ -11,10 +11,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use glintdiff_core::assistant::code_mode::{
-    ALLOW_EDITS_LABEL, ALLOW_ONCE_LABEL, AssistantMode, CHECKING_WORKTREE, CODE_MODE_BADGE,
-    CodeAgent, CodeModeFacts, CodeModeRefusal, CodeModeState, DiskAnswer, PermissionDecision,
-    PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL, TOO_SOON_MESSAGE, WorktreePresence,
-    agent_in_sentence, code_mode_agent, code_mode_state, files_modified_chip, waiting_sentence,
+    ALLOW_EDITS_LABEL, ALLOW_ONCE_LABEL, AssistantMode, CARD_RENEWED_MESSAGE, CHECKING_WORKTREE,
+    CODE_MODE_BADGE, CodeAgent, CodeModeFacts, CodeModeRefusal, CodeModeState, DiskAnswer,
+    PermissionDecision, PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL, TOO_SOON_MESSAGE,
+    WorktreePresence, agent_in_sentence, code_mode_agent, code_mode_state, files_modified_chip,
+    waiting_sentence,
 };
 use glintdiff_core::assistant::permission_change::{
     AS_THE_AGENT_DESCRIBES_IT, ChangeLine, ChangeRow, ProposedChange,
@@ -435,6 +436,9 @@ impl AppState {
                     if let Some(status) = waiting_status(self, prompt) {
                         self.status_message = Some(status);
                     }
+                }
+                if let AssistantEvent::PermissionRenewed { .. } = &event {
+                    self.status_message = Some(CARD_RENEWED_MESSAGE.to_string());
                 }
                 self.code_assistant.apply(&event);
                 // What the agent did may have changed the file in the pane.
