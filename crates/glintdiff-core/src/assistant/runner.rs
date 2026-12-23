@@ -153,9 +153,30 @@ struct ActiveTurn {
 pub struct HeldAssistantTurn {
     _tx: mpsc::Sender<ThreadMessage>,
     cancel: Arc<AtomicBool>,
+    broker: PermissionBroker,
+}
+
+/// A permission request of a [`HeldAssistantTurn`] that waits for the reviewer.
+#[doc(hidden)]
+pub struct HeldPermissionRequest {
+    pub id: u64,
+    answer: tokio::sync::oneshot::Receiver<PermissionDecision>,
+}
+
+impl HeldPermissionRequest {
+    /// What it was answered with; `None` while it waits.
+    pub fn answer(&mut self) -> Option<PermissionDecision> {
+        self.answer.try_recv().ok()
+    }
 }
 
 impl HeldAssistantTurn {
+    /// The agent asks for something and waits.
+    pub fn ask_permission(&self) -> HeldPermissionRequest {
+        let (id, answer) = self.broker.register().expect("the turn is not stopped yet");
+        HeldPermissionRequest { id, answer }
+    }
+
     /// Whether [`AssistantRunner::cancel`] (or dropping the runner) cancelled this held turn.
     pub fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
@@ -247,7 +268,11 @@ impl AssistantRunner {
             rx,
             cancel: Arc::clone(&cancel),
         });
-        HeldAssistantTurn { _tx: tx, cancel }
+        HeldAssistantTurn {
+            _tx: tx,
+            cancel,
+            broker: self.broker.clone(),
+        }
     }
 
     /// Starts answering `launch.user_message` in the background. A Code Mode runner takes

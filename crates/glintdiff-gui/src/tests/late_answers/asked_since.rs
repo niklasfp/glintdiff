@@ -5,6 +5,7 @@ use super::*;
 use crate::history_ui::COMMIT_FILTER_KEY;
 use crate::home_ui::HomePlace;
 use crate::review_queue_ui::{QUEUE_FILTER_KEY, QUEUE_SAVE_VIEW_NAME_KEY};
+use crate::settings::SettingsSection;
 
 /// `Esc` closes the palette and `field` below it has the keyboard, with what is typed next.
 fn palette_gives_back(rt: &mut Runtime<AppState>, field: &'static str, when: &str) {
@@ -191,6 +192,196 @@ fn a_repository_that_arrives_under_home_leaves_the_filter_line_as_it_is() {
     text_key(&mut rt, "3");
     assert_eq!(rt.state.queue.filter.text, "a3");
     assert_eq!(active(&rt.state).title.name, "feat/linked");
+}
+
+/// Settings with what a reader leaves half done there: a connection that is not filled in, a
+/// change that could not be saved, and text in a field that has the keyboard.
+fn begin_in_settings(rt: &mut Runtime<AppState>) {
+    use glintdiff_core::provider_setup::{ProviderKind, SetupField};
+    use glintdiff_core::settings_changes::SettingId;
+    press(rt, Key::Text(",".into()), command());
+    rt.update(|s, _| {
+        s.change_setting(SettingId::OverviewRail, |c| {
+            c.diff.overview_rail = !c.diff.overview_rail;
+        });
+        s.show_settings_section(SettingsSection::Providers);
+        let method = SettingId::Provider(ProviderKind::GitHub, SetupField::Method);
+        s.change_provider(ProviderKind::GitHub, method, |form| {
+            form.set_method_index(1);
+        });
+    });
+    rest(rt);
+    type_into(rt, SERVER_FIELD);
+    text_key(rt, "a");
+}
+
+const SERVER_FIELD: &str = "settings-github-mcp-server-input";
+
+fn half_done(rt: &Runtime<AppState>, typed: &str, when: &str) {
+    use glintdiff_core::provider_setup::{ProviderKind, SetupField};
+    use glintdiff_core::settings_changes::SettingId;
+    let s = &rt.state;
+    assert!(s.settings.open, "{when}");
+    assert_eq!(s.settings.section, SettingsSection::Providers, "{when}");
+    assert!(!s.settings.unfinished(&s.app_config).is_empty(), "{when}");
+    assert!(!s.settings.failed.is_empty(), "not saved, {when}");
+    assert!(field_has_focus(rt, SERVER_FIELD), "{when}");
+    let server = SettingId::Provider(ProviderKind::GitHub, SetupField::McpServer);
+    assert_eq!(s.settings.texts[&server].edit.text, typed, "{when}");
+}
+
+#[test]
+fn what_arrives_under_settings_leaves_them_as_they_are() {
+    // Another repository, and another review of the one that is open.
+    for (from, to) in [("1", "2"), ("1", "3")] {
+        let (_fx, mut rt, items) = three_items();
+        item_key(&mut rt, from);
+        deliver(&mut rt);
+        item_key(&mut rt, to);
+        begin_in_settings(&mut rt);
+        half_done(&rt, "a", to);
+        while answer(&mut rt) {
+            half_done(&rt, "a", to);
+        }
+        text_key(&mut rt, "3");
+        half_done(&rt, "a3", to);
+        let at = to.parse::<usize>().unwrap() - 1;
+        assert_eq!(active(&rt.state).id, items[at].id);
+        // Out of the field, and out of Settings: the review that arrived is under them.
+        press(&mut rt, Key::Escape, plain());
+        press(&mut rt, Key::Escape, plain());
+        deliver(&mut rt);
+        assert!(!rt.state.covers_review(), "{to}");
+        assert_eq!(rt.state.tab(), items[at].tab);
+        keyboard_is_in_its_pane(&rt, "after Settings");
+    }
+}
+
+#[test]
+fn what_arrives_under_settings_over_home_closes_the_home_it_was_asked_for_from() {
+    for home_since in [false, true] {
+        let when = format!("Home was opened since: {home_since}");
+        let (_fx, mut rt, items) = three_items();
+        item_key(&mut rt, "1");
+        deliver(&mut rt);
+        if home_since {
+            item_key(&mut rt, "2");
+            text_key(&mut rt, "Q");
+        } else {
+            text_key(&mut rt, "Q");
+            item_key(&mut rt, "2");
+        }
+        begin_in_settings(&mut rt);
+        while answer(&mut rt) {
+            half_done(&rt, "a", &when);
+        }
+        assert_eq!(active(&rt.state).id, items[1].id, "{when}");
+        press(&mut rt, Key::Escape, plain());
+        press(&mut rt, Key::Escape, plain());
+        deliver(&mut rt);
+        assert!(!rt.state.settings.open, "{when}");
+        assert_eq!(rt.state.home.open, home_since, "{when}");
+        if home_since {
+            assert_eq!(focused_key(&rt).as_deref(), Some(HOME_KEY), "{when}");
+            press(&mut rt, Key::Escape, plain());
+            settle(&mut rt);
+        }
+        keyboard_is_in_its_pane(&rt, &when);
+    }
+}
+
+#[test]
+fn settings_that_were_open_give_way_to_what_is_asked_for() {
+    let (_fx, mut rt, items) = three_items();
+    item_key(&mut rt, "1");
+    deliver(&mut rt);
+    for (key, at_once) in [("2", false), ("1", false), ("3", true), ("3", true)] {
+        press(&mut rt, Key::Text(",".into()), command());
+        assert!(rt.state.settings.open);
+        item_key(&mut rt, key);
+        assert_eq!(rt.state.settings.open, !at_once, "⌘{key}");
+        deliver(&mut rt);
+        assert!(!rt.state.covers_review(), "⌘{key}");
+        let at = key.parse::<usize>().unwrap() - 1;
+        assert_eq!(active(&rt.state).id, items[at].id);
+        keyboard_is_in_its_pane(&rt, &format!("⌘{key} from Settings"));
+    }
+}
+
+/// A half-typed address of an MCP server that has a login stays in its field, whatever arrives.
+#[test]
+fn what_arrives_applies_no_server_that_would_remove_a_login() {
+    use crate::tests::settings::SettingsFile;
+    use glintdiff_core::config_paths::ConfigPaths;
+    use glintdiff_core::provider_setup::{ProviderKind, SetupField};
+    use glintdiff_core::settings_changes::SettingId;
+    let text = "[github]\nbackend = \"mcp\"\n\n[mcp_servers.github]\n\
+                transport = \"streamable_http\"\nurl = \"https://one.example.com/mcp\"\n\
+                bearer_token_env = \"ONE_TOKEN\"\n";
+    // Settings was open before, and it was opened since.
+    for since in [false, true] {
+        let file = SettingsFile::new(text);
+        let (fx, linked) = open_work_fixture();
+        let config = GuiConfig {
+            cli_theme: None,
+            ..fx.config.clone()
+        };
+        let paths = ConfigPaths::for_file(&file.path);
+        let mut rt = polled_window(AppState::from_config_at(config, &paths, false));
+        settle(&mut rt);
+        rt.update(|s, _| s.open_worktree_repository(linked));
+        settle(&mut rt);
+        rt.update(|s, _| s.hold_answers());
+        if since {
+            item_key(&mut rt, "1");
+        }
+        press(&mut rt, Key::Text(",".into()), command());
+        rt.update(|s, _| s.show_settings_section(SettingsSection::Providers));
+        rest(&mut rt);
+        if !since {
+            item_key(&mut rt, "1");
+        }
+        let before = active(&rt.state).id;
+        type_into(&mut rt, SERVER_FIELD);
+        press(&mut rt, Key::Command('a'), command());
+        text_key(&mut rt, "https://tw");
+        deliver(&mut rt);
+        assert_ne!(active(&rt.state).id, before, "it arrived");
+        assert_eq!(rt.state.settings.open, since);
+        rt.update(|s, _| s.open_settings_at(SettingsSection::Providers));
+        deliver(&mut rt);
+        assert_eq!(file.text(), text);
+        assert_eq!(rt.state.app_config, file.config());
+        let server = SettingId::Provider(ProviderKind::GitHub, SetupField::McpServer);
+        let typed = &rt.state.settings.texts[&server].edit.text;
+        assert_eq!(typed, "https://tw", "opened since: {since}");
+        assert!(rt.find("settings-github-mcp-server-change").is_some());
+    }
+}
+
+#[test]
+fn a_repository_waits_for_the_pattern_that_is_typed_in_settings() {
+    let (_fx, mut rt, items) = three_items();
+    item_key(&mut rt, "1");
+    deliver(&mut rt);
+    item_key(&mut rt, "2");
+    press(&mut rt, Key::Text(",".into()), command());
+    rt.update(|s, _| {
+        s.show_settings_section(SettingsSection::Patterns);
+        s.add_pattern();
+    });
+    rest(&mut rt);
+    let prefix = crate::settings::patterns::PATTERN_PREFIX_INPUT_KEY;
+    type_into(&mut rt, prefix);
+    deliver(&mut rt);
+    text_key(&mut rt, "Q");
+    assert_eq!(rt.state.patterns_ui.prefix.text, "Q", "text, not a command");
+    assert_eq!(active(&rt.state).id, items[0].id, "it waits");
+    assert!(!rt.state.switch_awaits_answer());
+    rt.update(|s, _| s.close_pattern_card());
+    deliver(&mut rt);
+    assert_eq!(active(&rt.state).id, items[1].id);
+    assert!(rt.state.settings.open, "Settings was opened since");
 }
 
 /// Opens the question how long to snooze the chosen row, or the card that asks for the name of
@@ -611,7 +802,7 @@ fn every_text_field_of_a_pane_is_known_to_the_frame() {
     for_each_scene(&create_fixture(), true, |scene, rt| {
         for field in rt.elements().into_iter().filter(|e| e.role == "textbox") {
             let path = &field.path;
-            // The rest are fields of dialogs and of Home.
+            // The rest are fields of dialogs, of Home and of Settings.
             if !path.contains("/tab-page/") {
                 continue;
             }

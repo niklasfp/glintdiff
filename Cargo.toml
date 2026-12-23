@@ -76,6 +76,9 @@ tempfile = "3.20"
 thiserror = "2.0"
 tokio = { version = "1", default-features = false, features = ["rt", "time", "macros"] }
 toml = "1.2"
+# What `toml` reads with, already in both dependency trees: where everything is in the text of
+# `config.toml`, so that a setting is changed in place.
+toml_parser = { version = "1.1", default-features = false, features = ["alloc", "std"] }
 tree-sitter = "0.27"
 tree-sitter-bash = "0.25"
 tree-sitter-c = "0.24"

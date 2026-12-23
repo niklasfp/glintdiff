@@ -56,6 +56,8 @@ pub const RESET_NOTE: &str =
     "Issue tracker patterns are not reset from here; remove them one at a time.";
 /// Said where a removal is asked for, because it is the one change here that loses something.
 pub const REMOVE_WARNING: &str = "A removal is stored at once and Cancel does not bring it back.";
+/// The same for a frontend whose settings all apply at once.
+pub const REMOVED_AT_ONCE: &str = "It is removed at once.";
 /// What a revert action says in this section.
 pub const REVERT_NOTE: &str =
     "Issue tracker patterns have no saved value to go back to: a change here is stored at once.";
@@ -503,6 +505,12 @@ impl PatternForm {
             return None;
         }
         autolinks::problem(&self.draft.link()).map(sentence)
+    }
+
+    /// What the draft makes of a reference, as a stored pattern's row shows it; `None` while it
+    /// cannot be stored.
+    pub fn draft_example(&self) -> Option<(String, String)> {
+        PatternRow::new(self.draft.link()).example()
     }
 
     /// Says when storing the draft would replace another stored pattern: the one whose prefix

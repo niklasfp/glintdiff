@@ -8,6 +8,7 @@ use super::*;
 use crate::frame_ui::WindowTab;
 use crate::home_ui::HOME_KEY;
 use crate::preview::{DIFF_SCROLL_KEY, SOURCE_SCROLL_KEY};
+use crate::settings::SETTINGS_PAGE_KEY;
 
 mod asked_since;
 mod pane;
@@ -1048,6 +1049,11 @@ struct Play {
     /// was opened again since. Nothing else closes it, and nothing opens it.
     home: bool,
     home_until_open: bool,
+    /// Settings show, over the review or over Home. What closes Home closes them, by the same
+    /// rule: they stay when they were opened after what arrives was asked for, also when the
+    /// Home below them does not.
+    settings: bool,
+    settings_until_open: bool,
     /// Where Home is and the row it chose. Only its own keys change them.
     at_home: AtHome,
 }
@@ -1086,6 +1092,10 @@ impl Play {
         let last = self.last();
         let now = kept(&self.rt.state);
         assert_eq!(self.rt.state.home.open, self.home, "Home, {last}");
+        assert_eq!(
+            self.rt.state.settings.open, self.settings,
+            "Settings, {last}"
+        );
         assert_eq!(at_home(&self.rt.state), self.at_home, "{last}");
         assert_eq!(self.rt.state.open_items.items().len(), 3, "{last}");
         let tab = self.rt.state.tab();
@@ -1135,7 +1145,10 @@ impl Play {
         if self.rt.state.dialog_open() {
             return;
         }
-        if self.home {
+        if self.settings {
+            let focused = focused_key(&self.rt);
+            assert_eq!(focused.as_deref(), Some(SETTINGS_PAGE_KEY), "{last}");
+        } else if self.home {
             assert_eq!(focused_key(&self.rt).as_deref(), Some(HOME_KEY), "{last}");
         } else {
             keyboard_is_in_its_pane(&self.rt, &last);
@@ -1144,15 +1157,14 @@ impl Play {
 
     /// One answer, or none, arrived.
     fn answered(&mut self) {
-        // Settings that show what holds for this session only count as unsaved, so the question
-        // can come with the repository. The answer is no.
-        if self.rt.state.switch_awaits_answer() {
-            press(&mut self.rt, Key::Escape, plain());
-            self.does_not_come();
-        }
-        if self.home_until_open && !self.rt.state.is_opening_repository() {
-            self.home = false;
-            self.home_until_open = false;
+        let last = self.last();
+        assert!(
+            !self.rt.state.switch_awaits_answer(),
+            "nothing is unsaved, {last}"
+        );
+        if !self.rt.state.is_opening_repository() {
+            self.home &= !std::mem::take(&mut self.home_until_open);
+            self.settings &= !std::mem::take(&mut self.settings_until_open);
         }
     }
 
@@ -1176,6 +1188,7 @@ impl Play {
     /// The repository on its way does not come: the review stays, or the one that is resolved.
     fn does_not_come(&mut self) {
         self.home_until_open = false;
+        self.settings_until_open = false;
         self.wanted = if self.rt.state.is_switching_review() {
             self.reload_of
         } else {
@@ -1192,16 +1205,26 @@ impl Play {
         }
         self.home_until_open = self.home && self.rt.state.is_opening_repository();
         self.home &= self.home_until_open;
+        self.settings_until_open = self.settings && self.rt.state.is_opening_repository();
+        self.settings &= self.settings_until_open;
         if self.rt.state.is_switching_review() && !self.rt.state.is_opening_repository() {
             self.reload_of = at;
         }
     }
 
-    /// Home on top of whatever shows.
+    /// Home on top of whatever shows. From Settings over Home it is only the way back.
     fn go_home(&mut self) {
         text_key(&mut self.rt, "Q");
-        self.home = true;
-        self.home_until_open = false;
+        self.leave_settings();
+        if !self.home {
+            self.home = true;
+            self.home_until_open = false;
+        }
+    }
+
+    fn leave_settings(&mut self) {
+        self.settings = false;
+        self.settings_until_open = false;
     }
 
     /// Another line of the file in the pane, or another commit.
@@ -1357,11 +1380,12 @@ impl Play {
 
     fn step(&mut self, dice: &mut Dice) {
         let dialog = self.rt.state.dialog_open();
-        let (home, waits) = (self.home, self.waits());
+        let (home, waits) = (self.home || self.settings, self.waits());
         let step = match dice.roll(34) {
             0..=7 => "answer",
             8 => "all",
             _ if dialog => "Esc",
+            9..=13 if self.settings => "Esc",
             9..=13 if !home => WindowTab::ALL[dice.roll(4) as usize].digit(),
             9..=11 => ["j", "k", "]", "["][dice.roll(4) as usize],
             12..=13 => "⌘b",
@@ -1389,10 +1413,20 @@ impl Play {
             "all" => self.all_answers(),
             "Esc" => {
                 press(&mut self.rt, Key::Escape, plain());
-                self.home &= dialog;
-                self.home_until_open &= self.home;
+                if self.settings && !dialog {
+                    self.leave_settings();
+                } else {
+                    self.home &= dialog;
+                    self.home_until_open &= self.home;
+                }
             }
             "Q" => self.go_home(),
+            "⌘," => {
+                press(&mut self.rt, Key::Text(",".into()), command());
+                let opens = !self.settings;
+                self.leave_settings();
+                self.settings = opens;
+            }
             "j" | "k" | "]" | "[" => {
                 text_key(&mut self.rt, step);
                 self.at_home = at_home(&self.rt.state);
@@ -1443,6 +1477,8 @@ fn play_on(seed: u64, count: usize, parts: bool) {
         reload_of: 2,
         home: false,
         home_until_open: false,
+        settings: false,
+        settings_until_open: false,
     };
     for _ in 0..count {
         if parts && dice.roll(4) == 0 {

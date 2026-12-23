@@ -360,3 +360,19 @@ fn the_button_sends_only_the_list_it_was_drawn_with() {
     press_send(&mut rt);
     assert_eq!(host.reviews().len(), 1);
 }
+
+/// Settings covers the form as Home does: it is there with its words when Settings closes.
+#[test]
+fn settings_over_the_form_leave_it_as_it_was() {
+    let fx = create_fixture();
+    let mut rt = finish_window(&fx, None);
+    text_key(&mut rt, "P");
+    rt.update(|s, _| s.publish_summary = rune::TextEdit::new("Looks good."));
+    rt.update(|s, _| s.open_settings());
+    settle(&mut rt);
+    assert!(rt.state.covers_review());
+    rt.update(|s, _| s.close_settings());
+    settle(&mut rt);
+    assert!(rt.state.publish_open);
+    assert_eq!(rt.state.publish_summary.text, "Looks good.");
+}

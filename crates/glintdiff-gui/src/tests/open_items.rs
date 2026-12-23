@@ -741,22 +741,34 @@ fn a_reply_on_its_way_to_github_is_asked_about() {
 }
 
 #[test]
-fn text_typed_into_a_form_of_settings_is_asked_about() {
+fn text_typed_into_a_form_of_settings_goes_along_and_is_asked_about_at_the_end() {
     let (fx, _linked) = open_work_fixture();
     for form in ["view", "label"] {
         let mut state = AppState::from_config(fx.config.clone(), false);
-        state.theme_spec = state.app_config.ui.theme.clone();
         state.open_settings();
-        assert!(state.unsaved_drafts().is_empty());
+        let typed = |state: &AppState| match form {
+            "view" => state.settings.views.draft.query.clone(),
+            _ => state.settings.labels.draft.name.clone(),
+        };
         match form {
-            "view" => state.settings.views.draft.query = "is:open review-requested:@me".into(),
-            _ => state.settings.labels.draft.name = "typo".into(),
+            "view" => {
+                state.add_queue_view();
+                state.settings.view_query = rune::TextEdit::new("is:open");
+                state.queue_view_draft_changed();
+            }
+            _ => {
+                state.add_comment_label();
+                state.settings.label_name = rune::TextEdit::new("typo");
+                state.comment_label_name_changed();
+            }
         }
-        assert_eq!(
-            state.unsaved_drafts(),
-            ["The settings you changed and have not saved"],
-            "{form}"
-        );
+        assert!(state.unsaved_drafts().is_empty(), "no review loses it");
+        let text = typed(&state);
+        assert!(!text.is_empty());
+        let mut next = state.successor(fx.config.clone());
+        next.open_settings();
+        assert_eq!(typed(&next), text, "{form}");
+        assert!(next.settings.has_unused_text(), "{form}");
     }
 }
 

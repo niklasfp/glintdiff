@@ -214,7 +214,7 @@ pub fn track_side_panel_scroll(viewport: El, s: &AppState) -> El {
 }
 
 /// Scrolls the viewport keyed `key`, which was last reported at `pos`, as `step` asks.
-fn scroll_viewport(tx: &mut Tx, key: &'static str, pos: ScrollPos, step: Move) {
+pub(crate) fn scroll_viewport(tx: &mut Tx, key: &'static str, pos: ScrollPos, step: Move) {
     let by = |delta: f32| (pos.offset[1] + delta).clamp(0.0, pos.max[1].max(0.0));
     let half = (pos.viewport[1] * 0.5).max(SCROLL_LINE);
     match step {

@@ -22,6 +22,8 @@ pub(crate) struct OnItsWay {
     pub(crate) passes: Option<u64>,
     /// Home was opened since: it stays when what was asked for comes.
     pub(crate) covered: bool,
+    /// Settings was opened since: it stays too, also when the Home it is over gives way.
+    pub(crate) settings: bool,
     /// The dialog it was asked for in, or over, is still open.
     pub(crate) in_dialog: bool,
 }
@@ -49,9 +51,32 @@ impl AppState {
         }
     }
 
+    /// Settings comes on screen.
+    pub(crate) fn note_settings_opened(&mut self) {
+        if self.something_is_on_its_way() {
+            self.on_its_way.get_or_insert_default().settings = true;
+        }
+    }
+
     /// Whether Home was opened after what is on its way was asked for.
     pub(crate) fn covered_since_asked(&self) -> bool {
         self.on_its_way.is_some_and(|asked| asked.covered)
+    }
+
+    /// Whether Settings was opened after what is on its way was asked for.
+    pub(crate) fn settings_since_asked(&self) -> bool {
+        self.on_its_way.is_some_and(|asked| asked.settings)
+    }
+
+    /// What was asked for is what shows: Settings and Home give way to it, each unless it was
+    /// opened since.
+    pub(crate) fn uncover_review(&mut self) {
+        if !self.settings_since_asked() {
+            self.close_settings();
+        }
+        if !self.covered_since_asked() {
+            self.leave_home();
+        }
     }
 
     /// Whether the repository on its way waits for a dialog that was opened after it was asked
@@ -61,10 +86,13 @@ impl AppState {
         self.is_opening_repository() && self.question_open() && opened_since
     }
 
-    /// Whether a dialog is open, or the card on Home that asks for the name of a view: it is no
-    /// dialog, but what is typed there is lost with it all the same.
+    /// Whether a dialog is open, or a card that is none but is lost with the review all the same,
+    /// with what is typed there: the one on Home that asks for the name of a view, and the one in
+    /// Settings for an issue tracker pattern, which belongs to the repository.
     fn question_open(&self) -> bool {
-        self.dialog_open() || (self.queue.save_view.is_some() && self.shows_home())
+        self.dialog_open()
+            || (self.queue.save_view.is_some() && self.shows_home())
+            || (self.patterns_ui.card && self.settings.open)
     }
 
     /// What was asked for last, when that is `item` and it is still on its way.

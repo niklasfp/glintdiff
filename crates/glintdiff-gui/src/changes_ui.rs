@@ -506,7 +506,7 @@ const SPLIT_NEEDS_ROOM: &str = "The diff is too narrow for the split view. \
 impl AppState {
     /// Whether the main pane has room for the two sides of the Split layout.
     fn split_fits(&self) -> bool {
-        let fonts = ResolvedFonts::from_config(self.effective_fonts());
+        let fonts = ResolvedFonts::from_config(&self.effective_fonts());
         self.main_pane_width().is_none_or(|width| {
             crate::views::code_columns(width, &fonts, crate::views::SPLIT_GUTTER, 2.0)
                 >= MIN_SPLIT_COLUMNS

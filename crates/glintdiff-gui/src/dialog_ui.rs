@@ -80,12 +80,12 @@ impl AppState {
             || self.changes.scope.is_some()
             || self.thread_dialog.is_some()
             || self.open_pr.open
-            || (self.queue.snooze.is_some() && self.shows_home())
+            || (self.queue.snooze.is_some() && self.shows_home() && !self.settings.open)
             || self.code_trust.is_some()
             || self.def_picker.is_some()
             || self.peek_snippet.is_some()
             || self.theme_picker_open
-            || self.settings.open
+            || self.settings.reset_question.is_some()
             || self.about_open
             || self.crash_report_open()
             || self.switch_awaits_answer()

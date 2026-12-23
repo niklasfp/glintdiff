@@ -64,12 +64,12 @@ switcher. Where a key means something else there, that table counts.
 | `Ctrl-d` / `Ctrl-u`, `PageDown` / `PageUp` in the `AI` tab, Code Mode (`glintdiff`) | While a request waits that does not fit its card: scroll what it is about, a long command as well as a change; the answers stay in place and nothing is answered. The wheel over it does the same. Otherwise they scroll the conversation |
 | `Enter` on `N files modified · Review changes →` (`AI` tab, Code Mode) | Show what the agent changed in Review View: the uncommitted changes, or the branch with its working tree when the review was of commits only |
 | `T` | Open live theme picker (`glintdiff`) / cycle theme (`glintdiff-gui`) |
-| `,` (`⌘,` / `Ctrl+,` in GUI) | Open the Settings panel, at General |
-| `d` / `u` / `D` / `R` (in Settings, `glintdiff`) | Reset the focused setting to its default / revert it to its saved value / reset the section / reset everything (`↺` and `↶` on a row, `Reset Section` and `Reset to Defaults` in `glintdiff-gui`) |
-| `Enter` / `←` `→` / `d` (in Settings → Issue Tracker Patterns, `glintdiff`) | Edit the pattern under the cursor, or add one or import from GitHub on the two rows below the patterns / make it numeric or alphanumeric / remove it, after `Enter` on the question (`Edit`, the `Numeric` / `Alphanumeric` control and `Remove…` on a row in `glintdiff-gui`) |
-| `Enter` / `←` `→` / `b` / `J` `K` / `d` (in Settings → Comment Labels, `glintdiff`) | Rename the custom label under the cursor, or add one on the row below the labels / step its icon / switch whether it blocks / move it down or up / remove it; the built-in labels refuse all of these (`Edit`, the `Blocks` switch, `↑` `↓` and `Remove` on a row, and the form under the list in `glintdiff-gui`) |
+| `,` (`⌘,` / `Ctrl+,` in GUI) | Open [Settings](configuration.md#settings-in-the-desktop-app), at General |
+| `d` / `u` / `D` / `R` (in Settings, `glintdiff`) | Reset the focused setting to its default / revert it to its saved value / reset the section / reset everything (**Reset** on a row and **Reset these** at the top of a section in `glintdiff-gui`, where a change needs no saving) |
+| `Enter` / `←` `→` / `d` (in Settings → Issue Tracker Patterns, `glintdiff`) | Edit the pattern under the cursor, or add one or import from GitHub on the two rows below the patterns / make it numeric or alphanumeric / remove it, after `Enter` on the question (`Edit` and `Remove…` on a row in `glintdiff-gui`) |
+| `Enter` / `←` `→` / `b` / `J` `K` / `d` (in Settings → Comment Labels, `glintdiff`) | Rename the custom label under the cursor, or add one on the row below the labels / step its icon / switch whether it blocks / move it down or up / remove it; the built-in labels refuse all of these (`Edit`, `↑` `↓` and `Remove` on a row and **Add** in `glintdiff-gui`) |
 | `Enter` / `d` (on a trusted worktree in Settings → Assistant, `glintdiff`) | Stop trusting the worktree for Code Mode, at once (**Stop trusting** on a row in `glintdiff-gui`) |
-| `Enter` / `J` `K` / `d` (in Settings → Review Queue, `glintdiff`) | Edit the view under the cursor (its name, then its query), or add one or restore the built-in views on the two rows below the views / move it down or up / remove it (`Edit`, `↑` `↓` and `Remove` on a row, **Restore built-in views** and the form under the list in `glintdiff-gui`) |
+| `Enter` / `J` `K` / `d` (in Settings → Review Queue, `glintdiff`) | Edit the view under the cursor (its name, then its query), or add one or restore the built-in views on the two rows below the views / move it down or up / remove it (`Edit`, `↑` `↓` and `Remove` on a row, **Add** and **Restore built-in views** in `glintdiff-gui`) |
 | `←` `→` `Enter` / `d` (on the queue's switch, Refresh after and Home's Opens on the view in Settings → Review Queue, `glintdiff`) | Turn the queue on or off, step its refresh interval, step the view the desktop app's Home opens on / reset the row to its default instead of removing anything (the switch, the slider and the view picker in `glintdiff-gui`) |
 | `m` | Open diff mode switcher (including individual branch commits; in a pull request review it offers the pull request, what changed in it since your last review, and the way back to the checked-out branch) |
 | `/` (`⌘K` / `Ctrl-K` in GUI) | Fuzzy jump across files, changed AST symbols, and commands. In Repo View the repository's files come before the changed ones, the view's commands ("Search Repository…", "Find in File…", "Find Textual References", "Filter Files…", "Switch to Review View") come first, and the file in the pane offers its whole AST outline. The desktop app's palette orders repository files and the same Repo View commands first there. Type to filter; `↓` / `↑`, `Tab` / `Shift+Tab` or `Ctrl+N` / `Ctrl+P` move the selection while the search field keeps the keyboard, `Enter` runs the selected row, `Esc` closes |
@@ -99,7 +99,7 @@ switcher. Where a key means something else there, that table counts.
 | `e` | Open focused file at exact line in `$VISUAL` / `$EDITOR` (not in a pull request review, where the file on disk is another version) |
 | `r` | Reload Git refs & working tree (clears `"Changes detected — press r"` banner, and shows what the Code Mode agent changed in the file on screen) |
 | `⌘O` (macOS) / `Ctrl+Shift+O` (`glintdiff-gui`) | Open a repository via the folder picker (`File → Open Repository…` on macOS, or the command palette everywhere) |
-| `⌘+` / `⌘-` / `⌘0` (`Ctrl` on Linux/Windows) | Enlarge / shrink / reset the code font size (`glintdiff-gui`; save in Settings to keep) |
+| `⌘+` / `⌘-` / `⌘0` (`Ctrl` on Linux/Windows) | Enlarge / shrink / reset the code font size (`glintdiff-gui`, for this session; **Keep it** in Settings → Appearance makes it the setting) |
 | `⌘C` / `⌘A` (`Ctrl` on Linux/Windows) | Copy the selected text / select all of the text a click went into (`glintdiff-gui`). With nothing selected, `⌘C` in the main pane copies the code of the cursor line. In `glintdiff` the terminal selects and copies (see [Features](features.md#selecting-and-copying-text)) |
 | `!` (`glintdiff`) | Show the crash report of the last run, while the banner under the header offers one. In the report: `j` / `k`, `PageDown` / `PageUp`, `gg` / `G` scroll, `y` copies it, `o` opens a new GitHub issue with it, `d` dismisses the notice, `Esc` closes the report (in `glintdiff-gui`: the notice's buttons, and `Esc` closes the report) |
 | `?` / `q` | Toggle help overlay / quit. In the help overlay `j` / `k` (`↓` / `↑`), `PageDown` / `PageUp`, `Ctrl-d` / `Ctrl-u`, `g` / `G` and the wheel scroll the key list; a hint says when there is more below or above. `?` or `Esc` closes it |
@@ -287,6 +287,12 @@ title bar take the keyboard from assistive technology, and `Enter` or `Space` pr
 - **On Repositories of Home:** `Enter` / `Space` open the selected worktree, `o` opens the folder
   picker, `x`, `Delete` or `Backspace` removes the repository from the list, `r` looks at the
   repositories again and `/` opens the command palette.
+- **In Settings:** `↓` / `↑` and `j` / `k` go through the sections while the keyboard is on their
+  list or the page itself, and scroll the settings while it is on them. `Tab` / `Shift-Tab` go
+  through everything on the page. `/` or `⌘F` / `Ctrl+F` goes to the search field. A field is
+  applied by `Enter` or by leaving it. `Esc` leaves the field, then clears the search or
+  **Changed only**, then goes back to what was on screen; `Q` goes to Home, and `gy` to a request
+  of the Code Mode agent.
 - **In the switcher**, while the Review Queue is on, the rows of its first view are offered under
   the worktrees and branches and narrowed by what is typed.
 
@@ -301,7 +307,7 @@ assistant's input) these keys are text.
 
 These keys of the table are keys of `glintdiff` only: `V`, `W`, `L`, `u` / `f`, `y`, `*`
 and `-` in the `PR & Jira` tab, `C`, `[`, `?`, `q`, and the
-keys of Settings. The desktop app has a button, a menu or a command palette entry for most of
+keys of its Settings. The desktop app has a button, a menu or a command palette entry for most of
 them.
 
 What a terminal needs to draw image previews is described in

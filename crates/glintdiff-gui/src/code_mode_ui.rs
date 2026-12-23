@@ -271,8 +271,7 @@ impl AppState {
 
     /// Settings, opened at the Assistant section: the note's button.
     pub fn open_assistant_settings(&mut self) {
-        self.open_settings();
-        self.settings.section = crate::settings::SettingsSection::Assistant;
+        self.open_settings_at(crate::settings::SettingsSection::Assistant);
     }
 
     /// "Trust and start Code Mode": the worktree is recorded as trusted on a thread of its own,
@@ -370,6 +369,7 @@ impl AppState {
             self.status_message = Some("No request of the agent waits for an answer.".to_string());
             return;
         }
+        self.close_settings();
         self.show_inspector_tab(InspectorTab::Assistant);
         self.focus = FocusPane::Inspector;
         self.pending_focus = Some(PERMISSION_CARD_KEY);

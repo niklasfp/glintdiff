@@ -999,9 +999,13 @@ fn a_form_leaves_the_panel_open_or_closed_as_it_was() {
             assert_eq!(rt.state.side_form(), None);
             assert_eq!(rt.state.panel_shown(), open);
             assert_eq!(rt.state.focused_pane() == FocusPane::Inspector, open);
+            let before = rt.state.app_config.clone();
             rt.update(|s, _| s.open_settings());
-            assert!(!rt.state.settings.is_dirty(), "open: {open}");
-            rt.update(|s, _| s.cancel_settings());
+            settle(&mut rt);
+            rt.update(|s, _| s.close_settings());
+            settle(&mut rt);
+            assert_eq!(rt.state.app_config, before, "open: {open}");
+            assert_eq!(rt.state.inspector_open, open);
         }
     }
 

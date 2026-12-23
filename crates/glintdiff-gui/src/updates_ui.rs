@@ -414,6 +414,9 @@ pub struct GuiUpdater {
     waker: Arc<Mutex<Option<Waker>>>,
     /// Set to `true` when `UpdaterService` completed handoff and asked the host to exit.
     handoff_quit_requested: bool,
+    /// The restart for an update that was asked for did not go through. Taken by the window,
+    /// whose answer to the quit question was for that restart.
+    restart_called_off: bool,
 }
 
 impl Default for GuiUpdater {
@@ -437,6 +440,7 @@ impl Default for GuiUpdater {
             app_handle: None,
             waker: Arc::default(),
             handoff_quit_requested: false,
+            restart_called_off: false,
         }
     }
 }
@@ -565,6 +569,11 @@ impl GuiUpdater {
         self.active_install_ticket = None;
         self.app_handle = app_handle;
         self.handoff_quit_requested = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restart_called_off_for_tests(&mut self) {
+        self.restart_called_off = true;
     }
 
     /// Triggers an explicit user-requested update check.
@@ -726,6 +735,7 @@ impl GuiUpdater {
             {
                 self.active_install_ticket = None;
                 if let Err(msg) = res {
+                    self.restart_called_off = true;
                     // Release any approved Rune handoff latch if the out-of-process handoff failed
                     // before requesting app exit.
                     if !self.handoff_quit_requested
@@ -860,11 +870,7 @@ impl AppState {
 
     /// Explicitly checks for a newer signed release off the UI thread.
     pub fn check_for_updates(&mut self) {
-        let channel = if self.settings.open {
-            self.settings.draft.updates.channel
-        } else {
-            self.app_config.updates.channel
-        };
+        let channel = self.app_config.updates.channel;
         let state_file = self
             .config_paths
             .updates_state_file()
@@ -885,6 +891,10 @@ impl AppState {
     pub fn poll_updates(&mut self) -> bool {
         let prev_status = self.updates.status.clone();
         let changed = self.updates.poll();
+        if std::mem::take(&mut self.updates.restart_called_off) {
+            // What was agreed to for this restart is asked again for the next one.
+            self.quit_answer = None;
+        }
         if changed && self.updates.status != prev_status {
             match &self.updates.status {
                 UpdateStatus::Available(_)
