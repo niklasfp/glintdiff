@@ -31,6 +31,14 @@ pub const COMMIT_INSPECTOR_KEY: &str = "commit-inspector";
 /// The viewport the rows of an open commit scroll in.
 pub const COMMIT_SCROLL_KEY: &str = "commit-inspector-scroll";
 
+/// A row of the list of commits: its commit, which finds it again when others were added above
+/// it, and its place for when the commit is not listed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ListRow {
+    at: usize,
+    oid: Option<String>,
+}
+
 /// What the History tab holds: the commits that are listed and the one that is open.
 pub struct HistoryUi {
     pub sub_view: HistorySubView,
@@ -56,7 +64,7 @@ pub struct HistoryUi {
     pub file: Option<FileHistory>,
     pub cursor: usize,
     /// The row the cursor goes to when the first page of a list that is read again is there.
-    pub(crate) cursor_again: Option<usize>,
+    pub(crate) cursor_again: Option<ListRow>,
     /// The filter typed into the field over the commits.
     pub filter: TextEdit,
     pub log_seq: u64,
@@ -264,6 +272,44 @@ impl HistoryUi {
             return;
         }
         self.cursor = (self.cursor as isize + delta).clamp(0, len as isize - 1) as usize;
+    }
+
+    /// The row the cursor is on, or goes to once the list is there.
+    pub(crate) fn row(&self) -> ListRow {
+        self.cursor_again.clone().unwrap_or_else(|| ListRow {
+            at: self.cursor,
+            oid: self.selected_oid().map(str::to_string),
+        })
+    }
+
+    /// The cursor goes to `row`, now or when the list has been read.
+    pub(crate) fn go_to_row(&mut self, row: ListRow) {
+        if self.is_empty() {
+            self.cursor_again = Some(row);
+            return;
+        }
+        let place = row.oid.and_then(|oid| self.row_of(&oid));
+        self.cursor = place.unwrap_or(row.at).min(self.len() - 1);
+        self.cursor_again = None;
+        self.stay_on = None;
+    }
+
+    /// The first page of the list has been read: the cursor goes where it was asked to be, or
+    /// to the first row.
+    fn list_was_read(&mut self) {
+        self.cursor = 0;
+        if let Some(row) = self.cursor_again.take().filter(|_| !self.is_empty()) {
+            self.go_to_row(row);
+        }
+    }
+
+    /// Where `row` is in the list as it is now: at its commit, or at its place when it is none
+    /// of a commit.
+    fn place_of_row(&self, row: &ListRow) -> Option<usize> {
+        match &row.oid {
+            Some(oid) => self.row_of(oid),
+            None => (row.at < self.len()).then_some(row.at),
+        }
     }
 }
 
@@ -599,6 +645,7 @@ impl AppState {
         self.history.own = None;
         self.history.stay_on = None;
         self.history.cursor = 0;
+        self.history.cursor_again = None;
         self.history.version += 1;
     }
 
@@ -902,7 +949,6 @@ impl AppState {
         self.switch_workspace_view(crate::WorkspaceView::Review, None);
         self.clear_pending_jump();
         self.config.target = target;
-        self.switching_review = true;
         if let Some(path) = &file {
             self.selected_path = Some(path.clone());
             self.nav_cursor = None;
@@ -1071,7 +1117,7 @@ impl AppState {
             self.rebuild_file_info();
             return;
         };
-        let browsed = self.browse_ref().map(|browse| browse.rev.clone());
+        let rev = self.commit_of_code().map(|commit| commit.rev);
         let head = self.dossier_head();
         let ready = self.file_dossier.path.as_deref() == Some(path.as_str())
             && self.file_dossier.head == head
@@ -1093,7 +1139,7 @@ impl AppState {
         self.send_worker(crate::worker::WorkerReq::LoadFileDossier {
             seq,
             path,
-            rev: browsed,
+            rev,
             links: Box::new(self.external.links.clone()),
         });
     }
@@ -1101,8 +1147,8 @@ impl AppState {
     /// The commit the facts about a file are read at.
     fn dossier_head(&self) -> Option<String> {
         let head = || self.workspace.as_ref()?.context.head_oid.clone();
-        let browsed = self.browse_ref().map(|browse| browse.rev.clone());
-        browsed.or_else(head)
+        let commit = self.commit_of_code().map(|commit| commit.rev);
+        commit.or_else(head)
     }
 
     pub(crate) fn apply_history_resp(&mut self, resp: crate::worker::WorkerResp) {
@@ -1153,8 +1199,12 @@ impl AppState {
                         self.history.cursor -= usize::from(last);
                     }
                     if !append && self.history.file.is_none() {
-                        let known = |row: &mut usize| *row < after;
-                        let again = self.history.cursor_again.take_if(known);
+                        let again = self.history.cursor_again.as_ref();
+                        let again = again.and_then(|row| self.history.place_of_row(row));
+                        let again = again.filter(|row| *row < after);
+                        if again.is_some() {
+                            self.history.cursor_again = None;
+                        }
                         let on = on.and_then(|oid| self.history.row_of(&oid));
                         if let Some(row) = again.or(on) {
                             self.history.cursor = row;
@@ -1164,9 +1214,11 @@ impl AppState {
                 }
                 if !append && self.history.file.is_none() {
                     let stays = self.history.stay_on.take().or(on);
-                    let row = stays.and_then(|oid| self.history.row_of(&oid));
-                    // Without either the cursor is where the reader went since, or at the top.
-                    if let Some(row) = self.history.cursor_again.take().or(row) {
+                    if self.history.cursor_again.is_some() {
+                        self.history.list_was_read();
+                    } else if let Some(row) = stays.and_then(|oid| self.history.row_of(&oid)) {
+                        // Without either the cursor is where the reader went since, or at the
+                        // top.
                         self.history.cursor = row;
                     }
                 }
@@ -1220,7 +1272,7 @@ impl AppState {
                     history.append(page);
                 } else {
                     history.replace(page);
-                    self.history.cursor = self.history.cursor_again.take().unwrap_or(0);
+                    self.history.list_was_read();
                 }
                 self.clamp_history_cursor();
                 self.history.version += 1;

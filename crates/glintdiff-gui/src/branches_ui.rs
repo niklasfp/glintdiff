@@ -933,7 +933,7 @@ fn count_words(count: Option<&AheadBehind>, unavailable: bool, is_branch: bool) 
 
 fn worktree_row(s: &AppState, worktree: &WorktreeInfo, theme: &GuiTheme, kit: &Kit) -> El {
     let mut detail = vec![worktree.head_label()];
-    let (marks, _) = crate::worktree_ui::worktree_details(worktree);
+    let marks = crate::worktree_ui::worktree_details(worktree);
     detail.extend(marks);
     two_lines(
         crate::links_ui::linked_text(s, &worktree.name, theme)

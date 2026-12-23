@@ -878,7 +878,7 @@ pub struct FetchSetup {
     /// The review database, read (never written, never created) for issues a sync fetched.
     pub db_path: Option<PathBuf>,
     /// The repository under review, which an MCP server is never started in. Without one (a
-    /// link on the Review Queue page over Home) no MCP server is started at all.
+    /// link on Home) no MCP server is started at all.
     pub repository: Option<PathBuf>,
     /// The review's own GitHub repository, whose numbers the cache keeps as `#N`.
     pub github: Option<GitHubRepoRef>,
@@ -1464,7 +1464,7 @@ impl crate::ReviewWorkspace {
 }
 
 impl FetchSetup {
-    /// What a fetch needs with no review open (the Review Queue page over Home): the
+    /// What a fetch needs with no review open (the details on Home): the
     /// settings alone. No review database is read and no MCP server is started.
     pub fn without_review(config: &AppConfig) -> Self {
         Self {

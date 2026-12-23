@@ -1236,6 +1236,7 @@ fn composer_lists_every_tag_on_one_line_and_the_card_names_it_in_sentence_case()
         "",
         &stored,
         &glintdiff_core::comment_labels::LabelSet::system(),
+        &Default::default(),
     );
     assert_eq!(request.comments[0].body, "question: Why saturate here?");
 }
@@ -2625,6 +2626,7 @@ fn opening_a_commit_from_a_pull_request_review_switches_the_review() {
         base: "refs/glintdiff/pr/origin/7/base".into(),
         head: "refs/glintdiff/pr/origin/7/head".into(),
         name: None,
+        part: glintdiff_core::review_scope::RangePart::All,
     };
     let mut ws = ReviewWorkspace::open(repo, None, target).unwrap();
     let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
@@ -3248,6 +3250,8 @@ fn pr_and_jira_inspector_tab_sync_and_publish_confirmation_modal() {
     ws.store
         .mark_comments_published(&[(&comment).into()], "review #1")
         .unwrap();
+    let message = "review #1".to_string();
+    let _ = update(&mut model, Msg::WorkerReviewPublished { message });
     model.all_comments = ws.store.list_comments(ws.session.id, None).unwrap();
     let _ = update(&mut model, Msg::OpenPublishReview);
     let modal_screen = render_to_string(&mut model, 160, 36);
@@ -4354,7 +4358,7 @@ fn settings_from_before_the_move_on_macos_are_used_named_once_and_saved_to_the_n
     assert!(
         screen.contains(
             "Settings now live in ~/.config/glintdiff/config.toml; they are read from \
-             ~/Library/Application Support/glintdiff/config.toml until you save in Settings \
+             ~/Library/Application Support/glintdiff/config.toml until you change a setting \
              (the old file is kept)."
         ),
         "{screen}"
@@ -4471,7 +4475,7 @@ fn the_moved_settings_notice_stays_while_the_first_answers_of_a_start_arrive() {
 
     const NOTICE: &str = "Settings now live in ~/.config/glintdiff/config.toml; they are read \
                           from ~/Library/Application Support/glintdiff/config.toml until you \
-                          save in Settings (the old file is kept).";
+                          change a setting (the old file is kept).";
 
     let dir = setup_repo();
     let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
@@ -4540,10 +4544,8 @@ fn a_save_that_fails_says_which_file_and_leaves_the_old_settings_in_effect() {
     model.save_config(&config);
     let status = model.status_message.clone().unwrap();
     assert!(
-        status.starts_with(
-            "Failed to save settings: config error: cannot write \
-             ~/.config/glintdiff/config.toml: "
-        ),
+        status
+            .starts_with("Failed to save settings: cannot write ~/.config/glintdiff/config.toml: "),
         "{status}"
     );
     assert_eq!(paths.load().unwrap(), config, "the old file is still read");
@@ -4693,7 +4695,7 @@ fn settings_can_turn_off_the_desktop_apps_recent_repositories() {
     let before = render_to_string(&mut model, 150, 36);
     assert!(
         before.contains("Remember recent repositories")
-            && before.contains("start page, Open Recent, Review Queue clones"),
+            && before.contains("Home, Open Recent, Review Queue clones"),
         "{before}"
     );
     let _ = update(&mut model, Msg::OverlayConfirm);
@@ -5082,6 +5084,117 @@ fn settings_providers_show_only_fields_for_the_chosen_connection() {
             assert_eq!(args, &["mcp", "gateway", "run", "--servers", "atlassian"]);
         }
         other => panic!("expected docker gateway stdio entry, got {other:?}"),
+    }
+}
+
+/// The login of a hosted server stays with its address: another one is saved without it, the
+/// draft says so, and the old address brings it back.
+#[test]
+fn settings_providers_take_the_login_out_with_the_address_of_a_server() {
+    use glintdiff_core::config::{GitHubBackend, McpServerConfig};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut config = AppConfig::default();
+    config.github.backend = GitHubBackend::Mcp;
+    let old = "https://one.example.com/mcp";
+    let entry = McpServerConfig::StreamableHttp {
+        url: old.into(),
+        bearer_token_env: Some("ONE_TOKEN".into()),
+        headers: [("X-Key".to_string(), "secret of one".to_string())].into(),
+    };
+    config.mcp_servers.insert("github".into(), entry.clone());
+    let mut model = AppModel::from_workspace(&ws, config, None).unwrap();
+    let _ = update(&mut model, Msg::OpenSettings);
+    for _ in 0..4 {
+        let _ = update(&mut model, Msg::OverlayBackTab);
+    }
+    let _ = update(&mut model, Msg::MoveDown);
+    let type_server = |model: &mut AppModel, value: &str, clear: &str| {
+        let _ = update(model, Msg::OverlayConfirm);
+        for _ in clear.chars() {
+            let _ = update(model, Msg::OverlayBackspace);
+        }
+        for ch in value.chars() {
+            let _ = update(model, Msg::OverlayChar(ch));
+        }
+        let _ = update(model, Msg::OverlayConfirm);
+    };
+    let said = "The login stored for one.example.com would be removed.";
+    let new = "https://two.example.com/mcp";
+    type_server(&mut model, new, old);
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(
+        screen.contains(said) && !screen.contains("ONE_TOKEN"),
+        "{screen}"
+    );
+    type_server(&mut model, old, new);
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(
+        !screen.contains(said) && screen.contains("ONE_TOKEN"),
+        "{screen}"
+    );
+
+    type_server(&mut model, new, old);
+    let saved = save_settings(&mut model);
+    assert_eq!(
+        saved.mcp_servers["github"],
+        McpServerConfig::StreamableHttp {
+            url: new.into(),
+            bearer_token_env: None,
+            headers: Default::default(),
+        }
+    );
+}
+
+/// The environment of a command is for its program alone, and the draft says when it goes.
+#[test]
+fn settings_providers_take_the_environment_out_with_the_program_of_a_server() {
+    use glintdiff_core::config::{GitHubBackend, McpServerConfig};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let run = |command: &str, args: &[&str], env: &[(&str, &str)]| McpServerConfig::Stdio {
+        command: command.into(),
+        args: args.iter().map(ToString::to_string).collect(),
+        env: env
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect(),
+    };
+    let env = [("GITHUB_TOKEN", "secret of docker")];
+    let said = "The login stored for docker would be removed.";
+    for (typed, removes, stored) in [
+        (
+            "docker run --quiet",
+            false,
+            run("docker", &["run", "--quiet"], &env),
+        ),
+        ("other-server", true, run("other-server", &[], &[])),
+    ] {
+        let mut config = AppConfig::default();
+        config.github.backend = GitHubBackend::Mcp;
+        config
+            .mcp_servers
+            .insert("github".into(), run("docker", &["run"], &env));
+        let mut model = AppModel::from_workspace(&ws, config, None).unwrap();
+        let _ = update(&mut model, Msg::OpenSettings);
+        for _ in 0..4 {
+            let _ = update(&mut model, Msg::OverlayBackTab);
+        }
+        let _ = update(&mut model, Msg::MoveDown);
+        let _ = update(&mut model, Msg::OverlayConfirm);
+        for _ in "docker run".chars() {
+            let _ = update(&mut model, Msg::OverlayBackspace);
+        }
+        for ch in typed.chars() {
+            let _ = update(&mut model, Msg::OverlayChar(ch));
+        }
+        let _ = update(&mut model, Msg::OverlayConfirm);
+        let screen = render_to_string(&mut model, 156, 36);
+        assert_eq!(screen.contains(said), removes, "{screen}");
+        assert!(!screen.contains("secret of docker"), "{screen}");
+        assert_eq!(save_settings(&mut model).mcp_servers["github"], stored);
     }
 }
 
@@ -5707,6 +5820,144 @@ fn settings_label_session_overrides_and_keep_them_unsaved() {
     let screen = render_to_string(&mut model, 150, 36);
     assert!(screen.contains("┌ Settings [1 unsaved]"), "{screen}");
     assert!(!screen.contains(" Appearance ✱"), "{screen}");
+}
+
+/// Starts on the settings of a home directory of the test's own, whose `config.toml` holds
+/// `text`.
+fn model_on_settings(
+    ws: &ReviewWorkspace,
+    home: &std::path::Path,
+    text: &str,
+    theme: Option<&str>,
+) -> (AppModel, std::path::PathBuf) {
+    let paths = scratch_state(home);
+    let file = paths.file().unwrap().to_path_buf();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, text).unwrap();
+    let mut model = AppModel::from_workspace_with_theme(
+        ws,
+        paths.load().unwrap(),
+        None,
+        theme.map(str::to_string),
+        true,
+        glintdiff_tui::ColorSupport::TrueColor,
+        &paths,
+    )
+    .unwrap();
+    model.command_line_theme = theme.map(str::to_string);
+    (model, file)
+}
+
+/// Turns the mouse in the terminal app off or on in the open Settings and presses Save.
+fn save_with_the_mouse_changed(model: &mut AppModel) -> AppConfig {
+    let Overlay::Settings(st) = &mut model.overlay else {
+        panic!("settings closed");
+    };
+    st.draft.ui.terminal_mouse = !st.draft.ui.terminal_mouse;
+    let effects = update(model, Msg::SettingsSave);
+    let [Effect::SaveConfig(draft)] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    (**draft).clone()
+}
+
+#[test]
+fn a_save_writes_only_what_the_draft_changed_into_the_file_as_it_is() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (mut model, file) = model_on_settings(
+        &ws,
+        home.path(),
+        "# mine\n[diff]\ncontext_lines = 7 # enough\n",
+        None,
+    );
+    let _ = update(&mut model, Msg::OpenSettings);
+    // Another GlintDiff, or an editor, writes while Settings is open.
+    let meanwhile =
+        "# mine\n[diff]\ncontext_lines = 9 # more\nfuture = true\n\n[ui]\ntheme = \"nord\"\n";
+    std::fs::write(&file, meanwhile).unwrap();
+
+    let draft = save_with_the_mouse_changed(&mut model);
+    model.save_config(&draft);
+    assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        format!("{meanwhile}terminal_mouse = false\n")
+    );
+    // What runs here stays as it was: the other app's change shows after the next start.
+    assert_eq!(model.config.diff.context_lines, 7);
+    assert!(!model.config.ui.terminal_mouse);
+}
+
+#[test]
+fn a_theme_given_on_the_command_line_is_named_in_its_row_and_never_saved() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (mut model, file) =
+        model_on_settings(&ws, home.path(), "[ui]\ntheme = \"nord\"\n", Some("light"));
+    let _ = update(&mut model, Msg::OpenSettings);
+    let _ = update(&mut model, Msg::OverlayTab); // Appearance
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(
+        screen.contains("From the command line for this run · saved is nord"),
+        "{screen}"
+    );
+    assert!(!screen.contains("unsaved]"), "{screen}");
+
+    let draft = save_with_the_mouse_changed(&mut model);
+    model.save_config(&draft);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "[ui]\ntheme = \"nord\"\nterminal_mouse = false\n"
+    );
+    assert_eq!(model.theme_spec, "light", "this run keeps what it was told");
+    assert_eq!(model.config.ui.theme, "nord");
+
+    // Chosen in Settings, the theme is a change like any other.
+    let _ = update(&mut model, Msg::OpenSettings);
+    let _ = update(&mut model, Msg::OverlayTab);
+    let _ = update(&mut model, Msg::MoveRight);
+    let chosen = model.theme_spec.clone();
+    assert_ne!(chosen, "light");
+    let draft = save_with_the_mouse_changed(&mut model);
+    model.save_config(&draft);
+    assert_eq!(
+        AppConfig::load_from(&file).unwrap().ui.theme,
+        chosen,
+        "{}",
+        std::fs::read_to_string(&file).unwrap()
+    );
+}
+
+#[test]
+fn a_damaged_settings_file_stays_as_it_is_and_the_draft_stays_open() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (mut model, file) = model_on_settings(&ws, home.path(), "", None);
+    let _ = update(&mut model, Msg::OpenSettings);
+    let damaged = "[ui\ntheme = \"nord\"\n";
+    std::fs::write(&file, damaged).unwrap();
+
+    let draft = save_with_the_mouse_changed(&mut model);
+    // Until the answer is there the draft that is written is the one that shows.
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    let _ = update(&mut model, Msg::OverlayCancel);
+    assert!(settings_state(&model).saving);
+    assert_eq!(settings_state(&model).draft, draft);
+
+    model.save_config(&draft);
+    let status = model.status_message.clone().unwrap();
+    assert!(
+        status.starts_with("Failed to save settings: ~/.config/glintdiff/config.toml"),
+        "{status}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), damaged);
+    assert!(!settings_state(&model).saving);
+    assert_eq!(settings_state(&model).draft, draft);
+    assert!(model.config.ui.terminal_mouse);
 }
 
 #[test]
@@ -8933,6 +9184,7 @@ fn a_pull_request_review_shows_the_pull_request_and_never_the_working_tree() {
         labels,
         [
             "Pull Request #7 (this review)",
+            "Pull Request #7, since your last review (this review)",
             "Checked-out branch: Branch + Working Tree (default)",
             "Checked-out branch: Committed Only (merge-base..HEAD)",
             "Checked-out branch: Uncommitted Only (HEAD -> WT)",
@@ -8949,6 +9201,7 @@ fn a_pull_request_review_shows_the_pull_request_and_never_the_working_tree() {
     let effects = update(&mut model, Msg::OverlayConfirm);
     assert_eq!(effects, [Effect::RequestReload]);
     let _ = update(&mut model, Msg::OpenModeSwitcher);
+    let _ = update(&mut model, Msg::MoveDown);
     let _ = update(&mut model, Msg::MoveDown);
     let effects = update(&mut model, Msg::OverlayConfirm);
     assert_eq!(
@@ -8992,6 +9245,246 @@ fn a_pull_request_review_shows_the_pull_request_and_never_the_working_tree() {
         [Effect::RequestReload]
     );
     assert_eq!(branch.target, DiffTarget::CommittedOnly);
+}
+
+/// Picks "since your last review" in the mode switcher of a pull request.
+fn choose_since(model: &mut AppModel, ws: &mut ReviewWorkspace) {
+    let _ = update(model, Msg::OpenModeSwitcher);
+    let Overlay::ModeSwitcher { selected, .. } = model.overlay else {
+        panic!("the switcher is not open");
+    };
+    let step = if selected == 0 {
+        Msg::MoveDown
+    } else {
+        Msg::MoveUp
+    };
+    for _ in 0..selected.abs_diff(1) {
+        let _ = update(model, step.clone());
+    }
+    assert!(matches!(
+        model.overlay,
+        Overlay::ModeSwitcher { selected: 1, .. }
+    ));
+    let effects = update(model, Msg::OverlayConfirm);
+    assert_eq!(effects, [Effect::RequestReload], "the same review");
+    apply_effects_sync(effects, model, ws);
+}
+
+/// The scope the terminal app adds to its mode switcher for a pull request: what changed since
+/// the reviewer's last review of it, also when the branch was pushed over.
+#[test]
+fn a_pull_request_shows_what_changed_since_the_last_review() {
+    let (dir, key) = setup_fetched_pull_request();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let mut ws = ReviewWorkspace::open(dir.path(), None, key.target()).unwrap();
+    let reviewed = ws.context.head_oid.clone().unwrap();
+    // Without an earlier review there is nothing to compare with: all changes, and why.
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let all = model.entries.len();
+    choose_since(&mut model, &mut ws);
+    assert_eq!(model.entries.len(), all);
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(
+        screen.contains("You have not reviewed an earlier version here"),
+        "{screen}"
+    );
+    assert!(screen.contains("[Pull Request #7]"), "{screen}");
+
+    // The review of this head goes out, then the author pushes one more file.
+    ws.store
+        .note_head_finished(
+            ws.session.id,
+            &reviewed,
+            ws.context.merge_base_oid.as_deref(),
+            true,
+        )
+        .unwrap();
+    let push = |parent: &str, name: &str| {
+        // A commit made without touching the working tree, which is another branch's.
+        let blob = dir.path().join("pushed.tmp");
+        std::fs::write(&blob, "pushed later\n").unwrap();
+        let blob = git(&["hash-object", "-w", "pushed.tmp"]);
+        std::fs::remove_file(dir.path().join("pushed.tmp")).unwrap();
+        let tree = git(&["ls-tree", parent]);
+        let tree = format!("{tree}\n100644 blob {blob}\t{name}\n");
+        let listing = dir.path().join("tree.tmp");
+        std::fs::write(&listing, tree).unwrap();
+        let tree = Command::new("git")
+            .args(["mktree"])
+            .current_dir(dir.path())
+            .stdin(std::fs::File::open(&listing).unwrap())
+            .output()
+            .unwrap();
+        std::fs::remove_file(&listing).unwrap();
+        let tree = String::from_utf8_lossy(&tree.stdout).trim().to_string();
+        let commit = git(&["commit-tree", &tree, "-p", parent, "-m", "pushed later"]);
+        git(&["update-ref", &key.head_ref(), &commit]);
+    };
+    push(&reviewed, "zz_pushed.txt");
+    choose_since(&mut model, &mut ws);
+    let screen = render_to_string(&mut model, 156, 36);
+    assert_eq!(model.entries.len(), 1, "{screen}");
+    assert!(screen.contains("zz_pushed.txt"), "{screen}");
+    assert!(
+        screen.contains("[Pull Request #7, since your last review]"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains(&format!(
+            "Only what changed since your last review, at {}.",
+            &reviewed[..8]
+        )),
+        "{screen}"
+    );
+
+    // Pushed over it from the base, and the commit reviewed is gone from the repository.
+    let base = git(&["rev-parse", &key.base_ref()]);
+    push(&base, "zz_other.txt");
+    let object = dir
+        .path()
+        .join(".git/objects")
+        .join(&reviewed[..2])
+        .join(&reviewed[2..]);
+    std::fs::remove_file(object).expect("a loose commit");
+    choose_since(&mut model, &mut ws);
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(
+        screen.contains(&format!("{}, is gone", &reviewed[..8])),
+        "{screen}"
+    );
+    assert!(screen.contains("zz_other.txt"), "{screen}");
+}
+
+/// In a part of a pull request nothing outside it is taken for reviewed, a line only the part
+/// has takes no comment, and a comment the pull request has no file for goes into the summary,
+/// which the dialog says before it is sent.
+#[test]
+fn a_part_of_a_pull_request_names_what_lies_outside_of_it() {
+    let (dir, key) = setup_fetched_pull_request();
+    let repo = dir.path();
+    let mut ws = ReviewWorkspace::open(repo, None, key.target()).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let mark = |ws: &mut ReviewWorkspace, path: &str| {
+        let row = model.entries.iter().find(|e| e.stat.path == path).unwrap();
+        let view = ws
+            .load_focused_file(&row.stat, &Default::default(), false)
+            .unwrap();
+        ws.mark_shown_file(&view.change(), ReviewStatus::Reviewed)
+            .unwrap()
+    };
+    // Two of its three files are reviewed, and one of them has a comment.
+    assert_eq!(model.entries.len(), 3);
+    mark(&mut ws, "src/calc.rs");
+    mark(&mut ws, "tests/calc_test.rs");
+    ws.store
+        .add_comment(&glintdiff_core::store::NewComment {
+            session_id: ws.session.id,
+            path: Some("tests/calc_test.rs".into()),
+            anchor_kind: glintdiff_core::store::AnchorKind::Line,
+            side: glintdiff_core::store::DiffSide::New,
+            start_line: Some(3),
+            end_line: Some(3),
+            hunk_hash: None,
+            label: "comment".into(),
+            blocking: false,
+            body: "Is this test needed?".into(),
+            snippet: None,
+        })
+        .unwrap();
+
+    // The author takes the commented file out again and adds another.
+    let work = tempfile::tempdir().unwrap();
+    let tree = work.path().join("wt");
+    git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            tree.to_str().unwrap(),
+            &key.head_ref(),
+        ],
+    );
+    std::fs::write(tree.join("zz_pushed.txt"), "pushed later\n").unwrap();
+    std::fs::remove_file(tree.join("tests/calc_test.rs")).unwrap();
+    git(&tree, &["add", "-A"]);
+    git(&tree, &["commit", "-m", "pushed later"]);
+    git(&tree, &["update-ref", &key.head_ref(), "HEAD"]);
+
+    choose_since(&mut model, &mut ws);
+    let screen = render_to_string(&mut model, 156, 36);
+    let paths: Vec<&str> = model.entries.iter().map(|e| e.stat.path.as_str()).collect();
+    assert_eq!(paths, ["tests/calc_test.rs", "zz_pushed.txt"], "{screen}");
+    // Three files are in the pull request, and one of them is reviewed.
+    assert_eq!(model.summary.total_files, 3);
+    assert_eq!(model.summary.reviewed_files, 1);
+    assert!(screen.contains("1/3"), "{screen}");
+    let note = model.status_message.clone().unwrap();
+    assert!(
+        note.ends_with("Not reviewed outside of this: Cargo.lock."),
+        "{note}"
+    );
+
+    // The pull request leaves the deleted file as it was, so no line of it takes a comment.
+    model.focus = FocusPane::Files;
+    let mut effects = Vec::new();
+    // Over the heading of its group.
+    while effects.is_empty() && model.nav_cursor > 0 {
+        effects = update(&mut model, Msg::MoveUp);
+    }
+    apply_effects_sync(effects, &mut model, &mut ws);
+    let screen = render_to_string(&mut model, 156, 36);
+    let on = model.focused_path.as_deref();
+    assert_eq!(on, Some("tests/calc_test.rs"), "{screen}");
+    let _ = update(&mut model, Msg::OpenCommentComposer);
+    assert_eq!(model.overlay, Overlay::None);
+    let refusal = model.status_message.clone().unwrap();
+    assert!(
+        refusal.contains("no line of it takes a comment"),
+        "{refusal}"
+    );
+
+    // What was written there before goes into the summary.
+    let _ = update(&mut model, Msg::OpenPublishReview);
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(
+        screen.contains("The pull request does not change the file of tests/calc_test.rs:3"),
+        "{screen}"
+    );
+    let effects = update(&mut model, Msg::OverlayConfirm);
+    let [Effect::PublishPrReview { request }] = effects.as_slice() else {
+        panic!("{effects:?}");
+    };
+    assert!(request.comments.is_empty());
+    let summary = &request.summary_body;
+    assert!(
+        summary.contains("`tests/calc_test.rs:3`: Is this test needed?"),
+        "{summary}"
+    );
+
+    // A comment on a line of the base is on none of the lines shown, so nothing jumps to one.
+    model.inspector_cursor = 0;
+    model.all_comments.retain(|c| c.start_line == Some(3));
+    model.all_comments[0].side = glintdiff_core::store::DiffSide::Old;
+    model.overlay = Overlay::None;
+    model.inspector_open = true;
+    model.inspector_tab = InspectorTab::Comments;
+    model.focus = FocusPane::Inspector;
+    let _ = update(&mut model, Msg::SelectOrActivate);
+    let said = model.status_message.clone().unwrap();
+    assert!(said.contains("is not on a line of what is shown"), "{said}");
 }
 
 #[test]
@@ -15577,6 +16070,316 @@ fn a_published_comment_is_replied_to_resolved_and_linked_on_github() {
     assert!(model.thread_actions.running().is_none());
 }
 
+fn write_nit(ws: &ReviewWorkspace, body: &str) {
+    use glintdiff_core::store::{AnchorKind, DiffSide, NewComment};
+
+    let comment = NewComment {
+        session_id: ws.session.id,
+        path: Some("notes.txt".into()),
+        anchor_kind: AnchorKind::Line,
+        side: DiffSide::New,
+        start_line: Some(1),
+        end_line: Some(1),
+        hunk_hash: None,
+        label: "nit".into(),
+        blocking: false,
+        body: body.into(),
+        snippet: None,
+    };
+    ws.store.add_comment(&comment).unwrap();
+}
+
+/// What the worker answers to the last reload that was asked for.
+fn answer_reload(ws: &mut ReviewWorkspace, model: &mut AppModel) {
+    ws.reload(None).unwrap();
+    let (entries, summary) = ws.load_file_entries().unwrap();
+    let answer = Msg::WorkerReloaded {
+        seq: model.reload_seq,
+        context: Box::new(ws.context.clone()),
+        session_id: ws.session.id,
+        entries,
+        summary,
+        all_comments: ws.store.list_comments(ws.session.id, None).unwrap(),
+        external: Box::new(ws.load_cached_external_context().unwrap()),
+    };
+    let _ = update(model, answer);
+}
+
+/// The number and the words of the publish dialog; `None` when it is not open.
+fn publish_dialog(model: &AppModel) -> Option<(u64, &str)> {
+    match &model.overlay {
+        Overlay::PublishReview {
+            pr_number,
+            summary_body,
+            ..
+        } => Some((*pr_number, summary_body.as_str())),
+        _ => None,
+    }
+}
+
+/// Another branch is checked out under the publish dialog, while it is open or while its review
+/// is being sent: nothing of that branch goes to the pull request of the first one.
+#[test]
+fn the_publish_dialog_closes_when_another_review_arrives_under_it() {
+    use crossterm::event::KeyCode;
+
+    for refused in [false, true] {
+        let (dir, mut ws, mut model, _) = published_comment_model("Rename this.");
+        let branch = ws.context.branch_name.clone();
+        write_nit(&ws, "Of the first branch.");
+        let _ = update(&mut model, Msg::RequestReload);
+        answer_reload(&mut ws, &mut model);
+        if !refused {
+            // `r`, then `P` before the list is there.
+            let _ = update(&mut model, Msg::RequestReload);
+        }
+        key_effects(&mut model, KeyCode::Char('P'));
+        key_effects(&mut model, KeyCode::Char('H'));
+        git(dir.path(), &["checkout", "-b", "feat/other"]);
+        let other = ReviewWorkspace::open(dir.path(), None, model.target.clone()).unwrap();
+        write_nit(&other, "Of the other branch.");
+        if refused {
+            assert_eq!(key_effects(&mut model, KeyCode::Enter).len(), 1);
+            let why = "Nothing was sent: the comments have changed.".to_string();
+            let _ = update(&mut model, Msg::WorkerPublishRefused { why });
+            assert_eq!(publish_dialog(&model), Some((7, "H")));
+        }
+        answer_reload(&mut ws, &mut model);
+
+        assert_eq!(model.context.branch_name, "feat/other");
+        assert_eq!(model.overlay, Overlay::None, "refused: {refused}");
+        assert_eq!(
+            model.status_message.as_deref(),
+            Some(
+                "Nothing was sent to PR #7: another review is on screen now. The summary you \
+                 typed is kept for it."
+            )
+        );
+        for _ in 0..2 {
+            let effects = key_effects(&mut model, KeyCode::Enter);
+            let sends = |e: &Effect| matches!(e, Effect::PublishPrReview { .. });
+            assert!(!effects.iter().any(sends), "{effects:?}");
+        }
+        // The other branch gets a pull request: its dialog starts empty.
+        assert_eq!(
+            model.unsaved_drafts(),
+            ["The summary of a review that was not sent"]
+        );
+        let pr = PullRequestInfo {
+            number: 9,
+            ..Default::default()
+        };
+        ws.store.upsert_pr_cache(ws.session.id, &pr).unwrap();
+        let _ = update(&mut model, Msg::RequestReload);
+        answer_reload(&mut ws, &mut model);
+        key_effects(&mut model, KeyCode::Char('P'));
+        assert_eq!(publish_dialog(&model), Some((9, "")));
+        key_effects(&mut model, KeyCode::Esc);
+
+        // Back on the first branch the words are there again.
+        git(dir.path(), &["checkout", &branch]);
+        let _ = update(&mut model, Msg::RequestReload);
+        answer_reload(&mut ws, &mut model);
+        key_effects(&mut model, KeyCode::Char('P'));
+        assert_eq!(publish_dialog(&model), Some((7, "H")));
+        assert!(model.unsaved_drafts().is_empty());
+    }
+}
+
+#[test]
+fn the_publish_dialog_closes_when_its_review_gets_another_pull_request() {
+    use crossterm::event::KeyCode;
+
+    let (_dir, ws, mut model, _) = published_comment_model("Rename this.");
+    key_effects(&mut model, KeyCode::Char('P'));
+    key_effects(&mut model, KeyCode::Char('H'));
+    let mut context = ws.load_cached_external_context().unwrap();
+    context.pull_request.as_mut().unwrap().number = 9;
+    let report = glintdiff_core::providers::SyncReport {
+        context,
+        warnings: Vec::new(),
+    };
+    let report = Box::new(report);
+    let _ = update(&mut model, Msg::WorkerExternalSynced { report });
+    assert_eq!(model.overlay, Overlay::None);
+    let said = model.status_message.clone().unwrap();
+    assert!(
+        said.starts_with("Nothing was sent to PR #7: this review belongs to another"),
+        "{said}"
+    );
+    key_effects(&mut model, KeyCode::Char('P'));
+    assert_eq!(publish_dialog(&model), Some((9, "")));
+}
+
+/// GitHub could not be reached, or the review was refused while another dialog was open: the
+/// next `P` shows the words and the verdict again.
+#[test]
+fn a_review_that_was_not_sent_keeps_its_words() {
+    use crossterm::event::KeyCode;
+    use glintdiff_core::providers::ReviewVerdict;
+
+    for refused in [false, true] {
+        let (_dir, mut ws, mut model, _) = published_comment_model("Rename this.");
+        write_nit(&ws, "The first.");
+        let _ = update(&mut model, Msg::RequestReload);
+        answer_reload(&mut ws, &mut model);
+        key_effects(&mut model, KeyCode::Char('P'));
+        for c in "Long words".chars() {
+            key_effects(&mut model, KeyCode::Char(c));
+        }
+        key_effects(&mut model, KeyCode::Tab);
+        let picked = |model: &AppModel| match &model.overlay {
+            Overlay::PublishReview { verdict, .. } => Some(*verdict),
+            _ => None,
+        };
+        assert_eq!(picked(&model), Some(ReviewVerdict::Approve));
+        assert_eq!(key_effects(&mut model, KeyCode::Enter).len(), 1);
+        assert_eq!(
+            model.unsaved_drafts(),
+            ["The summary of the review that is still being sent"]
+        );
+        // One review at a time.
+        key_effects(&mut model, KeyCode::Char('P'));
+        assert_eq!(model.overlay, Overlay::None);
+
+        if refused {
+            let _ = update(&mut model, Msg::ToggleHelp);
+            let help = model.overlay.clone();
+            let why = "Nothing was sent: the comments have changed.".to_string();
+            let _ = update(&mut model, Msg::WorkerPublishRefused { why });
+            assert_eq!(model.overlay, help, "what is open stays");
+            key_effects(&mut model, KeyCode::Esc);
+        } else {
+            let failed = Msg::WorkerError {
+                seq: 0,
+                task: glintdiff_core::worker::WorkerTask::Publish,
+                message: "GitHub could not be reached".into(),
+            };
+            let _ = update(&mut model, failed);
+        }
+        key_effects(&mut model, KeyCode::Char('P'));
+        assert_eq!(publish_dialog(&model), Some((7, "Long words")));
+        assert_eq!(picked(&model), Some(ReviewVerdict::Approve));
+
+        // Sent, nothing of it is left.
+        assert_eq!(key_effects(&mut model, KeyCode::Enter).len(), 1);
+        let message = "published".to_string();
+        let _ = update(&mut model, Msg::WorkerReviewPublished { message });
+        key_effects(&mut model, KeyCode::Char('P'));
+        assert_eq!(publish_dialog(&model), Some((7, "")));
+    }
+}
+
+/// A comment of another window arrives while the dialog is open: what is sent is what the dialog
+/// counted, or nothing.
+#[test]
+fn the_publish_dialog_sends_only_what_it_showed() {
+    use crossterm::event::KeyCode;
+    use glintdiff_core::store::{AnchorKind, DiffSide, NewComment};
+
+    let (_dir, mut ws, mut model, _) = published_comment_model("Rename this.");
+    let comment = |ws: &ReviewWorkspace, blocking: bool, body: &str| {
+        ws.store
+            .add_comment(&NewComment {
+                session_id: ws.session.id,
+                path: Some("notes.txt".into()),
+                anchor_kind: AnchorKind::Line,
+                side: DiffSide::New,
+                start_line: Some(1),
+                end_line: Some(1),
+                hunk_hash: None,
+                label: if blocking { "blocker" } else { "nit" }.into(),
+                blocking,
+                body: body.into(),
+                snippet: None,
+            })
+            .unwrap();
+    };
+    let reload = |ws: &mut ReviewWorkspace, model: &mut AppModel| {
+        let _ = update(model, Msg::RequestReload);
+        ws.reload(None).unwrap();
+        let (entries, summary) = ws.load_file_entries().unwrap();
+        let answer = Msg::WorkerReloaded {
+            seq: model.reload_seq,
+            context: Box::new(ws.context.clone()),
+            session_id: ws.session.id,
+            entries,
+            summary,
+            all_comments: ws.store.list_comments(ws.session.id, None).unwrap(),
+            external: Box::new(ws.load_cached_external_context().unwrap()),
+        };
+        let _ = update(model, answer);
+    };
+    comment(&ws, false, "The first.");
+    reload(&mut ws, &mut model);
+    key_effects(&mut model, KeyCode::Char('P'));
+    key_effects(&mut model, KeyCode::Char('H'));
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(screen.contains("Sends 2 inline comments."), "{screen}");
+
+    comment(&ws, true, "Written in another window.");
+    reload(&mut ws, &mut model);
+    assert!(
+        key_effects(&mut model, KeyCode::Enter).is_empty(),
+        "sent unread"
+    );
+    let said = model.status_message.clone().unwrap();
+    assert!(
+        said.starts_with("Nothing was sent: the comments have changed (3 to send now, 2 before)"),
+        "{said}"
+    );
+    // The dialog shows them now, with the verdict a blocking comment asks for and the words
+    // that were typed; the next press sends exactly these.
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(screen.contains("Sends 3 inline comments"), "{screen}");
+    assert!(screen.contains("[REQUEST CHANGES]"), "{screen}");
+    let effects = key_effects(&mut model, KeyCode::Enter);
+    let [Effect::PublishPrReview { request }] = effects.as_slice() else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(request.comments.len(), 3);
+    assert_eq!(request.summary_body, "H");
+
+    // One more is written before the worker sends it: the worker refuses, and the dialog is
+    // back with what was typed, counting the comments as they are now.
+    assert_eq!(model.overlay, Overlay::None);
+    comment(&ws, false, "Just now.");
+    let why = "Nothing was sent: the comments have changed.".to_string();
+    let effects = update(&mut model, Msg::WorkerPublishRefused { why });
+    assert_eq!(effects, vec![Effect::RequestReload]);
+    reload(&mut ws, &mut model);
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(screen.contains("Sends 4 inline comments"), "{screen}");
+    assert!(screen.contains("H█"), "{screen}");
+    let effects = key_effects(&mut model, KeyCode::Enter);
+    let [Effect::PublishPrReview { request }] = effects.as_slice() else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(request.comments.len(), 4);
+}
+
+#[test]
+fn a_published_comment_in_the_summary_of_its_review_says_where_it_is() {
+    use crossterm::event::KeyCode;
+    use glintdiff_core::providers::PrReviewSummary;
+
+    let (_dir, _ws, mut model, _) = published_comment_model("Rename this.");
+    let pr = model.external.pull_request.as_mut().unwrap();
+    pr.discussion.reviews.push(PrReviewSummary {
+        id: "55".into(),
+        author: "me".into(),
+        state: glintdiff_core::providers::ReviewState::Commented,
+        body: "### Review Notes\n- `notes.txt:40`: Rename this.".into(),
+        submitted_at: chrono::Utc::now(),
+        url: None,
+    });
+    assert!(key_effects(&mut model, KeyCode::Char('c')).is_empty());
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some(glintdiff_core::review_threads::PUBLISHED_IN_SUMMARY_MESSAGE)
+    );
+}
+
 #[test]
 fn a_published_comment_whose_thread_was_not_read_says_to_sync() {
     use crossterm::event::KeyCode;
@@ -15858,12 +16661,12 @@ mod review_queue {
         let screen = render_to_string(&mut model, 160, 40);
         for text in [
             "Review Queue",
-            "@niklas",
+            "@acme-reviewer",
             "Needs review",
             "acme/app #412",
             "Fix token refresh race",
             "@maria",
-            "3 of 6 files reviewed · 2 local drafts",
+            "3 of 6 files marked reviewed · 2 local drafts",
             "acme/web #1203",
             "New onboarding flow",
             "acme/infra #77",
@@ -15893,7 +16696,9 @@ mod review_queue {
         assert!(!asks_a_host(&effects), "{effects:?}");
         let screen = render_to_string(&mut model, 160, 40);
         assert!(
-            screen.contains("changed since you opened it · 3 of 6 files reviewed · 2 local drafts"),
+            screen.contains(
+                "changed since you opened it · 3 of 6 files marked reviewed · 2 local drafts"
+            ),
             "{screen}"
         );
         // The two snoozed rows are not in Needs review.
@@ -16750,7 +17555,7 @@ mod review_queue {
         let screen = render_picker(&picker, 140, 30);
         assert!(screen.contains("GlintDiff — Review Queue"), "{screen}");
         assert!(screen.contains("Fix token refresh race"), "{screen}");
-        assert!(screen.contains("@niklas"), "{screen}");
+        assert!(screen.contains("@acme-reviewer"), "{screen}");
     }
 
     #[test]
@@ -17014,10 +17819,9 @@ query = "is:snoozed"
         let path = dir.path().join("saved-config.toml");
         saved.save_to(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        let block = format!(
-            "[review_queue]\nenabled = false\nrefresh_after_minutes = 5\n\n{EDITED_VIEWS_TOML}"
-        );
-        assert!(text.contains(&block), "{text}");
+        assert!(text.contains(EDITED_VIEWS_TOML), "{text}");
+        // The other settings of the section are at their defaults, and a save leaves them out.
+        assert!(!text.contains("refresh_after_minutes"), "{text}");
         let tabs: Vec<&str> = model
             .queue
             .views
@@ -17038,26 +17842,26 @@ query = "is:snoozed"
     }
 
     #[test]
-    fn settings_choose_where_homes_suggested_reviews_come_from() {
-        use glintdiff_core::review_queue::view_settings::{HOME_FILTER_READ, HOME_HEADING};
+    fn settings_choose_the_view_home_opens_on() {
+        use glintdiff_core::review_queue::view_settings::{HOME_HEADING, HOME_VIEW_TITLE};
 
-        let (dir, mut model) = model_with(AppConfig::default(), ReviewQueue::default());
+        // A file with the settings of earlier versions: no row shows them.
+        let mut config = AppConfig::default();
+        config.review_queue.home_suggestions = Some(false.into());
+        config.review_queue.home_filter = Some("ci:passing".into());
+        let (dir, mut model) = model_with(config, ReviewQueue::default());
         open_views_settings(&mut model);
         let screen = render_to_string(&mut model, 160, 48);
         assert!(screen.contains(HOME_HEADING), "{screen}");
+        assert!(screen.contains(HOME_VIEW_TITLE), "{screen}");
+        assert!(!screen.contains("Suggested reviews"), "{screen}");
+        assert!(!screen.contains("ci:passing"), "{screen}");
         assert!(screen.contains("First view (Needs review)"), "{screen}");
 
-        // The queue's switch and refresh, six built-in views, Add and Restore, then the
-        // switch, the view and the filter.
+        // The queue's switch and refresh, six built-in views, Add and Restore, then the view.
         for _ in 0..10 {
             let _ = update(&mut model, Msg::MoveDown);
         }
-        let _ = update(&mut model, Msg::MoveRight);
-        assert!(!settings_state(&model).draft.review_queue.home_suggestions);
-        let _ = update(&mut model, Msg::OverlayConfirm);
-        assert!(settings_state(&model).draft.review_queue.home_suggestions);
-
-        let _ = update(&mut model, Msg::MoveDown);
         let _ = update(&mut model, Msg::MoveRight);
         let _ = update(&mut model, Msg::MoveRight);
         assert_eq!(
@@ -17079,31 +17883,18 @@ query = "is:snoozed"
         assert_eq!(st.draft.review_queue.home_view, "");
         assert!(st.draft.review_queue.views.is_empty());
 
-        // The filter: a prompt, checked under the row, kept trimmed.
+        // It is the last row of the section.
+        let last = settings_state(&model).field_index;
         let _ = update(&mut model, Msg::MoveDown);
-        let _ = update(&mut model, Msg::OverlayConfirm);
-        assert!(settings_prompt(&model).0.starts_with(HOME_HEADING));
-        type_text(&mut model, "ci:");
-        let _ = update(&mut model, Msg::OverlayConfirm);
-        let screen = render_to_string(&mut model, 160, 48);
-        assert!(screen.contains("Left out, it cannot be read: "), "{screen}");
-        let _ = update(&mut model, Msg::OverlayConfirm);
-        let _ = retype_and_confirm(&mut model, " ci:passing ");
-        assert_eq!(
-            settings_state(&model).draft.review_queue.home_filter,
-            "ci:passing"
-        );
-        let screen = render_to_string(&mut model, 160, 48);
-        assert!(screen.contains(HOME_FILTER_READ), "{screen}");
+        assert_eq!(settings_state(&model).field_index, last);
 
-        // A view renamed in the list takes Suggested reviews along.
-        let _ = update(&mut model, Msg::MoveUp);
+        // A view renamed in the list takes it along.
         let _ = update(&mut model, Msg::MoveRight);
         assert_eq!(
             settings_state(&model).draft.review_queue.home_view,
             "Needs review"
         );
-        for _ in 0..9 {
+        for _ in 0..8 {
             let _ = update(&mut model, Msg::MoveUp);
         }
         assert_eq!(settings_state(&model).field_index, 2);
@@ -17129,7 +17920,7 @@ query = "is:snoozed"
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("home_view = \"Asked of me\""), "{text}");
         assert!(text.contains("home_filter = \"ci:passing\""), "{text}");
-        assert!(!text.contains("home_suggestions"), "{text}");
+        assert!(text.contains("home_suggestions = false"), "{text}");
     }
 
     #[test]
@@ -18809,7 +19600,13 @@ mod worktrees {
         let [Effect::SwitchReview { target, .. }] = effects.as_slice() else {
             panic!("expected a switch, got {effects:?}");
         };
-        let DiffTarget::Range { base, head, name } = target else {
+        let DiffTarget::Range {
+            base,
+            head,
+            name,
+            part: glintdiff_core::review_scope::RangePart::All,
+        } = target
+        else {
             panic!("expected a range, got {target:?}");
         };
         assert_eq!(base, &model.context.base_ref);
@@ -18874,9 +19671,11 @@ mod worktrees {
             base: model.context.base_ref.clone(),
             head: model.context.head_oid.clone().unwrap(),
             name: None,
+            part: glintdiff_core::review_scope::RangePart::All,
         };
         model.assistant.busy = true;
         let _ = update(&mut model, Msg::OpenModeSwitcher);
+        let _ = update(&mut model, Msg::MoveDown);
         let _ = update(&mut model, Msg::MoveDown);
         let effects = update(&mut model, Msg::OverlayConfirm);
         assert!(
@@ -20191,6 +20990,7 @@ mod branches {
                 base: model.review_base(),
                 head: "refs/heads/feat/repo-view".to_string(),
                 name: Some("feat/repo-view (ref refs/heads/feat/repo-view)".to_string()),
+                part: glintdiff_core::review_scope::RangePart::All,
             }
         );
         assert_eq!(model.views.active(), WorkspaceView::Review);
@@ -21308,6 +22108,7 @@ fn code_mode_is_offered_in_both_views_of_a_worktree_and_only_while_it_is_allowed
         base: "main".to_string(),
         head: "HEAD".to_string(),
         name: Some("PR #7 (origin)".to_string()),
+        part: glintdiff_core::review_scope::RangePart::All,
     };
     let screen = render_to_string(&mut model, 160, 30);
     assert!(screen.contains("Read-only"), "{screen}");
@@ -23048,6 +23849,7 @@ fn a_look_at_the_disk_that_ends_over_another_ref_or_review_starts_no_code_mode()
                 base: "main".to_string(),
                 head: "HEAD".to_string(),
                 name: None,
+                part: glintdiff_core::review_scope::RangePart::All,
             };
         }),
     ];

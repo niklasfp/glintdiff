@@ -329,6 +329,7 @@ fn every_target_lists_the_recorded_rows_stats_and_hashes() {
                 base: "main".into(),
                 head: "feat".into(),
                 name: None,
+                part: glintdiff_core::review_scope::RangePart::All,
             },
         ),
         COMMITTED_ONLY,

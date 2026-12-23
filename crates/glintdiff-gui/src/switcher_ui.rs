@@ -637,7 +637,7 @@ fn row_el(s: &AppState, of: &SwitcherRow, chosen: bool, theme: &GuiTheme, kit: &
         },
         SwitcherRow::PullRequest(index, _) => match s.queue.suggestions().get(*index) {
             Some(shown) => {
-                let (name, title, local) = crate::review_queue_ui::suggestion_words(shown);
+                let (name, title, local) = crate::review_queue_ui::suggestion_words(s, shown);
                 let detail = match local {
                     Some(local) => format!("{name} · {local}"),
                     None => name,
@@ -776,12 +776,7 @@ fn item_row(s: &AppState, item: &OpenItem, theme: &GuiTheme, kit: &Kit) -> El {
         OpenKind::Comparison => format!("{}, comparison", title.repository),
     }];
     let status = s.item_status(item);
-    if status.total > 0 {
-        detail.push(format!(
-            "{} of {} files reviewed",
-            status.reviewed, status.total
-        ));
-    }
+    detail.extend(status.files_done().text());
     if status.waiting {
         detail.push("an agent waits for your answer".to_string());
     }
@@ -792,7 +787,8 @@ fn item_row(s: &AppState, item: &OpenItem, theme: &GuiTheme, kit: &Kit) -> El {
         .label(format!("Close {}", title.spoken()))
         .help("Takes it out of the strip. Nothing else happens to it.")
         .on_press(move |st: &mut AppState| {
-            if st.open_items.active() == Some(id) {
+            // Another item shows in place of the one on screen, and of the one on its way.
+            if st.open_items.active() == Some(id) || st.asked_for_item(id).is_some() {
                 st.close_open_pull_request();
             } else {
                 st.pending_focus = Some(OPEN_PR_INPUT_KEY);

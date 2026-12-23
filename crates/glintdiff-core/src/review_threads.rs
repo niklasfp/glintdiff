@@ -16,7 +16,7 @@ use std::collections::HashMap;
 
 use crate::comment_labels::LabelSet;
 use crate::diff::FileDiff;
-use crate::providers::PrReviewThread;
+use crate::providers::{PrReviewSummary, PrReviewThread};
 use crate::store::{AnchorKind, DiffSide, ReviewComment};
 
 /// Where a thread goes in its file's diff.
@@ -387,6 +387,41 @@ pub fn published_link(comment: &ReviewComment, thread: Option<&PrReviewThread>) 
 pub const PUBLISHED_NOT_SYNCED_MESSAGE: &str =
     "Its thread on GitHub has not been read yet: sync (S) to reply to it there.";
 
+/// What replying to a published comment says once a sync has read the review it went out in
+/// and found it in that review's summary.
+pub const PUBLISHED_IN_SUMMARY_MESSAGE: &str = "It is in the summary of the review on GitHub, \
+    which has no thread to reply to. Reply to it there.";
+
+/// Whether the published `comment` is one of the notes in the summary of its review, as the
+/// last sync read it: about a file or the branch, or about a line the pull request does not
+/// have. It has no thread there, however often it is synced.
+pub fn is_in_summary(comment: &ReviewComment, reviews: &[PrReviewSummary]) -> bool {
+    let review = comment
+        .github_comment_id
+        .as_deref()
+        .and_then(published_review_id);
+    let number = |review: &PrReviewSummary| {
+        let url = review.url.as_deref().and_then(published_review_id);
+        url.or_else(|| review.id.parse().ok())
+    };
+    let body = comment.body.trim();
+    review.is_some()
+        && !body.is_empty()
+        && reviews
+            .iter()
+            .any(|r| number(r) == review && r.body.contains(body))
+}
+
+/// Why the published `comment`, which has no thread on GitHub that is known here, cannot be
+/// replied to.
+pub fn no_thread_message(comment: &ReviewComment, reviews: &[PrReviewSummary]) -> &'static str {
+    if is_in_summary(comment, reviews) {
+        PUBLISHED_IN_SUMMARY_MESSAGE
+    } else {
+        PUBLISHED_NOT_SYNCED_MESSAGE
+    }
+}
+
 /// The number of the review a published comment went out in, from what was stored when it
 /// was published: the review's page (`…/pull/7#pullrequestreview-123`) or `review #123`.
 pub fn published_review_id(stored: &str) -> Option<u64> {
@@ -601,6 +636,43 @@ mod tests {
                 ..PrThreadComment::default()
             }],
             ..PrReviewThread::default()
+        }
+    }
+
+    #[test]
+    fn a_comment_in_the_summary_of_its_review_is_said_to_be_there() {
+        let mut comment = published_local();
+        comment.body = "About the whole file.".into();
+        comment.github_comment_id =
+            Some("https://github.com/acme/platform/pull/7#pullrequestreview-55".into());
+        let review = |id: &str, url: Option<&str>, body: &str| PrReviewSummary {
+            id: id.into(),
+            author: "me".into(),
+            state: crate::providers::ReviewState::Commented,
+            body: body.into(),
+            submitted_at: chrono::Utc::now(),
+            url: url.map(str::to_string),
+        };
+        let notes = "### Review Notes\n- `a.rs`: nit: About the whole file.";
+        let page = "https://github.com/acme/platform/pull/7#pullrequestreview-55";
+        for reviews in [
+            vec![review("PRR_x", Some(page), notes)],
+            vec![review("55", None, notes)],
+        ] {
+            assert_eq!(
+                no_thread_message(&comment, &reviews),
+                PUBLISHED_IN_SUMMARY_MESSAGE
+            );
+        }
+        for reviews in [
+            vec![],
+            vec![review("56", None, notes)],
+            vec![review("55", None, "In short")],
+        ] {
+            assert_eq!(
+                no_thread_message(&comment, &reviews),
+                PUBLISHED_NOT_SYNCED_MESSAGE
+            );
         }
     }
 

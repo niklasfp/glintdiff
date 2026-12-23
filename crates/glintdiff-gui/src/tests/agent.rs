@@ -8,6 +8,7 @@ use glintdiff_core::assistant::runner::HeldAssistantTurn;
 use glintdiff_core::assistant::{RunnerUpdate, TurnSummary};
 use glintdiff_core::refs::BrowseRef;
 
+use super::changes::choose_part;
 use super::open_items::{active, open_work_fixture};
 use super::*;
 use crate::code_mode_ui::{PERMISSION_CARD_KEY, REQUEST_LINE_KEY, SCROLL_THE_CHANGE};
@@ -75,25 +76,19 @@ fn the_agent_goes_on_through_the_tabs_and_whatever_shows_its_worktree() {
     for key in ["l", "k", ","] {
         press(&mut rt, Key::Text(key.into()), command());
         settle(&mut rt);
-        assert!(rt.state.dialog_open(), "{key}");
+        let open = |s: &AppState| s.dialog_open() || s.settings.open;
+        assert!(open(&rt.state), "{key}");
         goes_on(&rt, &turn, key);
         press(&mut rt, Key::Escape, plain());
         settle(&mut rt);
-        assert!(!rt.state.dialog_open(), "{key}");
+        assert!(!open(&rt.state), "{key}");
         goes_on(&rt, &turn, key);
     }
-    rt.update(|s, _| {
-        s.app_config.review_queue.enabled = true;
-        s.queue.page.open = true;
-    });
-    settle(&mut rt);
-    goes_on(&rt, &turn, "the Review Queue page");
 
-    // Its own item in the strip only takes the page away.
+    // Its own item in the strip changes nothing.
     let tile = open_item_key(active(&rt.state).id);
     click(&mut rt, &tile);
     settle(&mut rt);
-    assert!(!rt.state.queue.page.open);
     goes_on(&rt, &turn, "its own item");
     press(&mut rt, Key::Text("1".into()), command());
     settle(&mut rt);
@@ -102,16 +97,15 @@ fn the_agent_goes_on_through_the_tabs_and_whatever_shows_its_worktree() {
     // Another part of the same work, and a commit of History opened in Changes.
     text_key(&mut rt, "2");
     settle(&mut rt);
-    for (chip, target) in [
-        ("mode-committed", DiffTarget::CommittedOnly),
-        ("mode-uncommitted", DiffTarget::UncommittedOnly),
-        ("mode-since", DiffTarget::SinceLastReview),
-        ("mode-branch", DiffTarget::BranchAndWorkingTree),
+    for (part, target) in [
+        ("Committed", DiffTarget::CommittedOnly),
+        ("Uncommitted", DiffTarget::UncommittedOnly),
+        ("Since your last review", DiffTarget::SinceLastReview),
+        ("All changes", DiffTarget::BranchAndWorkingTree),
     ] {
-        click(&mut rt, chip);
-        settle(&mut rt);
+        choose_part(&mut rt, part);
         assert_eq!(rt.state.config.target, target);
-        goes_on(&rt, &turn, chip);
+        goes_on(&rt, &turn, part);
     }
     text_key(&mut rt, "4");
     settle(&mut rt);
@@ -176,10 +170,10 @@ fn what_shows_something_else_than_the_worktree_stops_its_agent() {
             if by_key {
                 text_key(&mut rt, "Q");
             } else {
-                click(&mut rt, "btn-start-page");
+                click(&mut rt, "btn-home");
             }
             settle(&mut rt);
-            assert!(rt.state.start_page_open);
+            assert!(rt.state.home.open);
             assert!(turn.is_cancelled(), "Home from {tab:?}");
             press(&mut rt, Key::Escape, plain());
             settle(&mut rt);
@@ -347,6 +341,33 @@ fn a_request_is_named_on_every_tab_and_leads_to_the_card_without_an_answer() {
     }
 }
 
+/// The form beside the diff takes the place of the panel, and with it of the card.
+#[test]
+fn a_request_is_named_while_hand_off_shows_and_leads_to_the_card() {
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut rt = window(&fx, home.path());
+    let turn = agent_works(&mut rt);
+    rt.update(|s, _| {
+        s.show_inspector_tab(InspectorTab::Assistant);
+        s.open_hand_off();
+        s.apply_code_update(RunnerUpdate::Event(edit_request(1, true)));
+    });
+    settle(&mut rt);
+    assert!(rt.find(PERMISSION_CARD_KEY).is_none());
+    assert!(rt.find(REQUEST_LINE_KEY).is_some());
+    text_key(&mut rt, "y");
+    assert!(request_waits(&rt.state));
+
+    click(&mut rt, REQUEST_LINE_KEY);
+    settle(&mut rt);
+    assert!(rt.state.side_form().is_none());
+    assert!(rt.find(PERMISSION_CARD_KEY).is_some());
+    assert!(rt.find(REQUEST_LINE_KEY).is_none());
+    assert!(request_waits(&rt.state));
+    goes_on(&rt, &turn, "Hand off");
+}
+
 /// Whether the card shows the long change of [`card_window`] from its top, and says what no
 /// scrolling shows of it.
 fn shows_long_change(rt: &Runtime<AppState>) -> bool {
@@ -369,7 +390,7 @@ fn a_card_left_for_another_tab_comes_back_with_its_change_and_counts_anew() {
     type Step = fn(&mut Runtime<AppState>);
     let key =
         |rt: &mut Runtime<AppState>, key: &str| window_key(rt, Key::Text(key.into()), plain());
-    let ways: [(&str, Step, Step); 7] = [
+    let ways: [(&str, Step, Step); 6] = [
         ("Overview", |rt| text_key(rt, "1"), |rt| text_key(rt, "3")),
         ("History", |rt| text_key(rt, "4"), |rt| text_key(rt, "3")),
         (
@@ -392,19 +413,6 @@ fn a_card_left_for_another_tab_comes_back_with_its_change_and_counts_anew() {
             "another tab of the side panel",
             |rt| rt.update(|s, _| s.show_inspector_tab(InspectorTab::AstSymbols)),
             |rt| rt.update(|s, _| s.show_inspector_tab(InspectorTab::Assistant)),
-        ),
-        (
-            "the Review Queue page, and back by its own item in the strip",
-            |rt| {
-                rt.update(|s, _| {
-                    s.app_config.review_queue.enabled = true;
-                    s.open_review_queue_page();
-                });
-            },
-            |rt| {
-                let tile = open_item_key(active(&rt.state).id);
-                click(rt, &tile);
-            },
         ),
         (
             "the switcher",
@@ -431,9 +439,7 @@ fn a_card_left_for_another_tab_comes_back_with_its_change_and_counts_anew() {
             assert!(rt.state.code_mode() && request_waits(&rt.state), "{what}");
             let covered = rt.state.dialog_open();
             if !covered {
-                // The page lies over the panel, which stays as it is under it.
-                let under = rt.state.covers_review();
-                assert_eq!(rt.find(PERMISSION_CARD_KEY).is_some(), under, "{what}");
+                assert!(rt.find(PERMISSION_CARD_KEY).is_none(), "{what}");
                 let (_, name, _) = accessible(&rt, REQUEST_LINE_KEY);
                 assert!(
                     name.starts_with("opencode asks to edit pricing.rs"),
@@ -471,11 +477,11 @@ fn home_takes_the_waiting_card_with_its_change_away() {
     rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
     text_key(&mut rt, "Q");
     settle(&mut rt);
-    assert!(rt.state.start_page_open && !rt.state.code_mode());
+    assert!(rt.state.home.open && !rt.state.code_mode());
     let own = Key::Text("1".into());
     press(&mut rt, own, command());
     settle(&mut rt);
-    assert!(!rt.state.start_page_open);
+    assert!(!rt.state.home.open);
     assert!(rt.find(PERMISSION_CARD_KEY).is_none());
     assert!(rt.find(REQUEST_LINE_KEY).is_none());
     assert!(!rt.state.takes_permission_keys());

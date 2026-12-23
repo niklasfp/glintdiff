@@ -25,7 +25,9 @@
 //! A view that `config.toml` holds and that does not parse is a row with its problem: it can
 //! be edited, moved and removed, and the tabs leave it out until it is corrected.
 
+use crate::config::AppConfig;
 use crate::config_paths::ConfigPaths;
+use crate::config_write::reason;
 use crate::review_queue::query::{Source, ViewQuery};
 use crate::review_queue::text::clipped_line;
 use crate::review_queue::{QueueView, builtin_views};
@@ -265,50 +267,18 @@ pub fn rows(views: &[QueueView]) -> Vec<ViewRow> {
         .collect()
 }
 
-// ----- Home's Suggested reviews -----------------------------------------------------------
+// ----- The view Home opens on ------------------------------------------------------------
 
-/// Heading of the rows that set Home's Suggested reviews.
-pub const HOME_HEADING: &str = "Suggested reviews on Home";
-/// Words a settings search finds those rows by.
-pub const HOME_SEARCH_TERMS: &str = "home suggested reviews suggestions start page review \
-     queue view filter desktop";
-/// Title and description of the switch that shows or hides them.
-pub const HOME_SHOW_TITLE: &str = "Show Suggested reviews";
-pub const HOME_SHOW_HINT: &str =
-    "The first rows of one view on the desktop app's Home; the whole queue is on its page";
-/// Title and description of the choice of their view.
-pub const HOME_VIEW_TITLE: &str = "From the view";
-pub const HOME_VIEW_HINT: &str = "The view their rows come from; the first view unless one is \
-     chosen";
-/// Title and description of their filter.
-pub const HOME_FILTER_TITLE: &str = "Filter";
-pub const HOME_FILTER_HINT: &str =
-    "Written like a query, applied to the view's rows; empty shows them all";
-/// What the filter field says while it is empty.
-pub const HOME_FILTER_EMPTY: &str = "No filter: Suggested reviews show the view's first rows.";
-/// What the filter field says while what it holds can be read.
-pub const HOME_FILTER_READ: &str =
-    "Applied to the view's rows in memory: it asks the host nothing of its own.";
+/// Heading of the row that sets the view Home opens on.
+pub const HOME_HEADING: &str = "Home";
+/// Words a settings search finds that row by.
+pub const HOME_SEARCH_TERMS: &str = "home start page opens review queue view desktop";
+/// Title and description of the choice of that view.
+pub const HOME_VIEW_TITLE: &str = "Opens on the view";
+pub const HOME_VIEW_HINT: &str =
+    "The view the desktop app's Home shows first; the first view unless one is chosen";
 
-/// Reads Home's filter as Home does: only [`ViewQuery::parse`], since a filter needs no
-/// source of its own. `None` while it is empty, else the sentence and, when it cannot be
-/// read, its problem.
-pub fn check_home_filter(text: &str) -> Option<Result<(), QueryProblem>> {
-    if text.trim().is_empty() {
-        return None;
-    }
-    Some(
-        ViewQuery::parse(text)
-            .map(|_| ())
-            .map_err(|error| QueryProblem {
-                message: format!("Left out, it cannot be read: {}", error.message),
-                start: error.start,
-                end: error.end,
-            }),
-    )
-}
-
-/// The views Home's Suggested reviews can come from: the names of the views the queue
+/// The views Home can open on: the names of the views the queue
 /// uses for `views`, the configured views, as Home picks from them
 /// ([`crate::config::ReviewQueueConfig::usable_views`]: the built-ins while none is
 /// configured or none of them can be used), each once.
@@ -700,10 +670,12 @@ fn name_problem(views: &[QueueView], name: &str, editing: Option<usize>) -> Opti
 }
 
 /// A change of the views that was saved to `config.toml`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SavedViews {
     /// The configured views as they were saved: empty for the built-in views.
     pub views: Vec<QueueView>,
+    /// The settings as the file has them now.
+    pub config: Box<AppConfig>,
     /// The status line: what the form did and where it was saved.
     pub message: String,
 }
@@ -720,37 +692,29 @@ pub fn save_views(
     form: &mut ViewForm,
     change: impl FnOnce(&mut ViewForm, &mut Vec<QueueView>) -> bool,
 ) -> Result<Option<SavedViews>, String> {
-    let mut config = paths.load().map_err(|e| {
-        let file = paths
-            .read_file()
-            .map(|file| paths.display(file))
-            .unwrap_or_else(|| "The settings file".to_string());
-        format!(
-            "The views were not saved: {file} cannot be read, and saving would overwrite it. \
-             Correct the file, then try again. ({e})"
-        )
-    })?;
-    if !change(form, &mut config.review_queue.views) {
+    let written = paths
+        .update(|config| change(form, &mut config.review_queue.views))
+        .map_err(|e| format!("The views were not saved: {}.", reason(&e)))?;
+    let Some(written) = written else {
         return Ok(None);
-    }
-    let saved = paths
-        .save(&config)
-        .map_err(|e| format!("The views were not saved: the settings could not be saved. ({e})"))?;
+    };
     let done = form
         .notice
         .as_ref()
         .map(|notice| notice.text.clone())
         .unwrap_or_default();
     Ok(Some(SavedViews {
-        views: config.review_queue.views,
-        message: format!("{done} {}", saved.message()).trim().to_string(),
+        message: format!("{done} {}", written.saved.message())
+            .trim()
+            .to_string(),
+        views: written.config.review_queue.views.clone(),
+        config: Box::new(written.config),
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AppConfig;
     use crate::config_paths::{PathEnv, Platform};
     use crate::review_queue::sample::{SAMPLE_LOGIN, SampleQueue, sample_queue};
 
@@ -802,19 +766,6 @@ mod tests {
         let broken = vec![view("Broken", "milestone:done")];
         assert_eq!(home_view_choices(&broken), builtin_names());
         assert_eq!(home_view_label("", &broken), "First view (Needs review)");
-    }
-
-    #[test]
-    fn home_filter_is_read_as_a_filter_that_needs_no_source() {
-        assert_eq!(check_home_filter("  "), None);
-        assert_eq!(check_home_filter("repo:acme/app"), Some(Ok(())));
-        assert_eq!(check_home_filter("threads:unresolved"), Some(Ok(())));
-        let problem = check_home_filter("milestone:done").unwrap().unwrap_err();
-        assert!(
-            problem.message.starts_with("Left out, it cannot be read: "),
-            "{problem:?}"
-        );
-        assert_eq!(problem.split("milestone:done").1, "milestone:done");
     }
 
     #[test]

@@ -289,6 +289,15 @@ pub fn missing_line_message(path: &str, side: DiffSide, line: u32) -> String {
     }
 }
 
+/// Said when a comment is on a line of a version of `path` that is not shown
+/// ([`ResolvedPart::has_no_line_of`](crate::review_scope::ResolvedPart::has_no_line_of)).
+pub fn line_not_shown_message(path: &str, line: u32) -> String {
+    format!(
+        "The comment on {path}:{line} is not on a line of what is shown. Show all changes to go \
+         to it."
+    )
+}
+
 /// Said when the hunk a comment is on is not in the diff of `path` any more.
 pub fn missing_hunk_message(path: &str) -> String {
     format!("The hunk this comment is on is not in the diff of {path} any more.")

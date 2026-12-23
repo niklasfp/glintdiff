@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use glintdiff_core::comment_location::{self, Anchor};
 use glintdiff_core::git::{DiffTarget, FileChangeStat};
 use glintdiff_core::nav::{DefinitionMatch, PeekSnippet};
+use glintdiff_core::providers::PublishReviewRequest;
 use glintdiff_core::shown_file::{ShownChange, ShownFile, mark_refusal};
 use glintdiff_core::stats_fill::{
     FIRST_STATS_BATCH, StatsProgress, keep_known_stats, later_batch_size,
@@ -90,6 +91,9 @@ pub struct PendingLoad {
     rev: Option<String>,
     /// The line it opens at, for a version of the file that was on screen in another one.
     line: Option<u32>,
+    /// The source of a file on Changes that was no change of the review when it was asked for
+    /// ([`MainPlace::unchanged`]).
+    unchanged: bool,
 }
 
 impl PendingLoad {
@@ -179,6 +183,9 @@ pub struct Background {
     nav_seq: u64,
     reload: Option<PendingReload>,
     load: Option<PendingLoad>,
+    /// A load was dropped because its tab was left ([`AppState::drop_load`]), and no file has
+    /// arrived since: what the pane holds can be from before what was asked for.
+    load_dropped: bool,
     jump: Option<PendingJump>,
     /// The list of all repository files was asked for (or is wanted once a reload is done).
     repo_files_requested: bool,
@@ -215,6 +222,7 @@ impl Default for Background {
             nav_seq: 0,
             reload: None,
             load: None,
+            load_dropped: false,
             jump: None,
             repo_files_requested: false,
             repo_files_request_target: None,
@@ -318,11 +326,11 @@ impl AppState {
             worker.set_notify(waker.clone());
         }
         self.set_syntax_waker(waker.clone());
-        self.set_start_waker(waker.clone());
+        self.set_repositories_waker(waker.clone());
         self.set_queue_waker(waker.clone());
         self.set_crash_waker(waker.clone());
         // Kept for the worker of a repository that is opened later, and for the threads
-        // that look at the repositories of the start page.
+        // that look at the repositories of Home.
         self.repository.set_waker(waker);
     }
 
@@ -511,6 +519,7 @@ impl AppState {
             cursor_carries: false,
             rev: None,
             line: None,
+            unchanged: false,
         });
     }
 
@@ -596,6 +605,7 @@ impl AppState {
                     cursor_carries: true,
                     rev: self.source_rev.clone(),
                     line: None,
+                    unchanged: false,
                 });
             }
         }
@@ -661,8 +671,14 @@ impl AppState {
     /// opened, else the next one of the worker. Returns whether there is one.
     #[cfg(test)]
     pub(crate) fn release_answer(&mut self) -> bool {
-        self.background.released = self.is_opening_repository() || self.background.outstanding > 0;
+        self.background.released = self.repository_is_next() || self.background.outstanding > 0;
         self.background.released
+    }
+
+    /// The next answer to let in is the one that opens a repository.
+    #[cfg(test)]
+    pub(crate) fn repository_is_next(&self) -> bool {
+        self.is_opening_repository() && !self.repository_waits_for_dialog()
     }
 
     #[cfg(test)]
@@ -701,7 +717,7 @@ impl AppState {
     pub fn poll_worker(&mut self) -> bool {
         #[cfg(test)]
         if self.background.held {
-            let next = !self.is_opening_repository() && self.takes_answer();
+            let next = !self.repository_is_next() && self.takes_answer();
             return next && self.background.outstanding > 0 && self.apply_next_answer();
         }
         let mut changed = false;
@@ -774,6 +790,7 @@ impl AppState {
         self.clear_repo_files_request();
         self.background.syncing = false;
         self.background.publishing = false;
+        self.changes.finish.not_answered();
         // An action on a GitHub thread that was on its way will not be answered.
         self.thread_actions.stopped();
         self.pull_request_switch_stopped();
@@ -990,6 +1007,10 @@ impl AppState {
         if self.tab() == WindowTab::Code {
             self.file_goes_on(&load.path, load.rev.as_deref());
         }
+        load.unchanged = load.view == MainViewMode::Source
+            && load.rev.is_none()
+            && self.view() == WorkspaceView::Review
+            && !self.is_change(&load.path);
         let b = &mut self.background;
         b.file_seq += 1;
         // A definition that was being looked up belongs to the file the reviewer just left.
@@ -1087,6 +1108,7 @@ impl AppState {
             cursor_carries: false,
             rev: None,
             line: None,
+            unchanged: false,
         });
     }
 
@@ -1112,6 +1134,7 @@ impl AppState {
             cursor_carries: false,
             rev: rev.map(str::to_string),
             line: Some(line),
+            unchanged: false,
         });
     }
 
@@ -1188,6 +1211,7 @@ impl AppState {
             cursor_carries,
             rev: None,
             line: None,
+            unchanged: false,
         });
     }
 
@@ -1219,12 +1243,14 @@ impl AppState {
         self.background.jump = None;
     }
 
-    /// The tab whose file is on its way is left. The pane keeps what it shows.
+    /// The tab whose file is on its way is left. The pane keeps what it shows, which is not what
+    /// was asked for: [`Self::pane_holds`] says no until a file arrives.
     pub(crate) fn drop_load(&mut self) {
         self.forget_line_asked();
         self.returning_to = None;
         self.background.jump = None;
         if self.background.load.take().is_some() {
+            self.background.load_dropped = true;
             self.resume_syntax_if_interrupted();
         }
     }
@@ -1258,6 +1284,7 @@ impl AppState {
             top: None,
             preview: None,
             rev: load.rev.clone(),
+            unchanged: load.unchanged,
             expanded_gaps: self.diff_opts.expanded_gaps.clone(),
             expand_all_context: self.diff_opts.expand_all_context,
         })
@@ -1319,51 +1346,15 @@ impl AppState {
         self.send_worker(WorkerReq::SyncExternal { config });
     }
 
-    /// Publishes the confirmed review payload to the configured Pull Request provider. One
-    /// review at a time: while one is being published, nothing here sends another.
-    pub fn submit_publish_review(&mut self) {
-        let Some(pr) = self.external.pull_request.clone() else {
-            self.publish_open = false;
-            return;
-        };
-        let Some(ws) = self.workspace.as_ref().filter(|_| self.has_worker()) else {
-            self.publish_open = false;
-            return;
-        };
-        if self.background.publishing {
-            self.publish_open = false;
-            self.status_message = Some("A review is already being published.".to_string());
-            return;
-        }
-        if self.background.reload.is_some() {
-            // What was confirmed is the review on screen, not the one being resolved. The
-            // dialog and what was typed stay.
-            self.status_message =
-                Some("The review is being reloaded. Publish when it is done.".to_string());
-            return;
-        }
-        // Read from the database, not from the list in memory: a comment saved a moment ago
-        // may not have come back from the worker yet.
-        let comments = ws
-            .store
-            .list_comments(ws.session.id, None)
-            .unwrap_or_else(|_| self.all_comments.clone());
-        let req = glintdiff_core::providers::build_publish_request_from_comments(
-            pr.number,
-            self.publish_verdict,
-            &self.publish_summary.text,
-            &comments,
-            &self.comment_labels,
-        );
-        self.publish_open = false;
-        self.publish_summary = rune::TextEdit::default();
+    /// Sends a review to the host on the worker's thread. Whoever calls it has the reviewer's
+    /// word for exactly this request ([`Self::send_review`]).
+    pub(crate) fn start_publishing(&mut self, request: PublishReviewRequest) {
         self.background.publishing = true;
         // The status bar says the review is being published until the worker answers.
         self.status_message = None;
-        let config = Box::new(self.app_config.clone());
         self.send_worker(WorkerReq::PublishReview {
-            config,
-            request: Box::new(req),
+            config: Box::new(self.app_config.clone()),
+            request: Box::new(request),
         });
     }
 
@@ -1686,9 +1677,18 @@ impl AppState {
         self.flush_pending_scroll(tx);
     }
 
+    /// Whether the file held for `view` is the one that arrived last, so that it can show again
+    /// without being read. The diff and the source of a file are held side by side: a reload, a
+    /// comment or a mark reads only the one that shows, and the other one is from before it.
+    pub(crate) fn pane_holds(&self, view: MainViewMode) -> bool {
+        let arrived_last = self.shown_as.as_ref().is_none_or(|(last, _)| *last == view);
+        arrived_last && !self.background.load_dropped
+    }
+
     /// Whether the main pane shows the diff of `path` and nothing else is on its way.
     fn diff_shows(&self, path: &str) -> bool {
         self.main_view_mode == MainViewMode::Diff
+            && self.pane_holds(MainViewMode::Diff)
             && self.selected_path.as_deref() == Some(path)
             && self.shown_path() == Some(path)
             && self.background.load.is_none()
@@ -1777,6 +1777,17 @@ impl AppState {
                             return;
                         }
                     }
+                }
+                Anchor::Lines {
+                    path, start: line, ..
+                } if self.workspace.as_ref().is_some_and(|ws| {
+                    let head = ws.context.head_oid.as_deref();
+                    ws.context.part.has_no_line_of(&comment, head)
+                }) =>
+                {
+                    let said = comment_location::line_not_shown_message(path, line);
+                    self.status_message = Some(said);
+                    return;
                 }
                 Anchor::Lines {
                     side, start: line, ..
@@ -2018,7 +2029,6 @@ impl AppState {
                     // is asked for once the reload that was on its way has finished.
                     self.ensure_repo_files_loaded();
                 }
-                self.switching_review = false;
                 // The stats the list came without, after the file: the rows in view first.
                 self.request_stats(FIRST_STATS_BATCH);
                 // `r` reads the history again only when the review's head moved; otherwise
@@ -2112,6 +2122,7 @@ impl AppState {
                 self.active_diff_cursor = self.diff_cursor_after_load(kept_cursor);
                 self.main_view_mode = MainViewMode::Diff;
                 self.shown_as = Some((MainViewMode::Diff, self.config.target.clone()));
+                self.background.load_dropped = false;
                 self.file_version_loaded(seq, &load.path, behind);
                 if self.nav_modifier_held {
                     self.ensure_focused_identifiers();
@@ -2161,6 +2172,7 @@ impl AppState {
                 }
                 self.main_view_mode = MainViewMode::Source;
                 self.shown_as = Some((MainViewMode::Source, self.repo_target()));
+                self.background.load_dropped = false;
                 self.file_version_loaded(seq, &load.path, behind);
                 let opens_at = load.line.map(|line| (DiffSide::New, line, None));
                 self.active_diff_cursor = self.source_cursor_after_load(opens_at.or_else(|| {
@@ -2254,8 +2266,10 @@ impl AppState {
                 self.set_external(report.context);
                 self.status_message = Some(format!("Synced {pr_part}, {issue_part}{warn}"));
             }
+            WorkerResp::ExportSaved { message } => self.status_message = Some(message),
             WorkerResp::ReviewPublished { message } => {
                 self.background.publishing = false;
+                self.review_sent();
                 let mut said = format!("Published PR review: {message}");
                 // A pull request opened from the queue: the key that goes on is named, and
                 // nothing opens until it is pressed.
@@ -2272,6 +2286,10 @@ impl AppState {
                 if let Some(path) = self.selected_path.clone() {
                     self.select_file(&path);
                 }
+            }
+            WorkerResp::PublishRefused { why } => {
+                self.background.publishing = false;
+                self.review_refused(&why);
             }
             WorkerResp::ThreadActed {
                 thread_id,
@@ -2361,10 +2379,7 @@ impl AppState {
                     return;
                 }
                 match self.background.reload.take() {
-                    Some(pending) => {
-                        self.switching_review = false;
-                        self.reload_failed(pending, &message);
-                    }
+                    Some(pending) => self.reload_failed(pending, &message),
                     None => {
                         self.first_list_failed();
                         self.status_message = Some(format!("Load error: {message}"));
@@ -2408,7 +2423,7 @@ impl AppState {
             }
             WorkerTask::Publish => {
                 self.background.publishing = false;
-                self.status_message = Some(format!("Publish failed: {message}"));
+                self.review_not_sent(&format!("Publish failed: {message}"));
             }
             WorkerTask::Definition => {
                 if seq == self.background.nav_seq {
@@ -2476,6 +2491,7 @@ impl AppState {
             self.peek_snippet = None;
             self.composer_open = false;
             self.publish_open = false;
+            self.changes.for_another_review();
             self.active_diff_cursor = None;
             self.highlighted_line = None;
             // Nor is where the reader was in it.
@@ -2567,6 +2583,7 @@ impl AppState {
             // The status bar keeps saying why the review did not change.
             AfterReload::Restore => {}
         }
+        self.say_review_not_sent();
         if pending.switches_review {
             // The dialog it was asked for in has closed by now.
             self.keyboard_to_kept_pane();
@@ -2582,8 +2599,28 @@ impl AppState {
         if load.view == MainViewMode::Diff && self.row_to_load(&load.path).is_none() {
             return false;
         }
+        if load.unchanged && self.is_change(&load.path) {
+            let jump = self.background.jump.take();
+            match jump.filter(|jump| jump.path == load.path) {
+                Some(jump) => self.start_jump(
+                    PendingJump {
+                        in_diff: true,
+                        ..jump
+                    },
+                    false,
+                    None,
+                ),
+                None => self.select_file(&load.path),
+            }
+            return true;
+        }
         self.request_load(load);
         true
+    }
+
+    /// Whether the review changes the file at `path`, as far as its changes are listed.
+    pub(crate) fn is_change(&self, path: &str) -> bool {
+        self.entries.iter().any(|entry| entry.stat.path == path)
     }
 
     /// The changes of a review are known for the first time, or cannot be listed: the file
@@ -2613,7 +2650,13 @@ impl AppState {
         let in_diff = |s: &Self, path: &str| s.entries.iter().any(|e| e.stat.path == path);
         match self.selected_path.clone() {
             Some(path) if self.main_view_mode == MainViewMode::Source => {
-                self.read_source_again(&path);
+                let place = self.main_place().filter(|place| place.path == path);
+                match place.filter(|place| place.unchanged && in_diff(self, &path)) {
+                    Some(place) => {
+                        self.open_place(place);
+                    }
+                    None => self.read_source_again(&path),
+                }
             }
             Some(path) if in_diff(self, &path) => self.select_file(&path),
             // Code shows no diff: without a file of its own it stays empty.
@@ -2636,7 +2679,14 @@ impl AppState {
     }
 
     fn say_target_switched(&mut self) {
-        self.status_message = Some(format!("Reviewing: {}", self.config.target.label()));
+        let target = &self.config.target;
+        let name = match &self.workspace {
+            Some(ws) if target.is_checked_out() => {
+                glintdiff_core::review_scope::scope_name(target, &ws.context)
+            }
+            _ => target.label(),
+        };
+        self.status_message = Some(format!("Reviewing: {name}"));
     }
 
     /// The new target did not resolve: the review stays as it was.
@@ -2646,12 +2696,7 @@ impl AppState {
     /// never shown; and whatever was stored while the reload was on its way has not been
     /// listed. What was held back is asked for when that answer is there.
     fn reload_failed(&mut self, pending: PendingReload, message: &str) {
-        self.config.target = pending.previous;
-        // The pane goes on with the text it shows, and the banner with what it said of it.
-        self.reading.reread_failed();
-        self.dirty_banner |= self
-            .shown_path()
-            .is_some_and(|path| self.reading.is_behind(path));
+        self.keep_review_on_screen(pending.previous);
         let status = format!("Reload failed: {message}");
         if matches!(pending.then, AfterReload::PullRequest { .. }) {
             self.open_pr.fetching = None;
@@ -2672,6 +2717,26 @@ impl AppState {
         }
         self.request_reload(AfterReload::Restore);
         self.status_message = Some(status);
+    }
+
+    /// The review on screen stays the one it is: `target`. The pane goes on with the text it
+    /// shows, and the banner with what it said of it.
+    fn keep_review_on_screen(&mut self, target: DiffTarget) {
+        self.config.target = target;
+        self.reading.reread_failed();
+        self.dirty_banner |= self
+            .shown_path()
+            .is_some_and(|path| self.reading.is_behind(path));
+    }
+
+    /// The other review that is being resolved is not wanted any more. The worker may have
+    /// resolved it already, so it is asked for the one on screen once more.
+    pub(crate) fn call_off_review_switch(&mut self) {
+        let switch = self.background.reload.take_if(|r| r.switches_review);
+        if let Some(switch) = switch {
+            self.keep_review_on_screen(switch.previous);
+            self.request_reload(AfterReload::Restore);
+        }
     }
 }
 

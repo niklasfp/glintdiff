@@ -253,7 +253,7 @@ enum IconLayer {
     Stars,
 }
 
-/// One layer of the app icon, cut from the same SVG the start page draws whole.
+/// One layer of the app icon, cut from the same SVG Home draws whole.
 fn icon_layer(dark: bool, layer: IconLayer) -> &'static Icon {
     static BODIES: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
     static ICONS: [OnceLock<Icon>; 4] = [const { OnceLock::new() }; 4];

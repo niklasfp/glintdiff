@@ -327,8 +327,12 @@ impl AppState {
         match self.published_thread(cid).map(|t| t.id.clone()) {
             Some(id) => self.open_thread_reply(&id),
             None => {
-                self.status_message =
-                    Some(glintdiff_core::review_threads::PUBLISHED_NOT_SYNCED_MESSAGE.to_string());
+                let pr = self.external.pull_request.as_ref();
+                let reviews = pr.map_or(&[][..], |pr| &pr.discussion.reviews);
+                let comment = self.all_comments.iter().find(|c| c.id == cid);
+                self.status_message = comment.map(|comment| {
+                    glintdiff_core::review_threads::no_thread_message(comment, reviews).to_string()
+                });
             }
         }
     }

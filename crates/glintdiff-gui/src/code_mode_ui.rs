@@ -273,8 +273,7 @@ impl AppState {
 
     /// Settings, opened at the Assistant section: the note's button.
     pub fn open_assistant_settings(&mut self) {
-        self.open_settings();
-        self.settings.section = crate::settings::SettingsSection::Assistant;
+        self.open_settings_at(crate::settings::SettingsSection::Assistant);
     }
 
     /// "Trust and start Code Mode": the worktree is recorded as trusted on a thread of its own,
@@ -372,7 +371,7 @@ impl AppState {
             self.status_message = Some("No request of the agent waits for an answer.".to_string());
             return;
         }
-        self.close_review_queue_page();
+        self.close_settings();
         self.show_inspector_tab(InspectorTab::Assistant);
         self.focus = FocusPane::Inspector;
         self.pending_focus = Some(PERMISSION_CARD_KEY);
@@ -382,7 +381,7 @@ impl AppState {
     /// holds: Home over the review, a ref that is browsed, a review that is not of the
     /// checked-out working tree, or the setting turned off. Called every frame.
     pub(crate) fn keep_code_mode_valid(&mut self) -> bool {
-        let holds = !self.start_page_open
+        let holds = !self.shows_home()
             && !self.is_read_only_browse()
             && self.app_config.assistant.allow_code_mode
             && !matches!(self.config.target, DiffTarget::Range { .. })
@@ -540,7 +539,7 @@ impl AppState {
     pub(crate) fn takes_permission_keys(&self) -> bool {
         self.code_mode()
             && self.panel_shown()
-            && self.inspector_tab == InspectorTab::Assistant
+            && self.panel_tab() == Some(InspectorTab::Assistant)
             && self.focused_pane() == FocusPane::Inspector
             && self.code_assistant.waiting_permission().is_some()
     }
@@ -551,7 +550,7 @@ impl AppState {
 /// the request waits.
 fn waiting_status(s: &AppState, prompt: &PermissionPrompt) -> Option<String> {
     let what = prompt.kind.label();
-    if !(s.panel_shown() && s.inspector_tab == InspectorTab::Assistant) {
+    if !s.shows_panel_tab(InspectorTab::Assistant) {
         return None;
     }
     let session = if prompt.session_eligible {
@@ -598,7 +597,7 @@ pub fn render_request_line(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<
 pub const SHOW_REQUEST_KEYS: &str = "gy";
 
 /// After the view is built: the card it showed counts from the first frame that showed it, and
-/// one it did not show, or that a dialog or the start page covers or that is in a window off
+/// one it did not show, or that a dialog or Home covers or that is in a window off
 /// screen or without the keyboard (`uncovered` false), counts again from when it is seen.
 pub fn card_built(s: &AppState, uncovered: bool, now: std::time::Instant) {
     let mut arming = s.permission_arming.get();

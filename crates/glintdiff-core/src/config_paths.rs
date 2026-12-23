@@ -55,7 +55,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::config::{AppConfig, CONFIG_PATH_ENV};
-use crate::error::{CoreError, Result};
+use crate::error::Result;
 
 /// The directory GlintDiff's files are in, inside the per-user configuration directory.
 const APP_DIR: &str = "glintdiff";
@@ -277,8 +277,8 @@ impl ConfigPaths {
         self.crash_dir.as_deref()
     }
 
-    /// The file the Review Queue keeps its last listings in, in the state directory, so a
-    /// start page can show them before anything is fetched ([`crate::review_queue::ReviewQueue`]).
+    /// The file the Review Queue keeps its last listings in, in the state directory, so
+    /// Home can show them before anything is fetched ([`crate::review_queue::ReviewQueue`]).
     /// `None` exactly when [`Self::recent_file`] is: then no listing is kept.
     pub fn review_queue_file(&self) -> Option<&Path> {
         self.review_queue_file.as_deref()
@@ -354,8 +354,8 @@ impl ConfigPaths {
         let old = self.old_file_in_use()?;
         let new = self.file()?;
         Some(format!(
-            "Settings now live in {}; they are read from {} until you save in Settings (the \
-             old file is kept).",
+            "Settings now live in {}; they are read from {} until you change a setting \
+             (the old file is kept).",
             self.display(new),
             self.display(old),
         ))
@@ -409,30 +409,12 @@ impl ConfigPaths {
         }
     }
 
-    /// Validates `config` and writes it to [`Self::file`]: to a temporary file next to it that
-    /// is then renamed, so a save that fails leaves no settings file behind, whole or in part
-    /// (at most the directory it made for it, which changes nothing), and the file that was
-    /// read before is still the one in effect. The old macOS file is never written; when
-    /// it was the one being read, the result says so.
+    /// Makes the settings file say what `config` says and leaves the rest of it as it is
+    /// ([`crate::config_write`]). An app that changes some settings writes only those, with
+    /// [`Self::write`]. The old macOS file is never written; when it was the one being read,
+    /// the result says so.
     pub fn save(&self, config: &AppConfig) -> Result<SavedConfig> {
-        let path = self
-            .file()
-            .ok_or_else(|| CoreError::Config(NO_FILE.to_string()))?;
-        // Asked before the write: afterwards the new file is there and the old one is not in
-        // use any more.
-        let left_in_place = self.old_file_in_use().map(|old| self.display(old));
-        config.save_to(path).map_err(|err| match err {
-            // The system's message alone does not say which file it is about.
-            CoreError::Io(io) => {
-                CoreError::Config(format!("cannot write {}: {io}", self.display(path)))
-            }
-            other => other,
-        })?;
-        Ok(SavedConfig {
-            path: path.to_path_buf(),
-            shown: self.display(path),
-            left_in_place,
-        })
+        Ok(self.write_all(config)?.saved)
     }
 }
 
@@ -448,7 +430,7 @@ pub fn startup_status(own: Option<String>, moved_notice: Option<String>) -> Opti
 }
 
 /// Why a save has nowhere to go when there is no configuration file path, and the way out.
-const NO_FILE: &str =
+pub(crate) const NO_FILE: &str =
     "no configuration folder to keep config.toml in (set GLINTDIFF_CONFIG to a file path)";
 
 /// The per-user configuration directory `glintdiff/` goes into.
@@ -494,6 +476,19 @@ pub struct SavedConfig {
 }
 
 impl SavedConfig {
+    pub(crate) fn new(path: PathBuf, shown: String, left_in_place: Option<String>) -> Self {
+        Self {
+            path,
+            shown,
+            left_in_place,
+        }
+    }
+
+    /// Whether this save is the one that moved the settings out of the old macOS file.
+    pub fn moved(&self) -> bool {
+        self.left_in_place.is_some()
+    }
+
     /// The status line for the save. The save that moves the settings out of the old macOS
     /// file names both files, once: the next save finds the new file and says only where it
     /// wrote.
@@ -809,8 +804,8 @@ mod tests {
             paths.moved_notice().as_deref(),
             Some(
                 "Settings now live in ~/.config/glintdiff/config.toml; they are read from \
-                 ~/Library/Application Support/glintdiff/config.toml until you save in \
-                 Settings (the old file is kept)."
+                 ~/Library/Application Support/glintdiff/config.toml until you change \
+                 a setting (the old file is kept)."
             )
         );
         // The file a save goes to is the new one from the start.

@@ -87,7 +87,7 @@ const SCENES: &[&str] = &[
     "settings-patterns",
     "settings-comment-labels",
     "settings-queue-views",
-    "settings-home-suggestions",
+    "settings-home-view",
     "settings-code-mode",
     "settings-code-mode-refused",
     "fonts",
@@ -341,6 +341,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_default(),
             head,
             name: None,
+            part: glintdiff_core::review_scope::RangePart::All,
         },
         None => DiffTarget::BranchAndWorkingTree,
     };
@@ -1532,9 +1533,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = update(&mut model, Msg::OverlayChar(ch));
             }
         }
-        "settings-home-suggestions" => {
-            // Settings → Review Queue, at the rows of Home's Suggested reviews: from
-            // Re-review, under a filter that reads, the cursor on the filter.
+        "settings-home-view" => {
+            // Settings → Review Queue, at the view Home opens on, changed to Re-review.
             let _ = update(&mut model, Msg::OpenSettings);
             while !matches!(
                 &model.overlay,
@@ -1543,19 +1543,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ) {
                 let _ = update(&mut model, Msg::OverlayTab);
             }
-            // The queue's switch and refresh age, six built-in views, Add and Restore, then the
-            // switch of Suggested reviews.
-            for _ in 0..11 {
+            // The queue's switch and refresh age, six built-in views, Add and Restore, then
+            // the view.
+            for _ in 0..10 {
                 let _ = update(&mut model, Msg::MoveDown);
             }
             let _ = update(&mut model, Msg::MoveRight);
             let _ = update(&mut model, Msg::MoveRight);
-            let _ = update(&mut model, Msg::MoveDown);
-            let _ = update(&mut model, Msg::OverlayConfirm);
-            for ch in "-is:draft ci:passing".chars() {
-                let _ = update(&mut model, Msg::OverlayChar(ch));
-            }
-            let _ = update(&mut model, Msg::OverlayConfirm);
         }
         "fonts" => {
             let _ = update(&mut model, Msg::OpenSettings);
@@ -1831,6 +1825,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     net_diff_hash: String::new(),
                     submodule: None,
                     stats_pending: false,
+                    whole: None,
+                    before_part: Default::default(),
+                    old_mode: 0,
+                    new_mode: 0,
+                    clean_merges: Vec::new(),
                 },
                 blobs: FileBlobs {
                     old_bytes: Some(old_bytes),
@@ -1859,6 +1858,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 hunk_progress: FileHunkProgress::default(),
                 changed_symbols: Vec::new(),
                 file_status: DerivedStatus::Unreviewed,
+                shown_reviewed: false,
                 comments: Vec::new(),
                 preview,
             };

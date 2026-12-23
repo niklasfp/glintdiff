@@ -12,6 +12,7 @@ pub mod github_queue;
 
 pub use error::{ProviderError, ProviderErrorKind};
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -19,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::autolinks::Autolink;
 use crate::comment_labels::LabelSet;
+use crate::comment_location::location_label;
 use crate::config::{AppConfig, AtlassianBackend, GitHubBackend};
 use crate::error::{CoreError, Result};
 use crate::providers::atlassian::{AtlassianMcpProvider, JiraRestProvider};
@@ -425,6 +427,19 @@ pub struct PullRequestInfo {
 }
 
 impl PullRequestInfo {
+    /// The host as a reader knows it: the product's name where the provider has one, else the
+    /// host of the pull request's address.
+    pub fn host_name(&self) -> String {
+        if self.provider.starts_with("github") {
+            return "GitHub".to_string();
+        }
+        let host = self.url.split_once("://").map_or("", |(_, rest)| rest);
+        match host.split(['/', '?', '#']).next() {
+            Some(host) if !host.is_empty() => host.rsplit('@').next().unwrap_or(host).to_string(),
+            _ => self.provider.clone(),
+        }
+    }
+
     /// Takes the parts of the discussion this fetch could not read from `cached`, what an
     /// earlier fetch of the same pull request read, so a failed request never replaces what
     /// was read before with nothing.
@@ -1117,18 +1132,115 @@ fn blocking_comments(n: usize) -> String {
     }
 }
 
+/// Whether `comment` is on a line of a file the pull request does not change, so that it is
+/// written into the summary.
+pub fn goes_outside(comment: &ReviewComment, not_in_pr: &BTreeSet<String>) -> bool {
+    matches!(comment.anchor_kind, AnchorKind::Line | AnchorKind::Range)
+        && comment.start_line.is_some_and(|line| line > 0)
+        && comment
+            .path
+            .as_ref()
+            .is_some_and(|path| not_in_pr.contains(path))
+}
+
+/// What both apps say before a review is sent when comments of it are not in the diff of the
+/// pull request ([`goes_outside`]); `None` when all are.
+pub fn outside_sentence(
+    comments: &[ReviewComment],
+    not_in_pr: &BTreeSet<String>,
+) -> Option<String> {
+    let places: Vec<String> = comments
+        .iter()
+        .filter(|c| publish_sends(c) && goes_outside(c, not_in_pr))
+        .map(location_label)
+        .collect();
+    let (first, more) = places.split_first()?;
+    Some(match more.len() {
+        0 => format!(
+            "The pull request does not change the file of {first}: that comment goes into the \
+             summary, with its place."
+        ),
+        n => format!(
+            "The pull request does not change the files of {first} and {n} more: those comments \
+             go into the summary, with their places."
+        ),
+    })
+}
+
+/// Why a review that was confirmed is not sent: `now`, what would go out, is not `shown`, what
+/// the reviewer read when they confirmed it. A comment can have been written, edited or
+/// resolved in between, by another window or program. `None` when it is the same. Both are
+/// built with the same words and verdict, those of the dialog.
+pub fn changed_since_shown(
+    shown: &PublishReviewRequest,
+    now: &PublishReviewRequest,
+) -> Option<String> {
+    (shown != now).then(|| comments_changed(shown.published.len(), now.published.len()))
+}
+
+/// Why `request` is not sent when `stored`, the comments of its review as they are at this
+/// moment, are not the ones it carries: one was written, edited, resolved, deleted or sent
+/// since, by any program. `None` when they are the same.
+pub fn changed_since_confirmed(
+    request: &PublishReviewRequest,
+    stored: &[ReviewComment],
+) -> Option<String> {
+    let now: Vec<PublishedComment> = stored
+        .iter()
+        .filter(|c| publish_sends(c))
+        .map(PublishedComment::from)
+        .collect();
+    (now != request.published).then(|| comments_changed(request.published.len(), now.len()))
+}
+
+/// Why `request` is not sent when `own`, the pull request of the review it is sent from, is not
+/// the one it is addressed to, or is not known. `None` when it is.
+pub fn not_of_this_review(request: &PublishReviewRequest, own: Option<u64>) -> Option<String> {
+    let asked = request.pr_number;
+    match own {
+        Some(own) if own == asked => None,
+        Some(own) => Some(format!(
+            "Nothing was sent: this is the review of PR #{own} now, not of PR #{asked}."
+        )),
+        None => Some(format!(
+            "Nothing was sent: no pull request is known for this review, so it cannot be told \
+             that PR #{asked} is its own. Sync with GitHub, then send."
+        )),
+    }
+}
+
+/// What the question about unsaved text calls the words of a review that is on its way, and of
+/// one that did not get there.
+pub const REVIEW_ON_ITS_WAY: &str = "The summary of the review that is still being sent";
+pub const REVIEW_NOT_SENT: &str = "The summary of a review that was not sent";
+
+fn comments_changed(before: usize, now: usize) -> String {
+    let counts = if before == now {
+        String::new()
+    } else {
+        format!(" ({now} to send now, {before} before)")
+    };
+    format!("Nothing was sent: the comments have changed{counts}. Look once more, then send.")
+}
+
 /// Builds a [`PublishReviewRequest`] from the local comments a publish sends
 /// ([`publish_sends`]: open, and not sent by an earlier review), converting line/range
 /// comments into inline PR comments and rolling file/branch comments into the review summary.
 /// Each body is written with its label in front (`nit: trailing space`), with a
 /// `(blocking)` or `(non-blocking)` decoration where the comment differs from its label's
 /// default in `labels`.
+///
+/// A host takes a review whole or not at all, and refuses it for one comment on a file the pull
+/// request does not change. A line comment on one of the paths in `not_in_pr`
+/// ([`ReviewProgressSummary::commented_outside`](crate::ReviewProgressSummary)) is therefore
+/// one of the notes too, with the place it is about.
 pub fn build_publish_request_from_comments(
     pr_number: u64,
     verdict: ReviewVerdict,
     summary_body: &str,
     local_comments: &[ReviewComment],
     labels: &LabelSet,
+    not_in_pr: &BTreeSet<String>,
 ) -> PublishReviewRequest {
     let mut inline = Vec::new();
     let mut general_notes = Vec::new();
@@ -1140,6 +1252,10 @@ pub fn build_publish_request_from_comments(
         }
         published.push(PublishedComment::from(c));
         let tagged_body = labels.written(&c.label, c.blocking, &c.body);
+        if goes_outside(c, not_in_pr) {
+            general_notes.push(format!("- `{}`: {tagged_body}", location_label(c)));
+            continue;
+        }
         match (c.anchor_kind, c.path.as_deref(), c.start_line) {
             (AnchorKind::Line | AnchorKind::Range, Some(path), Some(line)) if line > 0 => {
                 inline.push(DraftPrComment {
@@ -1306,6 +1422,28 @@ pub fn build_atlassian_provider(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pull_request_names_its_host_by_product_or_by_address() {
+        let of = |provider: &str, url: &str| {
+            PullRequestInfo {
+                provider: provider.into(),
+                url: url.into(),
+                ..PullRequestInfo::default()
+            }
+            .host_name()
+        };
+        for provider in ["github", "github-mcp"] {
+            assert_eq!(of(provider, "https://git.example.com/a/b/pull/7"), "GitHub");
+        }
+        let url = "https://code.example.com/a/b/-/merge_requests/7";
+        assert_eq!(of("other", url), "code.example.com");
+        assert_eq!(
+            of("other", "https://me@code.example.com?x"),
+            "code.example.com"
+        );
+        assert_eq!(of("other", ""), "other");
+    }
+
     #[test]
     fn what_a_cap_cut_off_is_said_in_one_sentence() {
         assert_eq!(DiscussionCut::default().sentence(), None);
@@ -1606,6 +1744,7 @@ mod tests {
             "Overall looking good.",
             &comments,
             &LabelSet::system(),
+            &BTreeSet::new(),
         );
         assert_eq!(req.pr_number, 42);
         // Every open comment it carries, inline or among the notes, is locked once published.
@@ -1662,8 +1801,14 @@ mod tests {
             line_comment(4, "security", false, CommentState::Open),
             line_comment(5, "typed-in", false, CommentState::Open),
         ];
-        let req =
-            build_publish_request_from_comments(1, ReviewVerdict::Comment, "", &comments, &labels);
+        let req = build_publish_request_from_comments(
+            1,
+            ReviewVerdict::Comment,
+            "",
+            &comments,
+            &labels,
+            &BTreeSet::new(),
+        );
         let bodies: Vec<_> = req.comments.iter().map(|c| c.body.as_str()).collect();
         assert_eq!(
             bodies,
@@ -1734,6 +1879,7 @@ mod tests {
             "",
             &comments,
             &LabelSet::default(),
+            &BTreeSet::new(),
         );
         assert_eq!(
             req.published.iter().map(|c| c.id).collect::<Vec<_>>(),
@@ -1751,6 +1897,7 @@ mod tests {
             "Looks good.",
             &comments[..1],
             &LabelSet::default(),
+            &BTreeSet::new(),
         );
         assert!(req.comments.is_empty() && req.published.is_empty());
         assert_eq!(req.summary_body, "Looks good.");
@@ -1769,6 +1916,7 @@ mod tests {
             "",
             &[edited],
             &LabelSet::default(),
+            &BTreeSet::new(),
         );
         assert_eq!(req.comments.len(), 1);
         assert_eq!(req.comments[0].body, "nit: reworded");

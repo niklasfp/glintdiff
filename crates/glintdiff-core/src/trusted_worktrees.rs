@@ -21,6 +21,8 @@ pub const TITLE: &str = "Trusted worktrees";
 /// What being on the list means, and that a change is stored at once.
 pub const ABOUT: &str = "Code Mode may start in these worktrees. A change here applies at once: \
                          Save, Cancel and the reset actions do not touch this list.";
+/// What being on the list means, for a frontend whose settings all apply at once.
+pub const MEANING: &str = "Code Mode may start in these worktrees.";
 /// Label of the action on a row.
 pub const STOP_LABEL: &str = "Stop trusting";
 /// Shown in place of the rows when no worktree is trusted.

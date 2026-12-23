@@ -245,11 +245,33 @@ impl AppState {
         Some((path, line))
     }
 
+    /// The commit Code reads its files at, when that is not the newest state of the review: the
+    /// one that is browsed, or the one commit of the review that is shown.
+    pub(crate) fn commit_of_code(&self) -> Option<BrowseRef> {
+        use glintdiff_core::{git::DiffTarget, review_scope::ResolvedPart};
+        if let Some(browse) = self.browse_ref() {
+            return Some(browse.clone());
+        }
+        let ws = self.workspace.as_ref()?;
+        match (&ws.target, &ws.context.part) {
+            (DiffTarget::SingleCommit { rev }, _) => {
+                let is_id = rev.len() >= 40 && rev.bytes().all(|b| b.is_ascii_hexdigit());
+                // One that was given by name keeps it.
+                Some(match is_id {
+                    true => BrowseRef::of_commit(rev),
+                    false => BrowseRef::new(rev, rev),
+                })
+            }
+            (_, ResolvedPart::Commit { oid, .. }) => Some(BrowseRef::of_commit(oid)),
+            _ => None,
+        }
+    }
+
     /// What the version is called that is not of an older commit: "as it is now", or the one of
-    /// the commit that is browsed.
+    /// the commit Code reads.
     fn as_now(&self) -> String {
-        match self.browse_ref() {
-            Some(browse) => format!("as {} has it", browse.label),
+        match self.commit_of_code() {
+            Some(commit) => format!("as {} has it", commit.label),
             None => "as it is now".to_string(),
         }
     }
@@ -761,7 +783,7 @@ impl AppState {
             history: FileHistory::new(path.clone()),
             path: path.clone(),
             seq: 0,
-            rev: self.browse_ref().map(|browse| browse.rev.clone()),
+            rev: self.commit_of_code().map(|commit| commit.rev),
             head: None,
             step_on: false,
             reveal: Some(TIME_NOW_KEY.to_string()),
@@ -800,13 +822,17 @@ impl AppState {
         ws.context.head_oid.clone()
     }
 
-    /// The review was read again: so are the commits when its head has moved.
+    /// The review was read again: so are the commits when its head has moved, or when another
+    /// part of it is shown and Code reads another commit.
     pub(crate) fn refresh_file_time(&mut self) {
         let head = self.review_head();
-        let Some(time) = &self.code.time else {
+        let rev = self.commit_of_code().map(|commit| commit.rev);
+        let moves = self.browse_ref().is_none();
+        let Some(time) = &mut self.code.time else {
             return;
         };
-        if time.rev.is_none() && time.head != head {
+        if time.rev != rev || moves && time.head != head {
+            time.rev = rev;
             let path = time.path.clone();
             self.ask_for_file_time(path, false);
         }
@@ -1138,9 +1164,9 @@ fn version_line(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .child(
             action(
                 "file-time-back",
-                &s.browse_ref().map_or_else(
+                &s.commit_of_code().map_or_else(
                     || "Back to now".to_string(),
-                    |browse| format!("Back to {}", browse.label),
+                    |commit| format!("Back to {}", commit.label),
                 ),
                 &format!(
                     "Show the file {}, on the line you were on (Esc)",
@@ -1266,7 +1292,7 @@ fn column_el(s: &AppState, index: usize, theme: &GuiTheme, kit: &Kit) -> El {
             )
         }
         Column::Now => {
-            let name = s.browse_ref().map(|browse| browse.label.clone());
+            let name = s.commit_of_code().map(|commit| commit.label);
             (
                 name.unwrap_or_else(|| "Now".to_string()),
                 String::new(),

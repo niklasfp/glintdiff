@@ -54,6 +54,9 @@ pub struct WorktreeInfo {
     pub lock_reason: Option<String>,
     /// Its directory is gone or its registration points nowhere: Git would prune it.
     pub is_prunable: bool,
+    /// Its directory is not on disk. Also said of a locked worktree, which Git would not prune:
+    /// one on a drive that is not mounted, for example.
+    pub is_missing: bool,
     /// What the shared review database already holds about the branch. `None` when there is
     /// no database, no review of the branch, or it cannot be read right now.
     pub glance: Option<ReviewGlance>,
@@ -142,7 +145,23 @@ pub fn comparison_target(base: &str, worktree: &WorktreeInfo) -> Option<crate::g
         base: base.to_string(),
         head,
         name: Some(comparison_name(worktree)),
+        part: crate::review_scope::RangePart::All,
     })
+}
+
+/// The folders of the main and every linked worktree, from their registration alone.
+pub(crate) fn worktree_folders(git: &GitRepository) -> crate::Result<Vec<PathBuf>> {
+    let repo = git.local_repo();
+    let main = repo.main_repo().ok();
+    let mut folders: Vec<PathBuf> = main
+        .iter()
+        .filter_map(|main| main.workdir().map(absolute))
+        .collect();
+    let linked = repo
+        .worktrees()
+        .map_err(|e| crate::error::CoreError::Git(format!("list worktrees: {e}")))?;
+    folders.extend(linked.iter().filter_map(|proxy| proxy.base().ok()));
+    Ok(folders)
 }
 
 /// The main worktree first, then every linked worktree by its private Git directory.
@@ -187,6 +206,7 @@ pub fn list_worktrees(
         let is_locked = proxy.is_locked();
         let lock_reason = proxy.lock_reason().map(|r| r.to_string());
         let is_prunable = proxy.is_prunable();
+        let is_missing = is_missing(path.as_deref());
         let name = path
             .as_deref()
             .and_then(Path::file_name)
@@ -216,6 +236,7 @@ pub fn list_worktrees(
                 is_locked,
                 lock_reason,
                 is_prunable,
+                is_missing,
                 glance: None,
                 issue_keys: Vec::new(),
             },
@@ -224,6 +245,11 @@ pub fn list_worktrees(
     }
 
     Ok(rows)
+}
+
+/// Whether the working tree at `path` is not on disk. A bare repository has none to miss.
+fn is_missing(path: Option<&Path>) -> bool {
+    path.is_some_and(|path| !path.is_dir())
 }
 
 /// One row, from an opened repository (the main one or a linked one that could be opened).
@@ -260,6 +286,7 @@ fn row(
         None => (false, None, false),
     };
     WorktreeInfo {
+        is_missing: is_missing(path.as_deref()),
         id,
         name,
         path,
@@ -488,6 +515,7 @@ impl RefEntry {
             base: base.to_string(),
             head: self.compare_rev().to_string(),
             name: Some(ref_comparison_name(self)),
+            part: crate::review_scope::RangePart::All,
         })
     }
 }
@@ -1551,6 +1579,7 @@ pub fn sample_worktrees() -> Vec<WorktreeInfo> {
             is_locked: false,
             lock_reason: None,
             is_prunable: false,
+            is_missing: false,
             glance: None,
             issue_keys: Vec::new(),
         },
@@ -1565,6 +1594,7 @@ pub fn sample_worktrees() -> Vec<WorktreeInfo> {
             is_locked: false,
             lock_reason: None,
             is_prunable: false,
+            is_missing: false,
             glance: Some(glance(12, 2)),
             issue_keys: Vec::new(),
         },
@@ -1579,6 +1609,7 @@ pub fn sample_worktrees() -> Vec<WorktreeInfo> {
             is_locked: false,
             lock_reason: None,
             is_prunable: false,
+            is_missing: false,
             glance: Some(glance(3, 1)),
             issue_keys: vec!["PROJ-1234".to_string()],
         },
@@ -1593,6 +1624,7 @@ pub fn sample_worktrees() -> Vec<WorktreeInfo> {
             is_locked: true,
             lock_reason: Some("external disk".to_string()),
             is_prunable: false,
+            is_missing: false,
             glance: None,
             issue_keys: Vec::new(),
         },
@@ -1607,6 +1639,7 @@ pub fn sample_worktrees() -> Vec<WorktreeInfo> {
             is_locked: false,
             lock_reason: None,
             is_prunable: true,
+            is_missing: true,
             glance: None,
             issue_keys: Vec::new(),
         },
@@ -1746,6 +1779,15 @@ mod tests {
         assert!(locked.is_locked);
         assert_eq!(locked.lock_reason.as_deref(), Some("external disk"));
         assert!(!locked.is_prunable);
+        assert!(!locked.is_missing);
+
+        // Git keeps it when its folder is gone, and it is still said to be gone.
+        std::fs::remove_dir_all(&linked).unwrap();
+        let rows = list(&repo_dir);
+        let locked = rows.iter().find(|r| !r.is_main).unwrap();
+        assert!(!locked.is_prunable);
+        assert!(locked.is_missing);
+        assert!(!rows.iter().find(|r| r.is_main).unwrap().is_missing);
     }
 
     #[test]
@@ -1783,6 +1825,7 @@ mod tests {
             is_locked: false,
             lock_reason: None,
             is_prunable: false,
+            is_missing: false,
             glance: None,
             issue_keys: Vec::new(),
         };
@@ -1807,6 +1850,7 @@ mod tests {
                 base: "main".to_string(),
                 head: "feat/review-queue".to_string(),
                 name: Some("feat/review-queue (worktree review-queue)".to_string()),
+                part: crate::review_scope::RangePart::All,
             }
         );
         // Detached names its commit the way the glance looks it up.
@@ -1839,6 +1883,7 @@ mod tests {
             base: "main".to_string(),
             head: "PROJ-9-old".to_string(),
             name: Some("PROJ-9-old (worktree PROJ-8-old)".to_string()),
+            part: crate::review_scope::RangePart::All,
         };
         let ws = ReviewWorkspace::open(&repo_dir, None, target).unwrap();
         assert_eq!(
@@ -1860,6 +1905,7 @@ mod tests {
             base: "main".to_string(),
             head: "PROJ-9-old".to_string(),
             name: Some("PROJ-9-old (worktree wt-2)".to_string()),
+            part: crate::review_scope::RangePart::All,
         };
         {
             let ws = ReviewWorkspace::open(&repo_dir, None, target.clone()).unwrap();
@@ -2917,6 +2963,7 @@ mod tests {
                 base: "main".to_string(),
                 head: "refs/heads/feat/repo-view".to_string(),
                 name: Some("feat/repo-view (ref refs/heads/feat/repo-view)".to_string()),
+                part: crate::review_scope::RangePart::All,
             }
         );
         assert_eq!(

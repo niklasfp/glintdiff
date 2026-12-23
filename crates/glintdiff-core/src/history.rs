@@ -1143,6 +1143,8 @@ fn detail_of(
     let mut file_context = context.clone();
     file_context.merge_base_oid = first_parent;
     file_context.head_oid = Some(id.to_string());
+    // The part of the review that is shown says nothing about this commit.
+    file_context.part = crate::review_scope::ResolvedPart::All;
     let mut files = git.list_change_rows(&file_context, &DiffTarget::CommittedOnly, None)?;
     let files_truncated = files.len() > MAX_COMMIT_FILES;
     files.truncate(MAX_COMMIT_FILES);
@@ -1713,6 +1715,7 @@ fn context_of(
         merge_base_oid: parent.map(|id| id.to_string()),
         on_base_branch: false,
         commits: Vec::new(),
+        part: crate::review_scope::ResolvedPart::All,
     }
 }
 

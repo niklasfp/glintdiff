@@ -38,6 +38,7 @@ impl AppState {
     /// Hands the symbols of the file in the main pane to the list. Called whenever a file was
     /// loaded or closed: another file clears the filter, the same file keeps it.
     pub(crate) fn sync_symbol_list(&mut self) {
+        self.sync_file_symbols();
         match self.main_view_mode {
             MainViewMode::Source => match &self.source_view {
                 Some(source) => self.symbols.show_outline(&source.path, &source.symbols),

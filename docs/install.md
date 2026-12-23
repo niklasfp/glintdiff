@@ -128,7 +128,7 @@ install -Dm644 assets/glintdiff-icon.svg ~/.local/share/icons/hicolor/scalable/a
 install -Dm644 assets/glintdiff-icon-256.png ~/.local/share/icons/hicolor/256x256/apps/glintdiff-gui.png
 ```
 
-Use `/usr/local/share` in place of `~/.local/share` to install for every user. Log out and back in if the icon does not appear at once, or if the application menu cannot start GlintDiff: the entry runs `glintdiff-gui` from the desktop session's `PATH`, which may not yet include a `~/.local/bin` that was just created, and does not include `~/.cargo/bin` on every distribution. To avoid depending on `PATH`, put the full path in the entry's `Exec=` line. Started from the application menu, GlintDiff opens on its start page where you can open a repository or a pull request (or pass `--repo` from a terminal).
+Use `/usr/local/share` in place of `~/.local/share` to install for every user. Log out and back in if the icon does not appear at once, or if the application menu cannot start GlintDiff: the entry runs `glintdiff-gui` from the desktop session's `PATH`, which may not yet include a `~/.local/bin` that was just created, and does not include `~/.cargo/bin` on every distribution. To avoid depending on `PATH`, put the full path in the entry's `Exec=` line. Started from the application menu, GlintDiff opens on Home, where you can open a repository or a pull request (or pass `--repo` from a terminal).
 
 ## AVIF images in the desktop app
 

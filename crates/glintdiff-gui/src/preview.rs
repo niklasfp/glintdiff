@@ -1149,7 +1149,7 @@ impl AppState {
         MermaidThemeInputs {
             theme_spec: self.theme_spec.clone(),
             system_dark,
-            fonts: self.effective_fonts().clone(),
+            fonts: self.effective_fonts(),
             overrides: self.app_config.ui.theme_overrides.clone(),
         }
     }
@@ -1159,7 +1159,7 @@ impl AppState {
     fn preview_theme_and_kit(&self, system_dark: bool) -> (GuiTheme, Kit) {
         let core_theme = self.resolved_theme(system_dark);
         let theme = GuiTheme::from_core(&core_theme)
-            .with_fonts(ResolvedFonts::from_config(self.effective_fonts()));
+            .with_fonts(ResolvedFonts::from_config(&self.effective_fonts()));
         let kit = theme.kit();
         (theme, kit)
     }

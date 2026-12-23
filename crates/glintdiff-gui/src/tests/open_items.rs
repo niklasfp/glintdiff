@@ -312,6 +312,36 @@ fn a_fetched_pull_request_asks_before_it_replaces_a_review_with_unsent_text() {
     assert_eq!(rt.state.open_items.items().len(), 2);
 }
 
+/// `--pr 7 --mode since-review`, stopped: the next pull request is another question.
+#[test]
+fn the_part_asked_for_with_a_pull_request_goes_when_its_fetch_is_stopped() {
+    use glintdiff_core::review_scope::RangePart;
+
+    let fx = create_fixture();
+    let key = fetch_pull_request_locally(&fx);
+    for stopped in [false, true] {
+        let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+        settle(&mut rt);
+        rt.update(|s, _| {
+            s.open_pull_request_prompt();
+            s.open_pr.part = RangePart::SinceReview;
+            s.open_pr.fetching = Some("#7".into());
+        });
+        if stopped {
+            rt.update(|s, _| s.close_open_pull_request());
+        }
+        let opened = opened(&fx, &key);
+        rt.update(|s, _| s.finish_open_pull_request(Ok(opened)));
+        settle(&mut rt);
+        let part = if stopped {
+            RangePart::All
+        } else {
+            RangePart::SinceReview
+        };
+        assert_eq!(rt.state.config.target, key.target().with_part(part));
+    }
+}
+
 #[test]
 fn closing_an_item_takes_it_out_of_the_strip_and_shows_the_one_beside_it() {
     let (fx, linked) = open_work_fixture();
@@ -351,7 +381,7 @@ fn closing_an_item_takes_it_out_of_the_strip_and_shows_the_one_beside_it() {
     settle(&mut rt);
     assert!(rt.state.open_items.items().is_empty());
     assert!(rt.state.workspace.is_none());
-    assert!(rt.state.shows_start_page());
+    assert!(rt.state.shows_home());
     assert!(linked.join(PRICING).exists());
 }
 
@@ -374,11 +404,11 @@ fn closing_the_repository_keeps_the_other_items_and_home_goes_back_to_them() {
     // Under Home the item is still open: its tile is the way back.
     text_key(&mut rt, "Q");
     settle(&mut rt);
-    assert!(rt.state.shows_start_page());
+    assert!(rt.state.shows_home());
     let tile = open_item_key(active(&rt.state).id);
     click(&mut rt, &tile);
     settle(&mut rt);
-    assert!(!rt.state.shows_start_page());
+    assert!(!rt.state.shows_home());
 }
 
 #[test]
@@ -562,6 +592,7 @@ fn a_comparison_that_is_not_found_moves_nothing() {
                     base: "main".into(),
                     head: "refs/heads/not-there".into(),
                     name: Some("not-there".into()),
+                    part: glintdiff_core::review_scope::RangePart::All,
                 },
                 "Comparing not-there with main.".into(),
             );
@@ -707,22 +738,34 @@ fn a_reply_on_its_way_to_github_is_asked_about() {
 }
 
 #[test]
-fn text_typed_into_a_form_of_settings_is_asked_about() {
+fn text_typed_into_a_form_of_settings_goes_along_and_is_asked_about_at_the_end() {
     let (fx, _linked) = open_work_fixture();
     for form in ["view", "label"] {
         let mut state = AppState::from_config(fx.config.clone(), false);
-        state.theme_spec = state.app_config.ui.theme.clone();
         state.open_settings();
-        assert!(state.unsaved_drafts().is_empty());
+        let typed = |state: &AppState| match form {
+            "view" => state.settings.views.draft.query.clone(),
+            _ => state.settings.labels.draft.name.clone(),
+        };
         match form {
-            "view" => state.settings.views.draft.query = "is:open review-requested:@me".into(),
-            _ => state.settings.labels.draft.name = "typo".into(),
+            "view" => {
+                state.add_queue_view();
+                state.settings.view_query = rune::TextEdit::new("is:open");
+                state.queue_view_draft_changed();
+            }
+            _ => {
+                state.add_comment_label();
+                state.settings.label_name = rune::TextEdit::new("typo");
+                state.comment_label_name_changed();
+            }
         }
-        assert_eq!(
-            state.unsaved_drafts(),
-            ["The settings you changed and have not saved"],
-            "{form}"
-        );
+        assert!(state.unsaved_drafts().is_empty(), "no review loses it");
+        let text = typed(&state);
+        assert!(!text.is_empty());
+        let mut next = state.successor(fx.config.clone());
+        next.open_settings();
+        assert_eq!(typed(&next), text, "{form}");
+        assert!(next.settings.has_unused_text(), "{form}");
     }
 }
 
@@ -848,4 +891,27 @@ fn the_palette_offers_the_review_under_home_after_it_was_open_over_the_review() 
     assert!(offered(&mut rt));
     press(&mut rt, Key::Escape, Mods::default());
     assert!(!offered(&mut rt));
+}
+
+#[test]
+fn a_tile_of_the_strip_shows_no_name_that_would_be_cut_off() {
+    let fx = create_worktree_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.sample_items_for_scene();
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+    let in_strip: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.rect[0] + e.rect[2] <= crate::strip_ui::STRIP_WIDTH)
+        .filter_map(|e| e.text)
+        .filter(|shown| !shown.trim().is_empty())
+        .collect();
+    // The number of the pull request is all there is to read.
+    assert_eq!(in_strip, ["412"]);
+    // Each tile still says what it is of.
+    for item in rt.state.open_items.items() {
+        let (_, name, _) = accessible(&rt, &open_item_key(item.id));
+        assert!(name.contains(&item.title.name), "{name}");
+    }
 }

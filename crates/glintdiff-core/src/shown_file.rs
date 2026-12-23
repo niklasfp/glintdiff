@@ -113,6 +113,16 @@ pub struct ShownChange<'a> {
     pub content: Option<&'a [u8]>,
     /// The review state of this version, which need not be the one of the file by now.
     pub status: DerivedStatus,
+    /// What is shown is marked, but there is more of the file that is not reviewed
+    /// ([`ReviewedFileEntry::shown_reviewed`](crate::ReviewedFileEntry)).
+    pub shown_reviewed: bool,
+}
+
+impl ShownChange<'_> {
+    /// Whether what is shown is marked: the next press of the key that marks takes it back.
+    pub fn is_read(&self) -> bool {
+        self.shown_reviewed || self.status == DerivedStatus::Reviewed
+    }
 }
 
 /// What a frontend says when the file at `path` is on screen without a change to mark:

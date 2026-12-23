@@ -492,6 +492,7 @@ fn the_older_version_and_the_search_come_back_with_their_item() {
             base: "main".into(),
             head: "main".into(),
             name: None,
+            part: Default::default(),
         })
     });
     settle(&mut rt);
@@ -528,6 +529,7 @@ fn an_item_left_at_an_older_version_comes_back_to_it() {
             base: "main".into(),
             head: "main".into(),
             name: None,
+            part: Default::default(),
         })
     });
     settle(&mut rt);

@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::assistant_setup::program_name;
 use crate::config::{
     AppConfig, AtlassianBackend, GitHubBackend, McpServerConfig, SecretStatus, secret_spec_status,
 };
@@ -163,8 +164,8 @@ pub struct ProviderSetup {
     pub email: String,
     server_name: String,
     original_entry: Option<McpServerConfig>,
-    stdio_env: BTreeMap<String, String>,
-    http_headers: BTreeMap<String, String>,
+    /// The server `mcp_token` is for. It never goes to another one.
+    token_of: String,
 }
 
 impl ProviderSetup {
@@ -192,26 +193,19 @@ impl ProviderSetup {
             email: String::new(),
             server_name,
             original_entry: entry.clone(),
-            stdio_env: BTreeMap::new(),
-            http_headers: BTreeMap::new(),
+            token_of: String::new(),
         };
 
-        match &entry {
-            Some(McpServerConfig::Stdio { command, args, env }) => {
-                setup.stdio_env = env.clone();
-                setup.mcp_server = join_command_line(command, args);
-            }
-            Some(McpServerConfig::StreamableHttp {
-                url,
-                bearer_token_env,
-                headers,
-            }) => {
-                setup.http_headers = headers.clone();
-                setup.mcp_server = url.clone();
-                setup.mcp_token = bearer_token_env.clone().unwrap_or_default();
-            }
-            None => {}
+        if let Some(entry) = &entry {
+            setup.mcp_server = server_line(entry);
         }
+        if let Some(McpServerConfig::StreamableHttp {
+            bearer_token_env, ..
+        }) = &entry
+        {
+            setup.mcp_token = bearer_token_env.clone().unwrap_or_default();
+        }
+        setup.token_of.clone_from(&setup.mcp_server);
 
         match kind {
             ProviderKind::GitHub => {
@@ -337,8 +331,61 @@ impl ProviderSetup {
         }
     }
 
-    /// Sets a text field (trimmed). Setting [`SetupField::Method`] is a no-op.
+    /// Sets a text field (trimmed). Setting [`SetupField::Method`] is a no-op. Another MCP server
+    /// gets nothing of the login of the one before ([`Self::login_removed_by`] says so); a token
+    /// that is set afterwards is for the new one.
     pub fn set_value(&mut self, field: SetupField, value: &str) {
+        self.put(field, value);
+        // An empty field is on the way to another text.
+        if field != SetupField::McpServer || self.mcp_server.is_empty() {
+            return;
+        }
+        let old = std::mem::replace(&mut self.token_of, self.mcp_server.clone());
+        if !old.is_empty() && !is_same_server(&old, &self.mcp_server) {
+            // Back at the one that is stored, its token is there again.
+            self.mcp_token = match self.stored_as(&self.mcp_server) {
+                Some(McpServerConfig::StreamableHttp {
+                    bearer_token_env, ..
+                }) => bearer_token_env.clone().unwrap_or_default(),
+                _ => String::new(),
+            };
+        }
+    }
+
+    /// The entry that is stored, when `server` is the same server.
+    fn stored_as(&self, server: &str) -> Option<&McpServerConfig> {
+        let stored = self.original_entry.as_ref()?;
+        is_same_server(&server_line(stored), server).then_some(stored)
+    }
+
+    /// What `server` as the MCP server would take away: the login that is stored for the one
+    /// there is (its environment, its headers or its token), which is for no other address and
+    /// no other program. `None` when no login is lost.
+    ///
+    /// The desktop app asks before it applies such a change, the terminal app says it before
+    /// Save.
+    pub fn login_removed_by(&self, server: &str) -> Option<String> {
+        let stored = self.original_entry.as_ref()?;
+        if server.trim().is_empty() || self.stored_as(server).is_some() {
+            return None;
+        }
+        let (has_login, of) = match stored {
+            McpServerConfig::Stdio { env, .. } => {
+                (!env.is_empty(), program_name(&server_line(stored)))
+            }
+            McpServerConfig::StreamableHttp {
+                url,
+                bearer_token_env,
+                headers,
+            } => (
+                bearer_token_env.is_some() || !headers.is_empty(),
+                server_host(url).unwrap_or_else(|| "the address before".to_string()),
+            ),
+        };
+        has_login.then(|| format!("The login stored for {of} would be removed."))
+    }
+
+    fn put(&mut self, field: SetupField, value: &str) {
         let value = value.trim().to_string();
         match field {
             SetupField::Method => {}
@@ -402,6 +449,33 @@ impl ProviderSetup {
         }
     }
 
+    /// Whether something was chosen or typed here that `cfg` does not have, because the
+    /// connection is not filled in yet.
+    pub fn is_unfinished(&self, cfg: &AppConfig) -> bool {
+        self.problem().is_some() && !self.same_values(&Self::from_config(self.kind, cfg))
+    }
+
+    /// The stored settings changed from `before` to `now`, whether by this form or by somebody
+    /// else. What was not changed here follows them; what is typed and not stored stays.
+    pub fn follow(&mut self, before: &AppConfig, now: &AppConfig) {
+        let before = Self::from_config(self.kind, before);
+        let now = Self::from_config(self.kind, now);
+        if self.method == before.method {
+            self.method = now.method;
+        }
+        for field in SetupField::TEXT_FIELDS {
+            if self.value(field).trim() == before.value(field).trim() {
+                self.put(field, now.value(field));
+            }
+        }
+        if !is_same_server(&self.token_of, &now.token_of) {
+            self.mcp_token = now.mcp_token;
+        }
+        self.token_of = now.token_of;
+        self.server_name = now.server_name;
+        self.original_entry = now.original_entry;
+    }
+
     /// Resolution status of a secret reference field.
     pub fn secret_status(&self, field: SetupField) -> SecretStatus {
         let value = self.value(field).trim();
@@ -420,11 +494,15 @@ impl ProviderSetup {
         if self.method != ConnectionMethod::Mcp {
             return None;
         }
+        let stored = self.stored_as(&self.mcp_server);
         if self.mcp_is_url() {
             return Some(McpServerConfig::StreamableHttp {
                 url: self.mcp_server.trim().to_string(),
                 bearer_token_env: non_empty(&self.mcp_token),
-                headers: self.http_headers.clone(),
+                headers: match stored {
+                    Some(McpServerConfig::StreamableHttp { headers, .. }) => headers.clone(),
+                    _ => BTreeMap::new(),
+                },
             });
         }
         let mut parts = split_command_line(&self.mcp_server).into_iter();
@@ -432,7 +510,10 @@ impl ProviderSetup {
         Some(McpServerConfig::Stdio {
             command,
             args: parts.collect(),
-            env: self.stdio_env.clone(),
+            env: match stored {
+                Some(McpServerConfig::Stdio { env, .. }) => env.clone(),
+                _ => BTreeMap::new(),
+            },
         })
     }
 
@@ -545,11 +626,57 @@ impl ProviderSetups {
             self.get(kind).apply(cfg);
         }
     }
+
+    /// Whether a connection is chosen or typed that is not filled in yet
+    /// ([`ProviderSetup::is_unfinished`]).
+    pub fn is_unfinished(&self, cfg: &AppConfig) -> bool {
+        ProviderKind::ALL
+            .into_iter()
+            .any(|kind| self.get(kind).is_unfinished(cfg))
+    }
+
+    /// [`ProviderSetup::follow`] for every form.
+    pub fn follow(&mut self, before: &AppConfig, now: &AppConfig) {
+        for kind in ProviderKind::ALL {
+            self.get_mut(kind).follow(before, now);
+        }
+    }
 }
 
 impl Default for ProviderSetups {
     fn default() -> Self {
         Self::from_config(&AppConfig::default())
+    }
+}
+
+/// The address of a hosted server, as the client that connects to it reads it.
+fn server_address(server: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(server.trim()).ok()?;
+    matches!(url.scheme(), "http" | "https").then_some(url)
+}
+
+/// The host of an address, with its port when it names one.
+fn server_host(server: &str) -> Option<String> {
+    let url = server_address(server)?;
+    let port = url.port().map(|port| format!(":{port}"));
+    Some(format!("{}{}", url.host_str()?, port.unwrap_or_default()))
+}
+
+/// A server as its field shows it.
+fn server_line(entry: &McpServerConfig) -> String {
+    match entry {
+        McpServerConfig::Stdio { command, args, .. } => join_command_line(command, args),
+        McpServerConfig::StreamableHttp { url, .. } => url.clone(),
+    }
+}
+
+/// Whether what `a` is given can be given to `b`: an address with the same scheme, host and
+/// port, or the same program, whatever its other arguments are.
+fn is_same_server(a: &str, b: &str) -> bool {
+    match (server_address(a), server_address(b)) {
+        (Some(a), Some(b)) => a.origin() == b.origin(),
+        (None, None) => split_command_line(a).first() == split_command_line(b).first(),
+        _ => false,
     }
 }
 
@@ -744,6 +871,271 @@ mod tests {
         setup.apply(&mut cfg);
         assert_eq!(cfg.github.backend, GitHubBackend::GhCliOrRest);
         assert_eq!(cfg.mcp_servers, original.mcp_servers);
+    }
+
+    /// `edit` on the form of `kind`, stored at once, as the desktop app does.
+    fn store(form: &mut ProviderSetup, cfg: &mut AppConfig, edit: impl FnOnce(&mut ProviderSetup)) {
+        let before = cfg.clone();
+        edit(form);
+        form.apply(cfg);
+        form.follow(&before, cfg);
+    }
+
+    fn hosted(url: &str, token: Option<&str>, header: Option<&str>) -> McpServerConfig {
+        McpServerConfig::StreamableHttp {
+            url: url.to_string(),
+            bearer_token_env: token.map(str::to_string),
+            headers: header
+                .map(|value| ("X-Key".to_string(), value.to_string()))
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    fn with_server(server: McpServerConfig) -> (AppConfig, ProviderSetup) {
+        let mut cfg = AppConfig::default();
+        cfg.github.backend = GitHubBackend::Mcp;
+        cfg.mcp_servers.insert("github".to_string(), server);
+        let form = ProviderSetup::from_config(ProviderKind::GitHub, &cfg);
+        (cfg, form)
+    }
+
+    fn command(command: &str, args: &[&str], env: &[(&str, &str)]) -> McpServerConfig {
+        McpServerConfig::Stdio {
+            command: command.to_string(),
+            args: args.iter().map(ToString::to_string).collect(),
+            env: env
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_change_that_would_remove_a_login_says_so_for_an_address_and_for_a_command() {
+        let address = "https://one.example.com:8443/mcp";
+        let docker = || {
+            command(
+                "/opt/bin/docker",
+                &["run", "github"],
+                &[("TOKEN", "secret")],
+            )
+        };
+        let of_docker = Some("The login stored for docker would be removed.");
+        let of_one = Some("The login stored for one.example.com:8443 would be removed.");
+        for (stored, typed, said) in [
+            (
+                hosted(address, Some("ONE"), None),
+                "https://two.example.com",
+                of_one,
+            ),
+            (hosted(address, None, Some("secret")), "my-server", of_one),
+            (hosted(address, None, None), "https://two.example.com", None),
+            (
+                hosted(address, Some("ONE"), Some("secret")),
+                "https://one.example.com:8443",
+                None,
+            ),
+            (docker(), "https://two.example.com", of_docker),
+            (docker(), "other-program run github", of_docker),
+            (docker(), "docker run github", of_docker),
+            // The same program with other arguments.
+            (docker(), "/opt/bin/docker run --read-only github", None),
+            (command("docker", &[], &[]), "https://two.example.com", None),
+            // On the way to another text.
+            (docker(), " ", None),
+        ] {
+            let (cfg, mut form) = with_server(stored.clone());
+            assert_eq!(form.login_removed_by(typed).as_deref(), said, "{typed}");
+            // The terminal app asks once it is typed, and until it is saved.
+            form.set_value(SetupField::McpServer, typed);
+            assert_eq!(form.login_removed_by(typed).as_deref(), said, "{typed}");
+            assert!(!format!("{said:?}").contains("secret"));
+            // Without the connection being used the server stays as it is, until it is used.
+            form.method = ConnectionMethod::GhCli;
+            assert_eq!(form.login_removed_by(typed).as_deref(), said, "{typed}");
+            let mut now = cfg.clone();
+            form.apply(&mut now);
+            assert_eq!(now.mcp_servers["github"], stored);
+        }
+        let new = ProviderSetup::from_config(ProviderKind::GitHub, &AppConfig::default());
+        assert_eq!(new.login_removed_by("my-server"), None);
+    }
+
+    #[test]
+    fn the_environment_of_a_command_stays_with_its_program() {
+        let env = [("TOKEN", "secret")];
+        for (typed, stored) in [
+            (
+                "docker run --read-only",
+                command("docker", &["run", "--read-only"], &env),
+            ),
+            ("docker", command("docker", &[], &env)),
+            ("podman run", command("podman", &["run"], &[])),
+            (
+                "https://two.example.com",
+                hosted("https://two.example.com", None, None),
+            ),
+        ] {
+            let (mut cfg, mut form) = with_server(command("docker", &["run"], &env));
+            store(&mut form, &mut cfg, |f| {
+                f.set_value(SetupField::McpServer, typed)
+            });
+            assert_eq!(cfg.mcp_servers["github"], stored);
+        }
+    }
+
+    #[test]
+    fn a_login_does_not_go_along_to_another_address() {
+        let old = "https://one.example.com/mcp";
+        for new in [
+            "http://one.example.com/mcp",
+            "https://two.example.com/mcp",
+            "https://one.example.com:8443/mcp",
+            "https://one.example.com@two.example.com/mcp",
+            "my-server stdio",
+        ] {
+            let (mut cfg, mut form) = with_server(hosted(old, Some("ONE"), Some("secret")));
+            store(&mut form, &mut cfg, |f| {
+                f.set_value(SetupField::McpServer, new);
+            });
+            let stored = format!("{:?}", cfg.mcp_servers["github"]);
+            assert!(
+                !stored.contains("ONE") && !stored.contains("secret"),
+                "{stored}"
+            );
+            assert_eq!(form.mcp_token, "");
+
+            // A token that is entered now is for the new address.
+            if form.mcp_is_url() {
+                store(&mut form, &mut cfg, |f| {
+                    f.set_value(SetupField::McpToken, "TWO");
+                });
+                assert_eq!(cfg.mcp_servers["github"], hosted(new, Some("TWO"), None));
+            }
+        }
+    }
+
+    #[test]
+    fn a_login_stays_with_its_address() {
+        for new in [
+            "https://one.example.com/other?x=1",
+            "https://One.example.com:443/mcp",
+        ] {
+            let (mut cfg, mut form) = with_server(hosted(
+                "https://one.example.com/mcp",
+                Some("ONE"),
+                Some("v"),
+            ));
+            store(&mut form, &mut cfg, |f| {
+                f.set_value(SetupField::McpServer, new);
+            });
+            assert_eq!(
+                cfg.mcp_servers["github"],
+                hosted(new, Some("ONE"), Some("v"))
+            );
+        }
+    }
+
+    /// The terminal app stores nothing before Save: what was removed is still known then.
+    #[test]
+    fn the_login_is_back_with_the_address_that_is_stored() {
+        let old = hosted("https://one.example.com/mcp", Some("ONE"), Some("v"));
+        let (mut cfg, mut form) = with_server(old.clone());
+        form.set_value(SetupField::McpServer, "https://two.example.com");
+        form.set_value(SetupField::McpToken, "TWO");
+        // An empty field is on the way to another text.
+        form.set_value(SetupField::McpServer, "");
+        assert_eq!(form.mcp_token, "TWO");
+        form.set_value(SetupField::McpServer, "https://three.example.com");
+        assert_eq!(form.mcp_token, "");
+        form.set_value(SetupField::McpServer, "https://one.example.com/mcp");
+        assert_eq!(form.mcp_token, "ONE");
+        form.apply(&mut cfg);
+        assert_eq!(cfg.mcp_servers["github"], old);
+    }
+
+    /// Another app moved the server while its address was being typed anew.
+    #[test]
+    fn a_form_that_follows_takes_the_login_of_the_address_it_takes() {
+        let (before, mut form) =
+            with_server(hosted("https://one.example.com", Some("ONE"), Some("v")));
+        let (now, theirs) = with_server(hosted("https://two.example.com", Some("TWO"), None));
+        let mut typed = form.clone();
+        form.follow(&before, &now);
+        assert_eq!(form, theirs);
+        typed.set_value(SetupField::McpServer, "");
+        typed.set_value(SetupField::McpToken, "MINE");
+        typed.follow(&before, &now);
+        assert_eq!(typed.mcp_token, "TWO");
+    }
+
+    #[test]
+    fn a_server_that_was_stored_stays_when_another_connection_is_chosen() {
+        for old in [None, Some("old-server --a")] {
+            let mut cfg = AppConfig::default();
+            let mut form = ProviderSetup::from_config(ProviderKind::GitHub, &cfg);
+            if let Some(old) = old {
+                form.method = ConnectionMethod::Mcp;
+                store(&mut form, &mut cfg, |f| {
+                    f.set_value(SetupField::McpServer, old)
+                });
+            } else {
+                form.method = ConnectionMethod::Mcp;
+            }
+            store(&mut form, &mut cfg, |f| {
+                f.set_value(SetupField::McpServer, "new-server");
+            });
+            let stored = cfg.mcp_servers.clone();
+            store(&mut form, &mut cfg, |f| f.method = ConnectionMethod::GhCli);
+            assert_eq!(cfg.github.backend, GitHubBackend::GhCliOrRest);
+            assert_eq!(cfg.mcp_servers, stored, "{old:?}");
+            store(&mut form, &mut cfg, |f| f.method = ConnectionMethod::Mcp);
+            assert_eq!(cfg.mcp_servers, stored, "{old:?}");
+        }
+    }
+
+    #[test]
+    fn a_form_follows_what_somebody_else_stored_and_keeps_what_is_typed() {
+        let before = AppConfig::default();
+        let mut form = ProviderSetup::from_config(ProviderKind::Atlassian, &before);
+        assert!(!form.is_unfinished(&before));
+        form.method = ConnectionMethod::JiraRest;
+        form.set_value(SetupField::Email, "dev@example.com");
+        assert!(form.is_unfinished(&before));
+
+        let mut now = before.clone();
+        now.atlassian.token_env = Some("THEIR_TOKEN".to_string());
+        now.mcp_servers.insert(
+            "atlassian".to_string(),
+            McpServerConfig::Stdio {
+                command: "their-server".to_string(),
+                args: Vec::new(),
+                env: BTreeMap::from([("K".to_string(), "v".to_string())]),
+            },
+        );
+        form.follow(&before, &now);
+        assert_eq!(form.method, ConnectionMethod::JiraRest);
+        assert_eq!(form.email, "dev@example.com");
+        assert_eq!(form.token, "THEIR_TOKEN");
+        assert!(form.is_unfinished(&now));
+
+        // Finished, it leaves what they stored as it is.
+        let mut stored = now.clone();
+        store(&mut form, &mut stored, |f| {
+            f.set_value(SetupField::BaseUrl, "https://acme.atlassian.net");
+        });
+        assert!(!form.is_unfinished(&stored));
+        assert_eq!(stored.mcp_servers, now.mcp_servers);
+        assert_eq!(stored.atlassian.token_env, now.atlassian.token_env);
+
+        // With nothing typed it is what is stored.
+        let mut plain = ProviderSetup::from_config(ProviderKind::Atlassian, &before);
+        plain.follow(&before, &stored);
+        assert_eq!(
+            plain,
+            ProviderSetup::from_config(ProviderKind::Atlassian, &stored)
+        );
     }
 
     #[test]

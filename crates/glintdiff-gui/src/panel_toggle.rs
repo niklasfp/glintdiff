@@ -118,7 +118,7 @@ impl SidePanel {
 pub fn toggle_button(panel: SidePanel, s: &AppState, theme: &GuiTheme) -> El {
     let in_history =
         panel == SidePanel::Navigator && s.tab() == crate::frame_ui::WindowTab::History;
-    // On the start page neither panel is shown and there is nothing to hide or show, so the
+    // On Home neither panel is shown and there is nothing to hide or show, so the
     // toggle keeps its place but is drawn as the closed, unavailable control it is.
     let disabled = s.covers_review();
     let open = !disabled && panel.is_open(s);

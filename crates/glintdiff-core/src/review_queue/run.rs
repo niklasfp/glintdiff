@@ -736,7 +736,7 @@ pub(crate) mod tests {
         pub(crate) fn new(host: &str) -> Self {
             Self {
                 host: host.to_string(),
-                login: Ok("niklas".to_string()),
+                login: Ok("acme-reviewer".to_string()),
                 requested: Vec::new(),
                 reviewed: Vec::new(),
                 custom: Vec::new(),

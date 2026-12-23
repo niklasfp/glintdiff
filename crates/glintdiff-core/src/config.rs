@@ -5,9 +5,7 @@
 //! and are never persisted inside `.git/glintdiff.db`.
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -124,9 +122,6 @@ pub const MIN_REVIEW_QUEUE_REFRESH_MINUTES: u32 = 1;
 
 /// Maximum allowed minutes between Review Queue refreshes.
 pub const MAX_REVIEW_QUEUE_REFRESH_MINUTES: u32 = 1440;
-
-/// Counter for unique sibling temp files during atomic `config.toml` writes.
-static ATOMIC_SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Root configuration loaded from `config.toml` ([`crate::config_paths::ConfigPaths::load`]).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -278,17 +273,17 @@ pub struct ReviewQueueConfig {
     pub enabled: bool,
     /// Minutes between refreshes while the queue is on.
     pub refresh_after_minutes: u32,
-    /// Whether the desktop app's Home shows the Suggested reviews card.
-    #[serde(skip_serializing_if = "is_true")]
-    pub home_suggestions: bool,
-    /// The view Home's Suggested reviews come from, by name. Empty, or a name no view has, is
-    /// the first view.
+    /// A setting of earlier versions that means nothing any more. Kept as it is written, of
+    /// whatever type, so a file that has it loads as before and a save leaves it there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home_suggestions: Option<toml::Value>,
+    /// The view the desktop app's Home opens on, by name. Empty, or a name no view has, is the
+    /// first view.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub home_view: String,
-    /// A filter over that view, written like a view's query. Empty is none; one that cannot
-    /// be read is left out.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub home_filter: String,
+    /// Kept as it is written and without a meaning, like [`Self::home_suggestions`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home_filter: Option<toml::Value>,
     /// `[[review_queue.views]]` entries, in the order the tabs show them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub views: Vec<QueueView>,
@@ -299,16 +294,12 @@ impl Default for ReviewQueueConfig {
         Self {
             enabled: false,
             refresh_after_minutes: DEFAULT_REVIEW_QUEUE_REFRESH_MINUTES,
-            home_suggestions: true,
+            home_suggestions: None,
             home_view: String::new(),
-            home_filter: String::new(),
+            home_filter: None,
             views: Vec::new(),
         }
     }
-}
-
-fn is_true(value: &bool) -> bool {
-    *value
 }
 
 impl ReviewQueueConfig {
@@ -340,8 +331,8 @@ impl ReviewQueueConfig {
 }
 
 impl ReviewQueueConfig {
-    /// The place among [`Self::usable_views`] of the view Home's Suggested reviews come from:
-    /// the usable view named [`Self::home_view`], else the first.
+    /// The place among [`Self::usable_views`] of the view Home opens on: the usable view named
+    /// [`Self::home_view`], else the first.
     pub fn home_view_index(&self, usable: &[(QueueView, ViewQuery)]) -> usize {
         let name = self.home_view.trim();
         if name.is_empty() {
@@ -351,15 +342,6 @@ impl ReviewQueueConfig {
             .iter()
             .position(|(view, _)| view.name.trim() == name)
             .unwrap_or(0)
-    }
-
-    /// The filter over Home's Suggested reviews, when one is set and can be read.
-    pub fn home_filter_query(&self) -> Option<ViewQuery> {
-        let filter = self.home_filter.trim();
-        if filter.is_empty() {
-            return None;
-        }
-        ViewQuery::parse(filter).ok()
     }
 }
 
@@ -1579,7 +1561,8 @@ impl AppConfig {
             return Ok(Self::default());
         }
         let raw = std::fs::read_to_string(path)?;
-        toml::from_str(&raw).map_err(|e| CoreError::Config(format!("{}: {e}", path.display())))
+        crate::config_write::parse(&raw)
+            .map_err(|problem| CoreError::Config(format!("{}: {problem}", path.display())))
     }
 
     /// Loads the user's configuration from where [`ConfigPaths`] finds it for this process, and
@@ -1675,20 +1658,8 @@ impl AppConfig {
             issues.push(ValidationIssue::new(
                 "review_queue.home_view",
                 format!(
-                    "Home's suggestions name the view \"{shown}\", which no usable view is \
-                     called: they show the first view."
-                ),
-            ));
-        }
-        let home_filter = queue.home_filter.trim();
-        if !home_filter.is_empty()
-            && let Err(error) = ViewQuery::parse(home_filter)
-        {
-            issues.push(ValidationIssue::new(
-                "review_queue.home_filter",
-                format!(
-                    "The filter of Home's suggestions could not be read, so it is left out: {}",
-                    error.message
+                    "Home should open on the view \"{shown}\", which no usable view is called: \
+                     it opens on the first view."
                 ),
             ));
         }
@@ -1899,57 +1870,10 @@ impl AppConfig {
         issues
     }
 
-    /// Validates and atomically persists this configuration to `path` using write-and-rename,
-    /// creating parent directories if needed so partial writes never corrupt `config.toml`.
-    /// Problems in `[review_queue]` do not block the save: they are reported at start and
-    /// edited in `config.toml`.
+    /// Makes the settings file at `path` say what this configuration says, in place
+    /// ([`crate::config_write`]).
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        let issues = self.validate(None);
-        if let Some(first) = issues.iter().find(|issue| blocks_settings_save(issue)) {
-            return Err(CoreError::Config(format!(
-                "invalid configuration ({}): {}",
-                first.field, first.message
-            )));
-        }
-
-        let serialized = toml::to_string_pretty(self)
-            .map_err(|e| CoreError::Config(format!("failed to serialize config: {e}")))?;
-
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)?;
-
-        let file_name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("config.toml");
-        let pid = std::process::id();
-        let seq = ATOMIC_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
-
-        let write_result = (|| -> std::io::Result<()> {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            file.write_all(serialized.as_bytes())?;
-            file.sync_all()?;
-            Ok(())
-        })();
-
-        if let Err(err) = write_result {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(CoreError::Io(err));
-        }
-
-        if let Err(err) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(CoreError::Io(err));
-        }
-
-        Ok(())
+        ConfigPaths::for_file(path).save(self).map(|_| ())
     }
 
     /// Resolves the command + arguments to open `file` at 1-based `line` in the user's editor.
@@ -2971,12 +2895,11 @@ line_height = 1.5
         assert!(raw.contains("letter_spacing = -0.2\n"), "{raw}");
         assert!(raw.contains("size = 14.5\n"), "{raw}");
 
-        // A default config round-trips too, including the off-grid default multipliers.
+        // What is at its default again is not written.
         let defaults = AppConfig::default();
         defaults.save_to(&path).expect("default save succeeds");
         let raw = std::fs::read_to_string(&path).unwrap();
-        assert!(raw.contains("line_height = 1.36\n"), "{raw}");
-        assert!(raw.contains("line_height = 1.42\n"), "{raw}");
+        assert!(!raw.contains('='), "{raw}");
         assert_eq!(AppConfig::load_from(&path).unwrap(), defaults);
     }
 
@@ -3246,31 +3169,24 @@ line_height = 1.5
     }
 
     #[test]
-    fn home_suggestions_settings_round_trip_and_pick_their_view() {
+    fn home_view_round_trips_and_picks_the_view_home_opens_on() {
         let defaults = ReviewQueueConfig::default();
-        assert!(defaults.home_suggestions);
         let usable = defaults.usable_views();
         assert_eq!(defaults.home_view_index(&usable), 0);
-        assert!(defaults.home_filter_query().is_none());
 
         let cfg: AppConfig = toml::from_str(
             r#"
             [review_queue]
             enabled = true
-            home_suggestions = false
             home_view = "Re-review"
-            home_filter = "repo:acme/app"
             "#,
         )
         .unwrap();
         let queue = &cfg.review_queue;
-        assert!(!queue.home_suggestions);
         let usable = queue.usable_views();
         assert_eq!(usable[queue.home_view_index(&usable)].0.name, "Re-review");
-        assert!(queue.home_filter_query().is_some());
         assert!(cfg.validate(None).is_empty(), "{:?}", cfg.validate(None));
         let saved = toml::to_string(&cfg).unwrap();
-        assert!(saved.contains("home_suggestions = false"), "{saved}");
         let back: AppConfig = toml::from_str(&saved).unwrap();
         assert_eq!(back.review_queue, cfg.review_queue);
 
@@ -3287,31 +3203,58 @@ line_height = 1.5
     }
 
     #[test]
-    fn home_suggestions_that_cannot_be_used_warn_and_fall_back() {
-        let cfg: AppConfig = toml::from_str(
-            r#"
-            [review_queue]
-            home_view = "Gone"
-            home_filter = "milestone:done"
-            "#,
-        )
-        .unwrap();
+    fn a_home_view_that_no_view_is_called_warns_and_falls_back() {
+        let cfg: AppConfig = toml::from_str("[review_queue]\nhome_view = \"Gone\"\n").unwrap();
         let queue = &cfg.review_queue;
-        let usable = queue.usable_views();
-        assert_eq!(queue.home_view_index(&usable), 0);
-        assert!(queue.home_filter_query().is_none());
+        assert_eq!(queue.home_view_index(&queue.usable_views()), 0);
         let fields: Vec<String> = cfg.validate(None).into_iter().map(|i| i.field).collect();
-        assert_eq!(
-            fields,
-            ["review_queue.home_view", "review_queue.home_filter"]
-        );
+        assert_eq!(fields, ["review_queue.home_view"]);
         // Reported at start, never blocking a save.
-        assert_eq!(review_queue_startup_warnings(&cfg).len(), 2);
-        assert!(
-            cfg.validate(None)
+        assert_eq!(review_queue_startup_warnings(&cfg).len(), 1);
+        assert!(!blocks_settings_save(&cfg.validate(None)[0]));
+    }
+
+    /// Settings of earlier versions: read without a word whatever they hold, and still where
+    /// they were in the file after a save.
+    #[test]
+    fn home_settings_of_earlier_versions_load_silently_and_survive_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for (suggestions, filter) in [
+            ("false", "\"repo:acme/app\""),
+            ("true", "\"milestone:done\""),
+            ("\"no\"", "[\"ci:\", 3]"),
+        ] {
+            let lines = format!(
+                "home_suggestions = {suggestions}\nhome_view = \"Mine\"\nhome_filter = {filter}\n"
+            );
+            std::fs::write(&path, format!("[review_queue]\nenabled = true\n{lines}")).unwrap();
+            let mut cfg = AppConfig::load_from(&path).unwrap();
+            assert!(cfg.validate(None).is_empty(), "{:?}", cfg.validate(None));
+            assert!(review_queue_startup_warnings(&cfg).is_empty());
+
+            cfg.diff.context_lines += 1;
+            cfg.save_to(&path).unwrap();
+            let saved: Vec<String> = std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .filter(|line| {
+                    line.starts_with("home_") || line.starts_with("    ") || *line == "]"
+                })
+                .map(str::to_string)
+                .collect();
+            let keys: Vec<&str> = saved
                 .iter()
-                .all(|issue| !blocks_settings_save(issue))
-        );
+                .filter_map(|line| line.split_once(" = ").map(|(key, _)| key))
+                .collect();
+            assert_eq!(keys, ["home_suggestions", "home_view", "home_filter"]);
+            assert_eq!(AppConfig::load_from(&path).unwrap(), cfg);
+        }
+        // They are kept also when nothing else of the section is set.
+        std::fs::write(&path, "[review_queue]\nhome_suggestions = false\n").unwrap();
+        AppConfig::load_from(&path).unwrap().save_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("home_suggestions = false"), "{text}");
     }
 
     #[test]

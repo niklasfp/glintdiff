@@ -322,13 +322,9 @@ impl OverviewRailUi {
 }
 
 impl AppState {
-    /// Whether the overview rail is enabled (live-previews the Settings draft while open).
+    /// Whether the overview rail is shown beside the diff and the source.
     pub fn overview_rail_enabled(&self) -> bool {
-        if self.settings.open {
-            self.settings.draft.diff.overview_rail
-        } else {
-            self.app_config.diff.overview_rail
-        }
+        self.app_config.diff.overview_rail
     }
 
     /// Ensures `self.overview_rail` holds up-to-date [`OverviewMarks`] for the current file,
@@ -503,7 +499,7 @@ impl AppState {
                 DiffRow::HunkHeader { .. } => {
                     builder.push_row(if weighted { 2 } else { 1 }, None, None);
                 }
-                DiffRow::Gap { .. } => {
+                DiffRow::Gap { .. } | DiffRow::NextFile => {
                     builder.push_row(1, None, None);
                 }
             }

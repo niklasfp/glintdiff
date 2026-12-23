@@ -86,6 +86,7 @@ mod tests {
                 open_comments: 0,
                 addressed_comments: 0,
                 has_snapshot: false,
+                shown_reviewed: false,
             })
             .collect()
     }

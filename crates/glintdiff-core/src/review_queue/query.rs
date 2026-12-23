@@ -877,7 +877,7 @@ mod tests {
         DiffSize, Involvement, MyReview, QueueAuthor, QueueItemKey, RequestedReviewer,
     };
 
-    const VIEWER: &str = "niklas";
+    const VIEWER: &str = "acme-reviewer";
 
     fn base_item() -> QueueItem {
         let at = Utc.with_ymd_and_hms(2026, 12, 8, 9, 30, 0).unwrap();
@@ -900,7 +900,7 @@ mod tests {
             base_ref: "main".to_string(),
             head_oid: "abc123".to_string(),
             labels: vec!["needs review".to_string(), "backend".to_string()],
-            assignees: vec!["niklas".to_string()],
+            assignees: vec!["acme-reviewer".to_string()],
             size: Some(DiffSize {
                 additions: 182,
                 deletions: 40,
@@ -909,7 +909,7 @@ mod tests {
             review_decision: None,
             requested: vec![
                 RequestedReviewer {
-                    who: Reviewer::User("niklas".to_string()),
+                    who: Reviewer::User("acme-reviewer".to_string()),
                     code_owner: true,
                 },
                 RequestedReviewer {
@@ -940,6 +940,7 @@ mod tests {
             local: Known::Known(crate::review_queue::LocalFacts {
                 clone: Some(std::path::PathBuf::from("/repos/app")),
                 remote: Some("origin".to_string()),
+                repository: None,
                 reviewed_files: 3,
                 flagged_files: 0,
                 open_comments: 1,
@@ -1405,6 +1406,7 @@ mod tests {
         row.local = Known::Known(crate::review_queue::LocalFacts {
             clone: None,
             remote: None,
+            repository: None,
             reviewed_files: 0,
             flagged_files: 0,
             open_comments: 0,
@@ -1773,6 +1775,7 @@ mod tests {
             Known::Known(crate::review_queue::LocalFacts {
                 clone: Some(std::path::PathBuf::from("/repos/app")),
                 remote: Some("origin".to_string()),
+                repository: None,
                 reviewed_files: 0,
                 flagged_files: 0,
                 open_comments: 0,

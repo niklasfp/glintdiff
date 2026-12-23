@@ -294,7 +294,7 @@ fn the_tabs_and_the_strip_have_names_roles_and_a_press_from_the_keyboard() {
         assert!(name.contains(tab.label()), "{name}");
     }
     let mut keys = vec![
-        "btn-start-page".to_string(),
+        "btn-home".to_string(),
         "btn-settings".to_string(),
         "titlebar-name".to_string(),
     ];
@@ -324,10 +324,10 @@ fn the_tabs_and_the_strip_have_names_roles_and_a_press_from_the_keyboard() {
         settle(&mut rt);
         assert_eq!(rt.state.tab(), tab);
     }
-    rt.update(|_, tx| tx.focus_when_shown("btn-start-page", true));
+    rt.update(|_, tx| tx.focus_when_shown("btn-home", true));
     frames(&mut rt);
     window_key(&mut rt, Key::Enter, plain());
-    assert!(rt.state.start_page_open);
+    assert!(rt.state.home.open);
 }
 
 /// Adds a commit whose message has 120 lines to the branch that is checked out.
@@ -569,10 +569,17 @@ fn the_next_file_is_the_one_after_the_one_on_screen() {
         text_key(&mut rt, "v");
         settle(&mut rt);
     }
+    // From the last one it goes round to the first that is not reviewed. With nothing left it
+    // says so.
     open(&mut rt, "src/e.rs");
     text_key(&mut rt, "v");
     settle(&mut rt);
-    assert_eq!(next(&mut rt), "src/e.rs");
+    for path in ["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs"] {
+        assert_eq!(next(&mut rt), path);
+        text_key(&mut rt, "v");
+        settle(&mut rt);
+    }
+    assert_eq!(next(&mut rt), "src/d.rs");
     let said = |rt: &Runtime<AppState>| rt.state.status_message.clone().unwrap_or_default();
     assert_eq!(said(&rt), "That was the last file of the list.");
 
@@ -638,4 +645,21 @@ fn a_file_of_code_that_is_gone_says_so() {
     settle(&mut rt);
     let said = accessible(&rt, crate::views::GONE_FILE_KEY).1;
     assert!(said.contains(QUIET) && said.contains("no longer"), "{said}");
+}
+
+/// Changes has no tab for the symbols of a file, so the scenes that show one start in Code.
+#[test]
+fn the_symbol_scenes_show_the_symbols_beside_a_file_in_code() {
+    let fx = create_fixture();
+    for name in ["inspector", "symbols", "symbols-filter", "symbols-empty"] {
+        let mut state = AppState::from_config(fx.config.clone(), false);
+        scene_named(name)(&mut state);
+        let rt = runtime(state, true);
+        assert_eq!(rt.state.tab(), WindowTab::Code, "{name}");
+        assert!(
+            rt.find(crate::symbols_ui::SYMBOL_FILTER_INPUT_KEY)
+                .is_some(),
+            "{name}"
+        );
+    }
 }

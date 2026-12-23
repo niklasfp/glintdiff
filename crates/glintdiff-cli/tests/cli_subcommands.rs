@@ -383,7 +383,7 @@ fn two_commit_branch() -> tempfile::TempDir {
 fn moved_settings_are_named_on_stderr_by_the_commands_that_read_them_and_nowhere_else() {
     const NOTE: &str = "note: Settings now live in ~/.config/glintdiff/config.toml; they are \
                         read from ~/Library/Application Support/glintdiff/config.toml until \
-                        you save in Settings (the old file is kept).";
+                        you change a setting (the old file is kept).";
     let dir = two_commit_branch();
     let home = tempfile::tempdir().unwrap();
     let old_dir = home.path().join("Library/Application Support/glintdiff");
@@ -590,15 +590,8 @@ fn pr_conflicts_and_bad_references_are_usage_errors() {
              the working tree",
         ),
         (
-            vec![
-                "--repo", repo, "summary", "--pr", "5", "--mode", "commit", "--commit", "HEAD",
-            ],
-            "error: '--pr <PR>' cannot be used with '--commit <REV>' or '--mode commit': it is \
-             reviewed as a whole",
-        ),
-        (
-            vec!["--repo", repo, "--pr", "5", "--mode", "since-last-review"],
-            "error: '--pr <PR>' cannot be used with '--mode since-last-review'",
+            vec!["--repo", repo, "summary", "--pr", "5", "--mode", "commit"],
+            "error: '--mode commit' requires '--commit <REV>'",
         ),
     ] {
         let out = Command::new(bin).args(&args).output().unwrap();
@@ -1708,6 +1701,7 @@ fn the_agents_command_reopens_a_comparisons_own_session_and_base() {
         base: "main".into(),
         head: "feat/linked".into(),
         name: Some("feat/linked (worktree linked)".into()),
+        part: glintdiff_core::review_scope::RangePart::All,
     };
     let original = ReviewWorkspace::open(dir.path(), None, target.clone()).unwrap();
     let bin = env!("CARGO_BIN_EXE_glintdiff");
@@ -1790,6 +1784,7 @@ fn a_comparison_made_from_a_pull_request_keeps_the_base_commit_the_app_resolved(
             base: "refs/glintdiff/pr/origin/7/base".into(),
             head: "refs/glintdiff/pr/origin/7/head".into(),
             name: None,
+            part: glintdiff_core::review_scope::RangePart::All,
         },
     )
     .unwrap();
@@ -1811,6 +1806,7 @@ fn a_comparison_made_from_a_pull_request_keeps_the_base_commit_the_app_resolved(
         is_locked: false,
         lock_reason: None,
         is_prunable: false,
+        is_missing: false,
         glance: None,
         issue_keys: Vec::new(),
     };

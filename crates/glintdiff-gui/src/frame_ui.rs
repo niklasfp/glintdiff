@@ -13,29 +13,29 @@
 use std::cell::Cell;
 
 use glintdiff_core::focus::FocusPane;
-use glintdiff_core::git::{DiffTarget, FileChangeKind};
+use glintdiff_core::git::FileChangeKind;
 use glintdiff_core::history::FileHistory;
-use glintdiff_core::providers::publish_sends;
 use glintdiff_core::pull_request::{review_phrase, review_title};
 use glintdiff_core::store::{DerivedStatus, DiffSide};
-use rune::{ChromeInsets, Cursor, El, Icon, ScrollAnchor, Tx, col, el, icon, row, text};
+use rune::{ChromeInsets, Cursor, El, Icon, ScrollAnchor, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
+use crate::finish_ui::SideForm;
 use crate::focus_ui::{MAIN_PANE_KEY, NAV_PANE_KEY, OVERVIEW_SCROLL_KEY, SIDE_PANEL_KEY};
 use crate::history_page::COMMIT_PANE_KEY;
 use crate::history_ui::{
-    COMMIT_INSPECTOR_KEY, COMMIT_SCROLL_KEY, COMMITS_SCROLL_KEY, CommitInspector,
+    COMMIT_INSPECTOR_KEY, COMMIT_SCROLL_KEY, COMMITS_SCROLL_KEY, CommitInspector, ListRow,
 };
 use crate::links_ui::link_label;
 use crate::open_items::HistoryPlace;
 use crate::panel_toggle::{SidePanel, toggle_button};
 use crate::places::MainPlace;
 use crate::rows::NavRows;
-use crate::strip_ui::{OpenKind, STRIP_WIDTH};
+use crate::strip_ui::{OpenKind, SETTINGS_ICON, STRIP_WIDTH};
 use crate::theme::GuiTheme;
 use crate::{
     AppState, InspectorTab, MIN_INSPECTOR_WIDTH, MIN_NAV_WIDTH, MainViewMode, NavScope,
-    NavViewMode, PALETTE_INPUT_KEY, PUBLISH_INPUT_KEY, WorkspaceView,
+    NavViewMode, PALETTE_INPUT_KEY, WorkspaceView,
 };
 
 /// The button with the name of what is open, which opens the switcher.
@@ -44,10 +44,8 @@ pub const NAME_BUTTON_KEY: &str = "titlebar-name";
 pub const TABS_KEY: &str = "window-tabs";
 /// The bar at the top of a tab's page.
 pub const PAGE_BAR_KEY: &str = "page-bar";
-/// The main button of what is open: Finish review, for a pull request.
+/// The main button of what is open: Finish review for a pull request, else Hand off.
 pub const PRIMARY_ACTION_KEY: &str = "btn-primary-action";
-/// What the main button of a pull request says.
-const FINISH_REVIEW: &str = "Finish review";
 
 /// The narrowest the main pane gets before a pane beside it folds away.
 const MIN_MAIN_WIDTH: f32 = 340.0;
@@ -107,11 +105,8 @@ impl WindowTab {
     /// and History have no side panel.
     pub const fn panel_tabs(self) -> &'static [InspectorTab] {
         match self {
-            Self::Changes => &[
-                InspectorTab::Comments,
-                InspectorTab::AstSymbols,
-                InspectorTab::Assistant,
-            ],
+            // Its symbols are in the list, under their file.
+            Self::Changes => &[InspectorTab::Comments, InspectorTab::Assistant],
             Self::Code => &[
                 InspectorTab::AstSymbols,
                 InspectorTab::FileInfo,
@@ -167,21 +162,39 @@ impl TabKeyboard {
 #[derive(Clone, Debug)]
 struct OwedKeyboard {
     pane: FocusPane,
-    /// The text field that has it, by its path, and when that was seen: the frame after that
-    /// shows whether the field is still on screen.
-    field: Option<(String, f64)>,
+    /// The text field that has it, and when that was seen: the frame after that shows whether
+    /// the field is still on screen.
+    field: Option<(&'static str, f64)>,
 }
 
-/// The text fields of the panes, by the key each has whatever review shows.
-const PANE_FIELDS: [&str; 7] = [
-    crate::TREE_FILTER_INPUT_KEY,
-    crate::SEARCH_INPUT_KEY,
-    crate::history_ui::COMMIT_FILTER_KEY,
-    crate::branches_ui::BRANCH_FILTER_KEY,
-    crate::FIND_INPUT_KEY,
-    crate::symbols_ui::SYMBOL_FILTER_INPUT_KEY,
-    crate::ASSISTANT_INPUT_KEY,
+/// The text of a field.
+type FieldText = fn(&mut AppState) -> &mut TextEdit;
+
+/// The text fields of the panes: the key each has whatever review shows, and its text. A field
+/// that is not here loses the keyboard to whatever arrives while the reader types.
+pub(crate) const PANE_FIELDS: [(&str, FieldText); 8] = [
+    (crate::TREE_FILTER_INPUT_KEY, |s| &mut s.tree_filter_path),
+    (crate::SEARCH_INPUT_KEY, |s| &mut s.search_input),
+    (crate::history_ui::COMMIT_FILTER_KEY, |s| {
+        &mut s.history.filter
+    }),
+    (crate::branches_ui::BRANCH_FILTER_KEY, |s| {
+        &mut s.branches.filter
+    }),
+    (crate::FIND_INPUT_KEY, |s| &mut s.find_input),
+    (crate::symbols_ui::SYMBOL_FILTER_INPUT_KEY, |s| {
+        &mut s.symbol_filter
+    }),
+    (crate::ASSISTANT_INPUT_KEY, |s| &mut s.assistant_input),
+    (crate::PUBLISH_INPUT_KEY, |s| &mut s.publish_summary),
 ];
+
+/// The field of a pane that has the keyboard. The field of a dialog is none.
+fn field_with_keyboard(tx: &Tx) -> Option<&'static str> {
+    let keys = PANE_FIELDS.iter().map(|(key, _)| *key);
+    keys.filter(|_| tx.text_focused())
+        .find(|key| tx.focus_within(key))
+}
 
 /// The pane that holds what has the keyboard.
 fn pane_with_keyboard(tx: &Tx) -> Option<FocusPane> {
@@ -214,7 +227,7 @@ pub struct FrameUi {
     /// How wide the commit beside the list is, once it was changed by hand.
     pub(crate) commit_width: Option<f32>,
     /// The cursor of History's list and the file its commits are of, while another tab shows.
-    history_cursor: usize,
+    history_cursor: ListRow,
     history_file: Option<FileHistory>,
     /// What History showed when this review was left for another one, until its tab is shown.
     history_again: Option<HistoryPlace>,
@@ -224,6 +237,10 @@ pub struct FrameUi {
     crossing: Option<Crossing>,
     /// A pane is to get the keyboard ([`AppState::give_owed_keyboard`]).
     keyboard_owed: Option<OwedKeyboard>,
+    /// The field of a pane that had the keyboard in the last poll, and the one that had it when
+    /// the dialog that is open now was opened over it.
+    field: Option<&'static str>,
+    field_below_dialog: Option<&'static str>,
     /// The pane that had the keyboard on each tab.
     pub(crate) keyboard: TabKeyboard,
     /// How far the Overview is scrolled. Once it is gone from the screen this says nothing of
@@ -255,10 +272,17 @@ impl FrameUi {
             list_brought_out: self.list_brought_out,
             history_list_hidden: self.history_list_hidden,
             commit_width: self.commit_width,
+            field: self.field,
+            field_below_dialog: self.field_below_dialog,
             // The element of the Overview is the same one: the new review starts at its top.
             overview_again: Some(0.0),
             ..Self::default()
         }
+    }
+
+    /// What tells the noted place of the selected file in the list from another one.
+    pub(crate) fn list_place_key(&self) -> Option<(u64, usize)> {
+        self.list_place.as_ref().map(|was| (was.version, was.row))
     }
 
     /// How far down the Overview is, or was when it was last on screen.
@@ -339,12 +363,11 @@ impl AppState {
         if self.workspace.is_none() {
             return;
         }
-        self.close_review_queue_page();
-        self.close_start_page();
+        self.close_home();
         self.change_tab(tab, tx);
     }
 
-    /// [`Self::show_tab`], but Home and the Review Queue page stay when they cover the review:
+    /// [`Self::show_tab`], but Home stays when it covers the review:
     /// for an answer that comes after the reader went there.
     pub(crate) fn change_tab(&mut self, tab: WindowTab, tx: Option<&mut Tx>) {
         let from = self.tab();
@@ -426,7 +449,14 @@ impl AppState {
     /// `pane` is to have the keyboard, for whatever reason but a press or a key that says so
     /// ([`Self::focus_pane`]): a tab, a commit or a review came on screen, or what covered them
     /// is gone. Whether it gets it, and when, is for [`Self::give_owed_keyboard`] to say.
+    ///
+    /// It overtakes what was asked for by name before, also for something that is gone by now:
+    /// the page gives the keyboard to Home below it, and Home can be closed in the same moment.
+    /// While something is on top, what was asked for is on top too and stays asked for.
     pub(crate) fn keyboard_to(&mut self, pane: FocusPane) {
+        if !self.dialog_open() && !self.covers_review() {
+            self.pending_focus = None;
+        }
         self.focus = pane;
         self.frame.keyboard_owed = Some(OwedKeyboard { pane, field: None });
     }
@@ -434,59 +464,56 @@ impl AppState {
     /// Decides who has the keyboard after [`Self::keyboard_to`]. Called by the poll of every
     /// frame, so what is on top and what has the keyboard at that moment is what counts:
     ///
-    /// - a dialog, Home or the Review Queue page keeps it, and the pane waits until they are gone;
+    /// - a dialog, Home or Settings keeps it, and the pane waits until they are gone;
     /// - a control that was asked for by name in the meantime gets it;
     /// - a text field keeps it for as long as it is on screen: what is typed is text, whatever
-    ///   arrives meanwhile. Whether it still is shows in the next frame;
+    ///   arrives meanwhile. Whether it still is shows in the next frame. The field under a
+    ///   dialog has it again when the dialog closes;
     /// - otherwise the pane has it.
     pub(crate) fn give_owed_keyboard(&mut self, now: f64, tx: &mut Tx) {
-        if self.dialog_open() || self.covers_review() {
+        if self.covers_review() {
+            self.frame.field = None;
+            self.frame.field_below_dialog = None;
             return;
         }
+        if self.dialog_open() {
+            let below = self.frame.field.take();
+            self.frame.field_below_dialog = self.frame.field_below_dialog.or(below);
+            return;
+        }
+        let below = self.frame.field_below_dialog.take();
+        self.frame.field = field_with_keyboard(tx);
         let Some(owed) = self.frame.keyboard_owed.take() else {
             return;
         };
         if self.pending_focus.is_some() {
             return;
         }
-        // The field of a dialog that has just closed is on its way out, and in no pane.
-        let field = tx.focused_path().filter(|_| tx.text_focused());
-        let field = field.zip(pane_with_keyboard(tx));
-        if let Some((path, asked_at)) = &owed.field {
-            if now <= *asked_at {
+        if let Some((field, asked_at)) = owed.field {
+            if now <= asked_at {
                 // The frame that shows whether the field is still there has not been built.
                 self.frame.keyboard_owed = Some(owed);
                 return;
             }
-            if let Some((_, pane)) = field.filter(|(now, _)| now == path) {
-                self.focus = pane;
+            if self.frame.field == Some(field) {
+                self.focus = pane_with_keyboard(tx).unwrap_or(owed.pane);
                 return;
             }
-        } else if let Some((field, pane)) = field {
-            self.focus = pane;
+        } else if let Some(field) = self.frame.field.or(below) {
+            self.focus = pane_with_keyboard(tx).unwrap_or(owed.pane);
             self.frame.keyboard_owed = Some(OwedKeyboard {
-                field: Some((field.to_string(), now)),
+                field: Some((field, now)),
                 ..owed
             });
             // The field of another review is another element under the same key.
-            if let Some(key) = PANE_FIELDS.into_iter().find(|key| tx.focus_within(key)) {
-                tx.focus(key, false);
-            }
+            tx.focus(field, false);
             tx.wake_after(std::time::Duration::ZERO);
             return;
         }
         // A field that was gone from the screen while it had the keyboard still says it has it,
         // and Rune would give it the keyboard when it is back, whoever has it by then.
-        for field in [
-            &mut self.tree_filter_path,
-            &mut self.search_input,
-            &mut self.history.filter,
-            &mut self.branches.filter,
-            &mut self.find_input,
-            &mut self.symbol_filter,
-            &mut self.assistant_input,
-        ] {
-            field.focused = false;
+        for (_, text) in PANE_FIELDS {
+            text(self).focused = false;
         }
         self.focus = owed.pane;
         self.pending_focus = Some(self.pane_element_key(self.focused_pane()));
@@ -627,7 +654,7 @@ impl AppState {
         self.show_history_page();
         self.history.alone = std::mem::take(&mut self.frame.history_alone);
         self.history.file = file;
-        self.history_cursor_to(cursor);
+        self.history.go_to_row(cursor);
         if commit.is_some() {
             self.history.inspector = commit;
         }
@@ -649,7 +676,10 @@ impl AppState {
         if self.tab() == WindowTab::History {
             HistoryPlace {
                 of: self.history.of.clone(),
-                cursor: self.history.cursor_again.unwrap_or(self.history.cursor),
+                all_branches: self.history.all_branches,
+                query: self.history.log.request(),
+                filter: self.history.filter.text.clone(),
+                cursor: self.history.row(),
                 file: path(&self.history.file),
                 // One that is on its way is what the reader asked for last, unless the cursor
                 // has gone on since.
@@ -661,7 +691,10 @@ impl AppState {
         } else {
             HistoryPlace {
                 of: self.history.of.clone(),
-                cursor: self.frame.history_cursor,
+                all_branches: self.history.all_branches,
+                query: self.history.log.request(),
+                filter: self.history.filter.text.clone(),
+                cursor: self.frame.history_cursor.clone(),
                 file: path(&self.frame.history_file),
                 commit: read(&self.frame.history_commit),
             }
@@ -672,6 +705,9 @@ impl AppState {
     /// commits are read then.
     pub(crate) fn keep_history_place(&mut self, place: HistoryPlace) {
         self.history.of = place.of.clone();
+        self.history.all_branches = place.all_branches;
+        self.history.log.query = place.query.clone();
+        self.history.filter = TextEdit::new(place.filter.clone());
         self.frame.history_again = Some(place);
     }
 
@@ -685,19 +721,9 @@ impl AppState {
             self.history.file = Some(FileHistory::new(path.clone()));
             self.request_file_history(path, None, false);
         }
-        self.history_cursor_to(place.cursor);
+        self.history.go_to_row(place.cursor);
         if let Some(commit) = place.commit {
             self.open_commit_at(commit);
-        }
-    }
-
-    /// The cursor of History's list goes to `row`, now or when the list has been read.
-    fn history_cursor_to(&mut self, row: usize) {
-        if self.history.is_empty() {
-            self.history.cursor_again = Some(row);
-        } else {
-            self.history.cursor = row.min(self.history.len() - 1);
-            self.history.cursor_again = None;
         }
     }
 
@@ -705,7 +731,7 @@ impl AppState {
     pub(crate) fn start_history(&mut self) {
         self.frame.history_commit = None;
         self.frame.history_alone = false;
-        self.frame.history_cursor = 0;
+        self.frame.history_cursor = ListRow::default();
         self.frame.history_file = None;
         self.frame.history_again = None;
     }
@@ -747,8 +773,10 @@ impl AppState {
                 self.nav_rows_changed();
                 self.pending_nav_scroll = Some(self.views.memory().nav_scroll);
             }
-            WindowTab::Changes | WindowTab::Code => {}
+            WindowTab::Changes | WindowTab::Code => return,
         }
+        // The pane that had it can be gone: Overview and History have others.
+        self.keyboard_to_kept_pane();
     }
 
     /// Why a key or command that acts on the file in the pane does nothing on this tab. Returns
@@ -904,7 +932,7 @@ impl AppState {
         };
         let (list, panel) = match self.tab() {
             WindowTab::Overview => (false, false),
-            WindowTab::Changes | WindowTab::Code => (self.nav_open, self.inspector_open),
+            WindowTab::Changes | WindowTab::Code => (self.nav_open, self.panel_wanted()),
             WindowTab::History => return self.history_panes(room),
         };
         fit_panes(
@@ -918,12 +946,17 @@ impl AppState {
     /// Whether the main pane is too narrow for the path of its file beside the header's
     /// buttons: the path then has a line of its own, and the buttons as many as they need.
     pub(crate) fn main_pane_is_narrow(&self, theme: &GuiTheme) -> bool {
-        let width = self.frame.window_width.get();
+        self.main_pane_width()
+            .is_some_and(|width| width < 50.0 * theme.fonts.small.size)
+    }
+
+    /// How wide the main pane is beside the list and the panel; `None` before the first frame,
+    /// which says how wide the window is.
+    pub(crate) fn main_pane_width(&self) -> Option<f32> {
+        let window = self.frame.window_width.get();
         let beside = self.panes();
         let taken = |pane: Option<f32>| pane.map_or(0.0, |w| w + SPLITTER_WIDTH);
-        width > 0.0
-            && width - STRIP_WIDTH - taken(beside.list) - taken(beside.panel)
-                < 50.0 * theme.fonts.small.size
+        (window > 0.0).then(|| window - STRIP_WIDTH - taken(beside.list) - taken(beside.panel))
     }
 
     /// The width of the list on the left, as it shows or would show.
@@ -939,6 +972,12 @@ impl AppState {
     /// Whether the file list, or History's list, is on screen.
     pub fn list_shown(&self) -> bool {
         self.panes().list.is_some()
+    }
+
+    /// Whether something is to show beside the main pane where there is room: the side panel,
+    /// or a form in its place, which leaves the panel open or closed as it was.
+    fn panel_wanted(&self) -> bool {
+        self.inspector_open || self.side_form().is_some()
     }
 
     /// Whether the side panel is on screen. History has a commit in its place.
@@ -959,7 +998,7 @@ impl AppState {
                 if !self.list_shown() {
                     self.nav_open = true;
                     self.frame.list_brought_out = true;
-                } else if self.inspector_open && !self.panel_shown() {
+                } else if self.panel_wanted() && !self.panel_shown() {
                     self.frame.list_brought_out = false;
                 } else {
                     self.nav_open = false;
@@ -974,6 +1013,7 @@ impl AppState {
         if !self.tab_shows_file() {
             self.show_panel(InspectorTab::Comments);
         } else if self.panel_shown() {
+            self.close_side_form();
             self.inspector_open = false;
         } else {
             self.inspector_open = true;
@@ -986,9 +1026,7 @@ impl AppState {
     /// `i`: the comments beside the changes, or away with them. Code has no comments: there it
     /// is the side panel.
     pub fn toggle_comments(&mut self) {
-        if self.tab() == WindowTab::Changes
-            && !(self.panel_shown() && self.inspector_tab == InspectorTab::Comments)
-        {
+        if self.tab() == WindowTab::Changes && !self.shows_panel_tab(InspectorTab::Comments) {
             self.show_panel(InspectorTab::Comments);
         } else {
             self.toggle_side_panel();
@@ -1009,10 +1047,24 @@ impl AppState {
             WindowTab::History => self.show_tab(WindowTab::Code, None),
             WindowTab::Changes | WindowTab::Code => {}
         }
+        if self.tab() == WindowTab::Changes && tab == InspectorTab::AstSymbols {
+            // They are in the list there, under the file in the pane.
+            if !self.list_shown() {
+                self.nav_open = true;
+                self.frame.list_brought_out = true;
+            }
+            return;
+        }
         let tabs = self.tab().panel_tabs();
+        self.close_side_form();
         self.inspector_open = true;
-        self.frame.list_brought_out = false;
+        self.give_panel_its_place();
         self.inspector_tab = if tabs.contains(&tab) { tab } else { tabs[0] };
+    }
+
+    /// In a window with room for one of them, the panel shows and not the list.
+    pub(crate) fn give_panel_its_place(&mut self) {
+        self.frame.list_brought_out = false;
     }
 
     /// The side panel tab after or before the one that shows (`gt`, `gT`).
@@ -1022,7 +1074,8 @@ impl AppState {
             self.status_message = Some(format!("{} has no side panel.", self.tab().label()));
             return;
         };
-        let at = tabs.iter().position(|t| *t == self.inspector_tab);
+        let shown = self.panel_tab();
+        let at = tabs.iter().position(|t| Some(*t) == shown);
         let to = match (at, back) {
             (None, _) => 0,
             (Some(at), false) => (at + 1) % tabs.len(),
@@ -1034,8 +1087,8 @@ impl AppState {
 
     // ----- The next file ------------------------------------------------------------------
 
-    /// `]`: opens the file after the selected one in the list, on Overview the one the review
-    /// goes on with.
+    /// `]`: opens the next file: on Changes the one [`AppState::next_file`] names, on Code the
+    /// one after it in the list. On Overview it goes back to the review.
     pub fn open_next_file(&mut self, tx: &mut Tx) {
         match self.tab() {
             WindowTab::Overview => {
@@ -1046,14 +1099,20 @@ impl AppState {
                 self.acts_on_tab_file();
                 return;
             }
+            WindowTab::Changes => {
+                match self.next_file() {
+                    Some(next) => self.open_changed_file(&next.path, tx),
+                    None => self.status_message = Some(self.no_next_file_sentence()),
+                }
+                return;
+            }
             WindowTab::Code if self.search_list_shown() => return self.next_file_of_search(tx),
-            WindowTab::Changes | WindowTab::Code => {}
+            WindowTab::Code => {}
         }
         let rows = self.nav_rows();
-        let next = self.next_file_row(&rows);
-        match next {
+        match self.next_file_row(&rows) {
             Some(row) => self.set_nav_cursor(row, &rows, tx),
-            None => self.status_message = Some("That was the last file of the list.".to_string()),
+            None => self.status_message = Some(self.no_next_file_sentence()),
         }
     }
 
@@ -1061,7 +1120,7 @@ impl AppState {
     ///
     /// A mark can take the selected file out of the list, or to another place in it. The next
     /// file then is the one that followed it before.
-    fn next_file_row(&self, rows: &NavRows) -> Option<usize> {
+    pub(crate) fn next_file_row(&self, rows: &NavRows) -> Option<usize> {
         let row_of = |path: &str| {
             (0..rows.len()).find(|&row| rows.file_path(row, &self.entries) == Some(path))
         };
@@ -1122,17 +1181,6 @@ impl AppState {
             row,
             next,
         });
-    }
-
-    // ----- What the title bar says --------------------------------------------------------
-
-    /// How many comments the pull request's Finish review sends: the ones that are not on the
-    /// host yet.
-    fn comments_to_send(&self) -> usize {
-        self.all_comments
-            .iter()
-            .filter(|comment| publish_sends(comment))
-            .count()
     }
 }
 
@@ -1291,14 +1339,12 @@ fn title_bar_width(s: &AppState, theme: &GuiTheme, kit: &Kit) -> f32 {
         + TAB_GAP * (WindowTab::ALL.len() - 1) as f32
         + count(s.summary.total_files, 6.0);
     let palette = theme.fonts.ui.line_height + 10.0;
-    let mut width = 2.0 * TITLE_BAR_PADDING + NAME_MIN_WIDTH + tabs + palette;
-    // Between the name, the tabs, the space, the palette and the insets at both ends.
-    let mut gaps = 5.0;
-    if s.external.pull_request.is_some() {
-        width += strong(FINISH_REVIEW) + 2.0 * TAB_PADDING + count(s.comments_to_send(), 8.0);
-        gaps += 1.0;
-    }
-    width + gaps * TITLE_BAR_GAP
+    let action =
+        strong(s.primary_action_label()) + 2.0 * TAB_PADDING + count(primary_action_count(s), 8.0);
+    // Between the name, the tabs, the space, the palette, the action and the insets at both
+    // ends.
+    let gaps = 6.0 * TITLE_BAR_GAP;
+    2.0 * TITLE_BAR_PADDING + NAME_MIN_WIDTH + tabs + palette + action + gaps
 }
 
 /// The name of what is open, or of the page over it. A press opens the switcher.
@@ -1320,15 +1366,17 @@ fn name_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             .color(theme.muted)
     };
     let spoken = match s.open_title() {
-        _ if s.queue.page.open => {
-            name = name.child(strong("Review Queue".to_string()));
-            "Review Queue".to_string()
+        _ if s.settings.open => {
+            name = name
+                .child(icon(&SETTINGS_ICON, side).color(theme.muted).a11y_hidden())
+                .child(strong("Settings".to_string()));
+            "Settings".to_string()
         }
-        None => {
+        _ if s.home.open => {
             name = name.child(strong("Home".to_string()));
             "Home".to_string()
         }
-        Some(_) if s.start_page_open => {
+        None => {
             name = name.child(strong("Home".to_string()));
             "Home".to_string()
         }
@@ -1488,16 +1536,21 @@ fn palette_button(s: &AppState, theme: &GuiTheme) -> El {
         )
 }
 
-/// The one main button of what is open: Finish review for a pull request. Local work has none
-/// yet; what it gets goes here.
+/// What the main button counts: the comments that finishing sends, or that are handed off.
+fn primary_action_count(s: &AppState) -> usize {
+    s.form_comments(s.primary_form()).len()
+}
+
+/// The one main button of what is open: Finish review for a pull request, Hand off for work
+/// that is only on this machine.
 fn primary_action(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
-    if s.covers_review() {
+    if s.covers_review() || s.workspace.is_none() {
         return None;
     }
-    s.external.pull_request.as_ref()?;
-    let count = s.comments_to_send();
+    let name = s.primary_action_label();
+    let count = primary_action_count(s);
     let mut label = row().gap(8.0).center_y().child(
-        text(FINISH_REVIEW)
+        text(name)
             .font(theme.ui_semibold(kit))
             .color(theme.on_accent),
     );
@@ -1508,6 +1561,10 @@ fn primary_action(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
                 .color(theme.on_accent),
         );
     }
+    let what = match s.primary_form() {
+        SideForm::Finish => "to send",
+        SideForm::HandOff => "open",
+    };
     Some(
         row()
             .key(PRIMARY_ACTION_KEY)
@@ -1516,22 +1573,17 @@ fn primary_action(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
             .keyboard_focus_only()
             .press_on_return()
             .label(match count {
-                0 => "Finish review".to_string(),
-                1 => "Finish review, 1 comment to send".to_string(),
-                n => format!("Finish review, {n} comments to send"),
+                0 => name.to_string(),
+                1 => format!("{name}, 1 comment {what}"),
+                n => format!("{name}, {n} comments {what}"),
             })
-            .help("Finish review (P)")
+            .help(format!("{name} (P)"))
             .px(TAB_PADDING)
             .py(5.0)
             .radius(6.0)
             .fill(theme.accent)
             .cursor(Cursor::Pointer)
-            .on_press(|st: &mut AppState, tx: &mut Tx| {
-                st.open_publish_modal();
-                if st.publish_open {
-                    tx.focus_when_shown(PUBLISH_INPUT_KEY, false);
-                }
-            })
+            .on_press(AppState::open_primary_action)
             .child(label),
     )
 }
@@ -1559,7 +1611,7 @@ pub(crate) fn page_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .flex_wrap();
     let controls = match s.tab() {
         WindowTab::Overview => overview_bar(controls, s, theme, kit),
-        WindowTab::Changes => changes_bar(controls, s, theme, kit),
+        WindowTab::Changes => crate::changes_ui::page_controls(controls, s, theme, kit),
         WindowTab::Code => code_bar(controls, s, theme, kit),
         WindowTab::History => history_bar(controls, s, theme, kit),
     };
@@ -1576,14 +1628,15 @@ pub(crate) fn page_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         bar = bar.child(toggle_button(SidePanel::Navigator, s, theme));
     }
     bar = bar.child(controls);
-    if s.tab_shows_file() {
-        bar = bar.child(toggle_button(SidePanel::Inspector, s, theme));
+    match s.tab() {
+        WindowTab::Changes => bar.child(crate::changes_ui::panel_buttons(s, theme, kit)),
+        WindowTab::Code => bar.child(toggle_button(SidePanel::Inspector, s, theme)),
+        WindowTab::Overview | WindowTab::History => bar,
     }
-    bar
 }
 
 /// A button of a page's bar.
-fn bar_button(
+pub(crate) fn bar_button(
     key: &'static str,
     label: impl Into<String>,
     active: bool,
@@ -1667,58 +1720,6 @@ fn overview_bar(controls: El, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     review_facts(controls, s, theme, kit).child(progress_text(s, theme, kit))
 }
 
-/// The bar of Changes: what is compared, the progress, what part of the work the list holds,
-/// and how a diff is drawn.
-fn changes_bar(controls: El, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let mut controls = review_facts(controls, s, theme, kit)
-        .child(progress_text(s, theme, kit))
-        .child(el().grow(1.0).min_w(0.0).h(1.0));
-    // A pull request or a comparison is not one of the checked-out branch's modes: it has its
-    // own pill, and the mode buttons next to it go back to the checked-out branch.
-    if !s.config.target.is_checked_out() {
-        controls = controls.child(
-            row()
-                .key("mode-pull-request")
-                .px(8.0)
-                .py(4.0)
-                .radius(5.0)
-                .fill(theme.selected_bg)
-                .border(1.0, theme.accent)
-                .child(
-                    text(s.config.target.label())
-                        .font(theme.small(kit))
-                        .color(theme.accent),
-                ),
-        );
-    }
-    for (key, label, target) in [
-        ("mode-branch", "Branch+WT", DiffTarget::BranchAndWorkingTree),
-        ("mode-committed", "Committed", DiffTarget::CommittedOnly),
-        (
-            "mode-uncommitted",
-            "Uncommitted",
-            DiffTarget::UncommittedOnly,
-        ),
-        ("mode-since", "Since Review", DiffTarget::SinceLastReview),
-    ] {
-        let active = s.config.target == target;
-        controls = controls.child(bar_button(key, label, active, theme, kit).on_press(
-            move |st: &mut AppState| {
-                st.request_target_switch(target.clone());
-            },
-        ));
-    }
-    controls
-        .child(
-            bar_button("btn-layout", s.diff_layout.label(), false, theme, kit)
-                .on_press(|st: &mut AppState| st.diff_layout = st.diff_layout.toggle()),
-        )
-        .child(
-            bar_button("btn-ws", "-w", s.diff_opts.ignore_whitespace, theme, kit)
-                .on_press(|st: &mut AppState| st.toggle_whitespace()),
-        )
-}
-
 /// Says that the files are read from the object database, for a review that is not of the
 /// checked-out branch.
 fn snapshot_badge(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
@@ -1746,7 +1747,7 @@ fn snapshot_badge(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
 /// The bar of Code: whether the files are read-only, and the way to what the review changes.
 fn code_bar(controls: El, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let chip = glintdiff_core::workspace_view::repo_chip_label(
-        s.summary.total_files,
+        s.summary.shown_files,
         s.summary.total_additions,
         s.summary.total_deletions,
     )

@@ -498,6 +498,7 @@ impl PullRequestKey {
             base: self.base_ref(),
             head: self.head_ref(),
             name: None,
+            part: crate::review_scope::RangePart::All,
         }
     }
 
@@ -1800,6 +1801,7 @@ mod tests {
                 base: "main".into(),
                 head: "feature".into(),
                 name: None,
+                part: crate::review_scope::RangePart::All,
             }),
             None
         );
@@ -1837,6 +1839,7 @@ mod tests {
             merge_base_oid: None,
             on_base_branch: false,
             commits: Vec::new(),
+            part: crate::review_scope::ResolvedPart::All,
         };
         assert_eq!(review_branch(&comparison, None), "feat/PROJ-7-login");
         assert_eq!(review_title(&comparison, None), "feat/PROJ-7-login");
@@ -1887,6 +1890,7 @@ mod tests {
             merge_base_oid: None,
             on_base_branch: false,
             commits: Vec::new(),
+            part: crate::review_scope::ResolvedPart::All,
         };
         let pr = PullRequestInfo {
             provider: "github".into(),
