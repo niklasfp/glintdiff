@@ -796,12 +796,20 @@ fn loading_label(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
 
 /// Where a file header has the path, and beside it the file that is being loaded: what the
 /// buttons leave of the line, or a line of its own. It is never narrower than the name of the
-/// file, so the buttons that do not fit beside that go on the next line.
-fn path_column(path: &str, narrow: bool, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+/// file, so the buttons that do not fit beside that go on the next line. `taken` is what stands
+/// beside all of these lines.
+fn path_column(
+    path: &str,
+    narrow: bool,
+    taken: f32,
+    s: &AppState,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
     let name = path.rsplit('/').next().unwrap_or(path).chars().count();
-    let line = s
-        .main_pane_width()
-        .map_or(f32::INFINITY, |pane| (pane - FILE_HEADER_INSET).max(0.0));
+    let line = s.main_pane_width().map_or(f32::INFINITY, |pane| {
+        (pane - FILE_HEADER_INSET - taken).max(0.0)
+    });
     let room = file_name_width(name, theme).min(line);
     let column = row()
         .key(FILE_PATH_COLUMN_KEY)
@@ -816,13 +824,23 @@ fn path_column(path: &str, narrow: bool, s: &AppState, theme: &GuiTheme, kit: &K
         })
         .children(loading_label(s, theme, kit));
     if narrow {
-        return column.w_full();
+        // As high as a button, for the one at the end of its line.
+        return column.w_full().min_h(theme.fonts.small.line_height + 8.0);
     }
     column.w(room).grow(1.0)
 }
 
 /// What a file header takes from the width of its pane at both sides, rounded up.
 const FILE_HEADER_INSET: f32 = 32.0;
+
+/// The space at both sides of the words of the button that marks a file.
+const MARK_BUTTON_INSET: f32 = 10.0;
+
+/// What the button that marks a file takes of the header's width, with the gap before it. Never
+/// less than it is: the words are counted at the width of a wide letter.
+fn mark_button_width(words: &str, theme: &GuiTheme) -> f32 {
+    words.chars().count() as f32 * 0.65 * theme.fonts.small.size + 2.0 * MARK_BUTTON_INSET + 8.0
+}
 
 /// How wide a file name of `chars` characters is in a file header, with the ellipsis of the
 /// folders before it.
@@ -878,19 +896,31 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
     let narrow = s.main_pane_is_narrow(theme);
     // A submodule pointer has no file behind it: the header offers nothing that needs one.
     let has_file = !focused.stat.is_submodule();
-    let file_header =
+    let mark = if focused.shown_reviewed {
+        // There is more of the file than what is marked.
+        "◐ Reviewed here"
+    } else if read {
+        "✓ Reviewed"
+    } else {
+        "Mark Reviewed"
+    };
+    // The path and what is less important than the mark, in as many lines as they need.
+    let beside_mark =
         row()
-            .key("diff-file-header")
-            // Another height lands at once here and in the code below, which would slide otherwise.
             .instant_changes()
-            .w_full()
-            .px(12.0)
-            .py(8.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .flex_wrap()
             .gap(8.0)
             .center_y()
-            .fill(theme.panel)
-            .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
-            .child(path_column(&focused.stat.path, narrow, s, theme, kit))
+            .child(path_column(
+                &focused.stat.path,
+                narrow,
+                mark_button_width(mark, theme),
+                s,
+                theme,
+                kit,
+            ))
             .child(
                 text(if has_file {
                     format!(
@@ -999,30 +1029,28 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
                         })
                         .child(text("Editor").font(theme.small(kit)).color(theme.ink))
                 }),
-            )
-            .child(
-                row()
-                    .key("btn-mark-reviewed")
-                    .px(10.0)
-                    .py(4.0)
-                    .radius(5.0)
-                    .fill(if read { theme.good } else { theme.accent })
-                    .on_press(|st: &mut AppState| st.toggle_focused_file_reviewed())
-                    .child(
-                        text(if focused.shown_reviewed {
-                            // There is more of the file than what is marked.
-                            "◐ Reviewed here"
-                        } else if read {
-                            "✓ Reviewed"
-                        } else {
-                            "Mark Reviewed"
-                        })
-                        .font(theme.small(kit))
-                        .color(theme.on_accent),
-                    ),
             );
-
-    let file_header = file_header.flex_wrap();
+    let mark_button = row()
+        .key("btn-mark-reviewed")
+        .px(MARK_BUTTON_INSET)
+        .py(4.0)
+        .radius(5.0)
+        .fill(if read { theme.good } else { theme.accent })
+        .on_press(|st: &mut AppState| st.toggle_focused_file_reviewed())
+        .child(text(mark).font(theme.small(kit)).color(theme.on_accent));
+    let file_header = row()
+        .key("diff-file-header")
+        // Another height lands at once here and in the code below, which would slide otherwise.
+        .instant_changes()
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(8.0)
+        .fill(theme.panel)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+        .child(beside_mark)
+        // At the end of the first line, however many the others take.
+        .child(col().child(mark_button));
 
     let mut content = main_content("diff-content", 6.0);
 
@@ -1346,7 +1374,7 @@ fn render_source_pane(
                         .color(theme.accent),
                 )
         }))
-        .child(path_column(&sv.path, narrow, s, theme, kit));
+        .child(path_column(&sv.path, narrow, 0.0, s, theme, kit));
     if gone.is_none() {
         header = header.child(
             text(format!("{line_count} lines · {} B", sv.blob.size))

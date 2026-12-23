@@ -161,6 +161,18 @@ fn a_file_header_has_room_for_the_name_of_the_file_at_every_width() {
                 "{case}: {path:?} in {column:?}"
             );
             assert!(button[0] + button[2] <= left + wide, "{case}: {button:?}");
+            // What matters most stays on the first line, whatever the others need.
+            if tab == "2" {
+                let middle = path[1] + path[3] / 2.0;
+                assert!(
+                    button[1] <= middle && middle <= button[1] + button[3],
+                    "{case}: {button:?} beside {path:?}"
+                );
+                for other in ["btn-file-comment", "btn-jump-back", "btn-open-editor"] {
+                    let [x, _, w, _] = element_rect(&rt, other);
+                    assert!(x + w <= button[0], "{case}: {other}");
+                }
+            }
         }
     }
 }
