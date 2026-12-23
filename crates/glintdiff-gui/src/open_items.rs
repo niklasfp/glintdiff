@@ -25,7 +25,7 @@ use glintdiff_core::refs::{WorktreeInfo, review_name};
 use glintdiff_core::review_queue::{Known, QueueRow};
 use glintdiff_core::review_scope::RangePart;
 use glintdiff_core::store::FilesDone;
-use glintdiff_core::workspace_view::WorkspaceViews;
+use glintdiff_core::workspace_view::{TreeFilters, WorkspaceViews};
 
 use crate::code_ui::CodePlace;
 use crate::frame_ui::{TabKeyboard, WindowTab, nav_scope_of, shortcut};
@@ -45,6 +45,8 @@ pub(crate) struct ReviewPlace {
     pub(crate) code: Option<MainPlace>,
     /// What Code showed beside its file: the search in its list.
     pub(crate) page: CodePlace,
+    /// What its lists of files were filtered by.
+    pub(crate) filters: TreeFilters,
     pub(crate) history: HistoryPlace,
     /// How far the Overview was scrolled.
     pub(crate) overview: f32,
@@ -307,6 +309,7 @@ impl AppState {
             changes: self.frame.changes_place.clone(),
             code: self.code_place_kept(),
             page: self.code_page_place(),
+            filters: self.tree_filters.clone(),
             history: self.history_place(),
             overview: self.frame.overview_offset(),
             keyboard: self.frame.keyboard,
@@ -502,6 +505,8 @@ impl AppState {
         self.restore_view_state();
         let page = arriving.as_ref().map(|place| place.page.clone());
         self.restore_code_page(page.unwrap_or_default());
+        let filters = arriving.as_ref().map(|place| place.filters.clone());
+        self.restore_list_filters(filters.unwrap_or_default());
         if let Some(place) = arriving {
             self.frame.changes_place = place.changes;
             self.frame.code_place = place.code;

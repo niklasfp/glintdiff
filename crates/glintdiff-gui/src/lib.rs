@@ -34,6 +34,7 @@ pub mod home_detail_ui;
 pub mod home_ui;
 pub mod link_card_ui;
 pub mod links_ui;
+pub mod list_header;
 pub mod login_env;
 pub mod markdown_ui;
 pub mod mermaid_ui;
@@ -215,7 +216,7 @@ impl NavScope {
     }
 }
 
-/// File navigator grouping mode (parity with TUI).
+/// The order the changed files are listed in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NavViewMode {
     #[default]
@@ -227,6 +228,15 @@ pub enum NavViewMode {
 }
 
 impl NavViewMode {
+    /// In the order of the menu, which is the one `t` goes through.
+    pub const ALL: [Self; 5] = [
+        Self::TriageGroups,
+        Self::DirectoryTree,
+        Self::FlatChurn,
+        Self::FlatPath,
+        Self::FlatUnreviewed,
+    ];
+
     pub fn next(self) -> Self {
         match self {
             Self::TriageGroups => Self::DirectoryTree,
@@ -239,11 +249,11 @@ impl NavViewMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::TriageGroups => "Triage",
-            Self::DirectoryTree => "Tree",
-            Self::FlatChurn => "Churn",
-            Self::FlatPath => "Path",
-            Self::FlatUnreviewed => "Unreviewed",
+            Self::TriageGroups => "Groups",
+            Self::DirectoryTree => "Folders",
+            Self::FlatChurn => "Largest change first",
+            Self::FlatPath => "By path",
+            Self::FlatUnreviewed => "Unreviewed first",
         }
     }
 }
@@ -462,8 +472,10 @@ pub enum PaletteAction {
     FindInFile,
     /// The textual references of the symbol under the cursor (`gr`).
     FindReferences,
-    /// Put the keyboard in the sidebar's repository path filter (`gF`).
+    /// Put the keyboard in the filter field of the list of files (`gF`).
     FilterFilesByPath,
+    /// List the changed files in this order.
+    SetListOrder(NavViewMode),
     /// The next language of the repository tree.
     CycleFileLanguage,
     /// Show or hide the generated and vendored files of the tree.
@@ -506,7 +518,7 @@ fn repo_view_commands() -> [(&'static str, Option<&'static str>, PaletteAction);
             PaletteAction::FindReferences,
         ),
         (
-            "Filter Files by Path",
+            "Filter Files by Name or Folder",
             Some("gF"),
             PaletteAction::FilterFilesByPath,
         ),
@@ -755,6 +767,8 @@ pub struct AppState {
     pub nav_filter: NavFilter,
     pub collapsed_buckets: HashSet<TriageBucket>,
     pub collapsed_dirs: HashSet<String>,
+    /// The header of the lists of files.
+    pub list_ui: list_header::ListUi,
     pub repo_files: Vec<String>,
     /// What the tree knows about each listed file: its language, and whether it is generated
     /// or vendored. Read on the worker thread once per listing.
@@ -766,13 +780,13 @@ pub struct AppState {
     pub repo_files_target: Option<DiffTarget>,
     /// The repository file listing stopped at its cap, so the tree is incomplete.
     pub repo_files_truncated: bool,
-    /// Repo View's tree filters: path substring, one language, hide generated and vendored.
+    /// What the lists of files are filtered by: a part of the path for both, and for all files
+    /// also one language and whether generated and vendored ones are hidden.
     pub tree_filters: TreeFilters,
-    /// The listed files the filters show, and how many of the listing they are, worked out
+    /// The files of the repository the filters show, worked out
     /// when the listing or a filter changed: never while a frame is drawn.
     pub repo_files_shown: Vec<String>,
-    pub repo_files_summary: Option<String>,
-    /// The sidebar's path filter field.
+    /// The filter field of the lists.
     pub tree_filter_path: TextEdit,
     /// What Code knows beyond the file in its pane.
     pub code: code_ui::CodeUi,
@@ -1239,6 +1253,7 @@ impl AppState {
             nav_filter: NavFilter::All,
             collapsed_buckets,
             collapsed_dirs: HashSet::new(),
+            list_ui: list_header::ListUi::default(),
             repo_files: Vec::new(),
             repo_file_info: Vec::new(),
             repo_files_loaded: false,
@@ -1247,7 +1262,6 @@ impl AppState {
             repo_files_truncated: false,
             tree_filters: TreeFilters::default(),
             repo_files_shown: Vec::new(),
-            repo_files_summary: None,
             tree_filter_path: TextEdit::default(),
             code: code_ui::CodeUi::default(),
             search: None,
@@ -1783,23 +1797,14 @@ impl AppState {
         &self.repo_files_shown
     }
 
-    /// How many files the filters show, while they show fewer than all of them.
-    pub fn tree_filter_summary(&self) -> Option<&str> {
-        self.repo_files_summary.as_deref()
-    }
-
-    /// Works out what the tree shows and how many files that is. Called when the listing or a
+    /// Works out what the tree shows. Called when the listing or a
     /// filter changes, never while a frame is drawn.
     pub(crate) fn refresh_repo_files_shown(&mut self) {
-        let shown: Vec<String> = if self.repo_file_info.is_empty() {
+        self.repo_files_shown = if self.repo_file_info.is_empty() {
+            let needle = self.tree_filters.needle();
             self.repo_files
                 .iter()
-                .filter(|path| {
-                    self.tree_filters.path.is_empty()
-                        || path
-                            .to_lowercase()
-                            .contains(&self.tree_filters.path.to_lowercase())
-                })
+                .filter(|path| TreeFilters::is_in_path(path, &needle))
                 .cloned()
                 .collect()
         } else {
@@ -1808,31 +1813,11 @@ impl AppState {
                 .map(|info| info.path.clone())
                 .collect()
         };
-        let total = if self.repo_file_info.is_empty() {
-            self.repo_files.len()
-        } else {
-            self.repo_file_info.len()
-        };
-        self.repo_files_summary = self
-            .tree_filters
-            .summary(shown.len(), total)
-            .map(|summary| summary.to_string());
-        self.repo_files_shown = shown;
     }
 
     /// The languages the tree holds, for the language chip.
     pub fn tree_languages(&self) -> Vec<String> {
         TreeFilters::languages(&self.repo_file_info)
-    }
-
-    /// Applies the path typed into the sidebar's filter field.
-    pub fn sync_tree_filter_path(&mut self) {
-        let typed = self.tree_filter_path.text.clone();
-        if self.tree_filters.path == typed {
-            return;
-        }
-        self.tree_filters.path = typed;
-        self.nav_rows_changed();
     }
 
     /// Moves the language filter to the next language of the tree, or to all of them.
@@ -1858,17 +1843,6 @@ impl AppState {
         self.nav_rows_changed();
     }
 
-    /// Puts the keyboard in Repo View's path filter field (`gF`).
-    pub fn focus_tree_filter(&mut self) {
-        self.switch_workspace_view(WorkspaceView::Repo, None);
-        if !self.list_shown() {
-            self.toggle_file_list();
-        }
-        self.show_code_list(search_ui::CodeList::Files);
-        self.focus = FocusPane::Files;
-        self.pending_focus = Some(TREE_FILTER_INPUT_KEY);
-    }
-
     /// Moves keyboard focus to the diff or source overview rail so arrow / `j`/`k`/`n`/`p` keys
     /// step through marks and announce them. `Esc` returns focus to the main pane.
     pub fn focus_overview_rail(&mut self) {
@@ -1887,9 +1861,7 @@ impl AppState {
 
     /// Shows the whole repository tree again.
     pub fn clear_tree_filters(&mut self) {
-        self.tree_filters = TreeFilters::default();
-        self.tree_filter_path = TextEdit::default();
-        self.nav_rows_changed();
+        self.restore_list_filters(TreeFilters::default());
     }
 
     /// The identifier under the cursor in the file the main pane shows, for `gr`.
@@ -2076,20 +2048,6 @@ impl AppState {
     pub fn jump_to_review_at(&mut self, line: u32, tx: Option<&mut Tx>) {
         self.active_diff_cursor = Some((DiffSide::New, line, None));
         self.jump_to_review_from_repo(tx);
-    }
-
-    /// Opens every folder above `path` in the navigator's tree.
-    pub(crate) fn expand_parents_of(&mut self, path: &str) {
-        let mut parent = std::path::Path::new(path)
-            .parent()
-            .map(std::path::Path::to_path_buf);
-        while let Some(dir) = parent {
-            let dir = dir.to_string_lossy().replace('\\', "/");
-            self.collapsed_dirs.remove(&dir);
-            parent = std::path::Path::new(&dir)
-                .parent()
-                .map(std::path::Path::to_path_buf);
-        }
     }
 
     /// Shows `tab` in the side panel and opens the panel when it is hidden (`gt`, `gT`). The
@@ -2393,14 +2351,6 @@ impl AppState {
         if scope == NavScope::AllFiles {
             self.ensure_repo_files_loaded();
         }
-    }
-
-    /// Toggles collapsed state of a directory in the file tree (preserved across reloads).
-    pub fn toggle_dir_collapsed(&mut self, dir_path: &str) {
-        if !self.collapsed_dirs.remove(dir_path) {
-            self.collapsed_dirs.insert(dir_path.to_string());
-        }
-        self.nav_rows_changed();
     }
 
     /// Toggles between `Diff` and read-only `Source` view for the currently selected file.
@@ -3692,7 +3642,7 @@ impl AppState {
                     PaletteAction::FindReferences,
                 ),
                 (
-                    "Filter Files by Path",
+                    "Filter Files by Name or Folder",
                     Some("gF"),
                     PaletteAction::FilterFilesByPath,
                 ),
@@ -3712,6 +3662,18 @@ impl AppState {
                     PaletteAction::ClearFileFilters,
                 ),
             ]);
+            if self.view() == WorkspaceView::Review {
+                commands.extend(NavViewMode::ALL.map(|order| {
+                    let name = match order {
+                        NavViewMode::TriageGroups => "Order: Groups",
+                        NavViewMode::DirectoryTree => "Order: Folders",
+                        NavViewMode::FlatChurn => "Order: Largest Change First",
+                        NavViewMode::FlatPath => "Order: By Path",
+                        NavViewMode::FlatUnreviewed => "Order: Unreviewed First",
+                    };
+                    (name, Some("t"), PaletteAction::SetListOrder(order))
+                }));
+            }
             // Code Mode is offered only where it can be.
             if self.code_mode_offered() {
                 commands.push((
@@ -4146,6 +4108,7 @@ impl AppState {
             PaletteAction::FindInFile => self.open_find_in_file(),
             PaletteAction::FindReferences => self.open_references(None),
             PaletteAction::FilterFilesByPath => self.focus_tree_filter(),
+            PaletteAction::SetListOrder(order) => self.set_list_order(order),
             PaletteAction::CycleFileLanguage => self.cycle_tree_language(),
             PaletteAction::ToggleGeneratedFiles => self.toggle_hide_generated(),
             PaletteAction::ClearFileFilters => self.clear_tree_filters(),
@@ -4537,6 +4500,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return palette_key(s, e, tx);
     }
 
+    if s.list_ui.order_menu.is_some() {
+        s.pending_g = false;
+        list_header::order_menu_key(s, e, tx);
+        return true;
+    }
     if s.changes.scope.is_some() {
         s.pending_g = false;
         // Nothing behind the list takes a key while it is open.
@@ -5058,7 +5026,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             "t" => {
-                s.nav_mode = s.nav_mode.next();
+                s.set_list_order(s.nav_mode.next());
                 true
             }
             "a" => {
@@ -6124,6 +6092,21 @@ pub const SCENES: &[SceneDef] = &[
         changes_ui::half_reviewed_scene(s);
         s.inspector_open = true;
         s.point_at_end_of_bar();
+    }),
+    ("changes-filter", |s| {
+        // A part of the open file's name, so that something is found in any repository.
+        changes_ui::changes_scene(s, false);
+        let path = s.selected_path.clone().unwrap_or_default();
+        let name = path.rsplit('/').next().unwrap_or_default();
+        list_header::filter_scene(s, &name.chars().take(2).collect::<String>());
+    }),
+    ("changes-filter-empty", |s| {
+        changes_ui::changes_scene(s, false);
+        list_header::filter_scene(s, "no such file");
+    }),
+    ("changes-order", |s| {
+        changes_ui::changes_scene(s, false);
+        s.toggle_order_menu();
     }),
     ("changes-scopes", |s| {
         changes_ui::changes_scene(s, false);

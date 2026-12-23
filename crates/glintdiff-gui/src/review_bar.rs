@@ -146,6 +146,7 @@ impl ReviewBar {
                 NavScope::Changed => s.nav_mode,
             },
             filter: NavFilter::All,
+            needle: "",
             collapsed_buckets: &nothing_closed.0,
             collapsed_dirs: &nothing_closed.1,
             counts_settled: s.counts_settled(),

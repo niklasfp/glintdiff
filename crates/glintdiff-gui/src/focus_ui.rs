@@ -457,7 +457,7 @@ impl AppState {
                 collapsed: false,
                 ..
             }) => {
-                self.collapsed_buckets.insert(*bucket);
+                self.toggle_bucket(*bucket);
                 return;
             }
             Some(NavRow::Tree {
@@ -495,7 +495,7 @@ impl AppState {
                 bucket, collapsed, ..
             }) => {
                 if *collapsed {
-                    self.collapsed_buckets.remove(bucket);
+                    self.toggle_bucket(*bucket);
                 }
             }
             Some(NavRow::Tree {
@@ -530,11 +530,7 @@ impl AppState {
     /// the keyboard goes to the main pane, which shows it.
     fn nav_activate(&mut self, at: usize, rows: &NavRows, tx: &mut Tx) {
         match rows.get(at) {
-            Some(NavRow::Bucket { bucket, .. }) => {
-                if !self.collapsed_buckets.remove(bucket) {
-                    self.collapsed_buckets.insert(*bucket);
-                }
-            }
+            Some(NavRow::Bucket { bucket, .. }) => self.toggle_bucket(*bucket),
             Some(NavRow::Tree {
                 row: FlatTreeRow::Dir { dir_path, .. },
                 ..

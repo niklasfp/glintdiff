@@ -26,6 +26,7 @@ mod history;
 mod home;
 mod home_views;
 mod late_answers;
+mod lists;
 mod narrow_panes;
 mod open_items;
 mod pane_line;
@@ -22674,7 +22675,7 @@ fn the_sidebar_filters_the_repository_tree_and_the_palette_does_the_rest() {
         rt.state.repo_files_shown(),
         ["tests/pricing_test.rs"].map(str::to_string)
     );
-    assert_eq!(rt.state.tree_filter_summary(), Some("1 of 2 files"));
+    assert_eq!(rt.state.list_count(crate::NavScope::AllFiles), (1, 2));
 
     // The chips' commands are in the palette too, so the filters work without the mouse.
     rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::ClearFileFilters));
@@ -26710,6 +26711,13 @@ fn dialog_cases(elsewhere: &std::path::Path) -> Vec<DialogCase> {
             card: crate::changes_ui::SCOPE_MENU_KEY,
             open: Box::new(AppState::toggle_scope_menu),
             is_open: |s| s.changes.scope.is_some(),
+            closes_outside: true,
+        },
+        DialogCase {
+            name: "order",
+            card: crate::list_header::ORDER_MENU_KEY,
+            open: Box::new(AppState::toggle_order_menu),
+            is_open: |s| s.list_ui.order_menu.is_some(),
             closes_outside: true,
         },
         DialogCase {

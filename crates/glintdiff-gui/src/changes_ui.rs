@@ -94,8 +94,9 @@ pub struct NextFile {
 pub(crate) enum GoOn {
     /// Marks this file and goes to the next one to review.
     MarkAndGo(String),
-    /// Marks this file, the last one of the list that was left.
-    MarkLast,
+    /// Marks this file, the last one of the list that was left. So many files the list does not
+    /// show are left too.
+    MarkLast(usize),
     /// Goes to the next one to review: this one is, or cannot be marked here.
     Go(String),
     /// The list has nothing left to review, but it does not show these many files that are.
@@ -220,7 +221,7 @@ impl AppState {
         match self.next_file().filter(|next| next.to_review) {
             Some(next) if can_mark => GoOn::MarkAndGo(next.path),
             Some(next) => GoOn::Go(next.path),
-            None if can_mark => GoOn::MarkLast,
+            None if can_mark => GoOn::MarkLast(self.left_out_of_list(&self.nav_rows())),
             None => match self.left_out_of_list(&self.nav_rows()) {
                 0 => match self.summary.elsewhere.sentence() {
                     Some(left) => GoOn::Elsewhere(left),
@@ -270,7 +271,7 @@ impl AppState {
                 }
             }
             GoOn::Go(next) => self.open_changed_file(&next, tx),
-            GoOn::MarkLast => {
+            GoOn::MarkLast(_) => {
                 if self.mark_shown_file(ReviewStatus::Reviewed) {
                     self.reload_shown_file();
                 }
@@ -284,6 +285,7 @@ impl AppState {
     /// The list shows every changed file: no filter and no closed group.
     fn show_every_changed_file(&mut self) {
         self.nav_filter = NavFilter::All;
+        self.clear_list_search();
         self.collapsed_buckets.clear();
         self.collapsed_dirs.clear();
         self.nav_rows_changed();
@@ -1003,8 +1005,12 @@ pub(crate) fn next_file_row_el(s: &AppState, stamp: u64, theme: &GuiTheme, kit: 
             Some("Mark reviewed and go on"),
         ),
         GoOn::Go(next) => ("Next to review:".to_string(), Some(next), Some("Go on")),
-        GoOn::MarkLast => (
-            "The last file left to review.".to_string(),
+        GoOn::MarkLast(left_out) => (
+            match left_out {
+                0 => "The last file left to review.".to_string(),
+                1 => "The last file of the list. 1 more it does not show is left.".to_string(),
+                n => format!("The last file of the list. {n} more it does not show are left."),
+            },
             None,
             Some("Mark reviewed"),
         ),

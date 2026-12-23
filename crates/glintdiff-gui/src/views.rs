@@ -46,7 +46,7 @@ use crate::symbols_ui::render_symbols_tab;
 use crate::syntax::{diff_code_el, diff_code_el_interactive, syntax_theme};
 use crate::theme::{GuiTheme, from_rgb};
 use crate::{
-    AppState, COMPOSER_INPUT_KEY, DiffLayoutMode, InspectorTab, MainViewMode, NavFilter, NavScope,
+    AppState, COMPOSER_INPUT_KEY, DiffLayoutMode, InspectorTab, MainViewMode, NavScope,
     NavViewMode, PALETTE_INPUT_KEY, PALETTE_SCROLL_KEY, ThemePickerGroup, WorkspaceView,
     diff_line_element_key, source_line_element_key, source_line_number_key,
 };
@@ -203,6 +203,7 @@ pub fn render_app(
     mount_palette(s, theme, kit, &mut overlays);
     mount_composer(s, theme, kit, &mut overlays);
     crate::changes_ui::mount_scope_menu(s, theme, kit, &mut overlays);
+    crate::list_header::mount_order_menu(s, theme, kit, &mut overlays);
     crate::thread_actions_ui::mount_thread_dialog(s, theme, kit, &mut overlays);
     crate::switcher_ui::mount(s, theme, kit, &mut overlays);
     crate::review_queue_ui::mount_snooze_question(s, theme, kit, &mut overlays);
@@ -272,7 +273,7 @@ fn chrome_wraps(theme: &GuiTheme) -> bool {
 /// Lets a row of chrome controls wrap onto further lines once text is larger than the default
 /// the chrome was laid out for, instead of clipping at the pane edge. At the default size the
 /// row is returned untouched.
-fn wrap_when_enlarged(controls: El, theme: &GuiTheme) -> El {
+pub(crate) fn wrap_when_enlarged(controls: El, theme: &GuiTheme) -> El {
     if chrome_wraps(theme) {
         controls.flex_wrap()
     } else {
@@ -357,79 +358,6 @@ fn render_dirty_banner(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         )
 }
 
-/// Repo View's navigator header: the file count, the path filter and the language and
-/// generated chips. It lives in one function so the `Files | Commits` sub-view can sit beside
-/// it without reworking this header.
-fn repo_tree_filter_header(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let summary = s
-        .tree_filter_summary()
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("{} files", s.repo_files_shown().len()));
-    let language = s
-        .tree_filters
-        .language
-        .clone()
-        .unwrap_or_else(|| "All languages".to_string());
-    let chip = |key: &'static str, label: String, active: bool| {
-        row()
-            .key(key)
-            .px(6.0)
-            .py(2.0)
-            .radius(4.0)
-            .cursor(Cursor::Pointer)
-            .fill(if active { theme.selected_bg } else { theme.bar })
-            .border(
-                1.0,
-                if active {
-                    theme.accent
-                } else {
-                    theme.border_subtle
-                },
-            )
-            .child(text(label).font(theme.small(kit)).color(if active {
-                theme.accent
-            } else {
-                theme.muted
-            }))
-    };
-    col()
-        .w_full()
-        .gap(5.0)
-        .child(crate::search_ui::list_segments(s, theme, kit))
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(text(summary).font(theme.mono_small(kit)).color(theme.muted)),
-        )
-        .child(
-            col().key(crate::TREE_FILTER_INPUT_KEY).w_full().child(
-                TextInput::new(&s.tree_filter_path)
-                    .label("Filter repository files by path")
-                    .placeholder("Filter paths…")
-                    .width(None)
-                    .on_edit(|st: &mut AppState| &mut st.tree_filter_path)
-                    .on_change(|st: &mut AppState, _| st.sync_tree_filter_path())
-                    .build(kit),
-            ),
-        )
-        .child(
-            wrap_when_enlarged(row().w_full().gap(4.0), theme)
-                .child(
-                    chip("chip-language", language, s.tree_filters.language.is_some())
-                        .on_press(|st: &mut AppState| st.cycle_tree_language()),
-                )
-                .child(
-                    chip(
-                        "chip-generated",
-                        "Hide generated".to_string(),
-                        s.tree_filters.hide_generated,
-                    )
-                    .on_press(|st: &mut AppState| st.toggle_hide_generated()),
-                ),
-        )
-}
-
 fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     if s.branches_shown() {
         return crate::branches_ui::render_navigator(s, theme, kit);
@@ -437,22 +365,6 @@ fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     if s.search_list_shown() {
         return crate::search_ui::render_search_list(s, theme, kit);
     }
-    let filter_pill = |id: &'static str, f: NavFilter| {
-        let active = s.nav_filter == f;
-        row()
-            .key(id)
-            .px(6.0)
-            .py(2.0)
-            .radius(4.0)
-            .fill(if active { theme.selected_bg } else { theme.bar })
-            .on_press(move |st: &mut AppState| st.nav_filter = f)
-            .child(text(f.label()).font(theme.small(kit)).color(if active {
-                theme.accent
-            } else {
-                theme.muted
-            }))
-    };
-
     let scope_pill = |id: &'static str, sc: NavScope| {
         let active = s.nav_scope == sc;
         row()
@@ -478,7 +390,7 @@ fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             }))
     };
 
-    let mut header = col()
+    let header = col()
         .w_full()
         .padding(8.0)
         .gap(6.0)
@@ -492,43 +404,17 @@ fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             wrap_when_enlarged(row().w_full().gap(4.0).center_y(), theme)
                 .child(scope_pill("scope-changed", NavScope::Changed))
                 .child(scope_pill("scope-all", NavScope::AllFiles))
-                .child(el().grow(1.0))
-                .child(if s.nav_scope == NavScope::Changed {
-                    row()
-                        .key("btn-nav-mode")
-                        .px(6.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .cursor(Cursor::Pointer)
-                        .fill(theme.bar)
-                        .on_press(|st: &mut AppState| st.nav_mode = st.nav_mode.next())
-                        .child(
-                            text(s.nav_mode.label())
-                                .font(theme.small(kit))
-                                .color(theme.ink_secondary),
-                        )
-                } else {
-                    text(format!("{} files", s.repo_files.len()))
-                        .font(theme.mono_small(kit))
-                        .color(theme.muted)
-                })
         } else {
-            repo_tree_filter_header(s, theme, kit)
-        });
-
-    if s.nav_scope == NavScope::Changed {
-        header = header.child(
-            wrap_when_enlarged(row().w_full().gap(4.0), theme)
-                .child(filter_pill("flt-all", NavFilter::All))
-                .child(filter_pill("flt-unrev", NavFilter::UnreviewedOnly))
-                .child(filter_pill("flt-stale", NavFilter::FlaggedOrStaleOnly)),
-        );
-    }
+            crate::search_ui::list_segments(s, theme, kit)
+        })
+        .child(crate::list_header::render(s, s.nav_scope, theme, kit));
 
     let list = col().w_full().padding(6.0).gap(2.0);
     let (rows, version) = s.nav_rows_versioned();
     let tree = s.nav_scope == NavScope::AllFiles || s.nav_mode == NavViewMode::DirectoryTree;
-    let list = if rows.is_empty() {
+    let list = if rows.is_empty() && s.list_is_searched() && !s.is_listing_repo_files() {
+        list.child(crate::list_header::no_match(s, theme, kit))
+    } else if rows.is_empty() {
         list.child(
             text(
                 if s.nav_scope == NavScope::AllFiles && s.is_listing_repo_files() {
@@ -611,9 +497,7 @@ fn nav_row_el(s: &AppState, rows: &NavRows, index: usize, theme: &GuiTheme, kit:
                 .py(4.0)
                 .radius(4.0)
                 .on_press(move |st: &mut AppState| {
-                    if !st.collapsed_buckets.remove(&bucket) {
-                        st.collapsed_buckets.insert(bucket);
-                    }
+                    st.toggle_bucket(bucket);
                 })
                 .child(
                     text(format!("{arrow} {} ({count})", bucket_title(bucket)))
