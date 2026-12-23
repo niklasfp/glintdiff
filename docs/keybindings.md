@@ -176,6 +176,7 @@ On Linux and Windows `Ctrl` takes the place of `⌘`.
 | `A` | Show the assistant beside the changes or the code, with the keyboard in its question box |
 | `gt` / `gT` | Next / previous tab of the panel on the right |
 | `⌘B` / `b` | Show or hide the list on the left: the files, or the branches in History, where only `⌘B` does it. In a window too narrow for both the list and the panel on the right, the list folds away and `b` shows it in the panel's place |
+| `⌥←` / `⌥→` (`Alt`) | Move the line beside the pane that has the keyboard to the left / right: the one of the list, of the panel on the right, of a commit in History or of the details on Home. From the main pane it is the line of the list, or of the panel while the list is hidden. **Reset Pane Widths** in the command palette puts them all back |
 | `gc` | From Code to the commits, then to the branches beside them, then back to the files |
 | `g/` / `⇧⌘F` | Search the repository in Code's list. `Enter` in the field searches, then opens the match under the cursor; after `g/` on a search that is there it runs it again; `↓` / `↑` show the next / previous match; `Tab` gives the list the keyboard; `Alt-r` and `Alt-c` switch the regular expression and matching case; `Esc` ends the search and shows the files |
 | `gr` | The uses of the symbol under the cursor in Code's list, found by name. The list has the keyboard |

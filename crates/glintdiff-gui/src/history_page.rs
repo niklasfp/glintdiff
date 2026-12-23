@@ -30,6 +30,7 @@ use crate::history_ui::{
     COMMIT_FILTER_KEY, COMMIT_INSPECTOR_KEY, COMMIT_LIST_KEY, COMMIT_SCROLL_KEY,
     COMMITS_SCROLL_KEY, HistoryOf, HistoryRow, InspectorRow,
 };
+use crate::pane_line::PaneLine;
 use crate::rows::BranchRow;
 use crate::theme::GuiTheme;
 
@@ -42,12 +43,12 @@ pub const COMMIT_OPEN_KEY: &str = "commit-open-review";
 /// Reads the files of the commit.
 pub const COMMIT_BROWSE_KEY: &str = "commit-browse";
 
-const COMMIT_WIDTH: f32 = 420.0;
-const MIN_COMMIT_WIDTH: f32 = 340.0;
-const MAX_COMMIT_WIDTH: f32 = 760.0;
+pub(crate) const COMMIT_WIDTH: f32 = 420.0;
+pub(crate) const MIN_COMMIT_WIDTH: f32 = 340.0;
+pub(crate) const MAX_COMMIT_WIDTH: f32 = 760.0;
 /// The least room the list of commits has beside another pane, and beside a commit.
 const MIN_LIST_WIDTH: f32 = 340.0;
-const LIST_BESIDE_COMMIT: f32 = 400.0;
+pub(crate) const LIST_BESIDE_COMMIT: f32 = 400.0;
 /// The line beside the commits, and its dots.
 const RAIL_WIDTH: f32 = 18.0;
 const DOT: f32 = 9.0;
@@ -237,7 +238,7 @@ pub(crate) fn ref_menu(s: &AppState, at: PointerPress, tx: &mut Tx) {
 /// the one in place of the other.
 pub(crate) fn render_page(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Vec<El> {
     if s.commit_is_beside() {
-        let splitter = commit_splitter(theme);
+        let splitter = crate::pane_line::render(s, PaneLine::Commit, theme);
         return vec![
             commits_pane(s, theme, kit),
             splitter,
@@ -248,24 +249,6 @@ pub(crate) fn render_page(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Vec<El> 
         return vec![render_commit(s, FocusPane::Diff, theme, kit)];
     }
     vec![commits_pane(s, theme, kit)]
-}
-
-fn commit_splitter(theme: &GuiTheme) -> El {
-    el().key("commit-splitter")
-        .w(crate::frame_ui::SPLITTER_WIDTH)
-        .h_full()
-        .fill(theme.border_subtle.alpha(0.5))
-        .cursor(Cursor::ResizeColumn)
-        .on_drag(
-            |st: &mut AppState, d: &mut rune::Drag, _tx: &mut Tx| match d.phase {
-                rune::Phase::Down => d.data = st.panes().panel.unwrap_or(COMMIT_WIDTH),
-                rune::Phase::Move | rune::Phase::Up => {
-                    let width = (d.data - d.dx).clamp(MIN_COMMIT_WIDTH, MAX_COMMIT_WIDTH);
-                    st.frame.commit_width = Some(width);
-                }
-            },
-        )
-        .on_double_press(|st: &mut AppState| st.frame.commit_width = None)
 }
 
 /// A button of the page.

@@ -28,6 +28,7 @@ mod home_views;
 mod late_answers;
 mod narrow_panes;
 mod open_items;
+mod pane_line;
 mod permission_card;
 mod progress;
 mod repositories;

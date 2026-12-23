@@ -48,9 +48,9 @@ pub const PAGE_BAR_KEY: &str = "page-bar";
 pub const PRIMARY_ACTION_KEY: &str = "btn-primary-action";
 
 /// The narrowest the main pane gets before a pane beside it folds away.
-const MIN_MAIN_WIDTH: f32 = 340.0;
-/// The line between two panes that is dragged to resize them.
-pub(crate) const SPLITTER_WIDTH: f32 = 5.0;
+pub(crate) const MIN_MAIN_WIDTH: f32 = 340.0;
+/// The room of the line between two panes (`pane_line.rs`), which takes the pointer.
+pub(crate) const SPLITTER_WIDTH: f32 = 9.0;
 
 /// The four tabs of whatever is open. Home and Settings have none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

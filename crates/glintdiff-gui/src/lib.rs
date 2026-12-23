@@ -40,6 +40,7 @@ pub mod mermaid_ui;
 pub mod on_its_way;
 pub mod open_items;
 pub mod overview_rail_ui;
+pub mod pane_line;
 pub mod panel_toggle;
 pub mod places;
 pub mod preview;
@@ -452,6 +453,7 @@ pub enum PaletteAction {
     CrossOver,
     /// Hide or show the file list.
     ToggleFileList,
+    ResetPaneWidths,
     /// Show the comments beside the changes, or hide them.
     ToggleComments,
     /// Search the whole repository (`⇧⌘F`).
@@ -746,6 +748,8 @@ pub struct AppState {
 
     pub nav_open: bool,
     pub nav_width: f32,
+    /// The lines between the panes, as they are dragged.
+    pub pane_lines: pane_line::PaneLines,
     pub nav_scope: NavScope,
     pub nav_mode: NavViewMode,
     pub nav_filter: NavFilter,
@@ -1225,6 +1229,7 @@ impl AppState {
             pending_repo_handoff: None,
             nav_open: true,
             nav_width: DEFAULT_NAV_WIDTH,
+            pane_lines: pane_line::PaneLines::default(),
             nav_scope: if opening_view == WorkspaceView::Repo {
                 NavScope::AllFiles
             } else {
@@ -3646,6 +3651,7 @@ impl AppState {
                     PaletteAction::ShowTab(frame_ui::WindowTab::History),
                 ),
                 ("Toggle File List", Some("b"), PaletteAction::ToggleFileList),
+                ("Reset Pane Widths", None, PaletteAction::ResetPaneWidths),
                 ("Toggle Comments", Some("i"), PaletteAction::ToggleComments),
                 ("Toggle Side Panel", None, PaletteAction::ToggleInspector),
                 ("Browse at Ref", Some("b"), PaletteAction::BrowseAtRef),
@@ -4005,6 +4011,7 @@ impl AppState {
                 | PaletteAction::ShowHome
                 | PaletteAction::ShowReviewQueue
                 | PaletteAction::RefreshReviewQueue
+                | PaletteAction::ResetPaneWidths
         );
         if !stays_on_page {
             self.close_home();
@@ -4050,6 +4057,7 @@ impl AppState {
             PaletteAction::ToggleInspector => self.toggle_side_panel(),
             PaletteAction::ToggleComments => self.toggle_comments(),
             PaletteAction::ToggleFileList => self.toggle_file_list(),
+            PaletteAction::ResetPaneWidths => self.reset_pane_lines(),
             PaletteAction::ShowTab(tab) => self.show_tab(tab, None),
             PaletteAction::CrossOver => self.cross_over(None),
             PaletteAction::ToggleFileTime => self.toggle_file_time(),
@@ -4660,6 +4668,12 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     // Settings is over whatever the window shows, and has its own keys.
     if s.settings.open {
         return settings::settings_key(s, e, tx);
+    }
+
+    // `⌥←` / `⌥→`: the line beside the pane that has the keyboard.
+    if s.step_pane_line(e) {
+        s.pending_g = false;
+        return true;
     }
 
     // While Home shows, over a review or alone, the keys are its own.
@@ -6098,6 +6112,12 @@ pub const SCENES: &[SceneDef] = &[
     ("hand-off", |s| {
         changes_ui::changes_scene(s, false);
         s.open_hand_off();
+    }),
+    ("pane-lines", |s| {
+        // The line of the list as it is under the pointer, the other one at rest.
+        changes_ui::changes_scene(s, false);
+        s.inspector_open = true;
+        s.pane_lines.lit = Some(pane_line::PaneLine::List);
     }),
     ("changes-scopes", |s| {
         changes_ui::changes_scene(s, false);

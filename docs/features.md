@@ -62,6 +62,8 @@ Each tab comes back at the file, line and scroll position you left it at, with t
 
 **The switcher.** The name in the title bar, `⌘L`, `gw` and **+** open one list with what is open, the [worktrees](#worktrees) and branches of this repository, and pull requests. Type to filter it. `#412`, `owner/repo#412` or a pull request URL opens that pull request, and the steps show while it is fetched. A branch opens as a comparison with this review's base, without checking it out.
 
+**The lines between the panes.** Drag the line beside the list, the panel on the right or a commit to give it more or less room, and on Home the one beside the details. It lights up under the pointer, and a double press puts the width back. `⌥←` / `⌥→` (`Alt`) move the line beside the pane that has the keyboard. Both sides keep room to be read, and the widths stay until the app is closed.
+
 **Narrow windows.** The window works from 760 points wide. When the title bar has no room for everything in it, as with a large interface font, the tabs move to a line of their own. When the list, the main pane and the panel on the right do not fit together, the list folds away. `b`, or the icon at the left end of the bar, shows it in the panel's place and gives the panel back.
 
 ## Home, recent repositories and File menu (desktop app)

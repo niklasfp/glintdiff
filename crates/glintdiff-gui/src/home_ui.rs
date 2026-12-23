@@ -33,7 +33,9 @@ use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{Kit, TextInput};
 
 use crate::focus_ui::Move;
+use crate::frame_ui::SPLITTER_WIDTH;
 use crate::home_detail_ui::{HOME_DETAIL_SCROLL_KEY, HomeDetail, render_detail};
+use crate::pane_line::PaneLine;
 use crate::repositories_ui::render_repositories;
 use crate::review_queue_ui::{
     QUEUE_EDIT_VIEWS_KEY, QUEUE_FILTER_ERROR_KEY, QUEUE_FILTER_KEY, QUEUE_SAVE_VIEW_KEY,
@@ -71,6 +73,9 @@ pub const PLACES_AUTO_WIDTH: f32 = 1000.0;
 pub const NARROW_WIDTH: f32 = 860.0;
 /// How wide the places are.
 pub const PLACES_WIDTH: f32 = 212.0;
+/// The least width at which the rows, and the details beside them, can be read.
+const MIN_ROWS_WIDTH: f32 = 300.0;
+const MIN_DETAILS_WIDTH: f32 = 320.0;
 
 /// At most this many characters of a sentence from a host stand above the rows.
 const MAX_SENTENCE_CHARS: usize = 300;
@@ -196,6 +201,26 @@ impl HomeUi {
     /// Whether a narrow window shows the details in place of the rows.
     pub fn shows_detail(&self) -> bool {
         self.showing_detail && self.narrow()
+    }
+
+    /// How wide the details are beside the rows until the reader drags their line.
+    pub(crate) fn details_width(&self) -> f32 {
+        (self.width.get() * 0.36).clamp(340.0, 520.0)
+    }
+
+    /// The least and the most width the details can have, so that they and the rows can be
+    /// read.
+    pub(crate) fn details_range(&self) -> (f32, f32) {
+        let places = if self.places_shown() {
+            PLACES_WIDTH
+        } else {
+            0.0
+        };
+        let room = self.width.get() - places - SPLITTER_WIDTH;
+        (
+            MIN_DETAILS_WIDTH,
+            (room - MIN_ROWS_WIDTH).max(MIN_DETAILS_WIDTH),
+        )
     }
 
     /// A frame is built for a page `width` points wide.
@@ -760,11 +785,11 @@ pub fn render_home(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme)
             render_list(s, theme, kit)
         }),
         HomePlace::Queue => {
-            let width = (home.width.get() * 0.36).clamp(340.0, 520.0);
-            let details = render_detail(s, theme, kit, syn, false)
-                .w(width)
-                .border_sides([0.0, 0.0, 0.0, 1.0], theme.border);
-            panes.child(render_list(s, theme, kit)).child(details)
+            let line = PaneLine::HomeDetails;
+            panes
+                .child(render_list(s, theme, kit))
+                .child(crate::pane_line::render(s, line, theme))
+                .child(render_detail(s, theme, kit, syn, false).w(s.pane_line_width(line)))
         }
     };
     let mut page = col()

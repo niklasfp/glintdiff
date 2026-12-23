@@ -19,8 +19,8 @@ use glintdiff_core::git::{DiffTarget, FlatTreeRow};
 use glintdiff_core::references::IssuePin;
 use glintdiff_core::store::{CommentState, DerivedStatus, DiffSide, ReviewComment};
 use rune::{
-    ChromeInsets, Color, Cursor, Drag, El, GrowthSpec, KeyEvent, Phase, PointerEvent, ScrollSpec,
-    Spring, Tx, col, el, row, text,
+    ChromeInsets, Color, Cursor, El, GrowthSpec, KeyEvent, PointerEvent, ScrollSpec, Spring, Tx,
+    col, el, row, text,
 };
 use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{Kit, TextInput};
@@ -34,6 +34,7 @@ use crate::focus_ui::{
 use crate::frame_ui::WindowTab;
 use crate::links_ui::{link_label, linked_text};
 
+use crate::pane_line::PaneLine;
 use crate::quit_ui::mount_quit_confirm;
 use crate::repository_ui::mount_switch_confirm;
 use crate::rows::{
@@ -45,11 +46,9 @@ use crate::symbols_ui::render_symbols_tab;
 use crate::syntax::{diff_code_el, diff_code_el_interactive, syntax_theme};
 use crate::theme::{GuiTheme, from_rgb};
 use crate::{
-    AppState, COMPOSER_INPUT_KEY, DEFAULT_INSPECTOR_WIDTH, DEFAULT_NAV_WIDTH, DiffLayoutMode,
-    InspectorTab, MAX_INSPECTOR_WIDTH, MAX_NAV_WIDTH, MIN_INSPECTOR_WIDTH, MIN_NAV_WIDTH,
-    MainViewMode, NavFilter, NavScope, NavViewMode, PALETTE_INPUT_KEY, PALETTE_SCROLL_KEY,
-    ThemePickerGroup, WorkspaceView, diff_line_element_key, source_line_element_key,
-    source_line_number_key,
+    AppState, COMPOSER_INPUT_KEY, DiffLayoutMode, InspectorTab, MainViewMode, NavFilter, NavScope,
+    NavViewMode, PALETTE_INPUT_KEY, PALETTE_SCROLL_KEY, ThemePickerGroup, WorkspaceView,
+    diff_line_element_key, source_line_element_key, source_line_number_key,
 };
 use glintdiff_core::workspace_view::{SourceGutterChange, TreeBadge};
 
@@ -112,7 +111,7 @@ pub fn render_app(
         if shown.list.is_some() {
             panes = panes
                 .child(render_navigator(s, theme, kit))
-                .child(render_nav_splitter(theme));
+                .child(crate::pane_line::render(s, PaneLine::List, theme));
         }
         panes = match s.tab() {
             WindowTab::Overview => panes.child(render_overview(s, theme, kit)),
@@ -121,7 +120,7 @@ pub fn render_app(
         };
         if s.panel_shown() {
             panes = panes
-                .child(render_inspector_splitter(theme))
+                .child(crate::pane_line::render(s, PaneLine::Panel, theme))
                 .child(match s.side_form() {
                     Some(form) => crate::finish_ui::render(form, s, theme, kit),
                     None => render_inspector(s, theme, kit),
@@ -288,46 +287,6 @@ pub(crate) fn symbol_row(theme: &GuiTheme) -> El {
     } else {
         row().center_y()
     }
-}
-
-fn render_nav_splitter(theme: &GuiTheme) -> El {
-    el().key("nav-splitter")
-        .w(5.0)
-        .h_full()
-        .fill(theme.border_subtle.alpha(0.5))
-        .cursor(Cursor::ResizeColumn)
-        .on_drag(
-            |st: &mut AppState, d: &mut Drag, _tx: &mut Tx| match d.phase {
-                // From the width it has, which a narrow window can have taken some of.
-                Phase::Down => d.data = st.list_width(),
-                Phase::Move | Phase::Up => {
-                    st.nav_width = (d.data + d.dx).clamp(MIN_NAV_WIDTH, MAX_NAV_WIDTH);
-                }
-            },
-        )
-        .on_double_press(|st: &mut AppState| {
-            st.nav_width = DEFAULT_NAV_WIDTH;
-        })
-}
-
-fn render_inspector_splitter(theme: &GuiTheme) -> El {
-    el().key("inspector-splitter")
-        .w(5.0)
-        .h_full()
-        .fill(theme.border_subtle.alpha(0.5))
-        .cursor(Cursor::ResizeColumn)
-        .on_drag(
-            |st: &mut AppState, d: &mut Drag, _tx: &mut Tx| match d.phase {
-                Phase::Down => d.data = st.panel_width(),
-                Phase::Move | Phase::Up => {
-                    st.inspector_width =
-                        (d.data - d.dx).clamp(MIN_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH);
-                }
-            },
-        )
-        .on_double_press(|st: &mut AppState| {
-            st.inspector_width = DEFAULT_INSPECTOR_WIDTH;
-        })
 }
 
 /// The banner of Browse-at-Ref: what is read, that it is read-only, and the one step back.
