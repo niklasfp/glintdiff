@@ -1026,7 +1026,12 @@ pub(crate) fn next_file_row_el(s: &AppState, stamp: u64, theme: &GuiTheme, kit: 
         ),
     };
     let mut words = row().grow(1.0).min_w(0.0).gap(6.0).center_y();
-    words = words.child(small(lead, theme.muted).min_w(0.0).shrink());
+    let lead = small(lead, theme.muted).key("next-file-lead");
+    // A path gives way to the words before it; a sentence alone takes another line.
+    words = words.child(match path {
+        Some(_) => lead,
+        None => lead.min_w(0.0).shrink(),
+    });
     if let Some(path) = path {
         words = words.child(
             text(path)

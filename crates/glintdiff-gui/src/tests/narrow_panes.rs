@@ -262,3 +262,33 @@ fn the_list_is_not_built_again_for_another_file_in_the_pane() {
     assert!(seen.windows(2).any(|w| w[0] != w[1]), "{seen:?}");
     assert_eq!(listed(&rt), before);
 }
+
+/// Under the last hunk the path of the next file gives way, never the words before it.
+#[test]
+fn the_row_after_the_last_hunk_draws_no_path_over_its_words() {
+    let fx = create_fixture();
+    let folder = "services/billing/regional/adapters";
+    std::fs::create_dir_all(fx.config.repo_path.join(folder)).unwrap();
+    for name in ["a_first.rs", "a_second.rs"] {
+        let path = fx.config.repo_path.join(folder).join(name);
+        std::fs::write(path, "pub fn round() {}\n").unwrap();
+    }
+    let mut lead = None;
+    for width in [1320.0, 760.0] {
+        let mut state = AppState::from_config(fx.config.clone(), false);
+        state.select_file(&format!("{folder}/a_first.rs"));
+        let mut rt = Runtime::new(state, view, (width, 820.0), Env::new(true, 2.0));
+        rt.poll = Some(crate::poll_state);
+        settle(&mut rt);
+        assert_eq!(
+            text_of_key(&rt, "next-file-path"),
+            format!("{folder}/a_second.rs")
+        );
+        let words = element_rect(&rt, "next-file-lead");
+        let path = element_rect(&rt, "next-file-path");
+        let whole = *lead.get_or_insert(words[2]);
+        assert!((words[2] - whole).abs() < 0.5, "{width} wide: {words:?}");
+        assert!(words[0] + words[2] <= path[0], "{words:?} and {path:?}");
+        assert!(path[2] > 40.0, "{width} wide: {path:?}");
+    }
+}
