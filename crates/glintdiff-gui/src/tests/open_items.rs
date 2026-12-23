@@ -313,6 +313,36 @@ fn a_fetched_pull_request_asks_before_it_replaces_a_review_with_unsent_text() {
     assert_eq!(rt.state.open_items.items().len(), 2);
 }
 
+/// `--pr 7 --mode since-review`, stopped: the next pull request is another question.
+#[test]
+fn the_part_asked_for_with_a_pull_request_goes_when_its_fetch_is_stopped() {
+    use glintdiff_core::review_scope::RangePart;
+
+    let fx = create_fixture();
+    let key = fetch_pull_request_locally(&fx);
+    for stopped in [false, true] {
+        let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+        settle(&mut rt);
+        rt.update(|s, _| {
+            s.open_pull_request_prompt();
+            s.open_pr.part = RangePart::SinceReview;
+            s.open_pr.fetching = Some("#7".into());
+        });
+        if stopped {
+            rt.update(|s, _| s.close_open_pull_request());
+        }
+        let opened = opened(&fx, &key);
+        rt.update(|s, _| s.finish_open_pull_request(Ok(opened)));
+        settle(&mut rt);
+        let part = if stopped {
+            RangePart::All
+        } else {
+            RangePart::SinceReview
+        };
+        assert_eq!(rt.state.config.target, key.target().with_part(part));
+    }
+}
+
 #[test]
 fn closing_an_item_takes_it_out_of_the_strip_and_shows_the_one_beside_it() {
     let (fx, linked) = open_work_fixture();
@@ -563,6 +593,7 @@ fn a_comparison_that_is_not_found_moves_nothing() {
                     base: "main".into(),
                     head: "refs/heads/not-there".into(),
                     name: Some("not-there".into()),
+                    part: glintdiff_core::review_scope::RangePart::All,
                 },
                 "Comparing not-there with main.".into(),
             );

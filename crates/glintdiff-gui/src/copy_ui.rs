@@ -168,6 +168,12 @@ fn in_main_rows(selection: &TextSelection) -> bool {
     })
 }
 
+/// Whether code of the main pane is selected.
+pub(crate) fn code_is_selected(tx: &Tx) -> bool {
+    tx.text_selection()
+        .is_some_and(|selection| in_main_rows(selection) && !code_texts(selection).is_empty())
+}
+
 /// Whether `selection` holds code of the main pane, in the Split layout on the side it is
 /// drawn on. One in a comment card is in the same rows and holds none, nor does the "word" a
 /// right click selects on a blank line.

@@ -579,6 +579,7 @@ impl AppState {
         if typed(&self.publish_summary) {
             drafts.push("The review summary you are writing");
         }
+        drafts.extend(self.changes.finish.unsaved());
         let reply_confirming = matches!(
             &self.thread_dialog,
             Some(crate::thread_actions_ui::ThreadDialog::Confirm { pending, .. })
@@ -693,7 +694,9 @@ impl AppState {
             return;
         }
         let switch = Switch::Target { target, then };
-        let drafts = self.unsaved_drafts();
+        let mut drafts = self.unsaved_drafts();
+        // It is kept with its review, whichever one shows.
+        drafts.retain(|draft| *draft != glintdiff_core::providers::REVIEW_NOT_SENT);
         if drafts.is_empty() {
             self.switch_now(switch, false);
         } else {

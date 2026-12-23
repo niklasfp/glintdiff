@@ -1721,9 +1721,14 @@ pub(crate) fn queue_row(
     );
     // What the clone knows and how long the row is snoozed; a pull request that moved on
     // since it was opened here says so first, in the accent colour.
-    let known = second_line(&shown.row, s.queue.queue.snooze_of(&key), &s.clock)
-        .map(|line| one_line(&line))
-        .unwrap_or_default();
+    let known = second_line(
+        &shown.row,
+        s.pull_request_files_done(&shown.row),
+        s.queue.queue.snooze_of(&key),
+        &s.clock,
+    )
+    .map(|line| one_line(&line))
+    .unwrap_or_default();
     let known = match known.strip_prefix(CHANGED_SINCE_OPENED) {
         Some(rest) => {
             fact(CHANGED_SINCE_OPENED.to_string(), theme.accent);
@@ -1879,12 +1884,12 @@ fn snooze_question(pending: &PendingSnooze, theme: &GuiTheme, kit: &Kit) -> El {
 }
 
 /// A suggestion in words: which pull request it is, its title, and what this machine has of it.
-pub(crate) fn suggestion_words(shown: &ShownRow) -> (String, String, Option<String>) {
+pub(crate) fn suggestion_words(s: &AppState, shown: &ShownRow) -> (String, String, Option<String>) {
     let item = &shown.row.item;
     (
         item.key.label(),
         clipped_line(&item.title, 200),
-        local_line(&shown.row),
+        local_line(&shown.row, s.pull_request_files_done(&shown.row)),
     )
 }
 

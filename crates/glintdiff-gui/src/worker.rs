@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use glintdiff_core::comment_location::{self, Anchor};
 use glintdiff_core::git::{DiffTarget, FileChangeStat};
 use glintdiff_core::nav::{DefinitionMatch, PeekSnippet};
+use glintdiff_core::providers::PublishReviewRequest;
 use glintdiff_core::shown_file::{ShownChange, ShownFile, mark_refusal};
 use glintdiff_core::stats_fill::{
     FIRST_STATS_BATCH, StatsProgress, keep_known_stats, later_batch_size,
@@ -779,6 +780,7 @@ impl AppState {
         self.clear_repo_files_request();
         self.background.syncing = false;
         self.background.publishing = false;
+        self.changes.finish.not_answered();
         // An action on a GitHub thread that was on its way will not be answered.
         self.thread_actions.stopped();
         self.pull_request_switch_stopped();
@@ -1292,51 +1294,15 @@ impl AppState {
         self.send_worker(WorkerReq::SyncExternal { config });
     }
 
-    /// Publishes the confirmed review payload to the configured Pull Request provider. One
-    /// review at a time: while one is being published, nothing here sends another.
-    pub fn submit_publish_review(&mut self) {
-        let Some(pr) = self.external.pull_request.clone() else {
-            self.publish_open = false;
-            return;
-        };
-        let Some(ws) = self.workspace.as_ref().filter(|_| self.has_worker()) else {
-            self.publish_open = false;
-            return;
-        };
-        if self.background.publishing {
-            self.publish_open = false;
-            self.status_message = Some("A review is already being published.".to_string());
-            return;
-        }
-        if self.background.reload.is_some() {
-            // What was confirmed is the review on screen, not the one being resolved. The
-            // dialog and what was typed stay.
-            self.status_message =
-                Some("The review is being reloaded. Publish when it is done.".to_string());
-            return;
-        }
-        // Read from the database, not from the list in memory: a comment saved a moment ago
-        // may not have come back from the worker yet.
-        let comments = ws
-            .store
-            .list_comments(ws.session.id, None)
-            .unwrap_or_else(|_| self.all_comments.clone());
-        let req = glintdiff_core::providers::build_publish_request_from_comments(
-            pr.number,
-            self.publish_verdict,
-            &self.publish_summary.text,
-            &comments,
-            &self.comment_labels,
-        );
-        self.publish_open = false;
-        self.publish_summary = rune::TextEdit::default();
+    /// Sends a review to the host on the worker's thread. Whoever calls it has the reviewer's
+    /// word for exactly this request ([`Self::send_review`]).
+    pub(crate) fn start_publishing(&mut self, request: PublishReviewRequest) {
         self.background.publishing = true;
         // The status bar says the review is being published until the worker answers.
         self.status_message = None;
-        let config = Box::new(self.app_config.clone());
         self.send_worker(WorkerReq::PublishReview {
-            config,
-            request: Box::new(req),
+            config: Box::new(self.app_config.clone()),
+            request: Box::new(request),
         });
     }
 
@@ -1697,6 +1663,17 @@ impl AppState {
                             return;
                         }
                     }
+                }
+                Anchor::Lines {
+                    path, start: line, ..
+                } if self.workspace.as_ref().is_some_and(|ws| {
+                    let head = ws.context.head_oid.as_deref();
+                    ws.context.part.has_no_line_of(&comment, head)
+                }) =>
+                {
+                    let said = comment_location::line_not_shown_message(path, line);
+                    self.status_message = Some(said);
+                    return;
                 }
                 Anchor::Lines {
                     side, start: line, ..
@@ -2169,8 +2146,10 @@ impl AppState {
                 self.set_external(report.context);
                 self.status_message = Some(format!("Synced {pr_part}, {issue_part}{warn}"));
             }
+            WorkerResp::ExportSaved { message } => self.status_message = Some(message),
             WorkerResp::ReviewPublished { message } => {
                 self.background.publishing = false;
+                self.review_sent();
                 let mut said = format!("Published PR review: {message}");
                 // A pull request opened from the queue: the key that goes on is named, and
                 // nothing opens until it is pressed.
@@ -2187,6 +2166,10 @@ impl AppState {
                 if let Some(path) = self.selected_path.clone() {
                     self.select_file(&path);
                 }
+            }
+            WorkerResp::PublishRefused { why } => {
+                self.background.publishing = false;
+                self.review_refused(&why);
             }
             WorkerResp::ThreadActed {
                 thread_id,
@@ -2319,7 +2302,7 @@ impl AppState {
             }
             WorkerTask::Publish => {
                 self.background.publishing = false;
-                self.status_message = Some(format!("Publish failed: {message}"));
+                self.review_not_sent(&format!("Publish failed: {message}"));
             }
             WorkerTask::Definition => {
                 if seq == self.background.nav_seq {
@@ -2382,6 +2365,7 @@ impl AppState {
             self.peek_snippet = None;
             self.composer_open = false;
             self.publish_open = false;
+            self.changes.for_another_review();
             self.active_diff_cursor = None;
             self.highlighted_line = None;
             // Nor is where the reader was in it.
@@ -2473,6 +2457,7 @@ impl AppState {
             // The status bar keeps saying why the review did not change.
             AfterReload::Restore => {}
         }
+        self.say_review_not_sent();
         if pending.switches_review {
             // The dialog it was asked for in has closed by now.
             self.keyboard_to_kept_pane();
@@ -2568,7 +2553,14 @@ impl AppState {
     }
 
     fn say_target_switched(&mut self) {
-        self.status_message = Some(format!("Reviewing: {}", self.config.target.label()));
+        let target = &self.config.target;
+        let name = match &self.workspace {
+            Some(ws) if target.is_checked_out() => {
+                glintdiff_core::review_scope::scope_name(target, &ws.context)
+            }
+            _ => target.label(),
+        };
+        self.status_message = Some(format!("Reviewing: {name}"));
     }
 
     /// The new target did not resolve: the review stays as it was.

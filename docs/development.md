@@ -75,7 +75,7 @@ variants:
 | `Uncommitted Only` | `HEAD -> working tree` |
 | `Single Commit` | `parent(rev) -> rev` |
 | `Since Last Review Pass` | the working tree against the last-reviewed snapshot of each file, and against the merge-base for a file with no snapshot yet |
-| `Range` | `merge-base(base, head) -> head` between two revisions, read from the object database only (a pull request) |
+| `Range` | `merge-base(base, head) -> head` between two revisions, read from the object database only (a pull request); or a part of it, `RangePart`: the head last reviewed `-> head`, or one commit |
 
 When the checked-out branch is the base branch itself, `Branch + Working Tree` and
 `Since Last Review Pass` fall back to `HEAD -> working tree`. In the modes that include the
@@ -94,6 +94,15 @@ A file and each of its hunks are marked separately as `Unreviewed`, `Reviewed`, 
 after a follow-up edit or a new commit, untouched files and hunks stay reviewed and only the
 hunks whose changed lines differ become stale. A submodule pointer row is hashed from its path
 and the two commit ids, with an input no file hash can produce.
+
+For a range the store also keeps the heads it was reviewed at and what each was compared with
+(`reviewed_heads`), which is what "since your last review" starts from (`review_scope.rs`). A
+range has two commits, so every version of a file has a blob id, and its marks go by those: a
+file's record says that its whole change up to one version was reviewed. A mark in a part moves
+the record on when the file was reviewed at the part's start; otherwise it holds only for what
+was shown. `range_marks.rs` has the rules and `range_marks` (the table) what the older
+`file_reviews` row cannot say. When the base's version changed, a clean three-way merge has to
+give the version there is now.
 
 Each reviewed file also stores the blob it was reviewed at, which is what
 `Since Last Review Pass` diffs the working tree against. Review state belongs to a session: a
@@ -115,7 +124,7 @@ Both apps have three panes: a list on the left, the diff or source view in the m
 collapsible side panel. In the TUI the side panel has `Comments`, `AST Symbols`, `PR & Jira` and
 `AI`; it opens on `Comments`, and `1`–`4` show a tab by its place in that order. The desktop app
 puts four tabs above the panes, `1`–`4`: Overview (what the TUI has in `PR & Jira`), Changes,
-Code and History. Its strip on the left holds the open work, of which only the review on screen
+Code and History. Changes has its symbols in the list and a bar of every file above. Its strip on the left holds the open work, of which only the review on screen
 is loaded ([Features](features.md#the-window-of-the-desktop-app)).
 The TUI shows side-by-side from 120 columns wide by default and collapses to unified below that
 (`[diff] side_by_side_min_cols` changes the threshold, `s` switches); the desktop app starts in

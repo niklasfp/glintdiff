@@ -272,6 +272,7 @@ fn worker_msg(resp: WorkerResp) -> Msg {
         },
         WorkerResp::ExternalSynced { report } => Msg::WorkerExternalSynced { report },
         WorkerResp::ReviewPublished { message } => Msg::WorkerReviewPublished { message },
+        WorkerResp::PublishRefused { why } => Msg::WorkerPublishRefused { why },
         WorkerResp::ThreadActed {
             thread_id,
             action,
@@ -332,6 +333,7 @@ fn worker_msg(resp: WorkerResp) -> Msg {
             })
         }
         WorkerResp::PatternsImported { outcome } => Msg::WorkerPatternsImported { outcome },
+        WorkerResp::ExportSaved { .. } => unreachable!("no benchmark saves an export"),
         WorkerResp::WorktreesLoaded {
             seq,
             worktrees,
@@ -377,6 +379,8 @@ fn response_kind(resp: &WorkerResp) -> &'static str {
         WorkerResp::JobDone(_) => "image_prepared",
         WorkerResp::ExternalSynced { .. }
         | WorkerResp::ReviewPublished { .. }
+        | WorkerResp::PublishRefused { .. }
+        | WorkerResp::ExportSaved { .. }
         | WorkerResp::ThreadActed { .. }
         | WorkerResp::PatternsImported { .. }
         | WorkerResp::WorktreesLoaded { .. }

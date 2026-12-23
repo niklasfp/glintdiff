@@ -65,6 +65,8 @@ pub enum NavHeading {
     Bucket(TriageBucket),
     /// A folder of the directory tree, by its path.
     Dir(String),
+    /// A changed symbol under the selected file.
+    Symbol(usize),
 }
 
 /// A step of the cursor of the pane that has the keyboard.
@@ -262,7 +264,7 @@ impl AppState {
                 _ => MAIN_PANE_KEY,
             },
             // The list of the AST Symbols tab owns its keyboard.
-            FocusPane::Inspector if self.inspector_tab == InspectorTab::AstSymbols => {
+            FocusPane::Inspector if self.panel_tab() == Some(InspectorTab::AstSymbols) => {
                 SYMBOL_LIST_KEY
             }
             FocusPane::Inspector => SIDE_PANEL_KEY,
@@ -356,7 +358,7 @@ impl AppState {
     /// row shows, else the row of the selected file.
     pub fn nav_cursor_row(&self, rows: &NavRows) -> Option<usize> {
         let heading = self.nav_cursor.as_ref().and_then(|heading| {
-            rows.rows().iter().position(|row| match (row, heading) {
+            rows.rows().position(|row| match (row, heading) {
                 (NavRow::Bucket { bucket, .. }, NavHeading::Bucket(at)) => bucket == at,
                 (
                     NavRow::Tree {
@@ -365,6 +367,7 @@ impl AppState {
                     },
                     NavHeading::Dir(at),
                 ) => dir_path == at,
+                (NavRow::Symbol { item }, NavHeading::Symbol(at)) => item == at,
                 _ => false,
             })
         });
@@ -391,6 +394,9 @@ impl AppState {
                 row: FlatTreeRow::Dir { dir_path, .. },
                 ..
             }) => self.nav_cursor = Some(NavHeading::Dir(dir_path.clone())),
+            Some(NavRow::Symbol { item }) => {
+                self.nav_cursor = Some(NavHeading::Symbol(*item));
+            }
             Some(_) => {
                 self.nav_cursor = None;
                 if let Some(path) = rows.file_path(row, &self.entries).map(str::to_string)
@@ -419,14 +425,14 @@ impl AppState {
         };
         let to = match (step, at) {
             (Move::Top, _) => 0,
-            (Move::Bottom, _) => last,
+            (Move::Bottom, _) => rows.step_over_symbols(last, 0),
             (Move::Left, Some(at)) => return self.nav_left(at, &rows, tx),
             (Move::Right, Some(at)) => return self.nav_right(at, &rows, tx),
             (Move::Activate, Some(at)) => return self.nav_activate(at, &rows, tx),
             // No row has the cursor yet: it starts on the first one.
             (_, None) => 0,
             (step, Some(at)) => match step.rows(page) {
-                Some(delta) => (at as isize + delta).clamp(0, last as isize) as usize,
+                Some(delta) => rows.step_over_symbols(at, delta),
                 None => return,
             },
         };
@@ -437,7 +443,7 @@ impl AppState {
 
     /// The row of the folder `dir`.
     fn nav_dir_row(rows: &NavRows, dir: &str) -> Option<usize> {
-        rows.rows().iter().position(|row| {
+        rows.rows().position(|row| {
             matches!(row, NavRow::Tree { row: FlatTreeRow::Dir { dir_path, .. }, .. } if dir_path == dir)
         })
     }
@@ -470,6 +476,10 @@ impl AppState {
                 row: FlatTreeRow::Dir { parent_dir, .. } | FlatTreeRow::File { parent_dir, .. },
                 ..
             }) => parent_dir.clone(),
+            Some(NavRow::Symbol { item }) => {
+                // The file it is in.
+                return self.set_nav_cursor(at - item - 1, rows, tx);
+            }
             _ => None,
         };
         if let Some(row) = parent.and_then(|dir| Self::nav_dir_row(rows, &dir)) {
@@ -504,6 +514,13 @@ impl AppState {
                     self.set_nav_cursor(at + 1, rows, tx);
                 }
             }
+            // A file whose changed symbols show under it opens onto them.
+            Some(row)
+                if !matches!(row, NavRow::Symbol { .. })
+                    && matches!(rows.get(at + 1), Some(NavRow::Symbol { .. })) =>
+            {
+                self.set_nav_cursor(at + 1, rows, tx);
+            }
             Some(_) => self.focus_pane(FocusPane::Diff, tx),
             None => {}
         }
@@ -524,6 +541,10 @@ impl AppState {
             }) => {
                 let dir = dir_path.clone();
                 self.toggle_dir_collapsed(&dir);
+            }
+            Some(NavRow::Symbol { item }) => {
+                self.open_file_symbol(*item, tx);
+                self.focus_pane(FocusPane::Diff, tx);
             }
             Some(_) => self.focus_pane(FocusPane::Diff, tx),
             None => {}
@@ -933,13 +954,14 @@ impl AppState {
             self.focus_pane(FocusPane::Diff, tx);
             return true;
         }
-        if self.inspector_tab == InspectorTab::AstSymbols {
+        let tab = self.panel_tab();
+        if tab == Some(InspectorTab::AstSymbols) {
             return self.move_in_symbol_list(step, tx);
         }
-        if self.inspector_tab == InspectorTab::Comments {
+        if tab == Some(InspectorTab::Comments) {
             return self.move_in_comments(step, tx);
         }
-        if self.inspector_tab == InspectorTab::FileInfo {
+        if tab == Some(InspectorTab::FileInfo) {
             let len = self.file_info.len();
             if len == 0 && step != Move::Left {
                 return true;
@@ -971,7 +993,7 @@ impl AppState {
         if matches!(step, Move::Right | Move::Activate) {
             return false;
         }
-        if self.inspector_tab == InspectorTab::Assistant {
+        if tab == Some(InspectorTab::Assistant) {
             let code = self.code_mode();
             let pos = self.assistant_panel.scroll(code);
             scroll_viewport(tx, conversation_key(code), pos, step);

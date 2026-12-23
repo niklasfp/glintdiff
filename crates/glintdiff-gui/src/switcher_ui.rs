@@ -637,7 +637,7 @@ fn row_el(s: &AppState, of: &SwitcherRow, chosen: bool, theme: &GuiTheme, kit: &
         },
         SwitcherRow::PullRequest(index, _) => match s.queue.suggestions().get(*index) {
             Some(shown) => {
-                let (name, title, local) = crate::review_queue_ui::suggestion_words(shown);
+                let (name, title, local) = crate::review_queue_ui::suggestion_words(s, shown);
                 let detail = match local {
                     Some(local) => format!("{name} · {local}"),
                     None => name,
@@ -776,12 +776,7 @@ fn item_row(s: &AppState, item: &OpenItem, theme: &GuiTheme, kit: &Kit) -> El {
         OpenKind::Comparison => format!("{}, comparison", title.repository),
     }];
     let status = s.item_status(item);
-    if status.total > 0 {
-        detail.push(format!(
-            "{} of {} files reviewed",
-            status.reviewed, status.total
-        ));
-    }
+    detail.extend(status.files_done().text());
     if status.waiting {
         detail.push("an agent waits for your answer".to_string());
     }

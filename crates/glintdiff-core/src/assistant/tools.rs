@@ -15,6 +15,7 @@ use crate::comment_labels::{
 use crate::diff::{DiffHunk, DiffLineKind, DiffOptions, FileDiff};
 use crate::git::{DiffTarget, FileChangeStat, SubmoduleChange};
 use crate::pull_request::review_branch;
+use crate::review_scope::scope_note;
 use crate::store::{AnchorKind, AuthorKind, CommentState, DerivedStatus, DiffSide, NewComment};
 use crate::{FocusedFileView, ReviewWorkspace, ReviewedFileEntry};
 
@@ -353,6 +354,8 @@ impl<'a> ReviewTools<'a> {
             "branch": review_branch(&ws.context, external.pull_request.as_ref()),
             "base_ref": ws.context.base_ref,
             "target": ws.target.label(),
+            // Which part of the review the files are, when they are not all of it.
+            "shown": scope_note(&ws.target, &ws.context, &summary),
             "total_files": summary.total_files,
             "reviewed_files": summary.reviewed_files,
             "stale_files": summary.stale_files,
@@ -693,6 +696,18 @@ impl<'a> ReviewTools<'a> {
             (Some(start), _) => Some(start),
             (None, _) => None,
         };
+
+        // Nor does a line that is not the one of that number in the review: the draft would
+        // be published somewhere else.
+        if start_line.is_some()
+            && let Some(refusal) = self.ws.context.part.new_line_comment_refusal(
+                side,
+                self.ws.context.head_oid.as_deref(),
+                self.changed_stat(&path).ok(),
+            )
+        {
+            return Err(refusal.to_string());
+        }
 
         // Anchor the draft to its hunk when the line is part of the diff, so it follows the
         // code if lines shift and shows the line it refers to.

@@ -1424,6 +1424,7 @@ dependencies = [
  "gix-lock",
  "gix-macros",
  "gix-mailmap",
+ "gix-merge",
  "gix-note",
  "gix-object",
  "gix-odb",
@@ -1833,6 +1834,33 @@ dependencies = [
  "gix-actor",
  "gix-date",
  "gix-error",
+]
+
+[[package]]
+name = "gix-merge"
+version = "0.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb443bfde4d739ef907a6c85c0e71bcb0542e5602b9376f549aadcad9c385e0d"
+dependencies = [
+ "bstr",
+ "gix-command",
+ "gix-diff",
+ "gix-error",
+ "gix-filter",
+ "gix-fs",
+ "gix-hash",
+ "gix-imara-diff",
+ "gix-index",
+ "gix-object",
+ "gix-path",
+ "gix-quote",
+ "gix-revision",
+ "gix-revwalk",
+ "gix-tempfile",
+ "gix-trace",
+ "gix-validate",
+ "gix-worktree",
+ "nonempty",
 ]
 
 [[package]]

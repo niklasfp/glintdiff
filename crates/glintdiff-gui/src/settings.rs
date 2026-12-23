@@ -358,7 +358,6 @@ impl AppState {
     pub fn open_settings_at(&mut self, section: SettingsSection) {
         self.palette_open = false;
         self.composer_open = false;
-        self.publish_open = false;
         self.about_open = false;
         if self.theme_picker_open {
             self.cancel_theme_picker();

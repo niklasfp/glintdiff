@@ -16,7 +16,6 @@ use glintdiff_core::diff::{DiffLine, DiffLineKind};
 use glintdiff_core::focus::FocusPane;
 use glintdiff_core::font_settings::ResolvedFonts;
 use glintdiff_core::git::{DiffTarget, FlatTreeRow};
-use glintdiff_core::providers::{ReviewVerdict, build_publish_request_from_comments};
 use glintdiff_core::references::IssuePin;
 use glintdiff_core::store::{CommentState, DerivedStatus, DiffSide, ReviewComment};
 use rune::{
@@ -26,6 +25,7 @@ use rune::{
 use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{Kit, TextInput};
 
+use crate::changes_ui::bucket_title;
 use crate::description_ui::render_comment_body;
 use crate::focus_ui::{
     MAIN_PANE_EMPTY_KEY, MAIN_PANE_KEY, NAV_PANE_KEY, NAV_SCROLL_KEY, NavHeading, SIDE_PANEL_KEY,
@@ -48,8 +48,8 @@ use crate::{
     AppState, COMPOSER_INPUT_KEY, DEFAULT_INSPECTOR_WIDTH, DEFAULT_NAV_WIDTH, DiffLayoutMode,
     InspectorTab, MAX_INSPECTOR_WIDTH, MAX_NAV_WIDTH, MIN_INSPECTOR_WIDTH, MIN_NAV_WIDTH,
     MainViewMode, NavFilter, NavScope, NavViewMode, PALETTE_INPUT_KEY, PALETTE_SCROLL_KEY,
-    PUBLISH_INPUT_KEY, ThemePickerGroup, WorkspaceView, diff_line_element_key,
-    source_line_element_key, source_line_number_key,
+    ThemePickerGroup, WorkspaceView, diff_line_element_key, source_line_element_key,
+    source_line_number_key,
 };
 use glintdiff_core::workspace_view::{SourceGutterChange, TreeBadge};
 
@@ -124,7 +124,10 @@ pub fn render_app(
         if shown.panel.is_some() {
             panes = panes
                 .child(render_inspector_splitter(theme))
-                .child(render_inspector(s, theme, kit));
+                .child(match s.side_form() {
+                    Some(form) => crate::finish_ui::render(form, s, theme, kit),
+                    None => render_inspector(s, theme, kit),
+                });
         }
         let mut body = col()
             .key("tab-page")
@@ -136,7 +139,9 @@ pub fn render_app(
         if s.find.is_some() && s.main_view_mode == MainViewMode::Source && s.tab_shows_file() {
             body = body.child(render_find_bar(s, theme, kit));
         }
-        body = body.child(panes);
+        body = body
+            .children(crate::changes_ui::scope_note(s, theme, kit))
+            .child(panes);
         if s.covers_review() {
             // Nothing in the covered review can be clicked, scrolled or focused, and assistive
             // technology does not read it.
@@ -201,7 +206,7 @@ pub fn render_app(
     mount_palette(s, theme, kit, &mut overlays);
     mount_search(s, theme, kit, &mut overlays);
     mount_composer(s, theme, kit, &mut overlays);
-    mount_publish_modal(s, theme, kit, &mut overlays);
+    crate::changes_ui::mount_scope_menu(s, theme, kit, &mut overlays);
     crate::thread_actions_ui::mount_thread_dialog(s, theme, kit, &mut overlays);
     crate::switcher_ui::mount(s, theme, kit, &mut overlays);
     crate::review_queue_ui::mount_snooze_question(s, theme, kit, &mut overlays);
@@ -520,6 +525,11 @@ fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .padding(8.0)
         .gap(6.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
+        .children(
+            (s.view() == WorkspaceView::Review)
+                .then(|| crate::changes_ui::scope_button(s, theme, kit))
+                .flatten(),
+        )
         .child(if s.view() == WorkspaceView::Review {
             wrap_when_enlarged(row().w_full().gap(4.0).center_y(), theme)
                 .child(scope_pill("scope-changed", NavScope::Changed))
@@ -648,12 +658,13 @@ fn nav_row_el(s: &AppState, rows: &NavRows, index: usize, theme: &GuiTheme, kit:
                     }
                 })
                 .child(
-                    text(format!("{arrow} {} ({count})", bucket.label()))
+                    text(format!("{arrow} {} ({count})", bucket_title(bucket)))
                         .font(theme.section_heading(kit))
                         .color(heading_color),
                 );
             nav_cursor_mark(heading, s, &NavHeading::Bucket(bucket), theme)
         }
+        Some(NavRow::Symbol { item }) => crate::changes_ui::symbol_row(s, *item, theme, kit),
         Some(NavRow::Entry { entry }) => match s.entries.get(*entry) {
             Some(entry) => render_file_row(entry, s.selected_path.as_deref(), theme, kit),
             None => el(),
@@ -773,7 +784,7 @@ fn render_tree_row(
 
             if let Some(e) = entry {
                 frow = frow.child(
-                    text(e.status.badge())
+                    text(e.badge())
                         .font(theme.mono_small(kit))
                         .color(derived_status_color(e.status, theme)),
                 );
@@ -851,7 +862,7 @@ fn render_file_row(
             st.select_file(&path_owned);
         })
         .child(
-            text(entry.status.badge())
+            text(entry.badge())
                 .font(theme.mono_small(kit))
                 .color(status_color),
         )
@@ -900,6 +911,8 @@ fn loading_label(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
     Some(
         row()
             .key(LOADING_LABEL_KEY)
+            .min_w(0.0)
+            .shrink()
             .px(6.0)
             .py(2.0)
             .radius(4.0)
@@ -907,20 +920,62 @@ fn loading_label(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
             .border(1.0, theme.border_subtle)
             .child(
                 text(format!("Loading {name}..."))
+                    .truncate()
                     .font(theme.small(kit))
                     .color(theme.ink_secondary),
             ),
     )
 }
 
-/// Where a file header has the path: what the buttons leave of the line, or a line of its own.
-fn path_column(narrow: bool) -> El {
-    let column = col().min_w(0.0).clip_rounded(0.0);
+/// Where a file header has the path, and beside it the file that is being loaded: what the
+/// buttons leave of the line, or a line of its own. It is never narrower than the name of the
+/// file, so the buttons that do not fit beside that go on the next line.
+fn path_column(path: &str, narrow: bool, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    let name = path.rsplit('/').next().unwrap_or(path).chars().count();
+    let line = s
+        .main_pane_width()
+        .map_or(f32::INFINITY, |pane| (pane - FILE_HEADER_INSET).max(0.0));
+    let room = file_name_width(name, theme).min(line);
+    let column = row()
+        .key(FILE_PATH_COLUMN_KEY)
+        .min_w(room)
+        .gap(8.0)
+        .center_y()
+        .clip_rounded(0.0)
+        .child(file_path(path, room, theme, kit))
+        .children(loading_label(s, theme, kit));
     if narrow {
-        column.w_full()
-    } else {
-        column.grow(1.0)
+        return column.w_full();
     }
+    column.w(room).grow(1.0)
+}
+
+/// What a file header takes from the width of its pane at both sides, rounded up.
+const FILE_HEADER_INSET: f32 = 32.0;
+
+/// How wide a file name of `chars` characters is in a file header, with the ellipsis of the
+/// folders before it.
+fn file_name_width(chars: usize, theme: &GuiTheme) -> f32 {
+    let char_width = MONO_ADVANCE * theme.fonts.mono.size + theme.fonts.code_letter_spacing;
+    (chars + 2) as f32 * char_width
+}
+
+/// The key of the path above the main pane.
+pub(crate) const FILE_PATH_KEY: &str = "main-pane-path";
+pub(crate) const FILE_PATH_COLUMN_KEY: &str = "main-pane-path-column";
+
+/// The path of the file in the pane. Where it does not fit, its first folders give way and the
+/// file's name stays; the whole path is then what the pointer brings up.
+///
+/// `room` is what the name takes, or the whole line for a name that is longer than that.
+fn file_path(path: &str, room: f32, theme: &GuiTheme, kit: &Kit) -> El {
+    text(path.to_string())
+        .key(FILE_PATH_KEY)
+        .truncate_head()
+        .min_w(room)
+        .help_when_truncated(path.to_string())
+        .font(theme.mono(kit))
+        .color(theme.ink)
 }
 
 fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme) -> El {
@@ -948,13 +1003,15 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
         return pane_region(pane, FocusPane::Diff, "Diff", s, theme);
     };
 
-    let reviewed = focused.file_status == DerivedStatus::Reviewed;
+    let read = focused.change().is_read();
     let narrow = s.main_pane_is_narrow(theme);
     // A submodule pointer has no file behind it: the header offers nothing that needs one.
     let has_file = !focused.stat.is_submodule();
     let file_header =
         row()
             .key("diff-file-header")
+            // Another height lands at once here and in the code below, which would slide otherwise.
+            .instant_changes()
             .w_full()
             .px(12.0)
             .py(8.0)
@@ -962,15 +1019,7 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
             .center_y()
             .fill(theme.panel)
             .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
-            .child(
-                path_column(narrow).child(
-                    text(focused.stat.path.clone())
-                        .truncate()
-                        .font(theme.mono(kit))
-                        .color(theme.ink),
-                ),
-            )
-            .children(loading_label(s, theme, kit))
+            .child(path_column(&focused.stat.path, narrow, s, theme, kit))
             .child(
                 text(if has_file {
                     format!(
@@ -1086,10 +1135,13 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
                     .px(10.0)
                     .py(4.0)
                     .radius(5.0)
-                    .fill(if reviewed { theme.good } else { theme.accent })
+                    .fill(if read { theme.good } else { theme.accent })
                     .on_press(|st: &mut AppState| st.toggle_focused_file_reviewed())
                     .child(
-                        text(if reviewed {
+                        text(if focused.shown_reviewed {
+                            // There is more of the file than what is marked.
+                            "◐ Reviewed here"
+                        } else if read {
                             "✓ Reviewed"
                         } else {
                             "Mark Reviewed"
@@ -1099,11 +1151,7 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
                     ),
             );
 
-    let file_header = if narrow {
-        file_header.flex_wrap()
-    } else {
-        file_header
-    };
+    let file_header = file_header.flex_wrap();
 
     let mut content = main_content("diff-content", 6.0);
 
@@ -1225,10 +1273,10 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
                 .child(content),
             s,
         );
-        if show_rail {
-            let columns = match s.diff_layout {
-                DiffLayoutMode::Unified => code_wrap_columns(s, theme, (52.0, 9.0, 1.0), 1.0),
-                DiffLayoutMode::SideBySide => code_wrap_columns(s, theme, (35.0, 4.0, 1.0), 2.0),
+        let body = if show_rail {
+            let columns = match s.shown_layout() {
+                DiffLayoutMode::Unified => code_wrap_columns(s, theme, UNIFIED_GUTTER, 1.0),
+                DiffLayoutMode::SideBySide => code_wrap_columns(s, theme, SPLIT_GUTTER, 2.0),
             };
             crate::overview_rail_ui::with_overview_rail(
                 viewport.min_w(0.0).h_full(),
@@ -1240,8 +1288,16 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
             )
         } else {
             kit.scroll_bar(viewport.w_full())
-        }
+        };
+        body.instant_changes()
     });
+    // A pane without the rows of a diff has no last row to go on from.
+    let no_rows = s.preview.active || focused.has_no_lines();
+    let pane = pane.children(
+        no_rows
+            .then(|| crate::changes_ui::next_file_footer(s, theme, kit))
+            .flatten(),
+    );
     pane_region(pane, FocusPane::Diff, "Diff", s, theme)
 }
 
@@ -1387,6 +1443,8 @@ fn render_source_pane(
     let narrow = s.main_pane_is_narrow(theme);
     let mut header = row()
         .key("source-file-header")
+        // Another height lands at once here and in the code below, which would slide otherwise.
+        .instant_changes()
         .w_full()
         .px(12.0)
         .py(8.0)
@@ -1407,15 +1465,7 @@ fn render_source_pane(
                         .color(theme.accent),
                 ),
         )
-        .child(
-            path_column(narrow).child(
-                text(sv.path.clone())
-                    .truncate()
-                    .font(theme.mono(kit))
-                    .color(theme.ink),
-            ),
-        )
-        .children(loading_label(s, theme, kit));
+        .child(path_column(&sv.path, narrow, s, theme, kit));
     if gone.is_none() {
         header = header.child(
             text(format!("{line_count} lines · {} B", sv.blob.size))
@@ -1464,9 +1514,7 @@ fn render_source_pane(
         }
         header = header.child(button);
     }
-    if narrow {
-        header = header.flex_wrap();
-    }
+    header = header.flex_wrap();
     header = header.children(crate::preview::toggle_button(s, theme, kit));
 
     if s.config.target.is_checked_out() && gone.is_none() {
@@ -1604,7 +1652,7 @@ fn render_source_pane(
                 .child(content),
             s,
         );
-        if show_rail {
+        let body = if show_rail {
             let columns = code_wrap_columns(
                 s,
                 theme,
@@ -1629,7 +1677,8 @@ fn render_source_pane(
             )
         } else {
             kit.scroll_bar(viewport.w_full())
-        }
+        };
+        body.instant_changes()
     });
     if let Some(strip) = blame_strip_el(s, theme, kit) {
         pane = pane.child(strip);
@@ -1666,9 +1715,15 @@ pub(crate) fn rows_land_at_once() -> GrowthSpec {
 }
 
 /// The column in a main pane's scroll view: the rows of its list, or what stands in for
-/// them.
+/// them. The scroll view takes its place under the header at once; what is in here keeps its
+/// own motion.
 fn main_content(key: &'static str, gap: f32) -> El {
-    col().key(key).w_full().padding(10.0).gap(gap)
+    col()
+        .key(key)
+        .animated_changes()
+        .w_full()
+        .padding(10.0)
+        .gap(gap)
 }
 
 /// Space between the blocks of the diff pane (file comments, gap rows, hunk cards).
@@ -1683,16 +1738,33 @@ const MONO_ADVANCE: f32 = 0.6;
 /// How many monospace characters fit on one line before wrapping, or `0` before layout has
 /// measured the viewport.
 fn code_wrap_columns(s: &AppState, theme: &GuiTheme, gutter: (f32, f32, f32), sides: f32) -> usize {
-    let fonts = &theme.fonts;
     let pane = s.preview.text_viewport_width();
     if pane > 0.0 {
-        let code_char = MONO_ADVANCE * fonts.mono.size + fonts.code_letter_spacing;
-        let small_char = MONO_ADVANCE * fonts.mono_small.size + fonts.code_letter_spacing;
-        let text = pane / sides - gutter.0 - gutter.1 * small_char - gutter.2 * code_char;
-        (text / code_char.max(1.0)).floor().max(8.0) as usize
+        code_columns(pane, &theme.fonts, gutter, sides)
     } else {
         0
     }
+}
+
+/// What a row of the Unified layout spends beside its code: the pane's padding and the row's,
+/// both line numbers, the sign and two gaps.
+const UNIFIED_GUTTER: (f32, f32, f32) = (52.0, 9.0, 1.0);
+/// The same for one side of the Split layout: the cell's padding, one line number, the sign
+/// and the gaps.
+pub(crate) const SPLIT_GUTTER: (f32, f32, f32) = (35.0, 4.0, 1.0);
+
+/// How many characters of code a line has room for in a pane `width` points wide that `sides`
+/// columns of code share, each less its `gutter` (points, small characters, code characters).
+pub(crate) fn code_columns(
+    width: f32,
+    fonts: &ResolvedFonts,
+    gutter: (f32, f32, f32),
+    sides: f32,
+) -> usize {
+    let code_char = MONO_ADVANCE * fonts.mono.size + fonts.code_letter_spacing;
+    let small_char = MONO_ADVANCE * fonts.mono_small.size + fonts.code_letter_spacing;
+    let text = width / sides - gutter.0 - gutter.1 * small_char - gutter.2 * code_char;
+    (text / code_char.max(1.0)).floor().max(8.0) as usize
 }
 
 /// The height a row of code is taken to have until it has been laid out, measured and
@@ -1723,11 +1795,9 @@ fn diff_rows_list(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme) 
     s.main_list_mounted();
     let look = Rc::new(RowLook::new(theme, kit, syn));
     let keys = rows.clone();
-    // Unified: the pane's padding and the row's, both line numbers, the sign and two gaps.
-    // Split: half the pane each, less the cell's padding, one line number, sign and gaps.
     let estimate = match rows.layout() {
-        DiffLayoutMode::Unified => code_row_height(s, theme, (52.0, 9.0, 1.0), 1.0),
-        DiffLayoutMode::SideBySide => code_row_height(s, theme, (35.0, 4.0, 1.0), 2.0),
+        DiffLayoutMode::Unified => code_row_height(s, theme, UNIFIED_GUTTER, 1.0),
+        DiffLayoutMode::SideBySide => code_row_height(s, theme, SPLIT_GUTTER, 2.0),
     };
     let split = rows.layout() == DiffLayoutMode::SideBySide;
     let side = split.then_some(s.code_selection_side).flatten();
@@ -1914,6 +1984,7 @@ fn diff_row_el(s: &AppState, rows: &DiffRows, index: usize, look: &RowLook) -> E
                 .unwrap_or(DerivedStatus::Unreviewed);
             render_hunk_header(hunk, header, status, stamp, theme, kit)
         }
+        DiffRow::NextFile => crate::changes_ui::next_file_row_el(s, stamp, theme, kit),
         DiffRow::Line { hunk, line } => {
             let Some(hunk) = focused.diff.hunks.get(hunk) else {
                 return el();
@@ -2340,7 +2411,6 @@ fn render_hunk_header(
     theme: &GuiTheme,
     kit: &Kit,
 ) -> El {
-    let st_color = derived_status_color(status, theme);
     row()
         .key(format!("hunk-hdr-{hunk_index}"))
         .w_full()
@@ -2350,16 +2420,21 @@ fn render_hunk_header(
         .center_y()
         .fill(theme.hunk_bg)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
+        .child(hunk_checkbox(hunk_index, status, stamp, theme, kit))
         .child(
-            text(format!(
-                "[{}] Hunk #{}  {header}",
-                status.badge(),
-                hunk_index + 1
-            ))
+            text(if status == DerivedStatus::Stale {
+                format!("changed after you reviewed it · {header}")
+            } else {
+                header.to_string()
+            })
             .truncate()
             .min_w(0.0)
             .font(theme.mono_small(kit))
-            .color(st_color),
+            .color(if status == DerivedStatus::Stale {
+                theme.warn
+            } else {
+                theme.muted
+            }),
         )
         .child(el().grow(1.0))
         .child(
@@ -2381,31 +2456,59 @@ fn render_hunk_header(
                         .color(theme.ink_secondary),
                 ),
         )
+}
+
+/// The box of a hunk: checked while the hunk is reviewed as it is now.
+fn hunk_checkbox(
+    hunk_index: usize,
+    status: DerivedStatus,
+    stamp: u64,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
+    let reviewed = status == DerivedStatus::Reviewed;
+    let edge = match status {
+        DerivedStatus::Reviewed => theme.good,
+        DerivedStatus::Stale => theme.warn,
+        _ => theme.muted,
+    };
+    let side = theme.fonts.small.line_height.max(14.0);
+    row()
+        .key(format!("hunk-toggle-{hunk_index}"))
+        .role("checkbox")
+        .label(format!("Hunk {} reviewed", hunk_index + 1))
+        .help("Mark this hunk reviewed (x)")
+        .focusable(true)
+        .keyboard_focus_only()
+        .press_on_return()
+        .checked(reviewed)
+        .gap(6.0)
+        .center_y()
+        .cursor(Cursor::Pointer)
+        .on_press(move |st: &mut AppState| {
+            if st.main_rows_are(stamp) {
+                st.toggle_hunk_reviewed(hunk_index);
+            }
+        })
         .child(
             row()
-                .key(format!("hunk-toggle-{hunk_index}"))
-                .px(6.0)
-                .py(2.0)
-                .radius(4.0)
-                .fill(if status == DerivedStatus::Reviewed {
-                    theme.good.alpha(0.25)
-                } else {
-                    theme.panel
-                })
-                .on_press(move |st: &mut AppState| {
-                    if st.main_rows_are(stamp) {
-                        st.toggle_hunk_reviewed(hunk_index);
-                    }
-                })
-                .child(
-                    text(if status == DerivedStatus::Reviewed {
-                        "✓ Reviewed"
-                    } else {
-                        "Mark Hunk"
-                    })
-                    .font(theme.small(kit))
-                    .color(st_color),
-                ),
+                .w(side)
+                .h(side)
+                .radius(3.0)
+                .center()
+                .fill(if reviewed { theme.good } else { theme.bg })
+                .border(1.0, edge)
+                .children(reviewed.then(|| {
+                    text("✓")
+                        .font(theme.small(kit))
+                        .color(theme.on_accent)
+                        .a11y_hidden()
+                })),
+        )
+        .child(
+            text(format!("Hunk {}", hunk_index + 1))
+                .font(theme.small(kit))
+                .color(theme.ink_secondary),
         )
 }
 
@@ -3155,8 +3258,9 @@ fn render_file_info_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 }
 
 fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    let shown = s.panel_tab().unwrap_or(s.inspector_tab);
     let tab_btn = |id: &'static str, label: &'static str, tab: InspectorTab| {
-        let active = s.inspector_tab == tab;
+        let active = shown == tab;
         row()
             .key(id)
             .px(8.0)
@@ -3172,7 +3276,7 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     };
 
     let mut body = col().w_full().padding(8.0).gap(6.0);
-    match s.inspector_tab {
+    match shown {
         // The symbols tab pins its filter above its own scrolling list. The pull request is
         // no tab here: it is the Overview.
         // The assistant keeps its question box in view below its conversation.
@@ -3196,9 +3300,22 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     for tab in s.tab().panel_tabs() {
         tab_row = tab_row.child(tab_btn(inspector_tab_key(*tab), tab.label(), *tab));
     }
+    if s.tab() == WindowTab::Changes {
+        // The buttons that open it are above it, on the page's bar.
+        let title = match shown {
+            InspectorTab::Assistant => "Ask",
+            tab => tab.title(),
+        };
+        tab_row = crate::changes_ui::panel_heading(
+            title,
+            |st: &mut AppState| st.inspector_open = false,
+            theme,
+            kit,
+        );
+    }
 
     // Code Mode sets its tab apart with an amber edge.
-    let code = s.code_mode() && s.inspector_tab == InspectorTab::Assistant;
+    let code = s.code_mode() && shown == InspectorTab::Assistant;
     let pane = col()
         .key(SIDE_PANEL_KEY)
         .w(s.panel_width())
@@ -3213,7 +3330,7 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             if code { theme.warn } else { theme.border },
         )
         .child(tab_row)
-        .child(match s.inspector_tab {
+        .child(match shown {
             InspectorTab::AstSymbols => render_symbols_tab(s, theme, kit),
             InspectorTab::Assistant => {
                 crate::assistant_panel_ui::render_assistant_tab(s, theme, kit)
@@ -3281,7 +3398,7 @@ fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 "1-4 tabs · j/k scroll · S sync · P finish review · \\ changes · Q home · ⌘L switch to · ⌘K palette · r reload"
             }
             WindowTab::Changes => {
-                "1-4 tabs · j/k move · n/p hunk · ] next file · v review file · x review hunk · c comment · i comments · \\ this line in Code · ⌘L switch to · ⌘K palette"
+                "1-4 tabs · j/k move · n/p hunk · ] next file · v review file · x review hunk · c comment · i comments · m what is shown · \\ this line in Code · ⌘L switch to · ⌘K palette"
             }
             WindowTab::Code => {
                 "1-4 tabs · j/k move · Enter open · gd/K definition · B blame · A assistant · \\ this line in Changes · ⌘L switch to · ⌘K palette"
@@ -3331,8 +3448,8 @@ fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 .color(theme.muted),
         ),
     };
-    // A single-commit review is opened from the command line (`--mode commit --commit <REV>`)
-    // and has no mode button in the toolbar, so the active mode is named here.
+    // A single commit can be all a review was opened for (`--mode commit --commit <REV>`), so it
+    // is named on every tab.
     if matches!(s.config.target, DiffTarget::SingleCommit { .. }) {
         bar = bar.gap(12.0).child(el().grow(1.0)).child(
             text(s.config.target.label())
@@ -4147,14 +4264,9 @@ fn render_pr_and_issues_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 .py(4.0)
                 .radius(5.0)
                 .fill(theme.accent)
-                .on_press(|st: &mut AppState, tx: &mut Tx| {
-                    st.open_publish_modal();
-                    if st.publish_open {
-                        tx.focus_when_shown(PUBLISH_INPUT_KEY, false);
-                    }
-                })
+                .on_press(AppState::open_primary_action)
                 .child(
-                    text("Publish Review…")
+                    text("Finish review")
                         .font(theme.small(kit))
                         .color(theme.on_accent),
                 ),
@@ -4585,162 +4697,6 @@ fn render_issue_rows(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         stack = stack.child(card);
     }
     stack
-}
-
-fn mount_publish_modal(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El>) {
-    if !s.publish_open {
-        return;
-    }
-    let Some(ref pr) = s.external.pull_request else {
-        return;
-    };
-
-    let preview = build_publish_request_from_comments(
-        pr.number,
-        s.publish_verdict,
-        "",
-        &s.all_comments,
-        &s.comment_labels,
-    );
-    let verdict_color = match s.publish_verdict {
-        ReviewVerdict::Approve => theme.good,
-        ReviewVerdict::RequestChanges => theme.crit,
-        ReviewVerdict::Comment => theme.accent,
-    };
-
-    let scrim = crate::dialog_ui::scrim("publish-scrim", theme);
-
-    let input = TextInput::new(&s.publish_summary)
-        .label("Review summary")
-        .placeholder("Optional overall review summary for GitHub…")
-        .width(None)
-        .on_edit(|st: &mut AppState| &mut st.publish_summary)
-        .on_submit(|st: &mut AppState, _| st.submit_publish_review())
-        .build(kit);
-
-    let dialog = col()
-        .key("publish-review-dialog")
-        .role("dialog")
-        .label("Confirm publish pull request review")
-        .w(560.0)
-        .radius(9.0)
-        .padding(14.0)
-        .gap(10.0)
-        .fill(theme.bg)
-        .border(1.0, theme.border)
-        // `Esc` and `Tab` reach the dialog before its focused field.
-        .on_key_preview(|st: &mut AppState, e: &KeyEvent, _: &mut Tx| crate::publish_key(st, e))
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(
-                    text(format!("Publish Review to PR #{}", pr.number))
-                        .font(theme.ui_semibold(kit))
-                        .color(theme.ink),
-                )
-                .child(el().grow(1.0))
-                .child(
-                    row()
-                        .key("publish-verdict-btn")
-                        .px(8.0)
-                        .py(3.0)
-                        .radius(4.0)
-                        .fill(verdict_color.alpha(0.2))
-                        .on_press(|st: &mut AppState| {
-                            st.publish_verdict = st.publish_verdict.next()
-                        })
-                        .child(
-                            text(format!("[{}]", s.publish_verdict.label().to_uppercase()))
-                                .font(theme.small(kit))
-                                .color(verdict_color),
-                        ),
-                ),
-        )
-        .child(
-            text(format!(
-                "{} — {}",
-                pr.title,
-                s.publish_defaults.sending_line(preview.comments.len())
-            ))
-            .key("publish-sending")
-            .wrap()
-            .font(theme.small(kit))
-            .color(theme.muted),
-        )
-        // Why the dialog opened on its verdict, and a warning while it approves anyway.
-        .children(s.publish_defaults.reason().map(|reason| {
-            text(reason)
-                .key("publish-blocking-reason")
-                .wrap()
-                .font(theme.small(kit))
-                .color(theme.crit)
-        }))
-        .children(
-            s.publish_defaults
-                .warning(s.publish_verdict)
-                .map(|warning| {
-                    text(warning)
-                        .key("publish-approve-warning")
-                        .wrap()
-                        .font(theme.ui_semibold(kit))
-                        .color(theme.warn)
-                }),
-        )
-        .child(col().key(PUBLISH_INPUT_KEY).w_full().child(input))
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .child(el().grow(1.0))
-                .child(
-                    row()
-                        .key("publish-cancel")
-                        .px(10.0)
-                        .py(5.0)
-                        .radius(5.0)
-                        .fill(theme.panel)
-                        .on_press(|st: &mut AppState| {
-                            st.publish_open = false;
-                            st.publish_summary = rune::TextEdit::default();
-                        })
-                        .child(text("Cancel").font(theme.small(kit)).color(theme.muted)),
-                )
-                .child(
-                    row()
-                        .key("publish-confirm")
-                        .px(12.0)
-                        .py(5.0)
-                        .radius(5.0)
-                        .fill(verdict_color)
-                        .on_press(|st: &mut AppState| st.submit_publish_review())
-                        .child(
-                            text("Publish to GitHub")
-                                .font(theme.small(kit))
-                                .color(theme.on_accent),
-                        ),
-                ),
-        );
-
-    let layer = col()
-        .key("publish-layer")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .pt(88.0)
-        .items_center()
-        .child(crate::dialog_ui::modal(
-            dialog,
-            "publish-review-dialog",
-            |st: &mut AppState| {
-                st.publish_open = false;
-                st.publish_summary = rune::TextEdit::default();
-            },
-        ));
-
-    overlays.push(scrim);
-    overlays.push(layer);
 }
 
 fn mount_def_picker(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El>) {

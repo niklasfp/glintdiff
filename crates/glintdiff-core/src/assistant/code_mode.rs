@@ -2031,6 +2031,7 @@ mod tests {
             base: "main".into(),
             head: "refs/glintdiff/pr/origin/7/head".into(),
             name: Some("PR #7 (origin)".into()),
+            part: crate::review_scope::RangePart::All,
         };
         let tag = BrowseRef::new("1f2e3d4c", "v1.0");
         let head = BrowseRef::new("HEAD", "main");

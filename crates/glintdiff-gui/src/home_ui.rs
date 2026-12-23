@@ -1192,7 +1192,8 @@ fn render_list(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 queue_row(st, index, selected == index, height, &row_theme, &row_kit)
             },
         )
-        .virtual_rows_version((ui.revision, selected));
+        // A row says how far a review has come that is open.
+        .virtual_rows_version((ui.revision, selected, s.open_items_stamp()));
     list.child(
         kit.scroll_bar(
             col()

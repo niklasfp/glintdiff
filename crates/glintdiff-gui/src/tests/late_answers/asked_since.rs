@@ -839,6 +839,7 @@ fn each_field_of_a_pane_is_listed_with_its_own_text() {
             (crate::FIND_INPUT_KEY, &s.find_input),
             (crate::symbols_ui::SYMBOL_FILTER_INPUT_KEY, &s.symbol_filter),
             (crate::ASSISTANT_INPUT_KEY, &s.assistant_input),
+            (crate::PUBLISH_INPUT_KEY, &s.publish_summary),
         ];
         let of_key = shown.iter().find(|(shown, _)| *shown == key);
         assert_eq!(of_key.unwrap().1.text, format!("field {at}"), "{key}");

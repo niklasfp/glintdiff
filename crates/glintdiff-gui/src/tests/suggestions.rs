@@ -340,3 +340,66 @@ fn the_place_of_a_suggestion_leads_to_its_line() {
     );
     assert!(rt.find(&diff_card_key(id)).is_some());
 }
+
+/// In a part of a pull request the lines on the left are not the base's: the one of a
+/// suggestion's number is another line.
+#[test]
+fn a_suggestion_on_a_line_that_is_not_shown_is_in_no_diff_and_becomes_no_comment() {
+    const TESTS: &str = "tests/pricing_test.rs";
+    let fx = create_fixture();
+    let (mut rt, author) = super::changes::pull_request_window(&fx);
+    for path in [FILE, TESTS] {
+        super::changes::select(&mut rt, path);
+        rt.update(|s, _| assert!(s.mark_shown_file(glintdiff_core::store::ReviewStatus::Reviewed)));
+        settle(&mut rt);
+    }
+    author.push(FILE, "pub fn discount() -> i64 {\n    0\n}\n", false);
+    window_key(&mut rt, Key::Text("r".into()), plain());
+    settle(&mut rt);
+    let deleted = NewComment {
+        side: DiffSide::Old,
+        ..draft("Why is it gone?")
+    };
+    let ids = suggest(&mut rt, &[draft("Zero?"), deleted]);
+
+    super::changes::choose_part(&mut rt, "Since your last review");
+    super::changes::select(&mut rt, FILE);
+    rt.update(|s, _| s.show_inspector_tab(InspectorTab::Assistant));
+    settle(&mut rt);
+    assert_eq!(both(&rt, ids[0]), (true, true));
+    assert_eq!(both(&rt, ids[1]), (false, true));
+    type Answer = fn(&mut AppState, i64);
+    let answers: [(&str, Answer); 2] = [
+        ("add", AppState::accept_proposal),
+        ("edit", AppState::open_suggestion_editor),
+    ];
+    for (what, answer) in answers {
+        rt.update(|s, _| {
+            s.status_message = None;
+            answer(s, ids[1]);
+        });
+        settle(&mut rt);
+        let said = rt.state.status_message.clone().unwrap_or_default();
+        assert!(
+            said.contains("Show all changes to comment"),
+            "{what}: {said}"
+        );
+        assert!(!rt.state.composer_open, "{what}");
+        assert!(rt.state.all_comments.is_empty(), "{what}");
+        assert_eq!(both(&rt, ids[1]), (false, true), "{what}");
+    }
+    let cursor = rt.state.active_diff_cursor;
+    click(&mut rt, &format!("assistant-proposal-place-{}", ids[1]));
+    settle(&mut rt);
+    let said = rt.state.status_message.clone().unwrap_or_default();
+    assert!(said.contains("not on a line of what is shown"), "{said}");
+    assert_eq!(rt.state.active_diff_cursor, cursor);
+
+    // In all changes the line is there.
+    super::changes::choose_part(&mut rt, "All changes");
+    super::changes::select(&mut rt, FILE);
+    assert_eq!(both(&rt, ids[1]), (true, true));
+    rt.update(|s, _| s.accept_proposal(ids[1]));
+    settle(&mut rt);
+    assert_eq!(rt.state.all_comments.len(), 1);
+}

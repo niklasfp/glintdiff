@@ -35,6 +35,23 @@ impl AppState {
         self.suggestions().iter().find(|draft| draft.id == id)
     }
 
+    /// The drafts the diff can show. One on a line of a version that is not shown is not among
+    /// them, as a comment there is not: the line of that number is another one here.
+    pub(crate) fn suggestions_in_diff(&self) -> Vec<CommentProposal> {
+        let drafts = self.suggestions().iter();
+        drafts.filter(|d| self.shows_line_of(d)).cloned().collect()
+    }
+
+    /// Whether the line `draft` is on is one of the versions that are shown. So is a draft on
+    /// no line.
+    fn shows_line_of(&self, draft: &CommentProposal) -> bool {
+        draft.start_line.is_none()
+            || self.workspace.as_ref().is_none_or(|ws| {
+                let head = ws.context.head_oid.as_deref();
+                ws.context.part.comment_refusal(draft.side, head).is_none()
+            })
+    }
+
     /// Takes the drafts of the review as they are stored now, for the panel and the diff.
     pub(crate) fn set_suggestions(&mut self, drafts: Vec<CommentProposal>) {
         let changed = self.assistant.proposals != drafts;
@@ -63,8 +80,14 @@ impl AppState {
         if self.browsing_is_read_only() || !self.acts_on_drawn_repository() {
             return true;
         }
-        // A draft whose file the review no longer changes becomes no comment.
-        let path = self.suggestion(id).and_then(|draft| draft.path.clone());
+        let draft = self.suggestion(id);
+        let path = draft.and_then(|draft| draft.path.clone());
+        let side = draft.and_then(|draft| draft.start_line.map(|_| draft.side));
+        // No draft on a line of a version that is neither end of the review becomes a comment.
+        if self.part_refuses_comment(path.as_deref(), side) {
+            return true;
+        }
+        // Nor does one whose file the review no longer changes.
         match self.new_comment_refusal(path.as_deref()) {
             Some(refusal) => {
                 self.status_message = Some(refusal);
@@ -149,7 +172,6 @@ impl AppState {
             suggestion: true,
         });
         self.palette_open = false;
-        self.publish_open = false;
         self.theme_picker_open = false;
         self.about_open = false;
         self.composer_open = true;
@@ -187,6 +209,10 @@ impl AppState {
             self.status_message = Some("The suggestion is about the review as a whole.".into());
             return;
         };
+        if let Some(line) = line.filter(|_| !self.shows_line_of(draft)) {
+            self.status_message = Some(comment_location::line_not_shown_message(&path, line));
+            return;
+        }
         let hunk = draft.hunk_hash.as_deref().and_then(|hash| {
             let focused = self.focused.as_ref().filter(|f| f.stat.path == path)?;
             comment_location::hunk_line(&focused.diff, hash)

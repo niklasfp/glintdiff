@@ -17,15 +17,16 @@ use crate::code_mode_ui::{
     NOT_IN_VIEW_MESSAGE, PERMISSION_ALLOW_EDITS_KEY, PERMISSION_ALLOW_ONCE_KEY,
     PERMISSION_REJECT_KEY, permission_asked_key, permission_change_key,
 };
+use crate::focus_ui::SIDE_PANEL_KEY;
 
 const LARGE: (f32, f32) = (1320.0, 820.0);
-/// A card with a change does not fit whole, and the change and the sentence under it not at
-/// once with what is above them.
-const LOW: (f32, f32) = (760.0, 500.0);
+/// How high the side panel of a low window is. A card with a change does not fit whole, and the
+/// change and the sentence under it not at once with what is above them.
+const LOW: f32 = 364.0;
 /// Not even the change and that sentence fit at once.
-const LOWEST: (f32, f32) = (760.0, 435.0);
+const LOWEST: f32 = 313.0;
 /// A long command shows here, and what says that it goes on does not.
-const LOWEST_COMMAND: (f32, f32) = (760.0, 385.0);
+const LOWEST_COMMAND: f32 = 263.0;
 
 /// Code Mode with a turn under way, in a window whose cards count by a clock of the test.
 fn window(fx: &Fixture, home: &Path, size: (f32, f32)) -> Runtime<AppState> {
@@ -36,6 +37,17 @@ fn window(fx: &Fixture, home: &Path, size: (f32, f32)) -> Runtime<AppState> {
         s.code_assistant.begin_turn("Rename it.");
     });
     settle(&mut rt);
+    rt
+}
+
+/// [`window`], narrow and so low that its side panel is `panel` high.
+fn low_window(fx: &Fixture, home: &Path, panel: f32) -> Runtime<AppState> {
+    let mut rt = window(fx, home, (760.0, 500.0));
+    rt.viewport.1 += panel - rect_of_key(&rt, SIDE_PANEL_KEY)[3];
+    rt.update(|_, _| {});
+    settle(&mut rt);
+    let is = rect_of_key(&rt, SIDE_PANEL_KEY)[3];
+    assert!((is - panel).abs() < 0.5, "{is} for {panel}");
     rt
 }
 
@@ -432,8 +444,8 @@ fn shows(rt: &Runtime<AppState>, key: &str) -> bool {
 }
 
 /// A card with a long change in a low window, with nothing of it seen but what is at the top.
-fn low_card(fx: &Fixture, home: &Path, size: (f32, f32)) -> Runtime<AppState> {
-    let mut rt = window(fx, home, size);
+fn low_card(fx: &Fixture, home: &Path, panel: f32) -> Runtime<AppState> {
+    let mut rt = low_window(fx, home, panel);
     ask(&mut rt, prompt(1, Some(Sample::Long), true));
     settle(&mut rt);
     rt
@@ -571,7 +583,7 @@ fn the_next_card_starts_at_its_top_and_is_seen_anew() {
 
 /// A command of many lines in a window so low that only the start of it shows.
 fn low_command(fx: &Fixture, home: &Path) -> Runtime<AppState> {
-    let mut rt = window(fx, home, LOWEST_COMMAND);
+    let mut rt = low_window(fx, home, LOWEST_COMMAND);
     let lines: Vec<String> = (1..=41).map(|n| format!("echo {n}")).collect();
     ask(
         &mut rt,
@@ -849,5 +861,54 @@ fn another_assistant_takes_a_waiting_card_away_and_leaves_code_mode() {
         assert_eq!(waits(&rt), (!leaves).then_some(1), "{context}");
         let shows = rt.find(PERMISSION_ALLOW_ONCE_KEY).is_some();
         assert_eq!(shows, !leaves, "{context}");
+    }
+}
+
+/// Finish review and Hand off take the panel's place on Changes. A request that waits is named
+/// in the status bar meanwhile, no key answers it, and `gy` leads back to its card.
+#[test]
+fn a_form_in_the_place_of_the_panel_hides_the_card_and_no_key_answers_it() {
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut rt = window(&fx, home.path(), LARGE);
+    type Open = fn(&mut AppState);
+    let forms: [(&str, Open); 2] = [
+        ("Finish review", |s| {
+            s.set_external(glintdiff_core::providers::sample_review_context());
+            s.open_publish_modal();
+        }),
+        ("Hand off", AppState::open_hand_off),
+    ];
+    for (id, (what, open)) in (1..).zip(forms) {
+        ask(&mut rt, prompt(id, Some(Sample::Placed), true));
+        passes(&mut rt, PERMISSION_ARMING);
+        assert!(rt.find(PERMISSION_ALLOW_ONCE_KEY).is_some(), "{what}");
+        rt.update(|s, _| open(s));
+        passes(&mut rt, PERMISSION_ARMING);
+        assert!(rt.state.side_form().is_some(), "{what}");
+        assert!(rt.find(PERMISSION_ALLOW_ONCE_KEY).is_none(), "{what}");
+        assert!(rt.find(crate::code_mode_ui::REQUEST_LINE_KEY).is_some());
+        assert!(!rt.state.assistant_shown(), "{what}");
+        for key in ["y", "Y", "n"] {
+            // Whatever has the keyboard in the form or the diff.
+            press_key(&mut rt, key);
+            rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
+            press_key(&mut rt, key);
+            rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
+        }
+        assert_eq!(answer_to(&rt, id), None, "{what}");
+        assert!(rt.state.code_mode() && rt.state.code_assistant.busy);
+
+        rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
+        press_key(&mut rt, "g");
+        press_key(&mut rt, "y");
+        assert_eq!(rt.state.side_form(), None, "{what}");
+        assert!(rt.find(PERMISSION_ALLOW_ONCE_KEY).is_some(), "{what}");
+        // The card came on screen again: its time starts over.
+        press_key(&mut rt, "y");
+        assert_eq!(answer_to(&rt, id), None, "{what}");
+        passes(&mut rt, PERMISSION_ARMING);
+        press_key(&mut rt, "y");
+        assert_eq!(answer_to(&rt, id), ONCE, "{what}");
     }
 }

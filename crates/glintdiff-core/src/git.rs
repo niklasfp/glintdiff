@@ -20,6 +20,8 @@ use crate::diff::compute_diff_stats;
 use crate::error::{CoreError, Result};
 use crate::preview::{self, MAX_IMAGE_PREVIEW_BYTES, PreviewKind};
 use crate::pull_request::PullRequestKey;
+use crate::range_marks::CleanMerge;
+use crate::review_scope::{RangePart, ResolvedPart};
 use crate::shown_file::ShownFile;
 
 /// Maximum number of branch commits enumerated for single-commit selection.
@@ -58,6 +60,9 @@ pub enum DiffTarget {
         /// checked-out review uses ([`crate::refs::comparison_target`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+        /// Which of its changes are shown. Every part belongs to the same review.
+        #[serde(default, skip_serializing_if = "RangePart::is_all")]
+        part: RangePart,
     },
 }
 
@@ -71,6 +76,32 @@ impl DiffTarget {
         match self {
             Self::Range { head, .. } => Some(head),
             _ => None,
+        }
+    }
+
+    /// The part of a range this shows, or that this mode of the checked-out branch stands for
+    /// when a range is asked for in it (`--pr 7 --mode since-last-review`).
+    pub fn range_part(&self) -> RangePart {
+        match self {
+            Self::Range { part, .. } => part.clone(),
+            Self::SinceLastReview => RangePart::SinceReview,
+            Self::SingleCommit { rev } => RangePart::Commit { rev: rev.clone() },
+            _ => RangePart::All,
+        }
+    }
+
+    /// The same range with another part of it shown; any other target as it is.
+    pub fn with_part(&self, part: RangePart) -> Self {
+        match self {
+            Self::Range {
+                base, head, name, ..
+            } => Self::Range {
+                base: base.clone(),
+                head: head.clone(),
+                name: name.clone(),
+                part,
+            },
+            _ => self.clone(),
         }
     }
 
@@ -115,10 +146,22 @@ impl DiffTarget {
                 format!("Commit {}", rev.chars().take(8).collect::<String>())
             }
             Self::SinceLastReview => "Since Last Review Pass".to_string(),
-            Self::Range { base, head, .. } => match PullRequestKey::from_head_ref(head) {
-                Some(pr) => format!("Pull Request #{}", pr.number()),
-                None => format!("{base}...{head}"),
-            },
+            Self::Range {
+                base, head, part, ..
+            } => {
+                let whole = match PullRequestKey::from_head_ref(head) {
+                    Some(pr) => format!("Pull Request #{}", pr.number()),
+                    None => format!("{base}...{head}"),
+                };
+                match part {
+                    RangePart::All => whole,
+                    RangePart::SinceReview => format!("{whole}, since your last review"),
+                    RangePart::Commit { rev } => {
+                        let rev: String = rev.chars().take(8).collect();
+                        format!("{whole}, commit {rev}")
+                    }
+                }
+            }
         }
     }
 
@@ -183,9 +226,28 @@ pub struct RepoContext {
     pub merge_base_oid: Option<String>,
     pub on_base_branch: bool,
     pub commits: Vec<CommitSummary>,
+    /// What the part of a [`DiffTarget::Range`] that was asked for came to. Always
+    /// [`ResolvedPart::All`] for the checked-out branch.
+    #[serde(default, skip_serializing_if = "is_whole")]
+    pub part: ResolvedPart,
+}
+
+fn is_whole(part: &ResolvedPart) -> bool {
+    *part == ResolvedPart::All
 }
 
 impl RepoContext {
+    /// The two commits whose difference a range (or the committed changes) shows, old and
+    /// new, in the part of it that is shown.
+    pub fn compared(&self) -> (Option<&str>, Option<&str>) {
+        let (base, head) = (self.merge_base_oid.as_deref(), self.head_oid.as_deref());
+        match &self.part {
+            ResolvedPart::Since { head: reviewed, .. } => (Some(reviewed), head),
+            ResolvedPart::Commit { oid, parent, .. } => (parent.as_deref(), Some(oid)),
+            _ => (base, head),
+        }
+    }
+
     /// The branch being reviewed: the compared branch of a range, else the review's name,
     /// which for the checked-out branch is its branch. A pull request's branch comes from the
     /// pull request, never from here.
@@ -374,6 +436,37 @@ pub struct FileChangeStat {
     /// list before the stats are in. A [`FileChangeKind::Submodule`] row never is one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stats_pending: bool,
+    /// The file's row in all changes, on a row of a part of a range. What is marked reviewed
+    /// is the file's whole change ([`crate::range_marks`]), so its hash is the one stored
+    /// ([`Self::review_hash`]). `None` where the row is of all changes already, and for a file
+    /// that is no longer among them.
+    #[serde(default, skip_serializing)]
+    pub whole: Option<Box<FileChangeStat>>,
+    /// The file's change up to where the part starts, on a row that has a [`Self::whole`].
+    #[serde(skip)]
+    pub before_part: BeforePart,
+    /// The modes of the two sides in their trees, in a listing read from the object database;
+    /// 0 where there is no file and in every other listing.
+    #[serde(skip)]
+    pub old_mode: u16,
+    #[serde(skip)]
+    pub new_mode: u16,
+    /// Which of the merges [`crate::range_marks`] asked about for this row hold.
+    #[serde(skip)]
+    pub clean_merges: Vec<CleanMerge>,
+}
+
+/// What the review changed in a file up to the head a part of a range starts from: what the
+/// part does not show.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum BeforePart {
+    /// Not worked out: the part does not start at a head that was reviewed.
+    #[default]
+    Unknown,
+    /// Nothing: the part shows all there is of the file.
+    Unchanged,
+    /// The file's row in all changes as they were at that head.
+    Changed(Box<FileChangeStat>),
 }
 
 /// Version of what [`FileStats`] holds for a [`StatsKey`]. Raise it when the same key would
@@ -435,6 +528,14 @@ impl FileChangeStat {
             None => stats.file_hash,
         };
         self.stats_pending = false;
+    }
+
+    /// The hash a mark of the file is stored with: that of its whole change
+    /// in the review ([`Self::whole`]).
+    pub fn review_hash(&self) -> &str {
+        self.whole
+            .as_ref()
+            .map_or(&self.net_diff_hash, |whole| &whole.net_diff_hash)
     }
 
     /// Whether the row has line counts to show: its stats, or, while they are being computed
@@ -763,6 +864,46 @@ impl GitRepository {
         resolve_commit_oid(&repo, rev).ok().map(|id| id.to_string())
     }
 
+    /// The commit `rev` of the range `ctx` is of: its full id, its first parent and its
+    /// subject. `None` when there is no such commit, or it is not between the range's base and
+    /// its head.
+    pub fn commit_of_range(
+        &self,
+        ctx: &RepoContext,
+        rev: &str,
+    ) -> Option<(String, Option<String>, String)> {
+        let repo = self.repo.to_thread_local();
+        let id = resolve_commit_oid(&repo, rev).ok()?;
+        let oid = id.to_string();
+        let listed = ctx.commits.iter().find(|c| c.oid == oid);
+        // The list of commits is cut. A commit past its end is still one of the range when
+        // the head has it and the base has not.
+        if listed.is_none() {
+            if ctx.commits.len() < MAX_BRANCH_COMMITS {
+                return None;
+            }
+            let has = |tip: &str| {
+                parse_opt_oid(Some(tip)).is_some_and(|tip| {
+                    repo.merge_base(id, tip)
+                        .is_ok_and(|base| base.is_some_and(|base| base.detach() == id))
+                })
+            };
+            if !has(ctx.head_oid.as_deref()?) || ctx.merge_base_oid.as_deref().is_some_and(has) {
+                return None;
+            }
+        }
+        let commit = repo.find_commit(id).ok()?;
+        let parent = commit.parent_ids().next().map(|id| id.to_string());
+        let summary = match listed {
+            Some(listed) => listed.summary.clone(),
+            None => commit
+                .message()
+                .map(|m| m.summary().to_str_lossy().into_owned())
+                .unwrap_or_default(),
+        };
+        Some((oid, parent, summary))
+    }
+
     /// The repository's default base branch and its commit, from the base cascade the review
     /// uses without an explicit `--base`: `origin/HEAD`, then `main`, `master`, and their
     /// remote forms. `None` when nothing resolves (a repository without a commit).
@@ -873,6 +1014,7 @@ impl GitRepository {
             // A range is reviewed as a branch even when it has nothing ahead of its base.
             on_base_branch: false,
             commits,
+            part: ResolvedPart::All,
         })
     }
 
@@ -926,6 +1068,7 @@ impl GitRepository {
             merge_base_oid: merge_base_id.map(|id| id.to_string()),
             on_base_branch,
             commits,
+            part: ResolvedPart::All,
         })
     }
 
@@ -1037,6 +1180,22 @@ impl GitRepository {
         Ok(paths)
     }
 
+    /// The rows of a range as [`Self::list_change_rows`] lists them, and the files of the
+    /// range that the part shown does not list. Read from the object database only.
+    pub fn list_range_rows(&self, ctx: &RepoContext) -> Result<RangeRows> {
+        let repo = self.repo.to_thread_local();
+        let old_id = parse_opt_oid(ctx.merge_base_oid.as_deref());
+        let new_id = parse_opt_oid(ctx.head_oid.as_deref());
+        let whole = list_tree_to_tree_changes(&repo, old_id, new_id)?;
+        if ctx.part.shows_all() {
+            return Ok(RangeRows {
+                shown: whole,
+                outside: Vec::new(),
+            });
+        }
+        list_part_changes(&repo, ctx, whole)
+    }
+
     /// Lists the changed files of `target` as rows whose stats may still be pending
     /// ([`FileChangeStat::stats_pending`]). Which rows there are, their kind and their rename
     /// pairing are final; no file is diffed to produce them.
@@ -1057,7 +1216,11 @@ impl GitRepository {
             DiffTarget::CommittedOnly | DiffTarget::Range { .. } => {
                 let old_id = parse_opt_oid(ctx.merge_base_oid.as_deref());
                 let new_id = parse_opt_oid(ctx.head_oid.as_deref());
-                list_tree_to_tree_changes(&repo, old_id, new_id)
+                let whole = list_tree_to_tree_changes(&repo, old_id, new_id)?;
+                if ctx.part.shows_all() {
+                    return Ok(whole);
+                }
+                Ok(list_part_changes(&repo, ctx, whole)?.shown)
             }
             DiffTarget::SingleCommit { rev } => {
                 let new_id = resolve_commit_oid(&repo, rev)?;
@@ -1148,6 +1311,11 @@ impl GitRepository {
                                 net_diff_hash: hash,
                                 submodule: None,
                                 stats_pending: false,
+                                whole: None,
+                                before_part: Default::default(),
+                                old_mode: 0,
+                                new_mode: 0,
+                                clean_merges: Vec::new(),
                             });
                         }
                         Ok(None) => {
@@ -1174,6 +1342,11 @@ impl GitRepository {
                                 net_diff_hash: hash,
                                 submodule: None,
                                 stats_pending: false,
+                                whole: None,
+                                before_part: Default::default(),
+                                old_mode: 0,
+                                new_mode: 0,
+                                clean_merges: Vec::new(),
                             });
                         }
                         Err(_) => {}
@@ -1182,6 +1355,42 @@ impl GitRepository {
                 Ok(out)
             }
         }
+    }
+
+    /// Whether `merge` holds: a three-way merge of these blobs has no conflict and gives the
+    /// version there is now. No for a binary file, one over the load cap and one that is not
+    /// in the repository any more.
+    pub(crate) fn is_clean_merge(&self, merge: &CleanMerge) -> bool {
+        let repo = self.repo.to_thread_local();
+        let read = |id: &str| {
+            let id = parse_opt_oid(Some(id))?;
+            let (bytes, _, _) = read_blob_bounded(&repo, id, TEXT_READ_CAP).ok()?;
+            bytes.filter(|bytes| !is_binary_bytes(bytes))
+        };
+        let (Some(base), Some(reviewed), Some(base_now), Some(now)) = (
+            read(&merge.base),
+            read(&merge.reviewed),
+            read(&merge.base_now),
+            read(&merge.now),
+        ) else {
+            return false;
+        };
+        let mut merged = Vec::new();
+        let resolution = gix::merge::blob::builtin_driver::text(
+            &mut merged,
+            &mut gix::diff::blob::InternedInput::new(&[][..], &[][..]),
+            Default::default(),
+            &reviewed,
+            &base,
+            &base_now,
+            Default::default(),
+        );
+        resolution == gix::merge::blob::Resolution::Complete && merged == now
+    }
+
+    /// The Git blob id the bytes would have.
+    pub(crate) fn blob_id(&self, bytes: &[u8]) -> Result<String> {
+        blob_id_of(&self.repo.to_thread_local(), bytes).map(|id| id.to_string())
     }
 
     /// Lazily loads the old and new blobs for a single focused file, honoring the 2 MiB
@@ -1222,7 +1431,7 @@ impl GitRepository {
                 } else {
                     let old_commit = match target {
                         DiffTarget::CommittedOnly | DiffTarget::Range { .. } => {
-                            parse_opt_oid(ctx.merge_base_oid.as_deref())
+                            parse_opt_oid(ctx.compared().0)
                         }
                         DiffTarget::UncommittedOnly => parse_opt_oid(ctx.head_oid.as_deref()),
                         DiffTarget::SingleCommit { rev } => {
@@ -1252,7 +1461,7 @@ impl GitRepository {
                         .map_err(|e| CoreError::Git(format!("bad new oid {oid_str}: {e}")))?;
                     read_blob_bounded(&repo, oid, new_cap)?
                 } else {
-                    let head_id = parse_opt_oid(ctx.head_oid.as_deref());
+                    let head_id = parse_opt_oid(ctx.compared().1);
                     read_tree_path_bounded(&repo, head_id, &stat.path, new_cap)?
                 }
             }
@@ -1466,7 +1675,7 @@ impl GitRepository {
 
         match target {
             DiffTarget::CommittedOnly | DiffTarget::Range { .. } => {
-                let head = parse_opt_oid(ctx.head_oid.as_deref());
+                let head = parse_opt_oid(ctx.compared().1);
                 let tree = commit_tree_or_empty(&repo, head)?;
                 collect_tree_paths(&repo, &tree, "", &mut paths)?;
             }
@@ -1617,7 +1826,7 @@ impl GitRepository {
         let mut disk = None;
         let (bytes, size, cut) = match target {
             DiffTarget::CommittedOnly | DiffTarget::Range { .. } => {
-                let head = parse_opt_oid(ctx.head_oid.as_deref());
+                let head = parse_opt_oid(ctx.compared().1);
                 read_tree_path_bounded(&repo, head, path, cap)?
             }
             DiffTarget::SingleCommit { rev } => {
@@ -1708,7 +1917,7 @@ fn snapshot_commit_for_side(
         crate::store::DiffSide::Old => {
             let commit_id = match target {
                 DiffTarget::CommittedOnly | DiffTarget::Range { .. } => {
-                    parse_opt_oid(ctx.merge_base_oid.as_deref())
+                    parse_opt_oid(ctx.compared().0)
                 }
                 DiffTarget::UncommittedOnly => parse_opt_oid(ctx.head_oid.as_deref()),
                 DiffTarget::SingleCommit { rev } => {
@@ -1730,7 +1939,7 @@ fn snapshot_commit_for_side(
         }
         crate::store::DiffSide::New => match target {
             DiffTarget::CommittedOnly | DiffTarget::Range { .. } => {
-                Ok((parse_opt_oid(ctx.head_oid.as_deref()), false))
+                Ok((parse_opt_oid(ctx.compared().1), false))
             }
             DiffTarget::SingleCommit { rev } => Ok((Some(resolve_commit_oid(repo, rev)?), false)),
             DiffTarget::BranchAndWorkingTree
@@ -2212,6 +2421,103 @@ fn pending_row(
     }
 }
 
+/// The change list of a range ([`GitRepository::list_range_rows`]).
+#[derive(Clone, Debug, Default)]
+pub struct RangeRows {
+    /// The rows of the part that is shown.
+    pub shown: Vec<FileChangeStat>,
+    /// The rows of all changes whose files are not among `shown`, by path.
+    pub outside: Vec<FileChangeStat>,
+}
+
+/// The rows of the part of a range that `ctx` shows, each with the row of its file in `whole`,
+/// the changes of the whole range, and what is left of those.
+///
+/// What is new since the last review is the difference of two heads. When the branch was put
+/// on a newer base in between, that difference also holds everything the base brought along,
+/// so it is limited to the files the range changes now or changed then.
+fn list_part_changes(
+    repo: &gix::Repository,
+    ctx: &RepoContext,
+    whole: Vec<FileChangeStat>,
+) -> Result<RangeRows> {
+    let (old, new) = ctx.compared();
+    let mut rows = list_tree_to_tree_changes(repo, parse_opt_oid(old), parse_opt_oid(new))?;
+    let mut whole: HashMap<String, FileChangeStat> = whole
+        .into_iter()
+        .map(|row| (row.path.clone(), row))
+        .collect();
+    let mut before = None;
+    if let ResolvedPart::Since { head, merge_base } = &ctx.part {
+        let reviewed = parse_opt_oid(Some(head));
+        let base = parse_opt_oid(ctx.base_oid.as_deref());
+        let recorded =
+            parse_opt_oid(merge_base.as_deref()).filter(|&id| repo.find_commit(id).is_ok());
+        let fork = match (base, reviewed) {
+            _ if recorded.is_some() => recorded,
+            (Some(base), Some(reviewed)) => repo
+                .merge_base(base, reviewed)
+                .ok()
+                .flatten()
+                .map(|id| id.detach())
+                .or(Some(base)),
+            _ => None,
+        };
+        let then = list_tree_to_tree_changes(repo, fork, reviewed)?;
+        let changed_then: BTreeSet<&str> = then
+            .iter()
+            .flat_map(|row| {
+                row.old_path
+                    .as_deref()
+                    .into_iter()
+                    .chain([row.path.as_str()])
+            })
+            .collect();
+        let of_the_range = |path: &str| whole.contains_key(path) || changed_then.contains(path);
+        rows.retain(|row| {
+            of_the_range(&row.path) || row.old_path.as_deref().is_some_and(of_the_range)
+        });
+        let by_path: HashMap<String, FileChangeStat> = then
+            .into_iter()
+            .map(|row| (row.path.clone(), row))
+            .collect();
+        before = Some(by_path);
+    }
+    for row in &mut rows {
+        row.whole = whole.remove(&row.path).map(Box::new);
+        if let (Some(before), Some(_)) = (&mut before, &row.whole) {
+            // A file that was renamed since had its old name then.
+            let name_then = row.old_path.as_deref().unwrap_or(&row.path);
+            row.before_part = before
+                .get(name_then)
+                .cloned()
+                .map_or(BeforePart::Unchanged, |row| {
+                    BeforePart::Changed(Box::new(row))
+                });
+        }
+    }
+    let mut outside: Vec<FileChangeStat> = whole.into_values().collect();
+    outside.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(RangeRows {
+        shown: rows,
+        outside,
+    })
+}
+
+/// `row` with the modes its sides have in their trees.
+fn with_modes(
+    row: FileChangeStat,
+    old: Option<gix::object::tree::EntryMode>,
+    new: Option<gix::object::tree::EntryMode>,
+) -> FileChangeStat {
+    let mode = |side: Option<gix::object::tree::EntryMode>| side.map_or(0, |m| m.kind() as u16);
+    FileChangeStat {
+        old_mode: mode(old),
+        new_mode: mode(new),
+        ..row
+    }
+}
+
 fn list_tree_to_tree_changes(
     repo: &gix::Repository,
     old_commit: Option<gix::ObjectId>,
@@ -2246,7 +2552,8 @@ fn list_tree_to_tree_changes(
                         if let Some(change) = submodule_change(None, pointer) {
                             pointers.push((path, change));
                         } else if is_file_entry(entry_mode) {
-                            out.push(added_file_row(path, id.detach()));
+                            let row = added_file_row(path, id.detach());
+                            out.push(with_modes(row, None, Some(entry_mode)));
                         }
                     }
                     Change::Deletion {
@@ -2260,7 +2567,8 @@ fn list_tree_to_tree_changes(
                         if let Some(change) = submodule_change(pointer, None) {
                             pointers.push((path, change));
                         } else if is_file_entry(entry_mode) {
-                            out.push(deleted_file_row(path, id.detach()));
+                            let row = deleted_file_row(path, id.detach());
+                            out.push(with_modes(row, Some(entry_mode), None));
                         }
                     }
                     Change::Modification {
@@ -2280,9 +2588,11 @@ fn list_tree_to_tree_changes(
                             // a file. The file, if there is one, is listed as deleted or
                             // added and gets the pointer change as its other half.
                             if is_file_entry(previous_entry_mode) {
-                                out.push(deleted_file_row(path.clone(), old_oid));
+                                let row = deleted_file_row(path.clone(), old_oid);
+                                out.push(with_modes(row, Some(previous_entry_mode), None));
                             } else if is_file_entry(entry_mode) {
-                                out.push(added_file_row(path.clone(), new_oid));
+                                let row = added_file_row(path.clone(), new_oid);
+                                out.push(with_modes(row, None, Some(entry_mode)));
                             }
                             if let Some(change) = submodule_change(old_pointer, new_pointer) {
                                 pointers.push((path, change));
@@ -2297,7 +2607,8 @@ fn list_tree_to_tree_changes(
                         } else {
                             FileChangeKind::Modified
                         };
-                        out.push(pending_row(path, None, kind, Some(old_oid), Some(new_oid)));
+                        let row = pending_row(path, None, kind, Some(old_oid), Some(new_oid));
+                        out.push(with_modes(row, Some(previous_entry_mode), Some(entry_mode)));
                     }
                     Change::Rewrite {
                         source_location,
@@ -2322,13 +2633,15 @@ fn list_tree_to_tree_changes(
                                 if let Some(change) = submodule_change(old_pointer, None) {
                                     pointers.push((src, change));
                                 } else if is_file_entry(source_entry_mode) {
-                                    out.push(deleted_file_row(src, old_oid));
+                                    let row = deleted_file_row(src, old_oid);
+                                    out.push(with_modes(row, Some(source_entry_mode), None));
                                 }
                             }
                             if let Some(change) = submodule_change(None, new_pointer) {
                                 pointers.push((path, change));
                             } else if is_file_entry(entry_mode) {
-                                out.push(added_file_row(path, new_oid));
+                                let row = added_file_row(path, new_oid);
+                                out.push(with_modes(row, None, Some(entry_mode)));
                             }
                             return Ok(Action::Continue(()));
                         }
@@ -2344,13 +2657,8 @@ fn list_tree_to_tree_changes(
                                 similarity: sim,
                             }
                         };
-                        out.push(pending_row(
-                            path,
-                            Some(src),
-                            kind,
-                            Some(old_oid),
-                            Some(new_oid),
-                        ));
+                        let row = pending_row(path, Some(src), kind, Some(old_oid), Some(new_oid));
+                        out.push(with_modes(row, Some(source_entry_mode), Some(entry_mode)));
                     }
                 }
                 Ok(Action::Continue(()))
@@ -3507,6 +3815,7 @@ mod tests {
             base: "main".into(),
             head: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into(),
             name: name.map(str::to_string),
+            part: crate::review_scope::RangePart::All,
         };
         assert!(
             range(Some("HEAD@deadbeef (worktree a)"))
@@ -3659,6 +3968,7 @@ mod tests {
             base: "main".to_string(),
             head: "feat/submodules".to_string(),
             name: None,
+            part: crate::review_scope::RangePart::All,
         };
         let ranged = git_repo.list_changes(&range_ctx, &range, None).unwrap();
         assert_eq!(ranged, committed);

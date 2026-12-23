@@ -929,6 +929,7 @@ mod tests {
             open_comments: 0,
             addressed_comments: 0,
             has_snapshot: false,
+            shown_reviewed: false,
         });
         let tree = RepoTree::build(&["new.rs".into(), "kept.rs".into()], &entries);
         assert_eq!(tree.badge("gone.rs"), Some(TreeBadge::Deleted));

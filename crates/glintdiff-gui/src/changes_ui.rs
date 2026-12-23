@@ -1,0 +1,1120 @@
+//! The Changes tab: what part of the review its list holds, which file is next, the changed
+//! symbols under the file in the pane, and what its panel on the right shows.
+//!
+//! The parts of a review and what each says come from `glintdiff_core::review_scope`. The bar
+//! of every file is `review_bar`, and the panel's Finish review and Hand off are `finish_ui`.
+//!
+//! There is one answer to "which file is next" ([`AppState::next_file`]): `]`, the last row of
+//! a file and the bar all go by it.
+
+use std::borrow::Cow;
+use std::cell::Cell;
+
+use glintdiff_core::ReviewWorkspace;
+use glintdiff_core::focus::FocusPane;
+use glintdiff_core::font_settings::ResolvedFonts;
+use glintdiff_core::git::DiffTarget;
+use glintdiff_core::review_scope::MarkOutcome;
+use glintdiff_core::review_scope::{self, Scope};
+use glintdiff_core::store::{DiffSide, ReviewStatus};
+use glintdiff_core::symbol_list::SymbolList;
+use rune::{Cursor, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
+use rune_kit::Kit;
+
+use crate::finish_ui::{FinishUi, SideForm};
+use crate::focus_ui::NavHeading;
+use crate::frame_ui::WindowTab;
+use crate::review_bar::BarUi;
+use crate::rows::NavRows;
+use crate::strip_ui::STRIP_WIDTH;
+use crate::theme::GuiTheme;
+use crate::views::rows_land_at_once;
+use crate::{AppState, DiffLayoutMode, InspectorTab, NavFilter, WorkspaceView};
+
+/// The button above the list that says which part of the review is shown.
+pub const SCOPE_BUTTON_KEY: &str = "scope-button";
+/// The list of parts it opens.
+pub const SCOPE_MENU_KEY: &str = "scope-menu";
+pub(crate) const SCOPE_SCROLL_KEY: &str = "scope-menu-scroll";
+/// The line that says when not everything is shown.
+pub const SCOPE_NOTE_KEY: &str = "scope-note";
+/// The button of the last row of a file.
+pub const GO_ON_KEY: &str = "next-file-go-on";
+/// The buttons of the page's bar that open the panel on the right.
+pub const COMMENTS_BUTTON_KEY: &str = "btn-comments";
+pub const ASK_BUTTON_KEY: &str = "btn-ask";
+
+/// How many commits the list of parts has at most.
+const MAX_SCOPE_COMMITS: usize = 500;
+const SCOPE_MENU_WIDTH: f32 = 380.0;
+const SCOPE_MENU_HEIGHT: f32 = 420.0;
+
+/// What the Changes tab knows beyond the review.
+#[derive(Default)]
+pub struct ChangesUi {
+    /// The changed symbols of the file in the pane. Unlike the side panel's list of Code it
+    /// holds them also while the pane shows the whole file.
+    pub(crate) symbols: SymbolList,
+    /// The list of parts is open, with its cursor on this one.
+    pub(crate) scope: Option<usize>,
+    /// Where the button that opens it was last drawn.
+    scope_button: Cell<Option<[f32; 4]>>,
+    /// The panel on the right hands the open comments off.
+    pub(crate) hand_off: bool,
+    pub(crate) finish: FinishUi,
+    pub(crate) bar: BarUi,
+}
+
+impl ChangesUi {
+    /// What belonged to the review left behind goes. The bar draws the new one.
+    pub(crate) fn for_another_review(&mut self) {
+        let mut bar = std::mem::take(&mut self.bar);
+        bar.hover = None;
+        let finish = std::mem::take(&mut self.finish).for_another_review();
+        *self = Self {
+            bar,
+            finish,
+            scope_button: self.scope_button.clone(),
+            ..Self::default()
+        };
+    }
+}
+
+/// What the reader goes on to from the file in the pane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NextFile {
+    pub path: String,
+    /// It is still to be reviewed. Otherwise nothing in the list is, and it is only the file
+    /// that comes next there.
+    pub to_review: bool,
+}
+
+/// What the last row of a file offers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GoOn {
+    /// Marks this file and goes to the next one to review.
+    MarkAndGo(String),
+    /// Marks this file, the last one of the list that was left.
+    MarkLast,
+    /// Goes to the next one to review: this one is, or cannot be marked here.
+    Go(String),
+    /// The list has nothing left to review, but it does not show these many files that are.
+    Hidden(usize),
+    /// What is shown is reviewed and the review is more than that: which files are left, as
+    /// the core says it.
+    Elsewhere(String),
+    /// Every file of the review is reviewed.
+    Done,
+}
+
+impl AppState {
+    // ----- What this part of the review takes ---------------------------------------------
+
+    /// Whether nothing can be marked in the part of the review that is shown; the status bar
+    /// says why.
+    pub(crate) fn part_refuses_mark(&mut self) -> bool {
+        let refusal = self.mark_refusal();
+        if let Some(refusal) = refusal {
+            self.status_message = Some(refusal.to_string());
+        }
+        refusal.is_some()
+    }
+
+    fn mark_refusal(&self) -> Option<&'static str> {
+        let ws = self.workspace.as_ref()?;
+        ws.context.part.mark_refusal()
+    }
+
+    /// Whether a comment cannot be on a line of `side` in the part of the review that is
+    /// shown, in the file at `path`; the status bar says why. `None` for a comment on no line,
+    /// which can always be.
+    pub(crate) fn part_refuses_comment(
+        &mut self,
+        path: Option<&str>,
+        side: Option<DiffSide>,
+    ) -> bool {
+        let refusal = side.zip(self.workspace.as_ref()).and_then(|(side, ws)| {
+            let head = ws.context.head_oid.as_deref();
+            let mut rows = self.entries.iter().map(|entry| &entry.stat);
+            let row = rows.find(|row| path == Some(row.path.as_str()));
+            ws.context.part.new_line_comment_refusal(side, head, row)
+        });
+        if let Some(refusal) = refusal {
+            self.status_message = Some(refusal.to_string());
+        }
+        refusal.is_some()
+    }
+
+    /// Whether the outcome of storing `status` for the file in the pane is that it is stored.
+    /// The status bar says why not, and when the mark covers less than the file.
+    pub(crate) fn mark_stored(
+        &mut self,
+        status: ReviewStatus,
+        outcome: glintdiff_core::error::Result<MarkOutcome>,
+    ) -> bool {
+        match outcome {
+            Ok(outcome) => {
+                let path = self.shown_path().unwrap_or_default();
+                if status == ReviewStatus::Reviewed
+                    && let Some(rest) = outcome.sentence(path)
+                {
+                    self.status_message = Some(rest);
+                }
+                true
+            }
+            Err(e) => {
+                self.status_message = Some(format!("Not marked: {e}"));
+                false
+            }
+        }
+    }
+
+    // ----- The next file ------------------------------------------------------------------
+
+    /// What [`AppState::next_file`] keeps.
+    pub(crate) fn find_next_file(&self) -> Option<NextFile> {
+        let rows = self.nav_rows();
+        let from = self.next_file_row(&rows);
+        let to_review = |row: &usize| {
+            rows.entry(*row).is_some_and(|entry| {
+                self.entries.get(entry).is_some_and(|entry| {
+                    !entry.is_read()
+                        && self.selected_path.as_deref() != Some(entry.stat.path.as_str())
+                })
+            })
+        };
+        let start = from.unwrap_or(rows.len());
+        let next = |row: usize, to_review: bool| {
+            Some(NextFile {
+                path: rows.file_path(row, &self.entries)?.to_string(),
+                to_review,
+            })
+        };
+        match (start..rows.len()).chain(0..start).find(to_review) {
+            Some(row) => next(row, true),
+            None => next(from?, false),
+        }
+    }
+
+    /// Files whose shown changes are not reviewed and that are neither the selected one nor in
+    /// the list.
+    fn left_out_of_list(&self, rows: &NavRows) -> usize {
+        let left = self.entries.iter().filter(|e| !e.is_read()).count();
+        let selected = self.selected_path.as_deref();
+        let listed = (0..rows.len())
+            .filter_map(|row| self.entries.get(rows.entry(row)?))
+            .filter(|e| !e.is_read() && selected != Some(e.stat.path.as_str()))
+            .count();
+        let this = selected.is_some_and(|path| {
+            self.entries
+                .iter()
+                .any(|e| e.stat.path == path && !e.is_read())
+        });
+        left - listed - usize::from(this)
+    }
+
+    /// What the last row of the file in the pane offers.
+    pub(crate) fn go_on(&self) -> GoOn {
+        let read = self.focused.as_ref().is_some_and(|f| f.change().is_read());
+        let can_mark = !read && self.mark_refusal().is_none();
+        match self.next_file().filter(|next| next.to_review) {
+            Some(next) if can_mark => GoOn::MarkAndGo(next.path),
+            Some(next) => GoOn::Go(next.path),
+            None if can_mark => GoOn::MarkLast,
+            None => match self.left_out_of_list(&self.nav_rows()) {
+                0 => match self.summary.elsewhere.sentence() {
+                    Some(left) => GoOn::Elsewhere(left),
+                    None => GoOn::Done,
+                },
+                n => GoOn::Hidden(n),
+            },
+        }
+    }
+
+    /// Opens a file the way the list does: with the list's cursor on it when the list has it.
+    pub(crate) fn open_changed_file(&mut self, path: &str, tx: &mut Tx) {
+        let rows = self.nav_rows();
+        match rows.row_of_file(path, &self.entries) {
+            Some(row) => self.set_nav_cursor(row, &rows, tx),
+            None => {
+                self.diff_opts.expanded_gaps.clear();
+                self.diff_opts.expand_all_context = false;
+                self.open_repo_file(path, false);
+            }
+        }
+    }
+
+    /// What the status bar says when `]` finds no file to go to.
+    pub(crate) fn no_next_file_sentence(&self) -> String {
+        const LAST: &str = "That was the last file of the list.";
+        match self.left_out_of_list(&self.nav_rows()) {
+            _ if self.view() == WorkspaceView::Repo => LAST.to_string(),
+            0 => match self.summary.elsewhere.sentence() {
+                Some(left) => format!("{LAST} {left}"),
+                None => LAST.to_string(),
+            },
+            1 => format!("{LAST} 1 file it does not show is not reviewed yet."),
+            n => format!("{LAST} {n} files it does not show are not reviewed yet."),
+        }
+    }
+
+    /// The button of the last row: marks the file in the pane when it is not, and goes to the
+    /// next one. A mark that is refused stays where the reader is.
+    pub fn mark_reviewed_and_go_on(&mut self, tx: &mut Tx) {
+        // Which file is next is settled before the mark, which can take this one out of the
+        // list.
+        match self.go_on() {
+            GoOn::MarkAndGo(next) => {
+                if self.mark_shown_file(ReviewStatus::Reviewed) {
+                    self.open_changed_file(&next, tx);
+                }
+            }
+            GoOn::Go(next) => self.open_changed_file(&next, tx),
+            GoOn::MarkLast => {
+                if self.mark_shown_file(ReviewStatus::Reviewed) {
+                    self.reload_shown_file();
+                }
+            }
+            GoOn::Hidden(_) => self.show_every_changed_file(),
+            GoOn::Elsewhere(_) => self.show_all_changes(),
+            GoOn::Done => self.open_primary_action(tx),
+        }
+    }
+
+    /// The list shows every changed file: no filter and no closed group.
+    fn show_every_changed_file(&mut self) {
+        self.nav_filter = NavFilter::All;
+        self.collapsed_buckets.clear();
+        self.collapsed_dirs.clear();
+        self.nav_rows_changed();
+    }
+
+    // ----- The symbols of the file in the pane --------------------------------------------
+
+    /// The changed symbols listed under the selected file, on the Changes tab.
+    pub(crate) fn file_symbols(&self) -> Option<&SymbolList> {
+        let symbols = &self.changes.symbols;
+        (self.view() == WorkspaceView::Review
+            && symbols.path().is_some()
+            && symbols.path() == self.selected_path.as_deref())
+        .then_some(symbols)
+    }
+
+    /// Follows the file in the pane. Called with [`AppState::sync_symbol_list`].
+    pub(crate) fn sync_file_symbols(&mut self) {
+        match &self.focused {
+            Some(focused) => self
+                .changes
+                .symbols
+                .show_changed(&focused.stat.path, &focused.changed_symbols),
+            None => self.changes.symbols.clear(),
+        }
+        if matches!(self.nav_cursor, Some(NavHeading::Symbol(item))
+            if item >= self.changes.symbols.items().len())
+        {
+            self.nav_cursor = None;
+        }
+    }
+
+    /// Goes to the line of a symbol under the selected file.
+    pub(crate) fn open_file_symbol(&mut self, item: usize, tx: &mut Tx) {
+        let Some(symbols) = self.file_symbols() else {
+            return;
+        };
+        let target = symbols.items().get(item).and_then(|item| item.target());
+        let path = symbols.path().map(str::to_string);
+        if let Some(((side, line), path)) = target.zip(path) {
+            self.navigate_to_target(path, line, side, true, Some(tx));
+        }
+    }
+
+    // ----- The part of the review ---------------------------------------------------------
+
+    /// What is asked for of the review on screen. While another review is on its way,
+    /// `config.target` is that one, and the page still shows this one.
+    fn part_target<'a>(&'a self, ws: &'a ReviewWorkspace) -> &'a DiffTarget {
+        let asked = &self.config.target;
+        if asked.same_review(&ws.target) {
+            asked
+        } else {
+            &ws.target
+        }
+    }
+
+    pub(crate) fn scopes(&self) -> Vec<Scope> {
+        self.workspace.as_ref().map_or_else(Vec::new, |ws| {
+            review_scope::scopes(self.part_target(ws), &ws.context, MAX_SCOPE_COMMITS)
+        })
+    }
+
+    /// Whether `scope` is the part that is shown. A commit can have been named by a shorter
+    /// id than the list's.
+    fn is_scope_shown(&self, scope: &Scope) -> bool {
+        use glintdiff_core::review_scope::RangePart;
+        let Some(target) = self.workspace.as_ref().map(|ws| self.part_target(ws)) else {
+            return false;
+        };
+        let of_commit = |target: &DiffTarget| match target {
+            DiffTarget::SingleCommit { rev } => Some(rev.clone()),
+            DiffTarget::Range {
+                part: RangePart::Commit { rev },
+                ..
+            } => Some(rev.clone()),
+            _ => None,
+        };
+        match (of_commit(&scope.target), of_commit(target)) {
+            (Some(listed), Some(shown)) => listed.starts_with(&shown),
+            _ => scope.target == *target,
+        }
+    }
+
+    /// `m`: the list of parts of the review, or away with it.
+    pub fn toggle_scope_menu(&mut self) {
+        if self.changes.scope.take().is_some() {
+            return;
+        }
+        if self.tab() != WindowTab::Changes {
+            self.status_message =
+                Some("What is shown of the changes is chosen on the Changes tab (2).".to_string());
+            return;
+        }
+        let shown = self.scopes().iter().position(|s| self.is_scope_shown(s));
+        self.changes.scope = Some(shown.unwrap_or(0));
+        self.pending_focus = Some(SCOPE_SCROLL_KEY);
+    }
+
+    fn choose_scope(&mut self, at: usize) {
+        let chosen = self.scopes().into_iter().nth(at);
+        self.changes.scope = None;
+        if let Some(scope) = chosen.filter(|scope| !self.is_scope_shown(scope)) {
+            self.request_target_switch(scope.target);
+        }
+    }
+
+    /// Back to all changes, from the line that says not everything is shown.
+    pub(crate) fn show_all_changes(&mut self) {
+        if let Some(all) = self.scopes().into_iter().next() {
+            self.request_target_switch(all.target);
+        }
+    }
+
+    // ----- The panel on the right ---------------------------------------------------------
+
+    /// What the panel on the right shows besides its tabs.
+    pub(crate) fn side_form(&self) -> Option<SideForm> {
+        if self.tab() != WindowTab::Changes {
+            None
+        } else if self.publish_open {
+            Some(SideForm::Finish)
+        } else if self.changes.hand_off {
+            Some(SideForm::HandOff)
+        } else {
+            None
+        }
+    }
+
+    /// The tab the side panel of this page shows, when it shows one.
+    pub(crate) fn panel_tab(&self) -> Option<InspectorTab> {
+        if self.side_form().is_some() {
+            return None;
+        }
+        let tabs = self.tab().panel_tabs();
+        tabs.iter()
+            .find(|tab| **tab == self.inspector_tab)
+            .or(tabs.first())
+            .copied()
+    }
+
+    /// Whether the panel is on screen with `tab`.
+    pub(crate) fn shows_panel_tab(&self, tab: InspectorTab) -> bool {
+        self.panel_shown() && self.panel_tab() == Some(tab)
+    }
+
+    /// Puts Finish review or Hand off away. What was typed stays for the next time.
+    pub(crate) fn close_side_form(&mut self) {
+        self.publish_open = false;
+        self.changes.hand_off = false;
+    }
+
+    /// A button of the page's bar that shows `tab` in the panel, or puts it away.
+    fn toggle_panel_tab(&mut self, tab: InspectorTab, tx: &mut Tx) {
+        if self.shows_panel_tab(tab) {
+            self.inspector_open = false;
+            self.settle_focus();
+        } else if tab == InspectorTab::Assistant {
+            self.open_assistant();
+            tx.focus_when_shown(crate::ASSISTANT_INPUT_KEY, false);
+            self.pending_focus = None;
+        } else {
+            self.show_panel(tab);
+        }
+    }
+}
+
+/// The keys of the list of parts.
+pub(crate) fn scope_menu_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
+    let Some(at) = s.changes.scope else {
+        return false;
+    };
+    let last = s.scopes().len().saturating_sub(1);
+    let to = match &e.key {
+        Key::Escape => {
+            s.changes.scope = None;
+            return true;
+        }
+        Key::Enter => {
+            s.choose_scope(at);
+            return true;
+        }
+        Key::Text(t) if t == "m" && !e.mods.cmd && !e.mods.ctrl => {
+            s.changes.scope = None;
+            return true;
+        }
+        Key::Text(t) if t == " " => {
+            s.choose_scope(at);
+            return true;
+        }
+        Key::Down => (at + 1).min(last),
+        Key::Up => at.saturating_sub(1),
+        Key::PageDown => (at + 10).min(last),
+        Key::PageUp => at.saturating_sub(10),
+        Key::Home => 0,
+        Key::End => last,
+        Key::Text(t) if t == "j" => (at + 1).min(last),
+        Key::Text(t) if t == "k" => at.saturating_sub(1),
+        _ => return false,
+    };
+    s.changes.scope = Some(to);
+    tx.instant();
+    tx.scroll_into_view_in(SCOPE_SCROLL_KEY, scope_row_key(to));
+    true
+}
+
+fn scope_row_key(at: usize) -> String {
+    format!("scope-row-{at}")
+}
+
+// ----- How the diff is drawn --------------------------------------------------------------
+
+/// The fewest characters of code each side of the Split layout has room for: with fewer, most
+/// lines wrap and a longer name runs out of its side, so the diff is drawn Unified.
+const MIN_SPLIT_COLUMNS: usize = 40;
+
+const SPLIT_NEEDS_ROOM: &str = "The diff is too narrow for the split view. \
+    Close the panel beside it or widen the window.";
+
+impl AppState {
+    /// Whether the main pane has room for the two sides of the Split layout.
+    fn split_fits(&self) -> bool {
+        let fonts = ResolvedFonts::from_config(&self.effective_fonts());
+        self.main_pane_width().is_none_or(|width| {
+            crate::views::code_columns(width, &fonts, crate::views::SPLIT_GUTTER, 2.0)
+                >= MIN_SPLIT_COLUMNS
+        })
+    }
+
+    /// The layout the diff is drawn in: the one that was picked, and Unified while the pane is
+    /// too narrow for Split. The pick stays, so Split is back as soon as there is room.
+    pub fn shown_layout(&self) -> DiffLayoutMode {
+        match self.diff_layout {
+            DiffLayoutMode::SideBySide if !self.split_fits() => DiffLayoutMode::Unified,
+            picked => picked,
+        }
+    }
+
+    /// `s`: the other layout. Where the pane has no room for Split, it says so.
+    pub fn toggle_layout(&mut self) {
+        if self.split_fits() {
+            self.diff_layout = self.diff_layout.toggle();
+        } else {
+            self.status_message = Some(SPLIT_NEEDS_ROOM.into());
+        }
+    }
+}
+
+// ----- The bar of the page ----------------------------------------------------------------
+
+/// The controls of the page's bar: every file of the review, how the diff is drawn, and the
+/// panel on the right.
+pub(crate) fn page_controls(controls: El, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    controls
+        .child(crate::review_bar::render(s, theme, kit))
+        .child(progress(s, theme, kit))
+        .child(
+            crate::frame_ui::bar_button("btn-layout", s.shown_layout().label(), false, theme, kit)
+                .help("Split or unified (s)")
+                .on_press(|st: &mut AppState| st.toggle_layout()),
+        )
+        .child(
+            crate::frame_ui::bar_button("btn-ws", "-w", s.diff_opts.ignore_whitespace, theme, kit)
+                .help("Ignore changes of whitespace (w)")
+                .on_press(|st: &mut AppState| st.toggle_whitespace()),
+        )
+}
+
+/// How far the review has come, in few words: the bar shows the rest.
+fn progress(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    let mut line = row().key("toolbar-progress").gap(6.0).center_y().child(
+        text(format!(
+            "{}/{} reviewed",
+            s.summary.reviewed_files, s.summary.total_files
+        ))
+        .key("toolbar-progress-text")
+        .font(theme.small(kit))
+        .color(theme.ink_secondary),
+    );
+    if s.summary.stale_files > 0 {
+        line = line.child(
+            text(format!("{} to look at again", s.summary.stale_files))
+                .font(theme.small(kit))
+                .color(theme.warn),
+        );
+    }
+    line
+}
+
+/// Comments and Ask, at the end of the page's bar above the panel they open.
+pub(crate) fn panel_buttons(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    let comments = s.all_comments.len() + s.comment_list().github_threads;
+    let button = |key: &'static str,
+                  label: String,
+                  spoken: String,
+                  help: &'static str,
+                  tab: InspectorTab| {
+        let shown = s.shows_panel_tab(tab);
+        crate::frame_ui::bar_button(key, label, shown, theme, kit)
+            .role("button")
+            .label(spoken)
+            .expanded(shown)
+            .focusable(true)
+            .keyboard_focus_only()
+            .press_on_return()
+            .help(help)
+            .on_press(move |st: &mut AppState, tx: &mut Tx| st.toggle_panel_tab(tab, tx))
+    };
+    row()
+        .key("panel-buttons")
+        .gap(6.0)
+        .center_y()
+        .child(button(
+            COMMENTS_BUTTON_KEY,
+            match comments {
+                0 => "Comments".to_string(),
+                n => format!("Comments {n}"),
+            },
+            match comments {
+                0 => "Comments".to_string(),
+                1 => "Comments, 1".to_string(),
+                n => format!("Comments, {n}"),
+            },
+            "Comments (i)",
+            InspectorTab::Comments,
+        ))
+        .child(button(
+            ASK_BUTTON_KEY,
+            "Ask".to_string(),
+            "Ask the assistant".to_string(),
+            "Ask the assistant (A)",
+            InspectorTab::Assistant,
+        ))
+}
+
+/// The heading of the panel, with the button that puts it away.
+pub(crate) fn panel_heading(
+    title: impl Into<String>,
+    close: impl Fn(&mut AppState) + 'static,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
+    row()
+        .key("panel-heading")
+        .w_full()
+        .px(12.0)
+        .py(7.0)
+        .gap(8.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
+        .child(
+            text(title.into())
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .font(theme.ui_semibold(kit))
+                .color(theme.ink),
+        )
+        .child(
+            row()
+                .key("panel-close")
+                .role("button")
+                .label("Close the panel")
+                .help("Close the panel")
+                .px(6.0)
+                .py(2.0)
+                .radius(4.0)
+                .cursor(Cursor::Pointer)
+                .hover(theme.hover)
+                .on_press(move |st: &mut AppState| {
+                    close(st);
+                    st.settle_focus();
+                })
+                .child(text("×").font(theme.ui(kit)).color(theme.muted)),
+        )
+}
+
+// ----- The part that is shown -------------------------------------------------------------
+
+/// The button above the list: which part of the review it shows.
+pub(crate) fn scope_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
+    let ws = s.workspace.as_ref()?;
+    let name = review_scope::scope_name(s.part_target(ws), &ws.context);
+    Some(
+        row()
+            .key(SCOPE_BUTTON_KEY)
+            .role("button")
+            .label(format!("Shown: {name}"))
+            .help("Choose what is shown (m)")
+            .expanded(s.changes.scope.is_some())
+            .focusable(true)
+            .keyboard_focus_only()
+            .press_on_return()
+            .w_full()
+            .min_w(0.0)
+            .px(8.0)
+            .py(5.0)
+            .gap(6.0)
+            .center_y()
+            .radius(5.0)
+            .fill(theme.bg)
+            .border(1.0, theme.border)
+            .hover_border(theme.accent)
+            .cursor(Cursor::Pointer)
+            .on_press(|st: &mut AppState| st.toggle_scope_menu())
+            .on_layout_tx(|st: &mut AppState, rect, tx: &mut Tx| {
+                st.changes.scope_button.set(Some(rect));
+                tx.live_only();
+            })
+            .child(
+                text(name)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate()
+                    .font(theme.small(kit))
+                    .color(theme.ink),
+            )
+            .child(
+                text("▾")
+                    .font(theme.small(kit))
+                    .color(theme.muted)
+                    .a11y_hidden(),
+            ),
+    )
+}
+
+/// The line above the panes when not everything is shown, and the way back.
+pub(crate) fn scope_note(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
+    if s.tab() != WindowTab::Changes || s.is_reloading() {
+        return None;
+    }
+    let ws = s.workspace.as_ref()?;
+    let note = review_scope::scope_note(s.part_target(ws), &ws.context, &s.summary)?;
+    Some(
+        row()
+            .key(SCOPE_NOTE_KEY)
+            .w_full()
+            .px(12.0)
+            .py(5.0)
+            .gap(10.0)
+            .center_y()
+            .fill(theme.info.alpha(0.12))
+            .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
+            .child(
+                text(note)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap()
+                    .font(theme.small(kit))
+                    .color(theme.ink),
+            )
+            .child(
+                row()
+                    .key("scope-show-all")
+                    .role("button")
+                    .label("Show all changes")
+                    .focusable(true)
+                    .keyboard_focus_only()
+                    .press_on_return()
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(4.0)
+                    .fill(theme.bg)
+                    .border(1.0, theme.border)
+                    .hover_border(theme.accent)
+                    .cursor(Cursor::Pointer)
+                    .on_press(AppState::show_all_changes)
+                    .child(
+                        text("Show all changes")
+                            .font(theme.small(kit))
+                            .color(theme.ink),
+                    ),
+            ),
+    )
+}
+
+/// The list of parts, under the button that opened it.
+pub(crate) fn mount_scope_menu(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El>) {
+    let Some(at) = s.changes.scope else {
+        return;
+    };
+    let scopes = std::rc::Rc::new(s.scopes());
+    let shown = scopes.iter().position(|scope| s.is_scope_shown(scope));
+    let height = theme.fonts.small.line_height + 12.0;
+    let (row_theme, row_kit) = (theme.clone(), kit.clone());
+    let list = col()
+        .key("scope-rows")
+        .w_full()
+        .growth(rows_land_at_once())
+        .virtual_rows(
+            scopes.len(),
+            height,
+            |_: &AppState, index| Cow::Owned(scope_row_key(index)),
+            {
+                let scopes = scopes.clone();
+                move |_: &AppState, index| match scopes.get(index) {
+                    Some(scope) => scope_row(
+                        scope,
+                        index,
+                        index == at,
+                        shown == Some(index),
+                        &row_theme,
+                        &row_kit,
+                    ),
+                    None => el(),
+                }
+            },
+        )
+        .virtual_rows_version((s.main_rows_stamp(), at, shown, scopes.len()))
+        .no_scroll_anchor();
+    let card = col()
+        .role("dialog")
+        .label("What is shown of the changes")
+        .w(SCOPE_MENU_WIDTH)
+        .shrink()
+        .min_h(0.0)
+        .radius(8.0)
+        .padding(6.0)
+        .fill(theme.bg)
+        .border(1.0, theme.border)
+        .child(
+            kit.scroll_bar(
+                col()
+                    .key(SCOPE_SCROLL_KEY)
+                    .role("listbox")
+                    .label("Parts of the review")
+                    .focusable(true)
+                    .keyboard_focus_only()
+                    .w_full()
+                    .max_h(SCOPE_MENU_HEIGHT)
+                    .min_h(0.0)
+                    .shrink()
+                    .scroll(ScrollSpec::default())
+                    .child(list),
+            ),
+        );
+    // Under the button, or where it is when the list is away.
+    let [left, top] = match s
+        .changes
+        .scope_button
+        .get()
+        .filter(|_| s.panes().list.is_some())
+    {
+        Some([x, y, _, height]) => [x, y + height + 4.0],
+        None => [STRIP_WIDTH + 8.0, 110.0],
+    };
+    overlays.push(crate::dialog_ui::scrim("scope-scrim", theme));
+    overlays.push(
+        col()
+            .key("scope-layer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .pt(top)
+            .pb(16.0)
+            .pl(left)
+            .items_start()
+            .child(crate::dialog_ui::modal(
+                card,
+                SCOPE_MENU_KEY,
+                |st: &mut AppState| st.changes.scope = None,
+            )),
+    );
+}
+
+fn scope_row(
+    scope: &Scope,
+    index: usize,
+    under_cursor: bool,
+    shown: bool,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
+    let spoken = match scope.detail.as_str() {
+        "" => scope.label.clone(),
+        detail => format!("Commit {detail}: {}", scope.label),
+    };
+    let mut line = row()
+        .key(format!("scope-{index}"))
+        .role("option")
+        .label(spoken)
+        .a11y_selected(shown)
+        .w_full()
+        .px(8.0)
+        .py(5.0)
+        .gap(8.0)
+        .center_y()
+        .radius(5.0)
+        .border(
+            1.0,
+            if under_cursor {
+                theme.border_focus
+            } else {
+                theme.bg
+            },
+        )
+        .fill(if under_cursor {
+            theme.selected_bg
+        } else {
+            theme.bg
+        })
+        .hover(theme.hover)
+        .cursor(Cursor::Pointer)
+        .on_press(move |st: &mut AppState| st.choose_scope(index))
+        .child(
+            text(if shown { "✓" } else { " " })
+                .w(12.0)
+                .font(theme.small(kit))
+                .color(theme.accent)
+                .a11y_hidden(),
+        )
+        .child(
+            text(scope.label.clone())
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .font(theme.small(kit))
+                .color(theme.ink),
+        );
+    if !scope.detail.is_empty() {
+        line = line.child(
+            text(scope.detail.clone())
+                .font(theme.mono_small(kit))
+                .color(theme.muted),
+        );
+    }
+    line
+}
+
+// ----- The list ---------------------------------------------------------------------------
+
+/// The heading of a triage group as this window names it. The key of the group's row stays
+/// the core's name.
+pub(crate) fn bucket_title(bucket: glintdiff_core::classify::TriageBucket) -> &'static str {
+    match bucket {
+        glintdiff_core::classify::TriageBucket::StaleOrFlagged => "Look again",
+        other => other.label(),
+    }
+}
+
+/// A changed symbol under its file: how it changed, what it is and its name. A press goes to
+/// its line.
+pub(crate) fn symbol_row(s: &AppState, item: usize, theme: &GuiTheme, kit: &Kit) -> El {
+    use glintdiff_core::ast::SymbolChangeKind;
+    let symbols = &s.changes.symbols;
+    let Some(symbol) = symbols.items().get(item) else {
+        return el();
+    };
+    let here = s
+        .cursor_line()
+        .and_then(|(side, line)| symbols.current_row(side, line))
+        == Some(item);
+    let heading = NavHeading::Symbol(item);
+    let under_cursor = s.focused_pane() == FocusPane::Files && s.nav_cursor_is_on(&heading);
+    let mut line = row()
+        .key(format!("nav-symbol-{item}"))
+        .w_full()
+        .pl(26.0 + symbols.indent(item) as f32 * 12.0)
+        .pr(8.0)
+        .py(3.0)
+        .gap(6.0)
+        .center_y()
+        .radius(5.0)
+        .cursor(Cursor::Pointer)
+        .hover(theme.hover)
+        .on_press(move |st: &mut AppState, tx: &mut Tx| {
+            st.nav_cursor = Some(NavHeading::Symbol(item));
+            st.open_file_symbol(item, tx);
+        });
+    if under_cursor {
+        line = line.fill(theme.selected_bg).border(1.0, theme.border_focus);
+    }
+    if let Some(change) = symbol.change {
+        let color = match change {
+            SymbolChangeKind::Added => theme.good,
+            SymbolChangeKind::Modified => theme.warn,
+            SymbolChangeKind::Removed => theme.crit,
+        };
+        line = line.child(
+            text(change.badge())
+                .font(theme.mono_small(kit))
+                .color(color),
+        );
+    }
+    line.child(
+        text(symbol.kind.short_label())
+            .font(theme.mono_small(kit))
+            .color(theme.muted),
+    )
+    .child(
+        text(symbol.name.clone())
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate()
+            .font(theme.small(kit))
+            .color(if here {
+                theme.accent
+            } else {
+                theme.ink_secondary
+            }),
+    )
+}
+
+// ----- The end of a file ------------------------------------------------------------------
+
+/// The last row of a file: which file is next and the button that goes there. `stamp` is the
+/// version of the rows it is one of.
+pub(crate) fn next_file_row_el(s: &AppState, stamp: u64, theme: &GuiTheme, kit: &Kit) -> El {
+    if s.tab() != WindowTab::Changes {
+        return el();
+    }
+    let small = |words: String, color| text(words).font(theme.small(kit)).color(color);
+    let (lead, path, button) = match s.go_on() {
+        GoOn::MarkAndGo(next) => (
+            "After this:".to_string(),
+            Some(next),
+            Some("Mark reviewed and go on"),
+        ),
+        GoOn::Go(next) => ("Next to review:".to_string(), Some(next), Some("Go on")),
+        GoOn::MarkLast => (
+            "The last file left to review.".to_string(),
+            None,
+            Some("Mark reviewed"),
+        ),
+        GoOn::Hidden(1) => (
+            "1 file the list does not show is not reviewed yet.".to_string(),
+            None,
+            Some("Show it"),
+        ),
+        GoOn::Hidden(n) => (
+            format!("{n} files the list does not show are not reviewed yet."),
+            None,
+            Some("Show them"),
+        ),
+        GoOn::Elsewhere(left) => (left, None, Some("Show all changes")),
+        GoOn::Done => (
+            "Every file is reviewed.".to_string(),
+            None,
+            Some(s.primary_action_label()),
+        ),
+    };
+    let mut words = row().grow(1.0).min_w(0.0).gap(6.0).center_y();
+    let lead = small(lead, theme.muted).key("next-file-lead");
+    // A path gives way to the words before it; a sentence alone takes another line.
+    words = words.child(match path {
+        Some(_) => lead,
+        None => lead.min_w(0.0).shrink(),
+    });
+    if let Some(path) = path {
+        words = words.child(
+            text(path)
+                .key("next-file-path")
+                .min_w(0.0)
+                .shrink()
+                .truncate_head()
+                .font(theme.mono_small(kit))
+                .color(theme.ink),
+        );
+    }
+    row()
+        .key("next-file-row")
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(10.0)
+        .center_y()
+        .flex_wrap()
+        .radius(6.0)
+        .fill(theme.panel)
+        .border(1.0, theme.border_subtle)
+        .child(words)
+        .children(button.map(|label| {
+            row()
+                .key(GO_ON_KEY)
+                .role("button")
+                .label(label)
+                .px(12.0)
+                .py(5.0)
+                .radius(5.0)
+                .fill(theme.accent)
+                .cursor(Cursor::Pointer)
+                .on_press(move |st: &mut AppState, tx: &mut Tx| {
+                    if st.main_rows_are(stamp) {
+                        st.mark_reviewed_and_go_on(tx);
+                    }
+                })
+                .child(text(label).font(theme.small(kit)).color(theme.on_accent))
+        }))
+}
+
+/// The same under a pane that has no rows: a rendered preview, a picture, a file without
+/// lines.
+pub(crate) fn next_file_footer(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
+    if s.tab() != WindowTab::Changes || s.focused.is_none() {
+        return None;
+    }
+    Some(
+        col()
+            .key("next-file-footer")
+            .w_full()
+            .padding(8.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], theme.border_subtle)
+            .child(next_file_row_el(s, s.main_rows_stamp(), theme, kit)),
+    )
+}
+
+/// The Changes tab as its scenes start: the list has the keyboard and nothing is over it, with
+/// comments of every kind on the open file and, when `pull_request` says so, a pull request.
+pub(crate) fn changes_scene(s: &mut AppState, pull_request: bool) {
+    s.clock = glintdiff_core::comment_time::sample_clock();
+    s.palette_open = false;
+    s.composer_open = false;
+    s.theme_picker_open = false;
+    s.about_open = false;
+    s.peek_snippet = None;
+    s.def_picker = None;
+    s.status_message = None;
+    s.close_side_form();
+    s.show_tab(WindowTab::Changes, None);
+    s.inspector_open = false;
+    s.focus = FocusPane::Files;
+    s.set_external(if pull_request {
+        glintdiff_core::providers::sample_review_context()
+    } else {
+        glintdiff_core::providers::ExternalReviewContext::default()
+    });
+    if let Some(path) = s.focused.as_ref().map(|f| f.stat.path.clone()) {
+        let comments = glintdiff_core::store::sample_located_comments(&path, 1);
+        s.all_comments
+            .retain(|c| comments.iter().all(|sample| sample.id != c.id));
+        s.all_comments.splice(0..0, comments);
+        s.refresh_comment_bodies();
+    }
+}

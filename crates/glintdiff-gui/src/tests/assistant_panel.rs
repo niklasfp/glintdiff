@@ -81,9 +81,9 @@ fn waits(rt: &Runtime<AppState>) -> Option<u64> {
 /// The card has been on screen for as long as its keys need, where it is on screen.
 fn long_seen(rt: &mut Runtime<AppState>, id: u64) {
     let long_ago = std::time::Instant::now() - PERMISSION_ARMING;
-    rt.state
-        .permission_arming
-        .set(PermissionArming::shown_since(id, long_ago));
+    let arming = PermissionArming::shown_since(id, long_ago);
+    rt.state.permission_arming.set(arming);
+    rt.state.permission_on_screen.set(arming);
 }
 
 fn agent_works(s: &mut AppState) {

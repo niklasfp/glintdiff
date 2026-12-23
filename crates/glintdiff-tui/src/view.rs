@@ -15,6 +15,7 @@ use glintdiff_core::comment_time::Clock;
 use glintdiff_core::diff::{DiffLine, DiffLineKind};
 use glintdiff_core::git::FileChangeStat;
 use glintdiff_core::pull_request::review_title;
+use glintdiff_core::review_scope::RangePart;
 use glintdiff_core::review_threads::{self, CommentFilter, CommentItem, ShownThread};
 use glintdiff_core::search::{InFileFind, TextMatch};
 use glintdiff_core::store::{CommentState, DiffSide, ReviewComment};
@@ -120,7 +121,12 @@ fn render_header(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
         Span::styled(model.context.base_ref.clone(), Style::default().fg(t.warn)),
     ];
     // The target's name. The read-only badge belongs to Repo View's snapshot review only.
-    let target = model.target.label();
+    let target = if model.context.part.fell_back() {
+        // A part was asked for and there is none: the whole is shown, and named.
+        model.target.with_part(RangePart::All).label()
+    } else {
+        model.target.label()
+    };
     let target_label = if view == WorkspaceView::Repo && !model.target.is_checked_out() {
         format!("{target} · read-only")
     } else {
@@ -223,7 +229,7 @@ fn render_header(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
         format!(
             " {} ",
             glintdiff_core::workspace_view::repo_chip_label(
-                s.total_files,
+                s.shown_files,
                 s.total_additions,
                 s.total_deletions
             )
@@ -636,7 +642,7 @@ fn render_navigator(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     let mut spans = vec![
                         Span::raw(indent),
                         Span::styled(
-                            format!("{} ", entry.status.badge()),
+                            format!("{} ", entry.badge()),
                             Style::default()
                                 .fg(status_color)
                                 .add_modifier(Modifier::BOLD),
@@ -716,7 +722,7 @@ fn render_navigator(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                 let mut spans = vec![
                     Span::raw(indent),
                     Span::styled(
-                        format!("{} ", entry.status.badge()),
+                        format!("{} ", entry.badge()),
                         Style::default()
                             .fg(status_color)
                             .add_modifier(Modifier::BOLD),
@@ -3599,7 +3605,8 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
             pr_title,
             verdict,
             summary_body,
-            draft_inline_count,
+            shown,
+            outside,
             defaults,
         } => {
             let verdict_color = match verdict {
@@ -3649,7 +3656,7 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                 Line::from(vec![
                     Span::styled(" Comments:  ", Style::default().fg(t.muted)),
                     Span::styled(
-                        defaults.sending_line(*draft_inline_count),
+                        defaults.sending_line(shown.comments.len()),
                         Style::default().fg(t.warn),
                     ),
                 ]),
@@ -3669,6 +3676,12 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     Style::default().fg(t.muted),
                 ),
             ];
+            if let Some(sentence) = outside {
+                lines.insert(
+                    3,
+                    Line::styled(format!(" {sentence}"), Style::default().fg(t.warn)),
+                );
+            }
             // Why the dialog opened on its verdict, and a warning while it approves anyway.
             let mut extra = Vec::new();
             if let Some(reason) = defaults.reason() {

@@ -165,8 +165,7 @@ impl AppState {
     pub(crate) fn assistant_shown(&self) -> bool {
         self.workspace.is_some()
             && !self.covers_review()
-            && self.panel_shown()
-            && self.inspector_tab == InspectorTab::Assistant
+            && self.shows_panel_tab(InspectorTab::Assistant)
     }
 
     /// The end of the conversation comes into view and is followed: a question was asked.

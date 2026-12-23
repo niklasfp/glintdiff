@@ -12,6 +12,7 @@ use crate::settings::SETTINGS_PAGE_KEY;
 
 mod asked_since;
 mod pane;
+mod parts;
 
 /// Lets the next answer in. Returns whether there was one.
 fn answer(rt: &mut Runtime<AppState>) -> bool {
@@ -805,6 +806,10 @@ fn the_file_list_stays_at_its_row_however_often_the_tabs_are_visited() {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, "a note\n").unwrap();
     }
+    let pricing = fx.config.repo_path.join("src/pricing.rs");
+    let mut code = std::fs::read_to_string(&pricing).unwrap();
+    code.extend((0..6).map(|n| format!("\npub fn added_{n}() -> u32 {{\n    {n}\n}}\n")));
+    std::fs::write(&pricing, code).unwrap();
     let mut rt = polled_window(with_an_assistant(fx.config.clone()));
     settle(&mut rt);
     let scroll = |rt: &mut Runtime<AppState>, by: f32| {
@@ -819,6 +824,9 @@ fn the_file_list_stays_at_its_row_however_often_the_tabs_are_visited() {
     scroll(&mut rt, -2600.0);
     let changes = list_top(&rt);
     assert!(changes.contains("notes/n0"), "{changes}");
+    // The symbols under the file in the pane are above it, and are not there when the list
+    // comes back.
+    assert!(rt.state.file_symbols().is_some_and(|s| s.rows().len() > 5));
     visit(&mut rt, "3");
     scroll(&mut rt, -1900.0);
     let code = list_top(&rt);
@@ -885,7 +893,9 @@ impl Spot {
 
     /// Whether `now` is where this says, as far as it is known.
     fn is(&self, now: &Self) -> bool {
-        let top = |a: &(String, f64), b: &(String, f64)| a.0 == b.0 && (a.1 - b.1).abs() < 1.0;
+        let top = |a: &(String, f64), b: &(String, f64)| {
+            row_shows(&a.0) == row_shows(&b.0) && (a.1 - b.1).abs() < 1.0
+        };
         self.path == now.path
             && (self.line.is_none() || self.line == now.line)
             && self
@@ -893,6 +903,23 @@ impl Spot {
                 .as_ref()
                 .is_none_or(|want| now.top.as_ref().is_some_and(|now| top(want, now)))
     }
+}
+
+/// What the row `key` shows, whichever layout the diff is drawn in: a line of the new file as
+/// `+177`, of the old one as `-5`. The assistant beside the diff leaves room for one column.
+fn row_shows(key: &str) -> String {
+    let unified = key
+        .strip_prefix("diff-row-u-")
+        .map(|row| row.replacen("new-", "+", 1).replacen("old-", "-", 1));
+    let split = key.strip_prefix("diff-row-s-").and_then(|row| {
+        let (old, new) = row.split_once('-')?;
+        Some(if new.is_empty() {
+            format!("-{old}")
+        } else {
+            format!("+{new}")
+        })
+    });
+    unified.or(split).unwrap_or_else(|| key.to_string())
 }
 
 /// What an item has to come back with: the file, line and scroll position of Changes and of
@@ -933,6 +960,10 @@ struct Expected {
     id: u64,
     tab: WindowTab,
     kept: Kept,
+    /// The part of the review that was asked for last ([`parts`]). Which file of it Changes
+    /// shows is not known until it is there.
+    part: Option<DiffTarget>,
+    part_arrives: bool,
 }
 
 /// Scrolls the main pane a little past where it is.
@@ -991,6 +1022,8 @@ fn three_items() -> (Fixture, Runtime<AppState>, Vec<Expected>) {
             id: active(&rt.state).id,
             tab: WindowTab::History,
             kept,
+            part: None,
+            part_arrives: false,
         });
     }
     rt.update(|s, _| {
@@ -1067,7 +1100,26 @@ impl Play {
         assert_eq!(self.rt.state.open_items.items().len(), 3, "{last}");
         let tab = self.rt.state.tab();
         let settled = !self.waits() && self.rt.state.shown_file_is_current();
+        let resolved = self.rt.state.workspace.as_ref().unwrap().target.clone();
+        // Code shows the file as it is in the part, which can be shorter than the line it was at.
+        let lines = self.rt.state.source_lines().len() as u32;
+        let code_shows = tab == WindowTab::Code && self.rt.state.pending_load().is_none();
         let item = self.item();
+        let too_short = |code: &Spot| code.line.is_some_and(|line| line > lines);
+        if code_shows
+            && lines > 0
+            && item.part.is_some()
+            && item.kept.code.as_ref().is_some_and(too_short)
+        {
+            item.kept.code.clone_from(&now.code);
+        }
+        if item.part_arrives {
+            item.kept.changes.clone_from(&now.changes);
+            item.part_arrives = !(settled && tab == WindowTab::Changes);
+        }
+        if settled && let Some(part) = &item.part {
+            assert_eq!(&resolved, part, "the part of item {}, {last}", item.id);
+        }
         assert_eq!(tab, item.tab, "item {}, {last}", item.id);
         assert!(
             item.kept.is(&now),
@@ -1409,6 +1461,11 @@ impl Play {
 }
 
 fn play(seed: u64, count: usize) {
+    play_on(seed, count, false);
+}
+
+/// With `parts`, another part of the review is chosen now and then.
+fn play_on(seed: u64, count: usize, parts: bool) {
     let (_fx, rt, items) = three_items();
     let mut dice = Dice(seed);
     let mut play = Play {
@@ -1424,6 +1481,9 @@ fn play(seed: u64, count: usize) {
         settings_until_open: false,
     };
     for _ in 0..count {
+        if parts && dice.roll(4) == 0 {
+            play.choose_part(&mut dice);
+        }
         play.step(&mut dice);
     }
     while play.rt.state.dialog_open() {

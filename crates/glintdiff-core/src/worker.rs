@@ -172,6 +172,12 @@ pub enum WorkerReq<F: WorkerFrontend> {
     ListWorktrees {
         seq: u64,
     },
+    /// Write an export to the file the reviewer chose, which is never in the repository
+    /// ([`crate::export::save_outside_repository`]). Answered by [`WorkerResp::ExportSaved`].
+    SaveExport {
+        path: std::path::PathBuf,
+        words: String,
+    },
     /// List local branches, remote branches and tags, read-only from the refs and the object
     /// database. Answered by [`WorkerResp::RefsLoaded`].
     ListRefs {
@@ -316,6 +322,15 @@ pub enum WorkerResp<F: WorkerFrontend> {
         report: Box<SyncReport>,
     },
     ReviewPublished {
+        message: String,
+    },
+    /// The review was not sent: its comments are other ones than those that were confirmed.
+    /// The frontend loads them again and shows them for another confirmation.
+    PublishRefused {
+        why: String,
+    },
+    /// Where a [`WorkerReq::SaveExport`] was saved, or why it was not.
+    ExportSaved {
         message: String,
     },
     /// How a [`WorkerReq::ThreadAction`] ended.
@@ -486,6 +501,7 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
         WorkerReq::PublishReview { config, request } => {
             match ws.publish_review_to_pr(&config, &request) {
                 Ok(message) => WorkerResp::ReviewPublished { message },
+                Err(crate::CoreError::NotAsConfirmed(why)) => WorkerResp::PublishRefused { why },
                 Err(e) => failed(0, WorkerTask::Publish, e),
             }
         }
@@ -507,6 +523,9 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
                 },
             }
         }
+        WorkerReq::SaveExport { path, words } => WorkerResp::ExportSaved {
+            message: crate::export::save_outside_repository(&ws.git, &path, &words),
+        },
         WorkerReq::ListRefs { seq } => {
             let now = chrono::Utc::now().timestamp();
             match crate::refs::list_refs(&ws.git, now) {

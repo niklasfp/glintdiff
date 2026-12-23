@@ -503,7 +503,7 @@ impl AppState {
                 DiffRow::HunkHeader { .. } => {
                     builder.push_row(if weighted { 2 } else { 1 }, None, None);
                 }
-                DiffRow::Gap { .. } => {
+                DiffRow::Gap { .. } | DiffRow::NextFile => {
                     builder.push_row(1, None, None);
                 }
             }

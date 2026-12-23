@@ -995,8 +995,8 @@ pub(crate) fn render_repositories(s: &AppState, theme: &GuiTheme, kit: &Kit) -> 
                 }
             },
         )
-        // What is open is said on a heading, so the strip's version counts too.
-        .virtual_rows_version((ui.revision, cursor, s.open_items.version()));
+        // A heading says what is open, and a row how far a review has come that is.
+        .virtual_rows_version((ui.revision, cursor, s.open_items_stamp()));
     pane.child(
         kit.scroll_bar(
             col()
@@ -1180,7 +1180,7 @@ fn worktree_row(
             Some(Some(count)) => (uncommitted_text(count), theme.warn),
         }
     };
-    let review = info.glance.as_ref().and_then(ReviewGlance::line);
+    let review = s.worktree_review_line(info);
     let opens = path.to_path_buf();
     row()
         .key(worktree_key(path))
