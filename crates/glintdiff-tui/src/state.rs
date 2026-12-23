@@ -12,6 +12,7 @@ use glintdiff_core::assistant::{
     AssistantChat, AssistantError, AssistantEvent, ChatMessage, Citation, PromptContext,
     QuickAction, TurnSummary,
 };
+use glintdiff_core::assistant_setup::AGENT_CHANGED_MESSAGE;
 use glintdiff_core::ast::{
     AstLanguage, AstSymbol, ChangedSymbol, SyntaxSpan, extract_identifier_at, tokenize_lines,
 };
@@ -5039,6 +5040,7 @@ fn settings_saved(model: &mut AppModel, saved: AppConfig, message: String) -> Ve
     }
     let queue_was_on = model.config.review_queue.enabled;
     let github_changed = model.config.github != saved.github;
+    let agent_changed = model.config.assistant.agent() != saved.assistant.agent();
     model.config = saved.clone();
     model.follow_update_channel();
     model.comment_labels = model.config.comments.labels();
@@ -5068,7 +5070,27 @@ fn settings_saved(model: &mut AppModel, saved: AppConfig, message: String) -> Ve
     }
     model.apply_settings_preview(&shown, &mut effects);
     model.status_message = Some(message);
+    if agent_changed {
+        assistant_agent_changed(model, &mut effects);
+    }
     effects
+}
+
+/// Another assistant, or another program for it: one that is answering is stopped, before
+/// anything else that saving the settings asks for.
+fn assistant_agent_changed(model: &mut AppModel, effects: &mut Vec<Effect>) {
+    let busy = model.assistant.busy || model.code_assistant.busy;
+    let code = model.code_mode();
+    let mut stop = Vec::new();
+    crate::code_mode_view::leave(model, &mut stop);
+    if busy {
+        stop.push(Effect::AssistantCancel);
+    }
+    effects.splice(0..0, stop);
+    if busy || code {
+        let saved = model.status_message.take().unwrap_or_default();
+        model.status_message = Some(format!("{saved} {AGENT_CHANGED_MESSAGE}"));
+    }
 }
 
 /// Why no comment can be written on a line of `side` in the part of the review that is shown;

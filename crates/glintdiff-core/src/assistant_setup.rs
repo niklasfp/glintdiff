@@ -199,6 +199,10 @@ impl AssistantField {
     }
 }
 
+/// What the status line says when an agent was stopped because Settings names another one now
+/// ([`crate::config::AssistantConfig::agent`]).
+pub const AGENT_CHANGED_MESSAGE: &str = "Stopped the agent: the assistant was changed in Settings.";
+
 /// Words a settings search finds the "Allow Code Mode" row by, next to what it says.
 pub const CODE_MODE_SEARCH_TERMS: &str = "allow code mode agent edit files run commands";
 

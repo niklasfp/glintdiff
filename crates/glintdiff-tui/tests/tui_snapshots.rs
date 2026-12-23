@@ -21982,6 +21982,81 @@ fn turning_code_mode_off_stops_the_agent_once_it_is_saved() {
     assert_eq!(model.overlay, Overlay::None);
 }
 
+/// An agent goes on for as long as it is the one the settings name: another backend or command
+/// stops it, in both modes, and a request it asked is gone. Another model is for the next turn.
+#[test]
+fn another_assistant_saved_in_settings_stops_the_agent_and_another_model_does_not() {
+    use glintdiff_core::assistant::AssistantEvent;
+    use glintdiff_core::config::AssistantBackend;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    type Change = fn(&mut AppConfig);
+    let changes: [(&str, bool, Change); 5] = [
+        ("another backend", true, |config| {
+            config.assistant.backend = AssistantBackend::ClaudeCode;
+        }),
+        ("off", true, |config| {
+            config.assistant.backend = AssistantBackend::Off;
+        }),
+        ("another command", true, |config| {
+            config.assistant.acp.command = "codex-acp".to_string();
+        }),
+        ("another model", false, |config| {
+            config.assistant.acp.model = Some("other".to_string());
+        }),
+        (
+            "the command of a backend that is not used",
+            false,
+            |config| {
+                config.assistant.claude_code.command = "other".to_string();
+            },
+        ),
+    ];
+    for (what, stops, change) in changes {
+        for code in [true, false] {
+            let what = format!("{what}, {}", if code { "Code" } else { "Ask" });
+            let mut model = code_mode_model(&ws);
+            if code {
+                let _ = update(&mut model, Msg::CodeModeChecked(None));
+                model.code_assistant.begin_turn("Rename it.");
+                let asked = AssistantEvent::PermissionRequested(edit_prompt(1, true));
+                let _ = update(&mut model, Msg::CodeEvent(asked));
+                assert!(model.code_assistant.waiting_permission().is_some());
+            } else {
+                model.assistant.begin_turn("What is this?");
+            }
+            let mut saved = model.config.clone();
+            change(&mut saved);
+            let answer = Msg::ConfigSaved(Box::new(saved), Ok("Saved settings.".to_string()));
+            let effects = update(&mut model, answer);
+            assert_eq!(model.code_mode(), code && !stops, "{what}");
+            assert_eq!(
+                effects.first() == Some(&Effect::LeaveCodeMode),
+                code && stops,
+                "{what}: {effects:?}"
+            );
+            assert_eq!(
+                effects.contains(&Effect::AssistantCancel),
+                stops,
+                "{what}: {effects:?}"
+            );
+            let said = model.status_message.clone().unwrap();
+            let stopped = "Stopped the agent: the assistant was changed in Settings.";
+            assert_eq!(said.contains(stopped), stops, "{what}: {said}");
+        }
+    }
+
+    // With nothing running there is nothing to stop.
+    let mut model = code_mode_model(&ws);
+    let mut saved = model.config.clone();
+    saved.assistant.backend = AssistantBackend::ClaudeCode;
+    let answer = Msg::ConfigSaved(Box::new(saved), Ok("Saved settings.".to_string()));
+    let effects = update(&mut model, answer);
+    assert!(!effects.contains(&Effect::AssistantCancel), "{effects:?}");
+    assert_eq!(model.status_message.as_deref(), Some("Saved settings."));
+}
+
 #[test]
 fn settings_lists_the_trusted_worktrees_and_stops_trusting_one_at_once() {
     use glintdiff_core::code_mode_trust::CodeModeTrust;

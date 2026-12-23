@@ -1361,6 +1361,17 @@ impl AssistantConfig {
         self.backend != AssistantBackend::Off
     }
 
+    /// The assistant and the program it runs: a change of either stops an agent that is running,
+    /// and a change of anything else, such as the model, does not.
+    pub fn agent(&self) -> (AssistantBackend, &str) {
+        let command = match self.backend {
+            AssistantBackend::ClaudeCode => self.claude_code.command.as_str(),
+            AssistantBackend::Acp => self.acp.command.as_str(),
+            _ => "",
+        };
+        (self.backend, command)
+    }
+
     /// Secret spec used for the active backend's API key (configured value or the default
     /// environment variable).
     pub fn active_api_key_spec(&self) -> Option<&str> {
