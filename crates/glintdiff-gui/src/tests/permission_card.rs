@@ -1,12 +1,15 @@
 //! What a permission card can be answered with and when: only the request it shows, only once
 //! all of it was in view for a moment, by key and by button alike.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use glintdiff_core::assistant::code_mode::{
     ANOTHER_REQUEST_MESSAGE, CardClock, NOT_READY_YET, PERMISSION_ARMING, PermissionDecision,
     PermissionKind, PermissionPrompt, TOO_SOON_MESSAGE,
 };
 use glintdiff_core::assistant::permission_change::sample::Sample;
-use glintdiff_core::assistant::{AssistantEvent, ChatEntry, RunnerUpdate};
+use glintdiff_core::assistant::{AssistantError, AssistantEvent, ChatEntry, RunnerUpdate};
 
 use super::assistant_panel::{request, sized};
 use super::*;
@@ -21,6 +24,8 @@ const LARGE: (f32, f32) = (1320.0, 820.0);
 const LOW: (f32, f32) = (760.0, 500.0);
 /// Not even the change and that sentence fit at once.
 const LOWEST: (f32, f32) = (760.0, 435.0);
+/// A long command shows here, and what says that it goes on does not.
+const LOWEST_COMMAND: (f32, f32) = (760.0, 385.0);
 
 /// Code Mode with a turn under way, in a window whose cards count by a clock of the test.
 fn window(fx: &Fixture, home: &Path, size: (f32, f32)) -> Runtime<AppState> {
@@ -562,4 +567,287 @@ fn the_next_card_starts_at_its_top_and_is_seen_anew() {
     press_at(&mut rt, at);
     assert_eq!(waits(&rt), Some(2));
     assert_eq!(status(&rt), NOT_IN_VIEW_MESSAGE);
+}
+
+/// A command of many lines in a window so low that only the start of it shows.
+fn low_command(fx: &Fixture, home: &Path) -> Runtime<AppState> {
+    let mut rt = window(fx, home, LOWEST_COMMAND);
+    let lines: Vec<String> = (1..=41).map(|n| format!("echo {n}")).collect();
+    ask(
+        &mut rt,
+        PermissionPrompt {
+            targets: vec![lines.join("\n")],
+            ..command(1)
+        },
+    );
+    settle(&mut rt);
+    rt
+}
+
+#[test]
+fn the_sentence_under_the_request_has_to_be_seen() {
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let [request, _, _] = parts();
+    let note = "code-permission-request-note-1";
+    let mut rt = low_command(&fx, home.path());
+    assert!(shows(&rt, &request) && !shows(&rt, note));
+    refused(&mut rt, "nothing says that the request goes on");
+    scroll(&mut rt, 1000.0);
+    assert!(shows(&rt, note));
+    allowed(&mut rt, "it was seen");
+}
+
+fn press_key(rt: &mut Runtime<AppState>, key: &str) {
+    window_key(rt, Key::Text(key.into()), plain());
+}
+
+#[test]
+fn n_rejects_a_request_that_was_not_seen_whole() {
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut rt = low_card(&fx, home.path(), LOW);
+    rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
+    // Not as the card comes up: that key was meant for something else.
+    press_key(&mut rt, "n");
+    assert_eq!(answers(&rt), [(1, None)]);
+    assert_eq!(status(&rt), TOO_SOON_MESSAGE);
+    passes(&mut rt, PERMISSION_ARMING);
+    for key in ["y", "Y"] {
+        press_key(&mut rt, key);
+        assert_eq!(answers(&rt), [(1, None)], "{key}");
+        assert_eq!(status(&rt), NOT_IN_VIEW_MESSAGE, "{key}");
+    }
+    press_key(&mut rt, "n");
+    assert_eq!(answers(&rt), [(1, REJECT)]);
+}
+
+#[test]
+fn a_held_n_rejects_only_the_request_it_was_pressed_for() {
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut rt = low_card(&fx, home.path(), LOW);
+    ask(&mut rt, prompt(2, Some(Sample::Long), true));
+    rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
+    passes(&mut rt, PERMISSION_ARMING);
+    press_key(&mut rt, "n");
+    assert_eq!(answers(&rt), [(1, REJECT), (2, None)]);
+    // The second press of two that belong together finds the next card too new.
+    press_key(&mut rt, "n");
+    assert_eq!(waits(&rt), Some(2));
+    assert_eq!(status(&rt), TOO_SOON_MESSAGE);
+    for _ in 0..4 {
+        passes(&mut rt, PERMISSION_ARMING);
+        rt.repeat_key(KeyEvent {
+            key: Key::Text("n".into()),
+            mods: plain(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(waits(&rt), Some(2));
+    }
+    press_key(&mut rt, "n");
+    assert_eq!(answers(&rt), [(1, REJECT), (2, REJECT)]);
+}
+
+#[test]
+fn n_rejects_nothing_from_a_text_field_or_through_what_covers_the_card() {
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut rt = low_card(&fx, home.path(), LOW);
+    rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
+    passes(&mut rt, PERMISSION_ARMING);
+    rt.update(|s, _| s.pending_focus = Some(crate::ASSISTANT_INPUT_KEY));
+    settle(&mut rt);
+    press_key(&mut rt, "n");
+    assert_eq!(rt.state.assistant_input.text, "n");
+    assert_eq!(answers(&rt), [(1, None)], "typed");
+    rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
+    settle(&mut rt);
+
+    type Step = fn(&mut AppState);
+    let covers: [(&str, Step, Step); 3] = [
+        (
+            "a dialog",
+            |s| s.open_about_modal(),
+            |s| s.about_open = false,
+        ),
+        ("Settings", |s| s.open_settings(), |s| s.close_settings()),
+        // Not over the card, but the reader is somewhere else.
+        (
+            "another application",
+            |s| s.window_focused = false,
+            |s| s.window_focused = true,
+        ),
+    ];
+    for (what, cover, uncover) in covers {
+        passes(&mut rt, PERMISSION_ARMING);
+        rt.update(|s, _| cover(s));
+        if what != "another application" {
+            // Before a frame has shown it, and after.
+            rt.update(|s, tx| {
+                handle_key(s, &text_key("n"), tx);
+            });
+            assert_eq!(answers(&rt), [(1, None)], "{what}");
+        }
+        passes(&mut rt, PERMISSION_ARMING);
+        press_key(&mut rt, "n");
+        assert_eq!(answers(&rt), [(1, None)], "{what}");
+        rt.update(|s, _| uncover(s));
+        settle(&mut rt);
+        // It counts anew once it shows again.
+        press_key(&mut rt, "n");
+        assert_eq!(answers(&rt), [(1, None)], "after {what}");
+    }
+    rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
+    passes(&mut rt, PERMISSION_ARMING);
+    press_key(&mut rt, "n");
+    assert_eq!(answers(&rt), [(1, REJECT)]);
+}
+
+fn text_key(text: &str) -> KeyEvent {
+    KeyEvent {
+        key: Key::Text(text.into()),
+        mods: plain(),
+    }
+}
+
+/// Draws the frames a window nobody touches asks for, until it rests. How long it is then until
+/// it asks for one more; `None` when it never does.
+fn rests(rt: &mut Runtime<AppState>, woken: &AtomicBool) -> Option<Duration> {
+    // The one that what was just done to it asks for.
+    rt.frame(1.0 / 60.0);
+    for _ in 0..200 {
+        let wake = rt.next_wake();
+        let now = woken.swap(false, Ordering::Relaxed) || wake == Some(Duration::ZERO);
+        if !now && !rt.animating() {
+            return wake;
+        }
+        rt.frame(1.0 / 60.0);
+    }
+    panic!("the window never rests");
+}
+
+/// The card gets ready in a window nobody touches.
+fn gets_ready(rt: &mut Runtime<AppState>, woken: &AtomicBool, what: &str) {
+    let left = rests(rt, woken).unwrap_or_else(|| panic!("{what}: its time never starts"));
+    assert!(left <= PERMISSION_ARMING, "{what}: {left:?}");
+    assert!(told(rt, PERMISSION_ALLOW_ONCE_KEY).0, "{what}");
+    rt.state.card_clock.advance(PERMISSION_ARMING);
+    rt.frame(left.as_secs_f64());
+    assert_eq!(rests(rt, woken), None, "{what}: it is ready");
+    assert!(!told(rt, PERMISSION_ALLOW_ONCE_KEY).0, "{what}");
+}
+
+/// Whether the window was woken since [`rests`] last asked.
+fn wakes(rt: &mut Runtime<AppState>) -> Arc<AtomicBool> {
+    let woken = Arc::new(AtomicBool::new(false));
+    let wake = woken.clone();
+    rt.update(|s, _| {
+        s.set_worker_waker(Arc::new(move || wake.store(true, Ordering::Relaxed)));
+    });
+    woken
+}
+
+#[test]
+fn a_card_asks_for_a_frame_only_while_its_time_runs() {
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut rt = low_card(&fx, home.path(), LOW);
+    let woken = wakes(&mut rt);
+    assert_eq!(rests(&mut rt, &woken), None, "not all of it was seen");
+    rt.update(|_, tx| tx.scroll_to_instant(asked(), 0.0, 1000.0));
+    gets_ready(&mut rt, &woken, "scrolled to its end");
+
+    let mut rt = window(&fx, home.path(), LARGE);
+    let woken = wakes(&mut rt);
+    ask(&mut rt, prompt(1, Some(Sample::Placed), true));
+    gets_ready(&mut rt, &woken, "a new card");
+    type Step = fn(&mut AppState, &mut rune::Tx);
+    let ways: [(&str, Step, Step); 4] = [
+        (
+            "without the keyboard",
+            |s, tx| crate::code_mode_ui::window_focus(s, false, tx),
+            |s, tx| crate::code_mode_ui::window_focus(s, true, tx),
+        ),
+        (
+            "off screen",
+            |s, tx| crate::code_mode_ui::window_visibility(s, false, tx),
+            |s, tx| crate::code_mode_ui::window_visibility(s, true, tx),
+        ),
+        (
+            "under a page",
+            |s, _| s.open_settings(),
+            |s, _| s.close_settings(),
+        ),
+        (
+            "behind another tab of the panel",
+            |s, _| s.inspector_tab = InspectorTab::Comments,
+            |s, _| s.inspector_tab = InspectorTab::Assistant,
+        ),
+    ];
+    for (what, away, back) in ways {
+        rt.update(away);
+        assert_eq!(rests(&mut rt, &woken), None, "{what}");
+        rt.update(back);
+        gets_ready(&mut rt, &woken, what);
+    }
+}
+
+#[test]
+fn another_assistant_takes_a_waiting_card_away_and_leaves_code_mode() {
+    use glintdiff_core::assistant::code_mode::AssistantMode;
+    use glintdiff_core::assistant_setup::AssistantField;
+    use glintdiff_core::config::{AppConfig, AssistantBackend};
+    use glintdiff_core::settings_changes::SettingId;
+
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    type Change = fn(&mut AppConfig);
+    let changes: [(AssistantField, Change, bool); 3] = [
+        (
+            AssistantField::Backend,
+            |c| c.assistant.backend = AssistantBackend::ClaudeCode,
+            true,
+        ),
+        (
+            AssistantField::AcpCommand,
+            |c| c.assistant.acp.command = "opencode2 acp".into(),
+            true,
+        ),
+        // The same agent goes on.
+        (
+            AssistantField::AcpModel,
+            |c| c.assistant.acp.model = Some("small".into()),
+            false,
+        ),
+    ];
+    for (field, change, leaves) in changes {
+        let mut rt = window(&fx, home.path(), LARGE);
+        let mut held = None;
+        rt.update(|s, _| {
+            let runner = s.assistant_runners.runner_mut(AssistantMode::Code);
+            held = Some(runner.hold_busy_for_tests());
+        });
+        let held = held.expect("a turn");
+        ask(&mut rt, prompt(1, Some(Sample::Placed), true));
+        passes(&mut rt, PERMISSION_ARMING);
+        assert!(rt.find(PERMISSION_ALLOW_ONCE_KEY).is_some());
+        open_assistant_settings(&mut rt);
+        assert!(rt.state.code_mode() && !held.is_cancelled(), "{field:?}");
+        rt.update(|s, _| assert!(s.change_setting(SettingId::Assistant(field), change)));
+        let context = format!("{field:?}");
+        assert_eq!(held.is_cancelled(), leaves, "{context}");
+        assert_eq!(rt.state.code_mode(), !leaves, "{context}");
+        if leaves {
+            let stopped = RunnerUpdate::Finished(Err(AssistantError::Cancelled));
+            rt.update(|s, _| s.apply_code_update(stopped));
+            let cancelled = Some(PermissionDecision::Cancelled);
+            assert_eq!(answers(&rt), [(1, cancelled)], "{context}");
+        }
+        rt.update(|s, _| s.close_settings());
+        settle(&mut rt);
+        assert_eq!(waits(&rt), (!leaves).then_some(1), "{context}");
+        let shows = rt.find(PERMISSION_ALLOW_ONCE_KEY).is_some();
+        assert_eq!(shows, !leaves, "{context}");
+    }
 }

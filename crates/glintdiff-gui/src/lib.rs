@@ -902,6 +902,9 @@ pub struct AppState {
     /// When the card of the request that waits became visible: it can be allowed only a moment
     /// later. Kept by the frames that build it ([`code_mode_ui::card_built`]).
     pub permission_arming: std::cell::Cell<glintdiff_core::assistant::code_mode::PermissionArming>,
+    /// The same from when it came on screen, whether all of it was in view or not: `n` rejects
+    /// after that.
+    permission_on_screen: std::cell::Cell<glintdiff_core::assistant::code_mode::PermissionArming>,
     /// The request whose card the frame being built shows, if any.
     pub permission_card_built: std::cell::Cell<Option<u64>>,
     /// The time that is counted by.
@@ -1277,6 +1280,7 @@ impl AppState {
             code_wanted: false,
             code_mode_note: false,
             permission_arming: Default::default(),
+            permission_on_screen: Default::default(),
             permission_card_built: Default::default(),
             card_clock: Default::default(),
             permission_ready: None,

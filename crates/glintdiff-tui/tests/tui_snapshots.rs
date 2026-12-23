@@ -22536,6 +22536,45 @@ fn a_press_answers_no_other_request_than_the_one_it_was_made_on() {
     assert_eq!(waiting.map(|prompt| prompt.id), Some(2));
 }
 
+/// `n` rejects without room for the request, but a held one only the request it was pressed for.
+#[test]
+fn a_held_n_rejects_only_the_request_it_was_pressed_for() {
+    use glintdiff_core::assistant::AssistantEvent;
+    use glintdiff_core::assistant::code_mode::{
+        CardClock, HELD_KEY_GAP, PERMISSION_ARMING, PermissionDecision,
+    };
+    use std::time::Duration;
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    for rows in [36, 12] {
+        let mut model = code_mode_model(&ws);
+        model.card_clock = CardClock::by_hand();
+        model.focus = glintdiff_tui::state::FocusPane::Inspector;
+        let _ = update(&mut model, Msg::CodeModeChecked(None));
+        for id in [1, 2] {
+            let event = AssistantEvent::PermissionRequested(edit_prompt(id, true));
+            let _ = update(&mut model, Msg::CodeEvent(event));
+        }
+        let press = |model: &mut AppModel, after: Duration| {
+            let _ = render_to_string(model, 156, rows);
+            model.card_clock.advance(after);
+            update(model, Msg::PermissionKey(PermissionDecision::Reject))
+        };
+        let rejected = |id| Effect::RespondPermission {
+            id,
+            decision: PermissionDecision::Reject,
+        };
+        assert_eq!(press(&mut model, PERMISSION_ARMING), [rejected(1)]);
+        // The terminal repeats it after a moment, and then quickly.
+        assert!(press(&mut model, Duration::from_millis(400)).is_empty());
+        for _ in 0..40 {
+            assert!(press(&mut model, Duration::from_millis(30)).is_empty());
+        }
+        assert_eq!(press(&mut model, HELD_KEY_GAP), [rejected(2)]);
+    }
+}
+
 /// An answer that allows is muted until it answers, in the same place.
 #[test]
 fn an_answer_that_does_not_count_yet_looks_like_it() {

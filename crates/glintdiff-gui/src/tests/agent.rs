@@ -354,6 +354,7 @@ fn shows_long_change(rt: &Runtime<AppState>) -> bool {
 fn shown_since(rt: &Runtime<AppState>, since: std::time::Instant) {
     let arming = PermissionArming::shown_since(1, since);
     rt.state.permission_arming.set(arming);
+    rt.state.permission_on_screen.set(arming);
 }
 
 /// The agent goes on wherever its worktree shows, and so does what its card shows: from every

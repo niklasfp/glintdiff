@@ -25424,10 +25424,10 @@ fn a_permission_request_leaves_the_keyboard_where_it_is_and_is_answered_by_key_a
     };
     // The card has shown long enough for its keys to count.
     let armed = |s: &mut AppState, id: u64| {
-        s.permission_arming.set(PermissionArming::shown_since(
-            id,
-            std::time::Instant::now() - PERMISSION_ARMING,
-        ));
+        let since = std::time::Instant::now() - PERMISSION_ARMING;
+        let arming = PermissionArming::shown_since(id, since);
+        s.permission_arming.set(arming);
+        s.permission_on_screen.set(arming);
     };
 
     let fx = create_fixture();
@@ -26538,10 +26538,10 @@ fn code_modes_keys_work_next_to_the_branches_list_and_the_commit_inspector() {
     assert!(rt.state.code_mode());
     rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
     rt.update(|s, _| {
-        s.permission_arming.set(PermissionArming::shown_since(
-            1,
-            std::time::Instant::now() - PERMISSION_ARMING,
-        ));
+        let arming =
+            PermissionArming::shown_since(1, std::time::Instant::now() - PERMISSION_ARMING);
+        s.permission_arming.set(arming);
+        s.permission_on_screen.set(arming);
     });
     rt.frame(1.0 / 60.0);
     window_key(&mut rt, Key::Text("n".into()), plain());

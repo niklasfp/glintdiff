@@ -5,6 +5,7 @@
 //! is allowed and why comes from `glintdiff_core::assistant::code_mode`.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use std::sync::Arc;
 use glintdiff_core::assistant::code_mode::{
     ALLOW_EDITS_LABEL, ALLOW_ONCE_LABEL, ANOTHER_REQUEST_MESSAGE, AssistantMode,
     CARD_RENEWED_MESSAGE, CHECKING_WORKTREE, CODE_MODE_BADGE, CodeAgent, CodeModeFacts,
-    CodeModeRefusal, CodeModeState, DiskAnswer, NOT_READY_YET, PERMISSION_ARMING,
+    CodeModeRefusal, CodeModeState, DiskAnswer, NOT_READY_YET, PermissionArming,
     PermissionDecision, PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL, TOO_SOON_MESSAGE,
     WorktreePresence, agent_in_sentence, code_mode_agent, code_mode_state, files_modified_chip,
     waiting_sentence,
@@ -42,12 +43,14 @@ use crate::theme::GuiTheme;
 use glintdiff_core::focus::FocusPane;
 
 /// The parts of a card that must have been whole in view before it can be allowed: its answers,
-/// what the agent asks for and, where there is one, the change with the sentence under it.
-pub(crate) const REQUEST_PARTS: usize = 4;
+/// what the agent asks for with the sentence that says it goes on and, where there is one, the
+/// change with the sentence under it.
+pub(crate) const REQUEST_PARTS: usize = 5;
 pub(crate) const PART_ANSWERS: usize = 0;
 const PART_REQUEST: usize = 1;
 const PART_CHANGE: usize = 2;
-const PART_NOTE: usize = 3;
+const PART_CHANGE_NOTE: usize = 3;
+const PART_REQUEST_NOTE: usize = 4;
 
 /// What is said when a card is allowed before all of it was in view.
 pub const NOT_IN_VIEW_MESSAGE: &str = "You have not seen all of what the agent asks for. Scroll \
@@ -520,7 +523,13 @@ impl AppState {
             && self.assistant_panel.in_view(id)[PART_ANSWERS]
             && seen[PART_REQUEST]
             && (seen[PART_CHANGE] || !change)
-            && (seen[PART_NOTE] || self.change_note(prompt).is_none())
+            && (seen[PART_CHANGE_NOTE] || self.change_note(prompt).is_none())
+            && (seen[PART_REQUEST_NOTE] || !self.request_goes_on(id))
+    }
+
+    /// Whether what the request `id` is about does not show whole, which its card says.
+    fn request_goes_on(&self, id: u64) -> bool {
+        self.permission_request_scrolls == Some((id, true))
     }
 
     /// What the card of `prompt` says under a change that does not show whole.
@@ -546,6 +555,17 @@ impl AppState {
         };
         self.status_message = Some(why.to_string());
         false
+    }
+
+    /// Whether `n` rejects the request `id` now: its card has been on screen for a moment, all of
+    /// it seen or not. The status line says why not.
+    fn may_reject_by_key(&mut self, id: u64) -> bool {
+        let shown = self.permission_on_screen.get();
+        let may = shown.armed(id, self.card_clock.now());
+        if !may {
+            self.status_message = Some(TOO_SOON_MESSAGE.to_string());
+        }
+        may
     }
 
     fn card_is_armed(&self, id: u64) -> bool {
@@ -595,17 +615,18 @@ impl AppState {
     }
 
     /// Keeps how the buttons that allow look: as they answer. Called by the poll of every
-    /// frame, which it asks for once more when the card on screen will have shown long enough.
+    /// frame, which it asks for once more when the card on screen will have shown long enough,
+    /// and only while that time runs: a card nobody can see costs no frames.
     pub(crate) fn poll_permission_card(&mut self, tx: &mut Tx) -> bool {
         if self.permission_press.as_ref().is_some_and(|p| p.over) {
             self.permission_press = None;
         }
         let shown = self.permission_card_built.get();
         let ready = shown.filter(|id| self.card_is_armed(*id));
-        if let (Some(id), None) = (shown, ready) {
-            let arming = self.permission_arming.get();
-            let left = arming.remaining(id, self.card_clock.now());
-            tx.wake_after_key(CARD_WAKE, left.unwrap_or(PERMISSION_ARMING));
+        let arming = self.permission_arming.get();
+        match shown.and_then(|id| arming.remaining(id, self.card_clock.now())) {
+            Some(left) if ready.is_none() => tx.wake_after_key(CARD_WAKE, left),
+            _ => tx.cancel_wake(CARD_WAKE),
         }
         std::mem::replace(&mut self.permission_ready, ready) != ready
     }
@@ -739,7 +760,7 @@ pub const SHOW_REQUEST_KEYS: &str = "gy";
 /// After the view is built: the card it showed counts from the first frame that showed it, and
 /// one it did not show, or that a dialog or Home covers or that is in a window off
 /// screen or without the keyboard (`uncovered` false), counts again from when it is seen. So
-/// does one that has not been whole in view since then.
+/// does one that has not been whole in view since then, but for `n`.
 pub fn card_built(s: &AppState, uncovered: bool) {
     let built = s.permission_card_built.get();
     if built.is_none() {
@@ -747,12 +768,26 @@ pub fn card_built(s: &AppState, uncovered: bool) {
     }
     let shown = built.filter(|_| uncovered);
     s.assistant_panel.note_seen(shown);
-    let mut arming = s.permission_arming.get();
-    match shown.filter(|id| s.permission_is_in_view(*id)) {
-        Some(id) => arming.show(id, s.card_clock.now()),
-        None => arming.hide(),
+    let now = s.card_clock.now();
+    let count = |arming: &Cell<PermissionArming>, shown: Option<u64>| {
+        let before = arming.get();
+        let mut after = before;
+        match shown {
+            Some(id) => after.show(id, now),
+            None => after.hide(),
+        }
+        arming.set(after);
+        shown.is_some() && after != before
+    };
+    count(&s.permission_on_screen, shown);
+    let starts = count(
+        &s.permission_arming,
+        shown.filter(|id| s.permission_is_in_view(*id)),
+    );
+    // The poll of the next frame asks for the one in which the time is over.
+    if starts && let Some(wake) = s.repository.waker() {
+        wake();
     }
-    s.permission_arming.set(arming);
 }
 
 /// The window went off screen (minimised, hidden, covered whole) or came back
@@ -773,13 +808,13 @@ pub fn window_focus(s: &mut AppState, focused: bool, _: &mut Tx) {
 }
 
 fn hide_card(s: &AppState) {
-    let mut arming = s.permission_arming.get();
-    arming.hide();
-    s.permission_arming.set(arming);
+    s.permission_arming.set(PermissionArming::default());
+    s.permission_on_screen.set(PermissionArming::default());
 }
 
 /// The keys of a waiting request: `y` allows it once, `Y` allows edits until the worktree is
-/// left, `n` rejects it, once the card has shown for a moment. Asked from the card, while it
+/// left, `n` rejects it, once the card has shown for a moment; `n` also when not all of it was
+/// in view, since rejecting is always safe. Asked from the card, while it
 /// has the keyboard, and from `handle_key`, while nothing in the side panel does; a key typed
 /// into the question box stays text. A held key's auto-repeat (`repeat`) answers nothing.
 pub fn permission_key(s: &mut AppState, e: &KeyEvent, repeat: bool) -> bool {
@@ -810,7 +845,12 @@ pub fn permission_key(s: &mut AppState, e: &KeyEvent, repeat: bool) -> bool {
     else {
         return true;
     };
-    if s.may_allow(id) {
+    let may = if decision.allows() {
+        s.may_allow(id)
+    } else {
+        s.may_reject_by_key(id)
+    };
+    if may {
         s.answer_permission(decision);
     }
     true
@@ -1130,13 +1170,13 @@ pub fn render_permission_card(
                 .color(theme.warn),
         )
         .child(render_request(s, prompt, theme, kit));
-    if s.permission_request_scrolls == Some((id, true)) {
-        asked = asked.child(
-            text(SCROLL_THE_REQUEST)
-                .wrap()
-                .font(small)
-                .color(theme.warn),
-        );
+    if s.request_goes_on(id) {
+        let note = text(SCROLL_THE_REQUEST)
+            .key(format!("code-permission-request-note-{id}"))
+            .wrap()
+            .font(small)
+            .color(theme.warn);
+        asked = asked.child(watched(note, id, PART_REQUEST_NOTE));
     }
     if let Some(change) = &prompt.change {
         if change.shows_text() {
@@ -1154,7 +1194,7 @@ pub fn render_permission_card(
                 .wrap()
                 .font(small)
                 .color(theme.warn);
-            asked = asked.child(watched(note, id, PART_NOTE));
+            asked = asked.child(watched(note, id, PART_CHANGE_NOTE));
         }
     }
     let of = Answers {
@@ -1262,7 +1302,7 @@ fn request_rows(s: &AppState, prompt: &PermissionPrompt) -> Rc<RequestRows> {
 fn render_request(s: &AppState, prompt: &PermissionPrompt, theme: &GuiTheme, kit: &Kit) -> El {
     let id = prompt.id;
     let request = request_rows(s, prompt);
-    let scrolls = s.permission_request_scrolls == Some((id, true));
+    let scrolls = s.request_goes_on(id);
     let (count, row_theme, row_kit) = (request.rows.len(), theme.clone(), kit.clone());
     let mut area = col()
         .key(permission_request_key(id))
