@@ -11,7 +11,7 @@
 
 use std::fmt;
 
-use crate::assistant_setup::{self, AssistantField};
+use crate::assistant_setup::{self, AssistantField, FieldKind};
 use crate::config::{AnimationConfig, AppConfig, AssistantConfig, FontConfig, Renderer};
 use crate::font_settings::{self, FontField, FontRole};
 use crate::preview::PreviewClass;
@@ -1275,6 +1275,33 @@ fn value_label(id: SettingId, config: &AppConfig, providers: &ProviderSetups) ->
     }
 }
 
+/// What `config` says for `id`, for a sentence about the settings file. `None` when that is not
+/// for a screen: a name of a key, and an address that holds a login. Of a command it is the
+/// program alone.
+pub fn value_on_screen(id: SettingId, config: &AppConfig) -> Option<String> {
+    use AssistantField as A;
+    let providers = ProviderSetups::from_config(config);
+    let value = value_label(id, config, &providers);
+    let is_address = |value: &str| value.starts_with("http://") || value.starts_with("https://");
+    let address = |value: String| (!value.contains(['@', '?', '#'])).then_some(value);
+    let is_set = !matches!(value.as_str(), "unset" | "auto");
+    match id {
+        SettingId::Provider(_, field) if field.is_secret() => None,
+        SettingId::Assistant(field) if field.kind() == FieldKind::Secret => None,
+        SettingId::Provider(_, SetupField::McpServer) if is_address(&value) => address(value),
+        SettingId::Provider(_, SetupField::BaseUrl | SetupField::GitHubHost)
+        | SettingId::Assistant(A::AnthropicBaseUrl | A::OpenAiBaseUrl) => address(value),
+        SettingId::EditorCommand
+        | SettingId::Provider(_, SetupField::McpServer)
+        | SettingId::Assistant(A::ClaudeCommand | A::AcpCommand)
+            if is_set =>
+        {
+            Some(assistant_setup::program_name(&value))
+        }
+        _ => Some(value),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2369,6 +2396,61 @@ mod tests {
         assert!(unsaved.search_keywords().contains("unsaved"));
         assert!(unsaved.search_keywords().contains("changed"));
         assert!(SettingState::Default.search_keywords().is_empty());
+    }
+
+    #[test]
+    fn no_key_is_in_what_the_file_says() {
+        use crate::config::{AssistantBackend, GitHubBackend};
+        let shown = |id, change: &dyn Fn(&mut AppConfig)| {
+            let mut config = AppConfig::default();
+            change(&mut config);
+            value_on_screen(id, &config)
+        };
+        let some = |text: &str| Some(text.to_string());
+        let agent = SettingId::Assistant(AssistantField::AcpCommand);
+        assert_eq!(
+            shown(agent, &|c| {
+                c.assistant.backend = AssistantBackend::Acp;
+                c.assistant.acp.command = "my-agent --api-key secret".to_string();
+            }),
+            some("my-agent")
+        );
+        assert_eq!(shown(agent, &|_| {}), some("unset"));
+        let base = SettingId::Assistant(AssistantField::OpenAiBaseUrl);
+        assert_eq!(
+            shown(base, &|c| c.assistant.openai.base_url =
+                some("https://me:secret@ai.example.com")),
+            None
+        );
+        assert_eq!(
+            shown(base, &|c| c.assistant.openai.base_url =
+                some("https://ai.example.com/v1")),
+            some("https://ai.example.com/v1")
+        );
+        let key = SettingId::Assistant(AssistantField::OpenAiApiKey);
+        assert_eq!(
+            shown(key, &|c| c.assistant.openai.api_key_env = some("secret")),
+            None
+        );
+        let token = SettingId::Provider(ProviderKind::GitHub, SetupField::Token);
+        assert_eq!(shown(token, &|c| c.github.token_env = some("secret")), None);
+        let server = SettingId::Provider(ProviderKind::GitHub, SetupField::McpServer);
+        assert_eq!(
+            shown(server, &|c| {
+                c.github.backend = GitHubBackend::Mcp;
+                let run = McpServerConfig::Stdio {
+                    command: "/opt/github-mcp".to_string(),
+                    args: vec!["--token".to_string(), "secret".to_string()],
+                    env: Default::default(),
+                };
+                c.mcp_servers.insert("github".to_string(), run);
+            }),
+            some("github-mcp")
+        );
+        assert_eq!(
+            shown(SettingId::ContextLines, &|c| c.diff.context_lines = 12),
+            some("12 lines")
+        );
     }
 
     #[test]

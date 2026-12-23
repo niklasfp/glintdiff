@@ -602,8 +602,9 @@ pub struct AppState {
     pub(crate) quit_confirm: Option<quit_ui::PendingQuit>,
     /// A quit that goes on once the settings are written.
     pub(crate) quit_waits: Option<rune::QuitReason>,
-    /// Quitting was confirmed: a change in Settings that is not saved is let go.
-    pub(crate) quit_drops_changes: bool,
+    /// The quit or restart the reader agreed to while settings were not saved. The answer
+    /// counts for that one only.
+    pub(crate) quit_answer: Option<rune::QuitReason>,
 
     pub entries: Vec<ReviewedFileEntry>,
     pub summary: ReviewProgressSummary,
@@ -874,7 +875,7 @@ pub struct AppState {
     /// thread of its own while it can run here ([`AppState::poll_code_disk`]).
     pub code_disk: glintdiff_core::assistant::code_mode::CodeModeDisk,
     /// The worktrees trusted for Code Mode as Settings lists them, and the thread that reads
-    /// and changes them. Not part of the Settings draft.
+    /// and changes them. They are not in `config.toml`.
     pub trusted: glintdiff_core::trusted_worktrees::TrustedWorktrees,
     /// The reviewer asked for Code Mode (or trusted the worktree) while the disk was still
     /// being read: the answer decides, when it comes.
@@ -897,8 +898,8 @@ pub struct AppState {
     pub settings: GuiSettingsState,
     /// Font picker inputs, installed-font list and the families applied to Rune.
     pub fonts_ui: FontSettingsUi,
-    /// The repository's issue tracker patterns as Settings shows them. Not part of the
-    /// Settings draft: a change is stored when it is made.
+    /// The repository's issue tracker patterns as Settings shows them. They are not in
+    /// `config.toml`: a change is stored in the repository when it is made.
     pub patterns_ui: PatternsUi,
     /// The "Open pull request" prompt and its background fetch.
     pub open_pr: OpenPullRequestUi,
@@ -1066,6 +1067,7 @@ impl AppState {
             .or_else(|| renderer_startup_warning(&app_config));
         let opening_view = config.view;
         let views = WorkspaceViews::opening_in(opening_view);
+        let settings = GuiSettingsState::of(&app_config);
 
         Self {
             inspector_open: app_config.ui.inspector_open,
@@ -1093,7 +1095,7 @@ impl AppState {
             cold_trim: cold_trim::ColdTrim::default(),
             quit_confirm: None,
             quit_waits: None,
-            quit_drops_changes: false,
+            quit_answer: None,
             entries: Vec::new(),
             summary: ReviewProgressSummary::default(),
             all_comments: Vec::new(),
@@ -1243,7 +1245,7 @@ impl AppState {
             permission_card_built: Default::default(),
             window_visible: true,
             window_focused: true,
-            settings: GuiSettingsState::default(),
+            settings,
             fonts_ui: FontSettingsUi::default(),
             patterns_ui: PatternsUi::default(),
             open_pr: OpenPullRequestUi::default(),
@@ -6561,10 +6563,25 @@ pub const SCENES: &[SceneDef] = &[
         });
         s.settings.unreadable =
             Some("line 7: expected `=` after the key `context_lines`".to_string());
-        s.settings.failed.insert(
-            SettingId::EditorCommand.into(),
-            "Not saved. It lasts until GlintDiff is closed.".to_string(),
-        );
+        let note = settings::NotSavedNote {
+            why: "Not saved. It lasts until GlintDiff is closed.".to_string(),
+            file_says: None,
+        };
+        s.settings
+            .failed
+            .insert(SettingId::EditorCommand.into(), note);
+    }),
+    ("settings-not-saved", |s| not_saved_scene(s)),
+    ("settings-not-saved-all", |s| {
+        // The way to them: every row that is not saved, of every section.
+        not_saved_scene(s);
+        s.show_unsaved_settings();
+    }),
+    ("quit-confirm-settings", |s| {
+        // Quitting while settings are not saved.
+        not_saved_scene(s);
+        s.config_paths = ConfigPaths::for_file("config.toml");
+        s.open_quit_confirm_scene(rune::QuitReason::User, Vec::new());
     }),
     (ABOUT_SCENE, |s| {
         about_scene(s, glintdiff_core::about::AboutTab::About)
@@ -7956,8 +7973,8 @@ fn settings_scene(
     s.config.cli_theme = None;
     s.config_paths = ConfigPaths::default();
     s.comment_labels = config.comments.labels();
+    s.settings = GuiSettingsState::of(&config);
     s.app_config = config;
-    s.settings = GuiSettingsState::default();
     // The curated suggestions rather than this machine's fonts.
     s.fonts_ui.catalog = settings::fonts::FontCatalog::Ready(Default::default());
     s.fonts_ui.session_size = None;
@@ -7968,6 +7985,30 @@ fn settings_scene(
         .set_for_scene(glintdiff_core::trusted_worktrees::TrustedList::none());
     s.patterns_ui.form = glintdiff_core::autolink_settings::PatternForm::new(Vec::new());
     s.status_message = None;
+}
+
+/// Settings of two sections that could not be written, one of which somebody changed in the file
+/// meanwhile.
+fn not_saved_scene(s: &mut AppState) {
+    use glintdiff_core::settings_changes::SettingId;
+    settings_scene(s, settings::SettingsSection::Diff, |c| {
+        c.diff.context_lines = 7;
+        c.diff.soft_wrap = !c.diff.soft_wrap;
+        c.editor.command = Some("code --wait".to_string());
+    });
+    for (id, file_says) in [
+        (SettingId::ContextLines, Some("The file says 12 lines.")),
+        (SettingId::SoftWrap, None),
+        (SettingId::EditorCommand, None),
+    ] {
+        let note = settings::NotSavedNote {
+            why: "Not saved: cannot write ~/.config/glintdiff/config.toml: the file is \
+                  read-only. It lasts until GlintDiff is closed."
+                .to_string(),
+            file_says: file_says.map(str::to_string),
+        };
+        s.settings.failed.insert(id.into(), note);
+    }
 }
 
 /// The settings Code Mode is offered with, and the `AI` tab, for a scene.

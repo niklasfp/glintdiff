@@ -1,5 +1,5 @@
-//! Settings: a choice that is not filled in yet, a change that could not be written, what one
-//! press took away, and what a quit makes of all that.
+//! Settings: a choice that is not filled in yet, what one press took away, and what a quit makes
+//! of all that. What could not be written is in `settings_unsaved.rs`.
 
 use std::time::{Duration, Instant};
 
@@ -167,7 +167,7 @@ fn custom_and_reset_open_the_choice_of_the_agent_again() {
         assert!(is_chosen(&rt, AGENT, custom), "{press}");
         let note = text_of_key(&rt, OPEN_AGENT);
         assert!(
-            note.contains("“opencode acp” stays in use until then."),
+            note.contains("“opencode” stays in use until then."),
             "{note}"
         );
         assert_eq!(file.text(), text, "{press}");
@@ -352,74 +352,7 @@ fn a_key_in_the_file_is_named_on_its_own_row_and_stops_no_other() {
     assert_eq!(file.config().github.token_env.as_deref(), Some("MY_TOKEN"));
 }
 
-// ----- A change that could not be written ------------------------------------------------------
-
-#[test]
-fn a_change_the_file_overtook_is_dropped_with_a_word_on_its_row() {
-    let fx = create_fixture();
-    let file = SettingsFile::new("[diff\ncontext_lines = 5\n");
-    let mut rt = window_at(start(&fx, &file), SettingsSection::Diff);
-    for (id, change) in [
-        (
-            SettingId::ContextLines,
-            (|c| c.diff.context_lines = 7) as fn(&mut AppConfig),
-        ),
-        (SettingId::SoftWrap, |c| {
-            c.diff.soft_wrap = !c.diff.soft_wrap
-        }),
-    ] {
-        rt.update(move |s, _| assert!(s.change_setting(id, change)));
-    }
-    let wrap = rt.state.app_config.diff.soft_wrap;
-    settle(&mut rt);
-    assert!(rt.find("settings-context-lines-failed").is_some());
-    rt.update(|s, _| s.close_settings());
-    settle(&mut rt);
-    // The file is mended by hand, with another number.
-    std::fs::write(&file.path, "[diff]\ncontext_lines = 12\n").unwrap();
-    show(&mut rt, SettingsSection::Diff);
-    assert_eq!(file.config().diff.context_lines, 12);
-    assert_eq!(rt.state.app_config.diff.context_lines, 12);
-    assert!(rt.find("settings-context-lines-failed").is_none());
-    let dropped = text_of_key(&rt, "settings-context-lines-dropped");
-    assert!(
-        dropped.contains("the settings file says something else by now"),
-        "{dropped}"
-    );
-    // What the file says nothing else about is saved now.
-    assert_eq!(file.config().diff.soft_wrap, wrap);
-    assert!(rt.find("settings-diff-wrap-dropped").is_none());
-
-    // The next change of the row takes the word away.
-    rt.update(|s, _| {
-        s.change_setting(SettingId::ContextLines, |c| c.diff.context_lines = 8);
-    });
-    settle(&mut rt);
-    assert!(rt.find("settings-context-lines-dropped").is_none());
-    assert_eq!(file.config().diff.context_lines, 8);
-}
-
-#[test]
-fn a_change_that_cannot_be_written_stops_no_other() {
-    let fx = create_fixture();
-    let file = SettingsFile::new("[assistant.acp]\ncommand = \"my-agent\"\n");
-    let mut rt = window_at(start(&fx, &file), SettingsSection::Assistant);
-    // Another app takes the command away, so an assistant that needs it is refused.
-    std::fs::write(&file.path, "# theirs\n").unwrap();
-    click_shown(&mut rt, &format!("{BACKEND}-choice-{ACP}"));
-    assert!(rt.find(&format!("{BACKEND}-failed")).is_some());
-    assert_eq!(file.text(), "# theirs\n");
-
-    show(&mut rt, SettingsSection::Diff);
-    click_shown(&mut rt, "settings-diff-ws-control");
-    assert!(rt.find("settings-diff-ws-failed").is_none());
-    assert_eq!(
-        file.text(),
-        "# theirs\n\n[diff]\nignore_whitespace = true\n"
-    );
-    show(&mut rt, SettingsSection::Assistant);
-    assert!(rt.find(&format!("{BACKEND}-failed")).is_some());
-}
+// ----- A file with something odd about it -------------------------------------------------------
 
 #[test]
 fn a_byte_order_mark_in_front_of_the_views_is_no_problem() {
@@ -513,49 +446,6 @@ fn a_quit_waits_for_a_write_without_holding_up_the_window() {
 }
 
 #[test]
-fn a_quit_that_cannot_save_says_so_before_the_window_closes() {
-    let fx = create_fixture();
-    let file = SettingsFile::new("[diff\n");
-    let mut rt = quit_window_runtime(start(&fx, &file));
-    rt.update(|s, _| {
-        s.change_setting(SettingId::ContextLines, |c| c.diff.context_lines = 9);
-    });
-    let line = "A change in Settings that could not be saved";
-    assert_eq!(rt.request_quit(QuitReason::User), QuitResponse::Defer);
-    frames(&mut rt);
-    assert!(drawn_text(&rt).contains(line), "{}", drawn_text(&rt));
-    window_key(&mut rt, Key::Escape, plain());
-    frames(&mut rt);
-    assert_eq!(rt.take_shell_request(), None);
-
-    // Asked again with the file mended, it is saved and nothing is asked.
-    std::fs::write(&file.path, "").unwrap();
-    assert_eq!(rt.request_quit(QuitReason::User), QuitResponse::Allow);
-    assert_eq!(file.config().diff.context_lines, 9);
-
-    // It can be let go of.
-    std::fs::write(&file.path, "[diff\n").unwrap();
-    let mut rt = quit_window_runtime(start(&fx, &file));
-    rt.update(|s, _| {
-        s.change_setting(SettingId::ContextLines, |c| c.diff.context_lines = 11);
-    });
-    assert_eq!(rt.request_quit(QuitReason::Update), QuitResponse::Defer);
-    frames(&mut rt);
-    click(&mut rt, QUIT_DISCARD_KEY);
-    frames(&mut rt);
-    assert_eq!(rt.take_shell_request(), Some(rune::Shell::Quit));
-    assert_eq!(rt.request_quit(QuitReason::Update), QuitResponse::Allow);
-    assert_eq!(file.text(), "[diff\n");
-
-    // The computer that shuts down is never held up.
-    let mut rt = quit_window_runtime(start(&fx, &file));
-    rt.update(|s, _| {
-        s.change_setting(SettingId::ContextLines, |c| c.diff.context_lines = 11);
-    });
-    assert_eq!(rt.request_quit(QuitReason::SessionEnd), QuitResponse::Allow);
-}
-
-#[test]
 fn a_second_quit_does_not_wait_for_a_write_that_hangs() {
     let fx = create_fixture();
     let file = SettingsFile::new("[diff]\ncontext_lines = 5\n");
@@ -622,7 +512,7 @@ fn a_known_agent_in_place_of_a_command_of_one_s_own_can_be_undone() {
         file.config().assistant.acp.command,
         ACP_AGENT_PRESETS[1].command
     );
-    assert!(text_of_key(&rt, "settings-assistant-agent-notice").contains("my-agent --flag one"));
+    assert!(text_of_key(&rt, "settings-assistant-agent-notice").contains("“my-agent”"));
     // From one known agent to the next nothing of anybody's own is lost.
     click_shown(&mut rt, UNDO);
     assert_eq!(file.config().assistant.acp.command, "my-agent --flag one");

@@ -71,9 +71,15 @@ pub enum Edit {
     },
 }
 
-/// The keys of an [`Edit::Entry`] that mean something only with one another. When one of them
-/// differs, all of them are written, and the ones the table has not are removed.
-pub type Together = &'static [&'static str];
+/// What of an [`Edit::Entry`] means something only together with the rest of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Together {
+    /// What the entry is. When one of these differs between two versions of the entry, they are
+    /// two things, and nothing of one is put into the other.
+    pub is: &'static [&'static str],
+    /// What only makes sense with that.
+    pub with: &'static [&'static str],
+}
 
 impl Edit {
     pub fn path(&self) -> &[Step] {
@@ -174,32 +180,37 @@ fn has_tables(list: &[Value]) -> bool {
     list.iter().any(Value::is_table)
 }
 
-/// The edits of an [`Edit::Entry`] whose table the document has.
-fn entry_edits(at: &[Step], before: &Table, after: &Table, together: Together) -> Vec<Edit> {
-    let mut edits = differences(at, before, after, &|_| None);
-    let differs = |key: &&str| match (before.get(*key), after.get(*key)) {
-        (Some(old), Some(new)) => !same(old, new),
-        (old, new) => old.is_some() != new.is_some(),
+/// The edits of an [`Edit::Entry`] whose table the document has as `there`. While all three
+/// are the same thing ([`Together::is`]), what differs from `before` is changed and the rest of
+/// `there` stays. Otherwise the entry becomes what `after` says.
+fn entry_edits(
+    at: &[Step],
+    before: &Table,
+    after: &Table,
+    together: Together,
+    there: &Table,
+) -> Vec<Edit> {
+    let is_one_thing = |a: &Table, b: &Table| {
+        together
+            .is
+            .iter()
+            .all(|key| match (a.get(*key), b.get(*key)) {
+                (Some(a), Some(b)) => same(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            })
     };
-    if !together.iter().any(differs) {
-        return edits;
+    if is_one_thing(there, after) && (before.is_empty() || is_one_thing(before, after)) {
+        return differences(at, before, after, &|_| None);
     }
-    let is_one = |edit: &Edit| {
-        let key = edit.path().get(at.len()).and_then(Step::key);
-        key.is_some_and(|key| together.contains(&key))
-    };
-    edits.retain(|edit| !is_one(edit));
-    edits.extend(together.iter().map(|key| {
-        let path = below(at, Step::Key((*key).to_string()));
-        match after.get(*key) {
-            Some(value) => Edit::Set {
-                path,
-                value: value.clone(),
-            },
-            None => Edit::Remove { path },
-        }
-    }));
-    edits
+    let mut replaced = there.clone();
+    if is_one_thing(there, before) {
+        // Keys this version does not know were written for the entry that is changed.
+        let known = [together.is, together.with].concat();
+        replaced.retain(|key, _| {
+            known.contains(&key) || before.contains_key(key) || after.contains_key(key)
+        });
+    }
+    differences(at, &replaced, after, &|_| None)
 }
 
 /// Applies `edits` to `text` and leaves every byte they are not about as it is.
@@ -249,8 +260,9 @@ pub fn apply_values(table: &mut Table, edits: &[Edit]) {
                 after,
                 together,
             } => match value_at(table, path) {
-                Some(Value::Table(_)) => {
-                    apply_values(table, &entry_edits(path, before, after, together));
+                Some(Value::Table(there)) => {
+                    let edits = entry_edits(path, before, after, *together, there);
+                    apply_values(table, &edits);
                 }
                 _ => set_value(table, path, &Value::Table(after.clone())),
             },
@@ -983,9 +995,9 @@ fn apply_one(text: &str, edit: &Edit) -> Result<String, EditError> {
             after,
             together,
         } => match value_at(&read(text)?, path) {
-            Some(Value::Table(_)) => {
+            Some(Value::Table(there)) => {
                 let mut out = text.to_string();
-                for edit in entry_edits(path, before, after, together) {
+                for edit in entry_edits(path, before, after, *together, there) {
                     out = apply_one(&out, &edit)?;
                 }
                 Ok(out)

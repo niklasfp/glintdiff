@@ -7,10 +7,11 @@
 //! - Writes go through one thread, in order ([`ConfigWriter`]). Each reads `config.toml` again
 //!   and changes only the keys the change is about, so what the terminal app, another window or
 //!   an editor changed meanwhile is kept, and shows here once the answer is in.
-//! - A change that could not be written stays in effect until the app is closed. It is tried
-//!   again with every later write, whenever Settings opens and before the app quits; until then
-//!   its row says so ([`Unwritten`]). One the file has overtaken is dropped, and its row says
-//!   that. A file that cannot be read is never written.
+//! - A change that could not be written stays in effect until the app is closed, and its row
+//!   says so ([`Unsaved`]). Nothing writes it later by itself: the reader presses **Try again**,
+//!   on the row or for all of them, changes the setting once more, or takes the value the file
+//!   has by then. A quit asks about it, and when the session ends one last attempt is made
+//!   where nobody else changed the file. A file that cannot be read is never written.
 //! - A slider applies while it is dragged and is written when it is let go of.
 //! - A text is applied by `Enter` or when its field is left. A text that cannot be used stays
 //!   in its field, with the reason below it, and changes nothing.
@@ -19,8 +20,6 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use glintdiff_core::assistant_setup::{self, AssistantField, FieldKind};
@@ -28,13 +27,17 @@ use glintdiff_core::config::{
     AppConfig, AssistantBackend, AssistantConfig, SecretStatus, blocks_settings_save,
 };
 use glintdiff_core::config_paths::ConfigPaths;
-use glintdiff_core::config_unwritten::{Attempt, Unwritten};
+use glintdiff_core::config_unsaved::{
+    Again, Part, Unsaved, Written, assistant_problem, write_parts,
+};
 use glintdiff_core::config_write::{ConfigChanges, ConfigWriter};
 use glintdiff_core::font_settings::{self, FontField, FontRole};
-use glintdiff_core::provider_setup::{ProviderKind, ProviderSetup, SetupField};
+use glintdiff_core::provider_setup::{ProviderKind, ProviderSetup, ProviderSetups, SetupField};
 use glintdiff_core::review_queue::query::ViewQuery;
 use glintdiff_core::review_queue::view_settings::{SavedViews, ViewForm, save_views};
-use glintdiff_core::settings_changes::{ChangeTracker, EntryTable, Section, SettingId};
+use glintdiff_core::settings_changes::{
+    ChangeTracker, EntryTable, Section, SettingId, value_on_screen,
+};
 use glintdiff_core::theme::{ThemeOverride, ThemeRegistry};
 use rune::TextEdit;
 
@@ -102,97 +105,75 @@ pub fn text_settings() -> impl Iterator<Item = SettingId> {
         )
 }
 
-/// A change that was asked for and has no answer yet.
-struct Asked {
-    changes: ConfigChanges,
-    rows: Vec<RowRef>,
-}
+/// A change of one or more rows, which is written as one.
+type RowsPart = Part<RowRef>;
 
-/// The changes that could not be written, each with its rows. The writer's thread keeps them.
-type Waiting = Mutex<Unwritten<Vec<RowRef>>>;
-
-/// The writes of the window. They outlive the review on screen and the Settings page.
+/// The writes of the window, and what could not be written. They outlive the review on screen
+/// and the Settings page.
 #[derive(Default)]
 pub struct SettingsWrites {
     writer: Option<ConfigWriter<Answer>>,
-    asked: VecDeque<Asked>,
-    /// Only the writer's thread locks it, for as long as a write takes.
-    unwritten: Arc<Waiting>,
+    /// What was asked for and has no answer yet, one per write.
+    asked: VecDeque<Vec<RowsPart>>,
+    unsaved: Unsaved<RowRef>,
+    /// The custom themes the window's list of themes was made with.
+    themes: BTreeMap<String, ThemeOverride>,
 }
 
 impl SettingsWrites {
+    /// The writes of a window that runs with `file`.
+    pub(super) fn new(file: &AppConfig) -> Self {
+        Self {
+            unsaved: Unsaved::new(file.clone()),
+            themes: file.themes.clone(),
+            ..Self::default()
+        }
+    }
+
     /// Whether a write has not been answered yet.
     pub fn is_writing(&self) -> bool {
         self.writer.as_ref().is_some_and(ConfigWriter::is_writing)
     }
+
+    /// Whether a change is on its way to the file, which could still change what it says.
+    fn is_changing(&self) -> bool {
+        self.asked.iter().any(|parts| !parts.is_empty())
+    }
+
+    fn asked(&self) -> impl Iterator<Item = &ConfigChanges> {
+        self.asked.iter().flatten().map(|part| &part.changes)
+    }
+}
+
+/// What a row says whose change is in use and not in the file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotSavedNote {
+    pub why: String,
+    /// What the file says instead, when somebody changed it there meanwhile.
+    pub file_says: Option<String>,
 }
 
 /// What a job of the writer's thread came to.
 struct Outcome {
-    attempt: Attempt<Vec<RowRef>>,
-    /// The themes, when the custom ones changed.
-    themes: Option<ThemeRegistry>,
+    written: Written,
+    /// The list of themes and the custom ones it was made with, when those changed.
+    themes: Option<(BTreeMap<String, ThemeOverride>, ThemeRegistry)>,
 }
 
 enum Answer {
-    /// The answer to the oldest of [`SettingsWrites::asked`]; `None` when no write could be
-    /// made at all.
-    Change(Option<Box<Outcome>>),
-    /// The file was read again, and what waited was written.
-    Sync(Option<Box<Outcome>>),
+    /// The answer to the oldest of [`SettingsWrites::asked`].
+    Written(Box<Outcome>),
     /// "Save as view".
     View {
         form: Box<ViewForm>,
         from: Option<Box<ViewQuery>>,
         saved: Result<Option<SavedViews>, String>,
-        waiting: ConfigChanges,
     },
 }
 
 const GAVE_UP: &str = "the settings could not be written";
-/// What a row says whose change was dropped.
-const OVERTAKEN: &str =
-    "Your change was dropped: the settings file says something else by now, and that applies.";
 /// How long a window that closes waits for a write that is still on its way.
 const LAST_WAIT: Duration = Duration::from_secs(1);
-
-fn not_saved(reason: &str) -> String {
-    format!("Not saved: {reason}. It lasts until GlintDiff is closed.")
-}
-
-/// A lock whose holder panicked still holds changes that are worth writing.
-fn held(unwritten: &Waiting) -> MutexGuard<'_, Unwritten<Vec<RowRef>>> {
-    unwritten.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The custom themes a change leaves need the theme list read again, which looks at the disk.
-struct ThemesNow {
-    listed: BTreeMap<String, ThemeOverride>,
-    dirs: Vec<PathBuf>,
-}
-
-impl ThemesNow {
-    fn read_for(&self, config: &AppConfig) -> Option<ThemeRegistry> {
-        (config.themes != self.listed).then(|| ThemeRegistry::load_from_dirs(config, &self.dirs))
-    }
-}
-
-/// `attempt`, with the themes of what the window runs with after it: what the file says and
-/// what waits, or `without_file`.
-fn outcome(
-    attempt: Attempt<Vec<RowRef>>,
-    without_file: Option<&AppConfig>,
-    themes: &ThemesNow,
-) -> Option<Box<Outcome>> {
-    let themes = match &attempt.file {
-        Some(file) => attempt
-            .waiting
-            .applied_to(file)
-            .map_or_else(|_| themes.read_for(file), |now| themes.read_for(&now)),
-        None => without_file.and_then(|now| themes.read_for(now)),
-    };
-    Some(Box::new(Outcome { attempt, themes }))
-}
 
 impl AppState {
     // ----- Changing -----------------------------------------------------------------------
@@ -204,6 +185,22 @@ impl AppState {
         rows: &[RowRef],
         change: impl FnOnce(&mut AppConfig),
     ) -> bool {
+        match self.apply_change(rows, change) {
+            Some(before) => {
+                self.write_settings(&before, rows.to_vec());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Checks a change of `rows` and applies it. Answers with the settings from before; `None`
+    /// when it cannot be used.
+    fn apply_change(
+        &mut self,
+        rows: &[RowRef],
+        change: impl FnOnce(&mut AppConfig),
+    ) -> Option<AppConfig> {
         self.finish_slide();
         let before = self.app_config.clone();
         let mut after = before.clone();
@@ -212,17 +209,17 @@ impl AppState {
             for row in rows {
                 self.settings.problems.insert(row.clone(), problem.clone());
             }
-            return false;
+            return None;
         }
         for row in rows {
             self.settings.problems.remove(row);
-            self.settings.dropped.remove(row);
         }
+        // What was answered before a restart that did not happen is no answer about this.
+        self.quit_answer = None;
         self.app_config = after;
         self.settings.providers.follow(&before, &self.app_config);
         self.settings_applied(&before);
-        self.write_settings(&before, rows.to_vec());
-        true
+        Some(before)
     }
 
     /// A problem `after` has and `before` had not. Problems elsewhere in the file do not stand
@@ -461,7 +458,8 @@ impl AppState {
                 c.assistant.acp.command = form.acp.command;
             }
         });
-        self.settings.choosing_agent = chosen && !done;
+        // The answer of the write can have opened the choice again.
+        self.settings.choosing_agent |= chosen && !done;
         done
     }
 
@@ -487,7 +485,10 @@ impl AppState {
         match own {
             Some(own) => self.with_undo(
                 &SettingId::Assistant(AssistantField::AcpAgent).into(),
-                |_| format!("Replaced your command “{own}”."),
+                |_| {
+                    let program = assistant_setup::program_name(&own);
+                    format!("Replaced your command “{program}”.")
+                },
                 pick,
             ),
             None => pick(self),
@@ -643,11 +644,13 @@ impl AppState {
             }
         }
         let mut forms = self.settings.providers.clone();
-        if !self.change_settings(&rows, |c| {
+        let Some(before) = self.apply_change(&rows, |c| {
             ChangeTracker::default().reset_section(c, &mut forms, section);
-        }) {
+        }) else {
             return;
-        }
+        };
+        let parts = self.parts_of_reset(&before, rows.clone());
+        self.write_changes(parts);
         match section {
             Section::Providers => self.settings.providers = forms,
             Section::Assistant => self.settings.choosing_agent = false,
@@ -666,24 +669,70 @@ impl AppState {
         self.sync_setting_texts();
     }
 
-    /// The rows of a section that are not at their default.
+    /// What **Reset these** made of `before`, with one part for each of `rows`, so that one that
+    /// cannot be written stops no other. Which assistant answers and what starts it are one:
+    /// half of that is refused.
+    fn parts_of_reset(&self, before: &AppConfig, rows: Vec<RowRef>) -> Vec<RowsPart> {
+        let defaults = ChangeTracker::default();
+        let is_agent = |row: &RowRef| {
+            matches!(
+                row,
+                RowRef::Setting(SettingId::Assistant(
+                    AssistantField::Backend | AssistantField::AcpAgent | AssistantField::AcpCommand
+                ))
+            )
+        };
+        let (agent, others) = rows.into_iter().partition::<Vec<_>, _>(is_agent);
+        let mut groups: Vec<Vec<RowRef>> = others.into_iter().map(|row| vec![row]).collect();
+        if !agent.is_empty() {
+            groups.push(agent);
+        }
+        let mut written = before.clone();
+        let mut parts = Vec::new();
+        for rows in groups {
+            let mut after = before.clone();
+            let mut forms = ProviderSetups::from_config(before);
+            for row in &rows {
+                match row {
+                    RowRef::Setting(id) => defaults.reset_to_default(&mut after, &mut forms, *id),
+                    RowRef::Entry(table, name) => defaults.reset_entry(&mut after, *table, name),
+                }
+            }
+            let changes = ConfigChanges::between(before, &after);
+            written = changes.applied_to(&written).unwrap_or(written);
+            parts.push(Part::new(rows, changes));
+        }
+        // What belongs to a row and is no value of it, such as the server of a connection.
+        let rest = ConfigChanges::between(&written, &self.app_config);
+        if let Some(first) = parts.first_mut() {
+            first.changes.then(rest);
+        }
+        parts
+    }
+
+    /// The rows of a section that are not at their default, on the page or in what is used
+    /// while the page shows a choice that is not filled in.
     pub(crate) fn changed_rows(&self, section: SettingsSection) -> Vec<RowRef> {
         let tracker = ChangeTracker::default();
-        let config = self.shown_config();
-        let changes = tracker.changes(&config, &self.settings.providers);
         let section = section.changes_section();
-        let settings = changes
-            .changed_settings(section)
-            .map(RowRef::Setting)
-            .collect::<Vec<_>>();
-        settings
-            .into_iter()
-            .chain(
-                changes
-                    .entries(section)
-                    .map(|entry| RowRef::Entry(entry.table, entry.name.to_string())),
-            )
-            .collect()
+        let mut rows: Vec<RowRef> = Vec::new();
+        let in_use = ProviderSetups::from_config(&self.app_config);
+        for (config, forms) in [
+            (self.shown_config(), &self.settings.providers),
+            (Cow::Borrowed(&self.app_config), &in_use),
+        ] {
+            let changes = tracker.changes(&config, forms);
+            let settings = changes.changed_settings(section).map(RowRef::Setting);
+            let entries = changes
+                .entries(section)
+                .map(|entry| RowRef::Entry(entry.table, entry.name.to_string()));
+            for row in settings.chain(entries) {
+                if !rows.contains(&row) {
+                    rows.push(row);
+                }
+            }
+        }
+        rows
     }
 
     /// Does `act`, which takes something of the reviewer's own out of `row`, and offers to undo
@@ -829,57 +878,114 @@ impl AppState {
 
     // ----- Writing ------------------------------------------------------------------------
 
-    /// Has the difference to `before` written.
+    /// Has the difference to `before` written, as one change of `rows`.
     fn write_settings(&mut self, before: &AppConfig, rows: Vec<RowRef>) {
-        let changes = ConfigChanges::between(before, &self.app_config);
-        if changes.is_empty() {
-            return;
+        let mut before = before.clone();
+        let file = self.settings.writes.unsaved.file();
+        if assistant_problem(file).is_some() && !self.settings.writes.is_changing() {
+            // The window does not run with that one, so a choice is a change of the file's.
+            let (assistant, file) = (&mut before.assistant, &file.assistant);
+            assistant.backend = file.backend;
+            assistant.acp.command.clone_from(&file.acp.command);
         }
-        let (before, after) = (before.clone(), self.app_config.clone());
-        let themes = self.themes_now(&before);
-        let unwritten = Arc::clone(&self.settings.writes.unwritten);
-        self.settings.writes.asked.push_back(Asked {
-            changes: changes.clone(),
-            rows: rows.clone(),
-        });
+        let changes = ConfigChanges::between(&before, &self.app_config);
+        self.write_changes(vec![Part::new(rows, changes)]);
+    }
+
+    /// Has changes written that apply already, each with what is not saved of the same setting.
+    fn write_changes(&mut self, parts: Vec<RowsPart>) {
+        let writes = &mut self.settings.writes;
+        let idle = !writes.is_changing();
+        let parts: Vec<RowsPart> = parts
+            .into_iter()
+            .filter(|part| !part.changes.is_empty())
+            .filter_map(|part| writes.unsaved.joined(part, idle))
+            .collect();
+        self.note_not_saved();
+        if !parts.is_empty() {
+            self.run_settings_write(parts, Again::Asked);
+        }
+    }
+
+    /// Writes `parts`; without any, the file is only read.
+    fn run_settings_write(&mut self, parts: Vec<RowsPart>, again: Again) {
+        // What the themes are read for once the write is through.
+        let mut after = self.settings.writes.unsaved.clone();
+        let asked: Vec<ConfigChanges> = self.settings.writes.asked().cloned().collect();
+        let listed = self.settings.writes.themes.clone();
+        self.settings.writes.asked.push_back(parts.clone());
+        let failed = Answer::Written(Box::new(Outcome {
+            written: Written {
+                failed: (0..parts.len())
+                    .map(|at| (at, GAVE_UP.to_string()))
+                    .collect(),
+                ..Written::default()
+            },
+            themes: None,
+        }));
         self.run_settings_job(
             move |paths| {
-                let mut unwritten = held(&unwritten);
-                unwritten.starts_from(&before);
-                let attempt = unwritten.write(paths, Some((rows, changes)));
-                Answer::Change(outcome(attempt, Some(&after), &themes))
+                let written = write_parts(paths, &parts, again);
+                after.answered(parts, &written);
+                let now = after.in_use(&asked);
+                // Reading them looks at the disk.
+                let themes = (now.themes != listed)
+                    .then(|| ThemeRegistry::load_from_dirs(&now, &paths.theme_dirs()))
+                    .map(|registry| (now.themes, registry));
+                Answer::Written(Box::new(Outcome { written, themes }))
             },
-            Answer::Change(None),
+            failed,
         );
     }
 
-    /// Settings opens, **Try again**, or a quit while something waits: the file is read again,
-    /// for what was changed outside this window, and what could not be written is tried again.
-    pub fn sync_settings_file(&mut self) {
-        if self.config_paths.file().is_none() {
-            return;
+    /// Settings opens, or **Read it again**: the file is read, for what was changed outside this
+    /// window. Nothing is written.
+    pub fn read_settings_file(&mut self) {
+        if self.config_paths.file().is_some() {
+            self.finish_slide();
+            self.run_settings_write(Vec::new(), Again::Asked);
         }
+    }
+
+    /// **Try again** on a row that was not saved, or for all of them: what the app uses now is
+    /// written. A value the file has by then and the row has not said is said first.
+    pub fn try_settings_again(&mut self, row: Option<&RowRef>) {
         self.finish_slide();
-        let themes = self.themes_now(&self.app_config);
-        let unwritten = Arc::clone(&self.settings.writes.unwritten);
-        self.run_settings_job(
-            move |paths| {
-                let attempt = held(&unwritten).write(paths, None);
-                Answer::Sync(outcome(attempt, None, &themes))
-            },
-            Answer::Sync(None),
-        );
+        let parts = self
+            .settings
+            .writes
+            .unsaved
+            .take(|not_saved| row.is_none_or(|row| not_saved.of().contains(row)));
+        if !parts.is_empty() {
+            self.run_settings_write(parts, Again::Asked);
+        }
+    }
+
+    /// **Use the file's value** on a row that was not saved.
+    pub fn use_file_value(&mut self, row: &RowRef) {
+        self.finish_slide();
+        let writes = &mut self.settings.writes;
+        writes
+            .unsaved
+            .take(|not_saved| not_saved.of().contains(row));
+        self.note_not_saved();
+        self.settings.problems.remove(row);
+        if let RowRef::Setting(id) = row {
+            self.drop_typed(*id);
+        }
+        let before = self.adopt_settings();
+        self.settings_adopted(&before);
+        // It may say something else again by now, and can hold other themes.
+        self.read_settings_file();
     }
 
     /// Adds a view to the views of the file, for "Save as view".
     pub(crate) fn write_saved_view(&mut self, form: ViewForm, from: Option<ViewQuery>) {
         self.finish_slide();
-        let unwritten = Arc::clone(&self.settings.writes.unwritten);
         let failed = Answer::View {
             form: Box::new(form.clone()),
             from: from.clone().map(Box::new),
             saved: Err(format!("Not saved: {GAVE_UP}.")),
-            waiting: ConfigChanges::default(),
         };
         self.run_settings_job(
             move |paths| {
@@ -889,18 +995,10 @@ impl AppState {
                     form: Box::new(form),
                     from: from.map(Box::new),
                     saved,
-                    waiting: held(&unwritten).changes(),
                 }
             },
             failed,
         );
-    }
-
-    fn themes_now(&self, config: &AppConfig) -> ThemesNow {
-        ThemesNow {
-            listed: config.themes.clone(),
-            dirs: self.config_paths.theme_dirs(),
-        }
     }
 
     fn run_settings_job(
@@ -948,34 +1046,13 @@ impl AppState {
 
     fn settings_answered(&mut self, answer: Answer) {
         match answer {
-            Answer::Change(outcome) => {
-                let rows = self
-                    .settings
-                    .writes
-                    .asked
-                    .pop_front()
-                    .map(|asked| asked.rows)
-                    .unwrap_or_default();
-                match outcome {
-                    Some(outcome) => self.settings_outcome(*outcome, &rows),
-                    None => {
-                        for row in rows {
-                            self.settings.failed.insert(row, not_saved(GAVE_UP));
-                        }
-                    }
-                }
-            }
-            Answer::Sync(Some(outcome)) => self.settings_outcome(*outcome, &[]),
-            Answer::Sync(None) => {}
-            Answer::View {
-                form,
-                from,
-                saved,
-                waiting,
-            } => {
+            Answer::Written(outcome) => self.settings_written(*outcome),
+            Answer::View { form, from, saved } => {
                 let saved = match saved {
                     Ok(Some(saved)) => {
-                        let before = self.adopt_settings(*saved.config.clone(), &waiting);
+                        self.settings.writes.unsaved.saw(*saved.config.clone());
+                        let before = self.adopt_settings();
+                        self.note_not_saved();
                         self.queue_view_saved(&saved, from.map(|from| *from));
                         self.settings_adopted(&before);
                         return;
@@ -988,78 +1065,102 @@ impl AppState {
         }
     }
 
-    /// What came of a write that was asked for by `rows`, or of reading the file again.
-    fn settings_outcome(&mut self, outcome: Outcome, rows: &[RowRef]) {
-        let Outcome { attempt, themes } = outcome;
-        let say = |s: &mut Self, sentence: String| {
+    /// The answer to the oldest write that was asked for, or to reading the file.
+    fn settings_written(&mut self, outcome: Outcome) {
+        let Outcome { written, themes } = outcome;
+        let parts = self.settings.writes.asked.pop_front().unwrap_or_default();
+        if let Some((_, why)) = written.failed.first()
             // The page says it on the row.
-            if !s.settings.open {
-                s.status_message = Some(sentence);
-            }
-        };
-        if let Some((_, reason)) = attempt
-            .failed
-            .iter()
-            .find(|(of, _)| !rows.is_empty() && of == rows)
+            && !self.settings.open
         {
-            say(
-                self,
-                format!("Not saved: {reason}. The change lasts until GlintDiff is closed."),
-            );
+            self.status_message = Some(format!(
+                "Not saved: {why}. The change lasts until GlintDiff is closed."
+            ));
         }
-        self.settings.failed = attempt
-            .failed
-            .into_iter()
-            .flat_map(|(rows, reason)| {
-                let sentence = match &attempt.unreadable {
-                    // The page says what is wrong with the file.
-                    Some(_) => "Not saved. It lasts until GlintDiff is closed.".to_string(),
-                    None => not_saved(&reason),
-                };
-                rows.into_iter().map(move |row| (row, sentence.clone()))
-            })
-            .collect();
-        self.settings.unreadable = attempt.unreadable;
-        if let Some(themes) = themes {
-            self.theme_registry = themes;
+        self.settings.writes.unsaved.answered(parts, &written);
+        self.settings.unreadable = written.unreadable;
+        if let Some((listed, registry)) = themes {
+            self.settings.writes.themes = listed;
+            self.theme_registry = registry;
         }
-        let dropped = !attempt.overtaken.is_empty();
-        for row in attempt.overtaken.into_iter().flatten() {
-            self.settings.dropped.insert(row, OVERTAKEN.to_string());
-        }
-        // The file is gone, and it is what a dropped change gave way to.
-        let file = attempt
-            .file
-            .or_else(|| (dropped && self.settings.unreadable.is_none()).then(AppConfig::default));
-        if let Some(file) = file {
-            let before = self.adopt_settings(file, &attempt.waiting);
+        if written.file.is_some() {
+            let before = self.adopt_settings();
             self.settings_adopted(&before);
         }
-        if dropped {
-            say(
-                self,
-                "A change in Settings was dropped: the settings file says something else by now."
-                    .to_string(),
-            );
+        self.note_not_saved();
+        if self.settings.failed.is_empty() {
+            self.settings.unsaved_only = false;
         }
-        if let Some(saved) = attempt.saved.filter(|saved| saved.moved()) {
+        if let Some(saved) = written.saved.filter(|saved| saved.moved()) {
             self.status_message = Some(saved.message());
         }
     }
 
-    /// The window runs with what the file says from now on, and with what is not in it yet.
-    /// Returns what it ran with before.
-    fn adopt_settings(&mut self, file: AppConfig, waiting: &ConfigChanges) -> AppConfig {
-        let mut now = file;
-        let asked = self
-            .settings
-            .writes
-            .asked
-            .iter()
-            .map(|asked| &asked.changes);
-        for changes in std::iter::once(waiting).chain(asked) {
-            if let Ok(next) = changes.applied_to(&now) {
-                now = next;
+    /// What the rows say about changes that are not saved.
+    fn note_not_saved(&mut self) {
+        let unsaved = &self.settings.writes.unsaved;
+        let file = unsaved.file();
+        let mut notes = BTreeMap::new();
+        for not_saved in unsaved.iter() {
+            let overtaken = not_saved.is_overtaken(file);
+            let why = match &self.settings.unreadable {
+                // The page says what is wrong with the file.
+                Some(_) => "Not saved. It lasts until GlintDiff is closed.".to_string(),
+                None => format!(
+                    "Not saved: {}. It lasts until GlintDiff is closed.",
+                    not_saved.reason
+                ),
+            };
+            for row in not_saved.of() {
+                notes.insert(
+                    row.clone(),
+                    NotSavedNote {
+                        why: why.clone(),
+                        file_says: overtaken.then(|| file_says(row, file)),
+                    },
+                );
+            }
+        }
+        self.settings.failed = notes;
+    }
+
+    /// The window runs with what the file says from now on, and with what is not in it. Returns
+    /// what it ran with before.
+    ///
+    /// It never runs with an assistant that fails the check. A choice that does with what the
+    /// file says by now, a command that is gone for example, is let go of and its row says so;
+    /// and while the file itself has such an assistant, the one from before answers.
+    fn adopt_settings(&mut self) -> AppConfig {
+        let writes = &mut self.settings.writes;
+        let mut now = writes.unsaved.in_use(writes.asked());
+        if let Some(problem) = assistant_problem(&now) {
+            let open = assistant_setup::agent_is_open(&now.assistant);
+            let runs = assistant_problem(&self.app_config).is_none();
+            let rows = if assistant_problem(writes.unsaved.file()).is_none() {
+                writes.unsaved.drop_assistant()
+            } else if runs {
+                vec![SettingId::Assistant(AssistantField::Backend).into()]
+            } else {
+                Vec::new()
+            };
+            now = writes.unsaved.in_use(writes.asked());
+            if runs && assistant_problem(&now).is_some() {
+                now.assistant.clone_from(&self.app_config.assistant);
+            }
+            let why = if open {
+                "the settings file has no command that starts the agent".to_string()
+            } else {
+                format!("the settings file has an assistant that cannot be used ({problem})")
+            };
+            self.settings.choosing_agent |= open && !rows.is_empty();
+            for row in rows {
+                let known = self
+                    .settings
+                    .problems
+                    .insert(row, format!("Not changed: {why}."));
+                if known.is_none() && !self.settings.open {
+                    self.status_message = Some(format!("The assistant was not changed: {why}."));
+                }
             }
         }
         std::mem::replace(&mut self.app_config, now)
@@ -1075,14 +1176,32 @@ impl AppState {
         self.sync_setting_texts();
     }
 
-    /// The window closes: what is typed and usable is applied, and the writes are finished. A
-    /// quit has waited for them already where there was time to.
+    /// The window closes: what is typed and usable is applied, what is not saved is tried once
+    /// more where nobody else changed the file, and the writes are finished. A quit has waited
+    /// for them already where there was time to, and has asked about what could not be saved.
     pub fn finish_settings_writes(&mut self) {
         self.finish_slide();
         self.commit_setting_texts();
+        if self.quit_answer.is_none() && self.config_paths.file().is_some() {
+            let parts = self.settings.writes.unsaved.take(|_| true);
+            if !parts.is_empty() {
+                self.run_settings_write(parts, Again::Last);
+            }
+        }
         if let Some(writer) = self.settings.writes.writer.take() {
             writer.finish(LAST_WAIT);
         }
+    }
+}
+
+/// What the file says for a row, as a sentence, and never a key.
+fn file_says(row: &RowRef, file: &AppConfig) -> String {
+    match row {
+        RowRef::Setting(id) => match value_on_screen(*id, file) {
+            Some(value) => format!("The file says {value}."),
+            None => "The file says something else.".to_string(),
+        },
+        RowRef::Entry(..) => "The file says something else.".to_string(),
     }
 }
 
@@ -1096,6 +1215,3 @@ fn agent_of(config: &AppConfig) -> (AssistantBackend, &str) {
     };
     (assistant.backend, command)
 }
-
-/// A sentence per row.
-pub type RowNotes = BTreeMap<RowRef, String>;

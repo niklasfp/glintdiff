@@ -8,13 +8,15 @@
 use std::cell::RefCell;
 
 use glintdiff_core::config::{AppConfig, SecretStatus};
-use glintdiff_core::settings_changes::{ChangeTracker, EntryTable, SettingId, SettingsChanges};
+use glintdiff_core::settings_changes::{
+    ChangeTracker, EntryTable, Section, SettingId, SettingsChanges,
+};
 use rune::{Cursor, El, Icon, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, SegmentedControl, Slider, Switch, TextInput};
 
 use super::{
-    FILE_PROBLEM_KEY, RowRef, SETTINGS_CONTENT_KEY, SETTINGS_PAGE_KEY, SETTINGS_SEARCH_INPUT_KEY,
-    SettingsSection,
+    FILE_PROBLEM_KEY, NotSavedNote, RowRef, SETTINGS_CONTENT_KEY, SETTINGS_PAGE_KEY,
+    SETTINGS_SEARCH_INPUT_KEY, SettingsSection,
 };
 use crate::AppState;
 use crate::markdown_ui::outline_icon;
@@ -26,6 +28,8 @@ pub(crate) const SECTIONS_KEY: &str = "settings-sections";
 pub(crate) const RESET_DIALOG_KEY: &str = "settings-reset-dialog";
 /// Key of the button that puts back what was removed from a list.
 pub(crate) const UNDO_KEY: &str = "settings-undo";
+/// Key of the line that says how many settings are not saved.
+pub(crate) const NOT_SAVED_KEY: &str = "settings-not-saved";
 /// How many changed settings that question names.
 const NAMED_IN_QUESTION: usize = 12;
 
@@ -159,6 +163,13 @@ impl<'a> Cx<'a> {
 
     /// Whether a row passes the search and "Changed only".
     fn shows(&self, row: &Row<'_>, group: &str, section: &str, query: &str) -> bool {
+        if self.s.settings.lists_unsaved() {
+            let not_saved = matches!(&row.kind, RowKind::Setting(of)
+                if self.s.settings.failed.contains_key(of));
+            if !not_saved {
+                return false;
+            }
+        }
         let changed = match &row.kind {
             RowKind::Setting(id) => self.is_changed(id),
             RowKind::Extra => false,
@@ -242,7 +253,50 @@ fn groups<'a>(cx: &Cx<'a>, section: SettingsSection) -> Vec<Group<'a>> {
     if !entries.is_empty() {
         groups.push(Group::new("From the settings file", entries));
     }
+    // What is not saved has a row also when what it is about has none: an entry that was
+    // removed, or a field of a connection that is not the one in use any more.
+    let without_row: Vec<Row<'a>> =
+        cx.s.settings
+            .failed
+            .keys()
+            .filter(|of| section_of(of) == section.changes_section())
+            .filter(|of| {
+                let rows = groups.iter().flat_map(|group| &group.rows);
+                !rows
+                    .into_iter()
+                    .any(|row| matches!(&row.kind, RowKind::Setting(shown) if shown == *of))
+            })
+            .map(|of| {
+                let title = row_name(of);
+                let (key, name) = (format!("settings-not-saved-{title}"), title.clone());
+                let row = of.clone();
+                Row {
+                    words: format!("not saved {title}"),
+                    title,
+                    kind: RowKind::Setting(of.clone()),
+                    draw: Box::new(move |cx| Line::new(key, name).of(row).without_reset().draw(cx)),
+                }
+            })
+            .collect();
+    if !without_row.is_empty() {
+        groups.push(Group::new("Not saved", without_row));
+    }
     groups
+}
+
+fn section_of(row: &RowRef) -> Section {
+    match row {
+        RowRef::Setting(id) => id.section(),
+        RowRef::Entry(table, _) => table.section(),
+    }
+}
+
+/// What a row is called where the page has none for it.
+fn row_name(row: &RowRef) -> String {
+    match row {
+        RowRef::Setting(id) => id.to_string(),
+        RowRef::Entry(table, name) => table.label(name),
+    }
 }
 
 fn entry_row_key(table: EntryTable, name: &str) -> String {
@@ -408,17 +462,8 @@ impl Line {
                         .role("alert"),
                 );
             }
-            if let Some(dropped) = cx.s.settings.dropped.get(row) {
-                line = line.child(
-                    note_el(&format!("{}-dropped", self.key), dropped, Tone::Warn, cx)
-                        .role("status"),
-                );
-            }
-            if let Some(failed) = cx.s.settings.failed.get(row) {
-                line = line.child(
-                    note_el(&format!("{}-failed", self.key), failed, Tone::Problem, cx)
-                        .role("alert"),
-                );
+            if let Some(note) = cx.s.settings.failed.get(row) {
+                line = line.child(not_saved(&self.key, &self.title, row, note, cx));
             }
         }
         line
@@ -439,6 +484,49 @@ pub(crate) fn note_el(key: &str, note: &str, tone: Tone, cx: &Cx<'_>) -> El {
         .wrap_anywhere()
         .font(cx.theme.small(cx.kit))
         .color(color)
+}
+
+/// Why the change of a row is not in the file, and what can be done about it.
+fn not_saved(key: &str, title: &str, of: &RowRef, note: &NotSavedNote, cx: &Cx<'_>) -> El {
+    let mut said = note.why.clone();
+    if let Some(file_says) = &note.file_says {
+        said = format!("{said} {file_says}");
+    }
+    let again_key = format!("{key}-try-again");
+    let mut buttons = row().w_full().gap(8.0).flex_wrap().child(
+        button(&again_key, "Try again", cx, {
+            let (key, own_key, of) = (key.to_string(), again_key.clone(), of.clone());
+            move |st: &mut AppState, tx: &mut Tx| {
+                let here = tx.focus_within(&own_key);
+                st.try_settings_again(Some(&of));
+                if here && !st.settings.failed.contains_key(&of) {
+                    tx.focus_next_in(key.clone(), true);
+                }
+            }
+        })
+        .label(format!("Try again to save {title}")),
+    );
+    if note.file_says.is_some() {
+        let file_key = format!("{key}-use-file");
+        buttons = buttons.child(
+            button(&file_key, "Use the file’s value", cx, {
+                let (key, own_key, of) = (key.to_string(), file_key.clone(), of.clone());
+                move |st: &mut AppState, tx: &mut Tx| {
+                    if tx.focus_within(&own_key) {
+                        tx.focus_next_in(key.clone(), true);
+                    }
+                    st.use_file_value(&of);
+                }
+            })
+            .label(format!("Use the file’s value for {title}")),
+        );
+    }
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(7.0)
+        .child(note_el(&format!("{key}-failed"), &said, Tone::Problem, cx).role("alert"))
+        .child(buttons)
 }
 
 /// What a list or a section is about: muted lines that belong to no control.
@@ -1132,6 +1220,9 @@ fn content(cx: &Cx<'_>) -> El {
     if let Some(problem) = &s.settings.unreadable {
         body = body.child(file_problem(problem, cx));
     }
+    if !s.settings.failed.is_empty() {
+        body = body.child(not_saved_line(s.settings.failed.len(), cx));
+    }
     body = if s.settings.is_filtering() {
         found(body, cx)
     } else {
@@ -1242,14 +1333,21 @@ fn found(mut body: El, cx: &Cx<'_>) -> El {
         .map(|section| (section, cx.shown(section, &query)))
         .filter(|(_, groups)| !groups.is_empty())
         .collect();
-    let title = if typed.is_empty() {
+    let title = if typed.is_empty() && s.settings.lists_unsaved() {
+        "Settings that are not saved".to_string()
+    } else if typed.is_empty() {
         "Changed settings".to_string()
     } else {
         format!("Settings with “{typed}”")
     };
     body = body.child(heading(title, 0, cx));
     if shown.is_empty() {
-        let (title, advice) = if typed.is_empty() {
+        let (title, advice) = if typed.is_empty() && s.settings.lists_unsaved() {
+            (
+                "Every setting that is not saved is at its default.".to_string(),
+                "Turn off “Changed only” to see them.",
+            )
+        } else if typed.is_empty() {
             (
                 "Every setting is at its default.".to_string(),
                 "Turn off “Changed only” to see them all.",
@@ -1314,6 +1412,70 @@ fn found(mut body: El, cx: &Cx<'_>) -> El {
     body
 }
 
+/// How many settings are not saved, on every page, with the way to them.
+fn not_saved_line(count: usize, cx: &Cx<'_>) -> El {
+    let said = match count {
+        1 => "1 setting is not saved.".to_string(),
+        _ => format!("{count} settings are not saved."),
+    };
+    let listed = cx.s.settings.lists_unsaved();
+    let way = if listed {
+        button(
+            "settings-not-saved-back",
+            "Show all settings",
+            cx,
+            |st: &mut AppState, tx: &mut Tx| {
+                st.clear_settings_filter();
+                tx.focus(SETTINGS_PAGE_KEY, false);
+            },
+        )
+    } else {
+        button(
+            "settings-not-saved-show",
+            "Show them",
+            cx,
+            |st: &mut AppState, tx: &mut Tx| {
+                st.show_unsaved_settings();
+                tx.focus(SETTINGS_PAGE_KEY, false);
+            },
+        )
+        .label("Show them: the settings that are not saved")
+    };
+    let again = button(
+        "settings-not-saved-try-again",
+        "Try again",
+        cx,
+        |st: &mut AppState, tx: &mut Tx| {
+            st.try_settings_again(None);
+            if st.settings.failed.is_empty() {
+                tx.focus(SETTINGS_PAGE_KEY, false);
+            }
+        },
+    )
+    .label("Try again to save all of them");
+    row()
+        .key(NOT_SAVED_KEY)
+        .role("status")
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .radius(8.0)
+        .border(1.0, cx.theme.crit)
+        .child(
+            text(format!("✗ {said}"))
+                .key(format!("{NOT_SAVED_KEY}-text"))
+                .min_w(0.0)
+                .grow(1.0)
+                .font(cx.theme.ui(cx.kit))
+                .color(cx.theme.crit),
+        )
+        .child(way)
+        .child(again)
+}
+
 /// What is wrong with the settings file, and what that means for a change.
 fn file_problem(problem: &str, cx: &Cx<'_>) -> El {
     let (theme, kit) = (cx.theme, cx.kit);
@@ -1346,9 +1508,9 @@ fn file_problem(problem: &str, cx: &Cx<'_>) -> El {
         )
         .child(button(
             "settings-file-retry",
-            "Try again",
+            "Read it again",
             cx,
-            |st: &mut AppState| st.sync_settings_file(),
+            |st: &mut AppState| st.read_settings_file(),
         ))
 }
 
@@ -1379,11 +1541,43 @@ fn row_names(cx: &Cx<'_>, section: SettingsSection, rows: &[RowRef]) -> Vec<Stri
                         (*title).to_string()
                     }
                 }
-                (None, RowRef::Setting(id)) => id.to_string(),
-                (None, RowRef::Entry(table, name)) => table.label(name),
+                (None, row) => row_name(row),
             }
         })
         .collect()
+}
+
+/// What is not saved, a line for each page with what the page calls it, for the question before
+/// a quit.
+pub(crate) fn unsaved_names(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Vec<String> {
+    let defaults = ChangeTracker::default();
+    let config = s.shown_config();
+    let changes = defaults.changes(&config, &s.settings.providers);
+    let cx = Cx {
+        config: &config,
+        s,
+        theme,
+        kit,
+        system_dark: false,
+        system_reduced_motion: false,
+        width: 0.0,
+        changes: &changes,
+        defaults: &defaults,
+        layer: RefCell::new(Vec::new()),
+    };
+    let mut lines = Vec::new();
+    for section in SettingsSection::ALL {
+        let rows = s.settings.failed.keys();
+        let rows: Vec<RowRef> = rows
+            .filter(|row| section_of(row) == section.changes_section())
+            .cloned()
+            .collect();
+        if !rows.is_empty() {
+            let names = row_names(&cx, section, &rows).join(", ");
+            lines.push(format!("Settings, {}: {names}", section.label()));
+        }
+    }
+    lines
 }
 
 /// The question **Reset these** asks, with what it is about.

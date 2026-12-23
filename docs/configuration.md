@@ -77,17 +77,26 @@ is where you left it. A Code Mode agent goes on behind the page.
   turning **Allow Code Mode** off, or choosing another assistant or agent, stops the agent that
   is running.
 
-**When a change cannot be written,** it is used until GlintDiff is closed, and its row says why
-it was not saved. It is tried again with the next change, and when Settings is opened again;
-other changes are saved meanwhile. When the file has another value for that setting by then, the
-file wins and the row says that your change was dropped. A
-`config.toml` that cannot be read, because of a typing error for example, is never overwritten:
-the page says what is wrong and where, **Try again** reads the file again once you corrected it,
-and until then every change lasts until GlintDiff is closed.
+**When a change cannot be written,** it is used until GlintDiff is closed, and its row says
+"Not saved" and why. Nothing writes it later by itself, and other changes are saved meanwhile:
 
-**Quitting** waits a moment for a change that is still being written. If one could not be saved,
-or a connection, an assistant or a text in Settings is not finished, GlintDiff says so and asks
-before it closes.
+- **Try again** on the row writes the value GlintDiff uses. When the file has another value by
+  then, the row says which one (never for a key or token), and **Use the file's value** takes
+  that one instead. A value the row has not told you about yet is not overwritten: the row says
+  it first, and the next **Try again** writes yours.
+- The top of every page says how many settings are not saved. **Show them** lists them, and
+  **Try again** there tries all of them, each on its own.
+- Changing the setting once more writes the new value.
+- A view or a comment label is added to the list the file has by then.
+
+A `config.toml` that cannot be read, because of a typing error for example, is never
+overwritten: the page says what is wrong and where, and **Read it again** reads the file once you
+corrected it.
+
+**Quitting** waits a moment for a change that is still being written. If a setting is not saved,
+or a connection, an assistant or a text in Settings is not finished, GlintDiff names it and asks
+before it closes. The computer that shuts down or logs out is not held up: what is not saved is
+tried once more then, except where the file has another value by now.
 
 ## Settings in the terminal app
 
@@ -107,8 +116,9 @@ write the file the same way:
   changed in the meantime is kept. A change made elsewhere shows in the desktop app with its
   next write.
 - **What belongs together is written together.** A list of plain values, such as the `args` of
-  an MCP server, is one value, and a server's `command` and `args` are written as a pair: when
-  two apps change the same server, the later one wins with both.
+  an MCP server, is one value. An MCP server with another command or address is another server:
+  when two apps change it, the later one wins with all of it, and no `env`, `headers` or
+  `bearer_token_env` written for one command or address is ever left with another.
 - **The rest stays byte for byte:** comments, the order of the keys, blank lines, line endings
   and keys GlintDiff does not know.
 - **A comment is never removed.** One at the end of a line (`context_lines = 9 # nine`) stays on

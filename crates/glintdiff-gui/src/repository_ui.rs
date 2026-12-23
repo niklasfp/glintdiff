@@ -1293,7 +1293,7 @@ pub(crate) struct UnsavedConfirmKeys {
 pub(crate) fn mount_unsaved_confirm_dialog(
     keys: UnsavedConfirmKeys,
     title: &'static str,
-    drafts: &[&'static str],
+    drafts: &[impl std::fmt::Display],
     discard_label: &'static str,
     discard_selected: bool,
     on_discard: impl Fn(&mut AppState, &mut Tx) + 'static,

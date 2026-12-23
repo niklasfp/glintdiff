@@ -19,7 +19,7 @@
 //!   is refused.
 //!
 //! [`ConfigWriter`] makes the writes of a running app in order, on a thread of its own, and
-//! [`crate::config_unwritten`] keeps the changes that could not be written yet.
+//! [`crate::config_unsaved`] keeps the changes that could not be written.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
@@ -59,9 +59,15 @@ impl ConfigChanges {
         self.edits.is_empty()
     }
 
-    /// Whether these changes were overtaken: `file` has another value for one of the settings
-    /// than `known`, which they were made from, and not the one they give it.
+    /// Whether `file` has another value for one of the settings than `known`, which these
+    /// changes were made from, and not the one they give it. A list is changed by its entries,
+    /// so what somebody else did to it is not in the way.
     pub fn is_overtaken(&self, known: &AppConfig, file: &AppConfig) -> bool {
+        self.not_overtaken(known, file) != *self
+    }
+
+    /// These changes without the ones for which [`Self::is_overtaken`] holds.
+    pub fn not_overtaken(&self, known: &AppConfig, file: &AppConfig) -> ConfigChanges {
         let (known, file) = (said(known), said(file));
         let mut wanted = known.clone();
         apply_values(&mut wanted, &self.edits);
@@ -70,10 +76,14 @@ impl ConfigChanges {
                 (Some(a), Some(b)) => same(a, b),
                 (a, b) => a.is_none() && b.is_none(),
             };
-        self.edits.iter().any(|edit| {
+        let mut edits = self.edits.clone();
+        edits.retain(|edit| {
             let path = edit.path();
-            !agree(&file, &known, path) && !agree(&file, &wanted, path)
-        })
+            matches!(edit, Edit::List { .. })
+                || agree(&file, &known, path)
+                || agree(&file, &wanted, path)
+        });
+        ConfigChanges { edits }
     }
 
     /// Adds what was changed after this.
@@ -81,18 +91,32 @@ impl ConfigChanges {
         self.edits.extend(later.edits);
     }
 
-    /// Takes out what `later` says about the same settings, for a change that is made again
-    /// after `later` was written. A list or a server that both change keeps what this adds.
+    /// Whether both say something about the same setting.
+    pub fn meets(&self, other: &ConfigChanges) -> bool {
+        self.edits.iter().any(|a| {
+            other
+                .edits
+                .iter()
+                .any(|b| a.path().starts_with(b.path()) || b.path().starts_with(a.path()))
+        })
+    }
+
+    /// Whether some of this is about a setting in the section `name` of the file.
+    pub(crate) fn is_about(&self, name: &str) -> bool {
+        let in_it =
+            |edit: &Edit| matches!(edit.path().first(), Some(Step::Key(key)) if key == name);
+        self.edits.iter().any(in_it)
+    }
+
+    /// Takes out what `later`, which is in the file, says about the same settings. A list both
+    /// change keeps what this adds.
     pub fn give_way_to(&mut self, later: &ConfigChanges) {
-        let said_later = |path: &[Step]| {
-            later.edits.iter().any(|edit| match edit {
-                Edit::Set { path: at, .. } | Edit::Remove { path: at } => path.starts_with(at),
-                _ => false,
-            })
-        };
-        self.edits.retain(|edit| match edit {
-            Edit::Set { path, .. } | Edit::Remove { path } => !said_later(path),
-            _ => true,
+        self.edits.retain(|edit| {
+            matches!(edit, Edit::List { .. })
+                || !later
+                    .edits
+                    .iter()
+                    .any(|later| edit.path().starts_with(later.path()))
         });
     }
 
@@ -106,9 +130,13 @@ impl ConfigChanges {
     }
 }
 
-/// What a server is started with, or where it is and what it is signed in with: never the
-/// command of one app with the arguments of another, nor a token at an address it is not for.
-const SERVER_TOGETHER: Together = &["transport", "command", "args", "url", "bearer_token_env"];
+/// A server is what it is started with, or where it is. What it is given (its environment, its
+/// headers, the name of its token) is for that one alone: never the environment of one app's
+/// command with the command of another, nor a login at an address it is not for.
+const SERVER: Together = Together {
+    is: &["transport", "command", "args", "url"],
+    with: &["bearer_token_env", "env", "headers"],
+};
 
 /// The settings a user writes as one thing. One that is gone from the file by now is written
 /// whole, and one that is removed goes with the keys this version does not know.
@@ -121,8 +149,8 @@ fn changes_whole(path: &[Step]) -> Option<Together> {
         })
         .collect();
     match keys.as_slice() {
-        ["mcp_servers", _] => Some(SERVER_TOGETHER),
-        ["themes", _] | ["ui", "theme_overrides"] => Some(&[]),
+        ["mcp_servers", _] => Some(SERVER),
+        ["themes", _] | ["ui", "theme_overrides"] => Some(Together::default()),
         _ => None,
     }
 }

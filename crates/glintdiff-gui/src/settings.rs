@@ -38,8 +38,8 @@ mod providers;
 pub mod trusted;
 pub mod views;
 
-pub use apply::{RowRef, SettingText, text_settings};
-pub(crate) use page::{mount_reset_question, render_settings};
+pub use apply::{NotSavedNote, RowRef, SettingText, text_settings};
+pub(crate) use page::{mount_reset_question, render_settings, unsaved_names};
 
 /// Focus key for the search field of Settings (`⌘F` / `/`).
 pub const SETTINGS_SEARCH_INPUT_KEY: &str = "settings-search-input";
@@ -215,11 +215,11 @@ pub struct GuiSettingsState {
     /// An agent is being chosen as the assistant, and there is no command yet that starts it.
     pub(crate) choosing_agent: bool,
     /// Why the last change of a row was not applied.
-    pub problems: apply::RowNotes,
-    /// Rows whose change applies and could not be written.
-    pub failed: apply::RowNotes,
-    /// Rows whose change waited to be written until the file said something else.
-    pub(crate) dropped: apply::RowNotes,
+    pub problems: BTreeMap<RowRef, String>,
+    /// Rows whose change applies and is not in the file, because it could not be written.
+    pub failed: BTreeMap<RowRef, NotSavedNote>,
+    /// Only the rows that are not saved show, of every section.
+    pub(crate) unsaved_only: bool,
     /// What is wrong with the settings file, while it cannot be read.
     pub unreadable: Option<String>,
     /// The page **Reset these** asks about.
@@ -254,9 +254,23 @@ pub struct GuiSettingsState {
 }
 
 impl GuiSettingsState {
+    /// The state of a window that runs with `config`, as the file has it.
+    pub(crate) fn of(config: &AppConfig) -> Self {
+        Self {
+            providers: ProviderSetups::from_config(config),
+            writes: apply::SettingsWrites::new(config),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the page lists what is not saved. It goes back by itself once everything is.
+    pub(crate) fn lists_unsaved(&self) -> bool {
+        self.unsaved_only && !self.failed.is_empty()
+    }
+
     /// Whether the page lists rows from every section instead of one section.
     pub fn is_filtering(&self) -> bool {
-        self.modified_only || !self.search_query.text.trim().is_empty()
+        self.modified_only || self.lists_unsaved() || !self.search_query.text.trim().is_empty()
     }
 
     pub fn normalized_query(&self) -> String {
@@ -329,19 +343,17 @@ impl AppState {
         self.note_covered();
         self.settings.open = true;
         self.settings.modified_only = false;
+        self.settings.unsaved_only = false;
         self.settings.search_query = TextEdit::default();
         self.settings.section = section;
         self.settings.undo = None;
         self.settings.reset_question = None;
         self.settings.scroll_top = true;
         self.fonts_ui.picker_open = None;
-        if self.settings.providers == ProviderSetups::default() {
-            self.settings.providers = ProviderSetups::from_config(&self.app_config);
-        }
         self.sync_setting_texts();
         self.open_patterns();
         self.open_trusted();
-        self.sync_settings_file();
+        self.read_settings_file();
         self.pending_focus = Some(SETTINGS_PAGE_KEY);
     }
 
@@ -357,9 +369,9 @@ impl AppState {
         self.settings.reset_question = None;
         self.settings.home_select = SelectState::default();
         self.settings.undo = None;
-        self.settings.dropped.clear();
         self.settings.search_query = TextEdit::default();
         self.settings.modified_only = false;
+        self.settings.unsaved_only = false;
         self.fonts_ui.picker_open = None;
         self.pending_focus = Some(if self.shows_home() {
             crate::home_ui::HOME_KEY
@@ -417,6 +429,16 @@ impl AppState {
         // Cleared in place: a new `TextEdit` would be another field to Rune and drop the focus.
         self.settings.search_query.clear();
         self.settings.modified_only = false;
+        self.settings.unsaved_only = false;
+    }
+
+    /// **Show them** in the line that says how many settings are not saved.
+    pub fn show_unsaved_settings(&mut self) {
+        self.finish_slide();
+        self.commit_setting_texts();
+        self.clear_settings_filter();
+        self.settings.unsaved_only = true;
+        self.settings.scroll_top = true;
     }
 
     /// `↑` / `↓` on the section list.

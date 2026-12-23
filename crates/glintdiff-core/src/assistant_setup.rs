@@ -513,6 +513,21 @@ pub fn with_open_agent(cfg: &AssistantConfig) -> AssistantConfig {
     shown
 }
 
+/// The program a command starts, for a sentence that names it: a command line can hold a key,
+/// before the program and behind it.
+pub fn program_name(command: &str) -> String {
+    let is_variable = |word: &String| {
+        word.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    };
+    let words = crate::provider_setup::split_command_line(command);
+    let mut words = words.into_iter().skip_while(is_variable);
+    let program = words.next().unwrap_or_default();
+    let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
+    name.to_string()
+}
+
 /// What the form says while [`agent_is_open`]: what is missing, and what answers until then.
 pub fn open_agent_note(in_use: &AssistantConfig) -> String {
     let until = match in_use.backend {
@@ -521,7 +536,10 @@ pub fn open_agent_note(in_use: &AssistantConfig) -> String {
             "The assistant cannot answer until then.".to_string()
         }
         AssistantBackend::Acp => {
-            format!("“{}” stays in use until then.", in_use.acp.command.trim())
+            format!(
+                "“{}” stays in use until then.",
+                program_name(&in_use.acp.command)
+            )
         }
         backend => format!("{} stays in use until then.", backend.short_label()),
     };
@@ -578,6 +596,27 @@ pub fn secret_status(cfg: &AssistantConfig, field: AssistantField) -> SecretStat
 mod tests {
     use super::*;
     use AssistantField as F;
+
+    #[test]
+    fn a_command_is_named_by_its_program_alone() {
+        for command in [
+            "my-agent --api-key secret",
+            "/opt/tools/my-agent --acp",
+            "API_KEY=secret OTHER='a b' my-agent",
+            "'/opt/my tools/my-agent' secret",
+            "C:/tools/my-agent",
+        ] {
+            assert_eq!(program_name(command), "my-agent", "{command}");
+        }
+        assert_eq!(program_name(" "), "");
+        let mut in_use = AssistantConfig {
+            backend: AssistantBackend::Acp,
+            ..AssistantConfig::default()
+        };
+        in_use.acp.command = "my-agent --api-key secret".to_string();
+        let note = open_agent_note(&in_use);
+        assert!(note.contains("“my-agent” stays in use"), "{note}");
+    }
 
     #[test]
     fn visible_rows_follow_the_selected_backend() {
@@ -739,7 +778,7 @@ mod tests {
         assert!(open_agent_note(&cfg).ends_with("The assistant cannot answer until then."));
         cfg.acp.command = "my-agent --acp".to_string();
         assert!(!agent_is_open(&cfg));
-        assert!(open_agent_note(&cfg).ends_with("“my-agent --acp” stays in use until then."));
+        assert!(open_agent_note(&cfg).ends_with("“my-agent” stays in use until then."));
     }
 
     #[test]

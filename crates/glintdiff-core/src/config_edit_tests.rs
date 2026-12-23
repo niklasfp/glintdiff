@@ -294,7 +294,7 @@ fn a_whole_table_is_written_again_when_it_is_gone() {
         path: keys("mcp.x"),
         before: server("a"),
         after: server("b"),
-        together: &[],
+        together: Together::default(),
     };
     assert_eq!(
         apply("[ui]\n", std::slice::from_ref(&edit)).unwrap(),

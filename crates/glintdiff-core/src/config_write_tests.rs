@@ -457,20 +457,115 @@ fn a_server_never_gets_the_command_of_one_app_and_the_arguments_of_another() {
 }
 
 #[test]
-fn a_server_keeps_what_another_app_changed_beside_its_command() {
+fn a_server_keeps_what_another_app_gave_the_same_command() {
     let text = "[mcp_servers.github]\ntransport = \"stdio\"\ncommand = 'npx' # ours\n\
                 args = [\n  \"-y\", # yes\n  \"github-mcp\",\n]\n\n\
                 [mcp_servers.github.env]\nTHEIRS = \"1\"\n";
     let (_dir, paths, file) = scratch(text);
-    let known = github(command_line("npx", &["-y", "github-mcp"]));
-    let wanted = github(command_line("npx", &["-y", "github-mcp", "--read-only"]));
+    let known = command_line("npx", &["-y", "github-mcp"]);
+    let mut mine = known.clone();
+    if let McpServerConfig::Stdio { env, .. } = &mut mine {
+        env.insert("MINE".to_string(), "2".to_string());
+    }
     paths
-        .write(&ConfigChanges::between(&known, &wanted))
+        .write(&ConfigChanges::between(&github(known), &github(mine)))
         .unwrap();
     assert_eq!(
         fs::read_to_string(&file).unwrap(),
-        text.replace("\"github-mcp\",\n", "\"github-mcp\",\n  \"--read-only\",\n")
+        format!("{text}MINE = \"2\"\n")
     );
+}
+
+/// What a server is given is for that command or address alone, a login above all.
+#[test]
+fn a_server_gets_nothing_that_was_written_for_another_command_or_address() {
+    let http = |url: &str, headers: &[(&str, &str)]| McpServerConfig::StreamableHttp {
+        url: url.to_string(),
+        bearer_token_env: None,
+        headers: headers
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect(),
+    };
+    let run = |command: &str, env: &[(&str, &str)]| McpServerConfig::Stdio {
+        command: command.to_string(),
+        args: vec!["run".to_string()],
+        env: env
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect(),
+    };
+    let login = [("Authorization", "Bearer ${THEIR_TOKEN}")];
+    let theirs = http("https://theirs.example.com", &login);
+    let mine = http("https://mine.example.com", &[]);
+    let known = http("https://old.example.com", &[]);
+    assert_eq!(after_both(None, theirs.clone(), mine.clone()), mine);
+    assert_eq!(
+        after_both(Some(known.clone()), theirs.clone(), mine.clone()),
+        mine
+    );
+    // Their login for the old address does not go to the new one.
+    let signed_in = http("https://old.example.com", &login);
+    assert_eq!(
+        after_both(Some(known.clone()), signed_in.clone(), mine.clone()),
+        mine
+    );
+    // Nor does mine for the old address go to theirs.
+    assert_eq!(
+        after_both(Some(known.clone()), theirs.clone(), signed_in.clone()),
+        signed_in
+    );
+    // For the same address both logins are.
+    let other = http("https://old.example.com", &[("X-Team", "a")]);
+    let both = http("https://old.example.com", &[login[0], ("X-Team", "a")]);
+    assert_eq!(after_both(Some(known), signed_in, other), both);
+
+    let docker = run("docker", &[]);
+    assert_eq!(
+        after_both(None, run("npx", &[("THEIR_TOKEN", "x")]), docker.clone()),
+        docker
+    );
+    // One that was removed and comes back is the one it was.
+    let old = run("npx", &[("MINE", "1")]);
+    let (_dir, paths, _file) = scratch("");
+    let gone = AppConfig::default();
+    let written = |before: &AppConfig, after: &AppConfig| {
+        paths
+            .write(&ConfigChanges::between(before, after))
+            .unwrap()
+            .config
+    };
+    written(&gone, &github(old.clone()));
+    written(&github(old.clone()), &gone);
+    written(&gone, &github(run("docker", &[("THEIRS", "2")])));
+    assert_eq!(written(&gone, &github(old.clone())), github(old));
+}
+
+#[test]
+fn a_key_of_a_server_this_version_does_not_know_stays_with_its_command() {
+    let text =
+        "[mcp_servers.github]\ntransport = \"stdio\"\ncommand = \"npx\"\ncwd = \"~\" # mine\n";
+    let (_dir, paths, file) = scratch(text);
+    let (npx, docker) = (command_line("npx", &[]), command_line("docker", &[]));
+    paths
+        .write(&ConfigChanges::between(
+            &github(npx.clone()),
+            &github(docker.clone()),
+        ))
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        text.replace("npx", "docker"),
+        "the command was changed, and nobody else changed the entry"
+    );
+    paths
+        .write(&ConfigChanges::between(
+            &github(npx),
+            &github(command_line("uvx", &[])),
+        ))
+        .unwrap();
+    let now = fs::read_to_string(&file).unwrap();
+    assert!(now.contains("uvx") && !now.contains("cwd"), "{now}");
 }
 
 #[test]

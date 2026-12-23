@@ -24,6 +24,7 @@ mod repositories;
 mod settings;
 mod settings_lists;
 mod settings_unfinished;
+mod settings_unsaved;
 mod switcher;
 
 use crate::compare_ui::CompareMode;

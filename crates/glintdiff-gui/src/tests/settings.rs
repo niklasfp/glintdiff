@@ -290,8 +290,10 @@ fn every_setting_is_on_one_page_and_its_name_finds_it() {
 fn every_changed_setting_has_a_row_and_is_counted() {
     let fx = create_fixture();
     let file = SettingsFile::missing();
+    let config = everything_changed();
     let mut state = start(&fx, &file);
-    state.app_config = everything_changed();
+    state.settings = crate::settings::GuiSettingsState::of(&config);
+    state.app_config = config;
     let mut rt = window_at(state, SettingsSection::General);
     let tracker = ChangeTracker::default();
     let counts: Vec<usize> = SettingsSection::ALL
@@ -1291,13 +1293,19 @@ fn a_file_that_cannot_be_read_is_left_as_it_is_and_the_page_says_so() {
     assert_eq!(file.text(), damaged);
     assert!(rt.state.app_config.diff.ignore_whitespace);
 
-    // Once it is mended, what is in it applies, and what was changed meanwhile and it says
-    // nothing about is written.
+    // Once it is mended it is read, and written only when that is asked for.
     std::fs::write(&file.path, damaged.replace("[diff\n", "[diff]\n")).unwrap();
     rt.update(|_, tx| tx.scroll_into_view("settings-file-retry"));
     click_shown(&mut rt, "settings-file-retry");
     assert!(rt.find(FILE_PROBLEM_KEY).is_none());
+    assert_eq!(file.text(), damaged.replace("[diff\n", "[diff]\n"));
+    assert_eq!(rt.state.app_config.diff.context_lines, 5);
+    assert_eq!(rt.state.theme_spec, "dracula", "what was chosen is in use");
+    click_shown(&mut rt, "settings-diff-ws-try-again");
     assert!(rt.find("settings-diff-ws-failed").is_none());
+    show(&mut rt, SettingsSection::Appearance);
+    assert!(text_of_key(&rt, "settings-theme-failed").contains("The file says nord."));
+    click_shown(&mut rt, "settings-theme-use-file");
     let saved = file.config();
     assert_eq!(saved.ui.theme, "nord");
     assert_eq!(rt.state.theme_spec, "nord");
@@ -1474,9 +1482,11 @@ fn a_change_that_cannot_be_written_says_so_on_its_row_and_lasts() {
     assert!(rt.find("settings-diff-wrap-failed").is_none());
     assert_eq!(std::fs::read_to_string(&old).unwrap(), old_text);
 
-    // With the way clear, the next change takes it along.
+    // With the way clear, the next change is written, and this one once it is asked for.
     std::fs::remove_file(&in_the_way).unwrap();
     click_shown(&mut rt, "settings-diff-wrap-control");
+    assert!(rt.find("settings-diff-ws-failed").is_some());
+    click_shown(&mut rt, "settings-diff-ws-try-again");
     assert!(rt.find("settings-diff-ws-failed").is_none());
     let written = AppConfig::load_from(&home.path().join(".config/glintdiff/config.toml")).unwrap();
     assert!(written.diff.ignore_whitespace && written.diff.soft_wrap);
@@ -1607,8 +1617,10 @@ fn tab_stops(rt: &mut Runtime<AppState>) -> Vec<String> {
 fn every_control_of_every_page_is_reached_with_tab() {
     let fx = create_fixture();
     let file = SettingsFile::missing();
+    let config = everything_changed();
     let mut state = start(&fx, &file);
-    state.app_config = everything_changed();
+    state.settings = crate::settings::GuiSettingsState::of(&config);
+    state.app_config = config;
     let mut rt = window_at(state, SettingsSection::General);
     for section in SettingsSection::ALL {
         rt.update(|s, _| s.close_settings());
