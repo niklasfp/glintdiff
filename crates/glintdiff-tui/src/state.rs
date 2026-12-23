@@ -36,8 +36,9 @@ use glintdiff_core::overview_rail::{
     source_line_changes,
 };
 use glintdiff_core::providers::{
-    ExternalReviewContext, PrReviewThread, PublishDefaults, PublishReviewRequest, ReviewVerdict,
-    SyncReport, build_publish_request_from_comments, changed_since_shown, outside_sentence,
+    ExternalReviewContext, PrReviewThread, PublishDefaults, PublishReviewRequest, REVIEW_NOT_SENT,
+    REVIEW_ON_ITS_WAY, ReviewVerdict, SyncReport, build_publish_request_from_comments,
+    changed_since_shown, outside_sentence,
 };
 use glintdiff_core::pull_request::{
     OpenedPullRequest, PullRequestKey, PullRequestRef, reopen_reference, review_noun, review_title,
@@ -1078,8 +1079,10 @@ pub struct AppModel {
     pub update_run: Option<glintdiff_core::updates::UpdateCheckRun>,
     /// The pull request a review is being published to, while the worker publishes it.
     pub publishing_review: Option<u64>,
-    /// The dialog of that review and the session it is of, to go back to when it is refused.
-    publish_dialog: Option<(i64, Box<Overlay>)>,
+    /// The words of that review.
+    review_on_its_way: Option<UnsentReview>,
+    /// The words of reviews that did not get there, until `P` in their review shows them again.
+    reviews_not_sent: Vec<UnsentReview>,
     /// The publish dialog was refused and counts the comments again with the next list.
     publish_dialog_is_behind: bool,
     /// What the pull request being opened is doing, as the event loop last read it from the
@@ -1852,7 +1855,8 @@ impl AppModel {
             update_check_seq: 0,
             update_run: None,
             publishing_review: None,
-            publish_dialog: None,
+            review_on_its_way: None,
+            reviews_not_sent: Vec::new(),
             publish_dialog_is_behind: false,
             opening_activity: None,
             spin: Spin { millis: 0, animate },
@@ -3910,6 +3914,13 @@ impl AppModel {
         let pull_request = self.external.pull_request.as_ref();
         let threads = pull_request.map_or(&[][..], |pr| pr.threads.as_slice());
         let mut drafts = self.thread_actions.kept_reply_drafts(threads);
+        let typed = |review: &UnsentReview| !review.words.trim().is_empty();
+        if self.review_on_its_way.as_ref().is_some_and(typed) {
+            drafts.push(REVIEW_ON_ITS_WAY);
+        }
+        if self.reviews_not_sent.iter().any(typed) {
+            drafts.push(REVIEW_NOT_SENT);
+        }
         if self.assistant.busy {
             drafts.push("The answer the assistant is still writing");
         }
@@ -5306,7 +5317,8 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             let part_before = std::mem::replace(&mut model.context, *context).part;
             // What the reviewer asked to see whole holds for a file while it is a change of
             // this review. (Another branch checked out under the app is another review.)
-            if session_id != model.session_id {
+            let session_before = model.session_id;
+            if session_id != session_before {
                 model.whole_files.review_changed();
                 model.thread_folds.clear();
                 model.thread_actions.review_changed();
@@ -5355,6 +5367,9 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 && let Some(note) = scope_note(&model.target, &model.context, &model.summary)
             {
                 model.status_message = Some(note);
+            }
+            if let Some(why) = close_publish_dialog_of_another(model, session_before) {
+                model.status_message = Some(why);
             }
             // The first list of a start that did not wait for it: the cursor goes where a
             // start that waited puts it, on the first file.
@@ -5615,7 +5630,9 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 format!(" · {}", report.warnings[0])
             };
             model.set_external(report.context);
-            model.status_message = Some(format!("Synced {pr_part}, {issue_part}{warn_suffix}"));
+            let closed = close_publish_dialog_of_another(model, model.session_id);
+            model.status_message =
+                closed.or_else(|| Some(format!("Synced {pr_part}, {issue_part}{warn_suffix}")));
             return effects;
         }
         Msg::WorkerThreadActed {
@@ -5635,13 +5652,13 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.publishing_review = None;
             model.status_message = Some(why);
             // Back to the dialog and what was typed there, unless the reviewer went on to
-            // something else. It counts the comments again when they are loaded.
-            if let Some((session, dialog)) = model.publish_dialog.take()
-                && session == model.session_id
-                && model.overlay == Overlay::None
-            {
-                model.overlay = *dialog;
-                model.publish_dialog_is_behind = true;
+            // something else: then `P` shows it. It counts the comments again when they are
+            // loaded.
+            let refused = model.review_on_its_way.as_ref();
+            let on_screen = refused.is_some_and(|review| review.is_of(model));
+            review_not_sent(model);
+            if on_screen && model.overlay == Overlay::None {
+                model.publish_dialog_is_behind = open_publish_dialog(model);
             }
             model.reload_seq += 1;
             effects.push(Effect::RequestReload);
@@ -5649,7 +5666,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         }
         Msg::WorkerReviewPublished { message } => {
             model.publishing_review = None;
-            model.publish_dialog = None;
+            model.review_on_its_way = None;
             let mut said = format!("Published PR review: {message}");
             // A pull request opened from the queue: the key that goes on is named, and
             // nothing opens until it is pressed.
@@ -5807,6 +5824,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             // Each indicator ends with its own task's failure, or with the worker's.
             if matches!(task, WorkerTask::Publish | WorkerTask::Open) {
                 model.publishing_review = None;
+                review_not_sent(model);
             }
             // If it was the change list that failed, it is not on its way any more.
             model.switching_review = false;
@@ -7314,26 +7332,9 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 model.status_message = Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
                 return effects;
             }
-            if let Some(ref pr) = model.external.pull_request {
-                let defaults = PublishDefaults::for_comments(&model.all_comments);
-                model.overlay = Overlay::PublishReview {
-                    pr_number: pr.number,
-                    pr_title: pr.title.clone(),
-                    verdict: defaults.verdict,
-                    defaults,
-                    summary_body: String::new(),
-                    shown: Box::new(publish_request(
-                        pr.number,
-                        &model.all_comments,
-                        &model.comment_labels,
-                        &model.summary.commented_outside,
-                    )),
-                    outside: outside_sentence(
-                        &model.all_comments,
-                        &model.summary.commented_outside,
-                    ),
-                };
-            } else {
+            if model.publishing_review.is_some() {
+                model.status_message = Some("A review is already being published.".to_string());
+            } else if !open_publish_dialog(model) {
                 model.status_message = Some(
                     "No cached PR for this branch — press S to sync GitHub PR first.".to_string(),
                 );
@@ -8360,8 +8361,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     &model.comment_labels,
                     &model.summary.commented_outside,
                 );
-                let dialog = std::mem::replace(&mut model.overlay, Overlay::None);
-                model.publish_dialog = Some((model.session_id, Box::new(dialog)));
+                model.review_on_its_way = take_publish_dialog(model, model.session_id);
                 // The footer says the review is being published until the worker answers.
                 model.publishing_review = Some(request.pr_number);
                 model.status_message = None;
@@ -9404,6 +9404,109 @@ const REFERENCE_KEY_HINT: &str =
 /// The matcher of the `/` fuzzy jump, shared with the filter of the AST Symbols tab.
 fn fuzzy_match(haystack: &str, needle: &str) -> bool {
     glintdiff_core::symbol_list::fuzzy_matches(haystack, needle)
+}
+
+/// What was typed and picked for a review GitHub has not taken. It belongs to that review and
+/// never shows in the dialog of another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UnsentReview {
+    session: i64,
+    pull_request: u64,
+    words: String,
+    /// The verdict, when it is not the one the dialog opened with.
+    picked: Option<ReviewVerdict>,
+}
+
+impl UnsentReview {
+    /// Whether it is of the review on screen, and of the pull request that has now.
+    fn is_of(&self, model: &AppModel) -> bool {
+        let number = model.external.pull_request.as_ref().map(|pr| pr.number);
+        self.session == model.session_id && number == Some(self.pull_request)
+    }
+}
+
+/// Opens the publish dialog for the review on screen, with what was typed for it before and not
+/// sent. `false` when it has no pull request.
+fn open_publish_dialog(model: &mut AppModel) -> bool {
+    let unsent = model.reviews_not_sent.iter().position(|r| r.is_of(model));
+    let unsent = unsent.map(|at| model.reviews_not_sent.remove(at));
+    let Some(pr) = &model.external.pull_request else {
+        return false;
+    };
+    let (words, picked) = unsent.map_or_else(Default::default, |r| (r.words, r.picked));
+    let defaults = PublishDefaults::for_comments(&model.all_comments);
+    let outside = &model.summary.commented_outside;
+    model.overlay = Overlay::PublishReview {
+        pr_number: pr.number,
+        pr_title: pr.title.clone(),
+        verdict: picked.unwrap_or(defaults.verdict),
+        defaults,
+        summary_body: words,
+        shown: Box::new(publish_request(
+            pr.number,
+            &model.all_comments,
+            &model.comment_labels,
+            outside,
+        )),
+        outside: outside_sentence(&model.all_comments, outside),
+    };
+    true
+}
+
+/// Closes the publish dialog, which was opened in `session`, and hands over what was typed and
+/// picked there. `None` when it is not open.
+fn take_publish_dialog(model: &mut AppModel, session: i64) -> Option<UnsentReview> {
+    let Overlay::PublishReview {
+        pr_number,
+        verdict,
+        summary_body,
+        defaults,
+        ..
+    } = &mut model.overlay
+    else {
+        return None;
+    };
+    let review = UnsentReview {
+        session,
+        pull_request: *pr_number,
+        words: std::mem::take(summary_body),
+        picked: (*verdict != defaults.verdict).then_some(*verdict),
+    };
+    model.overlay = Overlay::None;
+    Some(review)
+}
+
+/// The review on its way did not get there: `P` in its review shows its words again.
+fn review_not_sent(model: &mut AppModel) {
+    model
+        .reviews_not_sent
+        .extend(model.review_on_its_way.take());
+}
+
+/// Closes the publish dialog, which was opened in `session`, when the review on screen is
+/// another one by now or belongs to another pull request, and says so: what it would send are
+/// the comments of the review on screen. The words are kept for the review they were typed for.
+fn close_publish_dialog_of_another(model: &mut AppModel, session: i64) -> Option<String> {
+    let Overlay::PublishReview { pr_number, .. } = &model.overlay else {
+        return None;
+    };
+    let number = *pr_number;
+    let now = model.external.pull_request.as_ref().map(|pr| pr.number);
+    let why = if session != model.session_id {
+        "another review is on screen now"
+    } else if now != Some(number) {
+        "this review belongs to another pull request now"
+    } else {
+        return None;
+    };
+    let review = take_publish_dialog(model, session)?;
+    let kept = if review.words.trim().is_empty() {
+        ""
+    } else {
+        " The summary you typed is kept for it."
+    };
+    model.reviews_not_sent.push(review);
+    Some(format!("Nothing was sent to PR #{number}: {why}.{kept}"))
 }
 
 /// Has the publish dialog show the comments there are now. Says what changed since it showed

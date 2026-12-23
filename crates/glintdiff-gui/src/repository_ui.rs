@@ -701,7 +701,7 @@ impl AppState {
         let switch = Switch::Target { target, then };
         let mut drafts = self.unsaved_drafts();
         // It is kept with its review, whichever one shows.
-        drafts.retain(|draft| *draft != crate::finish_ui::REVIEW_NOT_SENT);
+        drafts.retain(|draft| *draft != glintdiff_core::providers::REVIEW_NOT_SENT);
         if drafts.is_empty() {
             self.switch_now(switch, false);
         } else {

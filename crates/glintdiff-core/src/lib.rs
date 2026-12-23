@@ -2049,21 +2049,32 @@ impl ReviewWorkspace {
         Ok(SyncReport { context, warnings })
     }
 
-    /// Publishes an explicitly human-confirmed review to the configured Pull Request host. The
-    /// comments are read from the store once more first: what goes out is what was confirmed,
-    /// or nothing ([`CoreError::CommentsChanged`]).
+    /// Publishes an explicitly human-confirmed review to the configured Pull Request host. What
+    /// goes out is what was confirmed, or nothing ([`CoreError::NotAsConfirmed`]): the pull
+    /// request has to be that of the review that is open now, since another branch can have
+    /// been checked out, and the comments are read from the store once more.
     pub fn publish_review_to_pr(
         &self,
         config: &AppConfig,
         request: &PublishReviewRequest,
     ) -> Result<String> {
+        let own = match self.pull_request_key() {
+            Some(key) => Some(key.number()),
+            None => self
+                .store
+                .get_pr_cache(self.session.id)?
+                .map(|pr| pr.number),
+        };
+        if let Some(why) = providers::not_of_this_review(request, own) {
+            return Err(CoreError::NotAsConfirmed(why));
+        }
         let remote_url = self.review_remote_url().ok_or_else(|| {
             CoreError::Config("repository has no Git remote configured for PR publishing".into())
         })?;
         let provider = build_github_provider(&remote_url, config, self.git.workdir())?;
         let stored = self.store.list_comments(self.session.id, None)?;
         if let Some(why) = providers::changed_since_confirmed(request, &stored) {
-            return Err(CoreError::CommentsChanged(why));
+            return Err(CoreError::NotAsConfirmed(why));
         }
         let published = provider.publish_review(&self.pinned_publish_request(request))?;
         // The review is at the host now whatever happens here: a failure to record that is

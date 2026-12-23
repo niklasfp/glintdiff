@@ -58,10 +58,11 @@ pub enum CoreError {
     #[error("{0}")]
     PullRequest(String),
 
-    /// A review was not sent because its comments are not the ones the reviewer confirmed any
-    /// more. The message is a complete sentence for the user.
+    /// A review was not sent because it is not the one the reviewer confirmed any more: its
+    /// comments have changed, or it is a review of another pull request. The message is a
+    /// complete sentence for the user.
     #[error("{0}")]
-    CommentsChanged(String),
+    NotAsConfirmed(String),
 
     /// A provider request failed, with what kind of failure it was. Its message is a complete
     /// sentence for the user: what went wrong and what to do about it.

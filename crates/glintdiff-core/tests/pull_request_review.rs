@@ -743,6 +743,15 @@ fn publishing_from_a_pull_request_review_targets_that_pull_request_and_the_commi
     assert_eq!(sent.pr_number, 1);
     assert_eq!(sent.commit_id.as_deref(), Some(fx.oid("pr1")));
 
+    // It is sent to no other pull request.
+    let mut other = request.clone();
+    other.pr_number = 2;
+    let refused = ws.publish_review_to_pr(&Default::default(), &other);
+    let Err(glintdiff_core::error::CoreError::NotAsConfirmed(why)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(why.contains("this is the review of PR #1 now"), "{why}");
+
     // A branch review leaves the commit to the host: its local head need not be pushed.
     let branch = ReviewWorkspace::open(&fx.clone, None, DiffTarget::BranchAndWorkingTree).unwrap();
     assert_eq!(branch.pinned_publish_request(&request).commit_id, None);

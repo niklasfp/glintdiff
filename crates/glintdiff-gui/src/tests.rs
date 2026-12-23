@@ -8365,7 +8365,7 @@ fn no_repository_is_opened_while_a_review_is_being_published() {
     );
     let fx = create_fixture();
     let mut state = background_state(&fx);
-    state.external.pull_request = Some(sample_pull_request());
+    has_sample_pull_request(&mut state);
     state.open_publish_modal();
     state.publish_summary = rune::TextEdit::new("Looks good.");
     state.send_review(&state.review_to_send());
@@ -8396,7 +8396,10 @@ fn no_repository_is_opened_while_a_review_is_being_published() {
     // Once the outcome is in, it opens. The summary did not get to the host, which would be
     // asked about, and is back in its form.
     state.settle();
-    assert_eq!(state.unsaved_drafts(), [crate::finish_ui::REVIEW_NOT_SENT]);
+    assert_eq!(
+        state.unsaved_drafts(),
+        [glintdiff_core::providers::REVIEW_NOT_SENT]
+    );
     state.open_publish_modal();
     assert_eq!(state.publish_summary.text, "Looks good.");
     state.publish_summary = rune::TextEdit::default();
@@ -15527,6 +15530,14 @@ fn show_all_files_lists_in_the_background() {
     assert_eq!(rt.state.repo_files, vec![PRICING, PRICING_TEST]);
 }
 
+/// The review has the sample pull request, on screen and as a sync stores it.
+fn has_sample_pull_request(state: &mut AppState) {
+    let pr = sample_pull_request();
+    let ws = state.workspace.as_ref().unwrap();
+    ws.store.upsert_pr_cache(ws.session.id, &pr).unwrap();
+    state.external.pull_request = Some(pr);
+}
+
 #[test]
 fn a_review_is_published_once_and_the_sync_runs_once() {
     let fx = create_fixture();
@@ -15550,7 +15561,7 @@ fn a_review_is_published_once_and_the_sync_runs_once() {
     );
 
     // Publishing needs the button of the form.
-    state.external.pull_request = Some(sample_pull_request());
+    has_sample_pull_request(&mut state);
     state.open_publish_modal();
     assert!(state.publish_open);
     state.publish_summary = rune::TextEdit::new("Looks good.");

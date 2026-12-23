@@ -3250,6 +3250,8 @@ fn pr_and_jira_inspector_tab_sync_and_publish_confirmation_modal() {
     ws.store
         .mark_comments_published(&[(&comment).into()], "review #1")
         .unwrap();
+    let message = "review #1".to_string();
+    let _ = update(&mut model, Msg::WorkerReviewPublished { message });
     model.all_comments = ws.store.list_comments(ws.session.id, None).unwrap();
     let _ = update(&mut model, Msg::OpenPublishReview);
     let modal_screen = render_to_string(&mut model, 160, 36);
@@ -15819,6 +15821,206 @@ fn a_published_comment_is_replied_to_resolved_and_linked_on_github() {
     key_effects(&mut model, KeyCode::Char('n'));
     assert_eq!(model.overlay, Overlay::None);
     assert!(model.thread_actions.running().is_none());
+}
+
+fn write_nit(ws: &ReviewWorkspace, body: &str) {
+    use glintdiff_core::store::{AnchorKind, DiffSide, NewComment};
+
+    let comment = NewComment {
+        session_id: ws.session.id,
+        path: Some("notes.txt".into()),
+        anchor_kind: AnchorKind::Line,
+        side: DiffSide::New,
+        start_line: Some(1),
+        end_line: Some(1),
+        hunk_hash: None,
+        label: "nit".into(),
+        blocking: false,
+        body: body.into(),
+        snippet: None,
+    };
+    ws.store.add_comment(&comment).unwrap();
+}
+
+/// What the worker answers to the last reload that was asked for.
+fn answer_reload(ws: &mut ReviewWorkspace, model: &mut AppModel) {
+    ws.reload(None).unwrap();
+    let (entries, summary) = ws.load_file_entries().unwrap();
+    let answer = Msg::WorkerReloaded {
+        seq: model.reload_seq,
+        context: Box::new(ws.context.clone()),
+        session_id: ws.session.id,
+        entries,
+        summary,
+        all_comments: ws.store.list_comments(ws.session.id, None).unwrap(),
+        external: Box::new(ws.load_cached_external_context().unwrap()),
+    };
+    let _ = update(model, answer);
+}
+
+/// The number and the words of the publish dialog; `None` when it is not open.
+fn publish_dialog(model: &AppModel) -> Option<(u64, &str)> {
+    match &model.overlay {
+        Overlay::PublishReview {
+            pr_number,
+            summary_body,
+            ..
+        } => Some((*pr_number, summary_body.as_str())),
+        _ => None,
+    }
+}
+
+/// Another branch is checked out under the publish dialog, while it is open or while its review
+/// is being sent: nothing of that branch goes to the pull request of the first one.
+#[test]
+fn the_publish_dialog_closes_when_another_review_arrives_under_it() {
+    use crossterm::event::KeyCode;
+
+    for refused in [false, true] {
+        let (dir, mut ws, mut model, _) = published_comment_model("Rename this.");
+        let branch = ws.context.branch_name.clone();
+        write_nit(&ws, "Of the first branch.");
+        let _ = update(&mut model, Msg::RequestReload);
+        answer_reload(&mut ws, &mut model);
+        if !refused {
+            // `r`, then `P` before the list is there.
+            let _ = update(&mut model, Msg::RequestReload);
+        }
+        key_effects(&mut model, KeyCode::Char('P'));
+        key_effects(&mut model, KeyCode::Char('H'));
+        git(dir.path(), &["checkout", "-b", "feat/other"]);
+        let other = ReviewWorkspace::open(dir.path(), None, model.target.clone()).unwrap();
+        write_nit(&other, "Of the other branch.");
+        if refused {
+            assert_eq!(key_effects(&mut model, KeyCode::Enter).len(), 1);
+            let why = "Nothing was sent: the comments have changed.".to_string();
+            let _ = update(&mut model, Msg::WorkerPublishRefused { why });
+            assert_eq!(publish_dialog(&model), Some((7, "H")));
+        }
+        answer_reload(&mut ws, &mut model);
+
+        assert_eq!(model.context.branch_name, "feat/other");
+        assert_eq!(model.overlay, Overlay::None, "refused: {refused}");
+        assert_eq!(
+            model.status_message.as_deref(),
+            Some(
+                "Nothing was sent to PR #7: another review is on screen now. The summary you \
+                 typed is kept for it."
+            )
+        );
+        for _ in 0..2 {
+            let effects = key_effects(&mut model, KeyCode::Enter);
+            let sends = |e: &Effect| matches!(e, Effect::PublishPrReview { .. });
+            assert!(!effects.iter().any(sends), "{effects:?}");
+        }
+        // The other branch gets a pull request: its dialog starts empty.
+        assert_eq!(
+            model.unsaved_drafts(),
+            ["The summary of a review that was not sent"]
+        );
+        let pr = PullRequestInfo {
+            number: 9,
+            ..Default::default()
+        };
+        ws.store.upsert_pr_cache(ws.session.id, &pr).unwrap();
+        let _ = update(&mut model, Msg::RequestReload);
+        answer_reload(&mut ws, &mut model);
+        key_effects(&mut model, KeyCode::Char('P'));
+        assert_eq!(publish_dialog(&model), Some((9, "")));
+        key_effects(&mut model, KeyCode::Esc);
+
+        // Back on the first branch the words are there again.
+        git(dir.path(), &["checkout", &branch]);
+        let _ = update(&mut model, Msg::RequestReload);
+        answer_reload(&mut ws, &mut model);
+        key_effects(&mut model, KeyCode::Char('P'));
+        assert_eq!(publish_dialog(&model), Some((7, "H")));
+        assert!(model.unsaved_drafts().is_empty());
+    }
+}
+
+#[test]
+fn the_publish_dialog_closes_when_its_review_gets_another_pull_request() {
+    use crossterm::event::KeyCode;
+
+    let (_dir, ws, mut model, _) = published_comment_model("Rename this.");
+    key_effects(&mut model, KeyCode::Char('P'));
+    key_effects(&mut model, KeyCode::Char('H'));
+    let mut context = ws.load_cached_external_context().unwrap();
+    context.pull_request.as_mut().unwrap().number = 9;
+    let report = glintdiff_core::providers::SyncReport {
+        context,
+        warnings: Vec::new(),
+    };
+    let report = Box::new(report);
+    let _ = update(&mut model, Msg::WorkerExternalSynced { report });
+    assert_eq!(model.overlay, Overlay::None);
+    let said = model.status_message.clone().unwrap();
+    assert!(
+        said.starts_with("Nothing was sent to PR #7: this review belongs to another"),
+        "{said}"
+    );
+    key_effects(&mut model, KeyCode::Char('P'));
+    assert_eq!(publish_dialog(&model), Some((9, "")));
+}
+
+/// GitHub could not be reached, or the review was refused while another dialog was open: the
+/// next `P` shows the words and the verdict again.
+#[test]
+fn a_review_that_was_not_sent_keeps_its_words() {
+    use crossterm::event::KeyCode;
+    use glintdiff_core::providers::ReviewVerdict;
+
+    for refused in [false, true] {
+        let (_dir, mut ws, mut model, _) = published_comment_model("Rename this.");
+        write_nit(&ws, "The first.");
+        let _ = update(&mut model, Msg::RequestReload);
+        answer_reload(&mut ws, &mut model);
+        key_effects(&mut model, KeyCode::Char('P'));
+        for c in "Long words".chars() {
+            key_effects(&mut model, KeyCode::Char(c));
+        }
+        key_effects(&mut model, KeyCode::Tab);
+        let picked = |model: &AppModel| match &model.overlay {
+            Overlay::PublishReview { verdict, .. } => Some(*verdict),
+            _ => None,
+        };
+        assert_eq!(picked(&model), Some(ReviewVerdict::Approve));
+        assert_eq!(key_effects(&mut model, KeyCode::Enter).len(), 1);
+        assert_eq!(
+            model.unsaved_drafts(),
+            ["The summary of the review that is still being sent"]
+        );
+        // One review at a time.
+        key_effects(&mut model, KeyCode::Char('P'));
+        assert_eq!(model.overlay, Overlay::None);
+
+        if refused {
+            let _ = update(&mut model, Msg::ToggleHelp);
+            let help = model.overlay.clone();
+            let why = "Nothing was sent: the comments have changed.".to_string();
+            let _ = update(&mut model, Msg::WorkerPublishRefused { why });
+            assert_eq!(model.overlay, help, "what is open stays");
+            key_effects(&mut model, KeyCode::Esc);
+        } else {
+            let failed = Msg::WorkerError {
+                seq: 0,
+                task: glintdiff_core::worker::WorkerTask::Publish,
+                message: "GitHub could not be reached".into(),
+            };
+            let _ = update(&mut model, failed);
+        }
+        key_effects(&mut model, KeyCode::Char('P'));
+        assert_eq!(publish_dialog(&model), Some((7, "Long words")));
+        assert_eq!(picked(&model), Some(ReviewVerdict::Approve));
+
+        // Sent, nothing of it is left.
+        assert_eq!(key_effects(&mut model, KeyCode::Enter).len(), 1);
+        let message = "published".to_string();
+        let _ = update(&mut model, Msg::WorkerReviewPublished { message });
+        key_effects(&mut model, KeyCode::Char('P'));
+        assert_eq!(publish_dialog(&model), Some((7, "")));
+    }
 }
 
 /// A comment of another window arrives while the dialog is open: what is sent is what the dialog

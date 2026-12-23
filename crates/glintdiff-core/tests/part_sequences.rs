@@ -853,6 +853,88 @@ fn a_damaged_row_beside_a_record_counts_as_none() {
     }
 }
 
+/// What a sync stores of the pull request of the branch.
+fn has_pull_request(ws: &ReviewWorkspace, number: u64) {
+    let info = glintdiff_core::providers::PullRequestInfo {
+        provider: "github".into(),
+        number,
+        ..Default::default()
+    };
+    ws.store.upsert_pr_cache(ws.session.id, &info).unwrap();
+}
+
+/// Another branch was checked out while the publish dialog was open: its comments are not sent
+/// to the pull request the dialog was about.
+#[test]
+fn a_review_goes_to_its_own_pull_request_or_nowhere() {
+    use glintdiff_core::assistant::testing::{MockReply, MockServer};
+    use glintdiff_core::comment_labels::LabelSet;
+    use glintdiff_core::config::{AppConfig, GitHubBackend, McpServerConfig};
+    use glintdiff_core::error::CoreError;
+    use glintdiff_core::providers::{ReviewVerdict, build_publish_request_from_comments};
+
+    // The pull request known for the review, and what is said of a request for #7.
+    let cases = [
+        (
+            Some(9),
+            Some("this is the review of PR #9 now, not of PR #7"),
+        ),
+        (None, Some("no pull request is known for this review")),
+        (Some(7), None),
+    ];
+    for (own, refused) in cases {
+        let host = MockServer::start(vec![MockReply::json(500, serde_json::json!({})); 8]);
+        let mut config = AppConfig::default();
+        config.github.backend = GitHubBackend::Mcp;
+        config.github.mcp_server = Some("host".into());
+        let server = McpServerConfig::StreamableHttp {
+            url: host.url(),
+            bearer_token_env: None,
+            headers: Default::default(),
+        };
+        config.mcp_servers.insert("host".into(), server);
+
+        let repo = Repo::new();
+        let remote = "https://github.com/acme/platform.git";
+        repo.git(&["remote", "add", "origin", remote]);
+        repo.push("first", &[("a", &[5])]);
+        let ws = repo.open(RangePart::All);
+        if let Some(number) = own {
+            has_pull_request(&ws, number);
+        }
+        let labels = LabelSet::system();
+        let request = build_publish_request_from_comments(
+            7,
+            ReviewVerdict::Comment,
+            "In short",
+            &[],
+            &labels,
+            &Default::default(),
+        );
+        let sent = ws.publish_review_to_pr(&config, &request);
+        match refused {
+            Some(said) => {
+                let Err(CoreError::NotAsConfirmed(why)) = sent else {
+                    panic!("{own:?}: {sent:?}");
+                };
+                assert!(
+                    why.starts_with("Nothing was sent") && why.contains(said),
+                    "{why}"
+                );
+                assert!(host.requests().is_empty(), "{own:?}: the host was asked");
+            }
+            // The host answers with an error, but it was asked.
+            None => {
+                assert!(
+                    !matches!(sent, Err(CoreError::NotAsConfirmed(_))),
+                    "{sent:?}"
+                );
+                assert!(!host.requests().is_empty(), "the host was not asked");
+            }
+        }
+    }
+}
+
 /// Another window or program changes a comment after the reviewer confirmed the review.
 #[test]
 fn a_review_whose_comments_changed_since_it_was_confirmed_is_not_sent() {
@@ -908,6 +990,7 @@ fn a_review_whose_comments_changed_since_it_was_confirmed_is_not_sent() {
         ]);
         repo.push("first", &[("a", &[5])]);
         let ws = repo.open(RangePart::All);
+        has_pull_request(&ws, 1);
         let id = write(&ws, "As it was read.");
         let comments = ws.store.list_comments(ws.session.id, None).unwrap();
         let request = build_publish_request_from_comments(
@@ -921,7 +1004,7 @@ fn a_review_whose_comments_changed_since_it_was_confirmed_is_not_sent() {
         change(&repo.open(RangePart::All), id);
         // Refused before anything is asked of the host.
         match ws.publish_review_to_pr(&AppConfig::default(), &request) {
-            Err(CoreError::CommentsChanged(why)) => {
+            Err(CoreError::NotAsConfirmed(why)) => {
                 assert!(why.starts_with("Nothing was sent"), "{what}: {why}");
             }
             other => panic!("{what}: {other:?}"),
