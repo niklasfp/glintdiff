@@ -780,6 +780,8 @@ fn event_loop(
         // 1. Drain completed background worker responses.
         while let Some(resp) = worker.try_recv() {
             let msg = match resp {
+                // Only the desktop app asks for it.
+                WorkerResp::LineFound { .. } => continue,
                 WorkerResp::Reloaded {
                     seq,
                     context,

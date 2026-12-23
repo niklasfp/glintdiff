@@ -1124,3 +1124,203 @@ fn a_reload_and_settings_leave_the_page_and_the_changes_where_they_were() {
     settle(&mut rt);
     assert_eq!(rt.state.tab(), WindowTab::Changes, "Enter goes on");
 }
+
+// ----- Between the page and the commits ---------------------------------------------------
+
+/// Presses the commit with `subject` on the page and says which one it is.
+fn press_commit(rt: &mut Runtime<AppState>, subject: &str) -> String {
+    let commits = &rt.state.workspace.as_ref().unwrap().context.commits;
+    let commit = commits.iter().find(|commit| commit.summary == subject);
+    let commit = commit.expect("a commit of the branch").clone();
+    click_shown(rt, &format!("overview-commit-{}", commit.short_oid));
+    settle(rt);
+    commit.oid
+}
+
+/// The commit `oid` is open, and the cursor of the review's commits is on it.
+fn is_open_in_the_reviews_list(rt: &Runtime<AppState>, oid: &str, when: &str) {
+    use crate::history_ui::HistoryOf;
+    use crate::rows::BranchRow;
+
+    let history = &rt.state.history;
+    assert_eq!(rt.state.tab(), WindowTab::History, "{when}");
+    assert_eq!(history.of, HistoryOf::Item, "{when}");
+    assert!(!history.all_branches, "{when}");
+    let open = history.inspector.as_ref().map(|c| c.detail.oid.as_str());
+    assert_eq!(open, Some(oid), "{when}");
+    assert_eq!(history.selected_oid(), Some(oid), "{when}");
+    let row = rt.state.branch_selected();
+    assert!(matches!(row, Some(BranchRow::Item)), "{when}: {row:?}");
+}
+
+#[test]
+fn a_commit_opens_in_the_list_of_the_review_whatever_history_showed() {
+    use super::history::history_fixture;
+    use crate::history_ui::{COMMITS_SCROLL_KEY, HistoryOf};
+
+    let fx = history_fixture(3, 4);
+    let mut rt = overview_of(&fx);
+    let oid = press_commit(&mut rt, "Own 2");
+    is_open_in_the_reviews_list(&rt, &oid, "the first time");
+    let row = rt.state.history_row_key(rt.state.history.cursor);
+    assert!(row_is_visible(&rt, COMMITS_SCROLL_KEY, &row));
+
+    // Another branch was chosen there, every branch, or a word that this commit has not.
+    type Leave = (&'static str, fn(&mut AppState));
+    let left: [Leave; 3] = [
+        ("another branch", |s| {
+            s.branch_row_pressed(HistoryOf::Ref("refs/heads/fix/login".into()));
+        }),
+        ("every branch", |s| s.history_cycle_scope()),
+        ("a filter", |s| {
+            s.history.filter = rune::TextEdit::new("Base".to_string());
+            s.apply_commit_filter();
+        }),
+    ];
+    for (when, leave) in left {
+        rt.update(move |s, _| leave(s));
+        settle(&mut rt);
+        text_key(&mut rt, "1");
+        settle(&mut rt);
+        let oid = press_commit(&mut rt, "Own 3");
+        is_open_in_the_reviews_list(&rt, &oid, when);
+        assert_eq!(rt.state.history.filter.text, "", "{when}");
+        assert_eq!(rt.state.history.len(), 7, "{when}");
+    }
+
+    // A commit that was made after the list was read.
+    let repo = &fx.config.repo_path;
+    std::fs::write(repo.join("src/late.rs"), "pub fn late() {}\n").unwrap();
+    git_in(repo, &["add", "."]);
+    git_in(repo, &["commit", "-m", "Own 5"]);
+    text_key(&mut rt, "1");
+    text_key(&mut rt, "r");
+    settle(&mut rt);
+    let oid = press_commit(&mut rt, "Own 5");
+    is_open_in_the_reviews_list(&rt, &oid, "one made since");
+
+    // The whole list starts at its top.
+    rt.update(|s, tx| {
+        s.show_tab(WindowTab::Overview, Some(tx));
+        s.show_commits(tx);
+    });
+    settle(&mut rt);
+    is_open_in_the_reviews_list(&rt, &oid, "the list");
+    assert_eq!(rt.state.history.cursor, 0);
+}
+
+#[test]
+fn a_commit_that_is_left_before_it_is_read_is_there_when_history_shows_again() {
+    let fx = super::history::history_fixture(3, 4);
+    let mut rt = overview_of(&fx);
+    let commits = &rt.state.workspace.as_ref().unwrap().context.commits;
+    let commit = commits.iter().find(|commit| commit.summary == "Own 2");
+    let commit = commit.unwrap().clone();
+    rt.update(|s, _| s.hold_answers());
+    click_shown(&mut rt, &format!("overview-commit-{}", commit.short_oid));
+    assert_eq!(rt.state.tab(), WindowTab::History);
+    text_key(&mut rt, "1");
+    super::code::deliver(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::Overview, "nobody is sent back");
+    text_key(&mut rt, "4");
+    super::code::deliver(&mut rt);
+    is_open_in_the_reviews_list(&rt, &commit.oid, "the second time");
+}
+
+#[test]
+fn a_commit_shows_in_a_narrow_window_too_and_leads_back() {
+    let fx = super::history::history_fixture(3, 4);
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = Runtime::new(state, view, (760.0, 700.0), Env::new(true, 2.0));
+    rt.on_key = Some(handle_key);
+    rt.poll = Some(crate::poll_state);
+    text_key(&mut rt, "1");
+    settle(&mut rt);
+    let offset = overview_offset(&rt);
+    let oid = press_commit(&mut rt, "Own 2");
+    is_open_in_the_reviews_list(&rt, &oid, "narrow");
+    assert!(!rt.state.commit_is_beside());
+    assert!(rt.state.commit_shows(), "it takes the place of the list");
+    assert!(shows(&rt, crate::history_page::COMMIT_BACK_KEY));
+
+    // One step back is the list, on that commit; the page is as it was.
+    press(&mut rt, Key::Escape, plain());
+    settle(&mut rt);
+    assert!(!rt.state.commit_shows());
+    assert_eq!(rt.state.history.selected_oid(), Some(&*oid));
+    text_key(&mut rt, "1");
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::Overview);
+    assert_eq!(overview_offset(&rt), offset);
+}
+
+/// What the page leads to is of the file as it is now, whichever version of it Code shows.
+#[test]
+fn a_comment_and_a_file_open_as_they_are_now_beside_an_older_version_in_code() {
+    use super::code::{PARSER, code_on, is_on, versions_fixture};
+
+    let fx = versions_fixture();
+    let text = std::fs::read_to_string(fx.config.repo_path.join(PARSER)).unwrap();
+    let line = text.lines().position(|line| line.contains("LINE_120:"));
+    let line = line.unwrap() as u32 + 1;
+    let mut rt = code_on(&fx, 250);
+    rt.update(move |s, _| {
+        let ws = s.workspace.as_ref().unwrap();
+        let comment = NewComment {
+            session_id: ws.session.id,
+            path: Some(PARSER.into()),
+            anchor_kind: AnchorKind::Line,
+            side: DiffSide::New,
+            start_line: Some(line),
+            end_line: Some(line),
+            hunk_hash: None,
+            label: "question".into(),
+            blocking: false,
+            body: "Is this right?".into(),
+            snippet: None,
+        };
+        ws.store.add_comment(&comment).unwrap();
+        s.request_reload(crate::worker::AfterReload::Reloaded);
+    });
+    settle(&mut rt);
+    let comment = format!("overview-comment-{}", rt.state.all_comments[0].id);
+    for browsed in [false, true] {
+        for link in [comment.as_str(), "overview-continue"] {
+            let when = format!("{link}, browsed: {browsed}");
+            text_key(&mut rt, "3");
+            settle(&mut rt);
+            if !rt.state.is_read_only_browse() && !rt.state.file_time_open() {
+                text_key(&mut rt, "H");
+                settle(&mut rt);
+            }
+            while !rt.state.is_read_only_browse() && !rt.state.reads_old_version() {
+                text_key(&mut rt, "<");
+                settle(&mut rt);
+            }
+            if browsed && !rt.state.is_read_only_browse() {
+                text_key(&mut rt, "g");
+                text_key(&mut rt, "O");
+                settle(&mut rt);
+            }
+            text_key(&mut rt, "1");
+            settle(&mut rt);
+            click_shown(&mut rt, link);
+            settle(&mut rt);
+            assert_eq!(rt.state.tab(), WindowTab::Changes, "{when}");
+            assert_eq!(rt.state.main_view_mode, MainViewMode::Diff, "{when}");
+            assert!(!rt.state.reads_old_version(), "{when}");
+            let shown = rt.state.focused.as_ref().map(|f| f.stat.path.as_str());
+            assert_eq!(shown, rt.state.shown_path(), "{when}");
+            if link == comment {
+                is_on(&rt, 120, &when);
+            }
+
+            // Code still has the version the reader left there.
+            text_key(&mut rt, "3");
+            settle(&mut rt);
+            let older = rt.state.reads_old_version() || rt.state.is_read_only_browse();
+            assert!(older, "{when}");
+            is_on(&rt, 250, &format!("back in Code, {when}"));
+        }
+    }
+}

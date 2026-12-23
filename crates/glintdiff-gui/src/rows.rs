@@ -1173,69 +1173,87 @@ impl PartialEq for PaletteRows {
 
 // ----- The Branches navigator -------------------------------------------------------------
 
-/// One row of the Branches navigator.
+/// One row of History's list on the left.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BranchRow {
+    /// The review that is open.
+    Item,
     /// The heading of a section that has rows.
-    Section(&'static str),
+    Section(String),
     /// A worktree, by its index in `AppState::worktrees`.
     Worktree(usize),
+    /// A fetched pull request, by its index in `AppState::branches.refs.pull_requests`.
+    PullRequest(usize),
     /// A branch or tag, by its index in `AppState::branches.refs.rows`.
     Ref(usize),
     /// A sentence in place of rows: the list was cut, or there is nothing to show.
     Note(String),
 }
 
-/// The rows of the Branches navigator, in the order they are shown.
+/// The rows of History's list on the left, in the order they are shown.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct BranchRows {
     rows: Vec<BranchRow>,
 }
 
 impl BranchRows {
+    /// The rows `filter` leaves. `item` is what the review that is open is called.
     pub fn build(
+        item: &str,
         refs: &glintdiff_core::refs::RefList,
         worktrees: &[glintdiff_core::refs::WorktreeInfo],
         filter: &str,
     ) -> Self {
-        let needle = filter.to_lowercase();
+        use glintdiff_core::refs::RefKind;
+        let needle = filter.trim().to_lowercase();
         let matches = |text: &str| needle.is_empty() || text.to_lowercase().contains(&needle);
         let mut rows = Vec::new();
+        if matches(item) {
+            rows.push(BranchRow::Item);
+        }
+        let mut section = |heading: &str, of: Vec<BranchRow>| {
+            if !of.is_empty() {
+                rows.push(BranchRow::Section(heading.to_string()));
+                rows.extend(of);
+            }
+        };
 
-        let worktree_indexes: Vec<usize> = worktrees
+        let shown = worktrees.iter().enumerate().filter(|(_, worktree)| {
+            matches(&worktree.name)
+                || worktree.head_branch.as_deref().is_some_and(matches)
+                || worktree.issue_keys.iter().any(|key| matches(key))
+        });
+        let shown = shown.map(|(index, _)| BranchRow::Worktree(index));
+        section("Worktrees", shown.collect());
+
+        let shown = refs
+            .pull_requests
             .iter()
             .enumerate()
-            .filter(|(_, worktree)| {
-                matches(&worktree.name)
-                    || worktree.head_branch.as_deref().is_some_and(matches)
-                    || worktree.issue_keys.iter().any(|key| matches(key))
-            })
-            .map(|(index, _)| index)
-            .collect();
-        if !worktree_indexes.is_empty() {
-            rows.push(BranchRow::Section("Worktrees"));
-            rows.extend(worktree_indexes.into_iter().map(BranchRow::Worktree));
-        }
+            .filter(|(_, pr)| matches(&pr.title) || matches(&format!("#{}", pr.key.number())));
+        let shown = shown.map(|(index, _)| BranchRow::PullRequest(index));
+        section("Pull requests fetched here", shown.collect());
 
-        for kind in [
-            glintdiff_core::refs::RefKind::LocalBranch,
-            glintdiff_core::refs::RefKind::RemoteBranch,
-            glintdiff_core::refs::RefKind::Tag,
-        ] {
-            let indexes: Vec<usize> = refs
-                .rows
-                .iter()
-                .enumerate()
-                .filter(|(_, row)| row.kind == kind)
-                .filter(|(_, row)| matches(&row.short_name) || matches(&row.tip_subject))
-                .map(|(index, _)| index)
-                .collect();
-            if indexes.is_empty() {
-                continue;
+        let of_kind = |kind: RefKind| {
+            let of = move |(_, row): &(usize, &glintdiff_core::refs::RefEntry)| row.kind == kind;
+            let shown = refs.rows.iter().enumerate().filter(of);
+            shown.filter(|(_, row)| matches(&row.short_name) || matches(&row.tip_subject))
+        };
+        let row = |(index, _)| BranchRow::Ref(index);
+        section("Branches", of_kind(RefKind::LocalBranch).map(row).collect());
+        // They come by name, so the branches of one remote stand together.
+        let mut remotes: Vec<(&str, Vec<BranchRow>)> = Vec::new();
+        for (index, entry) in of_kind(RefKind::RemoteBranch) {
+            let remote = entry.short_name.split('/').next().unwrap_or_default();
+            match remotes.iter_mut().find(|(name, _)| *name == remote) {
+                Some((_, of)) => of.push(BranchRow::Ref(index)),
+                None => remotes.push((remote, vec![BranchRow::Ref(index)])),
             }
-            rows.push(BranchRow::Section(kind.label()));
-            rows.extend(indexes.into_iter().map(BranchRow::Ref));
         }
+        for (remote, of) in remotes {
+            section(&format!("On {remote}"), of);
+        }
+        section("Tags", of_kind(RefKind::Tag).map(row).collect());
 
         if refs.truncated {
             rows.push(BranchRow::Note(
@@ -1243,11 +1261,9 @@ impl BranchRows {
             ));
         }
         if rows.is_empty() {
-            rows.push(BranchRow::Note(if filter.is_empty() {
-                "No branches or tags.".to_string()
-            } else {
-                "No branch or tag matches the filter.".to_string()
-            }));
+            rows.push(BranchRow::Note(
+                "No branch or tag matches the filter.".to_string(),
+            ));
         }
         Self { rows }
     }
@@ -1271,14 +1287,27 @@ impl BranchRows {
     pub fn is_actionable(&self, index: usize) -> bool {
         matches!(
             self.rows.get(index),
-            Some(BranchRow::Worktree(_) | BranchRow::Ref(_))
+            Some(
+                BranchRow::Item
+                    | BranchRow::Worktree(_)
+                    | BranchRow::PullRequest(_)
+                    | BranchRow::Ref(_)
+            )
         )
     }
 
     /// The row's identity for the list: a ref by its full name, a worktree by its key.
     pub fn key(&self, index: usize, s: &AppState) -> String {
         match self.rows.get(index) {
+            Some(BranchRow::Item) => "branch-item".to_string(),
             Some(BranchRow::Section(label)) => format!("branch-section-{label}"),
+            Some(BranchRow::PullRequest(index)) => s
+                .branches
+                .refs
+                .pull_requests
+                .get(*index)
+                .map(|pr| format!("branch-pr-{}", pr.key.head_ref()))
+                .unwrap_or_else(|| format!("branch-pr-{index}")),
             Some(BranchRow::Worktree(index)) => s
                 .worktrees
                 .get(*index)
@@ -1397,21 +1426,120 @@ pub fn search_result_key(found: &SearchMatch) -> String {
     )
 }
 
-/// The rows of the search and references list, by their keys.
+/// A row of the search in Code's list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchRow {
+    /// The heading above the places a symbol is defined.
+    Heading(&'static str),
+    /// A file with matches, and how many it has.
+    File { path: String, places: usize },
+    /// A match, by its index in [`SearchView::results`](glintdiff_core::search::SearchView).
+    Match { result: usize, definition: bool },
+}
+
+/// The rows of the search and references list: where the symbol is defined first, then each
+/// file with its matches, in the order they were found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SearchRows {
+    rows: Vec<SearchRow>,
     keys: Vec<String>,
 }
 
 impl SearchRows {
     pub fn build(results: &[SearchMatch]) -> Self {
-        Self {
-            keys: results.iter().map(search_result_key).collect(),
+        let mut built = Self::default();
+        let of = |definition: bool| {
+            let all = results.iter().enumerate();
+            all.filter(move |(_, found)| found.is_definition == definition)
+        };
+        for (result, found) in of(true) {
+            if built.rows.is_empty() {
+                built.push(
+                    SearchRow::Heading("Defined in"),
+                    "search-defined".to_string(),
+                );
+            }
+            let row = SearchRow::Match {
+                result,
+                definition: true,
+            };
+            built.push(row, search_result_key(found));
+        }
+        // A scan reports its matches file by file.
+        let mut file: Option<usize> = None;
+        for (result, found) in of(false) {
+            let open = file.filter(
+                |at| matches!(&built.rows[*at], SearchRow::File { path, .. } if *path == found.path),
+            );
+            let at = open.unwrap_or_else(|| {
+                let row = SearchRow::File {
+                    path: found.path.clone(),
+                    places: 0,
+                };
+                built.push(row, format!("search-file-{}", found.path));
+                built.rows.len() - 1
+            });
+            file = Some(at);
+            if let SearchRow::File { places, .. } = &mut built.rows[at] {
+                *places += 1;
+            }
+            let row = SearchRow::Match {
+                result,
+                definition: false,
+            };
+            built.push(row, search_result_key(found));
+        }
+        built
+    }
+
+    fn push(&mut self, row: SearchRow, key: String) {
+        self.rows.push(row);
+        self.keys.push(key);
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn get(&self, row: usize) -> Option<&SearchRow> {
+        self.rows.get(row)
+    }
+
+    pub fn key(&self, row: usize) -> &str {
+        self.keys.get(row).map_or("", String::as_str)
+    }
+
+    /// The match row `row` is.
+    pub fn result(&self, row: usize) -> Option<usize> {
+        match self.rows.get(row)? {
+            SearchRow::Match { result, .. } => Some(*result),
+            SearchRow::Heading(_) | SearchRow::File { .. } => None,
         }
     }
 
-    pub fn key(&self, row: usize) -> Option<&str> {
-        self.keys.get(row).map(String::as_str)
+    /// The first row at or below `from` that is a match.
+    pub fn match_from(&self, from: usize) -> Option<usize> {
+        (from..self.len()).find(|&row| self.result(row).is_some())
+    }
+
+    pub fn last_match(&self) -> Option<usize> {
+        (0..self.len()).rfind(|&row| self.result(row).is_some())
+    }
+
+    /// The match `delta` matches away from the one in row `at`, or the last one that way.
+    pub fn step(&self, at: usize, delta: isize) -> usize {
+        let is_match = |row: &usize| self.result(*row).is_some();
+        let steps = delta.unsigned_abs();
+        let to = if delta < 0 {
+            (0..at).rev().filter(is_match).take(steps).last()
+        } else {
+            (at + 1..self.len()).filter(is_match).take(steps).last()
+        };
+        to.unwrap_or(at)
     }
 }
 
@@ -1432,7 +1560,7 @@ pub struct RowCache {
     /// The navigator's rows without the symbols of the file in the pane.
     nav_listed: Slot<NavKey, NavRows>,
     nav: Slot<(u64, Option<u64>), NavRows>,
-    branches: Slot<(u64, String), BranchRows>,
+    branches: Slot<(u64, String, &'static str), BranchRows>,
     next_file: Slot<NextKey, Option<NextFile>>,
     bar_order: Slot<BarOrderKey, Vec<BarPlace>>,
     bar: Slot<BarKey, ReviewBar>,
@@ -1494,22 +1622,27 @@ impl AppState {
         self.overview_rail.invalidate();
     }
 
-    /// The Branches navigator's rows changed: another listing, another filter or another
+    /// The rows of History's list on the left changed: another listing, another filter or another
     /// worktree list.
     pub fn branch_rows_changed(&mut self) {
         self.branches.version += 1;
     }
 
-    /// The Branches navigator's rows, built once per listing and filter.
+    /// The rows of History's list on the left, built once per listing and filter.
     pub fn branch_rows_versioned(&self) -> (Rc<BranchRows>, u64) {
-        let key = (self.branches.version, self.branches.filter_applied.clone());
+        let item = self.history_item_label();
+        let key = (
+            self.branches.version,
+            self.branches.filter_applied.clone(),
+            item,
+        );
         let refs = &self.branches.refs;
         let worktrees = &self.worktrees;
         let filter = self.branches.filter_applied.clone();
         self.rows.branches.get(
             key,
             &self.rows.builds,
-            || BranchRows::build(refs, worktrees, &filter),
+            || BranchRows::build(item, refs, worktrees, &filter),
             |held, fresh| held == fresh,
         )
     }

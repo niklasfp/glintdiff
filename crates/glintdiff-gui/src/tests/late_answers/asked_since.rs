@@ -36,10 +36,10 @@ fn a_field_under_a_dialog_has_the_keyboard_again_when_the_dialog_closes() {
         press(&mut rt, Key::Text("k".into()), command());
         deliver(&mut rt);
         palette_gives_back(&mut rt, COMMIT_FILTER_KEY, &when);
-        assert_eq!(rt.state.focused_pane(), FocusPane::Files, "{when}");
+        assert_eq!(rt.state.focused_pane(), FocusPane::Diff, "{when}");
         rt.update(|s, tx| {
             s.history.filter.clear();
-            s.focus_pane(FocusPane::Files, tx);
+            s.focus_pane(FocusPane::Diff, tx);
         });
         rest(&mut rt);
     }
@@ -708,7 +708,9 @@ fn the_source_of_a_changed_file_stays_a_source_when_the_reader_chose_it() {
 // ----- What History shows, per item ------------------------------------------------------------
 
 fn commits(s: &AppState) -> Vec<String> {
-    let rows = s.history.log.entries.iter();
+    // The ones the branch adds, and the ones it builds on.
+    let own = s.history.own.iter().flat_map(|own| &own.entries);
+    let rows = own.chain(&s.history.log.entries);
     rows.map(|row| row.subject.clone()).collect()
 }
 
@@ -834,6 +836,7 @@ fn each_field_of_a_pane_is_listed_with_its_own_text() {
         let s = &rt.state;
         let shown = [
             (crate::TREE_FILTER_INPUT_KEY, &s.tree_filter_path),
+            (crate::SEARCH_INPUT_KEY, &s.search_input),
             (COMMIT_FILTER_KEY, &s.history.filter),
             (crate::branches_ui::BRANCH_FILTER_KEY, &s.branches.filter),
             (crate::FIND_INPUT_KEY, &s.find_input),

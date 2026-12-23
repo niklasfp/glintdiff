@@ -3,7 +3,7 @@
 //!
 //! A tab is not a state of its own. Overview and Changes are Review View, Code and History are
 //! Repo View (`glintdiff_core::workspace_view`), and [`AppState::tab`] reads which one shows
-//! from the view, the navigator's list and [`FrameUi::overview`]. Whatever changes one of
+//! from the view, whether History is open and [`FrameUi::overview`]. Whatever changes one of
 //! those, a jump, a ref to browse or a comparison, therefore shows the right tab.
 //!
 //! Each tab has one function that builds the bar of its page ([`page_bar`]): what a tab gets
@@ -14,17 +14,18 @@ use std::cell::Cell;
 
 use glintdiff_core::focus::FocusPane;
 use glintdiff_core::git::FileChangeKind;
-use glintdiff_core::history::{FileHistory, HistorySubView};
+use glintdiff_core::history::FileHistory;
 use glintdiff_core::pull_request::{review_phrase, review_title};
 use glintdiff_core::store::{DerivedStatus, DiffSide};
 use rune::{ChromeInsets, Cursor, El, Icon, ScrollAnchor, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
 use crate::finish_ui::SideForm;
-use crate::focus_ui::{
-    MAIN_PANE_KEY, NAV_PANE_KEY, NAV_SCROLL_KEY, OVERVIEW_SCROLL_KEY, SIDE_PANEL_KEY,
+use crate::focus_ui::{MAIN_PANE_KEY, NAV_PANE_KEY, OVERVIEW_SCROLL_KEY, SIDE_PANEL_KEY};
+use crate::history_page::COMMIT_PANE_KEY;
+use crate::history_ui::{
+    COMMIT_INSPECTOR_KEY, COMMIT_SCROLL_KEY, COMMITS_SCROLL_KEY, CommitInspector, ListRow,
 };
-use crate::history_ui::{COMMIT_INSPECTOR_KEY, COMMIT_SCROLL_KEY, CommitInspector, ListRow};
 use crate::links_ui::link_label;
 use crate::open_items::HistoryPlace;
 use crate::panel_toggle::{SidePanel, toggle_button};
@@ -151,7 +152,7 @@ impl TabKeyboard {
     fn pane_of(&self, tab: WindowTab, before: FocusPane) -> FocusPane {
         self.0[tab as usize].unwrap_or(match tab {
             WindowTab::Overview => FocusPane::Diff,
-            WindowTab::History => FocusPane::Files,
+            WindowTab::History => FocusPane::Diff,
             WindowTab::Changes | WindowTab::Code => before,
         })
     }
@@ -171,8 +172,9 @@ type FieldText = fn(&mut AppState) -> &mut TextEdit;
 
 /// The text fields of the panes: the key each has whatever review shows, and its text. A field
 /// that is not here loses the keyboard to whatever arrives while the reader types.
-pub(crate) const PANE_FIELDS: [(&str, FieldText); 7] = [
+pub(crate) const PANE_FIELDS: [(&str, FieldText); 8] = [
     (crate::TREE_FILTER_INPUT_KEY, |s| &mut s.tree_filter_path),
+    (crate::SEARCH_INPUT_KEY, |s| &mut s.search_input),
     (crate::history_ui::COMMIT_FILTER_KEY, |s| {
         &mut s.history.filter
     }),
@@ -200,6 +202,7 @@ fn pane_with_keyboard(tx: &Tx) -> Option<FocusPane> {
         (NAV_PANE_KEY, FocusPane::Files),
         (MAIN_PANE_KEY, FocusPane::Diff),
         (SIDE_PANEL_KEY, FocusPane::Inspector),
+        (COMMIT_PANE_KEY, FocusPane::Inspector),
     ]
     .into_iter()
     .find_map(|(key, pane)| tx.focus_within(key).then_some(pane))
@@ -214,13 +217,15 @@ pub struct FrameUi {
     pub(crate) window_width: Cell<f32>,
     /// The file list was brought back in a window that has no room for it beside the side
     /// panel: it shows in the panel's place.
-    list_brought_out: bool,
-    /// The History tab shows the chosen commit without the list.
+    pub(crate) list_brought_out: bool,
+    /// The History tab shows the commits without the branches beside them.
     pub(crate) history_list_hidden: bool,
-    /// The list History showed last: commits or branches.
-    history_list: Option<HistorySubView>,
     /// The commit History showed, while another tab does.
     history_commit: Option<CommitInspector>,
+    /// The commit showed in place of the list.
+    history_alone: bool,
+    /// How wide the commit beside the list is, once it was changed by hand.
+    pub(crate) commit_width: Option<f32>,
     /// The cursor of History's list and the file its commits are of, while another tab shows.
     history_cursor: ListRow,
     history_file: Option<FileHistory>,
@@ -266,6 +271,7 @@ impl FrameUi {
             window_width: self.window_width.clone(),
             list_brought_out: self.list_brought_out,
             history_list_hidden: self.history_list_hidden,
+            commit_width: self.commit_width,
             field: self.field,
             field_below_dialog: self.field_below_dialog,
             // The element of the Overview is the same one: the new review starts at its top.
@@ -341,9 +347,7 @@ impl AppState {
         match self.view() {
             WorkspaceView::Review if self.frame.overview => WindowTab::Overview,
             WorkspaceView::Review => WindowTab::Changes,
-            WorkspaceView::Repo if self.history.sub_view == HistorySubView::Files => {
-                WindowTab::Code
-            }
+            WorkspaceView::Repo if !self.history.is_open() => WindowTab::Code,
             WorkspaceView::Repo => WindowTab::History,
         }
     }
@@ -371,6 +375,7 @@ impl AppState {
             return;
         }
         self.frame.crossing = None;
+        self.leave_line_open();
         self.keep_keyboard();
         match (from, tab) {
             (WindowTab::Overview, WindowTab::Changes) => {
@@ -439,13 +444,7 @@ impl AppState {
     pub(crate) fn keyboard_to_kept_pane(&mut self) {
         let tab = self.tab();
         let pane = self.frame.keyboard.pane_of(tab, self.focused_pane());
-        // Without a commit there is nothing beside History's list to have it in.
-        let no_commit = self.history_place().commit.is_none();
-        self.keyboard_to(if tab == WindowTab::History && no_commit {
-            FocusPane::Files
-        } else {
-            pane
-        });
+        self.keyboard_to(pane);
     }
 
     /// `pane` is to have the keyboard, for whatever reason but a press or a key that says so
@@ -538,7 +537,7 @@ impl AppState {
         } else if std::mem::take(&mut self.frame.overview_on_screen) {
             self.frame.overview_again = Some(self.frame.overview_offset());
         }
-        if tab == Some(WindowTab::History) && self.history.inspector.is_some() {
+        if tab == Some(WindowTab::History) && self.commit_shows() {
             moved |= self.keep_commit_scroll(tx);
         } else {
             self.frame.commit_on_screen = None;
@@ -548,7 +547,7 @@ impl AppState {
             && let Some(row) = self.history_cursor_row_key()
         {
             self.frame.history_list_again = false;
-            tx.scroll_into_view_in(NAV_SCROLL_KEY, row);
+            tx.scroll_into_view_in(COMMITS_SCROLL_KEY, row);
             moved = true;
         }
         moved
@@ -556,11 +555,7 @@ impl AppState {
 
     /// The key of the cursor's row in History's list, once the list has rows.
     fn history_cursor_row_key(&self) -> Option<String> {
-        if self.history_is_commits() {
-            return (!self.history.is_empty()).then(|| self.history_row_key(self.history.cursor));
-        }
-        let rows = self.branch_rows();
-        (self.branches.cursor < rows.len()).then(|| rows.key(self.branches.cursor, self))
+        (!self.history.is_empty()).then(|| self.history_row_key(self.history.cursor))
     }
 
     /// The part of [`Self::keep_tab_scroll`] for the commit in the pane.
@@ -642,6 +637,7 @@ impl AppState {
         self.main_view_mode = MainViewMode::Source;
         let place = self.frame.code_place.take();
         self.pending_repo_handoff = match place {
+            Some(place) if self.waits_for_listing(&place) => Some((place.path, place.line)),
             Some(place) if self.open_place(place.clone()) => None,
             _ => shown.or_else(|| self.pending_repo_handoff.take()),
         };
@@ -651,14 +647,14 @@ impl AppState {
         }
     }
 
-    /// The list and commit History showed come back; the first time it is the commits.
+    /// The commits History listed and the one that was open come back.
     pub(crate) fn enter_history(&mut self) {
-        let list = self.frame.history_list.unwrap_or(HistorySubView::Commits);
         let commit = self.frame.history_commit.take();
         let cursor = std::mem::take(&mut self.frame.history_cursor);
         let file = self.frame.history_file.take();
         self.history.close_commit();
-        self.show_history_list(list);
+        self.show_history_page();
+        self.history.alone = std::mem::take(&mut self.frame.history_alone);
         self.history.file = file;
         self.history.go_to_row(cursor);
         if commit.is_some() {
@@ -666,6 +662,9 @@ impl AppState {
         }
         self.frame.history_list_again = true;
         self.show_history_again();
+        if self.history_place().commit.is_none() {
+            self.follow_cursor();
+        }
     }
 
     /// Where History is, or was when another tab came on screen.
@@ -678,17 +677,23 @@ impl AppState {
         let path = |file: &Option<FileHistory>| file.as_ref().map(|f| f.path.clone());
         if self.tab() == WindowTab::History {
             HistoryPlace {
-                list: Some(self.history.sub_view),
+                of: self.history.of.clone(),
+                all_branches: self.history.all_branches,
                 query: self.history.log.request(),
                 filter: self.history.filter.text.clone(),
                 cursor: self.history.row(),
                 file: path(&self.history.file),
-                // One that is on its way is what the reader asked for last.
-                commit: (self.history.opening.clone()).or_else(|| read(&self.history.inspector)),
+                // One that is on its way is what the reader asked for last, unless the cursor
+                // has gone on since.
+                commit: self.history.followed().or_else(|| {
+                    let opening = self.history.opening.clone();
+                    opening.or_else(|| read(&self.history.inspector))
+                }),
             }
         } else {
             HistoryPlace {
-                list: self.frame.history_list,
+                of: self.history.of.clone(),
+                all_branches: self.history.all_branches,
                 query: self.history.log.request(),
                 filter: self.history.filter.text.clone(),
                 cursor: self.frame.history_cursor.clone(),
@@ -701,7 +706,8 @@ impl AppState {
     /// History as it was in a review that is opened again, for when its tab is shown. The
     /// commits are read then.
     pub(crate) fn keep_history_place(&mut self, place: HistoryPlace) {
-        self.frame.history_list = place.list;
+        self.history.of = place.of.clone();
+        self.history.all_branches = place.all_branches;
         self.history.log.query = place.query.clone();
         self.history.filter = TextEdit::new(place.filter.clone());
         self.frame.history_again = Some(place);
@@ -723,10 +729,10 @@ impl AppState {
         }
     }
 
-    /// The next time History shows it is `list` from its top, with no commit open.
-    pub(crate) fn start_history_at(&mut self, list: HistorySubView) {
-        self.frame.history_list = Some(list);
+    /// The next time History shows it is its list from the top, with no commit open.
+    pub(crate) fn start_history(&mut self) {
         self.frame.history_commit = None;
+        self.frame.history_alone = false;
         self.frame.history_cursor = ListRow::default();
         self.frame.history_file = None;
         self.frame.history_again = None;
@@ -735,7 +741,7 @@ impl AppState {
     /// Another tab than History comes on screen: its commit and its place in the list are put
     /// aside, and the navigator lists files again.
     pub(crate) fn leave_history(&mut self) {
-        if self.view() != WorkspaceView::Repo || self.history.sub_view == HistorySubView::Files {
+        if self.tab() != WindowTab::History {
             return;
         }
         self.keep_keyboard();
@@ -745,13 +751,13 @@ impl AppState {
             self.frame.history_again = Some(self.history_place());
             self.history.opening = None;
         }
-        self.frame.history_list = Some(self.history.sub_view);
+        self.frame.history_alone = self.history.alone;
         self.frame.history_cursor = self.history_place().cursor;
         self.history.cursor_again = None;
         self.frame.history_commit = self.history.inspector.take();
         self.frame.history_file = self.history.file.take();
         self.history.inspector_seq += 1;
-        self.history.sub_view = HistorySubView::Files;
+        self.history.close();
         self.history.version += 1;
     }
 
@@ -803,14 +809,10 @@ impl AppState {
 
     /// Goes back to where the last `\` started, when the reader is still on the line it went
     /// to. Returns whether it did.
-    fn cross_back(&mut self, to: WindowTab) -> bool {
+    fn cross_back(&mut self, to: WindowTab, here: Option<(String, u32)>) -> bool {
         let Some(crossing) = self.frame.crossing.take() else {
             return false;
         };
-        let here = self
-            .shown_path()
-            .map(str::to_string)
-            .zip(self.cursor_line().map(|(_, line)| line));
         if crossing.from != to || here.as_ref() != Some(&crossing.landed) {
             return false;
         }
@@ -862,7 +864,8 @@ impl AppState {
                 return;
             }
         }
-        if self.cross_back(WindowTab::Code) {
+        let line = self.cursor_line().map(|(_, line)| line);
+        if self.cross_back(WindowTab::Code, Some(path.clone()).zip(line)) {
             return;
         }
         let origin = self.main_place();
@@ -875,10 +878,16 @@ impl AppState {
         };
         self.enter_view(WorkspaceView::Repo);
         self.main_view_mode = MainViewMode::Source;
-        self.pending_repo_handoff = Some((path.clone(), line));
-        self.ensure_repo_files_loaded();
-        if self.repo_files_loaded && self.repo_files_target.as_ref() == Some(&self.repo_target()) {
-            self.resolve_repo_handoff(tx);
+        if self.is_read_only_browse() {
+            self.open_line_of_changes(&path, line);
+        } else {
+            self.pending_repo_handoff = Some((path.clone(), line));
+            self.ensure_repo_files_loaded();
+            if self.repo_files_loaded
+                && self.repo_files_target.as_ref() == Some(&self.repo_target())
+            {
+                self.resolve_repo_handoff(tx);
+            }
         }
         self.frame.crossing = origin.map(|origin| Crossing {
             from: WindowTab::Changes,
@@ -890,15 +899,22 @@ impl AppState {
     /// Opens the file and line of Code in Changes: the diff of a changed file, with more
     /// context when the line is outside it, or the source of an unchanged one.
     pub(crate) fn see_in_changes(&mut self, tx: Option<&mut Tx>) {
-        let Some(path) = self.shown_path().map(str::to_string) else {
-            self.show_tab(WindowTab::Changes, tx);
-            return;
-        };
-        if self.cross_back(WindowTab::Changes) {
+        match self.place_for_changes() {
+            None => self.show_tab(WindowTab::Changes, tx),
+            Some((path, Some(line))) => self.cross_to_changes(path, line, tx),
+            // The line is of another version of the file: it is worked out first.
+            Some((path, None)) => self.ask_line_for_changes(path),
+        }
+    }
+
+    /// Shows line `line` of the file at `path`, as the review has it, in Changes.
+    pub(crate) fn cross_to_changes(&mut self, path: String, line: u32, tx: Option<&mut Tx>) {
+        if self.tab() != WindowTab::Code
+            || self.cross_back(WindowTab::Changes, Some((path.clone(), line)))
+        {
             return;
         }
         let origin = self.main_place();
-        let line = self.cursor_line().map_or(1, |(_, line)| line);
         self.enter_view(WorkspaceView::Review);
         self.navigate_to_diff_target(path.clone(), line, DiffSide::New, false, false, tx);
         self.frame.crossing = origin.map(|origin| Crossing {
@@ -921,7 +937,7 @@ impl AppState {
         let (list, panel) = match self.tab() {
             WindowTab::Overview => (false, false),
             WindowTab::Changes | WindowTab::Code => (self.nav_open, self.panel_wanted()),
-            WindowTab::History => (!self.frame.history_list_hidden, false),
+            WindowTab::History => return self.history_panes(room),
         };
         fit_panes(
             room,
@@ -968,9 +984,9 @@ impl AppState {
         self.inspector_open || self.side_form().is_some()
     }
 
-    /// Whether the side panel is on screen.
+    /// Whether the side panel is on screen. History has a commit in its place.
     pub fn panel_shown(&self) -> bool {
-        self.panes().panel.is_some()
+        self.tab() != WindowTab::History && self.panes().panel.is_some()
     }
 
     /// `b` / `⌘B`: hides or shows the list on the left. In a window too narrow for the list
@@ -981,9 +997,7 @@ impl AppState {
                 self.status_message =
                     Some("The file list is beside the changes (2) and the code (3).".to_string());
             }
-            WindowTab::History => {
-                self.frame.history_list_hidden = !self.frame.history_list_hidden;
-            }
+            WindowTab::History => self.toggle_refs(),
             WindowTab::Changes | WindowTab::Code => {
                 if !self.list_shown() {
                     self.nav_open = true;
@@ -1096,6 +1110,7 @@ impl AppState {
                 }
                 return;
             }
+            WindowTab::Code if self.search_list_shown() => return self.next_file_of_search(tx),
             WindowTab::Code => {}
         }
         let rows = self.nav_rows();
@@ -1745,25 +1760,9 @@ fn code_bar(controls: El, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 }
 
 fn history_bar(controls: El, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    // As high as the button beside it: this bar has none of its own.
+    let controls = controls.min_h(theme.fonts.small.line_height + 10.0);
     review_facts(controls, s, theme, kit).children(snapshot_badge(s, theme, kit))
-}
-
-/// What History shows beside its list while no commit is chosen.
-pub(crate) fn no_commit_pane(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let hint = match s.history.sub_view {
-        HistorySubView::Branches => {
-            "Enter browses the files of a branch or tag, c compares it, v lists its commits."
-        }
-        _ => "Choose a commit and press Enter to read it.",
-    };
-    let pane = col()
-        .key(crate::focus_ui::MAIN_PANE_EMPTY_KEY)
-        .grow(1.0)
-        .min_w(0.0)
-        .h_full()
-        .padding(24.0)
-        .child(text(hint).wrap().font(theme.ui(kit)).color(theme.muted));
-    crate::focus_ui::pane_region(pane, FocusPane::Diff, "Commit", s, theme)
 }
 
 /// The navigator lists the files `tab` shows.

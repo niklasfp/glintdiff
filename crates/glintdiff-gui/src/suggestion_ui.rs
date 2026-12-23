@@ -10,7 +10,7 @@ use glintdiff_core::assistant::panel::{
 use glintdiff_core::comment_labels::display_name;
 use glintdiff_core::comment_location;
 use glintdiff_core::store::{CommentEdit, CommentProposal};
-use glintdiff_core::workspace_view::MainViewMode;
+use glintdiff_core::workspace_view::{MainViewMode, WorkspaceView};
 use rune::{Cursor, El, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
@@ -217,9 +217,18 @@ impl AppState {
             let focused = self.focused.as_ref().filter(|f| f.stat.path == path)?;
             comment_location::hunk_line(&focused.diff, hash)
         });
+        // Its card is in the diff, and its line is one of the review: Code can show the file as
+        // another commit has it.
+        let from_code = self.view() == WorkspaceView::Repo;
+        if from_code {
+            if let Some(here) = self.current_jump_location() {
+                self.jump_history.push(here);
+            }
+            self.enter_view(WorkspaceView::Review);
+        }
         match line.map(|line| (side, line)).or(hunk) {
             Some((side, line)) => {
-                self.navigate_to_diff_target(path, line, side, true, false, Some(tx))
+                self.navigate_to_diff_target(path, line, side, !from_code, false, Some(tx))
             }
             // The file as a whole: its card is at the top of the diff.
             None => self.select_file(&path),

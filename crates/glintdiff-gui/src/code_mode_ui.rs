@@ -145,11 +145,13 @@ impl AppState {
             return CodeModeState::Refused(CodeModeRefusal::NoWorkingTree);
         };
         let workdir = ws.context.workdir.as_path();
+        // One file read as an older commit has it is as read-only as a ref that is browsed.
+        let version = self.version_as_ref();
         code_mode_state(
             &CodeModeFacts {
                 allow_code_mode: self.app_config.assistant.allow_code_mode,
                 target: &self.config.target,
-                browse: self.browse_ref(),
+                browse: self.browse_ref().or(version.as_ref()),
                 workdir: Some(workdir),
                 worktree: WorktreePresence::Present,
                 config: &self.app_config.assistant,
@@ -427,6 +429,14 @@ impl AppState {
         if self.assistant_runners.busy_mode().is_some() {
             self.status_message =
                 Some("The agent is still answering the previous question.".to_string());
+            return false;
+        }
+        // An older version of one file leaves an agent at work alone, but no question is asked
+        // from there: it would be about another text than the agent works on.
+        if self.reads_old_version()
+            && let CodeModeState::Refused(refusal) = self.code_mode_check()
+        {
+            self.status_message = Some(crate::frame_ui::tab_words(&refusal.sentence()));
             return false;
         }
         let Some(ws) = &self.workspace else {

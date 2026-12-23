@@ -31,6 +31,7 @@ pub mod diff;
 mod emoji;
 pub mod error;
 pub mod export;
+pub mod file_versions;
 pub mod focus;
 pub mod font_settings;
 pub mod front_matter;
@@ -563,6 +564,8 @@ pub struct ReviewWorkspace {
     pub session: ReviewSession,
     pub target: DiffTarget,
     pub symbol_cache: RepoSymbolCache,
+    /// The refs that point at commits, once the history asked for them.
+    pub ref_names: history::KeptRefNames,
     pub merges: KnownMerges,
 }
 
@@ -591,6 +594,7 @@ impl ReviewWorkspace {
             session,
             target,
             symbol_cache: RepoSymbolCache::new(),
+            ref_names: Default::default(),
             merges: KnownMerges::default(),
         })
     }
@@ -598,6 +602,7 @@ impl ReviewWorkspace {
     /// Re-reads Git refs, `.gitattributes`, and session metadata (called on explicit `r` reload).
     pub fn reload(&mut self, cli_base: Option<&str>) -> Result<()> {
         self.symbol_cache.clear();
+        self.forget_ref_names();
         let (context, session) = resolve_review(&self.git, &self.store, cli_base, &self.target)?;
         self.attrs = self.git.load_gitattributes_for(&context, &self.target);
         self.context = context;
@@ -610,6 +615,7 @@ impl ReviewWorkspace {
     /// possibly ending at other commits when a ref moved in between.
     pub fn adopt(&mut self, context: RepoContext, session: ReviewSession, target: DiffTarget) {
         self.symbol_cache.clear();
+        self.forget_ref_names();
         self.attrs = self.git.load_gitattributes_for(&context, &target);
         self.context = context;
         self.session = session;

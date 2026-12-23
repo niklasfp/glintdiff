@@ -184,6 +184,7 @@ impl AppState {
         }
         // The lines of the file being left stay until its version arrives; the answer is the
         // one load site that asks for the source, and it asks for one blame after it.
+        self.leave_for_version(&target.path);
         self.open_repo_file_at_rev(&target.path, &target.rev, target.line);
         self.status_message = Some("Blaming the parent commit.".to_string());
     }

@@ -11,6 +11,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::sync::Arc;
 
 use gix::bstr::ByteSlice;
 use serde::{Deserialize, Serialize};
@@ -100,6 +101,10 @@ pub enum CommitScope {
     AllBranches,
     /// One branch, tag or other revision, as it was resolved when the scope was chosen.
     Ref(String),
+    /// The commits `head` has and `base` does not: what a branch or a pull request adds.
+    Added { head: String, base: String },
+    /// The commits `head` shares with `base`, from their merge bases on: what it builds on.
+    Shared { head: String, base: String },
 }
 
 impl CommitScope {
@@ -109,12 +114,13 @@ impl CommitScope {
         match self {
             Self::Head => "HEAD".to_string(),
             Self::AllBranches => "All branches".to_string(),
-            Self::Ref(name) => name
-                .strip_prefix("refs/heads/")
-                .or_else(|| name.strip_prefix("refs/remotes/"))
-                .or_else(|| name.strip_prefix("refs/tags/"))
-                .unwrap_or(name)
-                .to_string(),
+            Self::Ref(name) | Self::Added { head: name, .. } | Self::Shared { head: name, .. } => {
+                name.strip_prefix("refs/heads/")
+                    .or_else(|| name.strip_prefix("refs/remotes/"))
+                    .or_else(|| name.strip_prefix("refs/tags/"))
+                    .unwrap_or(name)
+                    .to_string()
+            }
         }
     }
 
@@ -123,7 +129,7 @@ impl CommitScope {
     pub fn cycled(&self) -> Self {
         match self {
             Self::AllBranches => Self::Head,
-            Self::Head | Self::Ref(_) => Self::AllBranches,
+            _ => Self::AllBranches,
         }
     }
 }
@@ -416,6 +422,9 @@ impl FileHistory {
     }
 }
 
+/// The heading of the contributors in [`dossier_rows`].
+pub const CONTRIBUTORS_HEADING: &str = "Contributors";
+
 /// The rows a file's dossier adds to the `File Info` tab, below the rows the source file
 /// itself gives (`workspace_view::file_info_rows`). The commit rows open their commit.
 pub fn dossier_rows(dossier: &FileDossier) -> Vec<crate::workspace_view::FileInfoRow> {
@@ -454,7 +463,7 @@ pub fn dossier_rows(dossier: &FileDossier) -> Vec<crate::workspace_view::FileInf
         if dossier.commits_truncated {
             rows.push(FileInfoRow::new("History", "the newest commits are shown"));
         }
-        rows.push(FileInfoRow::heading("Contributors"));
+        rows.push(FileInfoRow::heading(CONTRIBUTORS_HEADING));
         for contributor in &dossier.contributors {
             rows.push(FileInfoRow::new(
                 "Author",
@@ -634,6 +643,28 @@ pub fn parse_trailers(message: &str) -> Vec<Trailer> {
         }
     }
     trailers
+}
+
+/// The lines of a commit message below its subject, without the block [`parse_trailers`] reads
+/// and without blank lines around them.
+pub fn message_body(message: &str) -> Vec<&str> {
+    let blank = |line: &&str| line.trim().is_empty();
+    let mut lines: Vec<&str> = message
+        .trim_end()
+        .lines()
+        .skip_while(blank)
+        .skip(1)
+        .collect();
+    if !parse_trailers(message).is_empty() {
+        // The trailers are the last paragraph.
+        let start = lines.iter().rposition(|line| line.trim().is_empty());
+        let start = start.unwrap_or(0);
+        lines.truncate(start);
+    }
+    while lines.last().is_some_and(blank) {
+        lines.pop();
+    }
+    lines.into_iter().skip_while(blank).collect()
 }
 
 /// `Token: value` when `line` is a trailer line: a token of ASCII letters, digits and hyphens,
@@ -866,7 +897,7 @@ pub fn commit_log(
     query: &CommitLogQuery,
     links: &LinkResolver,
 ) -> Result<CommitLogPage> {
-    commit_log_capped(git, head_oid, query, links, MAX_LOG_SCAN)
+    log_page(git, head_oid, query, links, MAX_LOG_SCAN, None)
 }
 
 /// [`commit_log`] with an explicit scan cap, for a test of the cut list.
@@ -878,17 +909,38 @@ pub fn commit_log_capped(
     links: &LinkResolver,
     max_scan: usize,
 ) -> Result<CommitLogPage> {
+    log_page(git, head_oid, query, links, max_scan, None)
+}
+
+/// A page of a log; `names` are the refs that point at commits when they have been read.
+fn log_page(
+    git: &GitRepository,
+    head_oid: Option<&str>,
+    query: &CommitLogQuery,
+    links: &LinkResolver,
+    max_scan: usize,
+    names: Option<Arc<RefNames>>,
+) -> Result<CommitLogPage> {
     let mut repo = git.handle();
     repo.object_cache_size_if_unset(HISTORY_OBJECT_CACHE_BYTES);
-    let tips = scope_tips(&repo, head_oid, &query.scope)?;
+    if let CommitScope::Added { head, base } = &query.scope {
+        return added_log(&repo, head, base, query, links, max_scan, names);
+    }
+    let tips = match (&query.scope, query.cursor.as_ref()) {
+        // The merge bases a walk started from are in its cursor.
+        (
+            CommitScope::Shared { .. },
+            Some(HistoryCursor {
+                start: Some(start), ..
+            }),
+        ) => start.split(',').filter_map(|id| id.parse().ok()).collect(),
+        _ => scope_tips(&repo, head_oid, &query.scope)?,
+    };
     if tips.is_empty() {
         return Ok(CommitLogPage::default());
     }
     let start = walk_start(&tips);
-    let decorations = ref_decorations(&repo);
-    let mailmap = repo.open_mailmap();
-    let head_name = repo.head_name().ok().flatten();
-    let head_id = repo.head_id().ok().map(|id| id.detach());
+    let reader = LogReader::new(&repo, query, links, names);
     let (mut walk, resumed) = start_walk(&repo, &tips, &start, query.cursor.as_ref());
 
     // A resumed page continues the saved walk; a re-walk starts over and skips the rows that
@@ -902,7 +954,6 @@ pub fn commit_log_capped(
     };
     let mut entries = Vec::new();
     let mut cut = false;
-    let text = query.text.trim().to_lowercase();
     loop {
         if scanned >= max_scan {
             cut = !walk.is_empty();
@@ -912,44 +963,14 @@ pub fn commit_log_capped(
             break;
         };
         scanned += 1;
-        let Some((id, commit)) = commit else {
+        let Some(entry) = commit.and_then(|(id, commit)| reader.entry(id, &commit)) else {
             continue;
         };
-        let parents: Vec<String> = commit.parent_ids().map(|id| id.to_string()).collect();
-        if query.hide_merges && parents.len() > 1 {
-            continue;
-        }
-        let message = clip_bytes(
-            commit.message_raw_sloppy().to_str_lossy().as_ref(),
-            MAX_COMMIT_MESSAGE_BYTES,
-        );
-        let (subject, body) = split_subject(&message);
-        let (author_name, author_email, authored_at) = author_of(&commit, &mailmap);
-        if !text.is_empty() && !matches_text(&text, &subject, &body, &author_name, &author_email) {
-            continue;
-        }
         if skip > 0 {
             skip -= 1;
             continue;
         }
-        let oid = id.to_string();
-        let refs = decorate(
-            decorations.get(&id).map_or(&[][..], Vec::as_slice),
-            id,
-            head_name.as_ref(),
-            head_id,
-        );
-        entries.push(CommitLogEntry {
-            short_oid: short_id(&oid),
-            oid,
-            author_name,
-            author_email,
-            authored_at,
-            pull_request: links.merge_request_reference(&message),
-            subject,
-            parents,
-            refs,
-        });
+        entries.push(entry);
         if entries.len() == COMMIT_PAGE_SIZE {
             break;
         }
@@ -963,12 +984,127 @@ pub fn commit_log_capped(
     })
 }
 
+/// Reads commits as the rows of one log: with the refs that point at them, and only those its
+/// filters let through.
+struct LogReader<'a> {
+    decorations: Arc<RefNames>,
+    mailmap: gix::mailmap::Snapshot,
+    head_name: Option<gix::refs::FullName>,
+    head_id: Option<gix::ObjectId>,
+    text: String,
+    hide_merges: bool,
+    links: &'a LinkResolver,
+}
+
+impl<'a> LogReader<'a> {
+    fn new(
+        repo: &gix::Repository,
+        query: &CommitLogQuery,
+        links: &'a LinkResolver,
+        names: Option<Arc<RefNames>>,
+    ) -> Self {
+        Self {
+            decorations: names.unwrap_or_else(|| Arc::new(ref_decorations(repo))),
+            mailmap: repo.open_mailmap(),
+            head_name: repo.head_name().ok().flatten(),
+            head_id: repo.head_id().ok().map(|id| id.detach()),
+            text: query.text.trim().to_lowercase(),
+            hide_merges: query.hide_merges,
+            links,
+        }
+    }
+
+    /// The row of a commit; `None` when a filter leaves it out.
+    fn entry(&self, id: gix::ObjectId, commit: &gix::Commit<'_>) -> Option<CommitLogEntry> {
+        let parents: Vec<String> = commit.parent_ids().map(|id| id.to_string()).collect();
+        if self.hide_merges && parents.len() > 1 {
+            return None;
+        }
+        let message = clip_bytes(
+            commit.message_raw_sloppy().to_str_lossy().as_ref(),
+            MAX_COMMIT_MESSAGE_BYTES,
+        );
+        let (subject, body) = split_subject(&message);
+        let (author_name, author_email, authored_at) = author_of(commit, &self.mailmap);
+        if !self.text.is_empty()
+            && !matches_text(&self.text, &subject, &body, &author_name, &author_email)
+        {
+            return None;
+        }
+        let oid = id.to_string();
+        let refs = decorate(
+            self.decorations.get(&id).map_or(&[][..], Vec::as_slice),
+            id,
+            self.head_name.as_ref(),
+            self.head_id,
+        );
+        Some(CommitLogEntry {
+            short_oid: short_id(&oid),
+            oid,
+            author_name,
+            author_email,
+            authored_at,
+            pull_request: self.links.merge_request_reference(&message),
+            subject,
+            parents,
+            refs,
+        })
+    }
+}
+
+/// A page of [`CommitScope::Added`]: the walk that tells these commits from the shared ones is
+/// made again for each page, bounded like the count of commits ahead, because a page of it is
+/// rarely more than one.
+fn added_log(
+    repo: &gix::Repository,
+    head: &str,
+    base: &str,
+    query: &CommitLogQuery,
+    links: &LinkResolver,
+    max_scan: usize,
+    names: Option<Arc<RefNames>>,
+) -> Result<CommitLogPage> {
+    let of = |rev: &str| resolve_commit(repo, rev).ok_or(CoreError::InvalidRef(rev.to_string()));
+    let budget = crate::refs::AHEAD_BEHIND_POP_BUDGET.min(max_scan);
+    let (added, truncated) = crate::refs::commits_added(repo, of(head)?, of(base)?, budget);
+    let reader = LogReader::new(repo, query, links, names);
+    let shown = query.cursor.as_ref().map_or(0, |cursor| cursor.skip);
+    // One row more than a page says whether there is another page.
+    let mut entries: Vec<CommitLogEntry> = added
+        .iter()
+        .filter_map(|id| reader.entry(*id, &repo.find_commit(*id).ok()?))
+        .skip(shown)
+        .take(COMMIT_PAGE_SIZE + 1)
+        .collect();
+    let more = entries.len() > COMMIT_PAGE_SIZE;
+    entries.truncate(COMMIT_PAGE_SIZE);
+    let next = more.then(|| HistoryCursor {
+        skip: shown + entries.len(),
+        ..HistoryCursor::default()
+    });
+    Ok(CommitLogPage {
+        truncated: truncated && next.is_none(),
+        entries,
+        next,
+    })
+}
+
 /// One commit in full, with the files it changes against its first parent.
 pub fn commit_detail(
     git: &GitRepository,
     context: &RepoContext,
     rev: &str,
     links: &LinkResolver,
+) -> Result<CommitDetail> {
+    detail_of(git, context, rev, links, None)
+}
+
+fn detail_of(
+    git: &GitRepository,
+    context: &RepoContext,
+    rev: &str,
+    links: &LinkResolver,
+    names: Option<Arc<RefNames>>,
 ) -> Result<CommitDetail> {
     let repo = git.handle();
     let id = repo
@@ -988,7 +1124,7 @@ pub fn commit_detail(
     );
     let (subject, _) = split_subject(&message);
     let (author_name, author_email, authored_at) = author_of(&commit, &repo.open_mailmap());
-    let decorations = ref_decorations(&repo);
+    let decorations = names.unwrap_or_else(|| Arc::new(ref_decorations(&repo)));
     let refs = decorate(
         decorations.get(&id).map_or(&[][..], Vec::as_slice),
         id,
@@ -1007,6 +1143,8 @@ pub fn commit_detail(
     let mut file_context = context.clone();
     file_context.merge_base_oid = first_parent;
     file_context.head_oid = Some(id.to_string());
+    // The part of the review that is shown says nothing about this commit.
+    file_context.part = crate::review_scope::ResolvedPart::All;
     let mut files = git.list_change_rows(&file_context, &DiffTarget::CommittedOnly, None)?;
     let files_truncated = files.len() > MAX_COMMIT_FILES;
     files.truncate(MAX_COMMIT_FILES);
@@ -1210,12 +1348,14 @@ pub fn file_history_capped(
 pub fn file_dossier(
     ws: &ReviewWorkspace,
     path: &str,
-    head: Option<&str>,
+    rev: Option<&str>,
     links: &LinkResolver,
 ) -> Result<FileDossier> {
-    let blob = ws
-        .git
-        .read_repo_file(&ws.context, &ws.target, path, false)?;
+    let blob = match rev {
+        Some(rev) => ws.git.read_repo_file_at_rev(path, rev, false)?,
+        None => (ws.git).read_repo_file(&ws.context, &ws.target, path, false)?,
+    };
+    let head = rev.or(ws.context.head_oid.as_deref());
     let lines = (!blob.is_binary && !blob.truncated).then(|| blob.text.lines().count());
     let history = file_history_capped(&ws.git, head, path, None, links, MAX_HISTORY_SCAN)?;
     let mut contributors: HashMap<(String, String), usize> = HashMap::new();
@@ -1277,17 +1417,37 @@ impl ReviewWorkspace {
         rev: Option<&str>,
         links: &LinkResolver,
     ) -> Result<CommitLogPage> {
-        commit_log(
+        log_page(
             &self.git,
             rev.or(self.context.head_oid.as_deref()),
             query,
             links,
+            MAX_LOG_SCAN,
+            Some(self.ref_names()),
         )
+    }
+
+    /// The branches and tags by the commit they point at. Reading them takes as long as there
+    /// are refs, so it is done once for all the pages and commits that are asked for after
+    /// each other, until the review is read again ([`Self::forget_ref_names`]).
+    fn ref_names(&self) -> Arc<RefNames> {
+        let mut kept = match self.ref_names.0.lock() {
+            Ok(kept) => kept,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let read = || Arc::new(ref_decorations(&self.git.handle()));
+        Arc::clone(kept.get_or_insert_with(read))
+    }
+
+    /// Branches and tags are read again for the next commit that is asked for.
+    pub fn forget_ref_names(&mut self) {
+        self.ref_names = Default::default();
     }
 
     /// One commit in full, for the commit inspector.
     pub fn commit_detail(&self, rev: &str, links: &LinkResolver) -> Result<CommitDetail> {
-        commit_detail(&self.git, &self.context, rev, links)
+        let names = Some(self.ref_names());
+        detail_of(&self.git, &self.context, rev, links, names)
     }
 
     /// A page of the commits that touched `path`. `rev` is the revision the history is of;
@@ -1308,7 +1468,7 @@ impl ReviewWorkspace {
         )
     }
 
-    /// The dossier of `path`, for the `File Info` tab. `rev` is the revision the history is
+    /// The dossier of `path`, for the `File Info` tab. `rev` is the revision it is
     /// of; `None` is the review's head.
     pub fn file_dossier(
         &self,
@@ -1316,7 +1476,7 @@ impl ReviewWorkspace {
         rev: Option<&str>,
         links: &LinkResolver,
     ) -> Result<FileDossier> {
-        file_dossier(self, path, rev.or(self.context.head_oid.as_deref()), links)
+        file_dossier(self, path, rev, links)
     }
 }
 
@@ -1342,6 +1502,18 @@ fn scope_tips(
                 .map_err(|_| CoreError::InvalidRef(name.clone()))?
                 .id;
             Ok(vec![id])
+        }
+        CommitScope::Added { head, .. } => Ok(resolve_commit(repo, head).into_iter().collect()),
+        CommitScope::Shared { head, base } => {
+            let of = |rev: &str| {
+                resolve_commit(repo, rev).ok_or_else(|| CoreError::InvalidRef(rev.to_string()))
+            };
+            let (head, base) = (of(head)?, of(base)?);
+            // All of them: branches that merged each other have several, and each has commits
+            // below it that the others do not. Two histories with nothing in common share
+            // nothing.
+            let shared = repo.merge_bases_many(head, &[base]).unwrap_or_default();
+            Ok(shared.into_iter().map(|id| id.detach()).collect())
         }
         CommitScope::AllBranches => {
             let mut tips = Vec::new();
@@ -1374,11 +1546,19 @@ fn scope_tips(
     }
 }
 
+/// The names of refs by the commit they point at.
+type RefNames = HashMap<gix::ObjectId, Vec<RefDecoration>>;
+
+/// The names of refs a review keeps from the first commit it was asked for until it is read
+/// again ([`ReviewWorkspace::forget_ref_names`]). Empty at first.
+#[derive(Debug, Default)]
+pub struct KeptRefNames(std::sync::Mutex<Option<Arc<RefNames>>>);
+
 /// The decorations of every ref, by the commit each one points at. Each namespace is read
 /// on its own, so refs that are not heads, remotes or tags (a review server's
 /// `refs/changes/…`) never crowd them out of the bound.
-fn ref_decorations(repo: &gix::Repository) -> HashMap<gix::ObjectId, Vec<RefDecoration>> {
-    let mut out: HashMap<gix::ObjectId, Vec<RefDecoration>> = HashMap::new();
+fn ref_decorations(repo: &gix::Repository) -> RefNames {
+    let mut out = RefNames::new();
     let Ok(references) = repo.references() else {
         return out;
     };
@@ -1480,6 +1660,31 @@ fn decorate(
 fn entry_id(tree: &gix::Tree<'_>, path: &str) -> Option<gix::ObjectId> {
     let entry = tree.lookup_entry_by_path(path).ok().flatten()?;
     (!entry.mode().is_tree() && !entry.mode().is_commit()).then(|| entry.object_id())
+}
+
+/// Where the file `path` of commit `rev` was before that commit: its first parent, and the path
+/// it had there, which is another one when the commit renamed it. `None` for the first commit
+/// and for a file the commit added.
+pub(crate) fn in_first_parent(
+    git: &GitRepository,
+    rev: &str,
+    path: &str,
+) -> Option<(String, String)> {
+    let repo = git.handle();
+    let commit = repo.find_commit(resolve_commit(&repo, rev)?).ok()?;
+    let id = commit.id;
+    let parent = commit.parent_ids().next()?.detach();
+    let before = repo.find_commit(parent).ok()?.tree().ok()?;
+    let was = match entry_id(&before, path) {
+        Some(_) => path.to_string(),
+        // Only such a commit reads the whole tree, as in `file_history`.
+        None => {
+            change_of(git, context_of(git, Some(parent), Some(id)), path)
+                .ok()??
+                .old_path?
+        }
+    };
+    Some((parent.to_string(), was))
 }
 
 /// The change row of `path` in `context`, when the commit changes it.

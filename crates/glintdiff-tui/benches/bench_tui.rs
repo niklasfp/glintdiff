@@ -298,6 +298,9 @@ fn worker_msg(resp: WorkerResp) -> Msg {
         WorkerResp::PeekSnippetLoaded { seq, snippet } => {
             Msg::WorkerPeekSnippetLoaded { seq, snippet }
         }
+        WorkerResp::LineFound { .. } => {
+            unreachable!("the terminal app asks for no line of another version")
+        }
         WorkerResp::JobDone(ImagePrepared { key, result }) => {
             Msg::WorkerImagePrepared { key, result }
         }
@@ -387,6 +390,7 @@ fn response_kind(resp: &WorkerResp) -> &'static str {
         | WorkerResp::ThreadActed { .. }
         | WorkerResp::PatternsImported { .. }
         | WorkerResp::WorktreesLoaded { .. }
+        | WorkerResp::LineFound { .. }
         | WorkerResp::Error { .. } => "other",
     }
 }

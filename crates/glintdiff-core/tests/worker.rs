@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use glintdiff_core::diff::DiffOptions;
+use glintdiff_core::file_versions::{FileVersion, LineIn};
 use glintdiff_core::git::{DiffTarget, FileChangeKind, FileChangeStat};
 use glintdiff_core::pull_request::PullRequestKey;
 use glintdiff_core::search::{SearchEvent, SearchQuery, SearchRequest};
@@ -1085,4 +1086,69 @@ fn a_search_polled_late_delivers_every_event_and_finishes() {
         worker.poll_search().is_empty(),
         "the finished run is let go of"
     );
+}
+
+#[test]
+fn a_version_of_a_file_and_the_line_in_it_are_answered_in_order() {
+    let dir = repo();
+    std::fs::write(dir.path().join("lib.rs"), "// top\npub fn one() {}\n").unwrap();
+    let worker = spawn(dir.path());
+    let target = DiffTarget::BranchAndWorkingTree;
+    let version = |seq: u64, path: &str| WorkerReq::LoadFileVersion {
+        seq,
+        path: path.to_string(),
+        rev: "HEAD".to_string(),
+        target: target.clone(),
+        allow_large: false,
+    };
+    worker.send(version(1, "lib.rs"));
+    let Resp::SourceLoaded {
+        seq: 1,
+        source,
+        gutter: Some(gutter),
+        syntax: 7,
+        behind: false,
+    } = next(&worker)
+    else {
+        panic!("the version of the commit");
+    };
+    // The commit added the lines after the third one.
+    let changed: Vec<usize> = (0..gutter.lines.len())
+        .filter(|line| gutter.lines[*line].is_marked())
+        .collect();
+    assert_eq!(changed, [3, 4, 5, 6]);
+
+    let find = |seq: u64, path: &str| WorkerReq::FindLine {
+        seq,
+        from: Box::new(LineIn::Shown(ShownFile::of_source(&source).expect("text"))),
+        line: 1,
+        to: Box::new(FileVersion {
+            path: path.to_string(),
+            rev: None,
+            target: target.clone(),
+        }),
+        allow_large: false,
+    };
+    worker.send(find(2, "lib.rs"));
+    worker.send(find(3, "gone.rs"));
+    worker.send(version(4, "gone.rs"));
+    assert!(matches!(
+        next(&worker),
+        Resp::LineFound {
+            seq: 2,
+            line: Some(1 | 2)
+        }
+    ));
+    assert!(matches!(
+        next(&worker),
+        Resp::LineFound { seq: 3, line: None }
+    ));
+    assert!(matches!(
+        next(&worker),
+        Resp::Error {
+            seq: 4,
+            task: WorkerTask::Source,
+            ..
+        }
+    ));
 }

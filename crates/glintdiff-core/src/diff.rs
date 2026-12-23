@@ -604,6 +604,43 @@ pub fn compute_interdiff(
     compute_file_diff(path, None, snapshot_text, current_text, opts)
 }
 
+/// The line of `new` that line `line` (counted from 1) of `old` is. A line that was replaced is
+/// the one in its place, a line that was removed the one that follows it, and a line past the
+/// end the last one.
+pub fn line_across(old: &str, new: &str, line: u32) -> u32 {
+    let old_lines = split_lines(old);
+    let new_lines = split_lines(new);
+    if old_lines.is_empty() {
+        return 1;
+    }
+    let input = InternedInput::new(
+        SliceTokens(old_lines.as_slice()),
+        SliceTokens(new_lines.as_slice()),
+    );
+    let mut diff = Diff::compute(Algorithm::Histogram, &input);
+    diff.postprocess_lines(&input);
+
+    let at = line.saturating_sub(1);
+    // Where the unchanged lines after the last change above `at` begin, in both texts.
+    let (mut old_from, mut new_from) = (0, 0);
+    for hunk in diff.hunks() {
+        if at < hunk.before.start {
+            break;
+        }
+        if at < hunk.before.end {
+            let last = hunk.after.len().saturating_sub(1) as u32;
+            let within = (at - hunk.before.start).min(last);
+            return clamp_line(hunk.after.start + within + 1, new_lines.len());
+        }
+        (old_from, new_from) = (hunk.before.end, hunk.after.end);
+    }
+    clamp_line(new_from + (at - old_from) + 1, new_lines.len())
+}
+
+fn clamp_line(line: u32, count: usize) -> u32 {
+    line.clamp(1, count.clamp(1, u32::MAX as usize) as u32)
+}
+
 /// Aligns unified hunk lines into side-by-side rows.
 fn build_side_by_side(lines: &[DiffLine]) -> Vec<SideBySideRow> {
     let mut rows = Vec::with_capacity(lines.len());
@@ -1468,5 +1505,22 @@ mod tests {
         }
         // The corpus must be real work, not a handful of short texts.
         assert!(lines > 100_000, "only {lines} lines compared");
+    }
+
+    #[test]
+    fn a_line_is_found_again_in_another_version_of_the_text() {
+        let old = "a\nb\nc\nd\ne\nf\n";
+        // Two lines come in at the top, `c` is another line, `e` goes.
+        let new = "x\ny\na\nb\nC\nd\nf\n";
+        let across: Vec<u32> = (1..=6).map(|line| line_across(old, new, line)).collect();
+        assert_eq!(across, [3, 4, 5, 6, 7, 7]);
+        let back: Vec<u32> = (1..=7).map(|line| line_across(new, old, line)).collect();
+        assert_eq!(back, [1, 1, 1, 2, 3, 4, 6]);
+        assert_eq!(line_across(old, old, 4), 4);
+        // Nothing to go to, a line past the end, and a text whose end was cut off.
+        assert_eq!(line_across(old, "", 4), 1);
+        assert_eq!(line_across("", old, 1), 1);
+        assert_eq!(line_across(old, old, 99), 6);
+        assert_eq!(line_across(old, "a\nb\n", 6), 2);
     }
 }

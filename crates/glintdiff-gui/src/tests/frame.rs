@@ -262,6 +262,7 @@ fn a_narrow_window_wraps_the_message_of_a_commit() {
         "a long line of words ".repeat(8)
     );
     state.history.inspector = Some(crate::history_ui::CommitInspector::new(detail));
+    state.history.alone = true;
     let mut rt = Runtime::new(state, view, (760.0, 700.0), Env::new(true, 2.0));
     rt.on_key = Some(handle_key);
     rt.frame(0.0);
@@ -377,14 +378,15 @@ pub(super) fn read_long_commit(rt: &mut Runtime<AppState>) -> (usize, f32) {
         s.history_activate();
     });
     settle(rt);
-    for _ in 0..8 {
+    text_key(rt, "l");
+    for _ in 0..80 {
         rt.update(|s, tx| {
-            s.focus = FocusPane::Diff;
-            s.history_move(crate::focus_ui::Move::PageDown, tx);
+            s.history_move(crate::focus_ui::Move::Down, tx);
         });
-        settle(rt);
+        rt.frame(1.0 / 60.0);
     }
-    let [x, y] = rect_center(element_rect(rt, crate::focus_ui::MAIN_PANE_KEY));
+    settle(rt);
+    let [x, y] = rect_center(element_rect(rt, crate::history_page::COMMIT_PANE_KEY));
     rt.wheel(x, y, -37.0);
     settle(rt);
     let reading = commit_reading(rt);
@@ -466,8 +468,8 @@ fn each_tab_keeps_the_pane_that_had_the_keyboard() {
     assert_eq!(show(&mut rt, "3"), FocusPane::Diff);
     assert_eq!(
         show(&mut rt, "4"),
-        FocusPane::Files,
-        "History starts at its list"
+        FocusPane::Diff,
+        "History starts at the commits"
     );
 }
 

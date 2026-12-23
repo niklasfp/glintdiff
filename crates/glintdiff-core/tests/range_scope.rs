@@ -5,8 +5,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use glintdiff_core::blame::{BlameRequest, blame_file};
 use glintdiff_core::diff::DiffOptions;
 use glintdiff_core::git::DiffTarget;
+use glintdiff_core::references::LinkResolver;
 use glintdiff_core::review_scope::{RangePart, ResolvedPart, scope_name, scope_note, scopes};
 use glintdiff_core::store::{AnchorKind, DerivedStatus, DiffSide, NewComment, ReviewStatus};
 use glintdiff_core::{FocusedFileView, ReviewWorkspace};
@@ -470,4 +472,42 @@ fn both_kinds_of_review_list_the_parts_that_can_be_shown() {
         scope_note(&ws.target, &ws.context, &ws.load_change_list().unwrap().1),
         None
     );
+}
+
+/// What a commit changed and which name a file had before it are facts about that commit. The part
+/// of the review that is shown changes neither.
+#[test]
+fn a_commit_and_a_blame_read_the_same_in_every_part() {
+    let repo = Repo::new();
+    std::fs::remove_file(repo.path.join("a.txt")).unwrap();
+    let text = lines("a", &[(5, "first"), (9, "with the new name")]);
+    std::fs::write(repo.path.join("renamed.txt"), text).unwrap();
+    let renamed = repo.commit("rename a");
+    repo.write("b", &[(5, "first"), (30, "last")]);
+    let last = repo.commit("more of b");
+
+    let whole = repo.open(RangePart::All);
+    publish(&whole);
+    let links = LinkResolver::default();
+    let files_of = |ws: &ReviewWorkspace| -> Vec<String> {
+        let detail = ws.commit_detail(&renamed, &links).unwrap();
+        detail.files.into_iter().map(|file| file.path).collect()
+    };
+    let name_before = |ws: &ReviewWorkspace| {
+        let request = BlameRequest::around("renamed.txt", 9);
+        let blamed = blame_file(&ws.git, &ws.context, &ws.target, &request, 1_800_000_000);
+        let file = blamed.unwrap();
+        let commit = file.at(9).unwrap().commit.clone().unwrap();
+        assert_eq!(commit.oid, renamed);
+        commit.path_at_commit
+    };
+    for part in [
+        RangePart::All,
+        RangePart::SinceReview,
+        RangePart::Commit { rev: last },
+    ] {
+        let ws = repo.open(part.clone());
+        assert_eq!(files_of(&ws), ["renamed.txt"], "{part:?}");
+        assert_eq!(name_before(&ws).as_deref(), Some("a.txt"), "{part:?}");
+    }
 }

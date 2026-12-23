@@ -414,20 +414,40 @@ fn ask_about_code(s: &mut AppState, line: CodeLine, tx: &mut Tx) {
     if !put_cursor_on(s, line, None, tx) {
         return;
     }
-    let Some(path) = s.selected_path.clone() else {
-        return;
-    };
-    let picked = picked.unwrap_or(PickedCode {
+    let mut picked = picked.unwrap_or(PickedCode {
         side: line.side,
         lines: (line.line, line.line),
         part: None,
     });
-    let place = glintdiff_core::comment_location::lines_label(
-        &path,
-        picked.side,
-        picked.lines.0,
-        picked.lines.1,
-    );
+    let place = match s.place_beside_older_version() {
+        // The assistant reads the file as it is now: the question names that one, and its line
+        // where the code is one line of which that is known.
+        Some((Some(path), now)) => match now.filter(|_| picked.lines.0 == picked.lines.1) {
+            Some(now) => {
+                picked.lines = (now, now);
+                Some((path, true))
+            }
+            None => Some((path, false)),
+        },
+        Some((None, _)) => None,
+        None => s.selected_path.clone().map(|path| (path, true)),
+    };
+    let Some((path, line_known)) = place else {
+        s.status_message = Some(
+            "The assistant reads the review, which does not have this file any more.".to_string(),
+        );
+        return;
+    };
+    let place = if line_known {
+        glintdiff_core::comment_location::lines_label(
+            &path,
+            picked.side,
+            picked.lines.0,
+            picked.lines.1,
+        )
+    } else {
+        path
+    };
     s.assistant_input = rune::TextEdit::new(glintdiff_core::assistant::chat::question_about(
         &s.assistant_input.text,
         &place,

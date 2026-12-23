@@ -74,6 +74,23 @@ where
         .to_string()
 }
 
+/// `at` with its time of day in `tz`, and with the year when it is not the year of `now` there:
+/// "Dec 3, 14:05", "Dec 31, 2025, 14:05". The rows of a list of commits show it, where several
+/// of one day follow each other.
+pub fn date_time<Tz: TimeZone>(at: DateTime<Utc>, now: DateTime<Utc>, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let local = at.with_timezone(tz);
+    let this_year = local.year() == now.with_timezone(tz).year();
+    let form = if this_year {
+        "%b %-d, %H:%M"
+    } else {
+        "%b %-d, %Y, %H:%M"
+    };
+    local.format(form).to_string()
+}
+
 /// `at` as a fixed stamp in `tz`, for text that is kept: "2026-12-03 14:05". The Markdown
 /// export writes it, where a relative time would be wrong the next day.
 pub fn stamp<Tz: TimeZone>(at: DateTime<Utc>, tz: &Tz) -> String
@@ -153,6 +170,14 @@ impl Clock {
         match self {
             Self::System => short(at, Utc::now(), &Local),
             Self::Fixed { now, offset } => short(at, *now, offset),
+        }
+    }
+
+    /// [`date_time`] for this clock.
+    pub fn date_time(&self, at: DateTime<Utc>) -> String {
+        match self {
+            Self::System => date_time(at, Utc::now(), &Local),
+            Self::Fixed { now, offset } => date_time(at, *now, offset),
         }
     }
 
@@ -330,6 +355,16 @@ mod tests {
             short(utc("2025-12-20T12:00:00Z"), now, &Utc),
             "Dec 20, 2025"
         );
+    }
+
+    #[test]
+    fn a_date_with_its_time_is_local_and_never_relative() {
+        let east = FixedOffset::east_opt(3600).unwrap();
+        let at = utc("2026-12-03T13:05:00Z");
+        assert_eq!(date_time(at, at, &east), "Dec 3, 14:05");
+        assert_eq!(date_time(at, at, &Utc), "Dec 3, 13:05");
+        let next_year = utc("2027-01-02T00:00:00Z");
+        assert_eq!(date_time(at, next_year, &Utc), "Dec 3, 2026, 13:05");
     }
 
     #[test]

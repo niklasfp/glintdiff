@@ -4271,6 +4271,7 @@ impl AppModel {
             main_view_mode: self.main_view_mode,
             rev: self.target.range_head().map(str::to_string),
             source_rev: self.source_rev.clone(),
+            tree: None,
         })
     }
 

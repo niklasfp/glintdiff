@@ -29,7 +29,9 @@ pub(super) fn fault_in_pane(s: &AppState) -> Option<String> {
     if tab == WindowTab::Changes && entry.is_some() && s.main_view_mode != in_view {
         return Some(format!("{path} is a source in Changes"));
     }
-    if s.config.target.includes_working_tree() && s.source_rev.is_none() && !s.dirty_banner {
+    let browsed = s.browse_ref().map(|browse| browse.rev.clone());
+    let of_commit = s.source_rev.clone().or(browsed);
+    if s.config.target.includes_working_tree() && of_commit.is_none() && !s.dirty_banner {
         let on_disk = std::fs::read_to_string(ws.git.workdir().join(path)).unwrap_or_default();
         let shown = match (s.main_view_mode, &s.focused, &s.source_view) {
             (MainViewMode::Diff, Some(diff), _) => {
@@ -42,6 +44,11 @@ pub(super) fn fault_in_pane(s: &AppState) -> Option<String> {
         if shown != on_disk {
             return Some(format!("{path} is old on {tab:?} and nothing says so"));
         }
+    }
+    if let (Some(rev), Some(source)) = (&of_commit, &s.source_view)
+        && git_text(ws.git.workdir(), &format!("{rev}:{path}")) != source.blob.text
+    {
+        return Some(format!("{path} is not the one of {rev}"));
     }
     let entry = entry?;
     if let Some(change) = s.shown_change()
@@ -68,6 +75,30 @@ pub(super) fn fault_in_pane(s: &AppState) -> Option<String> {
         }
     }
     None
+}
+
+/// The text of `object`, a commit and a path.
+fn git_text(repo: &Path, object: &str) -> String {
+    let out = std::process::Command::new("git")
+        .args(["show", object])
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{object}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// What is stored of the review on screen: its comments, and the files that are marked.
+fn written(s: &AppState) -> (usize, Vec<String>) {
+    let ws = s.workspace.as_ref().unwrap();
+    let comments = ws.store.list_comments(ws.session.id, None).unwrap().len();
+    let mut marked: Vec<String> = Vec::new();
+    for path in [PRICING, PRICING_TEST] {
+        let file = ws.store.file_review(ws.session.id, path).unwrap();
+        let hunks = ws.store.list_hunk_reviews(ws.session.id, path).unwrap();
+        marked.push(format!("{path}: {file:?} {}", hunks.len()));
+    }
+    (comments, marked)
 }
 
 pub(super) fn git(repo: &Path, args: &[&str]) {
@@ -339,7 +370,8 @@ fn a_commit_opened_in_changes_without_a_file_leaves_the_keyboard_in_a_pane() {
         settle(&mut rt);
         open_commit_row(&mut rt, 0);
         if hide_list {
-            text_key(&mut rt, "b");
+            press(&mut rt, Key::Text("b".into()), command());
+            assert!(rt.state.frame.history_list_hidden);
         }
         rt.update(|s, _| {
             s.hold_answers();
@@ -368,6 +400,10 @@ struct FreePlay {
     edits: usize,
     /// The titles of items that were taken out of the strip while another one showed.
     closed: Vec<crate::strip_ui::OpenTitle>,
+    /// The reader goes to older versions of a file too, and chooses parts of the review.
+    versions: bool,
+    /// How often an older version was the one a mark or a comment was asked for.
+    refused: usize,
 }
 
 impl FreePlay {
@@ -496,8 +532,11 @@ impl FreePlay {
         let s = &self.rt.state;
         let (dialog, covered) = (s.dialog_open(), s.covers_review());
         let waits = s.is_loading() || s.is_opening_repository();
+        if self.versions && !dialog && !covered && s.reads_old_version() && dice.roll(5) == 0 {
+            return ["mark", "comment"][dice.roll(2) as usize];
+        }
         loop {
-            return match dice.roll(36) {
+            return match dice.roll(if self.versions { 44 } else { 36 }) {
                 0..=6 if waits => "answer",
                 7 if waits => "all",
                 8..=9 if dialog || covered => "Esc",
@@ -523,6 +562,9 @@ impl FreePlay {
                 33 => "Tab",
                 34 => "line",
                 35 => "b",
+                36..=41 => "older",
+                42 => "newer",
+                43 => "part",
                 _ => continue,
             };
         }
@@ -552,6 +594,8 @@ impl FreePlay {
 
     fn play(&mut self, step: &'static str, dice: &mut Dice, linked: &Path) {
         self.steps.push(step.to_string());
+        let writes = ["mark", "comment"].contains(&step) && self.rt.state.reads_old_version();
+        let before = writes.then(|| written(&self.rt.state));
         let rt = &mut self.rt;
         match step {
             "answer" => {
@@ -585,6 +629,20 @@ impl FreePlay {
                 rest(rt);
             }
             "commit" => self.commit_in_changes(),
+            "older" | "newer" => {
+                if rt.state.tab() == WindowTab::Code && !rt.state.file_time_open() {
+                    text_key(rt, "H");
+                }
+                text_key(rt, if step == "older" { "<" } else { ">" });
+            }
+            "part" => {
+                let parts = rt.state.scopes();
+                if !parts.is_empty() {
+                    let part = parts[dice.roll(parts.len() as u64) as usize].target.clone();
+                    rt.update(|s, _| s.request_target_switch(part));
+                    rest(rt);
+                }
+            }
             "type" => self.type_text(dice),
             "open" => match rt.state.tab() {
                 WindowTab::Code => {
@@ -618,11 +676,26 @@ impl FreePlay {
         if self.rt.state.switch_awaits_answer() {
             press(&mut self.rt, Key::Escape, plain());
         }
+        if let Some(before) = before {
+            self.refused += 1;
+            let after = written(&self.rt.state);
+            assert_eq!(
+                after,
+                before,
+                "written for an older version, {}",
+                self.last()
+            );
+        }
         self.check();
     }
 }
 
 fn play_freely(seed: u64, count: usize) {
+    play_with(seed, count, false);
+}
+
+/// Returns how often a mark or a comment was asked for on an older version.
+fn play_with(seed: u64, count: usize, versions: bool) -> usize {
     let (fx, rt, _) = three_items();
     let linked = fx._dir.path().join("linked");
     let mut dice = Dice(seed);
@@ -631,10 +704,25 @@ fn play_freely(seed: u64, count: usize) {
         steps: Vec::new(),
         edits: 0,
         closed: Vec::new(),
+        versions,
+        refused: 0,
     };
     for _ in 0..count {
         play.step(&mut dice, &linked);
     }
+    play.refused
+}
+
+/// Older versions of a file and parts of the review in between everything else: the pane never
+/// shows another version than it says, and nothing is written for one that is not of now.
+#[test]
+fn random_steps_through_versions_and_parts_write_nothing_for_an_older_version() {
+    assert!(play_with(0x9e37_79b9_7f4a_7c15, 160, true) > 0);
+}
+
+#[test]
+fn other_random_steps_through_versions_and_parts_write_nothing_for_an_older_version() {
+    assert!(play_with(0x36fb_efaa_6fb1_25e3, 160, true) > 0);
 }
 
 // Each of these runs fails when one of the faults it was made for is put back.

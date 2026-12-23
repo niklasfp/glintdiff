@@ -111,14 +111,12 @@ pub fn render_app(
                 .child(render_navigator(s, theme, kit))
                 .child(render_nav_splitter(theme));
         }
-        panes = panes.child(match s.tab() {
-            WindowTab::Overview => crate::overview_view::render(s, theme, kit),
-            WindowTab::History if s.history.inspector.is_none() => {
-                crate::frame_ui::no_commit_pane(s, theme, kit)
-            }
-            _ => render_diff_pane(s, theme, kit, &syn),
-        });
-        if shown.panel.is_some() {
+        panes = match s.tab() {
+            WindowTab::Overview => panes.child(crate::overview_view::render(s, theme, kit)),
+            WindowTab::History => panes.children(crate::history_page::render_page(s, theme, kit)),
+            _ => panes.child(render_diff_pane(s, theme, kit, &syn)),
+        };
+        if s.panel_shown() {
             panes = panes
                 .child(render_inspector_splitter(theme))
                 .child(match s.side_form() {
@@ -203,7 +201,6 @@ pub fn render_app(
 
     let mut overlays = Vec::new();
     mount_palette(s, theme, kit, &mut overlays);
-    mount_search(s, theme, kit, &mut overlays);
     mount_composer(s, theme, kit, &mut overlays);
     crate::changes_ui::mount_scope_menu(s, theme, kit, &mut overlays);
     crate::thread_actions_ui::mount_thread_dialog(s, theme, kit, &mut overlays);
@@ -437,6 +434,7 @@ fn repo_tree_filter_header(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     col()
         .w_full()
         .gap(5.0)
+        .child(crate::search_ui::list_segments(s, theme, kit))
         .child(
             row()
                 .w_full()
@@ -472,11 +470,11 @@ fn repo_tree_filter_header(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 }
 
 fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    if s.history_is_commits() {
-        return crate::history_ui::render_navigator(s, theme, kit);
-    }
     if s.branches_shown() {
         return crate::branches_ui::render_navigator(s, theme, kit);
+    }
+    if s.search_list_shown() {
+        return crate::search_ui::render_search_list(s, theme, kit);
     }
     let filter_pill = |id: &'static str, f: NavFilter| {
         let active = s.nav_filter == f;
@@ -941,7 +939,11 @@ fn path_column(path: &str, narrow: bool, s: &AppState, theme: &GuiTheme, kit: &K
         .gap(8.0)
         .center_y()
         .clip_rounded(0.0)
-        .child(file_path(path, room, theme, kit))
+        .child(if s.main_view_mode == MainViewMode::Source {
+            file_path(path, room, theme, kit).spans(path_spans(path, theme))
+        } else {
+            file_path(path, room, theme, kit)
+        })
         .children(loading_label(s, theme, kit));
     if narrow {
         return column.w_full();
@@ -979,7 +981,7 @@ fn file_path(path: &str, room: f32, theme: &GuiTheme, kit: &Kit) -> El {
 
 fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme) -> El {
     if s.view() == WorkspaceView::Repo && s.history.inspector.is_some() {
-        return crate::history_ui::render_inspector(s, theme, kit, syn);
+        return crate::history_page::render_commit(s, FocusPane::Diff, theme, kit);
     }
     if s.main_view_mode == MainViewMode::Source
         && let Some(ref sv) = s.source_view
@@ -1404,6 +1406,14 @@ fn render_find_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         )
 }
 
+/// A path with its file name in front of its folders.
+fn path_spans(path: &str, theme: &GuiTheme) -> Vec<rune::Span> {
+    let name = path.rfind('/').map_or(0, |slash| slash + 1);
+    let folders = (name > 0).then(|| rune::Span::new(0, name).color(theme.muted));
+    let name = rune::Span::new(name, path.len()).bold();
+    folders.into_iter().chain([name]).collect()
+}
+
 /// What the Source view says when the file it is of is not there: it was deleted or moved after
 /// the reader opened it. A file with nothing in it is there, and has content of no bytes.
 ///
@@ -1440,6 +1450,7 @@ fn render_source_pane(
     let line_count = lines.len();
 
     let narrow = s.main_pane_is_narrow(theme);
+    let on_code = s.view() == WorkspaceView::Repo;
     let mut header = row()
         .key("source-file-header")
         // Another height lands at once here and in the code below, which would slide otherwise.
@@ -1451,7 +1462,8 @@ fn render_source_pane(
         .center_y()
         .fill(theme.panel)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
-        .child(
+        // Code shows nothing but the text of files; in Changes this one is not the diff.
+        .children((!on_code).then(|| {
             row()
                 .px(6.0)
                 .py(2.0)
@@ -1462,8 +1474,8 @@ fn render_source_pane(
                     text("SOURCE")
                         .font(theme.mono_small(kit))
                         .color(theme.accent),
-                ),
-        )
+                )
+        }))
         .child(path_column(&sv.path, narrow, s, theme, kit));
     if gone.is_none() {
         header = header.child(
@@ -1488,35 +1500,30 @@ fn render_source_pane(
         );
     }
     if s.view() == WorkspaceView::Repo && gone.is_none() {
-        let (label, color, fill) = if s.blame.shown {
-            ("Blame on", theme.on_accent, theme.accent)
-        } else {
-            ("Blame", theme.ink, theme.bar)
-        };
-        let mut button = row()
-            .key("btn-source-blame")
-            .px(8.0)
-            .py(4.0)
-            .radius(5.0)
-            .fill(fill)
-            .border(1.0, theme.border_subtle)
-            .cursor(Cursor::Pointer)
-            .help(if s.blame.shown {
+        header = header.child(crate::code_ui::header_toggle(
+            "btn-source-blame",
+            "Blame",
+            s.blame.shown,
+            if s.blame.shown {
                 "Hide the blame gutter (B)"
             } else {
                 "Show who last changed each line (B)"
-            })
-            .on_press(|st: &mut AppState| st.toggle_blame())
-            .child(text(label).font(theme.small(kit)).color(color));
-        if !s.blame.shown {
-            button = button.fill(theme.bar);
-        }
-        header = header.child(button);
+            },
+            |st: &mut AppState| st.toggle_blame(),
+            theme,
+            kit,
+        ));
+    }
+    if on_code {
+        // Also on a file that is gone from here: its commits still have it.
+        header = header
+            .child(crate::file_time::history_button(s, theme, kit))
+            .children(crate::code_ui::see_in_changes_button(s, theme, kit));
     }
     header = header.flex_wrap();
     header = header.children(crate::preview::toggle_button(s, theme, kit));
 
-    if s.config.target.is_checked_out() && gone.is_none() {
+    if s.config.target.is_checked_out() && gone.is_none() && !s.reads_old_version() {
         header = header.child(
             row()
                 .key("btn-source-editor")
@@ -1632,7 +1639,8 @@ fn render_source_pane(
         .min_w(0.0)
         .h_full()
         .fill(theme.bg)
-        .child(wrap_when_enlarged(header, theme));
+        .child(wrap_when_enlarged(header, theme))
+        .children(crate::file_time::render_strip(s, theme, kit));
     if !s.preview.active
         && let Some(notice) = syntax_cap_notice_el(s, theme, kit)
     {
@@ -2081,9 +2089,18 @@ fn blame_strip_el(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
             .child(
                 crate::links_ui::linked_text(s, &text_value, theme)
                     .truncate()
-                    .font(theme.mono_small(kit)),
+                    .font(theme.mono_small(kit))
+                    .color(theme.ink_secondary),
             ),
     )
+}
+
+/// Whether the commit whose version of the file is in the pane changed this line.
+fn version_line_changed(s: &AppState, line: u32) -> bool {
+    let gutter = s.source_gutter.as_ref().filter(|_| s.source_rev.is_some());
+    gutter
+        .and_then(|gutter| gutter.at(line))
+        .is_some_and(|mark| mark.change != SourceGutterChange::Unchanged)
 }
 
 /// Row `index` of the Source view: line `index + 1` of the file.
@@ -2144,6 +2161,8 @@ fn source_row_el(s: &AppState, lines: &SourceLines, index: usize, look: &RowLook
         line_row = line_row.fill(theme.accent.alpha(0.08));
     } else if cursor != CursorMark::Off {
         line_row = line_row.fill(theme.cursor_bg);
+    } else if version_line_changed(s, line_no) {
+        line_row = line_row.fill(theme.good.alpha(0.14));
     }
     let line_row = cursor.draw(line_row, s, theme);
     let blame = blame_cell(s, line_no, theme, kit, stamp);
@@ -2177,7 +2196,9 @@ fn source_row_el(s: &AppState, lines: &SourceLines, index: usize, look: &RowLook
                 mark_color
             })
             .w(12.0);
-        if mark.is_marked() {
+        if mark.is_marked() && s.source_rev.is_some() {
+            cell.help("Changed by this commit")
+        } else if mark.is_marked() {
             cell.cursor(Cursor::Pointer)
                 .help(if mark.comments > 0 {
                     "Open this line in Changes (it has comments)"
@@ -3132,7 +3153,7 @@ fn inspector_tab_key(tab: InspectorTab) -> &'static str {
 /// The File Info tab in Repo View, from the one core row model
 /// (`workspace_view::file_info_rows` plus the dossier's rows). A dossier's recent commit is
 /// pressable and opens in the commit inspector; the rest is read-only.
-fn render_file_info_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+pub(crate) fn render_file_info_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     if s.file_info.is_empty() {
         return row()
             .w_full()
@@ -3157,12 +3178,17 @@ fn render_file_info_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .enumerate()
         .fold(col().w_full().gap(6.0), |body, (index, info)| {
             if info.heading {
+                // What is counted is the commits of each, and the page says so.
+                let contributors = info.value == glintdiff_core::history::CONTRIBUTORS_HEADING;
                 return body.child(
-                    text(info.value.clone())
-                        .px(6.0)
-                        .py(4.0)
-                        .font(theme.section_heading(kit))
-                        .color(theme.ink_secondary),
+                    text(if contributors {
+                        "Who knows it, by commits".to_string()
+                    } else {
+                        info.value.clone()
+                    })
+                    .py(4.0)
+                    .font(theme.section_heading(kit))
+                    .color(theme.ink_secondary),
                 );
             }
             let selected = s.file_info_cursor == index && s.focused_pane() == FocusPane::Inspector;
@@ -3173,7 +3199,7 @@ fn render_file_info_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                     .gap(10.0)
                     .on_press(move |st: &mut AppState| {
                         st.file_info_cursor = index;
-                        st.show_file_history();
+                        st.open_file_time();
                     })
                     .child(
                         text(info.label)
@@ -3283,9 +3309,7 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         InspectorTab::Comments => {
             body = body.child(crate::comments_ui::render_comments_tab(s, theme, kit));
         }
-        InspectorTab::FileInfo => {
-            body = body.child(render_file_info_body(s, theme, kit));
-        }
+        InspectorTab::FileInfo => {}
     }
 
     let mut tab_row = wrap_when_enlarged(
@@ -3296,8 +3320,20 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle),
         theme,
     );
-    for tab in s.tab().panel_tabs() {
-        tab_row = tab_row.child(tab_btn(inspector_tab_key(*tab), tab.label(), *tab));
+    let file_page = crate::code_ui::shows_file_page(s);
+    if s.tab() == crate::frame_ui::WindowTab::Code {
+        // The outline and the facts are one page, whose headings are inside.
+        tab_row = tab_row
+            .child(crate::code_ui::file_page_button(s, theme, kit))
+            .child(tab_btn(
+                inspector_tab_key(InspectorTab::Assistant),
+                InspectorTab::Assistant.label(),
+                InspectorTab::Assistant,
+            ));
+    } else {
+        for tab in s.tab().panel_tabs() {
+            tab_row = tab_row.child(tab_btn(inspector_tab_key(*tab), tab.label(), *tab));
+        }
     }
     if s.tab() == WindowTab::Changes {
         // The buttons that open it are above it, on the page's bar.
@@ -3330,6 +3366,7 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         )
         .child(tab_row)
         .child(match shown {
+            _ if file_page => crate::code_ui::render_file_page(s, theme, kit),
             InspectorTab::AstSymbols => render_symbols_tab(s, theme, kit),
             InspectorTab::Assistant => {
                 crate::assistant_panel_ui::render_assistant_tab(s, theme, kit)
@@ -3365,10 +3402,10 @@ fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 "1-4 tabs · j/k move · n/p hunk · ] next file · v review file · x review hunk · c comment · i comments · m what is shown · \\ this line in Code · ⌘L switch to · ⌘K palette"
             }
             WindowTab::Code => {
-                "1-4 tabs · j/k move · Enter open · gd/K definition · B blame · A assistant · \\ this line in Changes · ⌘L switch to · ⌘K palette"
+                "1-4 tabs · j/k move · Enter open · gd/K definition · \\ this line in Changes · B blame · H file history · g/ search · gr uses · A assistant · ⌘L switch to · ⌘K palette"
             }
             WindowTab::History => {
-                "1-4 tabs · j/k move · Enter open · gc commits/branches · f filter · b list · ⌘L switch to · ⌘K palette"
+                "1-4 tabs · j/k move · Enter view changes · b browse here · gc branches/commits · f filter · a all branches · ⌘L switch to · ⌘K palette"
             }
         },
     );
@@ -3582,291 +3619,6 @@ fn palette_row_el(
         );
     }
     r
-}
-
-/// The repository search and the textual references list: one dialog, whose rows and status
-/// line come from [`glintdiff_core::search::SearchView`].
-fn mount_search(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El>) {
-    if !s.search_open {
-        return;
-    }
-    let Some(search) = &s.search else {
-        return;
-    };
-    let is_text = search.is_text();
-    let scrim = crate::dialog_ui::scrim("search-scrim", theme);
-
-    let heading = if is_text {
-        "Search Repository".to_string()
-    } else {
-        search.request.title().to_string()
-    };
-
-    let mut card = col()
-        .key("repo-search")
-        .role("dialog")
-        .label(heading.clone())
-        .w(760.0)
-        .h(470.0)
-        .radius(9.0)
-        .fill(theme.bg)
-        .border(1.0, theme.border)
-        .clip_rounded(9.0)
-        .on_key_preview(crate::search_key)
-        .child(
-            row()
-                .w_full()
-                .px(12.0)
-                .py(8.0)
-                .gap(8.0)
-                .center_y()
-                .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
-                .child(text(heading).font(theme.ui_semibold(kit)).color(theme.ink)),
-        );
-
-    if is_text
-        && s.is_read_only_browse()
-        && let Some(note) = glintdiff_core::refs::browse_search_note(s.browse_ref())
-    {
-        card = card.child(
-            row().w_full().px(12.0).py(6.0).child(
-                text(note)
-                    .key("repo-search-scope")
-                    .font(theme.small(kit))
-                    .color(theme.warn),
-            ),
-        );
-    }
-
-    if is_text {
-        let input = TextInput::new(&s.search_input)
-            .label("Repository search query")
-            .placeholder("Search the repository…")
-            .width(None)
-            .on_edit(|st: &mut AppState| &mut st.search_input)
-            .on_change(|st: &mut AppState, _| st.sync_search_input())
-            .build(kit);
-        card = card.child(
-            row()
-                .w_full()
-                .px(12.0)
-                .py(8.0)
-                .gap(8.0)
-                .center_y()
-                .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
-                .child(text("›").font(theme.ui_semibold(kit)).color(theme.muted))
-                .child(
-                    col()
-                        .key(crate::SEARCH_INPUT_KEY)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(input),
-                ),
-        );
-    }
-
-    let status = search.status_line();
-    let hint = if is_text {
-        "Enter: search or open · Tab/Shift-Tab or ↑/↓: select · Alt-r: regex · Alt-c: case · Esc: close"
-    } else {
-        "Enter: open · Tab/Shift-Tab or ↑/↓: select · Esc: close"
-    };
-    let mut status_row = row()
-        .w_full()
-        .px(12.0)
-        .py(6.0)
-        .gap(10.0)
-        .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
-        .child(
-            col().grow(1.0).min_w(0.0).gap(2.0).child(
-                text(status)
-                    .truncate()
-                    .font(theme.small(kit))
-                    .color(theme.muted),
-            ),
-        );
-    if is_text {
-        // The two query settings, as chips: a press asks the query again with the other
-        // setting, as `Alt-c` and `Alt-r` do in the terminal app.
-        let options = search.query().cloned().unwrap_or_default().options;
-        let chip = |key: &'static str, label: &'static str, on: bool| {
-            row()
-                .key(key)
-                .px(6.0)
-                .py(2.0)
-                .radius(4.0)
-                .cursor(Cursor::Pointer)
-                .fill(if on { theme.selected_bg } else { theme.bar })
-                .border(
-                    1.0,
-                    if on {
-                        theme.accent
-                    } else {
-                        theme.border_subtle
-                    },
-                )
-                .child(text(label).font(theme.mono_small(kit)).color(if on {
-                    theme.accent
-                } else {
-                    theme.muted
-                }))
-        };
-        status_row = status_row
-            .child(
-                chip("search-regex", ".*", options.regex)
-                    .on_press(|st: &mut AppState| crate::toggle_search_option(st, true)),
-            )
-            .child(
-                chip("search-case", "Aa", options.case_sensitive)
-                    .on_press(|st: &mut AppState| crate::toggle_search_option(st, false)),
-            );
-    }
-    card = card.child(
-        col()
-            .w_full()
-            .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
-            .child(status_row.border_sides([0.0, 0.0, 0.0, 0.0], theme.border_subtle))
-            .child(
-                row()
-                    .w_full()
-                    .px(12.0)
-                    .pb(6.0)
-                    .child(text(hint).font(theme.mono_small(kit)).color(theme.muted)),
-            ),
-    );
-
-    let count = search.results.len();
-    let list = match s.search_rows_versioned() {
-        Some((rows, version)) if count > 0 => {
-            let estimate = theme.fonts.ui.line_height + 12.0;
-            let (theme, kit) = (theme.clone(), kit.clone());
-            let keys = rows.clone();
-            col()
-                .w_full()
-                .py(4.0)
-                .gap(2.0)
-                .key("search-rows")
-                .growth(rows_land_at_once())
-                .virtual_rows(
-                    count,
-                    estimate,
-                    move |_: &AppState, index| {
-                        Cow::Owned(keys.key(index).unwrap_or("").to_string())
-                    },
-                    move |st: &AppState, index| search_row_el(st, &rows, index, &theme, &kit),
-                )
-                .virtual_rows_version(version)
-        }
-        _ => col().w_full().padding(12.0).child(
-            text(if search.running {
-                "Searching…"
-            } else {
-                "No matches."
-            })
-            .font(theme.small(kit))
-            .color(theme.muted),
-        ),
-    };
-
-    card = card.child(
-        kit.scroll_bar(
-            col()
-                .key(crate::SEARCH_SCROLL_KEY)
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .child(list),
-        ),
-    );
-
-    let layer = col()
-        .key("search-layer")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .pt(52.0)
-        .items_center()
-        .child(crate::dialog_ui::modal(
-            card,
-            "repo-search",
-            AppState::close_search,
-        ));
-
-    overlays.push(scrim);
-    overlays.push(layer);
-}
-
-/// One row of the search list: `path:line`, the match marked, and the line it is on. The row
-/// is keyed by the match, and its press names that match, never the row's place in the list.
-fn search_row_el(
-    s: &AppState,
-    rows: &crate::rows::SearchRows,
-    index: usize,
-    theme: &GuiTheme,
-    kit: &Kit,
-) -> El {
-    let Some(search) = &s.search else {
-        return el();
-    };
-    let Some(found) = search.results.get(index) else {
-        return el();
-    };
-    let selected = index == search.selected;
-    let (path, line, column) = (found.path.clone(), found.line, found.column);
-    let mut spans: Vec<El> = Vec::new();
-    spans.push(
-        text(found.place())
-            .font(theme.mono_small(kit))
-            .color(theme.info),
-    );
-    if found.is_definition {
-        spans.push(text("def").font(theme.mono_small(kit)).color(theme.muted));
-    }
-    let (before, matched, after) = match found.highlight() {
-        Some((start, length))
-            if found.line_text.is_char_boundary(start)
-                && found.line_text.is_char_boundary(start + length) =>
-        {
-            (
-                found.line_text[..start].to_string(),
-                found.line_text[start..start + length].to_string(),
-                found.line_text[start + length..].to_string(),
-            )
-        }
-        _ => (found.line_text.clone(), String::new(), String::new()),
-    };
-    // The line is one run of text with the match inside it: no gaps around the match.
-    let mut line_text: Vec<El> = Vec::new();
-    line_text.push(text(before).font(theme.mono_small(kit)).color(theme.muted));
-    if !matched.is_empty() {
-        line_text.push(
-            text(matched)
-                .font(theme.mono_small(kit))
-                .color(theme.on_accent)
-                .fill(theme.accent),
-        );
-    }
-    line_text.push(text(after).font(theme.mono_small(kit)).color(theme.muted));
-    spans.push(row().gap(0.0).center_y().children(line_text));
-    row()
-        .key(rows.key(index).unwrap_or_default())
-        .w_full()
-        .px(10.0)
-        .py(4.0)
-        .gap(8.0)
-        .center_y()
-        .fill(if selected {
-            theme.selected_bg
-        } else {
-            theme.bg
-        })
-        .cursor(Cursor::Pointer)
-        .on_press(move |st: &mut AppState| {
-            st.select_search_result(&path, line, column);
-        })
-        .children(spans)
 }
 
 fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El>) {

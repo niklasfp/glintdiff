@@ -4,7 +4,6 @@
 
 use glintdiff_core::assistant::Citation;
 use glintdiff_core::assistant::answer::{Answers, name_start};
-use glintdiff_core::store::DiffSide;
 use rune::Tx;
 
 use crate::AppState;
@@ -61,6 +60,6 @@ impl AppState {
 
     /// Goes to a place an answer names.
     pub(crate) fn go_to_place(&mut self, place: Citation, tx: &mut Tx) {
-        self.navigate_to_target(place.path, place.line, DiffSide::New, true, Some(tx));
+        self.go_to_cited_line(place.path, place.line, tx);
     }
 }

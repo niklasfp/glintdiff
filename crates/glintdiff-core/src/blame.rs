@@ -831,6 +831,8 @@ fn renamed_from(
     let mut ctx = context.clone();
     ctx.merge_base_oid = Some(parent.to_string());
     ctx.head_oid = Some(commit.to_string());
+    // The part of the review that is shown says nothing about this commit.
+    ctx.part = crate::review_scope::ResolvedPart::All;
     let rows = git
         .list_change_rows(&ctx, &DiffTarget::CommittedOnly, None)
         .ok()?;

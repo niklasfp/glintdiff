@@ -1,38 +1,37 @@
-//! Repo View's history in the desktop app: the `Commits` navigator sub-view, the commit
-//! inspector in the main pane, and the `File Info` dossier.
+//! What the History tab holds: the commits of what is chosen on its left, the open commit, and
+//! what is asked of the worker for both; and the facts about a file that Code shows. The page
+//! itself is `history_page.rs`.
 //!
 //! The rows, their words and their order come from `glintdiff_core::history`. The File Info
 //! rows are the core model (`workspace_view::file_info_rows` plus `history::dossier_rows`),
 //! rebuilt when the source or the dossier changes and never in a frame. This module decides
 //! only what the window draws and which worker request a key makes.
 
-use std::borrow::Cow;
-
 use glintdiff_core::history::{
-    CommitDetail, CommitLog, CommitScope, FileDossier, FileHistory, HistoryCursor, HistorySubView,
-    short_id,
+    CommitDetail, CommitLog, CommitLogEntry, CommitLogQuery, CommitScope, FileDossier, FileHistory,
+    HistoryCursor, HistorySubView, short_id,
 };
-use rune::{Cursor, El, TextEdit, Tx, col, el, row, text};
-use rune_kit::syntax::SyntaxTheme;
-use rune_kit::{Kit, TextInput};
+use glintdiff_core::pull_request::PullRequestKey;
+use rune::{TextEdit, Tx};
 
 use crate::AppState;
 use crate::focus_ui::Move;
 use crate::frame_ui::WindowTab;
-use crate::open_items::CommitPlace;
-use crate::theme::GuiTheme;
+use crate::open_items::{CommitPlace, HistoryPlace};
 use glintdiff_core::focus::FocusPane;
 
-/// The key of the commits navigator's filter field.
+/// The key of the filter field of the commits.
 pub const COMMIT_FILTER_KEY: &str = "commit-filter";
-/// The key of the commits navigator's list.
+/// The viewport the list of commits scrolls in.
+pub const COMMITS_SCROLL_KEY: &str = "commits-scroll";
+/// The key of the list of commits.
 pub const COMMIT_LIST_KEY: &str = "commit-list";
 /// The key of the commit inspector's list.
 pub const COMMIT_INSPECTOR_KEY: &str = "commit-inspector";
 /// The viewport the rows of an open commit scroll in.
 pub const COMMIT_SCROLL_KEY: &str = "commit-inspector-scroll";
 
-/// A row of the commits list: its commit, which finds it again when others were added above
+/// A row of the list of commits: its commit, which finds it again when others were added above
 /// it, and its place for when the commit is not listed.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ListRow {
@@ -40,19 +39,39 @@ pub(crate) struct ListRow {
     oid: Option<String>,
 }
 
-/// What the commits navigator and the commit inspector hold.
+/// What the History tab holds: the commits that are listed and the one that is open.
 pub struct HistoryUi {
     pub sub_view: HistorySubView,
+    /// Whose commits are listed.
+    pub of: HistoryOf,
+    /// The commits of every branch are listed instead (`a`).
+    pub all_branches: bool,
+    /// The commits that are its own, listed first under a heading of their own; `None` where
+    /// there is nothing to tell them from.
+    pub own: Option<CommitLog>,
+    pub own_seq: u64,
+    /// The commits it builds on, or all of them without `own`.
     pub log: CommitLog,
+    /// The commit the cursor is on, while the list is read again.
+    pub(crate) stay_on: Option<String>,
+    /// Something else was chosen while a page was on its way: it is asked for when that is here.
+    pub(crate) ask_again: bool,
+    /// The cursor went on while a commit was on its way: the one it is on is opened after it.
+    pub(crate) follow: bool,
+    /// The commit shows in place of the list, in a window with no room for both.
+    pub alone: bool,
     /// One file's history, while the current-file toggle is on.
     pub file: Option<FileHistory>,
     pub cursor: usize,
     /// The row the cursor goes to when the first page of a list that is read again is there.
     pub(crate) cursor_again: Option<ListRow>,
-    /// The text filter typed into the navigator's field.
+    /// The filter typed into the field over the commits.
     pub filter: TextEdit,
     pub log_seq: u64,
     pub file_seq: u64,
+    /// How many times a file's history was asked for, here or for the row of commits above a
+    /// file on Code: the answers to both are told apart by it.
+    pub(crate) file_asked: u64,
     /// The review's head the log was read at: `r` reads it again only when it moved.
     pub log_head: Option<String>,
     /// The head a file's history was read at, for the same reason.
@@ -78,13 +97,22 @@ impl HistoryUi {
     pub fn new() -> Self {
         Self {
             sub_view: HistorySubView::Files,
+            of: HistoryOf::Item,
+            all_branches: false,
+            own: None,
+            own_seq: 0,
             log: CommitLog::new(CommitScope::Head),
+            stay_on: None,
+            ask_again: false,
+            follow: false,
+            alone: false,
             file: None,
             cursor: 0,
             cursor_again: None,
             filter: TextEdit::default(),
             log_seq: 0,
             file_seq: 0,
+            file_asked: 0,
             log_head: None,
             file_head: None,
             inspector: None,
@@ -101,46 +129,139 @@ impl HistoryUi {
     pub(crate) fn close_commit(&mut self) {
         self.inspector = None;
         self.opening = None;
+        self.follow = false;
+        self.alone = false;
         self.inspector_seq += 1;
     }
 
-    pub fn is_commits(&self) -> bool {
-        self.sub_view == HistorySubView::Commits
+    /// Whether the page is on screen, or would be if nothing covered it.
+    pub(crate) fn is_open(&self) -> bool {
+        self.sub_view != HistorySubView::Files
+    }
+
+    /// The page goes from the screen; what it listed stays.
+    pub(crate) fn close(&mut self) {
+        self.sub_view = HistorySubView::Files;
     }
 
     pub fn file_only(&self) -> bool {
         self.file.is_some()
     }
 
+    /// How many rows the cursor can be on: commits, and what stands for the ones not read yet.
     pub fn len(&self) -> usize {
-        let commits = match &self.file {
-            Some(history) => history.len(),
-            None => self.log.len(),
-        };
-        commits + usize::from(self.more_row().is_some())
+        match &self.file {
+            Some(history) => {
+                history.len() + usize::from(history.can_load_more() || history.truncated)
+            }
+            None => self.own_len() + Self::rows_of(&self.log),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    pub fn is_more_row(&self, index: usize) -> bool {
-        self.more_row() == Some(index)
+    /// The rows of a list of commits, with the one for more of them.
+    fn rows_of(log: &CommitLog) -> usize {
+        log.len() + usize::from(log.can_load_more() || log.truncated)
     }
 
-    fn more_row(&self) -> Option<usize> {
+    fn own_len(&self) -> usize {
+        self.own.as_ref().map_or(0, Self::rows_of)
+    }
+
+    /// The list row `index` is of and its place there.
+    fn place_of(&self, index: usize) -> (&CommitLog, usize) {
+        let own = self.own_len();
+        match &self.own {
+            Some(log) if index < own => (log, index),
+            _ => (&self.log, index.saturating_sub(own)),
+        }
+    }
+
+    /// Whether the commit of row `index` is one of its own.
+    pub fn is_own(&self, index: usize) -> bool {
+        !self.file_only() && index < self.own_len()
+    }
+
+    /// The commit of row `index` of the log.
+    pub fn entry(&self, index: usize) -> Option<&CommitLogEntry> {
+        let (log, at) = self.place_of(index);
+        log.get(at)
+    }
+
+    pub fn is_more_row(&self, index: usize) -> bool {
         match &self.file {
-            Some(history) => {
-                (history.can_load_more() || history.truncated).then_some(history.len())
+            Some(history) => index == history.len() && index < self.len(),
+            None => {
+                let (log, at) = self.place_of(index);
+                at == log.len() && index < self.len()
             }
-            None => (self.log.can_load_more() || self.log.truncated).then_some(self.log.len()),
+        }
+    }
+
+    /// Whether more commits can be read at row `index`, one that [`Self::is_more_row`].
+    pub fn can_load_at(&self, index: usize) -> bool {
+        match &self.file {
+            Some(history) => history.can_load_more(),
+            None => self.place_of(index).0.can_load_more(),
         }
     }
 
     pub fn selected_oid(&self) -> Option<&str> {
         match &self.file {
             Some(history) => history.get(self.cursor).map(|entry| entry.oid.as_str()),
-            None => self.log.get(self.cursor).map(|entry| entry.oid.as_str()),
+            None => self.entry(self.cursor).map(|entry| entry.oid.as_str()),
+        }
+    }
+
+    /// The commit under the cursor, when it is to be opened after the one on its way.
+    pub(crate) fn followed(&self) -> Option<CommitPlace> {
+        let oid = self.selected_oid().filter(|_| self.follow)?;
+        Some(CommitPlace::top_of(oid.to_string()))
+    }
+
+    /// The row of the commit `oid`.
+    pub fn row_of(&self, oid: &str) -> Option<usize> {
+        if let Some(history) = &self.file {
+            return history.entries.iter().position(|entry| entry.oid == oid);
+        }
+        let of = |log: &CommitLog| log.entries.iter().position(|entry| entry.oid == oid);
+        let own = self.own.as_ref().and_then(of);
+        own.or_else(|| Some(self.own_len() + of(&self.log)?))
+    }
+
+    /// The rows that are drawn, headings included.
+    pub fn drawn_len(&self) -> usize {
+        self.headings().map_or(self.len(), |(_, below)| {
+            self.len() + 1 + usize::from(below.is_some())
+        })
+    }
+
+    /// What is drawn in place `at` of the list.
+    pub fn drawn(&self, at: usize) -> HistoryRow {
+        match self.headings() {
+            None => HistoryRow::Commit(at),
+            Some(_) if at == 0 => HistoryRow::OwnHeading,
+            Some((_, Some(below))) if at == below + 1 => HistoryRow::BeforeHeading,
+            Some((_, Some(below))) if at > below + 1 => HistoryRow::Commit(at - 2),
+            Some(_) => HistoryRow::Commit(at - 1),
+        }
+    }
+
+    /// How many rows are its own, and the row the commits below them start at, when both kinds
+    /// are told apart.
+    fn headings(&self) -> Option<(usize, Option<usize>)> {
+        let own = self.own_len();
+        (!self.file_only() && own > 0).then(|| (own, (Self::rows_of(&self.log) > 0).then_some(own)))
+    }
+
+    /// Whether a page of what is listed is on its way.
+    pub fn is_loading(&self) -> bool {
+        match &self.file {
+            Some(history) => history.loading,
+            None => self.log.loading || self.own.as_ref().is_some_and(|own| own.loading),
         }
     }
 
@@ -170,6 +291,7 @@ impl HistoryUi {
         let place = row.oid.and_then(|oid| self.row_of(&oid));
         self.cursor = place.unwrap_or(row.at).min(self.len() - 1);
         self.cursor_again = None;
+        self.stay_on = None;
     }
 
     /// The first page of the list has been read: the cursor goes where it was asked to be, or
@@ -181,13 +303,39 @@ impl HistoryUi {
         }
     }
 
-    /// The row of the commit `oid`, when it is listed.
-    fn row_of(&self, oid: &str) -> Option<usize> {
-        match &self.file {
-            Some(history) => history.entries.iter().position(|entry| entry.oid == oid),
-            None => self.log.entries.iter().position(|entry| entry.oid == oid),
+    /// Where `row` is in the list as it is now: at its commit, or at its place when it is none
+    /// of a commit.
+    fn place_of_row(&self, row: &ListRow) -> Option<usize> {
+        match &row.oid {
+            Some(oid) => self.row_of(oid),
+            None => (row.at < self.len()).then_some(row.at),
         }
     }
+}
+
+/// Whose commits History lists: what the cursor of its list on the left is on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum HistoryOf {
+    /// The review that is open: its pull request, branch or comparison.
+    #[default]
+    Item,
+    /// A worktree, by its key.
+    Worktree(String),
+    /// A pull request that was fetched here.
+    PullRequest(PullRequestKey),
+    /// A branch or tag, by its full name.
+    Ref(String),
+}
+
+/// What is drawn in a place of the list of commits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryRow {
+    /// Over the commits that are its own.
+    OwnHeading,
+    /// Over the ones it builds on.
+    BeforeHeading,
+    /// A commit, or what stands for more of them, by the row the cursor counts.
+    Commit(usize),
 }
 
 /// The commit inspector's rows, built once from a commit and never in a frame.
@@ -203,12 +351,12 @@ pub struct CommitInspector {
 
 #[derive(Clone, Debug)]
 pub enum InspectorRow {
-    Open,
     Blank,
     Heading(String),
-    Strong(String),
     Text(String),
     Meta(String),
+    /// A trailer: its name and what it says.
+    Trailer(String, String),
     File(usize),
     /// A parent commit, which opens in the inspector.
     Parent {
@@ -274,72 +422,50 @@ pub struct FileInfoUi {
     pub error: Option<String>,
 }
 
+/// The rows below the head of the commit, which says its subject, author and date.
 fn build_rows(detail: &CommitDetail) -> Vec<InspectorRow> {
-    let mut rows = vec![InspectorRow::Open, InspectorRow::Blank];
-    rows.push(InspectorRow::Heading("Message".to_string()));
-    for (index, line) in detail.message.lines().enumerate() {
-        if line.trim().is_empty() {
-            rows.push(InspectorRow::Blank);
-        } else if index == 0 {
-            rows.push(InspectorRow::Strong(line.to_string()));
-        } else {
-            rows.push(InspectorRow::Text(line.to_string()));
-        }
-    }
-    if let Some(pr) = &detail.pull_request {
-        rows.push(InspectorRow::Blank);
-        rows.push(InspectorRow::Meta(format!("Reference {}", pr.key)));
-    }
-    rows.push(InspectorRow::Blank);
-    rows.push(InspectorRow::Heading("Author".to_string()));
-    rows.push(InspectorRow::Meta(format!(
-        "{} <{}>",
-        detail.author_name, detail.author_email
-    )));
-    rows.push(InspectorRow::Meta(
-        chrono::DateTime::from_timestamp(detail.authored_at, 0)
-            .map(|at| at.format("%Y-%m-%d %H:%M UTC").to_string())
-            .unwrap_or_default(),
-    ));
-    rows.push(InspectorRow::Blank);
-    rows.push(InspectorRow::Heading("Parents".to_string()));
+    // The cursor starts on a row that is about the commit as a whole.
+    let mut rows = vec![InspectorRow::Meta(format!("commit {}", detail.oid))];
     if detail.parents.is_empty() {
         rows.push(InspectorRow::Meta("It is the first commit.".to_string()));
-    } else {
-        for parent in &detail.parents {
-            rows.push(InspectorRow::Parent {
-                oid: parent.clone(),
-                short: short_id(parent),
-            });
-        }
+    }
+    for parent in &detail.parents {
+        rows.push(InspectorRow::Parent {
+            oid: parent.clone(),
+            short: short_id(parent),
+        });
     }
     if !detail.refs.is_empty() {
+        let names = detail.refs.iter().map(|reference| reference.name.as_str());
+        rows.push(InspectorRow::Meta(names.collect::<Vec<_>>().join("  ")));
+    }
+    let trailers = detail.trailers.iter();
+    let trailers: Vec<_> = trailers
+        .map(|t| InspectorRow::Trailer(t.token.clone(), t.value.clone()))
+        .collect();
+    let body = glintdiff_core::history::message_body(&detail.message);
+    if !body.is_empty() {
         rows.push(InspectorRow::Blank);
-        rows.push(InspectorRow::Heading("Refs".to_string()));
-        rows.push(InspectorRow::Meta(
-            detail
-                .refs
-                .iter()
-                .map(|reference| reference.name.clone())
-                .collect::<Vec<_>>()
-                .join("  "),
+    }
+    rows.extend(body.iter().map(|line| match line.trim().is_empty() {
+        true => InspectorRow::Blank,
+        false => InspectorRow::Text(line.to_string()),
+    }));
+    if detail.pull_request.is_some() || !trailers.is_empty() {
+        rows.push(InspectorRow::Blank);
+    }
+    if let Some(pr) = &detail.pull_request {
+        rows.push(InspectorRow::Trailer(
+            "Reference".to_string(),
+            pr.key.clone(),
         ));
     }
-    if !detail.trailers.is_empty() {
-        rows.push(InspectorRow::Blank);
-        rows.push(InspectorRow::Heading("Trailers".to_string()));
-        for trailer in &detail.trailers {
-            rows.push(InspectorRow::Meta(format!(
-                "{}: {}",
-                trailer.token, trailer.value
-            )));
-        }
-    }
+    rows.extend(trailers);
     rows.push(InspectorRow::Blank);
-    rows.push(InspectorRow::Heading(format!(
-        "Files ({})",
-        detail.files.len()
-    )));
+    rows.push(InspectorRow::Heading(match detail.files.len() {
+        1 => "1 file".to_string(),
+        n => format!("{n} files"),
+    }));
     if detail.is_merge() {
         rows.push(InspectorRow::Note(
             "A merge commit, shown against its first parent.".to_string(),
@@ -360,60 +486,172 @@ fn build_rows(detail: &CommitDetail) -> Vec<InspectorRow> {
 }
 
 impl AppState {
+    /// Whether the History tab shows.
     pub fn history_is_commits(&self) -> bool {
-        self.view() == crate::WorkspaceView::Repo && self.history.is_commits()
+        self.tab() == WindowTab::History
     }
 
-    /// `gc`: the commits of the History tab, then its branches, then the files of Code.
+    /// `gc`: the commits of the History tab, then the branches beside them, then the files of
+    /// Code.
     pub fn toggle_history_subview(&mut self) {
-        self.select_history_subview(match self.tab() {
-            WindowTab::History => self.history.sub_view.toggled(),
+        self.select_history_subview(match (self.tab(), self.focused_pane()) {
+            (WindowTab::History, FocusPane::Files) => HistorySubView::Files,
+            (WindowTab::History, _) => HistorySubView::Branches,
             _ => HistorySubView::Commits,
         });
     }
 
-    /// Shows `view`: a list of the History tab, loading what it needs, or the files of Code.
+    /// Gives the keyboard to a list of the History tab, or to the files of Code.
     pub fn select_history_subview(&mut self, view: HistorySubView) {
-        if view == HistorySubView::Files {
-            self.show_tab(WindowTab::Code, None);
-            self.keyboard_to(FocusPane::Files);
-            return;
-        }
-        if self.tab() != WindowTab::History {
-            if self.history_place().list.unwrap_or(HistorySubView::Commits) != view {
-                self.start_history_at(view);
+        match view {
+            HistorySubView::Files => {
+                self.show_tab(WindowTab::Code, None);
+                self.keyboard_to(FocusPane::Files);
             }
-            self.show_tab(WindowTab::History, None);
-            return;
+            HistorySubView::Commits => {
+                self.show_tab(WindowTab::History, None);
+                self.keyboard_to(FocusPane::Diff);
+            }
+            HistorySubView::Branches => {
+                self.show_tab(WindowTab::History, None);
+                self.bring_refs_out();
+                self.keyboard_to(FocusPane::Files);
+            }
         }
-        if self.history.sub_view == view {
-            return;
-        }
-        self.show_history_list(view);
-        self.keyboard_to(FocusPane::Files);
     }
 
-    /// The part of [`Self::select_history_subview`] that puts the list on screen.
-    pub(crate) fn show_history_list(&mut self, view: HistorySubView) {
-        self.history.sub_view = view;
+    /// Puts the page of the History tab on screen, asking for what it does not have.
+    pub(crate) fn show_history_page(&mut self) {
+        self.history.sub_view = HistorySubView::Commits;
         self.history.cursor_again = None;
         self.history.cursor = 0;
         self.history.version += 1;
-        match view {
-            HistorySubView::Commits => {
-                self.nav_scope = crate::NavScope::AllFiles;
-                self.history.file = None;
-                if self.history.log.is_empty() && !self.history.log.loading {
-                    self.reload_commit_log();
+        self.nav_scope = crate::NavScope::AllFiles;
+        self.history.file = None;
+        self.refresh_commit_log();
+        if self.branches.refs.is_empty() && !self.branches.loading {
+            self.request_branches();
+        } else {
+            self.request_branch_counts();
+        }
+    }
+
+    /// Reads the commits when there are none, and again when the head of the review has moved
+    /// since: the cursor then stays on its commit.
+    pub(crate) fn refresh_commit_log(&mut self) {
+        let head = self
+            .workspace
+            .as_ref()
+            .and_then(|ws| ws.context.head_oid.clone());
+        if self.history.file.is_none() && self.history.is_loading() {
+            // The page on its way is of the head before: the commits are read again after it.
+            self.history.ask_again |= self.history.log_head != head;
+            return;
+        }
+        if self.history.is_loading()
+            || (!self.history.log.is_empty() && self.history.log_head == head)
+        {
+            return;
+        }
+        if self.history.file.is_none() {
+            self.history.stay_on = self.history.selected_oid().map(str::to_string);
+        }
+        self.reload_commit_log();
+    }
+
+    /// Lists the commits of `of`, from the newest one.
+    pub(crate) fn show_history_of(&mut self, of: HistoryOf) {
+        if self.history.of == of && self.history.file.is_none() && !self.history.all_branches {
+            return;
+        }
+        self.history.of = of;
+        self.history.file = None;
+        self.history.all_branches = false;
+        self.history.cursor_again = None;
+        self.history.close_commit();
+        self.clear_log_rows();
+        self.reload_commit_log();
+    }
+
+    /// Shows the commits of the review that is open, whatever History listed before: from the
+    /// newest one, or with the cursor on `commit` and that one open.
+    pub(crate) fn show_commits_of_review(&mut self, commit: Option<String>, tx: &mut Tx) {
+        self.start_history();
+        let mut query = self.history.log.request();
+        let narrowed = query.filters_text() || query.hide_merges;
+        query.text.clear();
+        query.hide_merges = false;
+        let others = self.history.of != HistoryOf::Item || self.history.all_branches || narrowed;
+        // Read before the commit was made.
+        let too_old = !self.history.is_empty()
+            && (commit.as_ref()).is_some_and(|oid| self.history.row_of(oid).is_none());
+        self.keep_history_place(HistoryPlace {
+            query,
+            cursor: ListRow {
+                at: 0,
+                oid: commit.clone(),
+            },
+            commit: commit.clone().map(CommitPlace::top_of),
+            ..HistoryPlace::default()
+        });
+        if others || too_old {
+            self.clear_log_rows();
+            self.reload_commit_log();
+        }
+        self.branch_cursor_to(&HistoryOf::Item);
+        self.show_tab(WindowTab::History, Some(tx));
+        self.history.alone = commit.is_some() && !self.commit_is_beside();
+    }
+
+    /// The branch or commit the commits of a ref are told apart from: the review's base.
+    fn history_base(&self) -> Option<String> {
+        let context = &self.workspace.as_ref()?.context;
+        let oid = context.base_oid.clone();
+        Some(oid.unwrap_or_else(|| context.base_ref.clone()))
+    }
+
+    /// What is asked for: the commits that are its own, and the ones below them.
+    fn log_scopes(&self) -> (Option<CommitScope>, CommitScope) {
+        if self.history.all_branches {
+            return (None, CommitScope::AllBranches);
+        }
+        let split = |head: String, base: Option<String>| match base {
+            Some(base) if base != head => (
+                Some(CommitScope::Added {
+                    head: head.clone(),
+                    base: base.clone(),
+                }),
+                CommitScope::Shared { head, base },
+            ),
+            _ => (None, CommitScope::Ref(head)),
+        };
+        match &self.history.of {
+            HistoryOf::Item => {
+                let context = self.workspace.as_ref().map(|ws| &ws.context);
+                let head = context.and_then(|context| context.head_oid.clone());
+                let merge_base = context.and_then(|context| context.merge_base_oid.clone());
+                // Told apart from the branch it was made from, as that branch is now: a history
+                // that was merged both ways has more than one merge base.
+                let base = context.and_then(|context| context.base_oid.clone());
+                match (head, merge_base) {
+                    (Some(head), Some(start)) if start == head => split(head, Some(start)),
+                    (Some(head), Some(start)) => split(head, base.or(Some(start))),
+                    _ => (None, CommitScope::Head),
                 }
             }
-            HistorySubView::Branches => {
-                self.nav_scope = crate::NavScope::AllFiles;
-                self.history.file = None;
-                self.history.close_commit();
-                self.request_branches();
+            HistoryOf::Worktree(key) => {
+                let worktree = self.worktrees.iter().find(|w| w.key() == *key);
+                let branch = worktree.and_then(|w| w.head_branch.as_ref());
+                let head = branch
+                    .map(|branch| format!("refs/heads/{branch}"))
+                    .or_else(|| worktree?.head_oid.clone());
+                match head {
+                    Some(head) => split(head, self.history_base()),
+                    None => (None, CommitScope::Head),
+                }
             }
-            HistorySubView::Files => {}
+            HistoryOf::PullRequest(key) => split(key.head_ref(), Some(key.base_ref())),
+            HistoryOf::Ref(name) => split(name.clone(), self.history_base()),
         }
     }
 
@@ -425,7 +663,6 @@ impl AppState {
         }
         self.history.log.query.text = self.history.filter.text.clone();
         self.history.file = None;
-        self.history.cursor = 0;
         self.clear_log_rows();
         self.reload_commit_log();
     }
@@ -435,28 +672,59 @@ impl AppState {
         self.history.log.entries.clear();
         self.history.log.next = None;
         self.history.log.truncated = false;
+        self.history.own = None;
+        self.history.stay_on = None;
         self.history.cursor = 0;
         self.history.cursor_again = None;
         self.history.version += 1;
     }
 
-    /// Asks for the first page of the log as the filters are now.
+    /// Asks for the first page of the log as the filters are now. While a page is on its way
+    /// this waits for it, so that going through the branches asks for one after another and not
+    /// for all of them.
     pub fn reload_commit_log(&mut self) {
         if !self.has_worker() {
             return;
         }
+        if self.history.is_loading() && self.history.file.is_none() {
+            self.history.ask_again = true;
+            return;
+        }
+        self.history.ask_again = false;
         self.history.log_head = self
             .workspace
             .as_ref()
             .and_then(|ws| ws.context.head_oid.clone());
-        self.history.log_seq += 1;
+        let (own, below) = self.log_scopes();
+        self.history.log.query.scope = below;
+        let filters = self.history.log.request();
+        // Both are on their way before the first answer is taken.
         self.history.log.loading = true;
-        let seq = self.history.log_seq;
-        let query = self.history.log.request();
+        // The rows there are stay until the new ones are here.
+        let shown = self.history.own.take().unwrap_or_default();
+        self.history.own = own.map(|scope| CommitLog {
+            query: CommitLogQuery {
+                scope,
+                ..filters.clone()
+            },
+            loading: true,
+            ..shown
+        });
+        let next = self.history.log_seq.max(self.history.own_seq) + 1;
+        self.history.own_seq = next;
+        self.history.log_seq = next + 1;
+        if let Some(own) = &self.history.own {
+            let query = own.request();
+            self.send_log_request(next, query, false);
+        }
+        self.send_log_request(next + 1, filters, false);
+    }
+
+    fn send_log_request(&mut self, seq: u64, query: CommitLogQuery, append: bool) {
         self.send_worker(crate::worker::WorkerReq::LoadCommitLog {
             seq,
             query: Box::new(query),
-            append: false,
+            append,
             rev: None,
             links: Box::new(self.external.links.clone()),
         });
@@ -465,31 +733,65 @@ impl AppState {
     /// Another review: its history is another one. Answers that are on their way are dropped.
     pub(crate) fn forget_history(&mut self) {
         let before = std::mem::take(&mut self.history);
-        self.history.log_seq = before.log_seq + 1;
+        self.history.log_seq = before.log_seq.max(before.own_seq) + 1;
         self.history.file_seq = before.file_seq + 1;
         self.history.inspector_seq = before.inspector_seq + 1;
         self.history.version = before.version + 1;
     }
 
-    /// Asks for the next page of the log.
-    pub fn load_more_commits(&mut self) {
-        let Some(query) = self.history.log.more() else {
+    /// Asks for the next page of its own commits, or of the ones below them.
+    fn load_more_of(&mut self, own: bool) {
+        let log = match &self.history.own {
+            Some(log) if own => log,
+            _ => &self.history.log,
+        };
+        let Some(query) = log.more() else {
             return;
         };
-        self.history.log_seq += 1;
-        self.history.log.loading = true;
-        let seq = self.history.log_seq;
-        self.send_worker(crate::worker::WorkerReq::LoadCommitLog {
-            seq,
-            query: Box::new(query),
-            append: true,
-            rev: None,
-            links: Box::new(self.external.links.clone()),
-        });
+        let seq = self.history.log_seq.max(self.history.own_seq) + 1;
+        match &mut self.history.own {
+            Some(log) if own => {
+                log.loading = true;
+                self.history.own_seq = seq;
+            }
+            _ => {
+                self.history.log.loading = true;
+                self.history.log_seq = seq;
+            }
+        }
+        self.send_log_request(seq, query, true);
     }
 
+    /// Asks for the page row `index` stands for, one that [`HistoryUi::is_more_row`].
+    fn load_more_at(&mut self, index: usize) {
+        match &mut self.history.file {
+            Some(history) => {
+                if let Some(cursor) = history.more() {
+                    let path = history.path.clone();
+                    self.request_file_history(path, Some(cursor), true);
+                }
+            }
+            None => self.load_more_of(self.history.is_own(index)),
+        }
+    }
+
+    /// The rows `in_view` are on screen: a page that ends in them, or just below, is read on.
+    pub(crate) fn commits_in_view(&mut self, in_view: std::ops::Range<usize>) {
+        const AHEAD: usize = 20;
+        self.history.list_in_view = in_view.clone();
+        let until = (in_view.end + AHEAD).min(self.history.drawn_len());
+        let more = (in_view.start..until).find_map(|at| match self.history.drawn(at) {
+            HistoryRow::Commit(row) if self.history.is_more_row(row) => Some(row),
+            _ => None,
+        });
+        if let Some(row) = more {
+            self.load_more_at(row);
+        }
+    }
+
+    /// `a`: the commits of every branch, or of what is chosen on the left again.
     pub fn history_cycle_scope(&mut self) {
-        self.history.log.query.scope = self.history.log.query.scope.cycled();
+        self.history.all_branches = !self.history.all_branches;
         self.history.file = None;
         self.clear_log_rows();
         self.reload_commit_log();
@@ -536,8 +838,9 @@ impl AppState {
             .workspace
             .as_ref()
             .and_then(|ws| ws.context.head_oid.clone());
-        self.history.file_seq += 1;
-        let seq = self.history.file_seq;
+        self.history.file_asked += 1;
+        let seq = self.history.file_asked;
+        self.history.file_seq = seq;
         if let Some(history) = &mut self.history.file {
             history.loading = true;
         }
@@ -551,33 +854,58 @@ impl AppState {
         });
     }
 
-    /// `Enter` on the navigator's row.
+    /// Opens the commit the cursor of the list is on, or reads on where more of them are.
     pub fn history_activate(&mut self) {
         if self.history.is_more_row(self.history.cursor) {
-            match &mut self.history.file {
-                Some(history) => {
-                    if let Some(cursor) = history.more() {
-                        let path = history.path.clone();
-                        self.request_file_history(path, Some(cursor), true);
-                    }
-                }
-                None => self.load_more_commits(),
-            }
+            self.load_more_at(self.history.cursor);
             return;
         }
         let Some(oid) = self.history.selected_oid().map(str::to_string) else {
             return;
         };
-        self.open_commit(oid);
+        self.history.alone = !self.commit_is_beside();
+        if self.open_commit_oid() != Some(oid.as_str()) {
+            self.open_commit(oid);
+        }
+    }
+
+    /// The commit that is open, or on its way.
+    fn open_commit_oid(&self) -> Option<&str> {
+        let opening = self
+            .history
+            .opening
+            .as_ref()
+            .map(|place| place.oid.as_str());
+        let open = self.history.inspector.as_ref();
+        opening.or_else(|| Some(open?.detail.oid.as_str()))
+    }
+
+    /// The commit beside the list is the one its cursor is on. One is read at a time: while the
+    /// cursor goes on, the one it is on by then follows the one on its way.
+    pub(crate) fn follow_cursor(&mut self) {
+        if self.tab() != WindowTab::History || !self.commit_is_beside() {
+            return;
+        }
+        let Some(oid) = self.history.selected_oid().map(str::to_string) else {
+            return;
+        };
+        if self.history.opening.is_some() {
+            self.history.follow = true;
+            return;
+        }
+        self.history.follow = false;
+        if self.open_commit_oid() != Some(oid.as_str()) {
+            self.open_commit_at(CommitPlace::top_of(oid));
+        }
     }
 
     /// Opens a commit in the inspector.
     pub fn open_commit(&mut self, rev: String) {
-        self.open_commit_at(CommitPlace {
-            oid: rev,
-            cursor: 0,
-            top: None,
-        });
+        self.history.follow = false;
+        self.open_commit_at(CommitPlace::top_of(rev));
+        if self.has_worker() && self.history.opening.is_some() {
+            self.status_message = Some("Loading the commit…".to_string());
+        }
     }
 
     /// Opens a commit where it was read before.
@@ -594,7 +922,6 @@ impl AppState {
             rev,
             links: Box::new(self.external.links.clone()),
         });
-        self.status_message = Some("Loading the commit…".to_string());
     }
 
     /// The selected row of the commit inspector asks for its commit's diff.
@@ -602,10 +929,6 @@ impl AppState {
         let Some(inspector) = &self.history.inspector else {
             return;
         };
-        if matches!(inspector.get(inspector.cursor), Some(InspectorRow::Open)) {
-            self.commit_open_in_review();
-            return;
-        }
         if let Some(oid) = match inspector.get(inspector.cursor) {
             Some(InspectorRow::Parent { oid, .. }) => Some(oid.clone()),
             _ => None,
@@ -615,7 +938,8 @@ impl AppState {
         }
         let index = match inspector.get(inspector.cursor) {
             Some(InspectorRow::File(index)) => *index,
-            _ => return,
+            // Every other row is about the commit as a whole.
+            _ => return self.commit_open_in_review(),
         };
         let Some(stat) = inspector.detail.files.get(index) else {
             return;
@@ -667,69 +991,154 @@ impl AppState {
         self.status_message = Some("Reviewing the commit.".to_string());
     }
 
-    /// Moves the history surfaces' cursors for a key, when one of them has the keyboard.
+    /// The pane a commit is read in: beside the list of History, else in the main pane.
+    pub(crate) fn commit_pane(&self) -> FocusPane {
+        if self.tab() == WindowTab::History && self.commit_is_beside() {
+            FocusPane::Inspector
+        } else {
+            FocusPane::Diff
+        }
+    }
+
+    /// Whether an open commit is on screen.
+    pub(crate) fn commit_shows(&self) -> bool {
+        self.history.inspector.is_some()
+            && match self.tab() {
+                WindowTab::History => self.commit_is_beside() || self.history.alone,
+                WindowTab::Code => true,
+                WindowTab::Overview | WindowTab::Changes => false,
+            }
+    }
+
+    /// Moves the cursor of the commits or of the open commit for a key, when one of them has
+    /// the keyboard.
     pub fn history_move(&mut self, step: Move, tx: &mut Tx) -> bool {
-        let on_inspector =
-            self.focused_pane() == FocusPane::Diff && self.history.inspector.is_some();
-        let on_list = self.focused_pane() == FocusPane::Files && self.history_is_commits();
-        if !on_inspector && !on_list {
+        let pane = self.focused_pane();
+        if self.commit_shows() && pane == self.commit_pane() {
+            return self.move_in_commit(step, tx);
+        }
+        if self.tab() != WindowTab::History || pane != FocusPane::Diff {
             return false;
         }
-        if on_inspector {
-            let Some(inspector) = &mut self.history.inspector else {
-                return false;
-            };
-            match step {
-                Move::Down => inspector.move_cursor(1),
-                Move::Up => inspector.move_cursor(-1),
-                Move::Top => inspector.cursor = 0,
-                Move::Bottom => inspector.cursor = inspector.len().saturating_sub(1),
-                Move::HalfPageDown | Move::PageDown => inspector.move_cursor(10),
-                Move::HalfPageUp | Move::PageUp => inspector.move_cursor(-10),
-                Move::Activate => self.commit_inspector_activate(),
-                Move::Left | Move::Right => return false,
-            }
-            let index = self.history.inspector.as_ref().map_or(0, |i| i.cursor);
-            tx.scroll_into_view_in(COMMIT_SCROLL_KEY, format!("commit-line-{index}"));
-            self.frame.commit_was_moved();
-            return true;
-        }
         let page = self.history.list_in_view.len().max(1);
+        let before = self.history.cursor;
         match step {
-            Move::Down => self.history.move_cursor(1),
-            Move::Up => self.history.move_cursor(-1),
             Move::Top => self.history.cursor = 0,
             Move::Bottom => self.history.cursor = self.history.len().saturating_sub(1),
-            Move::HalfPageDown | Move::PageDown => self.history.move_cursor(page as isize),
-            Move::HalfPageUp | Move::PageUp => self.history.move_cursor(-(page as isize)),
-            Move::Activate => self.history_activate(),
-            Move::Left | Move::Right => return false,
+            Move::Activate => {
+                self.enter_commit(tx);
+                return true;
+            }
+            Move::Left if self.list_shown() => {
+                self.focus_pane(FocusPane::Files, tx);
+                return true;
+            }
+            Move::Right if self.commit_shows() => {
+                self.focus_pane(FocusPane::Inspector, tx);
+                return true;
+            }
+            Move::Left | Move::Right => return true,
+            step => match step.rows(page) {
+                Some(delta) => self.history.move_cursor(delta),
+                None => return false,
+            },
         }
+        if self.history.cursor == before {
+            return true;
+        }
+        // The reader is where they went, whatever the rest of the list says when it is there.
+        self.history.cursor_again = None;
+        self.history.stay_on = None;
         let key = self.history_row_key(self.history.cursor);
-        tx.scroll_into_view_in(crate::focus_ui::NAV_SCROLL_KEY, key);
+        // The heading over the first commit belongs to it.
+        let first = self.history.cursor == 0;
+        let key = if first { self.drawn_key(0) } else { key };
+        tx.scroll_into_view_in(COMMITS_SCROLL_KEY, key);
+        if self.history.is_more_row(self.history.cursor) {
+            self.load_more_at(self.history.cursor);
+        }
+        self.follow_cursor();
+        true
+    }
+
+    /// `Enter` on a commit of the list: its changes, or first the commit itself in a window
+    /// that has no room for it beside the list.
+    fn enter_commit(&mut self, tx: &mut Tx) {
+        if self.history.is_more_row(self.history.cursor) || !self.commit_is_beside() {
+            self.history_activate();
+            self.focus_pane(FocusPane::Diff, tx);
+            return;
+        }
+        if let Some(oid) = self.history.selected_oid().map(str::to_string) {
+            self.open_commit_in_review_at(oid, None);
+        }
+    }
+
+    fn move_in_commit(&mut self, step: Move, tx: &mut Tx) -> bool {
+        let page = self.history.inspector_in_view.len().max(2) - 1;
+        let to_list = self.tab() == WindowTab::History && self.commit_is_beside();
+        let Some(inspector) = &mut self.history.inspector else {
+            return false;
+        };
+        match step {
+            Move::Top => inspector.cursor = 0,
+            Move::Bottom => inspector.cursor = inspector.len().saturating_sub(1),
+            Move::Activate => {
+                self.commit_inspector_activate();
+                return true;
+            }
+            Move::Left if to_list => {
+                self.focus_pane(FocusPane::Diff, tx);
+                return true;
+            }
+            Move::Left | Move::Right => return false,
+            step => match step.rows(page) {
+                Some(delta) => inspector.move_cursor(delta),
+                None => return false,
+            },
+        }
+        let index = inspector.cursor;
+        tx.scroll_into_view_in(COMMIT_SCROLL_KEY, format!("commit-line-{index}"));
+        self.frame.commit_was_moved();
         true
     }
 
     /// The key a row of the commits list is drawn with.
     pub fn history_row_key(&self, index: usize) -> String {
         if self.history.is_more_row(index) {
-            return "commit-more".to_string();
+            // Its own commits and the ones below them can both go on.
+            return match self.history.is_own(index) {
+                true => "commit-more-own".to_string(),
+                false => "commit-more".to_string(),
+            };
         }
-        if self.history.file_only() {
-            return self
-                .history
-                .file
-                .as_ref()
-                .and_then(|history| history.get(index))
-                .map_or_else(
-                    || format!("commit-row-{index}"),
-                    |entry| format!("commit-{}", entry.oid),
-                );
-        }
-        self.history.log.get(index).map_or_else(
+        let file = self.history.file.as_ref();
+        let oid = match file {
+            Some(history) => history.get(index).map(|entry| &entry.oid),
+            None => self.history.entry(index).map(|entry| &entry.oid),
+        };
+        oid.map_or_else(
             || format!("commit-row-{index}"),
-            |entry| format!("commit-{}", entry.oid),
+            |oid| format!("commit-{oid}"),
         )
+    }
+
+    /// The key of what is drawn in place `at` of the list.
+    pub(crate) fn drawn_key(&self, at: usize) -> String {
+        match self.history.drawn(at) {
+            HistoryRow::OwnHeading => "commits-own".to_string(),
+            HistoryRow::BeforeHeading => "commits-before".to_string(),
+            HistoryRow::Commit(index) => self.history_row_key(index),
+        }
+    }
+
+    /// The facts about the file are of a tree that is left: they are read again, also those
+    /// that are being read.
+    pub(crate) fn forget_file_dossier(&mut self) {
+        self.file_dossier = FileInfoUi {
+            seq: self.file_dossier.seq + 1,
+            ..FileInfoUi::default()
+        };
     }
 
     /// Asks for the dossier when the `File Info` tab shows a file it has none for.
@@ -737,19 +1146,18 @@ impl AppState {
         if !self.panel_shown() || self.view() != crate::WorkspaceView::Repo {
             return;
         }
-        if self.inspector_tab != crate::InspectorTab::FileInfo {
+        // On Code the outline and the facts are one page.
+        if !crate::code_ui::shows_file_page(self) {
             return;
         }
-        let Some(path) = self.shown_path().map(str::to_string) else {
+        let Some(path) = self.path_in_shown_tree() else {
             self.file_dossier.dossier = None;
             self.file_dossier.path = None;
             self.rebuild_file_info();
             return;
         };
-        let head = self
-            .workspace
-            .as_ref()
-            .and_then(|ws| ws.context.head_oid.clone());
+        let rev = self.commit_of_code().map(|commit| commit.rev);
+        let head = self.dossier_head();
         let ready = self.file_dossier.path.as_deref() == Some(path.as_str())
             && self.file_dossier.head == head
             && self.file_dossier.dossier.is_some();
@@ -770,9 +1178,16 @@ impl AppState {
         self.send_worker(crate::worker::WorkerReq::LoadFileDossier {
             seq,
             path,
-            rev: None,
+            rev,
             links: Box::new(self.external.links.clone()),
         });
+    }
+
+    /// The commit the facts about a file are read at.
+    fn dossier_head(&self) -> Option<String> {
+        let head = || self.workspace.as_ref()?.context.head_oid.clone();
+        let commit = self.commit_of_code().map(|commit| commit.rev);
+        commit.or_else(head)
     }
 
     pub(crate) fn apply_history_resp(&mut self, resp: crate::worker::WorkerResp) {
@@ -781,27 +1196,75 @@ impl AppState {
             WorkerResp::CommitLogLoaded {
                 seq,
                 append,
-                query,
+                query: _,
                 page,
             } => {
-                if seq != self.history.log_seq {
+                let own = seq == self.history.own_seq;
+                if !own && seq != self.history.log_seq {
                     return;
                 }
-                if !self.history.log.query.same_filters(&query) {
-                    self.history.log.loading = false;
+                let log = match &mut self.history.own {
+                    Some(log) if own => log,
+                    _ if own => return,
+                    _ => &mut self.history.log,
+                };
+                log.loading = false;
+                if self.history.ask_again {
+                    self.read_log_again();
                     return;
                 }
-                self.history.log.loading = false;
+                // The reader can have moved on since the page was asked for: they stay on the
+                // commit they are on, whatever comes in above it.
+                let on = match append {
+                    true => None,
+                    false => self.history.selected_oid().map(str::to_string),
+                };
+                let log = match &mut self.history.own {
+                    Some(log) if own => log,
+                    _ => &mut self.history.log,
+                };
+                let before = log.len();
                 if append {
-                    self.history.log.append(*page);
+                    log.append(*page);
                 } else {
-                    self.history.log.replace(*page);
-                    if self.history.file.is_none() {
+                    log.replace(*page);
+                }
+                let (after, last) = (log.len(), !log.can_load_more() && !log.truncated);
+                self.history.version += 1;
+                if own {
+                    // More of them move the rows below: the cursor stays on its commit.
+                    if append && self.history.file.is_none() && self.history.cursor > before {
+                        self.history.cursor += after - before;
+                        self.history.cursor -= usize::from(last);
+                    }
+                    if !append && self.history.file.is_none() {
+                        let again = self.history.cursor_again.as_ref();
+                        let again = again.and_then(|row| self.history.place_of_row(row));
+                        let again = again.filter(|row| *row < after);
+                        if again.is_some() {
+                            self.history.cursor_again = None;
+                        }
+                        let on = on.and_then(|oid| self.history.row_of(&oid));
+                        if let Some(row) = again.or(on) {
+                            self.history.cursor = row;
+                        }
+                    }
+                    return;
+                }
+                if !append && self.history.file.is_none() {
+                    let stays = self.history.stay_on.take().or(on);
+                    if self.history.cursor_again.is_some() {
                         self.history.list_was_read();
+                    } else if let Some(row) = stays.and_then(|oid| self.history.row_of(&oid)) {
+                        // Without either the cursor is where the reader went since, or at the
+                        // top.
+                        self.history.cursor = row;
                     }
                 }
                 self.clamp_history_cursor();
-                self.history.version += 1;
+                if !append && self.open_commit_oid().is_none() {
+                    self.follow_cursor();
+                }
             }
             WorkerResp::CommitDetailLoaded { seq, detail } => {
                 if seq != self.history.inspector_seq || self.view() != crate::WorkspaceView::Repo {
@@ -814,12 +1277,16 @@ impl AppState {
                     commit.cursor = place.cursor.min(commit.len().saturating_sub(1));
                     commit.top.clone_from(&place.top);
                 }
+                self.remember_under_commit();
                 self.history.inspector = Some(commit);
-                // One that is opened again leaves the keyboard in the pane that has it.
-                if place.is_none_or(|place| place.top.is_none()) {
+                self.status_message = None;
+                // In History it shows beside the list, and nobody is sent there.
+                if self.tab() == WindowTab::Code && place.is_none_or(|place| place.top.is_none()) {
                     self.keyboard_to(FocusPane::Diff);
                 }
-                self.status_message = None;
+                if std::mem::take(&mut self.history.follow) {
+                    self.follow_cursor();
+                }
             }
             WorkerResp::FileHistoryLoaded {
                 seq,
@@ -827,6 +1294,13 @@ impl AppState {
                 append,
                 page,
             } => {
+                let mut page = Some(*page);
+                if self.file_time_arrived(seq, append, &mut page) {
+                    return;
+                }
+                let Some(page) = page else {
+                    return;
+                };
                 if seq != self.history.file_seq {
                     return;
                 }
@@ -834,13 +1308,16 @@ impl AppState {
                     return;
                 };
                 if append {
-                    history.append(*page);
+                    history.append(page);
                 } else {
-                    history.replace(*page);
+                    history.replace(page);
                     self.history.list_was_read();
                 }
                 self.clamp_history_cursor();
                 self.history.version += 1;
+                if !append && self.open_commit_oid().is_none() {
+                    self.follow_cursor();
+                }
             }
             WorkerResp::FileDossierLoaded { seq, path, dossier } => {
                 if seq != self.file_dossier.seq {
@@ -848,10 +1325,7 @@ impl AppState {
                 }
                 self.file_dossier.loading = false;
                 self.file_dossier.path = Some(path);
-                self.file_dossier.head = self
-                    .workspace
-                    .as_ref()
-                    .and_then(|ws| ws.context.head_oid.clone());
+                self.file_dossier.head = self.dossier_head();
                 self.file_dossier.dossier = Some(*dossier);
                 self.file_dossier.error = None;
                 self.rebuild_file_info();
@@ -875,12 +1349,43 @@ impl AppState {
             .filter(|_| self.source_rev.is_none());
         let mut rows =
             glintdiff_core::workspace_view::file_info_rows(source, entry.map(|entry| &entry.stat));
+        if self.source_rev.is_some() {
+            // Whether the review changes the file is not a fact about this version of it.
+            rows.retain(|row| row.label != "Change");
+        }
         if let Some(dossier) = &self.file_dossier.dossier
-            && dossier.path == source.path
+            && Some(&dossier.path) == self.path_in_shown_tree().as_ref()
         {
             rows.extend(glintdiff_core::history::dossier_rows(dossier));
         }
         self.file_info = rows;
+    }
+
+    /// A page of commits could not be read. Returns whether it is one that is waited for.
+    pub(crate) fn commit_log_failed(&mut self, seq: u64) -> bool {
+        let own = seq == self.history.own_seq;
+        match &mut self.history.own {
+            Some(log) if own => log.loading = false,
+            _ if seq == self.history.log_seq => self.history.log.loading = false,
+            _ => return false,
+        }
+        if self.history.ask_again {
+            self.read_log_again();
+        }
+        true
+    }
+
+    /// Something else was asked for while a page was on its way: another branch, or the same
+    /// commits of a head that moved. It is read once nothing is on its way any more; its own
+    /// commits come before the rest.
+    fn read_log_again(&mut self) {
+        if self.history.is_loading() {
+            return;
+        }
+        if self.history.stay_on.is_none() && self.history.cursor_again.is_none() {
+            self.history.stay_on = self.history.selected_oid().map(str::to_string);
+        }
+        self.reload_commit_log();
     }
 
     /// Puts the commits list's cursor on the row of `oid`.
@@ -897,7 +1402,7 @@ impl AppState {
             return;
         };
         if row.file_history {
-            self.show_file_history();
+            self.open_file_time();
             return;
         }
         if row.blame {
@@ -915,24 +1420,28 @@ impl AppState {
         // Of one on its way into the pane, too, or of the one the tab waits to show again: it is
         // the file the reader was in last.
         let waiting = match self.tab() {
-            WindowTab::Changes => self.frame.changes_place.as_ref(),
-            WindowTab::Code => self.frame.code_place.as_ref(),
+            WindowTab::Changes => self.frame.changes_place.clone(),
+            WindowTab::Code => self.code_place_kept(),
             WindowTab::Overview | WindowTab::History => None,
         };
-        let place = self.main_place().or_else(|| waiting.cloned());
-        let Some(path) = place.map(|place| place.path) else {
+        let place = self.main_place().or(waiting);
+        // The commits of an older version are the ones of the file as it is called now.
+        let now = self.code.now.as_ref().filter(|_| self.reads_old_version());
+        let path = now.map(|now| now.path()).or(place.map(|place| place.path));
+        let Some(path) = path else {
             self.status_message = Some("Open a file to see its history.".to_string());
             return;
         };
         if self.tab() != WindowTab::History {
-            self.start_history_at(HistorySubView::Commits);
+            self.start_history();
         }
-        self.select_history_subview(HistorySubView::Commits);
+        self.show_tab(WindowTab::History, None);
+        self.history.close_commit();
         self.history.file = Some(FileHistory::new(path.clone()));
         self.history.cursor = 0;
         self.history.cursor_again = None;
         self.history.version += 1;
-        self.keyboard_to(FocusPane::Files);
+        self.keyboard_to(FocusPane::Diff);
         self.request_file_history(path, None, false);
     }
 
@@ -944,512 +1453,4 @@ impl AppState {
             self.history.cursor = len - 1;
         }
     }
-}
-
-pub(crate) fn pill(
-    id: &'static str,
-    label: String,
-    active: bool,
-    theme: &GuiTheme,
-    kit: &Kit,
-) -> El {
-    let mut el = text(label)
-        .key(id)
-        .px(7.0)
-        .py(2.0)
-        .radius(4.0)
-        .font(theme.small(kit));
-    if active {
-        el = el.fill(theme.selected_bg);
-    }
-    el.color(if active { theme.accent } else { theme.muted })
-}
-
-/// The two lists of the History tab, at the start of the row above either of them.
-pub(crate) fn list_pills(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let lists = [
-        ("hist-commits", "Commits", HistorySubView::Commits),
-        ("hist-branches", "Branches", HistorySubView::Branches),
-    ];
-    row()
-        .w_full()
-        .gap(4.0)
-        .center_y()
-        .children(lists.map(|(id, label, list)| {
-            pill(
-                id,
-                label.to_string(),
-                s.history.sub_view == list,
-                theme,
-                kit,
-            )
-            .on_press(move |st: &mut AppState| st.select_history_subview(list))
-        }))
-        .child(el().grow(1.0))
-}
-
-/// The `Commits` navigator: a filter line and the commits in view.
-pub fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let pill = |id: &'static str, label: String, active: bool| pill(id, label, active, theme, kit);
-    let subview = list_pills(s, theme, kit)
-        .child(
-            pill(
-                "hist-merges",
-                if s.history.log.query.hide_merges {
-                    "no merges".to_string()
-                } else {
-                    "merges".to_string()
-                },
-                s.history.log.query.hide_merges,
-            )
-            .on_press(|st: &mut AppState| st.history_toggle_merges()),
-        )
-        .child(
-            pill("hist-file", "file".to_string(), s.history.file_only())
-                .on_press(|st: &mut AppState| st.history_toggle_file()),
-        );
-    // The scope takes a line of its own: a long branch name is cut there, not under the
-    // pills beside it.
-    let scope = row().w_full().min_w(0.0).clip_rounded(0.0).child(
-        pill("hist-scope", scope_label(s), false)
-            .grow(1.0)
-            .min_w(0.0)
-            .truncate()
-            .on_press(|st: &mut AppState| st.history_cycle_scope()),
-    );
-
-    let filter = TextInput::new(&s.history.filter)
-        .label("Commit filter")
-        .placeholder("Filter by author or message…")
-        .width(None)
-        .on_edit(|st: &mut AppState| &mut st.history.filter)
-        .on_change(|_: &mut AppState, _: &mut Tx| {})
-        .on_submit(|st: &mut AppState, tx: &mut Tx| {
-            st.apply_commit_filter();
-            tx.focus_when_shown(crate::focus_ui::NAV_PANE_KEY, false);
-        })
-        .on_key(|st: &mut AppState, e: &rune::KeyEvent, tx: &mut Tx| {
-            if e.key == rune::Key::Escape {
-                st.apply_commit_filter();
-                tx.focus_when_shown(crate::focus_ui::NAV_PANE_KEY, false);
-                return true;
-            }
-            false
-        })
-        .build(kit);
-
-    let header = col()
-        .w_full()
-        .padding(8.0)
-        .gap(6.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
-        .child(subview)
-        .child(scope)
-        .child(col().key(COMMIT_FILTER_KEY).w_full().child(filter));
-
-    let list = if s.history.is_empty() {
-        col().w_full().padding(8.0).child(
-            text(if s.history.log.loading {
-                "Loading commits..."
-            } else {
-                "No commits match."
-            })
-            .font(theme.small(kit))
-            .color(theme.muted),
-        )
-    } else {
-        let estimate = theme.fonts.small.line_height * 2.0 + 14.0;
-        let len = s.history.len();
-        let cursor = s.history.cursor;
-        let file_only = s.history.file_only();
-        let (theme, kit) = (theme.clone(), kit.clone());
-        col()
-            .key(COMMIT_LIST_KEY)
-            .w_full()
-            .padding(6.0)
-            .gap(2.0)
-            .growth(crate::views::rows_land_at_once())
-            .virtual_rows(
-                len,
-                estimate,
-                move |st: &AppState, index| {
-                    let key = if st.history.is_more_row(index) {
-                        "commit-more".to_string()
-                    } else if file_only {
-                        st.history
-                            .file
-                            .as_ref()
-                            .and_then(|history| history.get(index))
-                            .map_or_else(
-                                || format!("commit-row-{index}"),
-                                |e| format!("commit-{}", e.oid),
-                            )
-                    } else {
-                        st.history.log.get(index).map_or_else(
-                            || format!("commit-row-{index}"),
-                            |e| format!("commit-{}", e.oid),
-                        )
-                    };
-                    Cow::Owned(key)
-                },
-                move |st: &AppState, index| {
-                    commit_row_el(st, index, cursor, file_only, &theme, &kit)
-                },
-            )
-            .virtual_rows_version(s.list_version(s.history.version))
-            .no_scroll_anchor()
-            .on_visible_rows(|st: &mut AppState, in_view| {
-                st.history.list_in_view = in_view;
-                false
-            })
-    };
-
-    let pane = col()
-        .key(crate::focus_ui::NAV_PANE_KEY)
-        .w(s.list_width())
-        .h_full()
-        .fill(theme.panel)
-        .border_sides([0.0, 1.0, 0.0, 0.0], theme.border)
-        .child(header)
-        .child(
-            kit.scroll_bar(
-                col()
-                    .key(crate::focus_ui::NAV_SCROLL_KEY)
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(Default::default())
-                    .child(list),
-            ),
-        );
-    crate::focus_ui::pane_region(pane, FocusPane::Files, "Commit list", s, theme)
-}
-
-/// What the log's scope is called: the review's branch for its head, or the scope's name.
-fn scope_label(s: &AppState) -> String {
-    match &s.history.log.query.scope {
-        glintdiff_core::history::CommitScope::Head => s
-            .workspace
-            .as_ref()
-            .map(|ws| {
-                glintdiff_core::pull_request::review_branch(
-                    &ws.context,
-                    s.external.pull_request.as_ref(),
-                )
-                .to_string()
-            })
-            .unwrap_or_else(|| "HEAD".to_string()),
-        scope => scope.label(),
-    }
-}
-
-fn commit_row_el(
-    s: &AppState,
-    index: usize,
-    cursor: usize,
-    file_only: bool,
-    theme: &GuiTheme,
-    kit: &Kit,
-) -> El {
-    if s.history.is_more_row(index) {
-        let sentence = if file_only && !s.history.file.as_ref().is_some_and(|h| h.can_load_more()) {
-            "More commits touch this file than are shown."
-        } else {
-            "Load more commits…"
-        };
-        let selected = index == cursor && s.focused_pane() == FocusPane::Files;
-        let row = text(sentence)
-            .key("commit-more")
-            .w_full()
-            .px(8.0)
-            .py(5.0)
-            .font(theme.small(kit))
-            .color(theme.info)
-            .cursor(Cursor::Pointer)
-            .on_press(move |st: &mut AppState| {
-                // A press does what `Enter` does on the row: the file's history appends to
-                // the file's history, the log to the log. A row of a list that has since
-                // changed is not the load-more row any more and does nothing.
-                if st.history.is_more_row(index) {
-                    st.history.cursor = index;
-                    st.history_activate();
-                }
-            });
-        return if selected {
-            row.fill(theme.selected_bg).border(1.0, theme.border_focus)
-        } else {
-            row
-        };
-    }
-    let (oid, short_oid, subject, pr, refs) = if file_only {
-        let Some(entry) = s
-            .history
-            .file
-            .as_ref()
-            .and_then(|history| history.get(index))
-        else {
-            return el();
-        };
-        (
-            entry.oid.clone(),
-            entry.short_oid.clone(),
-            entry.subject.clone(),
-            entry.pull_request.clone(),
-            Vec::new(),
-        )
-    } else {
-        let Some(entry) = s.history.log.get(index) else {
-            return el();
-        };
-        (
-            entry.oid.clone(),
-            entry.short_oid.clone(),
-            entry.subject.clone(),
-            entry.pull_request.clone(),
-            entry.refs.clone(),
-        )
-    };
-    let selected = index == cursor && s.focused_pane() == FocusPane::Files;
-    // The subject takes the first line; the id, the refs and the pull request the second, so
-    // neither is cut to make room for the other.
-    let mut meta = row().w_full().gap(6.0).center_y().child(
-        text(short_oid)
-            .font(theme.mono_small(kit))
-            .color(theme.muted),
-    );
-    if file_only
-        && let Some(entry) = s
-            .history
-            .file
-            .as_ref()
-            .and_then(|history| history.get(index))
-        && let Some(old) = &entry.old_path
-    {
-        meta = meta.child(
-            text(format!("{old} → {}", entry.path))
-                .font(theme.mono_small(kit))
-                .color(theme.muted),
-        );
-    }
-    if let Some(pr) = pr {
-        meta = meta.child(
-            crate::links_ui::link_label(pr.key, pr.url.as_deref(), theme)
-                .key(format!("commit-pr-{oid}")),
-        );
-    }
-    if let Some(first) = refs.first() {
-        meta = meta.child(
-            col().grow(1.0).min_w(0.0).clip_rounded(0.0).child(
-                text(first.name.clone())
-                    .truncate()
-                    .font(theme.mono_small(kit))
-                    .color(theme.info),
-            ),
-        );
-    }
-    let row = col()
-        .key(format!("commit-row-{index}"))
-        .w_full()
-        .px(8.0)
-        .py(5.0)
-        .gap(2.0)
-        .radius(4.0)
-        .cursor(Cursor::Pointer)
-        .on_press(move |st: &mut AppState| {
-            st.history_cursor_to_oid(&oid);
-            st.open_commit(oid.clone());
-        })
-        .child(
-            crate::links_ui::linked_text(s, &subject, theme)
-                .w_full()
-                .truncate()
-                .font(theme.small(kit))
-                .color(theme.ink),
-        )
-        .child(meta);
-    if selected {
-        row.fill(theme.selected_bg).border(1.0, theme.border_focus)
-    } else {
-        row
-    }
-}
-
-/// The commit inspector in the main pane.
-pub fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit, _syn: &SyntaxTheme) -> El {
-    let Some(inspector) = &s.history.inspector else {
-        return el();
-    };
-    let header = row()
-        .key("commit-header")
-        .w_full()
-        .px(12.0)
-        .py(8.0)
-        .gap(8.0)
-        .center_y()
-        .fill(theme.panel)
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
-        .child(
-            text(inspector.detail.short_oid.clone())
-                .font(theme.mono(kit))
-                .color(theme.muted),
-        )
-        .child(
-            text(inspector.detail.subject.clone())
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate()
-                .font(theme.ui_semibold(kit))
-                .color(theme.ink),
-        );
-
-    let estimate = theme.fonts.small.line_height + 10.0;
-    let into = s.frame.commit_scroll.clone();
-    let len = inspector.len();
-    let cursor = inspector.cursor;
-    let (row_theme, row_kit) = (theme.clone(), kit.clone());
-    let list = col()
-        .key(COMMIT_INSPECTOR_KEY)
-        .w_full()
-        .padding(10.0)
-        .gap(2.0)
-        .growth(crate::views::rows_land_at_once())
-        .virtual_rows(
-            len,
-            estimate,
-            move |_: &AppState, index| Cow::Owned(format!("commit-line-{index}")),
-            move |st: &AppState, index| inspector_row_el(st, index, cursor, &row_theme, &row_kit),
-        )
-        .virtual_rows_version(s.list_version(inspector.version))
-        .on_visible_rows(|st: &mut AppState, in_view| {
-            st.history.inspector_in_view = in_view;
-            false
-        });
-
-    let pane = col()
-        .key(crate::focus_ui::MAIN_PANE_KEY)
-        .grow(1.0)
-        .min_w(0.0)
-        .h_full()
-        .fill(theme.bg)
-        .child(header)
-        .child(
-            kit.scroll_bar(
-                col()
-                    .key(COMMIT_SCROLL_KEY)
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(Default::default())
-                    .on_scroll_offset(move |pos| into.set(pos))
-                    .child(list),
-            ),
-        );
-    crate::focus_ui::pane_region(pane, FocusPane::Diff, "Commit", s, theme)
-}
-
-fn inspector_row_el(s: &AppState, index: usize, cursor: usize, theme: &GuiTheme, kit: &Kit) -> El {
-    let Some(inspector) = &s.history.inspector else {
-        return el();
-    };
-    let Some(row_content) = inspector.get(index) else {
-        return el();
-    };
-    let selected = index == cursor;
-    let base = match row_content {
-        InspectorRow::Open => row()
-            .key("commit-open-review")
-            .w_full()
-            .px(6.0)
-            .py(5.0)
-            .radius(4.0)
-            .cursor(Cursor::Pointer)
-            .on_press(|st: &mut AppState| st.commit_open_in_review())
-            .child(
-                text("▸ Open commit in Changes")
-                    .font(theme.ui_semibold(kit))
-                    .color(theme.accent),
-            ),
-        InspectorRow::Blank => el().h(theme.fonts.small.line_height * 0.6),
-        InspectorRow::Heading(value) => text(value.clone())
-            .w_full()
-            .px(6.0)
-            .py(4.0)
-            .font(theme.section_heading(kit))
-            .color(theme.ink_secondary),
-        // The padding is the row's, so that the text wraps at the room it has left.
-        InspectorRow::Strong(value) => row().w_full().px(6.0).child(
-            crate::links_ui::linked_text(s, value, theme)
-                .wrap()
-                .grow(1.0)
-                .min_w(0.0)
-                .font(theme.ui_semibold(kit))
-                .color(theme.ink),
-        ),
-        InspectorRow::Text(value) | InspectorRow::Meta(value) => {
-            row().w_full().px(6.0).py(2.0).child(
-                crate::links_ui::linked_text(s, value, theme)
-                    .wrap()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .font(theme.small(kit))
-                    .color(theme.ink),
-            )
-        }
-        InspectorRow::Note(value) => text(value.clone())
-            .wrap()
-            .w_full()
-            .px(6.0)
-            .py(2.0)
-            .font(theme.small(kit))
-            .color(theme.warn),
-        InspectorRow::File(file_index) => {
-            let Some(file) = inspector.detail.files.get(*file_index) else {
-                return el();
-            };
-            let key = format!("commit-file-{}", file.path);
-            let path = file.path.clone();
-            let rev = inspector.detail.oid.clone();
-            text(format!(
-                "{} {}   +{} -{}",
-                file.kind.badge(),
-                file.path,
-                file.additions,
-                file.deletions
-            ))
-            .key(key)
-            .w_full()
-            .px(6.0)
-            .py(5.0)
-            .radius(4.0)
-            .font(theme.mono_small(kit))
-            .color(theme.ink)
-            .cursor(Cursor::Pointer)
-            .on_press(move |st: &mut AppState| {
-                st.open_commit_in_review_at(rev.clone(), Some(path.clone()));
-            })
-        }
-        InspectorRow::Parent { oid, short } => {
-            let oid = oid.clone();
-            text(format!("Parent {short}   Enter"))
-                .key(format!("commit-parent-{short}"))
-                .w_full()
-                .px(6.0)
-                .py(5.0)
-                .radius(4.0)
-                .font(theme.mono_small(kit))
-                .color(theme.ink)
-                .cursor(Cursor::Pointer)
-                .on_press(move |st: &mut AppState| st.open_commit(oid.clone()))
-        }
-    };
-    if selected && !matches!(row_content, InspectorRow::Open) {
-        base.fill(theme.selected_bg).border(1.0, theme.border_focus)
-    } else {
-        base
-    }
-}
-
-/// Focuses the commits filter field, as `f` does.
-pub fn focus_filter(tx: &mut Tx) {
-    tx.focus_when_shown(COMMIT_FILTER_KEY, false);
 }

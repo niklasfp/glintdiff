@@ -523,18 +523,19 @@ impl AppState {
         self.show_tab(WindowTab::Changes, Some(tx));
     }
 
-    /// Opens the commit `oid`, with its message and its files.
+    /// Opens the commit `oid` in the list of the review's commits, with its message and its
+    /// files.
     pub(crate) fn show_commit(&mut self, oid: String, tx: &mut Tx) {
         if self.acts_on_drawn_repository() {
-            self.show_commits(tx);
-            self.open_commit(oid);
+            self.show_commits_of_review(Some(oid), tx);
         }
     }
 
-    /// Shows the list of commits.
+    /// Shows the review's commits.
     pub(crate) fn show_commits(&mut self, tx: &mut Tx) {
-        self.start_history_at(glintdiff_core::history::HistorySubView::Commits);
-        self.show_tab(WindowTab::History, Some(tx));
+        if self.acts_on_drawn_repository() {
+            self.show_commits_of_review(None, tx);
+        }
     }
 
     /// Asks the assistant one of the page's questions, which are about the review and not about

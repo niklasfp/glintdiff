@@ -19,7 +19,7 @@
 use std::path::{Path, PathBuf};
 
 use glintdiff_core::git::{DiffTarget, RepoContext};
-use glintdiff_core::history::{CommitLogQuery, HistorySubView};
+use glintdiff_core::history::CommitLogQuery;
 use glintdiff_core::pull_request::PullRequestKey;
 use glintdiff_core::refs::{WorktreeInfo, review_name};
 use glintdiff_core::review_queue::{Known, QueueRow};
@@ -27,8 +27,9 @@ use glintdiff_core::review_scope::RangePart;
 use glintdiff_core::store::FilesDone;
 use glintdiff_core::workspace_view::WorkspaceViews;
 
+use crate::code_ui::CodePlace;
 use crate::frame_ui::{TabKeyboard, WindowTab, nav_scope_of, shortcut};
-use crate::history_ui::ListRow;
+use crate::history_ui::{HistoryOf, ListRow};
 use crate::places::MainPlace;
 use crate::strip_ui::{OpenKind, OpenTitle};
 use crate::worker::AfterReload;
@@ -42,6 +43,8 @@ pub(crate) struct ReviewPlace {
     pub(crate) views: WorkspaceViews,
     pub(crate) changes: Option<MainPlace>,
     pub(crate) code: Option<MainPlace>,
+    /// What Code showed beside its file: the search in its list.
+    pub(crate) page: CodePlace,
     pub(crate) history: HistoryPlace,
     /// How far the Overview was scrolled.
     pub(crate) overview: f32,
@@ -49,11 +52,13 @@ pub(crate) struct ReviewPlace {
     pub(crate) keyboard: TabKeyboard,
 }
 
-/// Where History was: its list, what the commits were filtered by, the row the cursor was on,
-/// the file the commits were of and the commit that was open.
+/// Where History was: whose commits it listed, what they were filtered by, the row the cursor
+/// was on, the file the commits were of and the commit that was open.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HistoryPlace {
-    pub(crate) list: Option<HistorySubView>,
+    pub(crate) of: HistoryOf,
+    /// The commits of every branch were listed instead.
+    pub(crate) all_branches: bool,
     pub(crate) query: CommitLogQuery,
     /// What the filter field held, applied or not.
     pub(crate) filter: String,
@@ -69,6 +74,16 @@ pub(crate) struct CommitPlace {
     pub(crate) oid: String,
     pub(crate) cursor: usize,
     pub(crate) top: Option<(String, f64)>,
+}
+
+impl CommitPlace {
+    pub(crate) fn top_of(oid: String) -> Self {
+        Self {
+            oid,
+            cursor: 0,
+            top: None,
+        }
+    }
 }
 
 /// One piece of open work.
@@ -290,11 +305,21 @@ impl AppState {
             tab,
             views: self.views.clone(),
             changes: self.frame.changes_place.clone(),
-            code: self.frame.code_place.clone(),
+            code: self.code_place_kept(),
+            page: self.code_page_place(),
             history: self.history_place(),
             overview: self.frame.overview_offset(),
             keyboard: self.frame.keyboard,
         }
+    }
+
+    /// Where Code was left, or the file it opens once the files of its tree are listed.
+    pub(crate) fn code_place_kept(&self) -> Option<MainPlace> {
+        let waiting = || {
+            let (path, line) = self.pending_repo_handoff.clone()?;
+            Some(MainPlace::in_source(path, line))
+        };
+        self.frame.code_place.clone().or_else(waiting)
     }
 
     /// The places of the review on screen as they are kept now. Reading them keeps nothing: a
@@ -307,7 +332,7 @@ impl AppState {
         };
         (
             of(WindowTab::Changes, &self.frame.changes_place),
-            of(WindowTab::Code, &self.frame.code_place),
+            of(WindowTab::Code, &self.code_place_kept()),
             self.history_place(),
         )
     }
@@ -475,6 +500,8 @@ impl AppState {
             WorkspaceView::Repo => MainViewMode::Source,
         };
         self.restore_view_state();
+        let page = arriving.as_ref().map(|place| place.page.clone());
+        self.restore_code_page(page.unwrap_or_default());
         if let Some(place) = arriving {
             self.frame.changes_place = place.changes;
             self.frame.code_place = place.code;

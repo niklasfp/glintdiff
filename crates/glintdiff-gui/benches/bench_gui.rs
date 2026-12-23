@@ -439,7 +439,18 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
         gui.act(&mut rec, "blame_toggle_off", |s, _| s.toggle_blame());
     }
 
-    // Repo View's commits: the list, its filters, the next page and a commit's inspector.
+    // The file through time: its commits above it, two versions back, and away again.
+    gui.text_key(&mut rec, "file_time_open", "H");
+    gui.settle(&mut rec);
+    for _ in 0..2 {
+        gui.text_key(&mut rec, "file_time_older", "<");
+        gui.settle(&mut rec);
+    }
+    gui.frames(&mut rec, "file_time_drawn", 10);
+    gui.text_key(&mut rec, "file_time_close", "H");
+    gui.settle(&mut rec);
+
+    // History: the commits, their filters, the next page, a commit and the ones after it.
     gui.text_key(&mut rec, "open_commits_g", "g");
     gui.text_key(&mut rec, "open_commits_c", "c");
     gui.frames(&mut rec, "commits_list", 10);
@@ -451,6 +462,11 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
             s.history_activate();
         }
     });
+    repeat(20, || {
+        gui.text_key(&mut rec, "commit_step", "k");
+        true
+    });
+    gui.settle(&mut rec);
     gui.act(&mut rec, "open_commit", |s, _| {
         if !s.history.is_empty() {
             s.history.cursor = 0;
@@ -459,7 +475,7 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
     });
     gui.frames(&mut rec, "commit_inspector", 10);
     // Repository search, textual references, in-file find and the tree filters. The lists are
-    // answered with a fixed result set, so the step measures the dialogs and their rows;
+    // answered with a fixed result set, so the step measures the list and its rows;
     // `glintdiff-bench --bench search` measures the scanner itself.
     gui.act(&mut rec, "open_repo_search", |s, _| s.open_repo_search());
     gui.act(&mut rec, "type_repo_search", |s, _| {
@@ -537,9 +553,12 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
     });
     gui.frames(&mut rec, "tree_filtered_drawn", 40);
 
-    // Repo View's branches: the list, its filter, the movement keys and Browse-at-Ref.
+    // The branches beside the commits: the list, its filter, going through it, Browse-at-Ref.
+    // `gc` shows History, and once more gives the branches the keyboard.
     gui.text_key(&mut rec, "open_branches_g", "g");
     gui.text_key(&mut rec, "open_branches_c", "c");
+    gui.text_key(&mut rec, "branches_keyboard_g", "g");
+    gui.text_key(&mut rec, "branches_keyboard_c", "c");
     gui.frames(&mut rec, "branches_list", 10);
     gui.settle(&mut rec);
     gui.text_key(&mut rec, "branch_filter_f", "f");
@@ -553,7 +572,7 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
     );
     gui.settle(&mut rec);
     if !gui.rt.state.branches_shown() {
-        return Err("the Branches navigator is not shown: gc did not reach it".to_string());
+        return Err("the branches are not shown: gc did not reach History".to_string());
     }
     let rows = gui.rt.state.branch_rows();
     let index = (0..rows.len())
@@ -563,9 +582,9 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
                 Some(glintdiff_gui::rows::BranchRow::Ref(_))
             )
         })
-        .ok_or_else(|| "the Branches navigator has no ref row to browse".to_string())?;
+        .ok_or_else(|| "the list of History has no ref row to browse".to_string())?;
     gui.rt.state.branches.cursor = index;
-    gui.key(&mut rec, "branch_browse", Key::Enter, Mods::default());
+    gui.text_key(&mut rec, "branch_browse", "b");
     gui.frames(&mut rec, "browse_ref_source", 10);
     gui.key(&mut rec, "branch_return", Key::Escape, Mods::default());
     gui.text_key(&mut rec, "switch_to_review_view", "\\");
