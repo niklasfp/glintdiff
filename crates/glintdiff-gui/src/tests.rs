@@ -23,6 +23,7 @@ mod open_items;
 mod repositories;
 mod settings;
 mod settings_lists;
+mod settings_logins;
 mod settings_unfinished;
 mod settings_unsaved;
 mod switcher;

@@ -17,6 +17,8 @@
 //!   server's `env` can hold a token. A read-only file is refused.
 //! - Problems in other settings of the file do not block a write; a change that would make one
 //!   is refused.
+//! - An MCP server with a login the change was not made from, because another app or an editor
+//!   wrote it meanwhile, is not replaced: whoever asked for the change is told first.
 //!
 //! [`ConfigWriter`] makes the writes of a running app in order, on a thread of its own, and
 //! [`crate::config_unsaved`] keeps the changes that could not be written.
@@ -108,16 +110,51 @@ impl ConfigChanges {
         self.edits.iter().any(in_it)
     }
 
-    /// Takes out what `later`, which is in the file, says about the same settings. A list both
-    /// change keeps what this adds.
-    pub fn give_way_to(&mut self, later: &ConfigChanges) {
-        self.edits.retain(|edit| {
-            matches!(edit, Edit::List { .. })
-                || !later
-                    .edits
-                    .iter()
-                    .any(|later| edit.path().starts_with(later.path()))
+    /// What is left of this once `later`, which was made after it, is in a file that said
+    /// `file`: the settings `later` is not about, and of a list both change what this does to it
+    /// besides.
+    pub fn left_after(&self, later: &ConfigChanges, file: &AppConfig) -> ConfigChanges {
+        let mut with = said(file);
+        let mut both = with.clone();
+        apply_values(&mut with, &later.edits);
+        apply_values(&mut both, &self.edits);
+        apply_values(&mut both, &later.edits);
+        let list = |table: &Table, path: &[Step]| {
+            let list = value_at(table, path).and_then(toml::Value::as_array);
+            list.cloned().unwrap_or_default()
+        };
+        let edits = self.edits.iter().filter_map(|edit| match edit {
+            edit if !later.covers(edit) => Some(edit.clone()),
+            Edit::List { path, .. } => {
+                let (before, after) = (list(&with, path), list(&both, path));
+                (before != after).then(|| Edit::List {
+                    path: path.clone(),
+                    before,
+                    after,
+                })
+            }
+            _ => None,
         });
+        ConfigChanges {
+            edits: edits.collect(),
+        }
+    }
+
+    /// Adds what was changed after this and is not in the file either.
+    pub(crate) fn go_on_with(&mut self, later: ConfigChanges) {
+        // A list and an entry are changed from what they were before.
+        self.edits.retain(|edit| {
+            matches!(edit, Edit::List { .. } | Edit::Entry { .. }) || !later.covers(edit)
+        });
+        self.then(later);
+    }
+
+    /// Whether this says all there is to say about the setting of `edit`.
+    fn covers(&self, edit: &Edit) -> bool {
+        let edits = self.edits.iter();
+        edits
+            .map(Edit::path)
+            .any(|path| edit.path().starts_with(path))
     }
 
     /// `config` with these changes made to it, for the settings an app runs with.
@@ -361,6 +398,11 @@ impl ConfigPaths {
             EditError::Layout => CoreError::Config(format!(
                 "{} writes this setting in a way that cannot be changed in place. Change it in \
                  the file",
+                self.display(&now.source)
+            )),
+            EditError::Unseen => CoreError::Config(format!(
+                "{} has another MCP server there by now, with a login of its own, which this \
+                 would remove",
                 self.display(&now.source)
             )),
         })?;

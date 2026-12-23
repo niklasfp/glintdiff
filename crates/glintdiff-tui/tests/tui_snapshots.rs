@@ -5116,7 +5116,7 @@ fn settings_providers_take_the_login_out_with_the_address_of_a_server() {
         }
         let _ = update(model, Msg::OverlayConfirm);
     };
-    let said = "The headers and the token for one.example.com were removed.";
+    let said = "The login stored for one.example.com would be removed.";
     let new = "https://two.example.com/mcp";
     type_server(&mut model, new, old);
     let screen = render_to_string(&mut model, 156, 36);
@@ -5141,6 +5141,57 @@ fn settings_providers_take_the_login_out_with_the_address_of_a_server() {
             headers: Default::default(),
         }
     );
+}
+
+/// The environment of a command is for its program alone, and the draft says when it goes.
+#[test]
+fn settings_providers_take_the_environment_out_with_the_program_of_a_server() {
+    use glintdiff_core::config::{GitHubBackend, McpServerConfig};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let run = |command: &str, args: &[&str], env: &[(&str, &str)]| McpServerConfig::Stdio {
+        command: command.into(),
+        args: args.iter().map(ToString::to_string).collect(),
+        env: env
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect(),
+    };
+    let env = [("GITHUB_TOKEN", "secret of docker")];
+    let said = "The login stored for docker would be removed.";
+    for (typed, removes, stored) in [
+        (
+            "docker run --quiet",
+            false,
+            run("docker", &["run", "--quiet"], &env),
+        ),
+        ("other-server", true, run("other-server", &[], &[])),
+    ] {
+        let mut config = AppConfig::default();
+        config.github.backend = GitHubBackend::Mcp;
+        config
+            .mcp_servers
+            .insert("github".into(), run("docker", &["run"], &env));
+        let mut model = AppModel::from_workspace(&ws, config, None).unwrap();
+        let _ = update(&mut model, Msg::OpenSettings);
+        for _ in 0..4 {
+            let _ = update(&mut model, Msg::OverlayBackTab);
+        }
+        let _ = update(&mut model, Msg::MoveDown);
+        let _ = update(&mut model, Msg::OverlayConfirm);
+        for _ in "docker run".chars() {
+            let _ = update(&mut model, Msg::OverlayBackspace);
+        }
+        for ch in typed.chars() {
+            let _ = update(&mut model, Msg::OverlayChar(ch));
+        }
+        let _ = update(&mut model, Msg::OverlayConfirm);
+        let screen = render_to_string(&mut model, 156, 36);
+        assert_eq!(screen.contains(said), removes, "{screen}");
+        assert!(!screen.contains("secret of docker"), "{screen}");
+        assert_eq!(save_settings(&mut model).mcp_servers["github"], stored);
+    }
 }
 
 /// A branch with enough changed files and a long enough diff to overflow every pane.

@@ -3,12 +3,13 @@
 use glintdiff_core::config::SecretStatus;
 use glintdiff_core::provider_setup::{ProviderKind, SetupField};
 use glintdiff_core::settings_changes::SettingId;
-use rune::{El, col, row};
+use rune::{El, Tx, col, row};
 
 use super::apply::RAW_SECRET;
 use super::page::{
-    Cx, Group, Line, Row, Tone, about, choice, list_notice, note_el, secret_badge, text_field,
+    Cx, Group, Line, Row, Tone, about, button, choice, note_el, secret_badge, text_field,
 };
+use crate::AppState;
 
 /// The width of a text field beside its title.
 const FIELD_WIDTH: f32 = 270.0;
@@ -128,8 +129,10 @@ fn text_row(cx: &Cx<'_>, kind: ProviderKind, field: SetupField) -> El {
     } else {
         (input, FIELD_WIDTH)
     };
-    // What a new address of the server took out.
-    let notice = list_notice(cx, id, &format!("{key}-notice"), None);
+    let question = (field == SetupField::McpServer)
+        .then(|| cx.s.settings.login_at_stake(kind))
+        .flatten()
+        .map(|said| login_question(cx, kind, &key, &said));
     let mut line = Line::new(key, info.label)
         .about(info.hint)
         .of(id)
@@ -137,8 +140,37 @@ fn text_row(cx: &Cx<'_>, kind: ProviderKind, field: SetupField) -> El {
     if field.is_secret() && form.secret_status(field) == SecretStatus::Invalid {
         line = line.note("raw", RAW_SECRET, Tone::Problem);
     }
-    if let Some(notice) = notice {
-        line = line.under(notice);
+    if let Some(question) = question {
+        line = line.under(question);
     }
     line.draw(cx)
+}
+
+/// What the server that is typed would take away, and the answers. Nothing else applies it.
+fn login_question(cx: &Cx<'_>, kind: ProviderKind, key: &str, said: &str) -> El {
+    let id = SettingId::Provider(kind, SetupField::McpServer);
+    let answer = |name: &str, label: &str, act: fn(&mut AppState, SettingId)| {
+        button(
+            &format!("{key}-{name}"),
+            label,
+            cx,
+            move |st: &mut AppState, tx: &mut Tx| {
+                act(st, id);
+                tx.focus_when_shown(server_input_key(kind), false);
+            },
+        )
+        .label(format!("{label}: {}", kind.title()))
+    };
+    let said = note_el(&format!("{key}-login"), said, Tone::Warn, cx).role("status");
+    let change = answer("change", "Change and remove the login", |st, id| {
+        st.apply_setting_text(id);
+    });
+    let keep = answer("keep", "Keep the old server", AppState::drop_typed);
+    let answers = row().w_full().gap(8.0).flex_wrap();
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(7.0)
+        .child(said)
+        .child(answers.child(change).child(keep))
 }

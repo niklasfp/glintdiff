@@ -65,11 +65,14 @@ as it is, with what you are typing.
 - **Undo** brings back what cannot be typed again in a moment: a removed label, view, MCP server
   or other entry of the file, and a command of your own that a known agent took the place of. It
   is there until the next such change or until you go to another section.
-- **A login stays with its server.** When you give the MCP server of a provider an address with
-  another scheme, host or port, its `headers` and its token are taken out with the change. The
-  row says so, and **Undo** brings the old address back together with them, also after you left
-  the section. A token you enter afterwards is for the new address. Another path on the same
-  server keeps both.
+- **A login stays with its server.** The `headers` and the token of an MCP server are for its
+  address (scheme, host and port), and the `env` of one that is started is for its program. When
+  you type another address or program in place of one that has such a login, nothing is applied
+  yet: the row says whose login would be removed, and has **Change and remove the login** and
+  **Keep the old server**. Only the first one does it. `Enter`, leaving the field or Settings, and
+  closing GlintDiff do not. What you typed is still there when you come back. A token you enter
+  after the change is for the new server. Another path on the same address, or other arguments
+  for the same program, keep the login and apply at once.
 - **The search field** (`⌘F` / `Ctrl+F` or `/`) finds a setting in any section by its name, what
   it does or a related word.
 - **The keyboard:** `↑` / `↓` or `j` / `k` go through the sections, `Tab` goes to the settings
@@ -93,7 +96,8 @@ as it is, with what you are typing.
   it first, and the next **Try again** writes yours.
 - The top of every page says how many settings are not saved. **Show them** lists them, and
   **Try again** there tries all of them, each on its own.
-- Changing the setting once more writes the new value.
+- Changing the setting once more writes the new value. A change is written by itself: what was
+  not saved before stays as it is, with its own **Try again**.
 - A view or a comment label is added to the list the file has by then.
 
 A `config.toml` that cannot be read, because of a typing error for example, is never
@@ -102,20 +106,20 @@ corrected it.
 
 **Quitting** waits a moment for a change that is still being written. If a setting is not saved,
 or a connection, an assistant or a text in Settings is not finished, GlintDiff names it and asks
-before it closes. It also asks when the address you were typing for an MCP server takes effect
-only now and takes the server's login out: **Keep editing** goes back to the row, with **Undo**.
-The computer that shuts down or logs out is not held up: what is not saved is tried once more
-then, except where the file has another value by now.
+before it closes. The computer that shuts down or logs out is not held up: what is not saved is
+tried once more then, except where the file has another value by now, and what is not finished is
+dropped.
 
 ## Settings in the terminal app
 
 The terminal app shows a draft: a changed row is marked unsaved, **Save** writes what you
 changed and applies it, and **Cancel** drops it. **Revert** puts a row back to what is saved,
 **Reset** to its default, **Reset Section** does so for the section it is pressed on, and
-**Reset to Defaults** for all of them ([keys](keybindings.md)). A new address for the MCP server
-of a provider takes its login out of the draft here too, and the row says so until **Save**;
-**Revert** brings it back. When the file cannot be written
-or read, Settings stays open with your changes, says why, and nothing is applied.
+**Reset to Defaults** for all of them ([keys](keybindings.md)). When another address or program
+for the MCP server of a provider would remove the login that is stored for the old one, the row
+says so before you save; **Save** removes it and **Revert** keeps the old server. When the file
+cannot be written or read, Settings stays open with your changes, says why, and nothing is
+applied.
 
 ## How `config.toml` is written
 
@@ -129,7 +133,8 @@ write the file the same way:
 - **What belongs together is written together.** A list of plain values, such as the `args` of
   an MCP server, is one value. An MCP server with another command or address is another server:
   when two apps change it, the later one wins with all of it, and no `env`, `headers` or
-  `bearer_token_env` written for one command or address is ever left with another.
+  `bearer_token_env` written for one command or address is ever left with another. A server with
+  a login that was written elsewhere meanwhile is not replaced: GlintDiff tells you first.
 - **The rest stays byte for byte:** comments, the order of the keys, blank lines, line endings
   and keys GlintDiff does not know.
 - **A comment is never removed.** One at the end of a line (`context_lines = 9 # nine`) stays on

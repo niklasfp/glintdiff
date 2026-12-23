@@ -5,6 +5,7 @@
 use super::settings::{SettingsFile, retype, show, start, window_at};
 use super::*;
 use crate::quit_ui::QUIT_DISCARD_KEY;
+use crate::settings::apply::rows_that_differ;
 use crate::settings::{RowRef, SettingsSection};
 use glintdiff_core::config::{AppConfig, AssistantBackend, GitHubBackend};
 use glintdiff_core::provider_setup::ConnectionMethod;
@@ -178,6 +179,324 @@ fn a_later_change_of_the_setting_that_is_written_ends_the_note() {
     assert!(note(&rt, CONTEXT).is_none());
 }
 
+// ----- What was just changed is written ----------------------------------------------------------
+
+/// A server with a login, as a reader has it in a file that is damaged for now.
+const THEIR_SERVER: &str = "[mcp_servers.github]\ntransport = \"stdio\"\n\
+    command = \"their-server\"\nenv = { KEY = \"theirs\" }\n";
+const SERVER: &str = "settings-github-mcp-server";
+const METHOD: &str = "settings-github-method";
+
+fn enter_server(rt: &mut Runtime<AppState>, text: &str) {
+    retype(rt, &format!("{SERVER}-input"), text);
+    window_key(rt, Key::Enter, plain());
+    settle(rt);
+}
+
+#[test]
+fn a_value_chosen_last_is_written_also_when_the_file_had_it_before() {
+    let fx = create_fixture();
+    let (file, mut rt) = with_an_unsaved_change(&fx);
+    std::fs::write(&file.path, "[diff]\ncontext_lines = 12\n").unwrap();
+    set_context(&mut rt, 5);
+    assert_eq!(file.config().diff.context_lines, 5);
+    assert_eq!(rt.state.app_config.diff.context_lines, 5);
+    assert!(note(&rt, CONTEXT).is_none());
+}
+
+#[test]
+fn a_change_takes_nothing_along_that_was_not_saved_before() {
+    let fx = create_fixture();
+    // Damaged when the app starts, and read-only for a while.
+    for damaged in [true, false] {
+        let good = format!("[ui]\ntheme = \"nord\"\n\n{THEIR_SERVER}");
+        let file = SettingsFile::new(&if damaged {
+            format!("[diff\n{good}")
+        } else {
+            "[ui]\ntheme = \"nord\"\n".to_string()
+        });
+        writable(&file, damaged);
+        let mut rt = window_at(start(&fx, &file), SettingsSection::Providers);
+        click_shown(&mut rt, &format!("{METHOD}-choice/segment1"));
+        enter_server(&mut rt, "my-server");
+        // The entry of the server and the way to connect are one change of two rows.
+        assert!(note(&rt, METHOD).is_some() && note(&rt, SERVER).is_some());
+        writable(&file, true);
+        std::fs::write(&file.path, &good).unwrap();
+
+        // Another way to connect is written, and the server of the file is left alone.
+        click_shown(&mut rt, &format!("{METHOD}-choice/segment0"));
+        assert_eq!(file.config().github.backend, GitHubBackend::GhCliOrRest);
+        assert!(file.text().contains(THEIR_SERVER), "{}", file.text());
+        assert!(
+            note(&rt, METHOD).is_none(),
+            "{:?}",
+            rt.state.settings.failed
+        );
+        let failed: Vec<&RowRef> = rt.state.settings.failed.keys().collect();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        rt.update(|s, _| s.show_unsaved_settings());
+        settle(&mut rt);
+        assert!(
+            drawn_text(&rt).contains("The file says"),
+            "{}",
+            drawn_text(&rt)
+        );
+
+        // The reader takes the file's server, or their own after they were told of the other.
+        let of = failed_row(&rt);
+        rt.update(move |s, _| {
+            if damaged {
+                s.use_file_value(&of);
+            } else {
+                s.try_settings_again(Some(&of));
+            }
+        });
+        settle(&mut rt);
+        assert_eq!(
+            file.text().contains(THEIR_SERVER),
+            damaged,
+            "{}",
+            file.text()
+        );
+        assert_eq!(rt.state.app_config, file.config());
+        assert!(rt.state.settings.failed.is_empty());
+    }
+}
+
+fn failed_row(rt: &Runtime<AppState>) -> RowRef {
+    rt.state.settings.failed.keys().next().unwrap().clone()
+}
+
+#[test]
+fn a_row_that_comes_on_screen_says_that_its_value_is_not_saved() {
+    use glintdiff_core::assistant_setup::{AssistantField, set_choice_index};
+    let fx = create_fixture();
+    let file = SettingsFile::new("[assistant]\nbackend = \"openai\"\n");
+    writable(&file, false);
+    let mut rt = window_at(start(&fx, &file), SettingsSection::Assistant);
+    rt.update(|s, _| {
+        let command = SettingId::Assistant(AssistantField::AcpCommand);
+        assert!(s.change_setting(command, |c| c.assistant.acp.command = "my-agent".into()));
+        assert!(s.change_assistant(AssistantField::Backend, |assistant| {
+            set_choice_index(assistant, AssistantField::Backend, 4);
+        }));
+    });
+    settle(&mut rt);
+    for row in ["backend", "acp-agent", "acp-command"] {
+        let row = format!("settings-assistant-{row}");
+        assert!(note(&rt, &row).is_some(), "{row}: {}", drawn_text(&rt));
+    }
+    writable(&file, true);
+    click_shown(&mut rt, "settings-assistant-acp-agent-try-again");
+    assert_eq!(file.config().assistant.acp.command, "my-agent");
+    assert!(note(&rt, "settings-assistant-acp-command").is_none());
+    assert!(note(&rt, "settings-assistant-backend").is_some());
+}
+
+#[test]
+fn a_try_again_does_not_undo_the_change_that_is_on_its_way() {
+    let fx = create_fixture();
+    let (file, rt) = with_an_unsaved_change(&fx);
+    let mut state = rt.state;
+    state = state.load_in_background();
+    let lock = std::fs::File::create(file.path.with_file_name(".config.toml.lock")).unwrap();
+    lock.lock().unwrap();
+    state.change_setting(SettingId::ContextLines, |c| c.diff.context_lines = 9);
+    state.try_settings_again(None);
+    drop(lock);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while state.settings.writes.is_writing() {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        state.poll_settings_writes();
+    }
+    assert_eq!(file.config().diff.context_lines, 9);
+    assert_eq!(state.app_config, file.config());
+    assert!(state.settings.failed.is_empty());
+}
+
+/// A press or an entry in Settings, as the rows do it.
+fn change_something(s: &mut AppState, what: usize, v: usize) {
+    use glintdiff_core::assistant_setup::{self, AssistantField};
+    use glintdiff_core::provider_setup::{ProviderKind, SetupField};
+    let github = |field| SettingId::Provider(ProviderKind::GitHub, field);
+    let kind = ProviderKind::GitHub;
+    let _ = match what {
+        0 => s.change_setting(SettingId::ContextLines, |c| c.diff.context_lines = v),
+        1 => s.change_setting(SettingId::IgnoreWhitespace, |c| {
+            c.diff.ignore_whitespace = !c.diff.ignore_whitespace;
+        }),
+        2 => s.change_setting(SettingId::EditorCommand, |c| {
+            c.editor.command = (!v.is_multiple_of(3)).then(|| format!("editor-{}", v % 3));
+        }),
+        3 => s.change_provider(kind, github(SetupField::Method), |form| {
+            form.set_method_index(v % 2);
+        }),
+        4 | 5 => {
+            // Typed, and answered with either button when it is asked about.
+            let typed = [
+                "one-server",
+                "one-server --all",
+                "two-server",
+                "https://three.example.com/mcp",
+            ][v % 4];
+            let id = github(SetupField::McpServer);
+            let field = s.settings.texts.entry(id).or_default();
+            field.edit = rune::TextEdit::new(typed);
+            s.commit_setting_text(id) || {
+                if v.is_multiple_of(5) {
+                    s.drop_typed(id);
+                }
+                s.apply_setting_text(id)
+            }
+        }
+        6 => s.change_setting(SettingId::ReviewQueueViews, |c| {
+            let name = ["Mine", "Theirs", "Ours"][v % 3];
+            let views = &mut c.review_queue.views;
+            match views.iter().position(|view| view.name == name) {
+                Some(at) => drop(views.remove(at)),
+                None => views.push(QueueView {
+                    name: name.into(),
+                    query: "author:@me".into(),
+                }),
+            }
+        }),
+        7 => s.change_assistant(AssistantField::Backend, |assistant| {
+            assistant_setup::set_choice_index(assistant, AssistantField::Backend, v % 5);
+        }),
+        8 => {
+            let id = SettingId::Assistant(AssistantField::AcpCommand);
+            let field = s.settings.texts.entry(id).or_default();
+            field.edit = rune::TextEdit::new(format!("agent-{}", v % 3));
+            s.commit_setting_text(id)
+        }
+        _ => {
+            s.reset_setting_row(&RowRef::Entry(EntryTable::McpServers, "linear".into()));
+            true
+        }
+    };
+}
+
+/// A window, another app and an editor change one file, which is read-only or damaged now and
+/// then. A row that says nothing is a row whose value is in the file, what was just changed is in
+/// the file or its row says so, and no other value of the file is touched.
+#[test]
+fn a_row_that_says_nothing_has_its_value_in_the_file_whatever_happens() {
+    let fx = create_fixture();
+    let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut dice = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let mut noted = 0;
+    for round in 0..12 {
+        let file = SettingsFile::new(
+            "# top\n[diff]\ncontext_lines = 5 # five\n\n[github]\nbackend = \"mcp\"\n\n\
+             [mcp_servers.github]\ntransport = \"stdio\"\ncommand = \"one-server\"\n\
+             env = { KEY = \"of one\" }\n\n[mcp_servers.linear]\ntransport = \"stdio\"\n\
+             command = \"npx\"\n",
+        );
+        let mut s = start(&fx, &file);
+        let mut good: Option<String> = None;
+        let mut read_only = false;
+        for step in 0..40 {
+            let (what, v) = (dice(18), dice(20));
+            let when = format!("round {round}, step {step}: {what} with {v}");
+            let text = file.text();
+            let seen = AppConfig::load_from(&file.path).ok();
+            let mut of = None;
+            match what {
+                0..=9 => {
+                    let before = s.app_config.clone();
+                    change_something(&mut s, what, v);
+                    let rows = rows_that_differ(&before, &s.app_config);
+                    if rows.is_empty() {
+                        // It was that already, and nothing was written or read.
+                        continue;
+                    }
+                    of = Some(rows);
+                }
+                10 if !s.settings.failed.is_empty() => s.try_settings_again(None),
+                11 if !s.settings.failed.is_empty() => {
+                    let rows: Vec<RowRef> = s.settings.failed.keys().cloned().collect();
+                    let row = &rows[v % rows.len()];
+                    if v % 2 == 0 {
+                        s.try_settings_again(Some(row));
+                    } else {
+                        s.use_file_value(row);
+                    }
+                }
+                12 | 13 => {
+                    writable(&file, true);
+                    read_only = false;
+                    if let Some(good) = good.take() {
+                        std::fs::write(&file.path, good).unwrap();
+                    }
+                    s.read_settings_file();
+                }
+                14 if good.is_none() && !read_only => {
+                    s.read_settings_file();
+                    std::fs::write(&file.path, format!("{text}\n[diff\n")).unwrap();
+                    good = Some(text.clone());
+                    s.read_settings_file();
+                }
+                15 if good.is_none() => {
+                    writable(&file, false);
+                    read_only = true;
+                    s.read_settings_file();
+                }
+                16 | 17 if good.is_none() && !read_only => {
+                    // Another app, which this one has not heard of before its next change.
+                    let changed = s.config_paths.update(|c| {
+                        c.diff.context_lines = v;
+                        if v % 3 == 0 {
+                            c.mcp_servers.insert(
+                                "github".into(),
+                                glintdiff_core::config::McpServerConfig::Stdio {
+                                    command: format!("their-server-{}", v % 2),
+                                    args: Vec::new(),
+                                    env: [("KEY".to_string(), "theirs".to_string())].into(),
+                                },
+                            );
+                        }
+                        true
+                    });
+                    changed.unwrap();
+                    continue;
+                }
+                _ => continue,
+            }
+            let notes: Vec<&RowRef> = s.settings.failed.keys().collect();
+            noted += notes.len();
+            if what < 12 && (good.is_some() || read_only) {
+                assert_eq!(file.text(), text, "written, {when}");
+            }
+            // Of a damaged file, what it said when it was read last.
+            let now = match &good {
+                Some(good) => SettingsFile::new(good).config(),
+                None => file.config(),
+            };
+            let differ = rows_that_differ(&now, &s.app_config);
+            let silent: Vec<&RowRef> = differ.iter().filter(|row| !notes.contains(row)).collect();
+            assert!(silent.is_empty(), "{silent:?} say nothing, {when}");
+            if notes.is_empty() {
+                assert_eq!(s.app_config, now, "{when}");
+            }
+            if let (Some(of), Some(seen)) = (of, seen) {
+                let written = rows_that_differ(&seen, &now);
+                let others: Vec<&RowRef> = written.iter().filter(|r| !of.contains(r)).collect();
+                // Another app's change is in the app by now, so it is in none of these.
+                assert!(others.is_empty(), "{others:?} was written too, {when}");
+            }
+        }
+        writable(&file, true);
+    }
+    assert!(noted > 100, "too little was not saved: {noted}");
+}
+
 // ----- All of them -----------------------------------------------------------------------------
 
 #[test]
@@ -325,7 +644,14 @@ fn undo_of_a_removed_server_brings_back_that_server_and_nothing_of_another() {
          Authorization = \"secret of two\"\n",
     )
     .unwrap();
+    let theirs = file.text();
     click_shown(&mut rt, UNDO);
+    // Their login is not taken out before the reader was told of it.
+    assert_eq!(file.text(), theirs);
+    let row = "settings-entry-mcp-server-linear";
+    let said = note(&rt, row).unwrap_or_else(|| panic!("{}", drawn_text(&rt)));
+    assert!(said.contains("with a login of its own"), "{said}");
+    click_shown(&mut rt, &format!("{row}-try-again"));
     assert_eq!(file.config().mcp_servers, before, "{}", file.text());
     assert!(!file.text().contains("two"), "{}", file.text());
 }

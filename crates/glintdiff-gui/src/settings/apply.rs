@@ -14,12 +14,13 @@
 //!   where nobody else changed the file. A file that cannot be read is never written.
 //! - A slider applies while it is dragged and is written when it is let go of.
 //! - A text is applied by `Enter` or when its field is left. A text that cannot be used stays
-//!   in its field, with the reason below it, and changes nothing.
+//!   in its field, with the reason below it, and changes nothing. So does an MCP server in place
+//!   of one that has a login: that would be removed, and only the button on its row does it.
 //! - What takes more than one row to say, a connection or an agent, stays in its form until it
 //!   is filled in. What is in use stays in use until then.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use glintdiff_core::assistant_setup::{self, AssistantField, FieldKind};
@@ -336,8 +337,18 @@ impl AppState {
     }
 
     /// `Enter` in the field of a text setting, or the field is left: what is typed is applied.
-    /// `false` when it cannot be used.
+    /// `false` when it cannot be used, or waits for an answer.
     pub fn commit_setting_text(&mut self, id: SettingId) -> bool {
+        if let SettingId::Provider(kind, SetupField::McpServer) = id
+            && self.settings.login_at_stake(kind).is_some()
+        {
+            return false;
+        }
+        self.apply_setting_text(id)
+    }
+
+    /// Applies what is typed, also when the login of a server goes with it: that was answered.
+    pub(crate) fn apply_setting_text(&mut self, id: SettingId) -> bool {
         let Some(field) = self.settings.texts.get(&id) else {
             return true;
         };
@@ -360,8 +371,7 @@ impl AppState {
             _ => true,
         };
         if done {
-            let value = self.text_value(id);
-            self.settings.texts.insert(id, SettingText::showing(&value));
+            self.drop_typed(id);
         }
         done
     }
@@ -524,25 +534,11 @@ impl AppState {
             return false;
         }
         *self.settings.providers.get_mut(kind) = form.clone();
-        let server = RowRef::from(SettingId::Provider(kind, SetupField::McpServer));
-        let before = Undoable::of(&server, &self.app_config);
         if form.problem().is_some() {
             self.settings.problems.remove(&id.into());
         } else if !self.change_setting(id, |c| form.apply(c)) {
             *self.settings.providers.get_mut(kind) = old;
             return false;
-        } else if let Some(said) = form.removed_login()
-            && let Some(before) = before
-            && let Some(after) = Undoable::of(&server, &self.app_config)
-        {
-            // The page may be gone by now, and with it the row that says so.
-            self.status_message = Some(said.clone());
-            self.settings.undo = Some(Undo {
-                of: server,
-                said,
-                before,
-                after,
-            });
         }
         self.sync_setting_texts();
         true
@@ -606,8 +602,8 @@ impl AppState {
         self.sync_setting_texts();
     }
 
-    /// What was typed and never applied goes with a reset.
-    fn drop_typed(&mut self, id: SettingId) {
+    /// The field shows what the setting is, whatever is typed in it.
+    pub(crate) fn drop_typed(&mut self, id: SettingId) {
         let value = self.text_value(id);
         if let Some(field) = self.settings.texts.get_mut(&id) {
             *field = SettingText::showing(&value);
@@ -688,21 +684,13 @@ impl AppState {
     /// half of that is refused.
     fn parts_of_reset(&self, before: &AppConfig, rows: Vec<RowRef>) -> Vec<RowsPart> {
         let defaults = ChangeTracker::default();
-        let is_agent = |row: &RowRef| {
-            matches!(
-                row,
-                RowRef::Setting(SettingId::Assistant(
-                    AssistantField::Backend | AssistantField::AcpAgent | AssistantField::AcpCommand
-                ))
-            )
-        };
-        let (agent, others) = rows.into_iter().partition::<Vec<_>, _>(is_agent);
+        let (agent, others) = rows.into_iter().partition::<Vec<_>, _>(is_choice_of_agent);
         let mut groups: Vec<Vec<RowRef>> = others.into_iter().map(|row| vec![row]).collect();
         if !agent.is_empty() {
             groups.push(agent);
         }
         let mut written = before.clone();
-        let mut parts = Vec::new();
+        let mut resets = Vec::new();
         for rows in groups {
             let mut after = before.clone();
             let mut forms = ProviderSetups::from_config(before);
@@ -714,14 +702,15 @@ impl AppState {
             }
             let changes = ConfigChanges::between(before, &after);
             written = changes.applied_to(&written).unwrap_or(written);
-            parts.push(Part::new(rows, changes));
+            resets.push((rows, changes));
         }
         // What belongs to a row and is no value of it, such as the server of a connection.
         let rest = ConfigChanges::between(&written, &self.app_config);
-        if let Some(first) = parts.first_mut() {
-            first.changes.then(rest);
+        if let Some((_, first)) = resets.first_mut() {
+            first.then(rest);
         }
-        parts
+        let part = |(rows, changes)| part_of(before, rows, changes);
+        resets.into_iter().map(part).collect()
     }
 
     /// The rows of a section that are not at their default, on the page or in what is used
@@ -789,9 +778,6 @@ impl AppState {
         }
         self.settings.labels.notice = None;
         self.settings.views.notice = None;
-        if self.status_message.as_ref() == Some(&undo.said) {
-            self.status_message = None;
-        }
         self.settings.choosing_agent &= !matches!(undo.before, Undoable::Agent(..));
         self.change_settings(std::slice::from_ref(&undo.of), |c| {
             undo.before.put_into(c);
@@ -799,9 +785,6 @@ impl AppState {
         self.sync_setting_texts();
         Some(match &undo.of {
             RowRef::Setting(SettingId::CommentLabels) => super::labels::ADD_LABEL_KEY.to_string(),
-            RowRef::Setting(SettingId::Provider(kind, _)) => {
-                super::providers::server_input_key(*kind)
-            }
             RowRef::Setting(SettingId::Assistant(_)) => super::assistant::command_input_key(),
             RowRef::Setting(_) => super::views::ADD_VIEW_KEY.to_string(),
             RowRef::Entry(table, name) => super::page::entry_remove_key(*table, name),
@@ -902,26 +885,20 @@ impl AppState {
     fn write_settings(&mut self, before: &AppConfig, rows: Vec<RowRef>) {
         let mut before = before.clone();
         let file = self.settings.writes.unsaved.file();
-        if assistant_problem(file).is_some() && !self.settings.writes.is_changing() {
+        let chooses = rows.iter().any(is_choice_of_agent);
+        if chooses && assistant_problem(file).is_some() && !self.settings.writes.is_changing() {
             // The window does not run with that one, so a choice is a change of the file's.
             let (assistant, file) = (&mut before.assistant, &file.assistant);
             assistant.backend = file.backend;
             assistant.acp.command.clone_from(&file.acp.command);
         }
         let changes = ConfigChanges::between(&before, &self.app_config);
-        self.write_changes(vec![Part::new(rows, changes)]);
+        self.write_changes(vec![part_of(&before, rows, changes)]);
     }
 
-    /// Has changes written that apply already, each with what is not saved of the same setting.
-    fn write_changes(&mut self, parts: Vec<RowsPart>) {
-        let writes = &mut self.settings.writes;
-        let idle = !writes.is_changing();
-        let parts: Vec<RowsPart> = parts
-            .into_iter()
-            .filter(|part| !part.changes.is_empty())
-            .filter_map(|part| writes.unsaved.joined(part, idle))
-            .collect();
-        self.note_not_saved();
+    /// Has changes written that apply already: each by itself, whatever is not saved from before.
+    fn write_changes(&mut self, mut parts: Vec<RowsPart>) {
+        parts.retain(|part| !part.changes.is_empty());
         if !parts.is_empty() {
             self.run_settings_write(parts, Again::Asked);
         }
@@ -971,11 +948,14 @@ impl AppState {
     /// written. A value the file has by then and the row has not said is said first.
     pub fn try_settings_again(&mut self, row: Option<&RowRef>) {
         self.finish_slide();
-        let parts = self
-            .settings
-            .writes
-            .unsaved
-            .take(|not_saved| row.is_none_or(|row| not_saved.of().contains(row)));
+        let mut rows = self.rows_not_saved().into_iter();
+        let writes = &mut self.settings.writes;
+        // What was changed since is on its way, and is what the reader wants.
+        let changed: Vec<&RowRef> = writes.asked.iter().flatten().flat_map(|p| &p.of).collect();
+        let parts = writes.unsaved.take(|_| {
+            let of = rows.next().unwrap_or_default();
+            row.is_none_or(|row| of.contains(row)) && !changed.iter().any(|row| of.contains(row))
+        });
         if !parts.is_empty() {
             self.run_settings_write(parts, Again::Asked);
         }
@@ -984,17 +964,16 @@ impl AppState {
     /// **Use the file's value** on a row that was not saved.
     pub fn use_file_value(&mut self, row: &RowRef) {
         self.finish_slide();
-        let writes = &mut self.settings.writes;
-        writes
-            .unsaved
-            .take(|not_saved| not_saved.of().contains(row));
-        self.note_not_saved();
+        let mut rows = self.rows_not_saved().into_iter();
+        let unsaved = &mut self.settings.writes.unsaved;
+        unsaved.take(|_| rows.next().is_some_and(|of| of.contains(row)));
         self.settings.problems.remove(row);
         if let RowRef::Setting(id) = row {
             self.drop_typed(*id);
         }
         let before = self.adopt_settings();
         self.settings_adopted(&before);
+        self.note_not_saved();
         // It may say something else again by now, and can hold other themes.
         self.read_settings_file();
     }
@@ -1116,12 +1095,27 @@ impl AppState {
         }
     }
 
+    /// The rows of each change that is not saved: the ones it was made on, and every other one
+    /// on the pages that shows something else for it. Which rows there are can have changed since.
+    fn rows_not_saved(&self) -> Vec<BTreeSet<RowRef>> {
+        let writes = &self.settings.writes;
+        let rows = writes.unsaved.iter().map(|not_saved| {
+            let without = writes
+                .unsaved
+                .in_use_without(Some(not_saved), writes.asked());
+            let mut rows = rows_that_differ(&without, &self.app_config);
+            rows.extend(not_saved.of().iter().cloned());
+            rows
+        });
+        rows.collect()
+    }
+
     /// What the rows say about changes that are not saved.
     fn note_not_saved(&mut self) {
         let unsaved = &self.settings.writes.unsaved;
         let file = unsaved.file();
         let mut notes = BTreeMap::new();
-        for not_saved in unsaved.iter() {
+        for (not_saved, rows) in unsaved.iter().zip(self.rows_not_saved()) {
             let overtaken = not_saved.is_overtaken(file);
             let why = match &self.settings.unreadable {
                 // The page says what is wrong with the file.
@@ -1131,14 +1125,12 @@ impl AppState {
                     not_saved.reason
                 ),
             };
-            for row in not_saved.of() {
-                notes.insert(
-                    row.clone(),
-                    NotSavedNote {
-                        why: why.clone(),
-                        file_says: overtaken.then(|| file_says(row, file)),
-                    },
-                );
+            for row in rows {
+                let note = NotSavedNote {
+                    why: why.clone(),
+                    file_says: overtaken.then(|| file_says(&row, file)),
+                };
+                notes.insert(row, note);
             }
         }
         self.settings.failed = notes;
@@ -1212,6 +1204,42 @@ impl AppState {
             writer.finish(LAST_WAIT);
         }
     }
+}
+
+/// Whether a row is part of what says which assistant answers and what starts it.
+fn is_choice_of_agent(row: &RowRef) -> bool {
+    matches!(
+        row,
+        RowRef::Setting(SettingId::Assistant(
+            AssistantField::Backend | AssistantField::AcpAgent | AssistantField::AcpCommand
+        ))
+    )
+}
+
+/// `changes` of `before`, which `rows` made, with every row that shows something else for it: a
+/// row that says nothing is one whose value is in the file.
+fn part_of(before: &AppConfig, rows: Vec<RowRef>, changes: ConfigChanges) -> RowsPart {
+    let mut of: BTreeSet<RowRef> = rows.into_iter().collect();
+    if let Ok(after) = changes.applied_to(before) {
+        of.extend(rows_that_differ(before, &after));
+    }
+    Part::new(of.into_iter().collect(), changes)
+}
+
+/// The rows of `now` that show something else than in `before`.
+pub(crate) fn rows_that_differ(before: &AppConfig, now: &AppConfig) -> BTreeSet<RowRef> {
+    let tracker = ChangeTracker::new(before, before);
+    let changes = tracker.changes(now, &ProviderSetups::from_config(now));
+    let mut rows = BTreeSet::new();
+    for section in SettingsSection::ALL.map(SettingsSection::changes_section) {
+        let settings = changes.changed_settings(section);
+        let settings = settings.filter(|id| changes.state(*id).is_unsaved());
+        rows.extend(settings.map(RowRef::Setting));
+        let entries = changes.entries(section);
+        let entries = entries.filter(|entry| entry.state.is_unsaved());
+        rows.extend(entries.map(|entry| RowRef::Entry(entry.table, entry.name.to_string())));
+    }
+    rows
 }
 
 /// What the file says for a row, as a sentence, and never a key.

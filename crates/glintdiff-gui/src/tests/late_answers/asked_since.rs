@@ -308,6 +308,57 @@ fn settings_that_were_open_give_way_to_what_is_asked_for() {
     }
 }
 
+/// A half-typed address of an MCP server that has a login stays in its field, whatever arrives.
+#[test]
+fn what_arrives_applies_no_server_that_would_remove_a_login() {
+    use crate::tests::settings::SettingsFile;
+    use glintdiff_core::config_paths::ConfigPaths;
+    use glintdiff_core::provider_setup::{ProviderKind, SetupField};
+    use glintdiff_core::settings_changes::SettingId;
+    let text = "[github]\nbackend = \"mcp\"\n\n[mcp_servers.github]\n\
+                transport = \"streamable_http\"\nurl = \"https://one.example.com/mcp\"\n\
+                bearer_token_env = \"ONE_TOKEN\"\n";
+    // Settings was open before, and it was opened since.
+    for since in [false, true] {
+        let file = SettingsFile::new(text);
+        let (fx, linked) = open_work_fixture();
+        let config = GuiConfig {
+            cli_theme: None,
+            ..fx.config.clone()
+        };
+        let paths = ConfigPaths::for_file(&file.path);
+        let mut rt = polled_window(AppState::from_config_at(config, &paths, false));
+        settle(&mut rt);
+        rt.update(|s, _| s.open_worktree_repository(linked));
+        settle(&mut rt);
+        rt.update(|s, _| s.hold_answers());
+        if since {
+            item_key(&mut rt, "1");
+        }
+        press(&mut rt, Key::Text(",".into()), command());
+        rt.update(|s, _| s.show_settings_section(SettingsSection::Providers));
+        rest(&mut rt);
+        if !since {
+            item_key(&mut rt, "1");
+        }
+        let before = active(&rt.state).id;
+        type_into(&mut rt, SERVER_FIELD);
+        press(&mut rt, Key::Command('a'), command());
+        text_key(&mut rt, "https://tw");
+        deliver(&mut rt);
+        assert_ne!(active(&rt.state).id, before, "it arrived");
+        assert_eq!(rt.state.settings.open, since);
+        rt.update(|s, _| s.open_settings_at(SettingsSection::Providers));
+        deliver(&mut rt);
+        assert_eq!(file.text(), text);
+        assert_eq!(rt.state.app_config, file.config());
+        let server = SettingId::Provider(ProviderKind::GitHub, SetupField::McpServer);
+        let typed = &rt.state.settings.texts[&server].edit.text;
+        assert_eq!(typed, "https://tw", "opened since: {since}");
+        assert!(rt.find("settings-github-mcp-server-change").is_some());
+    }
+}
+
 #[test]
 fn a_repository_waits_for_the_pattern_that_is_typed_in_settings() {
     let (_fx, mut rt, items) = three_items();

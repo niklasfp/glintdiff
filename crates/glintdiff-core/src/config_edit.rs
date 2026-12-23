@@ -81,6 +81,27 @@ pub struct Together {
     pub with: &'static [&'static str],
 }
 
+impl Together {
+    fn is_one_thing(self, a: &Table, b: &Table) -> bool {
+        self.is.iter().all(|key| agree(a.get(*key), b.get(*key)))
+    }
+
+    /// Whether the change from `before` to `after` puts another entry in the place of `there`.
+    fn replaces(self, there: &Table, before: &Table, after: &Table) -> bool {
+        let same_after = before.is_empty() || self.is_one_thing(before, after);
+        !(same_after && self.is_one_thing(there, after))
+    }
+}
+
+/// Whether two keys say the same. An empty list or table says what its absence says.
+fn agree(a: Option<&Value>, b: Option<&Value>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => same(a, b),
+        (Some(one), None) | (None, Some(one)) => !says_something(one),
+        (None, None) => true,
+    }
+}
+
 impl Edit {
     pub fn path(&self) -> &[Step] {
         match self {
@@ -99,6 +120,9 @@ pub enum EditError {
     NotToml,
     /// A key the change is about is written in a way it cannot be changed in place.
     Layout,
+    /// The change puts another entry in the place of one, and what belongs to that one
+    /// ([`Together::with`]) is not what the change was made from: it would be lost unseen.
+    Unseen,
 }
 
 /// What differs between two tables, as edits below `at`. `whole` says which tables are changed
@@ -190,20 +214,11 @@ fn entry_edits(
     together: Together,
     there: &Table,
 ) -> Vec<Edit> {
-    let is_one_thing = |a: &Table, b: &Table| {
-        together
-            .is
-            .iter()
-            .all(|key| match (a.get(*key), b.get(*key)) {
-                (Some(a), Some(b)) => same(a, b),
-                (a, b) => a.is_none() && b.is_none(),
-            })
-    };
-    if is_one_thing(there, after) && (before.is_empty() || is_one_thing(before, after)) {
+    if !together.replaces(there, before, after) {
         return differences(at, before, after, &|_| None);
     }
     let mut replaced = there.clone();
-    if is_one_thing(there, before) {
+    if together.is_one_thing(there, before) {
         // Keys this version does not know were written for the entry that is changed.
         let known = [together.is, together.with].concat();
         replaced.retain(|key, _| {
@@ -216,7 +231,12 @@ fn entry_edits(
 /// Applies `edits` to `text` and leaves every byte they are not about as it is.
 pub fn apply(text: &str, edits: &[Edit]) -> Result<String, EditError> {
     let mut wanted = read(text)?;
-    apply_values(&mut wanted, edits);
+    for edit in edits {
+        if loses_unseen(&wanted, edit) {
+            return Err(EditError::Unseen);
+        }
+        apply_values(&mut wanted, std::slice::from_ref(edit));
+    }
     let mut out = text.to_string();
     for edit in edits {
         out = apply_one(&out, edit)?;
@@ -228,6 +248,29 @@ pub fn apply(text: &str, edits: &[Edit]) -> Result<String, EditError> {
     } else {
         Err(EditError::Layout)
     }
+}
+
+/// See [`EditError::Unseen`].
+fn loses_unseen(table: &Table, edit: &Edit) -> bool {
+    let Edit::Entry {
+        path,
+        before,
+        after,
+        together,
+    } = edit
+    else {
+        return false;
+    };
+    let Some(Value::Table(there)) = value_at(table, path) else {
+        return false;
+    };
+    together.replaces(there, before, after)
+        && together.with.iter().any(|key| {
+            let now = there.get(*key);
+            now.is_some_and(says_something)
+                && !agree(now, before.get(*key))
+                && !agree(now, after.get(*key))
+        })
 }
 
 /// What `edits` mean for the values of a document.
@@ -273,25 +316,17 @@ pub fn apply_values(table: &mut Table, edits: &[Edit]) {
 /// Whether two tables say the same. An empty table and an empty list say what their absence
 /// says.
 pub fn same_table(a: &Table, b: &Table) -> bool {
-    let says = |v: &Value| match v {
-        Value::Table(t) => !says_nothing(t),
-        Value::Array(a) => !a.is_empty(),
-        _ => true,
-    };
-    a.iter().all(|(key, value)| match b.get(key) {
-        Some(other) => same(value, other),
-        None => !says(value),
-    }) && b
-        .iter()
-        .all(|(key, value)| a.contains_key(key) || !says(value))
+    a.iter().all(|(key, value)| agree(Some(value), b.get(key)))
+        && b.iter()
+            .all(|(key, value)| a.contains_key(key) || !says_something(value))
 }
 
-fn says_nothing(table: &Table) -> bool {
-    table.values().all(|v| match v {
-        Value::Table(t) => says_nothing(t),
-        Value::Array(a) => a.is_empty(),
-        _ => false,
-    })
+fn says_something(value: &Value) -> bool {
+    match value {
+        Value::Table(table) => table.values().any(says_something),
+        Value::Array(list) => !list.is_empty(),
+        _ => true,
+    }
 }
 
 pub(crate) fn same(a: &Value, b: &Value) -> bool {

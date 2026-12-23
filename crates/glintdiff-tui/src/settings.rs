@@ -1491,10 +1491,10 @@ fn build_section_lines<'a>(
                     lines.push(field_row(idx, info.label, value, &hint));
                     idx += 1;
                     if field == SetupField::McpServer
-                        && let Some(removed) = setup.removed_login()
+                        && let Some(said) = setup.login_removed_by(raw)
                     {
                         lines.push(Line::styled(
-                            format!("     ! {removed}"),
+                            format!("     ! {said}"),
                             Style::default().fg(t.warn),
                         ));
                     }

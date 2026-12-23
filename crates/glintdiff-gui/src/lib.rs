@@ -610,9 +610,6 @@ pub struct AppState {
     /// The quit or restart the reader agreed to while settings were not saved. The answer
     /// counts for that one only.
     pub(crate) quit_answer: Option<rune::QuitReason>,
-    /// The quit that is asked about applied an address that took the login of a server out:
-    /// nobody has seen that yet.
-    pub(crate) quit_removed_login: bool,
 
     pub entries: Vec<ReviewedFileEntry>,
     pub summary: ReviewProgressSummary,
@@ -1111,7 +1108,6 @@ impl AppState {
             quit_confirm: None,
             quit_waits: None,
             quit_answer: None,
-            quit_removed_login: false,
             entries: Vec::new(),
             summary: ReviewProgressSummary::default(),
             all_comments: Vec::new(),
@@ -6585,7 +6581,7 @@ pub const SCENES: &[SceneDef] = &[
     }),
     ("settings-not-saved", |s| not_saved_scene(s)),
     ("settings-server-login", |s| {
-        // An MCP server got another address: its login does not go along.
+        // Another address is typed for an MCP server that has a login: that waits for an answer.
         use glintdiff_core::config::{GitHubBackend, McpServerConfig};
         use glintdiff_core::provider_setup::{ProviderKind, SetupField};
         settings_scene(s, settings::SettingsSection::Providers, |c| {
@@ -6601,10 +6597,9 @@ pub const SCENES: &[SceneDef] = &[
             ProviderKind::GitHub,
             SetupField::McpServer,
         );
-        s.change_provider(ProviderKind::GitHub, id, |form| {
-            form.set_value(SetupField::McpServer, "https://github.example.org/mcp");
-        });
-        s.settings.failed.clear();
+        let field = s.settings.texts.entry(id).or_default();
+        field.edit = TextEdit::new("https://github.example.org/mcp");
+        s.commit_setting_text(id);
     }),
     ("settings-not-saved-all", |s| {
         // The way to them: every row that is not saved, of every section.

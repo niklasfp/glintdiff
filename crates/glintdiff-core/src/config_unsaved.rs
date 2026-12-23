@@ -2,9 +2,13 @@
 //!
 //! A change applies in the app when it is made, also while the file cannot be read or written.
 //! [`Unsaved`] says what of that the file does not have, setting by setting, and nothing here
-//! writes it: the reader asks for that, with **Try again** or by changing the setting once
-//! more. When the file has another value for such a setting by now, the app says so and offers
-//! that value ([`NotSaved::is_overtaken`], [`Unsaved::take`]).
+//! writes it: the reader asks for that, with **Try again**. When the file has another value for
+//! such a setting by now, the app says so and offers that value ([`NotSaved::is_overtaken`],
+//! [`Unsaved::take`]).
+//!
+//! A later change is written by itself, whatever is not saved from before: its own values to
+//! its own keys. It takes the place of what was not saved of the same settings; the rest of
+//! that stays not saved, with its own reason.
 //!
 //! [`write_parts`] writes several changes so that one that cannot be written stops no other.
 //!
@@ -42,6 +46,11 @@ impl<T> Part<T> {
         match (again, &self.base, &self.told) {
             (Again::Last, Some(base), _) => Some(self.changes.not_overtaken(base, file)),
             (Again::Asked, _, Some(told)) if self.changes.is_overtaken(told, file) => None,
+            // Made from what they were told, a login that goes with it is no surprise.
+            (Again::Asked, _, Some(told)) => match self.changes.applied_to(told) {
+                Ok(wanted) => Some(ConfigChanges::between(told, &wanted)),
+                Err(_) => Some(self.changes.clone()),
+            },
             _ => Some(self.changes.clone()),
         }
     }
@@ -102,38 +111,6 @@ impl<T> Unsaved<T> {
         self.not_saved.iter()
     }
 
-    /// The change to write for `part`, with what is not saved of the same settings: `None`
-    /// when the file has all of it already, because `part` takes back what never was in it.
-    /// `idle` says that no write is on its way that could change that.
-    pub fn joined(&mut self, part: Part<T>, idle: bool) -> Option<Part<T>>
-    where
-        T: PartialEq,
-    {
-        let (met, others) = std::mem::take(&mut self.not_saved)
-            .into_iter()
-            .partition::<Vec<_>, _>(|old| idle && old.part.changes.meets(&part.changes));
-        self.not_saved = others;
-        if met.is_empty() {
-            return Some(part);
-        }
-        let Part {
-            of, changes, base, ..
-        } = part;
-        let mut joined = Part::new(Vec::new(), ConfigChanges::default());
-        for old in met {
-            joined.changes.then(old.part.changes);
-            joined.base = joined.base.or(old.part.base);
-            add_rows(&mut joined.of, old.part.of);
-        }
-        joined.changes.then(changes);
-        joined.base = joined.base.or(base);
-        add_rows(&mut joined.of, of);
-        if let Ok(wanted) = joined.changes.applied_to(&self.file) {
-            joined.changes = ConfigChanges::between(&self.file, &wanted);
-        }
-        (!joined.changes.is_empty()).then_some(joined)
-    }
-
     /// `parts` were tried, and this came of it.
     pub fn answered(&mut self, parts: Vec<Part<T>>, written: &Written)
     where
@@ -142,13 +119,7 @@ impl<T> Unsaved<T> {
         for (at, part) in parts.into_iter().enumerate() {
             match written.failed.iter().find(|(failed, _)| *failed == at) {
                 Some((_, reason)) => self.failed(part, reason.clone()),
-                None => {
-                    // What failed before and is about the same settings has nothing to say.
-                    for old in &mut self.not_saved {
-                        old.part.changes.give_way_to(&part.changes);
-                    }
-                    self.not_saved.retain(|old| !old.part.changes.is_empty());
-                }
+                None => self.gives_way_to(&part),
             }
         }
         if let Some(file) = &written.file {
@@ -156,15 +127,43 @@ impl<T> Unsaved<T> {
         }
     }
 
-    fn failed(&mut self, part: Part<T>, reason: String)
+    /// `later` is about some of what is not saved: that is not what the app uses any more.
+    fn gives_way_to(&mut self, later: &Part<T>)
     where
         T: PartialEq,
     {
-        if let Some(mut part) = self.joined(part, true) {
-            part.base.get_or_insert_with(|| Box::new(self.file.clone()));
-            part.told = None;
-            self.not_saved.push(NotSaved { part, reason });
+        for old in &mut self.not_saved {
+            if !old.part.changes.meets(&later.changes) {
+                continue;
+            }
+            old.part.changes = old.part.changes.left_after(&later.changes, &self.file);
+            // What is left is about the other rows, when there are any.
+            if old.of().iter().any(|row| !later.of.contains(row)) {
+                old.part.of.retain(|row| !later.of.contains(row));
+            }
         }
+        self.not_saved.retain(|old| !old.part.changes.is_empty());
+    }
+
+    fn failed(&mut self, mut part: Part<T>, reason: String)
+    where
+        T: PartialEq,
+    {
+        let meets = |old: &NotSaved<T>| old.part.changes.meets(&part.changes);
+        // What was known when the first of them was not saved.
+        let base = self.not_saved.iter().find(|old| meets(old));
+        let base = base.and_then(|old| old.part.base.clone());
+        let same_rows = |old: &NotSaved<T>| meets(old) && old.of() == part.of;
+        if let Some(at) = self.not_saved.iter().position(same_rows) {
+            let mut all = self.not_saved.remove(at).part.changes;
+            all.go_on_with(part.changes);
+            part.changes = all;
+        }
+        self.gives_way_to(&part);
+        part.base = part.base.or(base);
+        part.base.get_or_insert_with(|| Box::new(self.file.clone()));
+        part.told = None;
+        self.not_saved.push(NotSaved { part, reason });
     }
 
     /// The file says this now. A change it has by now, whoever wrote it, is saved.
@@ -178,7 +177,7 @@ impl<T> Unsaved<T> {
 
     /// Takes out what is not saved and passes `which`, to write it or to let go of it. The
     /// reader has seen which of it the file has other values for.
-    pub fn take(&mut self, which: impl Fn(&NotSaved<T>) -> bool) -> Vec<Part<T>> {
+    pub fn take(&mut self, which: impl FnMut(&NotSaved<T>) -> bool) -> Vec<Part<T>> {
         let (taken, kept) = std::mem::take(&mut self.not_saved)
             .into_iter()
             .partition::<Vec<_>, _>(which);
@@ -195,8 +194,21 @@ impl<T> Unsaved<T> {
     /// The settings the app uses: what the file says, what is not saved, and `asked`, which is
     /// on its way.
     pub fn in_use<'a>(&'a self, asked: impl IntoIterator<Item = &'a ConfigChanges>) -> AppConfig {
+        self.in_use_without(None, asked)
+    }
+
+    /// The same without one of those that are not saved: what differs is what that one is for.
+    pub fn in_use_without<'a>(
+        &'a self,
+        left_out: Option<&NotSaved<T>>,
+        asked: impl IntoIterator<Item = &'a ConfigChanges>,
+    ) -> AppConfig {
         let mut config = self.file.clone();
-        let not_saved = self.not_saved.iter().map(|old| &old.part.changes);
+        let not_saved = self
+            .not_saved
+            .iter()
+            .filter(|old| !left_out.is_some_and(|out| std::ptr::eq(*old, out)))
+            .map(|old| &old.part.changes);
         for changes in not_saved.chain(asked) {
             if let Ok(next) = changes.applied_to(&config) {
                 config = next;
@@ -235,14 +247,6 @@ pub fn assistant_problem(config: &AppConfig) -> Option<String> {
                     .is_some_and(|rest| rest.starts_with('.'))
         })
         .map(|issue| issue.message)
-}
-
-fn add_rows<T: PartialEq>(rows: &mut Vec<T>, more: Vec<T>) {
-    for row in more {
-        if !rows.contains(&row) {
-            rows.push(row);
-        }
-    }
 }
 
 /// What came of writing.

@@ -16,7 +16,7 @@ use glintdiff_core::assistant_setup::AssistantField;
 use glintdiff_core::config::{
     AppConfig, AssistantBackend, CommentsConfig, McpServerConfig, ReviewQueueConfig,
 };
-use glintdiff_core::provider_setup::{ProviderSetup, ProviderSetups, SetupField};
+use glintdiff_core::provider_setup::{ProviderKind, ProviderSetups, SetupField};
 use glintdiff_core::settings_changes::{Section, SettingId};
 use glintdiff_core::theme::ThemeOverride;
 use rune::{Key, KeyEvent, TextEdit, Tx};
@@ -49,6 +49,10 @@ pub const SETTINGS_PAGE_KEY: &str = "settings-page";
 pub const SETTINGS_CONTENT_KEY: &str = "settings-content-scroll";
 /// Key of what the page says about a settings file that cannot be read.
 pub const FILE_PROBLEM_KEY: &str = "settings-file-problem";
+
+/// What the status line says when Settings is left while an MCP server waits for an answer.
+const SERVER_WAITS: &str =
+    "The new MCP server is not in use yet: it waits for your answer in Settings, Providers.";
 
 /// The sections of Settings, each a page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -139,16 +143,6 @@ pub(crate) struct Undo {
     after: Undoable,
 }
 
-impl Undo {
-    /// It brings back the login of a server whose address was changed.
-    fn is_of_login(&self) -> bool {
-        matches!(
-            self.of,
-            RowRef::Setting(SettingId::Provider(_, SetupField::McpServer))
-        )
-    }
-}
-
 /// The value of a row whose removals can be undone.
 #[derive(Clone, PartialEq)]
 enum Undoable {
@@ -157,8 +151,6 @@ enum Undoable {
     Views(ReviewQueueConfig),
     /// Who answers, and the command of the agent.
     Agent(AssistantBackend, String),
-    /// The entry of the MCP server a provider connects to, by its name.
-    Server(String, Option<McpServerConfig>),
     /// The custom themes, the theme overrides and the MCP servers.
     Entries(
         BTreeMap<String, ThemeOverride>,
@@ -182,12 +174,6 @@ impl Undoable {
                 config.assistant.backend,
                 config.assistant.acp.command.clone(),
             )),
-            RowRef::Setting(SettingId::Provider(kind, SetupField::McpServer)) => {
-                let form = ProviderSetup::from_config(*kind, config);
-                let name = form.server_name().to_string();
-                let entry = config.mcp_servers.get(&name).cloned();
-                Some(Self::Server(name, entry))
-            }
             RowRef::Setting(_) => None,
             RowRef::Entry(..) => Some(Self::Entries(
                 config.themes.clone(),
@@ -207,12 +193,6 @@ impl Undoable {
             Self::Agent(backend, command) => {
                 config.assistant.backend = backend;
                 config.assistant.acp.command = command;
-            }
-            Self::Server(name, Some(entry)) => {
-                config.mcp_servers.insert(name, entry);
-            }
-            Self::Server(name, None) => {
-                config.mcp_servers.remove(&name);
             }
             Self::Entries(themes, overrides, servers) => {
                 config.themes = themes;
@@ -301,10 +281,30 @@ impl GuiSettingsState {
         self.search_query.text.trim().to_ascii_lowercase()
     }
 
+    /// What the MCP server that is typed for `kind` would take away. It waits in its field: only
+    /// the answer on its row applies it.
+    pub(crate) fn login_at_stake(&self, kind: ProviderKind) -> Option<String> {
+        let id = SettingId::Provider(kind, SetupField::McpServer);
+        let typed = self.texts.get(&id).filter(|field| field.is_dirty())?;
+        self.providers.get(kind).login_removed_by(&typed.edit.text)
+    }
+
+    fn server_waits(&self) -> bool {
+        let mut kinds = ProviderKind::ALL.into_iter();
+        kinds.any(|kind| self.login_at_stake(kind).is_some())
+    }
+
     /// Something is typed here that no setting has yet: a text that cannot be used, or a label
     /// or view that has not been added.
     pub(crate) fn has_unused_text(&self) -> bool {
-        self.texts.values().any(SettingText::is_dirty)
+        let waits = |id: &SettingId| match id {
+            SettingId::Provider(kind, SetupField::McpServer) => {
+                self.login_at_stake(*kind).is_some()
+            }
+            _ => false,
+        };
+        let mut texts = self.texts.iter();
+        texts.any(|(id, field)| field.is_dirty() && !waits(id))
             || self.labels.draft_is_unsaved()
             || self.views.draft_is_unsaved()
     }
@@ -316,6 +316,10 @@ impl GuiSettingsState {
             (
                 self.has_unused_text(),
                 "What you typed in Settings and is not applied",
+            ),
+            (
+                self.server_waits(),
+                "A new MCP server in Settings, which would remove the login of the old one",
             ),
             (
                 self.providers.is_unfinished(config),
@@ -370,7 +374,7 @@ impl AppState {
         self.settings.unsaved_only = false;
         self.settings.search_query = TextEdit::default();
         self.settings.section = section;
-        self.forget_undo();
+        self.settings.undo = None;
         self.settings.reset_question = None;
         self.settings.scroll_top = true;
         self.fonts_ui.picker_open = None;
@@ -389,10 +393,13 @@ impl AppState {
         }
         self.finish_slide();
         self.commit_setting_texts();
+        if self.settings.server_waits() {
+            self.status_message = Some(SERVER_WAITS.to_string());
+        }
         self.settings.open = false;
         self.settings.reset_question = None;
         self.settings.home_select = SelectState::default();
-        self.forget_undo();
+        self.settings.undo = None;
         self.settings.search_query = TextEdit::default();
         self.settings.modified_only = false;
         self.settings.unsaved_only = false;
@@ -435,7 +442,7 @@ impl AppState {
         self.finish_slide();
         self.commit_setting_texts();
         self.clear_settings_filter();
-        self.forget_undo();
+        self.settings.undo = None;
         self.settings.home_select = SelectState::default();
         self.settings.section = section;
         self.settings.scroll_top = true;
@@ -445,21 +452,6 @@ impl AppState {
             SettingsSection::Assistant => self.refresh_trusted(),
             _ => {}
         }
-    }
-
-    /// Another page: what can be undone there is over. A login that was removed stays, because
-    /// leaving the page can be what applied the new address.
-    fn forget_undo(&mut self) {
-        self.settings.undo = self.settings.undo.take().filter(Undo::is_of_login);
-    }
-
-    /// Applies what is typed, for a quit. Returns whether that took the login of a server out.
-    pub(crate) fn commit_texts_for_quit(&mut self) -> bool {
-        let before = self.settings.undo.take();
-        self.commit_setting_texts();
-        let removed = self.settings.undo.as_ref().is_some_and(Undo::is_of_login);
-        self.settings.undo = self.settings.undo.take().or(before);
-        removed
     }
 
     pub(crate) fn clear_settings_filter(&mut self) {

@@ -497,19 +497,8 @@ fn a_server_gets_nothing_that_was_written_for_another_command_or_address() {
     };
     let login = [("Authorization", "Bearer ${THEIR_TOKEN}")];
     let theirs = http("https://theirs.example.com", &login);
-    let mine = http("https://mine.example.com", &[]);
     let known = http("https://old.example.com", &[]);
-    assert_eq!(after_both(None, theirs.clone(), mine.clone()), mine);
-    assert_eq!(
-        after_both(Some(known.clone()), theirs.clone(), mine.clone()),
-        mine
-    );
-    // Their login for the old address does not go to the new one.
     let signed_in = http("https://old.example.com", &login);
-    assert_eq!(
-        after_both(Some(known.clone()), signed_in.clone(), mine.clone()),
-        mine
-    );
     // Nor does mine for the old address go to theirs.
     assert_eq!(
         after_both(Some(known.clone()), theirs.clone(), signed_in.clone()),
@@ -520,11 +509,6 @@ fn a_server_gets_nothing_that_was_written_for_another_command_or_address() {
     let both = http("https://old.example.com", &[login[0], ("X-Team", "a")]);
     assert_eq!(after_both(Some(known), signed_in, other), both);
 
-    let docker = run("docker", &[]);
-    assert_eq!(
-        after_both(None, run("npx", &[("THEIR_TOKEN", "x")]), docker.clone()),
-        docker
-    );
     // One that was removed and comes back is the one it was.
     let old = run("npx", &[("MINE", "1")]);
     let (_dir, paths, _file) = scratch("");
@@ -537,7 +521,7 @@ fn a_server_gets_nothing_that_was_written_for_another_command_or_address() {
     };
     written(&gone, &github(old.clone()));
     written(&github(old.clone()), &gone);
-    written(&gone, &github(run("docker", &[("THEIRS", "2")])));
+    written(&gone, &github(run("docker", &[])));
     assert_eq!(written(&gone, &github(old.clone())), github(old));
 }
 
@@ -746,8 +730,8 @@ fn an_older_change_gives_way_to_what_was_written_since() {
     older.diff.context_lines = 7;
     let mut newer = older.clone();
     newer.ui.theme = "nord".to_string();
-    let mut waiting = ConfigChanges::between(&base, &older);
-    waiting.give_way_to(&ConfigChanges::between(&older, &newer));
+    let waiting = ConfigChanges::between(&base, &older);
+    let waiting = waiting.left_after(&ConfigChanges::between(&older, &newer), &base);
     let (_dir, paths, file) = scratch("[ui]\ntheme = \"nord\"\n");
     paths.write(&waiting).unwrap();
     assert_eq!(
@@ -768,4 +752,95 @@ fn a_read_answers_like_a_write() {
     fs::remove_file(&file).unwrap();
     assert_eq!(paths.read().unwrap(), None);
     assert!(ConfigPaths::default().read().is_err());
+}
+
+/// Nothing says so while it is typed, so the write does.
+#[test]
+fn a_login_the_app_did_not_know_of_is_never_taken_out() {
+    let hosted = |url: &str, token: Option<&str>| McpServerConfig::StreamableHttp {
+        url: url.to_string(),
+        bearer_token_env: token.map(str::to_string),
+        headers: Default::default(),
+    };
+    let run = |args: &[&str], secret: Option<&str>| McpServerConfig::Stdio {
+        command: "docker".to_string(),
+        args: args.iter().map(ToString::to_string).collect(),
+        env: secret
+            .map(|secret| ("TOKEN".to_string(), secret.to_string()))
+            .into_iter()
+            .collect(),
+    };
+    let old = hosted("https://old.example.com", None);
+    let new = hosted("https://new.example.com", None);
+    for (known, theirs, wanted) in [
+        (None, run(&["a"], Some("theirs")), new.clone()),
+        (Some(old.clone()), run(&["a"], Some("theirs")), new.clone()),
+        (
+            Some(old.clone()),
+            hosted("https://theirs.example.com", Some("THEIRS")),
+            new.clone(),
+        ),
+        // The very server that was known has a login since.
+        (
+            Some(old.clone()),
+            hosted("https://old.example.com", Some("THEIRS")),
+            new.clone(),
+        ),
+        (
+            Some(run(&["a"], None)),
+            run(&["a"], Some("theirs")),
+            run(&["b"], None),
+        ),
+        (
+            Some(run(&["a"], Some("mine"))),
+            run(&["a"], Some("theirs")),
+            run(&["b"], Some("mine")),
+        ),
+    ] {
+        let known = known.map_or_else(AppConfig::default, github);
+        let (_dir, paths, file) = scratch("");
+        paths.save(&github(theirs)).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        let refused = paths
+            .write(&ConfigChanges::between(&known, &github(wanted.clone())))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("a login of its own"), "{refused}");
+        assert!(
+            !refused.contains("theirs") && !refused.contains("THEIRS"),
+            "{refused}"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+
+        // One that is known goes with its server.
+        let known = paths.load().unwrap();
+        paths
+            .write(&ConfigChanges::between(&known, &github(wanted.clone())))
+            .unwrap();
+        assert_eq!(paths.load().unwrap(), github(wanted));
+    }
+}
+
+#[test]
+fn no_arguments_and_an_empty_list_of_them_are_the_same_server() {
+    for args in ["", "args = [] # none\n"] {
+        let (_dir, paths, file) = scratch(&format!(
+            "[mcp_servers.github]\ntransport = \"stdio\"\ncommand = \"a\"\n{args}\
+             timeout = 30 # mine\nenv = {{ K = \"v\" }}\n"
+        ));
+        let text = fs::read_to_string(&file).unwrap();
+        let known = paths.load().unwrap();
+        let mut after = known.clone();
+        let Some(McpServerConfig::Stdio { env, .. }) = after.mcp_servers.get_mut("github") else {
+            panic!("a command");
+        };
+        env.insert("K".to_string(), "w".to_string());
+        paths
+            .write(&ConfigChanges::between(&known, &after))
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            text.replace("\"v\"", "\"w\"")
+        );
+    }
 }
