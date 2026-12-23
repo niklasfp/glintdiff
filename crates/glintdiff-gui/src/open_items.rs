@@ -653,14 +653,3 @@ impl AppState {
         }
     }
 }
-
-/// The name of an item as its tile has room for: the last part of a branch.
-pub(crate) fn short_name(title: &OpenTitle) -> String {
-    match title.kind {
-        OpenKind::PullRequest(number) => number.to_string(),
-        OpenKind::Worktree | OpenKind::Comparison => {
-            let name = title.name.trim_end_matches('/');
-            name.rsplit('/').next().unwrap_or(name).to_string()
-        }
-    }
-}
