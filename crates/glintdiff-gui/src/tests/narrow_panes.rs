@@ -5,7 +5,7 @@ use super::open_items::{read_at, reading};
 use super::*;
 use crate::changes_ui::COMMENTS_BUTTON_KEY;
 use crate::preview::DIFF_SCROLL_KEY;
-use crate::views::FILE_PATH_KEY;
+use crate::views::{FILE_PATH_COLUMN_KEY, FILE_PATH_KEY};
 
 const SPLIT: DiffLayoutMode = DiffLayoutMode::SideBySide;
 const UNIFIED: DiffLayoutMode = DiffLayoutMode::Unified;
@@ -120,4 +120,63 @@ fn a_long_path_loses_its_first_folders_and_never_the_name_of_its_file() {
         );
         assert!(end_of_path_is_drawn(&rt, &path), "tab {tab}");
     }
+}
+
+/// The name of the file is whole and no button is cut off, whatever is open beside the pane.
+#[test]
+fn a_file_header_has_room_for_the_name_of_the_file_at_every_width() {
+    let fx = create_fixture();
+    let name = PRICING.rsplit('/').next().unwrap();
+    let char_width = 0.6
+        * glintdiff_core::font_settings::ResolvedFonts::default()
+            .mono
+            .size;
+    for width in (760..1500).step_by(60) {
+        for (list, panel, tab) in [(true, true, "2"), (true, false, "2"), (true, true, "3")] {
+            let mut state = AppState::from_config(fx.config.clone(), false);
+            state.select_file(PRICING);
+            state.nav_open = list;
+            let mut rt = Runtime::new(state, view, (width as f32, 820.0), Env::new(true, 2.0));
+            rt.on_key = Some(handle_key);
+            rt.poll = Some(crate::poll_state);
+            settle(&mut rt);
+            text_key(&mut rt, tab);
+            rt.update(|s, _| s.inspector_open = panel);
+            settle(&mut rt);
+            let case = format!("{width} wide, tab {tab}, panel {panel}");
+            let path = element_rect(&rt, FILE_PATH_KEY);
+            assert!(
+                path[2] >= name.len() as f32 * char_width,
+                "{case}: {path:?}"
+            );
+            let (header, last) = match tab {
+                "2" => ("diff-file-header", "btn-mark-reviewed"),
+                _ => ("source-file-header", "btn-source-editor"),
+            };
+            let ([left, _, wide, _], button) = (element_rect(&rt, header), element_rect(&rt, last));
+            // What is beyond the column is cut off.
+            let column = element_rect(&rt, FILE_PATH_COLUMN_KEY);
+            assert!(
+                path[0] + path[2] <= column[0] + column[2] + 0.5,
+                "{case}: {path:?} in {column:?}"
+            );
+            assert!(button[0] + button[2] <= left + wide, "{case}: {button:?}");
+        }
+    }
+}
+
+/// A name that is longer than a line goes on in the next one.
+#[test]
+fn a_name_longer_than_its_line_is_drawn_whole() {
+    let fx = create_fixture();
+    let name = "a_name_without_a_place_to_break_it_".repeat(5);
+    std::fs::write(fx.config.repo_path.join(PRICING), format!("{name}\n")).unwrap();
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    let height = |rt: &Runtime<AppState>, line: u32| {
+        let key = crate::diff_line_element_key(layout_drawn(rt), DiffSide::New, line);
+        element_rect(rt, &key)[3]
+    };
+    assert_eq!(layout_drawn(&rt), SPLIT);
+    assert!(height(&rt, 1) > 50.0, "{}", height(&rt, 1));
 }

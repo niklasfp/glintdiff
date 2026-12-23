@@ -797,6 +797,8 @@ fn code_el(
     } else {
         rich(shown, spans).font(font).color(base_color)
     };
+    // A name that is longer than its line goes on in the next one, or its end would be cut off.
+    let el = el.wrap_anywhere();
     // The code can be selected and copied; the note about the rest of a cut line, and the
     // space of a blank line, are drawn but never copied.
     let el = el.selectable(true);

@@ -908,6 +908,8 @@ fn loading_label(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
     Some(
         row()
             .key(LOADING_LABEL_KEY)
+            .min_w(0.0)
+            .shrink()
             .px(6.0)
             .py(2.0)
             .radius(4.0)
@@ -915,31 +917,59 @@ fn loading_label(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
             .border(1.0, theme.border_subtle)
             .child(
                 text(format!("Loading {name}..."))
+                    .truncate()
                     .font(theme.small(kit))
                     .color(theme.ink_secondary),
             ),
     )
 }
 
-/// Where a file header has the path: what the buttons leave of the line, or a line of its own.
-fn path_column(narrow: bool) -> El {
-    let column = col().min_w(0.0).clip_rounded(0.0);
+/// Where a file header has the path, and beside it the file that is being loaded: what the
+/// buttons leave of the line, or a line of its own. It is never narrower than the name of the
+/// file, so the buttons that do not fit beside that go on the next line.
+fn path_column(path: &str, narrow: bool, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    let name = path.rsplit('/').next().unwrap_or(path).chars().count();
+    let line = s
+        .main_pane_width()
+        .map_or(f32::INFINITY, |pane| (pane - FILE_HEADER_INSET).max(0.0));
+    let room = file_name_width(name, theme).min(line);
+    let column = row()
+        .key(FILE_PATH_COLUMN_KEY)
+        .min_w(room)
+        .gap(8.0)
+        .center_y()
+        .clip_rounded(0.0)
+        .child(file_path(path, room, theme, kit))
+        .children(loading_label(s, theme, kit));
     if narrow {
-        column.w_full()
-    } else {
-        column.grow(1.0)
+        return column.w_full();
     }
+    column.w(room).grow(1.0)
+}
+
+/// What a file header takes from the width of its pane at both sides, rounded up.
+const FILE_HEADER_INSET: f32 = 32.0;
+
+/// How wide a file name of `chars` characters is in a file header, with the ellipsis of the
+/// folders before it.
+fn file_name_width(chars: usize, theme: &GuiTheme) -> f32 {
+    let char_width = MONO_ADVANCE * theme.fonts.mono.size + theme.fonts.code_letter_spacing;
+    (chars + 2) as f32 * char_width
 }
 
 /// The key of the path above the main pane.
 pub(crate) const FILE_PATH_KEY: &str = "main-pane-path";
+pub(crate) const FILE_PATH_COLUMN_KEY: &str = "main-pane-path-column";
 
 /// The path of the file in the pane. Where it does not fit, its first folders give way and the
 /// file's name stays; the whole path is then what the pointer brings up.
-fn file_path(path: &str, theme: &GuiTheme, kit: &Kit) -> El {
+///
+/// `room` is what the name takes, or the whole line for a name that is longer than that.
+fn file_path(path: &str, room: f32, theme: &GuiTheme, kit: &Kit) -> El {
     text(path.to_string())
         .key(FILE_PATH_KEY)
         .truncate_head()
+        .min_w(room)
         .help_when_truncated(path.to_string())
         .font(theme.mono(kit))
         .color(theme.ink)
@@ -984,8 +1014,7 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
             .center_y()
             .fill(theme.panel)
             .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
-            .child(path_column(narrow).child(file_path(&focused.stat.path, theme, kit)))
-            .children(loading_label(s, theme, kit))
+            .child(path_column(&focused.stat.path, narrow, s, theme, kit))
             .child(
                 text(if has_file {
                     format!(
@@ -1117,11 +1146,7 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
                     ),
             );
 
-    let file_header = if narrow {
-        file_header.flex_wrap()
-    } else {
-        file_header
-    };
+    let file_header = file_header.flex_wrap();
 
     let mut content = main_content("diff-content", 6.0);
 
@@ -1426,8 +1451,7 @@ fn render_source_pane(
                         .color(theme.accent),
                 ),
         )
-        .child(path_column(narrow).child(file_path(&sv.path, theme, kit)))
-        .children(loading_label(s, theme, kit));
+        .child(path_column(&sv.path, narrow, s, theme, kit));
     if gone.is_none() {
         header = header.child(
             text(format!("{line_count} lines · {} B", sv.blob.size))
@@ -1476,9 +1500,7 @@ fn render_source_pane(
         }
         header = header.child(button);
     }
-    if narrow {
-        header = header.flex_wrap();
-    }
+    header = header.flex_wrap();
     header = header.children(crate::preview::toggle_button(s, theme, kit));
 
     if s.config.target.is_checked_out() && gone.is_none() {
