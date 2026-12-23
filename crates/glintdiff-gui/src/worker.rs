@@ -170,6 +170,9 @@ pub struct Background {
     nav_seq: u64,
     reload: Option<PendingReload>,
     load: Option<PendingLoad>,
+    /// A load was dropped because its tab was left ([`AppState::drop_load`]), and no file has
+    /// arrived since: what the pane holds can be from before what was asked for.
+    load_dropped: bool,
     jump: Option<PendingJump>,
     /// The list of all repository files was asked for (or is wanted once a reload is done).
     repo_files_requested: bool,
@@ -206,6 +209,7 @@ impl Default for Background {
             nav_seq: 0,
             reload: None,
             load: None,
+            load_dropped: false,
             jump: None,
             repo_files_requested: false,
             repo_files_request_target: None,
@@ -1170,11 +1174,13 @@ impl AppState {
         self.background.jump = None;
     }
 
-    /// The tab whose file is on its way is left. The pane keeps what it shows.
+    /// The tab whose file is on its way is left. The pane keeps what it shows, which is not what
+    /// was asked for: [`Self::pane_holds`] says no until a file arrives.
     pub(crate) fn drop_load(&mut self) {
         self.returning_to = None;
         self.background.jump = None;
         if self.background.load.take().is_some() {
+            self.background.load_dropped = true;
             self.resume_syntax_if_interrupted();
         }
     }
@@ -1571,9 +1577,18 @@ impl AppState {
         self.flush_pending_scroll(tx);
     }
 
+    /// Whether the file held for `view` is the one that arrived last, so that it can show again
+    /// without being read. The diff and the source of a file are held side by side: a reload, a
+    /// comment or a mark reads only the one that shows, and the other one is from before it.
+    pub(crate) fn pane_holds(&self, view: MainViewMode) -> bool {
+        let arrived_last = self.shown_as.as_ref().is_none_or(|(last, _)| *last == view);
+        arrived_last && !self.background.load_dropped
+    }
+
     /// Whether the main pane shows the diff of `path` and nothing else is on its way.
     fn diff_shows(&self, path: &str) -> bool {
         self.main_view_mode == MainViewMode::Diff
+            && self.pane_holds(MainViewMode::Diff)
             && self.selected_path.as_deref() == Some(path)
             && self.shown_path() == Some(path)
             && self.background.load.is_none()
@@ -1998,6 +2013,7 @@ impl AppState {
                 self.active_diff_cursor = self.diff_cursor_after_load(kept_cursor);
                 self.main_view_mode = MainViewMode::Diff;
                 self.shown_as = Some((MainViewMode::Diff, self.config.target.clone()));
+                self.background.load_dropped = false;
                 self.file_version_loaded(seq, &load.path, behind);
                 if self.nav_modifier_held {
                     self.ensure_focused_identifiers();
@@ -2047,6 +2063,7 @@ impl AppState {
                 }
                 self.main_view_mode = MainViewMode::Source;
                 self.shown_as = Some((MainViewMode::Source, self.repo_target()));
+                self.background.load_dropped = false;
                 self.file_version_loaded(seq, &load.path, behind);
                 self.active_diff_cursor = self.source_cursor_after_load(
                     self.active_diff_cursor

@@ -8,6 +8,8 @@ use super::*;
 use crate::frame_ui::WindowTab;
 use crate::preview::{DIFF_SCROLL_KEY, SOURCE_SCROLL_KEY};
 
+mod pane;
+
 /// Lets the next answer in. Returns whether there was one.
 fn answer(rt: &mut Runtime<AppState>) -> bool {
     let mut any = false;
@@ -995,6 +997,7 @@ impl Play {
         }
         assert!(s.shown_path().is_some(), "{last}");
         assert!(s.shown_file_is_current(), "{last}");
+        assert_eq!(pane::fault_in_pane(s), None, "{last}");
     }
 
     /// The repository on its way does not come: the review stays, or the one that is resolved.

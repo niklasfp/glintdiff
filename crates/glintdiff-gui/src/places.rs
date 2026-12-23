@@ -126,6 +126,7 @@ impl AppState {
         self.shows_selected_file()
             && self.shown_path() == Some(place.path.as_str())
             && self.main_view_mode == place.view
+            && self.pane_holds(place.view)
             && self.source_rev == place.rev
             && self.pending_load().is_none()
             && !self.is_reloading()

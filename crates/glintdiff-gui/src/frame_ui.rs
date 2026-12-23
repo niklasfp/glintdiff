@@ -427,7 +427,14 @@ impl AppState {
     /// `pane` is to have the keyboard, for whatever reason but a press or a key that says so
     /// ([`Self::focus_pane`]): a tab, a commit or a review came on screen, or what covered them
     /// is gone. Whether it gets it, and when, is for [`Self::give_owed_keyboard`] to say.
+    ///
+    /// It overtakes what was asked for by name before, also for something that is gone by now:
+    /// the page gives the keyboard to Home below it, and Home can be closed in the same moment.
+    /// While something is on top, what was asked for is on top too and stays asked for.
     pub(crate) fn keyboard_to(&mut self, pane: FocusPane) {
+        if !self.dialog_open() && !self.covers_review() {
+            self.pending_focus = None;
+        }
         self.focus = pane;
         self.frame.keyboard_owed = Some(OwedKeyboard { pane, field: None });
     }
@@ -744,8 +751,10 @@ impl AppState {
                 self.nav_rows_changed();
                 self.pending_nav_scroll = Some(self.views.memory().nav_scroll);
             }
-            WindowTab::Changes | WindowTab::Code => {}
+            WindowTab::Changes | WindowTab::Code => return,
         }
+        // The pane that had it can be gone: Overview and History have others.
+        self.keyboard_to_kept_pane();
     }
 
     /// Why a key or command that acts on the file in the pane does nothing on this tab. Returns

@@ -1590,6 +1590,7 @@ impl AppState {
             .map(|(_, line, _)| line)
             .unwrap_or(1);
         self.enter_view(view);
+        self.keyboard_to_kept_pane();
         match view {
             WorkspaceView::Repo => {
                 // Repo View shows one text and never a diff. The file opens when the listing
@@ -3513,6 +3514,7 @@ impl AppState {
     /// Whether the main pane shows the Source view of `path`.
     fn source_view_shows(&self, path: &str) -> bool {
         self.main_view_mode == MainViewMode::Source
+            && self.pane_holds(MainViewMode::Source)
             && self.selected_path.as_deref() == Some(path)
             && self.source_view.as_ref().is_some_and(|sv| sv.path == path)
     }
