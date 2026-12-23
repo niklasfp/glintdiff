@@ -640,7 +640,6 @@ pub(crate) fn render(form: SideForm, s: &AppState, theme: &GuiTheme, kit: &Kit) 
         .w(s.panel_width())
         .h_full()
         .fill(theme.panel)
-        .border_sides([0.0, 0.0, 0.0, 1.0], theme.border)
         .on_key_preview(form_key)
         .child(panel_heading(title, AppState::close_side_form, theme, kit))
         .child(

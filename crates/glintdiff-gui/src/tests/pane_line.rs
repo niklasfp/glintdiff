@@ -10,7 +10,7 @@ use super::changes::window_of;
 use super::home::home_with_long_rows;
 use super::*;
 use crate::focus_ui::{MAIN_PANE_KEY, NAV_PANE_KEY, SIDE_PANEL_KEY};
-use crate::frame_ui::{MIN_MAIN_WIDTH, SPLITTER_WIDTH};
+use crate::frame_ui::{MIN_MAIN_WIDTH, SPLITTER_WIDTH, WindowTab};
 use crate::home_detail_ui::HOME_DETAIL_SCROLL_KEY;
 use crate::home_ui::{HOME_LIST_KEY, HOME_ROWS_KEY};
 use crate::pane_line::PaneLine;
@@ -56,9 +56,40 @@ fn a_line_between_panes_is_seen_in_every_built_in_theme() {
     for id in glintdiff_core::theme::BUILTIN_THEME_IDS {
         let theme = GuiTheme::from_core(&Theme::builtin(id).unwrap());
         let at_rest = contrast(theme.pane_line, theme.bg);
-        assert!(at_rest >= 2.95, "{}: {at_rest}", theme.id);
+        assert!(at_rest >= 3.0, "{}: {at_rest}", theme.id);
         assert_ne!(theme.pane_line, theme.accent, "{}", theme.id);
     }
+}
+
+/// The line is all there is between two panes: neither has an edge of its own beside it.
+#[test]
+fn a_pane_has_no_second_line_beside_the_one_that_resizes_it() {
+    let fx = create_fixture();
+    let mut rt = window_of(&fx);
+    let edges = |rt: &Runtime<AppState>, what: &str, keys: &[&str]| {
+        for key in keys {
+            let pane = rt.elements().into_iter();
+            let mut pane = pane.filter(|e| !e.exiting && e.key.as_deref() == Some(*key));
+            let pane = pane.next().unwrap_or_else(|| panic!("{what}: {key}"));
+            assert_eq!(pane.border_color, None, "{what}: {key}");
+        }
+    };
+    let beside = [NAV_PANE_KEY, SIDE_PANEL_KEY];
+    rt.update(|s, _| {
+        s.show_tab(WindowTab::Changes, None);
+        s.show_inspector_tab(InspectorTab::Comments);
+    });
+    settle(&mut rt);
+    edges(&rt, "Changes", &beside);
+    rt.update(|s, _| s.open_hand_off());
+    settle(&mut rt);
+    edges(&rt, "Hand off", &beside);
+    rt.update(|s, _| s.show_tab(WindowTab::Code, None));
+    settle(&mut rt);
+    edges(&rt, "Code", &beside);
+    rt.update(|s, _| s.show_tab(WindowTab::History, None));
+    settle(&mut rt);
+    edges(&rt, "History", &[NAV_PANE_KEY]);
 }
 
 #[test]

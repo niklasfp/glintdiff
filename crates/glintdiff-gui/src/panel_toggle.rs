@@ -106,7 +106,7 @@ impl SidePanel {
     pub fn is_open(self, s: &AppState) -> bool {
         match self {
             Self::Navigator => s.list_shown(),
-            Self::Outline => s.outline_shown(),
+            Self::Outline => s.outline_is_on(),
             Self::Inspector => s.panel_shown(),
         }
     }

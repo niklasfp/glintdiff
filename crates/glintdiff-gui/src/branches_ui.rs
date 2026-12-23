@@ -768,7 +768,6 @@ pub fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .w(s.list_width())
         .h_full()
         .fill(theme.panel)
-        .border_sides([0.0, 1.0, 0.0, 0.0], theme.border)
         .child(header)
         .child(
             kit.scroll_bar(

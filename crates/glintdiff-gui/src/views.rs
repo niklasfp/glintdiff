@@ -3248,36 +3248,28 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 
     // Code Mode sets its tab apart with an amber edge.
     let code = s.code_mode() && shown == InspectorTab::Assistant;
-    let pane = col()
+    let mut pane = col()
         .key(SIDE_PANEL_KEY)
         .w(s.panel_width())
         .h_full()
-        .fill(theme.panel)
-        .border_sides(
-            if code {
-                [2.0, 2.0, 2.0, 2.0]
-            } else {
-                [0.0, 0.0, 0.0, 1.0]
-            },
-            if code { theme.warn } else { theme.border },
-        )
-        .child(tab_row)
-        .child(match shown {
-            _ if file_page => crate::code_ui::render_file_page(s, theme, kit),
-            InspectorTab::Assistant => {
-                crate::assistant_panel_ui::render_assistant_tab(s, theme, kit)
-            }
-            _ => kit.scroll_bar(track_side_panel_scroll(
-                col()
-                    .key(SIDE_PANEL_SCROLL_KEY)
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(ScrollSpec::default())
-                    .child(body),
-                s,
-            )),
-        });
+        .fill(theme.panel);
+    if code {
+        pane = pane.border_sides([2.0; 4], theme.warn);
+    }
+    let pane = pane.child(tab_row).child(match shown {
+        _ if file_page => crate::code_ui::render_file_page(s, theme, kit),
+        InspectorTab::Assistant => crate::assistant_panel_ui::render_assistant_tab(s, theme, kit),
+        _ => kit.scroll_bar(track_side_panel_scroll(
+            col()
+                .key(SIDE_PANEL_SCROLL_KEY)
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(body),
+            s,
+        )),
+    });
     pane_region(pane, FocusPane::Inspector, "Side panel", s, theme)
 }
 

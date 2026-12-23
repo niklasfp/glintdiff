@@ -648,10 +648,18 @@ fn in_a_low_window_the_files_keep_their_room() {
     assert!(element_rect(&rt, FILES_PART_KEY)[3] > 200.0);
     assert!(!rt.state.outline_has_keyboard());
     assert_eq!(ringed_panes(&rt), [NAV_PANE_KEY]);
-    click(&mut rt, SidePanel::Outline.toggle_key());
+    // Its icon puts it away and brings it back here too, though there is nothing to see of it.
+    let icon = SidePanel::Outline.toggle_key();
+    assert!(SidePanel::Outline.is_open(&rt.state));
+    click(&mut rt, icon);
+    settle(&mut rt);
+    assert!(!SidePanel::Outline.is_open(&rt.state));
+    assert_eq!(rt.state.status_message, None);
+    click(&mut rt, icon);
     settle(&mut rt);
     let said = rt.state.status_message.clone().unwrap_or_default();
     assert!(said.contains("too low"), "{said}");
+    assert!(SidePanel::Outline.is_open(&rt.state));
     rt.viewport = (1100.0, 820.0);
     rt.update(|_, _| {});
     settle(&mut rt);

@@ -210,7 +210,7 @@ impl AppState {
 
     /// How high the section is while it is on screen.
     pub fn outline_height(&self) -> Option<f32> {
-        if self.outline.hidden || !self.tab_shows_file() || !self.list_shown() {
+        if !self.outline_is_on() {
             return None;
         }
         let (least, most) = self.outline_range()?;
@@ -241,9 +241,15 @@ impl AppState {
         self.set_outline_keyboard(false);
     }
 
+    /// Whether the Outline belongs to what is on screen: its tab and its list show and it is
+    /// not put away. A window can be too low to draw it all the same.
+    pub fn outline_is_on(&self) -> bool {
+        !self.outline.hidden && self.tab_shows_file() && self.list_shown()
+    }
+
     /// Shows the Outline, with the list it is below, or puts it away.
     pub fn toggle_outline(&mut self) {
-        if self.outline_shown() {
+        if self.outline_is_on() {
             self.hide_outline();
         } else {
             self.show_outline();
@@ -599,7 +605,6 @@ pub(crate) fn pane_with_outline(
         .w(s.list_width())
         .h_full()
         .fill(theme.panel)
-        .border_sides([0.0, 1.0, 0.0, 0.0], theme.border)
         .on_layout_tx(|st: &mut AppState, rect, tx: &mut Tx| {
             let before = st.outline_height();
             st.outline.room.set(Some(rect[3]));
