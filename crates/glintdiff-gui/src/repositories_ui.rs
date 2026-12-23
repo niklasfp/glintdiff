@@ -874,6 +874,7 @@ impl AppState {
         self.workspace = None;
         self.open_items = Default::default();
         self.entries.clear();
+        self.answer_places_changed();
         self.nav_rows_changed();
         self.summary = Default::default();
         self.all_comments.clear();

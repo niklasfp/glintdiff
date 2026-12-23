@@ -22,6 +22,7 @@ mod home;
 mod home_views;
 mod late_answers;
 mod open_items;
+mod permission_card;
 mod repositories;
 mod suggestions;
 mod switcher;
@@ -6541,7 +6542,7 @@ fn assistant_tab_streams_drafts_citations_and_shared_settings() {
     assert!(rt.find("assistant-answer-2").is_some());
     assert!(rt.find("assistant-activity").is_none());
     assert!(
-        rt.find("#place:src/pricing.rs:2").is_some(),
+        rt.find("#place:src/pricing.rs:2:4").is_some(),
         "the place in the answer is a link"
     );
     assert_eq!(
@@ -20535,7 +20536,12 @@ fn a_citation_of_a_line_the_file_does_not_have_says_so() {
     let fx = create_rows_fixture(0);
     let (mut rt, _ids) = comment_jump_runtime(&fx);
     rt.poll = Some(crate::poll_state);
-    let place = |line: u32| format!("#place:{LONG}:{line}");
+    let place = |line: u32| {
+        format!(
+            "#place:{LONG}:{line}:{}",
+            LONG.rfind('/').map_or(0, |at| at + 1)
+        )
+    };
     rt.update(|s, _| {
         s.inspector_tab = crate::InspectorTab::Assistant;
         s.assistant.apply(&AssistantEvent::TextDelta(format!(

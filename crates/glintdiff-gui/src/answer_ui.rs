@@ -3,7 +3,7 @@
 //! like a comment's body and drawn as one (`description_ui`).
 
 use glintdiff_core::assistant::Citation;
-use glintdiff_core::assistant::answer::Answers;
+use glintdiff_core::assistant::answer::{Answers, name_start};
 use glintdiff_core::store::DiffSide;
 use rune::Tx;
 
@@ -20,9 +20,9 @@ impl AppState {
     /// prepared before is kept.
     pub fn refresh_answers(&mut self) {
         let (entries, files) = (&self.entries, &self.repo_files);
-        let is_known_path = |path: &str| {
-            entries.iter().any(|entry| entry.stat.path == path)
-                || files.iter().any(|file| file == path)
+        let known_name = |path: &str| {
+            let changed = entries.iter().map(|entry| entry.stat.path.as_str());
+            name_start(path, changed.chain(files.iter().map(String::as_str)))
         };
         let mut changed = false;
         for (chat, answers) in [
@@ -32,7 +32,7 @@ impl AppState {
             changed |= answers.refresh(
                 &chat.entries,
                 &self.external.links,
-                &is_known_path,
+                &known_name,
                 &mut CommentBody::new,
             );
         }
@@ -43,7 +43,8 @@ impl AppState {
         }
     }
 
-    /// Prepares the answers again: which of the places they name are in the review changed.
+    /// The files an answer can name changed, `entries` or `repo_files`: the answers are prepared
+    /// again. What only orders or filters the navigator changes no place.
     pub(crate) fn answer_places_changed(&mut self) {
         self.assistant_answers.forget();
         self.code_answers.forget();

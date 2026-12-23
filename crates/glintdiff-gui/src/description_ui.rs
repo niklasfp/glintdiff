@@ -11,11 +11,11 @@
 //! and are prepared by the same rules, once each, when the comments are loaded: see
 //! [`CommentBodies`]. The composer edits plain text; only stored bodies are drawn here.
 
-use glintdiff_core::assistant::answer::place_of;
+use glintdiff_core::assistant::answer::{folders_before_name, place_of};
 use glintdiff_core::description::{Description, PreparedBodies, segments_prepared};
-use rune::{El, TextStyle, Tx, col, text};
+use rune::{El, InlineBox, TextStyle, Tx, col, text};
 use rune_kit::syntax::SyntaxTheme;
-use rune_kit::{Kit, Markdown, MarkdownStyle};
+use rune_kit::{InlineBoxItem, InlineDecorations, InlineTextCtx, Kit, Markdown, MarkdownStyle};
 
 use crate::AppState;
 use crate::markdown_ui;
@@ -146,6 +146,32 @@ pub fn render_comment_body(
     rendered.unwrap_or_else(|| col().key(key.to_string()))
 }
 
+/// Leaves out what does not have to show of a link to a place: the folders before the name of a
+/// file no other file of the review goes by. The card is narrow. Only the drawing leaves them
+/// out: a copy and a screen reader have the whole path.
+fn without_folders(ctx: &InlineTextCtx<'_>, content: &str) -> InlineDecorations {
+    let mut shown = InlineDecorations::new();
+    for (start, end, url) in ctx.links() {
+        let folders = folders_before_name(url);
+        if folders == 0 {
+            continue;
+        }
+        // The text of a link in inline code starts with the room around the code.
+        let at = place_of(url).and_then(|place| {
+            let folders = place.path.get(..folders)?;
+            Some(*start + content.get(*start..*end)?.find(folders)?)
+        });
+        if let Some(at) = at {
+            shown.push_inline_box(InlineBoxItem::replace(
+                at..at + folders,
+                InlineBox::new(0.0, 0.0),
+                col().key(format!("place-folders-{at}")),
+            ));
+        }
+    }
+    shown
+}
+
 /// What a drag over a prepared text selects.
 #[derive(Clone, Copy)]
 enum Selection {
@@ -200,6 +226,7 @@ fn render_prepared(
                         // The card is narrow: a long address or path breaks rather than
                         // widening it.
                         .wrap_anywhere(true)
+                        .on_inline_text(|ctx, content| without_folders(ctx, content))
                         // The text of a link is the author's; where it goes is shown on
                         // hover.
                         .link_help(|url| {

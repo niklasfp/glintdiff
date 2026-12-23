@@ -4,10 +4,10 @@ use crate::autolinks::Autolink;
 /// What the tests make of a piece: the prepared Markdown as it is.
 type Shown = Answers<Description>;
 
-fn known(path: &str) -> bool {
-    matches!(
+fn known(path: &str) -> Option<usize> {
+    name_start(
         path,
-        "src/session.rs" | "src/http/my_client.rs" | "Cargo.toml"
+        ["src/session.rs", "src/http/my_client.rs", "Cargo.toml"],
     )
 }
 
@@ -241,14 +241,14 @@ fn a_place_becomes_a_link_that_only_glintdiff_can_make() {
         "See `src/session.rs:61`, src/http/my_client.rs:12-18, src/other.rs:3, \
          [mine](#place:Cargo.toml:1) and [src/session.rs:9](https://example.com).",
     ));
-    let first = "#place:src/session.rs:61";
-    let second = "#place:src/http/my_client.rs:12";
+    let first = "#place:src/session.rs:61:4";
+    let second = "#place:src/http/my_client.rs:12:9";
     assert!(
-        shown.contains(&format!("[`session.rs:61`]({first})")),
+        shown.contains(&format!("[`src/session.rs:61`]({first})")),
         "{shown}"
     );
     assert!(
-        shown.contains(&format!(r"[my\_client.rs:12-18]({second})")),
+        shown.contains(&format!(r"[src/http/my\_client.rs:12-18]({second})")),
         "{shown}"
     );
     assert!(shown.contains("src/other.rs:3"), "{shown}");
@@ -262,6 +262,57 @@ fn a_place_becomes_a_link_that_only_glintdiff_can_make() {
     assert_eq!(place_of(first), place("src/session.rs", 61));
     assert_eq!(place_of(second), place("src/http/my_client.rs", 12));
     assert_eq!(place_of("https://example.com"), None);
+    // The text of the link has the path; what shows starts at the name of the file.
+    assert_eq!(folders_before_name(first), "src/".len());
+    assert_eq!(folders_before_name(second), "src/http/".len());
+    assert_eq!(folders_before_name("https://example.com:80:4"), 0);
+}
+
+#[test]
+fn a_path_goes_by_as_much_of_it_as_no_other_path_has() {
+    let known = [
+        "src/lib.rs",
+        "crates/a/src/lib.rs",
+        "crates/b/src/lib.rs",
+        "lib.rs",
+        "crates/b/src/main.rs",
+        "crates/b/src/domain.rs",
+    ];
+    let name = |path: &'static str| name_start(path, known).map(|start| &path[start..]);
+    assert_eq!(name("crates/a/src/lib.rs"), Some("a/src/lib.rs"));
+    assert_eq!(name("crates/b/src/lib.rs"), Some("b/src/lib.rs"));
+    // Nothing of the path is left out where the rest of it ends another one.
+    assert_eq!(name("src/lib.rs"), Some("src/lib.rs"));
+    assert_eq!(name("lib.rs"), Some("lib.rs"));
+    assert_eq!(name("crates/b/src/main.rs"), Some("main.rs"));
+    assert_eq!(name("crates/c/src/lib.rs"), None);
+}
+
+#[test]
+fn every_path_is_looked_for_once_until_the_answers_are_forgotten() {
+    let looked = std::cell::Cell::new(0);
+    let count = |path: &str| {
+        looked.set(looked.get() + 1);
+        known(path)
+    };
+    let mut answers = Shown::default();
+    let mut refresh = |text: &str| {
+        answers.refresh(
+            &[entry(text, true)],
+            &LinkResolver::default(),
+            &count,
+            &mut |d| d,
+        );
+        if text.is_empty() {
+            answers.forget();
+        }
+    };
+    refresh("See src/session.rs:1 and src/other.rs:2 here.\n");
+    refresh("See src/session.rs:1 and src/other.rs:2 here.\nAnd src/session.rs:4 there.\n");
+    assert_eq!(looked.get(), 2);
+    refresh("");
+    refresh("See src/session.rs:1 here.\n");
+    assert_eq!(looked.get(), 3);
 }
 
 #[test]

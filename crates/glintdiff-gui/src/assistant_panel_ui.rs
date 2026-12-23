@@ -15,6 +15,7 @@ use glintdiff_core::assistant::code_mode::{PermissionDecision, code_mode_agent};
 use glintdiff_core::assistant::panel::{self, PanelRow, Subject};
 use glintdiff_core::assistant::{ChatEntry, ToolStatus};
 use glintdiff_core::assistant_setup;
+use glintdiff_core::code_mode_trust::asks_and_reads;
 use glintdiff_core::workspace_view::InspectorTab;
 use rune::{Cursor, El, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, Loader, TextInput};
@@ -79,6 +80,8 @@ pub struct AssistantPanel {
     followed: bool,
     /// The request whose card is on screen and which parts of it are whole in view.
     in_view: Cell<Option<(u64, [bool; REQUEST_PARTS])>>,
+    /// The same of what has been whole in view since that card came on screen.
+    seen: Cell<Option<(u64, [bool; REQUEST_PARTS])>>,
 }
 
 impl AssistantPanel {
@@ -131,10 +134,29 @@ impl AssistantPanel {
 
     /// The parts of the card of the request `id` that are whole in view.
     pub(crate) fn in_view(&self, id: u64) -> [bool; REQUEST_PARTS] {
-        match self.in_view.get() {
-            Some((of, parts)) if of == id => parts,
-            _ => [false; REQUEST_PARTS],
-        }
+        parts_of(&self.in_view, id)
+    }
+
+    /// The card of the request `shown` is on screen with nothing over it: what is whole in view
+    /// is seen. With no such card nothing was.
+    pub(crate) fn note_seen(&self, shown: Option<u64>) {
+        self.seen.set(shown.map(|id| {
+            let (now, before) = (self.in_view(id), self.seen(id));
+            (id, std::array::from_fn(|part| now[part] || before[part]))
+        }));
+    }
+
+    /// The parts of the card of the request `id` that were whole in view since it came on
+    /// screen, also when they were scrolled away since.
+    pub(crate) fn seen(&self, id: u64) -> [bool; REQUEST_PARTS] {
+        parts_of(&self.seen, id)
+    }
+}
+
+fn parts_of(kept: &Cell<Option<(u64, [bool; REQUEST_PARTS])>>, id: u64) -> [bool; REQUEST_PARTS] {
+    match kept.get() {
+        Some((of, parts)) if of == id => parts,
+        _ => [false; REQUEST_PARTS],
     }
 }
 
@@ -390,18 +412,21 @@ fn nothing_asked(s: &AppState, code: bool, theme: &GuiTheme, kit: &Kit) -> El {
         Some(None) => (panel::OFF_TITLE.to_string(), panel::OFF_TEXT.to_string()),
         Some(Some(problem)) => (panel::NOT_READY_TITLE.to_string(), problem.to_string()),
         None if code => {
-            let agent =
-                code_mode_agent(&s.app_config.assistant).map_or("The agent", |agent| agent.name());
+            let agent = code_mode_agent(&s.app_config.assistant).ok();
             let place = s.workspace.as_ref().and_then(|ws| {
                 let name = ws.context.workdir.file_name()?;
                 Some(name.to_string_lossy().into_owned())
             });
             let place = place.unwrap_or_else(|| "this worktree".to_string());
             (
-                format!("{agent} can change files in {place}."),
-                "It asks you before every edit, command and web fetch. What it changed is one \
-                 press away when it is done."
-                    .to_string(),
+                format!(
+                    "{} can change files in {place}.",
+                    agent.map_or("The agent", |agent| agent.name())
+                ),
+                format!(
+                    "{} What it changed is one press away when it is done.",
+                    agent.map_or("It asks you before every edit.", asks_and_reads)
+                ),
             )
         }
         None => (

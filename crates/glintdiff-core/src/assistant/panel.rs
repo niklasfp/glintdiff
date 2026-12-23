@@ -344,13 +344,14 @@ pub fn steps_label(count: usize, failed: usize) -> String {
 }
 
 /// What an answered request says: what was asked for (`Edited client.rs`, `Edit client.rs`
-/// where it was not done) and how it was answered.
+/// where it was not done) and how it was answered. Only a call the agent reported as ended
+/// was done: a turn can stop between the approval and the call.
 pub fn request_line(
     prompt: &PermissionPrompt,
     decision: Option<PermissionDecision>,
     call: Option<ToolStatus>,
 ) -> (String, String) {
-    let done = decision.is_some_and(PermissionDecision::allows) && call != Some(ToolStatus::Failed);
+    let done = decision.is_some_and(PermissionDecision::allows) && call == Some(ToolStatus::Done);
     let (did, asked) = match prompt.kind {
         PermissionKind::Edit => ("Edited", "Edit"),
         PermissionKind::Delete => ("Deleted", "Delete"),
@@ -361,12 +362,7 @@ pub fn request_line(
         PermissionKind::Search => ("Searched", "Search"),
         PermissionKind::Other => ("Used", "Use"),
     };
-    // While the call runs it is neither done nor given up.
-    let word = match call {
-        Some(ToolStatus::Running) => asked,
-        _ if done => did,
-        _ => asked,
-    };
+    let word = if done { did } else { asked };
     let what = match (prompt.kind, prompt.targets.as_slice()) {
         (PermissionKind::Other, _) | (_, []) => prompt.title.clone(),
         (_, targets) => targets.join(", "),

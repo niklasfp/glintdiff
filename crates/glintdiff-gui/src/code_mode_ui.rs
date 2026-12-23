@@ -10,8 +10,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use glintdiff_core::assistant::code_mode::{
-    ALLOW_EDITS_LABEL, ALLOW_ONCE_LABEL, AssistantMode, CARD_RENEWED_MESSAGE, CHECKING_WORKTREE,
-    CODE_MODE_BADGE, CodeAgent, CodeModeFacts, CodeModeRefusal, CodeModeState, DiskAnswer,
+    ALLOW_EDITS_LABEL, ALLOW_ONCE_LABEL, ANOTHER_REQUEST_MESSAGE, AssistantMode,
+    CARD_RENEWED_MESSAGE, CHECKING_WORKTREE, CODE_MODE_BADGE, CodeAgent, CodeModeFacts,
+    CodeModeRefusal, CodeModeState, DiskAnswer, NOT_READY_YET, PERMISSION_ARMING,
     PermissionDecision, PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL, TOO_SOON_MESSAGE,
     WorktreePresence, agent_in_sentence, code_mode_agent, code_mode_state, files_modified_chip,
     waiting_sentence,
@@ -32,7 +33,7 @@ use glintdiff_core::git::DiffTarget;
 use glintdiff_core::workspace_view::{InspectorTab, WorkspaceView};
 use rune::{
     Cursor, El, IntersectionEntry, IntersectionSpec, Key, KeyEvent, ScrollPos, ScrollSpec, Span,
-    Tx, col, el, rich, row, text,
+    Tx, WakeKey, col, el, rich, row, text,
 };
 use rune_kit::Kit;
 
@@ -40,16 +41,17 @@ use crate::AppState;
 use crate::theme::GuiTheme;
 use glintdiff_core::focus::FocusPane;
 
-/// The parts of a card that must be whole in view before it can be allowed: its answers, what
-/// the agent asks for and, where there is one, the change.
-pub(crate) const REQUEST_PARTS: usize = 3;
-const PART_ANSWERS: usize = 0;
+/// The parts of a card that must have been whole in view before it can be allowed: its answers,
+/// what the agent asks for and, where there is one, the change with the sentence under it.
+pub(crate) const REQUEST_PARTS: usize = 4;
+pub(crate) const PART_ANSWERS: usize = 0;
 const PART_REQUEST: usize = 1;
 const PART_CHANGE: usize = 2;
+const PART_NOTE: usize = 3;
 
-/// What is said when a card is allowed while a part of it is out of view.
-pub const NOT_IN_VIEW_MESSAGE: &str = "Not all of what the agent asks for is in view. Make the \
-     window taller to allow it, or press Reject.";
+/// What is said when a card is allowed before all of it was in view.
+pub const NOT_IN_VIEW_MESSAGE: &str = "You have not seen all of what the agent asks for. Scroll \
+     to the end of the request, or make the window taller, to allow it.";
 
 /// Rune key of the `Ask` half of the toggle.
 pub const CODE_MODE_ASK_KEY: &str = "code-mode-ask";
@@ -82,6 +84,10 @@ pub fn permission_change_key(id: u64) -> String {
 /// The tallest the change on a card gets: the whole card, with each answer in a row of its own,
 /// fits a side panel of an ordinary window.
 const CHANGE_MAX_HEIGHT: f32 = 184.0;
+/// Rune key of all that the request `id` says, above the answers: it scrolls in a low window.
+pub fn permission_asked_key(id: u64) -> String {
+    format!("code-permission-asked-{id}")
+}
 /// What a card says under a change that does not show whole.
 pub const SCROLL_THE_CHANGE: &str = "Scroll the change to see the rest of it.";
 /// Rune key of what the request `id` is about: a scroll view of its own like the change, so a
@@ -501,28 +507,107 @@ impl AppState {
         }
     }
 
-    /// Whether the card of the request `id` shows its answers, what is asked for and the change
-    /// whole. What scrolls inside them can still be longer; the card says so then.
+    /// Whether the card of the request `id` shows its answers and has shown the rest of what it
+    /// says whole, at once or by scrolling. What scrolls inside the request and the change can
+    /// still be longer; the card says so then.
     pub(crate) fn permission_is_in_view(&self, id: u64) -> bool {
-        let change = self
-            .code_assistant
-            .waiting_permission()
-            .is_some_and(|prompt| prompt.id == id && prompt.change.is_some());
-        let in_view = self.assistant_panel.in_view(id);
-        in_view[PART_ANSWERS] && in_view[PART_REQUEST] && (in_view[PART_CHANGE] || !change)
+        let Some(prompt) = self.code_assistant.waiting_permission() else {
+            return false;
+        };
+        let change = prompt.change.is_some();
+        let seen = self.assistant_panel.seen(id);
+        prompt.id == id
+            && self.assistant_panel.in_view(id)[PART_ANSWERS]
+            && seen[PART_REQUEST]
+            && (seen[PART_CHANGE] || !change)
+            && (seen[PART_NOTE] || self.change_note(prompt).is_none())
     }
 
-    /// A button of the card. It allows nothing that is not whole in view; **Reject** always
-    /// answers.
-    pub(crate) fn press_permission_button(&mut self, decision: PermissionDecision) {
-        if decision.allows()
-            && let Some(prompt) = self.code_assistant.waiting_permission()
-            && !self.permission_is_in_view(prompt.id)
-        {
-            self.status_message = Some(NOT_IN_VIEW_MESSAGE.to_string());
+    /// What the card of `prompt` says under a change that does not show whole.
+    fn change_note(&self, prompt: &PermissionPrompt) -> Option<String> {
+        let change = prompt.change.as_ref()?;
+        if self.permission_change_scrolls != Some((prompt.id, true)) {
+            return None;
+        }
+        Some(match change.left_out() {
+            Some(left_out) => format!("{SCROLL_THE_CHANGE} {left_out}"),
+            None => SCROLL_THE_CHANGE.to_string(),
+        })
+    }
+
+    /// Whether the card of the request `id` can be allowed now; the status line says why not.
+    fn may_allow(&mut self, id: u64) -> bool {
+        let why = if !self.permission_is_in_view(id) {
+            NOT_IN_VIEW_MESSAGE
+        } else if !self.card_is_armed(id) {
+            TOO_SOON_MESSAGE
+        } else {
+            return true;
+        };
+        self.status_message = Some(why.to_string());
+        false
+    }
+
+    fn card_is_armed(&self, id: u64) -> bool {
+        self.permission_arming
+            .get()
+            .armed(id, self.card_clock.now())
+    }
+
+    /// A press begins (`on`) or ends on a button of the card of the request `id`. Rune does not
+    /// tell of one that begins while the button does not answer yet.
+    fn permission_pressing(&mut self, id: u64, on: bool) {
+        if !on {
+            if let Some(press) = &mut self.permission_press {
+                press.over = true;
+            }
             return;
         }
+        let in_time = self.permission_is_in_view(id) && self.card_is_armed(id);
+        self.permission_press = in_time.then_some(CardPress { id, over: false });
+    }
+
+    /// A button of the card of the request `id`, which answers that request and no other. One
+    /// that allows waits as the keys do, and a press of the pointer (`by_pointer`) has to begin
+    /// after that; **Reject** always answers.
+    pub(crate) fn press_permission_button(
+        &mut self,
+        id: u64,
+        decision: PermissionDecision,
+        by_pointer: bool,
+    ) {
+        let press = self.permission_press.take();
+        let waiting = self.code_assistant.waiting_permission();
+        if waiting.is_none_or(|prompt| prompt.id != id) {
+            self.status_message = Some(ANOTHER_REQUEST_MESSAGE.to_string());
+            return;
+        }
+        if decision.allows() {
+            if !self.may_allow(id) {
+                return;
+            }
+            if by_pointer && press.is_none_or(|press| press.id != id) {
+                self.status_message = Some(TOO_SOON_MESSAGE.to_string());
+                return;
+            }
+        }
         self.answer_permission(decision);
+    }
+
+    /// Keeps how the buttons that allow look: as they answer. Called by the poll of every
+    /// frame, which it asks for once more when the card on screen will have shown long enough.
+    pub(crate) fn poll_permission_card(&mut self, tx: &mut Tx) -> bool {
+        if self.permission_press.as_ref().is_some_and(|p| p.over) {
+            self.permission_press = None;
+        }
+        let shown = self.permission_card_built.get();
+        let ready = shown.filter(|id| self.card_is_armed(*id));
+        if let (Some(id), None) = (shown, ready) {
+            let arming = self.permission_arming.get();
+            let left = arming.remaining(id, self.card_clock.now());
+            tx.wake_after_key(CARD_WAKE, left.unwrap_or(PERMISSION_ARMING));
+        }
+        std::mem::replace(&mut self.permission_ready, ready) != ready
     }
 
     /// `y`, `Y`, `n` or a button of the card: the answer to the request that waits.
@@ -590,6 +675,16 @@ impl AppState {
     }
 }
 
+/// The wake that shows the buttons of a card ready.
+const CARD_WAKE: WakeKey = WakeKey::new(0x676c_696e_7463_6172);
+
+/// A press on a button of the card of the request `id` that began when that could be allowed,
+/// kept until the poll after its end.
+pub(crate) struct CardPress {
+    id: u64,
+    over: bool,
+}
+
 /// What the status bar says when a request starts to wait and its card is on screen. `None`
 /// while the tab is not shown: [`AppState::request_out_of_sight`] says it then, for as long as
 /// the request waits.
@@ -644,15 +739,17 @@ pub const SHOW_REQUEST_KEYS: &str = "gy";
 /// After the view is built: the card it showed counts from the first frame that showed it, and
 /// one it did not show, or that a dialog or Home covers or that is in a window off
 /// screen or without the keyboard (`uncovered` false), counts again from when it is seen. So
-/// does one that is not whole in view.
-pub fn card_built(s: &AppState, uncovered: bool, now: std::time::Instant) {
+/// does one that has not been whole in view since then.
+pub fn card_built(s: &AppState, uncovered: bool) {
     let built = s.permission_card_built.get();
     if built.is_none() {
         s.assistant_panel.nothing_in_view();
     }
+    let shown = built.filter(|_| uncovered);
+    s.assistant_panel.note_seen(shown);
     let mut arming = s.permission_arming.get();
-    match built.filter(|id| uncovered && s.permission_is_in_view(*id)) {
-        Some(id) => arming.show(id, now),
+    match shown.filter(|id| s.permission_is_in_view(*id)) {
+        Some(id) => arming.show(id, s.card_clock.now()),
         None => arming.hide(),
     }
     s.permission_arming.set(arming);
@@ -713,19 +810,9 @@ pub fn permission_key(s: &mut AppState, e: &KeyEvent, repeat: bool) -> bool {
     else {
         return true;
     };
-    if !s.permission_is_in_view(id) {
-        s.status_message = Some(NOT_IN_VIEW_MESSAGE.to_string());
-        return true;
+    if s.may_allow(id) {
+        s.answer_permission(decision);
     }
-    if !s
-        .permission_arming
-        .get()
-        .armed(id, std::time::Instant::now())
-    {
-        s.status_message = Some(TOO_SOON_MESSAGE.to_string());
-        return true;
-    }
-    s.answer_permission(decision);
     true
 }
 
@@ -911,14 +998,19 @@ pub fn render_agent_note(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El
     )
 }
 
-/// An answer of the card with its key, which is muted while the keys do not answer.
-fn button(
-    decision: PermissionDecision,
-    colors: [rune::Color; 3],
-    keys_answer: bool,
-    theme: &GuiTheme,
-    kit: &Kit,
-) -> El {
+/// What the buttons of a card share.
+struct Answers {
+    /// The request they answer.
+    id: u64,
+    /// The card can be allowed.
+    ready: bool,
+    /// The keys answer it too.
+    keys: bool,
+}
+
+/// An answer of the card with its key, which is muted while the keys do not answer. One that
+/// does not answer yet has the same size and place, and neither its color nor its fill.
+fn button(decision: PermissionDecision, of: &Answers, theme: &GuiTheme, kit: &Kit) -> El {
     let (key, label, answer_key) = match decision {
         PermissionDecision::AllowOnce => {
             (PERMISSION_ALLOW_ONCE_KEY, ALLOW_ONCE_LABEL, ALLOW_ONCE_KEY)
@@ -933,8 +1025,19 @@ fn button(
             (PERMISSION_REJECT_KEY, REJECT_LABEL, REJECT_KEY)
         }
     };
-    let [fill, border, ink] = colors;
-    row()
+    let waits = decision.allows() && !of.ready;
+    let clear = theme.warn.alpha(0.0);
+    let [fill, border, ink] = match decision {
+        PermissionDecision::AllowOnce if waits => [theme.bg, theme.border, theme.ink_secondary],
+        PermissionDecision::AllowOnce => [theme.warn, theme.warn, theme.bg],
+        PermissionDecision::AllowEditsInRepo if waits => [clear, clear, theme.ink_secondary],
+        PermissionDecision::AllowEditsInRepo => [clear, clear, theme.warn],
+        PermissionDecision::Reject | PermissionDecision::Cancelled => {
+            [theme.bg, theme.border, theme.ink]
+        }
+    };
+    let id = of.id;
+    let mut button = row()
         .key(key)
         .role("button")
         .label(format!("{label} ({answer_key})"))
@@ -948,7 +1051,10 @@ fn button(
         .fill(fill)
         .border(1.0, border)
         .cursor(Cursor::Pointer)
-        .on_press(move |st: &mut AppState| st.press_permission_button(decision))
+        .on_pressing_change(move |st: &mut AppState, on, _: &mut Tx| st.permission_pressing(id, on))
+        .on_press(move |st: &mut AppState, tx: &mut Tx| {
+            st.press_permission_button(id, decision, tx.press_point().is_some());
+        })
         .child(
             text(label)
                 .font(theme.small(kit))
@@ -960,8 +1066,16 @@ fn button(
         .child(
             text(answer_key.to_string())
                 .font(theme.mono_small(kit))
-                .color(ink.alpha(if keys_answer { 0.85 } else { 0.4 })),
-        )
+                .color(ink.alpha(if of.keys { 0.85 } else { 0.4 })),
+        );
+    if waits {
+        // It still takes a press, to say why it does not answer.
+        button = button
+            .aria_disabled(true)
+            .aria_disabled_pressable(true)
+            .description(NOT_READY_YET);
+    }
+    button
 }
 
 /// Reports when the part of the card of the request `id` comes whole into view and when it
@@ -996,13 +1110,20 @@ pub fn render_permission_card(
     let id = prompt.id;
     let who = s.code_agent.map_or("The agent", CodeAgent::short_name);
     let asks = format!("{who} asks: {}", prompt.kind.label());
+    let asked_scrolls = s.permission_asked_scrolls == Some((id, true));
     let mut asked = col()
-        .key("code-permission-asked")
+        .key(permission_asked_key(id))
+        .role("group")
+        .label("The agent's request")
+        .focusable(asked_scrolls)
         .w_full()
         .shrink()
         .min_h(0.0)
         .gap(6.0)
         .scroll(ScrollSpec::default())
+        .on_scroll_offset_state(move |st: &mut AppState, at: ScrollPos, tx: &mut Tx| {
+            note_scrolls(&mut st.permission_asked_scrolls, id, at, tx);
+        })
         .child(
             text(asks.clone())
                 .font(theme.ui_semibold(kit))
@@ -1027,40 +1148,37 @@ pub fn render_permission_card(
             );
         }
         asked = asked.child(render_change(id, change, theme, kit));
-        if s.permission_change_scrolls == Some((id, true)) {
-            let mut words = SCROLL_THE_CHANGE.to_string();
-            if let Some(left_out) = change.left_out() {
-                words = format!("{words} {left_out}");
-            }
-            asked = asked.child(text(words).wrap().font(small).color(theme.warn));
+        if let Some(words) = s.change_note(prompt) {
+            let note = text(words)
+                .key(format!("code-permission-note-{id}"))
+                .wrap()
+                .font(small)
+                .color(theme.warn);
+            asked = asked.child(watched(note, id, PART_NOTE));
         }
     }
-    let keys_answer = s.takes_permission_keys();
-    let mut answers = col().w_full().gap(4.0).child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .child(button(
-                PermissionDecision::AllowOnce,
-                [theme.warn, theme.warn, theme.bg],
-                keys_answer,
-                theme,
-                kit,
-            ))
-            .child(button(
-                PermissionDecision::Reject,
-                [theme.bg, theme.border, theme.ink],
-                keys_answer,
-                theme,
-                kit,
-            )),
-    );
+    let of = Answers {
+        id,
+        ready: s.permission_ready == Some(id) || s.still_card_ready,
+        keys: s.takes_permission_keys(),
+    };
+    // Under a key of the request: the answers of the next one are other buttons, so a press
+    // that began here never ends there, and they are reported in view anew.
+    let mut answers = col()
+        .key(format!("code-permission-answers-{id}"))
+        .w_full()
+        .gap(4.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(button(PermissionDecision::AllowOnce, &of, theme, kit))
+                .child(button(PermissionDecision::Reject, &of, theme, kit)),
+        );
     if prompt.session_eligible {
-        let clear = theme.warn.alpha(0.0);
         answers = answers.child(row().w_full().child(button(
             PermissionDecision::AllowEditsInRepo,
-            [clear, clear, theme.warn],
-            keys_answer,
+            &of,
             theme,
             kit,
         )));
@@ -1081,7 +1199,7 @@ pub fn render_permission_card(
         .on_key_preview(|st: &mut AppState, e: &KeyEvent, tx: &mut Tx| {
             permission_key(st, e, tx.key_repeat())
         })
-        .child(asked)
+        .child(kit.scroll_bar(asked))
         .child(watched(answers, id, PART_ANSWERS))
 }
 

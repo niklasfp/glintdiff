@@ -972,9 +972,10 @@ impl PermissionBroker {
     }
 }
 
-/// How long the card of a request shows before a key answers it: a key typed for something
-/// else just as the card appears never answers the agent. Pressing its buttons is not held
-/// back.
+/// How long the card of a request shows before it can be allowed: a key typed for something
+/// else just as the card appears, or the second press of a double click on the card before it,
+/// never allows what nobody has read. Every key of the card waits for it, and so does a press
+/// on a button that allows; a press on **Reject** answers at once.
 pub const PERMISSION_ARMING: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// When the card of the request that waits became visible, for [`PERMISSION_ARMING`]. One per
@@ -1007,10 +1008,47 @@ impl PermissionArming {
         self.shown = None;
     }
 
-    /// Whether a key answers the card of the request `id` at `now`.
+    /// How long the card of the request `id`, which shows, still has to; `None` when it does
+    /// not show.
+    pub fn remaining(&self, id: u64, now: std::time::Instant) -> Option<std::time::Duration> {
+        let (_, at) = self.shown.filter(|(shown, _)| *shown == id)?;
+        Some(PERMISSION_ARMING.saturating_sub(now.saturating_duration_since(at)))
+    }
+
+    /// Whether the card of the request `id` can be allowed, and answers its keys, at `now`.
     pub fn armed(&self, id: u64, now: std::time::Instant) -> bool {
         matches!(self.shown, Some((shown, at)) if shown == id
             && now.saturating_duration_since(at) >= PERMISSION_ARMING)
+    }
+}
+
+/// The time a card counts by: the system's, or one that a test moves by hand.
+#[derive(Clone, Debug, Default)]
+pub struct CardClock {
+    by_hand: Option<std::rc::Rc<std::cell::Cell<std::time::Instant>>>,
+}
+
+impl CardClock {
+    /// A clock that stands still until it is moved, also by a clone of it.
+    pub fn by_hand() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            by_hand: Some(std::rc::Rc::new(std::cell::Cell::new(now))),
+        }
+    }
+
+    pub fn now(&self) -> std::time::Instant {
+        match &self.by_hand {
+            Some(at) => at.get(),
+            None => std::time::Instant::now(),
+        }
+    }
+
+    /// Moves a clock made with [`Self::by_hand`]; the system's goes on by itself.
+    pub fn advance(&self, by: std::time::Duration) {
+        if let Some(at) = &self.by_hand {
+            at.set(at.get() + by);
+        }
     }
 }
 
@@ -1019,9 +1057,18 @@ impl PermissionArming {
 /// the last key of a card answers nothing, so holding `y` does not answer the next request too.
 pub const HELD_KEY_GAP: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// What the status line says when a key comes before the card is armed.
+/// What the status line says when a key or a press comes before the card is armed.
 pub const TOO_SOON_MESSAGE: &str =
-    "The agent's request has just appeared. Read it, then press the key again to answer.";
+    "The agent's request has just appeared. Read it, then press again to answer.";
+
+/// What the status line says after a press on the card of a request that another one took the
+/// place of.
+pub const ANOTHER_REQUEST_MESSAGE: &str =
+    "That request no longer waits for an answer. Nothing was done with the one shown now.";
+
+/// What assistive technology is told of a button that does not allow yet.
+pub const NOT_READY_YET: &str = "Not ready yet: it can be pressed once the request has been in \
+     view for a moment.";
 
 /// The reviewer's "Allow edits until you leave this worktree": in memory only, for one working
 /// tree, until Code Mode is left or another worktree is opened.

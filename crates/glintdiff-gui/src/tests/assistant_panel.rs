@@ -17,7 +17,8 @@ use crate::assistant_panel_ui::{
 };
 use crate::code_mode_ui::{
     FILES_CHIP_KEY, NOT_IN_VIEW_MESSAGE, PERMISSION_ALLOW_EDITS_KEY, PERMISSION_ALLOW_ONCE_KEY,
-    PERMISSION_CARD_KEY, PERMISSION_REJECT_KEY, permission_change_key, permission_request_key,
+    PERMISSION_CARD_KEY, PERMISSION_REJECT_KEY, permission_asked_key, permission_change_key,
+    permission_request_key,
 };
 
 pub(super) fn sized(state: AppState, size: (f32, f32)) -> Runtime<AppState> {
@@ -37,7 +38,7 @@ fn window(fx: &Fixture, home: &std::path::Path) -> Runtime<AppState> {
     rt
 }
 
-fn request(id: u64, change: Option<Sample>, session_eligible: bool) -> AssistantEvent {
+pub(super) fn request(id: u64, change: Option<Sample>, session_eligible: bool) -> AssistantEvent {
     let AssistantEvent::PermissionRequested(prompt) = edit_request(id, session_eligible) else {
         unreachable!()
     };
@@ -142,7 +143,9 @@ fn the_buttons_of_a_card_and_the_question_box_are_in_view_in_every_window() {
             let once = rect_of_key(&rt, PERMISSION_ALLOW_ONCE_KEY);
             let reject = rect_of_key(&rt, PERMISSION_REJECT_KEY);
             assert_eq!(once[1], reject[1], "side by side at {size:?}");
-            // All of it is in view, so its keys answer.
+            // Once all of it was in view its keys answer; in a low window it is scrolled to.
+            rt.update(|_, tx| tx.scroll_to_instant(permission_asked_key(id), 0.0, 1000.0));
+            settle(&mut rt);
             long_seen(&mut rt, id);
             window_key(&mut rt, Key::Text("n".into()), plain());
             assert_eq!(waits(&rt), None, "{size:?} with {change:?}");
@@ -174,13 +177,13 @@ fn nothing_is_allowed_while_the_change_or_the_buttons_are_out_of_view() {
     }
     // A press on a button is held to it too, and `Reject` never is.
     rt.update(|s, _| s.status_message = None);
-    rt.update(|s, _| s.press_permission_button(PermissionDecision::AllowOnce));
+    rt.update(|s, _| s.press_permission_button(1, PermissionDecision::AllowOnce, false));
     assert_eq!(waits(&rt), Some(1));
     assert_eq!(
         rt.state.status_message.as_deref(),
         Some(NOT_IN_VIEW_MESSAGE)
     );
-    rt.update(|s, _| s.press_permission_button(PermissionDecision::Reject));
+    rt.update(|s, _| s.press_permission_button(1, PermissionDecision::Reject, false));
     assert_eq!(waits(&rt), None);
 
     // In a window that shows it whole the same card can be allowed, and again after another
@@ -489,8 +492,24 @@ fn a_turn_that_was_stopped_failed_or_changed_files_says_so_in_the_conversation()
         s.code_agent = Some(glintdiff_core::assistant::code_mode::CodeAgent::Opencode);
         s.code_assistant.begin_turn("Rename it.");
         s.apply_code_update(RunnerUpdate::Event(request(1, None, false)));
+        let AssistantEvent::PermissionRequested(prompt) = request(1, None, false) else {
+            unreachable!()
+        };
         s.answer_permission(PermissionDecision::AllowOnce);
-        s.code_assistant.apply(&AssistantEvent::FilesModified(1));
+        for event in [
+            AssistantEvent::ToolCallStarted {
+                id: prompt.tool_call_id.clone(),
+                name: "edit".into(),
+                summary: prompt.title,
+            },
+            AssistantEvent::ToolCallFinished {
+                id: prompt.tool_call_id,
+                is_error: false,
+            },
+            AssistantEvent::FilesModified(1),
+        ] {
+            s.code_assistant.apply(&event);
+        }
         s.code_assistant.finish(None);
     });
     settle(&mut rt);
@@ -542,4 +561,29 @@ fn a_long_conversation_builds_the_rows_in_view_and_keeps_the_place_that_is_read(
     window_key(&mut rt, Key::Text("j".into()), plain());
     settle(&mut rt);
     assert!(offset(&rt) > read + 1.0);
+}
+
+#[test]
+fn the_empty_code_mode_panel_says_which_files_the_agent_reads_without_asking() {
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut rt = window(&fx, home.path());
+    rt.update(|s, _| s.enter_code_mode());
+    for (command, late) in [
+        ("opencode acp", false),
+        ("codex-acp", false),
+        ("copilot --acp --stdio", true),
+        ("claude-agent-acp", true),
+    ] {
+        rt.update(|s, _| s.app_config.assistant.acp.command = command.to_string());
+        settle(&mut rt);
+        assert!(rt.find("assistant-empty").is_some());
+        let drawn = drawn_text(&rt);
+        assert!(drawn.contains("It asks you before every edit"), "{drawn}");
+        assert_eq!(
+            drawn.contains("GlintDiff stops it only after it has read one"),
+            late,
+            "{command}: {drawn}"
+        );
+    }
 }

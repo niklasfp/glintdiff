@@ -154,6 +154,7 @@ const SCENES: &[&str] = &[
     "repo-permission-read",
     "repo-permission-command",
     "repo-permission-tool",
+    "repo-permission-not-ready",
     "code-mode-request-away",
     "code-mode-file-changed",
     "repo-code-mode-trust",
@@ -739,7 +740,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         | "repo-permission-no-text"
         | "repo-permission-read"
         | "repo-permission-command"
-        | "repo-permission-tool" => {
+        | "repo-permission-tool"
+        | "repo-permission-not-ready" => {
             // Code Mode in Repo View's AI tab with a canned turn: nothing is started, no
             // trust is recorded, and no agent is asked.
             use glintdiff_core::assistant::code_mode::{PermissionKind, PermissionPrompt};
@@ -827,6 +829,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             for event in events {
                 let _ = update(&mut model, Msg::CodeEvent(event));
+            }
+            // The card has shown for long enough to be allowed.
+            if scene != "repo-permission-not-ready" {
+                use glintdiff_core::assistant::code_mode::{PERMISSION_ARMING, PermissionArming};
+                let since = model.card_clock.now() - PERMISSION_ARMING;
+                model.permission_arming = PermissionArming::shown_since(1, since);
             }
             if scene == "repo-code-mode" {
                 let _ = update(

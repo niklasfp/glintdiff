@@ -1000,6 +1000,8 @@ pub struct AppModel {
     /// When the card of the request that waits became visible: its keys count only a moment
     /// later. Kept by the frames that draw it ([`crate::code_mode_view::card_drawn`]).
     pub permission_arming: glintdiff_core::assistant::code_mode::PermissionArming,
+    /// The time that is counted by.
+    pub card_clock: glintdiff_core::assistant::code_mode::CardClock,
     /// The request whose card the frame being drawn shows, if any.
     pub permission_card_drawn: std::cell::Cell<Option<u64>>,
     /// That request, when its card has no room to show what it is about: it can be rejected only.
@@ -1322,7 +1324,7 @@ impl AppModel {
     /// a frame is drawn; what was prepared before is kept.
     pub fn refresh_answers(&mut self) {
         // The citations under an answer lead to its places here, so none is made a link.
-        let no_places = |_: &str| false;
+        let no_places = |_: &str| None;
         for (chat, answers) in [
             (&self.assistant, &mut self.assistant_answers),
             (&self.code_assistant, &mut self.code_answers),
@@ -1836,6 +1838,7 @@ impl AppModel {
             code_wanted: false,
             code_mode_note: false,
             permission_arming: Default::default(),
+            card_clock: Default::default(),
             permission_card_drawn: Default::default(),
             permission_no_room: Default::default(),
             permission_had_no_room: None,
@@ -4729,7 +4732,10 @@ pub enum Msg {
     /// The trusted worktrees were read, or one was taken off the list.
     TrustedAnswered(glintdiff_core::trusted_worktrees::TrustAnswer),
     /// Answer the Code Mode permission request that waits (a button).
-    AnswerPermission(PermissionDecision),
+    AnswerPermission {
+        id: u64,
+        decision: PermissionDecision,
+    },
     /// `y`, `Y` or `n` on the card of the request that waits: answers it once the card has
     /// shown for a moment ([`glintdiff_core::assistant::code_mode::PERMISSION_ARMING`]).
     PermissionKey(PermissionDecision),
@@ -6175,16 +6181,12 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         }
         Msg::ToggleAssistantMode => crate::code_mode_view::toggle(model, &mut effects),
         Msg::ShowPermissionRequest => crate::code_mode_view::show_request(model),
-        Msg::AnswerPermission(decision) => {
-            crate::code_mode_view::answer(model, decision, &mut effects);
+        Msg::AnswerPermission { id, decision } => {
+            crate::code_mode_view::press_answer(model, id, decision, &mut effects);
         }
         Msg::PermissionKey(decision) => {
-            crate::code_mode_view::key_answer(
-                model,
-                decision,
-                std::time::Instant::now(),
-                &mut effects,
-            );
+            let now = model.card_clock.now();
+            crate::code_mode_view::key_answer(model, decision, now, &mut effects);
         }
         Msg::ReviewCodeChanges => crate::code_mode_view::review_changes(model, &mut effects),
         Msg::NextPane => {

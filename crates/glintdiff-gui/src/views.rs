@@ -216,7 +216,6 @@ pub fn render_app(
     crate::code_mode_ui::card_built(
         s,
         overlays.is_empty() && !s.home.open && s.window_visible && s.window_focused,
-        std::time::Instant::now(),
     );
     // A link's preview card floats over whatever the link is in.
     crate::link_card_ui::mount_link_card(s, theme, kit, &mut overlays);

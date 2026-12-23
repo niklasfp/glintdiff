@@ -17,11 +17,15 @@
 //!
 //! A place an answer names (`src/a.rs:12`) becomes a link to it when the app asks for that
 //! ([`Answers::refresh`]). Its destination is GlintDiff's own ([`place_of`]) and nothing the
-//! text can write itself: the rules leave no destination but a web address.
+//! text can write itself: the rules leave no destination but a web address. The text of the
+//! link has the whole path, so a copy of it does; how much of that needs to show is in the
+//! destination ([`folders_before_name`]).
 //!
 //! A frontend refreshes [`Answers`] when events were applied, never while it draws.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
 
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
@@ -59,7 +63,8 @@ const MAX_HELD_EMPHASIS_BYTES: usize = 80;
 const MAX_LINK_BYTES: usize = 512;
 const MAX_OPENERS: usize = 32;
 
-/// What the destination of a link to a place starts with; its path and line follow.
+/// What the destination of a link to a place starts with; its path, its line and the length of
+/// what does not have to show of the path follow.
 const PLACE_PREFIX: &str = "#place:";
 
 /// One piece of an answer, ready to draw.
@@ -72,15 +77,45 @@ pub struct Piece<T> {
 
 /// The place the link `url` of an answer leads to; `None` for a link to a web address.
 pub fn place_of(url: &str) -> Option<Citation> {
-    let (path, line) = url.strip_prefix(PLACE_PREFIX)?.rsplit_once(':')?;
-    Some(Citation {
-        path: path.to_string(),
-        line: line.parse().ok()?,
-    })
+    Some(read_place(url)?.0)
 }
 
-fn place_url(place: &Citation) -> String {
-    format!("{PLACE_PREFIX}{}:{}", place.path, place.line)
+/// How many bytes at the start of the text of the link `url` to a place are folders that do not
+/// have to show: what is left names no other file of the review. 0 for any other link.
+pub fn folders_before_name(url: &str) -> usize {
+    read_place(url).map_or(0, |(_, folders)| folders)
+}
+
+fn read_place(url: &str) -> Option<(Citation, usize)> {
+    let (rest, folders) = url.strip_prefix(PLACE_PREFIX)?.rsplit_once(':')?;
+    let (path, line) = rest.rsplit_once(':')?;
+    let place = Citation {
+        path: path.to_string(),
+        line: line.parse().ok()?,
+    };
+    Some((place, folders.parse().ok()?))
+}
+
+fn place_url(place: &Citation, folders: usize) -> String {
+    format!("{PLACE_PREFIX}{}:{}:{folders}", place.path, place.line)
+}
+
+/// Where in `path` the name starts it goes by among the paths `known`: the name of the file,
+/// with as many of the folders above it as tell it from every other path. `None` when it is
+/// not among them.
+pub fn name_start<'a>(path: &str, known: impl IntoIterator<Item = &'a str>) -> Option<usize> {
+    let mut is_known = false;
+    let mut parts = 1;
+    for other in known {
+        if other == path {
+            is_known = true;
+            continue;
+        }
+        let same = path.rsplit('/').zip(other.rsplit('/'));
+        parts = parts.max(1 + same.take_while(|(a, b)| a == b).count());
+    }
+    let start = path.rmatch_indices('/').nth(parts - 1);
+    is_known.then(|| start.map_or(0, |(slash, _)| slash + 1))
 }
 
 /// One answer, prepared.
@@ -114,7 +149,23 @@ impl<T> Default for Answer<T> {
 /// What preparing takes besides the text.
 struct Setup<'a> {
     links: &'a LinkResolver,
-    is_known_path: &'a dyn Fn(&str) -> bool,
+    name_start: &'a dyn Fn(&str) -> Option<usize>,
+    names: &'a Names,
+}
+
+/// Where the names of the paths start that an answer named so far. Looking for one reads every
+/// path there is, and the end of an answer is prepared again each time it grows.
+type Names = RefCell<HashMap<String, Option<usize>>>;
+
+impl Setup<'_> {
+    fn name_start(&self, path: &str) -> Option<usize> {
+        if let Some(start) = self.names.borrow().get(path) {
+            return *start;
+        }
+        let start = (self.name_start)(path);
+        self.names.borrow_mut().insert(path.to_string(), start);
+        start
+    }
 }
 
 impl<T> Answer<T> {
@@ -246,9 +297,7 @@ fn prepare_piece<T>(
     #[cfg(test)]
     PREPARED_BYTES.with(|bytes| bytes.set(bytes.get() + text.len()));
     let description = match Description::prepare_text(text, setup.links, "answer") {
-        Description::Markdown(markdown) => {
-            Description::Markdown(link_places(markdown, setup.is_known_path))
-        }
+        Description::Markdown(markdown) => Description::Markdown(link_places(markdown, setup)),
         other => other,
     };
     Piece {
@@ -268,6 +317,7 @@ pub struct Answers<T> {
     links: LinkResolver,
     /// By the index of the transcript entry; `None` for an entry that is no answer.
     answers: Vec<Option<Answer<T>>>,
+    names: Names,
 }
 
 impl<T> Default for Answers<T> {
@@ -275,19 +325,20 @@ impl<T> Default for Answers<T> {
         Self {
             links: LinkResolver::default(),
             answers: Vec::new(),
+            names: Names::default(),
         }
     }
 }
 
 impl<T> Answers<T> {
     /// Follows `entries`. Only what changed is prepared again, and everything when `links`
-    /// did. A place whose path `is_known_path` accepts becomes a link; when what it accepts
-    /// changes, [`Self::forget`] comes first. Returns whether anything did change.
+    /// did. A place whose path `name_start` knows ([`name_start`]) becomes a link; when what it
+    /// knows changes, [`Self::forget`] comes first. Returns whether anything did change.
     pub fn refresh(
         &mut self,
         entries: &[ChatEntry],
         links: &LinkResolver,
-        is_known_path: &dyn Fn(&str) -> bool,
+        name_start: &dyn Fn(&str) -> Option<usize>,
         make: &mut dyn FnMut(Description) -> T,
     ) -> bool {
         let mut changed = self.answers.len() != entries.len();
@@ -298,7 +349,8 @@ impl<T> Answers<T> {
         self.answers.resize_with(entries.len(), || None);
         let setup = Setup {
             links,
-            is_known_path,
+            name_start,
+            names: &self.names,
         };
         for (entry, answer) in entries.iter().zip(&mut self.answers) {
             match entry {
@@ -316,6 +368,7 @@ impl<T> Answers<T> {
     /// Forgets every answer: the next refresh prepares them again.
     pub fn forget(&mut self) {
         self.answers.clear();
+        self.names.borrow_mut().clear();
     }
 
     /// The answer of the entry `index` of the transcript.
@@ -714,13 +767,14 @@ fn emphasis(
     }
 }
 
-/// Makes every place in the text and the inline code of `markdown` whose path `is_known_path`
-/// accepts a link named after its file and line. What is a link already stays what it is, and
-/// the text is left alone when the result would hold any other link of this kind.
-fn link_places(markdown: String, is_known_path: &dyn Fn(&str) -> bool) -> String {
+/// Makes every place in the text and the inline code of `markdown` whose path is known a link
+/// with its path and line. What is a link already stays what it is, and the text is left alone
+/// when the result would hold any other link of this kind.
+fn link_places(markdown: String, setup: &Setup<'_>) -> String {
     let link = |token: &str, place: &Citation| {
-        let label = place_label(token, place).filter(|_| is_known_path(&place.path))?;
-        Some((label, place_url(place)))
+        let label = place_label(token, place)?;
+        let folders = setup.name_start(&place.path)?;
+        Some((label, place_url(place, folders)))
     };
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     let mut in_text = |run: Option<Range<usize>>| {
@@ -771,16 +825,15 @@ fn link_places(markdown: String, is_known_path: &dyn Fn(&str) -> bool) -> String
     }
 }
 
-/// What the link to a place says: the name of its file and its lines. `None` when `token` says
+/// What the link to a place says: the path of its file and its lines. `None` when `token` says
 /// more than that.
 fn place_label(token: &str, citation: &Citation) -> Option<String> {
     let path = token.find([':', '#'])?;
-    let name = citation.path.rsplit('/').next()?;
     let lines = token[path + 1..].trim_start_matches('L');
     let digits = lines.bytes().take_while(u8::is_ascii_digit).count();
     let rest = &lines[digits..];
     let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    let label = format!("{name}:{}", citation.line);
+    let label = format!("{}:{}", citation.path, citation.line);
     if rest.is_empty() || rest.strip_prefix(':').is_some_and(is_number) {
         return Some(label);
     }

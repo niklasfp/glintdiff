@@ -3,6 +3,7 @@
 use glintdiff_core::assistant::AssistantEvent;
 
 use super::*;
+use crate::frame_ui::WindowTab;
 
 const ANSWER: &str = "## Yes\n\nIt **saturates**, see `src/pricing.rs:2` and \
 [the notes](https://example.com/notes).\n\n- first\n- second\n\n\
@@ -74,7 +75,7 @@ fn a_place_in_an_answer_goes_to_its_line_and_a_link_opens_in_the_browser() {
     );
     let notes = "https://example.com/notes";
     assert_eq!(click_for_urls(&mut rt, notes), [notes]);
-    assert!(click_for_urls(&mut rt, "#place:src/pricing.rs:2").is_empty());
+    assert!(click_for_urls(&mut rt, "#place:src/pricing.rs:2:4").is_empty());
     settle(&mut rt);
     assert_eq!(rt.state.selected_path.as_deref(), Some("src/pricing.rs"));
     let at = rt
@@ -113,6 +114,91 @@ fn an_answer_is_selected_and_copied_across_its_pieces() {
     let copied = rt.selected_text().unwrap_or_default();
     assert!(copied.starts_with("First"), "{copied}");
     assert!(copied.trim_end().ends_with("words."), "{copied}");
+}
+
+#[test]
+fn a_copied_answer_keeps_the_whole_path_of_a_place() {
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut rt = window(&fx, home.path());
+    rt.update(|s, _| {
+        s.assistant.begin_turn("Where?");
+        s.assistant.apply(&AssistantEvent::TextDelta(
+            "Begin at src/pricing.rs:2 and `src/pricing.rs:3` here.\n\n\
+             ```rust\nlet a = 1; // src/pricing.rs:2\n```\n\nStop there.\n"
+                .into(),
+        ));
+        s.assistant.finish(None);
+    });
+    settle(&mut rt);
+    let (from, to) = (
+        rect_of_text_starting(&rt, "Begin at"),
+        rect_of_text(&rt, "Stop there."),
+    );
+    drag_select(
+        &mut rt,
+        (from[0] + 1.0, from[1] + 4.0),
+        (to[0] + to[2] - 1.0, to[1] + to[3] / 2.0),
+    );
+    let copied = rt.selected_text().unwrap_or_default();
+    let copied = copied.replace('\u{a0}', " ");
+    assert!(
+        copied.contains("Begin at src/pricing.rs:2 and src/pricing.rs:3 here."),
+        "{copied:?}"
+    );
+    assert!(copied.contains("// src/pricing.rs:2"), "{copied:?}");
+}
+
+#[test]
+fn a_place_shows_as_much_of_its_path_as_tells_its_file_from_the_others() {
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut rt = window(&fx, home.path());
+    rt.update(|s, _| s.assistant.begin_turn("Where?"));
+    say(&mut rt, "It is src/pricing.rs:2 there.\n\n");
+    let width = |rt: &Runtime<AppState>, key: &str| rect_of_key(rt, key)[2];
+    let alone = width(&rt, "#place:src/pricing.rs:2:4");
+    // Another file of that name is listed: the folder shows, or both would read the same.
+    rt.update(|s, _| {
+        s.repo_files.push("shop/pricing.rs".into());
+        s.answer_places_changed();
+    });
+    settle(&mut rt);
+    let told_apart = width(&rt, "#place:src/pricing.rs:2:0");
+    assert!(told_apart > alone + 10.0, "{told_apart} and {alone}");
+}
+
+#[test]
+fn filtering_the_files_prepares_no_answer_again() {
+    let fx = create_fixture();
+    let home = tempfile::tempdir().unwrap();
+    let mut rt = window(&fx, home.path());
+    rt.update(|s, _| s.assistant.begin_turn("Where?"));
+    say(&mut rt, "It is shop/basket.rs:2 there.\n\n");
+    let answers = |s: &AppState| s.assistant_answers.get(1).map(|a| a.pieces().len());
+    let prepared = answers(&rt.state);
+    assert!(prepared.is_some_and(|pieces| pieces > 0));
+    // The poll that prepares does not run in between: what is there was never dropped.
+    rt.state.nav_rows_changed();
+    rt.state.nav_values_changed();
+    assert_eq!(answers(&rt.state), prepared);
+    let key = "#place:shop/basket.rs:2:5";
+    assert!(rt.find(key).is_none(), "no file of the repository");
+    // A listing that arrives has the file: now the answer has its place.
+    let shop = fx.config.repo_path.join("shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    std::fs::write(shop.join("basket.rs"), "pub fn a() {}\npub fn b() {}\n").unwrap();
+    for tab in [WindowTab::Code, WindowTab::Changes] {
+        rt.update(|s, tx| s.show_tab(tab, Some(tx)));
+        settle(&mut rt);
+    }
+    assert!(
+        rt.state
+            .repo_files
+            .iter()
+            .any(|path| path == "shop/basket.rs")
+    );
+    assert!(rt.find(key).is_some(), "the place is a link now");
 }
 
 #[test]

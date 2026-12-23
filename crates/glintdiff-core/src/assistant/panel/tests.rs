@@ -225,9 +225,24 @@ fn an_answered_request_says_what_became_of_it() {
         ..prompt(1, "c")
     };
     assert_eq!(
-        request_line(&command, Some(PermissionDecision::AllowOnce), None).0,
+        request_line(
+            &command,
+            Some(PermissionDecision::AllowOnce),
+            Some(ToolStatus::Done)
+        )
+        .0,
         "Ran cargo test"
     );
+    // A turn that stops right after the approval: nothing says that the call was made.
+    for (prompt, what) in [
+        (&command, "Run cargo test"),
+        (&prompt(1, "c"), "Edit src/client.rs"),
+    ] {
+        assert_eq!(
+            request_line(prompt, Some(PermissionDecision::AllowOnce), None),
+            pair(what, "Allowed once")
+        );
+    }
 }
 
 #[test]

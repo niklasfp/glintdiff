@@ -356,6 +356,25 @@ fn folder_point(agent: CodeAgent) -> TrustPoint {
     }
 }
 
+/// What `agent` asks about and what it reads without asking, in short: what both apps say where a
+/// question can be asked in Code Mode. The question before the trust says all of it.
+pub fn asks_and_reads(agent: CodeAgent) -> &'static str {
+    match agent {
+        CodeAgent::Opencode => {
+            "It asks you before every edit, command and web fetch, and before it opens a .env file \
+             or a file Git ignores. It reads other files without asking."
+        }
+        CodeAgent::Codex => {
+            "It asks you before every edit. It runs no command, and reads files only through \
+             GlintDiff's review tools."
+        }
+        CodeAgent::Copilot | CodeAgent::ClaudeAgent => {
+            "It asks you before every edit and runs no command. It reads files without asking: a \
+             .env file or a file Git ignores too, and GlintDiff stops it only after it has read one."
+        }
+    }
+}
+
 /// Which agents read files without asking, and what that means for a file with secrets.
 fn reads_point(agent: CodeAgent) -> TrustPoint {
     let readers: Vec<CodeAgent> = CodeAgent::ALL
@@ -706,6 +725,25 @@ mod tests {
             assert!(!text.contains("only what you allow runs"), "{text}");
             assert!(!text.contains("asks you before it calls"), "{text}");
             assert!(!text.contains("docs/"), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_short_words_say_which_agents_read_files_without_asking() {
+        for agent in CodeAgent::ALL {
+            let words = asks_and_reads(agent);
+            assert!(words.contains("It asks you before every edit"), "{words}");
+            // An agent whose read of a file with secrets is caught only afterwards says so.
+            assert_eq!(
+                words.contains("only after it has read one"),
+                agent.reads_without_asking(),
+                "{words}"
+            );
+            assert_eq!(
+                words.contains("before every edit, command and web fetch"),
+                agent == CodeAgent::Opencode,
+                "{words}"
+            );
         }
     }
 

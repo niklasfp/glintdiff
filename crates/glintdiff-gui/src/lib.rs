@@ -894,13 +894,23 @@ pub struct AppState {
     /// `AI` tab says why and offers Settings → Assistant while that is still so
     /// ([`code_mode_ui::render_agent_note`]).
     pub code_mode_note: bool,
-    /// When the card of the request that waits became visible: its keys count only a moment
+    /// When the card of the request that waits became visible: it can be allowed only a moment
     /// later. Kept by the frames that build it ([`code_mode_ui::card_built`]).
     pub permission_arming: std::cell::Cell<glintdiff_core::assistant::code_mode::PermissionArming>,
     /// The request whose card the frame being built shows, if any.
     pub permission_card_built: std::cell::Cell<Option<u64>>,
-    /// Whether the change on a card has more than shows without scrolling, as its scroll view
-    /// last said, and the request that is about.
+    /// The time that is counted by.
+    pub card_clock: glintdiff_core::assistant::code_mode::CardClock,
+    /// The request whose card can be allowed and shows that it can.
+    permission_ready: Option<u64>,
+    /// For a scene, which draws one moment: its card can be allowed.
+    pub still_card_ready: bool,
+    /// The press on a button of a card that began in time.
+    permission_press: Option<code_mode_ui::CardPress>,
+    /// Whether what a card says has more than shows without scrolling, and the request that is
+    /// about.
+    pub permission_asked_scrolls: Option<(u64, bool)>,
+    /// The same of the change on it, as its scroll view last said.
     pub permission_change_scrolls: Option<(u64, bool)>,
     /// The same of what the request is about, above the change.
     pub permission_request_scrolls: Option<(u64, bool)>,
@@ -1260,6 +1270,11 @@ impl AppState {
             code_mode_note: false,
             permission_arming: Default::default(),
             permission_card_built: Default::default(),
+            card_clock: Default::default(),
+            permission_ready: None,
+            still_card_ready: false,
+            permission_press: None,
+            permission_asked_scrolls: None,
             permission_change_scrolls: None,
             permission_request_scrolls: None,
             permission_request_rows: RefCell::new(None),
@@ -7821,6 +7836,14 @@ pub const SCENES: &[SceneDef] = &[
         s.show_inspector_tab(InspectorTab::Comments);
         s.status_message = None;
     }),
+    // The card just came up: it cannot be allowed yet.
+    ("code-mode-not-ready", |s| {
+        code_mode_scene(s, true, Some(Sample::Placed));
+        s.switch_workspace_view(WorkspaceView::Review, None);
+        s.show_inspector_tab(InspectorTab::Assistant);
+        s.still_card_ready = false;
+        s.status_message = None;
+    }),
     // The agent waits for an answer, and the turn after it was allowed, with the change one
     // press away.
     ("code-mode-waiting", |s| {
@@ -8442,6 +8465,7 @@ fn code_mode_scene(s: &mut AppState, waiting: bool, edit: Option<Sample>) {
     };
     let read = edit.is_none();
     repo_view_scene(s, false);
+    s.still_card_ready = true;
     // A still frame has no earlier layout to know from that not all of the change shows.
     if matches!(edit, Some(Sample::Placed | Sample::Long)) {
         s.permission_change_scrolls = Some((1, true));
@@ -8617,6 +8641,7 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.apply_home_scroll(tx);
     changed |= s.keep_tab_scroll(tx);
     changed |= s.poll_assistant_panel(tx);
+    changed |= s.poll_permission_card(tx);
     changed |= s.clear_left_selection(tx);
     changed |= s.apply_nav_scroll(tx);
     s.settle_on_its_way();

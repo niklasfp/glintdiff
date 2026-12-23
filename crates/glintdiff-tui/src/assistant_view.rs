@@ -11,7 +11,9 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use glintdiff_core::assistant::answer::{Answer, Answers};
+use glintdiff_core::assistant::code_mode::code_mode_agent;
 use glintdiff_core::assistant::{ChatEntry, ToolStatus};
+use glintdiff_core::code_mode_trust::asks_and_reads;
 use glintdiff_core::comment_labels::display_name;
 
 use crate::cells::clip;
@@ -299,6 +301,12 @@ fn status_line(model: &AppModel, width: usize) -> Line<'static> {
     Line::styled(clip(&text, width), style)
 }
 
+/// What the agent of Code Mode asks about and what it reads without asking.
+fn what_it_asks(model: &AppModel) -> &'static str {
+    code_mode_agent(&model.config.assistant)
+        .map_or("It asks you before every edit.", asks_and_reads)
+}
+
 fn empty_state(model: &AppModel, width: usize) -> Vec<Line<'static>> {
     let t = &model.tui_theme;
     let mut lines = Vec::new();
@@ -313,7 +321,10 @@ fn empty_state(model: &AppModel, width: usize) -> Vec<Line<'static>> {
             Style::default().fg(t.warn),
         );
         push(
-            "It reads files without asking, but asks you before opening .env and Git-ignored files, and before every edit, command and web fetch. Press A to ask (Tab: quick actions), ga to go back to Ask.",
+            &format!(
+                "{} Press A to ask (Tab: quick actions), ga to go back to Ask.",
+                what_it_asks(model)
+            ),
             Style::default().fg(t.muted),
         );
         push(&quick_actions_line(model), Style::default().fg(t.muted));
@@ -713,7 +724,10 @@ fn render_code_prompt(
     lines.extend([
         Line::raw(""),
         Line::styled(
-            " The agent runs in this worktree and reads its files without asking. Opening a .env or Git-ignored file, and every edit, command and web fetch, waits for your answer in the AI tab.",
+            format!(
+                " The agent runs in this worktree. {} You answer in the AI tab.",
+                what_it_asks(model)
+            ),
             Style::default().fg(t.warn),
         ),
     ]);

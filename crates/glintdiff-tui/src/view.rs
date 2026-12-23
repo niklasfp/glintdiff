@@ -81,7 +81,8 @@ pub fn render(model: &mut AppModel, frame: &mut Frame<'_>) {
 
     // The frame is complete: note which of its cells are links.
     model.links.end_frame(frame.buffer_mut());
-    crate::code_mode_view::card_drawn(model, std::time::Instant::now());
+    let now = model.card_clock.now();
+    crate::code_mode_view::card_drawn(model, now);
 }
 
 fn render_header(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
