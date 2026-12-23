@@ -3772,13 +3772,13 @@ fn submodule_pointers_are_rows_with_a_body_and_no_file_behind_them() {
         assert!(rt.find(row).is_some(), "{row}");
     }
     assert!(
-        screen.contains("S\nvendor/dep\n1111111..2222222"),
+        screen.contains("S\ndep\nvendor\n1111111..2222222"),
         "{screen}"
     );
-    assert!(screen.contains("S\nvendor/gone\n-1111111"), "{screen}");
-    assert!(screen.contains("S\nvendor/new\n+2222222"), "{screen}");
+    assert!(screen.contains("S\ngone\nvendor\n-1111111"), "{screen}");
+    assert!(screen.contains("S\nnew\nvendor\n+2222222"), "{screen}");
     assert!(screen.contains("D\ntool\n+0\n-2\n+1111111"), "{screen}");
-    assert!(screen.contains("M\nsrc/lib.rs\n+1\n-1"), "{screen}");
+    assert!(screen.contains("M\nlib.rs\nsrc\n+1\n-1"), "{screen}");
 
     // The body of a pointer row: what happened, the path and both commit ids in full.
     click(&mut rt, "file-row-vendor/dep");
