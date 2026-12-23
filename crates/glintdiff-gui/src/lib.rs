@@ -6119,6 +6119,12 @@ pub const SCENES: &[SceneDef] = &[
         s.inspector_open = true;
         s.pane_lines.lit = Some(pane_line::PaneLine::List);
     }),
+    ("changes-half-reviewed", changes_ui::half_reviewed_scene),
+    ("changes-bar-tooltip", |s| {
+        changes_ui::half_reviewed_scene(s);
+        s.inspector_open = true;
+        s.point_at_end_of_bar();
+    }),
     ("changes-scopes", |s| {
         changes_ui::changes_scene(s, false);
         s.toggle_scope_menu();

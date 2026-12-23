@@ -32,7 +32,7 @@ use glintdiff_core::workspace_view::{TreeBadge, WorkspaceView};
 use glintdiff_core::{FocusedFileView, ReviewedFileEntry};
 
 use crate::changes_ui::NextFile;
-use crate::review_bar::{BarPlace, ReviewBar};
+use crate::review_bar::{BarOrder, ReviewBar};
 use crate::{
     AppState, DiffLayoutMode, NavFilter, NavScope, NavViewMode, PaletteEntry, PaletteGroup,
 };
@@ -1556,7 +1556,7 @@ pub struct RowCache {
     nav: Slot<(u64, Option<u64>), NavRows>,
     branches: Slot<(u64, String, &'static str), BranchRows>,
     next_file: Slot<NextKey, Option<NextFile>>,
-    bar_order: Slot<BarOrderKey, Vec<BarPlace>>,
+    bar_order: Slot<BarOrderKey, BarOrder>,
     bar: Slot<BarKey, ReviewBar>,
     palette: Slot<PaletteKey, PaletteRows>,
     search: Slot<SearchKey, SearchRows>,
@@ -1916,10 +1916,10 @@ impl AppState {
             &self.rows.builds,
             || ReviewBar::order(self),
             |held, fresh| {
-                let sorted = |order: &[BarPlace]| {
-                    let mut order = order.to_vec();
-                    order.sort_unstable();
-                    order
+                let sorted = |order: &BarOrder| {
+                    let mut places = order.places.clone();
+                    places.sort_unstable();
+                    (places, order.groups.clone())
                 };
                 sorted(held) == sorted(fresh)
             },

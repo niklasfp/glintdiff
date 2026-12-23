@@ -538,7 +538,7 @@ impl AppState {
 /// panel on the right.
 pub(crate) fn page_controls(controls: El, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     controls
-        .child(crate::review_bar::render(s, theme, kit))
+        .child(crate::review_bar::render(s, theme))
         .child(progress(s, theme, kit))
         .child(
             crate::frame_ui::bar_button("btn-layout", s.shown_layout().label(), false, theme, kit)
@@ -1117,4 +1117,25 @@ pub(crate) fn changes_scene(s: &mut AppState, pull_request: bool) {
         s.all_comments.splice(0..0, comments);
         s.refresh_comment_bodies();
     }
+}
+
+/// A review that is half done: every other run of files is reviewed, with a few that changed
+/// since. Nothing is stored.
+pub(crate) fn half_reviewed_scene(s: &mut AppState) {
+    use glintdiff_core::store::DerivedStatus;
+
+    changes_scene(s, false);
+    let order = s.review_bar_versioned().0;
+    let count = order.files.len();
+    for (at, file) in order.files.iter().enumerate() {
+        let status = match at {
+            _ if at % 23 == 7 => DerivedStatus::Stale,
+            _ if at < count / 3 || (at / 6) % 3 == 0 => DerivedStatus::Reviewed,
+            _ => continue,
+        };
+        s.entries[file.entry].status = status;
+    }
+    let done = |e: &&glintdiff_core::ReviewedFileEntry| e.status == DerivedStatus::Reviewed;
+    s.summary.reviewed_files = s.entries.iter().filter(done).count();
+    s.nav_rows_changed();
 }

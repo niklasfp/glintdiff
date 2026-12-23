@@ -224,6 +224,7 @@ pub fn render_app(
     );
     // The open list of a choice in Settings.
     overlays.extend(settings_layer);
+    crate::review_bar::mount_tooltip(s, theme, kit, &mut overlays);
     // A link's preview card floats over whatever the link is in.
     crate::link_card_ui::mount_link_card(s, theme, kit, &mut overlays);
 
