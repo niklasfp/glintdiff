@@ -109,11 +109,10 @@ impl ReviewBar {
             collapsed_buckets: &nothing_closed.0,
             collapsed_dirs: &nothing_closed.1,
             counts_settled: s.counts_settled(),
-            symbols: None,
         });
         let mut group = 0;
         let mut order = Vec::with_capacity(s.entries.len());
-        for (at, row) in rows.rows().iter().enumerate() {
+        for (at, row) in rows.rows().enumerate() {
             if matches!(row, NavRow::Bucket { .. }) {
                 group += 1;
             }

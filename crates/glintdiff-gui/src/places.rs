@@ -90,12 +90,20 @@ impl AppState {
     /// Keeps the reader's place when the diff changes its layout, by hand or because the pane
     /// became wider or narrower: the line at the top of the pane stays there. Called by the
     /// poll of every frame, after [`Self::track_top_row`].
-    pub(crate) fn follow_layout(&mut self) {
+    ///
+    /// The other layout has other rows, and a selection of code does not survive that: it is
+    /// said, or a copy would take the line of the cursor in its place.
+    pub(crate) fn follow_layout(&mut self, tx: &Tx) {
         let layout = self.shown_layout();
         let before = self.top_row.layout.replace(layout);
         let Some(before) = before.filter(|&before| before != layout) else {
             return;
         };
+        if crate::copy_ui::code_is_selected(tx) {
+            self.status_message = Some(
+                "The diff is drawn in another layout, so nothing is selected any more.".into(),
+            );
+        }
         let stamp = self.main_rows_stamp();
         let Some(focused) = self.focused.as_ref().filter(|_| {
             self.main_view_mode == MainViewMode::Diff

@@ -336,7 +336,7 @@ impl AppState {
     /// row shows, else the row of the selected file.
     pub fn nav_cursor_row(&self, rows: &NavRows) -> Option<usize> {
         let heading = self.nav_cursor.as_ref().and_then(|heading| {
-            rows.rows().iter().position(|row| match (row, heading) {
+            rows.rows().position(|row| match (row, heading) {
                 (NavRow::Bucket { bucket, .. }, NavHeading::Bucket(at)) => bucket == at,
                 (
                     NavRow::Tree {
@@ -421,7 +421,7 @@ impl AppState {
 
     /// The row of the folder `dir`.
     fn nav_dir_row(rows: &NavRows, dir: &str) -> Option<usize> {
-        rows.rows().iter().position(|row| {
+        rows.rows().position(|row| {
             matches!(row, NavRow::Tree { row: FlatTreeRow::Dir { dir_path, .. }, .. } if dir_path == dir)
         })
     }

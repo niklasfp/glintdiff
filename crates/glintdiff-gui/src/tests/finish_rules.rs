@@ -89,7 +89,7 @@ fn a_mark_on_a_part_of_a_file_covers_that_part() {
     rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
     text_key(&mut rt, "v");
     settle(&mut rt);
-    assert!(said(&rt).starts_with("Marked what is shown. pricing.rs has earlier"));
+    assert!(said(&rt).starts_with("Marked what is shown. pricing.rs is not reviewed as a whole"));
     let entry = &rt.state.entries[0];
     assert_eq!(entry.badge(), "◐");
     assert_ne!(entry.status, DerivedStatus::Reviewed);

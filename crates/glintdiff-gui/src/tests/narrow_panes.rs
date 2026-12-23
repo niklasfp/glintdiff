@@ -209,3 +209,56 @@ fn the_code_does_not_slide_when_the_file_header_takes_another_line() {
         assert_eq!(top(&rt), landed, "tab {tab}");
     }
 }
+
+/// The rows of the other layout are other rows: a selection does not outlive them, and a copy
+/// must not quietly take the line of the cursor instead.
+#[test]
+fn a_selection_of_code_that_a_change_of_layout_ends_is_said() {
+    let fx = create_fixture();
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    text_key(&mut rt, "s");
+    settle(&mut rt);
+    assert_eq!(rt.state.status_message, None, "nothing was selected");
+    rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
+    settle(&mut rt);
+    rt.key(KeyEvent {
+        key: Key::Command('a'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    settle(&mut rt);
+    assert!(rt.selected_text().is_some());
+    text_key(&mut rt, "s");
+    settle(&mut rt);
+    assert!(rt.selected_text().is_none());
+    let said = rt.state.status_message.clone().unwrap_or_default();
+    assert!(said.contains("nothing is selected any more"), "{said}");
+}
+
+/// Going to another file changes the symbols under it and no other row of the list.
+#[test]
+fn the_list_is_not_built_again_for_another_file_in_the_pane() {
+    let fx = create_fixture();
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    let listed = |rt: &Runtime<AppState>| rt.state.nav_listed_versioned().1;
+    // Where the symbols are in the list.
+    let symbols = |rt: &Runtime<AppState>| {
+        let rows = rt.state.nav_rows();
+        let is_symbol =
+            |row: &crate::rows::NavRow| matches!(row, crate::rows::NavRow::Symbol { .. });
+        rows.rows().position(is_symbol)
+    };
+    let (before, mut seen) = (listed(&rt), Vec::new());
+    for _ in 0..rt.state.entries.len() {
+        seen.push(symbols(&rt));
+        text_key(&mut rt, "]");
+        settle(&mut rt);
+    }
+    assert!(seen.iter().flatten().count() > 0, "{seen:?}");
+    assert!(seen.windows(2).any(|w| w[0] != w[1]), "{seen:?}");
+    assert_eq!(listed(&rt), before);
+}

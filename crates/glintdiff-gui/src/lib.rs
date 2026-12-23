@@ -8430,7 +8430,7 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     // What was built by now is what the frame before showed.
     s.frame_begins();
     s.track_top_row(tx);
-    s.follow_layout();
+    s.follow_layout(tx);
     s.track_list_place();
     let mut changed = s.poll_watcher();
     // A pane that was hidden no longer has the keyboard.

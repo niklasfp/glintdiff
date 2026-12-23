@@ -16,12 +16,12 @@ use std::rc::Rc;
 
 use glintdiff_core::comment_fold;
 use glintdiff_core::comment_location;
-use glintdiff_core::export::{ExportFormat, ExportOptions, render_export};
+use glintdiff_core::export::{ExportFormat, ExportOptions, ExportProgress, render_export};
 use glintdiff_core::focus::FocusPane;
 use glintdiff_core::git::FileChangeStat;
 use glintdiff_core::providers::{
     PublishDefaults, PublishReviewRequest, ReviewVerdict, build_publish_request_from_comments,
-    outside_sentence, publish_sends,
+    changed_since_shown, outside_sentence, publish_sends,
 };
 use glintdiff_core::store::{CommentState, DerivedStatus, ReviewComment};
 use glintdiff_core::worker::WorkerReq;
@@ -306,11 +306,9 @@ impl AppState {
             self.publish_open = false;
             return;
         };
-        const CHANGED: &str = "Nothing was sent: the comments have changed. Look at the list \
-                               once more, then send.";
         // A list that came in between the frame and the press has not been read.
-        if *drawn != self.review_to_send() {
-            self.status_message = Some(CHANGED.to_string());
+        if let Some(why) = changed_since_shown(drawn, &self.review_to_send()) {
+            self.status_message = Some(why);
             return;
         }
         let session = ws.session.id;
@@ -326,8 +324,8 @@ impl AppState {
                 return;
             }
         };
-        if stored != listed {
-            self.status_message = Some(CHANGED.to_string());
+        if let Some(why) = changed_since_shown(&listed, &stored) {
+            self.status_message = Some(why);
             self.refresh_entries();
             return;
         }
@@ -424,6 +422,12 @@ impl AppState {
             // An agent is told what to do, not how far the review has come.
             include_file_summary: format != ExportFormat::AiPrompt,
             labels: self.comment_labels.clone(),
+            progress: Some(ExportProgress::of(
+                &ws.target,
+                &ws.context,
+                &self.summary,
+                &self.entries,
+            )),
             ..ExportOptions::default()
         };
         render_export(&ws.context, &files, &comments, &self.external, &options).ok()
