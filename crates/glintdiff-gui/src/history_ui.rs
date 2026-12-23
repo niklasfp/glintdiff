@@ -180,10 +180,17 @@ impl HistoryUi {
         let list = self.list();
         if let Some(at) = list.position(&self.cursor) {
             self.cursor_at = at;
-        } else if !self.is_loading() && !list.is_empty() && self.cursor != ListCursor::None {
+        } else if !self.awaits_row() && !list.is_empty() && self.cursor != ListCursor::None {
             self.cursor_at = list.nearest(self.cursor_at);
             self.cursor = list.cursor_at(self.cursor_at);
         }
+    }
+
+    /// Whether something is on its way that can bring the row the cursor is on: a page of
+    /// commits, or the files of the commit that is opening.
+    fn awaits_row(&self) -> bool {
+        let commit = self.opening.is_some() || self.again.is_some();
+        self.is_loading() || commit && matches!(self.cursor, ListCursor::File(_))
     }
 
     /// Puts the cursor on `row`, also on one that is not listed yet.
@@ -640,6 +647,7 @@ impl AppState {
         if self.tab() != WindowTab::History
             || self.history.is_loading()
             || self.history.wanted_oid().is_some()
+            || self.history.again.is_some()
         {
             return;
         }
@@ -696,6 +704,7 @@ impl AppState {
             return;
         }
         let rev = place.oid.clone();
+        self.history.again = None;
         self.history.opening = Some(place);
         self.history.inspector_seq += 1;
         let seq = self.history.inspector_seq;
@@ -748,6 +757,25 @@ impl AppState {
             self.selected_path = selected;
         }
         self.show_file_of_commit(file);
+    }
+
+    /// The commit that was asked for could not be read. The one that was open before stays;
+    /// where none was, it is asked for again when its side is shown or the files are reloaded.
+    pub(crate) fn open_commit_failed(&mut self) {
+        let failed = self.history.opening.take();
+        if self.history.inspector.is_none() {
+            self.history.again = failed;
+        }
+        self.history.rows_changed();
+    }
+
+    /// Asks once more for what could not be read of the commits on screen.
+    pub(crate) fn read_failed_commit_again(&mut self) {
+        let diff = self.returning_to.is_some() && self.pending_load().is_none();
+        if self.tab() == WindowTab::History && (self.history.again.is_some() || diff) {
+            self.frame.commits_place = self.main_place();
+            self.enter_history();
+        }
     }
 
     /// Brings `file` of the open commit into the pane, or notes it for when its side shows.

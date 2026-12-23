@@ -567,6 +567,24 @@ fn changes_that_cannot_be_listed_keep_every_place() {
 }
 
 #[test]
+fn a_commit_that_could_not_be_read_is_back_where_it_was_after_a_reload() {
+    let (fx, mut rt, places, open) = two_items();
+    let index = fx.config.repo_path.join(".git/index");
+    let whole = std::fs::read(&index).unwrap();
+    item_key(&mut rt, "2");
+    deliver(&mut rt);
+    std::fs::write(&index, b"no index").unwrap();
+    item_key(&mut rt, "1");
+    deliver(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::History);
+    assert!(rt.state.history.inspector.is_none());
+    std::fs::write(&index, &whole).unwrap();
+    text_key(&mut rt, "r");
+    deliver(&mut rt);
+    has_every_place(&mut rt, &places, &open, "after `r` on Commits");
+}
+
+#[test]
 fn a_commit_that_arrives_leaves_the_keyboard_in_the_filter() {
     use crate::history_ui::COMMIT_FILTER_KEY;
     let (_fx, mut rt, _, _) = two_items();
@@ -903,6 +921,7 @@ struct Spot {
     top: Option<(String, f64)>,
     /// The commit whose version of the file it is.
     rev: Option<String>,
+    view: Option<MainViewMode>,
 }
 
 impl Spot {
@@ -913,6 +932,7 @@ impl Spot {
             line: Some(place.line).filter(|line| *line > 0),
             top: place.top,
             rev: place.rev,
+            view: Some(place.view),
         }
     }
 
@@ -923,6 +943,7 @@ impl Spot {
             line: None,
             top: None,
             rev,
+            view: None,
         }
     }
 
@@ -933,6 +954,7 @@ impl Spot {
         };
         self.path == now.path
             && self.rev == now.rev
+            && (self.view.is_none() || self.view == now.view)
             && (self.line.is_none() || self.line == now.line)
             && self
                 .top
@@ -1135,7 +1157,7 @@ const CODE_STEPS: [&str; 12] = [
     "time",
     "<",
     "<",
-    "<",
+    "o",
     ">",
     "search",
     "search",
@@ -1266,19 +1288,17 @@ impl Play {
         let item = self.item();
         if settled {
             // What a file that was just opened starts at is known now.
+            let mut unknown = None;
+            let of_commit = item.kept.commits.as_mut().unwrap_or(&mut unknown);
             for (on, want, now) in [
                 (WindowTab::Changes, &mut item.kept.changes, now.changes),
                 (WindowTab::Code, &mut item.kept.code, now.code),
-                (
-                    WindowTab::History,
-                    item.kept.commits.get_or_insert_default(),
-                    now.commits.flatten(),
-                ),
+                (WindowTab::History, of_commit, now.commits.flatten()),
             ] {
                 if on == tab
                     && want
                         .as_ref()
-                        .is_some_and(|w| w.top.is_none() || w.line.is_none())
+                        .is_some_and(|w| w.top.is_none() || w.line.is_none() || w.view.is_none())
                 {
                     *want = now;
                 }
@@ -1316,11 +1336,14 @@ impl Play {
         deliver(&mut self.rt);
         let last = self.last();
         let s = &self.rt.state;
+        if s.repository_waits_for_dialog() {
+            return;
+        }
         assert_eq!(active(s).id, self.items[self.wanted].id, "{last}");
         match s.tab() {
             WindowTab::Changes => assert_eq!(s.main_view_mode, MainViewMode::Diff, "{last}"),
-            WindowTab::Code => assert_eq!(s.main_view_mode, MainViewMode::Source, "{last}"),
             WindowTab::History => assert_eq!(s.main_view_mode, MainViewMode::Diff, "{last}"),
+            WindowTab::Code => {}
             WindowTab::Overview => return,
         }
         assert!(
@@ -1467,6 +1490,29 @@ impl Play {
         item.kept.commits = None;
     }
 
+    /// `o` on Code: a changed file as its diff, or its text again.
+    fn other_view(&mut self) {
+        let waits = self.waits();
+        let s = &self.rt.state;
+        let Some(place) = s.main_place().filter(|_| !waits) else {
+            return;
+        };
+        let changed = s.is_change(&place.path) && place.rev.is_none();
+        if !changed || s.is_read_only_browse() || !s.shown_file_is_current() {
+            return;
+        }
+        text_key(&mut self.rt, "o");
+        let view = match place.view {
+            MainViewMode::Diff => MainViewMode::Source,
+            MainViewMode::Source => MainViewMode::Diff,
+        };
+        let spot = Spot::somewhere(&place.path, None);
+        self.item().code_shows(Spot {
+            view: Some(view),
+            ..spot
+        });
+    }
+
     /// `H` on Code: the commits of the file above it, or away again with the older version.
     fn time(&mut self) {
         let shown = self.rt.state.main_place().is_some();
@@ -1474,6 +1520,15 @@ impl Play {
         let item = self.item();
         if !item.kept.time {
             item.kept.time = shown;
+            if let Some(code) = &mut item.kept.code
+                && code.view == Some(MainViewMode::Diff)
+            {
+                // The commits are above the text of the file, which takes the place of its diff.
+                *code = Spot {
+                    view: Some(MainViewMode::Source),
+                    ..Spot::somewhere(&code.path, None)
+                };
+            }
             return;
         }
         item.kept.time = false;
@@ -1550,14 +1605,21 @@ impl Play {
     /// `Enter` on a commit of the list opens it, or folds its files away when it is open.
     fn commit_enter(&mut self) {
         self.rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+        rest(&mut self.rt);
         let crate::commits_ui::ListCursor::Commit(oid) = self.rt.state.history.cursor.clone()
         else {
             return;
         };
         let history = &self.rt.state.history;
         let opens = history.open_oid() != Some(oid.as_str()) || history.opening.is_some();
+        let list = history.list();
+        let listed = list.position(&history.cursor).is_some();
         press(&mut self.rt, Key::Enter, plain());
-        if opens {
+        if !listed {
+            // Its row is still to come: the key puts the cursor on one that is there.
+            let cursor = self.rt.state.history.cursor.clone();
+            self.item().kept.cursor = Some(cursor);
+        } else if opens {
             self.item().opens_commit(&oid);
             self.item().kept.commits = None;
         }
@@ -1565,7 +1627,8 @@ impl Play {
 
     /// Another line of the diff of the commit.
     fn commit_move(&mut self, dice: &mut Dice) {
-        if self.waits() || !self.rt.state.shown_file_is_current() {
+        let opening = self.rt.state.history.opening.is_some();
+        if self.waits() || opening || !self.rt.state.shown_file_is_current() {
             return;
         }
         self.rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
@@ -1661,6 +1724,8 @@ impl Play {
             WindowTab::Code if dice.roll(2) == 0 && !self.rt.state.search_list_shown() => {
                 crate::TREE_FILTER_INPUT_KEY
             }
+            // A question that is not sent keeps a repository from coming: see `call_off`.
+            _ if self.rt.state.is_opening_repository() => return,
             WindowTab::Changes | WindowTab::Code => {
                 self.rt
                     .update(|s, _| s.show_inspector_tab(InspectorTab::Assistant));
@@ -1788,6 +1853,7 @@ impl Play {
                 self.item().tab = WindowTab::Changes;
             }
             "time" => self.time(),
+            "o" => self.other_view(),
             "<" | ">" => self.version(step == "<"),
             "search" => self.search(dice),
             "match" => self.next_match(),

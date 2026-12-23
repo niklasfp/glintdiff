@@ -2,7 +2,7 @@
 //! search does when the files change, what the assistant is told, and Code Mode at work while an
 //! older version shows.
 
-use glintdiff_core::assistant::code_mode::AssistantMode;
+use glintdiff_core::assistant::code_mode::{AssistantMode, PERMISSION_ARMING, PermissionArming};
 use glintdiff_core::refs::{BROWSE_AI_NOTE, BrowseRef, VERSION_AI_NOTE};
 
 use super::code::*;
@@ -839,6 +839,11 @@ fn an_older_version_leaves_the_agent_at_work_and_starts_no_question() {
     settle(&mut rt);
     assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
     assert!(rt.state.takes_permission_keys());
+    // The card has been on screen for as long as its keys need.
+    let since = std::time::Instant::now() - PERMISSION_ARMING;
+    rt.state
+        .permission_on_screen
+        .set(PermissionArming::shown_since(1, since));
     text_key(&mut rt, "n");
     settle(&mut rt);
     assert_eq!(waits(&rt.state), None, "answered from here");

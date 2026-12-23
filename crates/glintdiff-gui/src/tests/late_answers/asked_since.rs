@@ -665,8 +665,14 @@ fn a_file_that_becomes_a_change_shows_its_diff_at_the_same_line() {
         deliver(&mut rt);
         let changed = |s: &AppState| s.entries.iter().any(|e| e.stat.path == PRICING_TEST);
         assert!(!changed(&rt.state));
+        // Opened before that is known, or it would be on All files.
+        go_there_and_back(&mut rt);
+        open_only(&mut rt);
         open_match(&mut rt, PRICING_TEST, 2);
         deliver(&mut rt);
+        assert!(!changed(&rt.state), "{when}");
+        assert_eq!(rt.state.tab(), WindowTab::Changes, "{when}");
+        assert!(rt.find(crate::code_ui::REVIEW_LINE_KEY).is_some(), "{when}");
         assert_eq!(rt.state.main_view_mode, MainViewMode::Source, "{when}");
         if away {
             text_key(&mut rt, "1");
@@ -681,6 +687,39 @@ fn a_file_that_becomes_a_change_shows_its_diff_at_the_same_line() {
         assert_eq!(rt.state.shown_path(), Some(PRICING_TEST), "{when}");
         assert_eq!(rt.state.cursor_line(), Some((DiffSide::New, 2)), "{when}");
         assert_eq!(pane::fault_in_pane(&rt.state), None, "{when}");
+    }
+}
+
+#[test]
+fn a_file_of_changed_that_is_no_change_says_so_and_leads_to_the_changes() {
+    type Way = fn(&mut Runtime<AppState>);
+    let ways: [(&str, Way); 2] = [
+        ("Esc", |rt| press(rt, Key::Escape, plain())),
+        ("the button", |rt| {
+            settle(rt);
+            click(rt, crate::commits_ui::BACK_TO_REVIEW_KEY);
+            settle(rt);
+        }),
+    ];
+    for (way, back) in ways {
+        let (_fx, mut rt, _, _) = two_items();
+        text_key(&mut rt, "2");
+        deliver(&mut rt);
+        rt.update(|s, _| s.request_target_switch(DiffTarget::UncommittedOnly));
+        deliver(&mut rt);
+        go_there_and_back(&mut rt);
+        open_only(&mut rt);
+        open_match(&mut rt, PRICING_TEST, 2);
+        deliver(&mut rt);
+        assert_eq!(rt.state.main_view_mode, MainViewMode::Source, "{way}");
+        assert!(drawn_text(&rt).contains("Not part of this review"), "{way}");
+
+        back(&mut rt);
+        deliver(&mut rt);
+        assert_eq!(rt.state.tab(), WindowTab::Changes, "{way}");
+        assert_eq!(rt.state.main_view_mode, MainViewMode::Diff, "{way}");
+        assert_eq!(rt.state.shown_path(), Some(PRICING), "{way}");
+        assert!(rt.find(crate::code_ui::REVIEW_LINE_KEY).is_none(), "{way}");
     }
 }
 

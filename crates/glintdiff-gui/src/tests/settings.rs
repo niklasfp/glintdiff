@@ -1631,7 +1631,8 @@ fn every_control_of_every_page_is_reached_with_tab() {
         let groups: Vec<String> = rt
             .elements()
             .iter()
-            .filter(|e| !e.exiting && matches!(e.role, "radiogroup" | "tablist" | "listbox"))
+            .filter(|e| !e.exiting && !e.inert)
+            .filter(|e| matches!(e.role, "radiogroup" | "tablist" | "listbox"))
             .map(|e| e.path.clone())
             .collect();
         let missed: Vec<String> = rt

@@ -108,6 +108,9 @@ pub fn render_app(
         // The list is as high as the page: nothing that comes and goes above the main pane, and
         // no other height of the bar there, moves it.
         let mut page_row = row().key("tab-page").w_full().grow(1.0).min_h(0.0);
+        if s.frame.drawn_tab.replace(Some(s.tab())) != Some(s.tab()) {
+            page_row = page_row.instant_changes();
+        }
         if s.panes().list.is_some() {
             let list = match s.tab() {
                 WindowTab::History => crate::commits_ui::render_list(s, theme, kit),

@@ -2930,6 +2930,12 @@ impl AppState {
                 glintdiff_core::refs::BROWSE_WRITE_REFUSAL
             } else if self.reads_old_version() {
                 glintdiff_core::refs::VERSION_WRITE_REFUSAL
+            } else if self
+                .shown_path()
+                .is_some_and(|path| self.is_no_change(path))
+            {
+                // There is no change on Changed to comment on either.
+                return self.refuses_new_comment();
             } else {
                 glintdiff_core::workspace_view::REPO_VIEW_COMMENT_REFUSAL
             },
@@ -4853,10 +4859,10 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     // Nothing of its own is on top of the files any more: `Esc` leads back to the review.
     if e.key == Key::Escape
         && s.focused_pane() != FocusPane::Inspector
-        && s.tab() == frame_ui::WindowTab::Code
+        && (s.tab() == frame_ui::WindowTab::Code || s.changes_show_no_change())
         && code_ui::has_way_back(s)
     {
-        s.show_tab(frame_ui::WindowTab::Changes, Some(tx));
+        s.back_to_review(Some(tx));
         return true;
     }
     // `y`, `Y` and `n` answer the request of the Code Mode agent while the side panel's `AI`
@@ -5489,9 +5495,9 @@ fn link_card_scene(s: &mut AppState, which: SampleCard) {
     s.clock = glintdiff_core::comment_time::sample_clock();
     let (previews, _) = glintdiff_core::link_preview::sample::previews(which);
     let rect = match which {
-        SampleCard::Issue => [1028.0, 504.4, 21.0, 15.0],
-        SampleCard::Offline => [1028.0, 663.4, 60.0, 15.0],
-        SampleCard::PullRequest | SampleCard::Loading => [1028.0, 600.4, 101.0, 15.0],
+        SampleCard::Issue => [1028.0, 473.0, 21.0, 15.0],
+        SampleCard::Offline => [1028.0, 632.0, 60.0, 15.0],
+        SampleCard::PullRequest | SampleCard::Loading => [1028.0, 569.0, 101.0, 15.0],
     };
     s.link_card.previews = previews;
     s.link_card.rect = Some(rect);

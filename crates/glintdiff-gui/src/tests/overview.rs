@@ -913,6 +913,12 @@ fn the_number_of_a_pull_request_is_whole_in_a_narrow_title_bar() {
     // The widths of the repository, the number and the title, and where the name ends.
     let name_at = |width: f32| {
         let (_fx, mut rt) = page_at(width, SamplePage::PullRequest, SampleHost::Answered);
+        rt.update(|s, _| {
+            let mut external = s.external.clone();
+            let pull_request = external.pull_request.as_mut().expect("a pull request");
+            pull_request.title = "Fix the race between two token refreshes of one login".into();
+            s.set_external(external);
+        });
         // With the window's own buttons beside it, as on macOS.
         rt.set_titlebar_inset(78.0);
         settle(&mut rt);
@@ -1336,7 +1342,8 @@ fn a_filter_of_the_commits_does_not_go_without_a_word() {
     let fx = super::commits::history_fixture(3, 4);
     let mut rt = overview_of(&fx);
     let gone = "These are the commits of this review: the filter was taken out.";
-    let left: [(Option<&str>, fn(&mut AppState)); 4] = [
+    type Leave = fn(&mut AppState);
+    let left: [(Option<&str>, Leave); 4] = [
         (None, |_| {}),
         (Some(gone), |s| {
             s.history.filter = rune::TextEdit::new("Base".to_string());

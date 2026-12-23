@@ -29,8 +29,9 @@ pub(super) fn fault_in_pane(s: &AppState) -> Option<String> {
     if tab == WindowTab::History {
         return fault_in_commit(s, path);
     }
-    if tab == WindowTab::Code && s.main_view_mode != in_view {
-        return Some(format!("{path} is a diff in Code"));
+    let is_diff = s.main_view_mode == MainViewMode::Diff;
+    if tab == WindowTab::Code && is_diff && (!s.is_change(path) || s.is_read_only_browse()) {
+        return Some(format!("{path} is a diff in Code and no change"));
     }
     let ws = s.workspace.as_ref()?;
     let entry = s.entries.iter().find(|entry| entry.stat.path == path);
@@ -501,6 +502,7 @@ impl FreePlay {
         if field == crate::history_ui::COMMIT_FILTER_KEY && dice.roll(2) == 0 {
             self.rt
                 .update(|s, _| s.show_commit("HEAD".to_string(), None));
+            rest(&mut self.rt);
         }
         type_into(&mut self.rt, field);
         text_key(&mut self.rt, "a");

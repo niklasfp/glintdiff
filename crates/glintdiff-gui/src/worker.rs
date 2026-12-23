@@ -1277,7 +1277,7 @@ impl AppState {
             self.select_file(path);
             return;
         }
-        if !is_changed && self.view() == WorkspaceView::Review {
+        if self.view() == WorkspaceView::Review && self.is_no_change(path) {
             if let Some(here) = self.current_jump_location() {
                 self.jump_history.push(here);
             }
@@ -1789,7 +1789,7 @@ impl AppState {
     /// pane has that file: it was a change when it was opened. Returns whether it does.
     fn leaves_review_for(&mut self, path: &str) -> bool {
         let leaves = self.view() == WorkspaceView::Review
-            && !self.is_change(path)
+            && self.is_no_change(path)
             && self.shown_path() != Some(path);
         if leaves {
             self.leave_review_for_files();
@@ -2159,6 +2159,7 @@ impl AppState {
                 // the pages that are loaded are still the ones the reader was in.
                 if self.tab() == WindowTab::History {
                     self.refresh_commit_log();
+                    self.read_failed_commit_again();
                 }
                 self.ask_for_overview();
                 self.refresh_file_time();
@@ -2515,7 +2516,15 @@ impl AppState {
                     return;
                 };
                 self.background.jump = None;
-                self.returning_to = None;
+                let place = self.returning_to.take();
+                if let Some(rev) = load.version()
+                    && self.reads_commit()
+                    && self.shown_path().is_none()
+                {
+                    // Nothing shows in its place: it is still where the reader is.
+                    let here = || MainPlace::in_commit(load.path.clone(), rev.to_string());
+                    self.returning_to = Some(place.unwrap_or_else(here));
+                }
                 self.status_message = Some(format!("Failed to load {}: {message}", load.path));
                 // The pane is in Diff view with what was loaded before: the list follows it.
                 self.main_view_mode = MainViewMode::Diff;
@@ -2567,8 +2576,7 @@ impl AppState {
             }
             WorkerTask::CommitDetail => {
                 if seq == self.history.inspector_seq {
-                    // The one that was open before stays.
-                    self.history.opening = None;
+                    self.open_commit_failed();
                     self.status_message = Some(format!("Commit: {message}"));
                 }
             }
@@ -2752,6 +2760,13 @@ impl AppState {
     /// Whether the review changes the file at `path`, as far as its changes are listed.
     pub(crate) fn is_change(&self, path: &str) -> bool {
         self.entries.iter().any(|entry| entry.stat.path == path)
+    }
+
+    /// Whether the review is known to leave the file at `path` alone. While its changes are
+    /// being listed nothing is known: a file opened until then stays on Changed, which shows
+    /// its diff once the list has it.
+    pub(crate) fn is_no_change(&self, path: &str) -> bool {
+        !self.is_listing_changes() && !self.is_change(path)
     }
 
     /// The changes of a review are known for the first time, or cannot be listed: the file

@@ -234,6 +234,9 @@ pub struct FrameUi {
     pub(crate) side: Option<WindowTab>,
     /// The width of the window, as the last view was built for it. `0.0` before the first.
     pub(crate) window_width: Cell<f32>,
+    /// The tab the last view was built for: a page that is another one now is at its place at
+    /// once and does not slide there from where the page before it was.
+    pub(crate) drawn_tab: Cell<Option<WindowTab>>,
     /// The file list was brought back in a window that has no room for it beside the side
     /// panel: it shows in the panel's place.
     pub(crate) list_brought_out: bool,
@@ -279,6 +282,7 @@ impl FrameUi {
     pub(crate) fn for_another_review(&self) -> Self {
         Self {
             window_width: self.window_width.clone(),
+            drawn_tab: self.drawn_tab.clone(),
             list_brought_out: self.list_brought_out,
             commit_width: self.commit_width,
             field: self.field,
@@ -1047,6 +1051,7 @@ impl AppState {
     /// `b` / `⌘B`: hides or shows the list on the left. In a window too narrow for the list
     /// beside the side panel, it takes the panel's place and gives it back.
     pub fn toggle_file_list(&mut self) {
+        let had = self.focused_pane();
         match self.tab() {
             WindowTab::Overview => {
                 self.status_message = Some("The list of files is on the Code tab (2).".to_string());
@@ -1067,6 +1072,10 @@ impl AppState {
             }
         }
         self.settle_focus();
+        if self.focus != had {
+            // Rune would hand the keyboard of the list to a control beside it.
+            self.keyboard_to(self.focus);
+        }
     }
 
     /// Hides or shows the side panel, on Commits the message of the open one. Overview has

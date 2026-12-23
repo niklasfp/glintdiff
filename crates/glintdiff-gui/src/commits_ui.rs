@@ -1074,7 +1074,7 @@ pub(crate) fn back_to_review(theme: &GuiTheme, kit: &Kit) -> El {
         theme,
         kit,
     )
-    .on_press(|st: &mut AppState, tx: &mut Tx| st.show_tab(WindowTab::Changes, Some(tx)))
+    .on_press(|st: &mut AppState, tx: &mut Tx| st.back_to_review(Some(tx)))
 }
 
 /// The main pane while no file of a commit is in it.

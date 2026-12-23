@@ -136,10 +136,37 @@ pub(crate) fn has_way_back(s: &AppState) -> bool {
     !s.is_read_only_browse() && !(s.entries.is_empty() && s.changes_are_listed())
 }
 
+impl AppState {
+    /// Changed shows the text of a file the review does not change: it was opened before the
+    /// changes were listed, or it was one of them then.
+    pub(crate) fn changes_show_no_change(&self) -> bool {
+        self.tab() == WindowTab::Changes
+            && self.main_view_mode == crate::MainViewMode::Source
+            && self
+                .shown_path()
+                .is_some_and(|path| self.is_no_change(path))
+    }
+
+    /// The way back to the review: to Changed as it was left, and there from a file that is no
+    /// change to the first one that is.
+    pub(crate) fn back_to_review(&mut self, tx: Option<&mut rune::Tx>) {
+        if self.changes_show_no_change() {
+            self.show_first_file();
+        } else {
+            self.show_tab(WindowTab::Changes, tx);
+        }
+    }
+}
+
 /// Says over a file on All files whether it is part of the review. The button beside it leads
 /// back to where the review was left; it is where the one over the diff of a commit is.
 pub(crate) fn review_line(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
-    if s.tab() != WindowTab::Code || !has_way_back(s) || !s.changes_are_listed() {
+    let says = match s.tab() {
+        WindowTab::Code => true,
+        WindowTab::Changes => s.changes_show_no_change(),
+        WindowTab::Overview | WindowTab::History => false,
+    };
+    if !says || !has_way_back(s) || !s.changes_are_listed() {
         return None;
     }
     let changed = s.shown_path().is_some_and(|path| s.is_change(path));

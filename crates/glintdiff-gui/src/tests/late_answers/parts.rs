@@ -328,7 +328,8 @@ impl Play {
         // The second item has nothing that is committed.
         let labels = ["All changes", COMMIT, "Committed"];
         let labels = [&labels[..], &[], &labels[..2]][at];
-        let free = !self.home && !s.dialog_open() && s.tab() == WindowTab::Changes;
+        let covered = self.home || self.settings;
+        let free = !covered && !s.dialog_open() && s.tab() == WindowTab::Changes;
         if !free || labels.is_empty() {
             return;
         }

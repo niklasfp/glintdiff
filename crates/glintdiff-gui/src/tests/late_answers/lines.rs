@@ -193,7 +193,8 @@ impl Lines {
         if matches!(step, "<" | ">" | "H" | "browse" | "write") && !on_code
             || step == "4" && on_code
             || step == "3" && tab == WindowTab::History
-            // History has no line, and an item on its way none yet.
+            // The diff of a commit has lines of its own, and an item on its way none yet.
+            || matches!(step, "\\" | "move" | "jump") && tab == WindowTab::History
             || matches!(step, "\\" | "move" | "jump" | "back") && !self.rt.state.tab_shows_file()
             || step == "item" && self.written
             || !matches!(step, "answer" | "all") && self.rt.state.is_switching_review()
