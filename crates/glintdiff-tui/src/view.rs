@@ -3598,7 +3598,7 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
             pr_title,
             verdict,
             summary_body,
-            draft_inline_count,
+            shown,
             outside,
             defaults,
         } => {
@@ -3649,7 +3649,7 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                 Line::from(vec![
                     Span::styled(" Comments:  ", Style::default().fg(t.muted)),
                     Span::styled(
-                        defaults.sending_line(*draft_inline_count),
+                        defaults.sending_line(shown.comments.len()),
                         Style::default().fg(t.warn),
                     ),
                 ]),

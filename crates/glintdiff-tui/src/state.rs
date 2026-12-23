@@ -37,7 +37,7 @@ use glintdiff_core::overview_rail::{
 };
 use glintdiff_core::providers::{
     ExternalReviewContext, PrReviewThread, PublishDefaults, PublishReviewRequest, ReviewVerdict,
-    SyncReport, build_publish_request_from_comments, outside_sentence,
+    SyncReport, build_publish_request_from_comments, changed_since_shown, outside_sentence,
 };
 use glintdiff_core::pull_request::{
     OpenedPullRequest, PullRequestKey, PullRequestRef, reopen_reference, review_noun, review_title,
@@ -450,7 +450,9 @@ pub enum Overlay {
         pr_title: String,
         verdict: ReviewVerdict,
         summary_body: String,
-        draft_inline_count: usize,
+        /// What the dialog shows, without the summary's words and with the verdict `Comment`:
+        /// only that is sent.
+        shown: Box<PublishReviewRequest>,
         /// Which comments go into the summary because the pull request has no line for them.
         outside: Option<String>,
         /// The verdict the dialog opened with and how many of the comments block.
@@ -6903,8 +6905,12 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 .map(|t| t.id.clone())
             {
                 None => {
-                    model.status_message =
-                        Some(review_threads::PUBLISHED_NOT_SYNCED_MESSAGE.to_string());
+                    let pr = model.external.pull_request.as_ref();
+                    let reviews = pr.map_or(&[][..], |pr| &pr.discussion.reviews);
+                    let comment = model.selected_published_comment();
+                    model.status_message = comment.map(|comment| {
+                        review_threads::no_thread_message(comment, reviews).to_string()
+                    });
                 }
                 Some(_) if model.thread_actions.running().is_some() => {
                     model.status_message = Some(RUNNING_MESSAGE.to_string());
@@ -7257,21 +7263,18 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
             if let Some(ref pr) = model.external.pull_request {
                 let defaults = PublishDefaults::for_comments(&model.all_comments);
-                let preview = build_publish_request_from_comments(
-                    pr.number,
-                    ReviewVerdict::Comment,
-                    "",
-                    &model.all_comments,
-                    &model.comment_labels,
-                    &model.summary.commented_outside,
-                );
                 model.overlay = Overlay::PublishReview {
                     pr_number: pr.number,
                     pr_title: pr.title.clone(),
                     verdict: defaults.verdict,
                     defaults,
                     summary_body: String::new(),
-                    draft_inline_count: preview.comments.len(),
+                    shown: Box::new(publish_request(
+                        pr.number,
+                        &model.all_comments,
+                        &model.comment_labels,
+                        &model.summary.commented_outside,
+                    )),
                     outside: outside_sentence(
                         &model.all_comments,
                         &model.summary.commented_outside,
@@ -8268,6 +8271,9 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             pr_number,
             verdict,
             summary_body,
+            shown,
+            defaults,
+            outside,
             ..
         } => match msg {
             Msg::OverlayCancel => model.overlay = Overlay::None,
@@ -8280,6 +8286,26 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 if browsing {
                     model.status_message =
                         Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
+                    return effects;
+                }
+                // The comments can have been loaded again since the dialog opened.
+                let now = publish_request(
+                    *pr_number,
+                    &model.all_comments,
+                    &model.comment_labels,
+                    &model.summary.commented_outside,
+                );
+                if let Some(why) = changed_since_shown(shown, &now) {
+                    **shown = now;
+                    let new = PublishDefaults::for_comments(&model.all_comments);
+                    // A verdict that was picked stays; the one it opened on follows.
+                    if *verdict == defaults.verdict {
+                        *verdict = new.verdict;
+                    }
+                    *defaults = new;
+                    *outside =
+                        outside_sentence(&model.all_comments, &model.summary.commented_outside);
+                    model.status_message = Some(why);
                     return effects;
                 }
                 let request = build_publish_request_from_comments(
@@ -9333,6 +9359,23 @@ const REFERENCE_KEY_HINT: &str =
 /// The matcher of the `/` fuzzy jump, shared with the filter of the AST Symbols tab.
 fn fuzzy_match(haystack: &str, needle: &str) -> bool {
     glintdiff_core::symbol_list::fuzzy_matches(haystack, needle)
+}
+
+/// The comments a review of pull request `number` would send now, without words or a verdict.
+fn publish_request(
+    number: u64,
+    comments: &[ReviewComment],
+    labels: &LabelSet,
+    outside: &std::collections::BTreeSet<String>,
+) -> PublishReviewRequest {
+    build_publish_request_from_comments(
+        number,
+        ReviewVerdict::Comment,
+        "",
+        comments,
+        labels,
+        outside,
+    )
 }
 
 /// Comment `id` was resolved or reopened here (`action`): when it is published to GitHub, the

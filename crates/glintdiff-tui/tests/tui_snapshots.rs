@@ -9055,7 +9055,12 @@ fn a_pull_request_shows_what_changed_since_the_last_review() {
 
     // The review of this head goes out, then the author pushes one more file.
     ws.store
-        .note_head_finished(ws.session.id, &reviewed, true)
+        .note_head_finished(
+            ws.session.id,
+            &reviewed,
+            ws.context.merge_base_oid.as_deref(),
+            true,
+        )
         .unwrap();
     let push = |parent: &str, name: &str| {
         // A commit made without touching the working tree, which is another branch's.
@@ -15814,6 +15819,99 @@ fn a_published_comment_is_replied_to_resolved_and_linked_on_github() {
     key_effects(&mut model, KeyCode::Char('n'));
     assert_eq!(model.overlay, Overlay::None);
     assert!(model.thread_actions.running().is_none());
+}
+
+/// A comment of another window arrives while the dialog is open: what is sent is what the dialog
+/// counted, or nothing.
+#[test]
+fn the_publish_dialog_sends_only_what_it_showed() {
+    use crossterm::event::KeyCode;
+    use glintdiff_core::store::{AnchorKind, DiffSide, NewComment};
+
+    let (_dir, mut ws, mut model, _) = published_comment_model("Rename this.");
+    let comment = |ws: &ReviewWorkspace, blocking: bool, body: &str| {
+        ws.store
+            .add_comment(&NewComment {
+                session_id: ws.session.id,
+                path: Some("notes.txt".into()),
+                anchor_kind: AnchorKind::Line,
+                side: DiffSide::New,
+                start_line: Some(1),
+                end_line: Some(1),
+                hunk_hash: None,
+                label: if blocking { "blocker" } else { "nit" }.into(),
+                blocking,
+                body: body.into(),
+                snippet: None,
+            })
+            .unwrap();
+    };
+    let reload = |ws: &mut ReviewWorkspace, model: &mut AppModel| {
+        let _ = update(model, Msg::RequestReload);
+        ws.reload(None).unwrap();
+        let (entries, summary) = ws.load_file_entries().unwrap();
+        let answer = Msg::WorkerReloaded {
+            seq: model.reload_seq,
+            context: Box::new(ws.context.clone()),
+            session_id: ws.session.id,
+            entries,
+            summary,
+            all_comments: ws.store.list_comments(ws.session.id, None).unwrap(),
+            external: Box::new(ws.load_cached_external_context().unwrap()),
+        };
+        let _ = update(model, answer);
+    };
+    comment(&ws, false, "The first.");
+    reload(&mut ws, &mut model);
+    key_effects(&mut model, KeyCode::Char('P'));
+    key_effects(&mut model, KeyCode::Char('H'));
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(screen.contains("Sends 2 inline comments."), "{screen}");
+
+    comment(&ws, true, "Written in another window.");
+    reload(&mut ws, &mut model);
+    assert!(
+        key_effects(&mut model, KeyCode::Enter).is_empty(),
+        "sent unread"
+    );
+    let said = model.status_message.clone().unwrap();
+    assert!(
+        said.starts_with("Nothing was sent: the comments have changed (3 to send now, 2 before)"),
+        "{said}"
+    );
+    // The dialog shows them now, with the verdict a blocking comment asks for and the words
+    // that were typed; the next press sends exactly these.
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(screen.contains("Sends 3 inline comments"), "{screen}");
+    assert!(screen.contains("[REQUEST CHANGES]"), "{screen}");
+    let effects = key_effects(&mut model, KeyCode::Enter);
+    let [Effect::PublishPrReview { request }] = effects.as_slice() else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(request.comments.len(), 3);
+    assert_eq!(request.summary_body, "H");
+}
+
+#[test]
+fn a_published_comment_in_the_summary_of_its_review_says_where_it_is() {
+    use crossterm::event::KeyCode;
+    use glintdiff_core::providers::PrReviewSummary;
+
+    let (_dir, _ws, mut model, _) = published_comment_model("Rename this.");
+    let pr = model.external.pull_request.as_mut().unwrap();
+    pr.discussion.reviews.push(PrReviewSummary {
+        id: "55".into(),
+        author: "me".into(),
+        state: glintdiff_core::providers::ReviewState::Commented,
+        body: "### Review Notes\n- `notes.txt:40`: Rename this.".into(),
+        submitted_at: chrono::Utc::now(),
+        url: None,
+    });
+    assert!(key_effects(&mut model, KeyCode::Char('c')).is_empty());
+    assert_eq!(
+        model.status_message.as_deref(),
+        Some(glintdiff_core::review_threads::PUBLISHED_IN_SUMMARY_MESSAGE)
+    );
 }
 
 #[test]
