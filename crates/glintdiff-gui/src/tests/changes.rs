@@ -15,7 +15,7 @@ use crate::changes_ui::{
 use crate::finish_ui::{COPY_PROMPT_KEY, FORM_COMMENTS_KEY, SEND_KEY, SideForm, VERDICTS_KEY};
 use crate::frame_ui::WindowTab;
 use crate::review_bar::{BarForm, BarState, Part, REVIEW_BAR_KEY, ReviewBar};
-use crate::{NavFilter, PUBLISH_INPUT_KEY};
+use crate::{NavFilter, NavViewMode, PUBLISH_INPUT_KEY};
 
 pub(super) fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -466,6 +466,109 @@ fn the_bar_names_the_file_under_the_pointer_and_goes_by_the_arrow_keys() {
     assert_eq!(
         focused_path(&rt.state),
         Some(bar_path(&rt.state, 0).as_str())
+    );
+}
+
+// ----- The names in the list ----------------------------------------------------------------
+
+/// The rows of files that are drawn: the path, the name and the folder of each.
+fn file_rows(
+    rt: &Runtime<AppState>,
+) -> Vec<(
+    rune::ElementInfo,
+    rune::ElementInfo,
+    Option<rune::ElementInfo>,
+)> {
+    let elements = rt.elements();
+    let part = |row: &rune::ElementInfo, part: &str| {
+        let path = format!("{}/path/{part}", row.path);
+        elements.iter().find(|e| e.path == path).cloned()
+    };
+    elements
+        .iter()
+        .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("file-row-")))
+        .map(|row| (row.clone(), part(row, "name").unwrap(), part(row, "folder")))
+        .collect()
+}
+
+/// With few files and with many, in a wide list and in the narrowest: the name of a file is
+/// there first and whole, its folder gives way, and what was cut is still said.
+#[test]
+fn a_row_of_the_list_has_the_whole_name_of_its_file_first() {
+    for files in [1, 56, 220] {
+        let fx = create_rows_fixture(files);
+        let mut rt = window_of(&fx);
+        let deep = "crates/a_crate/src/with/folders/in/folders/of/folders/and/more/of/them";
+        rt.update(|s, _| {
+            // Deep folders, a name of its own length for each file, and one at the top.
+            for (at, entry) in s.entries.iter_mut().enumerate() {
+                let name = format!("file_{at}_{}.rs", "x".repeat(at % 12));
+                entry.stat.path = match at {
+                    0 => name,
+                    _ => format!("{deep}/{name}"),
+                };
+            }
+            s.nav_mode = NavViewMode::FlatPath;
+        });
+        show_whole_list(&mut rt);
+        assert_eq!(rt.state.entries.len(), files + 4);
+        for width in [220.0, 320.0, 700.0] {
+            rt.update(move |s, _| s.nav_width = width);
+            settle(&mut rt);
+            let rows = file_rows(&rt);
+            assert!(rows.len() >= (files + 4).min(15), "{}", rows.len());
+            for (row, name, folder) in rows {
+                let path = row.key.as_deref().unwrap().strip_prefix("file-row-");
+                let path = path.unwrap();
+                let case = format!("{width}: {path}");
+                let (_, file) = path.rsplit_once('/').unwrap_or(("", path));
+                assert_eq!(name.text.as_deref(), Some(file), "{case}");
+                // Cut only where the row has no room for more of it, the folder gone first.
+                let room = folder.as_ref().map_or(0.0, |folder| folder.rect[2]);
+                assert!(!name.text_cut || room < 1.0, "the name is cut: {case}");
+                assert!(!name.text_cut || width < 300.0, "{case}");
+                // Under the pointer only what cannot be read in the row.
+                let cut = folder.as_ref().is_some_and(|folder| folder.text_cut);
+                assert_eq!(row.help.as_deref(), cut.then_some(path), "{case}");
+                // Read out in one piece, however much of it is drawn.
+                let said = row.accessible_name.as_deref().unwrap();
+                assert_eq!(said.matches(path).count(), 1, "{said}");
+                let Some(folder) = folder else {
+                    assert_eq!(path, file);
+                    continue;
+                };
+                assert_eq!(folder.text.as_deref(), Some(deep), "{case}");
+                assert_eq!(folder.text_cut, width < 700.0, "{case}");
+                assert!(folder.rect[0] >= name.rect[0] + name.rect[2], "{case}");
+                assert_ne!(folder.text_color, name.text_color, "{case}");
+            }
+        }
+    }
+}
+
+/// A name that is longer than the list is cut at its end, and only then.
+#[test]
+fn a_name_longer_than_the_list_is_cut_and_said_whole() {
+    let fx = create_fixture();
+    let mut rt = window_of(&fx);
+    let long = format!("src/{}.rs", "long_name_".repeat(12));
+    let path = long.clone();
+    rt.update(move |s, _| s.entries[0].stat.path = path);
+    show_whole_list(&mut rt);
+    let rows = file_rows(&rt);
+    let row = |path: &str| {
+        let key = format!("file-row-{path}");
+        let row = rows.iter().find(|r| r.0.key.as_deref() == Some(&key));
+        row.unwrap_or_else(|| panic!("no row for {path}"))
+    };
+    let (whole, name, _) = row(&long);
+    assert!(name.text_cut);
+    assert!(name.rect[0] + name.rect[2] <= whole.rect[0] + whole.rect[2]);
+    assert_eq!(whole.help.as_deref(), Some(long.as_str()));
+    assert!(
+        rows.iter()
+            .filter(|r| r.0.key != whole.key)
+            .all(|r| !r.1.text_cut)
     );
 }
 

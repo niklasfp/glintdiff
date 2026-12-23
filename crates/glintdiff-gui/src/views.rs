@@ -773,15 +773,19 @@ fn render_tree_row(
                 };
             }
 
-            frow = frow.child(col().grow(1.0).min_w(0.0).clip_rounded(0.0).child(
-                text(name.clone()).truncate().font(theme.small(kit)).color(
-                    if entry.is_some() || is_selected {
-                        theme.ink
-                    } else {
-                        theme.ink_secondary
-                    },
+            frow = frow.child(
+                col().grow(1.0).min_w(0.0).clip_rounded(0.0).child(
+                    text(name.clone())
+                        .truncate()
+                        .help_when_truncated(path.clone())
+                        .font(theme.small(kit))
+                        .color(if entry.is_some() || is_selected {
+                            theme.ink
+                        } else {
+                            theme.ink_secondary
+                        }),
                 ),
-            ));
+            );
 
             if let Some(e) = entry {
                 frow = frow.children(change_labels(&e.stat, theme, kit));
@@ -789,6 +793,56 @@ fn render_tree_row(
             frow
         }
     }
+}
+
+/// Keys of the parts of a path in a row of a file list.
+const ROW_PATH_KEY: &str = "path";
+const ROW_NAME_KEY: &str = "name";
+const ROW_FOLDER_KEY: &str = "folder";
+
+/// A path as the row of a list has it: the name first, whole while the row has room for it, and
+/// the folder after it in what is left, where its first parts give way.
+fn name_and_folder(path: &str, theme: &GuiTheme, kit: &Kit) -> El {
+    let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let line = row()
+        .key(ROW_PATH_KEY)
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .clip_rounded(0.0)
+        .child(
+            text(name.to_string())
+                .key(ROW_NAME_KEY)
+                .truncate()
+                // Read out as the path it is, in one piece.
+                .label(path.to_string())
+                .font(theme.small(kit))
+                .color(theme.ink),
+        );
+    if folder.is_empty() {
+        return line;
+    }
+    // It asks for no width of its own, so the name never gives way to it.
+    line.child(
+        text(folder.to_string())
+            .key(ROW_FOLDER_KEY)
+            .truncate_head()
+            .w(0.0)
+            .grow(1.0)
+            .a11y_hidden()
+            .font(theme.small(kit))
+            .color(theme.muted),
+    )
+}
+
+/// The part of [`name_and_folder`] that is cut first.
+fn cut_part(path: &str) -> String {
+    let part = match path.contains('/') {
+        true => ROW_FOLDER_KEY,
+        false => ROW_NAME_KEY,
+    };
+    format!("{ROW_PATH_KEY}/{part}")
 }
 
 fn render_file_row(
@@ -829,14 +883,9 @@ fn render_file_row(
                 .font(theme.mono_small(kit))
                 .color(theme.muted),
         )
-        .child(
-            col().grow(1.0).min_w(0.0).clip_rounded(0.0).child(
-                text(entry.stat.path.clone())
-                    .truncate()
-                    .font(theme.small(kit))
-                    .color(theme.ink),
-            ),
-        );
+        .child(name_and_folder(&entry.stat.path, theme, kit))
+        // The whole path, where a part of it gave way.
+        .help_when_descendant_truncated(cut_part(&entry.stat.path), &entry.stat.path, None);
 
     let notes = entry.open_comments + entry.addressed_comments;
     if notes > 0 {
