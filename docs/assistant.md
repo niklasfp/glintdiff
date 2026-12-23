@@ -66,7 +66,7 @@ An answer is shown as Markdown in both apps, in Ask and in Code Mode: bold, inli
 
 ## The panel in the desktop app
 
-- **What a question is about** stands over the question box: the file, and the hunk or the line the cursor is on. A question you asked keeps the name of its file.
+- **What a question is about** stands over the question box: the file, and the hunk or the line the cursor is on. A question you asked keeps the name of its file. The questions on the Overview are about the review as a whole and name none.
 - **What the assistant did** is one line under the question, `3 steps`. While it works the line names the step it is at; a press opens the list. A step that failed is counted in the line.
 - **A suggested comment** shows in the conversation and in the diff at its line, with a dashed edge and `Suggested by the assistant`, so it does not look like a comment of yours, and it is none until you add it. **Add to review**, **Edit first** and **Dismiss** do the same in both places, and an answer in one takes it out of the other. **Edit first** opens it in the comment composer: `Enter` adds what you made of it to the review, `Esc` leaves the suggestion as it was. When only a part of a review is shown and the line is not in it, such as a deleted line in what changed since your last review, the suggestion shows in the conversation alone and is added once all changes are shown. The conversation keeps a line that says what became of it.
 - **At the bottom** stands what the assistant may do, `Cannot change files or post to GitHub`, or `Asks before every change` in [Code Mode](#code-mode), and which assistant answers. A press on its name opens its settings.

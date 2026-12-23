@@ -15,7 +15,7 @@ use crate::{AppState, ThemePickerEntry};
 const THEME_WORDS: &str = "appearance theme color colour palette dark light catppuccin tokyo nord \
      gruvbox dracula solarized high contrast colorblind auto";
 const PANEL_WORDS: &str =
-    "appearance ui window side panel inspector drawer default open sidebar ast comments pr jira ai";
+    "appearance ui window side panel inspector drawer default open sidebar ast comments ai";
 const RENDERER_WORDS: &str = "appearance window renderer rendering draw drawing gpu cpu graphics \
      driver software metal vulkan direct3d virtual machine remote desktop automatic";
 /// What the Renderer row says under its title.

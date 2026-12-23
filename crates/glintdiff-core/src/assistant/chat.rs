@@ -651,6 +651,17 @@ impl PromptContext {
         out
     }
 
+    /// The same review with no file in view, for a question about the review as a whole: the
+    /// file that happens to be in the pane is not what it is about.
+    pub fn of_the_review(self) -> Self {
+        Self {
+            focused_path: None,
+            cursor: None,
+            hunk: None,
+            ..self
+        }
+    }
+
     /// The reviewer's question wrapped with this context, ready to send.
     pub fn question(&self, question: &str) -> ChatMessage {
         ChatMessage::user_question(&self.render(), question)

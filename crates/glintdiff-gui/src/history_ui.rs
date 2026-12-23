@@ -17,7 +17,7 @@ use rune::{TextEdit, Tx};
 use crate::AppState;
 use crate::focus_ui::Move;
 use crate::frame_ui::WindowTab;
-use crate::open_items::CommitPlace;
+use crate::open_items::{CommitPlace, HistoryPlace};
 use glintdiff_core::focus::FocusPane;
 
 /// The key of the filter field of the commits.
@@ -571,6 +571,46 @@ impl AppState {
         self.history.close_commit();
         self.clear_log_rows();
         self.reload_commit_log();
+    }
+
+    /// Shows the commits of the review that is open, whatever History listed before: from the
+    /// newest one, or with the cursor on `commit` and that one open.
+    pub(crate) fn show_commits_of_review(&mut self, commit: Option<String>, tx: &mut Tx) {
+        self.start_history();
+        let mut query = self.history.log.request();
+        let narrowed = query.filters_text() || query.hide_merges;
+        query.text.clear();
+        query.hide_merges = false;
+        let chosen = self.history.of != HistoryOf::Item || self.history.all_branches;
+        // The reader set these by hand, so they do not go without a word.
+        let gone = match (narrowed, chosen) {
+            (false, false) => None,
+            (true, false) => Some("the filter was taken out"),
+            (false, true) => Some("the ones chosen before were left"),
+            (true, true) => Some("the ones chosen before were left and the filter was taken out"),
+        };
+        // Read before the commit was made.
+        let too_old = !self.history.is_empty()
+            && (commit.as_ref()).is_some_and(|oid| self.history.row_of(oid).is_none());
+        self.keep_history_place(HistoryPlace {
+            query,
+            cursor: ListRow {
+                at: 0,
+                oid: commit.clone(),
+            },
+            commit: commit.clone().map(CommitPlace::top_of),
+            ..HistoryPlace::default()
+        });
+        if gone.is_some() || too_old {
+            self.clear_log_rows();
+            self.reload_commit_log();
+        }
+        self.branch_cursor_to(&HistoryOf::Item);
+        self.show_tab(WindowTab::History, Some(tx));
+        self.history.alone = commit.is_some() && !self.commit_is_beside();
+        if let Some(gone) = gone {
+            self.status_message = Some(format!("These are the commits of this review: {gone}."));
+        }
     }
 
     /// The branch or commit the commits of a ref are told apart from: the review's base.

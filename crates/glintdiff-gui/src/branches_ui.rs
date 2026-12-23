@@ -132,6 +132,11 @@ impl AppState {
         })
     }
 
+    /// The cursor goes to the row that stands for `of`, when it is listed.
+    pub(crate) fn branch_cursor_to(&mut self, of: &HistoryOf) {
+        self.branches.cursor = self.branch_row_of(of).unwrap_or(self.branches.cursor);
+    }
+
     /// The Branches rows as they are now.
     pub fn branch_rows(&self) -> Rc<BranchRows> {
         self.branch_rows_versioned().0
@@ -177,7 +182,7 @@ impl AppState {
         self.branches.base = None;
         self.branch_rows_changed();
         let of = self.history.of.clone();
-        self.branches.cursor = self.branch_row_of(&of).unwrap_or(self.branches.cursor);
+        self.branch_cursor_to(&of);
         self.place_branch_cursor(None);
         self.request_branch_counts();
     }

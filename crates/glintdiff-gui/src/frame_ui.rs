@@ -425,6 +425,7 @@ impl AppState {
         }
         self.keyboard_to_kept_pane();
         self.request_dossier_if_wanted();
+        self.ask_for_overview();
     }
 
     /// The tab on screen is about to be left: its pane that has the keyboard gets it again.
@@ -1385,10 +1386,19 @@ fn name_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 )
                 .child(quiet(title.repository));
             if let OpenKind::PullRequest(number) = title.kind {
-                name = name.child(quiet(format!("#{number}")));
+                // Never cut: half a number names nothing. The words beside it give way.
+                name = name.child(
+                    text(format!("#{number}"))
+                        .key("titlebar-number")
+                        .font(theme.ui(kit))
+                        .color(theme.muted),
+                );
             }
             name = name.child(strong(title.name));
-            if let Some(badge) = s.worktree_badge() {
+            // A pull request is not checked out here: which worktree is open says nothing about
+            // it, and its title needs the room.
+            let here = !matches!(title.kind, OpenKind::PullRequest(_));
+            if let Some(badge) = s.worktree_badge().filter(|_| here) {
                 spoken = format!("{spoken}, {badge}");
                 name = name.child(
                     text(badge)
@@ -1605,7 +1615,8 @@ pub(crate) fn page_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .center_y()
         .flex_wrap();
     let controls = match s.tab() {
-        WindowTab::Overview => overview_bar(controls, s, theme, kit),
+        // Its page starts with what a bar would say.
+        WindowTab::Overview => controls,
         WindowTab::Changes => crate::changes_ui::page_controls(controls, s, theme, kit),
         WindowTab::Code => code_bar(controls, s, theme, kit),
         WindowTab::History => history_bar(controls, s, theme, kit),
@@ -1619,10 +1630,9 @@ pub(crate) fn page_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .items_start()
         .fill(theme.panel)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle);
-    if s.tab() != WindowTab::Overview {
-        bar = bar.child(toggle_button(SidePanel::Navigator, s, theme));
-    }
-    bar = bar.child(controls);
+    bar = bar
+        .child(toggle_button(SidePanel::Navigator, s, theme))
+        .child(controls);
     match s.tab() {
         WindowTab::Changes => bar.child(crate::changes_ui::panel_buttons(s, theme, kit)),
         WindowTab::Code => bar.child(toggle_button(SidePanel::Inspector, s, theme)),
@@ -1695,24 +1705,6 @@ fn review_facts(controls: El, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         );
     }
     controls
-}
-
-/// How far the review has come.
-fn progress_text(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    text(format!(
-        "{}/{} reviewed · {} stale · {} notes",
-        s.summary.reviewed_files,
-        s.summary.total_files,
-        s.summary.stale_files,
-        s.summary.open_comments + s.summary.addressed_comments
-    ))
-    .key("toolbar-progress-text")
-    .font(theme.small(kit))
-    .color(theme.muted)
-}
-
-fn overview_bar(controls: El, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    review_facts(controls, s, theme, kit).child(progress_text(s, theme, kit))
 }
 
 /// Says that the files are read from the object database, for a review that is not of the

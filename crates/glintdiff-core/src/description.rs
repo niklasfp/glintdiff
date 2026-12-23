@@ -33,7 +33,7 @@ use std::ops::Range;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 use crate::emoji::{same_markup, text_is_label};
-use crate::markdown::{MarkdownDoc, MdSegment, alert_segments_with, parse_markdown_with};
+use crate::markdown::{MarkdownDoc, MdSegment, alert_segments_with, parse_markdown_with, start_of};
 use crate::preview::format_byte_size;
 use crate::references::{LinkResolver, is_http_url};
 
@@ -77,6 +77,9 @@ pub fn segments_prepared(markdown: &str) -> Vec<MdSegment> {
     alert_segments_with(markdown, description_options())
 }
 
+/// More than a line of plain text holds, however wide it is drawn.
+const LINE_BYTES: usize = 1024;
+
 /// Longest alt text shown for an image.
 const MAX_ALT_CHARS: usize = 120;
 
@@ -108,6 +111,29 @@ impl Description {
     /// Only what a note says differs.
     pub fn prepare_comment(body: &str, links: &LinkResolver) -> Self {
         Self::prepare_text(body, links, "comment")
+    }
+
+    /// The start of it, at least `lines` lines tall, for a place that shows no more until it is
+    /// asked to. `None` when that is all of it, or it cannot be told where to stop.
+    pub fn start(&self, lines: usize) -> Option<Self> {
+        match self {
+            Self::Empty => None,
+            Self::Markdown(markdown) => {
+                start_of(markdown, description_options(), lines).map(Self::Markdown)
+            }
+            Self::Plain { text, note } => {
+                let end = text
+                    .match_indices('\n')
+                    .nth(lines.saturating_sub(1))
+                    .map(|(at, _)| at);
+                let end = end.unwrap_or(text.len()).min(lines * LINE_BYTES);
+                let end = text.floor_char_boundary(end);
+                (end < text.trim_end().len()).then(|| Self::Plain {
+                    text: text[..end].to_string(),
+                    note: note.clone(),
+                })
+            }
+        }
     }
 
     /// Prepares `body`, a text the note calls `noun`.
@@ -1813,6 +1839,92 @@ mod tests {
         // A footnote definition is not a way around the link rule.
         let prepared = markdown("[^x]: javascript:alert(1)\n\nSee [^x].\n");
         assert_inert("footnote", &prepared);
+    }
+
+    #[test]
+    fn the_start_of_a_description_is_whole_blocks_and_whole_items_of_it() {
+        let start = |body: &str| match Description::prepare(body, &resolver()).start(10) {
+            Some(Description::Markdown(start)) => {
+                let whole = markdown(body);
+                assert!(start.len() < whole.len() / 2, "{} bytes", start.len());
+                assert_inert("start", &start);
+                // It reads as the whole does, as far as it goes.
+                let (whole, start) = (parse_prepared(&whole), parse_prepared(&start));
+                let last = start.blocks.len() - 1;
+                assert_eq!(start.blocks[..last], whole.blocks[..last]);
+                Some(start)
+            }
+            Some(other) => panic!("{other:?}"),
+            None => None,
+        };
+        let paragraphs = "Some *words* with [a link](https://a.example/x) and #5.\n\n".repeat(100);
+        assert_eq!(start(&paragraphs).unwrap().blocks.len(), 10);
+        for list in [
+            "- one\n",
+            "3. one\n",
+            "- one\n  - below it\n",
+            "- one\n\n  more\n\n",
+        ] {
+            let cut = start(&list.repeat(100)).unwrap();
+            let [
+                MdBlock {
+                    kind: MdBlockKind::List { items, .. },
+                    ..
+                },
+            ] = &cut.blocks[..]
+            else {
+                panic!("{:?}", cut.blocks);
+            };
+            assert!((5..=10).contains(&items.len()), "{list:?}: {}", items.len());
+        }
+        // Code and tables are not cut in the middle.
+        let code = format!("```rust\n{}```\n\n", "let a = 1;\n".repeat(30));
+        assert_eq!(start(&code.repeat(5)).unwrap().blocks.len(), 1);
+        let table = format!("| a | b |\n| - | - |\n{}\n", "| 1 | 2 |\n".repeat(30));
+        assert_eq!(start(&table.repeat(5)).unwrap().blocks.len(), 1);
+        // A short one is all of it, and so is one whose end nothing follows.
+        assert_eq!(start("One paragraph.\n"), None);
+        assert_eq!(start(&code), None);
+        // The items are set apart by the last one only, which changes how the first ones read.
+        assert_eq!(start(&format!("{}\n- last\n", "- one\n".repeat(100))), None);
+    }
+
+    #[test]
+    fn a_link_defined_at_the_end_is_one_in_the_start_too() {
+        let whole = format!(
+            "{}[a]: https://a.example/x\n",
+            "See [it][a].\n\n".repeat(50)
+        );
+        let start = start_of(&whole, description_options(), 10).unwrap();
+        assert!(start.len() < whole.len() / 2);
+        let mut spans = Vec::new();
+        spans_of(&parse_prepared(&start).blocks, &mut spans);
+        assert_eq!(links(&spans).len(), 10);
+        assert_eq!(links(&spans)[0].1, "https://a.example/x");
+    }
+
+    #[test]
+    fn the_start_of_plain_text_is_its_first_lines() {
+        let plain = |text: String| Description::plain(&text, "A note.".to_string());
+        let start = |text: String| match plain(text).start(10) {
+            Some(Description::Plain { text, note }) => {
+                assert!(note.starts_with("A note."));
+                Some(text)
+            }
+            None => None,
+            other => panic!("{other:?}"),
+        };
+        let first = start("line\n".repeat(50)).unwrap();
+        assert_eq!(first.lines().count(), 10);
+        // One line without an end, of characters of three bytes.
+        let long = start("、".repeat(100_000)).unwrap();
+        assert!(
+            (9_000..=10 * LINE_BYTES).contains(&long.len()),
+            "{}",
+            long.len()
+        );
+        assert_eq!(start("line\n".repeat(5)), None);
+        assert_eq!(Description::Empty.start(10), None);
     }
 
     #[test]

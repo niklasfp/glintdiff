@@ -48,6 +48,17 @@ pub fn linked_text(s: &AppState, body: &str, theme: &GuiTheme) -> El {
     with_links(text(body).spans(spans), links)
 }
 
+/// A name that leads to a web address and looks like the text it is: for a list in which every
+/// line is one, or beside a title, where the colour and line of a link would be all there is
+/// to see.
+pub fn quiet_link(label: impl Into<String>, url: Option<&str>) -> El {
+    let label = label.into();
+    let link = url
+        .filter(|u| glintdiff_core::references::is_http_url(u))
+        .map(|url| Link::new(0..label.len(), url).href(url));
+    with_links(text(label), link.into_iter().collect())
+}
+
 /// A label that is one link as a whole (`PR #42`, an issue key). Without a URL it is plain
 /// text: a reference with no known address is never given a guessed one.
 pub fn link_label(label: impl Into<String>, url: Option<&str>, theme: &GuiTheme) -> El {

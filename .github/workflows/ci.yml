@@ -241,6 +241,12 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Part of the cache key, changed with the dev profile of `Cargo.toml`: rust-cache hashes
+          # only the manifests of workspace members, and the root manifest is a virtual one, so a
+          # change of its profile would otherwise find the old cache as an exact match and never
+          # save the new build.
+          key: deps-opt1
 
       - name: Run Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -333,7 +339,8 @@ jobs:
       # The GUI workspace and its test executables do not fit on the runner's disk with debug
       # information: the linker died with a bus error when the disk ran full. A test that
       # fails still reports the file and line of its panic; only symbolised backtraces go.
-      # Set here and not in Cargo.toml, so local builds and the release profile are unchanged.
+      # Set here and not in Cargo.toml, so local builds keep their line tables and the release
+      # profile is unchanged.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
 
@@ -356,13 +363,15 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: "crates/glintdiff-gui"
-          # Part of the cache key: a cache built with debug information is never restored
-          # underneath a build without it (it would take the space this saves).
+          # Part of the cache key: a cache built with debug information, or with other profile
+          # settings for the dependencies, is never restored underneath this build (it would take
+          # the space this saves: a restored cache keeps a dependency's old artifacts by name, for
+          # up to a week). Change it with the dev profile.
           # The nightly keeps its own entry: it is the only run that builds the release archive
           # into this target directory, and a restored cache is never saved again, so a push to
           # main that shares the plain key would leave the nightly with an entry without
           # `target/release` and a cold release build every night.
-          key: no-debuginfo${{ (github.event_name == 'schedule' || inputs.nightly) && '-nightly' || '' }}
+          key: no-debuginfo-deps-opt1${{ (github.event_name == 'schedule' || inputs.nightly) && '-nightly' || '' }}
 
       - name: Disk space before the build
         if: always()

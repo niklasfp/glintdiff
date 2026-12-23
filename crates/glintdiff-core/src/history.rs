@@ -1715,6 +1715,7 @@ fn context_of(
         merge_base_oid: parent.map(|id| id.to_string()),
         on_base_branch: false,
         commits: Vec::new(),
+        commits_cut: false,
         part: crate::review_scope::ResolvedPart::All,
     }
 }

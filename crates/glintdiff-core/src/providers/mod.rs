@@ -7,10 +7,12 @@
 
 pub mod atlassian;
 pub mod error;
+pub mod facts;
 pub mod github;
 pub mod github_queue;
 
 pub use error::{ProviderError, ProviderErrorKind};
+pub use facts::{ChecksRead, MergeState, PrFacts, ReviewerVerdict};
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -27,6 +29,7 @@ use crate::providers::atlassian::{AtlassianMcpProvider, JiraRestProvider};
 use crate::providers::github::{
     GitHubIssueProvider, GitHubMcpProvider, GitHubRepoRef, GitHubRestProvider, parse_github_remote,
 };
+use crate::pull_request::PullRequestRef;
 use crate::references::{
     IssuePin, IssueReference, IssueRoute, LinkResolver, PrimaryIssue, is_github_host, issue_route,
     primary_issue,
@@ -62,12 +65,15 @@ impl ReviewVerdict {
 }
 
 /// Normalized CI check status attached to a pull request.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CiCheck {
     pub name: String,
     pub status: String,
     pub conclusion: Option<String>,
     pub details_url: Option<String>,
+    /// How long it ran, when the host says when it started and ended.
+    #[serde(default)]
+    pub seconds: Option<u32>,
 }
 
 impl CiCheck {
@@ -393,19 +399,49 @@ pub struct PrDiscussion {
     /// discussion is not this one.
     #[serde(default)]
     pub fetched_at: Option<String>,
+    /// What the host says of the pull request as a whole.
+    #[serde(default)]
+    pub facts: PrFacts,
+    /// The threads were read in a way that does not say which of them are resolved (GitHub's
+    /// REST API): all of them count as open.
+    #[serde(default)]
+    pub resolved_unknown: bool,
 }
 
 impl PrDiscussion {
     /// The sentences said with the discussion: what a cap left out and what could not be
     /// read.
-    pub fn notes(&self) -> Vec<String> {
+    pub fn discussion_notes(&self) -> Vec<String> {
         self.cut
             .sentence()
             .into_iter()
             .chain(self.unread.sentence(self.kept_earlier))
             .collect()
     }
+
+    /// [`Self::discussion_notes`] and what is to be known of the checks and the threads, for a
+    /// place that says all of it at once.
+    pub fn notes(&self) -> Vec<String> {
+        let mut notes = self.discussion_notes();
+        if self.facts.checks_kept_from.is_some() {
+            notes.push(
+                "Could not read the checks from GitHub this time; showing what an earlier sync \
+                 read. Sync again to retry."
+                    .to_string(),
+            );
+        } else if self.facts.checks_read == ChecksRead::Cut {
+            notes.push("Not all checks were read; the rest are on the pull request's page.".into());
+        }
+        if self.resolved_unknown {
+            notes.push(RESOLVED_UNKNOWN.to_string());
+        }
+        notes
+    }
 }
+
+/// Said with threads of which it is not known whether they are resolved.
+pub const RESOLVED_UNKNOWN: &str = "Not known which threads are resolved: GitHub says that only \
+                                    to a sync with a login.";
 
 /// Normalized Pull Request metadata cached in `pr_cache`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -440,17 +476,40 @@ impl PullRequestInfo {
         }
     }
 
-    /// Takes the parts of the discussion this fetch could not read from `cached`, what an
-    /// earlier fetch of the same pull request read, so a failed request never replaces what
-    /// was read before with nothing.
+    /// Whether this is a pull request of the same repository as `other`, by their addresses.
+    /// `false` when an address does not say.
+    pub fn is_of_repository_of(&self, other: &PullRequestInfo) -> bool {
+        let repository = |pr: &PullRequestInfo| {
+            let named: PullRequestRef = pr.url.parse().ok()?;
+            Some(named.repo?.label().to_lowercase())
+        };
+        let own = repository(self);
+        own.is_some() && own == repository(other)
+    }
+
+    /// What the host says of the pull request as a whole.
+    pub fn facts(&self) -> &PrFacts {
+        &self.discussion.facts
+    }
+
+    /// Whether a part of it could not be read, so that [`Self::keep_unread_from`] has
+    /// something to do.
+    pub fn has_unread_parts(&self) -> bool {
+        self.discussion.unread.any() || self.facts().checks_read == ChecksRead::Unknown
+    }
+
+    /// Takes the parts this fetch could not read from `cached`, what an earlier fetch of the
+    /// same pull request read, so a failed request never replaces what was read before with
+    /// nothing. Checks are kept only while the head is the commit they are of.
     pub fn keep_unread_from(&mut self, cached: Option<&PullRequestInfo>) {
+        let Some(cached) = cached.filter(|c| c.number == self.number && c.url == self.url) else {
+            return;
+        };
+        self.keep_checks_from(cached);
         let unread = self.discussion.unread.clone();
         if !unread.any() {
             return;
         }
-        let Some(cached) = cached.filter(|c| c.number == self.number && c.url == self.url) else {
-            return;
-        };
         let mut kept = false;
         let mut kept_cut = false;
         if unread.threads && !cached.threads.is_empty() {
@@ -459,8 +518,12 @@ impl PullRequestInfo {
             self.discussion.cut.long_threads = cached.discussion.cut.long_threads;
             self.discussion.cut.mcp_threads = cached.discussion.cut.mcp_threads;
             self.discussion.cut.review_comments = cached.discussion.cut.review_comments;
+            self.discussion.resolved_unknown = cached.discussion.resolved_unknown;
             kept_cut |= cached.discussion.cut.threads || cached.discussion.cut.review_comments;
             kept = true;
+        }
+        if unread.reviews && self.discussion.facts.verdicts.is_none() {
+            self.discussion.facts.verdicts = cached.discussion.facts.verdicts.clone();
         }
         if unread.reviews && !cached.discussion.reviews.is_empty() {
             self.discussion.reviews = cached.discussion.reviews.clone();
@@ -479,6 +542,24 @@ impl PullRequestInfo {
             self.discussion.cut.anonymous = true;
         }
         self.discussion.kept_earlier = kept;
+    }
+
+    fn keep_checks_from(&mut self, cached: &PullRequestInfo) {
+        let (now, then) = (self.facts(), cached.facts());
+        if now.checks_read != ChecksRead::Unknown
+            || now.head_sha.is_none()
+            || now.head_sha != then.head_sha
+        {
+            return;
+        }
+        // One of the two requests for them may have been answered.
+        let read = |check: &CiCheck| self.checks.iter().any(|c| c.name == check.name);
+        let kept: Vec<CiCheck> = cached.checks.iter().filter(|c| !read(c)).cloned().collect();
+        if !kept.is_empty() {
+            let from = then.checks_kept_from.unwrap_or(cached.fetched_at);
+            self.checks.extend(kept);
+            self.discussion.facts.checks_kept_from = Some(from);
+        }
     }
 
     /// The review summaries and conversation comments, oldest first.
@@ -586,7 +667,8 @@ pub struct ExternalReviewContext {
     /// highest-priority source first, each with its link and where it was found.
     #[serde(default)]
     pub references: Vec<IssueReference>,
-    /// The issue the review belongs to: the reviewer's pin, or the first reference.
+    /// The issue the review belongs to: the reviewer's pin, or the first reference that names
+    /// it ([`IssueReference::can_be_primary`]).
     #[serde(default)]
     pub primary_issue: Option<PrimaryIssue>,
     /// The reviewer's own choice of primary issue for this session.
@@ -610,6 +692,9 @@ pub struct IssueRow<'a> {
     pub primary: bool,
     /// The primary issue, chosen by the reviewer.
     pub pinned: bool,
+    /// Found in commit messages and nowhere else: other work it stands on or mentions more
+    /// often than what the review is about.
+    pub in_commits: bool,
     /// Title, state and description, once sync fetched them.
     pub details: Option<&'a IssueInfo>,
 }
@@ -690,6 +775,7 @@ impl ExternalReviewContext {
                 origin: primary.origin_label(),
                 primary: true,
                 pinned: primary.pinned,
+                in_commits: false,
                 details: self.issue(&primary.key),
             });
         }
@@ -699,6 +785,7 @@ impl ExternalReviewContext {
             origin: r.sources_label(),
             primary: false,
             pinned: false,
+            in_commits: r.only_in_commits(),
             details: self.issue(&r.key),
         }));
         rows
@@ -976,6 +1063,7 @@ fn sample_context(description: &str) -> ExternalReviewContext {
             status: "completed".into(),
             conclusion: Some("success".into()),
             details_url: None,
+            ..Default::default()
         }],
         threads: Vec::new(),
         fetched_at: now,
@@ -1035,6 +1123,12 @@ fn sample_context(description: &str) -> ExternalReviewContext {
 pub struct SyncReport {
     pub context: ExternalReviewContext,
     pub warnings: Vec<String>,
+    /// How asking for the pull request ended.
+    #[serde(skip)]
+    pub host: crate::overview::HostState,
+    /// The issues whose details could not be read, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<crate::overview::SyncFailure>,
 }
 
 /// Whether a publish sends `comment`: it is `Open` and has not gone out in an earlier review.
