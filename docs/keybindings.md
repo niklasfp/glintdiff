@@ -169,7 +169,7 @@ On Linux and Windows `Ctrl` takes the place of `⌘`.
 | Key | Action |
 | --- | --- |
 | `1` / `2` / `3` / `4` | Show **Overview**, **Changes**, **Code** or **History**, each at the file, the line and the scroll position it was left at |
-| `Enter` on Overview | Go on with the review: the file the button at the top names. `j` / `k` and the other keys that move scroll the page, and `Tab` / `Shift-Tab` go through its buttons, which `Enter` presses |
+| `Enter` on Overview | Go on with the review: the file the button at the top names. `j` / `k` and the other keys that move scroll the page, and `Tab` / `Shift-Tab` go through its buttons. The button that has the keyboard gets `Enter` and `Space` |
 | `\` / `gv` | From Changes to the same file and line in Code, and back. From a deleted line it goes to the line that took its place, and back to the deleted line while you have not moved. A file the review does not change opens in Changes as its source, and a line outside the diff opens with the whole file as context. From Overview it goes to Changes, from History to Code |
 | `]` | On Changes the next file you have not reviewed, starting again at the top after the last one: the file that the row at the end of a diff names. In Code the next file of the list. After a mark took the file out of the list, it goes on from where the file was |
 | `m` | On Changes: choose what is shown (all changes, since your last review, uncommitted, committed, one commit). `↓` / `↑` (`j` / `k`) move, `Enter` or `Space` chooses, `Esc` or `m` closes. In the `Commits` list of History it leaves merges out |

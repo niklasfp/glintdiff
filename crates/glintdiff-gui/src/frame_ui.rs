@@ -1381,7 +1381,10 @@ fn name_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 name = name.child(quiet(format!("#{number}")));
             }
             name = name.child(strong(title.name));
-            if let Some(badge) = s.worktree_badge() {
+            // A pull request is not checked out here: which worktree is open says nothing about
+            // it, and its title needs the room.
+            let here = !matches!(title.kind, OpenKind::PullRequest(_));
+            if let Some(badge) = s.worktree_badge().filter(|_| here) {
                 spoken = format!("{spoken}, {badge}");
                 name = name.child(
                     text(badge)

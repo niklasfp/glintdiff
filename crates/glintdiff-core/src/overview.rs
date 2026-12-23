@@ -24,8 +24,8 @@ use crate::comment_time::Clock;
 use crate::git::{DiffTarget, FileChangeStat, GitRepository, RepoContext};
 use crate::link_preview::card_line;
 use crate::providers::{
-    CiCheck, ExternalReviewContext, IssueRow, MergeState, ProviderErrorKind, PullRequestInfo,
-    ReviewState,
+    ChecksRead, CiCheck, ExternalReviewContext, IssueRow, MergeState, ProviderErrorKind,
+    PullRequestInfo, ReviewState,
 };
 use crate::pull_request::PullRequestKey;
 use crate::references::is_http_url;
@@ -39,6 +39,10 @@ use crate::{ReviewProgressSummary, ReviewWorkspace, ReviewedFileEntry};
 pub const MAX_UNCOMMITTED_ROWS: usize = 50;
 /// Characters of a name (a person, a check, a branch) a host sent.
 const MAX_NAME_CHARS: usize = 80;
+/// Characters of a line of a host's own words, such as a title.
+const MAX_LINE_CHARS: usize = 300;
+/// Characters of the sentence of a failure, which can hold a host's own words.
+const MAX_MESSAGE_CHARS: usize = 400;
 
 /// What a review is of, which is the first thing the page says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,6 +191,8 @@ pub struct BehindUpstream {
     /// How many commits this review counts as its own that are in the upstream branch already:
     /// other people's work, shown as if it were this branch's.
     pub already_there: u32,
+    /// Every commit of the review is there: it was merged, or never had one of its own.
+    pub merged: bool,
 }
 
 impl BehindUpstream {
@@ -202,6 +208,16 @@ impl BehindUpstream {
                 count(self.behind.behind as usize, "commit", "commits")
             )
         };
+        if self.merged {
+            let commits = match self.already_there {
+                1 => "The only commit here is".to_string(),
+                n => format!("All {n} commits here are"),
+            };
+            return format!(
+                "{commits} in {upstream} already: this is merged, or has no commit of its own \
+                 yet. {base} on this machine is {behind}."
+            );
+        }
         match self.already_there {
             0 => format!("{base} on this machine is {behind}."),
             1 => format!(
@@ -217,7 +233,7 @@ impl BehindUpstream {
 
     /// Whether the changes shown are not only this branch's own.
     pub fn counts_others(&self) -> bool {
-        self.already_there > 0
+        self.already_there > 0 && !self.merged
     }
 }
 
@@ -271,7 +287,8 @@ pub fn compare_with(target: &DiffTarget, base: &str) -> BaseChange {
 }
 
 /// Whether the base of `context` is a branch of this machine that lags behind the one it
-/// follows. Read-only and bounded, like every ahead/behind count.
+/// follows. Read-only and bounded, like every ahead/behind count. Not for a fetched pull
+/// request: its base was fetched with it, and has only its name in common with that branch.
 pub fn behind_upstream(git: &GitRepository, context: &RepoContext) -> Option<BehindUpstream> {
     let (upstream, upstream_oid) = git.upstream_of(&context.base_ref)?;
     let base_oid = context.base_oid.clone()?;
@@ -291,15 +308,19 @@ pub fn behind_upstream(git: &GitRepository, context: &RepoContext) -> Option<Beh
         let counted = distance(oid, context.head_oid.as_deref()?)?;
         (!counted.ahead_unknown && !counted.ahead_capped).then_some(counted.ahead)
     };
-    let already_there = match (ahead_of(&base_oid), ahead_of(&upstream_oid)) {
-        (Some(of_base), Some(of_upstream)) => of_base.saturating_sub(of_upstream),
-        _ => 0,
+    let (already_there, merged) = match (ahead_of(&base_oid), ahead_of(&upstream_oid)) {
+        (Some(of_base), Some(of_upstream)) => (
+            of_base.saturating_sub(of_upstream),
+            of_base > 0 && of_upstream == 0,
+        ),
+        _ => (0, false),
     };
     Some(BehindUpstream {
         base: context.base_ref.clone(),
         upstream,
         behind,
         already_there,
+        merged,
     })
 }
 
@@ -308,7 +329,10 @@ impl ReviewWorkspace {
     /// cannot be read is left out: nothing on the page depends on all of it being there.
     pub fn overview_facts(&self) -> OverviewFacts {
         let mut facts = OverviewFacts {
-            behind_upstream: behind_upstream(&self.git, &self.context),
+            behind_upstream: PullRequestKey::from_target(&self.target)
+                .is_none()
+                .then(|| behind_upstream(&self.git, &self.context))
+                .flatten(),
             has_host: self.review_remote_url().is_some(),
             ..OverviewFacts::default()
         };
@@ -450,7 +474,7 @@ impl SyncFailure {
             issue: issue.map(str::to_string),
             kind: typed.map_or(ProviderErrorKind::Other, |e| e.kind),
             retry_at: typed.and_then(|e| e.retry_at),
-            message: error.to_string(),
+            message: card_line(&error.to_string(), MAX_MESSAGE_CHARS),
         }
     }
 }
@@ -586,7 +610,7 @@ pub fn merge_lines(pr: &PullRequestInfo) -> Vec<StateLine> {
         "closed" => return vec![line(Tone::Neutral, "It was closed without being merged")],
         _ => {}
     }
-    let facts = pr.facts();
+    let (facts, discussion) = (pr.facts(), &pr.discussion);
     let base = card_line(&pr.base_ref, MAX_NAME_CHARS);
     let mut lines = Vec::new();
     if pr.state == "draft" {
@@ -622,14 +646,25 @@ pub fn merge_lines(pr: &PullRequestInfo) -> Vec<StateLine> {
             format!("{} reviewers requested changes", all.len()),
         )),
     }
+    // Reviews are read oldest first, so a list that was cut can lack the last word.
+    let newer_reviews =
+        facts.verdicts.is_some() && (discussion.cut.reviews || discussion.unread.reviews);
     match for_it.as_slice() {
         [] if facts.verdicts.is_none() => {
             lines.push(line(Tone::Unknown, "What reviewers said was not read"));
         }
-        [] if against.is_empty() => lines.push(line(Tone::Waiting, "Nobody has approved it yet")),
+        [] if against.is_empty() && !newer_reviews => {
+            lines.push(line(Tone::Waiting, "Nobody has approved it yet"));
+        }
         [] => {}
         [one] => lines.push(line(Tone::Good, format!("{one} approved it"))),
         all => lines.push(line(Tone::Good, format!("{} approvals", all.len()))),
+    }
+    if newer_reviews {
+        lines.push(line(
+            Tone::Unknown,
+            "Not every review was read, so a newer one may say otherwise",
+        ));
     }
 
     let checks = |outcome| {
@@ -652,29 +687,115 @@ pub fn merge_lines(pr: &PullRequestInfo) -> Vec<StateLine> {
             format!("{} still running", count(pending, "check", "checks")),
         ));
     }
-    if facts.checks_unread {
-        lines.push(line(Tone::Unknown, "Not all checks could be read"));
-    } else if stopped > 0 {
+    if stopped > 0 {
         lines.push(line(
             Tone::Waiting,
             format!("{} cancelled", count(stopped, "check", "checks")),
         ));
-    } else if failed + pending == 0 && !pr.checks.is_empty() {
-        lines.push(line(Tone::Good, "Every check has passed"));
     }
-
-    let open = pr.threads.iter().filter(|t| !t.is_resolved).count();
-    if pr.discussion.unread.threads && pr.threads.is_empty() {
-        lines.push(line(Tone::Unknown, "The threads were not read"));
-    } else if open > 0 {
-        lines.push(line(
-            Tone::Waiting,
-            format!("{} open", count(open, "thread", "threads")),
-        ));
-    } else if !pr.threads.is_empty() {
-        lines.push(line(Tone::Good, "Every thread is resolved"));
+    match (facts.checks_read, facts.checks_kept_from) {
+        (_, Some(_)) => lines.push(line(
+            Tone::Unknown,
+            "The checks are from an earlier read and may have changed",
+        )),
+        (ChecksRead::Cut, None) => {
+            lines.push(line(Tone::Unknown, "There are more checks than were read"));
+        }
+        (ChecksRead::Unknown, None) => lines.push(line(
+            Tone::Unknown,
+            match pr.checks.is_empty() {
+                true => "How the checks stand is not known",
+                false => "Not known whether these are all the checks",
+            },
+        )),
+        (ChecksRead::All, None) => {
+            if failed + pending + stopped == 0 && !pr.checks.is_empty() {
+                lines.push(line(Tone::Good, "Every check has passed"));
+            }
+        }
     }
+    lines.extend(threads_line(pr));
     lines
+}
+
+/// How the review threads of `pr` stand; `None` when it has none.
+pub fn threads_line(pr: &PullRequestInfo) -> Option<StateLine> {
+    let (cut, unread) = (&pr.discussion.cut, pr.discussion.unread.threads);
+    let more = cut.threads || cut.mcp_threads || cut.review_comments;
+    let all = pr.threads.len();
+    let open = pr.threads.iter().filter(|t| !t.is_resolved).count();
+    if all == 0 {
+        return unread.then(|| line(Tone::Unknown, "The threads were not read"));
+    }
+    let of = |n| {
+        let least = if more { "At least " } else { "" };
+        format!("{least}{}", count(n, "thread", "threads"))
+    };
+    Some(if pr.discussion.resolved_unknown {
+        let which = if all == 1 {
+            "whether it is"
+        } else {
+            "which are"
+        };
+        line(
+            Tone::Unknown,
+            format!("{}, not known {which} resolved", of(all)),
+        )
+    } else if open > 0 {
+        line(Tone::Waiting, format!("{} open", of(open)))
+    } else if unread {
+        line(
+            Tone::Unknown,
+            "Every thread was resolved when they were last read",
+        )
+    } else if more {
+        line(
+            Tone::Unknown,
+            "Every thread that was read is resolved, but there are more",
+        )
+    } else {
+        line(Tone::Good, "Every thread is resolved")
+    })
+}
+
+/// A text from a host that is shown on one line: a title, a name, a branch.
+pub fn host_line(text: &str) -> String {
+    card_line(text, MAX_LINE_CHARS)
+}
+
+/// A longer text from a host with its lines and their indentation, each made plain as
+/// [`host_line`] does and never cut.
+pub fn host_lines(text: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let indent = line.chars().take_while(|c| *c == ' ').count().min(12);
+        lines.push(" ".repeat(indent) + &card_line(line, line.chars().count().max(1)));
+    }
+    lines.join("\n")
+}
+
+/// What has to be said of the checks of `pr` besides the list of them; `None` when that is all
+/// there is to it.
+pub fn checks_note(pr: &PullRequestInfo, clock: &Clock) -> Option<String> {
+    let facts = pr.facts();
+    let (host, listed) = (pr.host_name(), pr.checks.len());
+    match (facts.checks_read, facts.checks_kept_from) {
+        (_, Some(from)) => Some(format!(
+            "{host} did not say how the checks stand now. What is shown was read {}.",
+            clock.ago(from)
+        )),
+        (ChecksRead::All, None) if listed == 0 => {
+            Some("None ran for this pull request.".to_string())
+        }
+        (ChecksRead::All, None) => None,
+        (ChecksRead::Cut, None) => Some(format!(
+            "These are the first {listed}. The rest are on {host}."
+        )),
+        (ChecksRead::Unknown, None) if listed == 0 => {
+            Some(format!("{host} did not say how the checks stand."))
+        }
+        (ChecksRead::Unknown, None) => Some("There may be more of them.".to_string()),
+    }
 }
 
 /// How one check ended, or that it has not.
@@ -876,7 +997,7 @@ pub fn no_issue_text(external: &ExternalReviewContext) -> &'static str {
     if external.issue_pin == crate::references::IssuePin::Cleared {
         "You chose that this review has no issue."
     } else {
-        "No issue is named by the branch, the pull request or a “Fixes” in a commit."
+        "No issue is named by the branch, the pull request or a commit that belongs to one."
     }
 }
 
@@ -1257,6 +1378,7 @@ mod tests {
             [
                 (Tone::Unknown, "Not known whether it conflicts with main"),
                 (Tone::Unknown, "What reviewers said was not read"),
+                (Tone::Unknown, "How the checks stand is not known"),
             ]
         );
         let check = |conclusion: Option<&str>| CiCheck {
@@ -1275,6 +1397,7 @@ mod tests {
                 verdict("priya", ReviewState::ChangesRequested),
                 verdict("jon", ReviewState::Approved),
             ]),
+            checks_read: ChecksRead::All,
             ..PrFacts::default()
         };
         pr.checks = vec![check(Some("success")), check(Some("failure")), check(None)];
@@ -1310,6 +1433,102 @@ mod tests {
         );
         pr.state = "merged".into();
         assert_eq!(texts(&merge_lines(&pr)), [(Tone::Good, "It is merged")]);
+    }
+
+    #[test]
+    fn what_was_not_read_whole_is_never_said_to_be_fine() {
+        let clock = sample_clock();
+        let mut pr = pull_request();
+        pr.provider = "github".into();
+        pr.checks = vec![CiCheck {
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            ..CiCheck::default()
+        }];
+        pr.threads = vec![PrReviewThread {
+            is_resolved: true,
+            ..PrReviewThread::default()
+        }];
+        pr.discussion.facts.verdicts = Some(Vec::new());
+        pr.discussion.facts.checks_read = ChecksRead::All;
+        let fine = [
+            "Every check has passed",
+            "Every thread is resolved",
+            "Nobody has approved it yet",
+        ];
+        let says = |pr: &PullRequestInfo| -> Vec<String> {
+            merge_lines(pr).into_iter().map(|line| line.text).collect()
+        };
+        assert!(fine.iter().all(|line| says(&pr).iter().any(|l| l == line)));
+        assert_eq!(checks_note(&pr, &clock), None);
+
+        let not = |change: &dyn Fn(&mut PullRequestInfo), gone: &str, instead: &str| {
+            let mut pr = pr.clone();
+            change(&mut pr);
+            let lines = says(&pr);
+            assert!(!lines.iter().any(|line| line == gone), "{gone}: {lines:?}");
+            assert!(lines.iter().any(|line| line == instead), "{lines:?}");
+            pr
+        };
+        let read = |read| move |pr: &mut PullRequestInfo| pr.discussion.facts.checks_read = read;
+        let cut = not(
+            &read(ChecksRead::Cut),
+            fine[0],
+            "There are more checks than were read",
+        );
+        let note = checks_note(&cut, &clock).unwrap();
+        assert_eq!(note, "These are the first 1. The rest are on GitHub.");
+        not(
+            &read(ChecksRead::Unknown),
+            fine[0],
+            "Not known whether these are all the checks",
+        );
+        let kept = not(
+            &|pr| pr.discussion.facts.checks_kept_from = Some(clock.now() - Duration::hours(3)),
+            fine[0],
+            "The checks are from an earlier read and may have changed",
+        );
+        assert_eq!(
+            checks_note(&kept, &clock).unwrap(),
+            "GitHub did not say how the checks stand now. What is shown was read 3 hours ago."
+        );
+
+        let more = "Every thread that was read is resolved, but there are more";
+        not(&|pr| pr.discussion.cut.threads = true, fine[1], more);
+        not(&|pr| pr.discussion.cut.mcp_threads = true, fine[1], more);
+        not(
+            &|pr| pr.discussion.cut.review_comments = true,
+            fine[1],
+            more,
+        );
+        not(
+            &|pr| pr.discussion.unread.threads = true,
+            fine[1],
+            "Every thread was resolved when they were last read",
+        );
+        let rest = not(
+            &|pr| {
+                pr.discussion.resolved_unknown = true;
+                pr.threads[0].is_resolved = false;
+            },
+            "1 thread open",
+            "1 thread, not known whether it is resolved",
+        );
+        assert!(rest.discussion.notes()[0].contains("only to a sync with a login"));
+
+        let newer = "Not every review was read, so a newer one may say otherwise";
+        not(&|pr| pr.discussion.cut.reviews = true, fine[2], newer);
+        not(&|pr| pr.discussion.unread.reviews = true, fine[2], newer);
+
+        // None is said to have run only when that was read.
+        pr.checks.clear();
+        let none = checks_note(&pr, &clock);
+        assert_eq!(none.as_deref(), Some("None ran for this pull request."));
+        pr.discussion.facts.checks_read = ChecksRead::Unknown;
+        assert_eq!(
+            checks_note(&pr, &clock).as_deref(),
+            Some("GitHub did not say how the checks stand.")
+        );
     }
 
     #[test]

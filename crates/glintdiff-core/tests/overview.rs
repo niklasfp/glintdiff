@@ -6,13 +6,14 @@
 mod part_repo;
 
 use glintdiff_core::ReviewWorkspace;
-use glintdiff_core::config::AppConfig;
+use glintdiff_core::config::{AppConfig, AtlassianBackend, GitHubBackend, McpServerConfig};
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::overview::{HostState, LastPass, NextReason, next_up};
-use glintdiff_core::providers::ProviderErrorKind;
+use glintdiff_core::providers::{ProviderErrorKind, PullRequestInfo};
 use glintdiff_core::review_scope::RangePart;
 use glintdiff_core::store::ReviewStatus;
 use part_repo::{Repo, list, mark, publish, view};
+use serde_json::{Value, json};
 
 /// `feature` is made from `origin/main`, which has two commits `main` on this machine lacks.
 fn behind() -> Repo {
@@ -67,6 +68,68 @@ fn a_base_that_is_only_behind_counts_nobody_elses_commits() {
         found.sentence(),
         "main on this machine is 1 commit behind origin/main."
     );
+}
+
+/// The branch was merged at the host with a merge commit that was fetched since, and `main` on
+/// this machine has not followed.
+fn merged() -> Repo {
+    let repo = Repo::new();
+    repo.push("mine one", &[("a", &[3])]);
+    repo.push("mine two", &[("b", &[3])]);
+    repo.git(&["checkout", "main"]);
+    repo.git(&["merge", "--no-ff", "-m", "Merge", "feature"]);
+    let upstream = repo.git(&["rev-parse", "HEAD"]);
+    repo.git(&["update-ref", "refs/remotes/origin/main", &upstream]);
+    repo.git(&["reset", "--hard", "HEAD~1"]);
+    repo.git(&["checkout", "feature"]);
+    repo
+}
+
+#[test]
+fn commits_of_a_merged_branch_are_not_said_to_be_somebody_elses() {
+    let repo = merged();
+    for ws in [checked_out(&repo, Some("main")), repo.open(RangePart::All)] {
+        let found = ws.overview_facts().behind_upstream;
+        let found = found.expect("main lacks the merge");
+        assert!(found.merged && !found.counts_others());
+        assert_eq!(
+            found.sentence(),
+            "All 2 commits here are in origin/main already: this is merged, or has no commit of \
+             its own yet. main on this machine is 3 commits behind origin/main."
+        );
+    }
+}
+
+#[test]
+fn a_fetched_pull_request_is_not_compared_with_a_branch_of_this_machine() {
+    let repo = Repo::new();
+    let fetched_base = repo.git(&["rev-parse", "main"]);
+    repo.push("mine", &[("a", &[3])]);
+    repo.git(&["update-ref", "refs/glintdiff/pr/origin/7/head", "HEAD"]);
+    repo.git(&[
+        "update-ref",
+        "refs/glintdiff/pr/origin/7/base",
+        &fetched_base,
+    ]);
+    repo.git(&["checkout", "main"]);
+    let upstream = repo.push("theirs", &[("c", &[9])]);
+    repo.git(&["update-ref", "refs/remotes/origin/main", &upstream]);
+    let target = DiffTarget::Range {
+        base: "refs/glintdiff/pr/origin/7/base".into(),
+        head: "refs/glintdiff/pr/origin/7/head".into(),
+        name: None,
+        part: RangePart::All,
+    };
+    let open = || ReviewWorkspace::open(&repo.path, None, target.clone()).unwrap();
+    let ws = open();
+    let info = PullRequestInfo {
+        provider: "github".into(),
+        number: 7,
+        base_ref: "main".into(),
+        ..PullRequestInfo::default()
+    };
+    ws.store.upsert_pr_cache(ws.session.id, &info).unwrap();
+    assert_eq!(open().overview_facts().behind_upstream, None);
 }
 
 #[test]
@@ -162,6 +225,155 @@ fn a_file_with_a_hunk_marked_is_one_that_was_started() {
     assert_eq!(marked, [("a.txt", 0), ("b.txt", 1)]);
     let next = next_up(&entries).unwrap();
     assert_eq!((next.at, next.reason), (1, NextReason::Started));
+}
+
+#[test]
+fn hunks_marked_in_an_earlier_version_do_not_make_a_file_a_started_one() {
+    for range in [false, true] {
+        let repo = Repo::new();
+        repo.push("one", &[("a", &[3]), ("b", &[3, 30])]);
+        let open = || match range {
+            false => checked_out(&repo, Some("main")),
+            true => repo.open(RangePart::All),
+        };
+        let marked = |ws: &ReviewWorkspace| -> Vec<usize> {
+            list(ws).0.iter().map(|e| e.marked_hunks).collect()
+        };
+        let ws = open();
+        ws.mark_shown_hunk(&view(&ws, "b.txt").change(), 0, ReviewStatus::Reviewed)
+            .unwrap();
+        assert_eq!(marked(&ws), [0, 1]);
+
+        // The hunk that was marked is another one now; the one that was not is as it was.
+        repo.push("two", &[("b", &[5, 30])]);
+        let ws = open();
+        assert_eq!(marked(&ws), [0, 0]);
+        let (entries, _) = list(&ws);
+        let next = next_up(&entries).unwrap();
+        assert_eq!((next.at, next.reason), (0, NextReason::Next));
+
+        // It is back.
+        repo.push("three", &[("b", &[3, 30])]);
+        assert_eq!(marked(&open()), [0, 1]);
+    }
+}
+
+#[test]
+fn an_issue_tracker_that_cannot_be_set_up_is_named_at_the_issue() {
+    let repo = Repo::new();
+    repo.push("PROJ-12: mine", &[("a", &[3])]);
+    let mut config = AppConfig::default();
+    config.atlassian.backend = AtlassianBackend::Rest;
+    config.atlassian.base_url = Some(" ".into());
+    let report = checked_out(&repo, Some("main"))
+        .sync_external_context(&config)
+        .unwrap();
+    let primary = report.context.primary_issue.expect("the subject names it");
+    assert_eq!(primary.key, "PROJ-12");
+    let [failure] = report.failures.as_slice() else {
+        panic!("{:?}", report.failures);
+    };
+    assert_eq!(failure.issue.as_deref(), Some("PROJ-12"));
+    assert!(
+        failure.message.contains("atlassian.base_url"),
+        "{failure:?}"
+    );
+}
+
+/// A GitHub MCP server that lists no pull request, because it lists open ones only, and
+/// answers for number 7 with `state`, or that there is none.
+fn mcp_that_lists_nothing(state: Option<&'static str>) -> AppConfig {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 16384];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+            let request: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            let params = &request["params"];
+            let text = |text: String, failed: bool| json!({ "isError": failed, "content": [{ "type": "text", "text": text }] });
+            let result = match request["method"].as_str().unwrap_or("") {
+                "initialize" => json!({ "protocolVersion": "2025-03-26" }),
+                "tools/list" => json!({
+                    "tools": [{ "name": "list_pull_requests" }, { "name": "pull_request_read" }]
+                }),
+                _ if params["name"] == "list_pull_requests" => text("[]".into(), false),
+                _ => match (params["arguments"]["method"].as_str(), state) {
+                    (Some("get"), Some(state)) => {
+                        let pull = json!({
+                            "number": 7, "title": "Mine", "state": "closed",
+                            "merged": state == "merged",
+                            "html_url": "https://github.com/acme/app/pull/7",
+                            "base": { "ref": "main" }, "head": { "ref": "feature", "sha": "abc" }
+                        });
+                        text(pull.to_string(), false)
+                    }
+                    _ => text("failed to get pull request: 404 Not Found".into(), true),
+                },
+            };
+            let answer = match request.get("id") {
+                Some(id) => json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string(),
+                None => String::new(),
+            };
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
+                     {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    let mut config = AppConfig::default();
+    config.github.backend = GitHubBackend::Mcp;
+    let server = McpServerConfig::StreamableHttp {
+        url,
+        bearer_token_env: None,
+        headers: Default::default(),
+    };
+    config.mcp_servers.insert("github".into(), server);
+    config
+}
+
+#[test]
+fn a_stored_pull_request_that_is_not_listed_any_more_is_not_shown_as_open() {
+    let repo = Repo::new();
+    repo.push("mine", &[("a", &[3])]);
+    repo.git(&["remote", "add", "origin", "https://github.com/acme/app.git"]);
+    let sync = |state| {
+        let ws = checked_out(&repo, Some("main"));
+        let stored = PullRequestInfo {
+            provider: "github-mcp".into(),
+            number: 7,
+            url: "https://github.com/acme/app/pull/7".into(),
+            state: "open".into(),
+            ..PullRequestInfo::default()
+        };
+        ws.store.upsert_pr_cache(ws.session.id, &stored).unwrap();
+        let config = mcp_that_lists_nothing(state);
+        ws.sync_external_context(&config).unwrap()
+    };
+    // The host is asked for its number, and says that it is merged.
+    let report = sync(Some("merged"));
+    assert_eq!(report.context.pull_request.unwrap().state, "merged");
+    assert!(matches!(
+        report.host,
+        HostState::Answered { moved: None, .. }
+    ));
+
+    // It has nothing of that number either: what is shown is said to be old.
+    let report = sync(None);
+    assert_eq!(report.context.pull_request.unwrap().number, 7);
+    let HostState::Answered { moved, .. } = report.host else {
+        panic!("{:?}", report.host);
+    };
+    let said = "GitHub lists no pull request of this branch any more, so what is shown of PR #7 \
+                is old";
+    assert_eq!(moved.as_deref(), Some(said));
 }
 
 #[test]

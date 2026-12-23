@@ -12,7 +12,7 @@ pub mod github;
 pub mod github_queue;
 
 pub use error::{ProviderError, ProviderErrorKind};
-pub use facts::{MergeState, PrFacts, ReviewerVerdict};
+pub use facts::{ChecksRead, MergeState, PrFacts, ReviewerVerdict};
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -401,19 +401,46 @@ pub struct PrDiscussion {
     /// What the host says of the pull request as a whole.
     #[serde(default)]
     pub facts: PrFacts,
+    /// The threads were read in a way that does not say which of them are resolved (GitHub's
+    /// REST API): all of them count as open.
+    #[serde(default)]
+    pub resolved_unknown: bool,
 }
 
 impl PrDiscussion {
     /// The sentences said with the discussion: what a cap left out and what could not be
     /// read.
-    pub fn notes(&self) -> Vec<String> {
+    pub fn discussion_notes(&self) -> Vec<String> {
         self.cut
             .sentence()
             .into_iter()
             .chain(self.unread.sentence(self.kept_earlier))
             .collect()
     }
+
+    /// [`Self::discussion_notes`] and what is to be known of the checks and the threads, for a
+    /// place that says all of it at once.
+    pub fn notes(&self) -> Vec<String> {
+        let mut notes = self.discussion_notes();
+        if self.facts.checks_kept_from.is_some() {
+            notes.push(
+                "Could not read the checks from GitHub this time; showing what an earlier sync \
+                 read. Sync again to retry."
+                    .to_string(),
+            );
+        } else if self.facts.checks_read == ChecksRead::Cut {
+            notes.push("Not all checks were read; the rest are on the pull request's page.".into());
+        }
+        if self.resolved_unknown {
+            notes.push(RESOLVED_UNKNOWN.to_string());
+        }
+        notes
+    }
 }
+
+/// Said with threads of which it is not known whether they are resolved.
+pub const RESOLVED_UNKNOWN: &str = "Not known which threads are resolved: GitHub says that only \
+                                    to a sync with a login.";
 
 /// Normalized Pull Request metadata cached in `pr_cache`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -453,17 +480,24 @@ impl PullRequestInfo {
         &self.discussion.facts
     }
 
-    /// Takes the parts of the discussion this fetch could not read from `cached`, what an
-    /// earlier fetch of the same pull request read, so a failed request never replaces what
-    /// was read before with nothing.
+    /// Whether a part of it could not be read, so that [`Self::keep_unread_from`] has
+    /// something to do.
+    pub fn has_unread_parts(&self) -> bool {
+        self.discussion.unread.any() || self.facts().checks_read == ChecksRead::Unknown
+    }
+
+    /// Takes the parts this fetch could not read from `cached`, what an earlier fetch of the
+    /// same pull request read, so a failed request never replaces what was read before with
+    /// nothing. Checks are kept only while the head is the commit they are of.
     pub fn keep_unread_from(&mut self, cached: Option<&PullRequestInfo>) {
+        let Some(cached) = cached.filter(|c| c.number == self.number && c.url == self.url) else {
+            return;
+        };
+        self.keep_checks_from(cached);
         let unread = self.discussion.unread.clone();
         if !unread.any() {
             return;
         }
-        let Some(cached) = cached.filter(|c| c.number == self.number && c.url == self.url) else {
-            return;
-        };
         let mut kept = false;
         let mut kept_cut = false;
         if unread.threads && !cached.threads.is_empty() {
@@ -472,6 +506,7 @@ impl PullRequestInfo {
             self.discussion.cut.long_threads = cached.discussion.cut.long_threads;
             self.discussion.cut.mcp_threads = cached.discussion.cut.mcp_threads;
             self.discussion.cut.review_comments = cached.discussion.cut.review_comments;
+            self.discussion.resolved_unknown = cached.discussion.resolved_unknown;
             kept_cut |= cached.discussion.cut.threads || cached.discussion.cut.review_comments;
             kept = true;
         }
@@ -495,6 +530,24 @@ impl PullRequestInfo {
             self.discussion.cut.anonymous = true;
         }
         self.discussion.kept_earlier = kept;
+    }
+
+    fn keep_checks_from(&mut self, cached: &PullRequestInfo) {
+        let (now, then) = (self.facts(), cached.facts());
+        if now.checks_read != ChecksRead::Unknown
+            || now.head_sha.is_none()
+            || now.head_sha != then.head_sha
+        {
+            return;
+        }
+        // One of the two requests for them may have been answered.
+        let read = |check: &CiCheck| self.checks.iter().any(|c| c.name == check.name);
+        let kept: Vec<CiCheck> = cached.checks.iter().filter(|c| !read(c)).cloned().collect();
+        if !kept.is_empty() {
+            let from = then.checks_kept_from.unwrap_or(cached.fetched_at);
+            self.checks.extend(kept);
+            self.discussion.facts.checks_kept_from = Some(from);
+        }
     }
 
     /// The review summaries and conversation comments, oldest first.

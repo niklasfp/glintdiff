@@ -23,7 +23,9 @@ use glintdiff_core::review_queue::detail::CheckOutcome;
 use glintdiff_core::review_scope;
 use glintdiff_core::store::{CommentState, DerivedStatus, ReviewComment};
 use glintdiff_core::{ReviewedFileEntry, comment_location, review_threads};
-use rune::{Color, Cursor, El, Icon, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
+use rune::{
+    Color, Cursor, El, Icon, Key, Mods, ScrollSpec, TextStyle, Tx, col, el, icon, row, text,
+};
 use rune_kit::Kit;
 use rune_kit::syntax::SyntaxTheme;
 
@@ -325,7 +327,13 @@ pub(crate) fn render(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                     .child(page(s, width, &look)),
             ),
         );
-    pane_region(pane, FocusPane::Diff, "Overview", s, theme)
+    // Enter and Space belong to the button or link that has the keyboard. They go on with the
+    // review only while the page itself has it.
+    pane_region(pane, FocusPane::Diff, "Overview", s, theme).on_key(|st, event, tx: &mut Tx| {
+        let press = event.key == Key::Enter || event.key == Key::Text(" ".into());
+        let taken = press && event.mods == Mods::default() && !tx.key_on_focused();
+        !taken && crate::handle_key(st, event, tx)
+    })
 }
 
 fn page(s: &AppState, width: f32, look: &Look) -> El {
@@ -436,7 +444,7 @@ fn title(s: &AppState, look: &Look) -> El {
     if let Some(pr) = &s.external.pull_request {
         return line
             .child(
-                linked_text(s, &pr.title, theme)
+                linked_text(s, &overview::host_line(&pr.title), theme)
                     .key("pr-title")
                     .wrap()
                     .min_w(0.0)
@@ -518,9 +526,9 @@ fn facts_line(s: &AppState, kind: SubjectKind, page: &OverviewPage, look: &Look)
         line = line.child(
             group()
                 .key("pr-branches")
-                .child(look.name_chip(&pr.head_ref))
+                .child(look.name_chip(&overview::host_line(&pr.head_ref)))
                 .child(look.muted("into"))
-                .child(look.name_chip(&pr.base_ref)),
+                .child(look.name_chip(&overview::host_line(&pr.base_ref))),
         );
     } else {
         if let Some(folder) = ctx
@@ -635,9 +643,13 @@ fn notices(s: &AppState, look: &Look) -> Vec<El> {
     if let Some(behind) = s
         .overview_facts()
         .and_then(|facts| facts.behind_upstream.as_ref())
-        .filter(|behind| behind.counts_others())
+        .filter(|behind| behind.already_there > 0)
     {
         let upstream = behind.upstream.clone();
+        // Compared with the branch it was merged into there is nothing left to see, unless
+        // something is not committed.
+        let uncommitted = s.overview_facts().is_some_and(|f| f.uncommitted_total > 0);
+        let useful = behind.counts_others() || uncommitted;
         let action = look
             .button(
                 "overview-compare-upstream",
@@ -647,9 +659,12 @@ fn notices(s: &AppState, look: &Look) -> Vec<El> {
             .on_press(move |st: &mut AppState| st.compare_with_base(&upstream));
         lines.push(notice(
             "overview-behind",
-            Tone::Waiting,
+            match behind.counts_others() {
+                true => Tone::Waiting,
+                false => Tone::Neutral,
+            },
             behind.sentence(),
-            Some(action),
+            useful.then_some(action),
             look,
         ));
     }
@@ -961,7 +976,6 @@ fn questions(s: &AppState, kind: SubjectKind, look: &Look) -> Option<El> {
     Some(
         line.child(
             look.button("overview-ask-else", "Ask something else", Weight::Quiet)
-                .px(6.0)
                 .on_press(AppState::ask_something_else),
         ),
     )
@@ -1090,18 +1104,20 @@ fn description(s: &AppState, cut: bool, look: &Look) -> Option<El> {
     let Some(text) = description_ui::render(s, font, theme, &look.kit, &look.syn) else {
         return Some(section.child(look.muted("This pull request has no description.")));
     };
+    // One element whether it is whole or cut, so that nothing in it is another one then.
+    let shown = col()
+        .key("overview-description-text")
+        .w_full()
+        .min_w(0.0)
+        .child(text);
     if !cut || pr.body.len() <= LONG_DESCRIPTION {
-        return Some(section.child(text));
+        return Some(section.child(shown));
     }
     let whole = s.overview.shows(More::Description);
     let shown = if whole {
-        text
+        shown
     } else {
-        col()
-            .w_full()
-            .max_h(CUT_DESCRIPTION_HEIGHT)
-            .clip_y()
-            .child(text)
+        shown.max_h(CUT_DESCRIPTION_HEIGHT).clip_y()
     };
     Some(section.child(shown).child(row().child(more_button(
         "overview-description-more",
@@ -1255,15 +1271,26 @@ fn open_threads(s: &AppState, page: &Rc<OverviewPage>, chars: usize, look: &Look
     }
     let resolved = s.overview.shows(More::ResolvedThreads);
     let open = page.open_threads.len();
+    // Which of them are resolved is not always said: then none is called open.
+    let unknown = s
+        .external
+        .pull_request
+        .as_ref()
+        .is_some_and(|pr| pr.discussion.resolved_unknown);
     let mut list = look.section(
         "overview-threads",
         match open {
             0 => "Threads".to_string(),
+            n if unknown => format!("Threads ({n})"),
             n => format!("Open threads ({n})"),
         },
     );
-    if open == 0 {
-        list = list.child(look.muted("Every thread is resolved."));
+    if let Some(said) = page.threads.as_ref().filter(|_| open == 0 || unknown) {
+        list = list.child(
+            look.muted(format!("{}.", said.text))
+                .key("overview-threads-said")
+                .wrap(),
+        );
     }
     let every = s.overview.shows(More::OpenThreads);
     let first = if every { open } else { first_of(open) };
@@ -1291,7 +1318,9 @@ fn open_threads(s: &AppState, page: &Rc<OverviewPage>, chars: usize, look: &Look
     }
     let list = list.children((first_of(open) < open).then(|| {
         let label = match every {
+            true if unknown => "Show fewer threads".to_string(),
             true => "Show fewer open threads".to_string(),
+            false if unknown => format!("Show all {open} threads"),
             false => format!("Show all {open} open threads"),
         };
         row().child(more_button(
@@ -1341,7 +1370,7 @@ fn card(look: &Look) -> El {
 fn thread_card(s: &AppState, at: usize, thread: &PrReviewThread, chars: usize, look: &Look) -> El {
     let theme = &look.theme;
     let first = thread.comments.first();
-    let author = first.map_or("", |c| c.author.as_str());
+    let author = overview::host_line(first.map_or("", |c| c.author.as_str()));
     let replies = (thread.total_comments.unwrap_or(0) as usize)
         .max(thread.comments.len())
         .saturating_sub(1);
@@ -1350,9 +1379,9 @@ fn thread_card(s: &AppState, at: usize, thread: &PrReviewThread, chars: usize, l
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(look.avatar(author))
+        .child(look.avatar(&author))
         .child(
-            text(author.to_string())
+            text(author)
                 .truncate()
                 .min_w(0.0)
                 .font(look.small_semibold())
@@ -1360,13 +1389,13 @@ fn thread_card(s: &AppState, at: usize, thread: &PrReviewThread, chars: usize, l
         )
         .child(
             look.mono_small(
-                review_threads::location_label_within(thread, chars),
+                overview::host_line(&review_threads::location_label_within(thread, chars)),
                 theme.accent,
             )
             .truncate()
             .grow(1.0)
             .min_w(0.0)
-            .help(review_threads::location_label(thread)),
+            .help(overview::host_line(&review_threads::location_label(thread))),
         );
     if thread.is_resolved {
         head = head.child(look.small("resolved", theme.good));
@@ -1399,10 +1428,14 @@ fn thread_card(s: &AppState, at: usize, thread: &PrReviewThread, chars: usize, l
     // Where the thread has got to: its last reply, as one line.
     if let Some(last) = thread.comments.get(1..).and_then(<[_]>::last) {
         card = card.child(
-            look.muted(format!("↳ {}: {}", last.author, card_line(&last.body, 160)))
-                .key("pr-thread-last")
-                .truncate()
-                .min_w(0.0),
+            look.muted(format!(
+                "↳ {}: {}",
+                overview::host_line(&last.author),
+                card_line(&last.body, 160)
+            ))
+            .key("pr-thread-last")
+            .truncate()
+            .min_w(0.0),
         );
     }
     card
@@ -1539,7 +1572,7 @@ fn conversation(s: &AppState, page: &Rc<OverviewPage>, look: &Look) -> Option<El
     // answer for.
     let notes: Vec<El> = pr
         .discussion
-        .notes()
+        .discussion_notes()
         .into_iter()
         .enumerate()
         .map(|(at, note)| {
@@ -1576,13 +1609,14 @@ fn said_row(s: &AppState, at: usize, entry: DiscussionEntry<'_>, look: &Look) ->
         },
         DiscussionEntry::Comment(_) => theme.muted,
     };
+    let author = overview::host_line(entry.author());
     let head = row()
         .w_full()
         .gaps(2.0, 6.0)
         .center_y()
         .flex_wrap()
         .child(
-            text(entry.author().to_string())
+            text(author.clone())
                 .font(look.small_semibold())
                 .color(theme.ink),
         )
@@ -1623,7 +1657,7 @@ fn said_row(s: &AppState, at: usize, entry: DiscussionEntry<'_>, look: &Look) ->
         .gap(10.0)
         .pb(6.0)
         .items_start()
-        .child(look.avatar(entry.author()))
+        .child(look.avatar(&author))
         .child(said)
 }
 
@@ -1667,12 +1701,12 @@ fn checks(s: &AppState, page: &OverviewPage, look: &Look) -> Option<El> {
     let pr = s.external.pull_request.as_ref()?;
     let theme = &look.theme;
     let list = look.section("overview-checks", "Checks");
+    let list = list.children(
+        overview::checks_note(pr, &s.clock)
+            .map(|note| look.muted(note).key("overview-checks-note").wrap()),
+    );
     if page.checks.is_empty() {
-        let none = match pr.facts().checks_unread {
-            true => format!("{} did not say how the checks stand.", pr.host_name()),
-            false => "None ran for this pull request.".to_string(),
-        };
-        return Some(list.child(look.muted(none).wrap()));
+        return Some(list);
     }
     // Those that failed or still run come first and always show.
     let pressing = page
@@ -1857,8 +1891,8 @@ fn issue_item(
         );
     if let Some(details) = details {
         head = head.child(look.muted(match details.kind_badge() {
-            Some(kind) => format!("{kind}, {}", details.state.label()),
-            None => details.state.label().to_string(),
+            Some(kind) => overview::host_line(&format!("{kind}, {}", details.state.label())),
+            None => overview::host_line(details.state.label()),
         }));
     }
     let mut item = col()
@@ -1868,7 +1902,7 @@ fn issue_item(
         .child(head);
     if let Some(details) = details {
         item = item.child(
-            linked_text(s, &details.title, theme)
+            linked_text(s, &overview::host_line(&details.title), theme)
                 .wrap()
                 .font(theme.small(&look.kit))
                 .color(theme.ink),
@@ -1876,7 +1910,7 @@ fn issue_item(
     }
     if let Some(failure) = s.issue_failure(&line.key) {
         item = item.child(
-            look.small(failure.message.clone(), theme.warn)
+            look.small(overview::host_line(&failure.message), theme.warn)
                 .key(format!("issue-failure-{at}"))
                 .wrap(),
         );
@@ -1942,7 +1976,7 @@ fn issue_item(
     if let (true, Some(details)) = (open, details) {
         if let Some(body) = body {
             item = item.child(
-                linked_text(s, body, theme)
+                linked_text(s, &overview::host_lines(body), theme)
                     .key(format!("issue-{at}-text"))
                     .wrap()
                     .font(theme.small(&look.kit))
@@ -1956,12 +1990,20 @@ fn issue_item(
                     .w_full()
                     .gap(2.0)
                     .child(
-                        link_label(format!("Spec: {}", doc.title), Some(&doc.url), theme)
-                            .wrap()
-                            .font(theme.small(&look.kit))
-                            .color(theme.accent),
+                        link_label(
+                            format!("Spec: {}", overview::host_line(&doc.title)),
+                            Some(&doc.url),
+                            theme,
+                        )
+                        .wrap()
+                        .font(theme.small(&look.kit))
+                        .color(theme.accent),
                     )
-                    .children(doc.excerpt_md.clone().map(|words| look.muted(words).wrap())),
+                    .children(
+                        doc.excerpt_md
+                            .as_deref()
+                            .map(|words| look.muted(overview::host_lines(words)).wrap()),
+                    ),
             );
         }
     }
@@ -1999,10 +2041,10 @@ fn worktree(s: &AppState, kind: SubjectKind, look: &Look) -> Option<El> {
             .wrap_anywhere(),
     );
     let facts = s.overview_facts();
-    // Where others' commits are counted, the page's top says so and offers this.
+    // Where commits that are in the upstream already are counted, the page's top says so.
     if let Some(behind) = facts
         .and_then(|facts| facts.behind_upstream.as_ref())
-        .filter(|behind| !behind.counts_others())
+        .filter(|behind| behind.already_there == 0)
     {
         let upstream = behind.upstream.clone();
         base = base.child(look.muted(behind.sentence()).wrap()).child(

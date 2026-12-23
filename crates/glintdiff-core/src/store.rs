@@ -7,7 +7,7 @@
 //! - Compressed `last_reviewed_snapshot` blobs (via pure-Rust `flate2` + `zlib-rs`) for
 //!   `Since Last Review Pass` interdiffs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -1569,15 +1569,14 @@ impl ReviewStore {
         Ok(())
     }
 
-    /// How many hunks of each file are marked reviewed, for the files that have any.
-    pub fn count_marked_hunks(&self, session_id: i64) -> Result<HashMap<String, usize>> {
+    /// The files with a hunk that is or was marked reviewed, in whatever version of the file.
+    pub fn paths_with_marked_hunks(&self, session_id: i64) -> Result<HashSet<String>> {
         let mut stmt = self.conn.prepare(
-            "SELECT path, COUNT(*) FROM hunk_reviews
-             WHERE session_id = ?1 AND status = ?2 GROUP BY path",
+            "SELECT DISTINCT path FROM hunk_reviews WHERE session_id = ?1 AND status = ?2",
         )?;
         let rows = stmt.query_map(
             params![session_id, ReviewStatus::Reviewed.as_str()],
-            |row| Ok((row.get(0)?, row.get::<_, i64>(1)?.max(0) as usize)),
+            |row| row.get(0),
         )?;
         rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
     }
@@ -2196,7 +2195,7 @@ impl ReviewStore {
         pr: &PullRequestInfo,
     ) -> Result<PullRequestInfo> {
         let mut pr = pr.clone();
-        if pr.discussion.unread.any() {
+        if pr.has_unread_parts() {
             let cached = self.get_pr_cache(session_id).ok().flatten();
             pr.keep_unread_from(cached.as_ref());
         }
@@ -2284,7 +2283,7 @@ impl ReviewStore {
         else {
             return Ok(None);
         };
-        Ok(Some(PullRequestInfo {
+        let mut pr = PullRequestInfo {
             provider,
             number: pr_number.max(0) as u64,
             url,
@@ -2304,7 +2303,12 @@ impl ReviewStore {
                 .and_then(|json| serde_json::from_str::<crate::providers::PrDiscussion>(&json).ok())
                 .filter(|d| d.fetched_at.as_deref() == Some(fetched_at.as_str()))
                 .unwrap_or_default(),
-        }))
+        };
+        // An older version did not store how the threads were read. Read over REST they carry
+        // the number of a comment.
+        pr.discussion.resolved_unknown |=
+            pr.provider == "github" && pr.threads.iter().any(|t| t.id.parse::<u64>().is_ok());
+        Ok(Some(pr))
     }
 
     /// Caches the details of an issue. They are written to `issues` under the issue's id,
@@ -3969,6 +3973,95 @@ mod tests {
         );
         assert!(read.discussion.kept_earlier);
         assert!(read.discussion.notes()[0].contains("earlier sync"));
+    }
+
+    #[test]
+    fn checks_that_could_not_be_read_are_kept_for_the_same_commit_only() {
+        use crate::providers::{ChecksRead, CiCheck, PullRequestInfo};
+        let store = ReviewStore::open_in_memory().unwrap();
+        let session = store.ensure_session("feature/x", None, None).unwrap();
+        let check = |name: &str, how: &str| CiCheck {
+            name: name.into(),
+            status: "completed".into(),
+            conclusion: Some(how.into()),
+            ..CiCheck::default()
+        };
+        let mut read = PullRequestInfo {
+            provider: "github".into(),
+            number: 7,
+            checks: vec![check("build", "failure"), check("lint", "success")],
+            ..PullRequestInfo::default()
+        };
+        read.discussion.facts.checks_read = ChecksRead::All;
+        read.discussion.facts.head_sha = Some("abc".into());
+        let first = store.upsert_pr_cache(session.id, &read).unwrap();
+        assert_eq!(first.facts().checks_kept_from, None);
+
+        // The request for the runs failed, the one for the statuses did not.
+        let mut failed = read.clone();
+        failed.checks = vec![check("lint", "failure")];
+        failed.discussion.facts.checks_read = ChecksRead::Unknown;
+        for _ in 0..2 {
+            let kept = store.upsert_pr_cache(session.id, &failed).unwrap();
+            assert_eq!(store.get_pr_cache(session.id).unwrap().unwrap(), kept);
+            let named = |name: &str| kept.checks.iter().find(|c| c.name == name).unwrap();
+            assert_eq!(kept.checks.len(), 2);
+            let failure = Some("failure".to_string());
+            assert_eq!(named("build").conclusion, failure);
+            assert_eq!(named("lint").conclusion, failure);
+            // Said to be from the first read, also after another one that failed.
+            assert_eq!(kept.facts().checks_kept_from, Some(first.fetched_at));
+        }
+
+        // Checks of another commit say nothing about this one.
+        failed.checks.clear();
+        failed.discussion.facts.head_sha = Some("def".into());
+        let other = store.upsert_pr_cache(session.id, &failed).unwrap();
+        assert!(other.checks.is_empty());
+        assert_eq!(other.facts().checks_kept_from, None);
+
+        // A read that worked replaces what was kept.
+        let again = store.upsert_pr_cache(session.id, &read).unwrap();
+        assert_eq!(again.facts().checks_kept_from, None);
+    }
+
+    #[test]
+    fn what_an_older_version_stored_is_not_taken_for_a_whole_read() {
+        use crate::providers::{ChecksRead, PrReviewThread, PullRequestInfo};
+        let store = ReviewStore::open_in_memory().unwrap();
+        let session = store.ensure_session("feature/x", None, None).unwrap();
+        let mut pr = PullRequestInfo {
+            provider: "github".into(),
+            number: 7,
+            threads: vec![PrReviewThread {
+                id: "PRRT_x".into(),
+                ..PrReviewThread::default()
+            }],
+            ..PullRequestInfo::default()
+        };
+        pr.discussion.facts.checks_read = ChecksRead::All;
+        pr.discussion.facts.author = Some("carol".into());
+        store.upsert_pr_cache(session.id, &pr).unwrap();
+        let read = store.get_pr_cache(session.id).unwrap().unwrap();
+        assert_eq!(read.facts().checks_read, ChecksRead::All);
+        assert!(!read.discussion.resolved_unknown);
+
+        // The same row without the fields, and with one this version does not know.
+        for old in ["", r#""checks_read":"newer","#] {
+            let sql = "UPDATE pr_cache SET discussion_json = replace(discussion_json, \
+                       '\"checks_read\":\"all\",', ?1)";
+            store.upsert_pr_cache(session.id, &pr).unwrap();
+            assert_eq!(store.conn.execute(sql, params![old]).unwrap(), 1);
+            let read = store.get_pr_cache(session.id).unwrap().unwrap();
+            assert_eq!(read.facts().author.as_deref(), Some("carol"));
+            assert_eq!(read.facts().checks_read, ChecksRead::Unknown, "{old}");
+        }
+
+        // A thread read over REST has a comment's number for an id.
+        pr.threads[0].id = "123456".into();
+        store.upsert_pr_cache(session.id, &pr).unwrap();
+        let read = store.get_pr_cache(session.id).unwrap().unwrap();
+        assert!(read.discussion.resolved_unknown);
     }
 
     #[test]

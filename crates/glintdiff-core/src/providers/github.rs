@@ -27,7 +27,7 @@ use crate::mcp_client::{McpClient, McpToolInfo};
 use crate::providers::error::{ProviderError, ProviderErrorKind};
 use crate::providers::facts::{latest_verdicts, seconds_between};
 use crate::providers::{
-    CiCheck, DiscussionCut, IssueInfo, IssueTrackerProvider, MAX_CONVERSATION_COMMENTS,
+    ChecksRead, CiCheck, DiscussionCut, IssueInfo, IssueTrackerProvider, MAX_CONVERSATION_COMMENTS,
     MAX_REST_REVIEW_COMMENTS, MAX_REVIEW_SUMMARIES, MAX_REVIEW_THREADS, MAX_THREAD_COMMENTS,
     PrDiscussion, PrFacts, PrReviewSummary, PrReviewThread, PrThreadComment, PublishReviewRequest,
     PullRequestInfo, PullRequestLookup, PullRequestProvider, ReviewState, ReviewVerdict,
@@ -43,6 +43,8 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 const GRAPHQL_PAGE: usize = 100;
 /// Items asked for per REST page: GitHub's largest.
 const REST_PAGE: usize = 100;
+/// The most pages read of each of the two lists a commit's checks are in.
+const MAX_CHECK_PAGES: usize = 10;
 /// The most review comments read over REST, which lists them flat across all threads.
 /// The most pages of one list read over REST without a GitHub login. GitHub allows an
 /// anonymous client 60 requests an hour; opening a pull request takes a few besides these.
@@ -997,41 +999,31 @@ impl GitHubRestProvider {
         Ok(Some(details))
     }
 
-    /// The checks of a commit, and whether some of them could not be read.
-    fn fetch_checks(&self, head_sha: &str) -> (Vec<CiCheck>, bool) {
-        let mut checks = Vec::new();
-        let mut unread = false;
-
-        let check_runs_url = format!(
-            "{}/repos/{}/{}/commits/{head_sha}/check-runs?per_page=100",
-            self.api_base_url, self.repo.owner, self.repo.repo
-        );
-        match self.http.get_json(&check_runs_url) {
-            Ok(val) => checks.extend(parse_check_runs(&val)),
-            Err(_) => unread = true,
-        }
-
-        let status_url = format!(
-            "{}/repos/{}/{}/commits/{head_sha}/status",
-            self.api_base_url, self.repo.owner, self.repo.repo
-        );
-        match self.http.get_json(&status_url) {
-            Ok(val) => checks.extend(parse_commit_statuses(&val)),
-            Err(_) => unread = true,
-        }
-
-        (checks, unread)
+    /// The checks of a commit, and how much of them was read.
+    fn fetch_checks(&self, head_sha: &str) -> (Vec<CiCheck>, ChecksRead) {
+        let pages = self.rest_page_budget().min(MAX_CHECK_PAGES);
+        read_checks(pages, |source, page| {
+            let list = match source {
+                CheckSource::Runs => "check-runs",
+                CheckSource::Statuses => "status",
+            };
+            let url = format!(
+                "{}/commits/{head_sha}/{list}?per_page={REST_PAGE}&page={page}",
+                self.rest_base()
+            );
+            self.http.get_json(&url).ok()
+        })
     }
 
     /// Completes a pull request that came as a payload: its checks and its discussion.
     fn complete(&self, pr: &mut PullRequestInfo, head_sha: Option<&str>) {
-        let (checks, checks_unread) = head_sha
+        let (checks, checks_read) = head_sha
             .map(|sha| self.fetch_checks(sha))
             .unwrap_or_default();
         let payload = std::mem::take(&mut pr.discussion.facts);
         (pr.threads, pr.discussion) = self.fetch_discussion(pr.number);
         pr.checks = checks;
-        pr.discussion.facts.checks_unread = checks_unread;
+        pr.discussion.facts.checks_read = checks_read;
         pr.discussion.facts = std::mem::take(&mut pr.discussion.facts).with_payload(payload);
     }
 
@@ -1050,7 +1042,11 @@ impl GitHubRestProvider {
             .then(|| self.graphql_threads(pr_number))
             .and_then(Result::ok)
             .map(Ok)
-            .unwrap_or_else(|| self.rest_threads(pr_number));
+            .unwrap_or_else(|| {
+                let threads = self.rest_threads(pr_number)?;
+                discussion.resolved_unknown = !threads.0.is_empty();
+                Ok::<_, CoreError>(threads)
+            });
         let threads = match threads {
             Ok((threads, cut)) => {
                 discussion.cut = cut;
@@ -1562,7 +1558,7 @@ impl GitHubMcpProvider {
     ///
     /// Current GitHub MCP servers have one `pull_request_read` tool with a `method` argument;
     /// older ones have a tool per method. A call that fails marks the threads unread, so what an
-    /// earlier sync read of them is kept; checks it cannot read are left empty.
+    /// earlier sync read of them is kept; checks it cannot read are marked so too.
     fn add_checks_and_threads(
         &self,
         client: &mut McpClient,
@@ -1571,14 +1567,16 @@ impl GitHubMcpProvider {
     ) {
         let number = pr.number;
         if let Some(read) = Self::find_tool(tools, &["pull_request_read"]) {
-            for method in ["get_check_runs", "get_status"] {
-                if let Ok(res) = client.call_tool(read, self.pull_request_args(number, method))
-                    && let Ok(val) = res.parse_json_value()
-                {
-                    pr.checks.extend(parse_check_runs(&val));
-                    pr.checks.extend(parse_commit_statuses(&val));
-                }
-            }
+            (pr.checks, pr.discussion.facts.checks_read) =
+                read_checks(MAX_CHECK_PAGES, |source, page| {
+                    let method = match source {
+                        CheckSource::Runs => "get_check_runs",
+                        CheckSource::Statuses => "get_status",
+                    };
+                    let mut args = self.pull_request_args(number, method);
+                    args["page"] = json!(page);
+                    client.call_tool(read, args).ok()?.parse_json_value().ok()
+                });
             let answer = client
                 .call_tool(read, self.pull_request_args(number, "get_review_comments"))
                 .ok()
@@ -1592,6 +1590,8 @@ impl GitHubMcpProvider {
                         .count() as u32;
                     pr.threads = threads;
                     pr.discussion.cut.mcp_threads = more;
+                    pr.discussion.resolved_unknown =
+                        val.get("review_threads").is_none() && !pr.threads.is_empty();
                 }
                 // Not an empty list: what an earlier sync read is kept.
                 None => pr.discussion.unread.threads = true,
@@ -1599,13 +1599,14 @@ impl GitHubMcpProvider {
             return;
         }
 
+        // Such a tool gives the statuses in one answer, and check runs only where the server
+        // adds them. Without them it is not known whether any ran.
         if let Some(status_tool) =
             Self::find_tool(tools, &["get_pull_request_status", "get_commit_status"])
             && let Ok(res) = client.call_tool(status_tool, self.pull_request_args(number, "get"))
             && let Ok(val) = res.parse_json_value()
         {
-            pr.checks.extend(parse_check_runs(&val));
-            pr.checks.extend(parse_commit_statuses(&val));
+            (pr.checks, pr.discussion.facts.checks_read) = read_checks(1, |_, _| Some(val.clone()));
         }
         if let Some(comments_tool) = Self::find_tool(
             tools,
@@ -1620,7 +1621,10 @@ impl GitHubMcpProvider {
                 .ok()
                 .and_then(|res| res.parse_json_value().ok())
             {
-                Some(val) => pr.threads = group_rest_pr_comments(&val),
+                Some(val) => {
+                    pr.threads = group_rest_pr_comments(&val);
+                    pr.discussion.resolved_unknown = !pr.threads.is_empty();
+                }
                 None => pr.discussion.unread.threads = true,
             }
         }
@@ -2143,16 +2147,85 @@ fn parse_mcp_review_threads(val: &Value) -> (Vec<PrReviewThread>, bool) {
     (threads, more)
 }
 
-fn parse_check_runs(val: &Value) -> Vec<CiCheck> {
-    let Some(arr) = val
-        .get("check_runs")
-        .and_then(Value::as_array)
-        .or_else(|| val.as_array())
-    else {
-        return Vec::new();
-    };
+/// The two lists GitHub keeps the checks of a commit in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckSource {
+    Runs,
+    Statuses,
+}
 
-    arr.iter()
+impl CheckSource {
+    /// The entries of one page, `None` when `val` is not such a page.
+    fn entries(self, val: &Value) -> Option<&[Value]> {
+        let list = match self {
+            Self::Runs => val.get("check_runs").or(Some(val)),
+            Self::Statuses => val.get("statuses"),
+        };
+        let none = || val.get("total_count").and_then(Value::as_u64) == Some(0);
+        match list.and_then(Value::as_array) {
+            Some(list) => Some(list),
+            // GitHub's MCP server leaves an empty list out.
+            None => none().then_some(&[]),
+        }
+    }
+
+    fn parse(self, entries: &[Value]) -> Vec<CiCheck> {
+        match self {
+            Self::Runs => parse_check_runs(entries),
+            Self::Statuses => parse_commit_statuses(entries),
+        }
+    }
+}
+
+/// Reads the checks of a commit: both lists, at most `pages` pages of each, through `page_of`,
+/// which gives `None` for a page that could not be read.
+fn read_checks(
+    pages: usize,
+    mut page_of: impl FnMut(CheckSource, usize) -> Option<Value>,
+) -> (Vec<CiCheck>, ChecksRead) {
+    let mut checks = Vec::new();
+    let mut read = ChecksRead::All;
+    for source in [CheckSource::Runs, CheckSource::Statuses] {
+        let mut taken = 0;
+        let mut before: Option<Value> = None;
+        for page in 1..=pages.max(1) {
+            let answer = page_of(source, page);
+            let Some(entries) = answer.as_ref().and_then(|val| source.entries(val)) else {
+                read = ChecksRead::Unknown;
+                break;
+            };
+            // A server that knows no pages answers with the first one again.
+            let again = page > 1 && entries.first() == before.as_ref();
+            if !again {
+                taken += entries.len();
+                checks.extend(source.parse(entries));
+            }
+            let total = answer
+                .as_ref()
+                .and_then(|val| val.get("total_count"))
+                .and_then(Value::as_u64);
+            let more = match total {
+                Some(total) => total > taken as u64,
+                None => again || entries.len() >= REST_PAGE,
+            };
+            if !more {
+                break;
+            }
+            if again || entries.is_empty() || page == pages.max(1) {
+                if read == ChecksRead::All {
+                    read = ChecksRead::Cut;
+                }
+                break;
+            }
+            before = entries.first().cloned();
+        }
+    }
+    (checks, read)
+}
+
+fn parse_check_runs(entries: &[Value]) -> Vec<CiCheck> {
+    entries
+        .iter()
         .filter_map(|item| {
             let name = item.get("name").and_then(Value::as_str)?.to_string();
             let status = item
@@ -2183,11 +2256,9 @@ fn parse_check_runs(val: &Value) -> Vec<CiCheck> {
         .collect()
 }
 
-fn parse_commit_statuses(val: &Value) -> Vec<CiCheck> {
-    let Some(arr) = val.get("statuses").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    arr.iter()
+fn parse_commit_statuses(entries: &[Value]) -> Vec<CiCheck> {
+    entries
+        .iter()
         .filter_map(|item| {
             let name = item.get("context").and_then(Value::as_str)?.to_string();
             let state = item
@@ -2676,7 +2747,7 @@ mod tests {
         assert_eq!(pr.facts().author.as_deref(), Some("carol"));
         assert_eq!(pr.facts().additions, Some(131));
         assert_eq!(pr.facts().merge, MergeState::Conflicts);
-        assert!(!pr.facts().checks_unread);
+        assert_eq!(pr.facts().checks_read, ChecksRead::All);
         let verdicts = pr.facts().verdicts.as_ref().unwrap();
         assert_eq!(verdicts.len(), 2, "an approval without a word is one");
         assert_eq!(verdicts[0].author, "bob");
@@ -4210,6 +4281,147 @@ mod tests {
         assert!(notes.contains("earlier sync"), "{notes}");
     }
 
+    /// Answers `/check-runs` with `total` runs, of which those after the first hundred failed.
+    fn check_server(total: usize, statuses: u16) -> std::net::SocketAddr {
+        serve_http(move |first_line, _| {
+            let page: usize = first_line
+                .split("&page=")
+                .nth(1)
+                .and_then(|rest| rest.split(' ').next())
+                .and_then(|page| page.parse().ok())
+                .expect("a page is asked for");
+            if first_line.contains("/commits/abc/status?") {
+                let body = json!({ "total_count": 0, "statuses": [] });
+                return (statuses, body.to_string());
+            }
+            assert!(first_line.contains("/commits/abc/check-runs?"));
+            let runs: Vec<Value> = ((page - 1) * REST_PAGE..total.min(page * REST_PAGE))
+                .map(|i| {
+                    let how = if i < REST_PAGE { "success" } else { "failure" };
+                    json!({ "name": format!("job {i}"), "status": "completed", "conclusion": how })
+                })
+                .collect();
+            let body = json!({ "total_count": total, "check_runs": runs });
+            (200, body.to_string())
+        })
+    }
+
+    #[test]
+    fn checks_are_read_past_the_first_page_and_what_was_not_read_is_known() {
+        let read = |total, statuses, token| {
+            rest_provider(check_server(total, statuses), token).fetch_checks("abc")
+        };
+        let (checks, how) = read(REST_PAGE + 3, 200, Some("t"));
+        assert_eq!((checks.len(), how), (REST_PAGE + 3, ChecksRead::All));
+        let failed = checks
+            .iter()
+            .filter(|c| c.conclusion.as_deref() == Some("failure"))
+            .count();
+        assert_eq!(failed, 3, "the ones that failed are on the second page");
+
+        let most = MAX_CHECK_PAGES * REST_PAGE;
+        let (checks, how) = read(most, 200, Some("t"));
+        assert_eq!((checks.len(), how), (most, ChecksRead::All));
+        let (checks, how) = read(most + 1, 200, Some("t"));
+        assert_eq!((checks.len(), how), (most, ChecksRead::Cut));
+        // Without a login fewer pages are read.
+        let (checks, how) = read(most, 200, None);
+        let some = ANONYMOUS_REST_PAGES * REST_PAGE;
+        assert_eq!((checks.len(), how), (some, ChecksRead::Cut));
+
+        // One of the two lists fails: the other is kept, and that is not all.
+        let (checks, how) = read(3, 502, Some("t"));
+        assert_eq!((checks.len(), how), (3, ChecksRead::Unknown));
+        assert_eq!(read(0, 200, Some("t")), (Vec::new(), ChecksRead::All));
+    }
+
+    #[test]
+    fn a_pull_request_without_a_head_commit_has_unknown_checks() {
+        let addr = serve_http(|_, _| (200, "[]".into()));
+        let mut pr = PullRequestInfo::default();
+        rest_provider(addr, None).complete(&mut pr, None);
+        assert_eq!(pr.facts().checks_read, ChecksRead::Unknown);
+        assert!(!pr.discussion.resolved_unknown, "there are no threads");
+    }
+
+    #[test]
+    fn a_server_that_knows_no_pages_is_not_read_twice() {
+        let one = |total: usize| json!({ "total_count": total, "check_runs": [{ "name": "a" }], "statuses": [] });
+        let mut asked = 0;
+        let (checks, how) = read_checks(9, |_, _| {
+            asked += 1;
+            Some(one(5))
+        });
+        assert_eq!((checks.len(), how), (1, ChecksRead::Cut));
+        assert!(asked <= 4, "{asked}");
+        let (checks, how) = read_checks(9, |_, _| Some(json!({ "message": "no" })));
+        assert_eq!((checks.len(), how), (0, ChecksRead::Unknown));
+    }
+
+    /// A server with `tools`, which lists one open pull request and gives `comments` as its
+    /// review comments; every other call fails.
+    fn failing_mcp(tools: &'static [&'static str], comments: &'static str) -> PullRequestInfo {
+        let addr = serve_http(move |_, raw| {
+            let body = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+            let request: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            let Some(id) = request.get("id").cloned() else {
+                return (200, String::new());
+            };
+            let result = match request["method"].as_str().unwrap_or("") {
+                "initialize" => json!({ "protocolVersion": "2025-03-26" }),
+                "tools/list" => {
+                    let tools: Vec<_> = tools.iter().map(|name| json!({ "name": name })).collect();
+                    json!({ "tools": tools })
+                }
+                _ => {
+                    let name = request["params"]["name"].as_str().unwrap_or("");
+                    let method = &request["params"]["arguments"]["method"];
+                    let (text, failed) = match name {
+                        "list_pull_requests" => (MCP_LIST, false),
+                        "get_pull_request_comments" => (comments, false),
+                        _ if method == "get_review_comments" => (comments, false),
+                        _ => ("403 Resource not accessible", true),
+                    };
+                    json!({ "isError": failed, "content": [{ "type": "text", "text": text }] })
+                }
+            };
+            let answer = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+            (200, answer.to_string())
+        });
+        mcp_provider(format!("http://{addr}/mcp"))
+            .fetch_for_branch("fix/special-flag-in-config")
+            .unwrap()
+            .expect("the branch's pull request")
+    }
+
+    #[test]
+    fn checks_an_mcp_server_does_not_give_are_unknown_and_not_none() {
+        const FLAT: &str = r#"[{"id":1,"path":"a.rs","line":3,"body":"x"}]"#;
+        for tools in [
+            &["list_pull_requests", "pull_request_read"][..],
+            &["list_pull_requests", "get_pull_request_status"],
+            &["list_pull_requests"],
+        ] {
+            let pr = failing_mcp(tools, "[]");
+            assert!(pr.checks.is_empty());
+            assert_eq!(pr.facts().checks_read, ChecksRead::Unknown, "{tools:?}");
+            assert!(!pr.discussion.resolved_unknown);
+        }
+        // Comments listed flat do not say which threads are resolved, whichever tool gave them.
+        for tools in [
+            &["list_pull_requests", "pull_request_read"][..],
+            &["list_pull_requests", "get_pull_request_comments"],
+        ] {
+            let pr = failing_mcp(tools, FLAT);
+            assert_eq!(pr.threads.len(), 1);
+            assert!(pr.discussion.resolved_unknown, "{tools:?}");
+        }
+        let whole = mcp_provider(serve_github_mcp()).fetch_by_number(7).unwrap();
+        let whole = whole.expect("PR 7").info;
+        assert_eq!(whole.facts().checks_read, ChecksRead::All);
+        assert!(!whole.discussion.resolved_unknown);
+    }
+
     #[test]
     fn a_long_thread_from_the_mcp_server_is_counted() {
         const LONG_THREAD: &str = r#"{"review_threads":[{"is_resolved":false,"is_outdated":false,
@@ -4591,6 +4803,10 @@ mod tests {
         assert_eq!(discussion.conversation.len(), 1);
         assert_eq!(discussion.conversation[0].author, "carol");
         assert!(discussion.cut.is_empty());
+        assert!(
+            discussion.resolved_unknown,
+            "REST does not say which threads are resolved"
+        );
     }
 
     #[test]
@@ -4660,6 +4876,7 @@ mod tests {
         let (threads, discussion) = rest_provider(addr, Some("t")).fetch_discussion(42);
         assert_eq!(threads.len(), 1, "the threads GraphQL read are kept");
         assert!(threads[0].viewer_can_resolve, "and stay GraphQL's");
+        assert!(!discussion.resolved_unknown);
         assert!(discussion.unread.reviews);
         assert!(!discussion.unread.threads && !discussion.unread.conversation);
         assert_eq!(

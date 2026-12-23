@@ -841,6 +841,7 @@ impl AppState {
                 Some(ws) => {
                     self.reading.reread_failed();
                     self.config.target = ws.target.clone();
+                    self.base_not_resolved();
                     self.open_pr.fetching = None;
                     self.queue_opening_ended();
                     self.status_message = Some(
@@ -2399,6 +2400,7 @@ impl AppState {
             }
         }
 
+        self.base_resolved();
         let restored = pending.then == AfterReload::Restore;
         if matches!(
             pending.then,
@@ -2576,6 +2578,7 @@ impl AppState {
     /// never shown; and whatever was stored while the reload was on its way has not been
     /// listed. What was held back is asked for when that answer is there.
     fn reload_failed(&mut self, pending: PendingReload, message: &str) {
+        self.base_not_resolved();
         self.keep_review_on_screen(pending.previous);
         let status = format!("Reload failed: {message}");
         if matches!(pending.then, AfterReload::PullRequest { .. }) {

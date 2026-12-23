@@ -59,6 +59,16 @@ pub struct OverviewUi {
     more: Vec<More>,
     /// The issue whose text is unfolded, by its key.
     pub(crate) issue_open: Option<String>,
+    /// What the review was compared with before another base was asked for that has not
+    /// resolved yet.
+    base_before: Option<BaseBefore>,
+}
+
+/// Where a review had its base from.
+#[derive(Clone, Debug)]
+struct BaseBefore {
+    cli_base: Option<String>,
+    remembered: Option<String>,
 }
 
 impl OverviewUi {
@@ -130,6 +140,8 @@ pub struct OverviewPage {
     /// Indexes into the pull request's threads.
     pub open_threads: Vec<usize>,
     pub resolved_threads: Vec<usize>,
+    /// How they stand; `None` without any.
+    pub threads: Option<StateLine>,
     /// Oldest first.
     pub talk: Vec<Said>,
     /// The primary issue first, then those the branch or the pull request names.
@@ -171,6 +183,7 @@ impl OverviewPage {
             page.reviewers = overview::reviewer_rows(pr);
             (page.resolved_threads, page.open_threads) =
                 (0..pr.threads.len()).partition(|&at| pr.threads[at].is_resolved);
+            page.threads = overview::threads_line(pr).filter(|_| !pr.threads.is_empty());
             let reviews = pr.discussion.reviews.iter().enumerate();
             let comments = pr.discussion.conversation.iter().enumerate();
             let mut talk: Vec<_> = reviews
@@ -402,7 +415,7 @@ impl AppState {
             issue: None,
             kind: ProviderErrorKind::Other,
             retry_at: None,
-            message: message.to_string(),
+            message: overview::host_line(message),
         }));
     }
 
@@ -413,11 +426,10 @@ impl AppState {
         }
     }
 
-    /// The pull request was fetched again: it is the one at its host.
+    /// The pull request was fetched again: it is the one at its host, which has answered.
     pub(crate) fn pull_request_is_current(&mut self) {
-        if let HostState::Answered { at, .. } = self.host_state() {
-            self.set_host_state(HostState::Answered { at, moved: None });
-        }
+        let at = self.clock.now();
+        self.set_host_state(HostState::Answered { at, moved: None });
     }
 
     /// What the review on screen is. While another one is on its way it is still this one.
@@ -563,13 +575,38 @@ impl AppState {
         let Some(ws) = &self.workspace else {
             return;
         };
+        let before = BaseBefore {
+            cli_base: self.config.cli_base.clone(),
+            remembered: ws.session.base_ref_override.clone(),
+        };
         match ws.store.set_base_ref_override(ws.session.id, base) {
             Ok(()) => {
+                // Asked for twice in a row, what shows is still the one before the first.
+                self.overview.base_before.get_or_insert(before);
                 // A base from the command line would come before the one chosen here.
                 self.config.cli_base = None;
                 self.request_reload(AfterReload::Switched);
             }
             Err(e) => self.status_message = Some(format!("Could not save the base: {e}")),
+        }
+    }
+
+    /// The base that was asked for is the one the review is compared with now.
+    pub(crate) fn base_resolved(&mut self) {
+        self.overview.base_before = None;
+    }
+
+    /// The base that was asked for did not resolve: the review keeps the one it had, here and
+    /// at the next start.
+    pub(crate) fn base_not_resolved(&mut self) {
+        let Some(before) = self.overview.base_before.take() else {
+            return;
+        };
+        self.config.cli_base = before.cli_base;
+        if let Some(ws) = &self.workspace {
+            let base = before.remembered.as_deref();
+            // Failing that, the base stays stored and the next start says that it is gone.
+            let _ = ws.store.set_base_ref_override(ws.session.id, base);
         }
     }
 

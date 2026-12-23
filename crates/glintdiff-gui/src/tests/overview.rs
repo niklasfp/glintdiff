@@ -3,14 +3,15 @@
 
 use glintdiff_core::config::AssistantBackend;
 use glintdiff_core::overview::sample::SamplePage;
+use glintdiff_core::providers::{ChecksRead, LinkedDocument, PullRequestInfo};
 use glintdiff_core::store::{DerivedStatus, ReviewStatus};
 
 use super::changes::{git_in, window_of};
 use super::*;
 use crate::ASSISTANT_INPUT_KEY;
-use crate::focus_ui::OVERVIEW_SCROLL_KEY;
+use crate::focus_ui::{OVERVIEW_PANE_KEY, OVERVIEW_SCROLL_KEY};
 use crate::frame_ui::WindowTab;
-use crate::overview_ui::{MapLine, Said, SampleHost, map_lines, overview_scene};
+use crate::overview_ui::{MapLine, More, Said, SampleHost, map_lines, overview_scene};
 use crate::overview_view::map_card_key;
 
 /// A window of `width` on a canned review.
@@ -683,4 +684,240 @@ fn tab_reaches_the_buttons_of_the_page_and_enter_presses_them() {
     for key in ["overview-only-new", "overview-continue"] {
         assert!(reached.iter().any(|k| k == key), "{key} in {reached:?}");
     }
+}
+
+/// Presses Tab until `key` has the keyboard.
+fn tab_to(rt: &mut Runtime<AppState>, key: &str) {
+    for _ in 0..120 {
+        if focused_key(rt).as_deref() == Some(key) {
+            return;
+        }
+        press(rt, Key::Tab, plain());
+    }
+    panic!("Tab does not reach {key}");
+}
+
+#[test]
+fn a_button_with_the_keyboard_gets_enter_and_space_and_the_review_goes_on_only_without_one() {
+    let fx = four_files();
+    let space = || Key::Text(" ".into());
+    for key in [Key::Enter, space()] {
+        // A file that is not the next one.
+        let mut rt = overview_of(&fx);
+        assert_eq!(rt.state.overview_page().next.map(|(at, _)| at), Some(0));
+        tab_to(&mut rt, &map_card_key("src/c.rs"));
+        press(&mut rt, key.clone(), plain());
+        settle(&mut rt);
+        assert_eq!(rt.state.shown_path(), Some("src/c.rs"), "{key:?}");
+        assert_eq!(rt.state.tab(), WindowTab::Changes);
+
+        // Nothing has it: the review goes on.
+        let mut rt = overview_of(&fx);
+        assert_eq!(focused_key(&rt).as_deref(), Some(OVERVIEW_PANE_KEY));
+        press(&mut rt, key.clone(), plain());
+        settle(&mut rt);
+        assert_eq!(rt.state.shown_path(), Some("src/a.rs"), "{key:?}");
+        assert_eq!(rt.state.tab(), WindowTab::Changes);
+
+        // Reading from the host, and what only shows more of the page, stay on the page.
+        let (_fx, mut rt) = page_of(SamplePage::Long, SampleHost::Answered);
+        tab_to(&mut rt, "overview-threads-all");
+        press(&mut rt, key.clone(), plain());
+        settle(&mut rt);
+        assert_eq!(rt.state.tab(), WindowTab::Overview, "{key:?}");
+        assert!(rt.state.overview.shows(More::OpenThreads), "{key:?}");
+        let (_fx, mut rt) = page_of(SamplePage::PullRequest, SampleHost::SignedOut);
+        let before = rt.state.host_state();
+        tab_to(&mut rt, "btn-sync-external");
+        press(&mut rt, key.clone(), plain());
+        assert!(rt.state.is_syncing_external() || rt.state.host_state() != before);
+        settle(&mut rt);
+        assert_eq!(rt.state.tab(), WindowTab::Overview, "{key:?}");
+    }
+}
+
+#[test]
+fn the_description_is_one_element_whether_it_is_folded_or_whole() {
+    let (_fx, mut rt) = page_at(760.0, SamplePage::Long, SampleHost::Answered);
+    let height = |rt: &Runtime<AppState>| element_rect(rt, "overview-description-text")[3];
+    let folded = height(&rt);
+    tab_to(&mut rt, "overview-description-more");
+    for whole in [true, false] {
+        press(&mut rt, Key::Enter, plain());
+        settle(&mut rt);
+        assert_eq!(rt.state.overview.shows(More::Description), whole);
+        assert_eq!(height(&rt) > folded, whole);
+        let focused = focused_key(&rt);
+        assert_eq!(focused.as_deref(), Some("overview-description-more"));
+    }
+}
+
+#[test]
+fn a_merged_branch_is_said_to_be_merged_and_offers_no_empty_comparison() {
+    let fx = behind_fixture();
+    let repo = &fx.config.repo_path;
+    git_in(repo, &["push", "origin", "feat/own:main"]);
+    let mut rt = overview_of(&fx);
+    assert!(shows(&rt, "overview-behind"));
+    let page = said(&rt);
+    assert!(
+        page.contains("in origin/main already: this is merged"),
+        "{page}"
+    );
+    assert!(!shows(&rt, "overview-compare-upstream"));
+
+    // What is not committed is all there is to compare then.
+    std::fs::write(repo.join("src/own.rs"), "pub fn own() { todo!() }\n").unwrap();
+    text_key(&mut rt, "r");
+    settle(&mut rt);
+    click(&mut rt, "overview-compare-upstream");
+    settle(&mut rt);
+    assert_eq!(rt.state.entries.len(), 1);
+}
+
+#[test]
+fn a_base_that_does_not_resolve_leaves_the_one_from_the_command_line() {
+    let mut fx = behind_fixture();
+    fx.config.cli_base = Some("main".into());
+    let mut rt = overview_of(&fx);
+    // The repository cannot be read when it is asked for.
+    let head = fx.config.repo_path.join(".git/HEAD");
+    let whole = std::fs::read(&head).unwrap();
+    std::fs::write(&head, "no ref\n").unwrap();
+    click(&mut rt, "overview-compare-upstream");
+    settle(&mut rt);
+    let status = rt.state.status_message.clone().unwrap_or_default();
+    assert!(status.starts_with("Reload failed"), "{status}");
+    assert_eq!(rt.state.config.cli_base.as_deref(), Some("main"));
+    assert_eq!(text_of_key(&rt, "overview-base"), "main");
+    let ws = rt.state.workspace.as_ref().unwrap();
+    assert_eq!(ws.session.base_ref_override, None);
+    // The next start is not asked to compare with it either.
+    std::fs::write(&head, whole).unwrap();
+    fx.config.cli_base = None;
+    let rt = overview_of(&fx);
+    assert_ne!(text_of_key(&rt, "overview-base"), "origin/main");
+}
+
+#[test]
+fn a_fetched_pull_request_takes_the_note_of_a_failure_away() {
+    let (_fx, mut rt) = page_of(SamplePage::PullRequest, SampleHost::Offline);
+    assert!(shows(&rt, "overview-host-note"));
+    rt.update(|s, _| s.pull_request_is_current());
+    settle(&mut rt);
+    assert!(!shows(&rt, "overview-host-note"));
+}
+
+#[test]
+fn what_the_host_did_not_say_is_not_said_to_be_fine() {
+    let (_fx, mut rt) = page_of(SamplePage::PullRequest, SampleHost::Answered);
+    let change = |rt: &mut Runtime<AppState>, change: fn(&mut PullRequestInfo)| {
+        rt.update(move |s, _| {
+            let mut external = s.external.clone();
+            change(external.pull_request.as_mut().unwrap());
+            s.set_external(external);
+        });
+        settle(rt);
+        said(rt)
+    };
+    let page = change(&mut rt, |pr| pr.checks.clear());
+    assert!(page.contains("None ran for this pull request."), "{page}");
+    let page = change(&mut rt, |pr| {
+        pr.discussion.facts.checks_read = ChecksRead::Unknown;
+    });
+    assert!(!page.contains("None ran"), "{page}");
+    assert!(page.contains("GitHub did not say how the checks stand."));
+
+    // Read over REST: nothing says which threads are resolved.
+    let page = change(&mut rt, |pr| pr.discussion.resolved_unknown = true);
+    assert!(!page.contains("Open threads"), "{page}");
+    assert!(page.contains("not known which are resolved."), "{page}");
+    // All that were read are resolved, and there are more.
+    let page = change(&mut rt, |pr| {
+        pr.discussion.resolved_unknown = false;
+        pr.discussion.cut.threads = true;
+        pr.threads.iter_mut().for_each(|t| t.is_resolved = true);
+    });
+    assert!(!page.contains("Every thread is resolved"), "{page}");
+    assert!(page.contains("Every thread that was read is resolved, but there are more."));
+}
+
+#[test]
+fn a_hosts_words_are_plain_text_wherever_they_show() {
+    let (_fx, mut rt) = page_of(SamplePage::PullRequest, SampleHost::Answered);
+    // Turned around, invisible, and over several lines.
+    const BAD: &str = "ab\u{202e}cd\u{200b}ef\nnext";
+    rt.update(|s, _| {
+        let mut external = s.external.clone();
+        let pr = external.pull_request.as_mut().unwrap();
+        for text in [&mut pr.title, &mut pr.head_ref, &mut pr.base_ref] {
+            *text = BAD.into();
+        }
+        for thread in &mut pr.threads {
+            thread
+                .comments
+                .iter_mut()
+                .for_each(|c| c.author = BAD.into());
+        }
+        let talk = &mut pr.discussion;
+        talk.conversation
+            .iter_mut()
+            .for_each(|c| c.author = BAD.into());
+        talk.reviews.iter_mut().for_each(|r| r.author = BAD.into());
+        for issue in &mut external.issues {
+            issue.title = BAD.into();
+            issue.description_md = format!("{BAD}\n  indented");
+            issue.acceptance_criteria_md = None;
+            issue.linked_docs = vec![LinkedDocument {
+                title: BAD.into(),
+                url: "https://example.com/spec".into(),
+                excerpt_md: Some(BAD.into()),
+            }];
+        }
+        s.overview.issue_open = external
+            .issues
+            .first()
+            .map(|issue| issue.display_key.clone());
+        s.set_external(external);
+    });
+    settle(&mut rt);
+    assert_eq!(text_of_key(&rt, "pr-title"), "ab cd ef next");
+    let page = drawn_text(&rt);
+    assert!(page.contains("Spec: ab cd ef next"), "{page}");
+    assert!(page.contains("  indented"), "a longer text keeps its lines");
+    for hidden in ['\u{202e}', '\u{200b}'] {
+        assert!(!page.contains(hidden), "{hidden:?} in {page:?}");
+    }
+}
+
+#[test]
+fn the_title_of_a_pull_request_has_the_room_of_the_worktree_in_a_narrow_window() {
+    let worktrees = |rt: &mut Runtime<AppState>| {
+        rt.update(|s, _| s.worktrees = glintdiff_core::refs::sample_worktrees());
+        settle(rt);
+    };
+    let (_fx, mut rt) = page_at(760.0, SamplePage::Branch, SampleHost::Answered);
+    worktrees(&mut rt);
+    assert!(shows(&rt, "toolbar-worktree-badge"));
+    let (_fx, mut rt) = page_at(760.0, SamplePage::PullRequest, SampleHost::Answered);
+    worktrees(&mut rt);
+    assert!(!shows(&rt, "toolbar-worktree-badge"));
+}
+
+#[test]
+fn a_question_that_wraps_stands_under_the_first_one() {
+    let (_fx, rt) = page_at(760.0, SamplePage::PullRequest, SampleHost::Answered);
+    let left = element_rect(&rt, "overview-questions")[0];
+    let y = element_rect(&rt, "overview-ask-else")[1];
+    let elements = rt.elements();
+    let above = |key: &str| key.starts_with("overview-ask-") && key != "overview-ask-else";
+    let first = elements
+        .iter()
+        .find(|e| e.key.as_deref().is_some_and(above) && e.rect[1] < y);
+    assert!(first.is_some(), "it is on a line of its own here");
+    // Its words, which have no border or fill around them.
+    let words = elements
+        .iter()
+        .find(|e| e.text.as_deref() == Some("Ask something else"));
+    assert_eq!(words.expect("its words").rect[0], left);
 }

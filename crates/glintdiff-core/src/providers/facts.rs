@@ -43,6 +43,21 @@ impl MergeState {
     }
 }
 
+/// How much of a pull request's checks was read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChecksRead {
+    /// All of them, so none means that none ran.
+    All,
+    /// The first ones: the host has more.
+    Cut,
+    /// A request for them failed, was never made, or an older version of GlintDiff stored the
+    /// pull request. What is missing says nothing.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
 /// What one reviewer said last.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewerVerdict {
@@ -66,8 +81,12 @@ pub struct PrFacts {
     pub requested: Vec<String>,
     /// The latest word of each reviewer, newest first. `None` when it was not read.
     pub verdicts: Option<Vec<ReviewerVerdict>>,
-    /// The checks could not be read, so a missing check says nothing.
-    pub checks_unread: bool,
+    pub checks_read: ChecksRead,
+    /// When the checks shown were read, while a later fetch of the same commit could not read
+    /// them all.
+    pub checks_kept_from: Option<DateTime<Utc>>,
+    /// The commit the pull request's head was at, which its checks are of.
+    pub head_sha: Option<String>,
 }
 
 impl PrFacts {
@@ -111,7 +130,13 @@ impl PrFacts {
             merge: MergeState::from_github(val),
             requested,
             verdicts: None,
-            checks_unread: false,
+            checks_read: ChecksRead::Unknown,
+            checks_kept_from: None,
+            head_sha: val
+                .pointer("/head/sha")
+                .and_then(Value::as_str)
+                .filter(|sha| !sha.is_empty())
+                .map(str::to_string),
         }
     }
 
@@ -119,7 +144,7 @@ impl PrFacts {
     pub(crate) fn with_payload(self, payload: PrFacts) -> Self {
         Self {
             verdicts: self.verdicts,
-            checks_unread: self.checks_unread || payload.checks_unread,
+            checks_read: self.checks_read,
             ..payload
         }
     }

@@ -101,8 +101,9 @@ pub struct IssueReference {
     pub kind: ReferenceKind,
     /// Where it was found, highest priority first.
     pub sources: Vec<ReferenceSource>,
-    /// A word such as `Fixes` or `Refs` stands before it somewhere, so whoever wrote it said
-    /// that the change belongs to it.
+    /// Whoever wrote it said that the change belongs to it: a word such as `Fixes` or `Refs`
+    /// stands before it somewhere, or it is an issue tracker's key that a commit's subject
+    /// starts with or has as its scope.
     #[serde(default)]
     pub named: bool,
 }
@@ -113,7 +114,7 @@ impl IssueReference {
     /// The branch name and the pull request are about the review as a whole. A commit message
     /// is not: the number a host puts at the end of a squash merge (`Title (#177)`) is the
     /// pull request that was merged, and a key mentioned in passing can be anything. There
-    /// only a word that ties the change to the issue counts.
+    /// only what ties the change to the issue counts ([`Self::named`]).
     pub fn can_be_primary(&self) -> bool {
         self.named
             || self.sources.iter().any(|source| match source {
@@ -756,8 +757,9 @@ pub fn collect_references(
 ) -> Vec<IssueReference> {
     let own_pr_key = own_pr.map(|n| format!("#{n}"));
     let mut out: Vec<IssueReference> = Vec::new();
+    // `keyword` is widened here to whatever ties the change to a reference.
     let mut add = |source: ReferenceSource, mut matches: Vec<ReferenceMatch>| {
-        // A reference after `Fixes` or `Refs` says more than one mentioned in passing.
+        // Such a reference says more than one mentioned in passing.
         matches.sort_by_key(|m| !m.keyword);
         for m in matches {
             let named = m.keyword;
@@ -802,15 +804,50 @@ pub fn collect_references(
         );
     }
     for (subject, _) in commits {
-        add(
-            ReferenceSource::CommitSubject,
-            resolver.find_in_text(subject),
-        );
+        let mut found = resolver.find_in_text(subject);
+        for m in &mut found {
+            m.keyword |= heads_subject(subject, m);
+        }
+        add(ReferenceSource::CommitSubject, found);
     }
     for (_, body) in commits {
         add(ReferenceSource::CommitBody, resolver.find_in_text(body));
     }
     out
+}
+
+/// Whether the commit subject `subject` is headed by the issue tracker key `m`: `PROJ-1: …`,
+/// `PROJ-1 …`, `[PROJ-1] …` or `feat(PROJ-1): …`. A GitHub number never is: hosts write
+/// those into subjects themselves. A key that no pattern vouches for (`UTF-8`) is one only with
+/// the punctuation.
+fn heads_subject(subject: &str, m: &ReferenceMatch) -> bool {
+    if m.is_url || m.reference.kind == ReferenceKind::GitHub {
+        return false;
+    }
+    let (before, after) = (&subject[..m.range.start], &subject[m.range.end..]);
+    match before.trim_start() {
+        "" => {
+            after.starts_with(':')
+                || (m.reference.kind == ReferenceKind::Pattern
+                    && (after.is_empty() || after.starts_with(char::is_whitespace)))
+        }
+        "[" => after.starts_with(']'),
+        "(" => after.starts_with(')'),
+        before => {
+            // `type(scope): …`, `type(scope)!: …`
+            let Some((kind, scope)) = before.split_once('(') else {
+                return false;
+            };
+            let Some((rest, title)) = after.split_once(')') else {
+                return false;
+            };
+            !kind.is_empty()
+                && kind.chars().all(|c| c.is_alphanumeric() || c == '-')
+                && !scope.contains(')')
+                && !rest.contains('(')
+                && title.strip_prefix('!').unwrap_or(title).starts_with(':')
+        }
+    }
 }
 
 /// The issue number of a `#37` key of the repository's own GitHub remote.
@@ -1579,6 +1616,33 @@ mod tests {
             primary(&[("feat: new pane (#177)", "Fixes #12")]),
             (2, Some("#12".to_string()))
         );
+        // An issue tracker's key at the head of a subject, or as its scope, is one.
+        for subject in [
+            "PROJ-9: harden auth",
+            "PROJ-9 harden auth",
+            "[PROJ-9] harden auth",
+            "feat(PROJ-9): harden auth",
+            "feat(auth/PROJ-9)!: harden auth",
+        ] {
+            let found = primary(&[(subject, "")]);
+            assert_eq!(found, (1, Some("PROJ-9".to_string())), "{subject}");
+        }
+        for subject in [
+            "revert(auth): undo (PROJ-9): again",
+            "harden auth (PROJ-9)",
+            "as (PROJ-9) said: harden auth",
+            "#37: harden auth",
+            "[#37] harden auth",
+            "feat(#37): harden auth",
+        ] {
+            assert_eq!(primary(&[(subject, "")]), (1, None), "{subject}");
+        }
+        // Without a pattern the punctuation has to say it: `UTF-8` is no key.
+        let guess = LinkResolver::new(Vec::new(), None);
+        for (subject, named) in [("UTF-8 names", false), ("PROJ-9: names", true)] {
+            let refs = collect_references(&guess, "tidy", None, None, &[(subject, "")], None);
+            assert_eq!(refs[0].can_be_primary(), named, "{subject}");
+        }
         // The same key mentioned first and named later is one reference that is named.
         assert_eq!(
             primary(&[("PROJ-9 again", ""), ("done", "Refs: PROJ-9")]),

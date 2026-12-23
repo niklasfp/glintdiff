@@ -12,8 +12,8 @@ use crate::issues::{IssueId, IssueInfo, state::jira_state};
 use crate::providers::facts::{MergeState, PrFacts, ReviewerVerdict};
 use crate::providers::github::GitHubRepoRef;
 use crate::providers::{
-    CiCheck, ExternalReviewContext, PrDiscussion, PrReviewSummary, PrReviewThread, PrThreadComment,
-    PullRequestInfo, ReviewState,
+    ChecksRead, CiCheck, ExternalReviewContext, PrDiscussion, PrReviewSummary, PrReviewThread,
+    PrThreadComment, PullRequestInfo, ReviewState,
 };
 use crate::references::{IssuePin, LinkResolver, collect_references};
 use crate::refs::AheadBehind;
@@ -84,6 +84,7 @@ pub fn review(page: SamplePage) -> SampleReview {
                     ..AheadBehind::default()
                 },
                 already_there: 6,
+                merged: false,
             });
             review
         }
@@ -451,7 +452,8 @@ fn pull_request_info() -> PullRequestInfo {
                     verdict("Jon Reyes", ReviewState::Approved, 20),
                     verdict("Priya Nair", ReviewState::ChangesRequested, 72),
                 ]),
-                checks_unread: false,
+                checks_read: ChecksRead::All,
+                ..PrFacts::default()
             },
             ..PrDiscussion::default()
         },

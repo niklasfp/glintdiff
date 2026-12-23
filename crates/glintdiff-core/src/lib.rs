@@ -96,9 +96,9 @@ use crate::overview::{HostState, SyncFailure};
 use crate::preview::{BlobPreview, DiffPreview, inspect_blob};
 use crate::providers::github::{GitHubRepoRef, parse_github_remote};
 use crate::providers::{
-    ExternalReviewContext, IssueTrackerProvider, PublishReviewRequest, PullRequestInfo, SyncReport,
-    build_atlassian_provider, build_github_issue_provider, build_github_provider,
-    fetch_github_autolinks,
+    ExternalReviewContext, IssueTrackerProvider, PublishReviewRequest, PullRequestInfo,
+    PullRequestProvider, SyncReport, build_atlassian_provider, build_github_issue_provider,
+    build_github_provider, fetch_github_autolinks,
 };
 use crate::pull_request::{PRUNE_AFTER_DAYS, PullRequestKey, review_branch};
 use crate::range_marks::{FileMarks, KnownMerges, SideMark, Sides, Standing};
@@ -152,6 +152,12 @@ pub const MAX_LINE_DISPLAY_CHARS: usize = 10_000;
 /// Most issue references whose details one sync fetches. Further references stay links.
 pub const MAX_SYNCED_ISSUES: usize = 20;
 
+/// Most files that are not reviewed but have marked hunks whose hunks are counted for a list.
+/// Each takes a diff.
+const MAX_FILES_WITH_COUNTED_HUNKS: usize = 50;
+/// Most ways of grouping the changes of such a file into hunks that are tried.
+const MAX_HUNK_GROUPINGS: usize = 12;
+
 /// Enriched file entry combining Git stats, triage bucket, review status, and comment counts.
 #[derive(Clone, Debug)]
 pub struct ReviewedFileEntry {
@@ -165,8 +171,8 @@ pub struct ReviewedFileEntry {
     /// In a part of a range: what is shown of the file is marked, and the file is not
     /// reviewed, because there is more of it that never was.
     pub shown_reviewed: bool,
-    /// How many hunks of the file were marked reviewed one by one, now or in an earlier
-    /// version of it: more than none is a file somebody started on.
+    /// How many hunks the file has now are marked reviewed one by one: more than none is a file
+    /// somebody started on. Counted for a file that is not reviewed at all, else 0.
     pub marked_hunks: usize,
 }
 
@@ -982,7 +988,8 @@ impl ReviewWorkspace {
             ..Default::default()
         };
 
-        let marked_hunks = self.store.count_marked_hunks(self.session.id)?;
+        let mut marked_paths = self.store.paths_with_marked_hunks(self.session.id)?;
+        let mut hunks_left_to_look_at = MAX_FILES_WITH_COUNTED_HUNKS;
         let mut entries = Vec::with_capacity(stats.len());
         for stat in stats {
             let saved = file_reviews.get(&stat.path);
@@ -1008,8 +1015,18 @@ impl ReviewWorkspace {
                     summary.elsewhere.add(&stat.path);
                 }
             }
+            let started = status == DerivedStatus::Unreviewed
+                && hunks_left_to_look_at > 0
+                && marked_paths.remove(&stat.path);
+            let marked_hunks = if started {
+                hunks_left_to_look_at -= 1;
+                // A file that cannot be read now has no hunk to show as reviewed.
+                self.count_marked_hunks(&stat).unwrap_or(0)
+            } else {
+                0
+            };
             let mut entry = ReviewedFileEntry {
-                marked_hunks: marked_hunks.get(&stat.path).copied().unwrap_or(0),
+                marked_hunks,
                 has_snapshot: saved.is_some_and(|r| r.has_snapshot),
                 stat,
                 base_bucket,
@@ -1035,6 +1052,58 @@ impl ReviewWorkspace {
         self.note_whether_head_is_finished(&summary)?;
 
         Ok((entries, summary))
+    }
+
+    /// How many of the hunks the file of `stat` has now are marked reviewed. The marks of a file
+    /// are kept by what a hunk changes and outlive the version they were made in, so only a
+    /// diff says which of them are of a hunk that is still there. How much context the reader
+    /// had decides which changes were one hunk, so the other groupings are tried until one has
+    /// a mark.
+    fn count_marked_hunks(&self, stat: &FileChangeStat) -> Result<usize> {
+        let saved = self.store.list_hunk_reviews(self.session.id, &stat.path)?;
+        let read = self.read_changed_file(stat, false)?;
+        let count = |opts: &DiffOptions| {
+            let diff = Self::diff_of(&read, opts);
+            let keys = self.hunk_keys(&read.stat, &diff);
+            let marked = |key: &&String| saved.get(*key) == Some(&ReviewStatus::Reviewed);
+            keys.iter().filter(marked).count()
+        };
+        let context = |context_lines| DiffOptions {
+            context_lines,
+            ..DiffOptions::default()
+        };
+        let usual = count(&DiffOptions::default());
+        if usual > 0 {
+            return Ok(usual);
+        }
+        let apart = Self::diff_of(&read, &context(0));
+        let mut others: Vec<usize> = apart
+            .hunks
+            .windows(2)
+            .map(|pair| {
+                let gap = |a: u32, n: u32, b: u32| b.saturating_sub(a.saturating_add(n)) as usize;
+                let old = gap(pair[0].old_start, pair[0].old_count, pair[1].old_start);
+                let new = gap(pair[0].new_start, pair[0].new_count, pair[1].new_start);
+                // The least context that makes one hunk of the two.
+                old.max(new).div_ceil(2)
+            })
+            .filter(|&lines| lines <= config::MAX_CONTEXT_LINES)
+            .chain([0])
+            .collect();
+        others.sort_unstable();
+        others.dedup();
+        others.truncate(MAX_HUNK_GROUPINGS);
+        let whole = DiffOptions {
+            expand_all_context: true,
+            ..DiffOptions::default()
+        };
+        Ok(others
+            .into_iter()
+            .map(context)
+            .chain([whole])
+            .map(|opts| count(&opts))
+            .find(|&marked| marked > 0)
+            .unwrap_or(0))
     }
 
     /// The files with line comments to publish that are not among the committed changes of the
@@ -1977,13 +2046,12 @@ impl ReviewWorkspace {
                                     Some(pr)
                                 })
                         }
-                        None => provider
-                            .fetch_for_branch(self.context.branch())
-                            .and_then(|pr| match pr {
-                                Some(pr) => {
-                                    Ok(Some(self.store.upsert_pr_cache(self.session.id, &pr)?))
-                                }
-                                None => Ok(None),
+                        None => self
+                            .sync_pull_request_of_branch(pull_request.as_ref(), provider.as_ref())
+                            .map(|(pr, gone)| {
+                                newer.clone_from(&gone);
+                                warnings.extend(gone);
+                                pr
                             }),
                     };
                     match synced {
@@ -2057,7 +2125,11 @@ impl ReviewWorkspace {
                     }
                 }
                 Ok(None) => {}
-                Err(e) => warnings.push(format!("GitHub provider: {e}")),
+                Err(e) => {
+                    let keys = to_fetch.iter().filter(|(_, route)| for_github(*route));
+                    failures.extend(keys.map(|(key, _)| SyncFailure::of(Some(key), &e)));
+                    warnings.push(format!("GitHub provider: {e}"));
+                }
             }
         }
         if to_fetch.iter().any(|(_, route)| for_atlassian(*route)) {
@@ -2074,7 +2146,11 @@ impl ReviewWorkspace {
                     }
                 }
                 Ok(None) => {}
-                Err(e) => warnings.push(format!("Atlassian provider: {e}")),
+                Err(e) => {
+                    let keys = to_fetch.iter().filter(|(_, route)| for_atlassian(*route));
+                    failures.extend(keys.map(|(key, _)| SyncFailure::of(Some(key), &e)));
+                    warnings.push(format!("Atlassian provider: {e}"));
+                }
             }
         }
 
@@ -2087,6 +2163,34 @@ impl ReviewWorkspace {
             host,
             failures,
         })
+    }
+
+    /// Asks the host for the pull request of the branch and stores it. A provider can list open
+    /// ones only: when it names none, the one that was stored is asked for by its number, so
+    /// that it is not shown as open once it is merged. The second value says so when the host
+    /// has nothing of that number either.
+    fn sync_pull_request_of_branch(
+        &self,
+        stored: Option<&PullRequestInfo>,
+        provider: &dyn PullRequestProvider,
+    ) -> Result<(Option<PullRequestInfo>, Option<String>)> {
+        let mut found = provider.fetch_for_branch(self.context.branch())?;
+        let mut gone = None;
+        if let (None, Some(stored)) = (&found, stored) {
+            let number = stored.number;
+            found = provider.fetch_by_number(number)?.map(|lookup| lookup.info);
+            if found.is_none() {
+                gone = Some(format!(
+                    "{} lists no pull request of this branch any more, so what is shown of \
+                     PR #{number} is old",
+                    stored.host_name()
+                ));
+            }
+        }
+        let stored = found
+            .map(|pr| self.store.upsert_pr_cache(self.session.id, &pr))
+            .transpose()?;
+        Ok((stored, gone))
     }
 
     /// Publishes an explicitly human-confirmed review to the configured Pull Request host. The
