@@ -71,27 +71,35 @@ impl ReviewWorkspace {
 
     /// The line of `to` that line `line` of `from` is: the same line where it is unchanged,
     /// else the one that stands in its place. An error when either side has no text to
-    /// compare: a file that is not there, or is not text.
-    pub fn line_in_version(&self, from: &LineIn, line: u32, to: &FileVersion) -> Result<u32> {
+    /// compare: a file that is not there, is not text, or is over the load limit, unless
+    /// `allow_large` says that the reader loads it whole.
+    pub fn line_in_version(
+        &self,
+        from: &LineIn,
+        line: u32,
+        to: &FileVersion,
+        allow_large: bool,
+    ) -> Result<u32> {
         let from = match from {
             LineIn::Shown(shown) => shown
                 .content()
                 .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
                 .ok_or_else(|| no_lines(shown.path())),
-            LineIn::Version(version) => self.text_of_version(version),
+            LineIn::Version(version) => self.text_of_version(version, allow_large),
         }?;
-        Ok(line_across(&from, &self.text_of_version(to)?, line))
+        let to = self.text_of_version(to, allow_large)?;
+        Ok(line_across(&from, &to, line))
     }
 
-    fn text_of_version(&self, version: &FileVersion) -> Result<String> {
+    fn text_of_version(&self, version: &FileVersion, allow_large: bool) -> Result<String> {
         let path = &version.path;
         let blob = match &version.rev {
-            Some(rev) => self.git.read_repo_file_at_rev(path, rev, true),
+            Some(rev) => self.git.read_repo_file_at_rev(path, rev, allow_large),
             None => self
                 .git
-                .read_repo_file(&self.context, &version.target, path, true),
+                .read_repo_file(&self.context, &version.target, path, allow_large),
         }?;
-        if blob.bytes.is_none() || blob.is_binary {
+        if blob.truncated || blob.bytes.is_none() || blob.is_binary {
             return Err(no_lines(path));
         }
         Ok(blob.text)

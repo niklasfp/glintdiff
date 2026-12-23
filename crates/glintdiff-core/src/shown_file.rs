@@ -36,6 +36,23 @@ pub enum ShownFile {
     Source(Arc<SourceFileBlob>),
 }
 
+/// Two are equal when they are the same reading of the file: texts are not compared.
+impl PartialEq for ShownFile {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Source(one), Self::Source(other)) => Arc::ptr_eq(one, other),
+            (
+                Self::Diff { stat, blobs },
+                Self::Diff {
+                    stat: of,
+                    blobs: other,
+                },
+            ) => stat == of && Arc::ptr_eq(blobs, other),
+            _ => false,
+        }
+    }
+}
+
 impl ShownFile {
     /// `None` when the pane shows no content of the file (it was too large to read), so
     /// there is nothing to keep.

@@ -154,6 +154,8 @@ pub enum WorkerReq<F: WorkerFrontend> {
         from: Box<LineIn>,
         line: u32,
         to: Box<FileVersion>,
+        /// The reader has the file loaded whole, also over the load limit.
+        allow_large: bool,
     },
     /// Look whether the file on screen has another content by now. Reads the file and
     /// computes nothing. Answered with [`WorkerResp::ShownCompared`].
@@ -533,6 +535,8 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
         }
         WorkerReq::ListRefs { seq } => {
             let now = chrono::Utc::now().timestamp();
+            // The commits of a branch that is new in this list are named after it.
+            ws.forget_ref_names();
             match crate::refs::list_refs(&ws.git, now) {
                 Ok(mut refs) => {
                     // The branches are worth showing without them.
@@ -664,9 +668,10 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
             from,
             line,
             to,
+            allow_large,
         } => WorkerResp::LineFound {
             seq,
-            line: ws.line_in_version(&from, line, &to).ok(),
+            line: ws.line_in_version(&from, line, &to, allow_large).ok(),
         },
         WorkerReq::LoadFile {
             seq,

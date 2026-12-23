@@ -1307,6 +1307,10 @@ pub const BROWSE_RETURN_HINT: &str = "Esc returns to the working tree";
 /// browsed commit.
 pub const BROWSE_AI_NOTE: &str = "The assistant reads the review, not the browsed ref.";
 
+/// The same while one file is read as an older commit has it.
+pub const VERSION_AI_NOTE: &str =
+    "The assistant reads the file as the review has it, not the older version shown here.";
+
 /// What a search dialog says while Repo View browses a ref: whose files its matches come
 /// from, so a match is never taken for the working tree's.
 pub fn browse_search_note(browse: Option<&BrowseRef>) -> Option<String> {

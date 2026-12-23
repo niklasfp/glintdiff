@@ -1121,6 +1121,7 @@ fn a_version_of_a_file_and_the_line_in_it_are_answered_in_order() {
             rev: None,
             target: target.clone(),
         }),
+        allow_large: false,
     };
     worker.send(find(2, "lib.rs"));
     worker.send(find(3, "gone.rs"));
