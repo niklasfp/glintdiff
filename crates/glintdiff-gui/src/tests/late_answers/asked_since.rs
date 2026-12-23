@@ -15,7 +15,7 @@ fn palette_gives_back(rt: &mut Runtime<AppState>, field: &'static str, when: &st
     assert!(!rt.state.palette_open, "{when}");
     assert!(field_has_focus(rt, field), "{field} {when}");
     let tab = rt.state.tab();
-    text_key(rt, "3");
+    text_key(rt, "4");
     assert_eq!(rt.state.tab(), tab, "typed, not a tab key, {when}");
 }
 
@@ -26,17 +26,15 @@ fn a_field_under_a_dialog_has_the_keyboard_again_when_the_dialog_closes() {
     for arrives in [false, true] {
         let when = format!("a commit arrives: {arrives}");
         if arrives {
-            rt.update(|s, _| {
-                s.history.cursor = 0;
-                s.history_activate();
-            });
+            let newest = listed_commits(&rt.state)[0].clone();
+            rt.update(|s, _| s.press_commit(&newest));
         }
         type_into(&mut rt, COMMIT_FILTER_KEY);
         text_key(&mut rt, "a");
         press(&mut rt, Key::Text("k".into()), command());
         deliver(&mut rt);
         palette_gives_back(&mut rt, COMMIT_FILTER_KEY, &when);
-        assert_eq!(rt.state.focused_pane(), FocusPane::Diff, "{when}");
+        assert_eq!(rt.state.focused_pane(), FocusPane::Files, "{when}");
         rt.update(|s, tx| {
             s.history.filter.clear();
             s.focus_pane(FocusPane::Diff, tx);
@@ -65,7 +63,7 @@ fn the_question_box_under_a_dialog_has_the_keyboard_again_after_a_review_arrived
         crate::ASSISTANT_INPUT_KEY,
         "after the review arrived",
     );
-    assert_eq!(rt.state.assistant_input.text, "3");
+    assert_eq!(rt.state.assistant_input.text, "4");
 }
 
 #[test]
@@ -107,8 +105,8 @@ fn a_repository_that_arrives_leaves_the_dialog_that_was_opened_since() {
         while answer(&mut rt) {
             assert!(rt.state.dialog_open(), "⌘{chord} is still there");
         }
-        text_key(&mut rt, "3");
-        assert_eq!(typed(&rt.state), "a3", "⌘{chord}");
+        text_key(&mut rt, "4");
+        assert_eq!(typed(&rt.state), "a4", "⌘{chord}");
         press(&mut rt, Key::Escape, plain());
         deliver(&mut rt);
         assert!(!rt.state.dialog_open(), "⌘{chord}");
@@ -189,8 +187,8 @@ fn a_repository_that_arrives_under_home_leaves_the_filter_line_as_it_is() {
         assert!(rt.state.home.open);
         assert!(field_has_focus(&rt, QUEUE_FILTER_KEY));
     }
-    text_key(&mut rt, "3");
-    assert_eq!(rt.state.queue.filter.text, "a3");
+    text_key(&mut rt, "4");
+    assert_eq!(rt.state.queue.filter.text, "a4");
     assert_eq!(active(&rt.state).title.name, "feat/linked");
 }
 
@@ -243,8 +241,8 @@ fn what_arrives_under_settings_leaves_them_as_they_are() {
         while answer(&mut rt) {
             half_done(&rt, "a", to);
         }
-        text_key(&mut rt, "3");
-        half_done(&rt, "a3", to);
+        text_key(&mut rt, "4");
+        half_done(&rt, "a4", to);
         let at = to.parse::<usize>().unwrap() - 1;
         assert_eq!(active(&rt.state).id, items[at].id);
         // Out of the field, and out of Settings: the review that arrived is under them.
@@ -398,9 +396,9 @@ const HOME_QUESTIONS: [HomeQuestion; 2] = [
             });
             rest(rt);
             type_into(rt, QUEUE_SAVE_VIEW_NAME_KEY);
-            text_key(rt, "3");
+            text_key(rt, "4");
         },
-        |s| s.queue.save_view.is_some() && s.queue.save_view_name.text == "3",
+        |s| s.queue.save_view.is_some() && s.queue.save_view_name.text == "4",
     ),
 ];
 
@@ -724,6 +722,9 @@ fn the_filter_of_the_commits_and_the_commit_of_the_cursor_are_kept_per_item() {
     let word = "nothing at all";
     assert!(all.len() > 1, "{all:?}");
     let last = rt.state.history.log.entries.last().unwrap().clone();
+    let of_last = last.oid.clone();
+    rt.update(|s, _| s.press_commit(&of_last));
+    deliver(&mut rt);
     let text = last.subject.clone();
     rt.update(move |s, _| {
         s.history.filter = rune::TextEdit::new(text);
@@ -744,16 +745,14 @@ fn the_filter_of_the_commits_and_the_commit_of_the_cursor_are_kept_per_item() {
         deliver(&mut rt);
         assert_eq!(rt.state.history.filter.text, last.subject);
         assert_eq!(commits(&rt.state), filtered, "after item {other}");
-        assert_eq!(rt.state.history.selected_oid(), Some(last.oid.as_str()));
+        assert_eq!(rt.state.history.cursor, on_commit(&last.oid));
     }
     rt.update(|s, _| {
         s.history.filter = rune::TextEdit::default();
         s.apply_commit_filter();
     });
     deliver(&mut rt);
-    let row = rt.state.history.len() - 1;
-    rt.update(move |s, _| s.history.cursor = row);
-    let oid = rt.state.history.selected_oid().unwrap().to_string();
+    let cursor = rt.state.history.cursor.clone();
     item_key(&mut rt, "2");
     deliver(&mut rt);
     // Another commit comes in on top in the meantime.
@@ -764,16 +763,18 @@ fn the_filter_of_the_commits_and_the_commit_of_the_cursor_are_kept_per_item() {
     item_key(&mut rt, "1");
     deliver(&mut rt);
     assert_eq!(commits(&rt.state)[0], word);
-    assert_eq!(rt.state.history.selected_oid(), Some(oid.as_str()));
+    assert_eq!(rt.state.history.cursor, cursor);
 }
 
 #[test]
-fn another_filter_of_the_commits_starts_at_the_first_row() {
+fn another_filter_of_the_commits_leaves_the_cursor_on_the_open_commit() {
     let (_fx, mut rt, _items) = three_items();
     item_key(&mut rt, "1");
     deliver(&mut rt);
-    let last = rt.state.history.len() - 1;
-    rt.update(move |s, _| s.history.cursor = last);
+    let last = listed_commits(&rt.state).pop().unwrap();
+    let oid = last.clone();
+    rt.update(|s, _| s.press_commit(&oid));
+    deliver(&mut rt);
     let filter = |rt: &mut Runtime<AppState>, text: &'static str| {
         rt.update(move |s, _| {
             s.history.filter = rune::TextEdit::new(text);
@@ -787,10 +788,11 @@ fn another_filter_of_the_commits_starts_at_the_first_row() {
     open_only(&mut rt);
     filter(&mut rt, "no commit says this");
     deliver(&mut rt);
-    assert!(rt.state.history.is_empty());
+    assert!(listed_commits(&rt.state).is_empty());
     filter(&mut rt, "");
     deliver(&mut rt);
-    assert_eq!(rt.state.history.cursor, 0);
+    assert_eq!(commit(&rt.state), Some(last.clone()));
+    assert_eq!(rt.state.history.cursor, on_commit(&last));
 }
 
 // ----- The fields the frame knows ---------------------------------------------------------------
@@ -838,7 +840,6 @@ fn each_field_of_a_pane_is_listed_with_its_own_text() {
             (crate::TREE_FILTER_INPUT_KEY, &s.tree_filter_path),
             (crate::SEARCH_INPUT_KEY, &s.search_input),
             (COMMIT_FILTER_KEY, &s.history.filter),
-            (crate::branches_ui::BRANCH_FILTER_KEY, &s.branches.filter),
             (crate::FIND_INPUT_KEY, &s.find_input),
             (crate::symbols_ui::SYMBOL_FILTER_INPUT_KEY, &s.symbol_filter),
             (crate::ASSISTANT_INPUT_KEY, &s.assistant_input),

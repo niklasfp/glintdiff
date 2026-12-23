@@ -53,8 +53,8 @@ const STEPS: [(&str, u64); 16] = [
     ("H", 6),
     ("\\", 8),
     ("2", 3),
-    ("3", 5),
-    ("4", 2),
+    ("4", 5),
+    ("3", 2),
     ("write", 4),
     ("move", 6),
     ("jump", 5),
@@ -191,8 +191,8 @@ impl Lines {
         let tab = self.rt.state.tab();
         let on_code = tab == WindowTab::Code;
         if matches!(step, "<" | ">" | "H" | "browse" | "write") && !on_code
-            || step == "3" && on_code
-            || step == "4" && tab == WindowTab::History
+            || step == "4" && on_code
+            || step == "3" && tab == WindowTab::History
             // History has no line, and an item on its way none yet.
             || matches!(step, "\\" | "move" | "jump" | "back") && !self.rt.state.tab_shows_file()
             || step == "item" && self.written
@@ -257,7 +257,7 @@ impl Lines {
                 // Without a line of its own Code shows the one Changes is on.
                 at.code = at.changes.expect("a line of the file");
             }
-            "2" | "3" | "4" => {
+            "2" | "4" | "3" => {
                 text_key(&mut self.rt, step);
                 self.crossing = None;
                 self.at().tab = WindowTab::from_digit(step).unwrap();

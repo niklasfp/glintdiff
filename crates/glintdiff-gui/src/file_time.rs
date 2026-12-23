@@ -17,7 +17,6 @@
 //! what every write asks.
 
 use glintdiff_core::file_versions::{FileVersion, LineIn};
-use glintdiff_core::focus::FocusPane;
 use glintdiff_core::git::{DiffTarget, FileChangeKind};
 use glintdiff_core::history::{FileHistory, FileHistoryEntry, FileHistoryPage};
 use glintdiff_core::refs::BrowseRef;
@@ -77,11 +76,6 @@ pub(crate) struct NowPlace {
 }
 
 impl NowPlace {
-    /// The path of the file in the version of now.
-    pub(crate) fn path(&self) -> String {
-        self.place.path.clone()
-    }
-
     /// What is kept of it for an item that is not on screen: no text of a file.
     pub(crate) fn without_text(self) -> Self {
         Self {
@@ -261,7 +255,7 @@ impl AppState {
 
     /// The path the review has for the file `path` of an older tree: its new name when the
     /// review renames it.
-    fn path_in_review(&self, path: &str) -> String {
+    pub(crate) fn path_in_review(&self, path: &str) -> String {
         let renamed = |from: &str| {
             let renamed = self.entries.iter();
             let mut renamed = renamed.filter(|e| e.stat.old_path.as_deref() == Some(from));
@@ -707,31 +701,6 @@ impl AppState {
         self.forget_line_asked();
     }
 
-    /// A commit is about to take the place of the file on Code.
-    pub(crate) fn remember_under_commit(&mut self) {
-        if self.tab() == WindowTab::Code && self.history.inspector.is_none() {
-            self.code.under_commit = self.main_place();
-        }
-    }
-
-    /// Closes the commit that was opened from a file of Code.
-    pub(crate) fn close_commit_over_file(&mut self) {
-        self.history.close_commit();
-        self.keyboard_to(FocusPane::Diff);
-        self.return_under_commit();
-        self.status_message = Some("Back to the file.".to_string());
-    }
-
-    /// The commit over the file is closed: the file is where it was read.
-    pub(crate) fn return_under_commit(&mut self) {
-        if let Some(place) = self.code.under_commit.take()
-            && self.shown_path() == Some(place.path.as_str())
-            && self.source_rev == place.rev
-        {
-            self.open_place(place);
-        }
-    }
-
     /// `\` from Code: which file Changes shows, and the line of it when that is known. A line
     /// of another version has to be worked out ([`Self::ask_line_for_changes`]). `None` without
     /// a file.
@@ -776,6 +745,25 @@ impl AppState {
         });
         let from = now.map_or(here, NowPlace::line_left);
         self.ask_for_line(from, to, what);
+    }
+
+    /// `\` from the diff of a commit: asks which line of the review's file `now` the line `line`
+    /// of `path` is, as the commit `rev` has it.
+    pub(crate) fn ask_line_of_commit_for_changes(
+        &mut self,
+        path: String,
+        rev: String,
+        line: u32,
+        now: String,
+    ) {
+        let version = |path, rev| FileVersion {
+            path,
+            rev,
+            target: self.config.target.clone(),
+        };
+        let from = LineIn::Version(version(path, Some(rev)));
+        let to = version(now.clone(), None);
+        self.send_line_question(from, line, to, LineFor::Changes { path: now });
     }
 
     /// Whether the line of `place`, which Code comes back to, is one of the tree from before
@@ -1034,6 +1022,17 @@ impl AppState {
         let waits = self.code.time_again.take().is_some();
         if self.file_time_open() || waits {
             self.close_file_time();
+        } else if self.tab() == WindowTab::Code
+            && self.main_view_mode == MainViewMode::Diff
+            && let Some(path) = self.selected_path.clone()
+        {
+            // They are above the text of the file: it takes the place of its diff first.
+            self.open_repo_file(&path, true);
+            if self.pending_load().is_some() {
+                self.code.time_again = Some(path);
+            } else if self.main_view_mode == MainViewMode::Source {
+                self.open_file_time();
+            }
         } else {
             self.open_file_time();
         }
@@ -1278,7 +1277,7 @@ impl AppState {
     /// Opens the commit whose version shows (`go`).
     pub fn open_commit_of_version(&mut self) {
         match self.version_shown().map(str::to_string) {
-            Some(oid) => self.open_commit(oid),
+            Some(oid) => self.show_commit(oid, self.shown_path().map(str::to_string)),
             None => self.say_no_version(),
         }
     }

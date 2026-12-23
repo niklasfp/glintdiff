@@ -163,7 +163,7 @@ impl AppState {
         self.worktrees_loading = false;
         self.worktrees = worktrees;
         self.worktrees_error = error;
-        self.branch_rows_changed();
+        self.branches.version += 1;
     }
 }
 

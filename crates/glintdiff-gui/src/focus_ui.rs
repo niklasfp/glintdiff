@@ -257,13 +257,11 @@ impl AppState {
             FocusPane::Files => NAV_PANE_KEY,
             FocusPane::Diff => match self.tab() {
                 WindowTab::Overview => OVERVIEW_PANE_KEY,
-                WindowTab::Changes | WindowTab::Code if self.main_pane_is_empty() => {
-                    MAIN_PANE_EMPTY_KEY
-                }
+                _ if self.main_pane_is_empty() => MAIN_PANE_EMPTY_KEY,
                 _ => MAIN_PANE_KEY,
             },
             FocusPane::Inspector if self.tab() == WindowTab::History => {
-                crate::history_page::COMMIT_PANE_KEY
+                crate::commits_ui::COMMIT_PANE_KEY
             }
             // The list of the AST Symbols tab owns its keyboard.
             FocusPane::Inspector if self.panel_tab() == Some(InspectorTab::AstSymbols) => {
@@ -333,20 +331,14 @@ impl AppState {
         // A cursor is where it was put at once: a mark that fades in behind a held key would
         // trail the cursor it marks.
         tx.instant();
-        if self.branches_shown() && self.focused_pane() == FocusPane::Files {
-            self.branch_move(step, tx);
-            return true;
-        }
-        // The commits of History, and an open commit there or over a file of Code.
-        if self.history_move(step, tx) {
+        // The commits, and the message of the open one. Its diff has the keys of every diff.
+        if self.move_on_commits(step, tx) {
             return true;
         }
         match self.focused_pane() {
             FocusPane::Files if self.search_list_shown() => self.move_in_search(step, tx),
             FocusPane::Files => self.move_in_navigator(step, tx),
             FocusPane::Diff => self.move_in_main_pane(step, tx),
-            // Beside the commits, with no commit in it yet.
-            FocusPane::Inspector if self.tab() == WindowTab::History => return false,
             FocusPane::Inspector => return self.move_in_side_panel(step, tx),
         }
         true
@@ -587,9 +579,7 @@ impl AppState {
                 let pos = self.frame.overview_scroll.get();
                 return scroll_viewport(tx, OVERVIEW_SCROLL_KEY, pos, step);
             }
-            // `history_move` has its keys.
-            WindowTab::History => return,
-            WindowTab::Changes | WindowTab::Code => {}
+            WindowTab::Changes | WindowTab::History | WindowTab::Code => {}
         }
         match step {
             // In a CSV/TSV table preview, Left and Right scroll the table sideways before pane
@@ -607,15 +597,14 @@ impl AppState {
                 return;
             }
             Move::Left if self.list_shown() => return self.focus_pane(FocusPane::Files, tx),
-            Move::Right if self.panel_shown() => {
+            Move::Right if self.panes().panel.is_some() => {
                 return self.focus_pane(FocusPane::Inspector, tx);
             }
             // A line has no action of its own, except with the blame gutter showing: Enter
             // opens the commit that last changed the cursor line.
             Move::Activate
-                if self.view() == crate::WorkspaceView::Repo
+                if self.tab() == WindowTab::Code
                     && self.main_view_mode == crate::MainViewMode::Source
-                    && self.history.inspector.is_none()
                     && self.blame.shown
                     && self
                         .blame
@@ -799,6 +788,9 @@ impl AppState {
 
     /// `x`: marks the hunk under the cursor Reviewed, or Unreviewed again.
     pub fn toggle_cursor_hunk_reviewed(&mut self, tx: &mut Tx) {
+        if self.refuses_on_commit() {
+            return;
+        }
         if self.browsing_is_read_only() {
             return;
         }
@@ -809,6 +801,9 @@ impl AppState {
 
     /// `X`: flags the hunk under the cursor.
     pub fn flag_cursor_hunk(&mut self, tx: &mut Tx) {
+        if self.refuses_on_commit() {
+            return;
+        }
         if self.browsing_is_read_only() {
             return;
         }
@@ -859,7 +854,7 @@ impl AppState {
     /// composer names. Where there is no line to see (a rendered preview, a file without
     /// lines) the comment is on the file.
     pub fn open_composer_at_cursor(&mut self, tx: &mut Tx) {
-        // Repo View writes no comments at all, changed file or not, and says so before the
+        // All files writes no comments at all, changed file or not, and says so before the
         // cursor moves.
         if self.refuses_comment_in_repo_view() {
             return;

@@ -116,8 +116,7 @@ impl SidePanel {
 /// The button that shows and hides `panel`. It is the same size whether the panel is
 /// open or not, so it never moves under the pointer.
 pub fn toggle_button(panel: SidePanel, s: &AppState, theme: &GuiTheme) -> El {
-    let in_history =
-        panel == SidePanel::Navigator && s.tab() == crate::frame_ui::WindowTab::History;
+    let on_commits = s.tab() == crate::frame_ui::WindowTab::History;
     // On Home neither panel is shown and there is nothing to hide or show, so the
     // toggle keeps its place but is drawn as the closed, unavailable control it is.
     let disabled = s.covers_review();
@@ -128,8 +127,10 @@ pub fn toggle_button(panel: SidePanel, s: &AppState, theme: &GuiTheme) -> El {
     let button = row()
         .key(panel.toggle_key())
         .role("button")
-        // The list on the left of History has no files, and `b` browses there.
-        .label(if in_history { "Branches" } else { panel.name() })
+        .label(match (panel, on_commits) {
+            (SidePanel::Navigator, true) => "Commits",
+            _ => panel.name(),
+        })
         .checked(open)
         .px(6.0)
         .py(4.0)
@@ -161,9 +162,11 @@ pub fn toggle_button(panel: SidePanel, s: &AppState, theme: &GuiTheme) -> El {
     } else {
         let verb = if open { "Hide" } else { "Show" };
         button
-            .help(match in_history {
-                true => format!("{verb} branches ({})", crate::frame_ui::shortcut("B")),
-                false => panel.tooltip(open),
+            .help(match (panel, on_commits) {
+                (SidePanel::Navigator, true) => {
+                    format!("{verb} commits ({})", crate::frame_ui::shortcut("B"))
+                }
+                _ => panel.tooltip(open),
             })
             .on_press(move |st: &mut AppState| panel.toggle(st))
     }

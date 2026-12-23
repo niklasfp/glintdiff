@@ -18,7 +18,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use glintdiff_core::pull_request::PullRequestRef;
-use glintdiff_core::refs::{RefEntry, RefKind};
+use glintdiff_core::refs::{AHEAD_BEHIND_BATCH, AheadBehindTip, RefEntry, RefKind};
 use glintdiff_core::review_queue::QueueItemKey;
 use rune::{
     Cursor, El, Key, KeyEvent, PointerPress, PopupItem, PopupMenu, ScrollSpec, TextEdit, Tx, col,
@@ -160,6 +160,23 @@ impl AppState {
         self.switcher.made.set(self.switcher.made.get() + 1);
         *kept = Some((stamp, rows.clone()));
         rows
+    }
+
+    /// The branches in the list whose distance from the default branch is not counted yet, in
+    /// the order they are listed.
+    pub(crate) fn switcher_tips(&self) -> Vec<AheadBehindTip> {
+        let rows = self.switcher_rows();
+        let names = rows.iter().filter_map(|row| match row {
+            SwitcherRow::Branch(name) => Some(name),
+            _ => None,
+        });
+        let refs = &self.branches.refs.rows;
+        let entries = names.filter_map(|name| refs.iter().find(|entry| entry.full_name == *name));
+        entries
+            .filter(|entry| entry.ahead.is_none() && !entry.counts_unavailable)
+            .filter_map(AheadBehindTip::of)
+            .take(AHEAD_BEHIND_BATCH)
+            .collect()
     }
 
     fn make_switcher_rows(&self, typed: &str) -> Vec<SwitcherRow> {
@@ -315,7 +332,7 @@ impl AppState {
 
     /// Compares the branch `name` with the base of the review on screen: a review of its own,
     /// read from Git, with nothing checked out.
-    fn compare_branch(&mut self, name: &str) {
+    pub(crate) fn compare_branch(&mut self, name: &str) {
         let base = self.review_base();
         let Some(entry) = self
             .branches

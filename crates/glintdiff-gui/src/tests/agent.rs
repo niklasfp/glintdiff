@@ -18,8 +18,8 @@ use crate::strip_ui::open_item_key;
 const TABS: [(&str, WindowTab); 4] = [
     ("1", WindowTab::Overview),
     ("2", WindowTab::Changes),
-    ("3", WindowTab::Code),
-    ("4", WindowTab::History),
+    ("4", WindowTab::Code),
+    ("3", WindowTab::History),
 ];
 
 /// The agent starts to work in the worktree on screen.
@@ -94,7 +94,7 @@ fn the_agent_goes_on_through_the_tabs_and_whatever_shows_its_worktree() {
     settle(&mut rt);
     goes_on(&rt, &turn, "the key of its own item");
 
-    // Another part of the same work, and a commit of History opened in Changes.
+    // Another part of the same work, and what one commit changed.
     text_key(&mut rt, "2");
     settle(&mut rt);
     for (part, target) in [
@@ -107,16 +107,13 @@ fn the_agent_goes_on_through_the_tabs_and_whatever_shows_its_worktree() {
         assert_eq!(rt.state.config.target, target);
         goes_on(&rt, &turn, part);
     }
-    text_key(&mut rt, "4");
+    text_key(&mut rt, "3");
     settle(&mut rt);
-    rt.update(|s, _| s.open_commit_in_review_at("HEAD".to_string(), None));
+    rt.update(|s, _| s.show_commit("HEAD".to_string(), None));
     settle(&mut rt);
-    assert_eq!(rt.state.tab(), WindowTab::Changes);
-    assert!(matches!(
-        rt.state.config.target,
-        DiffTarget::SingleCommit { .. }
-    ));
-    goes_on(&rt, &turn, "a commit in Changes");
+    assert!(rt.state.reads_commit());
+    assert_eq!(rt.state.config.target, DiffTarget::BranchAndWorkingTree);
+    goes_on(&rt, &turn, "the diff of a commit");
 }
 
 #[test]
@@ -296,8 +293,8 @@ fn a_request_is_named_on_every_tab_and_leads_to_the_card_without_an_answer() {
             for (from, card_in) in [
                 ("1", WindowTab::Changes),
                 ("2", WindowTab::Changes),
-                ("3", WindowTab::Code),
                 ("4", WindowTab::Code),
+                ("3", WindowTab::Code),
             ] {
                 let what = format!("tab {from}, {width} wide, by key: {by_key}");
                 let home = tempfile::tempdir().unwrap();
@@ -392,15 +389,15 @@ fn a_card_left_for_another_tab_comes_back_with_its_change_and_counts_anew() {
     let key =
         |rt: &mut Runtime<AppState>, key: &str| window_key(rt, Key::Text(key.into()), plain());
     let ways: [(&str, Step, Step); 6] = [
-        ("Overview", |rt| text_key(rt, "1"), |rt| text_key(rt, "3")),
-        ("History", |rt| text_key(rt, "4"), |rt| text_key(rt, "3")),
+        ("Overview", |rt| text_key(rt, "1"), |rt| text_key(rt, "4")),
+        ("History", |rt| text_key(rt, "3"), |rt| text_key(rt, "4")),
         (
             "Overview and History",
             |rt| {
                 text_key(rt, "1");
-                text_key(rt, "4");
+                text_key(rt, "3");
             },
-            |rt| text_key(rt, "3"),
+            |rt| text_key(rt, "4"),
         ),
         (
             "Changes with its comments",
@@ -408,7 +405,7 @@ fn a_card_left_for_another_tab_comes_back_with_its_change_and_counts_anew() {
                 text_key(rt, "2");
                 rt.update(|s, _| s.show_inspector_tab(InspectorTab::Comments));
             },
-            |rt| text_key(rt, "3"),
+            |rt| text_key(rt, "4"),
         ),
         (
             "another tab of the side panel",

@@ -92,7 +92,7 @@ fn finish_review_is_not_opened_over_an_older_version() {
     let fx = create_fixture();
     let mut rt = finish_window(&fx, None);
     rt.update(|s, _| s.open_repo_file(PRICING, true));
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     settle(&mut rt);
     versions_back(&mut rt, 1);
     text_key(&mut rt, "P");
@@ -129,7 +129,7 @@ fn a_part_chosen_on_changes_leaves_the_older_version_in_code() {
         assert_eq!(rt.state.main_view_mode, MainViewMode::Diff, "{part}");
         assert!(rt.find(DIFF_SCROLL_KEY).is_some(), "{part}");
         on_changes = Some(line_text(&rt.state));
-        text_key(&mut rt, "3");
+        text_key(&mut rt, "4");
         settle(&mut rt);
         shows(&rt, 2);
         assert_eq!(line_text(&rt.state), line, "{part}");
@@ -160,7 +160,7 @@ fn code_reads_the_history_and_the_facts_of_the_one_commit_that_is_shown() {
     let fx = versions_fixture();
     let mut rt = changes_on(&fx, 250);
     choose_part(&mut rt, RENAMED);
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     settle(&mut rt);
     rt.update(|s, _| s.open_repo_file(PARSER, true));
     rt.update(|s, _| s.show_inspector_tab(InspectorTab::FileInfo));
@@ -172,7 +172,7 @@ fn code_reads_the_history_and_the_facts_of_the_one_commit_that_is_shown() {
     text_key(&mut rt, "2");
     settle(&mut rt);
     choose_part(&mut rt, "All changes");
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     settle(&mut rt);
     let known = newest_known(&rt);
     assert_eq!(known, (NEWEST.to_string(), NEWEST.to_string()));
@@ -191,7 +191,7 @@ fn one_commit_of_a_pull_request_shows_its_own_files_and_history_in_code() {
     settle(&mut rt);
     let first = "feat: clamp discount percentage";
     choose_part(&mut rt, first);
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     settle(&mut rt);
     rt.update(|s, _| s.open_repo_file(PRICING, true));
     rt.update(|s, _| s.show_inspector_tab(InspectorTab::FileInfo));
@@ -204,7 +204,7 @@ fn one_commit_of_a_pull_request_shows_its_own_files_and_history_in_code() {
     text_key(&mut rt, "2");
     settle(&mut rt);
     choose_part(&mut rt, "All changes");
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     settle(&mut rt);
     let shown = &rt.state.source_view.as_ref().unwrap().blob.text;
     assert!(shown.contains("Pushed later."));

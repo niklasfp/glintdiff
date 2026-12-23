@@ -173,13 +173,13 @@ fn a_suggestion_leads_from_code_to_its_line_in_changes() {
 }
 
 #[test]
-fn changes_shows_a_file_the_review_leaves_alone_as_it_is_now() {
+fn an_older_version_of_a_file_the_review_leaves_alone_gives_way_to_the_review() {
     const BASE: &str = "src/base.rs";
-    let fx = super::history::history_fixture(3, 2);
+    let fx = super::commits::history_fixture(3, 2);
     let now = std::fs::read_to_string(fx.config.repo_path.join(BASE)).unwrap();
     let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
     for browse in [false, true] {
-        text_key(&mut rt, "3");
+        text_key(&mut rt, "4");
         settle(&mut rt);
         rt.update(|s, _| s.open_repo_file(BASE, true));
         settle(&mut rt);
@@ -201,8 +201,10 @@ fn changes_shows_a_file_the_review_leaves_alone_as_it_is_now() {
         text_key(&mut rt, "\\");
         settle(&mut rt);
         assert_eq!(rt.state.tab(), WindowTab::Changes, "browsed: {browse}");
-        assert_eq!(rt.state.shown_path(), Some(BASE));
-        assert_eq!(text(&rt.state), now, "browsed: {browse}");
+        assert_eq!(rt.state.shown_path(), Some("src/session.rs"));
+        assert_eq!(rt.state.main_view_mode, MainViewMode::Diff);
+        let said = rt.state.status_message.clone().unwrap_or_default();
+        assert!(said.contains("not part of this review"), "{said}");
     }
 }
 
@@ -255,7 +257,7 @@ fn back_to_now_is_the_same_line_after_an_edit_outside() {
             "tabs" => {
                 text_key(&mut rt, "2");
                 settle(&mut rt);
-                text_key(&mut rt, "3");
+                text_key(&mut rt, "4");
                 settle(&mut rt);
                 shows(&rt, 0);
                 text_key(&mut rt, ">");
@@ -369,7 +371,7 @@ fn changes_shows_the_line_also_when_the_review_is_read_again() {
         assert_eq!(rt.state.tab(), WindowTab::Changes, "{when}");
         is_on(&rt, constant, &when);
         // Code is where it was, at the version that was asked for last.
-        text_key(&mut rt, "3");
+        text_key(&mut rt, "4");
         deliver(&mut rt);
         assert!(rt.state.source_rev.is_some(), "{when}");
         is_on(&rt, constant, &format!("in Code, {when}"));
@@ -393,7 +395,7 @@ fn keys_right_after_a_tab_are_about_the_line_of_that_tab() {
             settle(&mut rt);
             go_to(&mut rt, 150);
             rt.update(|s, _| s.hold_answers());
-            text_key(&mut rt, "3");
+            text_key(&mut rt, "4");
             text_key(&mut rt, key);
             deliver(&mut rt);
             is_on(&rt, 250, &format!("{key}, from an older version: {older}"));
@@ -449,11 +451,11 @@ fn keys_before_the_listing(back_to_now: bool) {
     settle(&mut rt);
     rt.update(|s, _| s.hold_answers());
     for early in 0..3 {
-        for keys in ["\\", "23"] {
+        for keys in ["\\", "24"] {
             let when = format!("{keys} after {early} answers, to now: {back_to_now}");
             // Changes is on another line than Code, and Code in the tree that is left.
             go_to(&mut rt, 150);
-            text_key(&mut rt, "3");
+            text_key(&mut rt, "4");
             deliver(&mut rt);
             if rt.state.is_read_only_browse() != back_to_now {
                 let to = back_to_now.then(|| BrowseRef::of_commit(&older));
@@ -473,7 +475,7 @@ fn keys_before_the_listing(back_to_now: bool) {
             }
             deliver(&mut rt);
             let tab = match keys {
-                "23" => WindowTab::Code,
+                "24" => WindowTab::Code,
                 _ => WindowTab::Changes,
             };
             assert_eq!(rt.state.tab(), tab, "{when}");
@@ -808,7 +810,7 @@ fn an_older_version_leaves_the_agent_at_work_and_starts_no_question() {
     let mut rt = polled_window(code_mode_state(&fx, home.path()));
     settle(&mut rt);
     rt.update(|s, _| s.open_repo_file(PARSER, true));
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     settle(&mut rt);
     let mut turn = None;
     rt.update(|s, tx| {
@@ -877,7 +879,7 @@ fn browsing_the_repository_at_a_version_still_stops_the_agent() {
     let mut rt = polled_window(code_mode_state(&fx, home.path()));
     settle(&mut rt);
     rt.update(|s, _| s.open_repo_file(PARSER, true));
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     settle(&mut rt);
     let mut turn = None;
     rt.update(|s, tx| {

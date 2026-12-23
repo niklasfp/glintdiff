@@ -28,8 +28,9 @@ use glintdiff_core::store::FilesDone;
 use glintdiff_core::workspace_view::WorkspaceViews;
 
 use crate::code_ui::CodePlace;
+use crate::commits_ui::ListCursor;
 use crate::frame_ui::{TabKeyboard, WindowTab, nav_scope_of, shortcut};
-use crate::history_ui::{HistoryOf, ListRow};
+use crate::history_ui::CommitFile;
 use crate::places::MainPlace;
 use crate::strip_ui::{OpenKind, OpenTitle};
 use crate::worker::AfterReload;
@@ -45,26 +46,33 @@ pub(crate) struct ReviewPlace {
     pub(crate) code: Option<MainPlace>,
     /// What Code showed beside its file: the search in its list.
     pub(crate) page: CodePlace,
+    /// The commit's diff that was in the pane, and the list it was chosen from.
+    pub(crate) commits: Option<MainPlace>,
     pub(crate) history: HistoryPlace,
+    /// The side of Code that shows when the reader goes there from the Overview.
+    pub(crate) side: Option<WindowTab>,
     /// How far the Overview was scrolled.
     pub(crate) overview: f32,
     /// The pane each tab had the keyboard in.
     pub(crate) keyboard: TabKeyboard,
 }
 
-/// Where History was: whose commits it listed, what they were filtered by, the row the cursor
-/// was on, the file the commits were of and the commit that was open.
+/// Where the list of commits was: what it was filtered by, the row the cursor was on, what was
+/// folded away and the commit that was open.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HistoryPlace {
-    pub(crate) of: HistoryOf,
     /// The commits of every branch were listed instead.
     pub(crate) all_branches: bool,
     pub(crate) query: CommitLogQuery,
     /// What the filter field held, applied or not.
     pub(crate) filter: String,
-    pub(crate) cursor: ListRow,
-    pub(crate) file: Option<String>,
+    pub(crate) cursor: ListCursor,
+    pub(crate) cursor_at: usize,
     pub(crate) commit: Option<CommitPlace>,
+    pub(crate) before_open: bool,
+    pub(crate) files_folded: bool,
+    pub(crate) every_file: bool,
+    pub(crate) message_open: bool,
 }
 
 /// Where a commit was read: the row of the cursor, and the row at the top of the pane by its
@@ -74,14 +82,18 @@ pub(crate) struct CommitPlace {
     pub(crate) oid: String,
     pub(crate) cursor: usize,
     pub(crate) top: Option<(String, f64)>,
+    /// Which of its files comes into the pane with it.
+    pub(crate) file: CommitFile,
 }
 
 impl CommitPlace {
-    pub(crate) fn top_of(oid: String) -> Self {
+    /// The commit `oid` with `file`, its message at the top.
+    pub(crate) fn of(oid: String, file: CommitFile) -> Self {
         Self {
             oid,
             cursor: 0,
             top: None,
+            file,
         }
     }
 }
@@ -307,7 +319,9 @@ impl AppState {
             changes: self.frame.changes_place.clone(),
             code: self.code_place_kept(),
             page: self.code_page_place(),
+            commits: self.frame.commits_place.clone(),
             history: self.history_place(),
+            side: Some(self.code_side()),
             overview: self.frame.overview_offset(),
             keyboard: self.frame.keyboard,
         }
@@ -325,7 +339,14 @@ impl AppState {
     /// The places of the review on screen as they are kept now. Reading them keeps nothing: a
     /// place that was not kept when its tab was left is missing here too.
     #[cfg(test)]
-    pub(crate) fn places_now(&self) -> (Option<MainPlace>, Option<MainPlace>, HistoryPlace) {
+    pub(crate) fn places_now(
+        &self,
+    ) -> (
+        Option<MainPlace>,
+        Option<MainPlace>,
+        Option<MainPlace>,
+        HistoryPlace,
+    ) {
         let of = |tab: WindowTab, kept: &Option<MainPlace>| {
             let shown = (self.tab() == tab).then(|| self.main_place()).flatten();
             shown.or_else(|| kept.clone())
@@ -333,6 +354,7 @@ impl AppState {
         (
             of(WindowTab::Changes, &self.frame.changes_place),
             of(WindowTab::Code, &self.code_place_kept()),
+            of(WindowTab::History, &self.frame.commits_place),
             self.history_place(),
         )
     }
@@ -505,6 +527,8 @@ impl AppState {
         if let Some(place) = arriving {
             self.frame.changes_place = place.changes;
             self.frame.code_place = place.code;
+            self.frame.commits_place = place.commits;
+            self.frame.side = place.side;
             self.keep_history_place(place.history);
             self.frame.overview_again = Some(place.overview);
             self.frame.keyboard = place.keyboard;
@@ -534,7 +558,7 @@ impl AppState {
         let line =
             |place: &Option<MainPlace>| place.as_ref().map(|p| (p.path.clone(), p.line.max(1)));
         match self.tab() {
-            // History has shown its place since its tab came on screen.
+            // Commits has shown its place since it came on screen.
             WindowTab::Overview | WindowTab::History => {}
             WindowTab::Changes => match line(&self.frame.code_place) {
                 Some((path, _)) if self.frame.changes_place.is_none() => {

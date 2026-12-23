@@ -725,7 +725,8 @@ pub(crate) fn list_segments(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 pub(crate) fn render_search_list(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let mut header = col()
         .w_full()
-        .padding(8.0)
+        .px(8.0)
+        .pb(8.0)
         .gap(6.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
         .child(list_segments(s, theme, kit));
@@ -736,10 +737,9 @@ pub(crate) fn render_search_list(s: &AppState, theme: &GuiTheme, kit: &Kit) -> E
     }
     let pane = col()
         .key(NAV_PANE_KEY)
-        .w(s.list_width())
-        .h_full()
-        .fill(theme.panel)
-        .border_sides([0.0, 1.0, 0.0, 0.0], theme.border)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
         .child(header)
         .child(
             kit.scroll_bar(

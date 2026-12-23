@@ -18,9 +18,17 @@ pub(super) fn fault_in_pane(s: &AppState) -> Option<String> {
     };
     let Some(path) = s.shown_path() else {
         // Code is empty until a file was opened there or Changes had one to hand over.
-        let has_one = tab == WindowTab::Changes && !s.entries.is_empty();
-        return has_one.then(|| "Changes shows no file".to_string());
+        let of_commit = s.history.inspector.as_ref();
+        let has_one = match tab {
+            WindowTab::Changes => !s.entries.is_empty(),
+            WindowTab::History => of_commit.is_some_and(|c| !c.detail.files.is_empty()),
+            _ => false,
+        };
+        return has_one.then(|| format!("{tab:?} shows no file"));
     };
+    if tab == WindowTab::History {
+        return fault_in_commit(s, path);
+    }
     if tab == WindowTab::Code && s.main_view_mode != in_view {
         return Some(format!("{path} is a diff in Code"));
     }
@@ -73,6 +81,35 @@ pub(super) fn fault_in_pane(s: &AppState) -> Option<String> {
                 return Some(format!("{path} has a diff of other options"));
             }
         }
+    }
+    None
+}
+
+/// The same for the diff of a commit: it is what that commit changed in the file, with nothing
+/// of the review on it.
+fn fault_in_commit(s: &AppState, path: &str) -> Option<String> {
+    let commit = s.history.inspector.as_ref()?;
+    let oid = &commit.detail.oid;
+    let Some(row) = commit.detail.files.iter().find(|row| row.path == path) else {
+        return Some(format!("{path} is no file of {oid}"));
+    };
+    let Some(focused) = s
+        .focused
+        .as_ref()
+        .filter(|_| s.main_view_mode == MainViewMode::Diff)
+    else {
+        return Some(format!("{path} is a source in Commits"));
+    };
+    if s.focused_rev.as_ref() != Some(oid) {
+        return Some(format!("{path} is of {:?}, {oid} is open", s.focused_rev));
+    }
+    if !focused.comments.is_empty() {
+        return Some(format!("{path} has comments in Commits"));
+    }
+    let ws = s.workspace.as_ref()?;
+    let fresh = ws.load_commit_file(oid, path, Some(row), &s.diff_opts, false);
+    if fresh.expect("the diff").diff != focused.diff {
+        return Some(format!("{path} has another diff than {oid}"));
     }
     None
 }
@@ -144,7 +181,7 @@ fn shows_after_leaving(
 ) {
     let mut faults = Vec::new();
     let others = |tab| {
-        ["1", "2", "3", "4"]
+        ["1", "2", "4", "3"]
             .into_iter()
             .filter(move |by| *by != tab)
     };
@@ -177,7 +214,7 @@ fn shows_after_leaving(
 #[test]
 fn a_file_that_was_reloaded_shows_its_new_text_after_its_tab_was_left() {
     let (_fx, mut rt, _, _) = two_items();
-    shows_after_leaving(&mut rt, &["2", "3"], |rt| {
+    shows_after_leaving(&mut rt, &["2", "4"], |rt| {
         let path = rt.state.shown_path().expect("a file").to_string();
         edit_on_disk(&rt.state, &path, "another line");
         text_key(rt, "r");
@@ -196,7 +233,7 @@ fn a_comment_that_was_stored_shows_after_its_tab_was_left() {
 #[test]
 fn a_mark_that_was_stored_shows_after_its_tab_was_left() {
     let (_fx, mut rt, _, _) = two_items();
-    shows_after_leaving(&mut rt, &["2", "3"], |rt| {
+    shows_after_leaving(&mut rt, &["2", "4"], |rt| {
         rt.update(|s, _| s.toggle_focused_file_reviewed());
         rest(rt);
     });
@@ -236,7 +273,7 @@ fn another_diff_option_holds_after_its_tab_was_left() {
     deliver(&mut rt);
     assert_ne!(rows(&rt.state), less);
 
-    shows_after_leaving(&mut rt, &["2", "3"], |rt| {
+    shows_after_leaving(&mut rt, &["2", "4"], |rt| {
         rt.update(|s, _| s.toggle_whitespace());
         rest(rt);
     });
@@ -249,9 +286,9 @@ fn another_diff_option_holds_after_its_tab_was_left() {
 #[test]
 fn a_file_that_changed_shows_the_same_text_in_both_tabs() {
     let (_fx, mut rt, _, _) = two_items();
-    for tab in ["3", "2"] {
+    for tab in ["4", "2"] {
         // Both tabs have shown the file before.
-        for key in ["2", "3", tab] {
+        for key in ["2", "4", tab] {
             text_key(&mut rt, key);
             deliver(&mut rt);
             if rt.state.shown_path() != Some(PRICING) {
@@ -263,7 +300,7 @@ fn a_file_that_changed_shows_the_same_text_in_both_tabs() {
         text_key(&mut rt, "r");
         deliver(&mut rt);
         assert_eq!(fault_in_pane(&rt.state), None, "reloaded on {tab}");
-        text_key(&mut rt, if tab == "2" { "3" } else { "2" });
+        text_key(&mut rt, if tab == "2" { "4" } else { "2" });
         deliver(&mut rt);
         assert_eq!(rt.state.shown_path(), Some(PRICING));
         assert_eq!(fault_in_pane(&rt.state), None, "after a reload on {tab}");
@@ -356,7 +393,7 @@ fn whatever_leads_back_from_home_gives_the_keyboard_back() {
 }
 
 #[test]
-fn a_commit_opened_in_changes_without_a_file_leaves_the_keyboard_in_a_pane() {
+fn the_way_back_to_a_review_without_a_file_leaves_the_keyboard_in_a_pane() {
     let (fx, _linked) = open_work_fixture();
     git(&fx.config.repo_path, &["add", "-A"]);
     git(&fx.config.repo_path, &["commit", "-qm", "all"]);
@@ -366,18 +403,15 @@ fn a_commit_opened_in_changes_without_a_file_leaves_the_keyboard_in_a_pane() {
         let mut rt = polled_window(with_an_assistant(config));
         settle(&mut rt);
         assert!(rt.state.entries.is_empty());
-        text_key(&mut rt, "4");
+        text_key(&mut rt, "3");
         settle(&mut rt);
         open_commit_row(&mut rt, 0);
         if hide_list {
             press(&mut rt, Key::Text("b".into()), command());
-            assert!(rt.state.frame.history_list_hidden);
+            assert!(!rt.state.list_shown());
         }
-        rt.update(|s, _| {
-            s.hold_answers();
-            s.commit_open_in_review();
-        });
-        rest(&mut rt);
+        rt.update(|s, _| s.hold_answers());
+        press(&mut rt, Key::Escape, plain());
         let when = format!("list hidden: {hide_list}");
         assert_eq!(rt.state.tab(), WindowTab::Changes, "{when}");
         keyboard_is_in_its_pane(&rt, &when);
@@ -402,7 +436,7 @@ struct FreePlay {
     closed: Vec<crate::strip_ui::OpenTitle>,
     /// The reader goes to older versions of a file too, and chooses parts of the review.
     versions: bool,
-    /// How often an older version was the one a mark or a comment was asked for.
+    /// How often a mark or a comment was asked for on an older version or on one commit.
     refused: usize,
 }
 
@@ -434,21 +468,19 @@ impl FreePlay {
         }
     }
 
-    /// Opens a commit of History in Changes.
-    fn commit_in_changes(&mut self) {
-        // It is of the work that is checked out, which opens again when it was closed.
-        self.closed.clear();
-        if self.rt.state.tab() != WindowTab::History {
-            text_key(&mut self.rt, "4");
+    /// Goes on to another file of the open commit, or opens the newest commit from wherever the
+    /// reader is.
+    fn read_commit(&mut self, dice: &mut Dice) {
+        let files = self.rt.state.history.inspector.as_ref();
+        let files = files.map_or(Vec::new(), |commit| commit.detail.files.clone());
+        let on_commits = self.rt.state.tab() == WindowTab::History;
+        if on_commits && !files.is_empty() && dice.roll(2) == 0 {
+            let path = files[dice.roll(files.len() as u64) as usize].path.clone();
+            self.rt.update(|s, _| s.show_commit_file(&path));
+        } else {
+            self.rt
+                .update(|s, _| s.show_commit("HEAD".to_string(), None));
         }
-        if self.rt.state.history.inspector.is_none() && !self.rt.state.history.is_empty() {
-            self.rt.update(|s, _| {
-                s.history.cursor = 0;
-                s.history_activate();
-            });
-            answer(&mut self.rt);
-        }
-        self.rt.update(|s, _| s.commit_open_in_review());
         rest(&mut self.rt);
     }
 
@@ -467,7 +499,8 @@ impl FreePlay {
             return;
         }
         if field == crate::history_ui::COMMIT_FILTER_KEY && dice.roll(2) == 0 {
-            self.rt.update(|s, _| s.history_activate());
+            self.rt
+                .update(|s, _| s.show_commit("HEAD".to_string(), None));
         }
         type_into(&mut self.rt, field);
         text_key(&mut self.rt, "a");
@@ -532,7 +565,12 @@ impl FreePlay {
         let s = &self.rt.state;
         let (dialog, covered) = (s.dialog_open(), s.covers_review());
         let waits = s.is_loading() || s.is_opening_repository();
-        if self.versions && !dialog && !covered && s.reads_old_version() && dice.roll(5) == 0 {
+        if self.versions
+            && !dialog
+            && !covered
+            && (s.reads_old_version() || s.reads_commit())
+            && dice.roll(5) == 0
+        {
             return ["mark", "comment"][dice.roll(2) as usize];
         }
         loop {
@@ -594,7 +632,9 @@ impl FreePlay {
 
     fn play(&mut self, step: &'static str, dice: &mut Dice, linked: &Path) {
         self.steps.push(step.to_string());
-        let writes = ["mark", "comment"].contains(&step) && self.rt.state.reads_old_version();
+        let s = &self.rt.state;
+        let only_read = s.reads_old_version() || s.reads_commit();
+        let writes = ["mark", "comment"].contains(&step) && only_read;
         let before = writes.then(|| written(&self.rt.state));
         let rt = &mut self.rt;
         match step {
@@ -628,7 +668,7 @@ impl FreePlay {
                 rt.update(|s, _| s.toggle_full_context());
                 rest(rt);
             }
-            "commit" => self.commit_in_changes(),
+            "commit" => self.read_commit(dice),
             "older" | "newer" => {
                 if rt.state.tab() == WindowTab::Code && !rt.state.file_time_open() {
                     text_key(rt, "H");
