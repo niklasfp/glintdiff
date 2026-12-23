@@ -95,7 +95,7 @@ switcher. Where a key means something else there, that table counts.
 | `y` on a comment published to GitHub (`glintdiff`) | Copy its link on GitHub: the comment itself once a sync has read it, else the review it went out in (in `glintdiff-gui`: click `published to GitHub` on its card) |
 | `Enter` / `y` in the `PR & Jira` tab (`glintdiff`) | Open the pull request or issue under the cursor in the browser / copy its link (in `glintdiff-gui`: click a link, secondary-click for Copy Link) |
 | `K` in the `PR & Jira` tab (`glintdiff`) | Show the preview card of the pull request or issue under the cursor; `Esc` or any other key takes it down. A link under the mouse shows its card too, in both apps (in `glintdiff-gui` resting the pointer on any issue or pull request link, `Esc` takes it down); see [Features](features.md#preview-cards-of-issue-and-pull-request-links) |
-| `*` / `-` in the `PR & Jira` tab (`glintdiff`) | Pin the issue under the cursor as the review's primary issue (again: deduce it) / say the review has no primary issue (`Pin` and `No primary issue` buttons in `glintdiff-gui`) |
+| `*` / `-` in the `PR & Jira` tab (`glintdiff`) | Pin the issue under the cursor as the review's primary issue (again: deduce it) / say the review has no primary issue (**Make it the issue**, **Unpin** and **Not this issue** under **Issues** on Overview in `glintdiff-gui`) |
 | `e` | Open focused file at exact line in `$VISUAL` / `$EDITOR` (not in a pull request review, where the file on disk is another version) |
 | `r` | Reload Git refs & working tree (clears `"Changes detected — press r"` banner, and shows what the Code Mode agent changed in the file on screen) |
 | `⌘O` (macOS) / `Ctrl+Shift+O` (`glintdiff-gui`) | Open a repository via the folder picker (`File → Open Repository…` on macOS, or the command palette everywhere) |
@@ -169,6 +169,7 @@ On Linux and Windows `Ctrl` takes the place of `⌘`.
 | Key | Action |
 | --- | --- |
 | `1` / `2` / `3` / `4` | Show **Overview**, **Changes**, **Code** or **History**, each at the file, the line and the scroll position it was left at |
+| `Enter` on Overview | Go on with the review: the file the button at the top names. `j` / `k` and the other keys that move scroll the page, and `Tab` / `Shift-Tab` go through its buttons, which `Enter` presses |
 | `\` / `gv` | From Changes to the same file and line in Code, and back. From a deleted line it goes to the line that took its place, and back to the deleted line while you have not moved. A file the review does not change opens in Changes as its source, and a line outside the diff opens with the whole file as context. From Overview it goes to Changes, from History to Code |
 | `]` | On Changes the next file you have not reviewed, starting again at the top after the last one: the file that the row at the end of a diff names. In Code the next file of the list. After a mark took the file out of the list, it goes on from where the file was |
 | `m` | On Changes: choose what is shown (all changes, since your last review, uncommitted, committed, one commit). `↓` / `↑` (`j` / `k`) move, `Enter` or `Space` chooses, `Esc` or `m` closes. In the `Commits` list of History it leaves merges out |

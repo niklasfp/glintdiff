@@ -59,7 +59,7 @@ With a GitHub login (`gh`, `GITHUB_TOKEN`) the discussion is read through GitHub
 
 An outdated thread keeps the line it was written on, never the line that is there now.
 
-Both apps show what was read. The review threads are cards in the diff and entries of the `Comments` tab, next to your own comments ([Review threads from GitHub](features.md#review-threads-from-github)). The `PR & Jira` tab (**Overview** in the desktop app) lists the threads with their place and first comment, then the review summaries and conversation comments in the order they were written, each with its author, what it did (`approved`, `requested changes`, `reviewed`, `commented`), its time and a link to it. What reading left out, or a part that could not be read, is said above the threads in the same words as `glintdiff sync`.
+Both apps show what was read. The review threads are cards in the diff and entries of the `Comments` tab, next to your own comments ([Review threads from GitHub](features.md#review-threads-from-github)). The `PR & Jira` tab lists the threads with their place and first comment, then the review summaries and conversation comments in the order they were written, each with its author, what it did (`approved`, `requested changes`, `reviewed`, `commented`), its time and a link to it. **Overview** in the desktop app has the same, with the resolved threads folded ([The Overview](features.md#the-overview)). What reading left out, or a part that could not be read, is said there in the same words as `glintdiff sync`.
 
 ## When GitHub refuses or cannot answer
 

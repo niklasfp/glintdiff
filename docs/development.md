@@ -123,7 +123,8 @@ list, and filter to unreviewed, flagged or stale files.
 Both apps have three panes: a list on the left, the diff or source view in the middle, and a
 collapsible side panel. In the TUI the side panel has `Comments`, `AST Symbols`, `PR & Jira` and
 `AI`; it opens on `Comments`, and `1`–`4` show a tab by its place in that order. The desktop app
-puts four tabs above the panes, `1`–`4`: Overview (what the TUI has in `PR & Jira`), Changes,
+puts four tabs above the panes, `1`–`4`: Overview (one page about the review as
+a whole, with what the TUI has in `PR & Jira`), Changes,
 Code and History. Changes has its symbols in the list and a bar of every file above. Its strip on the left holds the open work, of which only the review on screen
 is loaded ([Features](features.md#the-window-of-the-desktop-app)).
 The TUI shows side-by-side from 120 columns wide by default and collapses to unified below that

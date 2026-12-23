@@ -40,12 +40,34 @@ Both can be driven from the keyboard alone. The workspace has three panes (the l
 
 `glintdiff-gui` shows one piece of work at a time, in four tabs, with everything else you have open in the strip on the left. The terminal app keeps its two views, Review and [Repo](#repo-view).
 
-- **Overview** (`1`): the pull request with its description, checks and threads, and the issues the branch belongs to. This is what the terminal app shows in its `PR & Jira` tab.
+- **Overview** (`1`): what is under review, how far your review is, what is in the way, and what to go on with. [Below](#the-overview) is what it holds. The terminal app shows the pull request and its issues in its `PR & Jira` tab.
 - **Changes** (`2`): the review itself: the list of changed files, the diff, and a panel on the right for the comments (`i`) and the assistant (`A`). [Below](#the-changes-tab) is what it holds.
 - **Code** (`3`): every file of the repository with its source, and a panel on the right with `AST`, `File Info` and `AI`. [Repo View](#repo-view) says what it can do.
 - **History** (`4`): the commits, and the worktrees, branches and tags, with the chosen commit beside them.
 
 Each tab comes back at the file, line and scroll position you left it at, with the keyboard in the same pane: Overview where it was scrolled, History at the commit you were reading. `\` goes between Changes and Code at the same line. When the file Code was on has been deleted or renamed in the meantime, the pane says so.
+
+### The Overview
+
+The first words of the page say which of three things is under review, and what follows depends on it:
+
+- **A pull request:** its title, state, author, branches and size. Below the files are the description, the open threads (a press goes to the line; resolved ones are folded into a line that counts them), your own comments, and the conversation in the order it was said. Beside them are what stands in the way of merging, the checks, the reviewers and the issues. A pull request that has not been read from its host says so and has a button that reads it; what the repository knows of it (the files, the commits) is there either way.
+- **A branch on this machine:** how many commits it is ahead of its base, what is not committed yet, its commits, your comments, the issue it names, and its folder with a button that opens it in your editor. The page says whether the branch has no pull request or none has been looked up yet, and that comments stay on this machine.
+- **A comparison:** the two sides, the commits between them, and the files.
+
+**How far the review is** stands in one sentence next to the button that goes on with it, which `Enter` presses: with a file that changed since you reviewed it, then with one you started, then with the next one in the order of the list. **Show only what is new** appears when a pull request got new commits since you last reviewed it, **Only uncommitted** when a branch has work that is not committed.
+
+**The files** are a map in the groups, the order and the colours of [the Changes tab](#the-changes-tab); a press opens a file. Of a review with many files each group shows its first ones and counts the rest.
+
+**What stands in the way** says whether the branch conflicts with its base, whether changes were requested, which checks failed or still run, and which threads are open. What the host has not said is called not known, never fine. A check shows how long it took when the host says so.
+
+**When the host does not answer** (you are offline, not signed in, or it takes no more requests for now), the top of the page says which it is and when what you see was read. What is stored stays on the page.
+
+**When your base is behind.** A branch cut from `origin/main` while `main` on this machine lags behind counts the commits and files of others as its own. The page says how many of its commits are in the upstream branch already and offers to compare with that branch instead. The choice is kept for the branch, and **Use the default base** takes it back.
+
+**Questions for the assistant** show when one is set up: what the review is about, whether it does what its issue asks, and what is new since your last pass. A question opens the assistant beside the changes.
+
+The page has as many columns as the window has room for, and stacks them in a narrow one.
 
 ### The Changes tab
 
@@ -272,7 +294,7 @@ Image previews in the terminal need a graphics protocol, detected at startup fro
 
 ## Issue links and the review's issue
 
-Give GlintDiff issue tracker patterns the way GitHub's autolink references work (a key prefix plus a URL template, `glintdiff autolink add PROJ- 'https://jira.example.com/browse/PROJ-<num>'`, or copy them from the repository settings with `glintdiff autolink import --github`; both apps also list, add, edit, remove and import them under **Settings → Issue Tracker Patterns**). It then finds the issue a review belongs to from the branch name (`feature/proj-1234-fix-login`), the pull request title and description, and the commit subjects, bodies and trailers (`Fixes #37`, `Refs: PROJ-1234`), keeps where each key was found, and lets you pin or clear the primary issue by hand. GitHub issue and pull request numbers (`#37`, `GH-37`, `owner/repo#37`) link with no configuration. Every reference is a link: clickable in the desktop app, an OSC 8 hyperlink in the terminal (with `Enter` to open and `y` to copy where the terminal has none), a URL in the CLI output and the exports. A key with no pattern and no known address stays plain text; nothing is ever guessed, and nothing but an import of patterns from GitHub (`autolink import --github`, or the import action in Settings), `sync` and the [preview card](#preview-cards-of-issue-and-pull-request-links) of a link nothing is known about talks to a provider.
+Give GlintDiff issue tracker patterns the way GitHub's autolink references work (a key prefix plus a URL template, `glintdiff autolink add PROJ- 'https://jira.example.com/browse/PROJ-<num>'`, or copy them from the repository settings with `glintdiff autolink import --github`; both apps also list, add, edit, remove and import them under **Settings → Issue Tracker Patterns**). It then finds the issue a review belongs to from the branch name (`feature/proj-1234-fix-login`), the pull request title and description, and the commit subjects, bodies and trailers (`Fixes #37`, `Refs: PROJ-1234`), keeps where each key was found, and lets you pin or clear the primary issue by hand. The primary issue is one that the branch name or the pull request names, or that a commit ties the change to with a word such as `Fixes #12` or `Refs: PROJ-1234`. A number a commit message only mentions, such as the `(#177)` a squash merge leaves at the end of a subject, never becomes it: without one that was named there is none. GitHub issue and pull request numbers (`#37`, `GH-37`, `owner/repo#37`) link with no configuration. Every reference is a link: clickable in the desktop app, an OSC 8 hyperlink in the terminal (with `Enter` to open and `y` to copy where the terminal has none), a URL in the CLI output and the exports. A key with no pattern and no known address stays plain text; nothing is ever guessed, and nothing but an import of patterns from GitHub (`autolink import --github`, or the import action in Settings), `sync` and the [preview card](#preview-cards-of-issue-and-pull-request-links) of a link nothing is known about talks to a provider.
 
 ### Preview cards of issue and pull request links
 
