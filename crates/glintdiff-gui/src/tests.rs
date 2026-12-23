@@ -15136,6 +15136,7 @@ fn keys_on_the_cursor_row_are_refused_while_the_pane_shows_something_else() {
 
     // Once the rows are drawn the key acts.
     text_key(&mut rt, "x");
+    rt.update(|s, _| s.settle());
     rest(&mut rt);
     assert!(!nothing_marked(&rt));
 }
