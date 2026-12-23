@@ -1627,11 +1627,13 @@ fn every_control_of_every_page_is_reached_with_tab() {
         settle(&mut rt);
         show(&mut rt, section);
         let stops = tab_stops(&mut rt);
-        // A group of choices is one stop, with the arrows inside it.
+        // A group of choices is one stop, with the arrows inside it. What Settings covers is
+        // inert, and Tab must not get there.
         let groups: Vec<String> = rt
             .elements()
             .iter()
-            .filter(|e| !e.exiting && matches!(e.role, "radiogroup" | "tablist" | "listbox"))
+            .filter(|e| !e.exiting && !e.inert)
+            .filter(|e| matches!(e.role, "radiogroup" | "tablist" | "listbox"))
             .map(|e| e.path.clone())
             .collect();
         let missed: Vec<String> = rt
