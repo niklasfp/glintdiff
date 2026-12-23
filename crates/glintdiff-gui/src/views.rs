@@ -3065,7 +3065,6 @@ pub(crate) fn render_file_info_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -
                     } else {
                         info.value.clone()
                     })
-                    .px(6.0)
                     .py(4.0)
                     .font(theme.section_heading(kit))
                     .color(theme.ink_secondary),

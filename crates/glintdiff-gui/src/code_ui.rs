@@ -62,7 +62,7 @@ impl AppState {
             time: self
                 .file_time_path()
                 .or_else(|| self.code.time_again.clone()),
-            now: self.code.now.clone(),
+            now: self.code.now.clone().map(NowPlace::without_text),
         }
     }
 
@@ -217,7 +217,8 @@ pub(crate) fn render_file_page(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El 
             .child(
                 col()
                     .w_full()
-                    .px(6.0)
+                    // In line with the heading above.
+                    .px(12.0)
                     .pb(8.0)
                     .child(crate::views::render_file_info_body(s, theme, kit)),
             ),

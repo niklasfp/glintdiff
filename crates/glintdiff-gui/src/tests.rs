@@ -16,6 +16,7 @@ use tempfile::TempDir;
 
 mod agent;
 mod code;
+mod code_now;
 mod frame;
 mod history;
 mod late_answers;

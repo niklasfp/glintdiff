@@ -497,6 +497,11 @@ impl AppState {
             .workspace
             .as_ref()
             .and_then(|ws| ws.context.head_oid.clone());
+        if self.history.file.is_none() && self.history.is_loading() {
+            // The page on its way is of the head before: the commits are read again after it.
+            self.history.ask_again |= self.history.log_head != head;
+            return;
+        }
         if self.history.is_loading()
             || (!self.history.log.is_empty() && self.history.log_head == head)
         {
@@ -548,10 +553,13 @@ impl AppState {
             HistoryOf::Item => {
                 let context = self.workspace.as_ref().map(|ws| &ws.context);
                 let head = context.and_then(|context| context.head_oid.clone());
-                // The range the review is of starts at the merge base.
-                let base = context.and_then(|context| context.merge_base_oid.clone());
-                match (head, base) {
-                    (Some(head), Some(base)) => split(head, Some(base)),
+                let merge_base = context.and_then(|context| context.merge_base_oid.clone());
+                // Told apart from the branch it was made from, as that branch is now: a history
+                // that was merged both ways has more than one merge base.
+                let base = context.and_then(|context| context.base_oid.clone());
+                match (head, merge_base) {
+                    (Some(head), Some(start)) if start == head => split(head, Some(start)),
+                    (Some(head), Some(start)) => split(head, base.or(Some(start))),
                     _ => (None, CommitScope::Head),
                 }
             }
@@ -1057,7 +1065,7 @@ impl AppState {
         if !crate::code_ui::shows_file_page(self) {
             return;
         }
-        let Some(path) = self.path_now() else {
+        let Some(path) = self.path_in_shown_tree() else {
             self.file_dossier.dossier = None;
             self.file_dossier.path = None;
             self.rebuild_file_info();
@@ -1103,7 +1111,7 @@ impl AppState {
             WorkerResp::CommitLogLoaded {
                 seq,
                 append,
-                query,
+                query: _,
                 page,
             } => {
                 let own = seq == self.history.own_seq;
@@ -1117,15 +1125,19 @@ impl AppState {
                 };
                 log.loading = false;
                 if self.history.ask_again {
-                    // Something else was chosen since: its own commits come before the rest.
-                    if !own {
-                        self.reload_commit_log();
-                    }
+                    self.read_log_again();
                     return;
                 }
-                if !log.query.same_filters(&query) {
-                    return;
-                }
+                // The reader can have moved on since the page was asked for: they stay on the
+                // commit they are on, whatever comes in above it.
+                let on = match append {
+                    true => None,
+                    false => self.history.selected_oid().map(str::to_string),
+                };
+                let log = match &mut self.history.own {
+                    Some(log) if own => log,
+                    _ => &mut self.history.log,
+                };
                 let before = log.len();
                 if append {
                     log.append(*page);
@@ -1142,14 +1154,16 @@ impl AppState {
                     }
                     if !append && self.history.file.is_none() {
                         let known = |row: &mut usize| *row < after;
-                        if let Some(row) = self.history.cursor_again.take_if(known) {
+                        let again = self.history.cursor_again.take_if(known);
+                        let on = on.and_then(|oid| self.history.row_of(&oid));
+                        if let Some(row) = again.or(on) {
                             self.history.cursor = row;
                         }
                     }
                     return;
                 }
                 if !append && self.history.file.is_none() {
-                    let stays = self.history.stay_on.take();
+                    let stays = self.history.stay_on.take().or(on);
                     let row = stays.and_then(|oid| self.history.row_of(&oid));
                     // Without either the cursor is where the reader went since, or at the top.
                     if let Some(row) = self.history.cursor_again.take().or(row) {
@@ -1249,7 +1263,7 @@ impl AppState {
             rows.retain(|row| row.label != "Change");
         }
         if let Some(dossier) = &self.file_dossier.dossier
-            && Some(&dossier.path) == self.path_now().as_ref()
+            && Some(&dossier.path) == self.path_in_shown_tree().as_ref()
         {
             rows.extend(glintdiff_core::history::dossier_rows(dossier));
         }
@@ -1261,15 +1275,26 @@ impl AppState {
         let own = seq == self.history.own_seq;
         match &mut self.history.own {
             Some(log) if own => log.loading = false,
-            _ if seq == self.history.log_seq => {
-                self.history.log.loading = false;
-                if self.history.ask_again {
-                    self.reload_commit_log();
-                }
-            }
+            _ if seq == self.history.log_seq => self.history.log.loading = false,
             _ => return false,
         }
+        if self.history.ask_again {
+            self.read_log_again();
+        }
         true
+    }
+
+    /// Something else was asked for while a page was on its way: another branch, or the same
+    /// commits of a head that moved. It is read once nothing is on its way any more; its own
+    /// commits come before the rest.
+    fn read_log_again(&mut self) {
+        if self.history.is_loading() {
+            return;
+        }
+        if self.history.stay_on.is_none() && self.history.cursor_again.is_none() {
+            self.history.stay_on = self.history.selected_oid().map(str::to_string);
+        }
+        self.reload_commit_log();
     }
 
     /// Puts the commits list's cursor on the row of `oid`.

@@ -12,9 +12,9 @@ use crate::preview::{DIFF_SCROLL_KEY, SOURCE_SCROLL_KEY};
 use crate::search_ui::{CodeList, SEARCH_CLOSE_KEY, SEARCH_STATUS_KEY};
 
 pub(super) const PARSER: &str = "src/parser.rs";
-const SCANNER: &str = "src/scanner.rs";
-const READER: &str = "src/reader.rs";
-const USER: &str = "src/user.rs";
+pub(super) const SCANNER: &str = "src/scanner.rs";
+pub(super) const READER: &str = "src/reader.rs";
+pub(super) const USER: &str = "src/user.rs";
 
 /// The commits of [`PARSER`], newest first: subject and the path the file has there.
 const VERSIONS: [(&str, &str); 6] = [
@@ -104,7 +104,7 @@ pub(super) fn line_text(s: &AppState) -> String {
     text.lines().nth(line as usize - 1).unwrap().to_string()
 }
 
-fn is_on(rt: &Runtime<AppState>, constant: u32, when: &str) {
+pub(super) fn is_on(rt: &Runtime<AppState>, constant: u32, when: &str) {
     let text = line_text(&rt.state);
     assert!(
         text.starts_with(&format!("pub const LINE_{constant}:")),
@@ -125,7 +125,7 @@ fn is_on(rt: &Runtime<AppState>, constant: u32, when: &str) {
 }
 
 /// Puts the cursor on the line of `LINE_<constant>` in the file in the pane.
-fn go_to(rt: &mut Runtime<AppState>, constant: u32) {
+pub(super) fn go_to(rt: &mut Runtime<AppState>, constant: u32) {
     let text = match rt.state.main_view_mode {
         MainViewMode::Source => &rt.state.source_view.as_ref().unwrap().blob.text,
         MainViewMode::Diff => &rt.state.focused.as_ref().unwrap().blobs.new_text,
@@ -146,7 +146,7 @@ fn go_to(rt: &mut Runtime<AppState>, constant: u32) {
 }
 
 /// A window in Changes on `LINE_<constant>` of the parser.
-fn changes_on(fx: &Fixture, constant: u32) -> Runtime<AppState> {
+pub(super) fn changes_on(fx: &Fixture, constant: u32) -> Runtime<AppState> {
     let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
     rt.update(|s, _| s.select_file(PARSER));
     settle(&mut rt);
@@ -158,7 +158,7 @@ fn changes_on(fx: &Fixture, constant: u32) -> Runtime<AppState> {
 }
 
 /// The same line in Code.
-fn code_on(fx: &Fixture, constant: u32) -> Runtime<AppState> {
+pub(super) fn code_on(fx: &Fixture, constant: u32) -> Runtime<AppState> {
     let mut rt = changes_on(fx, constant);
     text_key(&mut rt, "\\");
     settle(&mut rt);
@@ -170,13 +170,13 @@ fn code_on(fx: &Fixture, constant: u32) -> Runtime<AppState> {
     rt
 }
 
-fn oids(s: &AppState) -> Vec<String> {
+pub(super) fn oids(s: &AppState) -> Vec<String> {
     let time = s.code.time.as_ref().expect("the history is open");
     let entries = &time.history.entries;
     entries.iter().map(|entry| entry.oid.clone()).collect()
 }
 
-fn shows(rt: &Runtime<AppState>, version: usize) {
+pub(super) fn shows(rt: &Runtime<AppState>, version: usize) {
     let (subject, path) = VERSIONS[version];
     assert_eq!(rt.state.shown_path(), Some(path), "{subject}");
     assert_eq!(
@@ -332,7 +332,7 @@ fn closing_the_history_returns_to_the_line() {
 }
 
 /// Brings a commit of the row into view and presses it.
-fn click_shown_in_row(rt: &mut Runtime<AppState>, key: &str) {
+pub(super) fn click_shown_in_row(rt: &mut Runtime<AppState>, key: &str) {
     let target = key.to_string();
     rt.update(move |_, tx| tx.scroll_into_view_in(TIME_ROW_KEY, target));
     settle(rt);
@@ -455,49 +455,6 @@ fn an_older_version_is_read_only_and_says_why() {
         assert!(rt.state.all_comments.is_empty(), "{key}");
         assert_eq!(rt.state.summary.reviewed_files, 0, "{key}");
     }
-}
-
-#[test]
-fn an_older_version_ends_code_mode_and_none_starts_from_it() {
-    let fx = versions_fixture();
-    let home = tempfile::tempdir().unwrap();
-    let mut rt = polled_window(code_mode_state(&fx, home.path()));
-    settle(&mut rt);
-    rt.update(|s, _| s.open_repo_file(PARSER, true));
-    text_key(&mut rt, "3");
-    settle(&mut rt);
-    rt.update(|s, tx| {
-        s.enter_code_mode();
-        s.focus_pane(FocusPane::Diff, tx);
-    });
-    settle(&mut rt);
-    assert!(rt.state.code_mode());
-    let mut turn = None;
-    rt.update(|s, _| {
-        s.code_assistant.begin_turn("Rename it.");
-        turn = Some(
-            s.assistant_runners
-                .runner_mut(glintdiff_core::assistant::code_mode::AssistantMode::Code)
-                .hold_busy_for_tests(),
-        );
-    });
-    text_key(&mut rt, "H");
-    settle(&mut rt);
-    assert!(rt.state.code_mode(), "the commits alone show the worktree");
-    text_key(&mut rt, "<");
-    settle(&mut rt);
-    assert!(rt.state.reads_old_version());
-    assert!(!rt.state.code_mode());
-    assert!(turn.unwrap().is_cancelled(), "the agent was stopped");
-
-    let mut said = String::new();
-    rt.update(|s, _| {
-        s.toggle_assistant_mode();
-        said = s.status_message.clone().unwrap_or_default();
-    });
-    settle(&mut rt);
-    assert!(!rt.state.code_mode());
-    assert!(said.contains("another revision"), "{said}");
 }
 
 #[test]
@@ -688,7 +645,7 @@ fn row_is_visible_sideways(rt: &Runtime<AppState>, key: &str) -> bool {
 // ----- Search and uses --------------------------------------------------------------------
 
 /// Lets the running search end, with the frames that take its answers.
-fn wait_until_found(rt: &mut Runtime<AppState>) {
+pub(super) fn wait_until_found(rt: &mut Runtime<AppState>) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while rt.state.search.as_ref().is_some_and(|s| s.running) {
         assert!(Instant::now() < deadline, "the search does not end");
@@ -699,7 +656,7 @@ fn wait_until_found(rt: &mut Runtime<AppState>) {
 }
 
 /// Searches for `query` from the keyboard and waits for the matches.
-fn search(rt: &mut Runtime<AppState>, query: &str) {
+pub(super) fn search(rt: &mut Runtime<AppState>, query: &str) {
     text_key(rt, "g");
     text_key(rt, "/");
     settle(rt);
@@ -709,7 +666,7 @@ fn search(rt: &mut Runtime<AppState>, query: &str) {
     wait_until_found(rt);
 }
 
-fn selected(s: &AppState) -> (String, u32) {
+pub(super) fn selected(s: &AppState) -> (String, u32) {
     let found = s.search.as_ref().and_then(|s| s.selected_match());
     let found = found.expect("a match");
     (found.path.clone(), found.line)
@@ -811,12 +768,12 @@ fn a_new_search_stops_the_one_before_it() {
     assert!(!rt.state.search.as_ref().unwrap().is_text());
 }
 
-fn press_only(rt: &mut Runtime<AppState>, key: Key) {
+pub(super) fn press_only(rt: &mut Runtime<AppState>, key: Key) {
     rt.key(KeyEvent { key, mods: plain() });
     rt.frame(1.0 / 60.0);
 }
 
-fn found_in(paths: Vec<&str>, definition: bool) -> SearchEvent {
+pub(super) fn found_in(paths: Vec<&str>, definition: bool) -> SearchEvent {
     SearchEvent::Batch {
         matches: paths
             .into_iter()
@@ -834,7 +791,7 @@ fn found_in(paths: Vec<&str>, definition: bool) -> SearchEvent {
     }
 }
 
-fn finished(capped: bool) -> SearchEvent {
+pub(super) fn finished(capped: bool) -> SearchEvent {
     SearchEvent::Finished {
         scanned: 2,
         total: 2,
@@ -865,7 +822,7 @@ fn a_search_that_was_cut_says_so_in_the_list() {
     );
 }
 
-fn status_text(rt: &Runtime<AppState>) -> String {
+pub(super) fn status_text(rt: &Runtime<AppState>) -> String {
     let elements = rt.elements().into_iter();
     let status = elements
         .filter(|e| e.path.contains(SEARCH_STATUS_KEY))
@@ -919,20 +876,20 @@ fn the_two_sides_of_the_list_keep_their_places() {
 // ----- Answers that come late -------------------------------------------------------------
 
 /// Takes one answer that was held back. Returns whether there was one.
-fn answer(rt: &mut Runtime<AppState>) -> bool {
+pub(super) fn answer(rt: &mut Runtime<AppState>) -> bool {
     let mut any = false;
     rt.update(|s, _| any = s.release_answer());
     rest(rt);
     any
 }
 
-fn deliver(rt: &mut Runtime<AppState>) {
+pub(super) fn deliver(rt: &mut Runtime<AppState>) {
     while answer(rt) {}
     settle(rt);
 }
 
 /// A window on `LINE_250` in Code with the commits above it, whose answers are held back.
-fn held(fx: &Fixture) -> (Runtime<AppState>, Reading) {
+pub(super) fn held(fx: &Fixture) -> (Runtime<AppState>, Reading) {
     let mut rt = code_on(fx, 250);
     let now = reading(&rt);
     text_key(&mut rt, "H");

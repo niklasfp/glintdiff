@@ -668,9 +668,10 @@ fn rail(own: bool, first: bool, last: bool, theme: &GuiTheme) -> El {
         .a11y_hidden()
 }
 
+/// When a commit was written, with its time of day.
 fn said_date(s: &AppState, seconds: i64) -> String {
     chrono::DateTime::from_timestamp(seconds, 0)
-        .map(|at| s.clock.short(at))
+        .map(|at| s.clock.date_time(at))
         .unwrap_or_default()
 }
 

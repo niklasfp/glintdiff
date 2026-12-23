@@ -867,7 +867,8 @@ impl AppState {
             self.show_tab(WindowTab::Changes, tx);
             return;
         };
-        match self.line_now() {
+        // The version of now can have been written since it was left for an older one.
+        match self.line_now().filter(|_| self.source_rev.is_none()) {
             Some(line) => self.cross_to_changes(path, line, tx),
             // Another version of the file is in the pane: the line is worked out first.
             None => self.ask_line_for_changes(path),

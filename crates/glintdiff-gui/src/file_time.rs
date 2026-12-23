@@ -59,6 +59,9 @@ struct VersionLine {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct NowPlace {
     place: MainPlace,
+    /// The text `place` is a line of, while the item is open: the file can be written meanwhile,
+    /// and then that line is another number.
+    text: Option<ShownFile>,
     /// The reader has been on the same line since, whichever versions they looked at.
     stayed: bool,
     /// Where they came to in the version that is in the pane.
@@ -73,6 +76,17 @@ impl NowPlace {
     /// The path of the file in the version of now.
     pub(crate) fn path(&self) -> String {
         self.place.path.clone()
+    }
+
+    /// What is kept of it for an item that is not on screen: no text of a file.
+    pub(crate) fn without_text(self) -> Self {
+        Self { text: None, ..self }
+    }
+
+    /// The text of the version of now that was left, when `line` is one of it.
+    fn text_of(&self, line: &VersionLine) -> Option<&ShownFile> {
+        let of_now = line.rev.is_none() && line.path == self.place.path;
+        self.text.as_ref().filter(|_| of_now)
     }
 }
 
@@ -100,6 +114,8 @@ pub struct FileTime {
 enum LineFor {
     /// The version on its way into the pane opens there.
     Load,
+    /// The place in the version of now that is being returned to.
+    Place,
     /// The same line in Changes (`\`).
     Changes { path: String },
     /// The file opens there once the files of the other tree are listed.
@@ -161,6 +177,16 @@ impl AppState {
         Some(self.path_in_review(shown))
     }
 
+    /// The path the file in the pane has in the tree Code shows, whose commits and facts are
+    /// read by it: the review's, or the commit's that is browsed, where a file the review
+    /// renames still has its name from before.
+    pub(crate) fn path_in_shown_tree(&self) -> Option<String> {
+        if self.is_read_only_browse() && self.source_rev.is_none() {
+            return self.shown_path().map(str::to_string);
+        }
+        self.path_now()
+    }
+
     /// The path the review has for the file `path` of an older tree: its new name when the
     /// review renames it.
     fn path_in_review(&self, path: &str) -> String {
@@ -198,6 +224,36 @@ impl AppState {
         stayed.then_some(now.place.line)
     }
 
+    /// While an older version of the file shows, or is on its way into the pane or out of it:
+    /// the file as it is called now, unless it is gone, and the line of it the reader is on,
+    /// when that is known.
+    pub(crate) fn place_beside_older_version(&self) -> Option<(Option<String>, Option<u32>)> {
+        let older = self.view() == WorkspaceView::Repo
+            && (self.reads_old_version() || self.source_rev.is_some());
+        if !older {
+            return None;
+        }
+        // Without a listing it is not known that the file is gone.
+        let is_there = |path: &String| {
+            self.is_read_only_browse()
+                || self.repo_files.is_empty()
+                // In the order of the listing, which is sorted.
+                || self.repo_files.binary_search(path).is_ok()
+        };
+        let path = self.path_now().filter(is_there);
+        let line = path.as_ref().and_then(|_| self.line_now());
+        Some((path, line))
+    }
+
+    /// What the version is called that is not of an older commit: "as it is now", or the one of
+    /// the commit that is browsed.
+    fn as_now(&self) -> String {
+        match self.browse_ref() {
+            Some(browse) => format!("as {} has it", browse.label),
+            None => "as it is now".to_string(),
+        }
+    }
+
     // ----- Going to a version -------------------------------------------------------------
 
     /// Shows the file as `rev` has it, where it can be at another path, or as it is now. The
@@ -233,9 +289,11 @@ impl AppState {
             } else {
                 self.place_not_known(here.path.clone())
             };
+            let in_pane = here.rev.is_none() && self.line_in_pane().as_ref() == Some(&here);
             self.code.now = Some(NowPlace {
                 stayed: place.line > 0,
                 place,
+                text: in_pane.then(|| self.text_in_pane()).flatten(),
                 landed: None,
                 from: here.clone(),
                 reads: path.to_string(),
@@ -285,11 +343,50 @@ impl AppState {
         }
     }
 
+    fn text_in_pane(&self) -> Option<ShownFile> {
+        self.source_view.as_ref().and_then(ShownFile::of_source)
+    }
+
+    /// `place` is where the reader was in the version of now, and the file is about to be read
+    /// for it. It can have been written since: asks which line of it theirs is. Called with
+    /// `place` as the one that is returned to; what has to be kept of the question once the
+    /// file is asked for is returned.
+    pub(crate) fn ask_for_place_of_now(&mut self, place: &MainPlace) -> Option<LineAsked> {
+        let here = VersionLine {
+            path: place.path.clone(),
+            rev: None,
+            line: place.line,
+        };
+        // While the pane has the version of now its text is the one that is read again.
+        let in_pane = self.source_rev.is_none() && self.shown_path() == Some(&here.path);
+        if self.tab() != WindowTab::Code || place.rev.is_some() || in_pane {
+            return None;
+        }
+        let now = self.code.now.as_ref();
+        let text = now.filter(|now| now.place.line == here.line)?;
+        let text = text.text_of(&here)?.clone();
+        let to = FileVersion {
+            path: here.path,
+            rev: None,
+            target: self.repo_target(),
+        };
+        self.send_line_question(LineIn::Shown(text), here.line, to, LineFor::Place);
+        self.code.asked.take()
+    }
+
+    /// The question of [`Self::ask_for_place_of_now`] stands while its file is on its way.
+    pub(crate) fn wait_for_place_of_now(&mut self, asked: Option<LineAsked>) {
+        if asked.is_some() && self.pending_load().is_some() {
+            self.code.asked = asked;
+        }
+    }
+
     /// Asks the worker which line of `to` the line `from` is.
     fn ask_for_line(&mut self, from: VersionLine, to: FileVersion, what: LineFor) {
         let shown = (self.line_in_pane().as_ref() == Some(&from))
-            .then(|| self.source_view.as_ref().and_then(ShownFile::of_source))
-            .flatten();
+            .then(|| self.text_in_pane())
+            .flatten()
+            .or_else(|| self.code.now.as_ref()?.text_of(&from).cloned());
         let otherwise = from.line;
         let from = match shown {
             Some(shown) => LineIn::Shown(shown),
@@ -310,11 +407,20 @@ impl AppState {
             what,
             otherwise: line,
         });
+        // A file over the load limit is read whole only where the reader asked for that. Then it
+        // is the same file under each of its names.
+        let whole = &self.background.whole_files;
+        let from_whole = match &from {
+            LineIn::Version(version) => whole.allows(&version.path),
+            LineIn::Shown(_) => false,
+        };
+        let allow_large = from_whole || whole.allows(&to.path);
         self.send_worker(WorkerReq::FindLine {
             seq,
             from: Box::new(from),
             line,
             to: Box::new(to),
+            allow_large,
         });
     }
 
@@ -330,6 +436,11 @@ impl AppState {
                 if !self.version_opens_at(line) {
                     // The answer was there before the version was asked for.
                     self.code.found = Some(line);
+                }
+            }
+            LineFor::Place => {
+                if let Some(place) = &mut self.returning_to {
+                    place.goes_to_line(line);
                 }
             }
             // Home or the queue came over the file since: the reader is not sent anywhere.
@@ -393,9 +504,15 @@ impl AppState {
     /// `\` from a version whose line is not known in the version of now: Changes shows it when
     /// the worker has found it.
     pub(crate) fn ask_line_for_changes(&mut self, path: String) {
-        let Some(from) = self.line_in_pane() else {
+        let Some(here) = self.line_in_pane() else {
             return;
         };
+        // A reader who has not moved is on the line they left the version of now on.
+        let from = self.line_now().map_or(here, |line| VersionLine {
+            path: path.clone(),
+            rev: None,
+            line,
+        });
         let to = FileVersion {
             path: path.clone(),
             rev: None,
@@ -417,7 +534,7 @@ impl AppState {
         };
         let (path, line, at, text) = match self.line_in_pane() {
             Some(here) if self.tab() == WindowTab::Code => {
-                let shown = self.source_view.as_ref().and_then(ShownFile::of_source);
+                let shown = self.text_in_pane();
                 let text = shown.map_or_else(|| version(&here.path, &here.rev), LineIn::Shown);
                 (here.path, here.line, here.rev, Some(text))
             }
@@ -535,6 +652,7 @@ impl AppState {
             let place = self.place_not_known(here.path.clone());
             self.code.now = Some(NowPlace {
                 place,
+                text: None,
                 stayed: false,
                 landed: None,
                 from: here.clone(),
@@ -606,7 +724,7 @@ impl AppState {
             return false;
         }
         let path = self.code.time_again.take();
-        if path == self.path_now() {
+        if path == self.path_in_shown_tree() {
             self.open_file_time();
         }
         true
@@ -625,8 +743,10 @@ impl AppState {
     /// Puts the commits of the file in the pane above it.
     pub fn open_file_time(&mut self) {
         let place = self.main_place().map(|place| place.path);
+        // Of an older version the file as it is called now, and of one that is still on its way
+        // into the pane the path it was asked for with.
         let path = if self.source_rev.is_some() {
-            self.path_now()
+            self.path_in_shown_tree().or(place)
         } else {
             place
         };
@@ -768,7 +888,7 @@ impl AppState {
             }
             None => self.read_now(),
         }
-        self.status_message = Some("Back to the file as it is now.".to_string());
+        self.status_message = Some(format!("Back to the file {}.", self.as_now()));
     }
 
     /// The commit of the row whose version shows: its place in the history, newest first.
@@ -809,13 +929,13 @@ impl AppState {
             (None, true) => 0,
             (Some(0) | None, false) if !on_now => {
                 self.read_now();
-                self.status_message = Some("The file as it is now.".to_string());
+                self.status_message = Some(format!("The file {}.", self.as_now()));
                 self.reveal_now();
                 return;
             }
             (Some(at), false) => at - 1,
             (None, false) => {
-                self.status_message = Some("This is the file as it is now.".to_string());
+                self.status_message = Some(format!("This is the file {}.", self.as_now()));
                 return;
             }
         };
@@ -869,10 +989,10 @@ impl AppState {
     }
 
     fn say_no_version(&mut self) {
-        self.status_message = Some(
-            "This is the file as it is now. Open its history (H) and choose a commit first."
-                .to_string(),
-        );
+        self.status_message = Some(format!(
+            "This is the file {}. Open its history (H) and choose a commit first.",
+            self.as_now()
+        ));
     }
 
     /// Brings the chosen commit into view in the row, when it is asked for. Called by the poll
@@ -891,9 +1011,17 @@ impl AppState {
 
 // ----- Drawing ----------------------------------------------------------------------------
 
-fn said_at(s: &AppState, seconds: i64) -> String {
+/// The day of a commit, or how long ago it was, for its narrow column.
+fn said_day(s: &AppState, seconds: i64) -> String {
     chrono::DateTime::from_timestamp(seconds, 0)
         .map(|at| s.clock.short(at))
+        .unwrap_or_default()
+}
+
+/// When a commit was written, with its time of day.
+fn said_at(s: &AppState, seconds: i64) -> String {
+    chrono::DateTime::from_timestamp(seconds, 0)
+        .map(|at| s.clock.date_time(at))
         .unwrap_or_default()
 }
 
@@ -944,7 +1072,7 @@ fn version_line(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let (heading, about) = match (shown, entry) {
         (Some(_), Some(entry)) => (entry.subject.clone(), about_commit(s, entry)),
         (Some(_), None) => ("An older version of the file".to_string(), String::new()),
-        (None, _) => ("The file as it is now".to_string(), String::new()),
+        (None, _) => (format!("The file {}", s.as_now()), String::new()),
     };
     let line = col().w_full().px(12.0).py(6.0).gap(6.0).child(
         row()
@@ -965,11 +1093,12 @@ fn version_line(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         return line;
     };
     let short = glintdiff_core::history::short_id(oid);
-    let action = |key: &'static str, label: &'static str, help: &'static str| {
+    let action = |key: &'static str, label: &str, help: &str| {
+        let label = label.to_string();
         row()
             .key(key)
             .role("button")
-            .label(label)
+            .label(label.clone())
             .help(help)
             .px(8.0)
             .py(3.0)
@@ -1009,8 +1138,14 @@ fn version_line(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .child(
             action(
                 "file-time-back",
-                "Back to now",
-                "Show the file as it is now, on the line you were on (Esc)",
+                &s.browse_ref().map_or_else(
+                    || "Back to now".to_string(),
+                    |browse| format!("Back to {}", browse.label),
+                ),
+                &format!(
+                    "Show the file {}, on the line you were on (Esc)",
+                    s.as_now()
+                ),
             )
             .on_press(|st: &mut AppState| st.close_file_time()),
         );
@@ -1120,12 +1255,13 @@ fn column_el(s: &AppState, index: usize, theme: &GuiTheme, kit: &Kit) -> El {
             false,
         ),
         Column::Commit(entry) => {
-            let when = said_at(s, entry.authored_at);
+            let when = said_day(s, entry.authored_at);
+            let in_full = said_at(s, entry.authored_at);
             let first = entry.author_name.split_whitespace().next();
             (
                 first.unwrap_or_default().to_string(),
-                when.clone(),
-                format!("{}, {}, {when}", entry.subject, entry.author_name),
+                when,
+                format!("{}, {}, {in_full}", entry.subject, entry.author_name),
                 shown == Some(entry.oid.as_str()),
             )
         }
@@ -1134,7 +1270,7 @@ fn column_el(s: &AppState, index: usize, theme: &GuiTheme, kit: &Kit) -> El {
             (
                 name.unwrap_or_else(|| "Now".to_string()),
                 String::new(),
-                "The file as it is now".to_string(),
+                format!("The file {}", s.as_now()),
                 shown.is_none(),
             )
         }

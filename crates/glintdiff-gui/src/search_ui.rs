@@ -74,7 +74,10 @@ pub struct SearchUi {
     /// Where the reader was is in the jump history already: the search was opened in Changes.
     place_recorded: bool,
     /// The match the cursor goes back to when a search that was run again has it.
-    again: Option<MatchPlace>,
+    again: Option<KeptMatch>,
+    /// The field was opened on a query that was asked before: `Enter` asks it once more. A
+    /// reader who goes to a match has `Enter` open that one again.
+    reopened: bool,
     /// The cursor's row is brought into view when the list is on screen.
     reveal: bool,
     rows_in_view: usize,
@@ -86,7 +89,36 @@ pub struct SearchUi {
 pub(crate) struct SearchPlace {
     pub(crate) request: SearchRequest,
     ran: bool,
-    at: Option<MatchPlace>,
+    at: Option<KeptMatch>,
+}
+
+/// A match of a run before, which can be on another line by now.
+#[derive(Clone, Debug, PartialEq)]
+struct KeptMatch {
+    at: MatchPlace,
+    text: String,
+}
+
+impl KeptMatch {
+    fn of(found: &SearchMatch) -> Self {
+        Self {
+            at: place_of(found),
+            text: found.line_text.clone(),
+        }
+    }
+
+    /// Which of `results` it is: the nearest line of the file with its text, else whatever is
+    /// at its place now.
+    fn find_in(&self, results: &[SearchMatch]) -> Option<usize> {
+        let (path, line, column) = &self.at;
+        let same_text = results.iter().enumerate().filter(|(_, found)| {
+            &found.path == path && found.column == *column && found.line_text == self.text
+        });
+        same_text
+            .min_by_key(|(_, found)| found.line.abs_diff(*line))
+            .map(|(index, _)| index)
+            .or_else(|| results.iter().position(|found| place_of(found) == self.at))
+    }
 }
 
 fn place_of(found: &SearchMatch) -> MatchPlace {
@@ -169,6 +201,7 @@ impl AppState {
         if kept {
             let end = self.search_input.text.len();
             self.search_input.set_selection(0, end);
+            self.code.search.reopened = true;
         } else {
             self.stop_search();
             self.new_text_search();
@@ -288,6 +321,7 @@ impl AppState {
         search.restart(seq);
         let target = self.repo_target();
         self.code.search.moved = false;
+        self.code.search.reopened = false;
         self.code.search.asked = Some(Asked {
             request: request.clone(),
             target: Some(target.clone()),
@@ -296,6 +330,22 @@ impl AppState {
         // as its answers arrive.
         self.background
             .start_search(repo, context, target, DiffSide::New, request, seq);
+    }
+
+    /// `Enter` in the field: the query is asked, and its first match is the one to start from.
+    fn ask_query(&mut self) {
+        self.code.search.again = None;
+        self.code.search.shown = None;
+        self.restart_search();
+    }
+
+    /// The reader asked to read the files again (`r`): the matches are of the files before.
+    /// They stay until the list is on screen, which finds them again.
+    pub(crate) fn search_is_of_files_before(&mut self) {
+        let target = self.repo_target();
+        if let Some(asked) = &mut self.code.search.asked {
+            asked.target.take_if(|asked| *asked == target);
+        }
     }
 
     /// Runs the query as it is now.
@@ -312,9 +362,9 @@ impl AppState {
     }
 
     /// Called by the poll of every frame. A list whose matches are of another tree than the one
-    /// Code shows now (another ref, another part of the work, an item that is open again) is
-    /// found again, while it is on screen; and the row of the cursor comes into view when the
-    /// list has.
+    /// Code shows now (another ref, another part of the work, an item that is open again), or of
+    /// files that have been read again since, is found again, while it is on screen; and the row
+    /// of the cursor comes into view when the list has.
     pub(crate) fn keep_search_current(&mut self, tx: &mut Tx) -> bool {
         if !self.search_list_shown() || !self.has_worker() || self.is_reloading() {
             return false;
@@ -324,9 +374,12 @@ impl AppState {
             && (self.code.search.asked.as_ref())
                 .is_some_and(|asked| asked.target.as_ref() != Some(&target));
         if of_another_tree {
-            let at = self.search_cursor_place();
+            let at = self.search_cursor_match();
             self.code.search.again = self.code.search.again.take().or(at);
-            self.code.search.shown = None;
+            let asked = self.code.search.asked.as_ref();
+            if asked.is_some_and(|asked| asked.target.is_some()) {
+                self.code.search.shown = None;
+            }
             self.restart_search();
             return true;
         }
@@ -351,13 +404,14 @@ impl AppState {
         // definition that is found late goes above what was there.
         let rows = self.search_rows();
         let mut to = rows.match_from(0).and_then(|row| rows.result(row));
-        if finished && let Some(again) = self.code.search.again.take() {
-            let results = self.search.as_ref().map(|search| &search.results);
-            let found = results.and_then(|all| all.iter().position(|m| place_of(m) == again));
-            if found.is_some() {
-                to = found;
-                self.code.search.reveal = true;
-            }
+        if let (Some(search), Some(again)) = (&self.search, &self.code.search.again)
+            && let Some(found) = again.find_in(&search.results)
+        {
+            to = Some(found);
+            self.code.search.reveal |= finished;
+        }
+        if finished {
+            self.code.search.again = None;
         }
         if let (Some(search), Some(to)) = (&mut self.search, to) {
             search.selected = to;
@@ -372,9 +426,9 @@ impl AppState {
             .unwrap_or_default()
     }
 
-    fn search_cursor_place(&self) -> Option<MatchPlace> {
+    fn search_cursor_match(&self) -> Option<KeptMatch> {
         let search = self.search.as_ref()?;
-        search.selected_match().map(place_of)
+        search.selected_match().map(KeptMatch::of)
     }
 
     /// The row the cursor of the list is on.
@@ -434,6 +488,7 @@ impl AppState {
             search.selected = result;
         }
         self.code.search.moved = true;
+        self.code.search.reopened = false;
         self.reveal_search_row(tx);
         self.show_search_match(Some(tx));
     }
@@ -466,6 +521,7 @@ impl AppState {
         };
         search.selected = index;
         self.code.search.moved = true;
+        self.code.search.reopened = false;
         self.show_search_match(None);
     }
 
@@ -508,8 +564,8 @@ impl AppState {
         }
     }
 
-    /// The keys of the query's field that are not typed: `Esc` ends the search, `Enter` runs
-    /// it or opens the match under the cursor, `↑` / `↓` go through the matches, `Tab` takes
+    /// The keys of the query's field that are not typed: `Esc` ends the search, `Enter` runs it,
+    /// also once more when the field was just opened, or opens the match under the cursor, `↑` / `↓` go through the matches, `Tab` takes
     /// the keyboard to the list, and `Alt-r` / `Alt-c` switch the regular expression and
     /// matching case.
     pub fn search_key(&mut self, e: &KeyEvent, tx: &mut Tx) -> bool {
@@ -529,10 +585,10 @@ impl AppState {
             Some(ListKey::Dismiss) => self.close_search(),
             Some(ListKey::Next) => self.move_in_search(Move::Down, tx),
             Some(ListKey::Previous) => self.move_in_search(Move::Up, tx),
-            Some(ListKey::Accept) if self.search_was_asked() => {
+            Some(ListKey::Accept) if self.search_was_asked() && !self.code.search.reopened => {
                 self.move_in_search(Move::Activate, tx);
             }
-            Some(ListKey::Accept) => self.restart_search(),
+            Some(ListKey::Accept) => self.ask_query(),
             None => return false,
         }
         true
@@ -546,7 +602,7 @@ impl AppState {
         Some(SearchPlace {
             request: search.request.clone(),
             ran: self.search_was_asked(),
-            at: (self.code.search.again.clone()).or_else(|| self.search_cursor_place()),
+            at: (self.code.search.again.clone()).or_else(|| self.search_cursor_match()),
         })
     }
 
@@ -582,6 +638,8 @@ impl AppState {
     /// Puts `search` in the list as if it had been asked for here, for the scenes.
     pub(crate) fn show_search_for_scene(&mut self, mut search: SearchView) {
         self.show_search_list(false, None);
+        // How wide the window is is not known yet: in a narrow one the list has the panel's place.
+        self.frame.list_brought_out = true;
         // Every search has a number of its own, by which its rows are known.
         self.search_seq += 1;
         search.seq = self.search_seq;
@@ -943,9 +1001,12 @@ fn match_row_el(
     kit: &Kit,
 ) -> El {
     let (path, line, column) = place_of(found);
+    let (folder, name) = found.path.rsplit_once('/').unwrap_or(("", &found.path));
+    let folder = folder.to_string();
     let (said, span) = if definition {
-        // The heading says what it is; which file it is in is what the row has to say.
-        (found.path.clone(), None)
+        // The heading says what it is; which file it is in is what the row has to say. The name
+        // comes first: a long path is cut at its end.
+        (name.to_string(), None)
     } else {
         line_around_match(&found.line_text, found.highlight())
     };
@@ -970,19 +1031,31 @@ fn match_row_el(
                 .font(theme.mono_small(kit))
                 .color(theme.muted),
         )
-        .child(
-            text(said)
+        .child({
+            let said = text(said)
                 .spans(marked.into_iter().collect::<Vec<_>>())
                 .truncate()
-                .grow(1.0)
                 .min_w(0.0)
                 .font(theme.mono_small(kit))
                 .color(if selected {
                     theme.ink
                 } else {
                     theme.ink_secondary
-                }),
-        );
+                });
+            if definition {
+                said.shrink()
+            } else {
+                said.grow(1.0)
+            }
+        })
+        .children(definition.then(|| {
+            text(folder)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0)
+                .font(theme.small(kit))
+                .color(theme.muted)
+        }));
     row = if selected {
         row.fill(theme.selected_bg)
     } else {

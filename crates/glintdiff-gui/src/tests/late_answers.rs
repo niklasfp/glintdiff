@@ -1287,17 +1287,9 @@ impl Play {
 
     /// Searches the repository from the keyboard, and gives the list the keyboard.
     fn search(&mut self, dice: &mut Dice) {
-        // `Enter` on the query that was asked last opens a match instead.
-        let asked = self
-            .item()
-            .kept
-            .search
-            .as_ref()
-            .map(|(query, _)| query.clone());
-        let mut query = ["price", "discount"][dice.roll(2) as usize];
-        if asked.as_deref() == Some(query) {
-            query = "clamp";
-        }
+        // It can be the one that was asked last.
+        let query = ["price", "discount"][dice.roll(2) as usize];
+        let before = self.rt.state.search.as_ref().map(|search| search.seq);
         text_key(&mut self.rt, "g");
         text_key(&mut self.rt, "/");
         if !field_has_focus(&self.rt, crate::SEARCH_INPUT_KEY) {
@@ -1306,6 +1298,8 @@ impl Play {
         press(&mut self.rt, Key::Text("a".into()), command());
         text_key(&mut self.rt, query);
         press(&mut self.rt, Key::Enter, plain());
+        let asked = self.rt.state.search.as_ref().map(|search| search.seq);
+        assert_ne!(asked, before, "{query} was asked");
         self.rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
         rest(&mut self.rt);
         self.item().kept.search = Some((query.to_string(), true));
@@ -1543,6 +1537,12 @@ fn other_random_keys_and_late_answers_lose_no_place() {
 #[test]
 fn more_random_keys_and_late_answers_lose_no_place() {
     play(0xdead_beef, 90);
+}
+
+#[test]
+fn the_history_of_a_file_on_its_way_loses_no_place() {
+    // `H` while the file it is for is still on its way into the pane.
+    play(900_010, 90);
 }
 
 #[test]

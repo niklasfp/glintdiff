@@ -1419,6 +1419,13 @@ impl AppState {
     /// What the reviewer is looking at, sent along with an assistant question.
     pub fn assistant_context(&self) -> PromptContext {
         let cursor = self.active_diff_cursor.map(|(side, line, _)| (side, line));
+        // The assistant reads the review: of an older version it is told the file as it is
+        // called now, and the line only where it is known which one that is.
+        let older = self.place_beside_older_version();
+        let (focused_path, cursor) = match older {
+            Some((path, line)) => (path, line.map(|line| (DiffSide::New, line))),
+            None => (self.selected_path.clone(), cursor),
+        };
         let hunk = cursor.and_then(|(side, line)| {
             self.focused.as_ref().and_then(|f| {
                 f.diff
@@ -1446,7 +1453,7 @@ impl AppState {
             base_ref,
             target_label,
             files_on_disk_differ: !self.config.target.is_checked_out(),
-            focused_path: self.selected_path.clone(),
+            focused_path,
             cursor,
             hunk,
             issue_keys: self.external.issue_keys.clone(),
@@ -3405,10 +3412,10 @@ impl AppState {
                         self.open_repo_file_at_rev(&prev.path, &rev, prev.line);
                     }
                     // Repo View reads one text: the jump's own machinery keeps the line when
-                    // the file still has to be loaded, as it does for a symbol. A pane on
-                    // another commit's version reads the file on disk again below.
-                    None if self.view() == WorkspaceView::Repo && self.source_rev.is_none() => {
-                        self.navigate_to_target(prev.path, prev.line, prev.side, false, tx);
+                    // the file still has to be loaded, as it does for a symbol. An older
+                    // version in the pane, or on its way there, gives way to the one of now.
+                    None if self.view() == WorkspaceView::Repo => {
+                        self.navigate_to_line_now(prev.path, prev.line, None, false, tx);
                     }
                     None => {
                         self.open_repo_file(&prev.path, true);
@@ -3443,10 +3450,10 @@ impl AppState {
                         self.open_repo_file_at_rev(&next.path, &rev, next.line);
                     }
                     // Repo View reads one text: the jump's own machinery keeps the line when
-                    // the file still has to be loaded, as it does for a symbol. A pane on
-                    // another commit's version reads the file on disk again below.
-                    None if self.view() == WorkspaceView::Repo && self.source_rev.is_none() => {
-                        self.navigate_to_target(next.path, next.line, next.side, false, tx);
+                    // the file still has to be loaded, as it does for a symbol. An older
+                    // version in the pane, or on its way there, gives way to the one of now.
+                    None if self.view() == WorkspaceView::Repo => {
+                        self.navigate_to_line_now(next.path, next.line, None, false, tx);
                     }
                     None => {
                         self.open_repo_file(&next.path, true);

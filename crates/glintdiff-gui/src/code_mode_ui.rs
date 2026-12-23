@@ -402,6 +402,14 @@ impl AppState {
                 Some("The agent is still answering the previous question.".to_string());
             return false;
         }
+        // An older version of one file leaves an agent at work alone, but no question is asked
+        // from there: it would be about another text than the agent works on.
+        if self.reads_old_version()
+            && let CodeModeState::Refused(refusal) = self.code_mode_check()
+        {
+            self.status_message = Some(crate::frame_ui::tab_words(&refusal.sentence()));
+            return false;
+        }
         let Some(ws) = &self.workspace else {
             return false;
         };

@@ -19,6 +19,9 @@ use rune::{ScrollAnchor, Tx};
 use crate::views::{DIFF_ROWS_KEY, SOURCE_ROWS_KEY};
 use crate::{AppState, MainViewMode, WorkspaceView};
 
+/// The key of a row of the source without its line number.
+const SOURCE_ROW: &str = "source-line-";
+
 /// Where the main pane was: a file, a line of it and how far it was scrolled.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MainPlace {
@@ -55,6 +58,17 @@ impl MainPlace {
             expanded_gaps: BTreeMap::new(),
             expand_all_context: false,
         }
+    }
+
+    /// The line of the source is `line` by now: the pane is scrolled as far with it.
+    pub(crate) fn goes_to_line(&mut self, line: u32) {
+        let moved = i64::from(line) - i64::from(self.line);
+        self.line = line;
+        self.top = self.top.take().and_then(|(key, into)| {
+            let row: i64 = key.strip_prefix(SOURCE_ROW)?.parse().ok()?;
+            let row = u32::try_from(row + moved).ok().filter(|row| *row > 0)?;
+            Some((format!("{SOURCE_ROW}{row}"), into))
+        });
     }
 }
 
@@ -176,7 +190,11 @@ impl AppState {
             (MainViewMode::Source, Some(rev)) => {
                 self.open_repo_file_at_rev(&place.path, rev, place.line);
             }
-            (MainViewMode::Source, None) => self.load_source(&place.path),
+            (MainViewMode::Source, None) => {
+                let asked = self.ask_for_place_of_now(&place);
+                self.load_source(&place.path);
+                self.wait_for_place_of_now(asked);
+            }
         }
         true
     }
@@ -230,7 +248,7 @@ impl AppState {
     fn pane_has_row(&self, key: &str) -> bool {
         match self.main_view_mode {
             MainViewMode::Source => key
-                .strip_prefix("source-line-")
+                .strip_prefix(SOURCE_ROW)
                 .and_then(|n| n.parse::<usize>().ok())
                 .is_some_and(|n| (1..=self.source_lines().len()).contains(&n)),
             MainViewMode::Diff => {

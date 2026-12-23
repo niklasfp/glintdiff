@@ -10,7 +10,6 @@ use glintdiff_core::assistant::{ChatEntry, ToolStatus};
 use glintdiff_core::assistant_setup::{self, AssistantField, FieldKind};
 use glintdiff_core::comment_labels::display_name;
 use glintdiff_core::config::SecretStatus;
-use glintdiff_core::store::DiffSide;
 use rune::{Cursor, El, Tx, col, el, row, text};
 use rune_kit::{Kit, SegmentedControl, Switch, TextInput};
 
@@ -76,9 +75,15 @@ pub fn render_assistant_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let enabled = s.app_config.assistant.is_enabled();
     let ctx = s.assistant_context();
     let mut stack = col().key("assistant-body").w_full().gap(8.0);
-    if s.is_read_only_browse() {
+    let elsewhere = if s.is_read_only_browse() {
+        Some(glintdiff_core::refs::BROWSE_AI_NOTE)
+    } else {
+        s.reads_old_version()
+            .then_some(glintdiff_core::refs::VERSION_AI_NOTE)
+    };
+    if let Some(note) = elsewhere {
         stack = stack.child(
-            text(glintdiff_core::refs::BROWSE_AI_NOTE)
+            text(note)
                 .key("assistant-browse-note")
                 .w_full()
                 .wrap()
@@ -282,13 +287,7 @@ pub fn render_assistant_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                     .fill(theme.bg)
                     .border(1.0, theme.border_subtle)
                     .on_press(move |st: &mut AppState, tx: &mut Tx| {
-                        st.navigate_to_target(
-                            citation.path.clone(),
-                            citation.line,
-                            DiffSide::New,
-                            true,
-                            Some(tx),
-                        );
+                        st.go_to_cited_line(citation.path.clone(), citation.line, tx);
                     })
                     .child(
                         col().grow(1.0).min_w(0.0).clip_rounded(0.0).child(

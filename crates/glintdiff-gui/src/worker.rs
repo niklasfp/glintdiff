@@ -193,7 +193,7 @@ pub struct Background {
     stats: StatsProgress,
     /// The files the reviewer asked to see whole ("Load anyway"). Asked by every request for
     /// a file ([`AppState::request_load`]); kept in memory for the review on screen.
-    whole_files: WholeFiles,
+    pub(crate) whole_files: WholeFiles,
     /// Until when the frame that sent a request may wait for its answer.
     same_frame_until: Option<Instant>,
     /// Answers stay where they are until a test lets the next one in
@@ -990,10 +990,6 @@ impl AppState {
         if self.tab() == WindowTab::Code {
             self.file_goes_on(&load.path, load.rev.as_deref());
         }
-        // Reading a file as an older commit has it is read-only: no agent is at work in it.
-        if load.rev.is_some() {
-            self.leave_code_mode();
-        }
         let b = &mut self.background;
         b.file_seq += 1;
         // A definition that was being looked up belongs to the file the reviewer just left.
@@ -1530,6 +1526,28 @@ impl AppState {
         self.start_jump_in(jump, true, record_history, tx);
     }
 
+    /// Goes to a line an answer of the assistant names. The assistant reads the review, so it is
+    /// a line of the file as it is now, also while Code shows an older version; while Code
+    /// browses another commit it is shown in Changes, and `Ctrl-o` returns to that commit.
+    pub(crate) fn go_to_cited_line(&mut self, path: String, line: u32, tx: &mut Tx) {
+        if !self.is_read_only_browse() {
+            self.navigate_to_line_now(path, line, None, true, Some(tx));
+            return;
+        }
+        if let Some(here) = self.current_jump_location() {
+            self.jump_history.push(here);
+        }
+        self.enter_view(WorkspaceView::Review);
+        self.navigate_to_diff_target(path, line, DiffSide::New, false, false, Some(tx));
+    }
+
+    /// Whether the source in the pane is the file as the tab on screen reads it: not as an older
+    /// commit has it, and not left there by a tab that shows another tree.
+    fn source_is_of_this_tree(&self) -> bool {
+        let target = self.shown_as.as_ref().map(|(_, target)| target);
+        self.source_rev.is_none() && target == Some(&self.repo_target())
+    }
+
     /// A jump that opens a changed file as its diff, also when its Source view is on screen.
     /// `nearest` is for the Review ↔ Repo handoff, which lands on the nearest line the diff
     /// shows; a jump history position keeps its exact line and expands context when it has to.
@@ -1630,7 +1648,11 @@ impl AppState {
         let is_changed = self.entries.iter().any(|e| e.stat.path == path);
         // A comment or a thread is shown in the diff of its file, never in the Source view.
         let to_diff = jump.in_diff && is_changed;
-        if !to_diff && self.source_view_shows(path) && (side == DiffSide::New || !is_changed) {
+        if !to_diff
+            && self.source_view_shows(path)
+            && self.source_is_of_this_tree()
+            && (side == DiffSide::New || !is_changed)
+        {
             // The file is open in Source view: the target is a line of that view, and the
             // view stays. Every line of the file is there, so there is nothing to expand. A
             // line of the old side is not in it (the Source view is the new version) and
@@ -1981,7 +2003,9 @@ impl AppState {
                 self.set_external(*external);
                 // The file in the pane is read again only when the reviewer asked for it, or
                 // for other changes.
-                self.reading.list_arrived(self.background.file_seq + 1);
+                if self.reading.list_arrived(self.background.file_seq + 1) {
+                    self.search_is_of_files_before();
+                }
                 let first_list = !self.changes_are_listed();
                 self.background.changes = ChangeList::Listed;
                 match pending {

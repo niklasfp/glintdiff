@@ -15,7 +15,7 @@ const OTHER: &str = "refs/heads/fix/login";
 /// `main` with `below` commits and the branch that is checked out with `own` more, both a
 /// minute apart and at the same time, beside a branch with two commits, a tag, a fetched pull
 /// request and a linked worktree.
-fn history_fixture(below: usize, own: usize) -> Fixture {
+pub(super) fn history_fixture(below: usize, own: usize) -> Fixture {
     let dir = tempfile::tempdir().expect("tempdir");
     let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -587,4 +587,183 @@ fn new_commits_come_in_with_a_reload_and_the_cursor_stays_on_its_commit() {
     assert_eq!(listed(&rt.state).1, 3);
     assert_eq!(rt.state.history.selected_oid().map(str::to_string), before);
     assert_eq!(open_commit(&rt.state), "Base 3");
+}
+
+fn commit_in(fx: &Fixture, args: &[&str]) {
+    let out = Command::new("git")
+        .args(["-c", "commit.gpgsign=false", "-c", "user.name=Reviewer"])
+        .args(["-c", "user.email=reviewer@example.com"])
+        .args(args)
+        .current_dir(&fx.config.repo_path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+#[test]
+fn a_branch_merged_both_ways_has_only_its_own_commits_above() {
+    let fx = history_fixture(2, 1);
+    let commit = |message: &str| commit_in(&fx, &["commit", "-q", "--allow-empty", "-m", message]);
+    // Each branch takes in the tip the other one had: they share two newest commits.
+    commit_in(&fx, &["checkout", "-q", "main"]);
+    commit("Base 3");
+    commit_in(&fx, &["branch", "before"]);
+    commit_in(
+        &fx,
+        &["merge", "-q", "--no-ff", "-m", "Into main", "feat/session"],
+    );
+    commit_in(&fx, &["checkout", "-q", "feat/session"]);
+    commit_in(
+        &fx,
+        &["merge", "-q", "--no-ff", "-m", "Into session", "before"],
+    );
+    commit("Own 2");
+    commit_in(&fx, &["branch", "-q", "-D", "before"]);
+
+    let rt = window(&fx);
+    let (subjects, own) = listed(&rt.state);
+    assert_eq!(subjects[..own], ["Own 2", "Into session"]);
+    let mut below = subjects[own..].to_vec();
+    below.sort();
+    assert_eq!(below, ["Base 1", "Base 2", "Base 3", "Own 1"]);
+}
+
+/// Takes one answer that was held back.
+fn answer(rt: &mut Runtime<AppState>) -> bool {
+    let mut any = false;
+    rt.update(|s, _| any = s.release_answer());
+    rest(rt);
+    any
+}
+
+fn deliver(rt: &mut Runtime<AppState>) {
+    while answer(rt) {}
+    settle(rt);
+}
+
+#[test]
+fn a_reload_while_more_commits_are_read_still_brings_the_new_ones() {
+    // More of the ones below, and more of its own.
+    for (below, own) in [(450, 2), (3, 230)] {
+        let fx = history_fixture(below, own);
+        for page_first in [true, false] {
+            let when = format!("{below} below, {own} own, page first: {page_first}");
+            let mut rt = window(&fx);
+            for _ in 0..2 {
+                text_key(&mut rt, "j");
+            }
+            settle(&mut rt);
+            commit_in(&fx, &["commit", "-q", "--allow-empty", "-m", "Newest"]);
+            rt.update(|s, _| s.hold_answers());
+            if !page_first {
+                text_key(&mut rt, "r");
+            }
+            rt.update(|s, _| {
+                let end = s.history.drawn_len();
+                s.commits_in_view(0..end);
+            });
+            assert!(rt.state.history.is_loading(), "{when}");
+            if page_first {
+                text_key(&mut rt, "r");
+            }
+            // The reader goes on meanwhile, and stays on the commit they reach.
+            text_key(&mut rt, "j");
+            let on = rt.state.history.selected_oid().map(str::to_string);
+            deliver(&mut rt);
+            assert_eq!(listed(&rt.state).0[0], "Newest", "{when}");
+            assert_eq!(rt.state.history.selected_oid().map(str::to_string), on);
+            assert!(!rt.state.history.is_loading(), "{when}");
+            commit_in(&fx, &["reset", "-q", "--soft", "HEAD~1"]);
+        }
+    }
+}
+
+#[test]
+fn a_page_of_commits_that_was_asked_for_before_the_filter_does_not_come_in() {
+    let fx = history_fixture(450, 2);
+    let mut rt = window(&fx);
+    rt.update(|s, _| {
+        s.hold_answers();
+        let end = s.history.drawn_len();
+        s.commits_in_view(0..end);
+        s.history.filter = rune::TextEdit::new("Login");
+        s.apply_commit_filter();
+        s.history_cycle_scope();
+    });
+    assert!(rt.state.history.is_loading());
+    while answer(&mut rt) {
+        let (subjects, _) = listed(&rt.state);
+        assert!(
+            subjects.iter().all(|subject| subject.starts_with("Login")),
+            "{} commits that were not asked for",
+            subjects.len()
+        );
+    }
+    settle(&mut rt);
+    assert_eq!(listed(&rt.state).0, ["Login 2", "Login 1"]);
+}
+
+#[test]
+fn the_commits_the_cursor_only_passes_are_not_read() {
+    let fx = history_fixture(20, 2);
+    let mut rt = window(&fx);
+    rt.update(|s, _| s.hold_answers());
+    let asked = rt.state.history.inspector_seq;
+    for _ in 0..12 {
+        text_key(&mut rt, "j");
+        assert!(rt.state.outstanding_requests() <= 1);
+    }
+    deliver(&mut rt);
+    assert_eq!(rt.state.history.inspector_seq, asked + 2, "first and last");
+    assert_eq!(open_commit(&rt.state), "Base 10");
+}
+
+#[test]
+fn a_list_of_branches_and_counts_that_come_late_change_nothing() {
+    use glintdiff_core::refs::{AheadBehind, RefList};
+
+    let fx = history_fixture(3, 2);
+    let mut rt = window(&fx);
+    let ahead = |s: &AppState| -> Vec<(String, Option<u32>)> {
+        let rows = s.branches.refs.rows.iter();
+        rows.map(|row| (row.full_name.clone(), row.ahead.map(|count| count.ahead)))
+            .collect()
+    };
+    let before = ahead(&rt.state);
+    assert!(before.contains(&(OTHER.into(), Some(2))), "{before:?}");
+    let base = rt.state.branches.base.clone();
+    let late = AheadBehind {
+        ahead: 99,
+        ..Default::default()
+    };
+    rt.update(move |s, _| {
+        let (list, counts) = (s.branches.seq - 1, s.branches.counts_seq - 1);
+        s.apply_branches_loaded(list, RefList::default(), Some("It is late.".into()));
+        s.apply_branch_counts(
+            counts,
+            Some("another".into()),
+            vec![(OTHER.into(), late)],
+            Some("They are late.".into()),
+        );
+    });
+    settle(&mut rt);
+    assert_eq!(ahead(&rt.state), before);
+    assert_eq!(rt.state.branches.base, base);
+    assert_eq!(rt.state.branches.error, None);
+    assert_eq!(rt.state.branches.counts_error, None);
+}
+
+#[test]
+fn a_row_says_the_day_and_the_time_of_its_commit() {
+    let fx = history_fixture(3, 2);
+    let mut rt = window(&fx);
+    // Four minutes after the first commit, when a time could be said as minutes ago.
+    let newest = 1_700_000_000 + 5 * 60;
+    let now = chrono::DateTime::from_timestamp(newest + 30, 0).unwrap();
+    rt.update(move |s, _| s.clock = glintdiff_core::comment_time::Clock::fixed(now));
+    settle(&mut rt);
+    let drawn = drawn_text(&rt);
+    for time in ["Nov 14, 22:14", "Nov 14, 22:17", "Nov 14, 22:18"] {
+        assert!(drawn.contains(time), "{time} is missing:\n{drawn}");
+    }
 }
