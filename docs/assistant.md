@@ -3,6 +3,7 @@
 Ask about a hunk, have a file reviewed, or check a branch against its Jira spec from the `AI` tab of the side panel (`A`), the desktop app, or `glintdiff ask` / `glintdiff review`. Answers stream in the background, cite `path:line` you can jump to, and suggested comments stay drafts until you accept them. Runs on your installed Claude Code (`claude -p`), any ACP agent (agy, Grok, Gemini CLI, opencode, GitHub Copilot CLI, Claude Code through `claude-agent-acp`, Codex through `codex-acp`), the Anthropic API, or any OpenAI-compatible server.
 
 - [Setting it up](#setting-it-up)
+- [What an answer looks like](#what-an-answer-looks-like)
 - [What the assistant can and cannot do](#what-the-assistant-can-and-cannot-do)
 - [Where the agent runs](#where-the-agent-runs)
 - [What was checked for each agent](#what-was-checked-for-each-agent)
@@ -54,6 +55,14 @@ model = "llama3.3"
 base_url = "http://localhost:11434/v1"
 # api_key_env = "OPENAI_API_KEY"
 ```
+
+## What an answer looks like
+
+An answer is shown as Markdown in both apps, in Ask and in Code Mode: bold, inline code, lists, headings, tables and highlighted code blocks, by [the rules of a comment](features.md#what-markdown-is-rendered). An answer is text from a model, so HTML is removed, an image is `[image: alt text]` and never fetched, and only `http(s)` addresses, issue and pull request references and places in the review are links. Your questions, notes and errors stay plain text.
+
+- **While it is being written** a piece whose meaning is still open waits: `**bold` is bold from its first word, a code block is one before its closing fence arrives, and half a link or half a reference shows once it is whole. What stands already does not change.
+- **A place** the answer names, such as `src/session.rs:61`, is a link to that line in the desktop app, shown by its short name (`session.rs:61`; the whole path shows while the pointer is on it). The terminal app lists the places under the answer, where `Enter` goes to the one under the cursor.
+- **An answer over 256 KiB** is formatted up to there; the rest is plain text with a note.
 
 ## What the assistant can and cannot do
 

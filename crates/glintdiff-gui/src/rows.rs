@@ -1366,6 +1366,7 @@ impl AppState {
         // What the tree shows is worked out here, when the listing or a filter changes, and
         // not by every frame that draws its header.
         self.refresh_repo_files_shown();
+        self.answer_places_changed();
         self.rows.nav_rev += 1;
     }
 

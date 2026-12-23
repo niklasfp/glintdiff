@@ -7,6 +7,7 @@
 
 pub mod acp;
 pub(crate) mod agent_process;
+pub mod answer;
 pub mod anthropic;
 pub mod backend;
 pub mod chat;

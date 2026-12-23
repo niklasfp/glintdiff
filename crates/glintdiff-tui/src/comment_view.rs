@@ -60,6 +60,11 @@ impl CommentBody {
         }
     }
 
+    /// The body laid out as `layout` says, kept like that of a comment.
+    pub fn lines_for(&self, layout: BodyLayout<'_>) -> Rc<[MdLine]> {
+        self.lines(layout.key(), layout.known)
+    }
+
     /// The body laid out `width` cells wide: computed the first time it is asked for with
     /// these settings, and handed back from then on.
     fn lines(&self, key: LayoutKey, known: &LinkResolver) -> Rc<[MdLine]> {
@@ -129,17 +134,17 @@ pub struct BodyLayout<'a> {
     pub known: &'a LinkResolver,
 }
 
+impl BodyLayout<'_> {
+    fn key(&self) -> LayoutKey {
+        (self.width, self.links, self.surface, self.theme.clone())
+    }
+}
+
 /// `body` laid out as `layout` says. A body that was not prepared (it was not among the
 /// comments loaded) is shown as the plain text it is, laid out but not kept.
 pub fn body_lines(bodies: &CommentBodies, body: &str, layout: BodyLayout<'_>) -> Rc<[MdLine]> {
-    let key = (
-        layout.width,
-        layout.links,
-        layout.surface,
-        layout.theme.clone(),
-    );
     match bodies.get(body) {
-        Some(prepared) => prepared.lines(key, layout.known),
+        Some(prepared) => prepared.lines_for(layout),
         None => layout_markdown_with(
             &plain_text_doc(body),
             layout.width,

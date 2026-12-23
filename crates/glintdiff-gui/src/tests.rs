@@ -15,6 +15,7 @@ use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use tempfile::TempDir;
 
 mod agent;
+mod assistant;
 mod frame;
 mod home;
 mod home_views;

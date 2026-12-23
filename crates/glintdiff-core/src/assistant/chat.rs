@@ -1,6 +1,7 @@
 //! Frontend-neutral view model of the assistant conversation, shared by the TUI and GUI so both
 //! show the same transcript, quick actions, and citations.
 
+use std::ops::Range;
 use std::path::Path;
 
 use crate::store::{CommentProposal, DiffSide};
@@ -412,24 +413,37 @@ impl AssistantChat {
 /// Finds `path:line`, `path:line-line`, `path:line:col`, and `path#L12` references in `text`.
 pub fn extract_citations(text: &str) -> Vec<Citation> {
     let mut out: Vec<Citation> = Vec::new();
-    for raw in text.split(|c: char| {
+    for (_, citation) in citation_tokens(text) {
+        if !out.contains(&citation) {
+            out.push(citation);
+        }
+    }
+    out
+}
+
+/// The references of [`extract_citations`], every one, with where each stands in `text`.
+pub(crate) fn citation_tokens(text: &str) -> impl Iterator<Item = (Range<usize>, Citation)> {
+    let ends_token = |c: char| {
         c.is_whitespace()
             || matches!(
                 c,
                 '(' | ')' | '[' | ']' | ',' | ';' | '`' | '"' | '\'' | '*' | '<' | '>'
             )
-    }) {
-        let token = raw.trim_end_matches(['.', ':', '!', '?']);
-        let parsed = token
+    };
+    let mut start = 0;
+    text.split_inclusive(ends_token).filter_map(move |raw| {
+        let at = start;
+        start += raw.len();
+        let token = raw
+            .trim_end_matches(ends_token)
+            .trim_end_matches(['.', ':', '!', '?']);
+        let (path, line) = token
             .split_once("#L")
             .and_then(|(path, rest)| leading_number(rest).map(|line| (path, line)))
             .or_else(|| {
                 let (path, rest) = token.split_once(':')?;
                 leading_number(rest).map(|line| (path, line))
-            });
-        let Some((path, line)) = parsed else {
-            continue;
-        };
+            })?;
         let looks_like_path = (path.contains('/') || path.contains('.'))
             && !path.starts_with("http")
             && !path.starts_with('/')
@@ -437,18 +451,14 @@ pub fn extract_citations(text: &str) -> Vec<Citation> {
             && path
                 .chars()
                 .all(|c| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | '@'));
-        if !looks_like_path || line == 0 {
-            continue;
-        }
-        let citation = Citation {
-            path: path.trim_start_matches("./").to_string(),
-            line,
-        };
-        if !out.contains(&citation) {
-            out.push(citation);
-        }
-    }
-    out
+        (looks_like_path && line != 0).then(|| {
+            let citation = Citation {
+                path: path.trim_start_matches("./").to_string(),
+                line,
+            };
+            (at..at + token.len(), citation)
+        })
+    })
 }
 
 fn leading_number(text: &str) -> Option<u32> {

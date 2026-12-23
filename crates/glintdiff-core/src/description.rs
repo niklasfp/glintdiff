@@ -59,7 +59,7 @@ const MAX_PASSES: usize = 6;
 /// links, images and HTML this module leaves in a description are the same for both
 /// renderers. (How blocks are grouped can still differ: the component starts a list at a
 /// numbered line inside a paragraph, which CommonMark does not.)
-fn description_options() -> Options {
+pub(crate) fn description_options() -> Options {
     Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
 }
 
@@ -111,7 +111,7 @@ impl Description {
     }
 
     /// Prepares `body`, a text the note calls `noun`.
-    fn prepare_text(body: &str, links: &LinkResolver, noun: &str) -> Self {
+    pub(crate) fn prepare_text(body: &str, links: &LinkResolver, noun: &str) -> Self {
         if body.trim().is_empty() {
             return Self::Empty;
         }
@@ -138,7 +138,7 @@ impl Description {
         matches!(self, Self::Empty)
     }
 
-    fn plain(body: &str, reason: String) -> Self {
+    pub(crate) fn plain(body: &str, reason: String) -> Self {
         let shown = clip_to_lines(body, MAX_PLAIN_DESCRIPTION_BYTES);
         let note = if shown.len() < body.len() {
             format!(
@@ -866,7 +866,7 @@ impl<'a> HtmlTag<'a> {
 
 /// Applies the replacements to `source`. `None` when two of them overlap or one does not
 /// fall on character boundaries.
-fn apply_edits(source: &str, mut edits: Vec<(Range<usize>, String)>) -> Option<String> {
+pub(crate) fn apply_edits(source: &str, mut edits: Vec<(Range<usize>, String)>) -> Option<String> {
     edits.retain(|(range, text)| !(range.is_empty() && text.is_empty()));
     edits.sort_by_key(|(range, _)| (range.start, range.end));
     let mut out = String::with_capacity(source.len() + source.len() / 8);

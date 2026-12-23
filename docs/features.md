@@ -196,7 +196,7 @@ A full-file view (the Source view, or a diff with full-file context) can switch 
 
 ### What Markdown is rendered
 
-A previewed file, a pull request description and the body of a review comment, a reply or a pull request's review thread are read by the same rules and drawn by the same renderer in each app, so what is written the same way looks the same in all of them. This is what becomes of GitHub's Markdown:
+A previewed file, a pull request description, the body of a review comment, a reply or a pull request's review thread, and an answer of the assistant are read by the same rules and drawn by the same renderer in each app, so what is written the same way looks the same in all of them. This is what becomes of GitHub's Markdown:
 
 | On GitHub | In GlintDiff |
 | --- | --- |
@@ -221,7 +221,7 @@ A description and a comment are read the same way: both are text someone else wr
 - References are links only in a description or a comment, where they are about the review.
 - A bare `www.` address is a link in the desktop app's file preview only.
 
-A description or a comment over 256 KiB is shown as plain text with a note, and a Markdown file over 1 MiB is not previewed. You write a comment as plain text; it is shown as Markdown once it is stored. Exports, the command line and the review tools hand out Markdown as it was written, never the rendered form.
+A description or a comment over 256 KiB is shown as plain text with a note, and a Markdown file over 1 MiB is not previewed. You write a comment as plain text; it is shown as Markdown once it is stored. An answer of the assistant follows the rules of a comment, also while it is being written ([how](assistant.md#what-an-answer-looks-like)). Exports, the command line and the review tools hand out Markdown as it was written, never the rendered form.
 
 ### Front matter
 

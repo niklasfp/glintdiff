@@ -981,6 +981,9 @@ pub struct AppModel {
     pub assistant_mode: AssistantMode,
     /// The Code Mode conversation, apart from the read-only assistant's.
     pub code_assistant: AssistantChat,
+    /// The answers of both conversations as they are drawn ([`AppModel::refresh_answers`]).
+    pub assistant_answers: crate::assistant_view::AnswerBodies,
+    pub code_answers: crate::assistant_view::AnswerBodies,
     /// What Code Mode needs from the disk (the worktree's directory, the trust), read on a
     /// thread of its own while it can run here (`code_mode_view::keep_disk`).
     pub code_disk: glintdiff_core::assistant::code_mode::CodeModeDisk,
@@ -1313,6 +1316,24 @@ impl AppModel {
             bodies,
             crate::comment_view::CommentBody::new,
         );
+    }
+
+    /// Prepares what is new in the assistant's answers. Called after every message, never while
+    /// a frame is drawn; what was prepared before is kept.
+    pub fn refresh_answers(&mut self) {
+        // The citations under an answer lead to its places here, so none is made a link.
+        let no_places = |_: &str| false;
+        for (chat, answers) in [
+            (&self.assistant, &mut self.assistant_answers),
+            (&self.code_assistant, &mut self.code_answers),
+        ] {
+            answers.refresh(
+                &chat.entries,
+                &self.external.links,
+                &no_places,
+                &mut crate::comment_view::CommentBody::new,
+            );
+        }
     }
 
     /// How a comment body is laid out in the diff pane, `indent` cells in.
@@ -1808,6 +1829,8 @@ impl AppModel {
             assistant_scroll: 0,
             assistant_mode: AssistantMode::default(),
             code_assistant: AssistantChat::default(),
+            assistant_answers: Default::default(),
+            code_answers: Default::default(),
             code_disk: Default::default(),
             trusted: Default::default(),
             code_wanted: false,
@@ -3914,6 +3937,15 @@ impl AppModel {
         self.config.assistant.allow_code_mode && self.target.is_checked_out()
     }
 
+    /// The answers of the conversation the `AI` tab shows ([`Self::shown_assistant`]).
+    pub fn shown_answers(&self) -> &crate::assistant_view::AnswerBodies {
+        if self.code_mode() {
+            &self.code_answers
+        } else {
+            &self.assistant_answers
+        }
+    }
+
     /// Whether the files-modified chip is a row of the `AI` tab, before the drafts.
     pub fn files_chip(&self) -> Option<usize> {
         if self.code_mode() {
@@ -4858,6 +4890,12 @@ fn is_write_effect(effect: &Effect) -> bool {
 
 /// Pure MVU state reducer returning side-effects for the runtime to execute.
 pub fn update(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
+    let effects = apply(model, msg);
+    model.refresh_answers();
+    effects
+}
+
+fn apply(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
     let mut effects = reduce(model, msg);
 
     // A version from another commit is not the file on disk: `e` would open another file.

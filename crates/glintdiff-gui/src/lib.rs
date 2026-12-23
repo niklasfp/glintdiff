@@ -6,6 +6,7 @@
 
 pub mod about_ui;
 pub mod activity_ui;
+pub mod answer_ui;
 pub mod assistant_ui;
 pub mod blame_ui;
 pub mod branches_ui;
@@ -867,6 +868,9 @@ pub struct AppState {
     pub assistant_mode: AssistantMode,
     /// The Code Mode conversation, kept apart from the read-only one.
     pub code_assistant: AssistantChat,
+    /// The answers of both conversations as they are drawn ([`AppState::refresh_answers`]).
+    pub assistant_answers: answer_ui::AnswerBodies,
+    pub code_answers: answer_ui::AnswerBodies,
     /// The worktree whose trust for Code Mode is being asked about, while the question is open.
     pub code_trust: Option<PathBuf>,
     /// Whether the trust question's text opens scrolled to its end: set only by the scene that
@@ -1240,6 +1244,8 @@ impl AppState {
             assistant_input: TextEdit::default(),
             assistant_mode: AssistantMode::default(),
             code_assistant: AssistantChat::default(),
+            assistant_answers: Default::default(),
+            code_answers: Default::default(),
             code_trust: None,
             code_trust_opens_at_end: false,
             code_disk: Default::default(),
@@ -2300,6 +2306,7 @@ impl AppState {
         self.code_assistant = AssistantChat::from_history(self.assistant_runners.code.history());
         self.assistant_mode = AssistantMode::ReviewReadOnly;
         self.code_trust = None;
+        self.refresh_answers();
     }
 
     /// Forgets the assistant conversation, including the persisted copy.
@@ -6901,6 +6908,18 @@ pub const SCENES: &[SceneDef] = &[
             s.assistant.finish(None);
         }
     }),
+    ("assistant-answer", |s| {
+        // An answer with one of each kind of Markdown a model writes.
+        use glintdiff_core::assistant::{AssistantEvent, answer};
+        s.inspector_open = true;
+        s.inspector_tab = InspectorTab::Assistant;
+        s.assistant.clear();
+        let path = s.selected_path.clone().unwrap_or_default();
+        s.assistant.begin_turn("Is this change safe?");
+        s.assistant
+            .apply(&AssistantEvent::TextDelta(answer::sample(&path)));
+        s.assistant.finish(None);
+    }),
     ("assistant-settings", |s| {
         use glintdiff_core::assistant_setup::{self, AssistantField};
         s.open_settings();
@@ -8468,6 +8487,7 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.poll_fonts(tx);
     // Streamed assistant output arrives from a background thread and never blocks the UI.
     changed |= s.poll_assistant();
+    s.refresh_answers();
     changed |= s.keep_code_mode_valid();
     // What Code Mode needs from the disk is read on a thread of its own.
     changed |= s.poll_code_disk();

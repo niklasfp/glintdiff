@@ -178,6 +178,7 @@ impl ReviewUi {
         model.assistant.proposals = proposals;
         // The Code Mode conversation is its own, in a table of its own.
         model.code_assistant = AssistantChat::from_history(assistant.code.history());
+        model.refresh_answers();
 
         let watcher = DirtyWatcher::start(
             workspace.git.workdir(),

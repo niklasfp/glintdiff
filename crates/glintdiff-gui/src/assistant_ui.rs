@@ -16,7 +16,6 @@ use rune_kit::{Kit, SegmentedControl, Switch, TextInput};
 
 use glintdiff_core::settings_changes::SettingId;
 
-use crate::links_ui::linked_text;
 use crate::settings::trusted::append_trusted_group;
 use crate::settings::{
     Marks, secret_badge, setting_row, setting_row_stacked, settings_group, text_edit_from,
@@ -175,25 +174,7 @@ pub fn render_assistant_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             ChatEntry::Assistant {
                 text: body,
                 streaming,
-            } => {
-                let shown = if *streaming {
-                    format!("{body}▍")
-                } else {
-                    body.clone()
-                };
-                // Issue and pull request references in the answer are links, once it is
-                // complete: an answer still arriving may end in half a key.
-                let body_el = if *streaming {
-                    text(shown)
-                } else {
-                    linked_text(s, &shown, theme)
-                };
-                col()
-                    .key(format!("assistant-answer-{idx}"))
-                    .w_full()
-                    .px(2.0)
-                    .child(body_el.wrap().font(theme.ui(kit)).color(theme.ink))
-            }
+            } => render_answer(s, idx, body, *streaming, theme, kit),
             ChatEntry::Tool {
                 summary, status, ..
             } => {
@@ -453,6 +434,52 @@ pub fn render_assistant_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 |st: &mut AppState| st.submit_assistant_input(),
             )),
     )
+}
+
+/// An answer: Markdown, once it was prepared. While it is written, a mark at its end says that
+/// more is coming.
+fn render_answer(
+    s: &AppState,
+    index: usize,
+    body: &str,
+    streaming: bool,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
+    let mut answer = col()
+        .key(format!("assistant-answer-{index}"))
+        .w_full()
+        .min_w(0.0)
+        .px(2.0)
+        .gap(10.0);
+    let syn = crate::syntax::syntax_theme(theme, kit);
+    match s.shown_answers().get(index) {
+        Some(prepared) => {
+            for (at, piece) in prepared.pieces().iter().enumerate() {
+                let key = format!("assistant-answer-{index}-{at}");
+                answer = answer.children(crate::description_ui::render_answer_piece(
+                    &piece.value,
+                    &key,
+                    theme,
+                    kit,
+                    &syn,
+                ));
+            }
+        }
+        // It arrived since the last poll: the next frame has it.
+        None => {
+            answer = answer.child(
+                text(body.to_string())
+                    .wrap()
+                    .font(theme.ui(kit))
+                    .color(theme.ink),
+            );
+        }
+    }
+    if streaming {
+        answer = answer.child(text("▍").font(theme.ui(kit)).color(theme.accent));
+    }
+    answer.selection_group(true)
 }
 
 /// What a turn that changed files leaves in the transcript; the chip under it opens them.

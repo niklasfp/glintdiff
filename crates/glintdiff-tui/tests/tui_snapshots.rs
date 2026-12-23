@@ -8171,7 +8171,7 @@ fn commit_subjects_and_assistant_answers_link_their_references() {
             "It implements PROJ-1234 and closes #37; UTF-8 is not an issue.".into(),
         )),
     );
-    model.assistant.finish(None);
+    let _ = update(&mut model, Msg::AssistantFinished(Ok(Default::default())));
     let screen = render_to_string(&mut model, 170, 40);
     assert!(screen.contains("It implements PROJ-1234"), "{screen}");
     let on_answer_row = |text: &str, url: &str| {
@@ -8187,6 +8187,57 @@ fn commit_subjects_and_assistant_answers_link_their_references() {
         frame_links(&model)
     );
     assert!(on_answer_row("#37", GITHUB_37));
+}
+
+#[test]
+fn an_answer_of_the_assistant_is_drawn_as_markdown_in_both_conversations() {
+    use glintdiff_core::assistant::{AssistantChat, AssistantEvent};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    model.config.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
+    let _ = update(&mut model, Msg::ToggleInspector);
+    model.inspector_tab = InspectorTab::Assistant;
+    model.assistant.begin_turn("Is **this** safe?");
+    let _ = update(
+        &mut model,
+        Msg::AssistantEvent(AssistantEvent::TextDelta(
+            "## Yes\n\nIt **saturates**, see `calc.rs`:\n\n- one\n- two\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n\
+             <script>x</script>![shot](https://example.com/a.png) and **open bold te"
+                .into(),
+        )),
+    );
+    let streaming = render_to_string(&mut model, 170, 40);
+    assert!(streaming.contains("open bold▍"), "{streaming}");
+    assert!(!streaming.contains("**open"), "{streaming}");
+    let _ = update(
+        &mut model,
+        Msg::AssistantEvent(AssistantEvent::TextDelta("xt**.".into())),
+    );
+    let _ = update(&mut model, Msg::AssistantFinished(Ok(Default::default())));
+    let screen = render_to_string(&mut model, 170, 40);
+    for shown in [
+        "It saturates, see calc.rs:",
+        "• one",
+        "open bold text.",
+        "image: shot",
+    ] {
+        assert!(screen.contains(shown), "{shown:?} in {screen}");
+    }
+    for gone in ["## Yes", "**saturates", "|---|", "<script>"] {
+        assert!(!screen.contains(gone), "{gone:?} in {screen}");
+    }
+    // The question stays as the reviewer typed it.
+    assert!(screen.contains("› Is **this** safe?"), "{screen}");
+
+    // Code Mode's conversation goes through the same.
+    model.code_assistant = AssistantChat::default();
+    let _ = update(
+        &mut model,
+        Msg::CodeEvent(AssistantEvent::TextDelta("Done with **both** ".into())),
+    );
+    assert!(model.code_answers.get(0).is_some());
 }
 
 #[test]
@@ -8640,7 +8691,7 @@ fn a_link_cut_at_the_edge_or_still_arriving_is_not_a_link() {
         }
     }
 
-    // An answer that is still streaming may end in half a key: nothing in it is linked yet.
+    // An answer that is still streaming may end in half a key: the word waits until it is whole.
     model.config.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
     let _ = update(&mut model, Msg::ToggleInspector);
     model.inspector_tab = InspectorTab::Assistant;
@@ -8650,7 +8701,8 @@ fn a_link_cut_at_the_edge_or_still_arriving_is_not_a_link() {
         Msg::AssistantEvent(AssistantEvent::TextDelta("It implements PROJ-12".into())),
     );
     let screen = render_to_string(&mut model, 170, 30);
-    assert!(screen.contains("It implements PROJ-12"), "{screen}");
+    assert!(screen.contains("It implements"), "{screen}");
+    assert!(!screen.contains("PROJ-12 "), "{screen}");
     assert!(
         model.links.frame.iter().all(|l| l.y == 0),
         "{:?}",
@@ -8660,7 +8712,7 @@ fn a_link_cut_at_the_edge_or_still_arriving_is_not_a_link() {
         &mut model,
         Msg::AssistantEvent(AssistantEvent::TextDelta("34.".into())),
     );
-    model.assistant.finish(None);
+    let _ = update(&mut model, Msg::AssistantFinished(Ok(Default::default())));
     let _ = render_to_string(&mut model, 170, 30);
     assert!(
         model

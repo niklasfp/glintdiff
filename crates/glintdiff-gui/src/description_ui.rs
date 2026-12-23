@@ -11,6 +11,7 @@
 //! and are prepared by the same rules, once each, when the comments are loaded: see
 //! [`CommentBodies`]. The composer edits plain text; only stored bodies are drawn here.
 
+use glintdiff_core::assistant::answer::place_of;
 use glintdiff_core::description::{Description, PreparedBodies, segments_prepared};
 use rune::{El, TextStyle, Tx, col, text};
 use rune_kit::syntax::SyntaxTheme;
@@ -51,11 +52,33 @@ pub fn document_of(description: &Description) -> markdown_ui::Document {
     }
 }
 
+/// One piece of an answer of the assistant, drawn as a comment is. A link to a place of the
+/// review (`glintdiff_core::assistant::answer::place_of`) goes there.
+pub fn render_answer_piece(
+    piece: &CommentBody,
+    key: &str,
+    theme: &GuiTheme,
+    kit: &Kit,
+    syn: &SyntaxTheme,
+) -> Option<El> {
+    render_prepared(
+        &piece.description,
+        &piece.document,
+        Selection::OfTheWhole,
+        key,
+        theme.ui(kit),
+        theme,
+        kit,
+        syn,
+    )
+}
+
 /// The description of the review's pull request, or `None` when there is nothing to show.
 pub fn render(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme) -> Option<El> {
     render_prepared(
         &s.pr_description,
         &s.pr_description_document,
+        Selection::ItsOwn,
         "pr-description",
         theme.small(kit),
         theme,
@@ -77,6 +100,7 @@ pub fn render_description(
     render_prepared(
         description,
         document,
+        Selection::ItsOwn,
         key,
         theme.small(kit),
         theme,
@@ -101,6 +125,7 @@ pub fn render_comment_body(
         Some(prepared) => render_prepared(
             &prepared.description,
             &prepared.document,
+            Selection::ItsOwn,
             key,
             font,
             theme,
@@ -121,12 +146,24 @@ pub fn render_comment_body(
     rendered.unwrap_or_else(|| col().key(key.to_string()))
 }
 
+/// What a drag over a prepared text selects.
+#[derive(Clone, Copy)]
+enum Selection {
+    /// The text alone.
+    ItsOwn,
+    /// What the text is a piece of, which is a selection group itself.
+    OfTheWhole,
+}
+
 /// Text from the host, prepared: Markdown with no HTML and no image whose links are web
 /// addresses, or plain text under a note. Nothing that reads the repository or the network is
-/// attached: no image source, and a link handler that opens web addresses only.
+/// attached: no image source, and a link handler that opens web addresses and places of the review
+/// only.
+#[allow(clippy::too_many_arguments)]
 fn render_prepared(
     description: &Description,
     document: &markdown_ui::Document,
+    selection: Selection,
     key: &str,
     font: TextStyle,
     theme: &GuiTheme,
@@ -142,6 +179,7 @@ fn render_prepared(
                 body: font,
             };
             let look_for_addresses = document.look_for_addresses();
+            let is_piece = matches!(selection, Selection::OfTheWhole);
             let document =
                 markdown_ui::render(markdown, document, &look, theme, kit, |_, markdown| {
                     Markdown::new(markdown)
@@ -164,10 +202,15 @@ fn render_prepared(
                         .wrap_anywhere(true)
                         // The text of a link is the author's; where it goes is shown on
                         // hover.
-                        .link_help(|url| Some(url.to_string()))
-                        .on_link_tx(|st: &mut AppState, url, tx: &mut Tx| st.open_link(url, tx))
+                        .link_help(|url| {
+                            Some(place_of(url).map_or_else(|| url.to_string(), |at| at.label()))
+                        })
+                        .on_link_tx(|st: &mut AppState, url, tx: &mut Tx| match place_of(url) {
+                            Some(at) => st.go_to_place(at, tx),
+                            None => st.open_link(url, tx),
+                        })
                         .on_link_hover(|st: &mut AppState, url, rect, tx: &mut Tx| {
-                            st.hover_link(url, rect, tx)
+                            st.hover_link(url.filter(|url| place_of(url).is_none()), rect, tx)
                         })
                 });
             Some(
@@ -175,7 +218,11 @@ fn render_prepared(
                     .key(key.to_string())
                     .w_full()
                     .min_w(0.0)
-                    .child(document),
+                    .child(if is_piece {
+                        document.selection_group(false)
+                    } else {
+                        document
+                    }),
             )
         }
         Description::Plain { text: body, note } => Some(
@@ -200,7 +247,7 @@ fn render_prepared(
                         .selectable(true),
                 )
                 // A selection of its own, also inside the rows of a diff.
-                .selection_group(true),
+                .selection_group(matches!(selection, Selection::ItsOwn)),
         ),
     }
 }

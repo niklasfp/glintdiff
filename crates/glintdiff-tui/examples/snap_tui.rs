@@ -77,6 +77,7 @@ const SCENES: &[&str] = &[
     "comment-edit",
     "comment-collapsed",
     "assistant",
+    "assistant-answer",
     "assistant-ask",
     "assistant-settings",
     "assistant-acp",
@@ -1326,6 +1327,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = update(&mut model, Msg::AssistantEvent(event));
             }
             model.assistant.finish(None);
+        }
+        "assistant-answer" => {
+            // An answer with one of each kind of Markdown a model writes.
+            use glintdiff_core::assistant::{AssistantEvent, answer};
+            model.config.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
+            model.inspector_open = true;
+            model.inspector_tab = InspectorTab::Assistant;
+            let path = model.focused_path.clone().unwrap_or_default();
+            model.assistant.begin_turn("Is this change safe?");
+            let event = AssistantEvent::TextDelta(answer::sample(&path));
+            let _ = update(&mut model, Msg::AssistantEvent(event));
+            let _ = update(&mut model, Msg::AssistantFinished(Ok(Default::default())));
         }
         "assistant-ask" => {
             // The question box with a quick action selected.
