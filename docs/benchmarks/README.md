@@ -27,7 +27,7 @@ below.
 | `nav` | Building and flattening the directory tree for 5,000 and 100,000 paths; go-to-definition with an empty and a filled symbol index |
 | `blame` | Repo View's blame on the generated `history` fixture: the lines of a viewport window and the whole file |
 | `history` | A page of the commit log, one file's history across renames and its dossier, on the generated `history` fixture |
-| `refs` | Listing the branches and tags of the generated `refs` fixture, and bounded ahead/behind counts of a divergence, a merged branch and one past the cap |
+| `refs` | Listing the branches and tags of the generated `refs` fixture, bounded ahead/behind counts of a divergence, a merged branch and one past the cap, and the first page of the commits a branch adds and of the 50,000 it builds on |
 | `classify` | Parsing `.gitattributes`, and bucketing 5,000 paths with 0, 10 and 200 attribute rules |
 | `description` | Preparing a pull request description for display (HTML removed, references and URLs linked) and parsing the result, at 1 KiB, 15 KiB and 122 KiB |
 | `front_matter` | Finding and reading the front matter of a Markdown file into preview rows, YAML and TOML, at 2, 16 and 64 keys, and parsing a file with its block |
