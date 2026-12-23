@@ -7,6 +7,7 @@
 pub mod about_ui;
 pub mod activity_ui;
 pub mod answer_ui;
+pub mod assistant_panel_ui;
 pub mod assistant_ui;
 pub mod blame_ui;
 pub mod branches_ui;
@@ -47,6 +48,7 @@ pub mod rows;
 pub mod settings;
 pub mod strip_ui;
 pub mod submodule_ui;
+pub mod suggestion_ui;
 pub mod switcher_ui;
 pub mod symbols_ui;
 pub mod syntax;
@@ -71,11 +73,11 @@ use std::time::Duration;
 
 use glintdiff_core::assistant::ChatMessage;
 use glintdiff_core::assistant::code_mode::AssistantMode;
+use glintdiff_core::assistant::panel::Subject;
 use glintdiff_core::assistant::permission_change::sample::Sample;
 use glintdiff_core::assistant::runner::AssistantRunners;
 use glintdiff_core::assistant::{
-    AssistantChat, Citation, PromptContext, QuickAction, RunnerUpdate, TurnLaunch,
-    mcp_server_command,
+    AssistantChat, PromptContext, QuickAction, RunnerUpdate, TurnLaunch, mcp_server_command,
 };
 use glintdiff_core::ast::{LineIdentifier, extract_line_identifiers};
 use glintdiff_core::classify::TriageBucket;
@@ -83,7 +85,7 @@ use glintdiff_core::comment_labels::{LabelPick, LabelSet};
 use glintdiff_core::comment_location;
 use glintdiff_core::comment_time::Clock;
 use glintdiff_core::config::{
-    AnimationConfig, AppConfig, blocks_settings_save, renderer_startup_warning,
+    AnimationConfig, AppConfig, AssistantBackend, blocks_settings_save, renderer_startup_warning,
     review_queue_startup_warnings,
 };
 use glintdiff_core::config_paths::{self, ConfigPaths};
@@ -864,6 +866,9 @@ pub struct AppState {
     /// Ask, one for Code Mode, whose turns never overlap.
     pub assistant_runners: AssistantRunners,
     pub assistant_input: TextEdit,
+    /// What the assistant's panel keeps from frame to frame: its places, the steps that are
+    /// open, and what of a card is in view.
+    pub assistant_panel: assistant_panel_ui::AssistantPanel,
     /// Ask (read-only) or Code Mode, in the `AI` tab.
     pub assistant_mode: AssistantMode,
     /// The Code Mode conversation, kept apart from the read-only one.
@@ -1242,6 +1247,7 @@ impl AppState {
             assistant: AssistantChat::default(),
             assistant_runners: AssistantRunners::default(),
             assistant_input: TextEdit::default(),
+            assistant_panel: Default::default(),
             assistant_mode: AssistantMode::default(),
             code_assistant: AssistantChat::default(),
             assistant_answers: Default::default(),
@@ -1377,9 +1383,18 @@ impl AppState {
 
     /// What the reviewer is looking at, sent along with an assistant question.
     pub fn assistant_context(&self) -> PromptContext {
-        let cursor = self.active_diff_cursor.map(|(side, line, _)| (side, line));
+        // The cursor is in the file the pane shows, and a hunk is only what a diff has: the
+        // diff that was loaded last stays behind a source, also of another file.
+        let cursor = self
+            .active_diff_cursor
+            .filter(|_| self.shows_selected_file())
+            .map(|(side, line, _)| (side, line));
+        let diff = self
+            .focused
+            .as_ref()
+            .filter(|_| self.main_view_mode == MainViewMode::Diff);
         let hunk = cursor.and_then(|(side, line)| {
-            self.focused.as_ref().and_then(|f| {
+            diff.and_then(|f| {
                 f.diff
                     .hunks
                     .iter()
@@ -1411,12 +1426,6 @@ impl AppState {
             issue_keys: self.external.issue_keys.clone(),
             primary_issue: self.external.primary_issue_line(),
         }
-    }
-
-    /// `path:line` references in the latest assistant answer that point at changed files.
-    pub fn assistant_citations(&self) -> Vec<Citation> {
-        self.assistant
-            .citations(|path| self.entries.iter().any(|e| e.stat.path == path))
     }
 
     /// Ends a `g` chord: the next key means what it means on its own, and the hint the `g`
@@ -2206,10 +2215,15 @@ impl AppState {
         self.request_dossier_if_wanted();
     }
 
-    /// Opens the side panel on the Assistant tab and focuses the question box.
+    /// Opens the side panel on the Assistant tab with the keyboard in the question box, or on
+    /// the button that sets the assistant up.
     pub fn open_assistant(&mut self) {
         self.show_panel(InspectorTab::Assistant);
-        self.pending_focus = Some(ASSISTANT_INPUT_KEY);
+        self.pending_focus = Some(if self.assistant_box_shown() {
+            ASSISTANT_INPUT_KEY
+        } else {
+            assistant_panel_ui::ASSISTANT_SETUP_KEY
+        });
     }
 
     /// Sends the text in the question box to the assistant.
@@ -2244,8 +2258,11 @@ impl AppState {
         let Some(ws) = &self.workspace else {
             return false;
         };
-        let launch = self.turn_launch(ws, self.assistant_context().question(question));
-        self.assistant.begin_turn(question);
+        let context = self.assistant_context();
+        let launch = self.turn_launch(ws, context.question(question));
+        self.assistant
+            .begin_turn_about(question, Subject::of(&context));
+        self.follow_answer();
         if let Err(e) = self
             .assistant_runners
             .start(AssistantMode::ReviewReadOnly, launch, None)
@@ -2306,6 +2323,8 @@ impl AppState {
         self.code_assistant = AssistantChat::from_history(self.assistant_runners.code.history());
         self.assistant_mode = AssistantMode::ReviewReadOnly;
         self.code_trust = None;
+        self.assistant_panel.forget(false);
+        self.assistant_panel.forget(true);
         self.refresh_answers();
     }
 
@@ -2318,6 +2337,7 @@ impl AppState {
                 .runner_mut(self.assistant_mode)
                 .clear(&ws.store, ws.session.id)
         {
+            self.assistant_panel.forget(code);
             if code {
                 self.code_assistant.clear();
                 self.status_message = Some("Cleared the Code Mode conversation.".to_string());
@@ -2349,7 +2369,7 @@ impl AppState {
                         && summary.proposals_changed
                     {
                         self.status_message = Some(
-                            "The assistant proposed draft comments. Accept or dismiss them in the Assistant tab."
+                            "The assistant suggested a comment. Add it to the review or dismiss it."
                                 .to_string(),
                         );
                     }
@@ -2357,61 +2377,6 @@ impl AppState {
             }
         }
         true
-    }
-
-    /// Promotes an agent's draft comment to a local review comment (human decision).
-    pub fn accept_proposal(&mut self, proposal_id: i64) {
-        if self.browsing_is_read_only() {
-            return;
-        }
-        if !self.acts_on_drawn_repository() {
-            return;
-        }
-        // A draft whose file the review no longer changes becomes no comment.
-        let path = self
-            .assistant
-            .proposals
-            .iter()
-            .find(|p| p.id == proposal_id)
-            .and_then(|p| p.path.clone());
-        if let Some(refusal) = self.new_comment_refusal(path.as_deref()) {
-            self.status_message = Some(refusal);
-            return;
-        }
-        let Some(ws) = &self.workspace else {
-            return;
-        };
-        match ws.store.accept_comment_proposal(proposal_id) {
-            Ok(_) => {
-                self.status_message =
-                    Some("Saved the draft as a local review comment.".to_string());
-            }
-            Err(e) => self.status_message = Some(format!("Accept failed: {e}")),
-        }
-        self.refresh_entries();
-        if let Some(path) = self.selected_path.clone()
-            && self.main_view_mode == MainViewMode::Diff
-        {
-            self.select_file(&path);
-        }
-    }
-
-    /// Dismisses an agent's draft comment without creating a review comment.
-    pub fn dismiss_proposal(&mut self, proposal_id: i64) {
-        if self.browsing_is_read_only() {
-            return;
-        }
-        if !self.acts_on_drawn_repository() {
-            return;
-        }
-        let Some(ws) = &self.workspace else {
-            return;
-        };
-        match ws.store.dismiss_comment_proposal(proposal_id) {
-            Ok(()) => self.status_message = Some("Dismissed the draft.".to_string()),
-            Err(e) => self.status_message = Some(format!("Dismiss failed: {e}")),
-        }
-        self.refresh_entries();
     }
 
     /// Takes the review's pull request and issues, and prepares the pull request description
@@ -2464,7 +2429,8 @@ impl AppState {
                     .iter()
                     .flat_map(|thread| thread.comments.iter().map(|c| c.body.as_str()))
                     .chain(pr.discussion_entries().into_iter().map(|e| e.body()))
-            }));
+            }))
+            .chain(self.assistant.proposals.iter().map(|p| p.body.as_str()));
         self.comment_bodies.refresh(
             &self.external.links,
             bodies,
@@ -3127,6 +3093,7 @@ impl AppState {
         let editing = EditTarget {
             id: comment.id,
             path: comment.path.clone(),
+            suggestion: false,
         };
         self.composer_line = comment.start_line;
         self.composer_side = comment.side;
@@ -3157,6 +3124,10 @@ impl AppState {
             blocking: self.composer_label.blocks(&self.comment_labels),
             body,
         };
+        if target.suggestion {
+            self.submit_edited_suggestion(target.id, &edit);
+            return;
+        }
         let outcome = ws.store.edit_comment(target.id, &edit);
         // A refused edit (the comment was published meanwhile) leaves the composer open with
         // its text.
@@ -4751,12 +4722,14 @@ pub fn palette_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-/// The stored comment the composer edits.
+/// What the composer edits: a stored comment, or one the assistant suggests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EditTarget {
     pub id: i64,
     /// The file the comment is on (`None`: the branch), which the dialog names.
     pub path: Option<String>,
+    /// `id` is a suggestion's, which becomes a comment when it is saved.
+    pub suggestion: bool,
 }
 
 /// What the status bar says when an edit of a comment published to GitHub is asked for.
@@ -6746,7 +6719,7 @@ pub const SCENES: &[SceneDef] = &[
     // The same with an assistant that has no Code Mode, and no worktree trusted.
     ("settings-code-mode-refused", |s| {
         allow_code_mode(s);
-        s.app_config.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
+        s.app_config.assistant.backend = AssistantBackend::ClaudeCode;
         s.app_config.assistant.allow_code_mode = false;
         s.open_assistant_settings();
         s.trusted
@@ -6874,6 +6847,11 @@ pub const SCENES: &[SceneDef] = &[
         s.settings.draft.ui.renderer = glintdiff_core::config::Renderer::Cpu.key().to_string();
         s.pending_scroll_key = Some("settings-renderer".to_string());
     }),
+    // Nothing set up: what the assistant can do and the way to its settings.
+    ("assistant-off", |s| {
+        s.assistant_input = TextEdit::default();
+        assistant_scene(s, AssistantBackend::Off);
+    }),
     ("assistant", |s| {
         // A canned exchange so the tab can be inspected without calling a model.
         use glintdiff_core::assistant::AssistantEvent;
@@ -6886,6 +6864,7 @@ pub const SCENES: &[SceneDef] = &[
         s.def_picker = None;
         s.inspector_open = true;
         s.inspector_tab = InspectorTab::Assistant;
+        s.app_config.assistant.backend = AssistantBackend::ClaudeCode;
         if s.assistant.entries.is_empty() {
             let path = s.selected_path.clone().unwrap_or_default();
             s.assistant.begin_turn("Is this change safe?");
@@ -6907,6 +6886,60 @@ pub const SCENES: &[SceneDef] = &[
             }
             s.assistant.finish(None);
         }
+    }),
+    // It works on an answer: a step that runs, and Stop in the question box.
+    ("assistant-answering", |s| {
+        let path = assistant_scene(s, AssistantBackend::ClaudeCode);
+        s.assistant
+            .begin_turn_about("Is this change safe?", scene_subject(&path));
+        for event in scene_steps(&path, false) {
+            s.assistant.apply(&event);
+        }
+    }),
+    ("assistant-stopped", |s| {
+        let path = assistant_scene(s, AssistantBackend::ClaudeCode);
+        s.assistant
+            .begin_turn_about("Is this change safe?", scene_subject(&path));
+        for event in scene_steps(&path, true) {
+            s.assistant.apply(&event);
+        }
+        s.assistant
+            .apply(&glintdiff_core::assistant::AssistantEvent::TextDelta(
+                "The bound is checked before".to_string(),
+            ));
+        s.assistant
+            .finish(Some(&glintdiff_core::assistant::AssistantError::Cancelled));
+    }),
+    ("assistant-failed", |s| {
+        let path = assistant_scene(s, AssistantBackend::ClaudeCode);
+        s.assistant
+            .begin_turn_about("Is this change safe?", scene_subject(&path));
+        s.assistant
+            .finish(Some(&glintdiff_core::assistant::AssistantError::Agent(
+                "Claude Code is not signed in. Run `claude` once in a terminal and sign in."
+                    .to_string(),
+            )));
+    }),
+    // A comment it suggests, under its line and in the panel, with the steps before it open.
+    ("assistant-suggestion", |s| {
+        let path = assistant_scene(s, AssistantBackend::ClaudeCode);
+        s.assistant
+            .begin_turn_about("What should I ask about?", scene_subject(&path));
+        for event in scene_steps(&path, true) {
+            s.assistant.apply(&event);
+        }
+        let line = s
+            .focused
+            .as_ref()
+            .and_then(|f| f.diff.hunks.first())
+            .map_or(1, |hunk| hunk.new_start + 1);
+        s.assistant
+            .apply(&glintdiff_core::assistant::AssistantEvent::TextDelta(
+                format!("The limit at `{path}:{line}` is the one open question.\n"),
+            ));
+        s.assistant.finish(None);
+        s.assistant_panel.open_steps(1);
+        s.set_suggestions(vec![glintdiff_core::store::sample_suggestion(&path, line)]);
     }),
     ("assistant-answer", |s| {
         // An answer with one of each kind of Markdown a model writes.
@@ -7788,6 +7821,20 @@ pub const SCENES: &[SceneDef] = &[
         s.show_inspector_tab(InspectorTab::Comments);
         s.status_message = None;
     }),
+    // The agent waits for an answer, and the turn after it was allowed, with the change one
+    // press away.
+    ("code-mode-waiting", |s| {
+        code_mode_scene(s, true, Some(Sample::Placed));
+        s.switch_workspace_view(WorkspaceView::Review, None);
+        s.show_inspector_tab(InspectorTab::Assistant);
+        s.status_message = None;
+    }),
+    ("code-mode-done", |s| {
+        code_mode_scene(s, false, Some(Sample::Placed));
+        s.switch_workspace_view(WorkspaceView::Review, None);
+        s.show_inspector_tab(InspectorTab::Assistant);
+        s.status_message = None;
+    }),
     ("code-mode-file-changed", |s| {
         code_mode_scene(s, false, Some(Sample::Placed));
         s.switch_workspace_view(WorkspaceView::Review, None);
@@ -7823,7 +7870,7 @@ pub const SCENES: &[SceneDef] = &[
     ("repo-code-mode-agent-note", |s| {
         repo_view_scene(s, false);
         allow_code_mode(s);
-        s.app_config.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
+        s.app_config.assistant.backend = AssistantBackend::ClaudeCode;
         s.code_mode_note = true;
         s.status_message = None;
     }),
@@ -8303,7 +8350,7 @@ fn finished_search(mut search: SearchView) -> SearchView {
 
 /// The settings Code Mode is offered with, and the `AI` tab, for a scene.
 fn allow_code_mode(s: &mut AppState) {
-    s.app_config.assistant.backend = glintdiff_core::config::AssistantBackend::Acp;
+    s.app_config.assistant.backend = AssistantBackend::Acp;
     s.app_config.assistant.acp.command = "opencode acp".to_string();
     s.app_config.assistant.allow_code_mode = true;
     s.focus = FocusPane::Inspector;
@@ -8337,6 +8384,52 @@ fn code_request_scene(
     ] {
         s.code_assistant.apply(&event);
     }
+}
+
+/// Review View with the assistant's panel, an assistant that is set up and nothing asked. The
+/// path of the file in the pane.
+fn assistant_scene(s: &mut AppState, backend: AssistantBackend) -> String {
+    s.app_config.assistant.backend = backend;
+    s.inspector_open = true;
+    s.inspector_tab = InspectorTab::Assistant;
+    s.assistant_mode = AssistantMode::ReviewReadOnly;
+    s.assistant.clear();
+    s.set_suggestions(Vec::new());
+    s.selected_path.clone().unwrap_or_default()
+}
+
+/// What a question about the first hunk of `path` is about.
+fn scene_subject(path: &str) -> Option<Subject> {
+    Some(Subject {
+        path: path.to_string(),
+        place: Some("the hunk at line 1".to_string()),
+    })
+}
+
+/// Three steps the assistant took, the last of which still runs unless `ended`.
+fn scene_steps(path: &str, ended: bool) -> Vec<glintdiff_core::assistant::AssistantEvent> {
+    use glintdiff_core::assistant::AssistantEvent;
+    let steps = [
+        ("get_review_summary", String::new()),
+        ("get_file_diff", format!(" {path}")),
+        ("read_file", format!(" {path}")),
+    ];
+    let mut events = Vec::new();
+    for (at, (name, of)) in steps.into_iter().enumerate() {
+        let id = format!("step-{at}");
+        events.push(AssistantEvent::ToolCallStarted {
+            id: id.clone(),
+            name: name.to_string(),
+            summary: format!("{name}{of}"),
+        });
+        if ended || at < 2 {
+            events.push(AssistantEvent::ToolCallFinished {
+                id,
+                is_error: false,
+            });
+        }
+    }
+    events
 }
 
 /// Code Mode in Repo View's `AI` tab with a canned turn: nothing is started, no trust is read
@@ -8523,6 +8616,7 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.apply_pending_scroll(tx);
     changed |= s.apply_home_scroll(tx);
     changed |= s.keep_tab_scroll(tx);
+    changed |= s.poll_assistant_panel(tx);
     changed |= s.clear_left_selection(tx);
     changed |= s.apply_nav_scroll(tx);
     s.settle_on_its_way();

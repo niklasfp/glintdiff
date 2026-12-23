@@ -190,7 +190,7 @@ fn another_diff_option_holds_after_its_tab_was_left() {
     std::fs::write(&file, lines("    ", "54")).unwrap();
     let mut config = fx.config.clone();
     config.target = DiffTarget::UncommittedOnly;
-    let mut rt = polled_window(AppState::from_config(config, false));
+    let mut rt = polled_window(with_an_assistant(config));
     settle(&mut rt);
     assert_eq!(rt.state.shown_path(), Some("src/steps.rs"));
     rt.update(|s, _| s.hold_answers());
@@ -332,7 +332,7 @@ fn a_commit_opened_in_changes_without_a_file_leaves_the_keyboard_in_a_pane() {
     for hide_list in [false, true] {
         let mut config = fx.config.clone();
         config.target = DiffTarget::UncommittedOnly;
-        let mut rt = polled_window(AppState::from_config(config, false));
+        let mut rt = polled_window(with_an_assistant(config));
         settle(&mut rt);
         assert!(rt.state.entries.is_empty());
         text_key(&mut rt, "4");

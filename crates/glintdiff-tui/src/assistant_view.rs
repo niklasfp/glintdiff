@@ -511,7 +511,7 @@ fn entry_lines(model: &AppModel, entry: &ChatEntry, width: usize) -> Vec<Line<'s
             .collect()
     };
     match entry {
-        ChatEntry::User { text } => prefixed(
+        ChatEntry::User { text, .. } => prefixed(
             text,
             " › ",
             Style::default().fg(t.accent).add_modifier(Modifier::BOLD),

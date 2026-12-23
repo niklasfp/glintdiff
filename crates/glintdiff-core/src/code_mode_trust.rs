@@ -270,101 +270,190 @@ impl CodeModeTrust {
     }
 }
 
-/// What the trust question says before a worktree's first Code Mode turn with `agent`: exactly
-/// what starting that agent there does, and nothing the code does not hold to. The question
-/// comes first, then what holds whichever agent it names (the trust covers every agent, which
-/// of them read without asking, the trust is the folder's), then what is the agent's own.
-pub fn trust_question(workdir: &Path, agent: CodeAgent) -> Vec<String> {
-    let mut lines = vec![format!(
-        "Start {} in Code Mode in {}?",
-        agent.name(),
-        workdir.display()
-    )];
-    let sentences: &[&str] = match agent {
-        CodeAgent::Opencode => &[
-            "The agent runs in this worktree and can read its files without asking, but it asks \
-             before opening .env files and files Git ignores. A search, or a command you allow, \
-             can still show what is in them.",
-            "It asks you before every file edit, command and web fetch. GlintDiff knows what a \
-             call does only from what the agent reports.",
-            "The repository's own opencode configuration, plugins, MCP servers and instruction \
-             files are not loaded when it starts, and opencode's language servers and formatters \
-             are off. The agent may still read a file such as AGENTS.md, and opencode loads the \
-             one in a subfolder when the agent opens a file there.",
-            "Your own opencode configuration still applies: the MCP servers it names start with \
-             the agent, without asking, and its plugins load and run as your own code. A managed \
-             or organisation opencode configuration can override these rules.",
-        ],
-        CodeAgent::Codex => &[
-            "The agent runs in this worktree in Codex's read-only mode. Its shell, web search \
-             and other tools are off: it reads the worktree only through GlintDiff's review \
-             tools, and runs no command.",
-            "It asks you before every file edit. Rejecting one ends its answer. GlintDiff knows \
-             what a call does only from what the agent reports.",
-            "Codex loads the worktree's AGENTS.md and skills. It would also load the worktree's \
-             .codex folder, so it is not started in a worktree that has one.",
-            "Your own Codex configuration still applies: the MCP servers it names start with the \
-             agent, and your hooks run as your own code.",
-        ],
-        CodeAgent::Copilot => &[
-            "The agent runs in this worktree with only its file tools and GlintDiff's review \
-             tools: its shell and web access are off.",
-            "It asks you before every file edit. GlintDiff knows what a call does only from what \
-             the agent reports.",
-            "Copilot loads the worktree's instruction files, skills and custom agents, but its \
-             skill and sub-agent tools are off. It would also run the worktree's hooks and start \
-             its MCP servers, so it is not started in a worktree that has .github/hooks, \
-             .github/copilot, .mcp.json, .github/mcp.json or .claude settings files.",
-            "Your own Copilot configuration still applies: the MCP servers it names start with \
-             the agent, with their tools hidden from it, your hooks run as your own code, and \
-             approvals you saved make a change complete without asking, which stops the answer.",
-        ],
-        CodeAgent::ClaudeAgent => &[
-            "The agent runs in this worktree in Claude Code's default mode, with only its file \
-             tools and GlintDiff's review tools: its shell, web tools and sub-agents are off.",
-            "It asks you before every file edit. GlintDiff knows what a call does only from what \
-             the agent reports.",
-            "The worktree's Claude Code settings, hooks and CLAUDE.md are not loaded when it \
-             starts. The agent may still read a file such as CLAUDE.md.",
-            "Your own Claude Code configuration still applies: the MCP servers it names start \
-             with the agent, and your hooks run as your own code. An allow rule of yours, for a \
-             change or for one of those servers' tools, lets the call run without asking; that \
-             stops the answer, but only once the call has run.",
-        ],
-    };
-    // What holds for every agent comes first, so a short dialog shows it before it scrolls.
-    lines.extend(shared_sentences(agent));
-    lines.extend(sentences.iter().map(|s| s.to_string()));
-    lines
+/// The question before a worktree's first Code Mode turn: exactly what starting the agent there
+/// does, and nothing the code does not hold to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustQuestion {
+    /// `Let opencode change code in client?`
+    pub title: String,
+    /// The folder the trust is for, whole.
+    pub folder: String,
+    pub points: [TrustPoint; 4],
 }
 
-/// What the trust question says whichever agent it names: that the trust is the worktree's
-/// and covers every agent, which agents read files without asking and what that means, and
-/// that it is kept by the folder's path.
-fn shared_sentences(agent: CodeAgent) -> Vec<String> {
-    let every = names(CodeAgent::ALL.iter().copied());
+/// One of the four things the reviewer is told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustPoint {
+    pub topic: TrustTopic,
+    /// What to know when only this is read.
+    pub heading: String,
+    /// The rest of it. What holds for every agent comes first.
+    pub text: String,
+}
+
+/// What a point is about, for the icon a frontend puts before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrustTopic {
+    /// Whose the trust is.
+    Folder,
+    /// What is read without asking.
+    Reads,
+    /// What is asked about.
+    Asks,
+    /// What of the reviewer's own setup, and of the repository's, starts with the agent.
+    Setup,
+}
+
+/// Where the trust is taken back, said under the points.
+pub const TRUST_TAKE_BACK: &str = "You can take this back in Settings → Assistant.";
+
+impl TrustQuestion {
+    /// All of it as text, a paragraph each.
+    pub fn lines(&self) -> Vec<String> {
+        let points = self
+            .points
+            .iter()
+            .map(|point| format!("{} {}", point.heading, point.text));
+        [self.title.clone(), self.folder.clone()]
+            .into_iter()
+            .chain(points)
+            .chain([TRUST_TAKE_BACK.to_string()])
+            .collect()
+    }
+}
+
+/// The trust question for `agent` in the worktree at `workdir`. The two points that hold
+/// whichever agent it names come first (the trust is the folder's and covers every agent, and
+/// which of them read without asking), so a short dialog shows them before it scrolls.
+pub fn trust_question(workdir: &Path, agent: CodeAgent) -> TrustQuestion {
+    let name = agent.name();
+    let place = workdir.file_name().map_or_else(
+        || workdir.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    TrustQuestion {
+        title: format!("Let {name} change code in {place}?"),
+        folder: workdir.display().to_string(),
+        points: [
+            folder_point(agent),
+            reads_point(agent),
+            asks_point(agent),
+            setup_point(agent),
+        ],
+    }
+}
+
+/// The trust is kept by the folder's path and covers every agent.
+fn folder_point(agent: CodeAgent) -> TrustPoint {
+    TrustPoint {
+        topic: TrustTopic::Folder,
+        heading: format!("Trust belongs to the folder, not to {}.", agent.name()),
+        text: format!(
+            "{} can all start here without being asked again. You are asked once per worktree, \
+             and again if its folder moves.",
+            names(CodeAgent::ALL.iter().copied())
+        ),
+    }
+}
+
+/// Which agents read files without asking, and what that means for a file with secrets.
+fn reads_point(agent: CodeAgent) -> TrustPoint {
     let readers: Vec<CodeAgent> = CodeAgent::ALL
         .into_iter()
         .filter(|agent| agent.reads_without_asking())
         .collect();
-    let verb = if readers.len() == 1 { "reads" } else { "read" };
-    vec![
-        format!(
-            "Trusting this worktree trusts it for every Code Mode agent, not only {}: {every} \
-             can all start here without being asked again.",
-            agent.name()
+    let verb = if readers.len() == 1 { "opens" } else { "open" };
+    let shared = format!(
+        "{} {verb} any file: a read of a .env file or a file Git ignores is caught only after it \
+         has happened, when GlintDiff stops the answer and the agent. opencode asks before \
+         opening such a file, and Codex reads only through GlintDiff's review tools.",
+        names(readers.into_iter())
+    );
+    let own = match agent {
+        CodeAgent::Opencode => {
+            " A search of opencode's, or a command you allow, can still show what is in them."
+        }
+        CodeAgent::Codex | CodeAgent::Copilot | CodeAgent::ClaudeAgent => "",
+    };
+    TrustPoint {
+        topic: TrustTopic::Reads,
+        heading: "Files here are read without asking.".to_string(),
+        text: format!("{shared}{own}"),
+    }
+}
+
+/// What the agent asks about before it does it, and which of its tools are off.
+fn asks_point(agent: CodeAgent) -> TrustPoint {
+    let own = match agent {
+        CodeAgent::Opencode => "",
+        CodeAgent::Codex => {
+            " Rejecting one ends its answer. It runs in Codex's read-only mode with its shell, \
+             web search and other tools off, and runs no command."
+        }
+        CodeAgent::Copilot => {
+            " It has only its file tools and GlintDiff's review tools: its shell and web access \
+             are off."
+        }
+        CodeAgent::ClaudeAgent => {
+            " It runs in Claude Code's default mode with only its file tools and GlintDiff's \
+             review tools: its shell, web tools and sub-agents are off."
+        }
+    };
+    TrustPoint {
+        topic: TrustTopic::Asks,
+        heading: match agent {
+            CodeAgent::Opencode => "It asks you before every edit, command and web fetch.",
+            CodeAgent::Codex | CodeAgent::Copilot | CodeAgent::ClaudeAgent => {
+                "It asks you before every edit."
+            }
+        }
+        .to_string(),
+        text: format!("GlintDiff knows what a call does only from what the agent reports.{own}"),
+    }
+}
+
+/// What of the reviewer's own configuration and of the repository's applies.
+fn setup_point(agent: CodeAgent) -> TrustPoint {
+    let (heading, text) = match agent {
+        CodeAgent::Opencode => (
+            "Your own opencode setup applies.",
+            "Its MCP servers start with the agent, without asking, and its plugins run as your \
+             own code. A managed or organisation configuration can override these rules. The \
+             repository's opencode configuration, plugins, MCP servers and instruction files are \
+             not loaded when it starts, and its language servers and formatters are off. It may \
+             still read a file such as AGENTS.md, and it loads the one in a subfolder when it \
+             opens a file there.",
         ),
-        format!(
-            "{} {verb} the worktree's files without asking. A read of a .env file or a file Git \
-             ignores is caught only after it has happened, when GlintDiff stops the answer and \
-             the agent. opencode asks before opening such a file, and Codex reads only through \
-             GlintDiff's review tools.",
-            names(readers.into_iter())
+        CodeAgent::Codex => (
+            "Your own Codex setup applies.",
+            "Its MCP servers start with the agent, and your hooks run as your own code. Codex \
+             loads the worktree's AGENTS.md and skills. It would also load a .codex folder, so \
+             it is not started in a worktree that has one.",
         ),
-        "Trust belongs to this folder's path: you are asked once per worktree, and again if \
-         its folder moves."
-            .to_string(),
-    ]
+        CodeAgent::Copilot => (
+            "Your own Copilot setup applies.",
+            "Its MCP servers start with the agent, with their tools hidden from it, and your \
+             hooks run as your own code. Approvals you saved make a change complete without \
+             asking, which stops the answer. Copilot loads the worktree's instruction files, \
+             skills and custom agents, but its skill and sub-agent tools are off. It would also \
+             run the worktree's hooks and start its MCP servers, so it is not started in a \
+             worktree that has .github/hooks, .github/copilot, .mcp.json, .github/mcp.json or \
+             .claude settings files.",
+        ),
+        CodeAgent::ClaudeAgent => (
+            "Your own Claude Code setup applies.",
+            "Its MCP servers start with the agent, and your hooks run as your own code. An allow \
+             rule of yours, for a change or for one of those servers' tools, lets the call run \
+             without asking; that stops the answer, but only once the call has run. The \
+             worktree's Claude Code settings, hooks and CLAUDE.md are not loaded when it starts. \
+             It may still read a file such as CLAUDE.md.",
+        ),
+    };
+    TrustPoint {
+        topic: TrustTopic::Setup,
+        heading: heading.to_string(),
+        text: text.to_string(),
+    }
 }
 
 /// The agents' names as a list in a sentence: `a`, `a and b`, `a, b and c`.
@@ -516,66 +605,129 @@ mod tests {
         assert!(CodeModeTrust::is_trusted_in(Some(&file), &repo));
     }
 
+    /// Every fact the question has to say, for each agent, in the words it says it with. A text
+    /// that is made shorter keeps them all.
     #[test]
-    fn the_question_says_what_starting_the_agent_permits() {
-        let lines = trust_question(Path::new("/work/repo"), CodeAgent::Opencode).join(" ");
-        assert!(lines.contains("/work/repo"));
-        assert!(lines.contains("read its files without asking, but it asks before opening .env"));
-        assert!(lines.contains("files Git ignores"));
-        assert!(lines.contains("A search, or a command you allow, can still show"));
-        assert!(lines.contains("asks you before every file edit, command and web fetch"));
-        assert!(lines.contains("only from what the agent reports"));
-        assert!(lines.contains(
-            "opencode configuration, plugins, MCP servers and instruction files are not loaded"
-        ));
-        assert!(lines.contains("language servers and formatters are off"));
-        assert!(lines.contains("may still read a file such as AGENTS.md"));
-        assert!(lines.contains("MCP servers it names start with the agent"));
-        assert!(lines.contains("managed or organisation opencode configuration"));
-        assert!(lines.contains("again if its folder moves"));
-        assert!(lines.contains("trusts it for every Code Mode agent, not only opencode"));
-        // Nothing it cannot hold to.
-        assert!(!lines.contains("only what you allow runs"));
-        assert!(!lines.contains("docs/"));
+    fn every_fact_of_the_trust_question_is_said_for_each_agent() {
+        const EVERY: &[&str] = &[
+            // The trust covers every agent, and is the folder's.
+            "opencode, Codex, GitHub Copilot CLI and Claude Code (ACP adapter) can all start \
+             here without being asked again",
+            "asked once per worktree, and again if its folder moves",
+            // Who reads without asking, and what is caught late.
+            "Files here are read without asking.",
+            "GitHub Copilot CLI and Claude Code (ACP adapter) open any file: a read of a .env \
+             file or a file Git ignores is caught only after it has happened, when GlintDiff \
+             stops the answer and the agent",
+            "opencode asks before opening such a file",
+            "Codex reads only through GlintDiff's review tools",
+            // What it asks about, and what GlintDiff knows.
+            "It asks you before every edit",
+            "GlintDiff knows what a call does only from what the agent reports",
+            "MCP servers start with the agent",
+            "You can take this back in Settings → Assistant.",
+        ];
+        let own: [(CodeAgent, &[&str]); 4] = [
+            (
+                CodeAgent::Opencode,
+                &[
+                    "Let opencode change code in repo?",
+                    "before every edit, command and web fetch",
+                    "A search of opencode's, or a command you allow, can still show what is in \
+                     them",
+                    "start with the agent, without asking",
+                    "its plugins run as your own code",
+                    "A managed or organisation configuration can override these rules",
+                    "opencode configuration, plugins, MCP servers and instruction files are not \
+                     loaded when it starts",
+                    "language servers and formatters are off",
+                    "may still read a file such as AGENTS.md",
+                    "loads the one in a subfolder when it opens a file there",
+                ],
+            ),
+            (
+                CodeAgent::Codex,
+                &[
+                    "Let Codex change code in repo?",
+                    "Codex's read-only mode",
+                    "its shell, web search and other tools off, and runs no command",
+                    "Rejecting one ends its answer",
+                    "loads the worktree's AGENTS.md and skills",
+                    "would also load a .codex folder, so it is not started in a worktree that \
+                     has one",
+                    "your hooks run as your own code",
+                ],
+            ),
+            (
+                CodeAgent::Copilot,
+                &[
+                    "Let GitHub Copilot CLI change code in repo?",
+                    "only its file tools and GlintDiff's review tools",
+                    "its shell and web access are off",
+                    "loads the worktree's instruction files, skills and custom agents",
+                    "its skill and sub-agent tools are off",
+                    "would also run the worktree's hooks and start its MCP servers, so it is not \
+                     started in a worktree that has .github/hooks, .github/copilot, .mcp.json, \
+                     .github/mcp.json or .claude settings files",
+                    "with their tools hidden from it",
+                    "your hooks run as your own code",
+                    "Approvals you saved make a change complete without asking, which stops the \
+                     answer",
+                ],
+            ),
+            (
+                CodeAgent::ClaudeAgent,
+                &[
+                    "Let Claude Code (ACP adapter) change code in repo?",
+                    "Claude Code's default mode",
+                    "only its file tools and GlintDiff's review tools",
+                    "its shell, web tools and sub-agents are off",
+                    "settings, hooks and CLAUDE.md are not loaded when it starts",
+                    "may still read a file such as CLAUDE.md",
+                    "your hooks run as your own code",
+                    "An allow rule of yours, for a change or for one of those servers' tools, \
+                     lets the call run without asking; that stops the answer, but only once the \
+                     call has run",
+                ],
+            ),
+        ];
+        assert_eq!(own.map(|(agent, _)| agent), CodeAgent::ALL);
+        for (agent, facts) in own {
+            let question = trust_question(Path::new("/work/repo"), agent);
+            assert_eq!(question.folder, "/work/repo");
+            let text = question.lines().join(" ");
+            for fact in EVERY.iter().chain(facts) {
+                assert!(
+                    text.contains(fact),
+                    "{agent:?} does not say: {fact}\n{text}"
+                );
+            }
+            // Nothing it cannot hold to, and no path into the documentation.
+            assert!(!text.contains("only what you allow runs"), "{text}");
+            assert!(!text.contains("asks you before it calls"), "{text}");
+            assert!(!text.contains("docs/"), "{text}");
+        }
     }
 
     #[test]
-    fn every_question_says_the_trust_covers_every_agent_and_who_reads_unasked() {
-        for agent in CodeAgent::ALL {
-            let text = trust_question(Path::new("/w"), agent).join(" ");
-            assert!(
-                text.contains(&format!(
-                    "Trusting this worktree trusts it for every Code Mode agent, not only {}: \
-                     opencode, Codex, GitHub Copilot CLI and Claude Code (ACP adapter) can all \
-                     start here",
-                    agent.name()
-                )),
-                "{text}"
+    fn what_holds_for_every_agent_comes_before_what_is_the_agents_own() {
+        let all = CodeAgent::ALL.map(|agent| trust_question(Path::new("/w"), agent));
+        for question in &all {
+            assert_eq!(
+                question.points.each_ref().map(|point| point.topic),
+                [
+                    TrustTopic::Folder,
+                    TrustTopic::Reads,
+                    TrustTopic::Asks,
+                    TrustTopic::Setup
+                ]
             );
-            assert!(
-                text.contains(
-                    "GitHub Copilot CLI and Claude Code (ACP adapter) read the worktree's files \
-                     without asking. A read of a .env file or a file Git ignores is caught only \
-                     after it has happened"
-                ),
-                "{text}"
-            );
-            assert!(text.contains("again if its folder moves"), "{text}");
-            // The question first, then what holds for every agent, before the agent's own
-            // sentences, so a short dialog shows it without scrolling.
-            let lines = trust_question(Path::new("/w"), agent);
-            assert!(
-                lines[1].starts_with("Trusting this worktree trusts it"),
-                "{lines:?}"
-            );
-            assert!(
-                lines[2].contains("caught only after it has happened"),
-                "{lines:?}"
-            );
-            assert!(
-                lines[3].starts_with("Trust belongs to this folder's path"),
-                "{lines:?}"
-            );
+            // The first two say the same for every agent, but for its name and what they add
+            // at their end.
+            assert_eq!(question.points[0].text, all[0].points[0].text);
+            assert_eq!(question.points[1].heading, all[0].points[1].heading);
+            let shared = &all[1].points[1].text;
+            assert!(question.points[1].text.starts_with(shared.as_str()));
         }
         let readers: Vec<CodeAgent> = CodeAgent::ALL
             .into_iter()
@@ -583,42 +735,5 @@ mod tests {
             .collect();
         assert_eq!(readers, [CodeAgent::Copilot, CodeAgent::ClaudeAgent]);
         assert_eq!(names([CodeAgent::Codex].into_iter()), "Codex");
-    }
-
-    #[test]
-    fn each_agent_is_named_and_its_own_limits_are_said() {
-        for agent in [CodeAgent::Codex, CodeAgent::Copilot, CodeAgent::ClaudeAgent] {
-            let lines = trust_question(Path::new("/work/repo"), agent);
-            assert_eq!(
-                lines[0],
-                format!("Start {} in Code Mode in /work/repo?", agent.name())
-            );
-            let text = lines.join(" ");
-            assert!(text.contains("asks you before every file edit"), "{text}");
-            assert!(text.contains("only from what the agent reports"), "{text}");
-            assert!(text.contains("again if its folder moves"), "{text}");
-            assert!(!text.contains("docs/"), "{text}");
-        }
-        let codex = trust_question(Path::new("/w"), CodeAgent::Codex).join(" ");
-        assert!(codex.contains("runs no command"));
-        assert!(codex.contains(".codex folder"));
-        let copilot = trust_question(Path::new("/w"), CodeAgent::Copilot).join(" ");
-        assert!(copilot.contains(".github/hooks"));
-        assert!(
-            copilot.contains("MCP servers it names start with the agent, with their tools hidden")
-        );
-        let claude = trust_question(Path::new("/w"), CodeAgent::ClaudeAgent).join(" ");
-        assert!(claude.contains("CLAUDE.md are not loaded"));
-        // An allow rule lets a call of the reviewer's MCP servers run unasked: nothing says the
-        // agent asks first.
-        assert!(!claude.contains("asks you before it calls"), "{claude}");
-        assert!(
-            claude.contains(
-                "An allow rule of yours, for a change or for one of those servers' tools, lets \
-                 the call run without asking; that stops the answer, but only once the call has \
-                 run."
-            ),
-            "{claude}"
-        );
     }
 }

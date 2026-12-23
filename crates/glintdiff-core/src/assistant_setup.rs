@@ -524,6 +524,22 @@ pub fn problem(cfg: &AssistantConfig) -> Option<&'static str> {
     }
 }
 
+/// [`problem`] for a view that asks in every frame: it never looks into the keychain, so a key
+/// that is kept there counts as set.
+pub fn problem_at_a_glance(cfg: &AssistantConfig) -> Option<&'static str> {
+    let key = match cfg.backend {
+        AssistantBackend::Anthropic => cfg.anthropic.api_key_env.as_deref(),
+        AssistantBackend::OpenAi => cfg.openai.api_key_env.as_deref(),
+        _ => None,
+    };
+    let in_keychain = key.is_some_and(|key| key.trim_start().starts_with("keychain:"));
+    let model_missing = cfg.backend == AssistantBackend::OpenAi && cfg.openai.model.trim() == "";
+    if in_keychain && !model_missing {
+        return None;
+    }
+    problem(cfg)
+}
+
 /// Resolution status of a secret reference field, falling back to the backend's default
 /// environment variable when the field is empty. Never exposes the secret.
 pub fn secret_status(cfg: &AssistantConfig, field: AssistantField) -> SecretStatus {
@@ -549,6 +565,23 @@ pub fn secret_status(cfg: &AssistantConfig, field: AssistantField) -> SecretStat
 mod tests {
     use super::*;
     use AssistantField as F;
+
+    #[test]
+    fn a_glance_at_the_setup_takes_a_key_in_the_keychain_for_set() {
+        let mut cfg = AssistantConfig {
+            backend: AssistantBackend::OpenAi,
+            ..AssistantConfig::default()
+        };
+        cfg.openai.model = String::new();
+        cfg.openai.api_key_env = Some("keychain:glintdiff-test-no-such-entry".to_string());
+        assert_eq!(problem_at_a_glance(&cfg), problem(&cfg));
+        assert!(problem_at_a_glance(&cfg).is_some(), "the model is missing");
+        cfg.openai.model = "a-model".to_string();
+        assert_eq!(problem_at_a_glance(&cfg), None);
+        cfg.openai.api_key_env = Some("GLINTDIFF_TEST_NO_SUCH_KEY".to_string());
+        assert_eq!(problem_at_a_glance(&cfg), problem(&cfg));
+        assert_eq!(problem_at_a_glance(&AssistantConfig::default()), None);
+    }
 
     #[test]
     fn visible_rows_follow_the_selected_backend() {

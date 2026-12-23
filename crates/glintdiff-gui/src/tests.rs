@@ -16,12 +16,14 @@ use tempfile::TempDir;
 
 mod agent;
 mod assistant;
+mod assistant_panel;
 mod frame;
 mod home;
 mod home_views;
 mod late_answers;
 mod open_items;
 mod repositories;
+mod suggestions;
 mod switcher;
 
 use crate::compare_ui::CompareMode;
@@ -6463,8 +6465,7 @@ fn assistant_tab_streams_drafts_citations_and_shared_settings() {
         "tab-assistant",
         "assistant-body",
         "assistant-empty",
-        "assistant-input",
-        "assistant-quick-file",
+        crate::assistant_panel_ui::ASSISTANT_SETUP_KEY,
     ] {
         assert!(rt.find(key).is_some(), "missing {key} with assistant off");
     }
@@ -6491,6 +6492,7 @@ fn assistant_tab_streams_drafts_citations_and_shared_settings() {
         false,
     );
     let mut rt = runtime(state, true);
+    rt.poll = Some(crate::poll_state);
     let ctx = rt.state.assistant_context();
     assert_eq!(ctx.branch, "feat/safe-discount");
     assert_eq!(ctx.focused_path.as_deref(), Some("src/pricing.rs"));
@@ -6515,10 +6517,10 @@ fn assistant_tab_streams_drafts_citations_and_shared_settings() {
             summary: "get_file_diff src/pricing.rs".into(),
         });
     });
-    rt.frame(1.0 / 60.0);
+    frames(&mut rt);
     for key in [
         "assistant-user-0",
-        "assistant-tool-1",
+        "assistant-steps-1",
         "assistant-activity",
         "assistant-stop",
     ] {
@@ -6535,12 +6537,12 @@ fn assistant_tab_streams_drafts_citations_and_shared_settings() {
             .apply(&AssistantEvent::TextDelta("src/pricing.rs:2.".into()));
         s.assistant.finish(None);
     });
-    rt.frame(1.0 / 60.0);
+    frames(&mut rt);
     assert!(rt.find("assistant-answer-2").is_some());
     assert!(rt.find("assistant-activity").is_none());
     assert!(
-        rt.find("assistant-cite-0").is_some(),
-        "citation chip for src/pricing.rs:2"
+        rt.find("#place:src/pricing.rs:2").is_some(),
+        "the place in the answer is a link"
     );
     assert_eq!(
         rt.state.assistant.entries[1],
@@ -7677,6 +7679,13 @@ fn home_app(home: &Path) -> AppState {
 fn window_app(home: &Path, repo: &Path) -> AppState {
     AppState::from_config_at(repo_config(repo), &scratch_home_paths(home), false)
         .with_recent_repositories()
+}
+
+/// The state of a window with an assistant set up, so the side panel has its question box.
+fn with_an_assistant(config: GuiConfig) -> AppState {
+    let mut state = AppState::from_config(config, false);
+    state.app_config.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
+    state
 }
 
 fn polled_window(state: AppState) -> Runtime<AppState> {
@@ -20525,6 +20534,8 @@ fn a_citation_of_a_line_the_file_does_not_have_says_so() {
 
     let fx = create_rows_fixture(0);
     let (mut rt, _ids) = comment_jump_runtime(&fx);
+    rt.poll = Some(crate::poll_state);
+    let place = |line: u32| format!("#place:{LONG}:{line}");
     rt.update(|s, _| {
         s.inspector_tab = crate::InspectorTab::Assistant;
         s.assistant.apply(&AssistantEvent::TextDelta(format!(
@@ -20533,12 +20544,12 @@ fn a_citation_of_a_line_the_file_does_not_have_says_so() {
         s.assistant.finish(None);
     });
     settle_frames(&mut rt);
-    click(&mut rt, "assistant-cite-0");
+    click(&mut rt, &place(800));
     settle_frames(&mut rt);
     assert_eq!(focused_path(&rt.state), Some(LONG));
     assert_eq!(cursor_line(&rt), Some((DiffSide::New, 800)));
 
-    click(&mut rt, "assistant-cite-1");
+    click(&mut rt, &place(7000));
     settle_frames(&mut rt);
     assert_eq!(cursor_line(&rt), Some((DiffSide::New, 800)));
     let said = rt.state.status_message.clone().unwrap_or_default();
@@ -20549,7 +20560,9 @@ fn a_citation_of_a_line_the_file_does_not_have_says_so() {
     settle_frames(&mut rt);
     assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Source);
     rt.state.status_message = None;
-    click(&mut rt, "assistant-cite-1");
+    // Long enough after the last press to be a press of its own, not a double one.
+    rt.frame(1.0);
+    click(&mut rt, &place(7000));
     settle_frames(&mut rt);
     assert_ne!(cursor_line(&rt), Some((DiffSide::New, 7000)));
     let said = rt.state.status_message.clone().unwrap_or_default();
@@ -26344,7 +26357,7 @@ fn the_trust_question_fits_a_short_window_and_its_text_scrolls_above_the_buttons
         CODE_TRUST_CANCEL_KEY, CODE_TRUST_CONFIRM_KEY, CODE_TRUST_KEY, CODE_TRUST_TEXT_KEY,
     };
     use glintdiff_core::assistant::code_mode::code_mode_agent;
-    use glintdiff_core::code_mode_trust::trust_question;
+    use glintdiff_core::code_mode_trust::{TRUST_TAKE_BACK, trust_question};
 
     // A scroll glides: a second of frames lets it land.
     let settle = |rt: &mut Runtime<AppState>| {
@@ -26375,10 +26388,12 @@ fn the_trust_question_fits_a_short_window_and_its_text_scrolls_above_the_buttons
         );
         let agent = code_mode_agent(&rt.state.app_config.assistant).unwrap();
         let workdir = rt.state.code_trust.clone().unwrap();
-        let sentences = trust_question(&workdir, agent);
+        let question = trust_question(&workdir, agent);
+        let points = &question.points;
 
         // The card stays inside the window with both buttons, and its text is cut by its own
-        // scroll view: the question and the sentences every agent shares first.
+        // scroll view: the points every agent shares first. The question, its folder and where
+        // the trust is taken back never scroll.
         let inside = |rect: [f32; 4]| rect[1] >= 0.0 && rect[1] + rect[3] <= height;
         let card = rect_of_key(&rt, CODE_TRUST_KEY);
         assert!(inside(card), "{command}: {card:?}");
@@ -26391,10 +26406,18 @@ fn the_trust_question_fits_a_short_window_and_its_text_scrolls_above_the_buttons
             let rect = rect_of_text(rt, sentence);
             rect[1] >= text_view[1] - 0.5 && rect[1] + rect[3] <= text_view[1] + text_view[3] + 0.5
         };
-        for sentence in &sentences[..4] {
+        for sentence in [
+            &points[0].heading,
+            &points[0].text,
+            &points[1].heading,
+            &points[1].text,
+        ] {
             assert!(shown(&rt, sentence), "{command}: {sentence}");
         }
-        let last = sentences.last().unwrap();
+        for pinned in [&question.title, &question.folder, TRUST_TAKE_BACK] {
+            assert!(inside(rect_of_text(&rt, pinned)), "{command}: {pinned}");
+        }
+        let last = &points[3].text;
         assert!(
             !shown(&rt, last),
             "{command}: the question does not fit, so its end is hidden until the text scrolls"
@@ -26413,7 +26436,7 @@ fn the_trust_question_fits_a_short_window_and_its_text_scrolls_above_the_buttons
         );
         window_key(&mut rt, Key::Home, plain());
         settle(&mut rt);
-        assert!(shown(&rt, &sentences[0]), "{command}: Home");
+        assert!(shown(&rt, &points[0].heading), "{command}: Home");
         for _ in 0..8 {
             window_key(&mut rt, Key::PageDown, plain());
         }
@@ -26423,7 +26446,7 @@ fn the_trust_question_fits_a_short_window_and_its_text_scrolls_above_the_buttons
             window_key(&mut rt, Key::PageUp, plain());
         }
         settle(&mut rt);
-        assert!(shown(&rt, &sentences[0]), "{command}: Page Up");
+        assert!(shown(&rt, &points[0].heading), "{command}: Page Up");
         let offset = |rt: &Runtime<AppState>| rt.scroll_offset_f64(CODE_TRUST_TEXT_KEY).unwrap().1;
         assert_eq!(offset(&rt), 0.0, "{command}");
         window_key(&mut rt, Key::Down, plain());
@@ -26481,14 +26504,17 @@ fn the_scrolled_trust_scene_shows_the_end_of_the_question_above_the_buttons() {
     let mut rt = Runtime::new(state, view, (1320.0, height), Env::new(true, 2.0));
     frames(&mut rt);
     assert!(rt.find(CODE_TRUST_KEY).is_some());
-    let sentences = trust_question(std::path::Path::new("/work/demo"), CodeAgent::Opencode);
+    let question = trust_question(std::path::Path::new("/work/demo"), CodeAgent::Opencode);
     let text_view = rect_of_key(&rt, CODE_TRUST_TEXT_KEY);
     let shown = |sentence: &str| {
         let rect = rect_of_text(&rt, sentence);
         rect[1] >= text_view[1] - 0.5 && rect[1] + rect[3] <= text_view[1] + text_view[3] + 0.5
     };
-    assert!(shown(sentences.last().unwrap()), "the end is in view");
-    assert!(!shown(&sentences[1]), "the start is scrolled away");
+    assert!(shown(&question.points[3].text), "the end is in view");
+    assert!(
+        !shown(&question.points[0].heading),
+        "the start is scrolled away"
+    );
     for key in [CODE_TRUST_CONFIRM_KEY, CODE_TRUST_CANCEL_KEY] {
         let rect = rect_of_key(&rt, key);
         assert!(
@@ -26580,7 +26606,10 @@ fn code_mode_is_offered_in_both_views_of_a_worktree_and_starts_after_it_is_trust
     assert!(rt.find(CODE_TRUST_KEY).is_some());
     let drawn = drawn_text(&rt);
     assert!(drawn.contains("AGENTS.md"), "{drawn}");
-    assert!(drawn.contains("every Code Mode agent"), "{drawn}");
+    assert!(
+        drawn.contains("Trust belongs to the folder, not to "),
+        "{drawn}"
+    );
     assert!(
         drawn.contains("caught only after it has happened"),
         "{drawn}"

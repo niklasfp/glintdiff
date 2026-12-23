@@ -386,6 +386,11 @@ impl AssistantRunner {
         self.allowlist.clear();
     }
 
+    /// Whether the reviewer allowed edits until they leave the worktree.
+    pub fn edits_allowed(&self) -> bool {
+        self.allowlist.is_given()
+    }
+
     /// Forgets the conversation, including the persisted copy. Ignored while a turn runs.
     pub fn clear(&mut self, store: &ReviewStore, session_id: i64) -> bool {
         if self.is_busy() {

@@ -1073,6 +1073,13 @@ impl SessionAllowlist {
         }
     }
 
+    /// Whether edits are allowed anywhere, for what a panel says the agent may do.
+    pub fn is_given(&self) -> bool {
+        self.allowed
+            .lock()
+            .is_ok_and(|allowed| allowed.workdir.is_some())
+    }
+
     /// Whether edits inside `workdir` are allowed. Another working tree's allowance is none.
     pub fn allows(&self, workdir: &Path) -> bool {
         self.allowed.lock().ok().is_some_and(|allowed| {
@@ -2262,13 +2269,13 @@ mod tests {
     fn the_session_allowlist_is_for_one_working_tree_and_clears() {
         let allowlist = SessionAllowlist::default();
         let here = Path::new("/work/repo");
-        assert!(!allowlist.allows(here));
+        assert!(!allowlist.allows(here) && !allowlist.is_given());
         allowlist.allow(here);
-        assert!(allowlist.allows(here));
+        assert!(allowlist.allows(here) && allowlist.is_given());
         assert!(!allowlist.allows(Path::new("/work/other")));
         let shared = allowlist.clone();
         shared.clear();
-        assert!(!allowlist.allows(here));
+        assert!(!allowlist.allows(here) && !allowlist.is_given());
         // A turn from before that sets nothing and is allowed nothing; the next one starts anew.
         allowlist.allow(here);
         let next = shared.for_turn();

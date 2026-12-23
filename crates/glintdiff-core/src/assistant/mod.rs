@@ -16,6 +16,7 @@ pub mod code_mode;
 pub mod message;
 pub mod openai;
 pub(crate) mod opencode;
+pub mod panel;
 mod patch_text;
 pub mod permission_change;
 pub mod permission_request;

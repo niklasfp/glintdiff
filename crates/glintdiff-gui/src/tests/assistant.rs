@@ -88,7 +88,8 @@ fn a_place_in_an_answer_goes_to_its_line_and_a_link_opens_in_the_browser() {
 fn an_answer_is_selected_and_copied_across_its_pieces() {
     let fx = create_fixture();
     let home = tempfile::tempdir().unwrap();
-    let mut rt = window(&fx, home.path());
+    // High enough to show the whole answer.
+    let mut rt = assistant_panel::sized(code_mode_state(&fx, home.path()), (1320.0, 1400.0));
     let long = "A sentence of the answer. ".repeat(42);
     rt.update(|s, _| {
         s.assistant.begin_turn("Why?");

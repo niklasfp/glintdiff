@@ -430,6 +430,10 @@ impl AppState {
                     let idx = builder.push_row(comment_weight(comment), None, line);
                     builder.push_tick(idx, TickKind::Comment, line);
                 }
+                // A suggestion has its height here and no mark: it is no comment yet.
+                DiffRow::FileSuggestion { .. } | DiffRow::LineSuggestion { .. } => {
+                    builder.push_row(if weighted { 5 } else { 1 }, None, None);
+                }
                 DiffRow::LineThread { thread, .. } => {
                     let line = rows
                         .thread_of_row(*row)

@@ -1901,7 +1901,7 @@ impl AppState {
                         ws.adopt(*context, *session, self.config.target.clone());
                     }
                     if let Ok(proposals) = ws.store.list_comment_proposals(ws.session.id, true) {
-                        self.assistant.proposals = proposals;
+                        self.set_suggestions(proposals);
                     }
                 }
                 // Rows that are the same change as before keep showing their line counts
@@ -2402,7 +2402,7 @@ impl AppState {
                 let proposals = ws.store.list_comment_proposals(ws.session.id, true);
                 self.load_assistant_runners(runners);
                 if let Ok(proposals) = proposals {
-                    self.assistant.proposals = proposals;
+                    self.set_suggestions(proposals);
                 }
             }
         }

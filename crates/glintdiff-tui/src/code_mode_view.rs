@@ -22,7 +22,9 @@ use glintdiff_core::assistant::permission_change::{
     AS_THE_AGENT_DESCRIBES_IT, ChangeLine, ChangeRow, ProposedChange,
 };
 use glintdiff_core::assistant::permission_request::Detail;
-use glintdiff_core::code_mode_trust::{TRUST_CANCEL_LABEL, TRUST_CONFIRM_LABEL, trust_question};
+use glintdiff_core::code_mode_trust::{
+    TRUST_CANCEL_LABEL, TRUST_CONFIRM_LABEL, TRUST_TAKE_BACK, trust_question,
+};
 use glintdiff_core::diff::DiffLineKind;
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::trusted_worktrees::TrustAnswer;
@@ -1046,19 +1048,22 @@ pub fn render_trust_dialog(
     let t = &model.tui_theme;
     let mut lines: Vec<Line<'static>> = Vec::new();
     let agent = code_mode_agent(&model.config.assistant).unwrap_or(CodeAgent::Opencode);
-    let sentences = trust_question(workdir, agent);
-    let count = sentences.len();
-    for (i, sentence) in sentences.into_iter().enumerate() {
-        let style = if i == 0 {
-            Style::default().fg(t.ink).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(t.ink)
-        };
-        lines.push(Line::styled(sentence, style));
-        if i + 1 < count {
-            lines.push(Line::raw(""));
-        }
+    let question = trust_question(workdir, agent);
+    let bold = Style::default().fg(t.ink).add_modifier(Modifier::BOLD);
+    lines.push(Line::styled(question.title, bold));
+    lines.push(Line::styled(
+        question.folder,
+        Style::default().fg(t.ink_secondary),
+    ));
+    for point in question.points {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            Span::styled(point.heading, bold),
+            Span::styled(format!(" {}", point.text), Style::default().fg(t.ink)),
+        ]));
     }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(TRUST_TAKE_BACK, Style::default().fg(t.ink)));
     let confirm = format!("Enter: {TRUST_CONFIRM_LABEL}");
     let cancel = format!("Esc: {TRUST_CANCEL_LABEL}");
     const GAP: &str = "    ";

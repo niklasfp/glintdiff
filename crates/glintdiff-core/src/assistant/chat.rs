@@ -9,6 +9,7 @@ use crate::workspace_view::WorkspaceView;
 
 use super::code_mode::{AssistantMode, PermissionDecision, PermissionKind, PermissionPrompt};
 use super::message::{AssistantError, ChatMessage, ContentPart, Role};
+use super::panel::{PanelRow, Subject, SuggestionAnswer};
 use super::session::AssistantEvent;
 use super::tools::describe_tool_call;
 
@@ -35,6 +36,8 @@ impl ToolStatus {
 pub enum ChatEntry {
     User {
         text: String,
+        /// What was on screen when it was asked.
+        about: Option<Subject>,
     },
     Assistant {
         text: String,
@@ -92,6 +95,19 @@ pub struct AssistantChat {
     /// stands where its call started.) Kept when the transcript is emptied: a position in it
     /// ([`Self::finished_calls`]) stays what it was.
     finished: Vec<String>,
+    /// Where in the transcript each suggested comment stands, and what became of those that
+    /// were answered in this run ([`Self::set_proposals`]).
+    suggestions: Vec<PlacedSuggestion>,
+}
+
+/// A suggested comment in the transcript.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlacedSuggestion {
+    id: i64,
+    /// The entry it stands before: the number of entries there were when it was first seen.
+    at: usize,
+    location: String,
+    answer: Option<SuggestionAnswer>,
 }
 
 impl AssistantChat {
@@ -104,6 +120,7 @@ impl AssistantChat {
                     if msg.starts_turn() {
                         chat.entries.push(ChatEntry::User {
                             text: msg.display_text(),
+                            about: Subject::of_question(&msg.text()),
                         });
                     }
                 }
@@ -148,8 +165,14 @@ impl AssistantChat {
 
     /// Records the reviewer's question and marks the assistant busy.
     pub fn begin_turn(&mut self, question: &str) {
+        self.begin_turn_about(question, None);
+    }
+
+    /// [`Self::begin_turn`] with what the question is about.
+    pub fn begin_turn_about(&mut self, question: &str, about: Option<Subject>) {
         self.entries.push(ChatEntry::User {
             text: question.trim().to_string(),
+            about,
         });
         self.busy = true;
         self.thinking = false;
@@ -372,9 +395,81 @@ impl AssistantChat {
         }
     }
 
+    /// Takes the draft comments that wait. One that is new stands at the end of the transcript
+    /// as it is now and stays there while the conversation goes on. One that is gone leaves
+    /// nothing, unless it was answered here ([`Self::suggestion_answered`]).
+    pub fn set_proposals(&mut self, proposals: Vec<CommentProposal>) {
+        let waits = |id: i64| proposals.iter().any(|proposal| proposal.id == id);
+        self.suggestions
+            .retain(|placed| placed.answer.is_some() || waits(placed.id));
+        for proposal in &proposals {
+            if !self
+                .suggestions
+                .iter()
+                .any(|placed| placed.id == proposal.id)
+            {
+                self.suggestions.push(PlacedSuggestion {
+                    id: proposal.id,
+                    at: self.entries.len(),
+                    location: proposal.location(),
+                    answer: None,
+                });
+            }
+        }
+        self.proposals = proposals;
+    }
+
+    /// The reviewer answered the suggestion `id`: a line in its place says how.
+    pub fn suggestion_answered(&mut self, id: i64, answer: SuggestionAnswer) {
+        if let Some(placed) = self.suggestions.iter_mut().find(|placed| placed.id == id) {
+            placed.answer = Some(answer);
+        }
+    }
+
+    /// What the line of an answered suggestion says.
+    pub fn answered_suggestion(&self, id: i64) -> Option<String> {
+        let placed = self.suggestions.iter().find(|placed| placed.id == id)?;
+        Some(placed.answer?.sentence(&placed.location))
+    }
+
+    /// The rows of the suggestions, each with the entry it stands before, in that order.
+    pub(super) fn suggestion_rows(&self) -> Vec<(usize, PanelRow)> {
+        let end = self.entries.len();
+        let placed = |id: i64| self.suggestions.iter().find(|placed| placed.id == id);
+        let answered = self
+            .suggestions
+            .iter()
+            .filter(|placed| placed.answer.is_some())
+            .map(|placed| (placed.at.min(end), placed.id, true));
+        let waiting = self
+            .proposals
+            .iter()
+            .filter(|proposal| placed(proposal.id).is_none_or(|placed| placed.answer.is_none()))
+            .map(|proposal| {
+                let at = placed(proposal.id).map_or(end, |placed| placed.at.min(end));
+                (at, proposal.id, false)
+            });
+        let mut rows: Vec<(usize, i64, bool)> = answered.chain(waiting).collect();
+        rows.sort_unstable();
+        rows.into_iter()
+            .map(|(at, id, answered)| {
+                let row = if answered {
+                    PanelRow::Suggested { id }
+                } else {
+                    PanelRow::Suggestion { id }
+                };
+                (at, row)
+            })
+            .collect()
+    }
+
     /// Empties the transcript (pending proposals are review state and stay).
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.suggestions.retain(|placed| placed.answer.is_none());
+        for placed in &mut self.suggestions {
+            placed.at = 0;
+        }
         self.busy = false;
         self.thinking = false;
     }
@@ -801,7 +896,8 @@ mod tests {
             chat.entries,
             vec![
                 ChatEntry::User {
-                    text: "Is it fine?".into()
+                    text: "Is it fine?".into(),
+                    about: None,
                 },
                 ChatEntry::Assistant {
                     text: "Let me look.".into(),
@@ -1038,7 +1134,8 @@ mod tests {
             chat.entries,
             vec![
                 ChatEntry::User {
-                    text: "What changed?".into()
+                    text: "What changed?".into(),
+                    about: None,
                 },
                 ChatEntry::Assistant {
                     text: "Reading.".into(),

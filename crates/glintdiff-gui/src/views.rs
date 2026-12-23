@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
+use glintdiff_core::assistant::panel::ADD_SUGGESTION_LABEL;
 use glintdiff_core::classify::TriageBucket;
 use glintdiff_core::comment_fold;
 use glintdiff_core::comment_labels::{LabelIcon, LabelPick, LabelSet, display_name};
@@ -25,7 +26,6 @@ use rune::{
 use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{Kit, TextInput};
 
-use crate::assistant_ui::render_assistant_body;
 use crate::description_ui::render_comment_body;
 use crate::focus_ui::{
     MAIN_PANE_EMPTY_KEY, MAIN_PANE_KEY, NAV_PANE_KEY, NAV_SCROLL_KEY, NavHeading, SIDE_PANEL_KEY,
@@ -1164,6 +1164,12 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
                 CardPlace::Diff,
             ));
         }
+        // What the assistant suggests for the file comes last.
+        for draft in s.suggestions() {
+            if crate::suggestion_ui::is_on(draft, &focused.stat.path) {
+                content = content.child(crate::suggestion_ui::render_in_diff(s, draft, theme, kit));
+            }
+        }
     } else {
         // File comments, hunks, their lines and the comments under lines: one list of rows,
         // built for the part of it in view.
@@ -1858,6 +1864,13 @@ fn diff_row_el(s: &AppState, rows: &DiffRows, index: usize, look: &RowLook) -> E
                 &look.syn,
                 CardPlace::Diff,
             )
+        }
+        DiffRow::FileSuggestion { .. } | DiffRow::LineSuggestion { .. } => {
+            let id = rows.suggestion_of_row(row);
+            match s.suggestions().iter().find(|draft| Some(draft.id) == id) {
+                Some(draft) => crate::suggestion_ui::render_in_diff(s, draft, theme, kit),
+                None => return el(),
+            }
         }
         DiffRow::Gap { gap } => {
             let hidden = match focused.diff.hunks.get(gap) {
@@ -3138,15 +3151,13 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     match s.inspector_tab {
         // The symbols tab pins its filter above its own scrolling list. The pull request is
         // no tab here: it is the Overview.
-        InspectorTab::AstSymbols | InspectorTab::PrAndIssues => {}
+        // The assistant keeps its question box in view below its conversation.
+        InspectorTab::AstSymbols | InspectorTab::PrAndIssues | InspectorTab::Assistant => {}
         InspectorTab::Comments => {
             body = body.child(crate::comments_ui::render_comments_tab(s, theme, kit));
         }
         InspectorTab::FileInfo => {
             body = body.child(render_file_info_body(s, theme, kit));
-        }
-        InspectorTab::Assistant => {
-            body = body.child(render_assistant_body(s, theme, kit));
         }
     }
 
@@ -3178,10 +3189,12 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             if code { theme.warn } else { theme.border },
         )
         .child(tab_row)
-        .child(if s.inspector_tab == InspectorTab::AstSymbols {
-            render_symbols_tab(s, theme, kit)
-        } else {
-            kit.scroll_bar(track_side_panel_scroll(
+        .child(match s.inspector_tab {
+            InspectorTab::AstSymbols => render_symbols_tab(s, theme, kit),
+            InspectorTab::Assistant => {
+                crate::assistant_panel_ui::render_assistant_tab(s, theme, kit)
+            }
+            _ => kit.scroll_bar(track_side_panel_scroll(
                 col()
                     .key(SIDE_PANEL_SCROLL_KEY)
                     .w_full()
@@ -3190,7 +3203,7 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                     .scroll(ScrollSpec::default())
                     .child(body),
                 s,
-            ))
+            )),
         });
     pane_region(pane, FocusPane::Inspector, "Side panel", s, theme)
 }
@@ -3790,6 +3803,16 @@ fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<
         .on_submit(|st: &mut AppState, _| st.submit_composer())
         .build(kit);
 
+    let of_suggestion = s.composer_editing.as_ref().is_some_and(|e| e.suggestion);
+    let (name, title, save) = match &s.composer_editing {
+        Some(_) if of_suggestion => (
+            "Edit suggested comment",
+            "Edit suggestion",
+            ADD_SUGGESTION_LABEL,
+        ),
+        Some(_) => ("Edit review comment", "Edit comment", "Save Edit"),
+        None => ("New review comment", "Comment", "Save Comment"),
+    };
     // An edit names the comment's own file, which need not be the one in the pane.
     let path = match &s.composer_editing {
         Some(target) => target.path.as_deref(),
@@ -3806,11 +3829,7 @@ fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<
     let dialog = col()
         .key("comment-composer")
         .role("dialog")
-        .label(if s.composer_editing.is_some() {
-            "Edit review comment"
-        } else {
-            "New review comment"
-        })
+        .label(name)
         .w(540.0)
         .radius(9.0)
         .padding(14.0)
@@ -3821,14 +3840,10 @@ fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<
         .on_key_preview(|st: &mut AppState, e: &KeyEvent, _: &mut Tx| crate::composer_key(st, e))
         .child(
             row().w_full().center_y().gap(8.0).child(
-                text(if s.composer_editing.is_some() {
-                    format!("Edit comment on {anchor}")
-                } else {
-                    format!("Comment on {anchor}")
-                })
-                .key("composer-title")
-                .font(theme.ui_semibold(kit))
-                .color(theme.ink),
+                text(format!("{title} on {anchor}"))
+                    .key("composer-title")
+                    .font(theme.ui_semibold(kit))
+                    .color(theme.ink),
             ),
         )
         .child(render_composer_tags(
@@ -3864,15 +3879,7 @@ fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<
                         .radius(5.0)
                         .fill(theme.accent)
                         .on_press(|st: &mut AppState| st.submit_composer())
-                        .child(
-                            text(if s.composer_editing.is_some() {
-                                "Save Edit"
-                            } else {
-                                "Save Comment"
-                            })
-                            .font(theme.small(kit))
-                            .color(theme.on_accent),
-                        ),
+                        .child(text(save).font(theme.small(kit)).color(theme.on_accent)),
                 ),
         );
 

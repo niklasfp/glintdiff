@@ -21584,20 +21584,33 @@ fn an_untrusted_worktree_asks_before_code_mode_starts() {
         "{screen}"
     );
     assert!(screen.contains("Trust and start Code Mode"), "{screen}");
-    assert!(screen.contains("AGENTS.md"), "{screen}");
-    assert!(screen.contains("every Code Mode agent"), "{screen}");
+    let text = trust_dialog_text(&screen);
+    assert!(text.contains("AGENTS.md"), "{screen}");
     assert!(
-        screen.contains("caught only after it has happened"),
+        text.contains("Trust belongs to the folder, not to opencode."),
         "{screen}"
     );
-    assert!(screen.contains("again if its folder moves"), "{screen}");
+    assert!(
+        text.contains("caught only after it has happened"),
+        "{screen}"
+    );
+    assert!(
+        trust_dialog_text(&screen).contains("again if its folder moves"),
+        "{screen}"
+    );
     // With an agent whose question is longer, the words wrap onto more rows and the keys stay
     // on screen below them.
     let opencode = model.config.assistant.acp.command.clone();
     model.config.assistant.acp.command = "copilot --acp --stdio".to_string();
     let screen = render_to_string(&mut model, 156, 36);
-    assert!(screen.contains("not only GitHub Copilot CLI"), "{screen}");
-    assert!(screen.contains("again if its folder moves"), "{screen}");
+    assert!(
+        trust_dialog_text(&screen).contains("not to GitHub Copilot CLI."),
+        "{screen}"
+    );
+    assert!(
+        trust_dialog_text(&screen).contains("again if its folder moves"),
+        "{screen}"
+    );
     assert!(
         screen.contains("Enter: Trust and start Code Mode"),
         "{screen}"
@@ -21706,7 +21719,7 @@ fn the_trust_question_shows_what_holds_for_every_agent_first_and_scrolls_at_a_sm
         "copilot --acp --stdio",
         "claude-agent-acp",
     ] {
-        for (cols, rows) in [(80, 24), (100, 30)] {
+        for (cols, rows) in [(80, 24), (100, 24)] {
             let mut model = code_mode_model(&ws);
             model.config.assistant.acp.command = command.to_string();
             let workdir = std::path::PathBuf::from("/work/demo");
@@ -21715,11 +21728,11 @@ fn the_trust_question_shows_what_holds_for_every_agent_first_and_scrolls_at_a_sm
                 scroll: 0,
             };
             let sentences =
-                trust_question(&workdir, code_mode_agent(&model.config.assistant).unwrap());
+                trust_question(&workdir, code_mode_agent(&model.config.assistant).unwrap()).lines();
             let at = format!("{command} at {cols}x{rows}");
 
-            // Without scrolling: the question, the three sentences every agent shares, the keys,
-            // and the marker that there is more below.
+            // Without scrolling: the question, its folder, the two points that hold for every
+            // agent, the keys, and the marker that there is more below.
             let screen = render_to_string(&mut model, cols, rows);
             let text = trust_dialog_text(&screen);
             for sentence in &sentences[..4] {
