@@ -905,6 +905,42 @@ fn the_title_of_a_pull_request_has_the_room_of_the_worktree_in_a_narrow_window()
 }
 
 #[test]
+fn the_number_of_a_pull_request_is_whole_in_a_narrow_title_bar() {
+    // The widths of the repository, the number and the title, and where the name ends.
+    let name_at = |width: f32| {
+        let (_fx, mut rt) = page_at(width, SamplePage::PullRequest, SampleHost::Answered);
+        // With the window's own buttons beside it, as on macOS.
+        rt.set_titlebar_inset(78.0);
+        settle(&mut rt);
+        let title = rt.state.open_title().expect("a pull request is open");
+        let button = element_rect(&rt, crate::frame_ui::NAME_BUTTON_KEY);
+        let inside = |e: &rune::ElementInfo| {
+            e.rect[0] >= button[0] && e.rect[1] + e.rect[3] <= button[1] + button[3]
+        };
+        let width_of = |text: &str| {
+            let elements = rt.elements();
+            let part = elements
+                .iter()
+                .find(|e| e.text.as_deref() == Some(text) && inside(e));
+            part.unwrap_or_else(|| panic!("no {text:?}")).rect
+        };
+        let number = element_rect(&rt, "titlebar-number");
+        let name = width_of(&title.name);
+        assert!(number[0] + number[2] <= name[0], "they stand side by side");
+        assert!(
+            name[0] + name[2] <= button[0] + button[2],
+            "inside the button"
+        );
+        (width_of(&title.repository)[2], number[2], name[2])
+    };
+    let (repository, number, name) = name_at(760.0);
+    let (whole_repository, whole_number, whole_name) = name_at(1320.0);
+    assert_eq!(number, whole_number);
+    assert!(repository < whole_repository && name < whole_name);
+    assert!(name > number, "the title is still there to read: {name}");
+}
+
+#[test]
 fn a_question_that_wraps_stands_under_the_first_one() {
     let (_fx, rt) = page_at(760.0, SamplePage::PullRequest, SampleHost::Answered);
     let left = element_rect(&rt, "overview-questions")[0];

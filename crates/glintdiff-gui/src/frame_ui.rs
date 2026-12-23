@@ -1378,7 +1378,13 @@ fn name_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 )
                 .child(quiet(title.repository));
             if let OpenKind::PullRequest(number) = title.kind {
-                name = name.child(quiet(format!("#{number}")));
+                // Never cut: half a number names nothing. The words beside it give way.
+                name = name.child(
+                    text(format!("#{number}"))
+                        .key("titlebar-number")
+                        .font(theme.ui(kit))
+                        .color(theme.muted),
+                );
             }
             name = name.child(strong(title.name));
             // A pull request is not checked out here: which worktree is open says nothing about
