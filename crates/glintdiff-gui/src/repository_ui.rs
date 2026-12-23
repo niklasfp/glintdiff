@@ -850,19 +850,13 @@ impl AppState {
 
     fn apply_opened(&mut self, opened: OpenedRepository) {
         let stopped_fetch = self.open_pr.fetching.is_some();
-        // What was opened on top since stays on top, under the prompt of a pull request too.
-        let covered = self.covered_since_asked();
-        let (home, page) = (
-            covered && self.start_page_open,
-            covered && self.queue.page.open,
-        );
         let mut next = self.successor(opened.config.clone());
         next.attach_opened(opened);
-        if home {
-            next.toggle_start_page();
-        }
-        if page {
-            next.open_review_queue_page();
+        // What was opened on top since stayed there. It lists the repository that is open now.
+        if next.start_page_open {
+            next.show_start_page();
+        } else if next.queue.page.open {
+            next.review_queue_home_shown();
         }
         if let Some(reference) = &next.config.open_pr {
             // The reviewer named the pull request, not the repository:
@@ -929,14 +923,22 @@ impl AppState {
         next.rows = self.rows.continued();
         next.start = std::mem::take(&mut self.start);
         // The Review Queue belongs to the window, not to a review.
+        let stays = self.covered_since_asked() && self.covers_review();
         next.queue = std::mem::take(&mut self.queue);
-        // The page or Home covered the review left behind: the new one is what shows, with no
-        // question or card of the queue's left to come back on the next Home.
-        next.queue.page.open = false;
-        next.queue.snooze = None;
-        next.cancel_save_queue_view();
-        next.queue.save_view_notice = None;
-        next.queue_details_dropped();
+        if stays {
+            // Home or the page was opened after the new review was asked for: it stays as it
+            // is, with what is typed there and the keyboard where it was.
+            next.start_page_open = self.start_page_open;
+            next.pending_focus = self.pending_focus.take();
+        } else {
+            // It covered the review left behind: the new one is what shows, with no question
+            // or card of the queue's left to come back on the next Home.
+            next.queue.page.open = false;
+            next.queue.snooze = None;
+            next.cancel_save_queue_view();
+            next.queue.save_view_notice = None;
+            next.queue_details_dropped();
+        }
         // The notice about an earlier crash is about the app, not the review: it stays, and so
         // does a check that has not answered yet.
         next.crash = std::mem::take(&mut self.crash);
@@ -1010,14 +1012,15 @@ impl AppState {
         }
         #[cfg(test)]
         if self.holds_answers() {
-            let next = self.is_opening_repository() && self.takes_answer();
+            let next = self.repository_is_next() && self.takes_answer();
             if next {
                 self.wait_for_repository_open();
             }
             return next;
         }
         let mut changed = false;
-        if let Some(job) = self.repository.job.take() {
+        let waits = self.repository_waits_for_dialog();
+        if let Some(job) = self.repository.job.take_if(|_| !waits) {
             match job {
                 RepoJob::Probe(rx) => match rx.try_recv() {
                     Ok(outcome) => {

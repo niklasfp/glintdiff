@@ -35861,9 +35861,14 @@ fn for_each_scene(
     // Workspace scenes can share one runtime (reset by each scene setup).
     let state = AppState::from_config(fx.config.clone(), false);
     assert!(state.startup_error.is_none(), "{:?}", state.startup_error);
+    let (nav, inspector) = (state.nav_open, state.inspector_open);
     let mut rt = runtime(state, dark);
     for &(scene_name, setup) in workspace_scenes() {
-        rt.update(|s, _| setup(s));
+        rt.update(|s, _| {
+            // A scene that hides a pane hides it for itself.
+            (s.nav_open, s.inspector_open) = (nav, inspector);
+            setup(s);
+        });
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
         look(scene_name, &mut rt);

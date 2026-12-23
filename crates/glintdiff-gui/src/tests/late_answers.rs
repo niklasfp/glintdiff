@@ -8,6 +8,7 @@ use super::*;
 use crate::frame_ui::WindowTab;
 use crate::preview::{DIFF_SCROLL_KEY, SOURCE_SCROLL_KEY};
 
+mod asked_since;
 mod pane;
 
 /// Lets the next answer in. Returns whether there was one.
@@ -15,12 +16,14 @@ fn answer(rt: &mut Runtime<AppState>) -> bool {
     let mut any = false;
     rt.update(|s, _| any = s.release_answer());
     rest(rt);
+    assert!(!rt.state.takes_answer(), "an answer that nothing takes");
     any
 }
 
 /// Lets every answer in, with the frames in between that a window has.
 fn deliver(rt: &mut Runtime<AppState>) {
-    while answer(rt) {}
+    let answers = (0..500).take_while(|_| answer(rt)).count();
+    assert!(answers < 500, "the answers do not end");
     settle(rt);
 }
 

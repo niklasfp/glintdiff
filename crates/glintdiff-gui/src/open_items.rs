@@ -19,10 +19,11 @@
 use std::path::{Path, PathBuf};
 
 use glintdiff_core::git::{DiffTarget, RepoContext};
-use glintdiff_core::history::HistorySubView;
+use glintdiff_core::history::{CommitLogQuery, HistorySubView};
 use glintdiff_core::workspace_view::WorkspaceViews;
 
 use crate::frame_ui::{TabKeyboard, WindowTab, nav_scope_of, shortcut};
+use crate::history_ui::ListRow;
 use crate::places::MainPlace;
 use crate::strip_ui::{OpenKind, OpenTitle};
 use crate::worker::AfterReload;
@@ -43,12 +44,15 @@ pub(crate) struct ReviewPlace {
     pub(crate) keyboard: TabKeyboard,
 }
 
-/// Where History was: its list, the row the cursor was on, the file the commits were of and
-/// the commit that was open.
+/// Where History was: its list, what the commits were filtered by, the row the cursor was on,
+/// the file the commits were of and the commit that was open.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HistoryPlace {
     pub(crate) list: Option<HistorySubView>,
-    pub(crate) cursor: usize,
+    pub(crate) query: CommitLogQuery,
+    /// What the filter field held, applied or not.
+    pub(crate) filter: String,
+    pub(crate) cursor: ListRow,
     pub(crate) file: Option<String>,
     pub(crate) commit: Option<CommitPlace>,
 }
@@ -441,7 +445,12 @@ impl AppState {
             return;
         };
         let stopped = self.is_opening_repository();
-        self.ask(closes);
+        // Asked for once more, it still takes the place of the item that is being closed.
+        let again = self.asked_for_item(id);
+        self.ask(closes.or(again.and_then(|asked| asked.closes)));
+        if let Some(asked) = &mut self.on_its_way {
+            asked.item = Some(id);
+        }
         if self.open_items.active == Some(id) && !self.is_switching_review() {
             // It never left the screen, and what was on its way in its place does not come.
             if stopped {
@@ -533,17 +542,51 @@ impl AppState {
         let Some(at) = items.iter().position(|item| item.id == id) else {
             return;
         };
-        if self.open_items.active != Some(id) {
+        let active = self.open_items.active;
+        if active != Some(id) {
             items.remove(at);
             self.open_items.version += 1;
+            if let Some(asked) = self.asked_for_item(id) {
+                self.call_off_item();
+                // It was to take the place of the item on screen: another one does.
+                if let Some(active) = active.filter(|active| asked.closes == Some(*active)) {
+                    self.close_item(active);
+                }
+            }
             return;
         }
+        // Another one is on its way already: it is the one that takes its place.
+        let next = self.on_its_way.and_then(|asked| asked.item);
+        let next = next.filter(|next| *next != id && self.asked_for_item(*next).is_some());
+        if let Some(next) = next {
+            self.go_to_item(next, Some(id));
+            return;
+        }
+        let items = &self.open_items.items;
         let beside = items
             .get(at + 1)
             .or_else(|| at.checked_sub(1).map(|at| &items[at]));
         match beside.map(|item| item.id) {
             Some(beside) => self.go_to_item(beside, Some(id)),
             None => self.close_repository(),
+        }
+    }
+
+    /// The item on its way was closed: it does not come, and the review on screen stays.
+    fn call_off_item(&mut self) {
+        if self.is_opening_repository() {
+            self.stop_opening_repository();
+            self.status_message = None;
+        }
+        if self.is_switching_review() {
+            let open = self
+                .open_items
+                .active
+                .and_then(|id| self.open_items.get(id));
+            if let Some(open) = open {
+                self.config.cli_base.clone_from(&open.cli_base);
+            }
+            self.call_off_review_switch();
         }
     }
 }

@@ -757,8 +757,6 @@ pub struct AppState {
     pub nav_cursor: Option<focus_ui::NavHeading>,
     /// The row the `File Info` tab's cursor rests on.
     pub file_info_cursor: usize,
-    /// A commit's review is being resolved: no mark belongs to the review still on screen.
-    pub switching_review: bool,
     /// Where the side panel's tabs are scrolled to, as their viewport last reported.
     pub(crate) side_panel_scroll: focus_ui::TrackedScroll,
 
@@ -1185,7 +1183,6 @@ impl AppState {
             focus: FocusPane::default(),
             nav_cursor: None,
             file_info_cursor: 0,
-            switching_review: false,
             side_panel_scroll: focus_ui::TrackedScroll::default(),
             active_diff_cursor: None,
             highlighted_line: None,
@@ -2882,10 +2879,6 @@ impl AppState {
         if self.browsing_is_read_only() {
             return;
         }
-        if self.switching_review {
-            self.status_message = Some("Switching to the commit…".to_string());
-            return;
-        }
         if self.shown_path().is_none() || !self.acts_on_shown_file() {
             return;
         }
@@ -2919,10 +2912,6 @@ impl AppState {
     /// Marks a single hunk Reviewed (or toggles back to Unreviewed).
     pub fn toggle_hunk_reviewed(&mut self, hunk_index: usize) {
         if self.browsing_is_read_only() {
-            return;
-        }
-        if self.switching_review {
-            self.status_message = Some("Switching to the commit…".to_string());
             return;
         }
         if self.focused.is_none() || !self.acts_on_focused_diff() {

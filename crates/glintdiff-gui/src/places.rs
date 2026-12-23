@@ -36,6 +36,9 @@ pub struct MainPlace {
     pub(crate) preview: Option<f32>,
     /// The commit whose version of the source was in the pane.
     pub(crate) rev: Option<String>,
+    /// The source of a file on Changes that shows because the review does not change the file,
+    /// and not because the reader asked for the source: once it is a change, its diff shows.
+    pub(crate) unchanged: bool,
     /// The context of the diff that was expanded.
     pub(crate) expanded_gaps: BTreeMap<usize, usize>,
     pub(crate) expand_all_context: bool,
@@ -115,6 +118,13 @@ impl AppState {
             }),
             preview: self.preview.active.then(|| self.preview.preview_fraction()),
             rev: self.source_rev.clone(),
+            unchanged: self.main_view_mode == MainViewMode::Source
+                && self.view() == WorkspaceView::Review
+                && self.source_rev.is_none()
+                && self
+                    .source_view
+                    .as_ref()
+                    .is_some_and(|s| s.change.is_none()),
             expanded_gaps: self.diff_opts.expanded_gaps.clone(),
             expand_all_context: self.diff_opts.expand_all_context,
         })
@@ -138,10 +148,25 @@ impl AppState {
     /// Returns whether the review has the file: a changed file that is no change any more has
     /// no diff to return to, unless its text from before is still being read.
     pub(crate) fn open_place(&mut self, place: MainPlace) -> bool {
-        let changed = self.entries.iter().any(|e| e.stat.path == place.path)
-            || self.still_read_change(&place.path).is_some();
+        let changed = self.is_change(&place.path) || self.still_read_change(&place.path).is_some();
         if place.view == MainViewMode::Diff && (!changed || self.view() != WorkspaceView::Review) {
             return false;
+        }
+        if place.unchanged && changed {
+            match place.line {
+                0 => self.select_file(&place.path),
+                line => {
+                    self.navigate_to_diff_target(
+                        place.path,
+                        line,
+                        DiffSide::New,
+                        false,
+                        false,
+                        None,
+                    );
+                }
+            }
+            return true;
         }
         self.clear_pending_jump();
         if self.pane_shows(&place) {

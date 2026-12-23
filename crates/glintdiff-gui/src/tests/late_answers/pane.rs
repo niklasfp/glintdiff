@@ -70,7 +70,7 @@ pub(super) fn fault_in_pane(s: &AppState) -> Option<String> {
     None
 }
 
-fn git(repo: &Path, args: &[&str]) {
+pub(super) fn git(repo: &Path, args: &[&str]) {
     let out = std::process::Command::new("git")
         .args(["-c", "user.name=a", "-c", "user.email=a@example.com"])
         .args(["-c", "commit.gpgsign=false"])
@@ -81,7 +81,7 @@ fn git(repo: &Path, args: &[&str]) {
     assert!(out.status.success(), "{out:?}");
 }
 
-fn edit_on_disk(s: &AppState, path: &str, note: &str) {
+pub(super) fn edit_on_disk(s: &AppState, path: &str, note: &str) {
     let file = s.workspace.as_ref().unwrap().git.workdir().join(path);
     if let Ok(text) = std::fs::read_to_string(&file) {
         std::fs::write(&file, format!("// {note}\n{text}")).unwrap();
@@ -365,6 +365,8 @@ struct FreePlay {
     rt: Runtime<AppState>,
     steps: Vec<String>,
     edits: usize,
+    /// The titles of items that were taken out of the strip while another one showed.
+    closed: Vec<crate::strip_ui::OpenTitle>,
 }
 
 impl FreePlay {
@@ -379,6 +381,9 @@ impl FreePlay {
 
     fn check(&self) {
         let (s, last) = (&self.rt.state, self.last());
+        let items = s.open_items.items();
+        let back = items.iter().find(|item| self.closed.contains(&item.title));
+        assert!(back.is_none(), "a closed item is back, {last}");
         let free = !s.covers_review() && !s.dialog_open();
         if free {
             keyboard_is_in_its_pane(&self.rt, &last);
@@ -394,6 +399,8 @@ impl FreePlay {
 
     /// Opens a commit of History in Changes.
     fn commit_in_changes(&mut self) {
+        // It is of the work that is checked out, which opens again when it was closed.
+        self.closed.clear();
         if self.rt.state.tab() != WindowTab::History {
             text_key(&mut self.rt, "4");
         }
@@ -422,6 +429,9 @@ impl FreePlay {
         if self.rt.find(field).is_none() {
             return;
         }
+        if field == crate::history_ui::COMMIT_FILTER_KEY && dice.roll(2) == 0 {
+            self.rt.update(|s, _| s.history_activate());
+        }
         type_into(&mut self.rt, field);
         text_key(&mut self.rt, "a");
         for _ in 0..=dice.roll(4) {
@@ -432,6 +442,21 @@ impl FreePlay {
                 break;
             }
             assert!(field_has_focus(&self.rt, field), "{field}, {}", self.last());
+        }
+        if dice.roll(2) == 0 && field_has_focus(&self.rt, field) {
+            press(&mut self.rt, Key::Text("k".into()), command());
+            for _ in 0..dice.roll(4) {
+                answer(&mut self.rt);
+                assert!(self.rt.state.palette_open, "{}", self.last());
+            }
+            press(&mut self.rt, Key::Escape, plain());
+            rest(&mut self.rt);
+            let shows = self.rt.find(field).is_some() && !self.rt.state.dialog_open();
+            assert!(
+                !shows || field_has_focus(&self.rt, field),
+                "{field} under the palette, {}",
+                self.last()
+            );
         }
         self.rt.update(|s, tx| {
             s.tree_filter_path.clear();
@@ -449,8 +474,16 @@ impl FreePlay {
         let items = self.rt.state.open_items.items();
         if items.len() > 1 {
             let id = items[dice.roll(items.len() as u64) as usize].id;
+            // Half of the time the one that is on its way.
+            let asked = self.rt.state.on_its_way.and_then(|asked| asked.item);
+            let id = asked.filter(|_| dice.roll(2) == 0).unwrap_or(id);
+            if self.rt.state.open_items.active() != Some(id) {
+                let item = self.rt.state.open_items.get(id).expect("an open item");
+                self.closed.push(item.title.clone());
+            }
             self.rt.update(move |s, _| s.close_item(id));
         } else {
+            self.closed.clear();
             let linked = linked.to_path_buf();
             self.rt.update(|s, _| s.open_worktree_repository(linked));
         }
@@ -497,6 +530,12 @@ impl FreePlay {
     fn step(&mut self, dice: &mut Dice, linked: &Path) {
         let step = self.next(dice);
         self.play(step, dice, linked);
+        if ["⌘1", "⌘2", "⌘3"].contains(&step)
+            && self.rt.state.on_its_way.is_some()
+            && dice.roll(3) == 0
+        {
+            self.play("close", dice, linked);
+        }
         // Often the tab is left before the answer to what was just done there.
         let read_again = ["r", "edit", "comment", "mark", "whitespace", "context"];
         if read_again.contains(&step) && dice.roll(2) == 0 {
@@ -515,7 +554,10 @@ impl FreePlay {
         let rt = &mut self.rt;
         match step {
             "answer" => {
+                let dialog = rt.state.dialog_open();
                 answer(rt);
+                let stays = !dialog || rt.state.dialog_open();
+                assert!(stays, "an answer closed a dialog, {}", self.last());
             }
             "all" => deliver(rt),
             "Esc" => press(rt, Key::Escape, plain()),
@@ -587,6 +629,7 @@ fn play_freely(seed: u64, count: usize) {
         rt,
         steps: Vec::new(),
         edits: 0,
+        closed: Vec::new(),
     };
     for _ in 0..count {
         play.step(&mut dice, &linked);
@@ -597,20 +640,20 @@ fn play_freely(seed: u64, count: usize) {
 
 #[test]
 fn random_steps_show_the_right_file_and_keep_the_keyboard() {
-    play_freely(0x9e37_79b9_7f4a_7c15, 120);
+    play_freely(0x736a_e31d_6e46_1e0d, 120);
 }
 
 #[test]
 fn other_random_steps_show_the_right_file_and_keep_the_keyboard() {
-    play_freely(0xcfc0_659b_6017_cfb1, 120);
+    play_freely(0x9351_7228_6182_d787, 120);
 }
 
 #[test]
 fn more_random_steps_show_the_right_file_and_keep_the_keyboard() {
-    play_freely(0x0c2f_590e_5eac_c7db, 120);
+    play_freely(0x36fb_efaa_6fb1_25e3, 120);
 }
 
 #[test]
 fn still_more_random_steps_show_the_right_file_and_keep_the_keyboard() {
-    play_freely(0x850d_3ff4_5bd6_b82f, 120);
+    play_freely(0x913c_9902_ba83_800b, 120);
 }

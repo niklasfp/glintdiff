@@ -13,6 +13,8 @@ use crate::AppState;
 /// What was asked for last, and what the reader has done since.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct OnItsWay {
+    /// The item that was asked for, when it is one of the strip.
+    pub(crate) item: Option<u64>,
     /// The item that is being closed: it goes away when it is left for what was asked for.
     pub(crate) closes: Option<u64>,
     /// The item that is only on the way to a pull request of its repository: nobody asked for
@@ -20,6 +22,8 @@ pub(crate) struct OnItsWay {
     pub(crate) passes: Option<u64>,
     /// Home or the Review Queue page was opened since: it stays when what was asked for comes.
     pub(crate) covered: bool,
+    /// The dialog it was asked for in, or over, is still open.
+    pub(crate) in_dialog: bool,
 }
 
 impl AppState {
@@ -33,6 +37,7 @@ impl AppState {
         self.stop_opening_repository();
         self.on_its_way = Some(OnItsWay {
             closes,
+            in_dialog: self.dialog_open(),
             ..OnItsWay::default()
         });
     }
@@ -49,6 +54,19 @@ impl AppState {
         self.on_its_way.is_some_and(|asked| asked.covered)
     }
 
+    /// Whether the repository on its way waits for a dialog that was opened after it was asked
+    /// for: it would take the dialog away, and what is typed there would run as commands.
+    pub(crate) fn repository_waits_for_dialog(&self) -> bool {
+        let opened_since = self.on_its_way.is_some_and(|asked| !asked.in_dialog);
+        self.is_opening_repository() && self.dialog_open() && opened_since
+    }
+
+    /// What was asked for last, when that is `item` and it is still on its way.
+    pub(crate) fn asked_for_item(&self, item: u64) -> Option<OnItsWay> {
+        self.on_its_way
+            .filter(|asked| asked.item == Some(item) && self.something_is_on_its_way())
+    }
+
     fn something_is_on_its_way(&self) -> bool {
         self.is_opening_repository()
             || self.switch_awaits_answer()
@@ -60,6 +78,10 @@ impl AppState {
     pub(crate) fn settle_on_its_way(&mut self) {
         if !self.something_is_on_its_way() {
             self.on_its_way = None;
+        }
+        let dialog = self.dialog_open();
+        if let Some(asked) = &mut self.on_its_way {
+            asked.in_dialog &= dialog;
         }
     }
 }

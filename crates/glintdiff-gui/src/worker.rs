@@ -88,6 +88,9 @@ pub struct PendingLoad {
     cursor_carries: bool,
     /// The commit whose version of the file to read, for a blame peeled back to a parent.
     rev: Option<String>,
+    /// The source of a file on Changes that was no change of the review when it was asked for
+    /// ([`MainPlace::unchanged`]).
+    unchanged: bool,
 }
 
 /// What is known of the changes of the review on screen.
@@ -505,6 +508,7 @@ impl AppState {
             preview_kept: false,
             cursor_carries: false,
             rev: None,
+            unchanged: false,
         });
     }
 
@@ -589,6 +593,7 @@ impl AppState {
                     preview_kept,
                     cursor_carries: true,
                     rev: None,
+                    unchanged: false,
                 });
             }
         }
@@ -654,8 +659,14 @@ impl AppState {
     /// opened, else the next one of the worker. Returns whether there is one.
     #[cfg(test)]
     pub(crate) fn release_answer(&mut self) -> bool {
-        self.background.released = self.is_opening_repository() || self.background.outstanding > 0;
+        self.background.released = self.repository_is_next() || self.background.outstanding > 0;
         self.background.released
+    }
+
+    /// The next answer to let in is the one that opens a repository.
+    #[cfg(test)]
+    pub(crate) fn repository_is_next(&self) -> bool {
+        self.is_opening_repository() && !self.repository_waits_for_dialog()
     }
 
     #[cfg(test)]
@@ -694,7 +705,7 @@ impl AppState {
     pub fn poll_worker(&mut self) -> bool {
         #[cfg(test)]
         if self.background.held {
-            let next = !self.is_opening_repository() && self.takes_answer();
+            let next = !self.repository_is_next() && self.takes_answer();
             return next && self.background.outstanding > 0 && self.apply_next_answer();
         }
         let mut changed = false;
@@ -978,6 +989,10 @@ impl AppState {
         {
             self.returning_to = None;
         }
+        load.unchanged = load.view == MainViewMode::Source
+            && load.rev.is_none()
+            && self.view() == WorkspaceView::Review
+            && !self.is_change(&load.path);
         let b = &mut self.background;
         b.file_seq += 1;
         // A definition that was being looked up belongs to the file the reviewer just left.
@@ -1067,6 +1082,7 @@ impl AppState {
             preview_kept,
             cursor_carries: false,
             rev: None,
+            unchanged: false,
         });
     }
 
@@ -1086,6 +1102,7 @@ impl AppState {
             preview_kept,
             cursor_carries: false,
             rev: Some(rev.to_string()),
+            unchanged: false,
         });
         self.active_diff_cursor = Some((DiffSide::New, line, None));
         self.pending_scroll_key = Some(self.source_line_key(line));
@@ -1144,6 +1161,7 @@ impl AppState {
             preview_kept,
             cursor_carries,
             rev: None,
+            unchanged: false,
         });
     }
 
@@ -1211,6 +1229,7 @@ impl AppState {
             top: None,
             preview: None,
             rev: load.rev.clone(),
+            unchanged: load.unchanged,
             expanded_gaps: self.diff_opts.expanded_gaps.clone(),
             expand_all_context: self.diff_opts.expand_all_context,
         })
@@ -1916,7 +1935,6 @@ impl AppState {
                     // is asked for once the reload that was on its way has finished.
                     self.ensure_repo_files_loaded();
                 }
-                self.switching_review = false;
                 // The stats the list came without, after the file: the rows in view first.
                 self.request_stats(FIRST_STATS_BATCH);
                 // `r` reads the history again only when the review's head moved; otherwise
@@ -2255,10 +2273,7 @@ impl AppState {
                     return;
                 }
                 match self.background.reload.take() {
-                    Some(pending) => {
-                        self.switching_review = false;
-                        self.reload_failed(pending, &message);
-                    }
+                    Some(pending) => self.reload_failed(pending, &message),
                     None => {
                         self.first_list_failed();
                         self.status_message = Some(format!("Load error: {message}"));
@@ -2470,8 +2485,28 @@ impl AppState {
         if load.view == MainViewMode::Diff && self.row_to_load(&load.path).is_none() {
             return false;
         }
+        if load.unchanged && self.is_change(&load.path) {
+            let jump = self.background.jump.take();
+            match jump.filter(|jump| jump.path == load.path) {
+                Some(jump) => self.start_jump(
+                    PendingJump {
+                        in_diff: true,
+                        ..jump
+                    },
+                    false,
+                    None,
+                ),
+                None => self.select_file(&load.path),
+            }
+            return true;
+        }
         self.request_load(load);
         true
+    }
+
+    /// Whether the review changes the file at `path`, as far as its changes are listed.
+    pub(crate) fn is_change(&self, path: &str) -> bool {
+        self.entries.iter().any(|entry| entry.stat.path == path)
     }
 
     /// The changes of a review are known for the first time, or cannot be listed: the file
@@ -2501,7 +2536,13 @@ impl AppState {
         let in_diff = |s: &Self, path: &str| s.entries.iter().any(|e| e.stat.path == path);
         match self.selected_path.clone() {
             Some(path) if self.main_view_mode == MainViewMode::Source => {
-                self.open_repo_file(&path, true);
+                let place = self.main_place().filter(|place| place.path == path);
+                match place.filter(|place| place.unchanged && in_diff(self, &path)) {
+                    Some(place) => {
+                        self.open_place(place);
+                    }
+                    None => self.open_repo_file(&path, true),
+                }
             }
             Some(path) if in_diff(self, &path) => self.select_file(&path),
             // Code shows no diff: without a file of its own it stays empty.
@@ -2534,12 +2575,7 @@ impl AppState {
     /// never shown; and whatever was stored while the reload was on its way has not been
     /// listed. What was held back is asked for when that answer is there.
     fn reload_failed(&mut self, pending: PendingReload, message: &str) {
-        self.config.target = pending.previous;
-        // The pane goes on with the text it shows, and the banner with what it said of it.
-        self.reading.reread_failed();
-        self.dirty_banner |= self
-            .shown_path()
-            .is_some_and(|path| self.reading.is_behind(path));
+        self.keep_review_on_screen(pending.previous);
         let status = format!("Reload failed: {message}");
         if matches!(pending.then, AfterReload::PullRequest { .. }) {
             self.open_pr.fetching = None;
@@ -2560,6 +2596,26 @@ impl AppState {
         }
         self.request_reload(AfterReload::Restore);
         self.status_message = Some(status);
+    }
+
+    /// The review on screen stays the one it is: `target`. The pane goes on with the text it
+    /// shows, and the banner with what it said of it.
+    fn keep_review_on_screen(&mut self, target: DiffTarget) {
+        self.config.target = target;
+        self.reading.reread_failed();
+        self.dirty_banner |= self
+            .shown_path()
+            .is_some_and(|path| self.reading.is_behind(path));
+    }
+
+    /// The other review that is being resolved is not wanted any more. The worker may have
+    /// resolved it already, so it is asked for the one on screen once more.
+    pub(crate) fn call_off_review_switch(&mut self) {
+        let switch = self.background.reload.take_if(|r| r.switches_review);
+        if let Some(switch) = switch {
+            self.keep_review_on_screen(switch.previous);
+            self.request_reload(AfterReload::Restore);
+        }
     }
 }
 
