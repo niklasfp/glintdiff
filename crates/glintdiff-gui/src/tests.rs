@@ -7771,9 +7771,12 @@ fn another_repository_replaces_the_review_and_keeps_nothing_of_the_one_before() 
             .any(|t| t.starts_with("feature/proj-97-retry-webhooks")),
         "{texts:?}"
     );
-    // Only its item in the strip still names the one before.
-    let before: Vec<&String> = texts.iter().filter(|t| t.contains("proj-128")).collect();
-    assert_eq!(before, ["proj-128-csv-export"], "{texts:?}");
+    // No text names the one before: only its item in the strip does, for its tooltip.
+    assert!(!texts.iter().any(|t| t.contains("proj-128")), "{texts:?}");
+    let items: Vec<&str> = (s.open_items.items().iter())
+        .map(|item| item.title.name.as_str())
+        .collect();
+    assert!(items.contains(&"feature/proj-128-csv-export"), "{items:?}");
     // How the window is laid out stays the reviewer's.
     assert!(s.inspector_open);
     assert_eq!(s.nav_width, 333.0);

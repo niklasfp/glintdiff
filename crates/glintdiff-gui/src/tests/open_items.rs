@@ -852,3 +852,26 @@ fn the_palette_offers_the_review_under_home_after_it_was_open_over_the_review() 
     press(&mut rt, Key::Escape, Mods::default());
     assert!(!offered(&mut rt));
 }
+
+#[test]
+fn a_tile_of_the_strip_shows_no_name_that_would_be_cut_off() {
+    let fx = create_worktree_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.sample_items_for_scene();
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+    let in_strip: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.rect[0] + e.rect[2] <= crate::strip_ui::STRIP_WIDTH)
+        .filter_map(|e| e.text)
+        .filter(|shown| !shown.trim().is_empty())
+        .collect();
+    // The number of the pull request is all there is to read.
+    assert_eq!(in_strip, ["412"]);
+    // Each tile still says what it is of.
+    for item in rt.state.open_items.items() {
+        let (_, name, _) = accessible(&rt, &open_item_key(item.id));
+        assert!(name.contains(&item.title.name), "{name}");
+    }
+}
