@@ -412,7 +412,8 @@ fn a_record_without_a_blob_id_does_not_count_for_a_part() {
             None,
         )
         .unwrap();
-    assert_eq!(entry(&ws, "a.txt").status, DerivedStatus::Reviewed);
+    // It does not say which content was reviewed, so it does not count in all changes either.
+    assert_eq!(entry(&ws, "a.txt").status, DerivedStatus::Stale);
     publish(&ws);
     repo.push("second", &[("a", &[5, 35])]);
     let ws = repo.open(RangePart::SinceReview);
