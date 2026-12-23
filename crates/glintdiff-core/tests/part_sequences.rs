@@ -566,6 +566,369 @@ fn a_line_under_the_old_name_of_a_file_is_refused_in_words_that_fit() {
     );
 }
 
+/// [`merge_a_change_of_the_base`] with a file written out.
+fn merge_a_text_of_the_base(repo: &Repo, file: &str, text: &str) {
+    repo.git(&["checkout", "main"]);
+    repo.put(file, text);
+    repo.commit("the base moves");
+    repo.git(&["checkout", "feature"]);
+    repo.git(&["merge", "main", "-m", "merge the base"]);
+}
+
+fn status_in(repo: &Repo, part: RangePart, path: &str) -> DerivedStatus {
+    entry(&repo.open(part), path).status
+}
+
+/// `text` with a line the base changed: number 52, which no edit of the branch is near to.
+fn with_the_line_of_the_base(text: &str) -> String {
+    text.replace("line 52\n", "line 52 of the base\n")
+}
+
+#[test]
+fn an_edit_that_moved_after_a_merge_of_the_base_is_another_version() {
+    let repo = repo_with("s.toml", &settings(&[]));
+    repo.put("s.toml", &settings(&[5]));
+    repo.commit("first");
+    mark(&repo.open(RangePart::All), "s.toml", Reviewed);
+    merge_a_text_of_the_base(&repo, "s.toml", &with_the_line_of_the_base(&settings(&[])));
+    assert_eq!(
+        status_in(&repo, RangePart::All, "s.toml"),
+        DerivedStatus::Reviewed,
+        "an ordinary merge keeps the mark"
+    );
+    repo.put("s.toml", &with_the_line_of_the_base(&settings(&[35])));
+    repo.commit("the edit moves");
+    for part in [RangePart::All, RangePart::SinceReview] {
+        assert_eq!(status_in(&repo, part, "s.toml"), DerivedStatus::Stale);
+    }
+
+    // Nor does it count at the start of a later part.
+    publish(&repo.open(RangePart::All));
+    repo.put("s.toml", &with_the_line_of_the_base(&settings(&[12, 35])));
+    repo.commit("third");
+    let ws = repo.open(RangePart::SinceReview);
+    assert_eq!(mark(&ws, "s.toml", Reviewed), ShownOnly);
+}
+
+#[test]
+fn a_merge_or_rebase_that_changes_nothing_of_the_branch_keeps_its_marks() {
+    for rebase in [false, true] {
+        let repo = Repo::new();
+        repo.push("first", &[("a", &[5]), ("b", &[5])]);
+        let ws = repo.open(RangePart::All);
+        mark(&ws, "a.txt", Reviewed);
+        mark(&ws, "b.txt", Reviewed);
+        repo.git(&["checkout", "main"]);
+        repo.push("the base moves", &[("a", &[35])]);
+        repo.git(&["checkout", "feature"]);
+        match rebase {
+            true => repo.git(&["rebase", "main"]),
+            false => repo.git(&["merge", "main", "-m", "merge the base"]),
+        };
+        for part in [RangePart::All, RangePart::SinceReview] {
+            assert_eq!(progress(&repo.open(part)), (2, 2, vec![]), "{rebase}");
+        }
+        // The version there is now is the start of the next part.
+        repo.push("second", &[("b", &[5, 20])]);
+        let text = std::fs::read_to_string(repo.path.join("a.txt")).unwrap();
+        repo.put("a.txt", &text.replace("a 20: as it was", "a 20: changed"));
+        repo.commit("third");
+        let ws = repo.open(RangePart::SinceReview);
+        assert_eq!(mark(&ws, "a.txt", Reviewed), Complete, "{rebase}");
+    }
+}
+
+#[test]
+fn a_file_the_base_made_binary_or_conflicting_is_read_again() {
+    let repo = repo_with("i.bin", "\0one\n\n\n\n\ntwo\n");
+    repo.put("i.bin", "\0ONE\n\n\n\n\ntwo\n");
+    repo.push("first", &[("a", &[5])]);
+    let ws = repo.open(RangePart::All);
+    mark(&ws, "i.bin", Reviewed);
+    mark(&ws, "a.txt", Reviewed);
+    repo.git(&["checkout", "main"]);
+    repo.put("i.bin", "\0one\n\n\n\n\nTWO\n");
+    let text = std::fs::read_to_string(repo.path.join("a.txt")).unwrap();
+    repo.put("a.txt", &text.replace("a 5: as it was", "a 5: by the base"));
+    repo.commit("the base moves");
+    repo.git(&["checkout", "feature"]);
+    repo.git(&["merge", "-X", "ours", "main", "-m", "merge the base"]);
+    repo.put("i.bin", "\0ONE\n\n\n\n\nTWO\n");
+    repo.commit("both");
+    for path in ["i.bin", "a.txt"] {
+        assert_eq!(status_in(&repo, RangePart::All, path), DerivedStatus::Stale);
+    }
+}
+
+#[test]
+fn a_rename_from_another_file_is_another_change() {
+    let numbered = |name: &str| -> String { (1..60).map(|i| format!("{name} {i}\n")).collect() };
+    let repo = repo_with("one.txt", &numbered("one"));
+    repo.git(&["checkout", "main"]);
+    repo.put("two.txt", &numbered("two"));
+    repo.commit("two");
+    repo.git(&["checkout", "-B", "feature"]);
+    repo.git(&["mv", "one.txt", "z.txt"]);
+    repo.commit("first");
+    mark(&repo.open(RangePart::All), "z.txt", Reviewed);
+    repo.git(&["mv", "z.txt", "one.txt"]);
+    repo.git(&["mv", "two.txt", "z.txt"]);
+    repo.commit("another file has the name");
+    assert_eq!(
+        status_in(&repo, RangePart::All, "z.txt"),
+        DerivedStatus::Stale
+    );
+}
+
+#[test]
+fn a_rename_that_was_never_shown_is_left_to_review() {
+    let repo = Repo::new();
+    repo.git(&["mv", "a.txt", "z.txt"]);
+    repo.commit("rename only");
+    publish(&repo.open(RangePart::All));
+    let text = std::fs::read_to_string(repo.path.join("z.txt")).unwrap();
+    repo.put("z.txt", &text.replace("a 35: as it was", "a 35: changed"));
+    repo.commit("edit");
+    let ws = repo.open(RangePart::SinceReview);
+    assert_eq!(progress(&ws), (0, 1, vec!["z.txt".into()]));
+    assert_eq!(mark(&ws, "z.txt", Reviewed), ShownOnly);
+    let all = repo.open(RangePart::All);
+    assert_eq!(mark(&all, "z.txt", Reviewed), Complete);
+    assert_eq!(progress(&ws), (1, 1, vec![]));
+}
+
+/// Commits `file` as executable, or not any more.
+fn chmod(repo: &Repo, file: &str, executable: bool) {
+    let how = if executable {
+        "--chmod=+x"
+    } else {
+        "--chmod=-x"
+    };
+    repo.git(&["config", "core.fileMode", "false"]);
+    repo.git(&["update-index", how, file]);
+    repo.git(&["commit", "-m", "mode"]);
+}
+
+#[test]
+fn the_mode_of_a_file_is_part_of_what_was_reviewed() {
+    let repo = Repo::new();
+    repo.push("first", &[("a", &[5])]);
+    mark(&repo.open(RangePart::All), "a.txt", Reviewed);
+    chmod(&repo, "a.txt", true);
+    let ws = repo.open(RangePart::SinceReview);
+    assert_eq!(entry(&ws, "a.txt").status, DerivedStatus::Stale);
+    assert_eq!(mark(&ws, "a.txt", Reviewed), Complete);
+
+    // Changed at a head that was never opened: the part does not show it.
+    let repo = Repo::new();
+    chmod(&repo, "a.txt", true);
+    publish(&repo.open(RangePart::All));
+    repo.push("second", &[("a", &[5])]);
+    let ws = repo.open(RangePart::SinceReview);
+    assert_eq!(progress(&ws).2, ["a.txt"]);
+    assert_eq!(mark(&ws, "a.txt", Reviewed), ShownOnly);
+}
+
+#[test]
+fn a_later_take_back_under_the_old_name_counts() {
+    let repo = Repo::new();
+    repo.push("first", &[("a", &[5])]);
+    let old = repo.open(RangePart::All);
+    mark(&old, "a.txt", Reviewed);
+    repo.git(&["mv", "a.txt", "z.txt"]);
+    let text = std::fs::read_to_string(repo.path.join("z.txt")).unwrap();
+    repo.put("z.txt", &text.replace("a 35: as it was", "a 35: changed"));
+    repo.commit("rename");
+    let ws = repo.open(RangePart::SinceReview);
+    assert_eq!(mark(&ws, "z.txt", Reviewed), Complete);
+    // A window that is still at the first head.
+    mark(&old, "a.txt", Unreviewed);
+    for part in [RangePart::All, RangePart::SinceReview] {
+        assert_ne!(status_in(&repo, part, "z.txt"), DerivedStatus::Reviewed);
+    }
+    assert_eq!(mark(&ws, "z.txt", Reviewed), ShownOnly);
+    // What was kept under the new name does not bring it back either.
+    mark(&old, "a.txt", Reviewed);
+    assert_eq!(mark(&ws, "z.txt", Reviewed), Complete);
+    mark(&ws, "z.txt", Unreviewed);
+    mark(&old, "a.txt", Unreviewed);
+    assert_eq!(mark(&ws, "z.txt", Reviewed), ShownOnly);
+    let all = repo.open(RangePart::All);
+    assert_eq!(
+        mark(&all, "z.txt", Reviewed),
+        Complete,
+        "a later mark counts"
+    );
+    assert_eq!(progress(&all).0, 1);
+}
+
+#[test]
+fn a_hunk_taken_back_in_a_part_opens_the_same_edit_everywhere() {
+    for by in [By::File, By::Hunk] {
+        let repo = repo_with("s.toml", &settings(&[]));
+        repo.put("s.toml", &settings(&[5]));
+        repo.commit("first");
+        mark(&repo.open(RangePart::All), "s.toml", Reviewed);
+        repo.put("s.toml", &settings(&[5, 35]));
+        repo.commit("second");
+        let all = repo.open(RangePart::All);
+        mark(&all, "s.toml", Reviewed);
+        let ws = repo.open(RangePart::SinceReview);
+        let shown = view(&ws, "s.toml");
+        assert_eq!(shown.diff.hunks.len(), 1);
+        match by {
+            By::File => ws.mark_shown_file(&shown.change(), Unreviewed),
+            By::Hunk => ws.mark_shown_hunk(&shown.change(), 0, Unreviewed),
+        }
+        .unwrap();
+        let shown = view(&all, "s.toml");
+        assert_eq!(
+            shown.hunk_statuses,
+            [DerivedStatus::Unreviewed; 2],
+            "{by:?}"
+        );
+        all.mark_shown_hunk(&shown.change(), 0, Reviewed).unwrap();
+        assert_eq!(
+            status_in(&repo, RangePart::All, "s.toml"),
+            DerivedStatus::Unreviewed,
+            "{by:?}"
+        );
+    }
+}
+
+#[test]
+fn a_mark_in_all_changes_keeps_what_was_reviewed_before_for_the_part() {
+    let repo = Repo::new();
+    repo.push("first", &[("a", &[5]), ("b", &[5])]);
+    let ws = repo.open(RangePart::All);
+    mark(&ws, "a.txt", Reviewed);
+    publish(&ws);
+    repo.push("second", &[("a", &[5, 35])]);
+    let all = repo.open(RangePart::All);
+    mark(&all, "a.txt", Reviewed);
+    let ws = repo.open(RangePart::SinceReview);
+    mark(&ws, "a.txt", Unreviewed);
+    assert_eq!(mark(&ws, "a.txt", Reviewed), Complete);
+    // Taken back where it was made, nothing is kept.
+    mark(&all, "a.txt", Unreviewed);
+    assert_eq!(mark(&ws, "a.txt", Reviewed), ShownOnly);
+}
+
+#[test]
+fn two_windows_mark_at_once() {
+    let repo = Repo::new();
+    repo.push("first", &[("a", &[5]), ("b", &[5])]);
+    publish(&repo.open(RangePart::All));
+    repo.push("second", &[("a", &[5, 35]), ("b", &[5, 35])]);
+    std::thread::scope(|scope| {
+        for path in ["a.txt", "b.txt"] {
+            let repo = &repo;
+            scope.spawn(move || {
+                let ws = repo.open(RangePart::SinceReview);
+                let shown = view(&ws, path);
+                for round in 0..400 {
+                    let to = [Reviewed, Unreviewed][round % 2];
+                    ws.mark_shown_file(&shown.change(), to)
+                        .unwrap_or_else(|e| panic!("{path}, {round}: {e}"));
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn a_damaged_row_beside_a_record_counts_as_none() {
+    let repo = Repo::new();
+    repo.push("first", &[("a", &[5])]);
+    let ws = repo.open(RangePart::All);
+    mark(&ws, "a.txt", Reviewed);
+    let db = glintdiff_core::store::ReviewStore::default_db_path(ws.git.git_common_dir());
+    let conn = rusqlite::Connection::open(db).unwrap();
+    for damaged in ["'{'", "''", "'{\"record\":7}'", "'{}'", "x'00ff'", "7"] {
+        conn.execute(&format!("UPDATE range_marks SET mark_json = {damaged}"), [])
+            .unwrap();
+        assert_eq!(progress(&ws).0, 1, "{damaged}");
+        let shown = view(&ws, "a.txt");
+        assert_eq!(shown.file_status, DerivedStatus::Reviewed, "{damaged}");
+    }
+}
+
+/// Another window or program changes a comment after the reviewer confirmed the review.
+#[test]
+fn a_review_whose_comments_changed_since_it_was_confirmed_is_not_sent() {
+    use glintdiff_core::comment_labels::LabelSet;
+    use glintdiff_core::config::AppConfig;
+    use glintdiff_core::error::CoreError;
+    use glintdiff_core::providers::{ReviewVerdict, build_publish_request_from_comments};
+    use glintdiff_core::store::{AnchorKind, CommentEdit, DiffSide, NewComment};
+
+    type Change = fn(&ReviewWorkspace, i64);
+    fn write(ws: &ReviewWorkspace, body: &str) -> i64 {
+        let comment = NewComment {
+            session_id: ws.session.id,
+            path: Some("a.txt".into()),
+            anchor_kind: AnchorKind::Line,
+            side: DiffSide::New,
+            start_line: Some(5),
+            end_line: Some(5),
+            hunk_hash: None,
+            label: "nit".into(),
+            blocking: false,
+            body: body.into(),
+            snippet: None,
+        };
+        ws.store.add_comment(&comment).unwrap().id
+    }
+    let changes: [(&str, Change); 4] = [
+        ("written", |ws, _| {
+            write(ws, "Another one.");
+        }),
+        ("edited", |ws, id| {
+            let edit = CommentEdit {
+                label: "nit".into(),
+                blocking: false,
+                body: "Said better.".into(),
+            };
+            ws.store.edit_comment(id, &edit).unwrap();
+        }),
+        ("resolved", |ws, id| {
+            ws.store.resolve_comment_by_human(id).unwrap();
+        }),
+        ("deleted", |ws, id| {
+            ws.store.delete_comment(id).unwrap();
+        }),
+    ];
+    for (what, change) in changes {
+        let repo = Repo::new();
+        repo.git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/platform.git",
+        ]);
+        repo.push("first", &[("a", &[5])]);
+        let ws = repo.open(RangePart::All);
+        let id = write(&ws, "As it was read.");
+        let comments = ws.store.list_comments(ws.session.id, None).unwrap();
+        let request = build_publish_request_from_comments(
+            1,
+            ReviewVerdict::Comment,
+            "In short",
+            &comments,
+            &LabelSet::system(),
+            &Default::default(),
+        );
+        change(&repo.open(RangePart::All), id);
+        // Refused before anything is asked of the host.
+        match ws.publish_review_to_pr(&AppConfig::default(), &request) {
+            Err(CoreError::CommentsChanged(why)) => {
+                assert!(why.starts_with("Nothing was sent"), "{what}: {why}");
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+    }
+}
+
 // ---- Random sequences against a plain model ------------------------------------------------
 //
 // The model remembers, place by place, which lines were on screen when something was marked,
@@ -663,14 +1026,18 @@ fn random_sequence(seed: u64, unique: bool) -> usize {
     let mut ws = repo.open(RangePart::All);
     let mut whole_at_start = false;
     let mut completed_in_a_part = 0;
+    // The base took over part of the branch and nothing was pushed since: the head was reviewed
+    // against the base before, and a part that starts from it asks for the file once more.
+    let mut head_on_an_older_base = false;
     for step in 0..26 {
         let action = dice.roll(20);
         match action {
             0..=3 => {
                 push(&mut model, &mut head, &mut dice);
+                head_on_an_older_base = false;
                 log.push(format!("push {head:?}"));
             }
-            4 if unique => {
+            4 => {
                 // The base changes one place and is merged, whole or without that change.
                 let (file, place) = (dice.roll(2), dice.roll(PLACES));
                 let mut base = model.base;
@@ -689,9 +1056,10 @@ fn random_sequence(seed: u64, unique: bool) -> usize {
                 model.base = base;
                 model.commits.push((id, head));
                 model.straight = [false; 2];
+                head_on_an_older_base = false;
                 log.push(format!("merge {base:?} into {head:?}, left out {left_out}"));
             }
-            5 if unique && model.commits.len() > 1 => {
+            5 if model.commits.len() > 1 => {
                 // The base takes over the branch up to one of its last commits.
                 let taken = model.commits.len() - 1 - dice.roll(2);
                 let (id, text) = model.commits[taken].clone();
@@ -699,6 +1067,7 @@ fn random_sequence(seed: u64, unique: bool) -> usize {
                 model.commits.drain(..taken);
                 model.base = text;
                 model.straight = [false; 2];
+                head_on_an_older_base = true;
                 log.push(format!("the base takes over {text:?}"));
             }
             6 => {
@@ -848,7 +1217,7 @@ fn random_sequence(seed: u64, unique: bool) -> usize {
         if summary.reviewed_files == summary.total_files && summary.total_files > 0 {
             // The head is reviewed whole: what is new counts from here on.
             whole_at_start = true;
-            model.straight = [true; 2];
+            model.straight = [!head_on_an_older_base; 2];
         }
     }
     completed_in_a_part

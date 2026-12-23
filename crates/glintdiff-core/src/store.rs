@@ -1307,28 +1307,45 @@ impl ReviewStore {
             .conn
             .prepare("SELECT path, mark_json FROM range_marks WHERE session_id = ?1")?;
         let rows = stmt.query_map(params![session_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((row.get::<_, String>(0)?, side_mark_from_row(row, 1)?))
         })?;
         let mut out = HashMap::new();
         for row in rows {
-            let (path, json) = row?;
-            if let Ok(mark) = serde_json::from_str(&json) {
-                out.insert(path, mark);
-            }
+            let (path, mark) = row?;
+            out.extend(mark.map(|mark| (path, mark)));
         }
         Ok(out)
     }
 
     /// The row of [`Self::list_side_marks`] for one file.
     pub fn side_mark(&self, session_id: i64, path: &str) -> Result<Option<SideMark>> {
-        let json: Option<String> = self
+        let mark = self
             .conn
             .prepare_cached(
                 "SELECT mark_json FROM range_marks WHERE session_id = ?1 AND path = ?2",
             )?
-            .query_row(params![session_id, path], |row| row.get(0))
+            .query_row(params![session_id, path], |row| side_mark_from_row(row, 0))
             .optional()?;
-        Ok(json.and_then(|json| serde_json::from_str(&json).ok()))
+        Ok(mark.flatten())
+    }
+
+    /// Runs `change` in one transaction: all it writes is stored or nothing, and nobody else
+    /// writes between what it reads and what it writes.
+    ///
+    /// The write lock is taken first, waiting out `busy_timeout`. A transaction that starts
+    /// with a read fails at once when another process writes meanwhile.
+    pub(crate) fn write<T>(&self, change: impl FnOnce() -> Result<T>) -> Result<T> {
+        if !self.conn.is_autocommit() {
+            // Part of a change that is being written.
+            return change();
+        }
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let done = change()?;
+        tx.commit()?;
+        Ok(done)
     }
 
     /// Stores a mark of a file in a review of a range: its record, when there is one to write,
@@ -1340,36 +1357,36 @@ impl ReviewStore {
         record: Option<&RecordWrite<'_>>,
         side: &SideMark,
     ) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        if let Some(record) = record {
-            self.set_file_review(
-                session_id,
-                path,
-                record.status,
-                record.net_diff_hash,
-                record.blob_oid,
-                record.snapshot,
-            )?;
-        }
-        if side.is_empty() {
-            tx.execute(
-                "DELETE FROM range_marks WHERE session_id = ?1 AND path = ?2",
-                params![session_id, path],
-            )?;
-        } else {
+        self.write(|| {
+            if let Some(record) = record {
+                self.set_file_review(
+                    session_id,
+                    path,
+                    record.status,
+                    record.net_diff_hash,
+                    record.blob_oid,
+                    record.snapshot,
+                )?;
+            }
+            if side.is_empty() {
+                self.conn.execute(
+                    "DELETE FROM range_marks WHERE session_id = ?1 AND path = ?2",
+                    params![session_id, path],
+                )?;
+                return Ok(());
+            }
             let written_with = self.file_review(session_id, path)?;
             let side = SideMark {
                 written_with: written_with.as_ref().map(WrittenWith::of),
                 ..side.clone()
             };
-            tx.execute(
+            self.conn.execute(
                 "INSERT INTO range_marks (session_id, path, mark_json) VALUES (?1, ?2, ?3)
                  ON CONFLICT(session_id, path) DO UPDATE SET mark_json = excluded.mark_json",
                 params![session_id, path, serde_json::to_string(&side)?],
             )?;
-        }
-        tx.commit()?;
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Saves or clears a per-branch base ref override.
@@ -1493,19 +1510,44 @@ impl ReviewStore {
         status: ReviewStatus,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let tx = self.conn.unchecked_transaction()?;
-        for hash in hunk_hashes {
-            tx.execute(
-                "INSERT INTO hunk_reviews (session_id, path, hunk_hash, status, reviewed_at)
+        self.write(|| {
+            for hash in hunk_hashes {
+                self.conn.execute(
+                    "INSERT INTO hunk_reviews (session_id, path, hunk_hash, status, reviewed_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(session_id, path, hunk_hash) DO UPDATE SET
                     status = excluded.status,
                     reviewed_at = excluded.reviewed_at",
-                params![session_id, path, hash, status.as_str(), now],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+                    params![session_id, path, hash, status.as_str(), now],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Takes the marks of every hunk of `path` with one of these hashes back, wherever in the
+    /// file the edit was made: the hash does not say where, and a second one of the same edit
+    /// is numbered (`<hash>#2`).
+    pub fn reopen_hunks(&self, session_id: i64, path: &str, hashes: &[&str]) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.write(|| {
+            for hash in hashes {
+                let hash = hash.split('#').next().unwrap_or_default();
+                self.conn.execute(
+                    "UPDATE hunk_reviews SET status = ?4, reviewed_at = ?5
+                     WHERE session_id = ?1 AND path = ?2
+                       AND (hunk_hash = ?3 OR substr(hunk_hash, 1, length(?3) + 1) = ?3 || '#')",
+                    params![
+                        session_id,
+                        path,
+                        hash,
+                        ReviewStatus::Unreviewed.as_str(),
+                        now
+                    ],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     /// Forgets the hunks of `path` marked in a part of a range, but for those marked where
@@ -3107,6 +3149,15 @@ pub fn derive_file_status(
 /// The columns [`file_review_from_row`] reads, in its order.
 const FILE_REVIEW_COLUMNS: &str = "session_id, path, status, net_diff_hash, \
     last_reviewed_blob_oid, last_reviewed_snapshot IS NOT NULL, reviewed_at";
+
+/// The JSON in `column` as a [`SideMark`]; `None` for anything else that is in the cell.
+fn side_mark_from_row(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<Option<SideMark>> {
+    let json = row.get_ref(column)?.as_str().ok();
+    Ok(json.and_then(|json| serde_json::from_str(json).ok()))
+}
 
 fn file_review_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileReviewRecord> {
     Ok(FileReviewRecord {

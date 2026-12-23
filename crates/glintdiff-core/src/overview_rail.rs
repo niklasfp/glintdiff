@@ -1383,6 +1383,9 @@ pub mod sample {
             stats_pending: false,
             whole: None,
             before_part: Default::default(),
+            old_mode: 0,
+            new_mode: 0,
+            clean_merges: Vec::new(),
         };
 
         let find = InFileFind::new(&new_text, SearchQuery::new("saturating_mul"));

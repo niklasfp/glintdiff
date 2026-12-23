@@ -99,7 +99,7 @@ use crate::providers::{
     fetch_github_autolinks,
 };
 use crate::pull_request::{PRUNE_AFTER_DAYS, PullRequestKey, review_branch};
-use crate::range_marks::{FileMarks, SideMark, Sides, Standing};
+use crate::range_marks::{FileMarks, KnownMerges, SideMark, Sides, Standing};
 use crate::references::{
     IssuePin, IssueReference, IssueRoute, LinkResolver, collect_references, is_github_host,
 };
@@ -400,8 +400,15 @@ impl StoredMarks {
             side: side(&row.path),
             old_record: old_path.and_then(|path| self.records.get(path)),
             old_side: old_path.and_then(side),
+            base_record: base_name(row).and_then(|path| self.records.get(path)),
         }
     }
+}
+
+/// The name the file of `row` has in the base, when that is another.
+fn base_name(row: &FileChangeStat) -> Option<&String> {
+    let whole = row.whole.as_deref().unwrap_or(row);
+    whole.old_path.as_ref()
 }
 
 /// The version of a text that is on screen but was not read whole: no version of any file.
@@ -542,6 +549,7 @@ pub struct ReviewWorkspace {
     pub session: ReviewSession,
     pub target: DiffTarget,
     pub symbol_cache: RepoSymbolCache,
+    pub merges: KnownMerges,
 }
 
 impl ReviewWorkspace {
@@ -569,6 +577,7 @@ impl ReviewWorkspace {
             session,
             target,
             symbol_cache: RepoSymbolCache::new(),
+            merges: KnownMerges::default(),
         })
     }
 
@@ -791,7 +800,7 @@ impl ReviewWorkspace {
                 }
             }
             Some(row) => {
-                for path in [Some(&row.path), row.old_path.as_ref()]
+                for path in [Some(&row.path), row.old_path.as_ref(), base_name(row)]
                     .into_iter()
                     .flatten()
                 {
@@ -824,8 +833,9 @@ impl ReviewWorkspace {
         range_marks::standing(row, in_part, &marks.of(row))
     }
 
-    /// Computes the hashes the review status of `rows` depends on.
-    fn complete_needed_hashes(
+    /// Works out what the review status of `rows`, all of one list, depends on: hashes, and
+    /// whether the version of a file is the reviewed one merged with the base's.
+    fn prepare_for_standing(
         &self,
         rows: &mut [FileChangeStat],
         marks: &StoredMarks,
@@ -847,7 +857,26 @@ impl ReviewWorkspace {
             whole.retain(|&i| rows[i].stats_pending);
             self.complete_rows(rows, &whole, false)?;
         }
-        self.complete_rows_before(rows, &start)
+        self.complete_rows_before(rows, &start)?;
+        for row in rows {
+            let merges = range_marks::merges_to_check(row, in_part, &marks.of(row));
+            row.clean_merges = merges
+                .into_iter()
+                .filter(|merge| self.merges.holds(merge, || self.git.is_clean_merge(merge)))
+                .collect();
+        }
+        Ok(())
+    }
+
+    /// The row of a loaded file with what its status depends on, and the marks of the file.
+    fn ready_for_standing(&self, stat: FileChangeStat) -> Result<(FileChangeStat, StoredMarks)> {
+        let marks = self.stored_marks(Some(&stat))?;
+        let mut row = [stat];
+        if !self.target.is_checked_out() {
+            self.prepare_for_standing(&mut row, &marks, self.in_part())?;
+        }
+        let [stat] = row;
+        Ok((stat, marks))
     }
 
     fn list_entries(
@@ -914,8 +943,8 @@ impl ReviewWorkspace {
             .collect();
         self.complete_rows(&mut stats, &needed, true)?;
         if range {
-            self.complete_needed_hashes(&mut stats, &marks, self.in_part())?;
-            self.complete_needed_hashes(&mut outside, &marks, false)?;
+            self.prepare_for_standing(&mut stats, &marks, self.in_part())?;
+            self.prepare_for_standing(&mut outside, &marks, false)?;
         }
 
         let mut open_by_path: HashMap<&str, usize> = HashMap::new();
@@ -1320,7 +1349,7 @@ impl ReviewWorkspace {
             ..
         } = read;
 
-        let marks = self.stored_marks(Some(&stat))?;
+        let (stat, marks) = self.ready_for_standing(stat)?;
         let file_saved: Option<&FileReviewRecord> = marks.records.get(&stat.path);
         let saved_hunks = self.store.list_hunk_reviews(self.session.id, &stat.path)?;
         let hunk_keys = self.hunk_keys(&stat, &file_diff);
@@ -1440,16 +1469,16 @@ impl ReviewWorkspace {
             (Some(_), None) => false,
         };
         source.change = if same {
-            let marks = self.stored_marks(Some(&read.stat))?;
+            let (stat, marks) = self.ready_for_standing(read.stat)?;
             let Standing {
                 status: file_status,
                 shown_reviewed,
                 ..
-            } = self.standing(&read.stat, &marks);
+            } = self.standing(&stat, &marks);
             Some(Box::new(SourceChange {
                 shown_reviewed,
                 deleted: read.blobs.new_bytes.is_none(),
-                stat: read.stat,
+                stat,
                 diff,
                 file_status,
             }))
@@ -1574,20 +1603,32 @@ impl ReviewWorkspace {
     ) -> Result<MarkOutcome> {
         let stat = change.stat;
         self.start_marking(stat, status)?;
-        let outcome = self.store_file_mark(change, status)?;
+        self.store.write(|| {
+            let outcome = self.store_file_mark(change, status)?;
+            self.set_hunks(stat, &self.hunk_keys(stat, change.diff), status)?;
+            // Marked in a part, a hunk is one of all changes only as far as the file is.
+            if outcome == MarkOutcome::Complete && self.in_part() {
+                self.set_hunks(stat, &hunk_hashes(change.diff), status)?;
+            }
+            Ok(outcome)
+        })
+    }
+
+    /// Stores `status` for the hunks of `stat` under `keys`. In a range a hunk that is not
+    /// reviewed any more takes the marks of the same edit elsewhere in the file with it.
+    fn set_hunks(
+        &self,
+        stat: &FileChangeStat,
+        keys: &[String],
+        status: ReviewStatus,
+    ) -> Result<()> {
         let session = self.session.id;
-        let set = |keys: &[String]| {
-            let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-            self.store
-                .set_all_hunks_review(session, &stat.path, &keys, status)
-        };
-        let keys = self.hunk_keys(stat, change.diff);
-        set(&keys)?;
-        // Marked in a part, a hunk is one of all changes only as far as the file is.
-        if outcome == MarkOutcome::Complete && self.in_part() {
-            set(&hunk_hashes(change.diff))?;
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        if status != ReviewStatus::Reviewed && !self.target.is_checked_out() {
+            self.store.reopen_hunks(session, &stat.path, &keys)?;
         }
-        Ok(outcome)
+        self.store
+            .set_all_hunks_review(session, &stat.path, &keys, status)
     }
 
     /// The keys the hunks of `diff`, the change of `stat`, are marked under. Where a part of a
@@ -1688,6 +1729,17 @@ impl ReviewWorkspace {
             return Ok(MarkOutcome::Complete);
         }
         self.start_marking(stat, status)?;
+        self.store
+            .write(|| self.store_hunk_mark(change, hunk_index, status))
+    }
+
+    fn store_hunk_mark(
+        &self,
+        change: &ShownChange<'_>,
+        hunk_index: usize,
+        status: ReviewStatus,
+    ) -> Result<MarkOutcome> {
+        let (stat, diff) = (change.stat, change.diff);
         let session = self.session.id;
         let keys = self.hunk_keys(stat, diff);
         let key = &keys[hunk_index];
@@ -1719,12 +1771,10 @@ impl ReviewWorkspace {
             // It was read with an earlier version of the file, which is not read whole now.
             self.store_file_mark(change, ReviewStatus::Unreviewed)?;
         }
-        self.store
-            .set_hunk_review(session, &stat.path, key, status)?;
+        self.set_hunks(stat, std::slice::from_ref(key), status)?;
         let hashes = hunk_hashes(diff);
         if self.in_part() && status != ReviewStatus::Reviewed {
-            self.store
-                .set_hunk_review(session, &stat.path, &hashes[hunk_index], status)?;
+            self.set_hunks(stat, &hashes[hunk_index..=hunk_index], status)?;
         }
 
         // Check whether every hunk in the file is now Reviewed.
@@ -1735,13 +1785,7 @@ impl ReviewWorkspace {
         if all_reviewed {
             let outcome = self.store_file_mark(change, ReviewStatus::Reviewed)?;
             if outcome == MarkOutcome::Complete && self.in_part() {
-                let hashes: Vec<&str> = hashes.iter().map(String::as_str).collect();
-                self.store.set_all_hunks_review(
-                    session,
-                    &stat.path,
-                    &hashes,
-                    ReviewStatus::Reviewed,
-                )?;
+                self.set_hunks(stat, &hashes, ReviewStatus::Reviewed)?;
             }
             Ok(outcome)
         } else if status == ReviewStatus::Flagged {
@@ -2005,7 +2049,9 @@ impl ReviewWorkspace {
         Ok(SyncReport { context, warnings })
     }
 
-    /// Publishes an explicitly human-confirmed review to the configured Pull Request host.
+    /// Publishes an explicitly human-confirmed review to the configured Pull Request host. The
+    /// comments are read from the store once more first: what goes out is what was confirmed,
+    /// or nothing ([`CoreError::CommentsChanged`]).
     pub fn publish_review_to_pr(
         &self,
         config: &AppConfig,
@@ -2015,6 +2061,10 @@ impl ReviewWorkspace {
             CoreError::Config("repository has no Git remote configured for PR publishing".into())
         })?;
         let provider = build_github_provider(&remote_url, config, self.git.workdir())?;
+        let stored = self.store.list_comments(self.session.id, None)?;
+        if let Some(why) = providers::changed_since_confirmed(request, &stored) {
+            return Err(CoreError::CommentsChanged(why));
+        }
         let published = provider.publish_review(&self.pinned_publish_request(request))?;
         // The review is at the host now whatever happens here: a failure to record that is
         // said, never turned into a failed publish.

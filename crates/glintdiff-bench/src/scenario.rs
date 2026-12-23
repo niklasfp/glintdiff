@@ -208,6 +208,7 @@ pub fn core_startup(args: &ScenarioArgs) -> Result<ScenarioReport, String> {
         session,
         target: args.target.clone(),
         symbol_cache: RepoSymbolCache::new(),
+        merges: Default::default(),
     };
 
     let (entries, summary) = rec

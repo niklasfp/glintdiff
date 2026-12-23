@@ -1175,16 +1175,31 @@ pub fn changed_since_shown(
     shown: &PublishReviewRequest,
     now: &PublishReviewRequest,
 ) -> Option<String> {
-    if shown == now {
-        return None;
-    }
-    let counts = match (shown.published.len(), now.published.len()) {
-        (before, now) if before != now => format!(" ({now} to send now, {before} before)"),
-        _ => String::new(),
+    (shown != now).then(|| comments_changed(shown.published.len(), now.published.len()))
+}
+
+/// Why `request` is not sent when `stored`, the comments of its review as they are at this
+/// moment, are not the ones it carries: one was written, edited, resolved, deleted or sent
+/// since, by any program. `None` when they are the same.
+pub fn changed_since_confirmed(
+    request: &PublishReviewRequest,
+    stored: &[ReviewComment],
+) -> Option<String> {
+    let now: Vec<PublishedComment> = stored
+        .iter()
+        .filter(|c| publish_sends(c))
+        .map(PublishedComment::from)
+        .collect();
+    (now != request.published).then(|| comments_changed(request.published.len(), now.len()))
+}
+
+fn comments_changed(before: usize, now: usize) -> String {
+    let counts = if before == now {
+        String::new()
+    } else {
+        format!(" ({now} to send now, {before} before)")
     };
-    Some(format!(
-        "Nothing was sent: the comments have changed{counts}. Look once more, then send."
-    ))
+    format!("Nothing was sent: the comments have changed{counts}. Look once more, then send.")
 }
 
 /// Builds a [`PublishReviewRequest`] from the local comments a publish sends

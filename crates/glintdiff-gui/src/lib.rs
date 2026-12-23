@@ -6078,6 +6078,9 @@ fn sample_raster_scene(
             stats_pending: false,
             whole: None,
             before_part: Default::default(),
+            old_mode: 0,
+            new_mode: 0,
+            clean_merges: Vec::new(),
         },
         blobs: FileBlobs {
             old_bytes: Some(old_bytes),

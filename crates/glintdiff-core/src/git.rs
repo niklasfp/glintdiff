@@ -20,6 +20,7 @@ use crate::diff::compute_diff_stats;
 use crate::error::{CoreError, Result};
 use crate::preview::{self, MAX_IMAGE_PREVIEW_BYTES, PreviewKind};
 use crate::pull_request::PullRequestKey;
+use crate::range_marks::CleanMerge;
 use crate::review_scope::{RangePart, ResolvedPart};
 use crate::shown_file::ShownFile;
 
@@ -444,6 +445,15 @@ pub struct FileChangeStat {
     /// The file's change up to where the part starts, on a row that has a [`Self::whole`].
     #[serde(skip)]
     pub before_part: BeforePart,
+    /// The modes of the two sides in their trees, in a listing read from the object database;
+    /// 0 where there is no file and in every other listing.
+    #[serde(skip)]
+    pub old_mode: u16,
+    #[serde(skip)]
+    pub new_mode: u16,
+    /// Which of the merges [`crate::range_marks`] asked about for this row hold.
+    #[serde(skip)]
+    pub clean_merges: Vec<CleanMerge>,
 }
 
 /// What the review changed in a file up to the head a part of a range starts from: what the
@@ -1294,6 +1304,9 @@ impl GitRepository {
                                 stats_pending: false,
                                 whole: None,
                                 before_part: Default::default(),
+                                old_mode: 0,
+                                new_mode: 0,
+                                clean_merges: Vec::new(),
                             });
                         }
                         Ok(None) => {
@@ -1322,6 +1335,9 @@ impl GitRepository {
                                 stats_pending: false,
                                 whole: None,
                                 before_part: Default::default(),
+                                old_mode: 0,
+                                new_mode: 0,
+                                clean_merges: Vec::new(),
                             });
                         }
                         Err(_) => {}
@@ -1330,6 +1346,37 @@ impl GitRepository {
                 Ok(out)
             }
         }
+    }
+
+    /// Whether `merge` holds: a three-way merge of these blobs has no conflict and gives the
+    /// version there is now. No for a binary file, one over the load cap and one that is not
+    /// in the repository any more.
+    pub(crate) fn is_clean_merge(&self, merge: &CleanMerge) -> bool {
+        let repo = self.repo.to_thread_local();
+        let read = |id: &str| {
+            let id = parse_opt_oid(Some(id))?;
+            let (bytes, _, _) = read_blob_bounded(&repo, id, TEXT_READ_CAP).ok()?;
+            bytes.filter(|bytes| !is_binary_bytes(bytes))
+        };
+        let (Some(base), Some(reviewed), Some(base_now), Some(now)) = (
+            read(&merge.base),
+            read(&merge.reviewed),
+            read(&merge.base_now),
+            read(&merge.now),
+        ) else {
+            return false;
+        };
+        let mut merged = Vec::new();
+        let resolution = gix::merge::blob::builtin_driver::text(
+            &mut merged,
+            &mut gix::diff::blob::InternedInput::new(&[][..], &[][..]),
+            Default::default(),
+            &reviewed,
+            &base,
+            &base_now,
+            Default::default(),
+        );
+        resolution == gix::merge::blob::Resolution::Complete && merged == now
     }
 
     /// The Git blob id the bytes would have.
@@ -2448,6 +2495,20 @@ fn list_part_changes(
     })
 }
 
+/// `row` with the modes its sides have in their trees.
+fn with_modes(
+    row: FileChangeStat,
+    old: Option<gix::object::tree::EntryMode>,
+    new: Option<gix::object::tree::EntryMode>,
+) -> FileChangeStat {
+    let mode = |side: Option<gix::object::tree::EntryMode>| side.map_or(0, |m| m.kind() as u16);
+    FileChangeStat {
+        old_mode: mode(old),
+        new_mode: mode(new),
+        ..row
+    }
+}
+
 fn list_tree_to_tree_changes(
     repo: &gix::Repository,
     old_commit: Option<gix::ObjectId>,
@@ -2482,7 +2543,8 @@ fn list_tree_to_tree_changes(
                         if let Some(change) = submodule_change(None, pointer) {
                             pointers.push((path, change));
                         } else if is_file_entry(entry_mode) {
-                            out.push(added_file_row(path, id.detach()));
+                            let row = added_file_row(path, id.detach());
+                            out.push(with_modes(row, None, Some(entry_mode)));
                         }
                     }
                     Change::Deletion {
@@ -2496,7 +2558,8 @@ fn list_tree_to_tree_changes(
                         if let Some(change) = submodule_change(pointer, None) {
                             pointers.push((path, change));
                         } else if is_file_entry(entry_mode) {
-                            out.push(deleted_file_row(path, id.detach()));
+                            let row = deleted_file_row(path, id.detach());
+                            out.push(with_modes(row, Some(entry_mode), None));
                         }
                     }
                     Change::Modification {
@@ -2516,9 +2579,11 @@ fn list_tree_to_tree_changes(
                             // a file. The file, if there is one, is listed as deleted or
                             // added and gets the pointer change as its other half.
                             if is_file_entry(previous_entry_mode) {
-                                out.push(deleted_file_row(path.clone(), old_oid));
+                                let row = deleted_file_row(path.clone(), old_oid);
+                                out.push(with_modes(row, Some(previous_entry_mode), None));
                             } else if is_file_entry(entry_mode) {
-                                out.push(added_file_row(path.clone(), new_oid));
+                                let row = added_file_row(path.clone(), new_oid);
+                                out.push(with_modes(row, None, Some(entry_mode)));
                             }
                             if let Some(change) = submodule_change(old_pointer, new_pointer) {
                                 pointers.push((path, change));
@@ -2533,7 +2598,8 @@ fn list_tree_to_tree_changes(
                         } else {
                             FileChangeKind::Modified
                         };
-                        out.push(pending_row(path, None, kind, Some(old_oid), Some(new_oid)));
+                        let row = pending_row(path, None, kind, Some(old_oid), Some(new_oid));
+                        out.push(with_modes(row, Some(previous_entry_mode), Some(entry_mode)));
                     }
                     Change::Rewrite {
                         source_location,
@@ -2558,13 +2624,15 @@ fn list_tree_to_tree_changes(
                                 if let Some(change) = submodule_change(old_pointer, None) {
                                     pointers.push((src, change));
                                 } else if is_file_entry(source_entry_mode) {
-                                    out.push(deleted_file_row(src, old_oid));
+                                    let row = deleted_file_row(src, old_oid);
+                                    out.push(with_modes(row, Some(source_entry_mode), None));
                                 }
                             }
                             if let Some(change) = submodule_change(None, new_pointer) {
                                 pointers.push((path, change));
                             } else if is_file_entry(entry_mode) {
-                                out.push(added_file_row(path, new_oid));
+                                let row = added_file_row(path, new_oid);
+                                out.push(with_modes(row, None, Some(entry_mode)));
                             }
                             return Ok(Action::Continue(()));
                         }
@@ -2580,13 +2648,8 @@ fn list_tree_to_tree_changes(
                                 similarity: sim,
                             }
                         };
-                        out.push(pending_row(
-                            path,
-                            Some(src),
-                            kind,
-                            Some(old_oid),
-                            Some(new_oid),
-                        ));
+                        let row = pending_row(path, Some(src), kind, Some(old_oid), Some(new_oid));
+                        out.push(with_modes(row, Some(source_entry_mode), Some(entry_mode)));
                     }
                 }
                 Ok(Action::Continue(()))
