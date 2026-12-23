@@ -260,7 +260,7 @@ fn home_with_the_queue_off_asks_nothing_until_it_is_turned_on() {
     // Turn on: the setting is saved and the queue is asked for. A font zoomed for this
     // session only is not saved with it, and stays zoomed.
     rt.update(|s, _| s.zoom_code_font(Some(4)));
-    let zoomed = rt.state.app_config.ui.fonts.clone();
+    let zoomed = rt.state.effective_fonts();
     assert_ne!(zoomed, glintdiff_core::config::FontConfig::default());
     click(&mut rt, QUEUE_TURN_ON_KEY);
     frames(&mut rt);
@@ -277,7 +277,7 @@ fn home_with_the_queue_off_asks_nothing_until_it_is_turned_on() {
         on_disk.ui.fonts,
         glintdiff_core::config::FontConfig::default()
     );
-    assert_eq!(rt.state.app_config.ui.fonts, zoomed);
+    assert_eq!(rt.state.effective_fonts(), zoomed);
     assert_eq!(rt.state.queue.runs_started, 1);
     assert_eq!(numbers(&rt.state), [1]);
     assert_eq!(rt.state.home_place(), HomePlace::Queue);
@@ -696,8 +696,8 @@ fn turning_the_queue_off_in_settings_deletes_its_snapshot() {
     state.snooze_review_queue_row(SnoozeUntil::Changed);
     assert!(snooze_file.exists());
     state.open_settings();
-    state.settings.draft.review_queue.enabled = false;
-    assert!(state.save_settings(true));
+    let queue = glintdiff_core::settings_changes::SettingId::ReviewQueueEnabled;
+    assert!(state.change_setting(queue, |c| c.review_queue.enabled = false));
     assert!(!file.exists(), "the snapshot was deleted");
     assert!(!snooze_file.exists(), "the snoozes were deleted");
     assert!(state.queue.rows().is_empty());
@@ -1481,7 +1481,7 @@ fn held_view_refresh_shows_status_note_and_github_settings_reset_freshness() {
     let runs = Arc::new(AtomicUsize::new(0));
     let calls = Arc::new(Mutex::new(Vec::new()));
     let mut state = home_app(dir.path());
-    state.settings.config_path_override = Some(cfg_path);
+    state.config_paths = glintdiff_core::config_paths::ConfigPaths::for_file(&cfg_path);
     state.app_config.review_queue.enabled = true;
     let state = state.with_review_queue_providers(fake_providers(
         items(&[7]),
@@ -1517,13 +1517,14 @@ fn held_view_refresh_shows_status_note_and_github_settings_reset_freshness() {
     // Settings: attempt freshness resets and a new run starts immediately.
     rt.update(|s, _| {
         use glintdiff_core::provider_setup::{ProviderKind, SetupField};
+        use glintdiff_core::settings_changes::SettingId;
         s.select_review_queue_view(0);
         s.open_settings();
-        s.settings.provider_edits.insert(
-            (ProviderKind::GitHub, SetupField::Token),
-            rune::TextEdit::new("GH_CUSTOM_TOKEN"),
-        );
-        assert!(s.save_settings(true));
+        assert!(s.change_provider(
+            ProviderKind::GitHub,
+            SettingId::Provider(ProviderKind::GitHub, SetupField::Token),
+            |form| form.set_value(SetupField::Token, "GH_CUSTOM_TOKEN"),
+        ));
     });
     settle_frames(&mut rt);
     assert_eq!(rt.state.queue.runs_started, listed + 1);
@@ -1775,7 +1776,7 @@ fn a_github_setting_saved_with_the_page_open_reads_the_details_with_it() {
         )]
     });
     let mut state = window_app(home.path(), &fx.config.repo_path);
-    state.settings.config_path_override = Some(cfg_path);
+    state.config_paths = glintdiff_core::config_paths::ConfigPaths::for_file(&cfg_path);
     state.app_config.review_queue.enabled = true;
     let mut rt = polled_window(state.with_review_queue_providers(providers));
     rt.update(|s, _| s.show_review_queue());
@@ -1794,12 +1795,13 @@ fn a_github_setting_saved_with_the_page_open_reads_the_details_with_it() {
 
     rt.update(|s, _| {
         use glintdiff_core::provider_setup::{ProviderKind, SetupField};
+        use glintdiff_core::settings_changes::SettingId;
         s.open_settings();
-        s.settings.provider_edits.insert(
-            (ProviderKind::GitHub, SetupField::Token),
-            rune::TextEdit::new("GH_CUSTOM_TOKEN"),
-        );
-        assert!(s.save_settings(true));
+        assert!(s.change_provider(
+            ProviderKind::GitHub,
+            SettingId::Provider(ProviderKind::GitHub, SetupField::Token),
+            |form| form.set_value(SetupField::Token, "GH_CUSTOM_TOKEN"),
+        ));
     });
     settle_frames(&mut rt);
     assert!(rt.state.home.open);
@@ -1903,7 +1905,7 @@ fn save_as_view_on_the_page_keeps_the_selected_pull_request() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let mut rt = home_with_long_rows(home.path(), &fx, &calls);
     rt.update(|s, _| {
-        s.settings.config_path_override = Some(cfg_path.clone());
+        s.config_paths = glintdiff_core::config_paths::ConfigPaths::for_file(&cfg_path);
         s.show_review_queue();
     });
     frames(&mut rt);
@@ -2020,7 +2022,7 @@ fn the_github_switch_and_the_queue_switch_saved_together_read_the_details_again(
         )]
     });
     let mut state = window_app(home.path(), &fx.config.repo_path);
-    state.settings.config_path_override = Some(cfg_path);
+    state.config_paths = glintdiff_core::config_paths::ConfigPaths::for_file(&cfg_path);
     state.app_config.review_queue.enabled = true;
     let mut rt = polled_window(state.with_review_queue_providers(providers));
     rt.update(|s, _| s.show_review_queue());
@@ -2028,13 +2030,16 @@ fn the_github_switch_and_the_queue_switch_saved_together_read_the_details_again(
     take_calls(&calls);
     rt.update(|s, _| {
         use glintdiff_core::provider_setup::{ProviderKind, SetupField};
+        use glintdiff_core::settings_changes::SettingId;
         s.open_settings();
-        s.settings.provider_edits.insert(
-            (ProviderKind::GitHub, SetupField::Token),
-            rune::TextEdit::new("GH_CUSTOM_TOKEN"),
-        );
-        s.settings.draft.review_queue.refresh_after_minutes += 1;
-        assert!(s.save_settings(true));
+        assert!(s.change_provider(
+            ProviderKind::GitHub,
+            SettingId::Provider(ProviderKind::GitHub, SetupField::Token),
+            |form| form.set_value(SetupField::Token, "GH_CUSTOM_TOKEN"),
+        ));
+        assert!(s.change_setting(SettingId::ReviewQueueRefresh, |c| {
+            c.review_queue.refresh_after_minutes += 1;
+        }));
     });
     settle_frames(&mut rt);
     let asked = take_calls(&calls);

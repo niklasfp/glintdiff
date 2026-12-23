@@ -226,7 +226,7 @@ fn render_prepared(
                         // The card is narrow: a long address or path breaks rather than
                         // widening it.
                         .wrap_anywhere(true)
-                        .on_inline_text(|ctx, content| without_folders(ctx, content))
+                        .on_inline_text(without_folders)
                         // The text of a link is the author's; where it goes is shown on
                         // hover.
                         .link_help(|url| {

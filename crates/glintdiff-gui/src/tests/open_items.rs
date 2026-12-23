@@ -710,22 +710,34 @@ fn a_reply_on_its_way_to_github_is_asked_about() {
 }
 
 #[test]
-fn text_typed_into_a_form_of_settings_is_asked_about() {
+fn text_typed_into_a_form_of_settings_goes_along_and_is_asked_about_at_the_end() {
     let (fx, _linked) = open_work_fixture();
     for form in ["view", "label"] {
         let mut state = AppState::from_config(fx.config.clone(), false);
-        state.theme_spec = state.app_config.ui.theme.clone();
         state.open_settings();
-        assert!(state.unsaved_drafts().is_empty());
+        let typed = |state: &AppState| match form {
+            "view" => state.settings.views.draft.query.clone(),
+            _ => state.settings.labels.draft.name.clone(),
+        };
         match form {
-            "view" => state.settings.views.draft.query = "is:open review-requested:@me".into(),
-            _ => state.settings.labels.draft.name = "typo".into(),
+            "view" => {
+                state.add_queue_view();
+                state.settings.view_query = rune::TextEdit::new("is:open");
+                state.queue_view_draft_changed();
+            }
+            _ => {
+                state.add_comment_label();
+                state.settings.label_name = rune::TextEdit::new("typo");
+                state.comment_label_name_changed();
+            }
         }
-        assert_eq!(
-            state.unsaved_drafts(),
-            ["The settings you changed and have not saved"],
-            "{form}"
-        );
+        assert!(state.unsaved_drafts().is_empty(), "no review loses it");
+        let text = typed(&state);
+        assert!(!text.is_empty());
+        let mut next = state.successor(fx.config.clone());
+        next.open_settings();
+        assert_eq!(typed(&next), text, "{form}");
+        assert!(next.settings.has_unused_text(), "{form}");
     }
 }
 
@@ -851,4 +863,27 @@ fn the_palette_offers_the_review_under_home_after_it_was_open_over_the_review() 
     assert!(offered(&mut rt));
     press(&mut rt, Key::Escape, Mods::default());
     assert!(!offered(&mut rt));
+}
+
+#[test]
+fn a_tile_of_the_strip_shows_no_name_that_would_be_cut_off() {
+    let fx = create_worktree_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.sample_items_for_scene();
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+    let in_strip: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.rect[0] + e.rect[2] <= crate::strip_ui::STRIP_WIDTH)
+        .filter_map(|e| e.text)
+        .filter(|shown| !shown.trim().is_empty())
+        .collect();
+    // The number of the pull request is all there is to read.
+    assert_eq!(in_strip, ["412"]);
+    // Each tile still says what it is of.
+    for item in rt.state.open_items.items() {
+        let (_, name, _) = accessible(&rt, &open_item_key(item.id));
+        assert!(name.contains(&item.title.name), "{name}");
+    }
 }

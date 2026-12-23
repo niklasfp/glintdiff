@@ -38,6 +38,7 @@ use glintdiff_core::theme::ThemeRegistry;
 use glintdiff_core::watch::DirtyWatcher;
 
 use crate::activity_view::Spin;
+use crate::config_save::{WriteJob, Written};
 use crate::graphics::{
     GraphicsProtocol, WindowGeometry, encode_kitty_place, encode_kitty_place_exact,
 };
@@ -49,7 +50,6 @@ use crate::preview::{
 use crate::queue_picker::{PickerEffect, PickerMsg, QueuePicker};
 use crate::queue_runs::{
     QueueRuns, known_repositories, load_snapshot, record_recent, save_snapshot, save_snoozes,
-    save_view, turn_queue_on,
 };
 use crate::queue_view::QueuePanel;
 use crate::state::{AppModel, Effect, Msg, Overlay, WorkspaceView, update};
@@ -343,6 +343,7 @@ pub fn run_tui(
     let config = paths.load().unwrap_or_default();
     // Said once per start: the first review opens with it, a review switched to does not.
     let moved_notice = paths.moved_notice();
+    let theme_switch = cli_theme.clone().filter(|spec| !spec.trim().is_empty());
     // Opened before the terminal is taken over, so a failure prints like any other error.
     let mut ui = ReviewUi::open(
         path,
@@ -357,6 +358,8 @@ pub fn run_tui(
             moved_notice,
         },
     )?;
+
+    ui.model.command_line_theme = theme_switch;
 
     // A crash of an earlier run: the banner offers its report. A few small files, read
     // before the terminal is taken over.
@@ -437,6 +440,8 @@ fn session_loop(
                         }
                         // So is the Review Queue, with what it listed.
                         next.model.queue = std::mem::take(&mut ui.model.queue);
+                        next.queue_runs.keep_writes_of(&mut ui.queue_runs);
+                        next.model.command_line_theme = ui.model.command_line_theme.take();
                         // And what is known of a newer release, with a check on its way.
                         next.model.keep_updates_of(&mut ui.model);
                         if let Some(protocol) = ui.model.preview.graphics {
@@ -469,6 +474,7 @@ pub fn run_queue(cli_theme: Option<String>) -> Result<()> {
     let paths = ConfigPaths::resolve();
     let config = paths.load().unwrap_or_default();
     let moved_notice = paths.moved_notice();
+    let theme_switch = cli_theme.clone().filter(|spec| !spec.trim().is_empty());
     let theme_spec = cli_theme
         .filter(|spec| !spec.trim().is_empty())
         .unwrap_or_else(|| config.ui.theme.clone());
@@ -517,6 +523,7 @@ pub fn run_queue(cli_theme: Option<String>) -> Result<()> {
             Ok(mut ui) => {
                 ui.model.crash = crash.take();
                 ui.model.queue = std::mem::take(&mut picker.panel);
+                ui.model.command_line_theme = theme_switch;
                 if let Err(e) = terminal.clear() {
                     restore_terminal(&mut terminal, &ui.model);
                     return Err(e.into());
@@ -530,6 +537,15 @@ pub fn run_queue(cli_theme: Option<String>) -> Result<()> {
                 picker.panel.notice = Some(format!("Could not open the review: {e}"));
             }
         }
+    }
+}
+
+/// What a write of settings is to the model.
+fn model_message(written: Written) -> Msg {
+    match written {
+        Written::Settings(draft, outcome) => Msg::ConfigSaved(draft, outcome),
+        Written::TurnedOn(outcome) => Msg::QueueTurnedOn(outcome),
+        Written::View(form, outcome) => Msg::QueueViewSaved(form, outcome),
     }
 }
 
@@ -598,12 +614,10 @@ fn picker_loop(
                         }
                     }
                     PickerEffect::TurnOn => {
-                        let outcome = turn_queue_on(paths);
-                        effects.extend(picker.update(PickerMsg::TurnedOn(outcome)));
+                        runs.write(WriteJob::TurnQueueOn, paths);
                     }
-                    PickerEffect::SaveView(mut form) => {
-                        let outcome = save_view(paths, &mut form);
-                        effects.extend(picker.update(PickerMsg::ViewSaved(form, outcome)));
+                    PickerEffect::SaveView(form) => {
+                        runs.write(WriteJob::SaveView(form), paths);
                     }
                     PickerEffect::Open { key, clone } => {
                         opening = Some(PullRequestOpening::start(
@@ -627,6 +641,15 @@ fn picker_loop(
 
         for msg in runs.poll() {
             effects.extend(picker.update(PickerMsg::Queue(msg)));
+        }
+        while let Some(written) = runs.written() {
+            let msg = match written {
+                Written::TurnedOn(outcome) => PickerMsg::TurnedOn(outcome),
+                Written::View(form, outcome) => PickerMsg::ViewSaved(form, outcome),
+                // The picker has no Settings.
+                Written::Settings(..) => continue,
+            };
+            effects.extend(picker.update(msg));
         }
         if let Some(outcome) = opening.as_ref().and_then(PullRequestOpening::poll) {
             opening = None;
@@ -984,6 +1007,17 @@ fn event_loop(
         // 1c. The Review Queue's runs and the search for a row's clone.
         for queue_msg in queue_runs.poll() {
             let effects = update(model, Msg::Queue(queue_msg));
+            match execute_effects(
+                effects, model, workspace, worker, watcher, assistant, queue_runs, terminal,
+            )? {
+                Flow::Continue => {}
+                flow => return Ok(flow),
+            }
+        }
+
+        // Settings that were written, or were not.
+        while let Some(written) = queue_runs.written() {
+            let effects = update(model, model_message(written));
             match execute_effects(
                 effects, model, workspace, worker, watcher, assistant, queue_runs, terminal,
             )? {
@@ -1918,24 +1952,10 @@ fn execute_effects(
             Effect::StopQueueRuns => queue_runs.stop(),
             Effect::ReadQueueDetail(request) => queue_runs.read_detail(request, &model.config),
             Effect::TurnQueueOn => {
-                let outcome = turn_queue_on(&model.config_paths);
-                let more = update(model, Msg::QueueTurnedOn(outcome));
-                let flow = execute_effects(
-                    more, model, workspace, worker, watcher, assistant, queue_runs, terminal,
-                )?;
-                if !matches!(flow, Flow::Continue) {
-                    return Ok(flow);
-                }
+                queue_runs.write(WriteJob::TurnQueueOn, &model.config_paths);
             }
-            Effect::SaveQueueView(mut form) => {
-                let outcome = save_view(&model.config_paths, &mut form);
-                let more = update(model, Msg::QueueViewSaved(form, outcome));
-                let flow = execute_effects(
-                    more, model, workspace, worker, watcher, assistant, queue_runs, terminal,
-                )?;
-                if !matches!(flow, Flow::Continue) {
-                    return Ok(flow);
-                }
+            Effect::SaveQueueView(form) => {
+                queue_runs.write(WriteJob::SaveView(form), &model.config_paths);
             }
             Effect::SaveQueueSnapshot => {
                 if let Some(error) = save_snapshot(
@@ -2433,14 +2453,8 @@ fn execute_effects(
             Effect::CheckForUpdates { seq, channel } => {
                 start_update_check(model, queue_runs, seq, channel);
             }
-            Effect::SaveConfig(cfg) => {
-                let more = model.save_config(&cfg);
-                let flow = execute_effects(
-                    more, model, workspace, worker, watcher, assistant, queue_runs, terminal,
-                )?;
-                if !matches!(flow, Flow::Continue) {
-                    return Ok(flow);
-                }
+            Effect::SaveConfig(draft) => {
+                queue_runs.write(model.settings_write(draft), &model.config_paths);
             }
         }
     }

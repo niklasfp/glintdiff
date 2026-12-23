@@ -511,9 +511,7 @@ impl AppState {
                     let already = format!("{} is already open.", repository_name(&root));
                     // The repository asked for is the one open behind Home: the press is a way
                     // back to that review, not a switch.
-                    if !self.covered_since_asked() {
-                        self.close_home();
-                    }
+                    self.uncover_review();
                     self.status_message = Some(already);
                 }
             },
@@ -607,11 +605,6 @@ impl AppState {
         if self.assistant_runners.is_busy(AssistantMode::Code) {
             drafts.push("The change the Code Mode agent is still making");
         }
-        let settings = &self.settings;
-        let half_typed = settings.views.draft_is_unsaved() || settings.labels.draft_is_unsaved();
-        if settings.open && (settings.is_dirty() || half_typed) {
-            drafts.push("The settings you changed and have not saved");
-        }
         if self.patterns_ui.form.draft_is_unsaved() {
             drafts.push("The issue tracker pattern you are adding");
         }
@@ -648,9 +641,11 @@ impl AppState {
     /// "Discard and open" / "Discard and close": the switch goes on.
     pub fn confirm_switch(&mut self) {
         if let Some(pending) = self.repository.confirm.take() {
-            // The question was answered on top of Home: this is what the reader wants to see.
+            // The question was answered on top of Home or Settings: this is what the reader wants
+            // to see.
             if let Some(asked) = &mut self.on_its_way {
                 asked.covered = false;
+                asked.settings = false;
             }
             self.switch_now(pending.switch, true);
         }
@@ -854,6 +849,9 @@ impl AppState {
         if next.home.open {
             next.home_stays();
         }
+        if next.settings.open {
+            next.settings_stay();
+        }
         if let Some(reference) = &next.config.open_pr {
             // The reviewer named the pull request, not the repository:
             // which one was opened for it is said.
@@ -874,11 +872,11 @@ impl AppState {
     ///
     /// `self` is dropped by the caller right after, which ends what its review had running.
     pub(crate) fn successor(&mut self, config: GuiConfig) -> Self {
-        // Settings and the theme picker show drafts live: close them as Cancel does so an
-        // unsaved preview never leaks into the next review.
-        if self.settings.open {
-            self.cancel_settings();
+        // Settings gives way to what was asked for, unless it was opened after that.
+        if !self.settings_since_asked() {
+            self.close_settings();
         }
+        // The theme picker shows a theme that is not chosen yet: it closes as Cancel does.
         if self.theme_picker_open {
             self.cancel_theme_picker();
         }
@@ -890,7 +888,9 @@ impl AppState {
         next.renderer = self.renderer.clone();
         next.theme_spec = self.theme_spec.clone();
         next.fonts_ui = std::mem::take(&mut self.fonts_ui);
-        next.settings.config_path_override = self.settings.config_path_override.clone();
+        // The settings belong to the window, with what is typed there and the writes on their
+        // way.
+        next.settings = std::mem::take(&mut self.settings);
         next.patterns_ui.fetcher = self.patterns_ui.fetcher;
         next.open_pr.starter = self.open_pr.starter;
         // How the window is laid out is the reviewer's, not the review's.
@@ -917,17 +917,21 @@ impl AppState {
         // Stamps and keys of rows go on counting, so none of the repository left behind
         // names a row of the new one.
         next.rows = self.rows.continued();
-        let stays = self.covered_since_asked() && self.covers_review();
+        let home_stays = self.covered_since_asked() && self.shows_home();
         // Home, the repositories opened before and the Review Queue belong to the window, not to
         // a review.
         next.home = std::mem::take(&mut self.home);
         next.repositories = std::mem::take(&mut self.repositories);
         next.queue = std::mem::take(&mut self.queue);
-        if stays {
-            // Home was opened after the new review was asked for: it stays as it is, with what
-            // is typed there and the keyboard where it was.
+        // What was opened after the new review was asked for stays as it is, with what is typed
+        // there and the keyboard where it was.
+        if home_stays || next.settings.open {
             next.pending_focus = self.pending_focus.take();
-        } else {
+        }
+        if next.settings.open && !self.trusted.list().is_stopping() {
+            next.trusted = std::mem::take(&mut self.trusted);
+        }
+        if !home_stays {
             // It covered the review left behind: the new one is what shows, with no question
             // or card of the queue's left to come back on the next Home.
             next.home.open = false;
@@ -1304,7 +1308,7 @@ pub(crate) struct UnsavedConfirmKeys {
 pub(crate) fn mount_unsaved_confirm_dialog(
     keys: UnsavedConfirmKeys,
     title: &'static str,
-    drafts: &[&'static str],
+    drafts: &[impl std::fmt::Display],
     discard_label: &'static str,
     discard_selected: bool,
     on_discard: impl Fn(&mut AppState, &mut Tx) + 'static,

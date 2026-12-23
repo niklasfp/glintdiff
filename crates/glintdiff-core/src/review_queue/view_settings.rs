@@ -25,7 +25,9 @@
 //! A view that `config.toml` holds and that does not parse is a row with its problem: it can
 //! be edited, moved and removed, and the tabs leave it out until it is corrected.
 
+use crate::config::AppConfig;
 use crate::config_paths::ConfigPaths;
+use crate::config_write::reason;
 use crate::review_queue::query::{Source, ViewQuery};
 use crate::review_queue::text::clipped_line;
 use crate::review_queue::{QueueView, builtin_views};
@@ -668,10 +670,12 @@ fn name_problem(views: &[QueueView], name: &str, editing: Option<usize>) -> Opti
 }
 
 /// A change of the views that was saved to `config.toml`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SavedViews {
     /// The configured views as they were saved: empty for the built-in views.
     pub views: Vec<QueueView>,
+    /// The settings as the file has them now.
+    pub config: Box<AppConfig>,
     /// The status line: what the form did and where it was saved.
     pub message: String,
 }
@@ -688,37 +692,29 @@ pub fn save_views(
     form: &mut ViewForm,
     change: impl FnOnce(&mut ViewForm, &mut Vec<QueueView>) -> bool,
 ) -> Result<Option<SavedViews>, String> {
-    let mut config = paths.load().map_err(|e| {
-        let file = paths
-            .read_file()
-            .map(|file| paths.display(file))
-            .unwrap_or_else(|| "The settings file".to_string());
-        format!(
-            "The views were not saved: {file} cannot be read, and saving would overwrite it. \
-             Correct the file, then try again. ({e})"
-        )
-    })?;
-    if !change(form, &mut config.review_queue.views) {
+    let written = paths
+        .update(|config| change(form, &mut config.review_queue.views))
+        .map_err(|e| format!("The views were not saved: {}.", reason(&e)))?;
+    let Some(written) = written else {
         return Ok(None);
-    }
-    let saved = paths
-        .save(&config)
-        .map_err(|e| format!("The views were not saved: the settings could not be saved. ({e})"))?;
+    };
     let done = form
         .notice
         .as_ref()
         .map(|notice| notice.text.clone())
         .unwrap_or_default();
     Ok(Some(SavedViews {
-        views: config.review_queue.views,
-        message: format!("{done} {}", saved.message()).trim().to_string(),
+        message: format!("{done} {}", written.saved.message())
+            .trim()
+            .to_string(),
+        views: written.config.review_queue.views.clone(),
+        config: Box::new(written.config),
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AppConfig;
     use crate::config_paths::{PathEnv, Platform};
     use crate::review_queue::sample::{SAMPLE_LOGIN, SampleQueue, sample_queue};
 

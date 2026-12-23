@@ -212,14 +212,22 @@ impl AppState {
         self.workspace.is_none() || self.home.open
     }
 
-    /// Whether something covers the review.
+    /// Whether something covers the review: Home, or Settings, which can be over Home too.
     pub(crate) fn covers_review(&self) -> bool {
-        self.shows_home()
+        self.shows_home() || self.settings.open
     }
 
     /// `Q` and the strip's Home button: Home over the review, or back to it. The review stays
     /// open underneath, as it is. While nothing is open there is nothing to go back to.
+    ///
+    /// From Settings it goes to Home, which may be what Settings covers.
     pub fn toggle_home(&mut self) {
+        if self.settings.open {
+            self.close_settings();
+            if self.shows_home() {
+                return;
+            }
+        }
         if self.workspace.is_none() {
             return;
         }
@@ -237,8 +245,14 @@ impl AppState {
         self.home_shown();
     }
 
-    /// Back to the review that stayed open under Home. Nothing of it is read again.
+    /// Back to the review that stayed open under Home and Settings. Nothing of it is read again.
     pub fn close_home(&mut self) {
+        self.close_settings();
+        self.leave_home();
+    }
+
+    /// [`Self::close_home`], but Settings stays when it is over Home.
+    pub(crate) fn leave_home(&mut self) {
         if !self.home.open {
             return;
         }
@@ -281,6 +295,7 @@ impl AppState {
 
     /// The palette's "Review Queue": Home, at the view it was left on.
     pub fn show_review_queue(&mut self) {
+        self.close_settings();
         if !self.shows_home() {
             self.toggle_home();
         }
@@ -291,6 +306,7 @@ impl AppState {
     /// The palette's "Refresh Review Queue": Home, at the view it was left on, with one forced
     /// refresh and not a refresh of a stale view followed by another.
     pub fn refresh_review_queue_on_home(&mut self) {
+        self.close_settings();
         if !self.shows_home() {
             // Home asks for the view as it comes on screen: forced, once.
             self.queue.pending_force = self.review_queue_enabled();

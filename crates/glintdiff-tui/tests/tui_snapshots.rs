@@ -4354,7 +4354,7 @@ fn settings_from_before_the_move_on_macos_are_used_named_once_and_saved_to_the_n
     assert!(
         screen.contains(
             "Settings now live in ~/.config/glintdiff/config.toml; they are read from \
-             ~/Library/Application Support/glintdiff/config.toml until you save in Settings \
+             ~/Library/Application Support/glintdiff/config.toml until you change a setting \
              (the old file is kept)."
         ),
         "{screen}"
@@ -4471,7 +4471,7 @@ fn the_moved_settings_notice_stays_while_the_first_answers_of_a_start_arrive() {
 
     const NOTICE: &str = "Settings now live in ~/.config/glintdiff/config.toml; they are read \
                           from ~/Library/Application Support/glintdiff/config.toml until you \
-                          save in Settings (the old file is kept).";
+                          change a setting (the old file is kept).";
 
     let dir = setup_repo();
     let mut ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
@@ -4540,10 +4540,8 @@ fn a_save_that_fails_says_which_file_and_leaves_the_old_settings_in_effect() {
     model.save_config(&config);
     let status = model.status_message.clone().unwrap();
     assert!(
-        status.starts_with(
-            "Failed to save settings: config error: cannot write \
-             ~/.config/glintdiff/config.toml: "
-        ),
+        status
+            .starts_with("Failed to save settings: cannot write ~/.config/glintdiff/config.toml: "),
         "{status}"
     );
     assert_eq!(paths.load().unwrap(), config, "the old file is still read");
@@ -5082,6 +5080,117 @@ fn settings_providers_show_only_fields_for_the_chosen_connection() {
             assert_eq!(args, &["mcp", "gateway", "run", "--servers", "atlassian"]);
         }
         other => panic!("expected docker gateway stdio entry, got {other:?}"),
+    }
+}
+
+/// The login of a hosted server stays with its address: another one is saved without it, the
+/// draft says so, and the old address brings it back.
+#[test]
+fn settings_providers_take_the_login_out_with_the_address_of_a_server() {
+    use glintdiff_core::config::{GitHubBackend, McpServerConfig};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let mut config = AppConfig::default();
+    config.github.backend = GitHubBackend::Mcp;
+    let old = "https://one.example.com/mcp";
+    let entry = McpServerConfig::StreamableHttp {
+        url: old.into(),
+        bearer_token_env: Some("ONE_TOKEN".into()),
+        headers: [("X-Key".to_string(), "secret of one".to_string())].into(),
+    };
+    config.mcp_servers.insert("github".into(), entry.clone());
+    let mut model = AppModel::from_workspace(&ws, config, None).unwrap();
+    let _ = update(&mut model, Msg::OpenSettings);
+    for _ in 0..4 {
+        let _ = update(&mut model, Msg::OverlayBackTab);
+    }
+    let _ = update(&mut model, Msg::MoveDown);
+    let type_server = |model: &mut AppModel, value: &str, clear: &str| {
+        let _ = update(model, Msg::OverlayConfirm);
+        for _ in clear.chars() {
+            let _ = update(model, Msg::OverlayBackspace);
+        }
+        for ch in value.chars() {
+            let _ = update(model, Msg::OverlayChar(ch));
+        }
+        let _ = update(model, Msg::OverlayConfirm);
+    };
+    let said = "The login stored for one.example.com would be removed.";
+    let new = "https://two.example.com/mcp";
+    type_server(&mut model, new, old);
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(
+        screen.contains(said) && !screen.contains("ONE_TOKEN"),
+        "{screen}"
+    );
+    type_server(&mut model, old, new);
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(
+        !screen.contains(said) && screen.contains("ONE_TOKEN"),
+        "{screen}"
+    );
+
+    type_server(&mut model, new, old);
+    let saved = save_settings(&mut model);
+    assert_eq!(
+        saved.mcp_servers["github"],
+        McpServerConfig::StreamableHttp {
+            url: new.into(),
+            bearer_token_env: None,
+            headers: Default::default(),
+        }
+    );
+}
+
+/// The environment of a command is for its program alone, and the draft says when it goes.
+#[test]
+fn settings_providers_take_the_environment_out_with_the_program_of_a_server() {
+    use glintdiff_core::config::{GitHubBackend, McpServerConfig};
+
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let run = |command: &str, args: &[&str], env: &[(&str, &str)]| McpServerConfig::Stdio {
+        command: command.into(),
+        args: args.iter().map(ToString::to_string).collect(),
+        env: env
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect(),
+    };
+    let env = [("GITHUB_TOKEN", "secret of docker")];
+    let said = "The login stored for docker would be removed.";
+    for (typed, removes, stored) in [
+        (
+            "docker run --quiet",
+            false,
+            run("docker", &["run", "--quiet"], &env),
+        ),
+        ("other-server", true, run("other-server", &[], &[])),
+    ] {
+        let mut config = AppConfig::default();
+        config.github.backend = GitHubBackend::Mcp;
+        config
+            .mcp_servers
+            .insert("github".into(), run("docker", &["run"], &env));
+        let mut model = AppModel::from_workspace(&ws, config, None).unwrap();
+        let _ = update(&mut model, Msg::OpenSettings);
+        for _ in 0..4 {
+            let _ = update(&mut model, Msg::OverlayBackTab);
+        }
+        let _ = update(&mut model, Msg::MoveDown);
+        let _ = update(&mut model, Msg::OverlayConfirm);
+        for _ in "docker run".chars() {
+            let _ = update(&mut model, Msg::OverlayBackspace);
+        }
+        for ch in typed.chars() {
+            let _ = update(&mut model, Msg::OverlayChar(ch));
+        }
+        let _ = update(&mut model, Msg::OverlayConfirm);
+        let screen = render_to_string(&mut model, 156, 36);
+        assert_eq!(screen.contains(said), removes, "{screen}");
+        assert!(!screen.contains("secret of docker"), "{screen}");
+        assert_eq!(save_settings(&mut model).mcp_servers["github"], stored);
     }
 }
 
@@ -5707,6 +5816,144 @@ fn settings_label_session_overrides_and_keep_them_unsaved() {
     let screen = render_to_string(&mut model, 150, 36);
     assert!(screen.contains("┌ Settings [1 unsaved]"), "{screen}");
     assert!(!screen.contains(" Appearance ✱"), "{screen}");
+}
+
+/// Starts on the settings of a home directory of the test's own, whose `config.toml` holds
+/// `text`.
+fn model_on_settings(
+    ws: &ReviewWorkspace,
+    home: &std::path::Path,
+    text: &str,
+    theme: Option<&str>,
+) -> (AppModel, std::path::PathBuf) {
+    let paths = scratch_state(home);
+    let file = paths.file().unwrap().to_path_buf();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, text).unwrap();
+    let mut model = AppModel::from_workspace_with_theme(
+        ws,
+        paths.load().unwrap(),
+        None,
+        theme.map(str::to_string),
+        true,
+        glintdiff_tui::ColorSupport::TrueColor,
+        &paths,
+    )
+    .unwrap();
+    model.command_line_theme = theme.map(str::to_string);
+    (model, file)
+}
+
+/// Turns the mouse in the terminal app off or on in the open Settings and presses Save.
+fn save_with_the_mouse_changed(model: &mut AppModel) -> AppConfig {
+    let Overlay::Settings(st) = &mut model.overlay else {
+        panic!("settings closed");
+    };
+    st.draft.ui.terminal_mouse = !st.draft.ui.terminal_mouse;
+    let effects = update(model, Msg::SettingsSave);
+    let [Effect::SaveConfig(draft)] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    (**draft).clone()
+}
+
+#[test]
+fn a_save_writes_only_what_the_draft_changed_into_the_file_as_it_is() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (mut model, file) = model_on_settings(
+        &ws,
+        home.path(),
+        "# mine\n[diff]\ncontext_lines = 7 # enough\n",
+        None,
+    );
+    let _ = update(&mut model, Msg::OpenSettings);
+    // Another GlintDiff, or an editor, writes while Settings is open.
+    let meanwhile =
+        "# mine\n[diff]\ncontext_lines = 9 # more\nfuture = true\n\n[ui]\ntheme = \"nord\"\n";
+    std::fs::write(&file, meanwhile).unwrap();
+
+    let draft = save_with_the_mouse_changed(&mut model);
+    model.save_config(&draft);
+    assert_eq!(model.overlay, Overlay::None);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        format!("{meanwhile}terminal_mouse = false\n")
+    );
+    // What runs here stays as it was: the other app's change shows after the next start.
+    assert_eq!(model.config.diff.context_lines, 7);
+    assert!(!model.config.ui.terminal_mouse);
+}
+
+#[test]
+fn a_theme_given_on_the_command_line_is_named_in_its_row_and_never_saved() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (mut model, file) =
+        model_on_settings(&ws, home.path(), "[ui]\ntheme = \"nord\"\n", Some("light"));
+    let _ = update(&mut model, Msg::OpenSettings);
+    let _ = update(&mut model, Msg::OverlayTab); // Appearance
+    let screen = render_to_string(&mut model, 156, 36);
+    assert!(
+        screen.contains("From the command line for this run · saved is nord"),
+        "{screen}"
+    );
+    assert!(!screen.contains("unsaved]"), "{screen}");
+
+    let draft = save_with_the_mouse_changed(&mut model);
+    model.save_config(&draft);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "[ui]\ntheme = \"nord\"\nterminal_mouse = false\n"
+    );
+    assert_eq!(model.theme_spec, "light", "this run keeps what it was told");
+    assert_eq!(model.config.ui.theme, "nord");
+
+    // Chosen in Settings, the theme is a change like any other.
+    let _ = update(&mut model, Msg::OpenSettings);
+    let _ = update(&mut model, Msg::OverlayTab);
+    let _ = update(&mut model, Msg::MoveRight);
+    let chosen = model.theme_spec.clone();
+    assert_ne!(chosen, "light");
+    let draft = save_with_the_mouse_changed(&mut model);
+    model.save_config(&draft);
+    assert_eq!(
+        AppConfig::load_from(&file).unwrap().ui.theme,
+        chosen,
+        "{}",
+        std::fs::read_to_string(&file).unwrap()
+    );
+}
+
+#[test]
+fn a_damaged_settings_file_stays_as_it_is_and_the_draft_stays_open() {
+    let dir = setup_repo();
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (mut model, file) = model_on_settings(&ws, home.path(), "", None);
+    let _ = update(&mut model, Msg::OpenSettings);
+    let damaged = "[ui\ntheme = \"nord\"\n";
+    std::fs::write(&file, damaged).unwrap();
+
+    let draft = save_with_the_mouse_changed(&mut model);
+    // Until the answer is there the draft that is written is the one that shows.
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    let _ = update(&mut model, Msg::OverlayCancel);
+    assert!(settings_state(&model).saving);
+    assert_eq!(settings_state(&model).draft, draft);
+
+    model.save_config(&draft);
+    let status = model.status_message.clone().unwrap();
+    assert!(
+        status.starts_with("Failed to save settings: ~/.config/glintdiff/config.toml"),
+        "{status}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), damaged);
+    assert!(!settings_state(&model).saving);
+    assert_eq!(settings_state(&model).draft, draft);
+    assert!(model.config.ui.terminal_mouse);
 }
 
 #[test]
@@ -17066,10 +17313,9 @@ query = "is:snoozed"
         let path = dir.path().join("saved-config.toml");
         saved.save_to(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        let block = format!(
-            "[review_queue]\nenabled = false\nrefresh_after_minutes = 5\n\n{EDITED_VIEWS_TOML}"
-        );
-        assert!(text.contains(&block), "{text}");
+        assert!(text.contains(EDITED_VIEWS_TOML), "{text}");
+        // The other settings of the section are at their defaults, and a save leaves them out.
+        assert!(!text.contains("refresh_after_minutes"), "{text}");
         let tabs: Vec<&str> = model
             .queue
             .views

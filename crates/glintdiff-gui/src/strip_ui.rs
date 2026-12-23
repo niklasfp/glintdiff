@@ -12,7 +12,7 @@ use rune_kit::Kit;
 
 use crate::AppState;
 use crate::frame_ui::{BRANCH_ICON, COMPARE_ICON, PULL_REQUEST_ICON, shortcut};
-use crate::open_items::{ItemStatus, OpenItem, short_name};
+use crate::open_items::{ItemStatus, OpenItem};
 use crate::theme::GuiTheme;
 
 /// How wide the strip is.
@@ -130,7 +130,7 @@ static PLUS_ICON: Icon = Icon {
 };
 
 /// Two sliders: the settings.
-static SETTINGS_ICON: Icon = Icon {
+pub(crate) static SETTINGS_ICON: Icon = Icon {
     name: "glintdiff-settings",
     view: 15.0,
     body: concat!(
@@ -181,7 +181,8 @@ fn icon_tile(
 /// The Home button, with how many pull requests wait in the first view of the
 /// Review Queue.
 fn home_tile(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let on_home = s.shows_home();
+    // Settings can be over Home: its own tile is the one that is on then.
+    let on_home = s.shows_home() && !s.settings.open;
     let count = if s.review_queue_enabled() {
         s.queue.counts.first().copied().flatten().unwrap_or(0)
     } else {
@@ -263,8 +264,9 @@ fn progress_bar(status: ItemStatus, theme: &GuiTheme) -> El {
         )
 }
 
-/// The tile of an open item: a pull request's number, or a branch with its short name, and how
-/// far the review has come. `place` is its position from one, for the key that shows it.
+/// The tile of an open item: its icon, a pull request's number, and how far the review has come.
+/// The strip has no room for the name of a branch: the tooltip has it, and the title bar while it
+/// shows. `place` is its position from one, for the key that shows it.
 fn item_tile(
     item: &OpenItem,
     status: ItemStatus,
@@ -284,12 +286,21 @@ fn item_tile(
     if place <= 9 {
         help.push_str(&format!(" ({})", shortcut(&place.to_string())));
     }
-    let name = text(short_name(&item.title))
-        .font(theme.small(kit))
-        .color(ink)
-        .max_w(STRIP_WIDTH - 16.0)
-        .truncate()
-        .a11y_hidden();
+    let number = match item.title.kind {
+        OpenKind::PullRequest(number) => Some(
+            text(number.to_string())
+                .font(theme.small(kit))
+                .color(ink)
+                .max_w(STRIP_WIDTH - 16.0)
+                .truncate()
+                .a11y_hidden(),
+        ),
+        OpenKind::Worktree | OpenKind::Comparison => None,
+    };
+    let (glyph, padding, gap) = match number {
+        Some(_) => (16.0, 6.0, 3.0),
+        None => (20.0, 9.0, 6.0),
+    };
     let mut tile = col()
         .key(open_item_key(id))
         .role("button")
@@ -300,19 +311,19 @@ fn item_tile(
         .help(help)
         .checked(active)
         .w(STRIP_WIDTH - 6.0)
-        .py(6.0)
-        .gap(3.0)
+        .py(padding)
+        .gap(gap)
         .items_center()
         .radius(8.0)
         .fill(if active { theme.selected_bg } else { theme.bar })
         .hover(theme.hover)
         .cursor(Cursor::Pointer)
         .child(
-            icon(item.title.kind.icon(), 16.0)
+            icon(item.title.kind.icon(), glyph)
                 .color(if active { theme.accent } else { ink })
                 .a11y_hidden(),
         )
-        .child(name)
+        .children(number)
         .child(progress_bar(status, theme))
         .on_press(move |st: &mut AppState| st.switch_to_item(id))
         .on_middle_press(move |st: &mut AppState| st.close_item(id))
@@ -420,12 +431,6 @@ pub(crate) fn render_strip(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 s.settings.open,
                 theme,
             )
-            .on_press(|st: &mut AppState| {
-                if st.settings.open {
-                    st.cancel_settings();
-                } else {
-                    st.open_settings();
-                }
-            }),
+            .on_press(|st: &mut AppState| st.toggle_settings()),
         )
 }

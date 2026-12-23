@@ -25,6 +25,7 @@ use glintdiff_core::config::{
     AppConfig, DEFAULT_SIDE_BY_SIDE_MIN_COLS, blocks_settings_save, review_queue_startup_warnings,
 };
 use glintdiff_core::config_paths::ConfigPaths;
+use glintdiff_core::config_write::ConfigChanges;
 use glintdiff_core::description::Description;
 use glintdiff_core::diff::{DiffLine, DiffLineKind, DiffOptions, SideBySideRow};
 use glintdiff_core::git::{
@@ -74,6 +75,7 @@ use glintdiff_core::{
 };
 
 use crate::activity_view::Spin;
+use crate::config_save::{WriteJob, Written};
 pub use crate::history_view::NavSubView;
 use crate::links::LinkState;
 use crate::preview::{ImageKey, PictureSide, PreparedImage, PreviewState};
@@ -1102,6 +1104,9 @@ pub struct AppModel {
 
     pub theme_registry: ThemeRegistry,
     pub theme_spec: String,
+    /// What `--theme` said, when it was given: it decides the theme of this run and is never
+    /// written to the settings file.
+    pub command_line_theme: Option<String>,
     pub theme: Theme,
     pub tui_theme: TuiTheme,
     pub color_support: ColorSupport,
@@ -1604,29 +1609,26 @@ impl AppModel {
         }
     }
 
-    /// Writes `config` to the settings file of [`Self::config_paths`] and applies the outcome
-    /// ([`Msg::ConfigSaved`]): written, the settings hold and the status line says where they
-    /// were saved (and, for the save that moves the settings out of the old macOS file, that the
-    /// old file was left in place). Not written, it says why and nothing else changes. Returns
-    /// what is left to do.
-    pub fn save_config(&mut self, config: &AppConfig) -> Vec<Effect> {
-        let outcome = self
-            .config_paths
-            .save(config)
-            .map(|saved| saved.message())
-            .map_err(|e| e.to_string());
-        if outcome.is_ok() {
-            if !config.ui.remember_recent_repositories
-                && let Some(file) = self.config_paths.recent_file()
-            {
-                let _ = glintdiff_core::recent::RecentRepositories::clear(file);
-            }
-            // The queue is off: the listings and snoozes it kept are not kept any more.
-            if !config.review_queue.enabled {
-                crate::queue_runs::delete_queue_files(&self.config_paths);
-            }
+    /// The write [`Effect::SaveConfig`] asks for: what makes the settings this app runs with
+    /// into `draft`, and nothing else of the file.
+    pub(crate) fn settings_write(&self, draft: Box<AppConfig>) -> WriteJob {
+        WriteJob::Settings {
+            changes: ConfigChanges::between(&self.config, &draft),
+            draft,
         }
-        update(self, Msg::ConfigSaved(Box::new(config.clone()), outcome))
+    }
+
+    /// Makes the write of [`Effect::SaveConfig`] and applies its outcome
+    /// ([`Msg::ConfigSaved`]) at once, where the event loop hands it to the writer's thread:
+    /// written, the settings hold and the status line says where they were saved (and, for the
+    /// save that moves the settings out of the old macOS file, that the old file was left in
+    /// place). Not written, it says why and nothing else changes. Returns what is left to do.
+    pub fn save_config(&mut self, draft: &AppConfig) -> Vec<Effect> {
+        let job = self.settings_write(Box::new(draft.clone()));
+        match job.run(&self.config_paths) {
+            Written::Settings(draft, outcome) => update(self, Msg::ConfigSaved(draft, outcome)),
+            Written::TurnedOn(_) | Written::View(..) => Vec::new(),
+        }
     }
 
     /// Initializes an `AppModel` synchronously from a `ReviewWorkspace` with deterministic
@@ -1882,6 +1884,7 @@ impl AppModel {
             pending_g: false,
             theme_registry,
             theme_spec: resolution.requested,
+            command_line_theme: None,
             theme: resolution.theme,
             tui_theme,
             color_support,
@@ -5018,7 +5021,11 @@ fn settings_saved(model: &mut AppModel, saved: AppConfig, message: String) -> Ve
             effects.push(Effect::SaveQueueSnapshot);
         }
     }
-    model.apply_settings_preview(&saved, &mut effects);
+    let mut shown = saved;
+    if model.command_line_theme.as_ref() == Some(&model.theme_spec) {
+        shown.ui.theme.clone_from(&model.theme_spec);
+    }
+    model.apply_settings_preview(&shown, &mut effects);
     model.status_message = Some(message);
     effects
 }
@@ -5181,6 +5188,9 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             return settings_saved(model, *saved, message);
         }
         Msg::ConfigSaved(_, Err(why)) => {
+            if let Overlay::Settings(settings) = &mut model.overlay {
+                settings.saving = false;
+            }
             model.status_message = Some(format!("Failed to save settings: {why}"));
             return effects;
         }
@@ -8431,6 +8441,11 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             else {
                 return effects;
             };
+            if st.saving {
+                // The answer closes Settings, or gives the draft back with the reason.
+                model.overlay = Overlay::Settings(st);
+                return effects;
+            }
 
             if st.searching {
                 match msg {
@@ -8704,7 +8719,8 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     } else {
                         // Nothing changes before it is written: a save that fails leaves
                         // Settings open on its draft, and a running agent as it is.
-                        effects.push(Effect::SaveConfig(Box::new(st.draft.clone())));
+                        st.saving = true;
+                        effects.push(Effect::SaveConfig(Box::new(st.tracker.to_save(&st.draft))));
                     }
                 }
                 _ => {}

@@ -75,11 +75,12 @@ fn the_agent_goes_on_through_the_tabs_and_whatever_shows_its_worktree() {
     for key in ["l", "k", ","] {
         press(&mut rt, Key::Text(key.into()), command());
         settle(&mut rt);
-        assert!(rt.state.dialog_open(), "{key}");
+        let open = |s: &AppState| s.dialog_open() || s.settings.open;
+        assert!(open(&rt.state), "{key}");
         goes_on(&rt, &turn, key);
         press(&mut rt, Key::Escape, plain());
         settle(&mut rt);
-        assert!(!rt.state.dialog_open(), "{key}");
+        assert!(!open(&rt.state), "{key}");
         goes_on(&rt, &turn, key);
     }
 
