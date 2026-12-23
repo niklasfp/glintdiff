@@ -102,8 +102,10 @@ corrected it.
 
 **Quitting** waits a moment for a change that is still being written. If a setting is not saved,
 or a connection, an assistant or a text in Settings is not finished, GlintDiff names it and asks
-before it closes. The computer that shuts down or logs out is not held up: what is not saved is
-tried once more then, except where the file has another value by now.
+before it closes. It also asks when the address you were typing for an MCP server takes effect
+only now and takes the server's login out: **Keep editing** goes back to the row, with **Undo**.
+The computer that shuts down or logs out is not held up: what is not saved is tried once more
+then, except where the file has another value by now.
 
 ## Settings in the terminal app
 

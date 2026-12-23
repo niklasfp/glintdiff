@@ -610,6 +610,9 @@ pub struct AppState {
     /// The quit or restart the reader agreed to while settings were not saved. The answer
     /// counts for that one only.
     pub(crate) quit_answer: Option<rune::QuitReason>,
+    /// The quit that is asked about applied an address that took the login of a server out:
+    /// nobody has seen that yet.
+    pub(crate) quit_removed_login: bool,
 
     pub entries: Vec<ReviewedFileEntry>,
     pub summary: ReviewProgressSummary,
@@ -1108,6 +1111,7 @@ impl AppState {
             quit_confirm: None,
             quit_waits: None,
             quit_answer: None,
+            quit_removed_login: false,
             entries: Vec::new(),
             summary: ReviewProgressSummary::default(),
             all_comments: Vec::new(),

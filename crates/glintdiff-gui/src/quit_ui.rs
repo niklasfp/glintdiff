@@ -7,7 +7,8 @@
 //!   immediately.
 //! - A change in Settings that is still being written is finished first: the quit is deferred
 //!   and goes on by itself once the writer has answered. A second request does not wait. Settings
-//!   that could not be saved are asked about, each by its name.
+//!   that could not be saved are asked about, each by its name, and so is the login of a server
+//!   that went with an address the quit itself applied, before anybody saw it go.
 //! - Otherwise quitting is deferred (`QuitResponse::Defer`) behind a modal confirmation dialog
 //!   matching the repository-switch confirmation dialog: **Keep editing** / `Esc` calls
 //!   `tx.cancel_quit()` and restores focus; **Discard and quit** (or **Discard and restart** for
@@ -30,6 +31,10 @@ pub const QUIT_DISCARD_KEY: &str = "quit-confirm-discard";
 
 /// What the status line says while a quit waits for the settings to be written.
 const SAVING: &str = "Saving the settings before GlintDiff closes…";
+
+/// The line of the question about a login that went with a new address. Its row in Settings,
+/// which is on screen then, says whose it was and has **Undo**.
+const REMOVED_LOGIN: &str = "The login of an MCP server whose address you just changed";
 
 /// A quit or update-restart request waiting for the reviewer's confirmation.
 pub(crate) struct PendingQuit {
@@ -82,7 +87,7 @@ impl AppState {
         }
         // What is typed in Settings and can be used is applied; the rest is asked about.
         self.finish_slide();
-        self.commit_setting_texts();
+        self.quit_removed_login |= self.commit_texts_for_quit();
         if self
             .quit_answer
             .is_some_and(|answered| answered.is_update() != reason.is_update())
@@ -124,6 +129,9 @@ impl AppState {
     fn ask_to_quit(&mut self, reason: QuitReason, tx: &mut Tx) -> QuitResponse {
         let mut drafts = self.unsaved_drafts();
         drafts.extend(self.settings.unfinished(&self.app_config));
+        if self.quit_removed_login {
+            drafts.push(REMOVED_LOGIN);
+        }
         let answered = self.quit_answer.is_some();
         if !answered && self.settings.writes.is_writing() {
             drafts.push("A change in Settings that is still being saved");
@@ -165,6 +173,7 @@ impl AppState {
         }
         tx.cancel_quit();
         self.quit_answer = None;
+        self.quit_removed_login = false;
         let restore = if self.switch_awaits_answer() {
             Some(SWITCH_DIALOG_KEY)
         } else if self.composer_open {
@@ -198,6 +207,7 @@ impl AppState {
         self.discard_unsaved_drafts();
         // Asked again before an update is put in place: the answer was given.
         self.quit_answer = Some(confirmed.reason);
+        self.quit_removed_login = false;
         debug_assert!(
             self.unsaved_drafts().is_empty(),
             "discard_unsaved_drafts must clear every item reported by unsaved_drafts()"

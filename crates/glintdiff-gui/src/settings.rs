@@ -139,6 +139,16 @@ pub(crate) struct Undo {
     after: Undoable,
 }
 
+impl Undo {
+    /// It brings back the login of a server whose address was changed.
+    fn is_of_login(&self) -> bool {
+        matches!(
+            self.of,
+            RowRef::Setting(SettingId::Provider(_, SetupField::McpServer))
+        )
+    }
+}
+
 /// The value of a row whose removals can be undone.
 #[derive(Clone, PartialEq)]
 enum Undoable {
@@ -440,13 +450,16 @@ impl AppState {
     /// Another page: what can be undone there is over. A login that was removed stays, because
     /// leaving the page can be what applied the new address.
     fn forget_undo(&mut self) {
-        let is_login = |undo: &Undo| {
-            matches!(
-                undo.of,
-                RowRef::Setting(SettingId::Provider(_, SetupField::McpServer))
-            )
-        };
-        self.settings.undo = self.settings.undo.take().filter(is_login);
+        self.settings.undo = self.settings.undo.take().filter(Undo::is_of_login);
+    }
+
+    /// Applies what is typed, for a quit. Returns whether that took the login of a server out.
+    pub(crate) fn commit_texts_for_quit(&mut self) -> bool {
+        let before = self.settings.undo.take();
+        self.commit_setting_texts();
+        let removed = self.settings.undo.as_ref().is_some_and(Undo::is_of_login);
+        self.settings.undo = self.settings.undo.take().or(before);
+        removed
     }
 
     pub(crate) fn clear_settings_filter(&mut self) {

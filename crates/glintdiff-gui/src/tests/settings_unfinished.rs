@@ -539,6 +539,67 @@ fn a_quit_waits_for_a_write_without_holding_up_the_window() {
 }
 
 #[test]
+fn a_quit_that_applies_an_address_asks_about_the_login_that_went_with_it() {
+    let line = "The login of an MCP server whose address you just changed";
+    let fx = create_fixture();
+    for keep in [true, false] {
+        let file = SettingsFile::new(SERVER_LOGIN);
+        let mut rt = quit_window_runtime(start(&fx, &file));
+        show(&mut rt, SettingsSection::Providers);
+        let before = file.config();
+        retype(
+            &mut rt,
+            &format!("{SERVER}-input"),
+            "https://two.example.com/mcp",
+        );
+        assert_eq!(rt.request_quit(QuitReason::User), QuitResponse::Defer);
+        frames(&mut rt);
+        assert!(drawn_text(&rt).contains(line), "{}", drawn_text(&rt));
+        assert_eq!(rt.take_shell_request(), None);
+        if keep {
+            press(&mut rt, Key::Escape, plain());
+            frames(&mut rt);
+            assert!(rt.find(QUIT_DIALOG_KEY).is_none());
+            click_shown(&mut rt, UNDO);
+            assert_eq!(file.config(), before);
+            // There is nothing to ask about any more.
+            assert_eq!(rt.request_quit(QuitReason::User), QuitResponse::Allow);
+        } else {
+            click(&mut rt, QUIT_DISCARD_KEY);
+            frames(&mut rt);
+            assert_eq!(rt.take_shell_request(), Some(rune::Shell::Quit));
+            assert_eq!(rt.request_quit(QuitReason::User), QuitResponse::Allow);
+            assert!(file.text().contains("two.example.com"));
+            assert!(!file.text().contains("one.example.com"));
+        }
+    }
+}
+
+#[test]
+fn a_quit_does_not_ask_about_a_login_whose_removal_was_shown_or_that_stays() {
+    let fx = create_fixture();
+    for (address, applied_before) in [
+        ("https://two.example.com/mcp", true),
+        ("https://one.example.com/other", false),
+    ] {
+        let file = SettingsFile::new(SERVER_LOGIN);
+        let mut rt = quit_window_runtime(start(&fx, &file));
+        show(&mut rt, SettingsSection::Providers);
+        retype(&mut rt, &format!("{SERVER}-input"), address);
+        if applied_before {
+            enter(&mut rt);
+            assert!(rt.find(UNDO).is_some());
+        }
+        assert_eq!(
+            rt.request_quit(QuitReason::User),
+            QuitResponse::Allow,
+            "{address}"
+        );
+        assert!(file.text().contains(address), "{address}");
+    }
+}
+
+#[test]
 fn a_second_quit_does_not_wait_for_a_write_that_hangs() {
     let fx = create_fixture();
     let file = SettingsFile::new("[diff]\ncontext_lines = 5\n");
