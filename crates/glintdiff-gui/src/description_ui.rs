@@ -1,4 +1,4 @@
-//! The pull request description on the PR card of the side panel, and the bodies of review
+//! The pull request description of the Overview, and the bodies of review
 //! comments, replies and review threads, which are drawn the same way.
 //!
 //! The description is Markdown from the host. `AppState::set_external` prepares it once when
@@ -52,12 +52,18 @@ pub fn document_of(description: &Description) -> markdown_ui::Document {
 }
 
 /// The description of the review's pull request, or `None` when there is nothing to show.
-pub fn render(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme) -> Option<El> {
+pub fn render(
+    s: &AppState,
+    font: TextStyle,
+    theme: &GuiTheme,
+    kit: &Kit,
+    syn: &SyntaxTheme,
+) -> Option<El> {
     render_prepared(
         &s.pr_description,
         &s.pr_description_document,
         "pr-description",
-        theme.small(kit),
+        font,
         theme,
         kit,
         syn,

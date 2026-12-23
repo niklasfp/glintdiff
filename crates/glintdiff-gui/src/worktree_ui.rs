@@ -136,7 +136,12 @@ impl AppState {
         let Some(path) = self.worktree(key).and_then(|worktree| worktree.path) else {
             return;
         };
-        let (cmd, args) = self.app_config.gui_editor_folder_command(&path);
+        self.open_folder_in_editor(&path);
+    }
+
+    /// Opens a folder in the reviewer's editor.
+    pub(crate) fn open_folder_in_editor(&mut self, path: &std::path::Path) {
+        let (cmd, args) = self.app_config.gui_editor_folder_command(path);
         match Command::new(&cmd)
             .args(&args)
             .stdin(Stdio::null())

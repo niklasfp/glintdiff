@@ -1,0 +1,686 @@
+//! The Overview: what it says about each kind of review, what it does when the host does not
+//! answer, which file it goes on with, and that nothing on it is cut off or built in vain.
+
+use glintdiff_core::config::AssistantBackend;
+use glintdiff_core::overview::sample::SamplePage;
+use glintdiff_core::store::{DerivedStatus, ReviewStatus};
+
+use super::changes::{git_in, window_of};
+use super::*;
+use crate::ASSISTANT_INPUT_KEY;
+use crate::focus_ui::OVERVIEW_SCROLL_KEY;
+use crate::frame_ui::WindowTab;
+use crate::overview_ui::{MapLine, Said, SampleHost, map_lines, overview_scene};
+use crate::overview_view::map_card_key;
+
+/// A window of `width` on a canned review.
+fn page_at(width: f32, page: SamplePage, host: SampleHost) -> (Fixture, Runtime<AppState>) {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = Runtime::new(state, view, (width, 820.0), Env::new(true, 2.0));
+    rt.on_key = Some(handle_key);
+    rt.poll = Some(crate::poll_state);
+    rt.update(move |s, _| overview_scene(s, page, host));
+    settle(&mut rt);
+    (fx, rt)
+}
+
+fn page_of(page: SamplePage, host: SampleHost) -> (Fixture, Runtime<AppState>) {
+    page_at(1320.0, page, host)
+}
+
+/// A window on a repository, with its Overview.
+fn overview_of(fx: &Fixture) -> Runtime<AppState> {
+    let mut rt = window_of(fx);
+    text_key(&mut rt, "1");
+    settle(&mut rt);
+    rt
+}
+
+fn shows(rt: &Runtime<AppState>, key: &str) -> bool {
+    rt.elements()
+        .iter()
+        .any(|e| !e.exiting && e.key.as_deref() == Some(key))
+}
+
+/// The element that has the keyboard.
+fn focused_key(rt: &Runtime<AppState>) -> Option<String> {
+    let focused = rt.elements().into_iter().find(|e| e.focused && !e.exiting);
+    focused.and_then(|e| e.key)
+}
+
+fn said(rt: &Runtime<AppState>) -> String {
+    drawn_text(rt).replace('\n', " ")
+}
+
+#[test]
+fn the_top_of_the_page_says_in_words_which_of_the_three_it_is() {
+    let (_fx, rt) = page_of(SamplePage::PullRequest, SampleHost::Answered);
+    assert_eq!(text_of_key(&rt, "overview-kind-words"), "Pull request");
+    assert_eq!(text_of_key(&rt, "pr-title"), "Fix token refresh race");
+    for key in [
+        "pr-link",
+        "pr-state",
+        "pr-author",
+        "pr-branches",
+        "overview-size",
+        "pr-times",
+        "overview-description",
+        "overview-threads",
+        "overview-conversation",
+        "overview-merge",
+        "overview-checks",
+        "overview-reviewers",
+        "overview-issues",
+        "overview-questions",
+    ] {
+        assert!(shows(&rt, key), "a pull request shows {key}");
+    }
+    let page = said(&rt);
+    for words in [
+        "No conflicts with main",
+        "Priya Nair requested changes",
+        "1 check still running",
+        "2m 14s",
+    ] {
+        assert!(page.contains(words), "{words:?} in {page}");
+    }
+
+    let (_fx, rt) = page_of(SamplePage::Branch, SampleHost::Answered);
+    assert_eq!(
+        text_of_key(&rt, "overview-kind-words"),
+        "Branch on this machine"
+    );
+    assert_eq!(
+        text_of_key(&rt, "overview-name"),
+        "feature/proj-1301-retry-jitter"
+    );
+    for key in [
+        "overview-ahead",
+        "overview-uncommitted",
+        "overview-commits",
+        "overview-comments",
+        "overview-issues",
+        "overview-worktree",
+        "overview-folder",
+        "overview-open-editor",
+    ] {
+        assert!(shows(&rt, key), "a branch shows {key}");
+    }
+    let note = text_of_key(&rt, "overview-host-note");
+    assert!(note.starts_with("There is no pull request for this branch."));
+    assert!(note.contains("Comments stay on this machine"), "{note}");
+    assert!(!shows(&rt, "overview-merge") && !shows(&rt, "overview-checks"));
+
+    let (_fx, rt) = page_of(SamplePage::Comparison, SampleHost::NotAsked);
+    assert_eq!(text_of_key(&rt, "overview-kind-words"), "Comparison");
+    assert_eq!(text_of_key(&rt, "overview-name"), "feature/batch-writes");
+    assert!(said(&rt).contains("compared with release/2.4"));
+    for key in ["overview-commits", "overview-map", "overview-base"] {
+        assert!(shows(&rt, key), "a comparison shows {key}");
+    }
+    assert!(!shows(&rt, "overview-folder"), "nothing is checked out");
+}
+
+#[test]
+fn a_pull_request_that_was_not_read_says_so_and_offers_to_read_it() {
+    let (_fx, mut rt) = page_of(SamplePage::Unsynced, SampleHost::NotAsked);
+    assert_eq!(text_of_key(&rt, "overview-kind-words"), "Pull request");
+    assert_eq!(text_of_key(&rt, "overview-name"), "Pull request #412");
+    assert!(said(&rt).contains("have not been read from GitHub yet"));
+    // What the repository knows is there all the same.
+    assert!(shows(&rt, "overview-map") && shows(&rt, "overview-commits"));
+    assert!(!shows(&rt, "overview-merge"), "nothing is claimed");
+
+    let label = activity_label(&rt, "btn-sync-external");
+    assert_eq!(label.as_deref(), Some("Read the pull request"));
+    rt.update(|s, _| s.mark_external_work_for_scene(true, false));
+    settle(&mut rt);
+    assert!(shows(&rt, "pr-sync-activity"));
+    assert!(!shows(&rt, "btn-sync-external"), "it was asked already");
+}
+
+#[test]
+fn a_host_that_does_not_answer_is_named_above_what_is_stored() {
+    for (host, words) in [
+        (SampleHost::Offline, "GitHub could not be reached"),
+        (SampleHost::SignedOut, "You are not signed in to GitHub"),
+        (
+            SampleHost::RateLimited,
+            "GitHub takes no more requests until",
+        ),
+    ] {
+        let (_fx, rt) = page_of(SamplePage::PullRequest, host);
+        let page = said(&rt);
+        assert!(page.contains(words), "{host:?}: {page}");
+        assert!(page.contains("What is shown was read 4 minutes ago."));
+        let label = activity_label(&rt, "btn-sync-external");
+        assert_eq!(label.as_deref(), Some("Try again"), "{host:?}");
+        for key in ["overview-description", "overview-checks", "pr-thread-0"] {
+            assert!(shows(&rt, key), "{host:?} keeps {key}");
+        }
+
+        // Without anything stored it says what is missing.
+        let (_fx, rt) = page_of(SamplePage::Unsynced, host);
+        let page = said(&rt);
+        assert!(page.contains(words), "{host:?}: {page}");
+        assert!(page.contains("are missing; the files are all here"));
+    }
+}
+
+/// A branch with four changed files of one group.
+fn four_files() -> Fixture {
+    let fx = create_fixture();
+    let repo = &fx.config.repo_path;
+    git_in(repo, &["checkout", "main"]);
+    git_in(repo, &["checkout", "-b", "feat/four"]);
+    for name in ["a", "b", "c", "d"] {
+        let text: String = (0..60)
+            .map(|n| format!("pub fn {name}{n}() {{}}\n"))
+            .collect();
+        std::fs::write(repo.join(format!("src/{name}.rs")), text).unwrap();
+    }
+    git_in(repo, &["add", "."]);
+    git_in(repo, &["commit", "-m", "Add four files"]);
+    for name in ["a", "b", "c", "d"] {
+        let path = repo.join(format!("src/{name}.rs"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let text = text
+            .replace("0() {}", "0() { todo!() }")
+            .replace("59() {}", "59() { todo!() }");
+        std::fs::write(path, text).unwrap();
+    }
+    git_in(repo, &["checkout", "-b", "feat/second"]);
+    git_in(repo, &["commit", "-am", "Change four files"]);
+    Fixture {
+        config: GuiConfig {
+            cli_base: Some("feat/four".into()),
+            ..fx.config.clone()
+        },
+        ..fx
+    }
+}
+
+fn enter_opens(rt: &mut Runtime<AppState>, path: &str) {
+    text_key(rt, "1");
+    settle(rt);
+    let name = path.rsplit('/').next().unwrap();
+    let label = activity_label(rt, "overview-continue").unwrap_or_default();
+    assert!(label.ends_with(&format!("with {name}")), "{label}");
+    press(rt, Key::Enter, plain());
+    settle(rt);
+    assert_eq!(rt.state.tab(), WindowTab::Changes);
+    assert_eq!(rt.state.shown_path(), Some(path));
+}
+
+#[test]
+fn enter_goes_on_with_what_changed_then_with_what_was_started_then_with_the_next() {
+    let fx = four_files();
+    let mut rt = window_of(&fx);
+    assert_eq!(rt.state.entries.len(), 4);
+    enter_opens(&mut rt, "src/a.rs");
+    rt.update(|s, _| assert!(s.mark_shown_file(ReviewStatus::Reviewed)));
+    settle(&mut rt);
+    enter_opens(&mut rt, "src/b.rs");
+
+    // One hunk of a later file is reviewed: that file was started.
+    rt.update(|s, _| s.select_file("src/d.rs"));
+    settle(&mut rt);
+    rt.update(|s, _| s.toggle_hunk_reviewed(0));
+    settle(&mut rt);
+    enter_opens(&mut rt, "src/d.rs");
+
+    // A reviewed file changes: it comes before what was started.
+    let path = fx.config.repo_path.join("src/a.rs");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{text}pub fn late() {{}}\n")).unwrap();
+    text_key(&mut rt, "1");
+    text_key(&mut rt, "r");
+    settle(&mut rt);
+    let a = rt.state.entries.iter().find(|e| e.stat.path == "src/a.rs");
+    assert_eq!(a.unwrap().status, DerivedStatus::Stale);
+    assert!(said(&rt).contains("1 file has changed since you reviewed it."));
+    enter_opens(&mut rt, "src/a.rs");
+
+    // The map says the same, and a press on a card opens its file.
+    text_key(&mut rt, "1");
+    settle(&mut rt);
+    click(&mut rt, &map_card_key("src/c.rs"));
+    settle(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some("src/c.rs"));
+}
+
+#[test]
+fn enter_with_nothing_left_shows_the_changes() {
+    let fx = create_fixture();
+    let mut rt = window_of(&fx);
+    for path in [PRICING, PRICING_TEST] {
+        rt.update(|s, _| s.select_file(path));
+        settle(&mut rt);
+        rt.update(|s, _| assert!(s.mark_shown_file(ReviewStatus::Reviewed)));
+        settle(&mut rt);
+    }
+    text_key(&mut rt, "1");
+    settle(&mut rt);
+    assert!(said(&rt).contains("All 2 files are reviewed."));
+    let label = activity_label(&rt, "overview-continue");
+    assert_eq!(label.as_deref(), Some("Look through the changes"));
+    press(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::Changes);
+}
+
+#[test]
+fn a_very_long_description_and_a_thousand_comments_build_only_what_shows() {
+    // Four hundred paragraphs, seven hundred comments and three hundred threads.
+    const MOST: usize = 1200;
+    let (_fx, mut rt) = page_of(SamplePage::Long, SampleHost::Answered);
+    let long = rt.elements().len();
+    assert!(long < MOST, "{long} elements");
+
+    // Everything is reachable: the last word of the conversation shows at the end of the page.
+    let last = rt.state.overview_page().talk.len() - 1;
+    let key = format!("pr-discussion-{last}");
+    assert!(!shows(&rt, &key));
+    rt.update(|_, tx| tx.scroll_into_view(key));
+    settle(&mut rt);
+    assert!(said(&rt).contains("Pushed the test, and the wait is bounded"));
+    let there = rt.elements().len();
+    assert!(there < MOST, "{there} elements at the end");
+
+    // The threads after the first ones are one press away.
+    assert!(rt.state.overview_page().open_threads.len() > 300);
+    rt.update(|_, tx| tx.scroll_into_view("overview-threads-all"));
+    settle(&mut rt);
+    click(&mut rt, "overview-threads-all");
+    settle(&mut rt);
+    // The reader goes on where the list had ended.
+    let next = rt.state.overview_page().open_threads[21];
+    let (_, y) = rt.find(&format!("pr-thread-{next}")).expect("it is built");
+    assert!((0.0..820.0).contains(&y), "{y}");
+    let every = rt.elements().len();
+    assert!(every < MOST, "{every} elements with every thread listed");
+}
+
+#[test]
+fn the_page_fills_a_wide_window_and_stacks_in_a_narrow_one() {
+    let parts = [
+        "overview-map",
+        "overview-description",
+        "overview-threads",
+        "overview-conversation",
+        "overview-merge",
+        "overview-checks",
+        "overview-reviewers",
+        "overview-issues",
+    ];
+    for width in [760.0, 1000.0, 1320.0, 2000.0] {
+        let (_fx, mut rt) = page_at(width, SamplePage::PullRequest, SampleHost::Answered);
+        let [left, _, across, _] = element_rect(&rt, OVERVIEW_SCROLL_KEY);
+        let [x, _, w, _] = element_rect(&rt, "overview-body");
+        assert!(w > across - 80.0, "{width}: the body is {w} of {across}");
+        assert!(x >= left);
+        let text = element_rect(&rt, "overview-description");
+        let facts = element_rect(&rt, "overview-merge");
+        assert_eq!(
+            facts[0] > text[0] + text[2],
+            width >= 1000.0,
+            "{width}: the facts stand beside the text where there is room"
+        );
+        for part in parts {
+            rt.update(move |_, tx| tx.scroll_into_view(part));
+            settle(&mut rt);
+            let [x, _, w, _] = element_rect(&rt, part);
+            assert!(
+                x >= left && x + w <= width + 0.5,
+                "{width}: {part} is cut off"
+            );
+        }
+    }
+}
+
+#[test]
+fn no_button_of_the_page_is_cut_off_in_a_narrow_window() {
+    for (page, host) in [
+        (SamplePage::PullRequest, SampleHost::SignedOut),
+        (SamplePage::Unsynced, SampleHost::NotAsked),
+        (SamplePage::BehindUpstream, SampleHost::Answered),
+        (SamplePage::Comparison, SampleHost::NotAsked),
+    ] {
+        let (_fx, rt) = page_at(760.0, page, host);
+        assert!(rt.overflow_warnings().is_empty(), "{page:?}");
+        let [left, _, across, _] = element_rect(&rt, OVERVIEW_SCROLL_KEY);
+        let buttons: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.role == "button" && e.rect[0] >= left)
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("overview-")))
+            .collect();
+        assert!(buttons.len() > 4, "{page:?}: {}", buttons.len());
+        for button in buttons {
+            let [x, _, w, _] = button.rect;
+            assert!(x + w <= left + across, "{page:?}: {:?}", button.key);
+        }
+    }
+}
+
+fn pieces(lines: &[MapLine]) -> Vec<Vec<(usize, usize, usize)>> {
+    lines
+        .iter()
+        .map(|line| {
+            let pieces = line.pieces.iter();
+            pieces
+                .map(|p| (p.group, p.cards.start, p.cards.end))
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn the_map_shares_one_line_or_stands_in_a_grid() {
+    // Room for all of them: one line as wide as the page.
+    let lines = map_lines(&[1, 3, 1], 1000.0);
+    assert_eq!(pieces(&lines), [vec![(0, 0, 1), (1, 0, 3), (2, 0, 1)]]);
+    let line = &lines[0];
+    let wide = 5.0 * line.card + 2.0 * line.card_gap + 2.0 * line.group_gap;
+    assert!((wide - 1000.0).abs() < 0.1, "{wide}");
+
+    // A single file does not fill the window.
+    assert!(map_lines(&[1], 2000.0)[0].card < 500.0);
+
+    // Too many: four columns, a group whole where it fits, a long one over lines of its own.
+    let lines = map_lines(&[1, 3, 2, 6, 1], 640.0);
+    assert_eq!(
+        pieces(&lines),
+        [
+            vec![(0, 0, 1), (1, 0, 3)],
+            vec![(2, 0, 2)],
+            vec![(3, 0, 4)],
+            vec![(3, 4, 6), (4, 0, 1)],
+        ]
+    );
+    for line in &lines {
+        let cards: usize = line.pieces.iter().map(|p| p.cards.len()).sum();
+        let wide = cards as f32 * (line.card + line.card_gap) - line.card_gap;
+        assert!(wide <= 640.1, "{wide}");
+    }
+    assert!(map_lines(&[], 640.0).is_empty());
+    assert_eq!(map_lines(&[2], 90.0).len(), 2, "one below the other");
+}
+
+#[test]
+fn a_review_of_many_files_shows_the_first_of_each_group_and_counts_the_rest() {
+    let (_fx, mut rt) = page_of(SamplePage::Branch, SampleHost::Answered);
+    rt.update(|s, _| {
+        let sample = s.entries[0].clone();
+        for n in 0..500 {
+            let mut entry = sample.clone();
+            entry.stat.path = format!("src/many/{n:03}.rs");
+            if n >= 490 {
+                entry.status = DerivedStatus::Reviewed;
+            }
+            s.entries.push(entry);
+        }
+        s.nav_rows_changed();
+    });
+    settle(&mut rt);
+    let page = rt.state.overview_page();
+    let cards: usize = page.groups.iter().map(|g| g.files.len()).sum();
+    assert!(cards <= 60, "{cards}");
+    let listed: usize = page.groups.iter().map(|g| g.files.len() + g.left_out).sum();
+    assert_eq!(listed, 503);
+    assert_eq!(page.groups[0].left_out_reviewed, 10);
+    rt.update(|_, tx| tx.scroll_into_view("overview-rest-Source"));
+    settle(&mut rt);
+    click(&mut rt, "overview-rest-Source");
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::Changes);
+}
+
+#[test]
+fn the_conversation_is_in_the_order_it_was_said() {
+    let (_fx, rt) = page_of(SamplePage::PullRequest, SampleHost::Answered);
+    assert_eq!(
+        rt.state.overview_page().talk,
+        [
+            Said::Comment(0),
+            Said::Review(0),
+            Said::Review(1),
+            Said::Comment(1)
+        ]
+    );
+}
+
+#[test]
+fn references_of_commit_messages_are_one_folded_line() {
+    let (_fx, mut rt) = page_of(SamplePage::PullRequest, SampleHost::Answered);
+    let page = rt.state.overview_page();
+    assert_eq!(page.issues.len(), 1);
+    assert_eq!(page.issues[0].key, "PROJ-1234");
+    assert!(page.issues[0].primary);
+    let folded: Vec<&str> = page
+        .commit_references
+        .iter()
+        .map(|issue| issue.key.as_str())
+        .collect();
+    assert_eq!(folded, ["#398", "#377"]);
+
+    rt.update(|_, tx| tx.scroll_into_view("overview-commit-references"));
+    settle(&mut rt);
+    let label = activity_label(&rt, "overview-commit-references");
+    assert_eq!(label.as_deref(), Some("2 references in commit messages"));
+    assert!(!shows(&rt, "issue-link-1"));
+    click(&mut rt, "overview-commit-references");
+    settle(&mut rt);
+    assert_eq!(text_of_key(&rt, "issue-link-1"), "#398");
+}
+
+#[test]
+fn the_pull_request_number_of_a_squashed_commit_is_not_the_issue() {
+    let fx = create_fixture();
+    let repo = &fx.config.repo_path;
+    std::fs::write(repo.join("src/extra.rs"), "pub fn extra() {}\n").unwrap();
+    git_in(repo, &["add", "."]);
+    git_in(repo, &["commit", "-m", "feat: something else (#177)"]);
+    let host = "https://github.com/acme/widgets.git";
+    git_in(repo, &["remote", "add", "origin", host]);
+    let rt = overview_of(&fx);
+    assert!(rt.state.external.primary_issue.is_none());
+    let none = text_of_key(&rt, "issue-none");
+    assert!(
+        none.starts_with("No issue is named by the branch"),
+        "{none}"
+    );
+    assert!(!shows(&rt, "issue-link-0"));
+    assert_eq!(rt.state.overview_page().commit_references.len(), 1);
+}
+
+/// A branch cut from `origin/main` while `main` on this machine lags one commit behind.
+fn behind_fixture() -> Fixture {
+    let fx = create_fixture();
+    let repo = &fx.config.repo_path;
+    let origin = repo.parent().unwrap().join("origin");
+    std::fs::create_dir_all(&origin).unwrap();
+    git_in(&origin, &["init", "--bare", "-b", "main"]);
+    git_in(repo, &["checkout", "main"]);
+    git_in(
+        repo,
+        &["remote", "add", "origin", &origin.to_string_lossy()],
+    );
+    git_in(repo, &["push", "-u", "origin", "main"]);
+    git_in(repo, &["checkout", "-b", "feat/own"]);
+    std::fs::write(repo.join("src/others.rs"), "pub fn others() {}\n").unwrap();
+    git_in(repo, &["add", "."]);
+    git_in(repo, &["commit", "-m", "Work of others"]);
+    git_in(repo, &["push", "origin", "feat/own:main"]);
+    std::fs::write(repo.join("src/own.rs"), "pub fn own() {}\n").unwrap();
+    git_in(repo, &["add", "."]);
+    git_in(repo, &["commit", "-m", "Own work"]);
+    fx
+}
+
+#[test]
+fn work_of_others_counted_as_the_branchs_own_is_said_and_one_press_takes_it_out() {
+    let fx = behind_fixture();
+    let mut rt = overview_of(&fx);
+    let paths = |rt: &Runtime<AppState>| -> Vec<String> {
+        let entries = rt.state.entries.iter();
+        entries.map(|e| e.stat.path.clone()).collect()
+    };
+    assert_eq!(paths(&rt), ["src/others.rs", "src/own.rs"]);
+    let page = said(&rt);
+    assert!(
+        page.contains("1 of the commits here is in origin/main already"),
+        "{page}"
+    );
+    click(&mut rt, "overview-compare-upstream");
+    settle(&mut rt);
+    assert_eq!(paths(&rt), ["src/own.rs"]);
+    assert_eq!(rt.state.tab(), WindowTab::Overview);
+    assert_eq!(text_of_key(&rt, "overview-base"), "origin/main");
+    assert!(!shows(&rt, "overview-behind"));
+
+    // The next start keeps it, and it can be given back.
+    let mut rt = overview_of(&fx);
+    assert_eq!(paths(&rt), ["src/own.rs"]);
+    click(&mut rt, "overview-default-base");
+    settle(&mut rt);
+    assert_eq!(paths(&rt), ["src/others.rs", "src/own.rs"]);
+}
+
+#[test]
+fn a_branch_that_was_not_looked_up_says_so_in_plain_words() {
+    let (_fx, rt) = page_of(SamplePage::Branch, SampleHost::NotAsked);
+    let note = text_of_key(&rt, "overview-host-note");
+    assert!(
+        note.starts_with("Whether this branch has a pull request has not been looked up yet."),
+        "{note}"
+    );
+    let label = activity_label(&rt, "btn-sync-external");
+    assert_eq!(label.as_deref(), Some("Look for a pull request"));
+    let buttons = rt.elements().into_iter();
+    let syncs = buttons.filter(|e| e.key.as_deref() == Some("btn-sync-external"));
+    assert_eq!(syncs.count(), 1, "one button for one thing");
+}
+
+#[test]
+fn only_what_is_not_committed_is_one_press_away() {
+    let fx = create_fixture();
+    std::fs::write(fx.config.repo_path.join("src/new.rs"), "pub fn new() {}\n").unwrap();
+    let mut rt = overview_of(&fx);
+    assert_eq!(
+        text_of_key(&rt, "overview-uncommitted-count"),
+        "1 file uncommitted"
+    );
+    click(&mut rt, "overview-only-uncommitted");
+    settle(&mut rt);
+    let shown: Vec<_> = rt.state.entries.iter().map(|e| &e.stat.path).collect();
+    assert_eq!(shown, ["src/new.rs"]);
+    assert!(!shows(&rt, "overview-only-uncommitted"));
+}
+
+#[test]
+fn a_commit_and_a_comment_lead_to_their_places() {
+    use glintdiff_core::diff::DiffLineKind;
+
+    let fx = create_fixture();
+    let mut rt = overview_of(&fx);
+    let line = rt.state.focused.as_ref().and_then(|f| {
+        let mut lines = f.diff.hunks.iter().flat_map(|h| h.lines.iter());
+        lines.find(|l| l.kind == DiffLineKind::Added)?.new_line
+    });
+    let line = line.expect("an added line");
+    rt.update(move |s, _| {
+        let ws = s.workspace.as_ref().unwrap();
+        let comment = NewComment {
+            session_id: ws.session.id,
+            path: Some(PRICING.into()),
+            anchor_kind: AnchorKind::Line,
+            side: DiffSide::New,
+            start_line: Some(line),
+            end_line: Some(line),
+            hunk_hash: None,
+            label: "question".into(),
+            blocking: false,
+            body: "Is this **right**?".into(),
+            snippet: None,
+        };
+        ws.store.add_comment(&comment).unwrap();
+        s.request_reload(crate::worker::AfterReload::Reloaded);
+    });
+    settle(&mut rt);
+    let id = rt.state.all_comments[0].id;
+    rt.update(|s, _| s.select_file(PRICING_TEST));
+    text_key(&mut rt, "1");
+    settle(&mut rt);
+    click_shown(&mut rt, &format!("overview-comment-{id}"));
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::Changes);
+    assert_eq!(rt.state.shown_path(), Some(PRICING));
+    assert_eq!(rt.state.cursor_line(), Some((DiffSide::New, line)));
+
+    text_key(&mut rt, "1");
+    settle(&mut rt);
+    let commit = rt.state.workspace.as_ref().unwrap().context.commits[0].clone();
+    click_shown(&mut rt, &format!("overview-commit-{}", commit.short_oid));
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::History);
+    let open = rt.state.history.inspector.as_ref();
+    assert_eq!(open.map(|c| c.detail.oid.as_str()), Some(&*commit.oid));
+}
+
+#[test]
+fn the_questions_show_only_while_an_assistant_is_set_up() {
+    let (_fx, mut rt) = page_of(SamplePage::PullRequest, SampleHost::Answered);
+    for key in ["summary", "issue", "news"] {
+        assert!(shows(&rt, &format!("overview-ask-{key}")), "{key}");
+    }
+    click(&mut rt, "overview-ask-else");
+    settle(&mut rt);
+    assert!(field_has_focus(&rt, ASSISTANT_INPUT_KEY));
+
+    text_key(&mut rt, "1");
+    rt.update(|s, tx| {
+        s.app_config.assistant.backend = AssistantBackend::Off;
+        s.show_tab(WindowTab::Overview, Some(tx));
+    });
+    settle(&mut rt);
+    assert!(!shows(&rt, "overview-questions"));
+}
+
+#[test]
+fn the_repository_is_asked_once_per_list_and_only_while_the_page_shows() {
+    let fx = create_fixture();
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    text_key(&mut rt, "2");
+    settle(&mut rt);
+    rt.update(|s, _| s.request_reload(crate::worker::AfterReload::Reloaded));
+    settle(&mut rt);
+    let asks = |rt: &mut Runtime<AppState>| {
+        let mut asked = false;
+        rt.update(|s, _| asked = s.ask_for_overview());
+        asked
+    };
+    assert!(!asks(&mut rt), "another tab shows");
+    text_key(&mut rt, "1");
+    settle(&mut rt);
+    assert!(rt.state.overview_facts().is_some());
+    assert!(!asks(&mut rt), "it was asked when the tab opened");
+    rt.update(|s, _| s.request_reload(crate::worker::AfterReload::Reloaded));
+    settle(&mut rt);
+    assert!(!asks(&mut rt), "and again with the new list");
+}
+
+#[test]
+fn tab_reaches_the_buttons_of_the_page_and_enter_presses_them() {
+    let (_fx, mut rt) = page_of(SamplePage::PullRequest, SampleHost::Answered);
+    let mut reached = Vec::new();
+    for _ in 0..40 {
+        press(&mut rt, Key::Tab, plain());
+        reached.extend(focused_key(&rt));
+    }
+    for key in ["overview-only-new", "overview-continue"] {
+        assert!(reached.iter().any(|k| k == key), "{key} in {reached:?}");
+    }
+}

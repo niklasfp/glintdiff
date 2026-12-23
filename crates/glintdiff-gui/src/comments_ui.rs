@@ -10,7 +10,7 @@
 //!
 //! The jump itself is the one the AST Symbols tab, the command palette and the assistant's
 //! citations make (`AppState::navigate_to_comment` in `worker.rs`): there is no second way of
-//! moving the main pane here. The same goes for a pull request thread of the `PR & Jira` tab.
+//! moving the main pane here. The same goes for a pull request thread of the Overview.
 
 use std::borrow::Cow;
 use std::rc::Rc;
@@ -320,7 +320,7 @@ impl AppState {
         }
     }
 
-    /// Goes to the pull request thread `id` of the `PR & Jira` tab, as the Comments tab does
+    /// Goes to the pull request thread `id` of the Overview, as the Comments tab does
     /// ([`AppState::jump_to_thread`]).
     pub fn jump_to_pr_thread(&mut self, id: &str, tx: Option<&mut Tx>) {
         self.jump_to_thread(id, tx);
@@ -330,7 +330,7 @@ impl AppState {
 /// Characters that fit on a card's location line in a side panel `width` points wide, in a
 /// font of `size` points: a monospace character is about 0.58 em wide. The path gets what the
 /// place beside it leaves; whatever this misjudges is cut by the text itself.
-fn path_chars(width: f32, size: f32) -> usize {
+pub(crate) fn path_chars(width: f32, size: f32) -> usize {
     let room = (width - 48.0).max(0.0);
     ((room / (size * 0.58).max(1.0)) as usize).max(12)
 }

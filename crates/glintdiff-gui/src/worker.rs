@@ -1868,7 +1868,10 @@ impl AppState {
                 // Another review (a pull request, the branch again, another branch checked
                 // out under the app): nothing the reviewer asked to see whole in the one it
                 // left holds here, and neither do its threads, their dialog and its replies.
-                if matches!(&self.workspace, Some(ws) if ws.session.id != session.id) {
+                let another = matches!(&self.workspace, Some(ws) if ws.session.id != session.id);
+                self.overview
+                    .list_arrived(another || pending.as_ref().is_some_and(|p| p.switches_review));
+                if another {
                     self.background.whole_files.review_changed();
                     self.threads_review_changed();
                 }
@@ -1935,6 +1938,7 @@ impl AppState {
                     self.history.file_head = head;
                     self.request_file_history(path, None, false);
                 }
+                self.ask_for_overview();
                 self.file_dossier.requested = None;
                 self.file_dossier.dossier = None;
                 self.request_dossier_if_wanted();
@@ -2140,9 +2144,11 @@ impl AppState {
                     .first()
                     .map(|w| format!(" · {w}"))
                     .unwrap_or_default();
+                self.keep_sync(&report);
                 self.set_external(report.context);
                 self.status_message = Some(format!("Synced {pr_part}, {issue_part}{warn}"));
             }
+            WorkerResp::OverviewLoaded { seq, facts } => self.overview_arrived(seq, *facts),
             WorkerResp::ExportSaved { message } => self.status_message = Some(message),
             WorkerResp::ReviewPublished { message } => {
                 self.background.publishing = false;
@@ -2176,6 +2182,7 @@ impl AppState {
                 // The dialog and a reply being written are left as they are.
                 let finished = self.thread_actions.finish(&thread_id, action, outcome);
                 if let Some(report) = finished.report {
+                    self.keep_sync(&report);
                     self.set_external(report.context);
                 }
                 self.status_message = Some(finished.message);
@@ -2295,6 +2302,7 @@ impl AppState {
             }
             WorkerTask::Sync => {
                 self.background.syncing = false;
+                self.sync_failed(&message);
                 self.status_message = Some(format!("External sync failed: {message}"));
             }
             WorkerTask::Publish => {
@@ -2441,6 +2449,7 @@ impl AppState {
             AfterReload::Switched => self.say_target_switched(),
             AfterReload::PullRequest { notice } => {
                 self.open_pr = Default::default();
+                self.pull_request_is_current();
                 self.status_message = Some(notice);
             }
             AfterReload::Commit { file } => {

@@ -32,6 +32,7 @@ use glintdiff_core::workspace_view::{TreeBadge, WorkspaceView};
 use glintdiff_core::{FocusedFileView, ReviewedFileEntry};
 
 use crate::changes_ui::NextFile;
+use crate::overview_ui::OverviewPage;
 use crate::review_bar::{BarPlace, ReviewBar};
 use crate::{
     AppState, DiffLayoutMode, NavFilter, NavScope, NavViewMode, PaletteEntry, PaletteGroup,
@@ -1299,6 +1300,9 @@ type BarOrderKey = (u64, WorkspaceView, NavScope, NavViewMode);
 /// What that bar shows: the values of its files, the version of the file in the pane, and what
 /// the next file depends on, which includes the list.
 type BarKey = (u64, u64, NextKey);
+/// What the Overview shows: the files with their values, in the order of the list, and the
+/// pull request with its issues.
+type OverviewKey = (u64, u64, u64);
 type PaletteKey = (String, String, usize, u64, u64, u64, OfferedItems);
 /// The open items and the one on screen, which the palette does not offer to switch to.
 type OfferedItems = (u64, Option<u64>);
@@ -1341,6 +1345,8 @@ pub struct RowCache {
     nav_rev: u64,
     /// Counts [`AppState::nav_values_changed`].
     nav_values_rev: u64,
+    /// Counts [`AppState::external_changed`].
+    external_rev: u64,
     builds: Cell<u64>,
     diff: Slot<(u64, DiffLayoutMode), DiffRows>,
     source: Slot<u64, SourceLines>,
@@ -1351,6 +1357,7 @@ pub struct RowCache {
     next_file: Slot<NextKey, Option<NextFile>>,
     bar_order: Slot<BarOrderKey, Vec<BarPlace>>,
     bar: Slot<BarKey, ReviewBar>,
+    overview: Slot<OverviewKey, OverviewPage>,
     palette: Slot<PaletteKey, PaletteRows>,
     search: Slot<SearchKey, SearchRows>,
     /// The navigator rows in view, as last reported by the list.
@@ -1382,6 +1389,7 @@ impl RowCache {
             main_rev: self.main_rev + 1,
             nav_rev: self.nav_rev + 1,
             nav_values_rev: self.nav_values_rev + 1,
+            external_rev: self.external_rev + 1,
             file_epoch: self.file_epoch + 1,
             // The versions of the lists count on as well: Rune keeps the rows of a list that is
             // off the screen, and shows them again for a version it knows.
@@ -1718,6 +1726,30 @@ impl AppState {
             key,
             &self.rows.builds,
             || ReviewBar::build(self, &order),
+            |held, fresh| held == fresh,
+        )
+    }
+
+    /// The review's pull request or its issues are other values now.
+    pub(crate) fn external_changed(&mut self) {
+        self.rows.external_rev += 1;
+    }
+
+    /// What the Overview shows, prepared once per change of the review or its pull request.
+    pub fn overview_page(&self) -> Rc<OverviewPage> {
+        self.overview_page_versioned().0
+    }
+
+    pub(crate) fn overview_page_versioned(&self) -> (Rc<OverviewPage>, u64) {
+        let key = (
+            self.review_bar_versioned().1,
+            self.rows.nav_values_rev,
+            self.rows.external_rev,
+        );
+        self.rows.overview.get(
+            key,
+            &self.rows.builds,
+            || OverviewPage::build(self),
             |held, fresh| held == fresh,
         )
     }
@@ -2500,6 +2532,7 @@ mod tests {
             open_comments: 0,
             addressed_comments: 0,
             has_snapshot: false,
+            marked_hunks: 0,
             shown_reviewed: false,
         }
     }

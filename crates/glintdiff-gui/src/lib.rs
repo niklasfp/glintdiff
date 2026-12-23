@@ -33,6 +33,8 @@ pub mod mermaid_ui;
 pub mod on_its_way;
 pub mod open_items;
 pub mod overview_rail_ui;
+pub mod overview_ui;
+mod overview_view;
 pub mod panel_toggle;
 pub mod places;
 pub mod preview;
@@ -96,6 +98,7 @@ use glintdiff_core::font_settings::ResolvedFonts;
 use glintdiff_core::git::{DiffTarget, FlatTreeRow, GitRepository, flatten_directory_tree};
 use glintdiff_core::link_preview::sample::SampleCard;
 use glintdiff_core::nav::{DefinitionMatch, JumpHistory, JumpLocation, PeekSnippet};
+use glintdiff_core::overview::sample::SamplePage;
 use glintdiff_core::providers::ExternalReviewContext;
 use glintdiff_core::pull_request::{PullRequestRef, review_title};
 use glintdiff_core::references::IssuePin;
@@ -120,6 +123,7 @@ use rune::{AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx};
 use rune_kit::syntax::Highlight;
 
 use crate::focus_ui::Move;
+use crate::overview_ui::{SampleHost, overview_scene};
 use crate::preview::{PreviewUi, ZoomStep};
 use crate::pull_request_ui::{OPEN_PR_INPUT_KEY, OpenPullRequestUi};
 use crate::settings::fonts::FontSettingsUi;
@@ -678,6 +682,8 @@ pub struct AppState {
     pub changes: changes_ui::ChangesUi,
     /// The work the strip on the left lists.
     pub open_items: open_items::OpenItems,
+    /// The Overview: what the repository and the host said, and what is unfolded there.
+    pub overview: overview_ui::OverviewUi,
     /// What was asked for that is not on screen yet.
     on_its_way: Option<on_its_way::OnItsWay>,
     /// The row at the top of the main pane, as its list last said.
@@ -1146,6 +1152,7 @@ impl AppState {
             frame: frame_ui::FrameUi::default(),
             changes: changes_ui::ChangesUi::default(),
             open_items: open_items::OpenItems::default(),
+            overview: overview_ui::OverviewUi::default(),
             on_its_way: None,
             top_row: places::TopRow::default(),
             returning_to: None,
@@ -2439,6 +2446,7 @@ impl AppState {
         let threads_changed = self.external.pull_request.as_ref().map(|pr| &pr.threads)
             != external.pull_request.as_ref().map(|pr| &pr.threads);
         self.external = external;
+        self.external_changed();
         // A sync can answer links that had no details before.
         self.link_card.previews.clear_cache();
         self.refresh_comment_bodies();
@@ -5179,6 +5187,10 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     // (the branches above) and in a text field, `Tab` keeps the meaning it has there.
     if e.key == Key::Tab && !cmd && !e.mods.alt {
         s.pending_g = false;
+        // The Overview is one pane, whose buttons take the keyboard one after the other.
+        if s.tab() == frame_ui::WindowTab::Overview {
+            return false;
+        }
         s.cycle_focus(e.mods.shift, tx);
         return true;
     }
@@ -6012,17 +6024,22 @@ fn discussion_clock(context: &ExternalReviewContext) -> glintdiff_core::comment_
     }
 }
 
-/// The `PR & Jira` tab of the canned review with the preview card of one of its links: the
-/// pointer is taken to rest on the link's line box where the tab draws it at 1320 × 820.
+/// The Overview of a canned review with the preview card of one of its links: the pointer is
+/// taken to rest on the link's line box where the page draws it at 1320 × 820.
 fn link_card_scene(s: &mut AppState, which: SampleCard) {
-    s.set_external(glintdiff_core::providers::sample_review_context());
+    overview_scene(s, SamplePage::Branch, SampleHost::Answered);
+    // Without the pull request the issues are high on the page.
+    s.set_external(glintdiff_core::providers::ExternalReviewContext {
+        pull_request: None,
+        ..glintdiff_core::providers::sample_review_context()
+    });
     show_pr_tab(s);
     s.clock = glintdiff_core::comment_time::sample_clock();
     let (previews, _) = glintdiff_core::link_preview::sample::previews(which);
     let rect = match which {
-        SampleCard::Issue => [1026.0, 492.0, 22.0, 17.0],
-        SampleCard::Offline => [1026.0, 635.0, 66.0, 17.0],
-        SampleCard::PullRequest | SampleCard::Loading => [1026.0, 573.0, 110.0, 17.0],
+        SampleCard::Issue => [1028.0, 504.4, 21.0, 15.0],
+        SampleCard::Offline => [1028.0, 663.4, 60.0, 15.0],
+        SampleCard::PullRequest | SampleCard::Loading => [1028.0, 600.4, 101.0, 15.0],
     };
     s.link_card.previews = previews;
     s.link_card.rect = Some(rect);
@@ -6477,6 +6494,33 @@ pub const SCENES: &[SceneDef] = &[
         s.about_open = false;
         s.peek_snippet = None;
         s.def_picker = None;
+    }),
+    ("overview-pull-request", |s| {
+        overview_scene(s, SamplePage::PullRequest, SampleHost::Answered);
+    }),
+    ("overview-unsynced", |s| {
+        overview_scene(s, SamplePage::Unsynced, SampleHost::NotAsked);
+    }),
+    ("overview-offline", |s| {
+        overview_scene(s, SamplePage::PullRequest, SampleHost::Offline);
+    }),
+    ("overview-signed-out", |s| {
+        overview_scene(s, SamplePage::PullRequest, SampleHost::SignedOut);
+    }),
+    ("overview-rate-limited", |s| {
+        overview_scene(s, SamplePage::PullRequest, SampleHost::RateLimited);
+    }),
+    ("overview-branch", |s| {
+        overview_scene(s, SamplePage::Branch, SampleHost::Answered);
+    }),
+    ("overview-behind", |s| {
+        overview_scene(s, SamplePage::BehindUpstream, SampleHost::Answered);
+    }),
+    ("overview-comparison", |s| {
+        overview_scene(s, SamplePage::Comparison, SampleHost::NotAsked);
+    }),
+    ("overview-long", |s| {
+        overview_scene(s, SamplePage::Long, SampleHost::Answered);
     }),
     ("issues", |s| {
         // A canned pull request and issue references, so the links can be inspected without
@@ -8514,6 +8558,8 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let held = s.pane_focus_held();
     // Answers of the worker: the change list, a file for the main pane, a definition.
     changed |= s.poll_worker();
+    // What the Overview says of the repository, once per change list.
+    changed |= s.ask_for_overview();
     // Incremental syntax highlight chunks from the dedicated background syntax thread.
     changed |= s.poll_syntax();
     // A blame of the Source view read on a thread of its own.

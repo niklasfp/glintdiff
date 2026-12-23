@@ -566,7 +566,9 @@ impl AppState {
 
     fn move_in_main_pane(&mut self, step: Move, tx: &mut Tx) {
         match self.tab() {
-            // The Overview has no cursor: the keys scroll it.
+            // The Overview has no cursor: the keys scroll it, and Enter goes on with the
+            // review.
+            WindowTab::Overview if step == Move::Activate => return self.continue_review(tx),
             WindowTab::Overview => {
                 let pos = self.frame.overview_scroll.get();
                 return scroll_viewport(tx, OVERVIEW_SCROLL_KEY, pos, step);

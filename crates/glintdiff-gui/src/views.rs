@@ -2,7 +2,7 @@
 //! - Top toolbar + optional `"Changes detected — press r to reload"` banner
 //! - Left file navigator (Triage Groups / Churn / Path / Unreviewed + filters)
 //! - Main diff viewer (Side-by-Side / Unified, `rune_kit::syntax`, intra-line word diff, inline comments)
-//! - Toggleable right side panel (`Comments`, `AST Symbols`, `PR & Jira`, `AI`)
+//! - Toggleable right side panel (`Comments`, `AST Symbols`, `File Info`, `AI`)
 //! - Command palette (`⌘K` / `Ctrl+K`) & Inline Comment Composer modals
 
 use std::borrow::Cow;
@@ -15,7 +15,6 @@ use glintdiff_core::diff::{DiffLine, DiffLineKind};
 use glintdiff_core::focus::FocusPane;
 use glintdiff_core::font_settings::ResolvedFonts;
 use glintdiff_core::git::{DiffTarget, FlatTreeRow};
-use glintdiff_core::references::IssuePin;
 use glintdiff_core::store::{CommentState, DerivedStatus, DiffSide, ReviewComment};
 use rune::{
     ChromeInsets, Color, Cursor, Drag, El, GrowthSpec, KeyEvent, Phase, PointerEvent, ScrollSpec,
@@ -32,8 +31,6 @@ use crate::focus_ui::{
     SIDE_PANEL_SCROLL_KEY, pane_region, track_side_panel_scroll,
 };
 use crate::frame_ui::WindowTab;
-use crate::links_ui::{link_label, linked_text};
-
 use crate::quit_ui::mount_quit_confirm;
 use crate::repository_ui::mount_switch_confirm;
 use crate::rows::{
@@ -105,7 +102,7 @@ pub fn render_app(
                 .child(render_nav_splitter(theme));
         }
         panes = panes.child(match s.tab() {
-            WindowTab::Overview => render_overview(s, theme, kit),
+            WindowTab::Overview => crate::overview_view::render(s, theme, kit),
             WindowTab::History if s.history.inspector.is_none() => {
                 crate::frame_ui::no_commit_pane(s, theme, kit)
             }
@@ -124,7 +121,9 @@ pub fn render_app(
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .child(crate::frame_ui::page_bar(s, theme, kit));
+            .children(
+                (s.tab() != WindowTab::Overview).then(|| crate::frame_ui::page_bar(s, theme, kit)),
+            );
         // Find takes its place in the layout, under the page's bar: it never covers a line.
         if s.find.is_some() && s.main_view_mode == MainViewMode::Source && s.tab_shows_file() {
             body = body.child(render_find_bar(s, theme, kit));
@@ -3333,39 +3332,6 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     pane_region(pane, FocusPane::Inspector, "Side panel", s, theme)
 }
 
-/// The widest the text of the Overview gets: a line longer than this is hard to read.
-const OVERVIEW_TEXT_WIDTH: f32 = 980.0;
-
-/// The Overview: the pull request, its description, its threads and its issues, or what is
-/// known without one, over the whole width of the page.
-fn render_overview(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let into = s.frame.overview_scroll.clone();
-    let body = col()
-        .w_full()
-        .max_w(OVERVIEW_TEXT_WIDTH)
-        .padding(16.0)
-        .child(render_pr_and_issues_body(s, theme, kit));
-    let pane = col()
-        .key(crate::focus_ui::OVERVIEW_PANE_KEY)
-        .grow(1.0)
-        .min_w(0.0)
-        .h_full()
-        .fill(theme.bg)
-        .child(
-            kit.scroll_bar(
-                col()
-                    .key(crate::focus_ui::OVERVIEW_SCROLL_KEY)
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(ScrollSpec::default())
-                    .on_scroll_offset(move |pos| into.set(pos))
-                    .child(body),
-            ),
-        );
-    pane_region(pane, FocusPane::Diff, "Overview", s, theme)
-}
-
 fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let msg = s.status_message.as_deref().unwrap_or(if s.queue.page.open {
         if cfg!(target_os = "macos") {
@@ -3387,9 +3353,7 @@ fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         }
     } else {
         match s.tab() {
-            WindowTab::Overview => {
-                "1-4 tabs · j/k scroll · S sync · P finish review · \\ changes · Q home · ⌘L switch to · ⌘K palette · r reload"
-            }
+            WindowTab::Overview => crate::overview_view::status_hints(s),
             WindowTab::Changes => {
                 "1-4 tabs · j/k move · n/p hunk · ] next file · v review file · x review hunk · c comment · i comments · m what is shown · \\ this line in Code · ⌘L switch to · ⌘K palette"
             }
@@ -4236,467 +4200,6 @@ static TAG_NEUTRAL: rune::Icon = crate::markdown_ui::outline_icon!(
     "glintdiff-tag-neutral",
     r#"<path d="M2.25 2.25H8.25L13.75 7.75L7.75 13.75L2.25 8.25Z"/><circle cx="5.25" cy="5.25" r="0.75" fill="currentColor"/>"#
 );
-
-fn render_pr_and_issues_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let mut stack = col().key("pr-jira-body").w_full().gap(8.0);
-
-    let mut actions = row().w_full().gap(6.0).child(
-        row()
-            .key("btn-sync-external")
-            .px(8.0)
-            .py(4.0)
-            .radius(5.0)
-            .fill(theme.bar)
-            .border(1.0, theme.border_subtle)
-            .on_press(|st: &mut AppState| st.sync_external())
-            .child(
-                text("Sync PR & Jira")
-                    .font(theme.small(kit))
-                    .color(theme.ink),
-            ),
-    );
-    if s.external.pull_request.is_some() {
-        actions = actions.child(
-            row()
-                .key("btn-open-publish")
-                .px(8.0)
-                .py(4.0)
-                .radius(5.0)
-                .fill(theme.accent)
-                .on_press(AppState::open_primary_action)
-                .child(
-                    text("Finish review")
-                        .font(theme.small(kit))
-                        .color(theme.on_accent),
-                ),
-        );
-    }
-    stack = stack.child(actions);
-
-    if let Some(ref pr) = s.external.pull_request {
-        let mut pr_card = col()
-            .key("pr-card")
-            .w_full()
-            .padding(8.0)
-            .gap(5.0)
-            .radius(6.0)
-            .fill(theme.bg)
-            .border(1.0, theme.border_subtle)
-            .child(
-                row()
-                    .w_full()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        link_label(format!("PR #{}", pr.number), Some(&pr.url), theme)
-                            .key("pr-link")
-                            .font(theme.ui_semibold(kit))
-                            .color(theme.accent),
-                    )
-                    .child(
-                        text(format!("[{}]", pr.state.to_uppercase()))
-                            .font(theme.mono_small(kit))
-                            .color(theme.good),
-                    ),
-            )
-            .child(
-                linked_text(s, &pr.title, theme)
-                    .key("pr-title")
-                    .wrap()
-                    .font(theme.small(kit))
-                    .color(theme.ink),
-            )
-            .child(
-                text(format!("{} ← {}", pr.base_ref, pr.head_ref))
-                    .font(theme.mono_small(kit))
-                    .color(theme.muted),
-            );
-
-        // The description, rendered from the Markdown it is written in.
-        let syn = syntax_theme(theme, kit);
-        if let Some(description) = crate::description_ui::render(s, theme, kit, &syn) {
-            pr_card = pr_card.child(description);
-        }
-
-        if !pr.checks.is_empty() {
-            pr_card = pr_card.child(
-                text(format!("CI CHECKS ({})", pr.checks.len()))
-                    .mt(4.0)
-                    .font(theme.section_heading(kit))
-                    .color(theme.muted),
-            );
-            for (idx, chk) in pr.checks.iter().enumerate() {
-                let badge = chk.badge();
-                let color = match badge {
-                    "✓" => theme.good,
-                    "✗" => theme.crit,
-                    "◔" => theme.warn,
-                    _ => theme.muted,
-                };
-                pr_card = pr_card.child(
-                    row()
-                        .key(format!("pr-check-{idx}"))
-                        .w_full()
-                        .gap(6.0)
-                        .child(text(badge).font(theme.mono_small(kit)).color(color))
-                        .child(
-                            col().grow(1.0).min_w(0.0).child(
-                                text(chk.name.clone())
-                                    .font(theme.small(kit))
-                                    .color(theme.ink_secondary),
-                            ),
-                        ),
-                );
-            }
-        }
-
-        // What the discussion could not bring this time: a cap, or a part GitHub did not
-        // answer for.
-        for (index, note) in pr.discussion.notes().into_iter().enumerate() {
-            pr_card = pr_card.child(
-                text(note)
-                    .key(format!("pr-discussion-note-{index}"))
-                    .wrap()
-                    .font(theme.small(kit))
-                    .color(theme.warn),
-            );
-        }
-
-        if !pr.threads.is_empty() {
-            pr_card = pr_card.child(
-                text(format!("PR THREADS ({})", pr.threads.len()))
-                    .mt(4.0)
-                    .font(theme.section_heading(kit))
-                    .color(theme.muted),
-            );
-            for (idx, th) in pr.threads.iter().enumerate() {
-                let thread_id = th.id.clone();
-                let mut place = row().w_full().gap(6.0).center_y().child(
-                    text(glintdiff_core::review_threads::location_label(th))
-                        .truncate()
-                        .min_w(0.0)
-                        .shrink()
-                        .font(theme.mono_small(kit))
-                        .color(theme.accent),
-                );
-                if th.is_resolved {
-                    place = place.child(text("resolved").font(theme.small(kit)).color(theme.good));
-                }
-                let mut thread = col()
-                    .key(format!("pr-thread-{idx}"))
-                    .w_full()
-                    .padding(6.0)
-                    .gap(2.0)
-                    .radius(4.0)
-                    .fill(theme.panel)
-                    .cursor(Cursor::Pointer)
-                    .on_background_press(move |st: &mut AppState, tx: &mut Tx| {
-                        if st.acts_on_drawn_repository() {
-                            st.jump_to_pr_thread(&thread_id, Some(tx));
-                        }
-                    })
-                    .child(place);
-                // The first comment of the thread, as Markdown under its author.
-                if let Some(first) = th.comments.first() {
-                    let replies = th.comments.len() - 1;
-                    thread = thread
-                        .child(
-                            text(match replies {
-                                0 => format!("@{}", first.author),
-                                1 => format!("@{} · 1 reply", first.author),
-                                n => format!("@{} · {n} replies", first.author),
-                            })
-                            .font(rune::TextStyle {
-                                weight: 600.0,
-                                ..theme.small(kit)
-                            })
-                            .color(theme.ink_secondary),
-                        )
-                        .child(render_comment_body(
-                            s,
-                            &first.body,
-                            "pr-thread-body",
-                            theme.small(kit),
-                            theme,
-                            kit,
-                            &syn,
-                        ));
-                }
-                pr_card = pr_card.child(thread);
-            }
-        }
-
-        // Review summaries and conversation comments, in the order they were written.
-        let entries = pr.discussion_entries();
-        if !entries.is_empty() {
-            pr_card = pr_card.child(
-                text(format!("DISCUSSION ({})", entries.len()))
-                    .mt(4.0)
-                    .font(theme.section_heading(kit))
-                    .color(theme.muted),
-            );
-            for (idx, entry) in entries.iter().enumerate() {
-                let mut heading = row()
-                    .w_full()
-                    .gap(6.0)
-                    .center_y()
-                    .flex_wrap()
-                    .child(
-                        text(format!("@{} {}", entry.author(), entry.phrase()))
-                            .font(rune::TextStyle {
-                                weight: 600.0,
-                                ..theme.small(kit)
-                            })
-                            .color(theme.ink_secondary),
-                    )
-                    .child(
-                        text(s.clock.short(entry.at()))
-                            .help(s.clock.full(entry.at()))
-                            .font(theme.small(kit))
-                            .color(theme.muted),
-                    );
-                if let Some(url) = entry
-                    .url()
-                    .filter(|u| glintdiff_core::references::is_http_url(u))
-                {
-                    heading = heading.child(el().grow(1.0)).child(
-                        link_label("Open", Some(url), theme)
-                            .key(format!("pr-discussion-open-{idx}"))
-                            .font(theme.small(kit)),
-                    );
-                }
-                let mut item = col()
-                    .key(format!("pr-discussion-{idx}"))
-                    .w_full()
-                    .padding(6.0)
-                    .gap(2.0)
-                    .radius(4.0)
-                    .fill(theme.panel)
-                    .child(heading);
-                if !entry.body().trim().is_empty() {
-                    item = item.child(render_comment_body(
-                        s,
-                        entry.body(),
-                        "pr-discussion-body",
-                        theme.small(kit),
-                        theme,
-                        kit,
-                        &syn,
-                    ));
-                }
-                pr_card = pr_card.child(item);
-            }
-        }
-
-        stack = stack.child(pr_card);
-    } else if s.is_syncing_external() {
-        stack = stack.child(crate::activity_ui::indicator(
-            "pr-sync-activity",
-            &glintdiff_core::activity::Activity::syncing_context(),
-            0,
-            theme,
-            kit,
-        ));
-    } else {
-        stack = stack.child(
-            text("No cached PR for this branch. Press S or click Sync PR & Jira.")
-                .wrap()
-                .font(theme.small(kit))
-                .color(theme.muted),
-        );
-    }
-
-    stack = stack.child(render_issue_rows(s, theme, kit));
-    stack
-}
-
-/// The review's issues: the primary issue first, then every other reference. Each key is a
-/// link, says where it was found, and can be pinned as the primary issue.
-fn render_issue_rows(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let mut stack = col().key("issue-rows").w_full().gap(8.0);
-    let rows = s.external.issue_rows();
-    let cleared = s.external.issue_pin == IssuePin::Cleared;
-
-    let small_button = |key: String, label: &str, pin: IssuePin| {
-        let label_key = format!("{key}-label");
-        row()
-            .key(key)
-            .px(7.0)
-            .py(2.0)
-            .radius(5.0)
-            .fill(theme.bar)
-            .border(1.0, theme.border_subtle)
-            .cursor(Cursor::Pointer)
-            .on_press(move |st: &mut AppState| st.set_issue_pin(pin.clone()))
-            .child(
-                text(label)
-                    .key(label_key)
-                    .font(theme.small(kit))
-                    .color(theme.ink_secondary),
-            )
-    };
-    let heading = |label: String| {
-        text(label)
-            .font(theme.section_heading(kit))
-            .color(theme.muted)
-    };
-
-    if rows.is_empty() {
-        return stack.child(
-            text("No issue references in the branch name, the commits or the pull request.")
-                .key("issue-none")
-                .wrap()
-                .font(theme.small(kit))
-                .color(theme.muted),
-        );
-    }
-    if cleared {
-        stack = stack.child(
-            row()
-                .key("issue-cleared")
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    col().grow(1.0).min_w(0.0).child(
-                        text("No primary issue (cleared by you).")
-                            .wrap()
-                            .font(theme.small(kit))
-                            .color(theme.warn),
-                    ),
-                )
-                .child(small_button(
-                    "btn-issue-auto".to_string(),
-                    "Deduce again",
-                    IssuePin::Auto,
-                )),
-        );
-    }
-
-    let related = rows.iter().filter(|r| !r.primary).count();
-    for (idx, issue) in rows.iter().enumerate() {
-        if issue.primary {
-            stack = stack.child(
-                row()
-                    .key("issue-primary-heading")
-                    .w_full()
-                    .center_y()
-                    .child(heading("PRIMARY ISSUE".to_string()))
-                    .child(el().grow(1.0))
-                    .child(small_button(
-                        "btn-issue-clear".to_string(),
-                        "No primary issue",
-                        IssuePin::Cleared,
-                    )),
-            );
-        } else if idx == rows.len() - related {
-            stack = stack.child(heading(format!("RELATED ({related})")));
-        }
-
-        let mut head = row().w_full().gap(6.0).center_y();
-        if issue.pinned {
-            head = head.child(text("★").font(theme.small(kit)).color(theme.warn));
-        }
-        head = head.child(
-            link_label(issue.key.to_string(), issue.url, theme)
-                .key(format!("issue-link-{idx}"))
-                .font(theme.ui_semibold(kit))
-                .color(theme.accent),
-        );
-        if let Some(details) = issue.details {
-            head = head.child(
-                text(format!("[{}]", details.state.label()))
-                    .font(theme.mono_small(kit))
-                    .color(theme.warn),
-            );
-            if let Some(kind) = details.kind_badge() {
-                head = head.child(text(kind).font(theme.small(kit)).color(theme.muted));
-            }
-        }
-        head = head.child(el().grow(1.0)).child(if issue.pinned {
-            small_button(format!("issue-pin-{idx}"), "Unpin", IssuePin::Auto)
-        } else {
-            small_button(
-                format!("issue-pin-{idx}"),
-                "Pin",
-                IssuePin::Pinned(issue.key.to_string()),
-            )
-        });
-
-        let mut card = col()
-            .key(format!("issue-card-{idx}"))
-            .w_full()
-            .padding(8.0)
-            .gap(4.0)
-            .radius(6.0)
-            .fill(theme.bg)
-            .border(1.0, theme.border_subtle)
-            .child(head);
-
-        if let Some(details) = issue.details {
-            card = card.child(
-                linked_text(s, &details.title, theme)
-                    .wrap()
-                    .font(theme.small(kit))
-                    .color(theme.ink),
-            );
-        }
-        let origin = if issue.url.is_some() {
-            issue.origin.clone()
-        } else {
-            format!("{} · no link", issue.origin)
-        };
-        card = card.child(
-            text(origin)
-                .key(format!("issue-origin-{idx}"))
-                .wrap()
-                .font(theme.small(kit))
-                .color(theme.muted),
-        );
-
-        if let Some(details) = issue.details {
-            let body = details
-                .acceptance_criteria_md
-                .as_deref()
-                .or(Some(details.description_md.as_str()))
-                .filter(|b| !b.is_empty());
-            if let Some(body) = body {
-                card = card.child(
-                    linked_text(s, body, theme)
-                        .wrap()
-                        .font(theme.small(kit))
-                        .color(theme.ink_secondary),
-                );
-            }
-            for (d_idx, doc) in details.linked_docs.iter().enumerate() {
-                let mut doc_el = col()
-                    .key(format!("issue-{idx}-doc-{d_idx}"))
-                    .w_full()
-                    .padding(6.0)
-                    .gap(2.0)
-                    .radius(4.0)
-                    .fill(theme.panel)
-                    .child(
-                        link_label(format!("Spec: {}", doc.title), Some(&doc.url), theme)
-                            .font(theme.small(kit))
-                            .color(theme.accent),
-                    );
-                if let Some(ref ex) = doc.excerpt_md {
-                    doc_el = doc_el.child(
-                        text(ex.clone())
-                            .wrap()
-                            .font(theme.small(kit))
-                            .color(theme.muted),
-                    );
-                }
-                card = card.child(doc_el);
-            }
-        }
-
-        stack = stack.child(card);
-    }
-    stack
-}
 
 fn mount_def_picker(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El>) {
     let Some(ref picker) = s.def_picker else {
