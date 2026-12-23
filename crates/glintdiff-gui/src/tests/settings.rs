@@ -700,9 +700,11 @@ fn reset_these_asks_first_and_does_only_its_page() {
     let dialog = "settings-reset-dialog";
     assert_eq!(accessible(&rt, dialog).1, "Reset General to the defaults?");
     let drawn = drawn_text(&rt);
-    for named in ["updates.check", "updates.channel", "ui.terminal_mouse"] {
-        assert!(drawn.contains(named), "{drawn}");
+    for named in ["Update checks", "Release channel"] {
+        // On its row, and in the question.
+        assert_eq!(drawn.matches(named).count(), 2, "{named}: {drawn}");
     }
+    assert!(!drawn.contains("updates.check"), "{drawn}");
     assert_eq!(rt.state.app_config, changed, "nothing is reset yet");
     // `Esc` keeps them, and the page stays.
     window_key(&mut rt, Key::Escape, plain());
@@ -736,6 +738,48 @@ fn reset_these_asks_first_and_does_only_its_page() {
     assert_eq!(rt.state.app_config, AppConfig::default());
     assert_eq!(file.config(), AppConfig::default());
     assert_eq!(rt.state.theme_spec, "dark");
+}
+
+#[test]
+fn the_question_calls_each_row_what_its_page_calls_it() {
+    let fx = create_fixture();
+    let file = SettingsFile::missing();
+    let mut state = start(&fx, &file);
+    state.open_settings();
+    let changed = everything_changed();
+    assert!(state.change_setting(SettingId::Theme, |c| *c = changed.clone()));
+    let mut rt = window_at(state, SettingsSection::General);
+    for section in SettingsSection::ALL {
+        show(&mut rt, section);
+        if rt.find("settings-reset-section-btn").is_none() {
+            continue;
+        }
+        let titles: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.key)
+            .filter(|key| key.starts_with("settings-") && key.ends_with("-title"))
+            .map(|key| text_of_key(&rt, &key))
+            .collect();
+        let rows = rt.state.changed_rows(section);
+        rt.update(|s, _| s.ask_reset_section());
+        settle(&mut rt);
+        let names: Vec<String> = (0..rows.len().min(12))
+            .map(|at| text_of_key(&rt, &format!("settings-reset-name-{at}")))
+            .collect();
+        window_key(&mut rt, Key::Escape, plain());
+        settle(&mut rt);
+        for (at, name) in names.iter().enumerate() {
+            let title = name.rsplit(": ").next().unwrap();
+            assert!(titles.iter().any(|t| t == title), "{section:?}: {name}");
+            // Two rows of one name are told apart by their group.
+            assert!(!names[..at].contains(name), "{section:?}: {name}");
+            assert!(
+                titles.iter().filter(|t| *t == title).count() == 1 || name.contains(": "),
+                "{section:?}: {name}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1247,14 +1291,16 @@ fn a_file_that_cannot_be_read_is_left_as_it_is_and_the_page_says_so() {
     assert_eq!(file.text(), damaged);
     assert!(rt.state.app_config.diff.ignore_whitespace);
 
-    // Once it is mended, what was changed meanwhile is written, and what is in it applies.
+    // Once it is mended, what is in it applies, and what was changed meanwhile and it says
+    // nothing about is written.
     std::fs::write(&file.path, damaged.replace("[diff\n", "[diff]\n")).unwrap();
     rt.update(|_, tx| tx.scroll_into_view("settings-file-retry"));
     click_shown(&mut rt, "settings-file-retry");
     assert!(rt.find(FILE_PROBLEM_KEY).is_none());
     assert!(rt.find("settings-diff-ws-failed").is_none());
     let saved = file.config();
-    assert_eq!(saved.ui.theme, "dracula");
+    assert_eq!(saved.ui.theme, "nord");
+    assert_eq!(rt.state.theme_spec, "nord");
     assert!(saved.diff.ignore_whitespace);
     assert_eq!(saved.diff.context_lines, 5);
     assert_eq!(rt.state.app_config, saved);
@@ -1289,7 +1335,7 @@ fn a_problem_elsewhere_in_the_file_does_not_stop_a_change() {
 
 /// A Mac whose settings are still where they were kept before, under a scratch home directory.
 #[cfg(unix)]
-fn mac_home(text: &str) -> (TempDir, PathBuf, ConfigPaths) {
+pub(super) fn mac_home(text: &str) -> (TempDir, PathBuf, ConfigPaths) {
     use glintdiff_core::config_paths::{PathEnv, Platform};
     let home = tempfile::tempdir().unwrap();
     let old = home

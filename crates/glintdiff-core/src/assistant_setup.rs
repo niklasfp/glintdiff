@@ -499,6 +499,35 @@ pub fn help(cfg: &AssistantConfig) -> &'static str {
     }
 }
 
+/// Whether an agent was chosen and nothing says how to start it: `config.toml` refuses that.
+/// An app that applies each choice at once keeps it in its form until there is a command.
+pub fn agent_is_open(cfg: &AssistantConfig) -> bool {
+    cfg.backend == AssistantBackend::Acp && cfg.acp.command.trim().is_empty()
+}
+
+/// `cfg` as the form shows it while an agent is being chosen that has no command yet.
+pub fn with_open_agent(cfg: &AssistantConfig) -> AssistantConfig {
+    let mut shown = cfg.clone();
+    shown.backend = AssistantBackend::Acp;
+    shown.acp.command.clear();
+    shown
+}
+
+/// What the form says while [`agent_is_open`]: what is missing, and what answers until then.
+pub fn open_agent_note(in_use: &AssistantConfig) -> String {
+    let until = match in_use.backend {
+        AssistantBackend::Off => "The assistant stays off until then.".to_string(),
+        AssistantBackend::Acp if agent_is_open(in_use) => {
+            "The assistant cannot answer until then.".to_string()
+        }
+        AssistantBackend::Acp => {
+            format!("“{}” stays in use until then.", in_use.acp.command.trim())
+        }
+        backend => format!("{} stays in use until then.", backend.short_label()),
+    };
+    format!("Pick an agent or enter the command that starts it. {until}")
+}
+
 /// What is still missing before the selected backend can work, if anything.
 pub fn problem(cfg: &AssistantConfig) -> Option<&'static str> {
     match cfg.backend {
@@ -686,6 +715,31 @@ mod tests {
         cfg.backend = AssistantBackend::Anthropic;
         cfg.backend = AssistantBackend::OpenAi;
         assert_eq!(cfg.openai.model, "llama3.3");
+    }
+
+    #[test]
+    fn an_agent_without_a_command_is_open_and_says_who_answers_until_then() {
+        let mut cfg = AssistantConfig::default();
+        assert!(!agent_is_open(&cfg));
+        for (backend, in_use) in [
+            (AssistantBackend::Off, "The assistant stays off until then."),
+            (
+                AssistantBackend::ClaudeCode,
+                "Claude Code stays in use until then.",
+            ),
+            (AssistantBackend::OpenAi, "OpenAI stays in use until then."),
+        ] {
+            cfg.backend = backend;
+            let shown = with_open_agent(&cfg);
+            assert!(agent_is_open(&shown));
+            assert_eq!(shown.claude_code, cfg.claude_code);
+            assert!(open_agent_note(&cfg).ends_with(in_use));
+        }
+        cfg.backend = AssistantBackend::Acp;
+        assert!(open_agent_note(&cfg).ends_with("The assistant cannot answer until then."));
+        cfg.acp.command = "my-agent --acp".to_string();
+        assert!(!agent_is_open(&cfg));
+        assert!(open_agent_note(&cfg).ends_with("“my-agent --acp” stays in use until then."));
     }
 
     #[test]

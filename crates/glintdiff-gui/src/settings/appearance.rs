@@ -25,7 +25,12 @@ pub(super) fn groups<'a>(cx: &Cx<'a>) -> Vec<Group<'a>> {
     let mut groups = vec![
         Group::new(
             "",
-            vec![Row::setting(SettingId::Theme, THEME_WORDS, theme_cards)],
+            vec![Row::setting(
+                SettingId::Theme,
+                "Theme",
+                THEME_WORDS,
+                theme_cards,
+            )],
         ),
         Group::new(
             "Window",
@@ -39,11 +44,7 @@ pub(super) fn groups<'a>(cx: &Cx<'a>) -> Vec<Group<'a>> {
                     |c| c.ui.inspector_open,
                     |c, on| c.ui.inspector_open = on,
                 ),
-                Row::setting(
-                    SettingId::Renderer,
-                    format!("{RENDERER_WORDS} Renderer"),
-                    renderer,
-                ),
+                Row::setting(SettingId::Renderer, "Renderer", RENDERER_WORDS, renderer),
             ],
         ),
     ];
@@ -259,11 +260,13 @@ fn motion<'a>() -> Group<'a> {
         vec![
             Row::setting(
                 SettingId::AnimationMode,
+                "Animations",
                 "animations motion master mode auto on off reduce reduced accessibility",
                 motion_mode,
             ),
             Row::setting(
                 SettingId::AnimationSpeed,
+                "Speed",
                 "animations motion transition speed scale instant fast normal relaxed slow slider",
                 motion_speed,
             ),

@@ -402,6 +402,31 @@ impl ProviderSetup {
         }
     }
 
+    /// Whether something was chosen or typed here that `cfg` does not have, because the
+    /// connection is not filled in yet.
+    pub fn is_unfinished(&self, cfg: &AppConfig) -> bool {
+        self.problem().is_some() && !self.same_values(&Self::from_config(self.kind, cfg))
+    }
+
+    /// The stored settings changed from `before` to `now`, whether by this form or by somebody
+    /// else. What was not changed here follows them; what is typed and not stored stays.
+    pub fn follow(&mut self, before: &AppConfig, now: &AppConfig) {
+        let before = Self::from_config(self.kind, before);
+        let now = Self::from_config(self.kind, now);
+        if self.method == before.method {
+            self.method = now.method;
+        }
+        for field in SetupField::TEXT_FIELDS {
+            if self.value(field).trim() == before.value(field).trim() {
+                self.set_value(field, now.value(field));
+            }
+        }
+        self.server_name = now.server_name;
+        self.original_entry = now.original_entry;
+        self.stdio_env = now.stdio_env;
+        self.http_headers = now.http_headers;
+    }
+
     /// Resolution status of a secret reference field.
     pub fn secret_status(&self, field: SetupField) -> SecretStatus {
         let value = self.value(field).trim();
@@ -543,6 +568,21 @@ impl ProviderSetups {
     pub fn apply(&self, cfg: &mut AppConfig) {
         for kind in ProviderKind::ALL {
             self.get(kind).apply(cfg);
+        }
+    }
+
+    /// Whether a connection is chosen or typed that is not filled in yet
+    /// ([`ProviderSetup::is_unfinished`]).
+    pub fn is_unfinished(&self, cfg: &AppConfig) -> bool {
+        ProviderKind::ALL
+            .into_iter()
+            .any(|kind| self.get(kind).is_unfinished(cfg))
+    }
+
+    /// [`ProviderSetup::follow`] for every form.
+    pub fn follow(&mut self, before: &AppConfig, now: &AppConfig) {
+        for kind in ProviderKind::ALL {
+            self.get_mut(kind).follow(before, now);
         }
     }
 }
@@ -744,6 +784,82 @@ mod tests {
         setup.apply(&mut cfg);
         assert_eq!(cfg.github.backend, GitHubBackend::GhCliOrRest);
         assert_eq!(cfg.mcp_servers, original.mcp_servers);
+    }
+
+    /// `edit` on the form of `kind`, stored at once, as the desktop app does.
+    fn store(form: &mut ProviderSetup, cfg: &mut AppConfig, edit: impl FnOnce(&mut ProviderSetup)) {
+        let before = cfg.clone();
+        edit(form);
+        form.apply(cfg);
+        form.follow(&before, cfg);
+    }
+
+    #[test]
+    fn a_server_that_was_stored_stays_when_another_connection_is_chosen() {
+        for old in [None, Some("old-server --a")] {
+            let mut cfg = AppConfig::default();
+            let mut form = ProviderSetup::from_config(ProviderKind::GitHub, &cfg);
+            if let Some(old) = old {
+                form.method = ConnectionMethod::Mcp;
+                store(&mut form, &mut cfg, |f| {
+                    f.set_value(SetupField::McpServer, old)
+                });
+            } else {
+                form.method = ConnectionMethod::Mcp;
+            }
+            store(&mut form, &mut cfg, |f| {
+                f.set_value(SetupField::McpServer, "new-server");
+            });
+            let stored = cfg.mcp_servers.clone();
+            store(&mut form, &mut cfg, |f| f.method = ConnectionMethod::GhCli);
+            assert_eq!(cfg.github.backend, GitHubBackend::GhCliOrRest);
+            assert_eq!(cfg.mcp_servers, stored, "{old:?}");
+            store(&mut form, &mut cfg, |f| f.method = ConnectionMethod::Mcp);
+            assert_eq!(cfg.mcp_servers, stored, "{old:?}");
+        }
+    }
+
+    #[test]
+    fn a_form_follows_what_somebody_else_stored_and_keeps_what_is_typed() {
+        let before = AppConfig::default();
+        let mut form = ProviderSetup::from_config(ProviderKind::Atlassian, &before);
+        assert!(!form.is_unfinished(&before));
+        form.method = ConnectionMethod::JiraRest;
+        form.set_value(SetupField::Email, "dev@example.com");
+        assert!(form.is_unfinished(&before));
+
+        let mut now = before.clone();
+        now.atlassian.token_env = Some("THEIR_TOKEN".to_string());
+        now.mcp_servers.insert(
+            "atlassian".to_string(),
+            McpServerConfig::Stdio {
+                command: "their-server".to_string(),
+                args: Vec::new(),
+                env: BTreeMap::from([("K".to_string(), "v".to_string())]),
+            },
+        );
+        form.follow(&before, &now);
+        assert_eq!(form.method, ConnectionMethod::JiraRest);
+        assert_eq!(form.email, "dev@example.com");
+        assert_eq!(form.token, "THEIR_TOKEN");
+        assert!(form.is_unfinished(&now));
+
+        // Finished, it leaves what they stored as it is.
+        let mut stored = now.clone();
+        store(&mut form, &mut stored, |f| {
+            f.set_value(SetupField::BaseUrl, "https://acme.atlassian.net");
+        });
+        assert!(!form.is_unfinished(&stored));
+        assert_eq!(stored.mcp_servers, now.mcp_servers);
+        assert_eq!(stored.atlassian.token_env, now.atlassian.token_env);
+
+        // With nothing typed it is what is stored.
+        let mut plain = ProviderSetup::from_config(ProviderKind::Atlassian, &before);
+        plain.follow(&before, &stored);
+        assert_eq!(
+            plain,
+            ProviderSetup::from_config(ProviderKind::Atlassian, &stored)
+        );
     }
 
     #[test]

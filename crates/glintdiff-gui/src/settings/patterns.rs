@@ -76,16 +76,18 @@ impl AppState {
         self.patterns_ui.fetch.is_some()
     }
 
-    /// Starts the section afresh when Settings opens: the stored patterns are read, and a
-    /// draft or a question left from last time is dropped. An import that is still running
-    /// stays marked as running.
+    /// Settings opens: the stored patterns are read, and a question or a sentence left from last
+    /// time is dropped. A pattern that is being typed stays, as other texts do. An import that is
+    /// still running stays marked as running.
     pub fn open_patterns(&mut self) {
-        let importing = self.patterns_ui.fetch.is_some();
-        self.patterns_ui.form = PatternForm::default();
-        self.patterns_ui.form.importing = importing;
-        self.patterns_ui.confirm_remove = None;
-        self.patterns_ui.card = false;
-        self.patterns_ui.sync_inputs();
+        let ui = &mut self.patterns_ui;
+        ui.confirm_remove = None;
+        if !(ui.card && ui.form.draft_is_unsaved()) {
+            ui.form = PatternForm::default();
+            ui.form.importing = ui.fetch.is_some();
+            ui.card = false;
+            ui.sync_inputs();
+        }
         self.reload_patterns();
     }
 

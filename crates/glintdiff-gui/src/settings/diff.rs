@@ -22,6 +22,7 @@ pub(super) fn groups<'a>(_: &Cx<'a>) -> Vec<Group<'a>> {
             vec![
                 Row::setting(
                     SettingId::ContextLines,
+                    "Context lines",
                     "diff navigation default context lines hunk unchanged",
                     context_lines,
                 ),
@@ -45,6 +46,7 @@ pub(super) fn groups<'a>(_: &Cx<'a>) -> Vec<Group<'a>> {
                 ),
                 Row::setting(
                     SettingId::SideBySideMinCols,
+                    "Side by side from",
                     "diff navigation side by side from split min columns threshold unified terminal",
                     side_by_side,
                 ),
@@ -201,6 +203,7 @@ pub(super) fn editor_groups<'a>(_: &Cx<'a>) -> Vec<Group<'a>> {
         "",
         vec![Row::setting(
             SettingId::EditorCommand,
+            "Command",
             EDITOR_WORDS,
             editor_command,
         )],

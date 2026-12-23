@@ -12,9 +12,13 @@
 
 use std::collections::BTreeMap;
 
-use glintdiff_core::config::{AppConfig, CommentsConfig, ReviewQueueConfig};
+use glintdiff_core::assistant_setup::AssistantField;
+use glintdiff_core::config::{
+    AppConfig, AssistantBackend, CommentsConfig, McpServerConfig, ReviewQueueConfig,
+};
 use glintdiff_core::provider_setup::ProviderSetups;
 use glintdiff_core::settings_changes::{Section, SettingId};
+use glintdiff_core::theme::ThemeOverride;
 use rune::{Key, KeyEvent, TextEdit, Tx};
 use rune_kit::SelectState;
 
@@ -124,35 +128,54 @@ impl SettingsSection {
     }
 }
 
-/// A list that lost something by one press, and how it was before: what **Undo** puts back.
-/// It is offered only while the list is still what that press made of it.
+/// Something of the reviewer's own that one press took out of a setting, and how it was before:
+/// what **Undo** puts back. It is offered only while the setting is still what that press made
+/// of it.
 pub(crate) struct Undo {
-    /// The setting the list is.
-    pub(crate) of: SettingId,
+    pub(crate) of: RowRef,
     /// What happened, as the line with **Undo** says it.
     pub(crate) said: String,
-    before: ListSetting,
-    after: ListSetting,
+    before: Undoable,
+    after: Undoable,
 }
 
-/// The value of a setting that is a list.
+/// The value of a row whose removals can be undone.
 #[derive(Clone, PartialEq)]
-enum ListSetting {
+enum Undoable {
     Labels(CommentsConfig),
     /// The views, and the one Home opens on, which goes with its view.
     Views(ReviewQueueConfig),
+    /// Who answers, and the command of the agent.
+    Agent(AssistantBackend, String),
+    /// The custom themes, the theme overrides and the MCP servers.
+    Entries(
+        BTreeMap<String, ThemeOverride>,
+        Box<Option<ThemeOverride>>,
+        BTreeMap<String, McpServerConfig>,
+    ),
 }
 
-impl ListSetting {
-    fn of(id: SettingId, config: &AppConfig) -> Option<Self> {
-        match id {
-            SettingId::CommentLabels => Some(Self::Labels(config.comments.clone())),
-            SettingId::ReviewQueueViews => Some(Self::Views(ReviewQueueConfig {
+impl Undoable {
+    fn of(row: &RowRef, config: &AppConfig) -> Option<Self> {
+        match row {
+            RowRef::Setting(SettingId::CommentLabels) => {
+                Some(Self::Labels(config.comments.clone()))
+            }
+            RowRef::Setting(SettingId::ReviewQueueViews) => Some(Self::Views(ReviewQueueConfig {
                 views: config.review_queue.views.clone(),
                 home_view: config.review_queue.home_view.clone(),
                 ..ReviewQueueConfig::default()
             })),
-            _ => None,
+            RowRef::Setting(SettingId::Assistant(AssistantField::AcpAgent)) => Some(Self::Agent(
+                config.assistant.backend,
+                config.assistant.acp.command.clone(),
+            )),
+            RowRef::Setting(_) => None,
+            RowRef::Entry(..) => Some(Self::Entries(
+                config.themes.clone(),
+                Box::new(config.ui.theme_overrides.clone()),
+                config.mcp_servers.clone(),
+            )),
         }
     }
 
@@ -162,6 +185,15 @@ impl ListSetting {
             Self::Views(queue) => {
                 config.review_queue.views = queue.views;
                 config.review_queue.home_view = queue.home_view;
+            }
+            Self::Agent(backend, command) => {
+                config.assistant.backend = backend;
+                config.assistant.acp.command = command;
+            }
+            Self::Entries(themes, overrides, servers) => {
+                config.themes = themes;
+                config.ui.theme_overrides = *overrides;
+                config.mcp_servers = servers;
             }
         }
     }
@@ -180,10 +212,14 @@ pub struct GuiSettingsState {
     pub texts: BTreeMap<SettingId, SettingText>,
     /// How each provider connects. Ahead of the settings while a connection is not filled in.
     pub providers: ProviderSetups,
+    /// An agent is being chosen as the assistant, and there is no command yet that starts it.
+    pub(crate) choosing_agent: bool,
     /// Why the last change of a row was not applied.
     pub problems: apply::RowNotes,
     /// Rows whose change applies and could not be written.
     pub failed: apply::RowNotes,
+    /// Rows whose change waited to be written until the file said something else.
+    pub(crate) dropped: apply::RowNotes,
     /// What is wrong with the settings file, while it cannot be read.
     pub unreadable: Option<String>,
     /// The page **Reset these** asks about.
@@ -233,6 +269,28 @@ impl GuiSettingsState {
         self.texts.values().any(SettingText::is_dirty)
             || self.labels.draft_is_unsaved()
             || self.views.draft_is_unsaved()
+    }
+
+    /// What is typed or chosen here and does not apply, each as a line of a question about
+    /// losing it. `config` is what applies.
+    pub(crate) fn unfinished(&self, config: &AppConfig) -> Vec<&'static str> {
+        [
+            (
+                self.has_unused_text(),
+                "What you typed in Settings and is not applied",
+            ),
+            (
+                self.providers.is_unfinished(config),
+                "A connection in Settings that is not filled in",
+            ),
+            (
+                self.choosing_agent,
+                "An assistant in Settings that is not filled in",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(is, line)| is.then_some(line))
+        .collect()
     }
 }
 
@@ -299,6 +357,7 @@ impl AppState {
         self.settings.reset_question = None;
         self.settings.home_select = SelectState::default();
         self.settings.undo = None;
+        self.settings.dropped.clear();
         self.settings.search_query = TextEdit::default();
         self.settings.modified_only = false;
         self.fonts_ui.picker_open = None;
@@ -321,6 +380,8 @@ impl AppState {
     /// Quitting was confirmed: what is typed here and not applied is let go.
     pub(crate) fn discard_setting_texts(&mut self) {
         self.settings.texts.clear();
+        self.settings.providers = ProviderSetups::from_config(&self.app_config);
+        self.settings.choosing_agent = false;
         self.sync_setting_texts();
         self.close_label_card();
         self.close_view_card();

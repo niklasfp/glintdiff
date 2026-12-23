@@ -54,7 +54,15 @@ is where you left it. A Code Mode agent goes on behind the page.
   it, and the setting keeps the value it had.
 - **What differs from the default** has a **Reset** next to its title, which puts that one row
   back. Each section shows how many of its settings differ, and **Changed only** lists them all.
-  **Reset these** at the top of a section resets every setting of it, after a question.
+  **Reset these** at the top of a section resets every setting of it, after a question that
+  names the rows.
+- **What needs more than one step waits in its row.** Choosing ACP as the assistant asks for an
+  agent or its command, and a new way to connect a provider for what it needs. Until that is
+  filled in, the row says what is missing, nothing is written, and the assistant or connection
+  you had stays in use. It is still there when you leave Settings and come back.
+- **Undo** brings back what cannot be typed again in a moment: a removed label, view, MCP server
+  or other entry of the file, and a command of your own that a known agent took the place of. It
+  is there until the next such change or until you go to another section.
 - **The search field** (`⌘F` / `Ctrl+F` or `/`) finds a setting in any section by its name, what
   it does or a related word.
 - **The keyboard:** `↑` / `↓` or `j` / `k` go through the sections, `Tab` goes to the settings
@@ -70,10 +78,16 @@ is where you left it. A Code Mode agent goes on behind the page.
   is running.
 
 **When a change cannot be written,** it is used until GlintDiff is closed, and its row says why
-it was not saved. It is tried again with the next change, and when Settings is opened again. A
+it was not saved. It is tried again with the next change, and when Settings is opened again;
+other changes are saved meanwhile. When the file has another value for that setting by then, the
+file wins and the row says that your change was dropped. A
 `config.toml` that cannot be read, because of a typing error for example, is never overwritten:
 the page says what is wrong and where, **Try again** reads the file again once you corrected it,
 and until then every change lasts until GlintDiff is closed.
+
+**Quitting** waits a moment for a change that is still being written. If one could not be saved,
+or a connection, an assistant or a text in Settings is not finished, GlintDiff says so and asks
+before it closes.
 
 ## Settings in the terminal app
 
@@ -92,8 +106,14 @@ write the file the same way:
   the keys of the changed settings are set in it. What another GlintDiff or you in an editor
   changed in the meantime is kept. A change made elsewhere shows in the desktop app with its
   next write.
+- **What belongs together is written together.** A list of plain values, such as the `args` of
+  an MCP server, is one value, and a server's `command` and `args` are written as a pair: when
+  two apps change the same server, the later one wins with both.
 - **The rest stays byte for byte:** comments, the order of the keys, blank lines, line endings
   and keys GlintDiff does not know.
+- **A comment is never removed.** One at the end of a line (`context_lines = 9 # nine`) stays on
+  a line of its own when that setting goes back to its default and its key is removed. Setting it
+  again adds the key where a new key goes, not back in front of the comment.
 - **A setting back at its default is removed from the file.** A key you wrote with the default
   value yourself stays as long as you do not change that setting. An empty `[section]` line
   stays too.
@@ -101,7 +121,9 @@ write the file the same way:
   `config.toml` (`.config.toml.lock`, which it removes again, except on Windows). When the lock is not free within a few
   seconds nothing is written, and a message says so.
 - The new file takes the old one's place in one step and keeps its permissions, so a crash or a
-  full disk never leaves half a file. When `config.toml` is a symbolic link, the file it leads
+  full disk never leaves half a file. A `config.toml` that is made new can be read by you alone.
+  A temporary file (`.config.toml.tmp.…`) that a killed GlintDiff left behind is removed by the
+  next write. When `config.toml` is a symbolic link, the file it leads
   to is replaced and the link stays. A read-only `config.toml` is not written.
 
 ## macOS: settings saved by an earlier version
@@ -116,7 +138,8 @@ you saved there keeps working, and GlintDiff never deletes, moves or changes any
 - **The first change moves them:** a change in Settings (in the terminal app, its **Save**)
   writes `config.toml` in the configuration folder, with everything the old file says, and
   leaves the old file in place; the status line names both files that one time. From then on
-  only the new file is read, and nothing more is said.
+  only the new file is read, and nothing more is said. The new file is never readable by more
+  people than the old one was.
 - **A file in both places:** the one in the configuration folder is read and the old one is
   ignored.
 - **`themes/`:** theme files are loaded from both folders. With a file of the same name in
@@ -449,7 +472,7 @@ This is the one Settings section that is not part of `config.toml`. Patterns bel
 - **No reset touches them:** the section has no **Reset these** in the desktop app, and in the terminal app `D` and `u` say why they do nothing.
 - **Removing** asks first, because a pattern belongs to the repository and everybody who works in it. The message names the removed prefix and template in full, and the removed pattern is kept in the add form, so adding it again undoes the removal.
 - **Import from GitHub** is the only action that uses the network. It runs only when you activate it, in the background, and merges: stored patterns with other prefixes are kept. GitHub shows autolink references to repository admins only; a failure (remote not on GitHub, no admin access, not signed in) is said in the section.
-- The patterns are read again when Settings opens, when the section is opened, and after each change, so a change made elsewhere (`glintdiff autolink add` in a terminal) shows up.
+- The patterns are read again when Settings opens, when the section is opened, and after each change, so a change made elsewhere (`glintdiff autolink add` in a terminal) shows up. In the desktop app a pattern you were typing is still in its card when you leave Settings and come back.
 
 ## MCP servers of the providers
 

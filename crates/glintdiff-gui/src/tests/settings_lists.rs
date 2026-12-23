@@ -263,7 +263,7 @@ fn patterns_are_not_in_the_settings_file_and_no_reset_touches_them() {
     settle(&mut rt);
     assert!(rt.find("settings-pattern-0").is_none());
 
-    // What was typed into the card and not stored is gone when Settings opens again.
+    // What was typed into the card and not stored is still there when Settings opens again.
     click(&mut rt, "settings-modified-only");
     settle(&mut rt);
     click_shown(&mut rt, "settings-pattern-add");
@@ -271,8 +271,21 @@ fn patterns_are_not_in_the_settings_file_and_no_reset_touches_them() {
     rt.update(|s, _| s.close_settings());
     settle(&mut rt);
     show(&mut rt, SettingsSection::Patterns);
-    assert!(rt.state.patterns_ui.form.draft.is_blank());
+    assert!(rt.find("settings-pattern-prefix-input").is_some());
+    assert_eq!(rt.state.patterns_ui.prefix.text, "TMP-");
+    assert_eq!(
+        rt.state.patterns_ui.template.text,
+        "https://tmp.example.com/<num>"
+    );
     assert_eq!(stored_patterns(&rt).len(), 2);
+    click_shown(&mut rt, "settings-pattern-submit");
+    assert_eq!(stored_patterns(&rt).len(), 3);
+    // A card nothing was typed into is closed.
+    click_shown(&mut rt, "settings-pattern-add");
+    rt.update(|s, _| s.close_settings());
+    settle(&mut rt);
+    show(&mut rt, SettingsSection::Patterns);
+    assert!(rt.find("settings-pattern-prefix-input").is_none());
 }
 
 /// Calls of [`counting_fetch`]: how often the import asked in
@@ -558,7 +571,9 @@ fn an_undo_is_offered_only_while_the_list_is_as_the_removal_left_it() {
     assert!(rt.find("settings-undo").is_some());
     click_shown(&mut rt, "settings-label-entry-0-blocking");
     assert!(rt.find("settings-undo").is_none());
-    rt.update(|s, _| s.undo_setting_removal());
+    rt.update(|s, _| {
+        s.undo_setting_removal();
+    });
     assert_eq!(custom_label_names(&rt), ["idea"]);
 
     // Reset of the row takes all of them, and can be undone too.
@@ -755,7 +770,9 @@ fn the_view_home_opens_on_is_chosen_and_follows_its_view() {
     assert_eq!(file.config().review_queue.home_view, "My changes");
     rt.update(|s, _| s.remove_queue_view(mine));
     assert_eq!(file.config().review_queue.home_view, "");
-    rt.update(|s, _| s.undo_setting_removal());
+    rt.update(|s, _| {
+        s.undo_setting_removal();
+    });
     assert_eq!(file.config().review_queue.home_view, "My changes");
 
     // The old keys are as they were written, and Home opens on the view.

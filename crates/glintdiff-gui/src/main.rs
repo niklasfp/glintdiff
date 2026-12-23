@@ -283,8 +283,8 @@ fn main() {
     // work would be lost; never block OS logout/shutdown (`QuitReason::SessionEnd`).
     .on_quit_request_with_reason(quit_ui::on_quit_request)
     // Quitting normally: cancel any active assistant task, finish the writes of the settings and
-    // clear the reports of panics that
-    // were caught in this run, unless the user was shown one (a preview that failed).
+    // clear the reports of panics that were caught in this run, unless the user was shown one (a
+    // preview that failed).
     .on_quit(|s: &mut AppState, _| {
         s.assistant_runners.cancel();
         s.finish_settings_writes();

@@ -23,6 +23,7 @@ mod open_items;
 mod repositories;
 mod settings;
 mod settings_lists;
+mod settings_unfinished;
 mod switcher;
 
 use crate::compare_ui::CompareMode;
@@ -23726,7 +23727,10 @@ fn settings_turns_code_mode_on_and_off_and_finds_the_row() {
 }
 
 #[test]
-fn turning_code_mode_off_stops_the_agent_at_once() {
+fn turning_code_mode_off_stops_the_agent_and_cancels_its_waiting_card_at_once() {
+    use glintdiff_core::assistant::RunnerUpdate;
+    use glintdiff_core::assistant::code_mode::PermissionDecision;
+
     let fx = create_fixture();
     let home = tempfile::tempdir().unwrap();
     let mut state = code_mode_state(&fx, home.path());
@@ -23736,13 +23740,22 @@ fn turning_code_mode_off_stops_the_agent_at_once() {
         .assistant_runners
         .runner_mut(glintdiff_core::assistant::code_mode::AssistantMode::Code)
         .hold_busy_for_tests();
+    let mut asked = held.ask_permission();
+    state.code_assistant.begin_turn("Round the total.");
+    state.apply_code_update(RunnerUpdate::Event(edit_request(asked.id, true)));
     let mut rt = polled_window(state);
     open_assistant_settings(&mut rt);
     assert!(rt.state.code_mode(), "it goes on under Settings");
     assert!(!held.is_cancelled());
+    assert_eq!(asked.answer(), None, "the card waits");
+    assert!(rt.state.code_assistant.waiting_permission().is_some());
     click_shown(&mut rt, "settings-assistant-allow-code-mode-control");
     assert!(held.is_cancelled());
     assert!(!rt.state.code_mode());
+    assert_eq!(asked.answer(), Some(PermissionDecision::Cancelled));
+    rt.update(|s, _| s.close_settings());
+    frames(&mut rt);
+    assert!(rt.find(crate::code_mode_ui::PERMISSION_CARD_KEY).is_none());
 }
 
 #[test]

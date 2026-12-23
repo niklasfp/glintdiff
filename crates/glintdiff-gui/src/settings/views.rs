@@ -171,7 +171,7 @@ impl AppState {
     pub fn remove_queue_view(&mut self, index: usize) {
         let editing = self.settings.views.draft.editing.is_some();
         self.with_undo(
-            SettingId::ReviewQueueViews,
+            &SettingId::ReviewQueueViews.into(),
             |s| said(&s.settings.views),
             |s| {
                 s.change_views(|form, queue| form.remove(&mut queue.views, index));
@@ -189,7 +189,7 @@ impl AppState {
     pub fn restore_builtin_queue_views(&mut self) {
         let editing = self.settings.views.draft.editing.is_some();
         self.with_undo(
-            SettingId::ReviewQueueViews,
+            &SettingId::ReviewQueueViews.into(),
             |s| said(&s.settings.views),
             |s| {
                 s.change_views(|form, queue| form.restore_builtins(&mut queue.views));
@@ -236,19 +236,21 @@ pub(super) fn groups<'a>(cx: &Cx<'a>) -> Vec<Group<'a>> {
                     "settings-toggle-review-queue",
                     "Review Queue on Home",
                     "The pull requests that involve you, from the hosts you are signed in to. \
-                     Turning it off deletes the saved list.",
+                     Turning it off deletes the saved list and what you snoozed.",
                     QUEUE_WORDS,
                     |c| c.review_queue.enabled,
                     |c, on| c.review_queue.enabled = on,
                 ),
                 Row::setting(
                     SettingId::ReviewQueueRefresh,
-                    format!("{REFRESH_WORDS} Refresh after"),
+                    "Refresh after",
+                    REFRESH_WORDS,
                     refresh,
                 ),
                 Row::setting(
                     SettingId::ReviewQueueHomeView,
-                    format!("{HOME_SEARCH_TERMS} {HOME_VIEW_TITLE}"),
+                    HOME_VIEW_TITLE,
+                    HOME_SEARCH_TERMS,
                     home_view,
                 ),
             ],
@@ -257,6 +259,7 @@ pub(super) fn groups<'a>(cx: &Cx<'a>) -> Vec<Group<'a>> {
             "",
             vec![Row::setting(
                 SettingId::ReviewQueueViews,
+                HEADING,
                 words,
                 move |cx| view_list(&views, cx),
             )],

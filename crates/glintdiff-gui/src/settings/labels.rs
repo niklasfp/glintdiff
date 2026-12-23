@@ -92,7 +92,7 @@ impl AppState {
     /// Remove on a label. It can be undone.
     pub fn remove_comment_label(&mut self, id: LabelRowId) {
         self.with_undo(
-            SettingId::CommentLabels,
+            &SettingId::CommentLabels.into(),
             |s| said(&s.settings.labels),
             |s| {
                 s.change_labels(|form, comments| form.remove(&mut comments.labels, id));
@@ -142,6 +142,7 @@ pub(super) fn groups<'a>(cx: &Cx<'a>) -> Vec<Group<'a>> {
     let names: Vec<String> = custom.iter().map(words).collect();
     let own = Row::setting(
         SettingId::CommentLabels,
+        CUSTOM_HEADING,
         format!("{SEARCH_TERMS} add new edit name {}", names.join(" ")),
         move |cx| own_labels(&custom, cx),
     );

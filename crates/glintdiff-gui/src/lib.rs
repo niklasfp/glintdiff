@@ -600,6 +600,10 @@ pub struct AppState {
     /// Pending quit or update-restart confirmation while unsaved drafts or active assistant tasks
     /// exist.
     pub(crate) quit_confirm: Option<quit_ui::PendingQuit>,
+    /// A quit that goes on once the settings are written.
+    pub(crate) quit_waits: Option<rune::QuitReason>,
+    /// Quitting was confirmed: a change in Settings that is not saved is let go.
+    pub(crate) quit_drops_changes: bool,
 
     pub entries: Vec<ReviewedFileEntry>,
     pub summary: ReviewProgressSummary,
@@ -1088,6 +1092,8 @@ impl AppState {
             repository: repository_ui::RepositoryUi::default(),
             cold_trim: cold_trim::ColdTrim::default(),
             quit_confirm: None,
+            quit_waits: None,
+            quit_drops_changes: false,
             entries: Vec::new(),
             summary: ReviewProgressSummary::default(),
             all_comments: Vec::new(),
@@ -6428,6 +6434,25 @@ pub const SCENES: &[SceneDef] = &[
             |form| form.set_method_index(1),
         );
     }),
+    ("settings-server-removed", |s| {
+        // An MCP server was removed from the file, which can be undone.
+        use glintdiff_core::settings_changes::EntryTable;
+        settings_scene(s, settings::SettingsSection::Providers, |c| {
+            let server = glintdiff_core::config::McpServerConfig::Stdio {
+                command: "example-mcp".to_string(),
+                args: Vec::new(),
+                env: Default::default(),
+            };
+            c.mcp_servers.insert("example".to_string(), server);
+        });
+        s.reset_setting_row(&settings::RowRef::Entry(
+            EntryTable::McpServers,
+            "example".to_string(),
+        ));
+        // A scene has no settings file, which the row would say.
+        s.settings.failed.clear();
+        s.settings.scroll_to = Some("settings-entries-notice".to_string());
+    }),
     ("settings-review-queue", |s| {
         settings_scene(s, settings::SettingsSection::QueueViews, |c| {
             c.review_queue.enabled = true;
@@ -6479,6 +6504,16 @@ pub const SCENES: &[SceneDef] = &[
         settings_scene(s, settings::SettingsSection::Assistant, |c| {
             assistant_setup::set_choice_index(&mut c.assistant, AssistantField::Backend, 4);
             assistant_setup::set_choice_index(&mut c.assistant, AssistantField::AcpAgent, 1);
+        });
+    }),
+    ("settings-assistant-agent-open", |s| {
+        // ACP is chosen and no agent yet: the assistant in use answers until there is one.
+        use glintdiff_core::assistant_setup::{self, AssistantField};
+        settings_scene(s, settings::SettingsSection::Assistant, |c| {
+            c.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
+        });
+        s.change_assistant(AssistantField::Backend, |assistant| {
+            assistant_setup::set_choice_index(assistant, AssistantField::Backend, 4);
         });
     }),
     // Down at the Code Mode switch and the trusted worktrees. The list is set here, so no
@@ -8113,6 +8148,8 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.poll_trusted();
     // The settings are read and written on a thread of their own.
     changed |= s.poll_settings_writes();
+    // A quit that waited for them goes on.
+    changed |= s.poll_quit(tx);
     // A pull request being fetched for review reports back from its own thread.
     changed |= s.poll_open_pull_request();
     // An import of issue tracker patterns asked GitHub from its own thread.

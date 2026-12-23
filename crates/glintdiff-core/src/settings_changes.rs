@@ -1,11 +1,13 @@
-//! Frontend-neutral change tracking for the Settings dialog, shared by `glintdiff-tui` and
+//! Frontend-neutral change tracking for Settings, shared by `glintdiff-tui` and
 //! `glintdiff-gui`.
 //!
 //! Every setting is compared three ways: against the built-in default, against what is saved in
 //! `config.toml`, and against the draft being edited. A [`ChangeTracker`] holds the two fixed
 //! sides and turns a draft into [`SettingsChanges`]: the state of every row plus per-section and
-//! total counts. Both frontends draw their markers, badges, header summary and Save button from
-//! that one value, so the numbers cannot disagree, and neither compares config fields itself.
+//! total counts. The terminal app keeps a draft until Save; in the desktop app, where a change
+//! applies when it is made, the draft is what the window runs with. Both draw their markers and
+//! counts from that one value, so the numbers cannot disagree, and neither compares config
+//! fields itself.
 
 use std::fmt;
 
@@ -66,7 +68,7 @@ impl Section {
     }
 }
 
-/// One row of the Settings dialog. `Display` prints its config path (`ui.theme`,
+/// One row of Settings. `Display` prints its config path (`ui.theme`,
 /// `ui.fonts.code.size`, `github.host`), which is stable and safe to use as a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SettingId {
@@ -204,7 +206,7 @@ impl SettingId {
     }
 }
 
-/// Which settings a Settings dialog shows and can change.
+/// Which settings the Settings of an app show and can change.
 ///
 /// The desktop app shows every setting ([`Scope::All`]). The terminal UI has no animations and
 /// no renderer to choose, and shows no `[ui.animations]` rows and no `[ui] renderer` row
@@ -280,12 +282,12 @@ impl fmt::Display for SettingId {
 /// Why a row counts as unsaved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Unsaved {
-    /// Changed in this dialog.
+    /// Changed in the draft.
     Edit,
-    /// Changed in this dialog back to the built-in default; saving removes the customisation.
+    /// Changed in the draft back to the built-in default; saving removes the customisation.
     PendingReset,
     /// Differs from the saved config because of how the session is running (a `--theme` flag,
-    /// a view toggle pressed before opening Settings), not because of an edit in the dialog.
+    /// a view toggle pressed before opening Settings), not because of an edit in Settings.
     /// Saving still writes it, so it is counted as unsaved.
     SessionOverride,
 }
@@ -368,7 +370,7 @@ impl SettingState {
 }
 
 /// A config table whose entries are added, changed or removed as whole units and have no
-/// editor in the Settings dialog.
+/// editor in Settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EntryTable {
     /// `[themes.<name>]`
@@ -395,6 +397,15 @@ impl EntryTable {
             Self::McpServers => "MCP server",
         }
     }
+
+    /// Row label of its entry `name`, e.g. `Custom theme "oceanic"`.
+    pub fn label(self, name: &str) -> String {
+        if name.is_empty() {
+            self.noun().to_string()
+        } else {
+            format!("{} \"{name}\"", self.noun())
+        }
+    }
 }
 
 /// A table entry that is not at its default (defaults have no entries), counted once.
@@ -409,11 +420,7 @@ pub struct EntryChange<'a> {
 impl EntryChange<'_> {
     /// Row label, e.g. `Custom theme "oceanic"`.
     pub fn label(&self) -> String {
-        if self.name.is_empty() {
-            self.table.noun().to_string()
-        } else {
-            format!("{} \"{}\"", self.table.noun(), self.name)
-        }
+        self.table.label(self.name)
     }
 
     /// What the row says about its state.
@@ -520,7 +527,7 @@ impl<'a> SettingsChanges<'a> {
 }
 
 /// The fixed sides of the comparison: built-in defaults, the saved config, and the draft as it
-/// was when Settings opened. Build one when the dialog opens and again after a save.
+/// was when Settings opened. Build one when Settings opens and again after a save.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChangeTracker {
     default: AppConfig,
@@ -540,7 +547,7 @@ impl Default for ChangeTracker {
 }
 
 impl ChangeTracker {
-    /// `saved` is the config on disk. `opened` is the draft the dialog starts with, which also
+    /// `saved` is the config on disk. `opened` is the draft Settings starts with, which also
     /// carries session state such as a `--theme` flag; rows where the two differ are session
     /// overrides until the user edits them.
     pub fn new(saved: &AppConfig, opened: &AppConfig) -> Self {
@@ -653,7 +660,7 @@ impl ChangeTracker {
         }
     }
 
-    /// State of a single row. Prefer [`ChangeTracker::changes`] when drawing a whole dialog.
+    /// State of a single row. Prefer [`ChangeTracker::changes`] when drawing all of Settings.
     pub fn state(
         &self,
         draft: &AppConfig,
@@ -889,7 +896,7 @@ impl ChangeTracker {
 
     /// Resets every setting in this tracker's [`Scope`] to its built-in default. Settings
     /// outside the scope (`[ui.animations]` and `[ui] renderer` under [`Scope::Terminal`])
-    /// keep what `draft` holds. The Review Queue's views are shown by both Settings dialogs and
+    /// keep what `draft` holds. The Review Queue's views are shown in the Settings of both apps and
     /// go back to the built-in views.
     pub fn reset_all(&self, draft: &mut AppConfig, providers: &mut ProviderSetups) {
         let animations = (!self.scope.includes(SettingId::AnimationMode))
@@ -1282,7 +1289,7 @@ mod tests {
     const GH_METHOD: SettingId = SettingId::Provider(ProviderKind::GitHub, SetupField::Method);
     const GH_HOST: SettingId = SettingId::Provider(ProviderKind::GitHub, SetupField::GitHubHost);
 
-    /// Tracker for a dialog opened on `saved` with no session state.
+    /// Tracker for Settings opened on `saved` with no session state.
     fn opened_on(saved: &AppConfig) -> (ChangeTracker, AppConfig, ProviderSetups) {
         (
             ChangeTracker::new(saved, saved),
@@ -2290,13 +2297,13 @@ mod tests {
 
         tracker.reset_all(&mut draft, &mut providers);
 
-        // A key no row shows is not the dialog's to take out of the file.
+        // A reset leaves a key that no row shows in the file.
         assert_eq!(
             draft.review_queue.home_filter,
             saved.review_queue.home_filter
         );
 
-        // Both Settings dialogs show the switch, the interval and the views: the views go back
+        // The Settings of both apps show the switch, the interval and the views: the views go back
         // to the built-in ones.
         assert!(!draft.review_queue.enabled);
         assert_eq!(

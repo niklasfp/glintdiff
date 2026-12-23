@@ -8,29 +8,37 @@
 //!   and changes only the keys the change is about, so what the terminal app, another window or
 //!   an editor changed meanwhile is kept, and shows here once the answer is in.
 //! - A change that could not be written stays in effect until the app is closed. It is tried
-//!   again with every later write and whenever Settings opens; until then its row says so. A
-//!   file that cannot be read is never written.
+//!   again with every later write, whenever Settings opens and before the app quits; until then
+//!   its row says so ([`Unwritten`]). One the file has overtaken is dropped, and its row says
+//!   that. A file that cannot be read is never written.
 //! - A slider applies while it is dragged and is written when it is let go of.
 //! - A text is applied by `Enter` or when its field is left. A text that cannot be used stays
 //!   in its field, with the reason below it, and changes nothing.
+//! - What takes more than one row to say, a connection or an agent, stays in its form until it
+//!   is filled in. What is in use stays in use until then.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use glintdiff_core::assistant_setup::{self, AssistantField, FieldKind};
-use glintdiff_core::config::{AppConfig, AssistantBackend, SecretStatus, blocks_settings_save};
+use glintdiff_core::config::{
+    AppConfig, AssistantBackend, AssistantConfig, SecretStatus, blocks_settings_save,
+};
 use glintdiff_core::config_paths::ConfigPaths;
-use glintdiff_core::config_write::{ConfigChanges, ConfigWriter, WrittenConfig, reason};
+use glintdiff_core::config_unwritten::{Attempt, Unwritten};
+use glintdiff_core::config_write::{ConfigChanges, ConfigWriter};
 use glintdiff_core::font_settings::{self, FontField, FontRole};
-use glintdiff_core::provider_setup::{ProviderKind, ProviderSetup, ProviderSetups, SetupField};
+use glintdiff_core::provider_setup::{ProviderKind, ProviderSetup, SetupField};
 use glintdiff_core::review_queue::query::ViewQuery;
 use glintdiff_core::review_queue::view_settings::{SavedViews, ViewForm, save_views};
 use glintdiff_core::settings_changes::{ChangeTracker, EntryTable, Section, SettingId};
 use glintdiff_core::theme::{ThemeOverride, ThemeRegistry};
 use rune::TextEdit;
 
-use super::{ListSetting, SettingsSection, Undo, text_edit_from};
+use super::{SettingsSection, Undo, Undoable, text_edit_from};
 use crate::{AppState, WorkspaceView};
 
 /// What a row of a page is about: what its change mark, its **Reset** and the reason a change
@@ -49,7 +57,7 @@ impl From<SettingId> for RowRef {
 }
 
 /// What a row says when a key or token is typed in place of a reference to one.
-const RAW_SECRET: &str =
+pub(super) const RAW_SECRET: &str =
     "Raw keys are not accepted: enter the name of an environment variable or keychain:<service>.";
 
 /// The text field of a setting: what is typed and what is applied.
@@ -100,13 +108,16 @@ struct Asked {
     rows: Vec<RowRef>,
 }
 
+/// The changes that could not be written, each with its rows. The writer's thread keeps them.
+type Waiting = Mutex<Unwritten<Vec<RowRef>>>;
+
 /// The writes of the window. They outlive the review on screen and the Settings page.
 #[derive(Default)]
 pub struct SettingsWrites {
     writer: Option<ConfigWriter<Answer>>,
     asked: VecDeque<Asked>,
-    /// What could not be written so far, oldest first. The writer's thread keeps it.
-    unwritten: Arc<Mutex<ConfigChanges>>,
+    /// Only the writer's thread locks it, for as long as a write takes.
+    unwritten: Arc<Waiting>,
 }
 
 impl SettingsWrites {
@@ -117,30 +128,18 @@ impl SettingsWrites {
 }
 
 /// What a job of the writer's thread came to.
-enum Outcome {
-    /// The file says `config` now. `waiting` is what still could not be written.
-    File {
-        config: Box<AppConfig>,
-        /// Set for a write that also made the file, or moved it.
-        moved: Option<String>,
-        waiting: ConfigChanges,
-        themes: Option<ThemeRegistry>,
-    },
-    /// There is no file, and nothing to write to one.
-    NoFile,
-    Failed {
-        reason: String,
-        /// The reason the file cannot be read, when that is what stands in the way.
-        unreadable: Option<String>,
-        themes: Option<ThemeRegistry>,
-    },
+struct Outcome {
+    attempt: Attempt<Vec<RowRef>>,
+    /// The themes, when the custom ones changed.
+    themes: Option<ThemeRegistry>,
 }
 
 enum Answer {
-    /// The answer to the oldest of [`SettingsWrites::asked`].
-    Change(Outcome),
+    /// The answer to the oldest of [`SettingsWrites::asked`]; `None` when no write could be
+    /// made at all.
+    Change(Option<Box<Outcome>>),
     /// The file was read again, and what waited was written.
-    Sync(Outcome),
+    Sync(Option<Box<Outcome>>),
     /// "Save as view".
     View {
         form: Box<ViewForm>,
@@ -151,23 +150,24 @@ enum Answer {
 }
 
 const GAVE_UP: &str = "the settings could not be written";
+/// What a row says whose change was dropped.
+const OVERTAKEN: &str =
+    "Your change was dropped: the settings file says something else by now, and that applies.";
+/// How long a window that closes waits for a write that is still on its way.
+const LAST_WAIT: Duration = Duration::from_secs(1);
 
-fn gave_up() -> Outcome {
-    Outcome::Failed {
-        reason: GAVE_UP.to_string(),
-        unreadable: None,
-        themes: None,
-    }
+fn not_saved(reason: &str) -> String {
+    format!("Not saved: {reason}. It lasts until GlintDiff is closed.")
 }
 
 /// A lock whose holder panicked still holds changes that are worth writing.
-fn held(unwritten: &Mutex<ConfigChanges>) -> MutexGuard<'_, ConfigChanges> {
+fn held(unwritten: &Waiting) -> MutexGuard<'_, Unwritten<Vec<RowRef>>> {
     unwritten.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The custom themes a change leaves need the theme list read again, which looks at the disk.
 struct ThemesNow {
-    listed: std::collections::BTreeMap<String, ThemeOverride>,
+    listed: BTreeMap<String, ThemeOverride>,
     dirs: Vec<PathBuf>,
 }
 
@@ -177,92 +177,21 @@ impl ThemesNow {
     }
 }
 
-fn written(written: WrittenConfig, waiting: ConfigChanges, themes: &ThemesNow) -> Outcome {
-    let after = waiting
-        .applied_to(&written.config)
-        .unwrap_or_else(|_| written.config.clone());
-    Outcome::File {
-        moved: written.saved.moved().then(|| written.saved.message()),
-        themes: themes.read_for(&after),
-        config: Box::new(written.config),
-        waiting,
-    }
-}
-
-/// Writes `mine` and what could not be written before it. `after` is what the window runs with.
-fn write_change(
-    paths: &ConfigPaths,
-    unwritten: &Mutex<ConfigChanges>,
-    mine: ConfigChanges,
-    after: &AppConfig,
+/// `attempt`, with the themes of what the window runs with after it: what the file says and
+/// what waits, or `without_file`.
+fn outcome(
+    attempt: Attempt<Vec<RowRef>>,
+    without_file: Option<&AppConfig>,
     themes: &ThemesNow,
-) -> Outcome {
-    let older = held(unwritten).clone();
-    let mut all = older.clone();
-    all.then(mine.clone());
-    *held(unwritten) = all.clone();
-    let failed = match paths.write(&all) {
-        Ok(done) => {
-            *held(unwritten) = ConfigChanges::default();
-            return written(done, ConfigChanges::default(), themes);
-        }
-        Err(e) => e,
+) -> Option<Box<Outcome>> {
+    let themes = match &attempt.file {
+        Some(file) => attempt
+            .waiting
+            .applied_to(file)
+            .map_or_else(|_| themes.read_for(file), |now| themes.read_for(&now)),
+        None => without_file.and_then(|now| themes.read_for(now)),
     };
-    // What waited may be what cannot be written: this change is not held up by it.
-    if !older.is_empty()
-        && let Ok(done) = paths.write(&mine)
-    {
-        let mut waiting = older;
-        waiting.give_way_to(&mine);
-        *held(unwritten) = waiting.clone();
-        return written(done, waiting, themes);
-    }
-    Outcome::Failed {
-        reason: reason(&failed),
-        // Without a folder for it there is no file to have a problem with.
-        unreadable: paths
-            .file()
-            .and_then(|_| paths.read().err())
-            .map(|e| reason(&e)),
-        themes: themes.read_for(after),
-    }
-}
-
-/// Reads the file again and writes what waits.
-fn sync(paths: &ConfigPaths, unwritten: &Mutex<ConfigChanges>, themes: &ThemesNow) -> Outcome {
-    let waiting = held(unwritten).clone();
-    let mut why = None;
-    if !waiting.is_empty() {
-        match paths.write(&waiting) {
-            Ok(done) => {
-                *held(unwritten) = ConfigChanges::default();
-                return written(done, ConfigChanges::default(), themes);
-            }
-            Err(e) => why = Some(reason(&e)),
-        }
-    }
-    match (paths.read(), why) {
-        (Err(e), why) => {
-            let unreadable = reason(&e);
-            Outcome::Failed {
-                reason: why.unwrap_or_else(|| unreadable.clone()),
-                unreadable: Some(unreadable),
-                themes: None,
-            }
-        }
-        (Ok(_), Some(reason)) => Outcome::Failed {
-            reason,
-            unreadable: None,
-            themes: None,
-        },
-        (Ok(Some(config)), None) => Outcome::File {
-            moved: None,
-            waiting,
-            themes: themes.read_for(&config),
-            config: Box::new(config),
-        },
-        (Ok(None), None) => Outcome::NoFile,
-    }
+    Some(Box::new(Outcome { attempt, themes }))
 }
 
 impl AppState {
@@ -287,8 +216,10 @@ impl AppState {
         }
         for row in rows {
             self.settings.problems.remove(row);
+            self.settings.dropped.remove(row);
         }
         self.app_config = after;
+        self.settings.providers.follow(&before, &self.app_config);
         self.settings_applied(&before);
         self.write_settings(&before, rows.to_vec());
         true
@@ -379,9 +310,7 @@ impl AppState {
             SettingId::Provider(kind, field) => {
                 self.settings.providers.get(kind).value(field).to_string()
             }
-            SettingId::Assistant(field) => {
-                assistant_setup::value(&self.app_config.assistant, field)
-            }
+            SettingId::Assistant(field) => assistant_setup::value(&self.assistant_form(), field),
             SettingId::Font(role, FontField::Family) => {
                 font_settings::family(&self.app_config.ui.fonts, role)
                     .trim()
@@ -442,20 +371,23 @@ impl AppState {
 
     fn commit_assistant_text(&mut self, field: AssistantField, typed: &str) -> bool {
         let id = SettingId::Assistant(field);
-        let mut assistant = self.app_config.assistant.clone();
-        if let Err(why) = assistant_setup::set_text(&mut assistant, field, typed) {
+        let mut tried = self.app_config.assistant.clone();
+        if let Err(why) = assistant_setup::set_text(&mut tried, field, typed) {
             self.settings.problems.insert(id.into(), why);
             return false;
         }
         if field.kind() == FieldKind::Secret
-            && assistant_setup::secret_status(&assistant, field) == SecretStatus::Invalid
+            && assistant_setup::secret_status(&tried, field) == SecretStatus::Invalid
         {
             self.settings
                 .problems
                 .insert(id.into(), RAW_SECRET.to_string());
             return false;
         }
-        self.change_setting(id, |c| c.assistant = assistant)
+        self.change_assistant(field, |assistant| {
+            // It was tried above.
+            let _ = assistant_setup::set_text(assistant, field, typed);
+        })
     }
 
     /// Applies every text that is typed and not applied: the page or its section is left.
@@ -472,6 +404,98 @@ impl AppState {
         }
     }
 
+    // ----- The assistant ------------------------------------------------------------------
+
+    /// The assistant as its page shows it: the configured one, or an agent that is being chosen
+    /// and has no command yet.
+    pub(crate) fn assistant_form(&self) -> Cow<'_, AssistantConfig> {
+        let assistant = &self.app_config.assistant;
+        if self.settings.choosing_agent {
+            Cow::Owned(assistant_setup::with_open_agent(assistant))
+        } else {
+            Cow::Borrowed(assistant)
+        }
+    }
+
+    /// The settings as the pages show them.
+    pub(crate) fn shown_config(&self) -> Cow<'_, AppConfig> {
+        if self.settings.choosing_agent {
+            let mut shown = self.app_config.clone();
+            shown.assistant = assistant_setup::with_open_agent(&shown.assistant);
+            Cow::Owned(shown)
+        } else {
+            Cow::Borrowed(&self.app_config)
+        }
+    }
+
+    /// Changes a row of the assistant. An agent without a command cannot be started: choosing
+    /// one stays in the form, and the assistant from before answers, until a known agent or a
+    /// typed command applies both.
+    pub(crate) fn change_assistant(
+        &mut self,
+        field: AssistantField,
+        edit: impl FnOnce(&mut AssistantConfig),
+    ) -> bool {
+        use AssistantField::{AcpAgent, AcpCommand, Backend};
+        let id = SettingId::Assistant(field);
+        if !matches!(field, Backend | AcpAgent | AcpCommand) {
+            return self.change_setting(id, |c| edit(&mut c.assistant));
+        }
+        let mut form = self.assistant_form().into_owned();
+        edit(&mut form);
+        // Emptying the command of the agent in use is a mistake, which its row says.
+        let emptied = field == AcpCommand && !self.settings.choosing_agent;
+        if assistant_setup::agent_is_open(&form) && !emptied {
+            self.open_agent_choice(&[id.into()]);
+            return true;
+        }
+        let chosen = std::mem::take(&mut self.settings.choosing_agent);
+        let mut rows = vec![RowRef::from(id)];
+        if chosen && field != Backend {
+            // What was being chosen applies with it.
+            rows.push(SettingId::Assistant(Backend).into());
+        }
+        let done = self.change_settings(&rows, |c| {
+            c.assistant.backend = form.backend;
+            if field != Backend {
+                c.assistant.acp.command = form.acp.command;
+            }
+        });
+        self.settings.choosing_agent = chosen && !done;
+        done
+    }
+
+    fn open_agent_choice(&mut self, rows: &[RowRef]) {
+        for row in rows {
+            self.settings.problems.remove(row);
+        }
+        self.settings.choosing_agent = true;
+        self.sync_setting_texts();
+    }
+
+    /// Picks an agent. One that takes the place of a command somebody typed can be undone.
+    pub(crate) fn pick_agent(&mut self, at: usize) {
+        let acp = &self.app_config.assistant.acp;
+        let own =
+            (acp.preset().is_none() && !acp.command.trim().is_empty()).then(|| acp.command.clone());
+        let pick = |s: &mut Self| {
+            s.change_assistant(AssistantField::AcpAgent, |assistant| {
+                assistant_setup::set_choice_index(assistant, AssistantField::AcpAgent, at);
+            });
+        };
+        self.settings.undo = None;
+        match own {
+            Some(own) => self.with_undo(
+                &SettingId::Assistant(AssistantField::AcpAgent).into(),
+                |_| format!("Replaced your command “{own}”."),
+                pick,
+            ),
+            None => pick(self),
+        }
+        // A known agent brings its command along.
+        self.sync_setting_texts();
+    }
+
     // ----- Providers ----------------------------------------------------------------------
 
     /// Changes how a provider connects. A connection that is not filled in yet stays in the
@@ -482,10 +506,14 @@ impl AppState {
         id: SettingId,
         edit: impl FnOnce(&mut ProviderSetup),
     ) -> bool {
-        let mut form = self.settings.providers.get(kind).clone();
+        let old = self.settings.providers.get(kind).clone();
+        let mut form = old.clone();
         edit(&mut form);
+        // One that is in the file already is said on its own row, and stops no other change.
         let raw = |field: &SetupField| {
-            field.is_secret() && form.secret_status(*field) == SecretStatus::Invalid
+            field.is_secret()
+                && form.secret_status(*field) == SecretStatus::Invalid
+                && form.value(*field) != old.value(*field)
         };
         if form.visible_fields().iter().any(raw) {
             // Not kept anywhere but in the field it was typed into.
@@ -494,16 +522,13 @@ impl AppState {
                 .insert(id.into(), RAW_SECRET.to_string());
             return false;
         }
+        *self.settings.providers.get_mut(kind) = form.clone();
         if form.problem().is_some() {
             self.settings.problems.remove(&id.into());
-            *self.settings.providers.get_mut(kind) = form;
-            self.sync_setting_texts();
-            return true;
-        }
-        if !self.change_setting(id, |c| form.apply(c)) {
+        } else if !self.change_setting(id, |c| form.apply(c)) {
+            *self.settings.providers.get_mut(kind) = old;
             return false;
         }
-        *self.settings.providers.get_mut(kind) = form;
         self.sync_setting_texts();
         true
     }
@@ -523,11 +548,28 @@ impl AppState {
                 self.drop_typed(*id);
                 self.change_provider(*kind, *id, |now| *now = form);
             }
+            RowRef::Setting(
+                id @ SettingId::Assistant(
+                    field @ (AssistantField::Backend
+                    | AssistantField::AcpAgent
+                    | AssistantField::AcpCommand),
+                ),
+            ) => {
+                self.drop_typed(*id);
+                if *field == AssistantField::Backend {
+                    self.change_assistant(*field, |assistant| {
+                        assistant.backend = AssistantBackend::default();
+                    });
+                } else {
+                    // Their default is that no agent is chosen.
+                    self.open_agent_choice(std::slice::from_ref(row));
+                }
+            }
             RowRef::Setting(id) => {
                 let id = *id;
                 self.drop_typed(id);
                 self.with_undo(
-                    id,
+                    row,
                     |_| "Back to the default.".to_string(),
                     |s| {
                         let mut forms = s.settings.providers.clone();
@@ -536,11 +578,15 @@ impl AppState {
                 );
                 self.after_reset(id);
             }
-            RowRef::Entry(table, name) => {
-                self.change_settings(std::slice::from_ref(row), |c| {
-                    defaults.reset_entry(c, *table, name);
-                });
-            }
+            RowRef::Entry(table, name) => self.with_undo(
+                row,
+                |_| format!("Removed {}.", table.label(name)),
+                |s| {
+                    s.change_settings(std::slice::from_ref(row), |c| {
+                        defaults.reset_entry(c, *table, name);
+                    });
+                },
+            ),
         }
         self.sync_setting_texts();
     }
@@ -602,7 +648,11 @@ impl AppState {
         }) {
             return;
         }
-        self.settings.providers = forms;
+        match section {
+            Section::Providers => self.settings.providers = forms,
+            Section::Assistant => self.settings.choosing_agent = false,
+            _ => {}
+        }
         self.settings.undo = None;
         for id in rows.iter().filter_map(|row| match row {
             RowRef::Setting(id) => Some(*id),
@@ -619,7 +669,8 @@ impl AppState {
     /// The rows of a section that are not at their default.
     pub(crate) fn changed_rows(&self, section: SettingsSection) -> Vec<RowRef> {
         let tracker = ChangeTracker::default();
-        let changes = tracker.changes(&self.app_config, &self.settings.providers);
+        let config = self.shown_config();
+        let changes = tracker.changes(&config, &self.settings.providers);
         let section = section.changes_section();
         let settings = changes
             .changed_settings(section)
@@ -635,21 +686,22 @@ impl AppState {
             .collect()
     }
 
-    /// Does `act`, which takes something out of the list `id`, and offers to undo it.
+    /// Does `act`, which takes something of the reviewer's own out of `row`, and offers to undo
+    /// it.
     pub(crate) fn with_undo(
         &mut self,
-        id: SettingId,
+        row: &RowRef,
         said: impl FnOnce(&Self) -> String,
         act: impl FnOnce(&mut Self),
     ) {
-        let before = ListSetting::of(id, &self.app_config);
+        let before = Undoable::of(row, &self.app_config);
         act(self);
-        let after = ListSetting::of(id, &self.app_config);
+        let after = Undoable::of(row, &self.app_config);
         if let (Some(before), Some(after)) = (before, after)
             && before != after
         {
             self.settings.undo = Some(Undo {
-                of: id,
+                of: row.clone(),
                 said: said(self),
                 before,
                 after,
@@ -659,28 +711,32 @@ impl AppState {
         }
     }
 
-    /// The removal of `id` that can be undone: the list is still as it left it.
-    pub(crate) fn undo_of(&self, id: SettingId) -> Option<&Undo> {
+    /// The removal from `row` that can be undone: the setting is still as it left it.
+    pub(crate) fn undo_of(&self, row: &RowRef) -> Option<&Undo> {
         self.settings.undo.as_ref().filter(|undo| {
-            undo.of == id && ListSetting::of(id, &self.app_config).as_ref() == Some(&undo.after)
+            undo.of == *row && Undoable::of(row, &self.app_config).as_ref() == Some(&undo.after)
         })
     }
 
-    /// **Undo**.
-    pub fn undo_setting_removal(&mut self) {
-        let Some(undo) = self.settings.undo.take() else {
-            return;
-        };
-        if ListSetting::of(undo.of, &self.app_config).as_ref() != Some(&undo.after) {
-            return;
+    /// **Undo**. Answers with the key of the control the keyboard goes on to.
+    pub fn undo_setting_removal(&mut self) -> Option<String> {
+        let undo = self.settings.undo.take()?;
+        if Undoable::of(&undo.of, &self.app_config).as_ref() != Some(&undo.after) {
+            return None;
         }
         self.settings.labels.notice = None;
         self.settings.views.notice = None;
-        self.change_setting(undo.of, |c| undo.before.put_into(c));
-        self.pending_focus = Some(match undo.of {
-            SettingId::CommentLabels => super::labels::ADD_LABEL_KEY,
-            _ => super::views::ADD_VIEW_KEY,
+        self.settings.choosing_agent &= !matches!(undo.before, Undoable::Agent(..));
+        self.change_settings(std::slice::from_ref(&undo.of), |c| {
+            undo.before.put_into(c);
         });
+        self.sync_setting_texts();
+        Some(match &undo.of {
+            RowRef::Setting(SettingId::CommentLabels) => super::labels::ADD_LABEL_KEY.to_string(),
+            RowRef::Setting(SettingId::Assistant(_)) => super::assistant::command_input_key(),
+            RowRef::Setting(_) => super::views::ADD_VIEW_KEY.to_string(),
+            RowRef::Entry(table, name) => super::page::entry_remove_key(*table, name),
+        })
     }
 
     // ----- What a setting does ------------------------------------------------------------
@@ -779,21 +835,26 @@ impl AppState {
         if changes.is_empty() {
             return;
         }
-        let after = self.app_config.clone();
-        let themes = self.themes_now(before);
+        let (before, after) = (before.clone(), self.app_config.clone());
+        let themes = self.themes_now(&before);
         let unwritten = Arc::clone(&self.settings.writes.unwritten);
         self.settings.writes.asked.push_back(Asked {
             changes: changes.clone(),
-            rows,
+            rows: rows.clone(),
         });
         self.run_settings_job(
-            move |paths| Answer::Change(write_change(paths, &unwritten, changes, &after, &themes)),
-            Answer::Change(gave_up()),
+            move |paths| {
+                let mut unwritten = held(&unwritten);
+                unwritten.starts_from(&before);
+                let attempt = unwritten.write(paths, Some((rows, changes)));
+                Answer::Change(outcome(attempt, Some(&after), &themes))
+            },
+            Answer::Change(None),
         );
     }
 
-    /// Settings opens, or **Try again**: the file is read again, for what was changed outside
-    /// this window, and what could not be written is tried again.
+    /// Settings opens, **Try again**, or a quit while something waits: the file is read again,
+    /// for what was changed outside this window, and what could not be written is tried again.
     pub fn sync_settings_file(&mut self) {
         if self.config_paths.file().is_none() {
             return;
@@ -802,8 +863,11 @@ impl AppState {
         let themes = self.themes_now(&self.app_config);
         let unwritten = Arc::clone(&self.settings.writes.unwritten);
         self.run_settings_job(
-            move |paths| Answer::Sync(sync(paths, &unwritten, &themes)),
-            Answer::Sync(gave_up()),
+            move |paths| {
+                let attempt = held(&unwritten).write(paths, None);
+                Answer::Sync(outcome(attempt, None, &themes))
+            },
+            Answer::Sync(None),
         );
     }
 
@@ -825,7 +889,7 @@ impl AppState {
                     form: Box::new(form),
                     from: from.map(Box::new),
                     saved,
-                    waiting: held(&unwritten).clone(),
+                    waiting: held(&unwritten).changes(),
                 }
             },
             failed,
@@ -892,9 +956,17 @@ impl AppState {
                     .pop_front()
                     .map(|asked| asked.rows)
                     .unwrap_or_default();
-                self.settings_outcome(outcome, rows);
+                match outcome {
+                    Some(outcome) => self.settings_outcome(*outcome, &rows),
+                    None => {
+                        for row in rows {
+                            self.settings.failed.insert(row, not_saved(GAVE_UP));
+                        }
+                    }
+                }
             }
-            Answer::Sync(outcome) => self.settings_outcome(outcome, Vec::new()),
+            Answer::Sync(Some(outcome)) => self.settings_outcome(*outcome, &[]),
+            Answer::Sync(None) => {}
             Answer::View {
                 form,
                 from,
@@ -916,58 +988,62 @@ impl AppState {
         }
     }
 
-    fn settings_outcome(&mut self, outcome: Outcome, rows: Vec<RowRef>) {
-        match outcome {
-            Outcome::NoFile => {
-                self.settings.unreadable = None;
-                self.settings.failed.clear();
+    /// What came of a write that was asked for by `rows`, or of reading the file again.
+    fn settings_outcome(&mut self, outcome: Outcome, rows: &[RowRef]) {
+        let Outcome { attempt, themes } = outcome;
+        let say = |s: &mut Self, sentence: String| {
+            // The page says it on the row.
+            if !s.settings.open {
+                s.status_message = Some(sentence);
             }
-            Outcome::File {
-                config,
-                moved,
-                waiting,
-                themes,
-            } => {
-                self.settings.unreadable = None;
-                if waiting.is_empty() {
-                    self.settings.failed.clear();
-                } else {
-                    for row in &rows {
-                        self.settings.failed.remove(row);
-                    }
-                }
-                let before = self.adopt_settings(*config, &waiting);
-                if let Some(themes) = themes {
-                    self.theme_registry = themes;
-                }
-                self.settings_adopted(&before);
-                if let Some(moved) = moved {
-                    self.status_message = Some(moved);
-                }
-            }
-            Outcome::Failed {
-                reason,
-                unreadable,
-                themes,
-            } => {
-                if let Some(themes) = themes {
-                    self.theme_registry = themes;
-                }
-                let sentence = match &unreadable {
+        };
+        if let Some((_, reason)) = attempt
+            .failed
+            .iter()
+            .find(|(of, _)| !rows.is_empty() && of == rows)
+        {
+            say(
+                self,
+                format!("Not saved: {reason}. The change lasts until GlintDiff is closed."),
+            );
+        }
+        self.settings.failed = attempt
+            .failed
+            .into_iter()
+            .flat_map(|(rows, reason)| {
+                let sentence = match &attempt.unreadable {
                     // The page says what is wrong with the file.
                     Some(_) => "Not saved. It lasts until GlintDiff is closed.".to_string(),
-                    None => format!("Not saved: {reason}. It lasts until GlintDiff is closed."),
+                    None => not_saved(&reason),
                 };
-                if !self.settings.open && !rows.is_empty() {
-                    self.status_message = Some(format!(
-                        "Not saved: {reason}. The change lasts until GlintDiff is closed."
-                    ));
-                }
-                self.settings.unreadable = unreadable;
-                for row in rows {
-                    self.settings.failed.insert(row, sentence.clone());
-                }
-            }
+                rows.into_iter().map(move |row| (row, sentence.clone()))
+            })
+            .collect();
+        self.settings.unreadable = attempt.unreadable;
+        if let Some(themes) = themes {
+            self.theme_registry = themes;
+        }
+        let dropped = !attempt.overtaken.is_empty();
+        for row in attempt.overtaken.into_iter().flatten() {
+            self.settings.dropped.insert(row, OVERTAKEN.to_string());
+        }
+        // The file is gone, and it is what a dropped change gave way to.
+        let file = attempt
+            .file
+            .or_else(|| (dropped && self.settings.unreadable.is_none()).then(AppConfig::default));
+        if let Some(file) = file {
+            let before = self.adopt_settings(file, &attempt.waiting);
+            self.settings_adopted(&before);
+        }
+        if dropped {
+            say(
+                self,
+                "A change in Settings was dropped: the settings file says something else by now."
+                    .to_string(),
+            );
+        }
+        if let Some(saved) = attempt.saved.filter(|saved| saved.moved()) {
+            self.status_message = Some(saved.message());
         }
     }
 
@@ -994,23 +1070,19 @@ impl AppState {
         if *before == self.app_config {
             return;
         }
-        let now = &self.app_config;
-        if before.github != now.github
-            || before.atlassian != now.atlassian
-            || before.mcp_servers != now.mcp_servers
-        {
-            self.settings.providers = ProviderSetups::from_config(now);
-        }
+        self.settings.providers.follow(before, &self.app_config);
         self.settings_applied(before);
         self.sync_setting_texts();
     }
 
-    /// The window closes: what is typed and usable is applied, and every write is finished.
+    /// The window closes: what is typed and usable is applied, and the writes are finished. A
+    /// quit has waited for them already where there was time to.
     pub fn finish_settings_writes(&mut self) {
         self.finish_slide();
         self.commit_setting_texts();
-        // Dropping the writer waits for its thread.
-        self.settings.writes.writer = None;
+        if let Some(writer) = self.settings.writes.writer.take() {
+            writer.finish(LAST_WAIT);
+        }
     }
 }
 

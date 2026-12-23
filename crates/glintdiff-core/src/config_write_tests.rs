@@ -178,6 +178,30 @@ fn a_default_removes_the_key_only_when_that_setting_changes() {
 }
 
 #[test]
+fn a_comment_behind_a_setting_stays_when_its_key_goes() {
+    let (_dir, paths, file) =
+        scratch("[diff]\ncontext_lines = 9 # nine\nignore_whitespace = true\n");
+    let known = paths.load().unwrap();
+    let mut after = known.clone();
+    after.diff.context_lines = AppConfig::default().diff.context_lines;
+    paths
+        .write(&ConfigChanges::between(&known, &after))
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "[diff]\n# nine\nignore_whitespace = true\n"
+    );
+    // Set again, the key is a new one: it goes to the end of its section.
+    paths
+        .write(&ConfigChanges::between(&after, &known))
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "[diff]\n# nine\nignore_whitespace = true\ncontext_lines = 9\n"
+    );
+}
+
+#[test]
 fn two_running_apps_keep_each_others_changes() {
     let (_dir, paths, file) = scratch("# shared\n[ui]\ntheme = \"nord\"\n");
     let start = paths.load().unwrap();
@@ -352,11 +376,170 @@ fn an_update_sees_the_file_as_it_is() {
     assert_eq!(paths.update(|_| false).unwrap(), None);
 }
 
+fn github(server: McpServerConfig) -> AppConfig {
+    let mut config = AppConfig::default();
+    config.mcp_servers.insert("github".to_string(), server);
+    config
+}
+
+fn command_line(command: &str, args: &[&str]) -> McpServerConfig {
+    McpServerConfig::Stdio {
+        command: command.to_string(),
+        args: args.iter().map(ToString::to_string).collect(),
+        env: Default::default(),
+    }
+}
+
+/// What the file says about the server after an app that knew `known` wrote `wanted`, which
+/// another app had made `theirs` meanwhile.
+fn after_both(
+    known: Option<McpServerConfig>,
+    theirs: McpServerConfig,
+    wanted: McpServerConfig,
+) -> McpServerConfig {
+    let known = known.map_or_else(AppConfig::default, github);
+    let (_dir, paths, _file) = scratch("");
+    paths.save(&known).unwrap();
+    for change in [theirs, wanted] {
+        paths
+            .write(&ConfigChanges::between(&known, &github(change)))
+            .unwrap();
+    }
+    paths.load().unwrap().mcp_servers["github"].clone()
+}
+
+#[test]
+fn a_server_never_gets_the_command_of_one_app_and_the_arguments_of_another() {
+    let npx = command_line("npx", &["-y", "github-mcp"]);
+    let docker = command_line("docker", &["run", "-i", "ghcr.io/x/github"]);
+    assert_eq!(after_both(None, npx.clone(), docker.clone()), docker);
+    let known = command_line("old", &["--a"]);
+    assert_eq!(
+        after_both(Some(known.clone()), npx.clone(), docker.clone()),
+        docker
+    );
+    // One of the two is the same as before: it is written all the same.
+    let other_args = command_line("old", &["--b"]);
+    assert_eq!(
+        after_both(Some(known.clone()), npx.clone(), other_args.clone()),
+        other_args
+    );
+    let other_command = command_line("new", &["--a"]);
+    assert_eq!(
+        after_both(Some(known.clone()), npx, other_command.clone()),
+        other_command
+    );
+    let bare = command_line("docker", &[]);
+    assert_eq!(after_both(Some(known.clone()), docker, bare.clone()), bare);
+    // Nor the address of one with the token of the other.
+    let hosted = |url: &str, token: Option<&str>| McpServerConfig::StreamableHttp {
+        url: url.to_string(),
+        bearer_token_env: token.map(str::to_string),
+        headers: Default::default(),
+    };
+    let mine = hosted("https://a.example.com", Some("A_TOKEN"));
+    assert_eq!(
+        after_both(
+            Some(hosted("https://a.example.com", None)),
+            hosted("https://b.example.com", None),
+            mine.clone()
+        ),
+        mine
+    );
+    assert_eq!(
+        after_both(
+            Some(known),
+            hosted("https://b.example.com", None),
+            other_args.clone()
+        ),
+        other_args
+    );
+}
+
+#[test]
+fn a_server_keeps_what_another_app_changed_beside_its_command() {
+    let text = "[mcp_servers.github]\ntransport = \"stdio\"\ncommand = 'npx' # ours\n\
+                args = [\n  \"-y\", # yes\n  \"github-mcp\",\n]\n\n\
+                [mcp_servers.github.env]\nTHEIRS = \"1\"\n";
+    let (_dir, paths, file) = scratch(text);
+    let known = github(command_line("npx", &["-y", "github-mcp"]));
+    let wanted = github(command_line("npx", &["-y", "github-mcp", "--read-only"]));
+    paths
+        .write(&ConfigChanges::between(&known, &wanted))
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        text.replace("\"github-mcp\",\n", "\"github-mcp\",\n  \"--read-only\",\n")
+    );
+}
+
+#[test]
+fn a_byte_order_mark_directly_before_a_section_is_no_trouble() {
+    let view = "\u{feff}[[review_queue.views]]\nname = \"A\"\nquery = \"author:@me\"\n";
+    let (_dir, paths, file) = scratch(view);
+    let known = paths.load().unwrap();
+    paths
+        .write(&ConfigChanges::between(&known, &AppConfig::default()))
+        .unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "\u{feff}");
+}
+
+#[test]
+fn a_change_that_panics_is_an_error_and_the_next_one_is_written() {
+    let (_dir, paths, _file) = scratch("");
+    assert!(paths.update(|_| panic!("a change that fails")).is_err());
+    paths.write(&theme("light")).unwrap();
+}
+
+#[test]
+fn what_a_killed_write_left_behind_is_cleared_and_nothing_else() {
+    let (dir, paths, file) = scratch("");
+    let ours = [".config.toml.tmp.4711.0", ".config.toml.tmp.1.23"];
+    let others = [
+        ".config.toml.tmp",
+        ".config.toml.tmp.4711",
+        ".config.toml.tmp.4711.0.bak",
+        ".config.toml.tmp.a.0",
+        "config.toml.tmp.4711.0",
+        ".other.toml.tmp.4711.0",
+    ];
+    for name in ours.iter().chain(&others) {
+        fs::write(dir.path().join(name), "left").unwrap();
+    }
+    fs::create_dir(dir.path().join(".config.toml.tmp.5.5")).unwrap();
+    // Another GlintDiff may be writing one of them while it holds the lock.
+    let held = FileLock::take(&file, Duration::ZERO).unwrap();
+    let writing = {
+        let paths = paths.clone();
+        std::thread::spawn(move || paths.write(&theme("light")).map(|_| ()))
+    };
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(dir.path().join(ours[0]).exists());
+    drop(held);
+    writing.join().unwrap().unwrap();
+    for name in ours {
+        assert!(!dir.path().join(name).exists(), "{name}");
+    }
+    for name in others {
+        assert!(dir.path().join(name).exists(), "{name}");
+    }
+    assert!(dir.path().join(".config.toml.tmp.5.5").is_dir());
+}
+
 #[cfg(unix)]
 mod unix {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     use super::*;
+
+    #[test]
+    fn a_new_file_is_only_its_owner_s() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("glintdiff").join("config.toml");
+        ConfigPaths::for_file(&file).write(&theme("light")).unwrap();
+        let mode = fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 
     #[test]
     fn a_link_stays_a_link_and_permissions_stay() {
@@ -439,6 +622,25 @@ fn the_writer_answers_in_order_and_finishes_when_it_is_dropped() {
     drop(writer);
     assert_eq!(paths.load().unwrap(), AppConfig::default());
     assert_eq!(woken.load(Ordering::SeqCst), 5);
+}
+
+#[test]
+fn ending_the_writer_waits_for_its_writes_but_not_for_ever() {
+    let (_dir, paths, file) = scratch("");
+    let write = |name: &'static str| move |paths: &ConfigPaths| paths.write(&theme(name)).is_ok();
+    let mut writer: ConfigWriter<bool> = ConfigWriter::new(paths.clone(), || {});
+    writer.run(write("nord"), false);
+    assert!(writer.finish(Duration::from_secs(20)));
+    assert_eq!(paths.load().unwrap().ui.theme, "nord");
+
+    let held = FileLock::take(&file, Duration::ZERO).unwrap();
+    let mut writer: ConfigWriter<bool> = ConfigWriter::new(paths.clone(), || {});
+    writer.run(write("light"), false);
+    let asked = Instant::now();
+    assert!(!writer.finish(Duration::from_millis(30)));
+    assert!(asked.elapsed() < LOCK_WAIT);
+    assert_eq!(paths.load().unwrap().ui.theme, "nord");
+    drop(held);
 }
 
 #[test]

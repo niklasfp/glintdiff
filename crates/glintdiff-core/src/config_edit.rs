@@ -13,8 +13,9 @@
 //!   not there is added next to its relatives, or at the end.
 //! - A key that is removed takes its line with it. **A comment is never removed**: what stood
 //!   behind the key or inside its value stays as a line of its own.
-//! - A list is changed by its entries ([`Edit::List`]), so entries somebody else added
-//!   meanwhile stay, and each entry keeps its comments when the order changes.
+//! - A list of tables is changed by its entries ([`Edit::List`]), so entries somebody else
+//!   added meanwhile stay, and each entry keeps its comments when the order changes. A list of
+//!   plain values, such as the arguments of a command, is one value.
 //!
 //! The result is read again before it is handed back and compared with what the change means
 //! for the values ([`apply_values`]). A text whose layout this module cannot change correctly
@@ -66,7 +67,23 @@ pub enum Edit {
         path: Vec<Step>,
         before: Table,
         after: Table,
+        together: Together,
     },
+}
+
+/// The keys of an [`Edit::Entry`] that mean something only with one another. When one of them
+/// differs, all of them are written, and the ones the table has not are removed.
+pub type Together = &'static [&'static str];
+
+impl Edit {
+    pub fn path(&self) -> &[Step] {
+        match self {
+            Self::Set { path, .. }
+            | Self::Remove { path }
+            | Self::List { path, .. }
+            | Self::Entry { path, .. } => path,
+        }
+    }
 }
 
 /// Why a text was not changed.
@@ -79,12 +96,12 @@ pub enum EditError {
 }
 
 /// What differs between two tables, as edits below `at`. `whole` says which tables are changed
-/// as an [`Edit::Entry`] and removed whole.
+/// as an [`Edit::Entry`] and removed whole, and which of their keys belong together.
 pub fn differences(
     at: &[Step],
     before: &Table,
     after: &Table,
-    whole: &dyn Fn(&[Step]) -> bool,
+    whole: &dyn Fn(&[Step]) -> Option<Together>,
 ) -> Vec<Edit> {
     let mut edits = Vec::new();
     let empty = Table::new();
@@ -92,25 +109,32 @@ pub fn differences(
         let path = below(at, Step::Key(key.clone()));
         match (old, after.get(key)) {
             (_, Some(new)) if same(old, new) => {}
-            (Value::Table(old), Some(Value::Table(new))) if whole(&path) => {
+            (Value::Table(old), Some(Value::Table(new))) if whole(&path).is_some() => {
                 edits.push(Edit::Entry {
+                    together: whole(&path).unwrap_or_default(),
                     path,
                     before: old.clone(),
                     after: new.clone(),
                 });
             }
-            (_, None) if whole(&path) => edits.push(Edit::Remove { path }),
+            (_, None) if whole(&path).is_some() => edits.push(Edit::Remove { path }),
             (Value::Table(old), new @ (None | Some(Value::Table(_)))) => {
                 let new = new.and_then(Value::as_table).unwrap_or(&empty);
                 edits.extend(differences(&path, old, new, whole));
             }
-            (Value::Array(old), new @ (None | Some(Value::Array(_)))) => {
+            (Value::Array(old), new @ (None | Some(Value::Array(_))))
+                if has_tables(old)
+                    || new
+                        .and_then(Value::as_array)
+                        .is_some_and(|new| has_tables(new)) =>
+            {
                 edits.push(Edit::List {
                     path,
                     before: old.clone(),
                     after: new.and_then(Value::as_array).cloned().unwrap_or_default(),
                 });
             }
+            (_, Some(Value::Array(new))) if new.is_empty() => edits.push(Edit::Remove { path }),
             (_, Some(new)) => edits.push(Edit::Set {
                 path,
                 value: new.clone(),
@@ -124,13 +148,15 @@ pub fn differences(
         }
         let path = below(at, Step::Key(key.clone()));
         match new {
-            Value::Table(new) if whole(&path) => edits.push(Edit::Entry {
+            Value::Table(new) if whole(&path).is_some() => edits.push(Edit::Entry {
+                together: whole(&path).unwrap_or_default(),
                 path,
                 before: Table::new(),
                 after: new.clone(),
             }),
             Value::Table(new) => edits.extend(differences(&path, &empty, new, whole)),
-            Value::Array(new) => edits.push(Edit::List {
+            Value::Array(new) if new.is_empty() => {}
+            Value::Array(new) if has_tables(new) => edits.push(Edit::List {
                 path,
                 before: Vec::new(),
                 after: new.clone(),
@@ -141,6 +167,38 @@ pub fn differences(
             }),
         }
     }
+    edits
+}
+
+fn has_tables(list: &[Value]) -> bool {
+    list.iter().any(Value::is_table)
+}
+
+/// The edits of an [`Edit::Entry`] whose table the document has.
+fn entry_edits(at: &[Step], before: &Table, after: &Table, together: Together) -> Vec<Edit> {
+    let mut edits = differences(at, before, after, &|_| None);
+    let differs = |key: &&str| match (before.get(*key), after.get(*key)) {
+        (Some(old), Some(new)) => !same(old, new),
+        (old, new) => old.is_some() != new.is_some(),
+    };
+    if !together.iter().any(differs) {
+        return edits;
+    }
+    let is_one = |edit: &Edit| {
+        let key = edit.path().get(at.len()).and_then(Step::key);
+        key.is_some_and(|key| together.contains(&key))
+    };
+    edits.retain(|edit| !is_one(edit));
+    edits.extend(together.iter().map(|key| {
+        let path = below(at, Step::Key((*key).to_string()));
+        match after.get(*key) {
+            Some(value) => Edit::Set {
+                path,
+                value: value.clone(),
+            },
+            None => Edit::Remove { path },
+        }
+    }));
     edits
 }
 
@@ -189,9 +247,10 @@ pub fn apply_values(table: &mut Table, edits: &[Edit]) {
                 path,
                 before,
                 after,
+                together,
             } => match value_at(table, path) {
                 Some(Value::Table(_)) => {
-                    apply_values(table, &differences(path, before, after, &|_| false));
+                    apply_values(table, &entry_edits(path, before, after, together));
                 }
                 _ => set_value(table, path, &Value::Table(after.clone())),
             },
@@ -223,7 +282,7 @@ fn says_nothing(table: &Table) -> bool {
     })
 }
 
-fn same(a: &Value, b: &Value) -> bool {
+pub(crate) fn same(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Table(a), Value::Table(b)) => same_table(a, b),
         (Value::Array(a), Value::Array(b)) => {
@@ -251,7 +310,7 @@ const BOM: char = '\u{feff}';
 // Values
 // ---------------------------------------------------------------------------------------------
 
-fn value_at<'v>(table: &'v Table, path: &[Step]) -> Option<&'v Value> {
+pub(crate) fn value_at<'v>(table: &'v Table, path: &[Step]) -> Option<&'v Value> {
     let (first, rest) = path.split_first()?;
     let mut value = table.get(first.key()?)?;
     for step in rest {
@@ -402,7 +461,7 @@ fn merge_entry(before: &Value, current: &Value, after: &Value) -> Value {
     match (before, current, after) {
         (Value::Table(before), Value::Table(current), Value::Table(after)) => {
             let mut merged = current.clone();
-            apply_values(&mut merged, &differences(&[], before, after, &|_| false));
+            apply_values(&mut merged, &differences(&[], before, after, &|_| None));
             Value::Table(merged)
         }
         _ => after.clone(),
@@ -905,7 +964,13 @@ fn value_text(value: &Value) -> String {
 
 fn apply_one(text: &str, edit: &Edit) -> Result<String, EditError> {
     match edit {
-        Edit::Set { path, value } => set(text, path, value),
+        Edit::Set { path, value } => match (value_at(&read(text)?, path), value) {
+            // Written another way it still says so.
+            (Some(there), value) if !value.is_table() && same(there, value) => Ok(text.to_string()),
+            // The values that stay keep their place and their comments.
+            (Some(Value::Array(there)), Value::Array(value)) => list(text, path, there, value),
+            _ => set(text, path, value),
+        },
         Edit::Remove { path } => remove(text, path),
         Edit::List {
             path,
@@ -916,10 +981,11 @@ fn apply_one(text: &str, edit: &Edit) -> Result<String, EditError> {
             path,
             before,
             after,
+            together,
         } => match value_at(&read(text)?, path) {
             Some(Value::Table(_)) => {
                 let mut out = text.to_string();
-                for edit in differences(path, before, after, &|_| false) {
+                for edit in entry_edits(path, before, after, together) {
                     out = apply_one(&out, &edit)?;
                 }
                 Ok(out)
@@ -1254,7 +1320,8 @@ fn remove_section(document: &Document, text: &str, index: usize) -> String {
     let section = &document.sections[index];
     let end = document.section_end(text, index);
     let kept = document.comments_in(text, &(section.start..end));
-    let above = document.lead(text, section.start, 0) < section.start;
+    let top = document.sections[0].start;
+    let above = document.lead(text, section.start, top) < section.start;
     let at_end = end == text.len();
     let mut with: String = kept.iter().map(|c| format!("{c}{eol}")).collect();
     if at_end {
@@ -1508,7 +1575,7 @@ fn list(text: &str, path: &[Step], before: &[Value], after: &[Value]) -> Result<
         out = match (old, &entry.value) {
             (Value::Table(old), Value::Table(new)) => {
                 let mut out = out;
-                for edit in differences(&place, old, new, &|_| false) {
+                for edit in differences(&place, old, new, &|_| None) {
                     out = apply_one(&out, &edit)?;
                 }
                 out

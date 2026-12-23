@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 
 use glintdiff_core::config::{AppConfig, SecretStatus};
-use glintdiff_core::settings_changes::{ChangeTracker, SettingId, SettingsChanges};
+use glintdiff_core::settings_changes::{ChangeTracker, EntryTable, SettingId, SettingsChanges};
 use rune::{Cursor, El, Icon, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, SegmentedControl, Slider, Switch, TextInput};
 
@@ -50,6 +50,7 @@ pub(crate) struct Cx<'a> {
     pub system_reduced_motion: bool,
     /// The width of the rows.
     pub width: f32,
+    config: &'a AppConfig,
     changes: &'a SettingsChanges<'a>,
     defaults: &'a ChangeTracker,
     /// Lists that are open over the page.
@@ -70,6 +71,8 @@ type Draw<'a> = Box<dyn FnOnce(&Cx<'a>) -> El + 'a>;
 /// One row of a page.
 pub(crate) struct Row<'a> {
     kind: RowKind,
+    /// What a setting is called on its page and in the question of **Reset these**.
+    title: String,
     words: String,
     draw: Draw<'a>,
 }
@@ -80,17 +83,23 @@ enum RowKind {
     Extra,
     /// Shows with the other rows of its group and never by itself.
     Note,
+    /// What the last action did to rows of the group. It shows where they did.
+    Said,
 }
 
 impl<'a> Row<'a> {
+    /// A setting called `title`, which is also one of the words it is found by.
     pub fn setting(
         id: SettingId,
-        words: impl Into<String>,
+        title: impl Into<String>,
+        words: impl std::fmt::Display,
         draw: impl FnOnce(&Cx<'a>) -> El + 'a,
     ) -> Self {
+        let title = title.into();
         Self {
             kind: RowKind::Setting(id.into()),
-            words: words.into(),
+            words: format!("{words} {title}"),
+            title,
             draw: Box::new(draw),
         }
     }
@@ -98,6 +107,7 @@ impl<'a> Row<'a> {
     pub fn extra(words: impl Into<String>, draw: impl FnOnce(&Cx<'a>) -> El + 'a) -> Self {
         Self {
             kind: RowKind::Extra,
+            title: String::new(),
             words: words.into(),
             draw: Box::new(draw),
         }
@@ -106,6 +116,7 @@ impl<'a> Row<'a> {
     pub fn note(draw: impl FnOnce(&Cx<'a>) -> El + 'a) -> Self {
         Self {
             kind: RowKind::Note,
+            title: String::new(),
             words: String::new(),
             draw: Box::new(draw),
         }
@@ -133,8 +144,9 @@ fn matches_query(query: &str, words: &str) -> bool {
 }
 
 impl<'a> Cx<'a> {
+    /// The settings as the pages show them: what applies, and a choice that is not filled in.
     pub fn config(&self) -> &'a AppConfig {
-        &self.s.app_config
+        self.config
     }
 
     fn is_changed(&self, row: &RowRef) -> bool {
@@ -150,6 +162,7 @@ impl<'a> Cx<'a> {
         let changed = match &row.kind {
             RowKind::Setting(id) => self.is_changed(id),
             RowKind::Extra => false,
+            RowKind::Said => true,
             RowKind::Note => return false,
         };
         if self.s.settings.modified_only && !changed {
@@ -188,7 +201,7 @@ fn count(groups: &[Group<'_>]) -> usize {
     groups
         .iter()
         .flat_map(|group| &group.rows)
-        .filter(|row| !matches!(row.kind, RowKind::Note))
+        .filter(|row| matches!(row.kind, RowKind::Setting(_) | RowKind::Extra))
         .count()
 }
 
@@ -205,45 +218,65 @@ fn groups<'a>(cx: &Cx<'a>, section: SettingsSection) -> Vec<Group<'a>> {
         SettingsSection::Assistant => super::assistant::groups(cx),
     };
     // Entries of the settings file that have no editor: every count has a row behind it.
-    let entries: Vec<Row<'a>> = cx
+    let mut entries: Vec<Row<'a>> = cx
         .changes
         .entries(section.changes_section())
-        .map(|entry| {
-            let row = RowRef::Entry(entry.table, entry.name.to_string());
-            let label = entry.label();
-            let key = format!(
-                "settings-entry-{}-{}",
-                entry.table.noun().to_ascii_lowercase().replace(' ', "-"),
-                entry.name
-            );
-            Row {
-                words: format!("{ENTRY_KEYWORDS} {label}"),
-                kind: RowKind::Setting(row.clone()),
-                draw: Box::new(move |cx| {
-                    let remove = {
-                        let row = row.clone();
-                        button(
-                            &format!("{key}-reset"),
-                            "Remove",
-                            cx,
-                            move |st: &mut AppState| st.reset_setting_row(&row),
-                        )
-                    };
-                    let width = 70.0;
-                    Line::new(key, label)
-                        .about("Written in config.toml. Removing it takes it out of the file.")
-                        .of(row)
-                        .without_reset()
-                        .control(remove, width)
-                        .draw(cx)
-                }),
-            }
-        })
+        .map(|entry| entry_row(entry.table, entry.name))
         .collect();
+    // The one that was removed last, where it was.
+    if let Some(undo) = &cx.s.settings.undo
+        && let RowRef::Entry(table, name) = &undo.of
+        && table.section() == section.changes_section()
+        && cx.s.undo_of(&undo.of).is_some()
+    {
+        entries.push(Row {
+            kind: RowKind::Said,
+            title: String::new(),
+            words: format!("{ENTRY_KEYWORDS} {}", table.label(name)),
+            draw: Box::new(|cx| {
+                let said = list_notice(cx, undo.of.clone(), "settings-entries-notice", None);
+                col().w_full().py(11.0).children(said)
+            }),
+        });
+    }
     if !entries.is_empty() {
         groups.push(Group::new("From the settings file", entries));
     }
     groups
+}
+
+fn entry_row_key(table: EntryTable, name: &str) -> String {
+    let table = table.noun().to_ascii_lowercase().replace(' ', "-");
+    format!("settings-entry-{table}-{name}")
+}
+
+/// Key of the button that takes an entry out of the settings file.
+pub(super) fn entry_remove_key(table: EntryTable, name: &str) -> String {
+    format!("{}-reset", entry_row_key(table, name))
+}
+
+/// An entry of a table of the settings file.
+fn entry_row<'a>(table: EntryTable, name: &str) -> Row<'a> {
+    let of = RowRef::Entry(table, name.to_string());
+    let label = table.label(name);
+    let (key, remove_key) = (entry_row_key(table, name), entry_remove_key(table, name));
+    Row {
+        words: format!("{ENTRY_KEYWORDS} {label}"),
+        title: label.clone(),
+        kind: RowKind::Setting(of.clone()),
+        draw: Box::new(move |cx| {
+            let row = of.clone();
+            let remove = button(&remove_key, "Remove", cx, move |st: &mut AppState| {
+                st.reset_setting_row(&row);
+            });
+            Line::new(key, label)
+                .about("Written in config.toml. Removing it takes it out of the file.")
+                .of(of)
+                .without_reset()
+                .control(remove, 70.0)
+                .draw(cx)
+        }),
+    }
 }
 
 // ----- Rows ----------------------------------------------------------------------------------
@@ -373,6 +406,12 @@ impl Line {
                 line = line.child(
                     note_el(&format!("{}-refused", self.key), problem, Tone::Problem, cx)
                         .role("alert"),
+                );
+            }
+            if let Some(dropped) = cx.s.settings.dropped.get(row) {
+                line = line.child(
+                    note_el(&format!("{}-dropped", self.key), dropped, Tone::Warn, cx)
+                        .role("status"),
                 );
             }
             if let Some(failed) = cx.s.settings.failed.get(row) {
@@ -555,7 +594,7 @@ pub(crate) fn choice(
 }
 
 /// A choice of many: chips that wrap. One Tab stop, the arrows go from chip to chip and
-/// `Enter` or `Space` chooses.
+/// `Enter` or `Space` chooses, so that no option on the way is applied.
 pub(crate) fn chips(
     cx: &Cx<'_>,
     key: &str,
@@ -571,6 +610,7 @@ pub(crate) fn chips(
         .role("radiogroup")
         .label(title)
         .focus_group()
+        .no_focus_follows()
         .focus_group_active(chip_key(chosen))
         .w_full()
         .gap(6.0)
@@ -660,7 +700,7 @@ pub(crate) fn switch_row<'a>(
     on: fn(&AppConfig) -> bool,
     set: fn(&mut AppConfig, bool),
 ) -> Row<'a> {
-    Row::setting(id, format!("{words} {title} {about}"), move |cx| {
+    Row::setting(id, title, format!("{words} {about}"), move |cx| {
         switch_line(cx, id, key, title, about, on(cx.config()), set).draw(cx)
     })
 }
@@ -730,14 +770,14 @@ pub(crate) fn secret_badge(status: SecretStatus, cx: &Cx<'_>) -> El {
     text(status.badge()).font(theme.small(cx.kit)).color(color)
 }
 
-/// What the last action on the list `id` did, with **Undo** when it took something away.
+/// What the last action on the row `of` did, with **Undo** when it took something away.
 pub(crate) fn list_notice(
     cx: &Cx<'_>,
-    id: SettingId,
+    of: impl Into<RowRef>,
     key: &str,
     notice: Option<(&str, bool)>,
 ) -> Option<El> {
-    if let Some(undo) = cx.s.undo_of(id) {
+    if let Some(undo) = cx.s.undo_of(&of.into()) {
         return Some(
             row()
                 .w_full()
@@ -748,9 +788,16 @@ pub(crate) fn list_notice(
                         .grow(1.0)
                         .min_w(0.0),
                 )
-                .child(button(UNDO_KEY, "Undo", cx, |st: &mut AppState| {
-                    st.undo_setting_removal()
-                })),
+                .child(button(
+                    UNDO_KEY,
+                    "Undo",
+                    cx,
+                    |st: &mut AppState, tx: &mut Tx| {
+                        if let Some(next) = st.undo_setting_removal() {
+                            tx.focus_when_shown(next, false);
+                        }
+                    },
+                )),
         );
     }
     let (said, is_error) = notice?;
@@ -840,9 +887,11 @@ pub(crate) fn render_settings(
     let page = if window > 0.0 { window } else { 1320.0 } - crate::strip_ui::STRIP_WIDTH;
     let width = (page - sections_width - 2.0 * PAGE_PADDING).clamp(280.0, ROWS_MAX_WIDTH * scale);
 
+    let config = s.shown_config();
     let defaults = ChangeTracker::default();
-    let changes = defaults.changes(&s.app_config, &s.settings.providers);
+    let changes = defaults.changes(&config, &s.settings.providers);
     let cx = Cx {
+        config: &config,
         s,
         theme,
         kit,
@@ -1193,14 +1242,13 @@ fn found(mut body: El, cx: &Cx<'_>) -> El {
         .map(|section| (section, cx.shown(section, &query)))
         .filter(|(_, groups)| !groups.is_empty())
         .collect();
-    let total: usize = shown.iter().map(|(_, groups)| count(groups)).sum();
     let title = if typed.is_empty() {
         "Changed settings".to_string()
     } else {
         format!("Settings with “{typed}”")
     };
     body = body.child(heading(title, 0, cx));
-    if total == 0 {
+    if shown.is_empty() {
         let (title, advice) = if typed.is_empty() {
             (
                 "Every setting is at its default.".to_string(),
@@ -1306,13 +1354,36 @@ fn file_problem(problem: &str, cx: &Cx<'_>) -> El {
 
 // ----- Reset these ---------------------------------------------------------------------------
 
-/// The name of a changed row in the question.
-fn row_title(row: &RowRef) -> String {
-    match row {
-        RowRef::Setting(id) => id.to_string(),
-        RowRef::Entry(table, name) if name.is_empty() => table.noun().to_string(),
-        RowRef::Entry(table, name) => format!("{} \"{name}\"", table.noun()),
-    }
+/// What the page calls each of `rows`, for the question. Where the page has two rows of that
+/// name, the name of their group comes first.
+fn row_names(cx: &Cx<'_>, section: SettingsSection, rows: &[RowRef]) -> Vec<String> {
+    let groups = groups(cx, section);
+    let titled: Vec<(&RowRef, &str, &str)> = groups
+        .iter()
+        .flat_map(|group| {
+            group.rows.iter().filter_map(|row| match &row.kind {
+                RowKind::Setting(of) => Some((of, group.title.as_str(), row.title.as_str())),
+                _ => None,
+            })
+        })
+        .collect();
+    rows.iter()
+        .map(|row| {
+            let found = titled.iter().find(|(of, ..)| *of == row);
+            match (found, row) {
+                (Some((_, group, title)), _) => {
+                    let same = titled.iter().filter(|(_, _, other)| other == title);
+                    if same.count() > 1 && !group.is_empty() {
+                        format!("{group}: {title}")
+                    } else {
+                        (*title).to_string()
+                    }
+                }
+                (None, RowRef::Setting(id)) => id.to_string(),
+                (None, RowRef::Entry(table, name)) => table.label(name),
+            }
+        })
+        .collect()
 }
 
 /// The question **Reset these** asks, with what it is about.
@@ -1327,8 +1398,10 @@ pub(crate) fn mount_reset_question(
     };
     let rows = s.changed_rows(section);
     let defaults = ChangeTracker::default();
-    let changes = SettingsChanges::default();
+    let config = s.shown_config();
+    let changes = defaults.changes(&config, &s.settings.providers);
     let cx = Cx {
+        config: &config,
         s,
         theme,
         kit,
@@ -1340,12 +1413,14 @@ pub(crate) fn mount_reset_question(
         layer: RefCell::new(Vec::new()),
     };
     let mut names = col().w_full().gap(3.0);
-    for row in rows.iter().take(NAMED_IN_QUESTION) {
+    let named = row_names(&cx, section, &rows);
+    for (at, name) in named.into_iter().take(NAMED_IN_QUESTION).enumerate() {
         names = names.child(
-            text(row_title(row))
+            text(name)
+                .key(format!("settings-reset-name-{at}"))
                 .w_full()
                 .truncate()
-                .font(theme.mono_small(kit))
+                .font(theme.ui(kit))
                 .color(theme.ink_secondary),
         );
     }

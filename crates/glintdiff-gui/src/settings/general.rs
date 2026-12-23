@@ -26,12 +26,14 @@ pub(super) fn groups<'a>(_: &Cx<'a>) -> Vec<Group<'a>> {
             vec![
                 Row::setting(
                     SettingId::UpdatesCheck,
-                    format!("{CHECK_WORDS} Update checks"),
+                    "Update checks",
+                    CHECK_WORDS,
                     check_mode,
                 ),
                 Row::setting(
                     SettingId::UpdatesChannel,
-                    format!("{CHANNEL_WORDS} Release channel"),
+                    "Release channel",
+                    CHANNEL_WORDS,
                     channel,
                 ),
                 Row::extra(NOW_WORDS, check_now),

@@ -1,13 +1,16 @@
 //! Providers: how the pull requests and the issues are reached.
 
+use glintdiff_core::config::SecretStatus;
 use glintdiff_core::provider_setup::{ProviderKind, SetupField};
 use glintdiff_core::settings_changes::SettingId;
 use rune::{El, col, row};
 
+use super::apply::RAW_SECRET;
 use super::page::{Cx, Group, Line, Row, Tone, about, choice, note_el, secret_badge, text_field};
 
 /// The width of a text field beside its title.
 const FIELD_WIDTH: f32 = 270.0;
+const METHOD_TITLE: &str = "Connect using";
 
 pub(super) fn groups<'a>(cx: &Cx<'a>) -> Vec<Group<'a>> {
     ProviderKind::ALL
@@ -19,10 +22,13 @@ pub(super) fn groups<'a>(cx: &Cx<'a>) -> Vec<Group<'a>> {
             for field in form.visible_fields() {
                 let id = SettingId::Provider(kind, field);
                 if field == SetupField::Method {
-                    rows.push(Row::setting(id, words.clone(), move |cx| method(cx, kind)));
+                    rows.push(Row::setting(id, METHOD_TITLE, &words, move |cx| {
+                        method(cx, kind)
+                    }));
                     rows.push(Row::note(move |cx| help(cx, kind)));
                 } else {
-                    rows.push(Row::setting(id, words.clone(), move |cx| {
+                    let title = form.field_info(field).label;
+                    rows.push(Row::setting(id, title, &words, move |cx| {
                         text_row(cx, kind, field)
                     }));
                 }
@@ -69,7 +75,7 @@ fn method(cx: &Cx<'_>, kind: ProviderKind) -> El {
             st.change_provider(kind, id, |form| form.set_method_index(at));
         },
     );
-    Line::new(key, "Connect using")
+    Line::new(key, METHOD_TITLE)
         .about(form.method.label())
         .of(id)
         .control(control, width)
@@ -111,9 +117,12 @@ fn text_row(cx: &Cx<'_>, kind: ProviderKind, field: SetupField) -> El {
     } else {
         (input, FIELD_WIDTH)
     };
-    Line::new(key, info.label)
+    let mut line = Line::new(key, info.label)
         .about(info.hint)
         .of(id)
-        .control(control, width)
-        .draw(cx)
+        .control(control, width);
+    if field.is_secret() && form.secret_status(field) == SecretStatus::Invalid {
+        line = line.note("raw", RAW_SECRET, Tone::Problem);
+    }
+    line.draw(cx)
 }

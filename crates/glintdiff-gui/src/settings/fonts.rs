@@ -231,9 +231,10 @@ pub(super) fn groups<'a>(_: &Cx<'a>) -> Vec<Group<'a>> {
             })];
             for &field in role.fields() {
                 let info = field_info(role, field);
-                let words = format!("{} {} {}", info.keywords, info.label, info.hint);
+                let words = format!("{} {}", info.keywords, info.hint);
                 rows.push(Row::setting(
                     SettingId::Font(role, field),
+                    info.label,
                     words,
                     move |cx| {
                         if field.is_text() {

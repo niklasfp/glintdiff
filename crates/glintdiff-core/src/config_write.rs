@@ -13,11 +13,13 @@
 //! - A file that cannot be read is never written. The sentence says where in the file the
 //!   problem is and never quotes it, because a line of it can hold what is not for a screen.
 //! - A file that is a symbolic link stays one: what it leads to is replaced. The new file has
-//!   the old one's permissions. A read-only file is refused.
+//!   the old one's permissions, and one that was not there before is its owner's alone: an MCP
+//!   server's `env` can hold a token. A read-only file is refused.
 //! - Problems in other settings of the file do not block a write; a change that would make one
 //!   is refused.
 //!
-//! [`ConfigWriter`] makes the writes of a running app in order, on a thread of its own.
+//! [`ConfigWriter`] makes the writes of a running app in order, on a thread of its own, and
+//! [`crate::config_unwritten`] keeps the changes that could not be written yet.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
@@ -32,7 +34,9 @@ use std::time::{Duration, Instant};
 use toml::Table;
 
 use crate::config::{AppConfig, blocks_settings_save};
-use crate::config_edit::{Edit, EditError, Step, apply, apply_values, differences, same_table};
+use crate::config_edit::{
+    Edit, EditError, Step, Together, apply, apply_values, differences, same, same_table, value_at,
+};
 use crate::config_paths::{ConfigPaths, NO_FILE, SavedConfig};
 use crate::error::{CoreError, Result};
 
@@ -53,6 +57,23 @@ impl ConfigChanges {
 
     pub fn is_empty(&self) -> bool {
         self.edits.is_empty()
+    }
+
+    /// Whether these changes were overtaken: `file` has another value for one of the settings
+    /// than `known`, which they were made from, and not the one they give it.
+    pub fn is_overtaken(&self, known: &AppConfig, file: &AppConfig) -> bool {
+        let (known, file) = (said(known), said(file));
+        let mut wanted = known.clone();
+        apply_values(&mut wanted, &self.edits);
+        let agree =
+            |a: &Table, b: &Table, path: &[Step]| match (value_at(a, path), value_at(b, path)) {
+                (Some(a), Some(b)) => same(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            };
+        self.edits.iter().any(|edit| {
+            let path = edit.path();
+            !agree(&file, &known, path) && !agree(&file, &wanted, path)
+        })
     }
 
     /// Adds what was changed after this.
@@ -85,9 +106,13 @@ impl ConfigChanges {
     }
 }
 
+/// What a server is started with, or where it is and what it is signed in with: never the
+/// command of one app with the arguments of another, nor a token at an address it is not for.
+const SERVER_TOGETHER: Together = &["transport", "command", "args", "url", "bearer_token_env"];
+
 /// The settings a user writes as one thing. One that is gone from the file by now is written
 /// whole, and one that is removed goes with the keys this version does not know.
-fn changes_whole(path: &[Step]) -> bool {
+fn changes_whole(path: &[Step]) -> Option<Together> {
     let keys: Vec<&str> = path
         .iter()
         .filter_map(|step| match step {
@@ -95,10 +120,11 @@ fn changes_whole(path: &[Step]) -> bool {
             Step::Index(_) => None,
         })
         .collect();
-    matches!(
-        keys.as_slice(),
-        ["mcp_servers", _] | ["themes", _] | ["ui", "theme_overrides"]
-    )
+    match keys.as_slice() {
+        ["mcp_servers", _] => Some(SERVER_TOGETHER),
+        ["themes", _] | ["ui", "theme_overrides"] => Some(&[]),
+        _ => None,
+    }
 }
 
 fn as_table(config: &AppConfig) -> Table {
@@ -193,7 +219,22 @@ impl ConfigPaths {
             .ok_or_else(|| CoreError::Config("nothing to write".to_string()))
     }
 
-    fn write_with(
+    /// Writes what `changes` makes of the settings as the file has them. A panic on the way is
+    /// an error like any other, or one change could keep every later one from being written.
+    pub(crate) fn write_with(
+        &self,
+        changes: impl FnOnce(&AppConfig) -> Option<ConfigChanges>,
+    ) -> Result<Option<WrittenConfig>> {
+        // Nothing of the attempt is used after a panic: the lock and the temporary file are let
+        // go of as they are dropped, and the settings file is replaced in one step.
+        catch_unwind(AssertUnwindSafe(|| self.write_in_place(changes))).unwrap_or_else(|_| {
+            Err(CoreError::Config(
+                "GlintDiff could not make this change".to_string(),
+            ))
+        })
+    }
+
+    fn write_in_place(
         &self,
         changes: impl FnOnce(&AppConfig) -> Option<ConfigChanges>,
     ) -> Result<Option<WrittenConfig>> {
@@ -219,12 +260,14 @@ impl ConfigPaths {
             self.change(&now, &made)?;
             std::fs::create_dir_all(dir).map_err(cannot_write)?;
         }
-        let _lock = FileLock::take(&target, LOCK_WAIT).map_err(|e| match e {
+        let lock = FileLock::take(&target, LOCK_WAIT).map_err(|e| match e {
             LockError::Busy => CoreError::Config(
                 "another GlintDiff is saving settings and did not finish. Try again".to_string(),
             ),
             LockError::Io(io) => cannot_write(io),
         })?;
+
+        lock.clear_left_behind(&target);
 
         // An editor takes no lock. A file that changes under the write is read again.
         for _ in 0..MAX_ROUNDS {
@@ -470,24 +513,31 @@ impl TempFile {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
-        if like.is_some() {
+        {
             use std::os::unix::fs::OpenOptionsExt;
-            // Nobody else reads it before it has the permissions it is to have.
+            // Nobody else reads it before it has the permissions of the file it replaces. With
+            // none there it stays its owner's.
             options.mode(0o600);
         }
         let mut file = options.open(&temp.path)?;
         file.write_all(text.as_bytes())?;
         if let Some(like) = like {
+            #[cfg_attr(not(unix), allow(unused_mut))]
+            let mut permissions = like.permissions();
             #[cfg(unix)]
             {
-                use std::os::unix::fs::{MetadataExt, fchown};
+                use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
                 let own = file.metadata()?;
-                if (own.uid(), own.gid()) != (like.uid(), like.gid()) {
-                    // Only somebody who may give a file away can; the text is what matters.
-                    let _ = fchown(&file, Some(like.uid()), Some(like.gid()));
+                // Only somebody who may give a file away can; the text is what matters.
+                if (own.uid(), own.gid()) != (like.uid(), like.gid())
+                    && fchown(&file, Some(like.uid()), Some(like.gid())).is_err()
+                    && own.gid() != like.gid()
+                {
+                    // Another group is not to read what the file's own could.
+                    permissions.set_mode(permissions.mode() & !0o070);
                 }
             }
-            file.set_permissions(like.permissions())?;
+            file.set_permissions(permissions)?;
         }
         file.sync_all()?;
         Ok(temp)
@@ -564,6 +614,31 @@ impl FileLock {
                         path,
                     });
                 }
+            }
+        }
+    }
+}
+
+impl FileLock {
+    /// Removes the temporary files of writes that were killed. Whoever writes one holds the
+    /// lock, so while it is held here none of them is in use.
+    fn clear_left_behind(&self, target: &Path) {
+        let (Some(_), Some(dir), Some(name)) = (&self._file, target.parent(), target.file_name())
+        else {
+            return;
+        };
+        let start = format!(".{}.tmp.", name.to_string_lossy());
+        let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+        let is_ours = |name: &str| {
+            name.strip_prefix(&start)
+                .and_then(|rest| rest.split_once('.'))
+                .is_some_and(|(process, count)| number(process) && number(count))
+        };
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.file_name().to_str().is_some_and(is_ours)
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+            {
+                let _ = std::fs::remove_file(entry.path());
             }
         }
     }
@@ -688,6 +763,25 @@ impl<A: Send + 'static> ConfigWriter<A> {
     /// Whether a write is on its way.
     pub fn is_writing(&self) -> bool {
         self.open > 0
+    }
+
+    /// Ends the writer: waits for the writes that were asked for, but no longer than `wait`.
+    /// `false` when one was still on its way then. It is left to its thread, which leaves the
+    /// file whole wherever it is stopped.
+    pub fn finish(mut self, wait: Duration) -> bool {
+        let Some((jobs, thread)) = self.thread.take() else {
+            return true;
+        };
+        drop(jobs);
+        let until = Instant::now() + wait;
+        while !thread.is_finished() {
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let _ = thread.join();
+        true
     }
 }
 
