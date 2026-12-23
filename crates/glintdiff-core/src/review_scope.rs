@@ -15,11 +15,9 @@
 //! What a part shows is not the change that is reviewed and published, so these are decided in
 //! one place for both frontends:
 //!
-//! - **What a mark means.** It covers what was on screen and nothing else. A file is reviewed
-//!   when its whole change was shown, or when the version the part starts from was reviewed,
-//!   by the hash of that change, and the rest was shown. Otherwise only what is shown is marked
-//!   ([`MarkOutcome::ShownOnly`]) and the file stays open. One commit takes no marks
-//!   ([`ResolvedPart::mark_refusal`]).
+//! - **What a mark means.** It covers what was on screen and nothing else
+//!   ([`crate::range_marks`]): it is one of the file, or only of what is shown
+//!   ([`MarkOutcome::ShownOnly`]). One commit takes no marks ([`ResolvedPart::mark_refusal`]).
 //! - **When a review is done.** A head is finished when every file of the whole range is
 //!   reviewed, so progress is counted over the whole in every part, and what is left outside
 //!   the part is named ([`Elsewhere`], [`scope_note`]).
@@ -28,7 +26,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ReviewProgressSummary;
-use crate::git::{DiffTarget, FileChangeStat, RepoContext};
+use crate::git::{DiffTarget, FileChangeKind, FileChangeStat, RepoContext};
 use crate::store::{AnchorKind, DiffSide, ReviewComment};
 
 /// Characters of a commit id in a sentence.
@@ -63,7 +61,13 @@ pub enum ResolvedPart {
     All,
     /// The changes since `head`, the full id of the head last reviewed. It is the current head
     /// when a review of that was published: nothing is new then.
-    Since { head: String },
+    ///
+    /// `merge_base` is what that head was compared with then, when it is known: the base can
+    /// have taken over part of the branch since.
+    Since {
+        head: String,
+        merge_base: Option<String>,
+    },
     /// All changes: `head` was reviewed, and that commit is not in the repository any more.
     SinceGone { head: String },
     /// All changes: no earlier head was reviewed.
@@ -94,8 +98,8 @@ impl MarkOutcome {
         let name = path.rsplit('/').next().unwrap_or(path);
         (self == Self::ShownOnly).then(|| {
             format!(
-                "Marked what is shown. {name} has earlier changes you have not reviewed: show \
-                 all changes to review them."
+                "Marked what is shown. {name} is not reviewed as a whole: show all changes to \
+                 review the rest."
             )
         })
     }
@@ -144,6 +148,8 @@ impl Elsewhere {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewedHead {
     pub oid: String,
+    /// The commit it was compared with; `None` when that was not recorded.
+    pub merge_base: Option<String>,
     /// When the first file was marked at it or its review was published, in milliseconds.
     pub started_at: i64,
     /// When every file of the range was reviewed at it, or its review was published.
@@ -190,11 +196,11 @@ impl ResolvedPart {
     fn note(&self, shown: usize) -> Option<String> {
         Some(match self {
             Self::All => return None,
-            Self::Since { head } if shown == 0 => format!(
+            Self::Since { head, .. } if shown == 0 => format!(
                 "Nothing has changed since your last review, at {}.",
                 short(head)
             ),
-            Self::Since { head } => format!(
+            Self::Since { head, .. } => format!(
                 "Only what changed since your last review, at {}.",
                 short(head)
             ),
@@ -241,7 +247,14 @@ impl ResolvedPart {
         row: Option<&FileChangeStat>,
     ) -> Option<&'static str> {
         // First, because showing all changes would not help here.
-        if !self.shows_all() && row.is_some_and(|row| row.whole.is_none()) {
+        if let Some(row) = row.filter(|row| !self.shows_all() && row.whole.is_none()) {
+            if row.kind == FileChangeKind::Deleted {
+                // It never was in the base, or it is there under the name it has now.
+                return Some(
+                    "All changes together do not list a file of this name, so no line of it \
+                     takes a comment. Write it in the summary of the review.",
+                );
+            }
             return Some(
                 "All changes together leave this file as it was, so no line of it takes a \
                  comment. Write it in the summary of the review.",

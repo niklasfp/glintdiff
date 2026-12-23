@@ -241,7 +241,7 @@ impl RepoContext {
     pub fn compared(&self) -> (Option<&str>, Option<&str>) {
         let (base, head) = (self.merge_base_oid.as_deref(), self.head_oid.as_deref());
         match &self.part {
-            ResolvedPart::Since { head: reviewed } => (Some(reviewed), head),
+            ResolvedPart::Since { head: reviewed, .. } => (Some(reviewed), head),
             ResolvedPart::Commit { oid, parent, .. } => (parent.as_deref(), Some(oid)),
             _ => (base, head),
         }
@@ -436,7 +436,7 @@ pub struct FileChangeStat {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stats_pending: bool,
     /// The file's row in all changes, on a row of a part of a range. What is marked reviewed
-    /// is the file's whole change, so marks are stored and compared by its hash
+    /// is the file's whole change ([`crate::range_marks`]), so its hash is the one stored
     /// ([`Self::review_hash`]). `None` where the row is of all changes already, and for a file
     /// that is no longer among them.
     #[serde(default, skip_serializing)]
@@ -520,7 +520,7 @@ impl FileChangeStat {
         self.stats_pending = false;
     }
 
-    /// The hash a mark of the file is stored under and compared by: that of its whole change
+    /// The hash a mark of the file is stored with: that of its whole change
     /// in the review ([`Self::whole`]).
     pub fn review_hash(&self) -> &str {
         self.whole
@@ -1330,6 +1330,11 @@ impl GitRepository {
                 Ok(out)
             }
         }
+    }
+
+    /// The Git blob id the bytes would have.
+    pub(crate) fn blob_id(&self, bytes: &[u8]) -> Result<String> {
+        blob_id_of(&self.repo.to_thread_local(), bytes).map(|id| id.to_string())
     }
 
     /// Lazily loads the old and new blobs for a single focused file, honoring the 2 MiB
@@ -2387,10 +2392,13 @@ fn list_part_changes(
         .map(|row| (row.path.clone(), row))
         .collect();
     let mut before = None;
-    if let ResolvedPart::Since { head } = &ctx.part {
+    if let ResolvedPart::Since { head, merge_base } = &ctx.part {
         let reviewed = parse_opt_oid(Some(head));
         let base = parse_opt_oid(ctx.base_oid.as_deref());
+        let recorded =
+            parse_opt_oid(merge_base.as_deref()).filter(|&id| repo.find_commit(id).is_ok());
         let fork = match (base, reviewed) {
+            _ if recorded.is_some() => recorded,
             (Some(base), Some(reviewed)) => repo
                 .merge_base(base, reviewed)
                 .ok()

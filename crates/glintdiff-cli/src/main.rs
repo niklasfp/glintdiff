@@ -27,7 +27,7 @@ use glintdiff_core::cli_args::{self, QueueSelection, ReviewArgs, ReviewSelection
 use glintdiff_core::config::{AppConfig, UpdateChannel};
 use glintdiff_core::config_paths::ConfigPaths;
 use glintdiff_core::crash;
-use glintdiff_core::export::{ExportFormat, ExportOptions, render_export};
+use glintdiff_core::export::{ExportFormat, ExportOptions, ExportProgress, render_export};
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::providers::ExternalReviewContext;
 use glintdiff_core::pull_request::{open_pull_request, review_branch, review_phrase, review_title};
@@ -1032,7 +1032,7 @@ fn main() -> Result<()> {
             output,
         }) => {
             let ws = ReviewWorkspace::open(&repo_path, base.as_deref(), target)?;
-            let (entries, _) = ws.load_file_entries()?;
+            let (entries, summary) = ws.load_file_entries()?;
             let comments = ws.store.list_comments(ws.session.id, None)?;
             let external = ws.load_cached_external_context().unwrap_or_default();
             let file_pairs: Vec<_> = entries.iter().map(|e| (&e.stat, e.status)).collect();
@@ -1045,6 +1045,12 @@ fn main() -> Result<()> {
                 include_resolved,
                 include_file_summary: true,
                 labels: comment_labels(&ConfigPaths::resolve().load().unwrap_or_default()),
+                progress: Some(ExportProgress::of(
+                    &ws.target,
+                    &ws.context,
+                    &summary,
+                    &entries,
+                )),
                 ..ExportOptions::default()
             };
             let rendered = render_export(&ws.context, &file_pairs, &comments, &external, &opts)?;

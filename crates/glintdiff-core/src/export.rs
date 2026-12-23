@@ -8,11 +8,13 @@ use serde::{Deserialize, Serialize};
 use crate::comment_labels::{LabelSet, label_order};
 use crate::comment_time;
 use crate::error::Result;
-use crate::git::{FileChangeStat, GitRepository, RepoContext, SubmoduleChange};
+use crate::git::{DiffTarget, FileChangeStat, GitRepository, RepoContext, SubmoduleChange};
 use crate::providers::ExternalReviewContext;
 use crate::pull_request::{PullRequestKey, review_branch, review_phrase, review_title};
 use crate::references::{IssueReference, PrimaryIssue};
+use crate::review_scope::scope_note;
 use crate::store::{AnchorKind, CommentState, DerivedStatus, ReviewComment};
+use crate::{ReviewProgressSummary, ReviewedFileEntry};
 use chrono::{DateTime, FixedOffset, Local, Utc};
 
 /// Output format for `glintdiff export` and in-app clipboard export.
@@ -36,6 +38,55 @@ pub struct ExportOptions {
     pub labels: LabelSet,
     /// The time zone the Markdown export writes the times of comments and replies in.
     pub time_zone: ExportTimeZone,
+    /// How far the review has come. Without it only the files given are counted.
+    pub progress: Option<ExportProgress>,
+}
+
+/// How far a review has come, as the apps say it: over all of it, also when only a part of its
+/// changes is exported.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ExportProgress {
+    /// Which part of the changes is exported, and what is left to review outside of it; `None`
+    /// for all changes.
+    pub part: Option<String>,
+    pub total_files: usize,
+    pub reviewed_files: usize,
+    pub stale_files: usize,
+    pub flagged_files: usize,
+    /// The files of which only what the part shows is marked reviewed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reviewed_in_this_part: Vec<String>,
+}
+
+impl ExportProgress {
+    /// `summary` and `entries` are those of the list that is exported.
+    pub fn of(
+        target: &DiffTarget,
+        ctx: &RepoContext,
+        summary: &ReviewProgressSummary,
+        entries: &[ReviewedFileEntry],
+    ) -> Self {
+        let marked = entries.iter().filter(|e| e.shown_reviewed);
+        Self {
+            part: scope_note(target, ctx, summary),
+            total_files: summary.total_files,
+            reviewed_files: summary.reviewed_files,
+            stale_files: summary.stale_files,
+            flagged_files: summary.flagged_files,
+            reviewed_in_this_part: marked.map(|e| e.stat.path.clone()).collect(),
+        }
+    }
+
+    fn counted(files: &[(&FileChangeStat, DerivedStatus)]) -> Self {
+        let count = |status| files.iter().filter(|(_, s)| *s == status).count();
+        Self {
+            total_files: files.len(),
+            reviewed_files: count(DerivedStatus::Reviewed),
+            stale_files: count(DerivedStatus::Stale),
+            flagged_files: count(DerivedStatus::Flagged),
+            ..Self::default()
+        }
+    }
 }
 
 /// Where the times of a Markdown export are written for: the user's local time, or a fixed
@@ -65,6 +116,7 @@ impl Default for ExportOptions {
             include_file_summary: true,
             labels: LabelSet::system(),
             time_zone: ExportTimeZone::Local,
+            progress: None,
         }
     }
 }
@@ -103,6 +155,7 @@ struct JsonExportPayload<'a> {
     primary_issue: Option<&'a PrimaryIssue>,
     /// Every issue reference found, each with its link and its sources.
     references: &'a [IssueReference],
+    progress: ExportProgress,
     files: Vec<ExportFileSummary>,
     comments: Vec<&'a ReviewComment>,
 }
@@ -130,6 +183,8 @@ pub fn render_export(
             .then_with(|| a.id.cmp(&b.id))
     });
 
+    let progress = opts.progress.clone();
+    let progress = progress.unwrap_or_else(|| ExportProgress::counted(files));
     match opts.format {
         ExportFormat::Json => {
             let file_summaries: Vec<ExportFileSummary> = files
@@ -157,6 +212,7 @@ pub fn render_export(
                 }),
                 primary_issue: external.primary_issue.as_ref(),
                 references: &external.references,
+                progress,
                 files: file_summaries,
                 comments: filtered_comments,
             };
@@ -168,6 +224,7 @@ pub fn render_export(
             &filtered_comments,
             external,
             opts,
+            &progress,
             false,
         )),
         ExportFormat::AiPrompt => Ok(render_markdown(
@@ -176,6 +233,7 @@ pub fn render_export(
             &filtered_comments,
             external,
             opts,
+            &progress,
             true,
         )),
     }
@@ -269,6 +327,7 @@ fn render_markdown(
     comments: &[&ReviewComment],
     external: &ExternalReviewContext,
     opts: &ExportOptions,
+    progress: &ExportProgress,
     ai_prompt: bool,
 ) -> String {
     let mut out = String::new();
@@ -311,33 +370,41 @@ fn render_markdown(
     }
 
     if opts.include_file_summary {
-        let total = files.len();
-        let reviewed = files
-            .iter()
-            .filter(|(_, s)| *s == DerivedStatus::Reviewed)
-            .count();
-        let stale = files
-            .iter()
-            .filter(|(_, s)| *s == DerivedStatus::Stale)
-            .count();
-        let flagged = files
-            .iter()
-            .filter(|(_, s)| *s == DerivedStatus::Flagged)
-            .count();
         let total_add: usize = files.iter().map(|(f, _)| f.additions).sum();
         let total_del: usize = files.iter().map(|(f, _)| f.deletions).sum();
+        let ExportProgress {
+            total_files,
+            reviewed_files,
+            stale_files,
+            flagged_files,
+            ..
+        } = progress;
 
         out.push_str("## Summary\n\n");
+        if let Some(part) = &progress.part {
+            out.push_str(&format!("- **Part:** {part}\n"));
+        }
         out.push_str(&format!(
-            "- **Files:** {total} (+{total_add} / -{total_del})\n\
-             - **Progress:** {reviewed}/{total} reviewed · {stale} stale · {flagged} flagged\n\
-             - **Notes:** {}\n\n",
-            comments.len()
+            "- **Files:** {} (+{total_add} / -{total_del})\n\
+             - **Progress:** {reviewed_files}/{total_files} reviewed · {stale_files} stale · \
+             {flagged_files} flagged\n",
+            files.len()
         ));
+        if !progress.reviewed_in_this_part.is_empty() {
+            let names = progress.reviewed_in_this_part.iter();
+            let names: Vec<String> = names.map(|path| format!("`{path}`")).collect();
+            out.push_str(&format!(
+                "- **Reviewed in this part only:** {}\n",
+                names.join(", ")
+            ));
+        }
+        out.push_str(&format!("- **Notes:** {}\n\n", comments.len()));
 
         let attention: Vec<&(&FileChangeStat, DerivedStatus)> = files
             .iter()
-            .filter(|(_, s)| s.is_attention_needed())
+            .filter(|(f, s)| {
+                s.is_attention_needed() && !progress.reviewed_in_this_part.contains(&f.path)
+            })
             .collect();
         if !attention.is_empty() {
             out.push_str("### Files Needing Attention\n\n");

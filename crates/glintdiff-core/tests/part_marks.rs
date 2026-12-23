@@ -2,112 +2,19 @@
 //! is complete when its whole change was shown, or when the version the part starts from was
 //! reviewed and the rest was shown. What was never read is offered again or named.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+#[path = "support/part_repo.rs"]
+mod part_repo;
 
 use glintdiff_core::comment_labels::LabelSet;
-use glintdiff_core::diff::DiffOptions;
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::providers::{
     ReviewVerdict, build_publish_request_from_comments, outside_sentence,
 };
-use glintdiff_core::review_scope::{MarkOutcome, RangePart, ResolvedPart, scope_note};
+use glintdiff_core::review_scope::{MarkOutcome, RangePart, scope_note};
 use glintdiff_core::store::{AnchorKind, DerivedStatus, DiffSide, NewComment, ReviewStatus};
-use glintdiff_core::{FocusedFileView, ReviewProgressSummary, ReviewWorkspace, ReviewedFileEntry};
+use glintdiff_core::{FocusedFileView, ReviewWorkspace};
 
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
-        .output()
-        .expect("git");
-    assert!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-struct Repo {
-    _dir: tempfile::TempDir,
-    path: PathBuf,
-}
-
-impl Repo {
-    fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().to_path_buf();
-        git(&path, &["init", "-b", "main"]);
-        git(&path, &["config", "core.autocrlf", "false"]);
-        let repo = Self { _dir: dir, path };
-        repo.push("base", &[("a", &[]), ("b", &[]), ("c", &[])]);
-        git(&repo.path, &["checkout", "-b", "feature"]);
-        repo
-    }
-
-    /// Commits `files`, each 40 lines with the numbered ones changed.
-    fn push(&self, message: &str, files: &[(&str, &[usize])]) -> String {
-        for (name, changed) in files {
-            let text: String = (1..=40)
-                .map(|i| match changed.contains(&i) {
-                    true => format!("{name} {i}: changed\n"),
-                    false => format!("{name} {i}: as it was\n"),
-                })
-                .collect();
-            std::fs::write(self.path.join(format!("{name}.txt")), text).unwrap();
-        }
-        git(&self.path, &["add", "."]);
-        git(&self.path, &["commit", "-m", message]);
-        git(&self.path, &["rev-parse", "HEAD"])
-    }
-
-    fn open(&self, part: RangePart) -> ReviewWorkspace {
-        let target = DiffTarget::Range {
-            base: "main".into(),
-            head: "feature".into(),
-            name: None,
-            part,
-        };
-        ReviewWorkspace::open(&self.path, None, target).unwrap()
-    }
-}
-
-fn list(ws: &ReviewWorkspace) -> (Vec<ReviewedFileEntry>, ReviewProgressSummary) {
-    ws.load_change_list().unwrap()
-}
-
-fn paths(ws: &ReviewWorkspace) -> Vec<String> {
-    list(ws).0.into_iter().map(|e| e.stat.path).collect()
-}
-
-fn entry(ws: &ReviewWorkspace, path: &str) -> ReviewedFileEntry {
-    let found = list(ws).0.into_iter().find(|e| e.stat.path == path);
-    found.unwrap_or_else(|| panic!("{path} is not listed"))
-}
-
-fn view(ws: &ReviewWorkspace, path: &str) -> FocusedFileView {
-    let stat = entry(ws, path).stat;
-    ws.load_focused_file(&stat, &DiffOptions::default(), false)
-        .unwrap()
-}
-
-fn mark(ws: &ReviewWorkspace, path: &str, status: ReviewStatus) -> MarkOutcome {
-    let done = ws.mark_shown_file(&view(ws, path).change(), status);
-    list(ws);
-    done.unwrap()
-}
-
-fn publish(ws: &ReviewWorkspace) {
-    let head = ws.context.head_oid.clone().unwrap();
-    ws.store
-        .note_head_finished(ws.session.id, &head, true)
-        .unwrap();
-}
+use part_repo::{Repo, entry, list, mark, paths, publish, start, view};
 
 /// A comment on line 5 of `path`.
 fn comment(ws: &ReviewWorkspace, path: &str) {
@@ -126,13 +33,6 @@ fn comment(ws: &ReviewWorkspace, path: &str) {
             snippet: None,
         })
         .unwrap();
-}
-
-fn start(ws: &ReviewWorkspace) -> Option<String> {
-    match &ws.context.part {
-        ResolvedPart::Since { head } => Some(head.clone()),
-        _ => None,
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -255,10 +155,9 @@ fn case(shown: Shown, was: Was, by: By) {
         view.hunk_statuses.iter().filter(reviewed).count()
     };
     let hunks = whole.diff.hunks.len();
-    match (complete, shown, was) {
-        (true, ..) => assert_eq!(marked_hunks(&whole), hunks, "{at}"),
-        (_, Shown::Since, Was::Never) => assert_eq!(marked_hunks(&whole), 1, "{at}"),
-        _ => assert!(marked_hunks(&whole) < hunks, "{at}"),
+    match complete {
+        true => assert_eq!(marked_hunks(&whole), hunks, "{at}"),
+        false => assert!(marked_hunks(&whole) < hunks, "{at}"),
     }
 
     // The next push changes another file. A head counts as reviewed only when all of the pull

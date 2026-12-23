@@ -7,7 +7,7 @@
 //! - Compressed `last_reviewed_snapshot` blobs (via pure-Rust `flate2` + `zlib-rs`) for
 //!   `Since Last Review Pass` interdiffs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -26,6 +26,7 @@ use crate::error::{CoreError, Result};
 use crate::git::{FileStats, STATS_VERSION, StatsKey};
 use crate::issues::{IssueId, IssueKind, IssueState, StateCategory, TrackerKind};
 use crate::providers::{IssueInfo, PullRequestInfo};
+use crate::range_marks::{SideMark, Sides, WrittenWith};
 use crate::references::IssuePin;
 use crate::review_scope::ReviewedHead;
 
@@ -141,6 +142,15 @@ pub struct FileReviewRecord {
     pub last_reviewed_blob_oid: Option<String>,
     pub has_snapshot: bool,
     pub reviewed_at: DateTime<Utc>,
+}
+
+/// What [`ReviewStore::set_range_mark`] writes into a file's record.
+#[derive(Clone, Copy, Debug)]
+pub struct RecordWrite<'a> {
+    pub status: ReviewStatus,
+    pub net_diff_hash: &'a str,
+    pub blob_oid: Option<&'a str>,
+    pub snapshot: Option<&'a [u8]>,
 }
 
 /// Stored per-hunk review record from `hunk_reviews`.
@@ -928,18 +938,18 @@ impl ReviewStore {
             CREATE TABLE IF NOT EXISTS reviewed_heads (
                 session_id INTEGER NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
                 head_oid TEXT NOT NULL,
+                merge_base_oid TEXT,
                 started_at INTEGER NOT NULL,
                 finished_at INTEGER,
                 published INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (session_id, head_oid)
             );
 
-            CREATE TABLE IF NOT EXISTS reviewed_changes (
+            CREATE TABLE IF NOT EXISTS range_marks (
                 session_id INTEGER NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
                 path TEXT NOT NULL,
-                net_diff_hash TEXT NOT NULL,
-                head_oid TEXT NOT NULL,
-                PRIMARY KEY (session_id, path, net_diff_hash)
+                mark_json TEXT NOT NULL,
+                PRIMARY KEY (session_id, path)
             );
 
             CREATE TABLE IF NOT EXISTS diff_stat_cache (
@@ -965,6 +975,7 @@ impl ReviewStore {
         add_fold_columns(&conn)?;
         add_discussion_column(&conn)?;
         add_issue_pin_columns(&conn)?;
+        add_merge_base_column(&conn)?;
         copy_issue_cache(&conn)?;
         add_assistant_code_messages(&conn)?;
 
@@ -1206,12 +1217,24 @@ impl ReviewStore {
         .map_err(Into::into)
     }
 
-    /// Records that files of the session's review were marked reviewed at `head_oid`.
-    pub fn note_head_started(&self, session_id: i64, head_oid: &str) -> Result<()> {
+    /// Records that files of the session's review were marked reviewed at `head_oid`, which was
+    /// compared with `merge_base_oid`.
+    pub fn note_head_started(
+        &self,
+        session_id: i64,
+        head_oid: &str,
+        merge_base_oid: Option<&str>,
+    ) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO reviewed_heads (session_id, head_oid, started_at) VALUES (?1, ?2, ?3)
+            "INSERT INTO reviewed_heads (session_id, head_oid, merge_base_oid, started_at)
+             VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(session_id, head_oid) DO NOTHING",
-            params![session_id, head_oid, Utc::now().timestamp_millis()],
+            params![
+                session_id,
+                head_oid,
+                merge_base_oid,
+                Utc::now().timestamp_millis()
+            ],
         )?;
         Ok(())
     }
@@ -1223,12 +1246,15 @@ impl ReviewStore {
         &self,
         session_id: i64,
         head_oid: &str,
+        merge_base_oid: Option<&str>,
         published: bool,
     ) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO reviewed_heads (session_id, head_oid, started_at, finished_at, published)
-             VALUES (?1, ?2, ?3, ?3, ?4)
+            "INSERT INTO reviewed_heads
+                (session_id, head_oid, merge_base_oid, started_at, finished_at, published)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5)
              ON CONFLICT(session_id, head_oid) DO UPDATE SET
+                merge_base_oid = COALESCE(excluded.merge_base_oid, reviewed_heads.merge_base_oid),
                 finished_at = CASE
                     WHEN excluded.published OR reviewed_heads.finished_at IS NULL
                     THEN excluded.finished_at ELSE reviewed_heads.finished_at END,
@@ -1236,6 +1262,7 @@ impl ReviewStore {
             params![
                 session_id,
                 head_oid,
+                merge_base_oid,
                 Utc::now().timestamp_millis(),
                 published
             ],
@@ -1254,99 +1281,95 @@ impl ReviewStore {
         Ok(())
     }
 
-    /// Records that the reviewer read these changes of the file at `path`, at `head_oid`.
-    ///
-    /// `file_reviews` has only the last mark of a file. Which version of it was reviewed at an
-    /// earlier head is what a part of a range is completed by, also when a later one was
-    /// marked since. The version marked before this table knew of it is taken over first.
-    pub fn note_changes_reviewed(
-        &self,
-        session_id: i64,
-        path: &str,
-        head_oid: &str,
-        hashes: &[&str],
-    ) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            "INSERT OR IGNORE INTO reviewed_changes (session_id, path, net_diff_hash, head_oid)
-             SELECT session_id, path, net_diff_hash, '' FROM file_reviews
-             WHERE session_id = ?1 AND path = ?2 AND status = ?3",
-            params![session_id, path, ReviewStatus::Reviewed.as_str()],
-        )?;
-        for hash in hashes {
-            tx.execute(
-                "INSERT OR IGNORE INTO reviewed_changes
-                    (session_id, path, net_diff_hash, head_oid)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![session_id, path, hash, head_oid],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Takes back what [`Self::note_changes_reviewed`] recorded for the file at `head_oid`,
-    /// and these changes whenever they were read. What was read at other heads stays.
-    pub fn forget_changes_reviewed(
-        &self,
-        session_id: i64,
-        path: &str,
-        head_oid: &str,
-        hashes: &[&str],
-    ) -> Result<()> {
-        self.note_changes_reviewed(session_id, path, head_oid, &[])?;
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            "DELETE FROM reviewed_changes
-             WHERE session_id = ?1 AND path = ?2 AND head_oid = ?3",
-            params![session_id, path, head_oid],
-        )?;
-        for hash in hashes {
-            tx.execute(
-                "DELETE FROM reviewed_changes
-                 WHERE session_id = ?1 AND path = ?2 AND net_diff_hash = ?3",
-                params![session_id, path, hash],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// The changes of each file that the reviewer read at any head, by path
-    /// ([`FileChangeStat::net_diff_hash`](crate::git::FileChangeStat)).
-    pub fn reviewed_changes(&self, session_id: i64) -> Result<HashMap<String, HashSet<String>>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT path, net_diff_hash FROM reviewed_changes WHERE session_id = ?1
-             UNION
-             SELECT path, net_diff_hash FROM file_reviews WHERE session_id = ?1 AND status = ?2",
-        )?;
-        let rows = stmt.query_map(
-            params![session_id, ReviewStatus::Reviewed.as_str()],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        )?;
-        let mut out: HashMap<String, HashSet<String>> = HashMap::new();
-        for row in rows {
-            let (path, hash) = row?;
-            out.entry(path).or_default().insert(hash);
-        }
-        Ok(out)
-    }
-
     /// The heads the session's review was done at ([`crate::review_scope::since_which_head`]).
     pub fn reviewed_heads(&self, session_id: i64) -> Result<Vec<ReviewedHead>> {
         let mut stmt = self.conn.prepare(
-            "SELECT head_oid, started_at, finished_at, published
+            "SELECT head_oid, merge_base_oid, started_at, finished_at, published
              FROM reviewed_heads WHERE session_id = ?1 ORDER BY rowid",
         )?;
         let rows = stmt.query_map(params![session_id], |row| {
             Ok(ReviewedHead {
                 oid: row.get(0)?,
-                started_at: row.get(1)?,
-                finished_at: row.get(2)?,
-                published: row.get(3)?,
+                merge_base: row.get(1)?,
+                started_at: row.get(2)?,
+                finished_at: row.get(3)?,
+                published: row.get(4)?,
             })
         })?;
         rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
+    }
+
+    /// What is stored beside the records of a range's files, by path
+    /// ([`crate::range_marks`]). A row that cannot be read counts as none. Whether one still
+    /// belongs to its file's record is for the caller to check ([`SideMark::belongs_to`]).
+    pub fn list_side_marks(&self, session_id: i64) -> Result<HashMap<String, SideMark>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path, mark_json FROM range_marks WHERE session_id = ?1")?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (path, json) = row?;
+            if let Ok(mark) = serde_json::from_str(&json) {
+                out.insert(path, mark);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The row of [`Self::list_side_marks`] for one file.
+    pub fn side_mark(&self, session_id: i64, path: &str) -> Result<Option<SideMark>> {
+        let json: Option<String> = self
+            .conn
+            .prepare_cached(
+                "SELECT mark_json FROM range_marks WHERE session_id = ?1 AND path = ?2",
+            )?
+            .query_row(params![session_id, path], |row| row.get(0))
+            .optional()?;
+        Ok(json.and_then(|json| serde_json::from_str(&json).ok()))
+    }
+
+    /// Stores a mark of a file in a review of a range: its record, when there is one to write,
+    /// and what is kept beside it, both or neither.
+    pub fn set_range_mark(
+        &self,
+        session_id: i64,
+        path: &str,
+        record: Option<&RecordWrite<'_>>,
+        side: &SideMark,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        if let Some(record) = record {
+            self.set_file_review(
+                session_id,
+                path,
+                record.status,
+                record.net_diff_hash,
+                record.blob_oid,
+                record.snapshot,
+            )?;
+        }
+        if side.is_empty() {
+            tx.execute(
+                "DELETE FROM range_marks WHERE session_id = ?1 AND path = ?2",
+                params![session_id, path],
+            )?;
+        } else {
+            let written_with = self.file_review(session_id, path)?;
+            let side = SideMark {
+                written_with: written_with.as_ref().map(WrittenWith::of),
+                ..side.clone()
+            };
+            tx.execute(
+                "INSERT INTO range_marks (session_id, path, mark_json) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(session_id, path) DO UPDATE SET mark_json = excluded.mark_json",
+                params![session_id, path, serde_json::to_string(&side)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Saves or clears a per-branch base ref override.
@@ -1400,28 +1423,28 @@ impl ReviewStore {
 
     /// Loads all `file_reviews` records for a session, keyed by path.
     pub fn list_file_reviews(&self, session_id: i64) -> Result<HashMap<String, FileReviewRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT session_id, path, status, net_diff_hash, last_reviewed_blob_oid,
-                    last_reviewed_snapshot IS NOT NULL, reviewed_at
-             FROM file_reviews WHERE session_id = ?1",
-        )?;
-        let rows = stmt.query_map(params![session_id], |row| {
-            Ok(FileReviewRecord {
-                session_id: row.get(0)?,
-                path: row.get(1)?,
-                status: ReviewStatus::parse(&row.get::<_, String>(2)?),
-                net_diff_hash: row.get(3)?,
-                last_reviewed_blob_oid: row.get(4)?,
-                has_snapshot: row.get::<_, i64>(5)? != 0,
-                reviewed_at: parse_ts(&row.get::<_, String>(6)?),
-            })
-        })?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {FILE_REVIEW_COLUMNS} FROM file_reviews WHERE session_id = ?1"
+        ))?;
+        let rows = stmt.query_map(params![session_id], file_review_from_row)?;
         let mut map = HashMap::new();
         for row in rows {
             let rec = row?;
             map.insert(rec.path.clone(), rec);
         }
         Ok(map)
+    }
+
+    /// The `file_reviews` record of one file.
+    pub fn file_review(&self, session_id: i64, path: &str) -> Result<Option<FileReviewRecord>> {
+        self.conn
+            .prepare_cached(&format!(
+                "SELECT {FILE_REVIEW_COLUMNS} FROM file_reviews
+                 WHERE session_id = ?1 AND path = ?2"
+            ))?
+            .query_row(params![session_id, path], file_review_from_row)
+            .optional()
+            .map_err(Into::into)
     }
 
     /// Loads and decompresses the last-reviewed blob snapshot for `path`, if stored.
@@ -1482,6 +1505,25 @@ impl ReviewStore {
             )?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Forgets the hunks of `path` marked in a part of a range, but for those marked where
+    /// exactly `keep` was shown ([`Sides::hunk_key`]).
+    pub fn forget_part_hunks(
+        &self,
+        session_id: i64,
+        path: &str,
+        keep: Option<&Sides>,
+    ) -> Result<()> {
+        let keep = keep.map(|sides| sides.hunk_key(""));
+        // No hash of a hunk has a dot in it.
+        self.conn.execute(
+            "DELETE FROM hunk_reviews
+             WHERE session_id = ?1 AND path = ?2 AND instr(hunk_hash, '..') > 0
+               AND (?3 IS NULL OR substr(hunk_hash, 1, length(?3)) <> ?3)",
+            params![session_id, path, keep],
+        )?;
         Ok(())
     }
 
@@ -2717,6 +2759,29 @@ fn add_discussion_column(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Gives `reviewed_heads` its `merge_base_oid` column when it does not have it yet. A head
+/// recorded before has none, and what it was compared with is worked out from the base there
+/// is now.
+fn add_merge_base_column(conn: &Connection) -> Result<()> {
+    let has_column = |conn: &Connection| -> Result<bool> {
+        Ok(conn
+            .prepare(
+                "SELECT 1 FROM pragma_table_info('reviewed_heads') WHERE name = 'merge_base_oid'",
+            )?
+            .exists([])?)
+    };
+    if has_column(conn)? {
+        return Ok(());
+    }
+    // Immediate, and checked again inside, for the reason `add_label_columns` gives.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if !has_column(&tx)? {
+        tx.execute_batch("ALTER TABLE reviewed_heads ADD COLUMN merge_base_oid TEXT;")?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// The columns of `issues` [`issue_from_row`] reads, in its order.
 const ISSUE_COLUMNS: &str = "tracker, host, scope, issue_key, display_key, url, title, \
     state_category, state_name, kind, description_md, acceptance_criteria_md, details_json, \
@@ -3037,6 +3102,22 @@ pub fn derive_file_status(
             }
         }
     }
+}
+
+/// The columns [`file_review_from_row`] reads, in its order.
+const FILE_REVIEW_COLUMNS: &str = "session_id, path, status, net_diff_hash, \
+    last_reviewed_blob_oid, last_reviewed_snapshot IS NOT NULL, reviewed_at";
+
+fn file_review_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileReviewRecord> {
+    Ok(FileReviewRecord {
+        session_id: row.get(0)?,
+        path: row.get(1)?,
+        status: ReviewStatus::parse(&row.get::<_, String>(2)?),
+        net_diff_hash: row.get(3)?,
+        last_reviewed_blob_oid: row.get(4)?,
+        has_snapshot: row.get::<_, i64>(5)? != 0,
+        reviewed_at: parse_ts(&row.get::<_, String>(6)?),
+    })
 }
 
 /// Derives each hunk's effective status using its content-based `hunk_hash` and the parent file's

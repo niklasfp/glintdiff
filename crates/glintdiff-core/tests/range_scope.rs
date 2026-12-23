@@ -123,8 +123,21 @@ fn review_all(ws: &ReviewWorkspace) {
 fn publish(ws: &ReviewWorkspace) {
     let head = ws.context.head_oid.clone().unwrap();
     ws.store
-        .note_head_finished(ws.session.id, &head, true)
+        .note_head_finished(
+            ws.session.id,
+            &head,
+            ws.context.merge_base_oid.as_deref(),
+            true,
+        )
         .unwrap();
+}
+
+/// The head the part shown starts from.
+fn starts_at(ws: &ReviewWorkspace) -> Option<String> {
+    match &ws.context.part {
+        ResolvedPart::Since { head, .. } => Some(head.clone()),
+        _ => None,
+    }
 }
 
 #[test]
@@ -139,7 +152,7 @@ fn new_commits_since_the_last_review_are_all_that_is_shown() {
     repo.commit("more");
 
     let ws = repo.open(RangePart::SinceReview);
-    assert_eq!(ws.context.part, ResolvedPart::Since { head: reviewed });
+    assert_eq!(starts_at(&ws), Some(reviewed));
     assert_eq!(paths(&ws), ["b.txt", "c.txt"]);
     let b = view(&ws, "b.txt");
     assert_eq!((b.stat.additions, b.stat.deletions), (1, 1));
@@ -172,9 +185,14 @@ fn a_mark_in_what_is_new_counts_for_the_whole_file_in_every_part() {
     mark(&all, "b.txt", ReviewStatus::Unreviewed);
     assert_eq!(status(&since, "b.txt"), DerivedStatus::Unreviewed);
 
-    // Marking everything that is new does not empty the list the reviewer is in: the last
-    // review it is compared with is still the earlier one.
-    review_all(&since);
+    // A mark taken back in all changes is gone with what it was built on: what is new does not
+    // complete the file any more.
+    mark(&since, "b.txt", ReviewStatus::Reviewed);
+    assert_eq!(status(&all, "b.txt"), DerivedStatus::Unreviewed);
+
+    // Marking everything does not empty the list the reviewer is in: the last review it is
+    // compared with is still the earlier one.
+    review_all(&all);
     let since = repo.open(RangePart::SinceReview);
     assert_eq!(paths(&since), ["b.txt"]);
     // From the next head on it is the last review.
@@ -226,7 +244,7 @@ fn a_force_push_is_compared_with_the_old_head_and_leaves_the_base_out() {
     repo.commit("the branch again");
 
     let ws = repo.open(RangePart::SinceReview);
-    assert_eq!(ws.context.part, ResolvedPart::Since { head: reviewed });
+    assert_eq!(starts_at(&ws), Some(reviewed));
     assert_eq!(
         paths(&ws),
         ["b.txt"],
@@ -321,7 +339,7 @@ fn a_review_that_was_left_halfway_starts_at_the_first_head_worked_on() {
     repo.write("a", &[(5, "third")]);
     repo.commit("third");
     let ws = repo.open(RangePart::SinceReview);
-    assert_eq!(ws.context.part, ResolvedPart::Since { head: first });
+    assert_eq!(starts_at(&ws), Some(first));
     assert_eq!(paths(&ws), ["a.txt", "b.txt"]);
 }
 

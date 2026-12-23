@@ -48,6 +48,7 @@ pub mod preview_table;
 pub mod provider_setup;
 pub mod providers;
 pub mod pull_request;
+pub mod range_marks;
 pub mod recent;
 pub mod references;
 pub mod refs;
@@ -72,7 +73,7 @@ pub mod worker;
 pub mod workspace_view;
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -98,14 +99,16 @@ use crate::providers::{
     fetch_github_autolinks,
 };
 use crate::pull_request::{PRUNE_AFTER_DAYS, PullRequestKey, review_branch};
+use crate::range_marks::{FileMarks, SideMark, Sides, Standing};
 use crate::references::{
     IssuePin, IssueReference, IssueRoute, LinkResolver, collect_references, is_github_host,
 };
 use crate::review_scope::{Elsewhere, MarkOutcome, RangePart, ResolvedPart, since_which_head};
 use crate::shown_file::{ShownChange, ShownFile};
 use crate::store::{
-    AnchorKind, CommentState, DerivedStatus, FileHunkProgress, FileReviewRecord, ReviewComment,
-    ReviewSession, ReviewStatus, ReviewStore, derive_file_status, derive_hunk_statuses,
+    AnchorKind, CommentState, DerivedStatus, FileHunkProgress, FileReviewRecord, RecordWrite,
+    ReviewComment, ReviewSession, ReviewStatus, ReviewStore, derive_file_status,
+    derive_hunk_statuses,
 };
 
 /// Application version reported by CLI, GUI, MCP, and HTTP User-Agent headers.
@@ -378,6 +381,49 @@ enum StatsWanted {
     ForReviewStatus,
 }
 
+/// The stored marks of a review's files ([`ReviewWorkspace::stored_marks`]).
+#[derive(Default)]
+struct StoredMarks {
+    records: HashMap<String, FileReviewRecord>,
+    sides: HashMap<String, SideMark>,
+}
+
+impl StoredMarks {
+    fn of(&self, row: &FileChangeStat) -> FileMarks<'_> {
+        let side = |path: &str| {
+            let side = self.sides.get(path);
+            side.filter(|side| side.belongs_to(self.records.get(path)))
+        };
+        let old_path = row.old_path.as_deref();
+        FileMarks {
+            record: self.records.get(&row.path),
+            side: side(&row.path),
+            old_record: old_path.and_then(|path| self.records.get(path)),
+            old_side: old_path.and_then(side),
+        }
+    }
+}
+
+/// The version of a text that is on screen but was not read whole: no version of any file.
+const NOT_READ: &str = "not read";
+
+/// The hashes of the hunks of `diff`, which say nothing of where a hunk is: the second and
+/// later hunks that make the same edit are numbered, so that a mark is of one of them.
+fn hunk_hashes(diff: &FileDiff) -> Vec<String> {
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    diff.hunks
+        .iter()
+        .map(|hunk| {
+            let times = seen.entry(&hunk.hunk_hash).or_default();
+            *times += 1;
+            match *times {
+                1 => hunk.hunk_hash.clone(),
+                n => format!("{}#{n}", hunk.hunk_hash),
+            }
+        })
+        .collect()
+}
+
 /// Resolves what `target` reviews and the review session that goes with it.
 ///
 /// The modes of the checked-out branch are keyed on the branch name. A range is keyed on its
@@ -469,6 +515,7 @@ fn resolve_part(
                 None => ResolvedPart::SinceNothing,
                 Some(head) if git.resolve_commit(&head.oid).is_some() => ResolvedPart::Since {
                     head: head.oid.clone(),
+                    merge_base: head.merge_base.clone(),
                 },
                 Some(head) => ResolvedPart::SinceGone {
                     head: head.oid.clone(),
@@ -726,55 +773,94 @@ impl ReviewWorkspace {
         done
     }
 
-    /// Whether everything of the file outside the change `stat` shows was reviewed: the rule
-    /// of [`crate::review_scope`]. `read` holds what the reviewer read
-    /// ([`ReviewStore::reviewed_changes`]).
-    fn rest_is_reviewed(stat: &FileChangeStat, read: &HashMap<String, HashSet<String>>) -> bool {
-        // Without a row in all changes this is all there is of the file.
-        let Some(whole) = &stat.whole else {
-            return true;
-        };
-        match &stat.before_part {
-            BeforePart::Unchanged => true,
-            BeforePart::Changed(before) => read
-                .get(&before.path)
-                .is_some_and(|hashes| hashes.contains(&before.net_diff_hash)),
-            // One commit is the file's whole change when it has the same two sides.
-            BeforePart::Unknown => whole.old_oid == stat.old_oid && whole.new_oid == stat.new_oid,
-        }
+    /// Whether only a part of a range is shown.
+    fn in_part(&self) -> bool {
+        !self.context.part.shows_all()
     }
 
-    /// Whether what `stat` shows is marked although the file, with `status`, is not reviewed.
-    fn only_shown_is_reviewed(
-        stat: &FileChangeStat,
-        status: DerivedStatus,
-        read: &HashMap<String, HashSet<String>>,
-    ) -> bool {
-        stat.whole.is_some()
-            && status != DerivedStatus::Reviewed
-            && read
-                .get(&stat.path)
-                .is_some_and(|hashes| hashes.contains(&stat.net_diff_hash))
+    /// What is stored of the marks of a review's files, all of them or of the file `of` a row.
+    fn stored_marks(&self, of: Option<&FileChangeStat>) -> Result<StoredMarks> {
+        let session = self.session.id;
+        let range = !self.target.is_checked_out();
+        let mut marks = StoredMarks::default();
+        match of {
+            None => {
+                marks.records = self.store.list_file_reviews(session)?;
+                if range {
+                    marks.sides = self.store.list_side_marks(session)?;
+                }
+            }
+            Some(row) => {
+                for path in [Some(&row.path), row.old_path.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(record) = self.store.file_review(session, path)? {
+                        marks.records.insert(path.clone(), record);
+                    }
+                    if range && let Some(side) = self.store.side_mark(session, path)? {
+                        marks.sides.insert(path.clone(), side);
+                    }
+                }
+            }
+        }
+        Ok(marks)
     }
 
-    /// What the reviewer read of a range; nothing where no part can be shown.
-    fn read_changes(&self) -> Result<HashMap<String, HashSet<String>>> {
-        if self.context.part.shows_all() {
-            return Ok(HashMap::new());
+    /// What the file of `row` counts as in this review. The one answer for the list, its
+    /// counts, the file on screen and what can be marked.
+    fn standing(&self, row: &FileChangeStat, marks: &StoredMarks) -> Standing {
+        self.standing_in(row, marks, self.in_part())
+    }
+
+    fn standing_in(&self, row: &FileChangeStat, marks: &StoredMarks, in_part: bool) -> Standing {
+        if self.target.is_checked_out() {
+            return Standing {
+                status: derive_file_status(marks.records.get(&row.path), &row.net_diff_hash),
+                shown_reviewed: false,
+                rest_reviewed: true,
+            };
         }
-        self.store.reviewed_changes(self.session.id)
+        range_marks::standing(row, in_part, &marks.of(row))
+    }
+
+    /// Computes the hashes the review status of `rows` depends on.
+    fn complete_needed_hashes(
+        &self,
+        rows: &mut [FileChangeStat],
+        marks: &StoredMarks,
+        in_part: bool,
+    ) -> Result<()> {
+        let (mut whole, mut start) = (Vec::new(), Vec::new());
+        for (i, row) in rows.iter().enumerate() {
+            let needed = range_marks::needed_hashes(row, in_part, &marks.of(row));
+            if needed.0 {
+                whole.push(i);
+            }
+            if needed.1 {
+                start.push(i);
+            }
+        }
+        if in_part {
+            self.complete_whole_rows(rows, &whole)?;
+        } else {
+            whole.retain(|&i| rows[i].stats_pending);
+            self.complete_rows(rows, &whole, false)?;
+        }
+        self.complete_rows_before(rows, &start)
     }
 
     fn list_entries(
         &self,
         wanted: StatsWanted,
     ) -> Result<(Vec<ReviewedFileEntry>, ReviewProgressSummary)> {
-        let file_reviews = self.store.list_file_reviews(self.session.id)?;
+        let marks = self.stored_marks(None)?;
+        let file_reviews = &marks.records;
         let all_comments = self.store.list_comments(self.session.id, None)?;
 
         let snapshots = if self.target == DiffTarget::SinceLastReview {
             let mut map = HashMap::new();
-            for (path, rec) in &file_reviews {
+            for (path, rec) in file_reviews {
                 if rec.has_snapshot
                     && let Ok(Some(bytes)) = self.store.load_file_snapshot(self.session.id, path)
                 {
@@ -795,7 +881,7 @@ impl ReviewWorkspace {
             let rows = self.git.list_range_rows(&self.context)?;
             (rows.shown, rows.outside)
         };
-        let read = self.read_changes()?;
+        let range = !self.target.is_checked_out();
 
         // Stored stats of the rows that name both of their sides: one read of the review
         // database and no file read.
@@ -817,38 +903,20 @@ impl ReviewWorkspace {
             .into_iter()
             .filter(|&i| match wanted {
                 StatsWanted::All => true,
+                // In a range the versions of a file say most of it.
                 StatsWanted::ForReviewStatus => {
-                    read.contains_key(&stats[i].path)
-                        || file_reviews
+                    !range
+                        && file_reviews
                             .get(&stats[i].path)
                             .is_some_and(|saved| saved.status == ReviewStatus::Reviewed)
                 }
             })
             .collect();
         self.complete_rows(&mut stats, &needed, true)?;
-        // In a part of a range the status is that of the file's whole change.
-        let marked: Vec<usize> = (0..stats.len())
-            .filter(|&i| {
-                file_reviews
-                    .get(&stats[i].path)
-                    .is_some_and(|saved| saved.status == ReviewStatus::Reviewed)
-            })
-            .collect();
-        self.complete_whole_rows(&mut stats, &marked)?;
-        let known_before: Vec<usize> = (0..stats.len())
-            .filter(|&i| {
-                matches!(&stats[i].before_part, BeforePart::Changed(b) if read.contains_key(&b.path))
-            })
-            .collect();
-        self.complete_rows_before(&mut stats, &known_before)?;
-        let marked_outside: Vec<usize> = (0..outside.len())
-            .filter(|&i| {
-                file_reviews
-                    .get(&outside[i].path)
-                    .is_some_and(|saved| saved.status == ReviewStatus::Reviewed)
-            })
-            .collect();
-        self.complete_rows(&mut outside, &marked_outside, false)?;
+        if range {
+            self.complete_needed_hashes(&mut stats, &marks, self.in_part())?;
+            self.complete_needed_hashes(&mut outside, &marks, false)?;
+        }
 
         let mut open_by_path: HashMap<&str, usize> = HashMap::new();
         let mut addressed_by_path: HashMap<&str, usize> = HashMap::new();
@@ -883,7 +951,11 @@ impl ReviewWorkspace {
         let mut entries = Vec::with_capacity(stats.len());
         for stat in stats {
             let saved = file_reviews.get(&stat.path);
-            let status = derive_file_status(saved, stat.review_hash());
+            let Standing {
+                status,
+                shown_reviewed,
+                rest_reviewed,
+            } = self.standing(&stat, &marks);
             let base_bucket = classify_change(&stat, &self.attrs);
             let open_comments = open_by_path.get(stat.path.as_str()).copied().unwrap_or(0);
             let addressed_comments = addressed_by_path
@@ -897,12 +969,10 @@ impl ReviewWorkspace {
             // A file that is not among all changes any more is nothing that is left to review.
             if self.context.part.shows_all() || stat.whole.is_some() {
                 summary.count(status);
-                if status != DerivedStatus::Reviewed && !Self::rest_is_reviewed(&stat, &read) {
+                if status != DerivedStatus::Reviewed && !rest_reviewed {
                     summary.elsewhere.add(&stat.path);
                 }
             }
-            let shown_reviewed = Self::only_shown_is_reviewed(&stat, status, &read);
-
             let mut entry = ReviewedFileEntry {
                 has_snapshot: saved.is_some_and(|r| r.has_snapshot),
                 stat,
@@ -919,7 +989,7 @@ impl ReviewWorkspace {
             entries.push(entry);
         }
         for stat in &outside {
-            let status = derive_file_status(file_reviews.get(&stat.path), stat.review_hash());
+            let status = self.standing_in(stat, &marks, false).status;
             summary.count(status);
             if status != DerivedStatus::Reviewed {
                 summary.elsewhere.add(&stat.path);
@@ -973,28 +1043,28 @@ impl ReviewWorkspace {
     }
 
     /// A head of a range counts as reviewed once every file of the whole range is, whatever
-    /// part of it is shown, and no longer when a mark is taken back. Written only when that
-    /// changed.
+    /// part of it is shown. Only a mark that is taken back changes that again
+    /// ([`Self::store_file_mark`]), never a listing: another window can still be at a head
+    /// that was reviewed before. Written only when it is new.
     fn note_whether_head_is_finished(&self, summary: &ReviewProgressSummary) -> Result<()> {
         let Some(head) = self.context.head_oid.as_deref() else {
             return Ok(());
         };
-        if self.target.is_checked_out() {
-            return Ok(());
-        }
         let finished = summary.total_files > 0 && summary.reviewed_files == summary.total_files;
-        let heads = self.store.reviewed_heads(self.session.id)?;
-        let known = heads.iter().find(|h| h.oid == head);
-        if finished == known.is_some_and(|h| h.finished_at.is_some()) {
+        if self.target.is_checked_out() || !finished {
             return Ok(());
         }
-        match (finished, known) {
-            (true, _) => self.store.note_head_finished(self.session.id, head, false),
-            (false, Some(known)) if !known.published => {
-                self.store.note_head_unfinished(self.session.id, head)
-            }
-            (false, _) => Ok(()),
+        let session = self.session.id;
+        let heads = self.store.reviewed_heads(session)?;
+        if heads
+            .iter()
+            .any(|h| h.oid == head && h.finished_at.is_some())
+        {
+            return Ok(());
         }
+        let merge_base = self.context.merge_base_oid.as_deref();
+        self.store
+            .note_head_finished(session, head, merge_base, false)
     }
 
     /// Lazily loads blobs, computes diff hunks, extracts AST changed symbols, and merges
@@ -1104,7 +1174,6 @@ impl ReviewWorkspace {
         };
         let blobs = FileBlobs::of_sides(old, (shown.bytes.clone(), shown.size));
         whole.apply_stats(blobs.stats_of(whole));
-        whole.new_oid = None;
         Ok(())
     }
 
@@ -1178,11 +1247,17 @@ impl ReviewWorkspace {
                     stat.kind = git::FileChangeKind::Modified;
                 }
                 self.apply_content_stats(&mut stat, &blobs, read.since_snapshot)?;
+                // The blob the row names is what the file has become, not the text shown. The
+                // marks of a range go by the version they were made for, so there it is named.
+                stat.new_oid = match blob.bytes.as_deref() {
+                    _ if self.target.is_checked_out() => None,
+                    Some(bytes) => Some(self.git.blob_id(bytes)?),
+                    None => Some(NOT_READ.to_string()),
+                };
                 if let Some(whole) = stat.whole.as_deref_mut() {
                     self.apply_text_to_whole_row(whole, blob)?;
+                    whole.new_oid.clone_from(&stat.new_oid);
                 }
-                // The blob the row names is what the file has become, not the text shown.
-                stat.new_oid = None;
                 ReadFile {
                     stat,
                     blobs: Arc::new(blobs),
@@ -1245,19 +1320,17 @@ impl ReviewWorkspace {
             ..
         } = read;
 
-        let file_reviews = self.store.list_file_reviews(self.session.id)?;
-        let file_saved: Option<&FileReviewRecord> = file_reviews.get(&stat.path);
+        let marks = self.stored_marks(Some(&stat))?;
+        let file_saved: Option<&FileReviewRecord> = marks.records.get(&stat.path);
         let saved_hunks = self.store.list_hunk_reviews(self.session.id, &stat.path)?;
-        let hunk_hashes: Vec<String> = file_diff
-            .hunks
-            .iter()
-            .map(|h| h.hunk_hash.clone())
-            .collect();
-        let file_status = derive_file_status(file_saved, stat.review_hash());
-        let shown_reviewed =
-            Self::only_shown_is_reviewed(&stat, file_status, &self.read_changes()?);
+        let hunk_keys = self.hunk_keys(&stat, &file_diff);
+        let Standing {
+            status: file_status,
+            shown_reviewed,
+            ..
+        } = self.standing(&stat, &marks);
         let (hunk_statuses, hunk_progress) =
-            derive_hunk_statuses(file_saved, file_status, &saved_hunks, &hunk_hashes);
+            derive_hunk_statuses(file_saved, file_status, &saved_hunks, &hunk_keys);
 
         let changed_symbols = if blobs.is_binary || blobs.truncated {
             Vec::new()
@@ -1367,15 +1440,14 @@ impl ReviewWorkspace {
             (Some(_), None) => false,
         };
         source.change = if same {
-            let reviews = self.store.list_file_reviews(self.session.id)?;
-            let file_status =
-                derive_file_status(reviews.get(&read.stat.path), read.stat.review_hash());
+            let marks = self.stored_marks(Some(&read.stat))?;
+            let Standing {
+                status: file_status,
+                shown_reviewed,
+                ..
+            } = self.standing(&read.stat, &marks);
             Some(Box::new(SourceChange {
-                shown_reviewed: Self::only_shown_is_reviewed(
-                    &read.stat,
-                    file_status,
-                    &self.read_changes()?,
-                ),
+                shown_reviewed,
                 deleted: read.blobs.new_bytes.is_none(),
                 stat: read.stat,
                 diff,
@@ -1503,11 +1575,34 @@ impl ReviewWorkspace {
         let stat = change.stat;
         self.start_marking(stat, status)?;
         let outcome = self.store_file_mark(change, status)?;
-        let hunks = &change.diff.hunks;
-        let hashes: Vec<&str> = hunks.iter().map(|h| h.hunk_hash.as_str()).collect();
-        self.store
-            .set_all_hunks_review(self.session.id, &stat.path, &hashes, status)?;
+        let session = self.session.id;
+        let set = |keys: &[String]| {
+            let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+            self.store
+                .set_all_hunks_review(session, &stat.path, &keys, status)
+        };
+        let keys = self.hunk_keys(stat, change.diff);
+        set(&keys)?;
+        // Marked in a part, a hunk is one of all changes only as far as the file is.
+        if outcome == MarkOutcome::Complete && self.in_part() {
+            set(&hunk_hashes(change.diff))?;
+        }
         Ok(outcome)
+    }
+
+    /// The keys the hunks of `diff`, the change of `stat`, are marked under. Where a part of a
+    /// range is shown they name that change, because the hash of a hunk is also that of the
+    /// same edit anywhere else in the file.
+    fn hunk_keys(&self, stat: &FileChangeStat, diff: &FileDiff) -> Vec<String> {
+        if self.target.is_checked_out() {
+            return diff.hunks.iter().map(|h| h.hunk_hash.clone()).collect();
+        }
+        let hashes = hunk_hashes(diff);
+        if !self.in_part() {
+            return hashes;
+        }
+        let sides = Sides::of(stat);
+        hashes.iter().map(|hash| sides.hunk_key(hash)).collect()
     }
 
     /// Stores a mark of the change shown for its file, or for what is shown alone.
@@ -1517,51 +1612,47 @@ impl ReviewWorkspace {
         status: ReviewStatus,
     ) -> Result<MarkOutcome> {
         let stat = change.stat;
-        let mut outcome = MarkOutcome::Complete;
-        if !self.target.is_checked_out() {
-            let read = self.store.reviewed_changes(self.session.id)?;
-            let head = self.context.head_oid.as_deref().unwrap_or_default();
-            let (session, path) = (self.session.id, stat.path.as_str());
-            let shown = stat.net_diff_hash.as_str();
-            let whole = stat.review_hash();
-            if status != ReviewStatus::Reviewed {
-                let alone = Self::only_shown_is_reviewed(stat, change.status, &read);
-                self.store
-                    .forget_changes_reviewed(session, path, head, &[shown, whole])?;
-                if alone && status == ReviewStatus::Unreviewed {
-                    // The file was not marked, so its own record has nothing to take back.
-                    return Ok(MarkOutcome::ShownOnly);
-                }
-            } else if Self::rest_is_reviewed(stat, &read) {
-                self.store
-                    .note_changes_reviewed(session, path, head, &[shown, whole])?;
-            } else {
-                self.store
-                    .note_changes_reviewed(session, path, head, &[shown])?;
-                outcome = MarkOutcome::ShownOnly;
-            }
-        }
-        if outcome == MarkOutcome::ShownOnly {
-            return Ok(outcome);
-        }
+        let (session, path) = (self.session.id, stat.path.as_str());
         // A submodule row has no file content: what is kept for "Since Last Review" is the
         // commit it pointed at.
         let pointer = stat.submodule.as_ref().filter(|_| stat.is_submodule());
         let pointer_snapshot = pointer.map(submodule_snapshot);
-        let snap = if status == ReviewStatus::Reviewed {
-            pointer_snapshot.as_deref().or(change.content)
-        } else {
-            None
-        };
-        self.store.set_file_review(
-            self.session.id,
-            &stat.path,
+        let write = |status: ReviewStatus| RecordWrite {
             status,
-            stat.review_hash(),
-            stat.new_oid.as_deref(),
-            snap,
-        )?;
-        Ok(outcome)
+            net_diff_hash: stat.review_hash(),
+            blob_oid: stat.new_oid.as_deref(),
+            snapshot: (status == ReviewStatus::Reviewed)
+                .then(|| pointer_snapshot.as_deref().or(change.content))
+                .flatten(),
+        };
+        if self.target.is_checked_out() {
+            let record = write(status);
+            self.store.set_file_review(
+                session,
+                path,
+                record.status,
+                record.net_diff_hash,
+                record.blob_oid,
+                record.snapshot,
+            )?;
+            return Ok(MarkOutcome::Complete);
+        }
+
+        let marks = self.stored_marks(Some(stat))?;
+        let plan = range_marks::plan(stat, self.in_part(), &marks.of(stat), status);
+        let record = plan.record.map(write);
+        self.store
+            .set_range_mark(session, path, record.as_ref(), &plan.side)?;
+        let shown = Sides::of(stat);
+        self.store
+            .forget_part_hunks(session, path, self.in_part().then_some(&shown))?;
+        if status != ReviewStatus::Reviewed
+            && plan.outcome == MarkOutcome::Complete
+            && let Some(head) = self.context.head_oid.as_deref()
+        {
+            self.store.note_head_unfinished(session, head)?;
+        }
+        Ok(plan.outcome)
     }
 
     /// Refuses a mark that cannot be stored: of a row without stats, or in a part of the review
@@ -1576,7 +1667,9 @@ impl ReviewWorkspace {
             && !self.target.is_checked_out()
             && let Some(head) = self.context.head_oid.as_deref()
         {
-            self.store.note_head_started(self.session.id, head)?;
+            let merge_base = self.context.merge_base_oid.as_deref();
+            self.store
+                .note_head_started(self.session.id, head, merge_base)?;
         }
         Ok(())
     }
@@ -1591,23 +1684,24 @@ impl ReviewWorkspace {
         status: ReviewStatus,
     ) -> Result<MarkOutcome> {
         let (stat, diff) = (change.stat, change.diff);
-        let Some(hunk) = diff.hunks.get(hunk_index) else {
+        if hunk_index >= diff.hunks.len() {
             return Ok(MarkOutcome::Complete);
-        };
+        }
         self.start_marking(stat, status)?;
         let session = self.session.id;
-        let file_reviews = self.store.list_file_reviews(session)?;
-        let file_status = derive_file_status(file_reviews.get(&stat.path), stat.review_hash());
-        let was_read = file_status == DerivedStatus::Reviewed
-            || Self::only_shown_is_reviewed(stat, file_status, &self.read_changes()?);
-        if was_read && matches!(status, ReviewStatus::Unreviewed | ReviewStatus::Question) {
+        let keys = self.hunk_keys(stat, diff);
+        let key = &keys[hunk_index];
+        let marks = self.stored_marks(Some(stat))?;
+        let standing = self.standing(stat, &marks);
+        let saved = self.store.list_hunk_reviews(session, &stat.path)?;
+        let takes_back = matches!(status, ReviewStatus::Unreviewed | ReviewStatus::Question);
+        let was_read = standing.status == DerivedStatus::Reviewed || standing.shown_reviewed;
+        if takes_back && was_read {
             // The other hunks were marked with the file, not each: they stay marked.
-            let saved = self.store.list_hunk_reviews(session, &stat.path)?;
-            let others: Vec<&str> = diff
-                .hunks
+            let others: Vec<&str> = keys
                 .iter()
-                .map(|h| h.hunk_hash.as_str())
-                .filter(|hash| !saved.contains_key(*hash))
+                .map(String::as_str)
+                .filter(|key| !saved.contains_key(*key))
                 .collect();
             self.store.set_all_hunks_review(
                 session,
@@ -1615,23 +1709,41 @@ impl ReviewWorkspace {
                 &others,
                 ReviewStatus::Reviewed,
             )?;
-            let open = ShownChange {
-                status: file_status,
-                ..*change
-            };
-            self.store_file_mark(&open, ReviewStatus::Unreviewed)?;
+            self.store_file_mark(change, ReviewStatus::Unreviewed)?;
+        } else if takes_back
+            && standing.status == DerivedStatus::Stale
+            && !self.target.is_checked_out()
+            && !self.in_part()
+            && saved.get(key) == Some(&ReviewStatus::Reviewed)
+        {
+            // It was read with an earlier version of the file, which is not read whole now.
+            self.store_file_mark(change, ReviewStatus::Unreviewed)?;
         }
         self.store
-            .set_hunk_review(session, &stat.path, &hunk.hunk_hash, status)?;
+            .set_hunk_review(session, &stat.path, key, status)?;
+        let hashes = hunk_hashes(diff);
+        if self.in_part() && status != ReviewStatus::Reviewed {
+            self.store
+                .set_hunk_review(session, &stat.path, &hashes[hunk_index], status)?;
+        }
 
         // Check whether every hunk in the file is now Reviewed.
         let saved_hunks = self.store.list_hunk_reviews(session, &stat.path)?;
-        let all_reviewed = diff
-            .hunks
+        let all_reviewed = keys
             .iter()
-            .all(|h| saved_hunks.get(&h.hunk_hash) == Some(&ReviewStatus::Reviewed));
+            .all(|key| saved_hunks.get(key) == Some(&ReviewStatus::Reviewed));
         if all_reviewed {
-            self.store_file_mark(change, ReviewStatus::Reviewed)
+            let outcome = self.store_file_mark(change, ReviewStatus::Reviewed)?;
+            if outcome == MarkOutcome::Complete && self.in_part() {
+                let hashes: Vec<&str> = hashes.iter().map(String::as_str).collect();
+                self.store.set_all_hunks_review(
+                    session,
+                    &stat.path,
+                    &hashes,
+                    ReviewStatus::Reviewed,
+                )?;
+            }
+            Ok(outcome)
         } else if status == ReviewStatus::Flagged {
             self.store_file_mark(change, ReviewStatus::Flagged)
         } else {
@@ -1912,7 +2024,9 @@ impl ReviewWorkspace {
         let head = match self.context.head_oid.as_deref() {
             // What is new is counted from here on.
             Some(head) if !self.target.is_checked_out() => {
-                self.store.note_head_finished(self.session.id, head, true)
+                let merge_base = self.context.merge_base_oid.as_deref();
+                self.store
+                    .note_head_finished(self.session.id, head, merge_base, true)
             }
             _ => Ok(()),
         };

@@ -1167,6 +1167,26 @@ pub fn outside_sentence(
     })
 }
 
+/// Why a review that was confirmed is not sent: `now`, what would go out, is not `shown`, what
+/// the reviewer read when they confirmed it. A comment can have been written, edited or
+/// resolved in between, by another window or program. `None` when it is the same. Both are
+/// built with the same words and verdict, those of the dialog.
+pub fn changed_since_shown(
+    shown: &PublishReviewRequest,
+    now: &PublishReviewRequest,
+) -> Option<String> {
+    if shown == now {
+        return None;
+    }
+    let counts = match (shown.published.len(), now.published.len()) {
+        (before, now) if before != now => format!(" ({now} to send now, {before} before)"),
+        _ => String::new(),
+    };
+    Some(format!(
+        "Nothing was sent: the comments have changed{counts}. Look once more, then send."
+    ))
+}
+
 /// Builds a [`PublishReviewRequest`] from the local comments a publish sends
 /// ([`publish_sends`]: open, and not sent by an earlier review), converting line/range
 /// comments into inline PR comments and rolling file/branch comments into the review summary.

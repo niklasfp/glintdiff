@@ -329,8 +329,10 @@ fn run(
         let Some(pane) = pane else { continue };
         let mut fail = |why: String| failures.push(format!("{what}, {view:?} {loaded:?}: {why}"));
         let snapshot = ws.store.load_file_snapshot(ws.session.id, path).unwrap();
-        // A deletion has no content to keep; an earlier review's stays.
-        if pane.text.is_some() && snapshot != pane.text {
+        // A deletion has no content to keep; an earlier review's stays. Nor has a file that all
+        // changes leave as it was: only what the part shows of it is marked.
+        let only_in_part = since_head && pane.change().stat.whole.is_none();
+        if pane.text.is_some() && snapshot != pane.text && !only_in_part {
             fail(format!(
                 "kept {:?}, shown {:?}",
                 snapshot.as_deref().map(String::from_utf8_lossy),
