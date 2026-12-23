@@ -916,9 +916,11 @@ impl WalkSetup {
 
 /// The commits reachable from `tip` and not from `base`, in the order Git lists them (newest
 /// first by commit time, and never a parent before its child, also not when both were made in
-/// the same second), and whether the walk stopped at `budget` before it knew them all. It is the walk that counts
-/// ahead and behind, so it scales with how far the two are apart and not with the history they
-/// share, and a commit is told from a shared one exactly as it is counted there.
+/// the same second), and whether the walk stopped at `budget` before it knew them all. It is
+/// the walk that counts ahead and behind, but against every merge base of the two and not
+/// against `base` itself: what a commit shares with either is the same, and the commits `base`
+/// got since cost nothing, however many they are. So it scales with what `tip` adds, and a
+/// commit is told from a shared one exactly as it is counted there.
 pub(crate) fn commits_added(
     repo: &gix::Repository,
     tip: gix::ObjectId,
@@ -928,6 +930,11 @@ pub(crate) fn commits_added(
     if tip == base {
         return (Vec::new(), false);
     }
+    let shared: Vec<gix::ObjectId> = match repo.merge_bases_many(tip, &[base]) {
+        Ok(bases) => bases.iter().map(|id| id.detach()).collect(),
+        // Not known, as where a parent is missing: `base` itself tells them apart as well.
+        Err(_) => vec![base],
+    };
     let setup = WalkSetup::of(repo);
     let (walk, _, cut) = two_colour_walk(
         repo,
@@ -935,7 +942,7 @@ pub(crate) fn commits_added(
         setup.use_generations,
         &setup.shallow,
         tip,
-        base,
+        &shared,
         budget,
     );
     let mut left: std::collections::HashMap<gix::ObjectId, i64> = walk
@@ -1225,7 +1232,7 @@ fn two_colour_count(
     budget: usize,
 ) -> (AheadBehind, usize) {
     let (walk, pops, budget_hit) =
-        two_colour_walk(repo, cache, use_generations, shallow, tip, base, budget);
+        two_colour_walk(repo, cache, use_generations, shallow, tip, &[base], budget);
     let cap = cap as usize;
     let mut count = AheadBehind {
         ahead: walk.ahead.min(cap) as u32,
@@ -1252,7 +1259,7 @@ fn two_colour_walk<'a, 'cache>(
     use_generations: bool,
     shallow: &'a std::collections::HashSet<gix::ObjectId>,
     tip: gix::ObjectId,
-    base: gix::ObjectId,
+    bases: &[gix::ObjectId],
     budget: usize,
 ) -> (TwoColour<'a, 'cache>, usize, bool) {
     let mut walk = TwoColour::new(
@@ -1261,7 +1268,9 @@ fn two_colour_walk<'a, 'cache>(
         shallow,
     );
     walk.queue(tip, LEFT);
-    walk.queue(base, RIGHT);
+    for base in bases {
+        walk.queue(*base, RIGHT);
+    }
 
     let mut pops = 0usize;
     let mut budget_hit = false;

@@ -285,6 +285,26 @@ fn a_list_of_added_commits_that_was_cut_says_so() {
     assert_eq!(page.entries.len(), 40);
 }
 
+/// The commits the base got since the branch left it are not what is read for the branch's own
+/// ones: an old branch lists them whole, however far its base has moved on past the limit.
+#[test]
+fn an_old_branch_lists_its_commits_whatever_its_base_got_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = ["main one", "feature two", "feature three", "main four"];
+    // Merged once, and left behind again.
+    let merged = ["feature five ^main", "feature six"];
+    let since = (0..300).map(|_| "main since");
+    commits(dir.path(), old.into_iter().chain(merged).chain(since));
+    let ws = open(dir.path());
+    let links = LinkResolver::default();
+    let query = CommitLogQuery::first(added("feature", "main"));
+    let page = commit_log_capped(&ws.git, None, &query, &links, 100).unwrap();
+    let own: Vec<String> = page.entries.iter().map(|e| e.oid.clone()).collect();
+    assert_eq!(own, listed(dir.path(), &["main..feature"]));
+    assert_eq!(own.len(), 4);
+    assert!(!page.truncated && page.next.is_none(), "all are listed");
+}
+
 #[test]
 fn commits_of_the_same_second_are_listed_after_their_children() {
     let dir = tempfile::tempdir().unwrap();
