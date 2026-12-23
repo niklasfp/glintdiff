@@ -1177,6 +1177,15 @@ impl GitRepository {
         Ok((head_id.map(|id| id.to_string()), paths))
     }
 
+    /// How many files differ between `HEAD` and the working tree, counted as
+    /// [`DiffTarget::UncommittedOnly`] lists them: a renamed file is one. Read-only.
+    pub fn uncommitted_files(&self) -> Result<usize> {
+        let repo = self.repo.to_thread_local();
+        let head_id = repo.head_id().ok().map(|id| id.detach());
+        list_tree_to_workdir_changes(&self.repo, &repo, &self.workdir, head_id, false)
+            .map(|rows| rows.len())
+    }
+
     /// The paths whose entries differ between the trees of two commits, read from the object
     /// database only. A missing commit is the empty tree.
     pub fn paths_between_commits(

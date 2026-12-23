@@ -317,11 +317,11 @@ impl AppState {
             worker.set_notify(waker.clone());
         }
         self.set_syntax_waker(waker.clone());
-        self.set_start_waker(waker.clone());
+        self.set_repositories_waker(waker.clone());
         self.set_queue_waker(waker.clone());
         self.set_crash_waker(waker.clone());
         // Kept for the worker of a repository that is opened later, and for the threads
-        // that look at the repositories of the start page.
+        // that look at the repositories of Home.
         self.repository.set_waker(waker);
     }
 
@@ -348,6 +348,7 @@ impl AppState {
     /// has arrived. A scene only shows that state; the start itself is not replayed.
     pub(crate) fn show_as_starting(&mut self) {
         self.entries.clear();
+        self.answer_places_changed();
         self.summary = Default::default();
         self.selected_path = None;
         self.focused = None;
@@ -1882,7 +1883,7 @@ impl AppState {
                         ws.adopt(*context, *session, self.config.target.clone());
                     }
                     if let Ok(proposals) = ws.store.list_comment_proposals(ws.session.id, true) {
-                        self.assistant.proposals = proposals;
+                        self.set_suggestions(proposals);
                     }
                 }
                 // Rows that are the same change as before keep showing their line counts
@@ -1895,6 +1896,7 @@ impl AppState {
                     .whole_files
                     .change_list_replaced(&self.entries, &entries);
                 self.entries = entries;
+                self.answer_places_changed();
                 self.nav_rows_changed();
                 self.summary = summary;
                 // From here on answers to requests for the list before are dropped.
@@ -2110,6 +2112,7 @@ impl AppState {
                     .as_ref()
                     .is_some_and(|(path, _)| !files.iter().any(|listed| &listed.path == path));
                 self.repo_files = files.iter().map(|info| info.path.clone()).collect();
+                self.answer_places_changed();
                 self.repo_file_info = files;
                 // Browsing a ref with nothing open lands on the ref's first file.
                 let first_browse_file = (self.is_read_only_browse()
@@ -2395,7 +2398,7 @@ impl AppState {
                 let proposals = ws.store.list_comment_proposals(ws.session.id, true);
                 self.load_assistant_runners(runners);
                 if let Ok(proposals) = proposals {
-                    self.assistant.proposals = proposals;
+                    self.set_suggestions(proposals);
                 }
             }
         }

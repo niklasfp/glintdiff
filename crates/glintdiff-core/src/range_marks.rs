@@ -24,8 +24,8 @@
 //! The record is the row `file_reviews` has had all along, so another version of GlintDiff on
 //! the same database reads and writes it. What it cannot say is beside it ([`SideMark`]) and
 //! counts only while the row is the one it was written with. A record without that is compared
-//! by the hash of its change, as the version that wrote it does. For a part it counts only
-//! when it names the blob the part starts from.
+//! by the hash of its change, as the version that wrote it does, and by the blob it names: it
+//! counts only where the file has that content.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -263,7 +263,13 @@ impl<'a> Claim<'a> {
             Self::Known(reviewed) => is_still(reviewed, &sides, merges),
             // Content over the size cap is not in the hash.
             Self::Record(record) if row.truncated => names(record, &sides),
-            Self::Record(record) => !row.stats_pending && record.net_diff_hash == row.net_diff_hash,
+            // The hash has no line numbers and no names: the same edit at another place has the
+            // same one, but not the same content.
+            Self::Record(record) => {
+                !row.stats_pending
+                    && record.net_diff_hash == row.net_diff_hash
+                    && record.last_reviewed_blob_oid == row.new_oid
+            }
         }
     }
 

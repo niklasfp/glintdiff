@@ -20,6 +20,11 @@ use std::path::{Path, PathBuf};
 
 use glintdiff_core::git::{DiffTarget, RepoContext};
 use glintdiff_core::history::{CommitLogQuery, HistorySubView};
+use glintdiff_core::pull_request::PullRequestKey;
+use glintdiff_core::refs::{WorktreeInfo, review_name};
+use glintdiff_core::review_queue::{Known, QueueRow};
+use glintdiff_core::review_scope::RangePart;
+use glintdiff_core::store::FilesDone;
 use glintdiff_core::workspace_view::WorkspaceViews;
 
 use crate::frame_ui::{TabKeyboard, WindowTab, nav_scope_of, shortcut};
@@ -110,14 +115,19 @@ impl ItemStatus {
         self.reviewed as f32 / self.total as f32
     }
 
+    /// How many of its files are done, for the words about it.
+    pub fn files_done(&self) -> FilesDone {
+        FilesDone::Reviewed {
+            reviewed: self.reviewed as u64,
+            total: self.total as u64,
+        }
+    }
+
     /// The status in words, each after a comma, to follow the item's name.
     pub fn spoken(&self) -> String {
         let mut words = String::new();
-        if self.total > 0 {
-            words.push_str(&format!(
-                ", {} of {} files reviewed",
-                self.reviewed, self.total
-            ));
+        if let Some(done) = self.files_done().text() {
+            words.push_str(&format!(", {done}"));
         }
         if self.waiting {
             words.push_str(", an agent waits for your answer");
@@ -251,6 +261,27 @@ impl AppState {
         }
     }
 
+    /// The part `review`, of the repository that is open, was left at: all of it when it is not
+    /// among the open items.
+    pub(crate) fn part_left_at(&self, review: &DiffTarget) -> RangePart {
+        let items = &self.open_items;
+        let here = items.active.and_then(|id| items.get(id));
+        let left = here.and_then(|here| {
+            let mut of_repository = items
+                .items
+                .iter()
+                .filter(|item| item.repository == here.repository);
+            of_repository.find(|item| item.target.same_review(review))
+        });
+        left.map_or(RangePart::All, |item| {
+            if self.config.target.same_review(review) {
+                self.config.target.range_part()
+            } else {
+                item.target.range_part()
+            }
+        })
+    }
+
     /// Where the reader is in the review on screen.
     fn review_place(&mut self) -> ReviewPlace {
         let tab = self.tab();
@@ -364,6 +395,49 @@ impl AppState {
         }
     }
 
+    /// How far the review of what is checked out in `worktree` has come, when it is open.
+    ///
+    /// Home and the switcher list reviews by what is stored of them, which is not what a review
+    /// counts: a file that changed since it was marked is marked still. Of a review that is open
+    /// they say what its item says, so that one review never shows two numbers.
+    pub(crate) fn worktree_files_done(&self, worktree: &WorktreeInfo) -> Option<FilesDone> {
+        let id = self.open_items.of_worktree(worktree.path.as_deref()?)?;
+        let item = self.open_items.get(id)?;
+        // Another branch or commit was checked out since: the item is still about the one before.
+        let same = match &worktree.head_branch {
+            Some(branch) => *branch == item.review,
+            None => review_name(None, worktree.head_oid.as_deref()) == item.review,
+        };
+        same.then(|| self.item_status(item).files_done())
+    }
+
+    /// [`Self::worktree_files_done`] for the pull request of a row of the Review Queue.
+    pub(crate) fn pull_request_files_done(&self, row: &QueueRow) -> Option<FilesDone> {
+        let Known::Known(local) = &row.local else {
+            return None;
+        };
+        let (repository, remote) = (local.repository.as_ref()?, local.remote.as_ref()?);
+        let review = PullRequestKey::new(remote, row.item.key.number).ok()?;
+        self.open_items
+            .items
+            .iter()
+            .find(|item| {
+                item.repository == *repository
+                    && PullRequestKey::from_target(&item.target).as_ref() == Some(&review)
+            })
+            .map(|item| self.item_status(item).files_done())
+    }
+
+    /// Another value whenever a list has to say something else about the open items: which they
+    /// are, or how far one has come.
+    pub(crate) fn open_items_stamp(&self) -> (u64, Vec<ItemStatus>) {
+        let items = self.open_items.items.iter();
+        (
+            self.open_items.version,
+            items.map(|item| self.item_status(item)).collect(),
+        )
+    }
+
     fn status_on_screen(&self) -> ItemStatus {
         ItemStatus {
             reviewed: self.summary.reviewed_files,
@@ -391,6 +465,10 @@ impl AppState {
             Some(place) => place.views.clone(),
             None => self.views_for_new_item(),
         };
+        // A pull request opened from Home starts at what it is about.
+        if arriving.is_none() && self.shows_row_being_opened() {
+            self.frame.overview = true;
+        }
         self.nav_scope = nav_scope_of(self.view());
         self.main_view_mode = match self.view() {
             WorkspaceView::Review => MainViewMode::Diff,
@@ -469,8 +547,7 @@ impl AppState {
             if stopped {
                 self.status_message = None;
             }
-            self.close_review_queue_page();
-            self.close_start_page();
+            self.close_home();
             return;
         }
         let again = ItemTarget {
@@ -500,6 +577,23 @@ impl AppState {
         }
     }
 
+    /// A worktree on Home: what is checked out in the working tree at `path`. Its item when it is
+    /// open already, else its repository as a new one.
+    pub(crate) fn open_worktree_from_home(&mut self, path: &Path) {
+        let on_screen = self
+            .open_items
+            .active
+            .and_then(|id| self.open_items.get(id));
+        if let Some(item) = self.open_items.of_worktree(path) {
+            self.switch_to_item(item);
+        } else if on_screen.is_some_and(|item| item.tree == path) {
+            // A pull request or a comparison read from this repository is on screen.
+            self.request_target_switch(DiffTarget::default());
+        } else {
+            self.open_recent(path);
+        }
+    }
+
     /// `⌘1`–`⌘9`: the item at `place` of the strip, counted from one.
     pub fn switch_to_item_at(&mut self, place: usize) {
         let item = place
@@ -517,7 +611,7 @@ impl AppState {
         }
     }
 
-    /// The item that shows, or `None` while Home or the Review Queue page covers it.
+    /// The item that shows, or `None` while Home covers it.
     pub(crate) fn item_on_screen(&self) -> Option<u64> {
         self.open_items.active.filter(|_| !self.covers_review())
     }
@@ -643,17 +737,6 @@ impl AppState {
                 },
                 place: None,
             });
-        }
-    }
-}
-
-/// The name of an item as its tile has room for: the last part of a branch.
-pub(crate) fn short_name(title: &OpenTitle) -> String {
-    match title.kind {
-        OpenKind::PullRequest(number) => number.to_string(),
-        OpenKind::Worktree | OpenKind::Comparison => {
-            let name = title.name.trim_end_matches('/');
-            name.rsplit('/').next().unwrap_or(name).to_string()
         }
     }
 }

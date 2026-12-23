@@ -22,6 +22,7 @@ use glintdiff_core::git::FlatTreeRow;
 use glintdiff_core::store::{DerivedStatus, DiffSide, ReviewStatus};
 use rune::{El, Key, KeyEvent, ScrollPos, Tx};
 
+use crate::assistant_panel_ui::conversation_key;
 use crate::frame_ui::WindowTab;
 use crate::rows::{NavRow, NavRows};
 use crate::symbols_ui::SYMBOL_LIST_KEY;
@@ -142,6 +143,21 @@ impl Move {
             _ => return None,
         })
     }
+
+    /// Where the step puts a cursor that is at `at` of `count` rows, for a list on Home. `None`
+    /// for a step that moves to no row, or when there are none.
+    pub(crate) fn within(self, at: usize, count: usize) -> Option<usize> {
+        const PAGE: usize = 10;
+        let last = count.checked_sub(1)?;
+        Some(match self {
+            Self::Top => 0,
+            Self::Bottom => last,
+            step => at
+                .min(last)
+                .saturating_add_signed(step.rows(PAGE)?)
+                .min(last),
+        })
+    }
 }
 
 /// Whether the pane that has the keyboard is marked. Every way the mark could be shown less
@@ -199,7 +215,7 @@ pub fn track_side_panel_scroll(viewport: El, s: &AppState) -> El {
 }
 
 /// Scrolls the viewport keyed `key`, which was last reported at `pos`, as `step` asks.
-fn scroll_viewport(tx: &mut Tx, key: &'static str, pos: ScrollPos, step: Move) {
+pub(crate) fn scroll_viewport(tx: &mut Tx, key: &'static str, pos: ScrollPos, step: Move) {
     let by = |delta: f32| (pos.offset[1] + delta).clamp(0.0, pos.max[1].max(0.0));
     let half = (pos.viewport[1] * 0.5).max(SCROLL_LINE);
     match step {
@@ -978,6 +994,12 @@ impl AppState {
         }
         if matches!(step, Move::Right | Move::Activate) {
             return false;
+        }
+        if tab == Some(InspectorTab::Assistant) {
+            let code = self.code_mode();
+            let pos = self.assistant_panel.scroll(code);
+            scroll_viewport(tx, conversation_key(code), pos, step);
+            return true;
         }
         let pos = self.side_panel_scroll.get();
         scroll_viewport(tx, SIDE_PANEL_SCROLL_KEY, pos, step);

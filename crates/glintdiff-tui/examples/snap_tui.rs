@@ -77,6 +77,7 @@ const SCENES: &[&str] = &[
     "comment-edit",
     "comment-collapsed",
     "assistant",
+    "assistant-answer",
     "assistant-ask",
     "assistant-settings",
     "assistant-acp",
@@ -87,7 +88,7 @@ const SCENES: &[&str] = &[
     "settings-patterns",
     "settings-comment-labels",
     "settings-queue-views",
-    "settings-home-suggestions",
+    "settings-home-view",
     "settings-code-mode",
     "settings-code-mode-refused",
     "fonts",
@@ -153,6 +154,7 @@ const SCENES: &[&str] = &[
     "repo-permission-read",
     "repo-permission-command",
     "repo-permission-tool",
+    "repo-permission-not-ready",
     "code-mode-request-away",
     "code-mode-file-changed",
     "repo-code-mode-trust",
@@ -739,7 +741,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         | "repo-permission-no-text"
         | "repo-permission-read"
         | "repo-permission-command"
-        | "repo-permission-tool" => {
+        | "repo-permission-tool"
+        | "repo-permission-not-ready" => {
             // Code Mode in Repo View's AI tab with a canned turn: nothing is started, no
             // trust is recorded, and no agent is asked.
             use glintdiff_core::assistant::code_mode::{PermissionKind, PermissionPrompt};
@@ -827,6 +830,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             for event in events {
                 let _ = update(&mut model, Msg::CodeEvent(event));
+            }
+            // The card has shown for long enough to be allowed.
+            if scene != "repo-permission-not-ready" {
+                use glintdiff_core::assistant::code_mode::{PERMISSION_ARMING, PermissionArming};
+                let since = model.card_clock.now() - PERMISSION_ARMING;
+                model.permission_arming = PermissionArming::shown_since(1, since);
             }
             if scene == "repo-code-mode" {
                 let _ = update(
@@ -1328,6 +1337,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             model.assistant.finish(None);
         }
+        "assistant-answer" => {
+            // An answer with one of each kind of Markdown a model writes.
+            use glintdiff_core::assistant::{AssistantEvent, answer};
+            model.config.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
+            model.inspector_open = true;
+            model.inspector_tab = InspectorTab::Assistant;
+            let path = model.focused_path.clone().unwrap_or_default();
+            model.assistant.begin_turn("Is this change safe?");
+            let event = AssistantEvent::TextDelta(answer::sample(&path));
+            let _ = update(&mut model, Msg::AssistantEvent(event));
+            let _ = update(&mut model, Msg::AssistantFinished(Ok(Default::default())));
+        }
         "assistant-ask" => {
             // The question box with a quick action selected.
             model.config.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
@@ -1533,9 +1554,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = update(&mut model, Msg::OverlayChar(ch));
             }
         }
-        "settings-home-suggestions" => {
-            // Settings → Review Queue, at the rows of Home's Suggested reviews: from
-            // Re-review, under a filter that reads, the cursor on the filter.
+        "settings-home-view" => {
+            // Settings → Review Queue, at the view Home opens on, changed to Re-review.
             let _ = update(&mut model, Msg::OpenSettings);
             while !matches!(
                 &model.overlay,
@@ -1544,19 +1564,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ) {
                 let _ = update(&mut model, Msg::OverlayTab);
             }
-            // The queue's switch and refresh age, six built-in views, Add and Restore, then the
-            // switch of Suggested reviews.
-            for _ in 0..11 {
+            // The queue's switch and refresh age, six built-in views, Add and Restore, then
+            // the view.
+            for _ in 0..10 {
                 let _ = update(&mut model, Msg::MoveDown);
             }
             let _ = update(&mut model, Msg::MoveRight);
             let _ = update(&mut model, Msg::MoveRight);
-            let _ = update(&mut model, Msg::MoveDown);
-            let _ = update(&mut model, Msg::OverlayConfirm);
-            for ch in "-is:draft ci:passing".chars() {
-                let _ = update(&mut model, Msg::OverlayChar(ch));
-            }
-            let _ = update(&mut model, Msg::OverlayConfirm);
         }
         "fonts" => {
             let _ = update(&mut model, Msg::OpenSettings);

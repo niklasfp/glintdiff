@@ -506,7 +506,7 @@ const SPLIT_NEEDS_ROOM: &str = "The diff is too narrow for the split view. \
 impl AppState {
     /// Whether the main pane has room for the two sides of the Split layout.
     fn split_fits(&self) -> bool {
-        let fonts = ResolvedFonts::from_config(self.effective_fonts());
+        let fonts = ResolvedFonts::from_config(&self.effective_fonts());
         self.main_pane_width().is_none_or(|width| {
             crate::views::code_columns(width, &fonts, crate::views::SPLIT_GUTTER, 2.0)
                 >= MIN_SPLIT_COLUMNS
@@ -1026,7 +1026,12 @@ pub(crate) fn next_file_row_el(s: &AppState, stamp: u64, theme: &GuiTheme, kit: 
         ),
     };
     let mut words = row().grow(1.0).min_w(0.0).gap(6.0).center_y();
-    words = words.child(small(lead, theme.muted).min_w(0.0).shrink());
+    let lead = small(lead, theme.muted).key("next-file-lead");
+    // A path gives way to the words before it; a sentence alone takes another line.
+    words = words.child(match path {
+        Some(_) => lead,
+        None => lead.min_w(0.0).shrink(),
+    });
     if let Some(path) = path {
         words = words.child(
             text(path)

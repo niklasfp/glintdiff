@@ -193,8 +193,6 @@ pub enum SettingsEditTarget {
     QueueViewName,
     /// The query of the Review Queue view being added or edited.
     QueueViewQuery,
-    /// The filter of Home's Suggested reviews (`[review_queue] home_filter`).
-    HomeFilter,
 }
 
 /// Active inline text editor prompt inside the Settings modal.
@@ -238,6 +236,9 @@ pub struct SettingsOverlayState {
     /// trusting" is written at once.
     pub trusted: TrustedList,
     pub validation_errors: Vec<ValidationIssue>,
+    /// Whether the draft is being written: until the answer is there it is not edited, so what
+    /// is saved is what is shown.
+    pub saving: bool,
     /// Whether saving would write anything, as counted by `tracker`.
     pub dirty: bool,
     /// Defaults, the saved config and the draft as opened: the fixed sides every row is
@@ -258,11 +259,11 @@ impl SettingsOverlayState {
         // differs from the saved config start out as session overrides. `[ui.animations]` and
         // `[ui] renderer` are the desktop app's and have no rows here, so the tracker ignores
         // and preserves them.
-        let tracker = Arc::new(ChangeTracker::with_scope(
-            &model.config,
-            &draft,
-            Scope::Terminal,
-        ));
+        let from_switch = model.command_line_theme.as_ref() == Some(&model.theme_spec);
+        let tracker = Arc::new(
+            ChangeTracker::with_scope(&model.config, &draft, Scope::Terminal)
+                .given_on_command_line(from_switch.then_some(SettingId::Theme)),
+        );
         let mut st = Self {
             tracker,
             section: SettingsSection::General,
@@ -283,6 +284,7 @@ impl SettingsOverlayState {
             views: ViewForm::default(),
             trusted: model.trusted.list().clone(),
             validation_errors: Vec::new(),
+            saving: false,
             dirty: false,
         };
         // An import started before Settings was last closed may still be running.
@@ -388,7 +390,7 @@ impl SettingsOverlayState {
                 .then_some(SettingId::CommentLabels),
             SettingsSection::Editor => (index == 0).then_some(SettingId::EditorCommand),
             // The list is one setting: its change marker is on the Add row, after the views;
-            // the rows of Home's Suggested reviews are a setting each.
+            // the switch, the refresh age and the view Home opens on are a setting each.
             SettingsSection::QueueViews => views::setting_at(&self.draft.review_queue, index),
             SettingsSection::Providers => self
                 .providers
@@ -640,7 +642,6 @@ impl SettingsOverlayState {
             SettingsEditTarget::CommentLabel => self.commit_label_edit(edit, trimmed),
             SettingsEditTarget::QueueViewName => self.commit_view_name(edit, trimmed),
             SettingsEditTarget::QueueViewQuery => self.commit_view_query(edit, trimmed),
-            SettingsEditTarget::HomeFilter => self.commit_home_filter(trimmed),
             SettingsEditTarget::Provider { kind, field } => {
                 let setup = self.providers.get_mut(kind);
                 setup.set_value(field, &trimmed);
@@ -1229,7 +1230,10 @@ fn build_section_lines<'a>(
         ];
         // A changed row says what changed instead of repeating its usage hint, which keeps
         // it on one line.
-        if let Some(id) = settings.setting_at(idx).filter(|_| !state.is_default()) {
+        let id = settings.setting_at(idx);
+        if let Some(note) = id.and_then(|id| settings.tracker.switch_note(&settings.draft, id)) {
+            spans.push(Span::styled(format!("  {note}"), hint_style));
+        } else if let Some(id) = id.filter(|_| !state.is_default()) {
             spans.push(Span::styled(
                 format!("  {}", settings.tracker.hint(id, state)),
                 Style::default().fg(state_color(t, state)),
@@ -1302,7 +1306,7 @@ fn build_section_lines<'a>(
                 WORKSPACE_ROW,
                 "Remember recent repositories",
                 bool_badge(draft.ui.remember_recent_repositories),
-                "start page, Open Recent, Review Queue clones",
+                "Home, Open Recent, Review Queue clones",
             ));
             lines.push(field_row(
                 WORKSPACE_ROW + 1,
@@ -1486,6 +1490,14 @@ fn build_section_lines<'a>(
                     };
                     lines.push(field_row(idx, info.label, value, &hint));
                     idx += 1;
+                    if field == SetupField::McpServer
+                        && let Some(said) = setup.login_removed_by(raw)
+                    {
+                        lines.push(Line::styled(
+                            format!("     ! {said}"),
+                            Style::default().fg(t.warn),
+                        ));
+                    }
                 }
                 lines.push(Line::styled(
                     format!("     {}", setup.help()),

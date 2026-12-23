@@ -139,6 +139,69 @@ fn an_edit_that_moved_within_its_file_is_another_version() {
     assert_eq!(entry(&all, "s.toml").status, DerivedStatus::Stale);
 }
 
+/// The record as every version of GlintDiff before the parts of a review wrote it.
+fn mark_by_an_earlier_version(ws: &ReviewWorkspace, path: &str) {
+    let stat = view(ws, path).stat;
+    let (hash, blob) = (stat.review_hash(), stat.new_oid.as_deref());
+    ws.store
+        .set_file_review(ws.session.id, path, Reviewed, hash, blob, None)
+        .unwrap();
+    assert_eq!(entry(ws, path).status, DerivedStatus::Reviewed, "{path}");
+}
+
+#[test]
+fn a_mark_of_an_earlier_version_counts_only_for_the_content_it_was_made_on() {
+    let status = |repo: &Repo, path: &str| entry(&repo.open(RangePart::All), path).status;
+
+    // The edit moved.
+    let repo = repo_with("s.toml", &settings(&[]));
+    repo.put("s.toml", &settings(&[5]));
+    repo.commit("first");
+    mark_by_an_earlier_version(&repo.open(RangePart::All), "s.toml");
+    repo.put("s.toml", &settings(&[35]));
+    repo.commit("moved");
+    assert_eq!(status(&repo, "s.toml"), DerivedStatus::Stale);
+
+    // It moved after a change of the base.
+    let repo = repo_with("s.toml", &settings(&[]));
+    repo.put("s.toml", &settings(&[5]));
+    repo.commit("first");
+    mark_by_an_earlier_version(&repo.open(RangePart::All), "s.toml");
+    repo.git(&["checkout", "main"]);
+    repo.put("s.toml", &settings(&[52]));
+    repo.commit("the base moves");
+    repo.git(&["checkout", "feature"]);
+    repo.git(&["merge", "main", "-m", "merge the base"]);
+    repo.put("s.toml", &settings(&[35, 52]));
+    repo.commit("moved");
+    assert_eq!(status(&repo, "s.toml"), DerivedStatus::Stale);
+
+    // Another file was renamed to the same name.
+    let text = |word: &str| (0..40).map(|i| format!("{word} {i}\n")).collect::<String>();
+    let repo = repo_with("one.txt", &text("one"));
+    repo.git(&["checkout", "main"]);
+    repo.put("two.txt", &text("two"));
+    repo.commit("another file");
+    repo.git(&["checkout", "-B", "feature"]);
+    repo.git(&["mv", "one.txt", "z.txt"]);
+    repo.commit("rename");
+    mark_by_an_earlier_version(&repo.open(RangePart::All), "z.txt");
+    repo.git(&["mv", "z.txt", "one.txt"]);
+    repo.git(&["mv", "two.txt", "z.txt"]);
+    repo.commit("the other one");
+    assert_eq!(status(&repo, "z.txt"), DerivedStatus::Stale);
+
+    // A submodule and a file that is gone have no content to name.
+    let repo = Repo::new();
+    repo.git(&["rm", "-q", "a.txt"]);
+    let pointer = format!("160000,{},lib", "1".repeat(40));
+    repo.git(&["update-index", "--add", "--cacheinfo", &pointer]);
+    repo.git(&["commit", "-m", "both"]);
+    for path in ["a.txt", "lib"] {
+        mark_by_an_earlier_version(&repo.open(RangePart::All), path);
+    }
+}
+
 #[test]
 fn versions_of_a_file_too_large_to_read_are_told_apart() {
     let big = |changed: usize| -> String {
@@ -349,7 +412,8 @@ fn a_record_without_a_blob_id_does_not_count_for_a_part() {
             None,
         )
         .unwrap();
-    assert_eq!(entry(&ws, "a.txt").status, DerivedStatus::Reviewed);
+    // It does not say which content was reviewed, so it does not count in all changes either.
+    assert_eq!(entry(&ws, "a.txt").status, DerivedStatus::Stale);
     publish(&ws);
     repo.push("second", &[("a", &[5, 35])]);
     let ws = repo.open(RangePart::SinceReview);
@@ -853,6 +917,88 @@ fn a_damaged_row_beside_a_record_counts_as_none() {
     }
 }
 
+/// What a sync stores of the pull request of the branch.
+fn has_pull_request(ws: &ReviewWorkspace, number: u64) {
+    let info = glintdiff_core::providers::PullRequestInfo {
+        provider: "github".into(),
+        number,
+        ..Default::default()
+    };
+    ws.store.upsert_pr_cache(ws.session.id, &info).unwrap();
+}
+
+/// Another branch was checked out while the publish dialog was open: its comments are not sent
+/// to the pull request the dialog was about.
+#[test]
+fn a_review_goes_to_its_own_pull_request_or_nowhere() {
+    use glintdiff_core::assistant::testing::{MockReply, MockServer};
+    use glintdiff_core::comment_labels::LabelSet;
+    use glintdiff_core::config::{AppConfig, GitHubBackend, McpServerConfig};
+    use glintdiff_core::error::CoreError;
+    use glintdiff_core::providers::{ReviewVerdict, build_publish_request_from_comments};
+
+    // The pull request known for the review, and what is said of a request for #7.
+    let cases = [
+        (
+            Some(9),
+            Some("this is the review of PR #9 now, not of PR #7"),
+        ),
+        (None, Some("no pull request is known for this review")),
+        (Some(7), None),
+    ];
+    for (own, refused) in cases {
+        let host = MockServer::start(vec![MockReply::json(500, serde_json::json!({})); 8]);
+        let mut config = AppConfig::default();
+        config.github.backend = GitHubBackend::Mcp;
+        config.github.mcp_server = Some("host".into());
+        let server = McpServerConfig::StreamableHttp {
+            url: host.url(),
+            bearer_token_env: None,
+            headers: Default::default(),
+        };
+        config.mcp_servers.insert("host".into(), server);
+
+        let repo = Repo::new();
+        let remote = "https://github.com/acme/platform.git";
+        repo.git(&["remote", "add", "origin", remote]);
+        repo.push("first", &[("a", &[5])]);
+        let ws = repo.open(RangePart::All);
+        if let Some(number) = own {
+            has_pull_request(&ws, number);
+        }
+        let labels = LabelSet::system();
+        let request = build_publish_request_from_comments(
+            7,
+            ReviewVerdict::Comment,
+            "In short",
+            &[],
+            &labels,
+            &Default::default(),
+        );
+        let sent = ws.publish_review_to_pr(&config, &request);
+        match refused {
+            Some(said) => {
+                let Err(CoreError::NotAsConfirmed(why)) = sent else {
+                    panic!("{own:?}: {sent:?}");
+                };
+                assert!(
+                    why.starts_with("Nothing was sent") && why.contains(said),
+                    "{why}"
+                );
+                assert!(host.requests().is_empty(), "{own:?}: the host was asked");
+            }
+            // The host answers with an error, but it was asked.
+            None => {
+                assert!(
+                    !matches!(sent, Err(CoreError::NotAsConfirmed(_))),
+                    "{sent:?}"
+                );
+                assert!(!host.requests().is_empty(), "the host was not asked");
+            }
+        }
+    }
+}
+
 /// Another window or program changes a comment after the reviewer confirmed the review.
 #[test]
 fn a_review_whose_comments_changed_since_it_was_confirmed_is_not_sent() {
@@ -908,6 +1054,7 @@ fn a_review_whose_comments_changed_since_it_was_confirmed_is_not_sent() {
         ]);
         repo.push("first", &[("a", &[5])]);
         let ws = repo.open(RangePart::All);
+        has_pull_request(&ws, 1);
         let id = write(&ws, "As it was read.");
         let comments = ws.store.list_comments(ws.session.id, None).unwrap();
         let request = build_publish_request_from_comments(
@@ -921,7 +1068,7 @@ fn a_review_whose_comments_changed_since_it_was_confirmed_is_not_sent() {
         change(&repo.open(RangePart::All), id);
         // Refused before anything is asked of the host.
         match ws.publish_review_to_pr(&AppConfig::default(), &request) {
-            Err(CoreError::CommentsChanged(why)) => {
+            Err(CoreError::NotAsConfirmed(why)) => {
                 assert!(why.starts_with("Nothing was sent"), "{what}: {why}");
             }
             other => panic!("{what}: {other:?}"),

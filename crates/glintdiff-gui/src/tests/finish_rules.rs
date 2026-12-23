@@ -272,6 +272,47 @@ fn a_review_that_was_not_sent_is_in_its_form_as_it_was() {
     assert_eq!(rt.state.publish_verdict(), ReviewVerdict::Approve);
 }
 
+/// Home was opened while the review is on its way: the answer changes nothing of it, and the
+/// words are in the form of their review afterwards.
+#[test]
+fn home_stays_when_a_review_is_not_sent_and_its_words_are_kept_under_it() {
+    for refused in [false, true] {
+        let fx = create_fixture();
+        let (mut rt, _) = window_with_a_review_on_its_way(&fx);
+        press(&mut rt, Key::Escape, plain());
+        text_key(&mut rt, "Q");
+        settle(&mut rt);
+        assert!(rt.state.shows_home());
+        if refused {
+            // The answer of a worker that found other comments than the ones confirmed.
+            rt.update(|s, _| s.review_refused("The comments changed."));
+            settle(&mut rt);
+        } else {
+            all_answers(&mut rt);
+        }
+        assert!(rt.state.shows_home(), "refused: {refused}");
+        assert!(!rt.state.publish_open, "nothing opens under Home");
+        assert!(
+            said(&rt).contains("Your summary is kept (P)."),
+            "{}",
+            said(&rt)
+        );
+
+        all_answers(&mut rt);
+
+        // `P` is a key of the review: it does nothing on Home.
+        text_key(&mut rt, "P");
+        assert!(rt.state.shows_home());
+        text_key(&mut rt, "Q");
+        settle(&mut rt);
+        text_key(&mut rt, "P");
+        settle(&mut rt);
+        assert_eq!(rt.state.publish_summary.text, "First.");
+        assert_eq!(rt.state.publish_verdict(), ReviewVerdict::Approve);
+        assert!(field_has_focus(&rt, PUBLISH_INPUT_KEY));
+    }
+}
+
 #[test]
 fn quitting_asks_about_a_review_that_is_on_its_way() {
     let fx = create_fixture();
@@ -318,4 +359,20 @@ fn the_button_sends_only_the_list_it_was_drawn_with() {
     settle(&mut rt);
     press_send(&mut rt);
     assert_eq!(host.reviews().len(), 1);
+}
+
+/// Settings covers the form as Home does: it is there with its words when Settings closes.
+#[test]
+fn settings_over_the_form_leave_it_as_it_was() {
+    let fx = create_fixture();
+    let mut rt = finish_window(&fx, None);
+    text_key(&mut rt, "P");
+    rt.update(|s, _| s.publish_summary = rune::TextEdit::new("Looks good."));
+    rt.update(|s, _| s.open_settings());
+    settle(&mut rt);
+    assert!(rt.state.covers_review());
+    rt.update(|s, _| s.close_settings());
+    settle(&mut rt);
+    assert!(rt.state.publish_open);
+    assert_eq!(rt.state.publish_summary.text, "Looks good.");
 }

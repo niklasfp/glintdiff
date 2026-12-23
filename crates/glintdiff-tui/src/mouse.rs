@@ -110,7 +110,10 @@ pub enum Action {
     /// `o` in the About dialog: the repository's page.
     OpenAboutRepository,
     /// A button of the Code Mode permission card (`y`, `Y`, `n`).
-    Permission(glintdiff_core::assistant::code_mode::PermissionDecision),
+    Permission {
+        id: u64,
+        decision: glintdiff_core::assistant::code_mode::PermissionDecision,
+    },
 }
 
 impl Action {
@@ -135,7 +138,7 @@ impl Action {
             Self::ShowPermissionRequest => Msg::ShowPermissionRequest,
             Self::OpenAssistantSettings => Msg::OpenAssistantSettings,
             Self::OpenAboutRepository => Msg::OpenAboutRepository,
-            Self::Permission(decision) => Msg::AnswerPermission(decision),
+            Self::Permission { id, decision } => Msg::AnswerPermission { id, decision },
         }
     }
 }

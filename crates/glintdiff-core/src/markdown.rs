@@ -762,7 +762,7 @@ fn unquoted(lines: &str) -> String {
 /// The link reference definitions of a document written out again, in the order they are
 /// defined, each on a line of its own, with a blank line after the last. Empty when there
 /// are none. Every definition is the one the document resolves its label to.
-fn written_definitions(definitions: &RefDefs<'_>) -> String {
+pub(crate) fn written_definitions(definitions: &RefDefs<'_>) -> String {
     let mut defs: Vec<_> = definitions.iter().collect();
     if defs.is_empty() {
         return String::new();

@@ -537,10 +537,12 @@ impl AppState {
         self.show_tab(WindowTab::History, Some(tx));
     }
 
-    /// Asks the assistant one of the page's questions. The answer shows beside the changes.
+    /// Asks the assistant one of the page's questions, which are about the review and not about
+    /// the file that was in the pane last. The answer shows beside the changes.
     pub(crate) fn ask_about_review(&mut self, prompt: &str) {
         if self.acts_on_drawn_repository() {
-            self.ask_assistant(prompt);
+            self.show_panel(InspectorTab::Assistant);
+            self.ask_assistant_in(prompt, self.assistant_context().of_the_review());
         }
     }
 
@@ -627,8 +629,7 @@ impl AppState {
 
     /// The question box of the assistant, with the keyboard in it.
     pub(crate) fn ask_something_else(&mut self) {
-        self.show_panel(InspectorTab::Assistant);
-        self.pending_focus = Some(crate::ASSISTANT_INPUT_KEY);
+        self.open_assistant();
     }
 }
 
@@ -689,6 +690,7 @@ pub fn overview_scene(s: &mut AppState, page: SamplePage, host: SampleHost) {
     }
     s.config.target = review.target;
     s.entries = review.entries;
+    s.answer_places_changed();
     s.summary = review.summary;
     s.selected_path = None;
     s.focused = None;

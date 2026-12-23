@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
+use glintdiff_core::assistant::panel::ADD_SUGGESTION_LABEL;
 use glintdiff_core::classify::TriageBucket;
 use glintdiff_core::comment_fold;
 use glintdiff_core::comment_labels::{LabelIcon, LabelPick, LabelSet, display_name};
@@ -23,7 +24,6 @@ use rune::{
 use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{Kit, TextInput};
 
-use crate::assistant_ui::render_assistant_body;
 use crate::changes_ui::bucket_title;
 use crate::description_ui::render_comment_body;
 use crate::focus_ui::{
@@ -37,8 +37,6 @@ use crate::rows::{
     DiffRow, DiffRows, NavRow, NavRows, PaletteRow, PaletteRows, SourceLines, comment_of_row,
     unified_line_anchor,
 };
-use crate::settings::mount_settings_modal;
-use crate::start_ui::render_start_page;
 use crate::submodule_ui::{change_labels, pointer_card};
 use crate::symbols_ui::render_symbols_tab;
 use crate::syntax::{diff_code_el, diff_code_el_interactive, syntax_theme};
@@ -91,9 +89,21 @@ pub fn render_app(
         page = page.child(render_dirty_banner(s, theme, kit));
     }
 
+    // Settings, over everything the page holds.
+    let mut settings_layer = Vec::new();
+    let settings = s.settings.open.then(|| {
+        cover("settings-layer", theme).child(crate::settings::render_settings(
+            s,
+            theme,
+            kit,
+            system_dark,
+            system_reduced_motion,
+            &mut settings_layer,
+        ))
+    });
     if s.workspace.is_some() {
-        // The workspace stays mounted under the start page: unmounting it would drop the
-        // scroll position of every pane, and the page is only a look away from the review.
+        // The workspace stays mounted under Home: unmounting it would drop the scroll position
+        // of every pane, and Home is only a look away from the review.
         let mut panes = row().key("workspace-body").w_full().grow(1.0).min_h(0.0);
         let shown = s.panes();
         if shown.list.is_some() {
@@ -131,9 +141,9 @@ pub fn render_app(
         body = body
             .children(crate::changes_ui::scope_note(s, theme, kit))
             .child(panes);
-        if s.queue.page.open || s.start_page_open {
-            // A page covers the review, which stays mounted under it: nothing in it can be
-            // clicked, scrolled or focused, and assistive technology does not read it.
+        if s.covers_review() {
+            // Nothing in the covered review can be clicked, scrolled or focused, and assistive
+            // technology does not read it.
             body = body.inert().a11y_hidden();
         }
         let mut slot = col()
@@ -142,46 +152,30 @@ pub fn render_app(
             .grow(1.0)
             .min_h(0.0)
             .child(body);
-        if s.queue.page.open {
-            // The Review Queue page covers the review, and Home when it shows: one page at a
-            // time, so no element of Home is built under it.
-            slot = slot.child(
-                col()
-                    .key("queue-page-layer")
-                    .absolute(0.0, 0.0)
-                    .w_full()
-                    .h_full()
-                    .fill(theme.bg)
-                    .child(crate::queue_page_ui::render_queue_page(s, theme, kit, &syn)),
-            );
-        } else if s.start_page_open {
+        if s.home.open {
             // An opaque layer over the whole body.
-            slot = slot.child(
-                col()
-                    .key("start-page-layer")
-                    .absolute(0.0, 0.0)
-                    .w_full()
-                    .h_full()
-                    .fill(theme.bg)
-                    .child(render_start_page(s, theme, kit)),
-            );
+            slot = slot.child(under_settings(
+                s,
+                cover("home-layer", theme).child(crate::home_ui::render_home(s, theme, kit, &syn)),
+            ));
         }
-        page = page.child(slot);
+        page = page.child(slot.children(settings));
     } else {
-        // No repository is open: the start page, which also says why one that was named
-        // could not be opened, or the Review Queue page over it.
-        page = if s.queue.page.open {
-            page.child(
-                col()
-                    .key("queue-page-layer")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .child(crate::queue_page_ui::render_queue_page(s, theme, kit, &syn)),
-            )
-        } else {
-            page.child(render_start_page(s, theme, kit))
-        };
+        // No repository is open: Home, which also says why one that was named could not be
+        // opened.
+        page = page.child(
+            col()
+                .key("home-content")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(under_settings(
+                    s,
+                    cover("home-layer", theme)
+                        .child(crate::home_ui::render_home(s, theme, kit, &syn)),
+                ))
+                .children(settings),
+        );
     }
 
     s.main_view_ends();
@@ -219,30 +213,20 @@ pub fn render_app(
     mount_def_picker(s, theme, kit, &mut overlays);
     mount_peek_modal(s, theme, kit, &mut overlays);
     mount_theme_picker(s, theme, kit, system_dark, &mut overlays);
-    mount_settings_modal(
-        s,
-        theme,
-        kit,
-        system_dark,
-        system_reduced_motion,
-        &mut overlays,
-    );
+    crate::settings::mount_reset_question(s, theme, kit, &mut overlays);
     crate::about_ui::mount(s, theme, kit, system_reduced_motion, &mut overlays);
     crate::crash_ui::mount_crash_report(s, theme, kit, &mut overlays);
     // Above everything else: it is asked while another dialog holds the text in question.
     mount_switch_confirm(s, theme, kit, &mut overlays);
     mount_quit_confirm(s, theme, kit, &mut overlays);
-    // A dialog over the permission card hides it; the start page and the Review Queue page do
-    // too, and so does a window that is off screen or does not have the keyboard.
+    // A dialog over the permission card hides it; Home does too, and so does a window that is
+    // off screen or does not have the keyboard.
     crate::code_mode_ui::card_built(
         s,
-        overlays.is_empty()
-            && !s.start_page_open
-            && !s.queue.page.open
-            && s.window_visible
-            && s.window_focused,
-        std::time::Instant::now(),
+        overlays.is_empty() && !s.covers_review() && s.window_visible && s.window_focused,
     );
+    // The open list of a choice in Settings.
+    overlays.extend(settings_layer);
     // A link's preview card floats over whatever the link is in.
     crate::link_card_ui::mount_link_card(s, theme, kit, &mut overlays);
 
@@ -261,6 +245,25 @@ pub fn render_app(
         layered = layered.child(ov);
     }
     layered
+}
+
+/// An opaque layer over what the window's page holds.
+fn cover(key: &'static str, theme: &GuiTheme) -> El {
+    col()
+        .key(key)
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(theme.bg)
+}
+
+/// Home while Settings covers it: as inert as the review under it.
+fn under_settings(s: &AppState, home: El) -> El {
+    if s.settings.open {
+        home.inert().a11y_hidden()
+    } else {
+        home
+    }
 }
 
 /// Whether text is larger than the default the chrome rows were laid out for.
@@ -1232,6 +1235,12 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
                 CardPlace::Diff,
             ));
         }
+        // What the assistant suggests for the file comes last.
+        for draft in s.suggestions() {
+            if crate::suggestion_ui::is_on(draft, &focused.stat.path) {
+                content = content.child(crate::suggestion_ui::render_in_diff(s, draft, theme, kit));
+            }
+        }
     } else {
         // File comments, hunks, their lines and the comments under lines: one list of rows,
         // built for the part of it in view.
@@ -1948,6 +1957,13 @@ fn diff_row_el(s: &AppState, rows: &DiffRows, index: usize, look: &RowLook) -> E
                 &look.syn,
                 CardPlace::Diff,
             )
+        }
+        DiffRow::FileSuggestion { .. } | DiffRow::LineSuggestion { .. } => {
+            let id = rows.suggestion_of_row(row);
+            match s.suggestions().iter().find(|draft| Some(draft.id) == id) {
+                Some(draft) => crate::suggestion_ui::render_in_diff(s, draft, theme, kit),
+                None => return el(),
+            }
         }
         DiffRow::Gap { gap } => {
             let hidden = match focused.diff.hunks.get(gap) {
@@ -3262,15 +3278,13 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     match shown {
         // The symbols tab pins its filter above its own scrolling list. The pull request is
         // no tab here: it is the Overview.
-        InspectorTab::AstSymbols | InspectorTab::PrAndIssues => {}
+        // The assistant keeps its question box in view below its conversation.
+        InspectorTab::AstSymbols | InspectorTab::PrAndIssues | InspectorTab::Assistant => {}
         InspectorTab::Comments => {
             body = body.child(crate::comments_ui::render_comments_tab(s, theme, kit));
         }
         InspectorTab::FileInfo => {
             body = body.child(render_file_info_body(s, theme, kit));
-        }
-        InspectorTab::Assistant => {
-            body = body.child(render_assistant_body(s, theme, kit));
         }
     }
 
@@ -3315,10 +3329,12 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             if code { theme.warn } else { theme.border },
         )
         .child(tab_row)
-        .child(if shown == InspectorTab::AstSymbols {
-            render_symbols_tab(s, theme, kit)
-        } else {
-            kit.scroll_bar(track_side_panel_scroll(
+        .child(match shown {
+            InspectorTab::AstSymbols => render_symbols_tab(s, theme, kit),
+            InspectorTab::Assistant => {
+                crate::assistant_panel_ui::render_assistant_tab(s, theme, kit)
+            }
+            _ => kit.scroll_bar(track_side_panel_scroll(
                 col()
                     .key(SIDE_PANEL_SCROLL_KEY)
                     .w_full()
@@ -3327,31 +3343,22 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                     .scroll(ScrollSpec::default())
                     .child(body),
                 s,
-            ))
+            )),
         });
     pane_region(pane, FocusPane::Inspector, "Side panel", s, theme)
 }
 
 fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let msg = s.status_message.as_deref().unwrap_or(if s.queue.page.open {
-        if cfg!(target_os = "macos") {
-            "Review Queue · ↑ ↓ select · Enter open · o browser · [ ] views · f filter · r refresh · z snooze · u bring back · ⌘\\ views · Esc back"
+    let on_page = s.status_message.is_none().then(|| {
+        if s.settings.open {
+            Some("Esc back · ↑/↓ section · Tab setting · / search · ⌘K palette".to_string())
         } else {
-            "Review Queue · ↑ ↓ select · Enter open · o browser · [ ] views · f filter · r refresh · z snooze · u bring back · Ctrl+\\ views · Esc back"
+            s.shows_home().then(|| crate::home_ui::home_status(s))
         }
-    } else if s.start_page_open {
-        if cfg!(target_os = "macos") {
-            "Start page · Esc back to review · o open a repository · # open a pull request · ⌘K palette"
-        } else {
-            "Start page · Esc back to review · o open a repository · # open a pull request · Ctrl+K palette"
-        }
-    } else if s.shows_start_page() {
-        if cfg!(target_os = "macos") {
-            "No repository open · o open a repository · # open a pull request · ⌘K palette"
-        } else {
-            "No repository open · o open a repository · # open a pull request · Ctrl+K palette"
-        }
-    } else {
+    });
+    let on_page = on_page.flatten();
+    let msg = s.status_message.as_deref().or(on_page.as_deref());
+    let msg = msg.unwrap_or(
         match s.tab() {
             WindowTab::Overview => crate::overview_view::status_hints(s),
             WindowTab::Changes => {
@@ -3363,8 +3370,8 @@ fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             WindowTab::History => {
                 "1-4 tabs · j/k move · Enter open · gc commits/branches · f filter · b list · ⌘L switch to · ⌘K palette"
             }
-        }
-    });
+        },
+    );
     let msg: Cow<'_, str> = if cfg!(target_os = "macos") || s.status_message.is_some() {
         msg.into()
     } else {
@@ -3907,6 +3914,16 @@ fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<
         .on_submit(|st: &mut AppState, _| st.submit_composer())
         .build(kit);
 
+    let of_suggestion = s.composer_editing.as_ref().is_some_and(|e| e.suggestion);
+    let (name, title, save) = match &s.composer_editing {
+        Some(_) if of_suggestion => (
+            "Edit suggested comment",
+            "Edit suggestion",
+            ADD_SUGGESTION_LABEL,
+        ),
+        Some(_) => ("Edit review comment", "Edit comment", "Save Edit"),
+        None => ("New review comment", "Comment", "Save Comment"),
+    };
     // An edit names the comment's own file, which need not be the one in the pane.
     let path = match &s.composer_editing {
         Some(target) => target.path.as_deref(),
@@ -3923,11 +3940,7 @@ fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<
     let dialog = col()
         .key("comment-composer")
         .role("dialog")
-        .label(if s.composer_editing.is_some() {
-            "Edit review comment"
-        } else {
-            "New review comment"
-        })
+        .label(name)
         .w(540.0)
         .radius(9.0)
         .padding(14.0)
@@ -3938,14 +3951,10 @@ fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<
         .on_key_preview(|st: &mut AppState, e: &KeyEvent, _: &mut Tx| crate::composer_key(st, e))
         .child(
             row().w_full().center_y().gap(8.0).child(
-                text(if s.composer_editing.is_some() {
-                    format!("Edit comment on {anchor}")
-                } else {
-                    format!("Comment on {anchor}")
-                })
-                .key("composer-title")
-                .font(theme.ui_semibold(kit))
-                .color(theme.ink),
+                text(format!("{title} on {anchor}"))
+                    .key("composer-title")
+                    .font(theme.ui_semibold(kit))
+                    .color(theme.ink),
             ),
         )
         .child(render_composer_tags(
@@ -3981,15 +3990,7 @@ fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<
                         .radius(5.0)
                         .fill(theme.accent)
                         .on_press(|st: &mut AppState| st.submit_composer())
-                        .child(
-                            text(if s.composer_editing.is_some() {
-                                "Save Edit"
-                            } else {
-                                "Save Comment"
-                            })
-                            .font(theme.small(kit))
-                            .color(theme.on_accent),
-                        ),
+                        .child(text(save).font(theme.small(kit)).color(theme.on_accent)),
                 ),
         );
 

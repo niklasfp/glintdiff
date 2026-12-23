@@ -162,7 +162,7 @@ fn what_is_opened_after_a_part_was_asked_for_stays() {
         let part = ask_for_part(&mut rt, label);
         text_key(&mut rt, "Q");
         deliver(&mut rt);
-        assert!(rt.state.start_page_open, "{label}");
+        assert!(rt.state.home.open, "{label}");
         press(&mut rt, Key::Escape, plain());
         settle(&mut rt);
         shows_part(&rt, label, &part, "after Home");
@@ -192,6 +192,42 @@ fn what_is_opened_after_a_part_was_asked_for_stays() {
             s.focus_pane(FocusPane::Diff, tx);
         });
         settle(&mut rt);
+    }
+}
+
+/// A pull request that is open already is one item: from its row on Home it comes back at the
+/// part it was left at, as it does from the strip.
+#[test]
+fn a_row_of_home_brings_its_review_back_at_the_part_it_was_left_at() {
+    let fx = create_fixture();
+    let mut rt = super::super::home::home_with_a_fetched_row(&fx);
+    let open = |rt: &mut Runtime<AppState>| {
+        rt.update(|s, _| s.open_pr.starter = super::super::home::local_opening);
+        press(rt, Key::Enter, plain());
+        await_opening(rt);
+        settle(rt);
+        assert!(!rt.state.home.open, "{:?}", rt.state.open_pr.error);
+    };
+    open(&mut rt);
+    text_key(&mut rt, "2");
+    settle(&mut rt);
+    let part = ask_for_part(&mut rt, COMMIT);
+    settle(&mut rt);
+    shows_part(&rt, COMMIT, &part, "chosen");
+
+    // From over the review itself, and by way of the branch.
+    for by_way_of_the_branch in [false, true] {
+        let when = format!("by way of the branch: {by_way_of_the_branch}");
+        if by_way_of_the_branch {
+            item_key(&mut rt, "1");
+            settle(&mut rt);
+            assert_ne!(rt.state.config.target, part, "{when}");
+        }
+        text_key(&mut rt, "Q");
+        settle(&mut rt);
+        open(&mut rt);
+        shows_part(&rt, COMMIT, &part, &when);
+        assert_eq!(rt.state.tab(), WindowTab::Changes, "{when}");
     }
 }
 

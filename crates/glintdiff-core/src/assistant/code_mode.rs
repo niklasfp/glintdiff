@@ -752,6 +752,13 @@ pub struct PermissionPrompt {
 }
 
 impl PermissionPrompt {
+    /// The prompt with the sentence that it stands in for one the reviewer had allowed.
+    pub fn renewed(mut self) -> Self {
+        self.more
+            .insert(0, Detail::Note(CARD_RENEWED_MESSAGE.to_string()));
+        self
+    }
+
     /// What the card lists under its heading: the title, unless it says what the call acts on
     /// and nothing else, GlintDiff's sentences about the request, what the call acts on, and
     /// every other value the agent sent. A command or an address comes before the sentences, so
@@ -774,7 +781,9 @@ impl PermissionPrompt {
             PermissionKind::Execute | PermissionKind::Fetch => self
                 .more
                 .iter()
-                .take_while(|detail| detail.text() == OUTSIDE_WORKTREE)
+                .take_while(|detail| {
+                    [OUTSIDE_WORKTREE, CARD_RENEWED_MESSAGE].contains(&detail.text())
+                })
                 .count(),
             _ => self
                 .more
@@ -806,6 +815,11 @@ impl PermissionPrompt {
                 && VERBS.contains(&before.trim().to_lowercase().as_str())
     }
 }
+
+/// What the card and the status line say when an allowed request is asked about again, because
+/// what it is about had changed since its card was made.
+pub const CARD_RENEWED_MESSAGE: &str = "The worktree changed while this request waited, so \
+     nothing was allowed. This is the request as it is now: answer it again.";
 
 /// What a sentence that starts with the agent calls one whose name is not known.
 pub const UNNAMED_AGENT: &str = "The agent";
@@ -958,9 +972,10 @@ impl PermissionBroker {
     }
 }
 
-/// How long the card of a request shows before a key answers it: a key typed for something
-/// else just as the card appears never answers the agent. Pressing its buttons is not held
-/// back.
+/// How long the card of a request shows before it can be allowed: a key typed for something
+/// else just as the card appears, or the second press of a double click on the card before it,
+/// never allows what nobody has read. Every key of the card waits for it, and so does a press
+/// on a button that allows; a press on **Reject** answers at once.
 pub const PERMISSION_ARMING: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// When the card of the request that waits became visible, for [`PERMISSION_ARMING`]. One per
@@ -993,10 +1008,47 @@ impl PermissionArming {
         self.shown = None;
     }
 
-    /// Whether a key answers the card of the request `id` at `now`.
+    /// How long the card of the request `id`, which shows, still has to; `None` when it does
+    /// not show.
+    pub fn remaining(&self, id: u64, now: std::time::Instant) -> Option<std::time::Duration> {
+        let (_, at) = self.shown.filter(|(shown, _)| *shown == id)?;
+        Some(PERMISSION_ARMING.saturating_sub(now.saturating_duration_since(at)))
+    }
+
+    /// Whether the card of the request `id` can be allowed, and answers its keys, at `now`.
     pub fn armed(&self, id: u64, now: std::time::Instant) -> bool {
         matches!(self.shown, Some((shown, at)) if shown == id
             && now.saturating_duration_since(at) >= PERMISSION_ARMING)
+    }
+}
+
+/// The time a card counts by: the system's, or one that a test moves by hand.
+#[derive(Clone, Debug, Default)]
+pub struct CardClock {
+    by_hand: Option<std::rc::Rc<std::cell::Cell<std::time::Instant>>>,
+}
+
+impl CardClock {
+    /// A clock that stands still until it is moved, also by a clone of it.
+    pub fn by_hand() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            by_hand: Some(std::rc::Rc::new(std::cell::Cell::new(now))),
+        }
+    }
+
+    pub fn now(&self) -> std::time::Instant {
+        match &self.by_hand {
+            Some(at) => at.get(),
+            None => std::time::Instant::now(),
+        }
+    }
+
+    /// Moves a clock made with [`Self::by_hand`]; the system's goes on by itself.
+    pub fn advance(&self, by: std::time::Duration) {
+        if let Some(at) = &self.by_hand {
+            at.set(at.get() + by);
+        }
     }
 }
 
@@ -1005,9 +1057,18 @@ impl PermissionArming {
 /// the last key of a card answers nothing, so holding `y` does not answer the next request too.
 pub const HELD_KEY_GAP: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// What the status line says when a key comes before the card is armed.
+/// What the status line says when a key or a press comes before the card is armed.
 pub const TOO_SOON_MESSAGE: &str =
-    "The agent's request has just appeared. Read it, then press the key again to answer.";
+    "The agent's request has just appeared. Read it, then press again to answer.";
+
+/// What the status line says after a press on the card of a request that another one took the
+/// place of.
+pub const ANOTHER_REQUEST_MESSAGE: &str =
+    "That request no longer waits for an answer. Nothing was done with the one shown now.";
+
+/// What assistive technology is told of a button that does not allow yet.
+pub const NOT_READY_YET: &str = "Not ready yet: it can be pressed once the request has been in \
+     view for a moment.";
 
 /// The reviewer's "Allow edits until you leave this worktree": in memory only, for one working
 /// tree, until Code Mode is left or another worktree is opened.
@@ -1057,6 +1118,13 @@ impl SessionAllowlist {
             allowed.generation += 1;
             allowed.workdir = None;
         }
+    }
+
+    /// Whether edits are allowed anywhere, for what a panel says the agent may do.
+    pub fn is_given(&self) -> bool {
+        self.allowed
+            .lock()
+            .is_ok_and(|allowed| allowed.workdir.is_some())
     }
 
     /// Whether edits inside `workdir` are allowed. Another working tree's allowance is none.
@@ -2249,13 +2317,13 @@ mod tests {
     fn the_session_allowlist_is_for_one_working_tree_and_clears() {
         let allowlist = SessionAllowlist::default();
         let here = Path::new("/work/repo");
-        assert!(!allowlist.allows(here));
+        assert!(!allowlist.allows(here) && !allowlist.is_given());
         allowlist.allow(here);
-        assert!(allowlist.allows(here));
+        assert!(allowlist.allows(here) && allowlist.is_given());
         assert!(!allowlist.allows(Path::new("/work/other")));
         let shared = allowlist.clone();
         shared.clear();
-        assert!(!allowlist.allows(here));
+        assert!(!allowlist.allows(here) && !allowlist.is_given());
         // A turn from before that sets nothing and is allowed nothing; the next one starts anew.
         allowlist.allow(here);
         let next = shared.for_turn();

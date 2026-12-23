@@ -27,7 +27,7 @@ use glintdiff_core::git::{FlatTreeRow, flatten_directory_tree};
 use glintdiff_core::providers::PrReviewThread;
 use glintdiff_core::review_threads::{PlacedThread, ThreadPlace};
 use glintdiff_core::search::SearchMatch;
-use glintdiff_core::store::{AnchorKind, DerivedStatus, DiffSide, ReviewComment};
+use glintdiff_core::store::{AnchorKind, CommentProposal, DerivedStatus, DiffSide, ReviewComment};
 use glintdiff_core::workspace_view::{TreeBadge, WorkspaceView};
 use glintdiff_core::{FocusedFileView, ReviewedFileEntry};
 
@@ -63,6 +63,11 @@ pub enum DiffRow {
     /// A pull request thread under the line it is on, inside the card of hunk `hunk`.
     /// `thread` indexes [`DiffRows::threads`].
     LineThread { hunk: usize, thread: usize },
+    /// A comment the assistant suggests for the file, above its hunks. `suggestion` indexes
+    /// the drafts the rows show ([`DiffRows::suggestion_of_row`]).
+    FileSuggestion { suggestion: usize },
+    /// One for a line or a hunk, inside the card of hunk `hunk`.
+    LineSuggestion { hunk: usize, suggestion: usize },
     /// The last row of a file on the Changes tab: which file is next, and the button that
     /// goes there.
     NextFile,
@@ -77,10 +82,12 @@ impl DiffRow {
                 | Self::Line { .. }
                 | Self::LineComment { .. }
                 | Self::LineThread { .. }
+                | Self::LineSuggestion { .. }
         )
     }
 
-    /// Whether the row is a comment card: a comment of the reviewer's or a thread from GitHub.
+    /// Whether the row is a comment card: a comment of the reviewer's, a thread from GitHub or a
+    /// comment the assistant suggests.
     pub fn is_card(self) -> bool {
         matches!(
             self,
@@ -88,6 +95,8 @@ impl DiffRow {
                 | Self::LineComment { .. }
                 | Self::FileThread { .. }
                 | Self::LineThread { .. }
+                | Self::FileSuggestion { .. }
+                | Self::LineSuggestion { .. }
         )
     }
 
@@ -97,6 +106,7 @@ impl DiffRow {
             self,
             Self::FileComment { .. }
                 | Self::FileThread { .. }
+                | Self::FileSuggestion { .. }
                 | Self::Gap { .. }
                 | Self::HunkHeader { .. }
                 | Self::NextFile
@@ -135,6 +145,8 @@ pub struct DiffRows {
     threads: Vec<PlacedThread>,
     /// The host's id of each of `threads`, for the rows' keys.
     thread_ids: Vec<String>,
+    /// The ids of the suggested comments the rows show; each is shown once.
+    suggestion_ids: Vec<i64>,
 }
 
 impl DiffRows {
@@ -147,12 +159,13 @@ impl DiffRows {
             repeats: Vec::new(),
             threads: Vec::new(),
             thread_ids: Vec::new(),
+            suggestion_ids: Vec::new(),
         }
     }
 
-    /// The rows of `focused` in `layout`, without pull request threads.
+    /// The rows of `focused` in `layout`, without pull request threads and suggestions.
     pub fn build(focused: Option<&FocusedFileView>, layout: DiffLayoutMode) -> Self {
-        Self::build_with_threads(focused, layout, &[], &[])
+        Self::build_with(focused, layout, &[], &[], &[])
     }
 
     /// The rows of `focused` in `layout`, with `threads`, the pull request's threads placed in
@@ -160,11 +173,16 @@ impl DiffRows {
     /// which they index. A thread on a line goes under it after the reviewer's comments there;
     /// one on the file, or one that has no line in the diff, goes above the hunks after the
     /// file's comments.
-    pub fn build_with_threads(
+    ///
+    /// Of `suggestions`, the comments the assistant suggests in the review, the ones on this
+    /// file follow the comments and threads of their place. One on a line or a hunk the diff
+    /// does not have shows in the assistant's panel only.
+    pub fn build_with(
         focused: Option<&FocusedFileView>,
         layout: DiffLayoutMode,
         threads: &[PlacedThread],
         all: &[PrReviewThread],
+        suggestions: &[CommentProposal],
     ) -> Self {
         let mut out = Self::empty(layout);
         let Some(focused) = focused else {
@@ -227,6 +245,30 @@ impl DiffRows {
                 .map(|thread| DiffRow::FileThread { thread }),
         );
 
+        let mut suggested_on_line: HashMap<(DiffSide, u32), Vec<usize>> = HashMap::new();
+        let mut suggested_on_hunk: HashMap<&str, Vec<usize>> = HashMap::new();
+        for draft in suggestions {
+            if !crate::suggestion_ui::is_on(draft, &focused.stat.path) {
+                continue;
+            }
+            let at = out.suggestion_ids.len();
+            out.suggestion_ids.push(draft.id);
+            match (
+                draft.anchor_kind,
+                draft.start_line,
+                draft.hunk_hash.as_deref(),
+            ) {
+                (AnchorKind::Line | AnchorKind::Range, Some(line), _) => {
+                    let on = suggested_on_line.entry((draft.side, line));
+                    on.or_default().push(at);
+                }
+                (AnchorKind::Hunk, _, Some(hash)) => {
+                    suggested_on_hunk.entry(hash).or_default().push(at);
+                }
+                _ => out.rows.push(DiffRow::FileSuggestion { suggestion: at }),
+            }
+        }
+
         for (hunk_index, hunk) in focused.diff.hunks.iter().enumerate() {
             if hunk.hidden_before > 0 {
                 out.rows.push(DiffRow::Gap { gap: hunk_index });
@@ -247,6 +289,14 @@ impl DiffRows {
                 }
                 *before += 1;
             }
+            // Hunks with the same lines: a draft shows under the first, since it is one draft.
+            let on_hunk = suggested_on_hunk.remove(hunk.hunk_hash.as_str());
+            let suggested = |suggestion| DiffRow::LineSuggestion {
+                hunk: hunk_index,
+                suggestion,
+            };
+            out.rows
+                .extend(on_hunk.into_iter().flatten().map(suggested));
             let count = match layout {
                 DiffLayoutMode::Unified => hunk.lines.len(),
                 DiffLayoutMode::SideBySide => hunk.side_by_side.len(),
@@ -303,6 +353,14 @@ impl DiffRows {
                         hunk: hunk_index,
                         thread,
                     }));
+                let on_line = [
+                    old.map(|n| (DiffSide::Old, n)),
+                    new.map(|n| (DiffSide::New, n)),
+                ]
+                .into_iter()
+                .flatten()
+                .filter_map(|line| suggested_on_line.remove(&line));
+                out.rows.extend(on_line.flatten().map(suggested));
             }
         }
         if focused.diff.hidden_after > 0 {
@@ -354,7 +412,10 @@ impl DiffRows {
             && !matches!(
                 self.get(row + 1),
                 Some(
-                    DiffRow::Line { .. } | DiffRow::LineComment { .. } | DiffRow::LineThread { .. }
+                    DiffRow::Line { .. }
+                        | DiffRow::LineComment { .. }
+                        | DiffRow::LineThread { .. }
+                        | DiffRow::LineSuggestion { .. }
                 )
             )
     }
@@ -438,9 +499,11 @@ impl DiffRows {
             DiffRow::HunkHeader { hunk }
             | DiffRow::Line { hunk, .. }
             | DiffRow::LineComment { hunk, .. }
-            | DiffRow::LineThread { hunk, .. } => Some(hunk),
+            | DiffRow::LineThread { hunk, .. }
+            | DiffRow::LineSuggestion { hunk, .. } => Some(hunk),
             DiffRow::FileComment { .. }
             | DiffRow::FileThread { .. }
+            | DiffRow::FileSuggestion { .. }
             | DiffRow::Gap { .. }
             | DiffRow::NextFile => None,
         }
@@ -540,6 +603,12 @@ impl DiffRows {
             None => format!("diff-thread-at-{row}"),
         };
         match self.get(row) {
+            Some(row @ (DiffRow::FileSuggestion { .. } | DiffRow::LineSuggestion { .. })) => {
+                format!(
+                    "diff-suggestion-{}",
+                    self.suggestion_of_row(row).unwrap_or_default()
+                )
+            }
             Some(DiffRow::FileThread { thread } | DiffRow::LineThread { thread, .. }) => {
                 thread_key(thread)
             }
@@ -635,6 +704,16 @@ impl DiffRows {
         match row {
             DiffRow::FileThread { thread } | DiffRow::LineThread { thread, .. } => {
                 self.threads.get(thread).copied()
+            }
+            _ => None,
+        }
+    }
+
+    /// The id of the suggested comment a row shows, when the row is one.
+    pub fn suggestion_of_row(&self, row: DiffRow) -> Option<i64> {
+        match row {
+            DiffRow::FileSuggestion { suggestion } | DiffRow::LineSuggestion { suggestion, .. } => {
+                self.suggestion_ids.get(suggestion).copied()
             }
             _ => None,
         }
@@ -1593,17 +1672,20 @@ impl AppState {
         self.rows.diff.get(
             key,
             &self.rows.builds,
-            || {
-                let threads = self.threads_in_pane();
-                DiffRows::build_with_threads(
-                    self.focused.as_ref(),
-                    layout,
-                    &threads,
-                    self.pr_threads(),
-                )
-                .with_next_file()
-            },
+            || self.diff_rows_in(layout).with_next_file(),
             |held, fresh| held == fresh,
+        )
+    }
+
+    /// The rows of the diff in the main pane as they are in `layout`, without the row that
+    /// names the next file.
+    pub(crate) fn diff_rows_in(&self, layout: DiffLayoutMode) -> DiffRows {
+        DiffRows::build_with(
+            self.focused.as_ref(),
+            layout,
+            &self.threads_in_pane(),
+            self.pr_threads(),
+            &self.suggestions_in_diff(),
         )
     }
 

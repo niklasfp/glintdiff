@@ -7,6 +7,8 @@ use glintdiff_core::providers::{ChecksRead, LinkedDocument, PullRequestInfo};
 use glintdiff_core::store::{DerivedStatus, ReviewStatus};
 
 use super::changes::{git_in, window_of};
+use super::frame::overview_offset;
+use super::open_items::{Reading, reading};
 use super::*;
 use crate::ASSISTANT_INPUT_KEY;
 use crate::focus_ui::{OVERVIEW_PANE_KEY, OVERVIEW_SCROLL_KEY};
@@ -956,4 +958,169 @@ fn a_question_that_wraps_stands_under_the_first_one() {
         .iter()
         .find(|e| e.text.as_deref() == Some("Ask something else"));
     assert_eq!(words.expect("its words").rect[0], left);
+}
+
+// ----- Between the page and the changes ---------------------------------------------------
+
+/// A window on the long files with a pull request and its threads, reading line 220 of the
+/// long one, then on the Overview, scrolled down. Where both are.
+fn reading_then_overview(fx: &Fixture) -> (Runtime<AppState>, Reading, f32) {
+    let (mut rt, _) = comment_jump_runtime(fx);
+    rt.poll = Some(crate::poll_state);
+    let mut context = github_threads_context(&rt);
+    if let Some(pr) = &mut context.pull_request {
+        pr.body = (1..=80).map(|i| format!("Paragraph {i}.\n\n")).collect();
+        // A reload reads it from there.
+        let ws = rt.state.workspace.as_ref().unwrap();
+        ws.store.upsert_pr_cache(ws.session.id, pr).unwrap();
+    }
+    rt.update(|s, tx| {
+        s.set_external(context);
+        s.navigate_to_target(LONG.to_string(), 220, DiffSide::New, true, Some(tx));
+    });
+    settle(&mut rt);
+    let place = reading(&rt);
+    assert_eq!(place.0, LONG);
+    text_key(&mut rt, "1");
+    settle(&mut rt);
+    let offset = scroll_overview(&mut rt);
+    (rt, place, offset)
+}
+
+fn scroll_overview(rt: &mut Runtime<AppState>) -> f32 {
+    let [x, y] = rect_center(element_rect(rt, OVERVIEW_SCROLL_KEY));
+    rt.wheel(x, y, -260.0);
+    settle(rt);
+    let offset = overview_offset(rt);
+    assert!(offset > 100.0, "{offset}");
+    offset
+}
+
+#[test]
+fn a_thread_leads_to_its_line_beside_the_form_that_was_open_and_back() {
+    let fx = create_rows_fixture(0);
+    let (mut rt, _, _) = reading_then_overview(&fx);
+    text_key(&mut rt, "P");
+    settle(&mut rt);
+    let form = rt.state.side_form().expect("a form beside the changes");
+    text_key(&mut rt, "1");
+    settle(&mut rt);
+    assert_eq!(rt.state.side_form(), None, "it is not on this page");
+
+    let threads = rt.state.pr_threads();
+    let at = |id: &str| threads.iter().position(|t| t.id == id).unwrap();
+    let (on_line, elsewhere) = (at("gh-800"), at("gh-gone"));
+    // A thread on a file that is not among the changes says so and moves nothing.
+    click_shown(&mut rt, &format!("pr-thread-{elsewhere}"));
+    assert_eq!(rt.state.tab(), WindowTab::Overview);
+    let why = rt.state.status_message.clone().unwrap_or_default();
+    assert!(why.contains("src/elsewhere.rs"), "{why}");
+
+    let thread = format!("pr-thread-{on_line}");
+    let key = thread.clone();
+    rt.update(|_, tx| tx.scroll_into_view(key));
+    settle(&mut rt);
+    let offset = overview_offset(&rt);
+    click(&mut rt, &thread);
+    settle_frames(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::Changes);
+    assert_eq!(rt.state.shown_path(), Some(LONG));
+    assert_eq!(rt.state.cursor_line(), Some((DiffSide::New, 800)));
+    let card = rt.state.diff_thread_key("gh-800").unwrap();
+    assert!(row_is_visible(&rt, crate::preview::DIFF_SCROLL_KEY, &card));
+    assert_eq!(rt.state.side_form(), Some(form), "what was typed is there");
+    let place = reading(&rt);
+
+    text_key(&mut rt, "1");
+    settle(&mut rt);
+    assert_eq!(overview_offset(&rt), offset);
+    text_key(&mut rt, "2");
+    settle(&mut rt);
+    assert_eq!(reading(&rt), place);
+}
+
+#[test]
+fn a_question_of_the_page_is_about_the_review_and_shows_in_place_of_a_form() {
+    use glintdiff_core::assistant::chat::ChatEntry;
+
+    let fx = create_rows_fixture(0);
+    let (mut rt, _, _) = reading_then_overview(&fx);
+    text_key(&mut rt, "P");
+    text_key(&mut rt, "1");
+    // No agent is started: the program does not exist, and the question stands all the same.
+    rt.update(|s, _| {
+        s.app_config.assistant.backend = AssistantBackend::Acp;
+        s.app_config.assistant.acp.command = "/nowhere/opencode acp".into();
+    });
+    settle(&mut rt);
+    click_shown(&mut rt, "overview-ask-summary");
+    rt.update(|s, _| s.cancel_assistant());
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::Changes);
+    assert_eq!(rt.state.side_form(), None);
+    assert!(rt.state.shows_panel_tab(InspectorTab::Assistant));
+    let asked = |rt: &Runtime<AppState>| {
+        let mut entries = rt.state.assistant.entries.iter().rev();
+        entries
+            .find_map(|entry| match entry {
+                ChatEntry::User { text, about } => Some((text.clone(), about.clone())),
+                _ => None,
+            })
+            .expect("a question")
+    };
+    let (text, about) = asked(&rt);
+    assert!(text.starts_with("Summarize what this pull request changes"));
+    assert_eq!(about, None, "not about the file that is in the pane");
+
+    // A question asked there is about that file.
+    rt.update(|s, _| {
+        s.ask_assistant("Is it safe?");
+        s.cancel_assistant();
+    });
+    let about = asked(&rt).1.expect("a file");
+    assert_eq!(about.path, LONG);
+}
+
+#[test]
+fn a_reload_and_settings_leave_the_page_and_the_changes_where_they_were() {
+    let fx = create_rows_fixture(0);
+    let (mut rt, place, offset) = reading_then_overview(&fx);
+    let stays = |rt: &Runtime<AppState>, what: &str| {
+        assert_eq!(rt.state.tab(), WindowTab::Overview, "{what}");
+        assert_eq!(overview_offset(rt), offset, "{what}");
+        assert!(rt.state.overview_facts().is_some(), "{what}");
+    };
+    std::fs::write(fx.config.repo_path.join("src/new.rs"), "fn added() {}\n").unwrap();
+    text_key(&mut rt, "r");
+    settle(&mut rt);
+    stays(&rt, "after a reload");
+    let listed = |s: &AppState| s.entries.iter().any(|e| e.stat.path == "src/new.rs");
+    assert!(listed(&rt.state));
+
+    // Settings covers the page: its keys are not the page's, and a setting that reads the diff
+    // again does not lead to it.
+    press(&mut rt, Key::Text(",".into()), command());
+    settle(&mut rt);
+    assert!(rt.state.settings.open);
+    press(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert!(rt.state.settings.open, "Enter is not the page's now");
+    rt.update(|s, _| {
+        let before = s.app_config.clone();
+        s.app_config.diff.context_lines += 2;
+        s.settings_applied(&before);
+    });
+    settle(&mut rt);
+    rt.update(|s, _| s.close_settings());
+    settle(&mut rt);
+    stays(&rt, "after Settings");
+    text_key(&mut rt, "2");
+    settle(&mut rt);
+    assert_eq!((reading(&rt).0, reading(&rt).1), (place.0, place.1));
+
+    text_key(&mut rt, "1");
+    settle(&mut rt);
+    press(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::Changes, "Enter goes on");
 }

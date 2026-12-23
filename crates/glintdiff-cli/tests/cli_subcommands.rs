@@ -384,7 +384,7 @@ fn two_commit_branch() -> tempfile::TempDir {
 fn moved_settings_are_named_on_stderr_by_the_commands_that_read_them_and_nowhere_else() {
     const NOTE: &str = "note: Settings now live in ~/.config/glintdiff/config.toml; they are \
                         read from ~/Library/Application Support/glintdiff/config.toml until \
-                        you save in Settings (the old file is kept).";
+                        you change a setting (the old file is kept).";
     let dir = two_commit_branch();
     let home = tempfile::tempdir().unwrap();
     let old_dir = home.path().join("Library/Application Support/glintdiff");
@@ -1810,6 +1810,7 @@ fn a_comparison_made_from_a_pull_request_keeps_the_base_commit_the_app_resolved(
         is_locked: false,
         lock_reason: None,
         is_prunable: false,
+        is_missing: false,
         glance: None,
         issue_keys: Vec::new(),
     };

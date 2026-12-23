@@ -514,7 +514,7 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
         WorkerReq::PublishReview { config, request } => {
             match ws.publish_review_to_pr(&config, &request) {
                 Ok(message) => WorkerResp::ReviewPublished { message },
-                Err(crate::CoreError::CommentsChanged(why)) => WorkerResp::PublishRefused { why },
+                Err(crate::CoreError::NotAsConfirmed(why)) => WorkerResp::PublishRefused { why },
                 Err(e) => failed(0, WorkerTask::Publish, e),
             }
         }

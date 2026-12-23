@@ -1275,6 +1275,27 @@ pub fn changed_since_confirmed(
     (now != request.published).then(|| comments_changed(request.published.len(), now.len()))
 }
 
+/// Why `request` is not sent when `own`, the pull request of the review it is sent from, is not
+/// the one it is addressed to, or is not known. `None` when it is.
+pub fn not_of_this_review(request: &PublishReviewRequest, own: Option<u64>) -> Option<String> {
+    let asked = request.pr_number;
+    match own {
+        Some(own) if own == asked => None,
+        Some(own) => Some(format!(
+            "Nothing was sent: this is the review of PR #{own} now, not of PR #{asked}."
+        )),
+        None => Some(format!(
+            "Nothing was sent: no pull request is known for this review, so it cannot be told \
+             that PR #{asked} is its own. Sync with GitHub, then send."
+        )),
+    }
+}
+
+/// What the question about unsaved text calls the words of a review that is on its way, and of
+/// one that did not get there.
+pub const REVIEW_ON_ITS_WAY: &str = "The summary of the review that is still being sent";
+pub const REVIEW_NOT_SENT: &str = "The summary of a review that was not sent";
+
 fn comments_changed(before: usize, now: usize) -> String {
     let counts = if before == now {
         String::new()

@@ -190,7 +190,7 @@ fn another_diff_option_holds_after_its_tab_was_left() {
     std::fs::write(&file, lines("    ", "54")).unwrap();
     let mut config = fx.config.clone();
     config.target = DiffTarget::UncommittedOnly;
-    let mut rt = polled_window(AppState::from_config(config, false));
+    let mut rt = polled_window(with_an_assistant(config));
     settle(&mut rt);
     assert_eq!(rt.state.shown_path(), Some("src/steps.rs"));
     rt.update(|s, _| s.hold_answers());
@@ -296,7 +296,7 @@ fn keyboard_is_back_after(cover: &[&str], back: &[WayBack]) {
 }
 
 #[test]
-fn whatever_leads_back_from_home_and_the_queue_page_gives_the_keyboard_back() {
+fn whatever_leads_back_from_home_gives_the_keyboard_back() {
     let escape = |rt: &mut Runtime<AppState>, _: WindowTab| {
         while rt.state.covers_review() {
             press(rt, Key::Escape, plain());
@@ -318,7 +318,8 @@ fn whatever_leads_back_from_home_and_the_queue_page_gives_the_keyboard_back() {
         ("its tab", &tab),
         ("the folder that is open", &folder),
     ];
-    for cover in [&["Q"][..], &["Q", "Q"]] {
+    // The view of the queue it was left on, and another place.
+    for cover in [&["Q"][..], &["Q", "["]] {
         keyboard_is_back_after(cover, &back);
     }
 }
@@ -331,7 +332,7 @@ fn a_commit_opened_in_changes_without_a_file_leaves_the_keyboard_in_a_pane() {
     for hide_list in [false, true] {
         let mut config = fx.config.clone();
         config.target = DiffTarget::UncommittedOnly;
-        let mut rt = polled_window(AppState::from_config(config, false));
+        let mut rt = polled_window(with_an_assistant(config));
         settle(&mut rt);
         assert!(rt.state.entries.is_empty());
         text_key(&mut rt, "4");

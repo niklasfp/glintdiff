@@ -13,6 +13,7 @@ use std::process::{Command, Stdio};
 
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::refs::WorktreeInfo;
+use glintdiff_core::store::ReviewGlance;
 use rune::{El, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
@@ -171,8 +172,20 @@ impl AppState {
     }
 }
 
-/// The statuses of one worktree: current, locked, prunable, and separately its branch review.
-fn worktree_details(worktree: &WorktreeInfo) -> (Vec<String>, Option<String>) {
+impl AppState {
+    /// The line about the review of a worktree's branch, on Home and in the switcher: what is
+    /// stored of it, and how far it has come where it is open.
+    pub(crate) fn worktree_review_line(&self, worktree: &WorktreeInfo) -> Option<String> {
+        let open = self.worktree_files_done(worktree);
+        match &worktree.glance {
+            Some(glance) => glance.line_with(open),
+            None => ReviewGlance::default().line_with(open),
+        }
+    }
+}
+
+/// The statuses of one worktree: current, locked and prunable.
+fn worktree_details(worktree: &WorktreeInfo) -> Vec<String> {
     let mut details = Vec::new();
     if worktree.is_current {
         details.push("current".to_string());
@@ -191,8 +204,7 @@ fn worktree_details(worktree: &WorktreeInfo) -> (Vec<String>, Option<String>) {
     if worktree.is_prunable {
         details.push("prunable".to_string());
     }
-    let glance = worktree.glance.as_ref().and_then(|glance| glance.line());
-    (details, glance)
+    details
 }
 
 /// What the switcher shows of a worktree: its name, branch, statuses and issue keys, and its
@@ -204,7 +216,7 @@ pub(crate) fn worktree_row(
     theme: &GuiTheme,
     kit: &Kit,
 ) -> El {
-    let (details, glance) = worktree_details(worktree);
+    let (details, glance) = (worktree_details(worktree), s.worktree_review_line(worktree));
     // Real column widths let the layout keep the issue keys their room first: the name and
     // branch truncate with an ellipsis, and what is left of the line goes to the status and
     // then to the keys at the right end.

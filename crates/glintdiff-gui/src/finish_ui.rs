@@ -20,8 +20,8 @@ use glintdiff_core::export::{ExportFormat, ExportOptions, ExportProgress, render
 use glintdiff_core::focus::FocusPane;
 use glintdiff_core::git::FileChangeStat;
 use glintdiff_core::providers::{
-    PublishDefaults, PublishReviewRequest, ReviewVerdict, build_publish_request_from_comments,
-    changed_since_shown, outside_sentence, publish_sends,
+    PublishDefaults, PublishReviewRequest, REVIEW_NOT_SENT, REVIEW_ON_ITS_WAY, ReviewVerdict,
+    build_publish_request_from_comments, changed_since_shown, outside_sentence, publish_sends,
 };
 use glintdiff_core::store::{CommentState, DerivedStatus, ReviewComment};
 use glintdiff_core::worker::WorkerReq;
@@ -82,11 +82,6 @@ struct UnsentReview {
     summary: TextEdit,
     picked: Option<ReviewVerdict>,
 }
-
-/// What `unsaved_drafts` calls the words of a review that is on its way, and of one that did
-/// not get there.
-const REVIEW_ON_ITS_WAY: &str = "The summary of the review that is still being sent";
-pub(crate) const REVIEW_NOT_SENT: &str = "The summary of a review that was not sent";
 
 impl FinishUi {
     /// What stays when another review shows: words of a review are kept until it is back.

@@ -388,7 +388,12 @@ impl AppState {
                 if let Some(repository) = self.open_pr.opened_in.take() {
                     notice.push_str(&format!(" · opened in {repository}"));
                 }
-                let part = std::mem::take(&mut self.open_pr.part);
+                // One that is open already comes back at the part it was left at, unless the
+                // start asked for a part.
+                let part = match std::mem::take(&mut self.open_pr.part) {
+                    RangePart::All => self.part_left_at(&opened.target),
+                    asked => asked,
+                };
                 self.request_pull_request_switch(opened.target.with_part(part), notice);
             }
             Err(message) => {

@@ -530,6 +530,7 @@ impl AppState {
         self.file_dossier.dossier = None;
         self.file_info.clear();
         self.repo_files.clear();
+        self.answer_places_changed();
         // The classified listing belongs to the tree the app just left, and the filters are
         // applied to it: a stale one would show the working tree's files while browsing.
         self.repo_file_info.clear();
@@ -570,6 +571,7 @@ impl AppState {
         self.source_gutter = None;
         self.file_info.clear();
         self.repo_files.clear();
+        self.answer_places_changed();
         self.repo_file_info.clear();
         self.repo_files_loaded = false;
         self.pending_repo_handoff = None;

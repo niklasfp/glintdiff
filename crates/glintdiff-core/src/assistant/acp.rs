@@ -47,6 +47,7 @@ use agent_client_protocol::{Agent, Lines, UntypedMessage};
 use futures_util::stream;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
+use tokio::sync::oneshot;
 
 use crate::config::AcpAssistantConfig;
 
@@ -58,8 +59,10 @@ use super::code_mode::{
 };
 use super::message::{AssistantError, ChatMessage, ContentPart, Role};
 use super::opencode::{self, OwnedAgent};
-use super::permission_change::{ChangeSources, SentDiff, one_line, proposed_change, visible_text};
-use super::permission_request;
+use super::permission_change::{
+    ChangeSources, ProposedChange, SentDiff, Versions, one_line, proposed_change, visible_text,
+};
+use super::permission_request::{self, Detail};
 use super::private_dir::{self, KeptSession, PrivateDir, RepoHost, random_name};
 use super::session::{AssistantEvent, SYSTEM_PROMPT, TurnSummary};
 use super::tool_risk::{KindHistory, ToolRisk};
@@ -1326,6 +1329,10 @@ fn unlisted_code_tool(
 /// `allow_once` option is refused without asking. The ids of the calls approved are recorded
 /// with what each was approved for, so that a write completing under any other id, or going
 /// beyond its approval, stops the turn.
+///
+/// An answer that allows is taken only while the card is still true ([`Card`]): when a file it
+/// is about is another one by then, the reviewer gets a new card in its place and nothing is
+/// allowed.
 async fn code_permission(
     request: &RequestPermissionRequest,
     announced: &AnnouncedTools,
@@ -1453,42 +1460,34 @@ async fn code_permission(
         &permission_request::named_paths(announced_input.as_ref()),
     ]
     .concat();
-    let session_eligible = described_as == PermissionKind::Edit
-        && kind == Some(ToolKind::Edit)
-        && kinds.only(ToolKind::Edit)
-        && plain_edit
-        && session_covers(&gate.workdir, &every_file);
-    // The input of a tool of no usual kind is listed whole, so its paths are not taken for files
-    // of the worktree.
-    let acts_on = match described_as {
-        PermissionKind::Other if !pkind.needs_approval() => &locations,
-        _ => &paths,
+    let session_eligible = || {
+        described_as == PermissionKind::Edit
+            && kind == Some(ToolKind::Edit)
+            && kinds.only(ToolKind::Edit)
+            && plain_edit
+            && session_covers(&gate.workdir, &every_file)
     };
-    let files = match pkind {
-        PermissionKind::Execute | PermissionKind::Fetch => Vec::new(),
-        _ => from_worktree(&gate.workdir, acts_on),
+    let approval = || {
+        Approval::new(
+            &gate.workdir,
+            pkind,
+            &paths,
+            &runs_or_fetches(input.as_ref()),
+        )
     };
-    let targets = call_targets(pkind, &files, input.as_ref());
-
-    let approval = Approval::new(
-        &gate.workdir,
-        pkind,
-        &paths,
-        &runs_or_fetches(input.as_ref()),
-    );
     let named_read = names.iter().all(|name| name.eq_ignore_ascii_case("read"));
     if pkind == PermissionKind::Read
         && kinds.only(ToolKind::Read)
         && named_read
         && is_ordinary_read(&gate.workdir, &paths)
     {
-        gate.decide(&id, Some(approval));
+        gate.decide(&id, Some(approval()));
         return allow_once;
     }
-    if session_eligible && gate.allowlist.allows(&gate.workdir) {
+    if session_eligible() && gate.allowlist.allows(&gate.workdir) {
         gate.decide(
             &id,
-            Some(approval.with_files(&gate.workdir, &files_of_diffs)),
+            Some(approval().with_files(&gate.workdir, &files_of_diffs)),
         );
         let _ = tell.send(Inbound::Decided {
             call: id.clone(),
@@ -1501,95 +1500,140 @@ async fn code_permission(
     }
 
     gate.note_asked(&id, &kinds);
-    let Some((prompt_id, answer)) = gate.broker.register() else {
-        return refuse(format!(
-            "Refused \"{shown_title}\": nobody is there to allow it."
-        ));
-    };
     let (texts, other_content) = sent_texts(fields.content.as_deref().unwrap_or_default());
-    let (more, values) = permission_request::listed(
-        &gate.workdir,
-        &permission_request::Request {
-            kind: described_as,
-            names: &names,
-            title: &title,
-            input: input.as_ref(),
-            announced: announced_input.as_ref(),
-            locations: &locations,
-            paths: &paths,
-            texts: &texts,
-            other_content: other_content
-                || of_server && !(request_diffs.is_empty() && announced_diffs.is_empty()),
-            allow_name: allow_once_name(request),
-        },
-    );
-    let approval = approval.with_values(values);
-    let sources = ChangeSources {
-        request_diffs: &request_diffs,
-        request_input: fields.raw_input.as_ref(),
-        announced_diffs: &announced_diffs,
-        announced_input: announced_input.as_ref(),
-    };
-    let proposed = (!of_server)
-        .then(|| proposed_change(&gate.workdir, described_as, &paths, sources))
-        .flatten();
-    // What the reviewer reads about the change is what they approve, and nothing else the agent
-    // said about the call before.
-    let (change, approval) = match proposed {
-        Some(proposed) => (
-            Some(Arc::new(proposed.change)),
-            approval
-                .with_texts(&gate.workdir, proposed.approves, &proposed.files)
-                .with_files(&gate.workdir, &proposed.shown),
-        ),
-        // The card said that the diffs of a server's tool are not shown.
-        None if of_server => (None, approval.with_files(&gate.workdir, &files_of_diffs)),
-        None => (None, approval),
-    };
-    let _ = tell.send(Inbound::PermissionAsked(PermissionPrompt {
-        id: prompt_id,
-        tool_call_id: id.clone(),
-        kind: pkind,
-        // Shown, never obeyed: the text is the agent's. The approval keeps it as it was sent.
-        title: shown_title,
-        targets: targets
+    // The card, from the request and the worktree as it is at this moment.
+    let look = || {
+        // The input of a tool of no usual kind is listed whole, so its paths are not taken for
+        // files of the worktree.
+        let acts_on = match described_as {
+            PermissionKind::Other if !pkind.needs_approval() => &locations,
+            _ => &paths,
+        };
+        let files = match pkind {
+            PermissionKind::Execute | PermissionKind::Fetch => Vec::new(),
+            _ => from_worktree(&gate.workdir, acts_on),
+        };
+        let targets = call_targets(pkind, &files, input.as_ref())
             .iter()
             .map(|target| match pkind {
                 // A command keeps its lines.
                 PermissionKind::Execute => visible_text(target),
                 _ => one_line(target),
             })
-            .collect(),
-        files,
-        session_eligible,
-        more,
-        change,
-    }));
-    // No time limit: the reviewer answers, or the turn is stopped and every waiting request is
-    // answered `Cancelled` ([`CodeGate::stop`], [`PermissionBroker::cancel_all`]).
-    let mut answer = pin!(answer);
-    let mut ticker = tokio::time::interval(POLL_INTERVAL);
-    let decision = loop {
-        tokio::select! {
-            biased;
-            decision = &mut answer => break decision.unwrap_or(PermissionDecision::Cancelled),
-            _ = ticker.tick() => {
-                if gate.stopped.load(Ordering::Relaxed) {
-                    gate.broker.forget(prompt_id);
-                    break PermissionDecision::Cancelled;
-                }
-            }
+            .collect();
+        let (more, values) = permission_request::listed(
+            &gate.workdir,
+            &permission_request::Request {
+                kind: described_as,
+                names: &names,
+                title: &title,
+                input: input.as_ref(),
+                announced: announced_input.as_ref(),
+                locations: &locations,
+                paths: &paths,
+                texts: &texts,
+                other_content: other_content
+                    || of_server && !(request_diffs.is_empty() && announced_diffs.is_empty()),
+                allow_name: allow_once_name(request),
+            },
+        );
+        let approval = approval().with_values(values);
+        let sources = ChangeSources {
+            request_diffs: &request_diffs,
+            request_input: fields.raw_input.as_ref(),
+            announced_diffs: &announced_diffs,
+            announced_input: announced_input.as_ref(),
+        };
+        let proposed = (!of_server)
+            .then(|| proposed_change(&gate.workdir, described_as, &paths, sources))
+            .flatten();
+        // What the reviewer reads about the change is what they approve, and nothing else the
+        // agent said about the call before.
+        let (change, versions, approval) = match proposed {
+            Some(proposed) => (
+                Some(Arc::new(proposed.change)),
+                proposed.versions,
+                approval
+                    .with_texts(&gate.workdir, proposed.approves, &proposed.files)
+                    .with_files(&gate.workdir, &proposed.shown),
+            ),
+            // The card said that the diffs of a server's tool are not shown.
+            None if of_server => (
+                None,
+                Versions::new(),
+                approval.with_files(&gate.workdir, &files_of_diffs),
+            ),
+            None => (None, Versions::new(), approval),
+        };
+        Card {
+            targets,
+            files,
+            session_eligible: session_eligible(),
+            more,
+            change,
+            versions,
+            approval,
         }
+    };
+    let mut asked = look();
+    // The card the one on its way stands in for, because it was not true any more when it was
+    // answered.
+    let mut outdated = None;
+    let (prompt_id, decision) = loop {
+        let Some((prompt_id, answer)) = gate.broker.register() else {
+            match outdated {
+                None => {
+                    return refuse(format!(
+                        "Refused \"{shown_title}\": nobody is there to allow it."
+                    ));
+                }
+                Some(before) => break (before, PermissionDecision::Cancelled),
+            }
+        };
+        let prompt = PermissionPrompt {
+            id: prompt_id,
+            tool_call_id: id.clone(),
+            kind: pkind,
+            // Shown, never obeyed: the text is the agent's. The approval keeps it as it was
+            // sent.
+            title: shown_title.clone(),
+            targets: asked.targets.clone(),
+            files: asked.files.clone(),
+            session_eligible: asked.session_eligible,
+            more: asked.more.clone(),
+            change: asked.change.clone(),
+        };
+        let _ = tell.send(match outdated {
+            None => Inbound::PermissionAsked(prompt),
+            Some(before) => Inbound::PermissionRenewed {
+                before,
+                prompt: prompt.renewed(),
+            },
+        });
+        let decision = answer_of(gate, prompt_id, answer).await;
+        if !decision.allows() {
+            break (prompt_id, decision);
+        }
+        // The reviewer allowed what they read. When the worktree has another file there by now,
+        // they are shown that first, and nothing is allowed.
+        let now = look();
+        if now == asked {
+            break (prompt_id, decision);
+        }
+        asked = now;
+        outdated = Some(prompt_id);
     };
     // An approval given for the session covers only what was offered for it.
     let decision = match decision {
-        PermissionDecision::AllowEditsInRepo if !session_eligible => PermissionDecision::AllowOnce,
+        PermissionDecision::AllowEditsInRepo if !asked.session_eligible => {
+            PermissionDecision::AllowOnce
+        }
         decision => decision,
     };
     if decision == PermissionDecision::AllowEditsInRepo {
         gate.allowlist.allow(&gate.workdir);
     }
-    gate.decide(&id, decision.allows().then_some(approval));
+    gate.decide(&id, decision.allows().then_some(asked.approval));
     let _ = tell.send(Inbound::PermissionAnswered {
         id: prompt_id,
         call: id,
@@ -1599,6 +1643,43 @@ async fn code_permission(
         PermissionDecision::AllowOnce | PermissionDecision::AllowEditsInRepo => allow_once,
         PermissionDecision::Reject => reject_outcome(request),
         PermissionDecision::Cancelled => RequestPermissionOutcome::Cancelled,
+    }
+}
+
+/// What a card says of a request and what an approval of it holds for, as the worktree is at one
+/// moment. Two that are equal are the same card about the same files.
+#[derive(PartialEq)]
+struct Card {
+    targets: Vec<String>,
+    files: Vec<PathBuf>,
+    session_eligible: bool,
+    more: Vec<Detail>,
+    change: Option<Arc<ProposedChange>>,
+    versions: Versions,
+    approval: Approval,
+}
+
+/// The reviewer's answer to the request `id`. No time limit: they answer, or the turn is stopped
+/// and every waiting request is answered `Cancelled` ([`CodeGate::stop`],
+/// [`PermissionBroker::cancel_all`]).
+async fn answer_of(
+    gate: &CodeGate,
+    id: u64,
+    answer: oneshot::Receiver<PermissionDecision>,
+) -> PermissionDecision {
+    let mut answer = pin!(answer);
+    let mut ticker = tokio::time::interval(POLL_INTERVAL);
+    loop {
+        tokio::select! {
+            biased;
+            decision = &mut answer => return decision.unwrap_or(PermissionDecision::Cancelled),
+            _ = ticker.tick() => {
+                if gate.stopped.load(Ordering::Relaxed) {
+                    gate.broker.forget(id);
+                    return PermissionDecision::Cancelled;
+                }
+            }
+        }
     }
 }
 
@@ -1796,6 +1877,12 @@ enum Inbound {
     },
     /// Code Mode: a permission request waits for the reviewer.
     PermissionAsked(PermissionPrompt),
+    /// Code Mode: the request `before` was allowed, but the worktree had changed since its card
+    /// was made. `prompt` stands in for it and waits.
+    PermissionRenewed {
+        before: u64,
+        prompt: PermissionPrompt,
+    },
     /// Code Mode: the request `id`, for the call `call`, was answered, by the reviewer or
     /// because nobody can.
     PermissionAnswered {
@@ -3753,6 +3840,9 @@ impl StreamState {
             Inbound::PermissionAsked(prompt) => {
                 self.thinking = false;
                 on_event(AssistantEvent::PermissionRequested(prompt));
+            }
+            Inbound::PermissionRenewed { before, prompt } => {
+                on_event(AssistantEvent::PermissionRenewed { before, prompt });
             }
             Inbound::PermissionAnswered { id, call, decision } => {
                 if !decision.allows() {
@@ -8170,7 +8260,9 @@ done
             question,
             cancel,
             &mut |event| {
-                if let AssistantEvent::PermissionRequested(prompt) = &event {
+                if let AssistantEvent::PermissionRequested(prompt)
+                | AssistantEvent::PermissionRenewed { prompt, .. } = &event
+                {
                     prompts.push(prompt.clone());
                     if let Some(decision) = answer(prompt, turn, cancel) {
                         turn.broker.respond(prompt.id, decision);
@@ -8270,6 +8362,170 @@ done
                 "{version}"
             );
         }
+    }
+
+    /// Runs one edit of `src/lib.rs` that the `answer` decides, with the number of the
+    /// card and the card: what it does to the worktree is done while the card waits.
+    fn run_edit_while(
+        s: &Scratch,
+        turn: &CodeTurn,
+        mut answer: impl FnMut(usize, &PermissionPrompt) -> PermissionDecision,
+    ) -> Run {
+        let path = format!("{}/src/lib.rs", s.workdir.display());
+        let script = fake_opencode(s, "{}", "", &format!("{}{END}", edit("p", "call-1", &path)));
+        let mut asked = 0;
+        run_code(
+            s,
+            &script,
+            turn,
+            &mut None,
+            Timeouts::default(),
+            &AtomicBool::new(false),
+            |prompt, _, _| {
+                asked += 1;
+                assert!(asked < 9, "asked again and again");
+                Some(answer(asked, prompt))
+            },
+        )
+    }
+
+    /// The removed and added lines of the card.
+    fn card_lines(prompt: &PermissionPrompt) -> Vec<String> {
+        use crate::assistant::permission_change::ChangeRow;
+        let rows = &prompt.change.as_ref().unwrap().rows;
+        rows.iter()
+            .filter_map(|row| match row {
+                ChangeRow::Line(line) => {
+                    Some(format!("{} {}", line.number.unwrap_or(0), line.text))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_file_that_changed_while_the_card_waited_is_shown_again_before_anything_is_allowed() {
+        use crate::assistant::code_mode::CARD_RENEWED_MESSAGE;
+        for decision in [
+            PermissionDecision::AllowOnce,
+            PermissionDecision::AllowEditsInRepo,
+        ] {
+            let s = scratch();
+            let turn = turn_in(&s);
+            let file = s.workdir.join("src/lib.rs");
+            let run = run_edit_while(&s, &turn, |asked, prompt| {
+                match asked {
+                    1 => std::fs::write(&file, "// new\nfn a() {}\n").unwrap(),
+                    _ => {
+                        // Nothing has been allowed so far, for this call or the session.
+                        assert!(!received(&s).iter().any(|m| m["id"] == "p"));
+                        assert!(!turn.allowlist.allows(&s.workdir));
+                        assert_ne!(prompt.id, 1);
+                    }
+                }
+                decision
+            });
+            run.result.unwrap();
+            assert_eq!(run.prompts.len(), 2, "{decision:?}");
+            let [before, now] = &run.prompts[..] else {
+                unreachable!()
+            };
+            assert_eq!(card_lines(before), ["1 fn a() {}", "1 fn b() {}"]);
+            assert_eq!(card_lines(now), ["1 // new", "2 fn a() {}", "2 fn b() {}"]);
+            let says = |prompt: &PermissionPrompt| {
+                let details = prompt.details();
+                details.iter().any(|d| d.text() == CARD_RENEWED_MESSAGE)
+            };
+            assert!(!says(before) && says(now));
+            assert!(run.events.contains(&AssistantEvent::PermissionRenewed {
+                before: before.id,
+                prompt: now.clone(),
+            }));
+            // The first answer is no answer; the second is.
+            let resolved: Vec<_> = run
+                .events
+                .iter()
+                .filter(|e| matches!(e, AssistantEvent::PermissionResolved { .. }))
+                .collect();
+            assert_eq!(
+                resolved,
+                [&AssistantEvent::PermissionResolved {
+                    id: now.id,
+                    decision
+                }]
+            );
+            assert_eq!(answer_to(&s, "p"), "allow-once");
+        }
+    }
+
+    #[test]
+    fn a_card_is_shown_again_also_when_only_what_it_leaves_out_changed() {
+        let s = scratch();
+        let file = s.workdir.join("src/lib.rs");
+        let tail = "// far below\n".repeat(50);
+        std::fs::write(&file, format!("fn a() {{}}\n{tail}")).unwrap();
+        let run = run_edit_while(&s, &turn_in(&s), |asked, _| {
+            if asked == 1 {
+                std::fs::write(&file, format!("fn a() {{}}\n{tail}// one more\n")).unwrap();
+            }
+            PermissionDecision::AllowOnce
+        });
+        run.result.unwrap();
+        assert_eq!(run.prompts.len(), 2);
+        assert_eq!(card_lines(&run.prompts[0]), card_lines(&run.prompts[1]));
+    }
+
+    #[test]
+    fn a_file_written_again_with_the_same_text_is_not_asked_about_twice() {
+        let s = scratch();
+        let file = s.workdir.join("src/lib.rs");
+        let run = run_edit_while(&s, &turn_in(&s), |_, _| {
+            let text = std::fs::read(&file).unwrap();
+            std::fs::remove_file(&file).unwrap();
+            std::fs::write(&file, text).unwrap();
+            PermissionDecision::AllowOnce
+        });
+        run.result.unwrap();
+        assert_eq!(run.prompts.len(), 1);
+        assert_eq!(answer_to(&s, "p"), "allow-once");
+    }
+
+    #[test]
+    fn a_card_that_is_shown_again_can_be_rejected_and_a_rejection_is_taken_at_once() {
+        let s = scratch();
+        let file = s.workdir.join("src/lib.rs");
+        let run = run_edit_while(&s, &turn_in(&s), |asked, _| {
+            std::fs::write(&file, format!("fn a() {{}} // {asked}\n")).unwrap();
+            match asked {
+                1 => PermissionDecision::AllowOnce,
+                _ => PermissionDecision::Reject,
+            }
+        });
+        run.result.unwrap();
+        assert_eq!(run.prompts.len(), 2);
+        assert_eq!(answer_to(&s, "p"), "reject-once");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_leads_out_of_the_worktree_by_now_is_not_allowed_with_the_old_card() {
+        let s = scratch();
+        let file = s.workdir.join("src/lib.rs");
+        let outside = s.root.join("outside.rs");
+        // The same text, so that only where the name leads differs.
+        std::fs::copy(&file, &outside).unwrap();
+        let run = run_edit_while(&s, &turn_in(&s), |asked, _| {
+            if asked == 1 {
+                std::fs::remove_file(&file).unwrap();
+                std::os::unix::fs::symlink(&outside, &file).unwrap();
+                return PermissionDecision::AllowEditsInRepo;
+            }
+            PermissionDecision::Reject
+        });
+        run.result.unwrap();
+        assert_eq!(run.prompts.len(), 2);
+        assert!(run.prompts[0].session_eligible && !run.prompts[1].session_eligible);
+        assert_eq!(answer_to(&s, "p"), "reject-once");
     }
 
     #[test]

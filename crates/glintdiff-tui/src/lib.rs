@@ -22,6 +22,7 @@ pub mod branches_view;
 mod cells;
 pub mod code_mode_view;
 pub mod comment_view;
+mod config_save;
 pub mod crash_view;
 pub mod graphics;
 pub mod history_view;

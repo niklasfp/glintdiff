@@ -17,7 +17,6 @@ use glintdiff_core::FocusedFileView;
 use glintdiff_core::store::DiffSide;
 use rune::{ScrollAnchor, Tx};
 
-use crate::rows::DiffRows;
 use crate::views::{DIFF_ROWS_KEY, SOURCE_ROWS_KEY};
 use crate::{AppState, DiffLayoutMode, MainViewMode, WorkspaceView};
 
@@ -136,8 +135,7 @@ impl AppState {
         before: DiffLayoutMode,
         focused: &FocusedFileView,
     ) -> Option<String> {
-        let threads = self.threads_in_pane();
-        let old = DiffRows::build_with_threads(Some(focused), before, &threads, self.pr_threads());
+        let old = self.diff_rows_in(before);
         let row = (0..old.len()).find(|&row| old.key(row, focused) == key)?;
         let (side, line) = old.line_at(row, focused)?;
         let rows = self.diff_rows();

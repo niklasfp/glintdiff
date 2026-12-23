@@ -56,21 +56,21 @@ switcher. Where a key means something else there, that table counts.
 | `Enter` / `Space` in the `AST` tab | Jump to the symbol under the cursor: its first line in Source view; in Diff view its line on the new side, or on the old side for a removed symbol. `Ctrl-o` returns to where you were. The symbol you are reading is marked in the list. In `glintdiff-gui` a click on a row does the same, and the list takes the keyboard when you click in it or `Tab` to it |
 | `/` in the `AST` tab | Filter the symbol list as you type: fuzzy and case-insensitive on the name, and a kind label with a colon keeps that kind (`fn:`, `struct:parse`). `↓` / `↑` move through the matches, `Enter` jumps to the first match, `Esc` clears the filter. Everywhere else `/` is the fuzzy jump |
 | `A` | Ask the review assistant (`Tab` cycles the quick actions of the view and mode on screen; `Esc` stops an answer, `C` clears the conversation) |
-| `Enter` / `x` in the `AI` tab | Accept a proposed draft comment or jump to a cited line / dismiss the draft |
+| `Enter` / `x` in the `AI` tab (`glintdiff`) | Accept a proposed draft comment or jump to a cited line / dismiss the draft. In `glintdiff-gui` a suggested comment has buttons, in the conversation and in the diff, and a cited line is a link |
 | `ga` (both apps) | Switch the `AI` tab between Ask (read-only) and [Code Mode](assistant.md#code-mode), in both views of the checked-out worktree while `[assistant] allow_code_mode` is on. The first time in a worktree it asks whether to trust it (`Enter` or `y` trusts, `Esc`, `n` or `q` cancels). With a backend or agent that has no Code Mode it stays off and the tab says why, with a button that opens **Settings → Assistant** (`,` in `glintdiff`). In `glintdiff-gui` the `[Ask \| Code]` toggle at the top of the tab and **Assistant: Code Mode** in the command palette do the same |
 | `↑` / `↓`, `PgUp` / `PgDn`, `Home` / `End` in the Code Mode trust question (`j` / `k`, `g` / `G` too in `glintdiff`) | Scroll the question's text when the window or terminal is too small for all of it. The buttons (`Enter: Trust and start Code Mode`, `Esc: Cancel`) stay in view below it; in `glintdiff` the bottom border says when there is more above or below, and the mouse wheel scrolls it in both apps |
-| `y` / `Y` / `n` in the `AI` tab, Code Mode | Answer the agent's request while the side panel has the keyboard: allow it once / allow edits of files inside the worktree until you leave it (offered only for such an edit) / reject it. The card's buttons do the same. In `glintdiff` only `n` answers while the terminal is too low to show the request. The card leaves the keyboard where it is, so a key typed into the question box (an overlay in `glintdiff`, the box under the card in `glintdiff-gui`) stays text and never answers it; in `glintdiff-gui` click the card or press `Esc` in the box to answer with the keys. A key counts only half a second after the card is first seen, and a key held down never answers it in `glintdiff-gui`; in `glintdiff` a card key that comes within a quarter of a second of the last one is taken for a held key's repeat |
+| `y` / `Y` / `n` in the `AI` tab, Code Mode | Answer the agent's request while the side panel has the keyboard: allow it once / allow edits of files inside the worktree until you leave it (offered only for such an edit) / reject it. The card's buttons do the same. In `glintdiff` only `n` answers while the terminal is too low to show the request; in `glintdiff-gui` `y` and `Y` answer only once all of the card was in view, at once or by scrolling, and `n` also before that. The card leaves the keyboard where it is, so a key typed into the question box (an overlay in `glintdiff`, the box under the card in `glintdiff-gui`) stays text and never answers it; in `glintdiff-gui` click the card or press `Esc` in the box to answer with the keys. A key, like a button that allows, counts only half a second after the card is first seen, and a key held down never answers it in `glintdiff-gui`; in `glintdiff` a card key that comes within a quarter of a second of the last one is taken for a held key's repeat |
 | `gy` (both apps) | Go to the request the Code Mode agent waits with, when the status line says `opencode asks to …` because its card is not on screen: opens the `AI` tab with the keyboard on the card. A click on that line does the same, and so does **Go to the Agent's Request** in the command palette of `glintdiff-gui` |
 | `Ctrl-d` / `Ctrl-u`, `PageDown` / `PageUp` in the `AI` tab, Code Mode (`glintdiff`) | While a request waits that does not fit its card: scroll what it is about, a long command as well as a change; the answers stay in place and nothing is answered. The wheel over it does the same. Otherwise they scroll the conversation |
 | `Enter` on `N files modified · Review changes →` (`AI` tab, Code Mode) | Show what the agent changed in Review View: the uncommitted changes, or the branch with its working tree when the review was of commits only |
 | `T` | Open live theme picker (`glintdiff`) / cycle theme (`glintdiff-gui`) |
-| `,` (`⌘,` / `Ctrl+,` in GUI) | Open the Settings panel, at General |
-| `d` / `u` / `D` / `R` (in Settings, `glintdiff`) | Reset the focused setting to its default / revert it to its saved value / reset the section / reset everything (`↺` and `↶` on a row, `Reset Section` and `Reset to Defaults` in `glintdiff-gui`) |
-| `Enter` / `←` `→` / `d` (in Settings → Issue Tracker Patterns, `glintdiff`) | Edit the pattern under the cursor, or add one or import from GitHub on the two rows below the patterns / make it numeric or alphanumeric / remove it, after `Enter` on the question (`Edit`, the `Numeric` / `Alphanumeric` control and `Remove…` on a row in `glintdiff-gui`) |
-| `Enter` / `←` `→` / `b` / `J` `K` / `d` (in Settings → Comment Labels, `glintdiff`) | Rename the custom label under the cursor, or add one on the row below the labels / step its icon / switch whether it blocks / move it down or up / remove it; the built-in labels refuse all of these (`Edit`, the `Blocks` switch, `↑` `↓` and `Remove` on a row, and the form under the list in `glintdiff-gui`) |
+| `,` (`⌘,` / `Ctrl+,` in GUI) | Open [Settings](configuration.md#settings-in-the-desktop-app), at General |
+| `d` / `u` / `D` / `R` (in Settings, `glintdiff`) | Reset the focused setting to its default / revert it to its saved value / reset the section / reset everything (**Reset** on a row and **Reset these** at the top of a section in `glintdiff-gui`, where a change needs no saving) |
+| `Enter` / `←` `→` / `d` (in Settings → Issue Tracker Patterns, `glintdiff`) | Edit the pattern under the cursor, or add one or import from GitHub on the two rows below the patterns / make it numeric or alphanumeric / remove it, after `Enter` on the question (`Edit` and `Remove…` on a row in `glintdiff-gui`) |
+| `Enter` / `←` `→` / `b` / `J` `K` / `d` (in Settings → Comment Labels, `glintdiff`) | Rename the custom label under the cursor, or add one on the row below the labels / step its icon / switch whether it blocks / move it down or up / remove it; the built-in labels refuse all of these (`Edit`, `↑` `↓` and `Remove` on a row and **Add** in `glintdiff-gui`) |
 | `Enter` / `d` (on a trusted worktree in Settings → Assistant, `glintdiff`) | Stop trusting the worktree for Code Mode, at once (**Stop trusting** on a row in `glintdiff-gui`) |
-| `Enter` / `J` `K` / `d` (in Settings → Review Queue, `glintdiff`) | Edit the view under the cursor (its name, then its query), or add one or restore the built-in views on the two rows below the views / move it down or up / remove it (`Edit`, `↑` `↓` and `Remove` on a row, **Restore built-in views** and the form under the list in `glintdiff-gui`) |
-| `←` `→` `Enter` / `d` (on the queue's switch and Refresh after rows and the rows of Home's Suggested reviews in Settings → Review Queue, `glintdiff`) | Turn the queue on or off, step its refresh interval, turn Suggested reviews on or off and step the view they come from, `Enter` on the filter row types their filter / reset the row to its default instead of removing anything (the switches, the slider, the view picker and the filter field in `glintdiff-gui`) |
+| `Enter` / `J` `K` / `d` (in Settings → Review Queue, `glintdiff`) | Edit the view under the cursor (its name, then its query), or add one or restore the built-in views on the two rows below the views / move it down or up / remove it (`Edit`, `↑` `↓` and `Remove` on a row, **Add** and **Restore built-in views** in `glintdiff-gui`) |
+| `←` `→` `Enter` / `d` (on the queue's switch, Refresh after and Home's Opens on the view in Settings → Review Queue, `glintdiff`) | Turn the queue on or off, step its refresh interval, step the view the desktop app's Home opens on / reset the row to its default instead of removing anything (the switch, the slider and the view picker in `glintdiff-gui`) |
 | `m` | Open diff mode switcher (including individual branch commits; in a pull request review it offers the pull request, what changed in it since your last review, and the way back to the checked-out branch) |
 | `/` (`⌘K` / `Ctrl-K` in GUI) | Fuzzy jump across files, changed AST symbols, and commands. In Repo View the repository's files come before the changed ones, the view's commands ("Search Repository…", "Find in File…", "Find Textual References", "Filter Files…", "Switch to Review View") come first, and the file in the pane offers its whole AST outline. The desktop app's palette orders repository files and the same Repo View commands first there. Type to filter; `↓` / `↑`, `Tab` / `Shift+Tab` or `Ctrl+N` / `Ctrl+P` move the selection while the search field keeps the keyboard, `Enter` runs the selected row, `Esc` closes |
 | `g/` (`⇧⌘F` / `Ctrl+Shift+F` in the GUI, and "Search Repository…" in its command palette) | Search the whole repository: type what to look for, `Enter` searches the files of the active diff target, `Enter` again opens the match under the cursor in Repo View's Source view through the jump history. `Tab` / `Shift-Tab` (and `↑` / `↓`) move the selection, `Alt-r` switches literal / regular expression and `Alt-c` matching case (the desktop app also has a `.*` and an `Aa` chip), `Esc` stops the search and closes it. The list says how many matches there are, in how many files, and when a cap shaped it |
@@ -99,7 +99,7 @@ switcher. Where a key means something else there, that table counts.
 | `e` | Open focused file at exact line in `$VISUAL` / `$EDITOR` (not in a pull request review, where the file on disk is another version) |
 | `r` | Reload Git refs & working tree (clears `"Changes detected — press r"` banner, and shows what the Code Mode agent changed in the file on screen) |
 | `⌘O` (macOS) / `Ctrl+Shift+O` (`glintdiff-gui`) | Open a repository via the folder picker (`File → Open Repository…` on macOS, or the command palette everywhere) |
-| `⌘+` / `⌘-` / `⌘0` (`Ctrl` on Linux/Windows) | Enlarge / shrink / reset the code font size (`glintdiff-gui`; save in Settings to keep) |
+| `⌘+` / `⌘-` / `⌘0` (`Ctrl` on Linux/Windows) | Enlarge / shrink / reset the code font size (`glintdiff-gui`, for this session; **Keep it** in Settings → Appearance makes it the setting) |
 | `⌘C` / `⌘A` (`Ctrl` on Linux/Windows) | Copy the selected text / select all of the text a click went into (`glintdiff-gui`). With nothing selected, `⌘C` in the main pane copies the code of the cursor line. In `glintdiff` the terminal selects and copies (see [Features](features.md#selecting-and-copying-text)) |
 | `!` (`glintdiff`) | Show the crash report of the last run, while the banner under the header offers one. In the report: `j` / `k`, `PageDown` / `PageUp`, `gg` / `G` scroll, `y` copies it, `o` opens a new GitHub issue with it, `d` dismisses the notice, `Esc` closes the report (in `glintdiff-gui`: the notice's buttons, and `Esc` closes the report) |
 | `?` / `q` | Toggle help overlay / quit. In the help overlay `j` / `k` (`↓` / `↑`), `PageDown` / `PageUp`, `Ctrl-d` / `Ctrl-u`, `g` / `G` and the wheel scroll the key list; a hint says when there is more below or above. `?` or `Esc` closes it |
@@ -131,10 +131,9 @@ Every click does what a key does, and the keys work as before:
   click on a view's tab shows that view and a click on the filter line starts typing a filter. In
   the terminal app the wheel over the details scrolls them, and over the rows moves the cursor. While
   the queue is off, only a click on the footer's **Enter: turn the queue on** turns it on. On
-  the desktop app's Review Queue page a click on a row selects it and shows its details (in a
-  narrow window, **Details ›** shows them), and a double click (or **Open** in the details)
-  opens it; on Home a click on one of Suggested reviews opens it, and a click on
-  a figure of the summary opens the page on what it counts.
+  the desktop app's Home a click on a row selects it and shows its details (in a narrow window,
+  **Details ›** shows them), and a double click (or **Open** in the details) opens it; a click
+  on a worktree of Repositories opens it.
 - In a dialog with a list (diff modes, themes, the fuzzy jump, definitions, worktrees) a click
   selects an item and a click on the selected one chooses it, as `Enter` does. In Settings a
   click on a section opens it, a click on a row selects it and a click on the selected row is
@@ -182,7 +181,7 @@ On Linux and Windows `Ctrl` takes the place of `⌘`.
 | `⌘L` / `gw` | Open the switcher: what is open, the worktrees and branches of this repository, and pull requests. The name in the title bar and **+** in the strip open it too |
 | `#` | Open the switcher for a pull request number, `owner/repo#123` or a URL |
 | `⌘1` – `⌘9` | Go to an open item of the strip, by its place. It comes back at the tab, file, line and scroll position you left |
-| `Q` | Show Home, and go back to the review. On Home, `Q` opens the Review Queue page |
+| `Q` | Show Home, and go back to the review |
 | `*` | Actual size, while an image preview shows |
 
 **In the switcher** the field keeps the keyboard: what you type filters the list, `↓` / `↑`
@@ -273,30 +272,28 @@ title bar take the keyboard from assistive technology, and `Enter` or `Space` pr
   other panes. `⌘A` / `Ctrl+A` after a click in a text selects all of it: the code of the
   whole diff, a Markdown document, a description or a comment, never the whole window.
 - **On Home** (when no repository is open, or over an open review with `Q` or the strip's Home
-  button): `j` / `k`, `↓` / `↑`, `Tab` / `Shift-Tab`,
-  `Home` / `End` and `PageUp` / `PageDown` move between **Open Repository…**, **Open Pull
-  Request…**, **Review Queue** (while the queue is on), Suggested reviews and the recent
-  repositories; `Enter` / `Space` opens the focused row; `x`, `Delete`
-  or `Backspace` removes the focused recent repository from the list; `o` opens the folder
-  picker; `#` opens the switcher for a pull request; `/` or `⌘K` / `Ctrl+K` opens the command palette;
-  `T` cycles the theme; `Q` opens the Review Queue page; `⌘,` / `Ctrl+,` opens Settings. `Esc` returns to the review when the
-  page was toggled over one. While the Review Queue is on, `Enter` on **Review Queue** opens
-  its page and `Enter` on one of Suggested reviews opens its pull request; `r` refreshes the
-  queue, `z` asks how long to snooze the row under the cursor (`c` until it changes, `t` until
-  tomorrow, `Tab` / `←` / `→` and `Enter`, `Esc` cancels), `u` brings a snoozed row back, and
-  `N` opens the next row after the one last opened. The views and the filter line are the
-  Review Queue page's: Home has no `[` / `]` or `f`.
-- **On the Review Queue page** (`Q` on Home, or **Review Queue** in the command palette): `j` / `k`, `↓` / `↑`,
-  `Home` / `End` move the selection, and `PageDown` / `PageUp` and `Ctrl-d` / `Ctrl-u` move it
-  ten rows; its details show on the right; `Enter` / `Space` open the selected pull request the way a row
-  of Home opens, and `o` opens it in the browser. `[` / `]` and `Tab` / `Shift-Tab`
-  choose the view, `f` or `/` goes to the filter line, `r` refreshes, `z` / `u` snooze and
-  bring back, `N` opens the next row, `S` saves the filter as a view, `E` opens the views
-  in Settings and `T` cycles the theme. `⌘\` / `Ctrl+\` (or `⌘B` / `Ctrl+B`) hides or shows
-  the views on the left. In a narrow window, where the rows and the details take turns, a
-  click on a row selects it, `l` / `→` or **Details ›** shows its details and `h` / `←` the
-  rows again. `Esc`, `q` or `Q` goes back to what the page covered (from the details of a
-  narrow window, first to the rows). While the queue is off, `Enter` turns it on.
+  button): `[` / `]` and `Tab` / `Shift-Tab` go to the view before or after, and to
+  **Repositories** after the last one; `j` / `k`, `↓` / `↑`, `Home` / `End` move the selection,
+  and `PageDown` / `PageUp` and `Ctrl-d` / `Ctrl-u` move it ten rows. `#` opens the switcher for
+  a pull request, `N` the next row after the one last opened, `E` the views in Settings, `T`
+  cycles the theme, `⌘K` / `Ctrl+K` opens the command palette and `⌘,` / `Ctrl+,` Settings.
+  `⌘\` / `Ctrl+\` (or `⌘B` / `Ctrl+B`) hides or shows the views on the left. `Esc`, `q` and `Q`
+  go back to the review when there is one underneath.
+- **On a view of Home:** `Enter` / `Space` open the selected pull request and `o` opens it in the
+  browser; `f` or `/` goes to the filter line, where `Enter` gives the keyboard back to the rows;
+  `r` refreshes; `z` asks how long to snooze (`c` until it changes, `t` until tomorrow, `Tab` /
+  `←` / `→` and `Enter`, `Esc` cancels) and `u` brings back; `S` saves the filter as a view. In a
+  narrow window, where the rows and the details take turns, `l` / `→` or **Details ›** shows the
+  details and `h` / `←`, `Esc` or **‹ Rows** the rows again.
+- **On Repositories of Home:** `Enter` / `Space` open the selected worktree, `o` opens the folder
+  picker, `x`, `Delete` or `Backspace` removes the repository from the list, `r` looks at the
+  repositories again and `/` opens the command palette.
+- **In Settings:** `↓` / `↑` and `j` / `k` go through the sections while the keyboard is on their
+  list or the page itself, and scroll the settings while it is on them. `Tab` / `Shift-Tab` go
+  through everything on the page. `/` or `⌘F` / `Ctrl+F` goes to the search field. A field is
+  applied by `Enter` or by leaving it. `Esc` leaves the field, then clears the search or
+  **Changed only**, then goes back to what was on screen; `Q` goes to Home, and `gy` to a request
+  of the Code Mode agent.
 - **In the switcher**, while the Review Queue is on, the rows of its first view are offered under
   the worktrees and branches and narrowed by what is typed.
 
@@ -311,7 +308,7 @@ assistant's input) these keys are text.
 
 These keys of the table are keys of `glintdiff` only: `V`, `W`, `L`, `u` / `f`, `y`, `*`
 and `-` in the `PR & Jira` tab, `C`, `[`, `?`, `q`, and the
-keys of Settings. The desktop app has a button, a menu or a command palette entry for most of
+keys of its Settings. The desktop app has a button, a menu or a command palette entry for most of
 them.
 
 What a terminal needs to draw image previews is described in
