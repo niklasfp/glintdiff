@@ -621,6 +621,50 @@ fn pieces_read_as_whole(source: &str, options: Options, segments: &[MdSegment]) 
     pieces.finish()
 }
 
+/// The start of `source` that is at least `lines` lines tall however wide it is drawn, for a
+/// place that shows no more than that: whole blocks, and of a list at the top level whole
+/// items. `None` when that is all of it, or when the start would not read as it does in the
+/// document (a list whose items are set apart only further down).
+pub(crate) fn start_of(source: &str, options: Options, lines: usize) -> Option<String> {
+    let mut events = Parser::new_ext(source, options).into_offset_iter();
+    let definitions = written_definitions(events.reference_definitions());
+    let (mut open, mut tall) = (Vec::new(), 0);
+    let end = events.by_ref().find_map(|(event, range)| {
+        match event {
+            Event::Start(tag) => open.push((tag.to_end(), tall)),
+            Event::End(tag) => {
+                let at_its_start = open.pop().map(|(_, tall)| tall);
+                let is_item = tag == TagEnd::Item;
+                tall += usize::from(match tag {
+                    TagEnd::Paragraph
+                    | TagEnd::Heading(_)
+                    | TagEnd::TableHead
+                    | TagEnd::TableRow => true,
+                    // One line of text, unless what it holds was counted.
+                    TagEnd::Item => at_its_start == Some(tall),
+                    _ => false,
+                });
+                let ends = open.is_empty() || is_item && open.len() == 1;
+                return (ends && tall >= lines).then_some(range.end);
+            }
+            Event::Text(text) if matches!(open.last(), Some((TagEnd::CodeBlock, _))) => {
+                tall += text.matches('\n').count();
+            }
+            _ => {}
+        }
+        None
+    })?;
+    if source[end..].trim().is_empty() {
+        return None;
+    }
+    let start = format!("{definitions}{}", &source[..end]);
+    let mut whole = Parser::new_ext(source, options);
+    let mut left =
+        Parser::new_ext(&start, options).skip_while(|event| whole.next().as_ref() == Some(event));
+    left.all(|event| matches!(event, Event::End(TagEnd::List(_))))
+        .then_some(start)
+}
+
 /// Compares a document with the pieces it was cut into, while the document is read: the
 /// events of the pieces, one piece after another, must be the events of the document without
 /// the quote marks and the marker of each alert. Text is compared by what it says, however

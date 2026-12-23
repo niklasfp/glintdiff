@@ -1,5 +1,5 @@
-//! How far a review has come: Home, the strip, the switcher and the Changes tab say the same of
-//! the same review, and a review that is not open is said to be marked, not reviewed.
+//! How far a review has come: Home, the strip, the switcher, the Overview and the Changes tab say
+//! the same of the same review, and a review that is not open is said to be marked, not reviewed.
 
 use super::home::home_with_a_fetched_row;
 use super::open_items::active;
@@ -63,6 +63,10 @@ fn a_pull_request_has_come_as_far_on_home_as_in_the_strip_and_on_changes() {
     let item = active(&rt.state).id;
     let tile = accessible(&rt, &open_item_key(item)).1;
     assert!(tile.contains("1 of 2 files reviewed"), "{tile}");
+    text_key(&mut rt, "1");
+    settle(&mut rt);
+    let page = texts_in(&rt, crate::focus_ui::OVERVIEW_PANE_KEY);
+    assert!(page.contains("1 of 2 files is reviewed"), "{page}");
 
     // On Home: its row and its details, whatever number of files the host gave for it.
     text_key(&mut rt, "Q");

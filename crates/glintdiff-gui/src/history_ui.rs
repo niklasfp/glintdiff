@@ -382,6 +382,42 @@ impl AppState {
         }
     }
 
+    /// Shows the commits of the review that is open, however its list was narrowed before:
+    /// `commit` with the files it changes, or the newest one with the keyboard in the list.
+    pub(crate) fn show_commits_of_review(&mut self, commit: Option<String>) {
+        let query = &self.history.log.query;
+        let narrowed =
+            query.filters_text() || query.hide_merges || !self.history.filter.text.is_empty();
+        // The reader set these by hand, so they do not go without a word.
+        let gone = match (narrowed, self.history.all_branches) {
+            (false, false) => None,
+            (true, false) => Some("the filter was taken out"),
+            (false, true) => Some("the ones of the other branches were left"),
+            (true, true) => {
+                Some("the ones of the other branches were left and the filter was taken out")
+            }
+        };
+        if gone.is_some() {
+            self.history.all_branches = false;
+            self.history.log.query.hide_merges = false;
+            self.history.filter = TextEdit::default();
+            self.apply_commit_filter();
+        }
+        let context = self.workspace.as_ref().map(|ws| &ws.context);
+        let newest = || Some(context?.commits.first()?.oid.clone());
+        let from_list = commit.is_none();
+        match commit.or_else(newest) {
+            Some(oid) => self.show_commit(oid, None),
+            None => self.show_tab(WindowTab::History, None),
+        }
+        if from_list {
+            self.keyboard_to(FocusPane::Files);
+        }
+        if let Some(gone) = gone {
+            self.status_message = Some(format!("These are the commits of this review: {gone}."));
+        }
+    }
+
     /// What is asked for: the commits that are its own, and the ones below them.
     fn log_scopes(&self) -> (Option<CommitScope>, CommitScope) {
         if self.history.all_branches && self.has_no_own_commits() {

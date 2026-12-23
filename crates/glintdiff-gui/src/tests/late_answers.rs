@@ -55,6 +55,12 @@ fn keyboard_is_in_its_pane(rt: &Runtime<AppState>, when: &str) {
     let pane = rt.state.focused_pane();
     let key = rt.state.pane_element_key(pane);
     assert!(rt.find(key).is_some(), "{key} does not show {when}");
+    // `Tab` goes through the buttons of the Overview, which is one pane.
+    if rt.state.tab() == WindowTab::Overview {
+        let within = |e: &rune::ElementInfo| e.focused && !e.exiting && e.path.contains(key);
+        let inside = rt.elements().iter().any(within);
+        return assert!(inside, "{:?} has the keyboard {when}", focused_key(rt));
+    }
     assert_eq!(focused_key(rt).as_deref(), Some(key), "{pane:?} {when}");
 }
 

@@ -101,6 +101,28 @@ tempfile = "3.20"
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"
 
+# Debug builds and tests. Most of the test suite's time is spent in Rune's layout and paint
+# code, which is many times slower unoptimised: dependencies are built at opt-level 1. Our
+# own crates stay at 0, so an edit to them rebuilds as fast as before. `"*"` matches every
+# package that is not a member of this workspace, the path crates below included, so they
+# are named. Line tables keep file and line in backtraces. A `debug` key under a package
+# would win over `CARGO_PROFILE_DEV_DEBUG`, which CI sets to 0, so only the profile has one.
+# Debug assertions and overflow checks stay on for every crate.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.dev.package.glintdiff-core]
+opt-level = 0
+
+[profile.dev.package.glintdiff-mcp]
+opt-level = 0
+
+[profile.dev.package.glintdiff-bench]
+opt-level = 0
+
 # Optimised builds for trying the app locally. Incremental compilation and many
 # codegen units keep a one-file change from rebuilding the whole crate. Line
 # tables keep panic locations without a full debug link. CI and the release

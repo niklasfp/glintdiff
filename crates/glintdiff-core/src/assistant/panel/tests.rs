@@ -373,6 +373,11 @@ fn a_question_says_what_it_is_about_and_so_does_a_stored_one() {
             panic!("{chat:?}");
         };
         assert_eq!(about.as_ref(), Some(&subject));
+
+        // One about the review as a whole names no file, and neither does what is sent.
+        let whole = ctx.of_the_review();
+        assert_eq!(Subject::of(&whole), None);
+        assert_eq!(Subject::of_question(&whole.question("Why?").text()), None);
     }
     assert_eq!(Subject::of(&PromptContext::default()), None);
     assert_eq!(Subject::of_question("Focused file: a.rs"), None);

@@ -32,12 +32,36 @@ where
     if ago < DAY {
         return format!("{}h ago", ago / HOUR);
     }
+    day(at, now, tz)
+}
+
+/// The day of `at` in `tz`: "Dec 3", with the year when it is not the year of `now`.
+pub fn day<Tz: TimeZone>(at: DateTime<Utc>, now: DateTime<Utc>, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
     let local = at.with_timezone(tz);
     if local.year() == now.with_timezone(tz).year() {
         local.format("%b %-d").to_string()
     } else {
         local.format("%b %-d, %Y").to_string()
     }
+}
+
+/// How long ago `at` is, written out for a line of prose: "just now", "5 minutes ago",
+/// "16 hours ago", "4 days ago", "3 months ago".
+pub fn ago(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let seconds = (now - at).num_seconds();
+    let (n, unit) = match seconds {
+        s if s < MINUTE => return "just now".to_string(),
+        s if s < HOUR => (s / MINUTE, "minute"),
+        s if s < DAY => (s / HOUR, "hour"),
+        s if s < 60 * DAY => (s / DAY, "day"),
+        s if s < 730 * DAY => (s / (30 * DAY), "month"),
+        s => (s / (365 * DAY), "year"),
+    };
+    let plural = if n == 1 { "" } else { "s" };
+    format!("{n} {unit}{plural} ago")
 }
 
 /// `at` in full, in `tz`: "Thu, Dec 3, 2026 at 14:05". The desktop app shows it on hover.
@@ -175,6 +199,19 @@ impl Clock {
             Self::System => card_tooltip(created_at, edited_at, &Local),
             Self::Fixed { offset, .. } => card_tooltip(created_at, edited_at, offset),
         }
+    }
+
+    /// [`day`] for this clock.
+    pub fn day(&self, at: DateTime<Utc>) -> String {
+        match self {
+            Self::System => day(at, Utc::now(), &Local),
+            Self::Fixed { now, offset } => day(at, *now, offset),
+        }
+    }
+
+    /// [`ago`] for this clock.
+    pub fn ago(&self, at: DateTime<Utc>) -> String {
+        ago(at, self.now())
     }
 
     /// [`full`] for this clock.
@@ -372,5 +409,19 @@ mod tests {
             Clock::fixed(midnight).next_midnight(),
             utc("2026-12-11T00:00:00Z")
         );
+    }
+
+    #[test]
+    fn a_time_in_a_sentence_is_written_out() {
+        let now = sample_clock().now();
+        let text = |ago_by: Duration| ago(now - ago_by, now);
+        assert_eq!(text(Duration::seconds(20)), "just now");
+        assert_eq!(text(-Duration::hours(1)), "just now");
+        assert_eq!(text(Duration::minutes(1)), "1 minute ago");
+        assert_eq!(text(Duration::hours(16)), "16 hours ago");
+        assert_eq!(text(Duration::days(1)), "1 day ago");
+        assert_eq!(text(Duration::days(59)), "59 days ago");
+        assert_eq!(text(Duration::days(90)), "3 months ago");
+        assert_eq!(text(Duration::days(800)), "2 years ago");
     }
 }

@@ -621,7 +621,7 @@ mod tests {
                     pull_request: Some(pr),
                     ..Default::default()
                 },
-                warnings: Vec::new(),
+                ..SyncReport::default()
             }
         };
         assert!(matches!(

@@ -4,6 +4,7 @@ use std::ffi::OsStr;
 use std::path::Component;
 
 use glintdiff_core::git::{DiffTarget, RepoContext};
+use glintdiff_core::overview::host_line;
 use glintdiff_core::pull_request::{PullRequestKey, review_title};
 use rune::{
     Cursor, El, Icon, PointerPress, PopupItem, PopupMenu, ScrollSpec, Tx, col, el, icon, row, text,
@@ -101,7 +102,9 @@ impl AppState {
         let kind = OpenKind::of(&self.config.target, &ws.context);
         let pr = self.external.pull_request.as_ref();
         let name = match (kind, pr) {
-            (OpenKind::PullRequest(_), Some(pr)) if !pr.title.trim().is_empty() => pr.title.clone(),
+            (OpenKind::PullRequest(_), Some(pr)) if !pr.title.trim().is_empty() => {
+                host_line(&pr.title)
+            }
             _ => review_title(&ws.context, pr).to_string(),
         };
         Some(OpenTitle {

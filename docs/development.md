@@ -123,7 +123,8 @@ list, and filter to unreviewed, flagged or stale files.
 Both apps have three panes: a list on the left, the diff or source view in the middle, and a
 collapsible side panel. In the TUI the side panel has `Comments`, `AST Symbols`, `PR & Jira` and
 `AI`; it opens on `Comments`, and `1`–`4` show a tab by its place in that order. The desktop app
-puts four tabs above the panes, `1`–`4`: Overview (what the TUI has in `PR & Jira`), Changes,
+puts four tabs above the panes, `1`–`4`: Overview (one page about the review as
+a whole, with what the TUI has in `PR & Jira`), Changes,
 Code and History. Changes has its symbols in the list and a bar of every file above. Its strip on the left holds the open work, of which only the review on screen
 is loaded ([Features](features.md#the-window-of-the-desktop-app)).
 The TUI shows side-by-side from 120 columns wide by default and collapses to unified below that
@@ -203,10 +204,14 @@ those tools.
 The commands are listed once, in [AGENTS.md](../AGENTS.md#commands--verification): `cargo fmt`,
 `cargo clippy` and `cargo test` for the root workspace, and the same three with
 `--manifest-path crates/glintdiff-gui/Cargo.toml` for the desktop workspace. CI runs exactly
-those, with `--locked`. Its desktop job builds without debug information, switched off through
-the job's environment in `ci.yml` so that the workspace fits on the runner's disk; local builds
-are not affected. The [core invariants](../AGENTS.md#core-invariants-do-not-break) are the
-properties no change may break.
+those, with `--locked`. Debug builds and tests in both workspaces build dependencies with
+optimisations on and with line tables only, while GlintDiff's own crates stay unoptimised: the
+tests run several times faster, and an edit to our crates rebuilds a little faster than it would
+with full debug information ([the dev profile](../AGENTS.md#commands--verification) says how).
+CI's desktop job builds without debug information, switched off through the job's environment in
+`ci.yml` so that the workspace fits on the runner's disk; local builds keep their line tables.
+The [core invariants](../AGENTS.md#core-invariants-do-not-break) are the properties no change
+may break.
 
 To try an optimised build after a small edit, use the `local-release` profile.
 `--release` does not compile incrementally, so a one-file change rebuilds the whole crate.

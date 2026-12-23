@@ -184,6 +184,11 @@ pub enum WorkerReq<F: WorkerFrontend> {
     SyncExternal {
         config: Box<AppConfig>,
     },
+    /// Read what the page about the whole review needs besides the change list
+    /// ([`crate::overview::OverviewFacts`]). Answered by [`WorkerResp::OverviewLoaded`].
+    LoadOverview {
+        seq: u64,
+    },
     PublishReview {
         config: Box<AppConfig>,
         request: Box<PublishReviewRequest>,
@@ -358,6 +363,10 @@ pub enum WorkerResp<F: WorkerFrontend> {
     },
     ExternalSynced {
         report: Box<SyncReport>,
+    },
+    OverviewLoaded {
+        seq: u64,
+        facts: Box<crate::overview::OverviewFacts>,
     },
     ReviewPublished {
         message: String,
@@ -547,6 +556,10 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
                 report: Box::new(report),
             },
             Err(e) => failed(0, WorkerTask::Sync, e),
+        },
+        WorkerReq::LoadOverview { seq } => WorkerResp::OverviewLoaded {
+            seq,
+            facts: Box::new(ws.overview_facts()),
         },
         WorkerReq::ThreadAction {
             config,

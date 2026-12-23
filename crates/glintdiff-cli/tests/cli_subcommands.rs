@@ -135,6 +135,7 @@ fn stdio_mcp_client_drives_glintdiff_mcp_server_and_summary_surfaces_cached_pr_a
                     status: "completed".into(),
                     conclusion: Some("success".into()),
                     details_url: None,
+                    ..Default::default()
                 }],
                 threads: Vec::new(),
                 fetched_at: Utc::now(),
@@ -1284,10 +1285,13 @@ fn summary_and_export_link_the_deduced_issue_and_name_its_source() {
     let dir = issue_branch();
     let repo = dir.path();
 
-    // No configuration: the GitHub number in the commit body resolves from the remote.
+    // No configuration: the GitHub number in the commit body resolves from the remote, and is
+    // the issue because the message says so. What only looks like a key never is.
     let (_, out, _) = run(repo, &["issue"]);
     assert!(
-        out.contains("#37  https://github.com/acme/widgets/issues/37  (commit message)"),
+        out.contains(
+            "Issue: #37  https://github.com/acme/widgets/issues/37  (from the commit message)"
+        ),
         "{out}"
     );
     assert!(out.contains("UTF-8"), "{out}");

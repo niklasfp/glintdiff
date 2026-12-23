@@ -29,6 +29,7 @@ mod home_views;
 mod late_answers;
 mod narrow_panes;
 mod open_items;
+mod overview;
 mod permission_card;
 mod progress;
 mod repositories;
@@ -416,6 +417,7 @@ fn pr_and_jira_inspector_and_publish_confirmation_modal() {
                         status: "completed".into(),
                         conclusion: Some("success".into()),
                         details_url: None,
+                        ..Default::default()
                     }],
                     threads: vec![PrReviewThread {
                         id: "PRRT_55".into(),
@@ -473,12 +475,16 @@ fn pr_and_jira_inspector_and_publish_confirmation_modal() {
     state.show_inspector_tab(crate::InspectorTab::PrAndIssues);
 
     let mut rt = runtime(state, true);
-    assert!(rt.find("pr-jira-body").is_some());
-    assert!(rt.find("pr-card").is_some());
+    assert!(rt.find("overview-body").is_some());
+    assert!(rt.find("pr-title").is_some());
     assert!(rt.find("pr-check-0").is_some());
     assert!(rt.find("pr-thread-0").is_some());
     assert!(rt.find("issue-card-0").is_some());
+    // What the issue asks for, and the documents that go with it, are one press away.
+    click_shown(&mut rt, "issue-more-0");
+    settle_frames(&mut rt);
     assert!(rt.find("issue-0-doc-0").is_some());
+    assert!(drawn_text(&rt).contains("Clamp pct to 0..=100"));
 
     // `P` opens Finish review beside the diff, on the Changes tab, and `Esc` puts it away.
     let press = |rt: &mut Runtime<AppState>, key: Key| {
@@ -7547,29 +7553,25 @@ fn the_toolbar_and_the_pr_tab_link_the_pull_request_and_every_issue() {
     state.show_inspector_tab(crate::InspectorTab::PrAndIssues);
     let mut rt = runtime(state, true);
 
-    // Toolbar: the review's own pull request and its primary issue open in the browser.
-    assert_eq!(text_of_key(&rt, "toolbar-pr-link"), "PR #108");
-    assert_eq!(text_of_key(&rt, "toolbar-issue-link"), "PROJ-1234");
-    assert_eq!(click_for_urls(&mut rt, "toolbar-pr-link"), [PR_108]);
-    assert_eq!(click_for_urls(&mut rt, "toolbar-issue-link"), [JIRA_1234]);
-
-    // PR tab: the PR number, then the issues with where each one was found.
+    // The number of the pull request, then the issues with where each one was found.
     assert_eq!(click_for_urls(&mut rt, "pr-link"), [PR_108]);
     assert_eq!(text_of_key(&rt, "issue-link-0"), "PROJ-1234");
-    assert_eq!(text_of_key(&rt, "issue-origin-0"), "from the branch name");
+    assert_eq!(
+        text_of_key(&rt, "issue-origin-0"),
+        "Found in the branch name."
+    );
     assert_eq!(text_of_key(&rt, "issue-link-1"), "#37");
     assert_eq!(
         text_of_key(&rt, "issue-origin-1"),
-        "PR description, commit message"
+        "Found in the PR description and commit message."
     );
     assert_eq!(click_for_urls(&mut rt, "issue-link-0"), [JIRA_1234]);
     assert_eq!(click_for_urls(&mut rt, "issue-link-1"), [GITHUB_37]);
     let drawn = drawn_text(&rt);
     for expected in [
-        "PRIMARY ISSUE",
-        "RELATED (2)",
+        "Issues",
         "Login loops on an expired session",
-        "[open]",
+        "issue, open",
         // The description is one paragraph now: its line break is a space.
         ". See ",
         " for background.",
@@ -7587,6 +7589,14 @@ fn the_toolbar_and_the_pr_tab_link_the_pull_request_and_every_issue() {
             .collect::<Vec<_>>(),
         ["PROJ-1234", "#37", "PROJ-9"]
     );
+
+    // Beside the code, the review's own pull request and its primary issue.
+    rt.update(|s, tx| s.show_tab(crate::frame_ui::WindowTab::Code, Some(tx)));
+    settle_frames(&mut rt);
+    assert_eq!(text_of_key(&rt, "toolbar-pr-link"), "PR #108");
+    assert_eq!(text_of_key(&rt, "toolbar-issue-link"), "PROJ-1234");
+    assert_eq!(click_for_urls(&mut rt, "toolbar-pr-link"), [PR_108]);
+    assert_eq!(click_for_urls(&mut rt, "toolbar-issue-link"), [JIRA_1234]);
 
     // Only web addresses are ever handed to the browser.
     rt.update(|s, tx| s.open_link("javascript:alert(1)", tx));
@@ -7615,17 +7625,19 @@ fn the_primary_issue_is_pinned_and_cleared_by_hand_and_the_choice_persists() {
     state.inspector_open = true;
     state.show_inspector_tab(crate::InspectorTab::PrAndIssues);
     let mut rt = runtime(state, true);
-    assert_eq!(text_of_key(&rt, "issue-pin-1-label"), "Pin");
+    assert_eq!(
+        activity_label(&rt, "issue-pin-1").as_deref(),
+        Some("Make it the issue")
+    );
 
-    // Pin the related GitHub issue: it becomes the primary one, in the tab and the toolbar.
+    // Pin the other issue: it becomes the primary one.
     click(&mut rt, "issue-pin-1");
     rt.frame(1.0 / 60.0);
     let primary = rt.state.external.primary_issue.clone().unwrap();
     assert_eq!((primary.key.as_str(), primary.pinned), ("#37", true));
     assert_eq!(text_of_key(&rt, "issue-link-0"), "#37");
-    assert_eq!(text_of_key(&rt, "issue-origin-0"), "pinned by you");
-    assert_eq!(text_of_key(&rt, "issue-pin-0-label"), "Unpin");
-    assert_eq!(text_of_key(&rt, "toolbar-issue-link"), "#37");
+    assert_eq!(text_of_key(&rt, "issue-origin-0"), "Pinned by you.");
+    assert_eq!(activity_label(&rt, "issue-pin-0").as_deref(), Some("Unpin"));
 
     // A restart keeps the choice.
     let restarted = AppState::from_config(fx.config.clone(), false);
@@ -7638,13 +7650,16 @@ fn the_primary_issue_is_pinned_and_cleared_by_hand_and_the_choice_persists() {
     assert_eq!(text_of_key(&rt, "issue-link-0"), "PROJ-1234");
     assert_eq!(rt.state.external.issue_pin, IssuePin::Auto);
 
-    // No primary issue: the references stay listed, the toolbar shows none.
+    // No primary issue: the references stay listed, and the page says whose choice that was.
     click(&mut rt, "btn-issue-clear");
     rt.frame(1.0 / 60.0);
     assert!(rt.state.external.primary_issue.is_none());
-    assert!(rt.find("issue-cleared").is_some());
-    assert!(rt.find("toolbar-issue-link").is_none());
-    assert!(drawn_text(&rt).contains("RELATED (3)"));
+    assert_eq!(
+        text_of_key(&rt, "issue-none"),
+        "You chose that this review has no issue."
+    );
+    assert_eq!(text_of_key(&rt, "issue-link-0"), "PROJ-1234");
+    assert_eq!(text_of_key(&rt, "issue-link-1"), "#37");
     let restarted = AppState::from_config(fx.config.clone(), false);
     assert_eq!(restarted.external.issue_pin, IssuePin::Cleared);
 
@@ -7674,9 +7689,11 @@ fn a_key_without_a_pattern_or_a_known_address_is_not_a_link() {
     assert_eq!(text_of_key(&rt, "issue-link-0"), "PROJ-303");
     assert_eq!(
         text_of_key(&rt, "issue-origin-0"),
-        "from the branch name · no link"
+        "Found in the branch name. No link is known for it."
     );
     assert!(click_for_urls(&mut rt, "issue-link-0").is_empty());
+    rt.update(|s, tx| s.show_tab(crate::frame_ui::WindowTab::Code, Some(tx)));
+    settle_frames(&mut rt);
     assert!(click_for_urls(&mut rt, "toolbar-issue-link").is_empty());
     assert!(rt.find("toolbar-pr-link").is_none());
 }
@@ -8403,7 +8420,7 @@ fn the_threads_scene_draws_thread_bodies_as_markdown() {
     settle_frames(&mut rt);
     assert_eq!(drawn_alerts(&rt), ["Tip"]);
     let drawn = drawn_text(&rt);
-    assert!(drawn.contains("@reviewer"), "{drawn}");
+    assert!(drawn.contains("reviewer\nsrc/session.rs:42"), "{drawn}");
     assert!(!drawn.contains("**setting**"), "{drawn}");
     assert!(
         rt.find("https://jira.example.com/browse/PROJ-1180")
@@ -8521,7 +8538,7 @@ fn the_issues_scene_and_assistant_answers_link_references() {
         .expect("the issues scene");
     rt.update(|s, _| setup(s));
     rt.frame(1.0 / 60.0);
-    assert_eq!(text_of_key(&rt, "toolbar-pr-link"), "PR #42");
+    assert_eq!(text_of_key(&rt, "pr-link"), "#42");
     assert_eq!(text_of_key(&rt, "issue-link-0"), "PROJ-1234");
     assert_eq!(text_of_key(&rt, "issue-link-2"), "acme/platform#12");
     assert_eq!(
@@ -13337,6 +13354,9 @@ fn has_sample_pull_request(state: &mut AppState) {
 fn a_review_is_published_once_and_the_sync_runs_once() {
     let fx = create_fixture();
     let mut state = background_state(&fx);
+    // A sync shows the Overview, which reads what it needs from the repository once.
+    state.show_tab(crate::frame_ui::WindowTab::Overview, None);
+    state.settle();
 
     // The pull request is synced on the worker; a second press while it runs adds nothing.
     state.sync_external();
@@ -18420,7 +18440,7 @@ fn a_file_without_lines_shows_its_github_threads_under_its_comments() {
 }
 
 #[test]
-fn the_pr_tab_shows_the_discussion_and_what_it_left_out() {
+fn the_overview_shows_the_discussion_and_what_it_left_out() {
     let fx = create_issue_fixture();
     let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
     let setup = SCENES
@@ -19040,6 +19060,7 @@ fn a_github_thread_is_replied_to_resolved_and_reopened_only_after_a_confirmation
             outcome: ThreadOutcome::Done(Box::new(glintdiff_core::providers::SyncReport {
                 context: after,
                 warnings: Vec::new(),
+                ..Default::default()
             })),
         })
     });
@@ -19547,7 +19568,7 @@ fn a_new_step_of_the_fetch_wakes_the_window_and_shows_in_the_prompt() {
 }
 
 #[test]
-fn the_pr_tab_says_a_sync_is_on_its_way_instead_of_asking_for_one() {
+fn the_overview_says_a_sync_is_on_its_way_instead_of_asking_for_one() {
     let fx = create_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
     state.inspector_open = true;
@@ -19703,7 +19724,9 @@ fn a_link_card_stays_in_the_window_and_off_its_link() {
 #[test]
 fn the_card_scenes_show_each_state_of_a_card() {
     let fx = create_fixture();
+    let mut moved = Vec::new();
     for (scene, heading, expected) in [
+        ("link-card-issue", "Issue · acme/widgets#37", ""),
         (
             "link-card-pr",
             "Pull request · acme/platform#12",
@@ -19730,7 +19753,22 @@ fn the_card_scenes_show_each_state_of_a_card() {
         rt.frame(1.0 / 60.0);
         assert_eq!(text_of_key(&rt, "link-card-heading"), heading, "{scene}");
         assert!(drawn_text(&rt).contains(expected), "{scene}");
+
+        // The card is drawn at the link it is about.
+        let link = rt.elements().into_iter().find(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("issue-link-"))
+                && e.text.as_deref().is_some_and(|t| heading.ends_with(t))
+        });
+        let link = link.expect("the link").rect;
+        let at = rt.state.link_card.rect.expect("the card's link");
+        let off = link.iter().zip(at).map(|(a, b)| (a - b).abs());
+        if off.fold(0.0, f32::max) >= 2.0 {
+            moved.push(format!("{scene}: {link:?}, {at:?}"));
+        }
     }
+    assert!(moved.is_empty(), "{moved:#?}");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -29198,9 +29236,13 @@ fn audit_finding_is_meant(issue: &rune::A11yIssue) -> bool {
             "control" => issue.role == "check-box",
             _ => false,
         },
-        // A row is named by what it opens and not by every figure and button in it.
+        // A row, or the card of a thread or a comment, is named by what it opens and not by every
+        // figure, button and line of text in it.
         rune::A11yAuditRule::LabelInNameMismatch => {
-            key.starts_with("home-row-") || key.starts_with("repository-")
+            key.starts_with("home-row-")
+                || key.starts_with("repository-")
+                || key.starts_with("overview-comment-")
+                || key.starts_with("pr-thread-")
         }
         _ => false,
     }

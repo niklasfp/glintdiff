@@ -44,7 +44,11 @@ impl AppState {
     fn side_count(&self, side: WindowTab) -> Option<usize> {
         match side {
             WindowTab::Changes => Some(self.summary.total_files),
-            WindowTab::History => Some(self.workspace.as_ref()?.context.commits.len()),
+            WindowTab::History => {
+                let context = &self.workspace.as_ref()?.context;
+                // A list that was cut names no number.
+                (!context.commits_cut).then_some(context.commits.len())
+            }
             WindowTab::Code | WindowTab::Overview => None,
         }
     }

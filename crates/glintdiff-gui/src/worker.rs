@@ -881,6 +881,7 @@ impl AppState {
                 Some(ws) => {
                     self.reading.reread_failed();
                     self.config.target = ws.target.clone();
+                    self.base_not_resolved();
                     self.open_pr.fetching = None;
                     self.queue_opening_ended();
                     self.status_message = Some(
@@ -2102,7 +2103,10 @@ impl AppState {
                 // Another review (a pull request, the branch again, another branch checked
                 // out under the app): nothing the reviewer asked to see whole in the one it
                 // left holds here, and neither do its threads, their dialog and its replies.
-                if matches!(&self.workspace, Some(ws) if ws.session.id != session.id) {
+                let another = matches!(&self.workspace, Some(ws) if ws.session.id != session.id);
+                self.overview
+                    .list_arrived(another || pending.as_ref().is_some_and(|p| p.switches_review));
+                if another {
                     self.background.whole_files.review_changed();
                     self.threads_review_changed();
                 }
@@ -2156,6 +2160,7 @@ impl AppState {
                 if self.tab() == WindowTab::History {
                     self.refresh_commit_log();
                 }
+                self.ask_for_overview();
                 self.refresh_file_time();
                 self.file_dossier.requested = None;
                 self.file_dossier.dossier = None;
@@ -2379,9 +2384,11 @@ impl AppState {
                     .first()
                     .map(|w| format!(" · {w}"))
                     .unwrap_or_default();
+                self.keep_sync(&report);
                 self.set_external(report.context);
                 self.status_message = Some(format!("Synced {pr_part}, {issue_part}{warn}"));
             }
+            WorkerResp::OverviewLoaded { seq, facts } => self.overview_arrived(seq, *facts),
             WorkerResp::ExportSaved { message } => self.status_message = Some(message),
             WorkerResp::ReviewPublished { message } => {
                 self.background.publishing = false;
@@ -2417,6 +2424,7 @@ impl AppState {
                 // The dialog and a reply being written are left as they are.
                 let finished = self.thread_actions.finish(&thread_id, action, outcome);
                 if let Some(report) = finished.report {
+                    self.keep_sync(&report);
                     self.set_external(report.context);
                 }
                 self.status_message = Some(finished.message);
@@ -2535,6 +2543,7 @@ impl AppState {
             }
             WorkerTask::Sync => {
                 self.background.syncing = false;
+                self.sync_failed(&message);
                 self.status_message = Some(format!("External sync failed: {message}"));
             }
             WorkerTask::Publish => {
@@ -2632,6 +2641,7 @@ impl AppState {
             }
         }
 
+        self.base_resolved();
         let restored = pending.then == AfterReload::Restore;
         if matches!(
             pending.then,
@@ -2645,6 +2655,13 @@ impl AppState {
 
         // The file to show: the one that was asked for while the reload was on its way, else
         // the selected one again, else the first of the list.
+        // A file that was asked for meanwhile and that the review does not change any more.
+        let held = self.background.load.as_ref();
+        let gone = held
+            .filter(|load| !pending.switches_review && load.view == MainViewMode::Diff)
+            .filter(|load| load.rev.is_none())
+            .map(|load| load.path.clone())
+            .filter(|path| self.row_to_load(path).is_none());
         if pending.switches_review {
             self.arrive();
         } else if first_list {
@@ -2680,11 +2697,17 @@ impl AppState {
 
         match pending.then {
             AfterReload::Reloaded => {
-                self.status_message = Some("Reloaded repository.".to_string());
+                self.status_message = Some(match gone {
+                    Some(path) => {
+                        format!("Reloaded repository. {path} is not in the review any more.")
+                    }
+                    None => "Reloaded repository.".to_string(),
+                });
             }
             AfterReload::Switched => self.say_target_switched(),
             AfterReload::PullRequest { notice } => {
                 self.open_pr = Default::default();
+                self.pull_request_is_current();
                 self.status_message = Some(notice);
             }
             // The status bar keeps saying why the review did not change.
@@ -2812,6 +2835,7 @@ impl AppState {
     /// never shown; and whatever was stored while the reload was on its way has not been
     /// listed. What was held back is asked for when that answer is there.
     fn reload_failed(&mut self, pending: PendingReload, message: &str) {
+        self.base_not_resolved();
         self.keep_review_on_screen(pending.previous);
         let status = format!("Reload failed: {message}");
         if matches!(pending.then, AfterReload::PullRequest { .. }) {

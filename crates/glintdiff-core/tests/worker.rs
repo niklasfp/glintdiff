@@ -174,6 +174,7 @@ fn every_request_is_answered_once_and_in_order_with_the_frontends_syntax() {
         seq: 4,
         target: target.clone(),
     });
+    worker.send(WorkerReq::LoadOverview { seq: 5 });
 
     let Resp::FileLoaded {
         seq,
@@ -232,6 +233,11 @@ fn every_request_is_answered_once_and_in_order_with_the_frontends_syntax() {
     let lib = files.iter().find(|file| file.path == "lib.rs").unwrap();
     assert_eq!(lib.language, Some("Rust"));
     assert!(!lib.generated);
+
+    let Resp::OverviewLoaded { seq, facts } = next(&worker) else {
+        panic!("what the overview needs");
+    };
+    assert_eq!((seq, facts.has_host), (5, false));
 
     // Nothing more arrives than was asked for.
     assert_eq!(
