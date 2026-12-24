@@ -107,3 +107,36 @@ fn they_go_before_the_name_is_cut() {
     }
     assert!(with > 0 && without > 0, "{with} with, {without} without");
 }
+
+/// The palette has both for a window without the room, each only while it leads somewhere.
+#[test]
+fn the_palette_lists_them_while_there_is_somewhere_to_go() {
+    const BACK: &str = "Back to Where You Were";
+    const FORWARD: &str = "Forward Again";
+    let fx = create_fixture();
+    let mut rt = window_of(&fx);
+    let listed = |rt: &Rt| {
+        let rows = rt.state.palette_rows();
+        let has = |label: &str| rows.entries().iter().any(|entry| entry.label == label);
+        (has(BACK), has(FORWARD))
+    };
+    let choose = |rt: &mut Rt, label: &str| {
+        rt.update(|s, _| {
+            let rows = s.palette_rows();
+            let mut entries = rows.entries().iter();
+            let entry = entries.find(|entry| entry.label == label).expect(label);
+            assert!(entry.hint.is_some(), "with its key");
+            s.execute_palette_action(entry.action.clone());
+        });
+        settle(rt);
+    };
+    assert_eq!(listed(&rt), (false, false));
+    jump(&mut rt);
+    assert_eq!(listed(&rt), (true, false));
+    choose(&mut rt, BACK);
+    assert_eq!(rt.state.shown_path(), Some(PRICING));
+    assert_eq!(listed(&rt), (false, true));
+    choose(&mut rt, FORWARD);
+    assert_eq!(rt.state.shown_path(), Some(OTHER));
+    assert_eq!(listed(&rt), (true, false));
+}

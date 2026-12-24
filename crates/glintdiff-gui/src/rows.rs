@@ -1256,9 +1256,20 @@ type BarKey = (u64, u64, NextKey);
 /// What the Overview shows: the files with their values, in the order of the list, and the
 /// pull request with its issues.
 type OverviewKey = (u64, u64, u64);
-type PaletteKey = (String, String, usize, u64, u64, u64, OfferedItems);
+type PaletteKey = (
+    String,
+    String,
+    usize,
+    u64,
+    u64,
+    u64,
+    OfferedItems,
+    OfferedJumps,
+);
 /// The open items and the one on screen, which the palette does not offer to switch to.
 type OfferedItems = (u64, Option<u64>);
+/// Whether there is somewhere to go back and forward to.
+type OfferedJumps = (bool, bool);
 /// The run and the number of matches its list holds.
 type SearchKey = (u64, usize);
 
@@ -1802,6 +1813,10 @@ impl AppState {
             self.rows.nav_rev,
             self.rows.nav_values_rev,
             (self.open_items.version(), self.item_on_screen()),
+            (
+                self.jump_history.can_go_back(),
+                self.jump_history.can_go_forward(),
+            ),
         );
         self.rows.palette.get(
             key,

@@ -460,6 +460,9 @@ pub enum PaletteAction {
     ShowTab(frame_ui::WindowTab),
     /// The file and line on screen in All files instead of Changed, or back (`\`).
     CrossOver,
+    /// Back and forward through the places the reader was at (`Ctrl+O`, `Ctrl+I`).
+    JumpBack,
+    JumpForward,
     /// Hide or show the file list.
     ToggleFileList,
     /// The strip of open work with its names, or its icons alone.
@@ -3808,6 +3811,16 @@ impl AppState {
                 ),
                 ("Reload Repository", Some("r"), PaletteAction::Reload),
             ]);
+            if self.jump_history.can_go_back() {
+                commands.push((
+                    "Back to Where You Were",
+                    Some("Ctrl+O"),
+                    PaletteAction::JumpBack,
+                ));
+            }
+            if self.jump_history.can_go_forward() {
+                commands.push(("Forward Again", Some("Ctrl+I"), PaletteAction::JumpForward));
+            }
             if self.overview_rail_enabled() && !self.preview.active {
                 commands.push((
                     "Focus Overview Rail",
@@ -4071,6 +4084,8 @@ impl AppState {
             }
             PaletteAction::ShowTab(tab) => self.show_tab(tab, None),
             PaletteAction::CrossOver => self.cross_over(None),
+            PaletteAction::JumpBack => self.jump_back(None),
+            PaletteAction::JumpForward => self.jump_forward(None),
             PaletteAction::ToggleFileTime => self.toggle_file_time(),
             PaletteAction::OlderVersion => self.step_file_time(true),
             PaletteAction::NewerVersion => self.step_file_time(false),
