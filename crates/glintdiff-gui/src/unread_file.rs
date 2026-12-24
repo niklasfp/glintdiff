@@ -158,7 +158,7 @@ pub(crate) fn render(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
                 text(unread.asked.path.clone())
                     .key(PATH_KEY)
                     .truncate_head()
-                    .help_when_truncated(unread.asked.path.clone())
+                    .help_when_truncated(crate::tooltips::wrappable(&unread.asked.path))
                     .font(theme.mono(kit))
                     .color(theme.ink),
             )

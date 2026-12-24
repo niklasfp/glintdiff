@@ -595,7 +595,7 @@ fn item_tile(
     let tile = strip_button(expanded)
         .key(open_item_key(id))
         .label(spoken)
-        .help(help)
+        .help(crate::tooltips::wrappable(&help))
         .checked(active)
         .fill(if active { theme.selected_bg } else { theme.bar })
         .hover(theme.hover)

@@ -739,7 +739,9 @@ fn resume(s: &AppState, kind: SubjectKind, page: &OverviewPage, width: f32, look
     let go_on = look
         .button("overview-continue", &label, Weight::Main)
         .help(match next {
-            Some((path, _)) => format!("Open {path} (Enter)"),
+            Some((path, _)) => {
+                crate::tooltips::wrappable(&format!("Open {path} (Enter)")).into_owned()
+            }
             None => "Show the changed files (Enter)".to_string(),
         })
         .child(

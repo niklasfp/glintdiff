@@ -243,7 +243,9 @@ fn render_prepared(
                         // The text of a link is the author's; where it goes is shown on
                         // hover.
                         .link_help(|url| {
-                            Some(place_of(url).map_or_else(|| url.to_string(), |at| at.label()))
+                            let to = place_of(url).map(|at| at.label());
+                            let to = to.as_deref().unwrap_or(url);
+                            Some(crate::tooltips::wrappable(to).into_owned())
                         })
                         .on_link_tx(|st: &mut AppState, url, tx: &mut Tx| match place_of(url) {
                             Some(at) => st.go_to_place(at, tx),

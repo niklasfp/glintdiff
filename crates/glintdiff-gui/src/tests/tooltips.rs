@@ -395,3 +395,37 @@ fn the_text_of_the_bar_goes_with_a_key_a_press_and_another_state() {
         );
     }
 }
+
+/// Whatever is long in a repository, a tooltip can end its line there, in every scene: a path
+/// has no place of its own for that and would run out of the window.
+#[test]
+fn no_tooltip_of_any_scene_is_one_line_that_cannot_end() {
+    let fx = create_fixture();
+    let repo = &fx.config.repo_path;
+    let folder = format!("src/{}", ["a_folder_of_some_length"; 5].join("/"));
+    std::fs::create_dir_all(repo.join(&folder)).unwrap();
+    let long = "one_name_that_goes_on_for_longer_than_any_line_of_a_tooltip_has_room_for";
+    let text = format!("pub fn {long}() {{}}\n");
+    std::fs::write(repo.join(format!("{folder}/{long}.rs")), text).unwrap();
+    super::changes::git_in(repo, &["branch", "-m", &format!("feat/{long}")]);
+    super::changes::git_in(repo, &["add", "-A"]);
+    super::changes::git_in(repo, &["commit", "-qm", &format!("add {long}")]);
+    let mut seen = 0;
+    let mut found = std::collections::BTreeMap::<String, Vec<&str>>::new();
+    for_each_scene(&fx, true, |scene, rt| {
+        for e in rt.elements() {
+            let help = e.help.as_deref().unwrap_or_default();
+            seen += usize::from(help.contains(crate::tooltips::MAY_END));
+            let parts = help.split(|c: char| c.is_whitespace() || c == crate::tooltips::MAY_END);
+            if parts.map(|part| part.chars().count()).max() > Some(41) {
+                let key = e.key.as_deref().unwrap_or("(no key)");
+                found
+                    .entry(format!("{key}: {help}"))
+                    .or_default()
+                    .push(scene);
+            }
+        }
+    });
+    assert!(found.is_empty(), "{found:#?}");
+    assert!(seen > 50, "{seen} long tooltips");
+}

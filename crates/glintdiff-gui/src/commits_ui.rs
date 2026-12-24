@@ -1075,7 +1075,7 @@ fn file_row(
             col().grow(1.0).min_w(0.0).clip_rounded(0.0).child(
                 text(name.clone())
                     .truncate()
-                    .help_when_truncated(path.clone())
+                    .help_when_truncated(crate::tooltips::wrappable(&path))
                     .font(theme.small(kit))
                     .color(theme.ink),
             ),

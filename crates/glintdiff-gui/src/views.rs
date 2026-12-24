@@ -629,7 +629,7 @@ fn render_tree_row(
                 col().grow(1.0).min_w(0.0).clip_rounded(0.0).child(
                     text(name.clone())
                         .truncate()
-                        .help_when_truncated(path.clone())
+                        .help_when_truncated(crate::tooltips::wrappable(path))
                         .font(theme.small(kit))
                         .color(if entry.is_some() || is_selected {
                             theme.ink
@@ -822,7 +822,7 @@ fn file_path(path: &str, room: f32, theme: &GuiTheme, kit: &Kit) -> El {
         .key(FILE_PATH_KEY)
         .truncate_head()
         .min_w(room)
-        .help_when_truncated(path.to_string())
+        .help_when_truncated(crate::tooltips::wrappable(path))
         .font(theme.mono(kit))
         .color(theme.ink)
 }
