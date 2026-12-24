@@ -22,6 +22,7 @@ mod changes;
 mod code;
 mod code_now;
 mod commits;
+mod file_head;
 mod files_at_commit;
 mod finish_rules;
 mod frame;
@@ -45,6 +46,7 @@ mod settings_logins;
 mod settings_unfinished;
 mod settings_unsaved;
 mod shared_file;
+mod strip;
 mod suggestions;
 mod switcher;
 mod switcher_refs;
@@ -3456,6 +3458,16 @@ fn frame_controls(rt: &Runtime<AppState>) -> Vec<rune::ElementInfo> {
 
 #[test]
 fn a_narrow_window_cuts_nothing_of_its_frame_off() {
+    narrow_window_cuts_nothing_off(false);
+}
+
+#[test]
+fn a_narrow_window_cuts_nothing_of_its_frame_off_beside_the_names_in_the_strip() {
+    narrow_window_cuts_nothing_off(true);
+}
+
+/// Every control of the frame is whole, over and beside a strip that shows its names or not.
+fn narrow_window_cuts_nothing_off(expanded: bool) {
     use crate::frame_ui::WindowTab;
 
     let fx = create_issue_fixture();
@@ -3483,8 +3495,12 @@ fn a_narrow_window_cuts_nothing_of_its_frame_off() {
         rt.on_key = Some(handle_key);
         rt.set_titlebar_inset(insets.leading);
         rt.set_chrome_insets(insets);
-        let width = format!("{width} at {size:?}, {insets:?}");
+        let width = format!("{width} at {size:?}, {insets:?}, names {expanded}");
         rt.frame(0.0);
+        if expanded {
+            rt.update(|s, _| s.toggle_strip());
+        }
+        assert_eq!(rt.state.strip_expanded(), expanded);
         for tab in WindowTab::ALL {
             rt.update(|s, tx| s.show_tab(tab, Some(tx)));
             settle(&mut rt);
@@ -3498,6 +3514,7 @@ fn a_narrow_window_cuts_nothing_of_its_frame_off() {
                 crate::frame_ui::PRIMARY_ACTION_KEY,
                 "btn-home",
                 "btn-settings",
+                crate::strip_ui::STRIP_SWITCH_KEY,
             ]
             .into_iter()
             .chain([WindowTab::Overview.key(), crate::frame_ui::CODE_TAB_KEY])
@@ -26236,6 +26253,13 @@ fn dialog_cases(elsewhere: &std::path::Path) -> Vec<DialogCase> {
             closes_outside: true,
         },
         DialogCase {
+            name: "file-more",
+            card: crate::file_head::MORE_MENU_KEY,
+            open: Box::new(AppState::toggle_file_menu),
+            is_open: |s| s.file_head.menu.is_some(),
+            closes_outside: true,
+        },
+        DialogCase {
             name: "thread-reply",
             card: crate::thread_actions_ui::THREAD_CONFIRM_KEY,
             open: scene("thread-reply"),
@@ -26415,6 +26439,10 @@ fn window_with_dialog(fx: &Fixture, case: &DialogCase) -> (Runtime<AppState>, St
     let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
     settle(&mut rt);
     rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+    if case.name == "file-more" {
+        // The comments take the room of some buttons, which are in the menu then.
+        rt.update(|s, _| s.inspector_open = true);
+    }
     frames(&mut rt);
     rt.update(|s, _| (case.open)(s));
     frames(&mut rt);

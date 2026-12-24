@@ -16,7 +16,7 @@
 //!
 //! The list lives as long as the window. It is not stored: a start begins with an empty strip.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use glintdiff_core::git::{DiffTarget, RepoContext};
 use glintdiff_core::history::CommitLogQuery;
@@ -110,6 +110,9 @@ impl CommitPlace {
 pub struct OpenItem {
     pub id: u64,
     pub title: OpenTitle,
+    /// The part of its path that tells it from another item that reads the same, if there is one
+    /// ([`AppState::items_changed`]).
+    pub folder: Option<String>,
     /// The working tree it is opened from, as it was opened and with its links resolved.
     workdir: PathBuf,
     tree: PathBuf,
@@ -202,6 +205,76 @@ impl OpenItem {
     pub fn workdir(&self) -> &Path {
         &self.workdir
     }
+
+    /// The whole of it in words: what it is, and where, when something else reads the same.
+    pub fn spoken(&self) -> String {
+        let title = self.title.spoken();
+        match &self.folder {
+            Some(folder) => format!("{title}, in {folder}"),
+            None => title,
+        }
+    }
+
+    /// The folder it is told apart by: the working tree of what is checked out, else that of the
+    /// repository, whichever of its worktrees it was opened from.
+    fn folder_path(&self) -> &Path {
+        if self.target.is_checked_out() {
+            return &self.tree;
+        }
+        match self.repository.parent() {
+            Some(folder) if self.repository.ends_with(".git") => folder,
+            _ => &self.repository,
+        }
+    }
+
+    /// Whether both say the same in the strip and only the folder tells them apart. Of one
+    /// repository that is two worktrees: anything else has another icon.
+    fn reads_like(&self, other: &Self) -> bool {
+        let worktrees = self.target.is_checked_out() && other.target.is_checked_out();
+        self.id != other.id
+            && self.title.repository == other.title.repository
+            && self.title.number() == other.title.number()
+            && self.title.name == other.title.name
+            && (worktrees || self.repository != other.repository)
+    }
+}
+
+/// The shortest part of the path `folder` that none of `others` has at its place, seen from the
+/// end: `work` of `work/shop` beside `archive/shop`. The home folder is `~`, so nobody's name is
+/// in it. `None` without others.
+fn telling_part(folder: &Path, others: &[&Path], home: Option<&Path>) -> Option<String> {
+    let parts = |path: &Path| -> Vec<String> {
+        let (under_home, rest) = match home.and_then(|home| path.strip_prefix(home).ok()) {
+            Some(rest) => (true, rest),
+            None => (false, path),
+        };
+        let names = rest.components().filter_map(|part| match part {
+            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        });
+        let start = under_home.then(|| "~".to_string());
+        start.into_iter().chain(names).collect()
+    };
+    let own = parts(folder);
+    let mut others: Vec<Vec<String>> = others.iter().map(|other| parts(other)).collect();
+    others.retain(|other| *other != own);
+    if others.is_empty() {
+        return None;
+    }
+    // How many parts each has in common with this one, from the end.
+    let common = |other: &Vec<String>| {
+        let pairs = own.iter().rev().zip(other.iter().rev());
+        pairs.take_while(|(a, b)| a == b).count()
+    };
+    let (least, most) = (
+        others.iter().map(common).min()?,
+        others.iter().map(common).max()?,
+    );
+    let end = own.len() - least;
+    let start = own.len().saturating_sub(most + 1);
+    let part = own.get(start..end).filter(|part| !part.is_empty());
+    // One of them is the end of another: its whole path is what there is to say.
+    Some(part.unwrap_or(&own).join(std::path::MAIN_SEPARATOR_STR))
 }
 
 /// The items of the strip, in the order they were opened.
@@ -277,7 +350,7 @@ impl AppState {
         let closed = asked.is_some_and(|asked| asked.closes == Some(id));
         if passed || closed {
             self.open_items.items.retain(|item| item.id != id);
-            self.open_items.version += 1;
+            self.items_changed();
             return;
         }
         let status = ItemStatus {
@@ -401,7 +474,9 @@ impl AppState {
             item.title = title;
             item.review.clone_from(&context.branch_name);
             item.target = target;
-            self.open_items.version += u64::from(renamed);
+            if renamed {
+                self.items_changed();
+            }
             return;
         }
         // A path that cannot be resolved is compared as it is written.
@@ -415,6 +490,7 @@ impl AppState {
         let mut item = OpenItem {
             id: self.open_items.last_id + 1,
             title,
+            folder: None,
             workdir: workdir.to_path_buf(),
             tree,
             repository,
@@ -434,7 +510,6 @@ impl AppState {
         }
         let items = &mut self.open_items;
         items.active = Some(item.id);
-        items.version += 1;
         match open {
             Some(at) => {
                 let before = &mut items.items[at];
@@ -452,6 +527,27 @@ impl AppState {
                 items.arriving = None;
                 items.items.push(item);
             }
+        }
+        self.items_changed();
+    }
+
+    /// Which items there are, or what one is called, has changed.
+    fn items_changed(&mut self) {
+        self.open_items.version += 1;
+        let items = &self.open_items.items;
+        let home = self.config_paths.home();
+        let folders: Vec<Option<String>> = items
+            .iter()
+            .map(|item| {
+                let alike = items.iter().filter(|other| item.reads_like(other));
+                let others: Vec<&Path> = alike.map(OpenItem::folder_path).collect();
+                telling_part(item.folder_path(), &others, home)
+                    // Its name says it already.
+                    .filter(|folder| *folder != item.title.repository)
+            })
+            .collect();
+        for (item, folder) in self.open_items.items.iter_mut().zip(folders) {
+            item.folder = folder;
         }
     }
 
@@ -794,11 +890,11 @@ impl AppState {
             .filter(|(_, item)| on_screen != Some(item.id))
             .map(|(at, item)| {
                 let key = (at < 9).then(|| shortcut(&(at + 1).to_string()));
-                let label = format!("Switch to {}", item.title.spoken());
+                let label = format!("Switch to {}", item.spoken());
                 (label, key, PaletteAction::SwitchToItem(item.id))
             });
         let close = items.iter().map(|item| {
-            let label = format!("Close {}", item.title.spoken());
+            let label = format!("Close {}", item.spoken());
             (label, None, PaletteAction::CloseItem(item.id))
         });
         show.chain(close).collect()
@@ -820,7 +916,7 @@ impl AppState {
         let active = self.open_items.active;
         if active != Some(id) {
             items.remove(at);
-            self.open_items.version += 1;
+            self.items_changed();
             if let Some(closes) = self.asked_for_item(id).map(|asked| asked.closes) {
                 self.call_off_item();
                 // It was to take the place of the item on screen: another one does.
@@ -870,31 +966,75 @@ impl AppState {
 
 impl AppState {
     /// Adds open work of other repositories and branches after the item on screen, for the
-    /// scenes: a pull request, a worktree where an agent waits, and a comparison.
+    /// scenes: of every kind, with a branch name two repositories have, one that is checked out
+    /// in two worktrees, and an agent that waits.
     pub(crate) fn sample_items_for_scene(&mut self) {
+        const PLATFORM: &str = "acme-platform";
         let sample = [
             (
+                OpenKind::Worktree,
+                PLATFORM,
+                PLATFORM,
+                "main",
+                (0, 0, false),
+            ),
+            (
+                OpenKind::Worktree,
+                "storefront",
+                "storefront",
+                "main",
+                (2, 6, false),
+            ),
+            (
                 OpenKind::PullRequest(412),
+                PLATFORM,
+                PLATFORM,
                 "Retry failed webhooks with backoff",
                 (8, 12, false),
             ),
-            (OpenKind::Worktree, "feat/csv-export", (3, 14, true)),
-            (OpenKind::Comparison, "release/2.4", (0, 9, false)),
+            (
+                OpenKind::Worktree,
+                PLATFORM,
+                "platform-csv",
+                "feat/csv-export",
+                (3, 14, true),
+            ),
+            (
+                OpenKind::Worktree,
+                PLATFORM,
+                "platform-review",
+                "feat/csv-export",
+                (14, 14, false),
+            ),
+            (
+                OpenKind::Files,
+                PLATFORM,
+                PLATFORM,
+                "3f2c1ab",
+                (0, 0, false),
+            ),
+            (
+                OpenKind::Comparison,
+                PLATFORM,
+                PLATFORM,
+                "release/2.4",
+                (0, 9, false),
+            ),
         ];
-        for (kind, name, (reviewed, total, waiting)) in sample {
-            let folder = PathBuf::from(format!("/work/acme-platform/{name}"));
+        for (kind, repository, folder, name, (reviewed, total, waiting)) in sample {
+            let folder = PathBuf::from(format!("/work/{folder}"));
             self.open_items.last_id += 1;
-            self.open_items.version += 1;
             self.open_items.items.push(OpenItem {
                 id: self.open_items.last_id,
                 title: OpenTitle {
                     kind,
-                    repository: "acme-platform".to_string(),
+                    repository: repository.to_string(),
                     name: name.to_string(),
                 },
+                folder: None,
                 workdir: folder.clone(),
-                tree: folder.clone(),
-                repository: folder,
+                tree: folder,
+                repository: PathBuf::from(format!("/work/{repository}/.git")),
                 review: name.to_string(),
                 target: DiffTarget::BranchAndWorkingTree,
                 cli_base: None,
@@ -908,5 +1048,49 @@ impl AppState {
                 base: None,
             });
         }
+        self.items_changed();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn told(folder: &str, others: &[&str]) -> Option<String> {
+        let others: Vec<&Path> = others.iter().map(Path::new).collect();
+        telling_part(
+            Path::new(folder),
+            &others,
+            Some(Path::new("/home/reviewer")),
+        )
+        .map(|part| part.replace(std::path::MAIN_SEPARATOR, "/"))
+    }
+
+    #[test]
+    fn a_folder_is_told_apart_by_the_shortest_part_of_its_path() {
+        assert_eq!(told("/src/shop", &[]), None);
+        // The name of the folder itself, as of two worktrees.
+        assert_eq!(told("/src/shop", &["/src/shop-review"]).unwrap(), "shop");
+        // The one above it, when that is where they differ.
+        let work = "/home/reviewer/work/shop";
+        let archive = "/home/reviewer/archive/shop";
+        assert_eq!(told(work, &[archive]).unwrap(), "work");
+        assert_eq!(told(archive, &[work]).unwrap(), "archive");
+        // More of it when one part is not enough for all of them.
+        let three = ["/a/one/x/shop", "/a/two/x/shop", "/a/one/y/shop"];
+        assert_eq!(told(three[0], &[three[1], three[2]]).unwrap(), "one/x");
+        assert_eq!(told(three[1], &[three[0], three[2]]).unwrap(), "two/x");
+    }
+
+    #[test]
+    fn the_home_folder_has_no_name() {
+        let home = "/home/reviewer/shop";
+        assert_eq!(told(home, &["/srv/shop"]).unwrap(), "~");
+        assert_eq!(told("/srv/shop", &[home]).unwrap(), "srv");
+        // One path that is the end of another is said whole.
+        assert_eq!(told("/shop", &["/srv/shop"]).unwrap(), "shop");
+        assert_eq!(told("/srv/shop", &["/shop"]).unwrap(), "srv");
+        // The same folder twice cannot be told apart.
+        assert_eq!(told(home, &[home]), None);
     }
 }

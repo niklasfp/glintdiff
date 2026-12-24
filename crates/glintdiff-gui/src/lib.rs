@@ -24,6 +24,7 @@ pub mod copy_ui;
 pub mod crash_ui;
 pub mod description_ui;
 pub mod dialog_ui;
+pub mod file_head;
 pub mod file_time;
 pub mod finish_ui;
 pub mod focus_ui;
@@ -469,6 +470,8 @@ pub enum PaletteAction {
     CrossOver,
     /// Hide or show the file list.
     ToggleFileList,
+    /// The strip of open work with its names, or its icons alone.
+    ToggleStrip,
     ResetPaneSizes,
     GoToOutline,
     ToggleOutline,
@@ -835,6 +838,10 @@ pub struct AppState {
     /// The text field the search of the Outline is typed into.
     pub symbol_filter: TextEdit,
     pub outline: symbols_ui::OutlineUi,
+    /// How the strip of open work is.
+    pub strip: strip_ui::StripUi,
+    /// The menu of what has no room above the file in the pane.
+    pub file_head: file_head::FileHeadUi,
 
     /// The pane that has the keyboard. Read it through [`AppState::focused_pane`]: a hidden
     /// pane cannot have it.
@@ -1293,6 +1300,8 @@ impl AppState {
             symbols: SymbolList::default(),
             symbol_filter: TextEdit::default(),
             outline: symbols_ui::OutlineUi::default(),
+            strip: strip_ui::StripUi::default(),
+            file_head: file_head::FileHeadUi::default(),
             focus: FocusPane::default(),
             nav_cursor: None,
             file_info_cursor: 0,
@@ -3650,6 +3659,11 @@ impl AppState {
                 ("Go to Outline", Some("gs"), PaletteAction::GoToOutline),
                 ("Show or Hide Outline", None, PaletteAction::ToggleOutline),
                 (
+                    "Expand or Collapse the Strip",
+                    Some(strip_ui::STRIP_SHORTCUT),
+                    PaletteAction::ToggleStrip,
+                ),
+                (
                     "Outline: Changed or All Symbols",
                     Some("a"),
                     PaletteAction::ChangedOrAllSymbols,
@@ -4017,6 +4031,7 @@ impl AppState {
                 | PaletteAction::ResetPaneSizes
                 | PaletteAction::GoToOutline
                 | PaletteAction::ToggleOutline
+                | PaletteAction::ToggleStrip
                 | PaletteAction::ChangedOrAllSymbols
         );
         if !stays_on_page {
@@ -4066,6 +4081,7 @@ impl AppState {
             PaletteAction::ResetPaneSizes => self.reset_pane_lines(),
             PaletteAction::GoToOutline => self.go_to_outline(),
             PaletteAction::ToggleOutline => self.toggle_outline(),
+            PaletteAction::ToggleStrip => self.toggle_strip(),
             PaletteAction::ChangedOrAllSymbols => {
                 self.switch_changed_symbols();
             }
@@ -4194,7 +4210,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let kit = theme.kit();
     s.frame.window_width.set(cx.window_width());
     s.outline.window_height.set(cx.window_height());
-    s.home.set_width(cx.window_width() - strip_ui::STRIP_WIDTH);
+    s.fit_strip(theme.fonts.interface_scale);
+    s.no_file_head_yet();
+    s.home.set_width(cx.window_width() - s.strip_width());
     let mut insets = cx.chrome_insets();
     insets.leading = insets.leading.max(cx.titlebar_inset());
     views::render_app(s, &theme, &kit, insets, system_dark, system_reduced_motion)
@@ -4450,6 +4468,13 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
+    // `⇧⌘B` / `Ctrl+Shift+B`: the names in the strip, which is there on every page.
+    if chord_char == Some('b') && e.mods.shift && !e.mods.alt && !s.dialog_open() {
+        s.pending_g = false;
+        s.toggle_strip();
+        return true;
+    }
+
     // `⌘B` / `Ctrl+B`: the file list. Home has its own list on the left, and
     // a text field its own meaning for the key.
     if chord_char == Some('b') && !s.dialog_open() && !s.covers_review() {
@@ -4519,6 +4544,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return palette_key(s, e, tx);
     }
 
+    if s.file_head.menu.is_some() {
+        s.pending_g = false;
+        file_head::menu_key(s, e, tx);
+        return true;
+    }
     if s.list_ui.order_menu.is_some() {
         s.pending_g = false;
         list_header::order_menu_key(s, e, tx);
@@ -5841,6 +5871,8 @@ kanban\n\
 
 /// The scene of the strip with several items.
 pub const OPEN_ITEMS_SCENE: &str = "open-items";
+/// The scene of the strip with the names of the items.
+pub const STRIP_EXPANDED_SCENE: &str = "strip-expanded";
 /// The scene of the switcher over what is open, the worktrees and the branches.
 pub const SWITCHER_SCENE: &str = "switcher";
 
@@ -6165,6 +6197,10 @@ pub const SCENES: &[SceneDef] = &[
         changes_ui::half_reviewed_scene(s);
         s.inspector_open = true;
         s.point_at_end_of_bar();
+    }),
+    ("file-more", |s| {
+        changes_ui::changes_scene(s, false);
+        file_head::menu_scene(s);
     }),
     ("changes-filter", |s| {
         // A part of the open file's name, so that something is found in any repository.
@@ -7230,6 +7266,12 @@ pub const SCENES: &[SceneDef] = &[
     (OPEN_ITEMS_SCENE, |s| {
         s.diff_layout = DiffLayoutMode::SideBySide;
         s.sample_items_for_scene();
+    }),
+    // The same with its names, also where the window is narrow.
+    (STRIP_EXPANDED_SCENE, |s| {
+        s.diff_layout = DiffLayoutMode::SideBySide;
+        s.sample_items_for_scene();
+        s.expand_strip_for_scene();
     }),
     (SWITCHER_SCENE, |s| {
         s.sample_items_for_scene();
@@ -8324,6 +8366,7 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     s.track_top_row(tx);
     s.follow_layout(tx);
     s.track_list_place();
+    s.follow_file_menu();
     let mut changed = s.poll_watcher();
     // A pane that was hidden no longer has the keyboard.
     s.settle_focus();

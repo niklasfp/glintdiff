@@ -1,5 +1,12 @@
-//! The strip on the left edge of the window: Home, the work that is open, **+** and Settings.
+//! The strip on the left edge of the window: Home, the work that is open, **+**, Settings and the
+//! switch between its two widths.
+//!
+//! **Collapsed** it shows icons, **expanded** the names beside them. Which of the two the reader
+//! wants is what they pressed last ([`StripUi`]) and is kept for the next start. A window that has
+//! no room for the names beside the panes shows the icons all the same, until they are asked for
+//! there. The icons and the switch are at the same place in both.
 
+use std::cell::Cell;
 use std::ffi::OsStr;
 use std::path::Component;
 
@@ -12,17 +19,116 @@ use rune::{
 };
 use rune_kit::Kit;
 
-use crate::AppState;
-use crate::frame_ui::{BRANCH_ICON, COMPARE_ICON, FILES_ICON, PULL_REQUEST_ICON, shortcut};
+use crate::frame_ui::{
+    BRANCH_ICON, COMPARE_ICON, FILES_ICON, MIN_MAIN_WIDTH, PULL_REQUEST_ICON, SPLITTER_WIDTH,
+    shortcut,
+};
 use crate::open_items::{ItemStatus, OpenItem};
 use crate::theme::GuiTheme;
+use crate::{AppState, DEFAULT_INSPECTOR_WIDTH, DEFAULT_NAV_WIDTH, FocusPane};
 
-/// How wide the strip is.
+/// How wide the strip is while it shows icons.
 pub const STRIP_WIDTH: f32 = 56.0;
+/// How wide it is with the names, at the usual size of the interface font.
+const EXPANDED_WIDTH: f32 = 224.0;
+/// The most of a window the names take, for a large interface font in a narrow one.
+const MOST_OF_WINDOW: f32 = 0.3;
 /// The strip.
 pub const STRIP_KEY: &str = "work-strip";
-/// The side of a button of the strip.
+/// The switch between its two widths.
+pub const STRIP_SWITCH_KEY: &str = "btn-strip";
+/// The key that does the same, as a tooltip and the command palette say it.
+pub const STRIP_SHORTCUT: &str = if cfg!(target_os = "macos") {
+    "⇧⌘B"
+} else {
+    "Ctrl+Shift+B"
+};
+/// The side of a button of the strip, and the room every icon is in the middle of.
 const TILE: f32 = 40.0;
+/// The room at both sides of a button that shows its name.
+const INSET: f32 = 8.0;
+
+/// How the strip is, beyond what it lists. It belongs to the window.
+#[derive(Debug, Default)]
+pub struct StripUi {
+    /// The reader wants the names: what the switch was pressed to last.
+    pub(crate) expanded: bool,
+    /// They were asked for in a window that has no room for them, which holds until it has.
+    brought_out: Cell<bool>,
+    /// The scale of the interface font the last view was built with; `0.0` before the first.
+    scale: Cell<f32>,
+}
+
+impl AppState {
+    /// Whether the strip shows names.
+    pub fn strip_expanded(&self) -> bool {
+        self.strip.expanded && (self.strip.brought_out.get() || self.has_room_for_names())
+    }
+
+    /// How wide the strip is.
+    pub fn strip_width(&self) -> f32 {
+        if self.strip_expanded() {
+            self.expanded_width()
+        } else {
+            STRIP_WIDTH
+        }
+    }
+
+    fn expanded_width(&self) -> f32 {
+        let scale = match self.strip.scale.get() {
+            0.0 => 1.0,
+            scale => scale.max(1.0),
+        };
+        let width = EXPANDED_WIDTH * scale;
+        match self.frame.window_width.get() {
+            0.0 => width,
+            window => width.min((window * MOST_OF_WINDOW).max(EXPANDED_WIDTH)),
+        }
+        .round()
+    }
+
+    /// Whether the window has room for the names beside the list, the main pane and the panel on
+    /// the right. They count as wide as they start out, and also while they are hidden: the strip
+    /// changes with the window and never because a pane opened or its line was dragged.
+    fn has_room_for_names(&self) -> bool {
+        let window = self.frame.window_width.get();
+        let panes = DEFAULT_NAV_WIDTH + DEFAULT_INSPECTOR_WIDTH + 2.0 * SPLITTER_WIDTH;
+        window <= 0.0 || window >= self.expanded_width() + panes + MIN_MAIN_WIDTH
+    }
+
+    /// Called by every view, before anything asks how wide the strip is.
+    pub(crate) fn fit_strip(&self, scale: f32) {
+        self.strip.scale.set(scale);
+        if self.has_room_for_names() {
+            self.strip.brought_out.set(false);
+        }
+    }
+
+    /// `⇧⌘B`: shows the names in the strip, or its icons alone.
+    pub fn toggle_strip(&mut self) {
+        let had = self.focused_pane();
+        let expand = !self.strip_expanded();
+        self.strip.expanded = expand;
+        let brought_out = expand && !self.has_room_for_names();
+        self.strip.brought_out.set(brought_out);
+        self.keep_keyboard_beside_strip(had);
+    }
+
+    /// In a narrow window the list can fold away for the names: whatever had the keyboard there
+    /// gives it to the main pane, as when the list is hidden.
+    fn keep_keyboard_beside_strip(&mut self, had: FocusPane) {
+        self.settle_focus();
+        if self.focus != had {
+            self.keyboard_to(self.focus);
+        }
+    }
+
+    /// The names show, whatever the width of the window.
+    pub(crate) fn expand_strip_for_scene(&mut self) {
+        self.strip.expanded = true;
+        self.strip.brought_out.set(true);
+    }
+}
 
 /// What is open: the kinds of review the strip and the title bar tell apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -68,6 +174,14 @@ pub struct OpenTitle {
 }
 
 impl OpenTitle {
+    /// The number of a pull request.
+    pub fn number(&self) -> Option<u64> {
+        match self.kind {
+            OpenKind::PullRequest(number) => Some(number),
+            OpenKind::Worktree | OpenKind::Comparison | OpenKind::Files => None,
+        }
+    }
+
     /// The whole of it in words, for a tooltip and assistive technology.
     pub fn spoken(&self) -> String {
         match self.kind {
@@ -150,42 +264,98 @@ pub(crate) static SETTINGS_ICON: Icon = Icon {
     ),
 };
 
+/// Two arrowheads that point to where the strip grows, and back. Not the drawing of a window with
+/// a pane in it, which the switches of the panes beside it are.
+macro_rules! switch_icon {
+    ($name:literal, $body:literal) => {
+        Icon {
+            name: $name,
+            view: 15.0,
+            body: $body,
+        }
+    };
+}
+
+static EXPAND_ICON: Icon = switch_icon!(
+    "glintdiff-strip-expand",
+    r#"<path d="M3.5 4 7 7.5 3.5 11M8 4 11.5 7.5 8 11" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+static COLLAPSE_ICON: Icon = switch_icon!(
+    "glintdiff-strip-collapse",
+    r#"<path d="M7 4 3.5 7.5 7 11M11.5 4 8 7.5 11.5 11" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+
 // ----- The strip --------------------------------------------------------------------------
 
-/// A button of the strip with an icon. `active`: what it leads to is on screen.
-fn icon_tile(
-    key: &'static str,
-    label: String,
-    help: String,
-    glyph: &'static Icon,
-    active: bool,
-    theme: &GuiTheme,
-) -> El {
-    col()
-        .key(key)
+/// The frame of every button of the strip: a tile, or as wide as the strip where names show.
+fn strip_button(expanded: bool) -> El {
+    let button = if expanded {
+        row().w_full().center_y().pr(INSET)
+    } else {
+        col().items_center()
+    };
+    button
         .role("button")
         .focusable(true)
         .keyboard_focus_only()
         .press_on_return()
-        .label(label)
-        .help(help)
-        .checked(active)
-        .w(TILE)
-        .h(TILE)
-        .center()
         .radius(8.0)
-        .fill(if active { theme.selected_bg } else { theme.bar })
-        .hover(theme.hover)
         .cursor(Cursor::Pointer)
-        .child(
-            icon(glyph, 20.0)
-                .color(if active {
-                    theme.accent
-                } else {
-                    theme.ink_secondary
-                })
-                .a11y_hidden(),
-        )
+}
+
+/// The icon at the start of a button, at the same place in both widths.
+fn slot(glyph: &'static Icon, size: f32, color: rune::Color) -> El {
+    row()
+        .w(TILE)
+        .center()
+        .child(icon(glyph, size).color(color).a11y_hidden())
+}
+
+/// A button that leads to a page, or does something to the strip.
+struct Tile {
+    key: &'static str,
+    /// What it is called by assistive technology.
+    label: String,
+    help: String,
+    glyph: &'static Icon,
+    /// The name beside the icon.
+    name: &'static str,
+    /// What it leads to is on screen.
+    active: bool,
+}
+
+fn tile(tile: Tile, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    let expanded = s.strip_expanded();
+    let ink = if tile.active {
+        theme.accent
+    } else {
+        theme.ink_secondary
+    };
+    let button = strip_button(expanded)
+        .key(tile.key)
+        .label(tile.label)
+        .help(tile.help)
+        .checked(tile.active)
+        .h(TILE)
+        .fill(if tile.active {
+            theme.selected_bg
+        } else {
+            theme.bar
+        })
+        .hover(theme.hover)
+        .child(slot(tile.glyph, 20.0, ink).h(TILE));
+    if !expanded {
+        return button.w(TILE);
+    }
+    button.child(
+        text(tile.name)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate()
+            .font(theme.ui(kit))
+            .color(if tile.active { theme.ink } else { ink })
+            .a11y_hidden(),
+    )
 }
 
 /// The Home button, with how many pull requests wait in the first view of the
@@ -208,15 +378,15 @@ fn home_tile(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     } else {
         "Home (Q)"
     };
-    let tile = icon_tile(
-        "btn-home",
+    let home = Tile {
+        key: "btn-home",
         label,
-        help.to_string(),
-        &HOME_ICON,
-        on_home,
-        theme,
-    )
-    .on_press(|st: &mut AppState| st.toggle_home());
+        help: help.to_string(),
+        glyph: &HOME_ICON,
+        name: "Home",
+        active: on_home,
+    };
+    let tile = tile(home, s, theme, kit).on_press(|st: &mut AppState| st.toggle_home());
     if count == 0 {
         return tile;
     }
@@ -225,15 +395,17 @@ fn home_tile(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     } else {
         count.to_string()
     };
-    tile.child(
-        row()
-            .pin(None, Some(0.0), Some(0.0), None)
-            .px(4.0)
-            .radius(7.0)
-            .fill(theme.accent)
-            .a11y_hidden()
-            .child(text(shown).font(theme.small(kit)).color(theme.on_accent)),
-    )
+    let badge = row()
+        .px(4.0)
+        .radius(7.0)
+        .fill(theme.accent)
+        .a11y_hidden()
+        .child(text(shown).font(theme.small(kit)).color(theme.on_accent));
+    tile.child(if s.strip_expanded() {
+        badge
+    } else {
+        badge.pin(None, Some(0.0), Some(0.0), None)
+    })
 }
 
 /// The element of an item's tile.
@@ -258,87 +430,153 @@ pub const SHOW_ITEM: &str = "show-item";
 pub const CLOSE_ITEM: &str = "close-item";
 
 /// How far a review has come, as a thin bar.
-fn progress_bar(status: ItemStatus, theme: &GuiTheme) -> El {
-    const WIDTH: f32 = 28.0;
+fn progress_bar(status: ItemStatus, width: f32, theme: &GuiTheme) -> El {
     row()
-        .w(WIDTH)
+        .w(width)
         .h(3.0)
         .radius(1.5)
         .fill(theme.border)
         .a11y_hidden()
         .child(
-            el().w((WIDTH * status.progress()).round())
+            el().w((width * status.progress()).round())
                 .h(3.0)
                 .radius(1.5)
                 .fill(theme.good),
         )
 }
 
-/// The tile of an open item: its icon, a pull request's number, and how far the review has come.
-/// The strip has no room for the name of a branch: the tooltip has it, and the title bar while it
-/// shows. `place` is its position from one, for the key that shows it.
-fn item_tile(
+/// What an item shows below its icon: a pull request's number, and how far the review has come.
+/// There is no room for the name of a branch: the tooltip has it, and the title bar while it
+/// shows.
+fn small_item(
+    tile: El,
     item: &OpenItem,
     status: ItemStatus,
+    colors: [rune::Color; 2],
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
+    let [accent, ink] = colors;
+    let number = item.title.number().map(|number| {
+        text(number.to_string())
+            .font(theme.small(kit))
+            .color(ink)
+            .max_w(STRIP_WIDTH - 16.0)
+            .truncate()
+            .a11y_hidden()
+    });
+    let (glyph, padding, gap) = match number {
+        Some(_) => (16.0, 6.0, 3.0),
+        None => (20.0, 9.0, 6.0),
+    };
+    tile.w(STRIP_WIDTH - 6.0)
+        .py(padding)
+        .gap(gap)
+        .child(slot(item.title.kind.icon(), glyph, accent))
+        .children(number)
+        // There is no review of files that are only read, so nothing to be far with.
+        .child(match item.title.kind {
+            OpenKind::Files => el().h(3.0),
+            _ => progress_bar(status, 28.0, theme),
+        })
+}
+
+/// What an item shows beside its icon: the repository, what of it is open, and the folder where
+/// another item says the same. `width` is how wide the strip is.
+fn named_item(
+    tile: El,
+    item: &OpenItem,
+    status: ItemStatus,
+    active: bool,
+    colors: [rune::Color; 2],
+    width: f32,
+    (theme, kit): (&GuiTheme, &Kit),
+) -> El {
+    const WAITS: f32 = 9.0;
+    let [accent, ink] = colors;
+    let line = |words: String| text(words).truncate().min_w(0.0).a11y_hidden();
+    let quiet = |words: String| line(words).font(theme.small(kit)).color(theme.muted);
+    let number = item.title.number().map(|number| {
+        // Never cut: half a number names nothing.
+        text(format!("#{number}"))
+            .font(theme.ui(kit))
+            .color(theme.ink_secondary)
+            .a11y_hidden()
+    });
+    let name = line(item.title.name.clone())
+        .shrink()
+        .font(if active {
+            theme.ui_semibold(kit)
+        } else {
+            theme.ui(kit)
+        })
+        .color(ink);
+    let folder = item.folder.as_ref();
+    // Both insets of the strip, the icon, the room at the end and the line around the strip.
+    let bar = width - 2.0 * INSET - TILE - INSET - 1.0;
+    // Beside the repository, whose name is the short one, so what is open keeps its room.
+    let waits = status.waiting.then(|| {
+        el().w(WAITS)
+            .h(WAITS)
+            .radius(WAITS / 2.0)
+            .fill(theme.warn)
+            .a11y_hidden()
+    });
+    let repository = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(quiet(item.title.repository.clone()).grow(1.0))
+        .children(waits);
+    let words = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(1.0)
+        .child(repository)
+        .child(row().w_full().gap(5.0).children(number).child(name))
+        .children(folder.map(|folder| quiet(format!("in {folder}"))))
+        .children((item.title.kind != OpenKind::Files).then(|| {
+            row()
+                .pt(3.0)
+                .a11y_hidden()
+                .child(progress_bar(status, bar, theme))
+        }));
+    tile.py(6.0)
+        .gap(0.0)
+        .child(slot(item.title.kind.icon(), 20.0, accent))
+        .child(words)
+}
+
+/// An open item. `place` is its position from one, for the key that shows it.
+fn item_tile(
+    s: &AppState,
+    item: &OpenItem,
     place: usize,
     active: bool,
     theme: &GuiTheme,
     kit: &Kit,
 ) -> El {
     let id = item.id;
-    let spoken = format!("{}{}", item.title.spoken(), status.spoken());
+    let status = s.item_status(item);
+    let expanded = s.strip_expanded();
+    let spoken = format!("{}{}", item.spoken(), status.spoken());
     let ink = if active {
         theme.ink
     } else {
         theme.ink_secondary
     };
+    let accent = if active { theme.accent } else { ink };
     let mut help = spoken.clone();
     if place <= 9 {
         help.push_str(&format!(" ({})", shortcut(&place.to_string())));
     }
-    let number = match item.title.kind {
-        OpenKind::PullRequest(number) => Some(
-            text(number.to_string())
-                .font(theme.small(kit))
-                .color(ink)
-                .max_w(STRIP_WIDTH - 16.0)
-                .truncate()
-                .a11y_hidden(),
-        ),
-        OpenKind::Worktree | OpenKind::Comparison | OpenKind::Files => None,
-    };
-    let (glyph, padding, gap) = match number {
-        Some(_) => (16.0, 6.0, 3.0),
-        None => (20.0, 9.0, 6.0),
-    };
-    let mut tile = col()
+    let tile = strip_button(expanded)
         .key(open_item_key(id))
-        .role("button")
-        .focusable(true)
-        .keyboard_focus_only()
-        .press_on_return()
         .label(spoken)
         .help(help)
         .checked(active)
-        .w(STRIP_WIDTH - 6.0)
-        .py(padding)
-        .gap(gap)
-        .items_center()
-        .radius(8.0)
         .fill(if active { theme.selected_bg } else { theme.bar })
         .hover(theme.hover)
-        .cursor(Cursor::Pointer)
-        .child(
-            icon(item.title.kind.icon(), glyph)
-                .color(if active { theme.accent } else { ink })
-                .a11y_hidden(),
-        )
-        .children(number)
-        // There is no review of files that are only read, so nothing to be far with.
-        .child(match item.title.kind {
-            OpenKind::Files => el().h(3.0),
-            _ => progress_bar(status, theme),
-        })
         .on_press(move |st: &mut AppState| st.switch_to_item(id))
         .on_middle_press(move |st: &mut AppState| st.close_item(id))
         .on_secondary_press(move |st: &mut AppState, at: PointerPress, tx: &mut Tx| {
@@ -355,6 +593,20 @@ fn item_tile(
                 },
             );
         });
+    let mut tile = if expanded {
+        let width = s.strip_width();
+        named_item(
+            tile,
+            item,
+            status,
+            active,
+            [accent, ink],
+            width,
+            (theme, kit),
+        )
+    } else {
+        small_item(tile, item, status, [accent, ink], theme, kit)
+    };
     if active {
         tile = tile.child(
             el().pin(Some(0.0), Some(8.0), None, Some(8.0))
@@ -364,7 +616,7 @@ fn item_tile(
                 .a11y_hidden(),
         );
     }
-    if status.waiting {
+    if status.waiting && !expanded {
         tile = tile.child(
             el().pin(None, Some(4.0), Some(4.0), None)
                 .w(9.0)
@@ -382,10 +634,12 @@ fn item_tiles(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     // Home covers the review: nothing of it is what shows.
     let active = s.open_items.active().filter(|_| !s.covers_review());
     let mut tiles = col().w_full().gap(4.0).items_center();
+    if s.strip_expanded() {
+        tiles = tiles.px(INSET);
+    }
     for (at, item) in s.open_items.items().iter().enumerate() {
-        let status = s.item_status(item);
         let shown = active == Some(item.id);
-        tiles = tiles.child(item_tile(item, status, at + 1, shown, theme, kit));
+        tiles = tiles.child(item_tile(s, item, at + 1, shown, theme, kit));
     }
     kit.scroll_bar(
         col()
@@ -400,51 +654,80 @@ fn item_tiles(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     )
 }
 
-/// The strip: Home, what is open, **+** and, at the bottom, Settings.
+/// The strip: Home, what is open, **+** and, at the bottom, Settings and the switch of its width.
 pub(crate) fn render_strip(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    let expanded = s.strip_expanded();
+    // The items scroll, and their bar is at the edge of the strip: everything else is inset.
+    let inset = |child: El| {
+        let line = row().w_full().justify_center();
+        if expanded { line.px(INSET) } else { line }.child(child)
+    };
+    let more = Tile {
+        key: "btn-open-more",
+        label: "Open something else".to_string(),
+        help: format!(
+            "Open a pull request, worktree or branch ({})",
+            shortcut("L")
+        ),
+        glyph: &PLUS_ICON,
+        name: "Open something else",
+        active: false,
+    };
+    let settings = Tile {
+        key: "btn-settings",
+        label: "Settings".to_string(),
+        help: format!("Settings ({})", shortcut(",")),
+        glyph: &SETTINGS_ICON,
+        name: "Settings",
+        active: s.settings.open,
+    };
+    let (verb, glyph) = match expanded {
+        true => ("Collapse", &COLLAPSE_ICON),
+        false => ("Expand", &EXPAND_ICON),
+    };
+    let switch = Tile {
+        key: STRIP_SWITCH_KEY,
+        label: format!("{verb} the strip"),
+        help: format!("{verb} the strip ({STRIP_SHORTCUT})"),
+        glyph,
+        name: verb,
+        active: false,
+    };
     let strip = col()
         .key(STRIP_KEY)
         .role("navigation")
         .label("Open work")
-        .w(STRIP_WIDTH)
+        .w(s.strip_width())
         .h_full()
         .py(8.0)
         .gap(6.0)
         .items_center()
         .fill(theme.bar)
         .border_sides([0.0, 1.0, 0.0, 0.0], theme.border)
-        .child(home_tile(s, theme, kit))
-        .child(el().w(24.0).h(1.0).fill(theme.border));
+        .child(inset(home_tile(s, theme, kit)))
+        .child(inset(
+            el().w(if expanded {
+                s.strip_width() - 2.0 * INSET - 1.0
+            } else {
+                24.0
+            })
+            .h(1.0)
+            .fill(theme.border),
+        ));
     let strip = if s.open_items.items().is_empty() {
         strip
     } else {
         strip.child(item_tiles(s, theme, kit))
     };
     strip
-        .child(
-            icon_tile(
-                "btn-open-more",
-                "Open something else".to_string(),
-                format!(
-                    "Open a pull request, worktree or branch ({})",
-                    shortcut("L")
-                ),
-                &PLUS_ICON,
-                false,
-                theme,
-            )
-            .on_press(|st: &mut AppState| st.toggle_switcher()),
-        )
+        .child(inset(
+            tile(more, s, theme, kit).on_press(|st: &mut AppState| st.toggle_switcher()),
+        ))
         .child(el().grow(1.0).min_h(0.0))
-        .child(
-            icon_tile(
-                "btn-settings",
-                "Settings".to_string(),
-                format!("Settings ({})", shortcut(",")),
-                &SETTINGS_ICON,
-                s.settings.open,
-                theme,
-            )
-            .on_press(|st: &mut AppState| st.toggle_settings()),
-        )
+        .child(inset(
+            tile(settings, s, theme, kit).on_press(|st: &mut AppState| st.toggle_settings()),
+        ))
+        .child(inset(
+            tile(switch, s, theme, kit).on_press(|st: &mut AppState| st.toggle_strip()),
+        ))
 }

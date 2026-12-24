@@ -339,11 +339,12 @@ impl AppState {
         WindowLayout {
             outline_shown: !self.outline.hidden,
             outline_height: self.outline.height,
+            strip_expanded: self.strip.expanded,
         }
     }
 
-    /// For a start that opens a window: the Outline is as the last window left it, and what is
-    /// chosen from now on is kept for the next.
+    /// For a start that opens a window: the Outline and the strip are as the last window left
+    /// them, and what is chosen from now on is kept for the next.
     pub fn with_window_layout(mut self) -> Self {
         // Read here, before the window opens, as the settings are.
         if let Some(file) = self.config_paths.window_layout_file() {
@@ -351,6 +352,7 @@ impl AppState {
             self.outline.keeper = LayoutKeeper::start(file.to_path_buf(), layout);
             self.outline.hidden = !layout.outline_shown;
             self.outline.height = layout.outline_height;
+            self.strip.expanded = layout.strip_expanded;
             self.sync_symbol_list();
         }
         self

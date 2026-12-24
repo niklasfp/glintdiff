@@ -441,14 +441,14 @@ Up to 12 recently opened repositories are remembered: for the desktop app's Home
 
 ## The layout of the desktop window
 
-Whether the [Outline](features.md#the-outline-of-the-desktop-app) shows and how high you made it is kept in a state file of its own, next to the recent repositories, and is no setting in `config.toml`:
+Whether the [Outline](features.md#the-outline-of-the-desktop-app) shows, how high you made it, and whether the [strip](features.md#the-strip-and-the-switcher) shows names is kept in a state file of its own, next to the recent repositories, and is no setting in `config.toml`:
 
 | Platform | State file |
 | --- | --- |
 | macOS, Linux | `$XDG_STATE_HOME/glintdiff/window.json` when `XDG_STATE_HOME` is an absolute path, otherwise `~/.local/state/glintdiff/window.json` |
 | Windows | `%LOCALAPPDATA%\glintdiff\window.json` |
 
-`GLINTDIFF_CONFIG` does not move this file. With two windows open, the one that changed last is kept. A missing or damaged file shows the Outline at its usual height.
+`GLINTDIFF_CONFIG` does not move this file. With two windows open, the one that changed last is kept. A missing or damaged file shows the Outline at its usual height, and the strip with icons alone.
 
 ## Worktrees trusted for Code Mode
 

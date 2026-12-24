@@ -302,7 +302,7 @@ impl AppState {
         group(
             "OPEN",
             items
-                .filter(|item| has(&item.title.spoken()))
+                .filter(|item| has(&item.spoken()))
                 .map(|item| SwitcherRow::Item(item.id))
                 .collect(),
         );
@@ -1174,11 +1174,14 @@ fn item_row(s: &AppState, item: &OpenItem, theme: &GuiTheme, kit: &Kit) -> El {
     if status.waiting {
         detail.push("an agent waits for your answer".to_string());
     }
+    if let Some(folder) = &item.folder {
+        detail.insert(1, format!("in {folder}"));
+    }
     if s.open_items.active() == Some(id) {
         detail.push("on screen".to_string());
     }
     let close = end_button(format!("switcher-close-{id}"), "✕", theme, kit)
-        .label(format!("Close {}", title.spoken()))
+        .label(format!("Close {}", item.spoken()))
         .help("Takes it out of the strip. Nothing else happens to it.")
         .on_press(move |st: &mut AppState| {
             // Another item shows in place of the one on screen, and of the one on its way.

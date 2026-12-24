@@ -78,6 +78,7 @@ impl AppState {
             || self.composer_open
             || self.changes.scope.is_some()
             || self.list_ui.order_menu.is_some()
+            || self.file_head.menu.is_some()
             || self.thread_dialog.is_some()
             || self.open_pr.open
             || (self.queue.snooze.is_some() && self.shows_home() && !self.settings.open)

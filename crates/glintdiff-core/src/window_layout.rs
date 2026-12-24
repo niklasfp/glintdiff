@@ -1,5 +1,6 @@
 //! What the desktop app's window remembers of its panes from one start to the next: whether the
-//! Outline is shown below the files, and how high it is.
+//! Outline is shown below the files and how high it is, and whether the strip of open work shows
+//! names beside its icons.
 //!
 //! It is state and not a setting, so it is kept beside the recently opened repositories, in the
 //! file [`crate::config_paths::ConfigPaths::window_layout_file`] names, and never in
@@ -25,6 +26,8 @@ pub struct WindowLayout {
     pub outline_shown: bool,
     /// How high the reader made the Outline, in points. `None` while that is left to the app.
     pub outline_height: Option<f32>,
+    /// The strip shows names beside its icons, where the window has room for them.
+    pub strip_expanded: bool,
 }
 
 impl Default for WindowLayout {
@@ -32,6 +35,7 @@ impl Default for WindowLayout {
         Self {
             outline_shown: true,
             outline_height: None,
+            strip_expanded: false,
         }
     }
 }
@@ -40,6 +44,10 @@ impl Default for WindowLayout {
 struct Stored {
     version: u32,
     outline: StoredOutline,
+    /// Read as whatever it is: a version that does not know it leaves it out, and one that says
+    /// nothing leaves the rest.
+    #[serde(default)]
+    strip: serde_json::Value,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -59,12 +67,13 @@ impl WindowLayout {
             .flatten()
             .and_then(|text| serde_json::from_str::<Stored>(&text).ok())
             .filter(|stored| stored.version == FILE_VERSION);
-        let Some(Stored { outline, .. }) = stored else {
+        let Some(Stored { outline, strip, .. }) = stored else {
             return Self::default();
         };
         Self {
             outline_shown: outline.shown,
             outline_height: outline.height.filter(|h| *h > 0.0 && *h <= MAX_HEIGHT),
+            strip_expanded: strip["expanded"].as_bool().unwrap_or(false),
         }
     }
 
@@ -76,6 +85,7 @@ impl WindowLayout {
                 shown: self.outline_shown,
                 height: self.outline_height,
             },
+            strip: serde_json::json!({ "expanded": self.strip_expanded }),
         };
         let text = serde_json::to_string_pretty(&stored)
             .map_err(|e| CoreError::Io(std::io::Error::other(e)))?;
@@ -96,6 +106,7 @@ mod tests {
             WindowLayout {
                 outline_shown: false,
                 outline_height: Some(312.5),
+                strip_expanded: true,
             },
             WindowLayout::default(),
         ] {
@@ -126,6 +137,13 @@ mod tests {
             std::fs::write(&file, text).unwrap();
             let read = WindowLayout::load(&file);
             assert_eq!((read.outline_shown, read.outline_height), (false, None));
+        }
+        // The file of a version without the strip, and one that says nothing usable of it.
+        for strip in ["", r#","strip":4"#, r#","strip":{"expanded":"yes"}"#] {
+            let text = format!(r#"{{"version":1,"outline":{{"shown":false}}{strip}}}"#);
+            std::fs::write(&file, text).unwrap();
+            let read = WindowLayout::load(&file);
+            assert_eq!((read.outline_shown, read.strip_expanded), (false, false));
         }
     }
 }

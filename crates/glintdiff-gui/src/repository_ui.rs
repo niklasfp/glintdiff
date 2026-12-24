@@ -908,6 +908,7 @@ impl AppState {
         next.inspector_tab = self.inspector_tab;
         next.pane_lines = std::mem::take(&mut self.pane_lines);
         next.outline = self.outline.for_another_review();
+        next.strip = std::mem::take(&mut self.strip);
         next.frame = self.frame.for_another_review();
         // The strip lists the open work of the window. Where the reader was in the review left
         // behind is with its item, and the new one starts with views of its own.

@@ -24,7 +24,6 @@ use crate::finish_ui::{FinishUi, SideForm};
 use crate::frame_ui::WindowTab;
 use crate::review_bar::BarUi;
 use crate::rows::NavRows;
-use crate::strip_ui::STRIP_WIDTH;
 use crate::theme::GuiTheme;
 use crate::views::rows_land_at_once;
 use crate::{AppState, DiffLayoutMode, InspectorTab, NavFilter, WorkspaceView};
@@ -792,7 +791,7 @@ pub(crate) fn mount_scope_menu(s: &AppState, theme: &GuiTheme, kit: &Kit, overla
         .filter(|_| s.panes().list.is_some())
     {
         Some([x, y, _, height]) => [x, y + height + 4.0],
-        None => [STRIP_WIDTH + 8.0, 110.0],
+        None => [s.strip_width() + 8.0, 110.0],
     };
     overlays.push(crate::dialog_ui::scrim("scope-scrim", theme));
     overlays.push(

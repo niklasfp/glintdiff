@@ -1308,32 +1308,6 @@ fn collect_image_links(blocks: &[MdBlock], out: &mut Vec<String>) {
 // Views
 // ---------------------------------------------------------------------------------------------
 
-/// The `Source | Preview` toggle of a file header, when the focused file has a preview kind.
-pub fn toggle_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
-    let subject = s.preview_subject()?;
-    let on = s.preview.active;
-    let available = subject.unavailable.is_none();
-    let (fill, border, ink) = if on {
-        (theme.selected_bg, theme.accent, theme.accent)
-    } else if available {
-        (theme.bar, theme.border_subtle, theme.ink)
-    } else {
-        (theme.bar, theme.border_subtle, theme.muted)
-    };
-    Some(
-        row()
-            .key("btn-toggle-preview")
-            .px(8.0)
-            .py(4.0)
-            .radius(5.0)
-            .fill(fill)
-            .border(1.0, border)
-            .cursor(Cursor::Pointer)
-            .on_press(|st: &mut AppState| st.toggle_preview())
-            .child(text("Preview").font(theme.small(kit)).color(ink)),
-    )
-}
-
 /// Facts about a previewable file shown under the binary placeholder: what each side is, how
 /// a changed image changed, and why no preview is offered when none is.
 pub fn placeholder_notes(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Vec<El> {

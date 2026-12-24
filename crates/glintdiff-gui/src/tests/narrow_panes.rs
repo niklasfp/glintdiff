@@ -4,6 +4,7 @@
 use super::open_items::{read_at, reading};
 use super::*;
 use crate::changes_ui::COMMENTS_BUTTON_KEY;
+use crate::file_head::{FileAct, MORE_KEY};
 use crate::preview::{DIFF_SCROLL_KEY, SOURCE_SCROLL_KEY};
 use crate::views::{FILE_PATH_COLUMN_KEY, FILE_PATH_KEY};
 
@@ -122,6 +123,78 @@ fn a_long_path_loses_its_first_folders_and_never_the_name_of_its_file() {
     }
 }
 
+const DIFF_ACTS: &[FileAct] = &[
+    FileAct::Comment,
+    FileAct::Source,
+    FileAct::FullFile,
+    FileAct::Back,
+    FileAct::Forward,
+    FileAct::Editor,
+];
+const SOURCE_ACTS: &[FileAct] = &[
+    FileAct::Diff,
+    FileAct::Blame,
+    FileAct::History,
+    FileAct::SourceEditor,
+];
+
+/// The head of a file has one line or two. Each of `acts` is a button in it, whole and over no
+/// other, or in the menu, whose button is there for it. No button is alone on a line.
+pub(super) fn two_lines_at_most(
+    rt: &Runtime<AppState>,
+    header: &str,
+    acts: &[FileAct],
+    case: &str,
+) {
+    let [left, top, width, height] = element_rect(rt, header);
+    let hidden = rt.state.file_head_hidden();
+    let mut buttons: Vec<(&str, [f32; 4])> = Vec::new();
+    for act in acts {
+        let drawn = rt.find(act.key()).is_some();
+        assert_ne!(drawn, hidden.contains(act), "{case}: {act:?}");
+        if drawn {
+            buttons.push((act.key(), element_rect(rt, act.key())));
+        }
+    }
+    assert!(hidden.iter().all(|act| acts.contains(act)), "{hidden:?}");
+    assert_eq!(rt.find(MORE_KEY).is_some(), !hidden.is_empty(), "{case}");
+    for key in [MORE_KEY, "btn-mark-reviewed"] {
+        if rt.find(key).is_some() {
+            buttons.push((key, element_rect(rt, key)));
+        }
+    }
+    let end = |[x, _, w, _]: [f32; 4]| x + w;
+    let middle = |[_, y, _, h]: [f32; 4]| y + h / 2.0;
+    let mut lines: Vec<f32> = vec![middle(element_rect(rt, FILE_PATH_KEY))];
+    for (key, rect) in &buttons {
+        assert!(
+            rect[0] >= left && end(*rect) <= left + width,
+            "{case}: {key}"
+        );
+        assert!(rect[2] >= 20.0, "{case}: {key} is squeezed: {rect:?}");
+        if !lines.iter().any(|line| (line - middle(*rect)).abs() < 4.0) {
+            lines.push(middle(*rect));
+        }
+        let covered = buttons.iter().any(|(other, at)| {
+            other != key
+                && (middle(*at) - middle(*rect)).abs() < 4.0
+                && at[0] < end(*rect)
+                && rect[0] < end(*at)
+        });
+        assert!(!covered, "{case}: {key} is over another");
+    }
+    assert!(lines.len() <= 2, "{case}: {lines:?}");
+    let button_height = buttons[0].1[3];
+    let most = lines.len() as f32 * (button_height + 8.0) + 12.0;
+    assert!(height <= most, "{case}: {height} for {lines:?} from {top}");
+    if let Some(second) = lines.get(1) {
+        let on_it = buttons
+            .iter()
+            .filter(|(_, rect)| (middle(*rect) - second).abs() < 4.0);
+        assert!(on_it.count() >= 2, "{case}: a button is alone");
+    }
+}
+
 /// The name of the file is whole and no button is cut off, whatever is open beside the pane.
 #[test]
 fn a_file_header_has_room_for_the_name_of_the_file_at_every_width() {
@@ -149,10 +222,11 @@ fn a_file_header_has_room_for_the_name_of_the_file_at_every_width() {
                 path[2] >= name.len() as f32 * char_width,
                 "{case}: {path:?}"
             );
-            let (header, last) = match tab {
-                "2" => ("diff-file-header", "btn-mark-reviewed"),
-                _ => ("source-file-header", "btn-source-editor"),
+            let (header, acts, last) = match tab {
+                "2" => ("diff-file-header", DIFF_ACTS, "btn-mark-reviewed"),
+                _ => ("source-file-header", SOURCE_ACTS, "btn-source-history"),
             };
+            two_lines_at_most(&rt, header, acts, &case);
             let ([left, _, wide, _], button) = (element_rect(&rt, header), element_rect(&rt, last));
             // What is beyond the column is cut off.
             let column = element_rect(&rt, FILE_PATH_COLUMN_KEY);
@@ -168,10 +242,6 @@ fn a_file_header_has_room_for_the_name_of_the_file_at_every_width() {
                     button[1] <= middle && middle <= button[1] + button[3],
                     "{case}: {button:?} beside {path:?}"
                 );
-                for other in ["btn-file-comment", "btn-jump-back", "btn-open-editor"] {
-                    let [x, _, w, _] = element_rect(&rt, other);
-                    assert!(x + w <= button[0], "{case}: {other}");
-                }
             }
         }
     }
@@ -200,7 +270,7 @@ fn the_code_does_not_slide_when_the_file_header_takes_another_line() {
     for (tab, scroll) in [("2", DIFF_SCROLL_KEY), ("4", SOURCE_SCROLL_KEY)] {
         let mut state = AppState::from_config(fx.config.clone(), false);
         state.select_file(PRICING);
-        let mut rt = Runtime::new(state, view, (900.0, 820.0), Env::new(true, 2.0));
+        let mut rt = Runtime::new(state, view, (760.0, 820.0), Env::new(true, 2.0));
         rt.on_key = Some(handle_key);
         rt.poll = Some(crate::poll_state);
         settle(&mut rt);

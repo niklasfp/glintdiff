@@ -179,6 +179,7 @@ On Linux and Windows `Ctrl` takes the place of `⌘`.
 | `A` | Show the assistant beside the changes or the file, with the keyboard in its question box |
 | `gt` / `gT` | Next / previous tab of the panel on the right |
 | `⌘B` / `b` | Show or hide the list on the left. In Commits only `⌘B` does it. In a window too narrow for both the list and the panel on the right, the list folds away and `b` shows it in the panel's place |
+| `⇧⌘B` | Show the names in the strip on the left, or its icons alone. The button at its bottom does the same |
 | `⌥←` / `⌥→` (`Alt`) | Move the line beside the pane that has the keyboard to the left / right: the one of the list, of the panel on the right, of the message in Commits or of the details on Home. From the main pane it is the line of the list, or of the panel while the list is hidden. **Reset Pane Sizes** in the command palette puts them all back |
 | `⌥↑` / `⌥↓` (`Alt`) | Move the line between the list and the Outline up / down |
 | `gs` | Go to the Outline below the list, on every side of Code. It comes on screen when it is put away or the list is hidden |

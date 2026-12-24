@@ -1337,19 +1337,6 @@ fn said_at(s: &AppState, seconds: i64) -> String {
         .unwrap_or_default()
 }
 
-/// The **History** button above the file.
-pub(crate) fn history_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    crate::code_ui::header_toggle(
-        "btn-source-history",
-        "History",
-        s.file_time_open(),
-        "The file through time (H)",
-        |st: &mut AppState| st.toggle_file_time(),
-        theme,
-        kit,
-    )
-}
-
 /// The strip between the header of the file and its text: which version shows and what can be
 /// done with it, and the commits while they are open.
 pub(crate) fn render_strip(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
