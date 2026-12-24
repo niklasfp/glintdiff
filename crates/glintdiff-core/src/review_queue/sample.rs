@@ -425,9 +425,39 @@ fn sample_local_facts() -> Vec<(QueueItemKey, LocalFacts)> {
     ]
 }
 
+/// What the list says of the checks of a sample row; none have run on a row of another sample.
+fn sample_ci(item: &QueueItem) -> Known<CiRollup> {
+    if !sample_items().iter().any(|sample| sample.key == item.key) {
+        return Known::Known(CiRollup::None);
+    }
+    let id = format!("PR_{}_{}", item.key.repo_path, item.key.number);
+    let mut enriched = sample_enrichment().into_iter();
+    enriched
+        .find(|(of, _)| *of == id)
+        .map_or(Known::Unknown, |(_, enrichment)| enrichment.ci)
+}
+
+/// Two checks that add up to `ci`.
+fn sample_checks(ci: CiRollup) -> Vec<CheckLine> {
+    let last = match ci {
+        CiRollup::None => return Vec::new(),
+        CiRollup::Passing => CheckOutcome::Passed,
+        CiRollup::Failing => CheckOutcome::Failed,
+        CiRollup::Pending => CheckOutcome::Pending,
+    };
+    let check = |name: &str, outcome| CheckLine {
+        name: name.to_string(),
+        outcome,
+    };
+    vec![
+        check("build", CheckOutcome::Passed),
+        check("test (ubuntu)", last),
+    ]
+}
+
 /// The details the host would give for a sample row, read from its host alone: `acme/app
 /// #412` has a description, the issue it closes, two reviews and its checks; every other row
-/// has a short description and no checks.
+/// has a short description. The checks of a row are what the list says of them.
 pub fn sample_detail(item: &QueueItem) -> PullRequestDetail {
     let rich = item.key.repo_path == "acme/app" && item.key.number == 412;
     let (body, closing, reviews, checks, checks_state) = if rich {
@@ -479,6 +509,11 @@ pub fn sample_detail(item: &QueueItem) -> PullRequestDetail {
             CiRollup::None,
         )
     };
+    let (checks, checks_state) = match sample_ci(item) {
+        Known::Known(ci) if !rich => (sample_checks(ci), Known::Known(ci)),
+        Known::Known(_) => (checks, Known::Known(checks_state)),
+        Known::Unknown => (Vec::new(), Known::Unknown),
+    };
     let checks_total = u32::try_from(checks.len()).unwrap_or(u32::MAX);
     PullRequestDetail {
         key: item.key.clone(),
@@ -489,7 +524,7 @@ pub fn sample_detail(item: &QueueItem) -> PullRequestDetail {
         body,
         closing_issues: Known::Known(closing),
         reviews: Known::Known(reviews),
-        checks_state: Known::Known(checks_state),
+        checks_state,
         checks: Known::Known(checks),
         checks_total,
         updated_at: item.updated_at,
@@ -558,6 +593,20 @@ mod tests {
         assert_eq!(local_line(draft, None), None);
         assert_eq!(local_line(rows[3].row, None).as_deref(), Some("not cloned"));
         assert_eq!(queue.status_line(&view, &sample_clock()), "updated 4m ago");
+    }
+
+    #[test]
+    fn the_details_say_the_same_of_the_checks_as_the_list() {
+        let queue = sample_queue(SampleQueue::Rows);
+        let rows = queue.rows(&involvement_view(), None);
+        assert_eq!(rows.len(), 4);
+        for row in rows {
+            let item = &row.row.item;
+            let detail = sample_detail(item);
+            assert_eq!(detail.checks_state, item.ci, "{}", item.key.label());
+            let ran = matches!(item.ci, Known::Known(ci) if ci != CiRollup::None);
+            assert_eq!(detail.checks_total > 0, ran, "{}", item.key.label());
+        }
     }
 
     #[test]
