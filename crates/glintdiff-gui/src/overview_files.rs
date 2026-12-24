@@ -388,7 +388,7 @@ fn group_row(
         format!("{title}, {}", tally.spoken()),
         look,
     )
-    .on_press(move |st: &mut AppState, tx: &mut Tx| st.review_group(&path, tx));
+    .on_press(move |st: &mut AppState, tx: &mut Tx| st.review_file(&path, tx));
     Some(line)
 }
 
@@ -439,7 +439,7 @@ fn folder_row(
             look,
         )
         .help(wrappable(&spoken).into_owned())
-        .on_press(move |st: &mut AppState, tx: &mut Tx| st.review_group(&path, tx)),
+        .on_press(move |st: &mut AppState, tx: &mut Tx| st.review_file(&path, tx)),
     )
 }
 

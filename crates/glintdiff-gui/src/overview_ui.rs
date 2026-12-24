@@ -361,7 +361,7 @@ impl AppState {
         }
     }
 
-    /// Opens the changes of the file at `path`.
+    /// Opens the changes of the file at `path`, with the list open at it.
     pub(crate) fn review_file(&mut self, path: &str, tx: &mut Tx) {
         if !self.acts_on_drawn_repository() {
             return;
@@ -373,18 +373,9 @@ impl AppState {
             return;
         }
         self.show_changes(tx);
+        self.bring_into_list(path);
         self.open_changed_file(path, tx);
         self.list_comes_at(path);
-    }
-
-    /// Opens the changes of the file at `path` for the group or folder it is the first of, with
-    /// the list open at it.
-    pub(crate) fn review_group(&mut self, path: &str, tx: &mut Tx) {
-        if self.acts_on_drawn_repository() {
-            self.show_changes(tx);
-            self.bring_into_list(path);
-            self.review_file(path, tx);
-        }
     }
 
     /// Shows the changed files.

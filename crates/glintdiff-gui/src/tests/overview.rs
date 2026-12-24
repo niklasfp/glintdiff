@@ -1729,3 +1729,51 @@ fn a_folded_description_is_built_no_further_than_it_shows() {
     click_shown(&mut rt, "overview-description-more");
     assert_eq!(items(&rt), folded);
 }
+
+/// A press on a file does what a press on its group does: the list shows the file too.
+#[test]
+fn a_press_on_a_file_brings_it_into_the_list() {
+    let fx = create_fixture();
+    let repo = &fx.config.repo_path;
+    std::fs::write(repo.join("Cargo.lock"), "[[package]]\n").unwrap();
+    git_in(repo, &["add", "."]);
+    git_in(repo, &["commit", "-m", "Lock"]);
+    // Not committed, so it is named in that list too.
+    std::fs::write(repo.join("Cargo.lock"), "[[package]] # 2\n").unwrap();
+    let generated = TriageBucket::GeneratedOrBinary;
+    for key in [
+        file_key("Cargo.lock"),
+        group_key(generated),
+        "overview-uncommitted-0".to_string(),
+    ] {
+        let mut rt = window_of(&fx);
+        assert!(rt.state.collapsed_buckets.contains(&generated));
+        text_key(&mut rt, "1");
+        settle(&mut rt);
+        if !shows(&rt, &key) {
+            // A group of one file is one row, with the key of either.
+            assert_ne!(key, "overview-uncommitted-0");
+            continue;
+        }
+        click_shown(&mut rt, &key);
+        assert_eq!(rt.state.shown_path(), Some("Cargo.lock"), "{key}");
+        assert!(is_in_sight(&rt, "Cargo.lock"), "{key}");
+        assert_eq!(rt.state.status_message, None, "{key}");
+    }
+
+    // A filter that hides the file goes, and not without a word.
+    let mut rt = window_of(&fx);
+    rt.update(|s, _| {
+        s.tree_filter_path.text = "lock".to_string();
+        s.sync_tree_filter_path();
+    });
+    text_key(&mut rt, "1");
+    settle(&mut rt);
+    let key = [file_key(PRICING), group_key(SOURCE)];
+    let key = key.iter().find(|key| shows(&rt, key)).expect("its row");
+    click_shown(&mut rt, key);
+    assert_eq!(rt.state.shown_path(), Some(PRICING));
+    assert!(is_in_sight(&rt, PRICING));
+    let said = rt.state.status_message.clone().unwrap_or_default();
+    assert_eq!(said, "The list shows every changed file again.");
+}
