@@ -341,6 +341,19 @@ uncommitted = "#e3b341" # a line no commit has yet
 
 A built-in theme derives every one of them from its own accent: the four older buckets are steps further towards the pane's background, spaced in contrast and ending at a floor that still has 3:1 against it. A theme that `extends` another inherits the six colours it does not set, and a theme of its own derives the ones it does not name from its own accent.
 
+The colours of the groups of changed files are under `[groups]`, in a theme file, in `[themes.<name>.groups]` and in `[ui.theme_overrides.groups]`. The desktop app shows them in the bar of files, in the list and on the Overview:
+
+```toml
+[groups]
+source = "#6c80bb"
+tests = "#2d7f94"
+config = "#986045"      # Config & Build
+docs = "#7f6675"
+generated = "#868686"   # generated files, lockfiles and binaries
+```
+
+Every built-in theme's five colours have at least 3:1 contrast on its surfaces, can be told apart with a colour blindness, and are none of the colours of a review state. A theme that `extends` another inherits the ones it does not set. In a theme of its own the ones it does not set are the built-in colours, moved towards its text colour until they show.
+
 ## Review Queue
 
 The Review Queue lists open pull requests that involve you across repositories, filtered by saved views. It is opt-in, and a view can also filter on facts a host's search cannot express (unresolved threads, needs re-review, local review progress). The desktop app shows it on Home ([Features](features.md#home-recent-repositories-and-file-menu-desktop-app)); **Turn on the Review Queue** there saves `enabled = true`. The terminal app shows it over a review with `Q` and on the whole screen with `glintdiff queue` ([Features](features.md#the-review-queue-terminal-app)); `Enter` on its off card turns it on. Turning it on reads `config.toml` again and changes only `enabled`; a file that cannot be read is left as it is, and the queue stays off. In both apps' Settings, **Review Queue** has the on/off switch and the refresh interval first, then the view Home opens on and the views ([Editing views in Settings](#editing-views-in-settings)).
@@ -502,7 +515,7 @@ When the terminal UI or the desktop app panics, it writes a crash report into `c
 
 ## Issue tracker patterns in Settings
 
-**Settings → Issue Tracker Patterns** lists the repository's patterns in both apps: add one (key prefix, URL template, numeric or alphanumeric references), edit or remove one, and import the autolink references of the GitHub repository. The desktop app shows what a reference becomes with the pattern while you type it. A pattern that fails validation is refused with the reason and nothing is stored; a stored one that fails it (edited by hand in the database) is listed as ignored and never links.
+**Settings → Issue Tracker Patterns** lists the patterns of the repository that is open in both apps, and says at the top which one that is, by its name on GitHub or its folder. They count in no other repository. Add one (key prefix, URL template, numeric or alphanumeric references), edit or remove one, or import the repository's autolink references, which are the same kind of pattern set up on GitHub. With no repository open, the desktop app offers to open one. The desktop app shows what a reference becomes with the pattern while you type it. A pattern that fails validation is refused with the reason and nothing is stored; a stored one that fails it (edited by hand in the database) is listed as ignored and never links.
 
 This is the one Settings section that is not part of `config.toml`. Patterns belong to the repository and are stored in `.git/glintdiff.db`, shared by its worktrees, the CLI and both apps, so:
 
@@ -510,7 +523,7 @@ This is the one Settings section that is not part of `config.toml`. Patterns bel
 - In the terminal app, **Save** writes `config.toml` only. **Cancel** closes Settings and reverts the unsaved settings; pattern changes already made stay, and the status line says so.
 - **No reset touches them:** the section has no **Reset these** in the desktop app, and in the terminal app `D` and `u` say why they do nothing.
 - **Removing** asks first, because a pattern belongs to the repository and everybody who works in it. The message names the removed prefix and template in full, and the removed pattern is kept in the add form, so adding it again undoes the removal.
-- **Import from GitHub** is the only action that uses the network. It runs only when you activate it, in the background, and merges: stored patterns with other prefixes are kept. GitHub shows autolink references to repository admins only; a failure (remote not on GitHub, no admin access, not signed in) is said in the section.
+- **Import from `owner/repo` on GitHub** is there when the repository has a remote on GitHub, and is the only action that uses the network. It runs only when you activate it, in the background, and merges: stored patterns with other prefixes are kept. GitHub shows autolink references to repository admins only; a failure (no admin access, not signed in) is said in the section, and so is an import that found nothing.
 - The patterns are read again when Settings opens, when the section is opened, and after each change, so a change made elsewhere (`glintdiff autolink add` in a terminal) shows up. In the desktop app a pattern you were typing is still in its card when you leave Settings and come back.
 
 ## MCP servers of the providers

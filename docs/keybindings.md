@@ -13,7 +13,7 @@ switcher. Where a key means something else there, that table counts.
 | `n` / `p` | Next / previous diff hunk, from any pane |
 | `gd` / `Ctrl-]` (in the GUI also `⌘+Click` on macOS, `Ctrl+Click` on Windows and Linux) | Go to definition of the identifier under the cursor. In `glintdiff-gui` also from **Go to Definition** in the code's context menu (macOS and Windows) and in the command palette |
 | `K` | Peek definition in a popup (in `glintdiff-gui` also from **Peek Definition** in the code's context menu on macOS and Windows, and in the command palette) |
-| `Ctrl-o` / `Ctrl-i` | Jump back / forward in navigation history |
+| `Ctrl-o` / `Ctrl-i` | Jump back / forward in navigation history; the desktop app has two arrows for it left of the tabs |
 | `Tab` / `Shift-Tab` | Cycle focus (`Files` → `Diff` → side panel), skipping a pane that is hidden. In `glintdiff-gui` a click in a pane gives it the keyboard too, and the pane that has it is drawn with a ring |
 | `Enter` / `Space` | Activate the selected row: open a file, toggle a group or directory, jump to a symbol or comment; in the diff of `glintdiff`, show 20 more lines of the gap under the cursor (`E` in `glintdiff-gui`, where the cursor rests on lines only) |
 | `v` / `V` | Toggle file `Reviewed` / cycle status (`Unreviewed` / `Reviewed` / `Flagged` / `Question`) |
@@ -24,8 +24,8 @@ switcher. Where a key means something else there, that table counts.
 | `R` / `o` | Resolve / reopen the selected comment in the `Comments` tab of the side panel, while the side panel has the keyboard (elsewhere `o` in `glintdiff-gui` toggles Diff and Source view). On a thread from GitHub they resolve / reopen it on GitHub after a confirmation (`Enter` or `y` sends, `Esc` or `n` sends nothing); in `glintdiff` also on the thread card the diff cursor is on, in `glintdiff-gui` also with the `Resolve` / `Reopen` button of a thread card. On a comment published to GitHub they resolve / reopen it here and then offer the same for its thread on GitHub, behind the same confirmation; in `glintdiff` also on its card the diff cursor is on |
 | `c` on a thread from GitHub, or on a comment published to GitHub | Reply to it on GitHub (a published comment in the thread its copy is in, once a sync has read it): in the `Comments` tab while the side panel has the keyboard, in `glintdiff` also on the comment or thread card the diff cursor is on (`Reply` on the card in `glintdiff-gui`). `Enter` shows the reply in a confirmation, and only `Enter` or `y` there sends it; `Esc` puts the reply aside (it is kept for the thread) or, in the confirmation, goes back to it |
 | `z` | Fold or open a comment card in the diff: in `glintdiff` the card the diff cursor is on, in `glintdiff-gui` the cards under the cursor line (a press on a card's chevron folds one); in the `Comments` tab, the comment under the cursor. Resolved and addressed comments start folded, and so do resolved and outdated threads from GitHub |
-| `s` | Switch diff view (`Auto` ≥ 120 cols split / `Split` / `Unified`; in the desktop app Split or Unified, and Unified while there is no room for two sides) |
-| `w` / `W` | Toggle ignore whitespace / soft-wrap |
+| `s` | Switch diff view (`Auto` ≥ 120 cols split / `Split` / `Unified`; in the desktop app Split or Unified, where Split [makes its room](features.md#the-changed-files)) |
+| `w` / `W` | Hide or show changes of whitespace alone / soft-wrap |
 | `E` / `F` | Expand `+20` context lines around the hunk under the cursor / toggle full file |
 | `L` | Load a file above the size cap anyway |
 | `O` (`o` in GUI) | Toggle the focused file between Diff and read-only Source view |
@@ -38,7 +38,7 @@ switcher. Where a key means something else there, that table counts.
 | `+` / `-` / `0` (Mermaid diagram, `glintdiff-gui`) | Zoom in / zoom out / return to the fitted size, while the pointer is on the diagram card or the diagram has focus. `⌘` or `Ctrl` with the wheel, or a pinch, zooms about the pointer. Drag pans while zoomed in. A plain wheel still scrolls the document, and at the fitted size a wide diagram still scrolls sideways. The terminal app does not draw diagrams, so it has none of these |
 | `I` (preview of a changed image) | Compare the old and the new picture in the next way: 2-up, Swipe, Onion Skin, Difference in `glintdiff-gui`; Side by side, Flip, Difference in `glintdiff` (see [Features](features.md#comparing-a-changed-image)) |
 | `<` / `>` (preview of a changed image) | `glintdiff-gui`: move the Swipe divider left / right, or make the new picture less / more opaque in Onion Skin, 5% at a time. `glintdiff`: show the old / the new picture in Flip |
-| `t` | Go through the orders of the changed files: groups, folders, largest change first, by path, unreviewed first. The desktop app says the new one in the status bar and has them as a menu too, **Order** above the list |
+| `t` | Go through the orders of the changed files: groups, folders, largest change first, by path, unreviewed first. The desktop app says the new one in the status bar and has them as a menu too, **Order** above the list; on Commits it goes through those of the files of a commit, without the last |
 | `a` | Toggle navigator scope (`Changed` ↔ `All Files`) |
 | `u` / `f` | Filter `Unreviewed only` / `Flagged or Stale only` (**Look again** in the desktop app) |
 | `b` / `[` | Toggle the file navigator on the left |
@@ -197,7 +197,7 @@ On Linux and Windows `Ctrl` takes the place of `⌘`.
 | `j` / `k`, `Enter`, `h` / `l` in the list of Commits | Next / previous row, where a file of the open commit shows as the cursor gets to it / open the commit, or give its diff the keyboard / fold / unfold its files |
 | `b` in Commits | Open the files at the commit |
 | `f` / `m` / `a` in Commits | Filter by author or message / leave merges out / the commits of every branch, where the item has none of its own |
-| `⌘L` / `gw` | Open the switcher: what is open, pull requests, and the worktrees, branches and tags of this repository. The name in the title bar and **+** in the strip open it too |
+| `⌘L` / `gw` | Open the switcher: what is open, pull requests, the worktrees, branches and tags of this repository, and other repositories. The name in the title bar and **+** in the strip open it too |
 | `#` | Open the switcher for a pull request number, `owner/repo#123` or a URL |
 | `⌘1` – `⌘9` | Go to an open item of the strip, by its place. It comes back at the tab, file, line and scroll position you left |
 | `Q` | Show Home, and go back to the review |
@@ -216,6 +216,9 @@ on its way. What else a row offers is named below the list, and a right click ha
 
 A number opens that pull request of this repository. With no repository open, `↓` / `↑` choose
 the repository a bare number is opened in.
+
+The path of a folder offers the repository it is in. **Open a Folder…** is the last row for
+`↓`, and `⌘O` (`Ctrl+Shift+O` on Linux and Windows) shows the folder picker from here too.
 
 An item of the strip is closed with a middle click, from its right-click menu, with `✕` in the
 switcher, or with **Close** in the command palette. Tabs and the buttons of the strip and the
