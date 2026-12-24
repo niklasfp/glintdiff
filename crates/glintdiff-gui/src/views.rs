@@ -421,7 +421,7 @@ fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .child(list);
-    crate::symbols_ui::pane_with_outline(s, "File navigator", header, list, theme, kit)
+    crate::symbols_ui::pane_with_outline(s, "Files", header, list, theme, kit)
 }
 
 /// Row `index` of the file navigator. What a row shows is read from `entries` here, when
@@ -899,36 +899,14 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
         );
         content = content.children(crate::preview::placeholder_notes(s, theme, kit));
     } else if focused.diff.truncated {
-        let path_owned = focused.stat.path.clone();
-        content = content.child(
-            row()
-                .gap(10.0)
-                .center_y()
-                .child(
-                    text(not_loaded_note(
-                        focused.blobs.old_size,
-                        focused.blobs.new_size,
-                    ))
-                    .font(theme.ui(kit))
-                    .color(theme.ink),
-                )
-                .child(
-                    row()
-                        .key("btn-load-anyway")
-                        .px(8.0)
-                        .py(4.0)
-                        .radius(5.0)
-                        .fill(theme.accent)
-                        .on_press(move |st: &mut AppState| {
-                            st.load_whole(&path_owned, MainViewMode::Diff)
-                        })
-                        .child(
-                            text("Load anyway")
-                                .font(theme.small(kit))
-                                .color(theme.on_accent),
-                        ),
-                ),
-        );
+        content = content.child(not_loaded_row(
+            "btn-load-anyway",
+            not_loaded_note(focused.blobs.old_size, focused.blobs.new_size),
+            &focused.stat.path,
+            MainViewMode::Diff,
+            theme,
+            kit,
+        ));
     }
     if focused.has_no_lines() {
         // Under the notice: every comment of the row, whatever it is anchored to, because
@@ -1221,34 +1199,14 @@ fn render_source_pane(
         );
         content = content.children(crate::preview::placeholder_notes(s, theme, kit));
     } else if sv.blob.truncated {
-        let path_owned = sv.path.clone();
-        content = content.child(
-            row()
-                .gap(10.0)
-                .center_y()
-                .child(
-                    text(not_loaded_note(sv.blob.size, sv.blob.size))
-                        .font(theme.ui(kit))
-                        .color(theme.ink),
-                )
-                .child(
-                    row()
-                        .key("btn-source-load-anyway")
-                        .px(8.0)
-                        .py(4.0)
-                        .radius(5.0)
-                        .fill(theme.accent)
-                        .cursor(Cursor::Pointer)
-                        .on_press(move |st: &mut AppState| {
-                            st.load_whole(&path_owned, MainViewMode::Source)
-                        })
-                        .child(
-                            text("Load anyway")
-                                .font(theme.small(kit))
-                                .color(theme.on_accent),
-                        ),
-                ),
-        );
+        content = content.child(not_loaded_row(
+            "btn-source-load-anyway",
+            not_loaded_note(sv.blob.size, sv.blob.size),
+            &sv.path,
+            MainViewMode::Source,
+            theme,
+            kit,
+        ));
     } else if !lines.is_empty() {
         s.main_list_mounted();
         let look = Rc::new(RowLook::new(theme, kit, syn));
@@ -2610,6 +2568,40 @@ pub(crate) enum CardPlace {
 /// What a comment published to GitHub has where its Edit button would be: "published to
 /// GitHub", a link to it there when there is one, and `Reply`, which replies in its thread on
 /// GitHub (said to need a sync while that thread has not been read).
+/// In the place of a file over the load limit: `note`, which says so, and the button that loads
+/// it whole. With little room the button goes below the note.
+fn not_loaded_row(
+    button: &'static str,
+    note: String,
+    path: &str,
+    mode: MainViewMode,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
+    let path = path.to_string();
+    row()
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .flex_wrap()
+        .child(text(note).wrap().font(theme.ui(kit)).color(theme.ink))
+        .child(
+            row()
+                .key(button)
+                .px(8.0)
+                .py(4.0)
+                .radius(5.0)
+                .fill(theme.accent)
+                .cursor(Cursor::Pointer)
+                .on_press(move |st: &mut AppState| st.load_whole(&path, mode))
+                .child(
+                    text("Load anyway")
+                        .font(theme.small(kit))
+                        .color(theme.on_accent),
+                ),
+        )
+}
+
 fn published_controls(s: &AppState, c: &ReviewComment, theme: &GuiTheme, kit: &Kit) -> El {
     let cid = c.id;
     let thread = s.published_thread(cid);
@@ -2624,26 +2616,35 @@ fn published_controls(s: &AppState, c: &ReviewComment, theme: &GuiTheme, kit: &K
     }
     .key(format!("comment-locked-{cid}"))
     .font(theme.small(kit));
-    row().gap(8.0).center_y().child(label).child(
-        row()
-            .key(format!("published-reply-btn-{cid}"))
-            .role("button")
-            .label("Reply on GitHub")
-            .help("Reply in its thread on GitHub")
-            .px(6.0)
-            .py(2.0)
-            .radius(4.0)
-            .fill(theme.panel)
-            .cursor(Cursor::Pointer)
-            .on_press(move |st: &mut AppState, tx: &mut Tx| {
-                st.reply_to_published(cid);
-                if st.thread_dialog.is_some() {
-                    tx.focus_when_shown(crate::thread_actions_ui::THREAD_REPLY_INPUT_KEY, false);
-                    st.pending_focus = None;
-                }
-            })
-            .child(text("Reply").font(theme.small(kit)).color(theme.muted)),
-    )
+    row()
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .max_w_full()
+        .child(label)
+        .child(
+            row()
+                .key(format!("published-reply-btn-{cid}"))
+                .role("button")
+                .label("Reply on GitHub")
+                .help("Reply in its thread on GitHub")
+                .px(6.0)
+                .py(2.0)
+                .radius(4.0)
+                .fill(theme.panel)
+                .cursor(Cursor::Pointer)
+                .on_press(move |st: &mut AppState, tx: &mut Tx| {
+                    st.reply_to_published(cid);
+                    if st.thread_dialog.is_some() {
+                        tx.focus_when_shown(
+                            crate::thread_actions_ui::THREAD_REPLY_INPUT_KEY,
+                            false,
+                        );
+                        st.pending_focus = None;
+                    }
+                })
+                .child(text("Reply").font(theme.small(kit)).color(theme.muted)),
+        )
 }
 
 pub(crate) fn render_inline_comment_card(
@@ -2710,6 +2711,8 @@ pub(crate) fn render_inline_comment_card(
                     row()
                         .gap(8.0)
                         .center_y()
+                        .flex_wrap()
+                        .max_w_full()
                         .child(if c.github_comment_id.is_some() {
                             published_controls(s, c, theme, kit)
                         } else {
@@ -2847,7 +2850,7 @@ pub(crate) fn render_file_info_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -
             .gap(10.0)
             .child(
                 text("File")
-                    .w(84.0)
+                    .w(theme.text_width(84.0))
                     .font(theme.small(kit))
                     .color(theme.muted),
             )
@@ -2890,7 +2893,7 @@ pub(crate) fn render_file_info_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -
                     })
                     .child(
                         text(info.label)
-                            .w(84.0)
+                            .w(theme.text_width(84.0))
                             .font(theme.small(kit))
                             .color(theme.muted),
                     )
@@ -2954,7 +2957,7 @@ pub(crate) fn render_file_info_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -
                 })
                 .child(
                     text(info.label)
-                        .w(84.0)
+                        .w(theme.text_width(84.0))
                         .font(theme.small(kit))
                         .color(theme.muted),
                 )

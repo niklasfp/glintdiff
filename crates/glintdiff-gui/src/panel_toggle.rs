@@ -14,7 +14,7 @@ use crate::theme::GuiTheme;
 /// One of the panels beside the diff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidePanel {
-    /// The file navigator, on the left.
+    /// The list on the left: files or commits.
     Navigator,
     /// The symbols of the file, below the navigator.
     Outline,
@@ -77,7 +77,7 @@ impl SidePanel {
     /// What the panel is called: the toggle's accessible name.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Navigator => "File navigator",
+            Self::Navigator => "List",
             Self::Outline => "Outline",
             Self::Inspector => "Side panel",
         }

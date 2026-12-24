@@ -336,12 +336,20 @@ fn card(
                     row()
                         .gap(5.0)
                         .center_y()
+                        .max_w_full()
                         .child(
                             icon(&SPARK, small.size)
                                 .color(theme.accent_secondary)
                                 .a11y_hidden(),
                         )
-                        .child(text(SUGGESTED_BY).font(small).color(theme.accent_secondary)),
+                        .child(
+                            text(SUGGESTED_BY)
+                                .min_w(0.0)
+                                .shrink()
+                                .wrap()
+                                .font(small)
+                                .color(theme.accent_secondary),
+                        ),
                 ),
         )
 }

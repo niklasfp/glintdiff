@@ -667,7 +667,7 @@ fn a_file_of_code_that_is_gone_says_so() {
 #[test]
 fn the_symbol_scenes_show_the_symbols_beside_a_file_in_code() {
     let fx = create_fixture();
-    for name in ["inspector", "symbols", "symbols-filter", "symbols-empty"] {
+    for name in ["symbols", "symbols-filter", "symbols-empty"] {
         let mut state = AppState::from_config(fx.config.clone(), false);
         scene_named(name)(&mut state);
         let rt = runtime(state, true);

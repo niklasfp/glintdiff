@@ -125,14 +125,16 @@ pub fn pointer_card(stat: &FileChangeStat, theme: &GuiTheme, kit: &Kit) -> Optio
                 .gap(10.0)
                 .child(
                     col()
-                        .w(84.0)
+                        .w(theme.text_width(84.0))
                         .child(text(label).font(theme.small(kit)).color(theme.muted)),
                 )
                 .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(text(value).wrap().font(theme.mono(kit)).color(theme.ink)),
+                    col().grow(1.0).min_w(0.0).child(
+                        text(value)
+                            .wrap_anywhere()
+                            .font(theme.mono(kit))
+                            .color(theme.ink),
+                    ),
                 ),
             SubmoduleBodyLine::Note(note) => {
                 text(note).wrap().font(theme.small(kit)).color(theme.muted)

@@ -860,7 +860,7 @@ fn scope_row(
         .on_press(move |st: &mut AppState| st.choose_scope(index))
         .child(
             text(if shown { "✓" } else { " " })
-                .w(12.0)
+                .w(theme.text_width(12.0))
                 .font(theme.small(kit))
                 .color(theme.accent)
                 .a11y_hidden(),
@@ -936,12 +936,14 @@ pub(crate) fn next_file_row_el(s: &AppState, stamp: u64, theme: &GuiTheme, kit: 
             Some(s.primary_action_label()),
         ),
     };
-    let mut words = row().grow(1.0).min_w(0.0).gap(6.0).center_y();
-    let lead = small(lead, theme.muted).key("next-file-lead");
-    // A path gives way to the words before it; a sentence alone takes another line.
+    // With large text the words stand above the path.
+    let words = row().grow(1.0).min_w(0.0).gap(6.0).center_y();
+    let mut words = crate::views::wrap_when_enlarged(words, theme);
+    let lead = small(lead, theme.muted).key("next-file-lead").wrap();
+    // A path gives way to the words before it, and a sentence alone takes another line.
     words = words.child(match path {
         Some(_) => lead,
-        None => lead.min_w(0.0).shrink(),
+        None => lead.w_full(),
     });
     if let Some(path) = path {
         words = words.child(

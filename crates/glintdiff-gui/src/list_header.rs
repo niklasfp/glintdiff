@@ -326,7 +326,11 @@ fn changed_line(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         )
         .on_press(move |st: &mut AppState| st.nav_filter = filter)
     });
-    wrap_when_enlarged(row().w_full().gap(CHIP_GAP).center_y(), theme)
+    row()
+        .w_full()
+        .gap(CHIP_GAP)
+        .center_y()
+        .flex_wrap()
         .children(chips)
         .child(el().grow(1.0))
         .child(order_button(s, theme, kit))
@@ -482,7 +486,7 @@ pub(crate) fn mount_order_menu(s: &AppState, theme: &GuiTheme, kit: &Kit, overla
             .on_press(move |st: &mut AppState| st.set_list_order(order))
             .child(
                 text(if in_use { "✓" } else { "" })
-                    .w(12.0)
+                    .w(theme.text_width(12.0))
                     .font(theme.small(kit))
                     .color(theme.accent)
                     .a11y_hidden(),

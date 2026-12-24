@@ -717,3 +717,20 @@ fn the_outline_scenes_show_what_they_are_named_for() {
         );
     }
 }
+
+/// A scene that puts a file of its own in the pane shows the Outline of that file.
+#[test]
+fn the_outline_of_every_scene_is_of_the_file_in_its_pane() {
+    let fx = create_fixture();
+    for (name, scene) in workspace_scenes() {
+        let mut state = AppState::from_config(fx.config.clone(), false);
+        scene(&mut state);
+        let in_pane = match state.main_view_mode {
+            MainViewMode::Source => state.source_view.as_ref().map(|view| view.path.as_str()),
+            MainViewMode::Diff => state.focused.as_ref().map(|file| file.stat.path.as_str()),
+        };
+        if state.outline_shown() {
+            assert_eq!(state.symbols.path(), in_pane, "{name}");
+        }
+    }
+}

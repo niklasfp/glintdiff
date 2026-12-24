@@ -121,8 +121,8 @@ else
     tui_shot pr tui-pr
     gui_shot diff dark gui-diff-dark
     gui_shot comments dark gui-comments-dark
-    gui_shot pr light gui-pr-light
-    gui_shot inspector light gui-symbols-light
+    gui_shot overview-pull-request light gui-pr-light
+    gui_shot outline light gui-symbols-light
     gui_shot palette dark gui-palette-dark
     gui_shot preview-markdown dark gui-preview-dark
 fi

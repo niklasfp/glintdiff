@@ -284,6 +284,11 @@ impl GuiTheme {
         self.alert_colors[kind as usize]
     }
 
+    /// `width` points at the usual text size, wider with larger text: for a column of labels.
+    pub(crate) fn text_width(&self, width: f32) -> f32 {
+        width * self.fonts.interface_scale.max(1.0)
+    }
+
     /// `button` with the height and the corners of a text field, for the line it shares with one.
     /// The field grows with the interface font, and so does the button.
     pub(crate) fn beside_field(button: rune::El, kit: &Kit) -> rune::El {
@@ -319,6 +324,12 @@ impl GuiTheme {
         k.c.bg_accent = self.accent;
         k.c.text_contrast = self.on_accent;
         k.c.scrim = self.scrim;
+        // Rune draws the knob of a switch and a slider in the ink, which is black on a light theme.
+        if self.bg.luminance() > 0.5 {
+            k.c.knob = Color::WHITE;
+            k.c.knob_on = Color::WHITE;
+            k.c.layer_04 = self.border;
+        }
         k.radius.sm = 4.0;
         k.radius.md = 6.0;
         if self.fonts != ResolvedFonts::default() {

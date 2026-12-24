@@ -790,6 +790,7 @@ fn another_pull_request(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El>
     let take = s.other_pull_request().map(|other| {
         let label = format!("Use for {}", other.name());
         quiet_button(USE_FOR_KEY, label, theme, kit)
+            .shrink()
             .on_press(move |st: &mut AppState| st.use_for(&other))
     });
     Some(
@@ -1125,6 +1126,7 @@ fn finish_footer(s: &AppState, drawn: Rc<PublishReviewRequest>, theme: &GuiTheme
         .child(
             note(goes, theme.muted, theme, kit)
                 .key("finish-host")
+                .wrap_anywhere()
                 .grow(1.0)
                 .min_w(80.0),
         )

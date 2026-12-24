@@ -796,11 +796,13 @@ fn map(s: &AppState, page: &OverviewPage, width: f32, look: &Look) -> Option<El>
         .map(|group| group.files.len() + usize::from(group.left_out > 0))
         .collect();
     let mut lines = col().key("overview-map").w_full().gap(12.0);
-    for (at, line) in map_lines(&sizes, width).into_iter().enumerate() {
+    // The cards get wider with the text in them.
+    let scale = look.theme.text_width(1.0);
+    for (at, line) in map_lines(&sizes, width / scale).into_iter().enumerate() {
         let mut drawn = row()
             .key(format!("overview-map-line-{at}"))
             .w_full()
-            .gap(line.group_gap)
+            .gap(line.group_gap * scale)
             .items_end();
         for piece in line.pieces {
             let group = &page.groups[piece.group];
@@ -808,11 +810,11 @@ fn map(s: &AppState, page: &OverviewPage, width: f32, look: &Look) -> Option<El>
             if piece.cards.start == 0 {
                 part = part.child(group_title(group, look));
             }
-            let mut cards = row().gap(line.card_gap);
+            let mut cards = row().gap(line.card_gap * scale);
             for card in piece.cards {
                 cards = cards.child(match group.files.get(card) {
-                    Some(&at) => file_card(s, at, line.card, look),
-                    None => rest_card(group, line.card, look),
+                    Some(&at) => file_card(s, at, line.card * scale, look),
+                    None => rest_card(group, line.card * scale, look),
                 });
             }
             drawn = drawn.child(part.child(cards));
@@ -1888,6 +1890,7 @@ fn issues(s: &AppState, page: &OverviewPage, look: &Look) -> El {
                     More::CommitReferences,
                     look,
                 )
+                .shrink()
                 .label(overview::commit_references_text(folded))
                 .expanded(open),
             ),
@@ -2062,7 +2065,7 @@ fn worktree(s: &AppState, kind: SubjectKind, look: &Look) -> Option<El> {
             .w_full()
             .gap(10.0)
             .items_start()
-            .child(look.muted(label.to_string()).w(52.0))
+            .child(look.muted(label.to_string()).w(theme.text_width(52.0)))
             .child(col().w(0.0).grow(1.0).min_w(0.0).gap(3.0).child(value))
     };
     let mut rows = col().w_full().gap(8.0);
@@ -2114,6 +2117,7 @@ fn worktree(s: &AppState, kind: SubjectKind, look: &Look) -> Option<El> {
             "Editor",
             row().child(
                 look.button("overview-open-editor", "Open in your editor", Weight::Quiet)
+                    .shrink()
                     .help("Open the folder in the editor chosen in Settings")
                     .on_press(AppState::open_working_tree_in_editor),
             ),

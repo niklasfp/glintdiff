@@ -1175,6 +1175,7 @@ pub fn render_permission_card(
         })
         .child(
             text(asks.clone())
+                .wrap()
                 .font(theme.ui_semibold(kit))
                 .color(theme.warn),
         )
@@ -1619,10 +1620,12 @@ pub fn mount_trust_dialog(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &
                 .w_full()
                 .gap(8.0)
                 .center_y()
+                .flex_wrap()
                 .child(
                     text(TRUST_TAKE_BACK)
+                        .w(0.0)
                         .grow(1.0)
-                        .min_w(0.0)
+                        .min_w(theme.text_width(120.0))
                         .wrap()
                         .font(small)
                         .color(theme.muted),

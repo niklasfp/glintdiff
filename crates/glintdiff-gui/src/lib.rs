@@ -112,7 +112,7 @@ use glintdiff_core::diff::DiffOptions;
 use glintdiff_core::error::CoreError;
 use glintdiff_core::focus::FocusPane;
 use glintdiff_core::font_settings::ResolvedFonts;
-use glintdiff_core::git::{DiffTarget, FlatTreeRow, GitRepository, flatten_directory_tree};
+use glintdiff_core::git::{DiffTarget, GitRepository};
 use glintdiff_core::link_preview::sample::SampleCard;
 use glintdiff_core::nav::{DefinitionMatch, JumpHistory, JumpLocation, PeekSnippet};
 use glintdiff_core::overview::sample::SamplePage;
@@ -209,22 +209,6 @@ pub enum NavScope {
     #[default]
     Changed,
     AllFiles,
-}
-
-impl NavScope {
-    pub fn toggle(self) -> Self {
-        match self {
-            Self::Changed => Self::AllFiles,
-            Self::AllFiles => Self::Changed,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Changed => "Changed",
-            Self::AllFiles => "All Files",
-        }
-    }
 }
 
 /// The order the changed files are listed in.
@@ -2438,23 +2422,6 @@ impl AppState {
         }
     }
 
-    /// Returns flattened collapsible tree rows for the active navigator scope/mode.
-    pub fn visible_tree_rows(&self) -> Vec<FlatTreeRow> {
-        let changed_set: HashSet<&str> =
-            self.entries.iter().map(|e| e.stat.path.as_str()).collect();
-        match self.nav_scope {
-            NavScope::AllFiles => {
-                let paths: Vec<&str> = self.repo_files.iter().map(String::as_str).collect();
-                flatten_directory_tree(&paths, &self.collapsed_dirs, &changed_set, true)
-            }
-            NavScope::Changed => {
-                let filtered = self.filtered_entries();
-                let paths: Vec<&str> = filtered.iter().map(|e| e.stat.path.as_str()).collect();
-                flatten_directory_tree(&paths, &self.collapsed_dirs, &changed_set, true)
-            }
-        }
-    }
-
     /// Opens the About GlintDiff dialog, on its About tab and with its motion at the start.
     pub fn open_about_modal(&mut self) {
         self.palette_open = false;
@@ -2688,24 +2655,6 @@ impl AppState {
              the reviewed commit."
         ));
         true
-    }
-
-    /// Selects the next or previous visible file in the navigator.
-    pub fn select_adjacent_file(&mut self, delta: isize) {
-        let paths = self.ordered_visible_paths();
-        if paths.is_empty() {
-            return;
-        }
-        let cur = self
-            .selected_path
-            .as_deref()
-            .and_then(|p| paths.iter().position(|x| x == p))
-            .unwrap_or(0);
-        let next = (cur as isize + delta).clamp(0, (paths.len() - 1) as isize) as usize;
-        let next_path = paths[next].clone();
-        self.diff_opts.expanded_gaps.clear();
-        self.diff_opts.expand_all_context = false;
-        self.open_repo_file(&next_path, false);
     }
 
     /// Marks the file in the pane Reviewed (or toggles back to Unreviewed), for the version on
@@ -3464,14 +3413,6 @@ impl AppState {
         } else {
             self.status_message = Some("Jump history: at newest location".to_string());
         }
-    }
-
-    /// Returns filtered entries honoring `nav_filter`.
-    pub fn filtered_entries(&self) -> Vec<&ReviewedFileEntry> {
-        self.entries
-            .iter()
-            .filter(|e| self.nav_filter.admits(e))
-            .collect()
     }
 
     /// Returns ordered repo-relative paths currently visible in the navigator: the files of
@@ -5653,6 +5594,7 @@ fn sample_raster_scene(
     s.selected_path = Some(path.to_string());
     s.focused = Some(sample_file(path, old_bytes, new_bytes, preview));
     s.main_file_changed();
+    s.sync_symbol_list();
     s.sync_preview_after_load(false);
     if !s.preview.active {
         s.toggle_preview();
@@ -5713,6 +5655,38 @@ fn show_sample_file(s: &mut AppState, file: glintdiff_core::FocusedFileView) {
     s.main_file_changed();
     s.sync_preview_after_load(false);
     s.sync_symbol_list();
+}
+
+/// A file of the scene's own on All files, rendered.
+fn show_sample_source(s: &mut AppState, path: &str, text: &str) {
+    let bytes = text.as_bytes().to_vec();
+    let size = bytes.len() as u64;
+    let preview = glintdiff_core::preview::inspect_blob(path, Some(&bytes), size, false);
+    s.main_view_mode = MainViewMode::Source;
+    s.selected_path = Some(path.to_string());
+    s.source_view = Some(glintdiff_core::SourceFileView {
+        change: None,
+        path: path.to_string(),
+        blob: glintdiff_core::git::SourceFileBlob {
+            from_disk: true,
+            path: path.to_string(),
+            bytes: Some(bytes),
+            text: text.to_string(),
+            is_binary: false,
+            truncated: false,
+            size,
+        }
+        .into(),
+        symbols: Vec::new(),
+        comments: Vec::new(),
+        preview,
+    });
+    s.main_file_changed();
+    s.sync_symbol_list();
+    s.sync_preview_after_load(false);
+    if !s.preview.active {
+        s.toggle_preview();
+    }
 }
 
 /// The definitions of one name, in files of the review and one that it does not change.
@@ -5973,37 +5947,7 @@ kanban\n\
     Todo\n\
         Draft review notes\n\
 ```\n";
-    let bytes = SAMPLE_MERMAID_DOC.as_bytes().to_vec();
-    let preview = glintdiff_core::preview::inspect_blob(
-        "docs/pipeline.md",
-        Some(&bytes),
-        bytes.len() as u64,
-        false,
-    );
-    s.main_view_mode = MainViewMode::Source;
-    s.selected_path = Some("docs/pipeline.md".to_string());
-    s.source_view = Some(glintdiff_core::SourceFileView {
-        change: None,
-        path: "docs/pipeline.md".to_string(),
-        blob: glintdiff_core::git::SourceFileBlob {
-            from_disk: true,
-            path: "docs/pipeline.md".to_string(),
-            bytes: Some(bytes),
-            text: SAMPLE_MERMAID_DOC.to_string(),
-            is_binary: false,
-            truncated: false,
-            size: SAMPLE_MERMAID_DOC.len() as u64,
-        }
-        .into(),
-        symbols: Vec::new(),
-        comments: Vec::new(),
-        preview,
-    });
-    s.main_file_changed();
-    s.sync_preview_after_load(false);
-    if !s.preview.active {
-        s.toggle_preview();
-    }
+    show_sample_source(s, "docs/pipeline.md", SAMPLE_MERMAID_DOC);
 }
 
 /// The scene of the strip with several items.
@@ -6029,18 +5973,6 @@ pub const SCENES: &[SceneDef] = &[
     ("unified", |s| {
         s.diff_layout = DiffLayoutMode::Unified;
         s.inspector_open = false;
-        s.palette_open = false;
-        s.composer_open = false;
-        s.publish_open = false;
-        s.theme_picker_open = false;
-        s.about_open = false;
-        s.peek_snippet = None;
-        s.def_picker = None;
-    }),
-    ("inspector", |s| {
-        s.show_tab(frame_ui::WindowTab::Code, None);
-        s.inspector_open = true;
-        s.inspector_tab = InspectorTab::FileInfo;
         s.palette_open = false;
         s.composer_open = false;
         s.publish_open = false;
@@ -6120,7 +6052,8 @@ pub const SCENES: &[SceneDef] = &[
         s.composer_label.select("question");
         s.composer_body.text = "Why saturate instead of returning an error?".to_string();
     }),
-    ("pr", |s| {
+    // The Overview of the review itself, where the others show a sample.
+    ("overview", |s| {
         s.show_inspector_tab(InspectorTab::PrAndIssues);
         s.palette_open = false;
         s.composer_open = false;
@@ -7199,37 +7132,7 @@ pub const SCENES: &[SceneDef] = &[
     Reviewed --> Stale : diff changes\n\
     Stale --> Reviewed : re-check\n\
     Reviewed --> [*]\n";
-            let bytes = SAMPLE_MMD.as_bytes().to_vec();
-            let preview = glintdiff_core::preview::inspect_blob(
-                "docs/review-state.mmd",
-                Some(&bytes),
-                bytes.len() as u64,
-                false,
-            );
-            s.main_view_mode = MainViewMode::Source;
-            s.selected_path = Some("docs/review-state.mmd".to_string());
-            s.source_view = Some(glintdiff_core::SourceFileView {
-                change: None,
-                path: "docs/review-state.mmd".to_string(),
-                blob: glintdiff_core::git::SourceFileBlob {
-                    from_disk: true,
-                    path: "docs/review-state.mmd".to_string(),
-                    bytes: Some(bytes),
-                    text: SAMPLE_MMD.to_string(),
-                    is_binary: false,
-                    truncated: false,
-                    size: SAMPLE_MMD.len() as u64,
-                }
-                .into(),
-                symbols: Vec::new(),
-                comments: Vec::new(),
-                preview,
-            });
-            s.main_file_changed();
-            s.sync_preview_after_load(false);
-            if !s.preview.active {
-                s.toggle_preview();
-            }
+            show_sample_source(s, "docs/review-state.mmd", SAMPLE_MMD);
         }
     }),
     ("preview-html", |s| {
@@ -7243,37 +7146,7 @@ pub const SCENES: &[SceneDef] = &[
         s.inspector_open = false;
         s.show_tab(frame_ui::WindowTab::Code, None);
         let sample = glintdiff_core::preview_html::SAMPLE_HTML_PREVIEW;
-        let bytes = sample.as_bytes().to_vec();
-        let preview = glintdiff_core::preview::inspect_blob(
-            "docs/release-report.html",
-            Some(&bytes),
-            bytes.len() as u64,
-            false,
-        );
-        s.main_view_mode = MainViewMode::Source;
-        s.selected_path = Some("docs/release-report.html".to_string());
-        s.source_view = Some(glintdiff_core::SourceFileView {
-            change: None,
-            path: "docs/release-report.html".to_string(),
-            blob: glintdiff_core::git::SourceFileBlob {
-                from_disk: true,
-                path: "docs/release-report.html".to_string(),
-                bytes: Some(bytes),
-                text: sample.to_string(),
-                is_binary: false,
-                truncated: false,
-                size: sample.len() as u64,
-            }
-            .into(),
-            symbols: Vec::new(),
-            comments: Vec::new(),
-            preview,
-        });
-        s.main_file_changed();
-        s.sync_preview_after_load(false);
-        if !s.preview.active {
-            s.toggle_preview();
-        }
+        show_sample_source(s, "docs/release-report.html", sample);
     }),
     ("preview-csv", |s| {
         // A wide CSV dataset rendered as a virtualized table with horizontal scroll in Preview
@@ -7286,37 +7159,7 @@ pub const SCENES: &[SceneDef] = &[
         s.inspector_open = false;
         s.show_tab(frame_ui::WindowTab::Code, None);
         let sample = glintdiff_core::preview_table::SAMPLE_CSV_PREVIEW;
-        let bytes = sample.as_bytes().to_vec();
-        let preview = glintdiff_core::preview::inspect_blob(
-            "data/service-metrics.csv",
-            Some(&bytes),
-            bytes.len() as u64,
-            false,
-        );
-        s.main_view_mode = MainViewMode::Source;
-        s.selected_path = Some("data/service-metrics.csv".to_string());
-        s.source_view = Some(glintdiff_core::SourceFileView {
-            change: None,
-            path: "data/service-metrics.csv".to_string(),
-            blob: glintdiff_core::git::SourceFileBlob {
-                from_disk: true,
-                path: "data/service-metrics.csv".to_string(),
-                bytes: Some(bytes),
-                text: sample.to_string(),
-                is_binary: false,
-                truncated: false,
-                size: sample.len() as u64,
-            }
-            .into(),
-            symbols: Vec::new(),
-            comments: Vec::new(),
-            preview,
-        });
-        s.main_file_changed();
-        s.sync_preview_after_load(false);
-        if !s.preview.active {
-            s.toggle_preview();
-        }
+        show_sample_source(s, "data/service-metrics.csv", sample);
     }),
     ("preview-image", |s| {
         // A changed image shows old and new side by side; otherwise the first image file
@@ -7541,6 +7384,7 @@ pub const SCENES: &[SceneDef] = &[
         s.focused = Some(sample.focused);
         s.set_external(sample.external);
         s.main_file_changed();
+        s.sync_symbol_list();
         s.pending_scroll_top = false;
         // Scroll slightly past the comment & GitHub thread cards so both cards sit cleanly in view
         // while the viewport band frames their ticks on the rail.
@@ -7563,7 +7407,12 @@ pub const SCENES: &[SceneDef] = &[
         s.status_message = None;
     }),
     ("overview-rail-source", |s| {
-        let sample = glintdiff_core::overview_rail::sample::overview_rail_scene();
+        let mut sample = glintdiff_core::overview_rail::sample::overview_rail_scene();
+        // Under the name of a file of the review, or the page says that it does not change it.
+        let is_rust = |entry: &&ReviewedFileEntry| entry.stat.path.ends_with(".rs");
+        if let Some(of_review) = s.entries.iter().find(is_rust) {
+            sample.focused.stat.path = of_review.stat.path.clone();
+        }
         let path = sample.focused.stat.path.clone();
         let new_text = sample.focused.blobs.new_text.clone();
         let comments = sample.focused.comments.clone();
@@ -7601,6 +7450,7 @@ pub const SCENES: &[SceneDef] = &[
         });
         s.main_view_mode = MainViewMode::Source;
         s.main_file_changed();
+        s.sync_symbol_list();
         s.start_syntax_for_source(false);
         s.settle_syntax();
         s.open_find_in_file();

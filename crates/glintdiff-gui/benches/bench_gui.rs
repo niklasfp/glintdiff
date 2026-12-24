@@ -29,6 +29,7 @@ use glintdiff_core::refs::BrowseRef;
 use glintdiff_core::store::{AnchorKind, CardFold, CommentState, DiffSide, ReviewComment};
 use glintdiff_core::theme::ThemeRegistry;
 use glintdiff_gui::frame_ui::WindowTab;
+use glintdiff_gui::rows::NavRow;
 use glintdiff_gui::{
     AppState, DiffLayoutMode, GuiConfig, InspectorTab, MainViewMode, NavScope, NavViewMode,
     handle_key, poll_state, view,
@@ -765,17 +766,18 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
     gui.act(&mut rec, "show_directory_tree", |s, _| {
         s.nav_mode = NavViewMode::DirectoryTree;
     });
-    let folders: Vec<String> = gui
-        .rt
-        .state
-        .visible_tree_rows()
-        .into_iter()
-        .filter_map(|row| match row {
-            FlatTreeRow::Dir { dir_path, .. } => Some(dir_path),
-            FlatTreeRow::File { .. } => None,
+    let rows = gui.rt.state.nav_rows();
+    let folders: Vec<String> = (0..rows.len())
+        .filter_map(|row| match rows.get(row)? {
+            NavRow::Tree {
+                row: FlatTreeRow::Dir { dir_path, .. },
+                ..
+            } => Some(dir_path.clone()),
+            _ => None,
         })
         .take(20)
         .collect();
+    drop(rows);
     let mut folders = folders.into_iter();
     repeat(20, || {
         let Some(folder) = folders.next() else {
@@ -989,7 +991,11 @@ fn session(args: &ScenarioArgs) -> Outcome {
                 break;
             }
             gui.act(&mut rec, "file_switch", move |s, _| {
-                s.select_adjacent_file(delta)
+                let paths = s.ordered_visible_paths();
+                let shown = s.selected_path.as_deref();
+                let at = paths.iter().position(|path| Some(path.as_str()) == shown);
+                let next = at.unwrap_or(0).saturating_add_signed(delta);
+                s.select_file(&paths[next.min(paths.len() - 1)]);
             });
             opened += 1;
             // Look at each file a little, as a reviewer would.

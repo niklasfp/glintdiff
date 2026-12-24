@@ -3226,11 +3226,7 @@ fn the_icons_of_the_page_bar_show_and_hide_both_side_panels() {
     // Each is a named toggle button whose state and tooltip follow its panel.
     assert_eq!(
         accessible(&rt, nav),
-        (
-            "button".into(),
-            "File navigator".into(),
-            vec!["checked".into()]
-        )
+        ("button".into(), "List".into(), vec!["checked".into()])
     );
     assert_eq!(
         accessible(&rt, side),
@@ -3240,10 +3236,7 @@ fn the_icons_of_the_page_bar_show_and_hide_both_side_panels() {
             vec!["unchecked".into()]
         )
     );
-    assert_eq!(
-        help_of_key(&rt, nav).as_deref(),
-        Some("Hide file navigator (b)")
-    );
+    assert_eq!(help_of_key(&rt, nav).as_deref(), Some("Hide list (b)"));
     assert_eq!(
         help_of_key(&rt, side).as_deref(),
         Some("Show side panel (i)")
@@ -3276,10 +3269,7 @@ fn the_icons_of_the_page_bar_show_and_hide_both_side_panels() {
     assert!(!rt.state.nav_open);
     assert!(rt.find("nav-splitter").is_none());
     assert_eq!(accessible(&rt, nav).2, ["unchecked"]);
-    assert_eq!(
-        help_of_key(&rt, nav).as_deref(),
-        Some("Show file navigator (b)")
-    );
+    assert_eq!(help_of_key(&rt, nav).as_deref(), Some("Show list (b)"));
     assert_eq!(rect_of_key(&rt, nav), nav_open);
     click(&mut rt, nav);
     rt.frame(4.0);
@@ -9637,10 +9627,10 @@ fn switching_files_quickly_ends_on_the_last_file_selected() {
     let mut state = background_state(&fx);
 
     for _ in 0..6 {
-        state.select_adjacent_file(1);
-        state.select_adjacent_file(-1);
+        state.open_repo_file(PRICING_TEST, false);
+        state.open_repo_file(PRICING, false);
     }
-    state.select_adjacent_file(1);
+    state.open_repo_file(PRICING_TEST, false);
     assert_eq!(state.selected_path.as_deref(), Some(PRICING_TEST));
     assert_eq!(state.outstanding_requests(), 13);
     // Whatever arrives on the way, the pane never shows a file other than the first one and
@@ -14561,7 +14551,7 @@ fn tab_cycles_the_keyboard_through_the_panes_that_show() {
     assert_eq!(ringed_panes(&rt), [NAV_PANE_KEY]);
 
     // Each pane is named for assistive technology.
-    assert_eq!(accessible(&rt, NAV_PANE_KEY).1, "File navigator");
+    assert_eq!(accessible(&rt, NAV_PANE_KEY).1, "Files");
     assert_eq!(accessible(&rt, MAIN_PANE_KEY).1, "Diff");
     assert_eq!(accessible(&rt, SIDE_PANEL_KEY).1, "Side panel");
 
@@ -15798,7 +15788,7 @@ fn focus_and_keys_before_the_change_list_has_arrived() {
     rest(&mut rt);
     assert!(rt.state.is_listing_changes());
     assert!(rt.state.entries.is_empty());
-    assert_eq!(accessible(&rt, NAV_PANE_KEY).1, "File navigator");
+    assert_eq!(accessible(&rt, NAV_PANE_KEY).1, "Files");
     assert_eq!(accessible(&rt, MAIN_PANE_EMPTY_KEY).1, "Diff");
 
     // The focus goes round the panes that show, and a key that moves or acts on a row does

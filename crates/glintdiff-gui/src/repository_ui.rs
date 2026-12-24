@@ -1104,13 +1104,6 @@ pub const OPEN_REPOSITORY_KEY_LABEL: &str = if cfg!(target_os = "macos") {
     "Ctrl+Shift+O"
 };
 
-/// Command palette shortcut label for the current platform.
-pub const PALETTE_KEY_LABEL: &str = if cfg!(target_os = "macos") {
-    "⌘K"
-} else {
-    "Ctrl+K"
-};
-
 /// Settings shortcut label for the current platform.
 pub const SETTINGS_KEY_LABEL: &str = if cfg!(target_os = "macos") {
     "⌘,"

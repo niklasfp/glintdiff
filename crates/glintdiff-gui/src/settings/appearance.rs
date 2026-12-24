@@ -39,7 +39,7 @@ pub(super) fn groups<'a>(cx: &Cx<'a>) -> Vec<Group<'a>> {
                     SettingId::InspectorOpen,
                     "settings-toggle-inspector",
                     "Open side panel by default",
-                    "The panel with the comments, the symbols and the assistant.",
+                    "The panel with the comments and the assistant.",
                     PANEL_WORDS,
                     |c| c.ui.inspector_open,
                     |c, on| c.ui.inspector_open = on,

@@ -1252,7 +1252,7 @@ fn commit_line(s: &AppState, index: usize, on: bool, theme: &GuiTheme, kit: &Kit
     };
     let linked = |said: &str| {
         crate::links_ui::linked_text(s, said, theme)
-            .wrap()
+            .wrap_anywhere()
             .grow(1.0)
             .min_w(0.0)
             .font(theme.small(kit))
@@ -1275,7 +1275,7 @@ fn commit_line(s: &AppState, index: usize, on: bool, theme: &GuiTheme, kit: &Kit
             .items_start()
             .child(
                 text(name.clone())
-                    .w(112.0)
+                    .w(theme.text_width(112.0))
                     .truncate()
                     .font(theme.small(kit))
                     .color(theme.muted),

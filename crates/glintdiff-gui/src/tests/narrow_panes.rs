@@ -394,3 +394,41 @@ fn the_row_after_the_last_hunk_draws_no_path_over_its_words() {
         assert!(path[2] > 40.0, "{width} wide: {path:?}");
     }
 }
+
+/// Nothing is drawn past what holds it, on any scene: no sentence, no button and no commit id.
+/// The code of a diff is cut at its column by design.
+fn no_scene_runs_out_of_its_place(width: f32, font_size: f32) {
+    let fx = create_fixture();
+    let mut config = glintdiff_core::config::AppConfig::default();
+    config.ui.fonts.interface.size = font_size;
+    let mut found = Vec::new();
+    for (name, scene) in workspace_scenes() {
+        let mut state = font_app(&fx, config.clone());
+        scene(&mut state);
+        let mut rt = Runtime::new(state, view, (width, 820.0), Env::new(true, 2.0));
+        frames(&mut rt);
+        for warning in rt.overflow_warnings() {
+            if !warning.path.ends_with("/code-new") && !warning.path.ends_with("/code-old") {
+                found.push(format!("{name}: {}", warning.message));
+            }
+        }
+    }
+    assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+const USUAL_SIZE: f32 = glintdiff_core::config::DEFAULT_INTERFACE_FONT_SIZE;
+
+#[test]
+fn no_scene_runs_out_of_its_place_in_the_narrowest_window() {
+    no_scene_runs_out_of_its_place(760.0, USUAL_SIZE);
+}
+
+#[test]
+fn no_scene_runs_out_of_its_place_at_950() {
+    no_scene_runs_out_of_its_place(950.0, USUAL_SIZE);
+}
+
+#[test]
+fn no_scene_runs_out_of_its_place_with_large_text() {
+    no_scene_runs_out_of_its_place(1320.0, 20.0);
+}

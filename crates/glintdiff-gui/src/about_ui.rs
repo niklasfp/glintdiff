@@ -511,7 +511,7 @@ fn credits_tab(theme: &GuiTheme, kit: &Kit) -> El {
                 .center_y()
                 .child(
                     text(credit.name)
-                        .w(112.0)
+                        .w(theme.text_width(112.0))
                         .font(theme.ui_semibold(kit))
                         .color(theme.ink),
                 )
@@ -544,7 +544,7 @@ fn diagnostics_tab(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 .gap(14.0)
                 .child(
                     text(fact.label)
-                        .w(96.0)
+                        .w(theme.text_width(96.0))
                         .font(theme.small(kit))
                         .color(theme.muted),
                 )

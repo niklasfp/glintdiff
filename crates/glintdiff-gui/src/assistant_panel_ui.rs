@@ -301,6 +301,7 @@ fn heading(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
             .py(6.0)
             .gap(8.0)
             .center_y()
+            .flex_wrap()
             .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
             .children(mode)
             .child(el().grow(1.0))
@@ -801,6 +802,7 @@ fn quick_questions(s: &AppState, code: bool, theme: &GuiTheme, kit: &Kit) -> El 
             row()
                 .key(format!("assistant-quick-{}", action.key()))
                 .role("button")
+                .max_w_full()
                 .label(action.label())
                 .disabled(!available)
                 .px(10.0)
@@ -813,7 +815,13 @@ fn quick_questions(s: &AppState, code: bool, theme: &GuiTheme, kit: &Kit) -> El 
                     Cursor::Default
                 })
                 .on_press(move |st: &mut AppState| st.run_assistant_quick_action(action))
-                .child(text(action.label()).font(theme.small(kit)).color(ink)),
+                .child(
+                    text(action.label())
+                        .min_w(0.0)
+                        .truncate()
+                        .font(theme.small(kit))
+                        .color(ink),
+                ),
         );
     }
     pills

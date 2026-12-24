@@ -139,6 +139,7 @@ pub(crate) fn render(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
                     unread.why.trim_end_matches('.')
                 ))
                 .w_full()
+                .wrap_anywhere()
                 .font(theme.ui(kit))
                 .color(theme.crit),
             )
