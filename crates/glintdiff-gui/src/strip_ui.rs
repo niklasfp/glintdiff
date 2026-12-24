@@ -8,8 +8,6 @@
 //! room. The icons and the switch are at the same place in both.
 
 use std::cell::Cell;
-use std::ffi::OsStr;
-use std::path::Component;
 
 use glintdiff_core::font_settings::ResolvedFonts;
 use glintdiff_core::git::{DiffTarget, RepoContext};
@@ -234,27 +232,6 @@ impl OpenTitle {
     }
 }
 
-/// The name of a repository: the folder of its main working tree, which its linked worktrees
-/// share. Worked out from the path as it is written: a frame asks for it.
-pub(crate) fn repository_name(context: &RepoContext) -> String {
-    let mut folders: Vec<&OsStr> = Vec::new();
-    for part in context.git_common_dir.components() {
-        match part {
-            // A linked worktree names the shared directory from its own: `…/worktrees/x/../..`.
-            Component::ParentDir => {
-                folders.pop();
-            }
-            Component::Normal(name) => folders.push(name),
-            _ => {}
-        }
-    }
-    if folders.last().is_some_and(|name| *name == ".git") {
-        folders.pop();
-    }
-    let name = folders.last().map_or(".".into(), |n| n.to_string_lossy());
-    name.trim_end_matches(".git").to_string()
-}
-
 impl AppState {
     /// What the review on screen is called. `None` while nothing is open.
     pub fn open_title(&self) -> Option<OpenTitle> {
@@ -270,7 +247,7 @@ impl AppState {
         };
         Some(OpenTitle {
             kind,
-            repository: repository_name(&ws.context),
+            repository: ws.context.repository_name(),
             name,
         })
     }

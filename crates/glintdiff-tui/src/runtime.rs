@@ -2433,7 +2433,7 @@ fn execute_effects(
                     }
                 }
             }
-            Effect::LoadPatterns => model.load_patterns(&workspace.store),
+            Effect::LoadPatterns => model.load_patterns(workspace),
             Effect::LoadTrusted { opening } => {
                 let workdir = Some(model.context.workdir.as_path());
                 if opening {

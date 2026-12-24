@@ -197,6 +197,7 @@ fn long_history_fixture(commits: usize) -> Fixture {
 fn workspace_scenes() -> impl Iterator<Item = &'static crate::SceneDef> {
     SCENES.iter().filter(|(name, _)| {
         *name != crate::NO_REPOSITORY_SCENE
+            && *name != crate::PATTERNS_NO_REPOSITORY_SCENE
             && *name != crate::STARTING_SCENE
             && !name.starts_with(crate::HOME_SCENE)
     })

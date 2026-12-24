@@ -6,9 +6,9 @@
 //! reset touches them.
 
 use glintdiff_core::autolink_settings::{
-    self, ABOUT, ADD_LABEL, EMPTY, FetchPatterns, IMPORT_HINT, IMPORT_LABEL, IMPORTING,
-    PatternChange, PatternFetch, PatternField, PatternForm, PatternRow, REFERENCE_KINDS,
-    REMOVED_AT_ONCE, SEARCH_TERMS, STORAGE_NOTE,
+    self, ABOUT, ADD_LABEL, EMPTY, FetchPatterns, IMPORT_HINT, IMPORTING, NoticeKind,
+    PatternChange, PatternFetch, PatternField, PatternForm, PatternRow, PatternScope,
+    REFERENCE_KINDS, REMOVED_AT_ONCE, SEARCH_TERMS,
 };
 use glintdiff_core::providers::fetch_github_autolinks;
 use rune::{El, TextEdit, col, row, text};
@@ -20,6 +20,7 @@ use super::page::{
 };
 use super::text_edit_from;
 use crate::AppState;
+use crate::switcher_folders::SwitcherFrom;
 
 /// Key of the text input of the key prefix in the card.
 pub const PATTERN_PREFIX_INPUT_KEY: &str = "settings-pattern-prefix-input";
@@ -27,6 +28,8 @@ pub const PATTERN_PREFIX_INPUT_KEY: &str = "settings-pattern-prefix-input";
 pub const PATTERN_TEMPLATE_INPUT_KEY: &str = "settings-pattern-template-input";
 /// Key of the button that opens the card.
 const ADD_PATTERN_KEY: &str = "settings-pattern-add";
+/// Key of the button that offers a repository while none is open.
+const OPEN_REPOSITORY_KEY: &str = "settings-patterns-open-repository";
 
 /// State of the patterns section that is not part of the saved configuration.
 pub struct PatternsUi {
@@ -92,9 +95,10 @@ impl AppState {
     }
 
     /// Reads the stored patterns again: when the section is opened, because another process
-    /// may have changed them. Reads the review database only.
+    /// may have changed them. Reads the review database and the Git configuration only.
     pub fn reload_patterns(&mut self) {
         if let Some(ws) = &self.workspace {
+            self.patterns_ui.form.scope = PatternScope::of(ws, &self.app_config);
             self.patterns_ui.form.reload(&ws.store);
         }
     }
@@ -279,11 +283,21 @@ pub(super) fn groups<'a>(cx: &Cx<'a>) -> Vec<Group<'a>> {
         return vec![Group::new(
             "",
             vec![Row::extra(SEARCH_TERMS, |cx: &Cx<'a>| {
-                about(
-                    "settings-patterns-none-open",
-                    "Patterns belong to a repository. Open one to see and change its patterns.",
-                    cx,
-                )
+                col()
+                    .w_full()
+                    .items_start()
+                    .gap(6.0)
+                    .child(about(
+                        "settings-patterns-none-open",
+                        "No repository is open. Each repository has patterns of its own.",
+                        cx,
+                    ))
+                    .child(button(
+                        OPEN_REPOSITORY_KEY,
+                        "Open a Repository…",
+                        cx,
+                        |st: &mut AppState| st.toggle_switcher(SwitcherFrom::Strip),
+                    ))
             })],
         )];
     }
@@ -320,29 +334,42 @@ pub(super) fn groups<'a>(cx: &Cx<'a>) -> Vec<Group<'a>> {
             }
         },
     ));
-    let import = Row::extra(format!("{SEARCH_TERMS} {IMPORT_LABEL} copy admin"), import);
-    vec![Group::new("", rows), Group::new("Import", vec![import])]
+    if let Some(label) = ui.form.scope.import_label() {
+        rows.push(Row::extra(
+            format!("{SEARCH_TERMS} {label} {IMPORT_HINT}"),
+            move |cx| import(&label, cx),
+        ));
+    }
+    vec![Group::new("", rows)]
 }
 
-/// Where patterns live, what one is, and what the last action did.
+/// Which repository the patterns are of, what one is, and what the last action did.
 fn note(cx: &Cx<'_>) -> El {
     let ui = &cx.s.patterns_ui;
-    let mut note = col().w_full().pb(6.0).child(about(
-        "settings-patterns-note",
-        &format!("{} {}", ABOUT.join(" "), STORAGE_NOTE[0]),
-        cx,
-    ));
+    let mut note = col()
+        .w_full()
+        .pb(6.0)
+        .child(
+            text(ui.form.scope.note())
+                .key("settings-patterns-scope")
+                .w_full()
+                .pt(8.0)
+                .wrap_anywhere()
+                .font(cx.theme.ui(cx.kit))
+                .color(cx.theme.ink),
+        )
+        .child(about("settings-patterns-note", &ABOUT.join(" "), cx));
     // The card says itself what is wrong with it.
     if let Some(notice) = ui
         .form
         .notice
         .as_ref()
-        .filter(|notice| !(ui.card && notice.is_error))
+        .filter(|notice| !(ui.card && notice.is_error()))
     {
-        let tone = if notice.is_error {
-            Tone::Problem
-        } else {
-            Tone::Good
+        let tone = match notice.kind {
+            NoticeKind::Changed => Tone::Good,
+            NoticeKind::Unchanged => Tone::Quiet,
+            NoticeKind::Failed => Tone::Problem,
         };
         note =
             note.child(note_el("settings-patterns-notice", &notice.text, tone, cx).role("status"));
@@ -350,7 +377,8 @@ fn note(cx: &Cx<'_>) -> El {
     note
 }
 
-fn import(cx: &Cx<'_>) -> El {
+/// The import, which says from where, on the button too for who does not see the row.
+fn import(label: &str, cx: &Cx<'_>) -> El {
     let (control, width) = if cx.s.patterns_ui.form.importing {
         (
             text(IMPORTING)
@@ -366,11 +394,12 @@ fn import(cx: &Cx<'_>) -> El {
                 "Import",
                 cx,
                 |st: &mut AppState| st.start_pattern_import(),
-            ),
+            )
+            .label(label),
             70.0,
         )
     };
-    Line::new("settings-patterns-import", IMPORT_LABEL)
+    Line::new("settings-patterns-import", label)
         .about(IMPORT_HINT)
         .control(control, width)
         .draw(cx)
@@ -532,7 +561,7 @@ fn pattern_card(cx: &Cx<'_>) -> El {
     let refused = form
         .notice
         .as_ref()
-        .filter(|notice| notice.is_error)
+        .filter(|notice| notice.is_error())
         .map(|notice| notice.text.clone());
     let message = match (form.draft_problem().or(refused), form.draft_note()) {
         (Some(problem), _) => Some((problem, Tone::Problem)),

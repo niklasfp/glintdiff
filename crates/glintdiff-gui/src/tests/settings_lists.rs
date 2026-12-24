@@ -11,6 +11,7 @@ use crate::settings::patterns::PATTERN_PREFIX_INPUT_KEY;
 use crate::settings::views::{
     HOME_VIEW_SELECT_KEY, VIEW_NAME_INPUT_KEY, VIEW_QUERY_CHECK_KEY, VIEW_QUERY_INPUT_KEY,
 };
+use glintdiff_core::autolink_settings::NoticeKind;
 use glintdiff_core::autolinks::Autolink;
 use glintdiff_core::comment_label_settings::LabelRowId;
 use glintdiff_core::comment_labels::LabelIcon;
@@ -38,7 +39,8 @@ fn type_pattern(rt: &mut Runtime<AppState>, prefix: &str, template: &str) {
 
 fn pattern_notice(rt: &Runtime<AppState>) -> (String, bool) {
     let notice = rt.state.patterns_ui.form.notice.clone().expect("a notice");
-    (notice.text, notice.is_error)
+    let is_error = notice.is_error();
+    (notice.text, is_error)
 }
 
 fn issue_url(rt: &Runtime<AppState>) -> Option<String> {
@@ -51,13 +53,16 @@ fn patterns_are_added_edited_and_removed_where_they_are_listed() {
     let fx = create_issue_fixture();
     let mut rt = patterns_window(&fx, &SettingsFile::missing());
 
-    // Where they live, and the stored one with what it links.
+    // Whose they are, and the stored one with what it links.
+    assert_eq!(
+        text_of_key(&rt, "settings-patterns-scope"),
+        "Only for acme/widgets: other repositories have patterns of their own."
+    );
     let note = text_of_key(&rt, "settings-patterns-note");
     assert!(
-        note.contains("Patterns belong to this repository, not to config.toml."),
+        !note.contains("Save") && !note.contains("Cancel") && !note.contains("config.toml"),
         "{note}"
     );
-    assert!(!note.contains("Save") && !note.contains("Cancel"), "{note}");
     assert_eq!(text_of_key(&rt, "settings-pattern-0-prefix"), "PROJ-");
     assert_eq!(
         text_of_key(&rt, "settings-pattern-0-template"),
@@ -389,13 +394,66 @@ fn the_import_runs_only_when_its_button_is_pressed() {
     assert_eq!(stored_patterns(&rt), before);
 }
 
+/// GitHub answers, and the repository has none.
+fn empty_fetch(_: &str, _: &AppConfig) -> Fetched {
+    let repo = GitHubRepoRef {
+        host: "github.com".into(),
+        owner: "acme".into(),
+        repo: "widgets".into(),
+    };
+    Ok((repo, Vec::new()))
+}
+
+#[test]
+fn the_import_says_from_where_and_finding_nothing_is_no_success() {
+    let fx = create_issue_fixture();
+    let mut state = start(&fx, &SettingsFile::missing());
+    state.patterns_ui.fetcher = empty_fetch;
+    let mut rt = window_at(state, SettingsSection::Patterns);
+    let from = "Import from acme/widgets on GitHub";
+    assert_eq!(text_of_key(&rt, "settings-patterns-import-title"), from);
+    assert_eq!(accessible(&rt, "settings-patterns-import-btn").1, from);
+
+    click_shown(&mut rt, "settings-patterns-import-btn");
+    finish_import(&mut rt);
+    // The sentence alone: no tick, and not the colour of one.
+    assert_eq!(
+        text_of_key(&rt, "settings-patterns-notice"),
+        "acme/widgets has no autolink references on GitHub, so nothing was imported."
+    );
+    let notice = rt.state.patterns_ui.form.notice.as_ref().unwrap();
+    assert_eq!(notice.kind, NoticeKind::Unchanged);
+}
+
+#[test]
+fn without_a_repository_the_page_offers_to_open_one() {
+    let fx = create_fixture();
+    let mut state = start(&fx, &SettingsFile::missing());
+    state.no_repository_scene();
+    let mut rt = window_at(state, SettingsSection::Patterns);
+    assert!(text_of_key(&rt, "settings-patterns-none-open").starts_with("No repository is open."));
+    assert!(rt.find("settings-patterns-scope").is_none());
+    click_shown(&mut rt, "settings-patterns-open-repository");
+    settle(&mut rt);
+    assert!(rt.state.open_pr.open, "the list to open one from");
+    // Put away again, the page is as it was.
+    rt.update(|s, _| s.close_open_pull_request());
+    settle(&mut rt);
+    assert!(rt.find("settings-patterns-none-open").is_some());
+}
+
 #[test]
 fn an_import_from_a_remote_that_is_not_on_github_is_refused_without_a_request() {
-    // No remote at all: refused on the spot, no thread is started.
+    // No remote at all: not offered, and refused on the spot, no thread is started.
     let fx = create_fixture();
     let mut rt = patterns_window(&fx, &SettingsFile::missing());
     assert!(rt.find("settings-patterns-empty").is_some());
-    click_shown(&mut rt, "settings-patterns-import-btn");
+    assert!(rt.find("settings-patterns-import").is_none());
+    let folder = rt.state.config.repo_path.file_name().unwrap();
+    let only_for = format!("Only for {}: ", folder.to_string_lossy());
+    assert!(text_of_key(&rt, "settings-patterns-scope").starts_with(&only_for));
+    rt.update(|s, _| s.start_pattern_import());
+    settle(&mut rt);
     assert_eq!(
         pattern_notice(&rt),
         (
@@ -416,7 +474,8 @@ fn an_import_from_a_remote_that_is_not_on_github_is_refused_without_a_request() 
         .expect("git");
     assert!(out.status.success());
     let mut rt = patterns_window(&fx, &SettingsFile::missing());
-    click_shown(&mut rt, "settings-patterns-import-btn");
+    assert!(rt.find("settings-patterns-import").is_none());
+    rt.update(|s, _| s.start_pattern_import());
     finish_import(&mut rt);
     let (text, is_error) = pattern_notice(&rt);
     assert!(is_error);

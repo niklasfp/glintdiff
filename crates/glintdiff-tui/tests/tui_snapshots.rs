@@ -461,7 +461,7 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
                 model.reload_seq += 1;
                 apply_effects_sync(vec![Effect::RequestReload], model, ws);
             }
-            Effect::LoadPatterns => model.load_patterns(&ws.store),
+            Effect::LoadPatterns => model.load_patterns(ws),
             // Reads the state directory: a test that is about it runs it on a scratch one.
             Effect::LoadTrusted { .. } | Effect::StopTrusting { .. } => {}
             Effect::ApplyPatternChange(change) => {
@@ -9855,14 +9855,14 @@ fn settings_patterns_section_lists_adds_edits_and_removes_patterns() {
     assert_eq!(
         body[..9],
         [
-            "   Patterns belong to this repository, not to config.toml.",
+            "   Only for acme/widgets: other repositories have patterns of their own.",
             "   A change here applies at once: Save, Cancel and the reset actions do not touch patterns.",
             "",
             " ▸ PROJ-                          https://jira.example.com/browse/PROJ-<num>   Numeric",
             "     Enter: edit · ←/→: numeric or alphanumeric · d: remove (asks first)",
             "",
             "   Add pattern                    [Enter]   key prefix, then URL template",
-            "   Import from GitHub             [Enter]   copies the autolink references of this repository on GitHub; needs admin access there",
+            "   Import from acme/widgets on GitHub [Enter]   copies its autolink references, the patterns set up there; needs admin access",
             "",
         ],
         "{screen}"
@@ -10188,6 +10188,32 @@ fn settings_patterns_section_lists_adds_edits_and_removes_patterns() {
 }
 
 #[test]
+fn settings_patterns_offer_no_import_without_a_remote_on_github() {
+    for remote in [None, Some("https://git.example.com/acme/widgets.git")] {
+        let (dir, mut ws) = issue_repo();
+        git(dir.path(), &["remote", "remove", "origin"]);
+        if let Some(remote) = remote {
+            git(dir.path(), &["remote", "add", "origin", remote]);
+        }
+        ws = ReviewWorkspace::open(ws.git.workdir(), None, DiffTarget::BranchAndWorkingTree)
+            .unwrap();
+        let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+        open_patterns_section(&mut model, &mut ws);
+        let screen = render_to_string(&mut model, 170, 44);
+        let folder = dir.path().file_name().unwrap().to_string_lossy();
+        assert!(screen.contains(&format!("Only for {folder}: ")), "{screen}");
+        assert!(!screen.contains("Import from"), "{screen}");
+
+        // The cursor rests on what is there: the pattern, then "Add pattern", and no further.
+        for _ in 0..4 {
+            let _ = update(&mut model, Msg::MoveDown);
+        }
+        assert!(update(&mut model, Msg::OverlayConfirm).is_empty());
+        assert_eq!(settings_prompt(&model).0, "Add a pattern · Key prefix");
+    }
+}
+
+#[test]
 fn settings_patterns_import_is_requested_only_when_activated() {
     use glintdiff_core::autolink_settings::ImportReport;
     use glintdiff_core::autolinks::Autolink;
@@ -10217,7 +10243,7 @@ fn settings_patterns_import_is_requested_only_when_activated() {
     assert!(seen.contains(&Effect::LoadPatterns));
     assert!(!settings_state(&model).patterns.importing);
 
-    // Enter on "Import from GitHub" asks for it, once.
+    // Enter on "Import from acme/widgets on GitHub" asks for it, once.
     let _ = update(&mut model, Msg::MoveDown);
     let _ = update(&mut model, Msg::MoveDown);
     assert_eq!(
@@ -10227,7 +10253,7 @@ fn settings_patterns_import_is_requested_only_when_activated() {
     assert!(settings_state(&model).patterns.importing);
     let screen = render_to_string(&mut model, 170, 44);
     assert!(
-        screen.contains("Import from GitHub             Importing patterns from GitHub…"),
+        screen.contains("Import from acme/widgets on GitHub Importing patterns from GitHub…"),
         "{screen}"
     );
     assert!(
@@ -10284,6 +10310,12 @@ fn settings_patterns_import_is_requested_only_when_activated() {
     assert_eq!(effects, vec![Effect::LoadPatterns]);
     apply_effects_sync(effects, &mut model, &mut ws);
     assert!(!settings_state(&model).patterns.changed);
+    // As a plain sentence, not as a success.
+    let screen = render_to_string(&mut model, 170, 44);
+    assert!(
+        screen.contains(&format!("   {same}")) && !screen.contains('✓'),
+        "{screen}"
+    );
 
     // A success: what the worker stored is listed and the review's links are read again.
     assert_eq!(
@@ -10462,7 +10494,7 @@ fn settings_patterns_are_outside_save_cancel_and_the_resets() {
         assert!(
             found.contains(" Issue Tracker Patterns ")
                 && found.contains("https://jira.example.com/browse/PROJ-<num>")
-                && found.contains("Import from GitHub"),
+                && found.contains("Import from acme/widgets on GitHub"),
             "{query}:\n{found}"
         );
     }

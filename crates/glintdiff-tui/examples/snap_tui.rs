@@ -1483,7 +1483,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Settings → Issue Tracker Patterns. The rows are set here instead of being read
             // from the repository, so the scene shows the same patterns anywhere and never
             // writes to the review database.
-            use glintdiff_core::autolink_settings::{PatternForm, PatternNotice};
+            use glintdiff_core::autolink_settings::{
+                NoticeKind, PatternForm, PatternNotice, PatternScope,
+            };
             use glintdiff_core::autolinks::Autolink;
             let pattern = |prefix: &str, template: &str, alphanumeric| Autolink {
                 key_prefix: prefix.to_string(),
@@ -1499,11 +1501,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     pattern("DOC-", "ftp://docs.example.com/<num>", true),
                     pattern("TICKET-", "https://tickets.example.com/t/<num>", true),
                 ]);
+                settings.patterns.scope = PatternScope {
+                    repository: "acme/widgets".to_string(),
+                    github: Some("acme/widgets".to_string()),
+                };
                 settings.patterns.notice = Some(PatternNotice {
                     text: "Imported 2 patterns from acme/widgets on GitHub: 1 added, 1 updated, \
                            0 unchanged."
                         .to_string(),
-                    is_error: false,
+                    kind: NoticeKind::Changed,
                 });
             }
         }

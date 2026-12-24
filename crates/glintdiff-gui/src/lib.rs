@@ -5219,6 +5219,8 @@ pub type SceneDef = (&'static str, fn(&mut AppState));
 /// card that says what the Review Queue does. Unlike the scenes of a review it cannot be left
 /// again.
 pub const NO_REPOSITORY_SCENE: &str = "home-start";
+/// Settings at the issue tracker patterns with nothing open, which cannot be left again either.
+pub const PATTERNS_NO_REPOSITORY_SCENE: &str = "settings-patterns-no-repository";
 
 /// The scene of Home over a review that stays open: the first view of the Review Queue, with
 /// the details of its first row.
@@ -5500,9 +5502,9 @@ fn link_card_scene(s: &mut AppState, which: SampleCard) {
     s.clock = glintdiff_core::comment_time::sample_clock();
     let (previews, _) = glintdiff_core::link_preview::sample::previews(which);
     let rect = match which {
-        SampleCard::Issue => [1028.0, 473.0, 21.0, 15.0],
-        SampleCard::Offline => [1028.0, 632.0, 60.0, 15.0],
-        SampleCard::PullRequest | SampleCard::Loading => [1028.0, 569.0, 101.0, 15.0],
+        SampleCard::Issue => [1028.0, 459.0, 21.0, 15.0],
+        SampleCard::Offline => [1028.0, 618.0, 60.0, 15.0],
+        SampleCard::PullRequest | SampleCard::Loading => [1028.0, 555.0, 101.0, 15.0],
     };
     s.link_card.previews = previews;
     s.link_card.rect = Some(rect);
@@ -6523,7 +6525,9 @@ pub const SCENES: &[SceneDef] = &[
     ("settings-patterns", |s| {
         // The rows are set here instead of being read from the repository, so the scene shows
         // the same patterns anywhere and never writes to the review database.
-        use glintdiff_core::autolink_settings::{PatternForm, PatternNotice};
+        use glintdiff_core::autolink_settings::{
+            NoticeKind, PatternForm, PatternNotice, PatternScope,
+        };
         use glintdiff_core::autolinks::Autolink;
         let pattern = |prefix: &str, template: &str, alphanumeric| Autolink {
             key_prefix: prefix.to_string(),
@@ -6536,12 +6540,34 @@ pub const SCENES: &[SceneDef] = &[
             pattern("DOC-", "ftp://docs.example.com/<num>", true),
             pattern("TICKET-", "https://tickets.example.com/t/<num>", true),
         ]);
+        s.patterns_ui.form.scope = PatternScope {
+            repository: "acme/widgets".to_string(),
+            github: Some("acme/widgets".to_string()),
+        };
         s.patterns_ui.form.notice = Some(PatternNotice {
             text: "Imported 2 patterns from acme/widgets on GitHub: 1 added, 1 updated, \
                    0 unchanged."
                 .to_string(),
-            is_error: false,
+            kind: NoticeKind::Changed,
         });
+    }),
+    ("settings-patterns-nothing-found", |s| {
+        // GitHub answered, and there was nothing to import.
+        use glintdiff_core::autolink_settings::{NoticeKind, PatternNotice, PatternScope};
+        settings_scene(s, settings::SettingsSection::Patterns, |_| {});
+        s.patterns_ui.form.scope = PatternScope {
+            repository: "acme/widgets".to_string(),
+            github: Some("acme/widgets".to_string()),
+        };
+        s.patterns_ui.form.notice = Some(PatternNotice {
+            text: "acme/widgets has no autolink references on GitHub, so nothing was imported."
+                .to_string(),
+            kind: NoticeKind::Unchanged,
+        });
+    }),
+    (PATTERNS_NO_REPOSITORY_SCENE, |s| {
+        s.no_repository_scene();
+        settings_scene(s, settings::SettingsSection::Patterns, |_| {});
     }),
     ("settings-assistant", |s| {
         // A backend with the full set of rows, including the API key reference.

@@ -252,6 +252,9 @@ const ROWS: &[(SettingsSection, &[&str])] = &[
 #[test]
 fn every_setting_is_on_one_page_and_its_name_finds_it() {
     let fx = create_fixture();
+    // Patterns are imported from GitHub, where the repository is there.
+    let remote = "git@github.com:acme/widgets.git";
+    super::changes::git_in(&fx.config.repo_path, &["remote", "add", "origin", remote]);
     let file = SettingsFile::missing();
     let mut state = start(&fx, &file);
     state.app_config.assistant.backend = AssistantBackend::Acp;

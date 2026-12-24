@@ -16,7 +16,7 @@ use glintdiff_core::assistant_setup::AGENT_CHANGED_MESSAGE;
 use glintdiff_core::ast::{
     AstLanguage, AstSymbol, ChangedSymbol, SyntaxSpan, extract_identifier_at, tokenize_lines,
 };
-use glintdiff_core::autolink_settings::{self, ImportReport, PatternChange};
+use glintdiff_core::autolink_settings::{self, ImportReport, PatternChange, PatternScope};
 use glintdiff_core::classify::TriageBucket;
 use glintdiff_core::comment_fold;
 use glintdiff_core::comment_labels::{LabelPick, LabelSet};
@@ -4505,13 +4505,17 @@ impl AppModel {
 
     /// Reads the repository's issue tracker patterns into the open Settings dialog: when it
     /// opens, when its patterns section is entered, and after an import. Reads the review
-    /// database only.
-    pub fn load_patterns(&mut self, store: &ReviewStore) {
+    /// database and the repository's Git configuration only.
+    pub fn load_patterns(&mut self, workspace: &ReviewWorkspace) {
+        let scope = PatternScope::of(workspace, &self.config);
         if let Overlay::Settings(st) = &mut self.overlay {
             // With no patterns listed before, the cursor was on "Add pattern" only because
             // that was the first row: it stays on the first row.
             let on_first_row = st.patterns.rows().is_empty() && st.field_index == 0;
-            st.update_patterns(|patterns| patterns.reload(store));
+            st.update_patterns(|patterns| {
+                patterns.scope = scope;
+                patterns.reload(&workspace.store);
+            });
             if on_first_row {
                 st.field_index = 0;
             }

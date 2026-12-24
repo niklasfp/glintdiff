@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gix::bstr::ByteSlice;
@@ -246,6 +246,28 @@ fn is_whole(part: &ResolvedPart) -> bool {
 }
 
 impl RepoContext {
+    /// The name of the repository: the folder of its main working tree, which its linked
+    /// worktrees share. Worked out from the path as it is written, so a frame can ask for it.
+    pub fn repository_name(&self) -> String {
+        let mut folders = Vec::new();
+        for part in self.git_common_dir.components() {
+            match part {
+                // A linked worktree names the shared directory from its own:
+                // `…/worktrees/x/../..`.
+                Component::ParentDir => {
+                    folders.pop();
+                }
+                Component::Normal(name) => folders.push(name),
+                _ => {}
+            }
+        }
+        if folders.last().is_some_and(|name| *name == ".git") {
+            folders.pop();
+        }
+        let name = folders.last().map_or(".".into(), |n| n.to_string_lossy());
+        name.trim_end_matches(".git").to_string()
+    }
+
     /// The two commits whose difference a range (or the committed changes) shows, old and
     /// new, in the part of it that is shown.
     pub fn compared(&self) -> (Option<&str>, Option<&str>) {
