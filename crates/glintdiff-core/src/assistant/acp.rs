@@ -5391,10 +5391,16 @@ done
         // An agent that writes a file without asking permission is stopped at once. What it is
         // sent after that is read by a reader in a session of its own, which the stop of the
         // agent's process group leaves running: the agent itself is stopped before it could
-        // read, let alone log, the `session/cancel` it was sent.
+        // read, let alone log, the `session/cancel` it was sent. The agent goes on only once the
+        // reader is in that session (the pipe closes then): one still in the agent's group
+        // would be stopped with it.
         let dir = tempfile::tempdir().unwrap();
         let on_prompt = r#"
-      perl -MPOSIX -e 'fork and exit; POSIX::setsid(); exec @ARGV' -- sh -c 'exec cat >> "$0"' "$LOG"
+      perl -MPOSIX -e '
+        pipe(my $left, my $leaving) or die;
+        if (fork) { close $leaving; <$left>; exit }
+        POSIX::setsid(); close $leaving; exec @ARGV
+      ' -- sh -c 'exec cat >> "$0"' "$LOG"
       notify '{"sessionUpdate":"tool_call","toolCallId":"w1","name":"write","title":"Write notes.txt","kind":"edit","status":"in_progress"}'
       notify '{"sessionUpdate":"tool_call_update","toolCallId":"w1","status":"completed"}'
       notify '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}'
