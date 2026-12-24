@@ -437,3 +437,79 @@ fn no_scene_runs_out_of_its_place_at_950() {
 fn no_scene_runs_out_of_its_place_with_large_text() {
     no_scene_runs_out_of_its_place(1320.0, 20.0);
 }
+
+/// What is on its way is named in words that can be read or, where a head has no room for them
+/// at all, not named there: never a stub of a label, nothing over the edge, and no button moves.
+#[test]
+fn the_file_on_its_way_is_named_in_words_that_can_be_read() {
+    let fx = create_fixture();
+    // The diff of the review, the text of a file, and what one commit changed.
+    let heads: [(&str, &str, &[FileAct]); 3] = [
+        ("2", "diff-file-header", DIFF_ACTS),
+        ("4", "source-file-header", SOURCE_ACTS),
+        ("3", "diff-file-header", &[FileAct::Source]),
+    ];
+    for (tab, header, acts) in heads {
+        let (mut beside_path, mut for_counts) = (0, 0);
+        for size in [12.0, USUAL_SIZE, 16.0, 20.0] {
+            let mut config = glintdiff_core::config::AppConfig::default();
+            config.ui.fonts.interface.size = size;
+            let mut rt = polled_window(font_app(&fx, config));
+            rt.on_key = Some(handle_key);
+            settle(&mut rt);
+            text_key(&mut rt, tab);
+            rt.update(|s, _| s.inspector_open = false);
+            settle(&mut rt);
+            // What is on its way stays so: nothing is asked for and nothing arrives.
+            rt.poll = None;
+            let selected = rt.state.selected_path.clone();
+            for width in (760..1400).step_by(20) {
+                rt.viewport = (width as f32, 820.0);
+                rt.update(|s, _| {
+                    s.drop_load();
+                    s.selected_path.clone_from(&selected);
+                });
+                // The panes slide to their new widths.
+                for _ in 0..10 {
+                    rt.frame(0.1);
+                }
+                let case = format!("tab {tab}, {width} wide, font size {size}");
+                let buttons = |rt: &Runtime<AppState>| -> Vec<Option<(f32, f32)>> {
+                    acts.iter().map(|act| rt.find(act.key())).collect()
+                };
+                let before = buttons(&rt);
+                rt.update(|s, _| s.hold_pending_load(PRICING_TEST));
+                frames(&mut rt);
+
+                assert!(rt.find(header).is_some(), "{case}");
+                for (before, now) in before.iter().zip(buttons(&rt)) {
+                    let stays = match (before, now) {
+                        (Some(a), Some(b)) => (a.0 - b.0).abs() <= 1.0 && (a.1 - b.1).abs() <= 1.0,
+                        (a, b) => a.is_none() && b.is_none(),
+                    };
+                    assert!(stays, "{case}: a button went from {before:?} to {now:?}");
+                }
+                let over: Vec<String> = (rt.overflow_warnings().iter())
+                    .filter(|warning| warning.path.contains(header))
+                    .map(|warning| warning.message.clone())
+                    .collect();
+                assert!(over.is_empty(), "{case}: {over:?}");
+                if rt.find(crate::views::LOADING_LABEL_KEY).is_none() {
+                    assert!(size > USUAL_SIZE, "{case}: not named");
+                    continue;
+                }
+                let [left, _, wide, _] = element_rect(&rt, crate::views::LOADING_LABEL_KEY);
+                // "Loading..." is ten characters, on average wider than a third of their size.
+                assert!(wide >= 3.4 * size, "{case}: {wide} wide");
+                let path = element_rect(&rt, FILE_PATH_KEY);
+                assert!(path[0] + path[2] <= left, "{case}: {path:?} at {left}");
+                let column = element_rect(&rt, FILE_PATH_COLUMN_KEY);
+                match left < column[0] + column[2] {
+                    true => beside_path += 1,
+                    false => for_counts += 1,
+                }
+            }
+        }
+        assert!(beside_path > 0 && for_counts > 0, "tab {tab}: both places");
+    }
+}

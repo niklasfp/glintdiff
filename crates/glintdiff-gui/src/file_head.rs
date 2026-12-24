@@ -4,7 +4,8 @@
 //! It takes one line where there is room and never more than two. The path, the counts,
 //! **+ Comment** and **Mark Reviewed** are always there. Of the other buttons those that do not
 //! fit are in the menu of **⋯**, by the same names and with their keys: the editor goes first and the
-//! switch between the diff and the text of the file last. The widths are measured, so nothing
+//! switch between the diff and the text of the file last. While another file is on its way, its
+//! name can stand in the place of the counts. The widths are measured, so nothing
 //! wraps by itself and no button ends up alone on a line. Back and forward are no action on the
 //! file and stand in the title bar (`frame_ui`).
 
@@ -359,8 +360,34 @@ pub(crate) fn render(head: FileHead, s: &AppState, theme: &GuiTheme, kit: &Kit) 
     let (hidden, shown): (Vec<FileAct>, Vec<FileAct>) =
         (head.acts.iter()).partition(|act| act.goes().is_some_and(|goes| goes <= fit.hidden));
 
+    // The file on its way is named beside the path. Where that could not be read it stands in the
+    // place of the counts, which are of the file that leaves, and takes what else the path has
+    // beyond the name. No button moves for either.
+    let beyond_name = match fit.two_lines {
+        true => room - beside_path - name_width,
+        false => room - widths.first_line - widths.below(fit.hidden),
+    };
+    let counts_width = head.counts.as_deref().map_or(0.0, advance);
+    let for_counts = match fit.two_lines {
+        true => counts_width,
+        false => counts_width + beyond_name.max(0.0),
+    };
+    let (mut beside, mut in_place_of_counts) = (None, None);
+    if let Some(label) = crate::views::LoadingLabel::of(s, theme, kit) {
+        if let Some(width) = label.fits(beyond_name - crate::views::PATH_GAP) {
+            beside = Some(label.render(width, theme, kit));
+        } else if head.counts.is_some()
+            && let Some(width) = label.fits(for_counts)
+        {
+            in_place_of_counts = Some(label.render(width.max(counts_width), theme, kit));
+        }
+    }
+
     let mut others: Vec<El> = Vec::new();
     others.extend(head.counts.map(|words| {
+        if let Some(label) = in_place_of_counts {
+            return label;
+        }
         text(words.clone())
             .key(COUNTS_KEY)
             .truncate()
@@ -377,7 +404,7 @@ pub(crate) fn render(head: FileHead, s: &AppState, theme: &GuiTheme, kit: &Kit) 
     s.file_head.hidden.replace(hidden);
 
     let line = |key: &'static str| row().key(key).w_full().min_w(0.0).gap(GAP).center_y();
-    let path = crate::views::path_column(head.path, name_width, s, theme, kit);
+    let path = crate::views::path_column(head.path, name_width, beside, s, theme, kit);
     let mark = head.mark.map(|(words, reviewed)| {
         row()
             .key("btn-mark-reviewed")

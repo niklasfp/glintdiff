@@ -768,37 +768,73 @@ pub const GONE_FILE_KEY: &str = "source-gone";
 /// "Loading <file>..." for the header of the main pane, which keeps showing what it has until
 /// the file that was asked for arrives. The name only: the navigator shows the whole path on
 /// the selected row, and the header's room belongs to the path of the file in the pane.
-fn loading_label(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
-    let load = s.pending_load()?;
-    let name = load.path.rsplit('/').next().unwrap_or(&load.path);
-    Some(
+pub(crate) struct LoadingLabel {
+    words: String,
+    /// What the label takes with all of its words, and with no more than "Loading...".
+    whole: f32,
+    least: f32,
+}
+
+impl LoadingLabel {
+    const INSET: f32 = 6.0;
+
+    pub(crate) fn of(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<Self> {
+        let load = s.pending_load()?;
+        let name = load.path.rsplit('/').next().unwrap_or(&load.path);
+        let words = format!("Loading {name}...");
+        let width = |words: &str| {
+            rune::text::advance(words, theme.small(kit)).ceil() + 2.0 * (Self::INSET + 1.0)
+        };
+        Some(Self {
+            whole: width(&words),
+            least: width("Loading..."),
+            words,
+        })
+    }
+
+    /// How wide the label is where there is `room`: `None` where it could not be read.
+    pub(crate) fn fits(&self, room: f32) -> Option<f32> {
+        (room >= self.least).then(|| self.whole.min(room))
+    }
+
+    pub(crate) fn render(self, width: f32, theme: &GuiTheme, kit: &Kit) -> El {
         row()
             .key(LOADING_LABEL_KEY)
+            .w(width)
             .min_w(0.0)
             .shrink()
-            .px(6.0)
+            .px(Self::INSET)
             .py(2.0)
             .radius(4.0)
             .fill(theme.bar)
             .border(1.0, theme.border_subtle)
             .child(
-                text(format!("Loading {name}..."))
+                text(self.words)
                     .truncate()
+                    .min_w(0.0)
                     .font(theme.small(kit))
                     .color(theme.ink_secondary),
-            ),
-    )
+            )
+    }
 }
 
-/// Where a file header has the path, and beside it the file that is being loaded. It takes what
-/// the others leave of the line and is never narrower than `room`, the name of the file.
-pub(crate) fn path_column(path: &str, room: f32, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+/// Where a file header has the path, and beside it the file that is being loaded where there is
+/// room for that. It takes what the others leave of the line and is never narrower than `room`,
+/// the name of the file.
+pub(crate) fn path_column(
+    path: &str,
+    room: f32,
+    loading: Option<El>,
+    s: &AppState,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
     row()
         .key(FILE_PATH_COLUMN_KEY)
         .min_w(room)
         .w(room)
         .grow(1.0)
-        .gap(8.0)
+        .gap(PATH_GAP)
         .center_y()
         .clip_rounded(0.0)
         .child(if s.main_view_mode == MainViewMode::Source {
@@ -806,9 +842,11 @@ pub(crate) fn path_column(path: &str, room: f32, s: &AppState, theme: &GuiTheme,
         } else {
             file_path(path, room, theme, kit)
         })
-        .children(loading_label(s, theme, kit))
+        .children(loading)
 }
 
+/// Between the path and what is beside it in its column.
+pub(crate) const PATH_GAP: f32 = 8.0;
 /// The key of the path above the main pane.
 pub(crate) const FILE_PATH_KEY: &str = "main-pane-path";
 pub(crate) const FILE_PATH_COLUMN_KEY: &str = "main-pane-path-column";
