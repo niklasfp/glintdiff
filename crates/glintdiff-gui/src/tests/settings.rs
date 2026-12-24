@@ -1628,14 +1628,26 @@ fn every_control_of_every_page_is_reached_with_tab() {
         show(&mut rt, section);
         let stops = tab_stops(&mut rt);
         // A group of choices is one stop, with the arrows inside it. What Settings covers is
-        // inert, and Tab must not get there.
-        let groups: Vec<String> = rt
+        // inert, and Tab does not get there.
+        let (covered, groups): (Vec<_>, Vec<_>) = rt
             .elements()
-            .iter()
-            .filter(|e| !e.exiting && !e.inert)
+            .into_iter()
+            .filter(|e| !e.exiting)
             .filter(|e| matches!(e.role, "radiogroup" | "tablist" | "listbox"))
-            .map(|e| e.path.clone())
-            .collect();
+            .partition(|e| e.inert);
+        let groups: Vec<String> = groups.into_iter().map(|e| e.path).collect();
+        let outline = |path: &str| path.ends_with(crate::symbols_ui::SYMBOL_LIST_KEY);
+        assert!(covered.iter().any(|e| outline(&e.path)), "{covered:?}");
+        for group in covered.iter().map(|e| &e.path) {
+            assert!(
+                !group.contains(SETTINGS_PAGE_KEY),
+                "{section:?}: {group} is on the page and inert"
+            );
+            assert!(
+                !stops.iter().any(|stop| inside(stop, group)),
+                "{section:?}: Tab reaches {group} behind the page"
+            );
+        }
         let missed: Vec<String> = rt
             .elements()
             .into_iter()
