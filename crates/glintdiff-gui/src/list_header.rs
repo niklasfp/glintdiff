@@ -160,9 +160,39 @@ impl AppState {
 
     // ----- The order ----------------------------------------------------------------------
 
-    /// Puts the changed files in the order `order`, and says so.
+    /// The order of the files of the list on screen: the changed ones, or those of a commit.
+    pub fn list_order(&self) -> NavViewMode {
+        match self.reads_commit() {
+            true => self.history.order,
+            false => self.nav_mode,
+        }
+    }
+
+    /// The orders the list on screen can be in.
+    pub fn list_orders(&self) -> &'static [NavViewMode] {
+        match self.reads_commit() {
+            true => &NavViewMode::OF_COMMIT,
+            false => &NavViewMode::ALL,
+        }
+    }
+
+    /// `t`: the order after the one in use.
+    pub fn next_list_order(&mut self) {
+        let orders = self.list_orders();
+        let at = orders.iter().position(|&order| order == self.list_order());
+        self.set_list_order(orders[at.map_or(0, |at| (at + 1) % orders.len())]);
+    }
+
+    /// Puts the changed files, or those of a commit, in the order `order`, and says so.
     pub fn set_list_order(&mut self, order: NavViewMode) {
         self.list_ui.order_menu = None;
+        if self.reads_commit() {
+            if self.list_orders().contains(&order) {
+                self.set_commit_order(order);
+                self.status_message = Some(format!("Order: {}", order.label()));
+            }
+            return;
+        }
         if self.view() != WorkspaceView::Review || self.nav_scope != NavScope::Changed {
             self.status_message =
                 Some("All files are shown by folder. The changed files have an order.".into());
@@ -174,7 +204,8 @@ impl AppState {
 
     pub fn toggle_order_menu(&mut self) {
         if self.list_ui.order_menu.take().is_none() {
-            let at = NavViewMode::ALL.iter().position(|&m| m == self.nav_mode);
+            let mut orders = self.list_orders().iter();
+            let at = orders.position(|&order| order == self.list_order());
             self.list_ui.order_menu = Some(at.unwrap_or(0));
             self.pending_focus = Some(ORDER_ROWS_KEY);
         }
@@ -217,11 +248,12 @@ pub(crate) fn order_menu_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) {
     let Some(at) = s.list_ui.order_menu else {
         return;
     };
-    let last = NavViewMode::ALL.len() - 1;
+    let orders = s.list_orders();
+    let last = orders.len() - 1;
     let to = match &e.key {
         Key::Escape => return s.list_ui.order_menu = None,
-        Key::Enter => return s.set_list_order(NavViewMode::ALL[at]),
-        Key::Text(t) if t == " " => return s.set_list_order(NavViewMode::ALL[at]),
+        Key::Enter => return s.set_list_order(orders[at]),
+        Key::Text(t) if t == " " => return s.set_list_order(orders[at]),
         Key::Down => (at + 1).min(last),
         Key::Up => at.saturating_sub(1),
         Key::Text(t) if t == "j" => (at + 1).min(last),
@@ -232,7 +264,7 @@ pub(crate) fn order_menu_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) {
     };
     s.list_ui.order_menu = Some(to);
     tx.instant();
-    tx.announce(NavViewMode::ALL[to].label(), LiveRegion::Polite);
+    tx.announce(orders[to].label(), LiveRegion::Polite);
 }
 
 /// The header of the list `shown`: the filter field, and under it what of the list is shown.
@@ -326,6 +358,11 @@ fn changed_line(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         )
         .on_press(move |st: &mut AppState| st.nav_filter = filter)
     });
+    let width = |words: &str| rune::text::measure(words, &[], theme.small(kit), None).0;
+    let beside = CHIPS
+        .iter()
+        .map(|(_, filter)| width(filter.label()) + 2.0 * CHIP_INSET + CHIP_GAP)
+        .sum();
     row()
         .w_full()
         .gap(CHIP_GAP)
@@ -333,17 +370,14 @@ fn changed_line(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .flex_wrap()
         .children(chips)
         .child(el().grow(1.0))
-        .child(order_button(s, theme, kit))
+        .child(order_button(s, beside, theme, kit))
 }
 
-/// The order with its name where the line has room for it, else as an icon.
-fn order_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let label = format!("Order: {}", s.nav_mode.label());
+/// The order with its name where the line has room for it, else as an icon. `beside` is the
+/// width of what else is on its line, with the gaps.
+pub(crate) fn order_button(s: &AppState, beside: f32, theme: &GuiTheme, kit: &Kit) -> El {
+    let label = format!("Order: {}", s.list_order().label());
     let width = |words: &str| rune::text::measure(words, &[], theme.small(kit), None).0;
-    let chips: f32 = CHIPS
-        .iter()
-        .map(|(_, filter)| width(filter.label()) + 2.0 * CHIP_INSET + CHIP_GAP)
-        .sum();
     // The border and the gap before the button too.
     let named = width(&label) + width("▾") + ORDER_GAP + 2.0 * ORDER_INSET + 2.0 + CHIP_GAP;
     let room = s.list_width() - 2.0 * INSET - 2.0;
@@ -351,7 +385,10 @@ fn order_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .key(ORDER_BUTTON_KEY)
         .role("button")
         .label(label.clone())
-        .help("Choose the order of the files (t goes through them)")
+        .help(match s.reads_commit() {
+            true => "Choose the order of the files of a commit (t goes through them)",
+            false => "Choose the order of the files (t goes through them)",
+        })
         .expanded(s.list_ui.order_menu.is_some())
         .focusable(true)
         .keyboard_focus_only()
@@ -365,7 +402,7 @@ fn order_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .hover_border(theme.accent)
         .cursor(Cursor::Pointer)
         .on_press(|st: &mut AppState| st.toggle_order_menu());
-    if chips + named > room {
+    if beside + named > room {
         let side = theme.fonts.small.line_height;
         return button.child(icon(&ORDER_ICON, side).color(theme.ink_secondary));
     }
@@ -464,8 +501,8 @@ pub(crate) fn mount_order_menu(s: &AppState, theme: &GuiTheme, kit: &Kit, overla
     let Some(at) = s.list_ui.order_menu else {
         return;
     };
-    let rows = NavViewMode::ALL.iter().enumerate().map(|(index, &order)| {
-        let in_use = order == s.nav_mode;
+    let rows = s.list_orders().iter().enumerate().map(|(index, &order)| {
+        let in_use = order == s.list_order();
         row()
             .key(format!("list-order-{index}"))
             .role("option")
@@ -495,7 +532,10 @@ pub(crate) fn mount_order_menu(s: &AppState, theme: &GuiTheme, kit: &Kit, overla
     });
     let card = col()
         .role("dialog")
-        .label("Order of the changed files")
+        .label(match s.reads_commit() {
+            true => "Order of the files of a commit",
+            false => "Order of the changed files",
+        })
         .w(MENU_WIDTH)
         .radius(8.0)
         .padding(6.0)

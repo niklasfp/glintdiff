@@ -358,7 +358,7 @@ fn a_commit_is_read_and_nothing_of_the_review_changes() {
     let mut rt = window(&fx);
     let target = rt.state.config.target.clone();
     rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
-    for key in ["v", "x", "X", "c", "R", "t"] {
+    for key in ["v", "x", "X", "c", "R"] {
         rt.update(|s, _| s.status_message = None);
         text_key(&mut rt, key);
         settle(&mut rt);
@@ -976,4 +976,319 @@ fn a_submodule_among_the_files_of_a_commit_shows_its_commits_and_no_counts() {
     assert_eq!(of("dep"), format!("{old}..{new}"));
     assert_eq!(of("new"), format!("+{new}"));
     assert_eq!(of("gone"), format!("-{old}"));
+}
+
+// ----- The order of the files ---------------------------------------------------------------
+
+/// A review whose newest commit changes files of several groups and folders.
+fn folders_fixture() -> Fixture {
+    let fx = history_fixture(2, 1);
+    for (path, lines) in [
+        ("crates/app/src/main.rs", 3),
+        ("crates/app/src/view/list.rs", 9),
+        ("crates/app/src/view/row.rs", 1),
+        ("crates/app/tests/list.rs", 5),
+        ("docs/guide.md", 2),
+        ("Cargo.lock", 7),
+        ("build.rs", 4),
+    ] {
+        let path = fx.config.repo_path.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "a line\n".repeat(lines)).unwrap();
+    }
+    commit_in(&fx, &["add", "."]);
+    commit_in(&fx, &["commit", "-q", "-m", "Many places"]);
+    fx
+}
+
+/// The rows of the open commit, below it: a file by its path, a heading as it is drawn.
+fn rows_of_commit(rt: &Runtime<AppState>) -> Vec<String> {
+    let list = rt.state.history.list();
+    let rows = (0..list.len()).filter_map(|at| match list.cursor_at(at) {
+        ListCursor::File(path) => Some(path),
+        ListCursor::Folder(path) => Some(format!("{path}/")),
+        ListCursor::Group(group) => Some(format!("[{}]", group.label())),
+        ListCursor::MoreFiles => Some("more".to_string()),
+        _ => None,
+    });
+    rows.collect()
+}
+
+fn order_of_commit(rt: &mut Runtime<AppState>, order: crate::NavViewMode) {
+    rt.update(move |s, _| s.set_list_order(order));
+    settle(rt);
+}
+
+#[test]
+fn the_files_of_a_commit_have_the_orders_of_the_changed_files() {
+    use crate::NavViewMode::*;
+    use crate::list_header::{ORDER_BUTTON_KEY, ORDER_MENU_KEY};
+    let fx = folders_fixture();
+    let mut rt = window(&fx);
+    let by_path = [
+        "Cargo.lock",
+        "build.rs",
+        "crates/app/src/main.rs",
+        "crates/app/src/view/list.rs",
+        "crates/app/src/view/row.rs",
+        "crates/app/tests/list.rs",
+        "docs/guide.md",
+    ];
+    assert_eq!(rows_of_commit(&rt), by_path);
+
+    // The menu is the one of the changed files, without the order that goes by reviews.
+    click(&mut rt, ORDER_BUTTON_KEY);
+    settle(&mut rt);
+    assert!(rt.find(ORDER_MENU_KEY).is_some());
+    let offered: Vec<_> = (0..5)
+        .filter_map(|at| {
+            let key = format!("list-order-{at}");
+            let row = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_ref() == Some(&key));
+            row.and_then(|row| row.accessible_name)
+        })
+        .collect();
+    let names = [TriageGroups, DirectoryTree, FlatChurn, FlatPath].map(|order| order.label());
+    assert_eq!(offered, names);
+    click(&mut rt, "list-order-1");
+    settle(&mut rt);
+    assert!(rt.find(ORDER_MENU_KEY).is_none());
+    // Folders come first, and a folder with nothing else in it shares the line of the next.
+    let folders = [
+        "crates/app/",
+        "crates/app/src/",
+        "crates/app/src/view/",
+        "crates/app/src/view/list.rs",
+        "crates/app/src/view/row.rs",
+        "crates/app/src/main.rs",
+        "crates/app/tests/",
+        "crates/app/tests/list.rs",
+        "docs/",
+        "docs/guide.md",
+        "Cargo.lock",
+        "build.rs",
+    ];
+    assert_eq!(rows_of_commit(&rt), folders);
+
+    // `t` goes on from there, round to the first one, and says it.
+    for (order, first) in [
+        (FlatChurn, "crates/app/src/view/list.rs"),
+        (FlatPath, "Cargo.lock"),
+        (TriageGroups, "[Source]"),
+    ] {
+        text_key(&mut rt, "t");
+        settle(&mut rt);
+        assert_eq!(rt.state.list_order(), order);
+        let said = format!("Order: {}", order.label());
+        assert_eq!(rt.state.status_message.as_deref(), Some(said.as_str()));
+        assert_eq!(rows_of_commit(&rt)[0], first);
+    }
+    // The file in the pane is a lock file: its group, closed at first, is open for it.
+    assert_eq!(rt.state.commit_file_shown(), Some("Cargo.lock"));
+    let groups = [
+        "[Source]",
+        "build.rs",
+        "crates/app/src/main.rs",
+        "crates/app/src/view/list.rs",
+        "crates/app/src/view/row.rs",
+        "[Tests]",
+        "crates/app/tests/list.rs",
+        "[Docs]",
+        "docs/guide.md",
+        "[Generated / Lockfiles / Binary]",
+        "Cargo.lock",
+    ];
+    assert_eq!(rows_of_commit(&rt), groups);
+    // The palette offers the same orders.
+    let offered = rt.state.filtered_palette_entries();
+    let offered = offered.iter().filter_map(|entry| match entry.action {
+        crate::PaletteAction::SetListOrder(order) => Some(order),
+        _ => None,
+    });
+    assert_eq!(offered.collect::<Vec<_>>(), crate::NavViewMode::OF_COMMIT);
+}
+
+#[test]
+fn the_order_is_one_for_all_commits_and_apart_from_the_one_of_the_changes() {
+    use crate::NavViewMode::*;
+    let fx = folders_fixture();
+    let mut rt = window(&fx);
+    order_of_commit(&mut rt, FlatChurn);
+    assert_eq!(rt.state.nav_mode, TriageGroups, "the changes keep theirs");
+    let next = rt.state.history.listed(true, 1).unwrap().oid.clone();
+    rt.update(move |s, _| s.open_commit(next, None));
+    settle(&mut rt);
+    assert_eq!(rt.state.list_order(), FlatChurn);
+    text_key(&mut rt, "2");
+    settle(&mut rt);
+    assert_eq!(rt.state.list_order(), TriageGroups);
+    text_key(&mut rt, "t");
+    settle(&mut rt);
+    to_commits(&mut rt);
+    assert_eq!(rt.state.list_order(), FlatChurn, "and the commits theirs");
+    // Another part of the same repository keeps it.
+    rt.update(|s, _| s.forget_history());
+    assert_eq!(rt.state.history.order, FlatChurn);
+}
+
+#[test]
+fn folders_and_groups_of_a_commit_fold_with_the_keys_and_the_pointer() {
+    use crate::NavViewMode::*;
+    let fx = folders_fixture();
+    let mut rt = window(&fx);
+    order_of_commit(&mut rt, DirectoryTree);
+    rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+    let list = ListCursor::File("crates/app/src/view/list.rs".into());
+    rt.update(|s, _| s.show_commit_file("crates/app/src/view/list.rs"));
+    let at = list.clone();
+    rt.update(move |s, _| s.history.set_cursor(at));
+    settle(&mut rt);
+    let folder = |path: &str| ListCursor::Folder(path.to_string());
+    // From a file to its folder, which closes, then to the one that is in, and up to the commit.
+    text_key(&mut rt, "h");
+    assert_eq!(rt.state.history.cursor, folder("crates/app/src/view"));
+    text_key(&mut rt, "h");
+    assert!(!rows_of_commit(&rt).contains(&"crates/app/src/view/list.rs".to_string()));
+    assert_eq!(rt.state.history.cursor, folder("crates/app/src/view"));
+    assert_eq!(
+        rt.state.commit_file_shown(),
+        Some("crates/app/src/view/list.rs"),
+        "the pane keeps its file"
+    );
+    text_key(&mut rt, "h");
+    assert_eq!(rt.state.history.cursor, folder("crates/app/src"));
+    // Enter closes and opens; `l` goes in, and into an open one.
+    press(&mut rt, Key::Enter, plain());
+    let closed = rows_of_commit(&rt);
+    assert!(!closed.contains(&"crates/app/src/view/".to_string()));
+    text_key(&mut rt, "l");
+    text_key(&mut rt, "l");
+    assert_eq!(rt.state.history.cursor, folder("crates/app/src/view"));
+    // The pointer does the same.
+    click(&mut rt, "commit-folder-crates/app/src/view");
+    settle(&mut rt);
+    assert!(rows_of_commit(&rt).contains(&"crates/app/src/view/list.rs".to_string()));
+
+    // `]` goes through the files in the order that is listed, into a closed folder too.
+    click(&mut rt, "commit-folder-crates/app/tests");
+    settle(&mut rt);
+    rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
+    for file in [
+        "crates/app/src/view/row.rs",
+        "crates/app/src/main.rs",
+        "crates/app/tests/list.rs",
+        "docs/guide.md",
+    ] {
+        text_key(&mut rt, "]");
+        settle(&mut rt);
+        assert_eq!(rt.state.commit_file_shown(), Some(file));
+        assert_eq!(rt.state.history.cursor, ListCursor::File(file.to_string()));
+        assert!(rows_of_commit(&rt).contains(&file.to_string()), "{file}");
+    }
+
+    // A group too, and its files belong to it.
+    order_of_commit(&mut rt, TriageGroups);
+    rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+    let docs = glintdiff_core::classify::TriageBucket::Docs;
+    text_key(&mut rt, "h");
+    assert_eq!(rt.state.history.cursor, ListCursor::Group(docs));
+    text_key(&mut rt, "h");
+    assert!(!rows_of_commit(&rt).contains(&"docs/guide.md".to_string()));
+    // Another order has no such row: the cursor goes to the file in the pane.
+    text_key(&mut rt, "t");
+    settle(&mut rt);
+    let guide = ListCursor::File("docs/guide.md".to_string());
+    assert_eq!(rt.state.history.cursor, guide);
+    // `h` from a file that is in no folder leads to the commit.
+    order_of_commit(&mut rt, FlatPath);
+    text_key(&mut rt, "h");
+    assert_eq!(on_commit(&rt.state).as_deref(), Some("Many places"));
+}
+
+#[test]
+fn a_commit_opens_on_the_first_file_of_the_order_and_a_side_comes_back_as_it_was() {
+    use crate::NavViewMode::*;
+    let fx = folders_fixture();
+    let mut rt = window(&fx);
+    order_of_commit(&mut rt, FlatChurn);
+    let [many, next] = [0, 1].map(|at| rt.state.history.listed(true, at).unwrap().oid.clone());
+    rt.update(move |s, _| s.open_commit(next, None));
+    settle(&mut rt);
+    let again = many.clone();
+    rt.update(move |s, _| s.open_commit(again, None));
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.commit_file_shown(),
+        Some("crates/app/src/view/list.rs"),
+        "the largest change"
+    );
+    order_of_commit(&mut rt, DirectoryTree);
+    click(&mut rt, "commit-folder-docs");
+    settle(&mut rt);
+    let before = (rows_of_commit(&rt), place(&mut rt));
+    text_key(&mut rt, "2");
+    settle(&mut rt);
+    to_commits(&mut rt);
+    assert_eq!((rows_of_commit(&rt), place(&mut rt)), before);
+    // The folders are closed for that commit alone.
+    let next = rt.state.history.listed(true, 1).unwrap().oid.clone();
+    rt.update(move |s, _| s.open_commit(next, None));
+    settle(&mut rt);
+    rt.update(move |s, _| s.open_commit(many, None));
+    settle(&mut rt);
+    assert!(rows_of_commit(&rt).contains(&"docs/guide.md".to_string()));
+}
+
+/// The largest commit that is listed whole: the rows in view are built and no others, and the
+/// next commit stays near until the reader asks for the rest.
+#[test]
+fn a_commit_of_two_thousand_files_builds_the_rows_in_view() {
+    use crate::NavViewMode::*;
+    let fx = history_fixture(2, 1);
+    for at in 0..2_000 {
+        let folder = fx.config.repo_path.join(format!("src/part_{:02}", at / 40));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(format!("file_{at:04}.rs")), "fn a() {}\n").unwrap();
+    }
+    commit_in(&fx, &["add", "."]);
+    commit_in(&fx, &["commit", "-q", "-m", "Two thousand"]);
+    let mut rt = window(&fx);
+    for order in crate::NavViewMode::OF_COMMIT {
+        rt.update(|s, _| s.history.every_file = false);
+        order_of_commit(&mut rt, order);
+        let rows = rows_of_commit(&rt);
+        assert_eq!(rows.last().map(String::as_str), Some("more"), "{order:?}");
+        assert!(rows.len() <= 16, "{order:?}: {}", rows.len());
+        let list = rt.state.history.list();
+        let left = (0..list.len()).find_map(|at| match list.get(at) {
+            Some(CommitRow::MoreFiles(left)) => Some(left),
+            _ => None,
+        });
+        let files = listed_files(&rt.state).len();
+        assert_eq!(left, Some(2_000 - files), "{order:?}");
+        rt.update(|s, _| s.list_every_file());
+        settle(&mut rt);
+        assert_eq!(listed_files(&rt.state).len(), 2_000, "{order:?}");
+        let built = built_keys(&rt, "commit-file-").len();
+        assert!(
+            (1..80).contains(&built),
+            "{order:?}: {built} rows are built"
+        );
+    }
+    // The last file, from the first, brings its row into view.
+    order_of_commit(&mut rt, DirectoryTree);
+    rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+    let last = "src/part_49/file_1999.rs";
+    rt.update(move |s, _| {
+        s.history.set_cursor(ListCursor::File(last.into()));
+        s.show_commit_file(last);
+    });
+    settle(&mut rt);
+    order_of_commit(&mut rt, FlatPath);
+    settle(&mut rt);
+    let row = element_rect(&rt, &format!("commit-file-{last}"));
+    let list = element_rect(&rt, NAV_SCROLL_KEY);
+    assert!(row[1] >= list[1] && row[1] + row[3] <= list[1] + list[3] + 0.5);
 }

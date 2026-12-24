@@ -11,14 +11,14 @@
 
 use std::borrow::Cow;
 
+use glintdiff_core::classify::TriageBucket;
 use glintdiff_core::focus::FocusPane;
-use glintdiff_core::git::{FileChangeKind, FileChangeStat};
+use glintdiff_core::git::{FileChangeKind, FileChangeStat, FlatTreeRow};
 use glintdiff_core::refs::BrowseRef;
 use glintdiff_core::store::DiffSide;
 use rune::{Cursor, El, Key, KeyEvent, TextStyle, Tx, col, el, row, text};
 use rune_kit::{Kit, TextInput};
 
-use crate::AppState;
 use crate::focus_ui::{MAIN_PANE_EMPTY_KEY, Move, NAV_PANE_KEY, NAV_SCROLL_KEY, pane_region};
 use crate::frame_ui::{Panes, WindowTab, fit_panes};
 use crate::history_ui::{
@@ -28,8 +28,10 @@ use crate::history_ui::{
 use crate::open_items::CommitPlace;
 use crate::pane_line::PaneLine;
 use crate::places::MainPlace;
+use crate::rows::NavRow;
 use crate::theme::GuiTheme;
-use crate::views::{cut_part, name_and_folder};
+use crate::views::{TREE_STEP, cut_part, folder_row, group_heading, name_and_folder};
+use crate::{AppState, NavViewMode};
 
 /// The message of the open commit, beside its diff.
 pub const COMMIT_PANE_KEY: &str = "commit-pane";
@@ -45,7 +47,7 @@ pub const COMMIT_BROWSE_KEY: &str = "commit-browse";
 pub(crate) const COMMIT_WIDTH: f32 = 380.0;
 pub(crate) const MIN_COMMIT_WIDTH: f32 = 300.0;
 pub(crate) const MAX_COMMIT_WIDTH: f32 = 760.0;
-/// How many files of a commit are listed at first: the next commit is never further away than
+/// How many rows the files of a commit take at first: the next commit is never further away than
 /// that, however much this one changes.
 const FILES_AT_FIRST: usize = 15;
 /// How far the files of a commit stand in from it.
@@ -60,6 +62,9 @@ pub(crate) enum ListCursor {
     Commit(String),
     /// A file of the open commit.
     File(String),
+    /// A folder of its files, by its path.
+    Folder(String),
+    Group(TriageBucket),
     /// What stands for the commits that are not read yet, of its own or of the ones below.
     More {
         own: bool,
@@ -81,8 +86,9 @@ pub(crate) enum CommitRow {
     /// The open commit, where the list does not have it: a filter leaves it out, or it is
     /// further down than was read.
     Pinned,
-    /// A file of the open commit, by its place in the commit.
-    File(usize),
+    /// A file the open commit changes, or a group or folder of them, by its place in
+    /// [`CommitList::files`].
+    Changed(usize),
     /// How many more files it changes than are listed.
     MoreFiles(usize),
     Note(&'static str),
@@ -97,6 +103,9 @@ pub(crate) enum CommitRow {
 pub struct CommitList {
     /// Each row, and what the cursor is on when it is there. A note has no cursor.
     rows: Vec<(CommitRow, ListCursor)>,
+    /// The files of the open commit that are listed, in their order, with the groups or folders
+    /// they are in.
+    files: Vec<NavRow>,
 }
 
 impl CommitList {
@@ -175,12 +184,35 @@ impl CommitList {
             return;
         };
         let files = &commit.detail.files;
-        let listed = match history.every_file || files.len() <= FILES_AT_FIRST + 1 {
-            true => files.len(),
-            false => FILES_AT_FIRST,
-        };
-        for (at, file) in files.iter().take(listed).enumerate() {
-            self.push(CommitRow::File(at), ListCursor::File(file.path.clone()));
+        self.files = commit.file_rows(history.order, &history.folds);
+        if !history.every_file && self.files.len() > FILES_AT_FIRST + 1 {
+            self.files.truncate(FILES_AT_FIRST);
+            // A heading does not stand without the first of its files.
+            let is_open_heading =
+                |row: &NavRow| row.entry().is_none() && row.folded_away().is_none();
+            while self.files.len() > 1 && self.files.last().is_some_and(is_open_heading) {
+                self.files.pop();
+            }
+        }
+        let mut listed = 0;
+        for at in 0..self.files.len() {
+            let row = &self.files[at];
+            listed += match row.entry() {
+                Some(_) => 1,
+                None => row.folded_away().unwrap_or(0),
+            };
+            let cursor = match row {
+                NavRow::Bucket { bucket, .. } => ListCursor::Group(*bucket),
+                NavRow::Tree {
+                    row: FlatTreeRow::Dir { dir_path, .. },
+                    ..
+                } => ListCursor::Folder(dir_path.clone()),
+                NavRow::Entry { .. } | NavRow::Tree { .. } => {
+                    let file = row.entry().and_then(|at| files.get(at));
+                    file.map_or(ListCursor::None, |file| ListCursor::File(file.path.clone()))
+                }
+            };
+            self.push(CommitRow::Changed(at), cursor);
         }
         if listed < files.len() {
             let more = CommitRow::MoreFiles(files.len() - listed);
@@ -202,6 +234,41 @@ impl CommitList {
 
     pub(crate) fn get(&self, at: usize) -> Option<CommitRow> {
         self.rows.get(at).map(|(row, _)| *row)
+    }
+
+    /// The row of a file, a group or a folder that [`CommitRow::Changed`] names.
+    fn changed(&self, at: usize) -> Option<&NavRow> {
+        self.files.get(at)
+    }
+
+    /// The row that the one at `at`, of the files of the open commit, is under: its folder or
+    /// group, else the commit.
+    fn above(&self, at: usize) -> Option<usize> {
+        let changed = match self.get(at)? {
+            CommitRow::Changed(row) => self.changed(row),
+            _ => None,
+        };
+        if let Some(NavRow::Tree {
+            row:
+                FlatTreeRow::Dir {
+                    parent_dir: Some(folder),
+                    ..
+                }
+                | FlatTreeRow::File {
+                    parent_dir: Some(folder),
+                    ..
+                },
+            ..
+        }) = changed
+        {
+            return self.position(&ListCursor::Folder(folder.clone()));
+        }
+        let of_group = matches!(changed, Some(NavRow::Entry { .. }));
+        self.rows[..at].iter().rposition(|(_, row)| match row {
+            ListCursor::Commit(_) => true,
+            ListCursor::Group(_) => of_group,
+            _ => false,
+        })
     }
 
     pub(crate) fn position(&self, cursor: &ListCursor) -> Option<usize> {
@@ -248,6 +315,8 @@ impl CommitList {
             Some((row, cursor)) => match (row, cursor) {
                 (_, ListCursor::Commit(oid)) => format!("commit-{oid}"),
                 (_, ListCursor::File(path)) => format!("commit-file-{path}"),
+                (_, ListCursor::Folder(path)) => format!("commit-folder-{path}"),
+                (_, ListCursor::Group(group)) => format!("commit-group-{}", group.label()),
                 (_, ListCursor::More { own: true }) => "commit-more-own".to_string(),
                 (_, ListCursor::More { own: false }) => "commit-more".to_string(),
                 (_, ListCursor::MoreFiles) => "commit-more-files".to_string(),
@@ -378,6 +447,7 @@ impl AppState {
         }
         self.keyboard_to(FocusPane::Diff);
         self.history.files_folded = false;
+        self.history.list_file(&path);
         self.history.set_cursor(ListCursor::File(path));
         self.history.rows_changed();
         if !open {
@@ -396,33 +466,58 @@ impl AppState {
         self.history.rows_changed();
     }
 
-    /// Lists every file of the open commit, with the cursor on the first of the ones that were
-    /// left out where it was on the row that stood for them.
+    /// Lists every file of the open commit, with the cursor on the first row that was left out
+    /// where it was on the one that stood for them.
     pub(crate) fn list_every_file(&mut self) {
+        let left_out = self.history.list().position(&ListCursor::MoreFiles);
         self.history.every_file = true;
-        let files = self
-            .history
-            .inspector
-            .as_ref()
-            .map(|commit| &commit.detail.files);
-        if self.history.cursor == ListCursor::MoreFiles
-            && let Some(file) = files.and_then(|files| files.get(FILES_AT_FIRST))
+        if let Some(at) = left_out
+            && self.history.cursor == ListCursor::MoreFiles
         {
-            self.history.cursor = ListCursor::File(file.path.clone());
+            self.history.cursor = CommitList::of(&self.history).cursor_at(at);
         }
         self.history.rows_changed();
     }
 
-    /// The file at `path` comes into the pane: the list has it, also when it was left out.
-    pub(crate) fn list_file_of_commit(&mut self, path: &str) {
-        let commit = self.history.inspector.as_ref();
-        let left_out = commit.is_some_and(|commit| {
-            let left_out = commit.detail.files.iter().skip(FILES_AT_FIRST);
-            left_out.into_iter().any(|file| file.path == path)
-        });
-        if left_out && !self.history.every_file {
-            self.list_every_file();
+    /// Opens or closes a group or a folder of the files of the open commit.
+    fn toggle_heading(&mut self, heading: &ListCursor) {
+        let folds = &mut self.history.folds;
+        match heading {
+            ListCursor::Group(group) => {
+                if !folds.groups.remove(group) {
+                    folds.groups.insert(*group);
+                }
+            }
+            ListCursor::Folder(folder) => {
+                if !folds.folders.remove(folder) {
+                    folds.folders.insert(folder.clone());
+                }
+            }
+            _ => return,
         }
+        self.history.rows_changed();
+    }
+
+    /// Lists the files of a commit in the order `order`. The file in the pane stays listed.
+    pub(crate) fn set_commit_order(&mut self, order: NavViewMode) {
+        let shown = self.commit_file_shown().map(str::to_string);
+        let open = self.history.open_oid().map(str::to_string);
+        self.history.order = order;
+        self.history.version += 1;
+        if matches!(
+            self.history.cursor,
+            ListCursor::Group(_) | ListCursor::Folder(_) | ListCursor::MoreFiles
+        ) {
+            // What it was on is a row of the order before.
+            let file = shown.clone().map(ListCursor::File);
+            let commit = open.map(ListCursor::Commit);
+            self.history.cursor = file.or(commit).unwrap_or_default();
+        }
+        if let Some(path) = shown {
+            self.history.list_file(&path);
+        }
+        self.history.rows_changed();
+        self.frame.bring_commit_list();
     }
 
     /// A press on a commit opens it with its files. A press on the open one folds them away,
@@ -463,12 +558,15 @@ impl AppState {
             (Move::Top, _) | (_, None) => list.nearest(0),
             (Move::Bottom, _) => list.step(list.len(), 0),
             (Move::Left, Some(at)) => match list.get(at) {
-                Some(CommitRow::File(_) | CommitRow::MoreFiles(_)) => {
-                    // The commit it is of.
-                    let is_file =
-                        |row: &(CommitRow, ListCursor)| matches!(row.0, CommitRow::File(_));
-                    let above = list.rows[..at].iter().rposition(|row| !is_file(row));
-                    above.unwrap_or(at)
+                Some(CommitRow::Changed(row))
+                    if list.changed(row).is_some_and(|row| {
+                        row.entry().is_none() && row.folded_away().is_none()
+                    }) =>
+                {
+                    return self.toggle_heading(&list.cursor_at(at));
+                }
+                Some(CommitRow::Changed(_) | CommitRow::MoreFiles(_)) => {
+                    list.above(at).unwrap_or(at)
                 }
                 Some(CommitRow::BeforeHeading) => {
                     if self.history.before_open {
@@ -522,7 +620,19 @@ impl AppState {
     /// `l`, `→`, `Enter` and `Space` on row `at`.
     fn enter_commit_row(&mut self, at: usize, activate: bool, tx: &mut Tx) {
         match self.history.list().get(at) {
-            Some(CommitRow::File(_)) => self.focus_pane(FocusPane::Diff, tx),
+            Some(CommitRow::Changed(row)) => {
+                let list = self.history.list();
+                match list.changed(row) {
+                    Some(row) if row.entry().is_none() => {
+                        if activate || row.folded_away().is_some() {
+                            self.toggle_heading(&list.cursor_at(at));
+                        } else {
+                            self.rest_on_commit_row(list.step(at, 1), tx);
+                        }
+                    }
+                    _ => self.focus_pane(FocusPane::Diff, tx),
+                }
+            }
             Some(CommitRow::BeforeHeading) => {
                 if activate || !self.history.before_open {
                     self.toggle_before();
@@ -598,10 +708,11 @@ impl AppState {
 
     /// The file after `from` in the open commit.
     pub(crate) fn next_commit_file(&self) -> Option<String> {
-        let files = &self.history.inspector.as_ref()?.detail.files;
         let shown = self.commit_file_shown()?;
-        let at = files.iter().position(|file| file.path == shown)?;
-        files.get(at + 1).map(|file| file.path.clone())
+        let commit = self.history.inspector.as_ref()?;
+        let mut files = commit.paths(self.history.order);
+        files.find(|path| *path == shown)?;
+        files.next().map(str::to_string)
     }
 }
 
@@ -634,7 +745,7 @@ pub(crate) fn commits_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         "m" => s.toggle_merges(),
         "D" => s.cross_over(Some(tx)),
         // They are for the review and the list of what it changes.
-        "v" | "x" | "X" | "c" | "R" | "z" | "U" | "t" => {
+        "v" | "x" | "X" | "c" | "R" | "z" | "U" => {
             s.refuses_on_commit();
         }
         _ => return false,
@@ -669,12 +780,20 @@ pub(crate) fn render_list(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let toggle = |key, label, on, help, act: fn(&mut AppState)| {
         crate::code_ui::header_toggle(key, label, on, help, act, theme, kit)
     };
+    let all_branches = s.offers_all_branches();
+    let toggles = [("All branches", all_branches), ("Hide merges", true)];
+    let toggles = toggles.iter().filter(|(_, shown)| *shown);
+    // The padding, the border and the gap of each too.
+    let beside = toggles
+        .map(|(label, _)| rune::text::measure(label, &[], theme.small(kit), None).0 + 22.0)
+        .sum();
     let filters = row()
         .w_full()
         .gap(4.0)
+        .center_y()
         .flex_wrap()
         // A review lists its own commits and what they build on, and no others.
-        .children(s.offers_all_branches().then(|| {
+        .children(all_branches.then(|| {
             toggle(
                 "hist-scope",
                 "All branches",
@@ -689,7 +808,9 @@ pub(crate) fn render_list(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             history.log.query.hide_merges,
             "Leave merge commits out (m)",
             AppState::toggle_merges,
-        ));
+        ))
+        .child(el().grow(1.0))
+        .child(crate::list_header::order_button(s, beside, theme, kit));
     let header = col()
         .w_full()
         .px(8.0)
@@ -784,11 +905,17 @@ fn commit_list_row(s: &AppState, list: &CommitList, at: usize, theme: &GuiTheme,
             }
             None => return el(),
         },
-        CommitRow::File(at) => {
+        CommitRow::Changed(row) => {
             let commit = history.inspector.as_ref();
-            match commit.and_then(|commit| commit.detail.files.get(*at)) {
-                Some(file) => file_row(file, theme, kit),
-                None => return el(),
+            let file = |at: usize| commit.and_then(|commit| commit.detail.files.get(at));
+            let row = list.changed(*row);
+            match row.and_then(|row| Some((row, row.entry().and_then(file)?))) {
+                Some((NavRow::Tree { row, .. }, stat)) => file_row(stat, Some(row), theme, kit),
+                Some((_, stat)) => file_row(stat, None, theme, kit),
+                None => match row {
+                    Some(heading) => heading_row(heading, cursor, theme, kit),
+                    None => return el(),
+                },
             }
         }
         CommitRow::Note(said) => return small(said).pl(8.0 + FILE_INDENT),
@@ -914,9 +1041,49 @@ fn commit_row(s: &AppState, said: Said<'_>, theme: &GuiTheme, kit: &Kit) -> El {
         .child(meta)
 }
 
-/// A file the commit changes: how, its name before its folder, and by how much.
-fn file_row(file: &FileChangeStat, theme: &GuiTheme, kit: &Kit) -> El {
+/// A group or a folder of the files of a commit, as the list of the changes has it.
+fn heading_row(heading: &NavRow, pressed: &ListCursor, theme: &GuiTheme, kit: &Kit) -> El {
+    let drawn = match heading {
+        NavRow::Bucket {
+            bucket,
+            count,
+            collapsed,
+        } => group_heading(*bucket, *count, *collapsed, theme, kit).pl(6.0 + FILE_INDENT),
+        NavRow::Tree { row, .. } => folder_row(row, 6.0 + FILE_INDENT, theme, kit),
+        NavRow::Entry { .. } => return el(),
+    };
+    let pressed = pressed.clone();
+    drawn
+        .cursor(Cursor::Pointer)
+        .on_press(move |st: &mut AppState| {
+            st.history.set_cursor(pressed.clone());
+            st.toggle_heading(&pressed);
+        })
+}
+
+/// A file the commit changes: how, its name before its folder, and by how much. In a tree it
+/// stands under its folder and has its name alone.
+fn file_row(
+    file: &FileChangeStat,
+    in_tree: Option<&FlatTreeRow>,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
     let path = file.path.clone();
+    let (depth, name) = match in_tree {
+        Some(FlatTreeRow::File { depth, name, .. }) => (
+            // Past the arrow of its folder.
+            8.0 + *depth as f32 * TREE_STEP,
+            col().grow(1.0).min_w(0.0).clip_rounded(0.0).child(
+                text(name.clone())
+                    .truncate()
+                    .help_when_truncated(path.clone())
+                    .font(theme.small(kit))
+                    .color(theme.ink),
+            ),
+        ),
+        _ => (0.0, name_and_folder(&file.path, theme, kit)),
+    };
     let count = |said: String, color| text(said).font(theme.mono_small(kit)).color(color);
     let row = row()
         .role("button")
@@ -927,7 +1094,7 @@ fn file_row(file: &FileChangeStat, theme: &GuiTheme, kit: &Kit) -> El {
             None,
         )
         .w_full()
-        .pl(8.0 + FILE_INDENT)
+        .pl(8.0 + FILE_INDENT + depth)
         .pr(8.0)
         .py(3.0)
         .gap(6.0)
@@ -938,7 +1105,7 @@ fn file_row(file: &FileChangeStat, theme: &GuiTheme, kit: &Kit) -> El {
             st.show_commit_file(&path);
         })
         .child(count(file.kind.badge().to_string(), theme.info))
-        .child(name_and_folder(&file.path, theme, kit));
+        .child(name);
     if file.stats_pending {
         return row;
     }

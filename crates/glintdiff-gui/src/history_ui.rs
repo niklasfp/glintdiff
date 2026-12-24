@@ -8,17 +8,21 @@
 //! only what the window draws and which worker request a key makes.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
+use glintdiff_core::classify::TriageBucket;
 use glintdiff_core::history::{
     CommitDetail, CommitLog, CommitLogEntry, CommitLogQuery, CommitScope, FileDossier, short_id,
 };
+use glintdiff_core::workspace_view::TreeBadge;
 use rune::TextEdit;
 
-use crate::AppState;
 use crate::commits_ui::{CommitList, ListCursor};
 use crate::frame_ui::WindowTab;
 use crate::open_items::CommitPlace;
+use crate::rows::{NavRow, Ordered, rows_in_order};
+use crate::{AppState, NavViewMode};
 use glintdiff_core::focus::FocusPane;
 
 /// The key of the filter field of the commits.
@@ -40,6 +44,39 @@ pub(crate) enum CommitFile {
     Named(String),
     /// The pane has its file already, or gets it from its own place.
     Kept,
+}
+
+/// The groups and folders of a commit's files that are closed.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Folds {
+    pub(crate) groups: HashSet<TriageBucket>,
+    pub(crate) folders: HashSet<String>,
+}
+
+impl Default for Folds {
+    fn default() -> Self {
+        let groups = TriageBucket::ALL.into_iter();
+        Self {
+            groups: groups
+                .filter(|group| group.collapsed_by_default())
+                .collect(),
+            folders: HashSet::new(),
+        }
+    }
+}
+
+impl Folds {
+    /// Opens the group and the folders the file at `path` is in.
+    fn open_to(&mut self, path: &str, group: Option<TriageBucket>) {
+        if let Some(group) = group {
+            self.groups.remove(&group);
+        }
+        self.folders.retain(|folder| {
+            !path
+                .strip_prefix(folder)
+                .is_some_and(|p| p.starts_with('/'))
+        });
+    }
 }
 
 /// What the Commits side holds: the commits that are listed and the one that is open.
@@ -65,6 +102,10 @@ pub struct HistoryUi {
     pub files_folded: bool,
     /// Every file of the open commit is listed, also when it changes many.
     pub(crate) every_file: bool,
+    /// The order the files of a commit are listed in. It is for every commit and stays when
+    /// another review opens.
+    pub(crate) order: NavViewMode,
+    pub(crate) folds: Folds,
     /// The message of the open commit shows beside its diff.
     pub message_open: bool,
     /// The filter typed into the field over the commits.
@@ -108,6 +149,8 @@ impl HistoryUi {
             before_open: false,
             files_folded: false,
             every_file: false,
+            order: NavViewMode::FlatPath,
+            folds: Folds::default(),
             message_open: false,
             filter: TextEdit::default(),
             log_seq: 0,
@@ -194,7 +237,11 @@ impl HistoryUi {
     /// commits, or the files of the commit that is opening.
     fn awaits_row(&self) -> bool {
         let commit = self.opening.is_some() || self.again.is_some();
-        self.is_loading() || commit && matches!(self.cursor, ListCursor::File(_))
+        let of_commit = matches!(
+            self.cursor,
+            ListCursor::File(_) | ListCursor::Folder(_) | ListCursor::Group(_)
+        );
+        self.is_loading() || commit && of_commit
     }
 
     /// Puts the cursor on `row`, also on one that is not listed yet.
@@ -214,6 +261,29 @@ impl HistoryUi {
     pub(crate) fn wanted_oid(&self) -> Option<&str> {
         let opening = self.opening.as_ref().map(|place| place.oid.as_str());
         opening.or_else(|| self.open_oid())
+    }
+
+    /// Sees to it that the file at `path` of the open commit is listed: what it is folded into
+    /// opens, and all files are listed where it is one of those that were left out.
+    pub(crate) fn list_file(&mut self, path: &str) {
+        let Some(commit) = self.inspector.as_ref().filter(|_| !self.files_folded) else {
+            return;
+        };
+        let Some(at) = commit.place_of(path) else {
+            return;
+        };
+        let row = ListCursor::File(path.to_string());
+        if self.list().position(&row).is_some() {
+            return;
+        }
+        let grouped = self.order == NavViewMode::TriageGroups;
+        let group = commit.detail.groups.get(at).copied();
+        let group = group.filter(|_| grouped);
+        self.folds.open_to(path, group);
+        if CommitList::of(self).position(&row).is_none() {
+            self.every_file = true;
+        }
+        self.rows_changed();
     }
 }
 
@@ -262,6 +332,39 @@ impl CommitInspector {
             top: self.top.clone(),
             file: CommitFile::Kept,
         }
+    }
+
+    /// The place of the file at `path` among the ones the commit changes.
+    fn place_of(&self, path: &str) -> Option<usize> {
+        let mut files = self.detail.files.iter();
+        files.position(|file| file.path == path)
+    }
+
+    /// The files the commit changes in the order `order`, under their groups or folders. A row
+    /// names a file by its place in the commit.
+    pub(crate) fn file_rows(&self, order: NavViewMode, folds: &Folds) -> Vec<NavRow> {
+        let files = self.detail.files.iter().zip(&self.detail.groups);
+        let files = files.enumerate().map(|(at, (file, group))| Ordered {
+            at,
+            path: &file.path,
+            group: *group,
+            churn: file.additions + file.deletions,
+            // A commit is read, not reviewed.
+            rank: 0,
+            badge: TreeBadge::of_review(file),
+        });
+        rows_in_order(files.collect(), order, &folds.groups, &folds.folders)
+    }
+
+    /// The paths of all files the commit changes in the order `order`.
+    pub(crate) fn paths(&self, order: NavViewMode) -> impl Iterator<Item = &str> {
+        let nothing_closed = Folds {
+            groups: HashSet::new(),
+            folders: HashSet::new(),
+        };
+        let rows = self.file_rows(order, &nothing_closed).into_iter();
+        let files = rows.filter_map(|row| row.entry());
+        files.filter_map(|at| Some(self.detail.files.get(at)?.path.as_str()))
     }
 
     pub fn len(&self) -> usize {
@@ -536,6 +639,7 @@ impl AppState {
         self.history.inspector_seq = before.inspector_seq + 1;
         self.history.version = before.version + 1;
         self.history.message_open = before.message_open;
+        self.history.order = before.order;
         self.parked = None;
     }
 
@@ -742,6 +846,9 @@ impl AppState {
         if file != CommitFile::Kept {
             self.history.files_folded = false;
             self.history.every_file = false;
+            self.history.folds = Folds::default();
+        } else if let ListCursor::File(path) = self.history.cursor.clone() {
+            self.history.list_file(&path);
         }
         let below = self.history.log.entries.iter().any(|e| e.oid == oid);
         self.history.before_open |= below;
@@ -784,7 +891,7 @@ impl AppState {
             return;
         };
         let detail = &commit.detail;
-        let first = || detail.files.first().map(|file| file.path.clone());
+        let first = || commit.paths(self.history.order).next().map(str::to_string);
         let path = match file {
             CommitFile::Kept => return,
             CommitFile::First => first(),
@@ -824,7 +931,7 @@ impl AppState {
         // The line of a symbol that was pressed is of what the pane showed until now, which can
         // be a file of the same path in another commit.
         self.clear_pending_jump();
-        self.list_file_of_commit(path);
+        self.history.list_file(path);
         self.load_commit_file(path, &oid);
     }
 

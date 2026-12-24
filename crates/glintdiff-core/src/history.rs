@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ReviewWorkspace;
 use crate::ast::AstLanguage;
-use crate::classify::{TriageBucket, classify_path};
+use crate::classify::{GitAttributes, TriageBucket, classify_change, classify_path};
 use crate::error::{CoreError, Result};
 use crate::git::{DiffTarget, FileChangeKind, FileChangeStat, GitRepository, RepoContext};
 use crate::references::{LinkResolver, Reference};
@@ -518,8 +518,10 @@ pub struct CommitDetail {
     pub pull_request: Option<Reference>,
     /// The trailers of the message, in the order they are written.
     pub trailers: Vec<Trailer>,
-    /// The files the commit changes against its first parent, without their stats.
+    /// The files the commit changes against its first parent.
     pub files: Vec<FileChangeStat>,
+    /// The triage group of each of [`Self::files`].
+    pub groups: Vec<TriageBucket>,
     /// The commit changes more files than [`MAX_COMMIT_FILES`].
     pub files_truncated: bool,
 }
@@ -1096,7 +1098,7 @@ pub fn commit_detail(
     rev: &str,
     links: &LinkResolver,
 ) -> Result<CommitDetail> {
-    detail_of(git, context, rev, links, None)
+    detail_of(git, context, rev, links, &git.load_gitattributes(), None)
 }
 
 fn detail_of(
@@ -1104,6 +1106,7 @@ fn detail_of(
     context: &RepoContext,
     rev: &str,
     links: &LinkResolver,
+    attrs: &GitAttributes,
     names: Option<Arc<RefNames>>,
 ) -> Result<CommitDetail> {
     let repo = git.handle();
@@ -1172,6 +1175,10 @@ fn detail_of(
         parents,
         refs,
         trailers,
+        groups: files
+            .iter()
+            .map(|file| classify_change(file, attrs))
+            .collect(),
         files,
         files_truncated,
     })
@@ -1439,7 +1446,7 @@ impl ReviewWorkspace {
     /// One commit in full, for the commit inspector.
     pub fn commit_detail(&self, rev: &str, links: &LinkResolver) -> Result<CommitDetail> {
         let names = Some(self.ref_names());
-        detail_of(&self.git, &self.context, rev, links, names)
+        detail_of(&self.git, &self.context, rev, links, &self.attrs, names)
     }
 
     /// A page of the commits that touched `path`. `rev` is the revision the history is of;

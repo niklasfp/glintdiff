@@ -234,15 +234,13 @@ impl NavViewMode {
         Self::FlatUnreviewed,
     ];
 
-    pub fn next(self) -> Self {
-        match self {
-            Self::TriageGroups => Self::DirectoryTree,
-            Self::DirectoryTree => Self::FlatChurn,
-            Self::FlatChurn => Self::FlatPath,
-            Self::FlatPath => Self::FlatUnreviewed,
-            Self::FlatUnreviewed => Self::TriageGroups,
-        }
-    }
+    /// The ones for the files of a commit, where nothing is reviewed.
+    pub const OF_COMMIT: [Self; 4] = [
+        Self::TriageGroups,
+        Self::DirectoryTree,
+        Self::FlatChurn,
+        Self::FlatPath,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -3695,8 +3693,8 @@ impl AppState {
                     PaletteAction::ClearFileFilters,
                 ),
             ]);
-            if self.view() == WorkspaceView::Review {
-                commands.extend(NavViewMode::ALL.map(|order| {
+            if self.view() == WorkspaceView::Review || self.reads_commit() {
+                commands.extend(self.list_orders().iter().map(|&order| {
                     let name = match order {
                         NavViewMode::TriageGroups => "Order: Groups",
                         NavViewMode::DirectoryTree => "Order: Folders",
@@ -5027,7 +5025,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             "t" => {
-                s.set_list_order(s.nav_mode.next());
+                s.next_list_order();
                 true
             }
             "o" => {
@@ -7355,6 +7353,20 @@ pub const SCENES: &[SceneDef] = &[
     ("repo-view-preview", |s| repo_view_scene(s, true)),
     ("commits", |s| commits_scene(s, false)),
     ("commits-message", |s| commits_scene(s, true)),
+    ("commits-folders", |s| {
+        commits_scene(s, false);
+        s.set_list_order(NavViewMode::DirectoryTree);
+        s.status_message = None;
+    }),
+    ("commits-groups", |s| {
+        commits_scene(s, false);
+        s.set_list_order(NavViewMode::TriageGroups);
+        s.status_message = None;
+    }),
+    ("commits-order", |s| {
+        commits_scene(s, false);
+        s.toggle_order_menu();
+    }),
     ("repo-blame", |s| repo_blame_scene(s)),
     ("file-time", |s| file_time_scene(s)),
     ("repo-search", |s| {

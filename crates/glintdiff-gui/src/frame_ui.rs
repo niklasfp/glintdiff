@@ -320,6 +320,11 @@ impl FrameUi {
     pub(crate) fn commit_was_moved(&mut self) {
         self.commit_ask_again = 2;
     }
+
+    /// The rows of the list of commits have moved: the one of its cursor comes into view.
+    pub(crate) fn bring_commit_list(&mut self) {
+        self.commit_list_again = true;
+    }
 }
 
 /// The panes beside the main one, each with the width it has when it shows.
@@ -767,6 +772,7 @@ impl AppState {
             before_open: history.before_open,
             files_folded: history.files_folded,
             every_file: history.every_file,
+            folds: history.folds.clone(),
             message_open: history.message_open,
         }
     }
@@ -782,6 +788,7 @@ impl AppState {
         self.history.before_open = place.before_open;
         self.history.files_folded = place.files_folded;
         self.history.every_file = place.every_file;
+        self.history.folds = place.folds;
         self.history.message_open = place.message_open;
         self.history.again = place.commit;
     }

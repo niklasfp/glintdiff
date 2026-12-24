@@ -438,29 +438,11 @@ fn nav_row_el(s: &AppState, rows: &NavRows, index: usize, theme: &GuiTheme, kit:
             collapsed,
         }) => {
             let bucket = *bucket;
-            let arrow = if *collapsed { "▸" } else { "▾" };
-            let heading_color = if bucket == TriageBucket::StaleOrFlagged {
-                theme.warn
-            } else {
-                theme.muted
-            };
-            let heading = row()
+            let heading = group_heading(bucket, *count, *collapsed, theme, kit)
                 .key(format!("bucket-{}", bucket.label()))
-                .w_full()
-                .px(6.0)
-                .py(4.0)
-                .radius(4.0)
-                .gap(6.0)
-                .center_y()
                 .on_press(move |st: &mut AppState| {
                     st.toggle_bucket(bucket);
-                })
-                .child(theme.group_mark(bucket))
-                .child(
-                    text(format!("{arrow} {} ({count})", bucket_title(bucket)))
-                        .font(theme.section_heading(kit))
-                        .color(heading_color),
-                );
+                });
             nav_cursor_mark(heading, s, &NavHeading::Bucket(bucket), theme)
         }
         Some(NavRow::Entry { entry }) => match s.entries.get(*entry) {
@@ -486,6 +468,74 @@ fn nav_row_el(s: &AppState, rows: &NavRows, index: usize, theme: &GuiTheme, kit:
     }
 }
 
+/// The heading over the files of a group in a list.
+pub(crate) fn group_heading(
+    bucket: TriageBucket,
+    count: usize,
+    closed: bool,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
+    let arrow = if closed { "▸" } else { "▾" };
+    let color = match bucket {
+        TriageBucket::StaleOrFlagged => theme.warn,
+        _ => theme.muted,
+    };
+    let said = text(format!("{arrow} {} ({count})", bucket_title(bucket)));
+    row()
+        .w_full()
+        .px(6.0)
+        .py(4.0)
+        .radius(4.0)
+        .gap(6.0)
+        .center_y()
+        .child(theme.group_mark(bucket))
+        .child(said.font(theme.section_heading(kit)).color(color))
+}
+
+/// How much further than its folder a row of a tree of files stands in.
+pub(crate) const TREE_STEP: f32 = 14.0;
+
+/// A folder in a tree of files, which starts `inset` points in.
+pub(crate) fn folder_row(tree_row: &FlatTreeRow, inset: f32, theme: &GuiTheme, kit: &Kit) -> El {
+    let FlatTreeRow::Dir {
+        display_name,
+        depth,
+        is_collapsed,
+        has_changes,
+        file_count,
+        ..
+    } = tree_row
+    else {
+        return el();
+    };
+    let arrow = if *is_collapsed { "▸" } else { "▾" };
+    let color = match has_changes {
+        true => theme.ink,
+        false => theme.ink_secondary,
+    };
+    let small = |said: String, color| text(said).font(theme.mono_small(kit)).color(color);
+    row()
+        .w_full()
+        .pl(inset + *depth as f32 * TREE_STEP)
+        .pr(8.0)
+        .py(4.0)
+        .gap(5.0)
+        .radius(4.0)
+        .center_y()
+        .child(small(arrow.to_string(), theme.muted))
+        .child(
+            col().grow(1.0).min_w(0.0).clip_rounded(0.0).child(
+                text(display_name.clone())
+                    .truncate()
+                    .font(theme.small(kit))
+                    .color(color),
+            ),
+        )
+        .children(has_changes.then(|| small("●".to_string(), theme.accent)))
+        .child(small(file_count.to_string(), theme.muted))
+}
+
 /// Marks the heading or folder the navigator's cursor rests on, while the navigator has the
 /// keyboard. (On a file the cursor is the selection, which the file's row shows.)
 fn nav_cursor_mark(row: El, s: &AppState, heading: &NavHeading, theme: &GuiTheme) -> El {
@@ -506,57 +556,18 @@ fn render_tree_row(
     kit: &Kit,
 ) -> El {
     match tree_row {
-        FlatTreeRow::Dir {
-            dir_path,
-            display_name,
-            depth,
-            is_collapsed,
-            has_changes,
-            file_count,
-            ..
-        } => {
-            let (has_changes, depth) = (*has_changes, *depth);
-            let arrow = if *is_collapsed { "▸" } else { "▾" };
+        FlatTreeRow::Dir { dir_path, .. } => {
             let dir_key = dir_path.clone();
-            let indent = 6.0 + (depth as f32) * 14.0;
-            let mut dir_el = row()
+            folder_row(tree_row, 6.0, theme, kit)
                 .key(format!("tree-dir-{dir_path}"))
-                .w_full()
-                .pl(indent)
-                .pr(8.0)
-                .py(4.0)
-                .gap(5.0)
-                .radius(4.0)
-                .center_y()
                 .cursor(Cursor::Pointer)
                 .on_press(move |st: &mut AppState| st.toggle_dir_collapsed(&dir_key))
-                .child(text(arrow).font(theme.mono_small(kit)).color(theme.muted))
-                .child(
-                    col().grow(1.0).min_w(0.0).clip_rounded(0.0).child(
-                        text(display_name.clone())
-                            .truncate()
-                            .font(theme.small(kit))
-                            .color(if has_changes {
-                                theme.ink
-                            } else {
-                                theme.ink_secondary
-                            }),
-                    ),
-                );
-            if has_changes {
-                dir_el = dir_el.child(text("●").font(theme.mono_small(kit)).color(theme.accent));
-            }
-            dir_el.child(
-                text(format!("{file_count}"))
-                    .font(theme.mono_small(kit))
-                    .color(theme.muted),
-            )
         }
         FlatTreeRow::File {
             path, name, depth, ..
         } => {
             let is_selected = selected_path == Some(path.as_str());
-            let indent = 16.0 + (*depth as f32) * 14.0;
+            let indent = 16.0 + *depth as f32 * TREE_STEP;
             let path_owned = path.clone();
 
             let mut frow = row()

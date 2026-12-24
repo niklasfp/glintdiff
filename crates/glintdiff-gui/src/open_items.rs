@@ -31,7 +31,7 @@ use crate::code_ui::CodePlace;
 use crate::commits_ui::ListCursor;
 use crate::file_time::TreePlace;
 use crate::frame_ui::{TabKeyboard, WindowTab, nav_scope_of, shortcut};
-use crate::history_ui::CommitFile;
+use crate::history_ui::{CommitFile, Folds};
 use crate::places::MainPlace;
 use crate::strip_ui::{OpenKind, OpenTitle};
 use crate::worker::AfterReload;
@@ -75,6 +75,7 @@ pub(crate) struct HistoryPlace {
     pub(crate) before_open: bool,
     pub(crate) files_folded: bool,
     pub(crate) every_file: bool,
+    pub(crate) folds: Folds,
     pub(crate) message_open: bool,
 }
 

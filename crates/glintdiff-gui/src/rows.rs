@@ -816,6 +816,38 @@ pub enum NavRow {
     },
 }
 
+impl NavRow {
+    /// The changed file the row is, by its place among them.
+    pub(crate) fn entry(&self) -> Option<usize> {
+        match self {
+            Self::Entry { entry } => Some(*entry),
+            Self::Tree { entry, .. } => *entry,
+            Self::Bucket { .. } => None,
+        }
+    }
+
+    /// How many files a closed group or folder holds.
+    pub(crate) fn folded_away(&self) -> Option<usize> {
+        match self {
+            Self::Bucket {
+                count,
+                collapsed: true,
+                ..
+            } => Some(*count),
+            Self::Tree {
+                row:
+                    FlatTreeRow::Dir {
+                        file_count,
+                        is_collapsed: true,
+                        ..
+                    },
+                ..
+            } => Some(*file_count),
+            _ => None,
+        }
+    }
+}
+
 /// What the navigator's rows are made from.
 pub struct NavInputs<'a> {
     pub entries: &'a [ReviewedFileEntry],
@@ -833,6 +865,75 @@ pub struct NavInputs<'a> {
     /// not get any. While it cannot, that order is path order, so that no row moves each time
     /// the counts of some rows arrive.
     pub counts_settled: bool,
+}
+
+/// What the orders of a list of changed files go by, of one of them.
+pub(crate) struct Ordered<'a> {
+    /// Its place among the files it is one of, by which its row names it.
+    pub at: usize,
+    pub path: &'a str,
+    pub group: TriageBucket,
+    pub churn: usize,
+    /// How soon a file that is not reviewed comes: the lowest first.
+    pub rank: u8,
+    pub badge: TreeBadge,
+}
+
+/// The rows of `files` in the order `mode`, without those of closed groups and folders.
+pub(crate) fn rows_in_order(
+    mut files: Vec<Ordered<'_>>,
+    mode: NavViewMode,
+    closed_groups: &HashSet<TriageBucket>,
+    closed_folders: &HashSet<String>,
+) -> Vec<NavRow> {
+    match mode {
+        NavViewMode::DirectoryTree => {
+            let paths: Vec<&str> = files.iter().map(|file| file.path).collect();
+            let changed = paths.iter().copied().collect();
+            return flatten_directory_tree(&paths, closed_folders, &changed, true)
+                .into_iter()
+                .map(|row| {
+                    let file = match &row {
+                        FlatTreeRow::File { file_index, .. } => files.get(*file_index),
+                        FlatTreeRow::Dir { .. } => None,
+                    };
+                    let (entry, badge) = (file.map(|file| file.at), file.map(|file| file.badge));
+                    NavRow::Tree { row, entry, badge }
+                })
+                .collect();
+        }
+        NavViewMode::TriageGroups | NavViewMode::FlatPath => {
+            files.sort_by(|a, b| a.path.cmp(b.path));
+        }
+        NavViewMode::FlatChurn => {
+            files.sort_by(|a, b| b.churn.cmp(&a.churn).then_with(|| a.path.cmp(b.path)));
+        }
+        NavViewMode::FlatUnreviewed => {
+            files.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.path.cmp(b.path)));
+        }
+    }
+    let row = |file: &Ordered<'_>| NavRow::Entry { entry: file.at };
+    if mode != NavViewMode::TriageGroups {
+        return files.iter().map(row).collect();
+    }
+    let mut rows = Vec::with_capacity(files.len() + TriageBucket::ALL.len());
+    for bucket in TriageBucket::ALL {
+        let group = files.iter().filter(|file| file.group == bucket);
+        let count = group.clone().count();
+        if count == 0 {
+            continue;
+        }
+        let collapsed = closed_groups.contains(&bucket);
+        rows.push(NavRow::Bucket {
+            bucket,
+            count,
+            collapsed,
+        });
+        if !collapsed {
+            rows.extend(group.map(row));
+        }
+    }
+    rows
 }
 
 /// The rows of the file navigator, in the order they are shown.
@@ -877,116 +978,85 @@ impl NavRows {
 
     fn build_rows(inputs: &NavInputs<'_>) -> (Vec<NavRow>, usize) {
         let entries = inputs.entries;
-        // The changed files the filter lets through, as indexes into `entries`.
-        let mut shown: Vec<usize> = (0..entries.len())
-            .filter(|&i| {
-                inputs.filter.admits(&entries[i])
-                    && TreeFilters::is_in_path(&entries[i].stat.path, inputs.needle)
-            })
-            .collect();
-        let path = |i: usize| entries[i].stat.path.as_str();
-
-        if inputs.scope == NavScope::AllFiles || inputs.mode == NavViewMode::DirectoryTree {
-            let changed: HashSet<&str> = entries.iter().map(|e| e.stat.path.as_str()).collect();
-            let by_path: HashMap<&str, usize> = entries
-                .iter()
-                .enumerate()
-                .map(|(i, e)| (e.stat.path.as_str(), i))
-                .collect();
-            let (paths, badges_owned) = match inputs.scope {
-                NavScope::AllFiles if inputs.view == WorkspaceView::Repo => {
-                    // Deleted and renamed-away paths stay in the tree so their badges show.
-                    let mut tree =
-                        glintdiff_core::workspace_view::RepoTree::build(inputs.repo_files, entries);
-                    tree.paths
-                        .retain(|path| TreeFilters::is_in_path(path, inputs.needle));
-                    (tree.paths, Some(tree.badges))
-                }
-                NavScope::AllFiles => (inputs.repo_files.to_vec(), None),
-                NavScope::Changed => (shown.iter().map(|&i| path(i).to_string()).collect(), None),
-            };
-            let badge_of = |path: &str| {
-                badges_owned
-                    .as_ref()
-                    .and_then(|badges| badges.get(path).copied())
-                    .or_else(|| {
-                        by_path
-                            .get(path)
-                            .map(|&index| TreeBadge::of_review(&entries[index].stat))
-                    })
-            };
-            let rows = flatten_directory_tree(
-                &paths.iter().map(String::as_str).collect::<Vec<_>>(),
-                inputs.collapsed_dirs,
-                &changed,
-                true,
-            )
-            .into_iter()
-            .map(|row| {
-                let (entry, badge) = match &row {
-                    FlatTreeRow::File { path, .. } => {
-                        (by_path.get(path.as_str()).copied(), badge_of(path))
-                    }
-                    FlatTreeRow::Dir { .. } => (None, None),
-                };
-                NavRow::Tree { row, entry, badge }
-            })
-            .collect();
-            return (rows, paths.len());
+        if inputs.scope == NavScope::AllFiles {
+            return Self::build_tree(inputs);
         }
-
+        let rank = |entry: &ReviewedFileEntry| match entry.status {
+            _ if entry.is_read() => 4,
+            DerivedStatus::Stale => 0,
+            DerivedStatus::Flagged => 1,
+            DerivedStatus::Question => 2,
+            DerivedStatus::Unreviewed => 3,
+            DerivedStatus::Reviewed => 4,
+        };
+        let shown = entries.iter().enumerate().filter(|(_, entry)| {
+            inputs.filter.admits(entry) && TreeFilters::is_in_path(&entry.stat.path, inputs.needle)
+        });
+        let shown: Vec<Ordered<'_>> = shown
+            .map(|(at, entry)| Ordered {
+                at,
+                path: &entry.stat.path,
+                group: entry.effective_bucket,
+                churn: match inputs.counts_settled {
+                    true => entry.stat.additions + entry.stat.deletions,
+                    false => 0,
+                },
+                rank: rank(entry),
+                badge: TreeBadge::of_review(&entry.stat),
+            })
+            .collect();
         let files = shown.len();
-        let mut rows = Vec::with_capacity(files + TriageBucket::ALL.len());
-        match inputs.mode {
-            NavViewMode::TriageGroups => {
-                for bucket in TriageBucket::ALL {
-                    let mut group: Vec<usize> = shown
-                        .iter()
-                        .copied()
-                        .filter(|&i| entries[i].effective_bucket == bucket)
-                        .collect();
-                    if group.is_empty() {
-                        continue;
-                    }
-                    group.sort_by(|&a, &b| path(a).cmp(path(b)));
-                    let collapsed = inputs.collapsed_buckets.contains(&bucket);
-                    rows.push(NavRow::Bucket {
-                        bucket,
-                        count: group.len(),
-                        collapsed,
-                    });
-                    if !collapsed {
-                        rows.extend(group.into_iter().map(|entry| NavRow::Entry { entry }));
-                    }
+        let (groups, folders) = (inputs.collapsed_buckets, inputs.collapsed_dirs);
+        (rows_in_order(shown, inputs.mode, groups, folders), files)
+    }
+
+    /// Every file of the repository, by folder.
+    fn build_tree(inputs: &NavInputs<'_>) -> (Vec<NavRow>, usize) {
+        let entries = inputs.entries;
+        let changed: HashSet<&str> = entries.iter().map(|e| e.stat.path.as_str()).collect();
+        let by_path: HashMap<&str, usize> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.stat.path.as_str(), i))
+            .collect();
+        let (paths, badges) = if inputs.view == WorkspaceView::Repo {
+            // Deleted and renamed-away paths stay in the tree so their badges show.
+            let mut tree =
+                glintdiff_core::workspace_view::RepoTree::build(inputs.repo_files, entries);
+            tree.paths
+                .retain(|path| TreeFilters::is_in_path(path, inputs.needle));
+            (tree.paths, Some(tree.badges))
+        } else {
+            (inputs.repo_files.to_vec(), None)
+        };
+        let badge_of = |path: &str| {
+            badges
+                .as_ref()
+                .and_then(|badges| badges.get(path).copied())
+                .or_else(|| {
+                    by_path
+                        .get(path)
+                        .map(|&index| TreeBadge::of_review(&entries[index].stat))
+                })
+        };
+        let rows = flatten_directory_tree(
+            &paths.iter().map(String::as_str).collect::<Vec<_>>(),
+            inputs.collapsed_dirs,
+            &changed,
+            true,
+        )
+        .into_iter()
+        .map(|row| {
+            let (entry, badge) = match &row {
+                FlatTreeRow::File { path, .. } => {
+                    (by_path.get(path.as_str()).copied(), badge_of(path))
                 }
-                return (rows, files);
-            }
-            NavViewMode::FlatChurn => {
-                let churn = |i: usize| {
-                    if inputs.counts_settled {
-                        entries[i].stat.additions + entries[i].stat.deletions
-                    } else {
-                        0
-                    }
-                };
-                shown.sort_by(|&a, &b| churn(b).cmp(&churn(a)).then_with(|| path(a).cmp(path(b))));
-            }
-            NavViewMode::FlatPath => shown.sort_by(|&a, &b| path(a).cmp(path(b))),
-            NavViewMode::FlatUnreviewed => {
-                let rank = |i: usize| match entries[i].status {
-                    _ if entries[i].is_read() => 4,
-                    DerivedStatus::Stale => 0,
-                    DerivedStatus::Flagged => 1,
-                    DerivedStatus::Question => 2,
-                    DerivedStatus::Unreviewed => 3,
-                    DerivedStatus::Reviewed => 4,
-                };
-                shown.sort_by(|&a, &b| rank(a).cmp(&rank(b)).then_with(|| path(a).cmp(path(b))));
-            }
-            NavViewMode::DirectoryTree => unreachable!("the tree is built above"),
-        }
-        rows.extend(shown.into_iter().map(|entry| NavRow::Entry { entry }));
-        (rows, files)
+                FlatTreeRow::Dir { .. } => (None, None),
+            };
+            NavRow::Tree { row, entry, badge }
+        })
+        .collect();
+        (rows, paths.len())
     }
 
     /// Whether `other` has the rows this has, counted, in any order.
@@ -1017,11 +1087,7 @@ impl NavRows {
 
     /// The changed file a row stands for, as an index into `AppState::entries`.
     pub fn entry(&self, row: usize) -> Option<usize> {
-        match self.get(row)? {
-            NavRow::Entry { entry } => Some(*entry),
-            NavRow::Tree { entry, .. } => *entry,
-            _ => None,
-        }
+        self.get(row)?.entry()
     }
 
     /// The path of the file a row stands for; `None` for a heading or a folder.
