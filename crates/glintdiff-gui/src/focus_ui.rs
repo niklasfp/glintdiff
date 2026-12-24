@@ -25,7 +25,7 @@ use rune::{El, Key, KeyEvent, ScrollPos, Tx};
 use crate::assistant_panel_ui::conversation_key;
 use crate::frame_ui::WindowTab;
 use crate::rows::{NavRow, NavRows};
-use crate::symbols_ui::SYMBOL_LIST_KEY;
+use crate::symbols_ui::{OUTLINE_KEY, SYMBOL_LIST_KEY};
 use crate::theme::GuiTheme;
 use crate::{AppState, InspectorTab, MainViewMode};
 
@@ -182,9 +182,14 @@ pub fn pane_region(
         // The ring below is drawn from the state, also while Rune has nothing focused.
         .no_focus_ring()
         .on_key(crate::handle_key)
-        .on_focus_within_change(move |st: &mut AppState, within, _tx: &mut Tx| {
+        .on_focus_within_change(move |st: &mut AppState, within, tx: &mut Tx| {
             if within {
                 st.focus = pane;
+                // Whatever had the keys of the left pane when it was left, a press or a field
+                // that brings the keyboard back says which part of it has them now.
+                if pane == FocusPane::Files && !tx.focus_within(OUTLINE_KEY) {
+                    st.leave_outline();
+                }
             }
         });
     // The list on the left and the Outline below it each have a ring of their own.

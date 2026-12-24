@@ -32,6 +32,7 @@ mod lists;
 mod narrow_panes;
 mod open_items;
 mod outline;
+mod outline_keyboard;
 mod outline_on_commits;
 mod overview;
 mod pane_line;
