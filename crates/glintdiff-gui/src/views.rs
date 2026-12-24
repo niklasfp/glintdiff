@@ -852,6 +852,15 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
         if of_commit {
             return crate::commits_ui::render_empty_pane(s, theme, kit);
         }
+        if let Some(unread) = crate::unread_file::render(s, theme, kit) {
+            let pane = col()
+                .key(MAIN_PANE_EMPTY_KEY)
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .child(unread);
+            return pane_region(pane, FocusPane::Diff, "Diff", s, theme);
+        }
         let hint = match s.pending_load() {
             Some(load) => format!("Loading {}...", load.path),
             None if !s.entries.is_empty() => "Choose a file from the list.".to_string(),

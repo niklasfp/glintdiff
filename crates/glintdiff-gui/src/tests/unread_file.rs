@@ -1,0 +1,180 @@
+//! A file that could not be read: the pane is that file's, and the one before it is found again
+//! where it was left.
+
+use super::*;
+use crate::unread_file::{EDITOR_KEY, PATH_KEY, TRY_AGAIN_KEY};
+use crate::worker::WorkerResp;
+use glintdiff_core::worker::WorkerTask;
+
+const WHY: &str = "Permission denied (os error 13)";
+
+/// The file that was asked for could not be read, says the answer.
+fn fail(rt: &mut Runtime<AppState>, task: WorkerTask) {
+    rt.update(|s, _| {
+        let seq = loop {
+            assert!(s.outstanding_requests() > 0, "no file is on its way");
+            match s.next_answer().expect("an answer") {
+                WorkerResp::FileLoaded { seq, .. } | WorkerResp::SourceLoaded { seq, .. } => {
+                    break seq;
+                }
+                other => s.apply_worker_resp(other),
+            }
+        };
+        s.apply_worker_resp(WorkerResp::Error {
+            seq,
+            task,
+            message: WHY.to_string(),
+        });
+    });
+    frames(rt);
+}
+
+/// A window whose answers come only when a test takes them.
+fn window(fx: &Fixture) -> Runtime<AppState> {
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    rt.update(|s, _| s.hold_answers());
+    rt
+}
+
+#[test]
+fn the_pane_is_of_the_file_that_could_not_be_read() {
+    let fx = create_fixture();
+    let mut rt = window(&fx);
+    assert!(!rt.state.symbols.rows().is_empty());
+    rt.update(|s, _| s.select_file(PRICING_TEST));
+    frames(&mut rt);
+    // While it loads the pane keeps what it shows.
+    assert_eq!(rt.state.shown_path(), Some(PRICING));
+
+    fail(&mut rt, WorkerTask::File);
+    assert_eq!(text_of_key(&rt, PATH_KEY), PRICING_TEST);
+    let drawn = drawn_text(&rt);
+    assert!(
+        drawn.contains(&format!("This file could not be read: {WHY}.")),
+        "{drawn}"
+    );
+    assert_eq!(drawn.matches(WHY).count(), 1, "said once: {drawn}");
+    assert!(!drawn.contains("saturating_sub"), "{drawn}");
+    assert!(!drawn.contains("Mark Reviewed"), "{drawn}");
+    // Nothing else is about the file that went either.
+    assert_eq!(rt.state.shown_path(), None);
+    assert!(rt.state.symbols.rows().is_empty());
+    let reviewed = |s: &AppState| s.entries.iter().filter(|e| e.is_read()).count();
+    let before = reviewed(&rt.state);
+    window_key(&mut rt, Key::Text("v".into()), rune::Mods::default());
+    assert_eq!(reviewed(&rt.state), before);
+    assert!(rt.find(EDITOR_KEY).is_some());
+
+    // Try again reads it.
+    click_then_frame(&mut rt, TRY_AGAIN_KEY);
+    rt.update(|s, _| s.settle());
+    frames(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some(PRICING_TEST));
+    assert!(rt.find(TRY_AGAIN_KEY).is_none());
+}
+
+#[test]
+fn the_file_from_before_is_found_again_where_it_was_left() {
+    let fx = create_long_diff_fixture();
+    let mut rt = window(&fx);
+    rt.update(|s, tx| {
+        s.active_diff_cursor = Some((DiffSide::New, 60, None));
+        tx.scroll_to_instant(crate::preview::DIFF_SCROLL_KEY, 0.0, 900.0);
+    });
+    settle(&mut rt);
+    let place = rt.state.main_place().expect("a file is in the pane");
+    assert!(place.top.is_some() && place.line == 60, "{place:?}");
+
+    rt.update(|s, _| s.select_file(PRICING_TEST));
+    fail(&mut rt, WorkerTask::File);
+    // It fails once more: what was left is still the file from before.
+    click_then_frame(&mut rt, TRY_AGAIN_KEY);
+    fail(&mut rt, WorkerTask::File);
+    assert_eq!(text_of_key(&rt, PATH_KEY), PRICING_TEST);
+
+    rt.update(|s, _| s.select_file(PRICING));
+    rt.update(|s, _| s.settle());
+    settle(&mut rt);
+    assert_eq!(rt.state.main_place(), Some(place));
+}
+
+#[test]
+fn a_side_that_comes_back_asks_for_the_file_once_more() {
+    use crate::frame_ui::WindowTab;
+
+    let fx = create_fixture();
+    let mut rt = window(&fx);
+    rt.update(|s, _| s.select_file(PRICING_TEST));
+    fail(&mut rt, WorkerTask::File);
+    rt.update(|s, _| s.show_tab(WindowTab::Code, None));
+    rt.update(|s, _| s.settle());
+    rt.update(|s, _| s.show_tab(WindowTab::Changes, None));
+    rt.update(|s, _| s.settle());
+    frames(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some(PRICING_TEST));
+    assert_eq!(rt.state.selected_path.as_deref(), Some(PRICING_TEST));
+}
+
+#[test]
+fn a_file_on_all_files_that_could_not_be_read_says_so_too() {
+    use crate::frame_ui::WindowTab;
+
+    let fx = create_fixture();
+    let mut rt = window(&fx);
+    rt.update(|s, _| s.show_tab(WindowTab::Code, None));
+    rt.update(|s, _| s.settle());
+    rt.update(|s, _| s.open_repo_file(PRICING, true));
+    rt.update(|s, _| s.settle());
+    rt.update(|s, _| s.open_repo_file(PRICING_TEST, true));
+    fail(&mut rt, WorkerTask::Source);
+    assert_eq!(text_of_key(&rt, PATH_KEY), PRICING_TEST);
+    click_then_frame(&mut rt, TRY_AGAIN_KEY);
+    rt.update(|s, _| s.settle());
+    frames(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some(PRICING_TEST));
+    assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Source);
+}
+
+#[test]
+fn the_file_that_is_read_already_stays_when_it_cannot_be_read_again() {
+    let fx = create_fixture();
+    let mut rt = window(&fx);
+    rt.update(|s, _| s.select_file(PRICING));
+    fail(&mut rt, WorkerTask::File);
+    assert_eq!(rt.state.shown_path(), Some(PRICING));
+    assert!(rt.state.status_is_failure());
+}
+
+#[test]
+fn loading_the_files_again_asks_for_it_once_more() {
+    let fx = create_fixture();
+    let mut rt = window(&fx);
+    rt.update(|s, _| s.select_file(PRICING_TEST));
+    fail(&mut rt, WorkerTask::File);
+    window_key(&mut rt, Key::Text("r".into()), plain());
+    rt.update(|s, _| s.settle());
+    frames(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some(PRICING_TEST));
+}
+
+#[test]
+fn a_file_of_a_commit_that_could_not_be_read_says_so_below_the_commit() {
+    let fx = commits::history_fixture(2, 2);
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    commits::to_commits(&mut rt);
+    let path = rt.state.shown_path().expect("a commit's file").to_string();
+    rt.update(|s, _| s.hold_answers());
+    rt.update(|s, _| s.clear_pane());
+    let named = path.clone();
+    rt.update(move |s, _| s.show_commit_file(&named));
+    fail(&mut rt, WorkerTask::File);
+    assert_eq!(text_of_key(&rt, PATH_KEY), path);
+    assert!(rt.find(crate::commits_ui::BACK_TO_REVIEW_KEY).is_some());
+    // The editor has the file as it is now, which is another one.
+    assert!(rt.find(EDITOR_KEY).is_none());
+    click_then_frame(&mut rt, TRY_AGAIN_KEY);
+    rt.update(|s, _| s.settle());
+    frames(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some(path.as_str()));
+}

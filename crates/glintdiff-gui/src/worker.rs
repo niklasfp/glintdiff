@@ -1154,7 +1154,10 @@ impl AppState {
     /// Selects a changed file and asks for its diff. The selection moves at once; the pane
     /// keeps what it shows until the diff is there.
     pub fn select_file(&mut self, path: &str) {
-        if !self.has_worker() || self.row_to_load(path).is_none() {
+        if !self.has_worker()
+            || self.row_to_load(path).is_none()
+            || self.goes_back_from_unread(path, MainViewMode::Diff, None)
+        {
             return;
         }
         let preview_kept = self.preview_kept(path, MainViewMode::Diff);
@@ -1174,6 +1177,9 @@ impl AppState {
     /// Asks for what the commit `rev` changed in the file at `path`.
     pub(crate) fn load_commit_file(&mut self, path: &str, rev: &str) {
         if !self.has_worker() {
+            return;
+        }
+        if self.goes_back_from_unread(path, MainViewMode::Diff, Some(rev)) {
             return;
         }
         let kept = self.focused_rev.as_deref() == Some(rev);
@@ -1307,7 +1313,7 @@ impl AppState {
     /// Loads the source of `path` into the main pane, also of a file that is not there any
     /// more: the pane then says so.
     pub(crate) fn load_source(&mut self, path: &str) {
-        if !self.has_worker() {
+        if !self.has_worker() || self.goes_back_from_unread(path, MainViewMode::Source, None) {
             return;
         }
         let preview_kept = self.preview_kept(path, MainViewMode::Source);
@@ -2088,6 +2094,25 @@ impl AppState {
         }
     }
 
+    /// `load` ended with `message` and no file: the pane says so in place of the file it shows.
+    /// `place` is where in the file the reader was going back to.
+    fn pane_of_unread(&mut self, load: &PendingLoad, message: String, place: Option<MainPlace>) {
+        let left = self.main_place();
+        let place = place.filter(|place| place.path == load.path);
+        let asked = place.unwrap_or_else(|| MainPlace {
+            view: load.view,
+            rev: load.rev.clone(),
+            unchanged: load.unchanged,
+            ..MainPlace::in_source(load.path.clone(), 0)
+        });
+        self.file_not_read(asked, message, left);
+    }
+
+    /// Whether the file on its way is opened at a line somebody went to.
+    pub(crate) fn jump_is_on_its_way(&self) -> bool {
+        self.background.jump.is_some()
+    }
+
     // ----- Answers ------------------------------------------------------------------------
 
     /// The load `seq` answers, when it is still the one the pane waits for.
@@ -2141,6 +2166,7 @@ impl AppState {
                     .list_arrived(another || pending.as_ref().is_some_and(|p| p.switches_review));
                 if another {
                     self.background.whole_files.review_changed();
+                    self.unread = None;
                     self.threads_review_changed();
                 }
                 if let Some(ws) = &mut self.workspace {
@@ -2264,6 +2290,7 @@ impl AppState {
                 // the same diff, and starts on the first change of another file.
                 let kept_cursor = self.active_diff_cursor.filter(|_| same_file);
                 self.focused = Some(*focused);
+                self.unread = None;
                 if same_file {
                     self.main_rows_changed();
                 } else {
@@ -2307,6 +2334,7 @@ impl AppState {
                     && self.source_view.as_ref().map(|sv| sv.path.as_str())
                         == Some(source.path.as_str());
                 self.source_view = Some(*source);
+                self.unread = None;
                 self.rebuild_file_info();
                 if same_file {
                     self.main_rows_changed();
@@ -2550,13 +2578,9 @@ impl AppState {
                 };
                 self.background.jump = None;
                 let place = self.returning_to.take();
-                if let Some(rev) = load.version()
-                    && self.reads_commit()
-                    && self.shown_path().is_none()
-                {
-                    // Nothing shows in its place: it is still where the reader is.
-                    let here = || MainPlace::in_commit(load.path.clone(), rev.to_string());
-                    self.returning_to = Some(place.unwrap_or_else(here));
+                if self.shown_path() != Some(load.path.as_str()) {
+                    self.pane_of_unread(&load, message, place);
+                    return;
                 }
                 self.say_failed(format!("Failed to load {}: {message}", load.path));
                 // The pane is in Diff view with what was loaded before: the list follows it.
@@ -2569,8 +2593,12 @@ impl AppState {
                     return;
                 };
                 self.background.jump = None;
-                self.returning_to = None;
+                let place = self.returning_to.take();
                 self.version_not_read();
+                if load.rev.is_none() && self.shown_path() != Some(load.path.as_str()) {
+                    self.pane_of_unread(&load, message, place);
+                    return;
+                }
                 self.say_failed(format!("Failed to read {}: {message}", load.path));
                 self.resume_syntax_if_interrupted();
             }
@@ -2672,6 +2700,7 @@ impl AppState {
             // Nor is a file the reviewer asked to see whole there asked for here, also when
             // the two reviews share a session.
             self.background.whole_files.review_changed();
+            self.unread = None;
             self.threads_review_changed();
             // The conversation and its drafts belong to the review; a running turn is dropped.
             if let Some(ws) = &self.workspace {

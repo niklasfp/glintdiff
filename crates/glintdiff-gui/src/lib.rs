@@ -70,6 +70,7 @@ pub mod syntax;
 pub mod syntax_run;
 pub mod theme;
 pub mod thread_actions_ui;
+pub mod unread_file;
 pub mod unsaved_ui;
 pub mod updates_ui;
 pub mod views;
@@ -764,6 +765,8 @@ pub struct AppState {
     pub(crate) top_row: places::TopRow,
     /// The place in a file that is on its way back into the main pane.
     pub(crate) returning_to: Option<places::MainPlace>,
+    /// The file that could not be read, which the main pane says in place of a file.
+    pub(crate) unread: Option<unread_file::UnreadFile>,
     /// The row the main pane is scrolled to next, by its key within the file, and how far
     /// into it.
     pub(crate) place_scroll: Option<(String, f64)>,
@@ -1261,6 +1264,7 @@ impl AppState {
             on_its_way: None,
             top_row: places::TopRow::default(),
             returning_to: None,
+            unread: None,
             place_scroll: None,
             pending_repo_handoff: None,
             nav_open: true,
@@ -3141,6 +3145,11 @@ impl AppState {
         {
             return;
         }
+        self.launch_editor(line);
+    }
+
+    /// `$EDITOR` at `line` of the selected file, for a caller that knows the editor may open it.
+    pub(crate) fn launch_editor(&mut self, line: u32) {
         let (Some(ws), Some(rel)) = (&self.workspace, &self.selected_path) else {
             return;
         };
@@ -5670,10 +5679,12 @@ fn definitions_scene(s: &mut AppState) {
     use glintdiff_core::nav::{DefinitionMatch, MatchOrigin};
 
     main_pane_scene(s);
-    let changed = s.entries.iter().map(|e| (e.stat.path.clone(), true));
-    let places = changed
-        .take(2)
-        .chain([("tests/support/orders.rs".to_string(), false)]);
+    let places = [
+        ("src/cart.rs".to_string(), true),
+        ("src/orders.rs".to_string(), true),
+        ("tests/support/orders.rs".to_string(), false),
+    ];
+    let places = places.into_iter();
     let of = ["Cart", "Order", "FakeOrder"];
     let matches = places
         .zip(of)
@@ -5706,7 +5717,7 @@ fn definitions_scene(s: &mut AppState) {
     });
 }
 
-/// The next file could not be read: the pane keeps the one before it.
+/// The next file could not be read: the pane says so in place of the one before it.
 fn unreadable_file_scene(s: &mut AppState) {
     main_pane_scene(s);
     let shown = s.shown_path().map(str::to_string);

@@ -120,6 +120,7 @@ impl AppState {
 
     /// Nothing is in the main pane.
     pub(crate) fn clear_pane(&mut self) {
+        self.unread = None;
         self.focused = None;
         self.focused_rev = None;
         self.source_view = None;

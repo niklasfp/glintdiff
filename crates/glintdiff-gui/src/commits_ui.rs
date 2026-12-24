@@ -1082,10 +1082,12 @@ pub(crate) fn render_empty_pane(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El
         .fill(theme.bg)
         .children(commit_head(s, theme, kit))
         .child(
-            col()
-                .w_full()
-                .padding(24.0)
-                .child(text(said).font(theme.ui(kit)).color(theme.muted)),
+            crate::unread_file::render(s, theme, kit).unwrap_or_else(|| {
+                col()
+                    .w_full()
+                    .padding(24.0)
+                    .child(text(said).font(theme.ui(kit)).color(theme.muted))
+            }),
         );
     pane_region(pane, FocusPane::Diff, "Diff", s, theme)
 }

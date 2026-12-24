@@ -50,6 +50,7 @@ mod shared_file;
 mod suggestions;
 mod switcher;
 mod switcher_refs;
+mod unread_file;
 mod unsaved;
 
 use crate::compare_ui::CompareMode;

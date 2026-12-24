@@ -48,6 +48,8 @@ Both can be driven from the keyboard alone. The workspace has three panes (the l
 
 A press on **Code** in the title bar shows the side you left. The Overview and each side come back at the file, line and scroll position you left them at, with the keyboard in the same pane. `\` goes between Changed and All files at the same line. When the file All files was on has been deleted or renamed in the meantime, the pane says so.
 
+**A file that cannot be read** says so where its text would be, with what went wrong, **Try again** and **Editor**. The file you came from is found again where you left it.
+
 **The review stays where it is.** Nothing you press inside the Code tab changes which review is open. What shows beside it, a commit, a file the review does not change, an older version, has a line above it that says it is not part of the review, with **Back to the review** in it. The button, or `Esc`, brings back the changed file, line and scroll position you were at.
 
 ### The Overview
