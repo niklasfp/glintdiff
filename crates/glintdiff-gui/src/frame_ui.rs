@@ -37,6 +37,7 @@ use crate::open_items::HistoryPlace;
 use crate::panel_toggle::{SidePanel, toggle_button};
 use crate::places::MainPlace;
 use crate::rows::NavRows;
+use crate::split_room::PutAway;
 use crate::strip_ui::{OpenKind, SETTINGS_ICON};
 use crate::switcher_folders::SwitcherFrom;
 use crate::theme::GuiTheme;
@@ -1054,23 +1055,37 @@ impl AppState {
 
     /// The panes beside the main pane as the tab and the width of the window have them.
     pub fn panes(&self) -> Panes {
+        self.panes_without(PutAway::default())
+    }
+
+    /// [`Self::panes`] as they would be with `away` put away.
+    fn panes_without(&self, away: PutAway) -> Panes {
         let width = self.frame.window_width.get();
         let room = if width > 0.0 {
-            width - self.strip_width()
+            width - self.strip_width_without(away)
         } else {
             f32::INFINITY
         };
-        let (list, panel) = match self.tab() {
-            WindowTab::Overview => (false, false),
-            WindowTab::Changes | WindowTab::Code => (self.nav_open, self.panel_wanted()),
-            WindowTab::History => return self.commit_panes(room),
+        let panel_width = match self.tab() {
+            WindowTab::Overview => return Panes::default(),
+            WindowTab::Changes | WindowTab::Code => self.inspector_width,
+            WindowTab::History => self.commit_width(),
         };
         fit_panes(
             room,
-            list.then_some(self.nav_width),
-            panel.then_some(self.inspector_width),
+            (self.nav_open && !away.list).then_some(self.nav_width),
+            (self.right_pane_wanted() && !away.panel).then_some(panel_width),
             self.frame.list_brought_out,
         )
+    }
+
+    /// Whether something is to show on the right of the main pane where there is room.
+    pub(crate) fn right_pane_wanted(&self) -> bool {
+        match self.tab() {
+            WindowTab::Overview => false,
+            WindowTab::Changes | WindowTab::Code => self.panel_wanted(),
+            WindowTab::History => self.message_wanted(),
+        }
     }
 
     /// Whether the page's bar has too little room for its controls between the switch of the
@@ -1087,10 +1102,15 @@ impl AppState {
     /// How wide the main pane is beside the list and the panel; `None` before the first frame,
     /// which says how wide the window is.
     pub(crate) fn main_pane_width(&self) -> Option<f32> {
+        self.main_pane_width_without(PutAway::default())
+    }
+
+    /// [`Self::main_pane_width`] as it would be with `away` put away.
+    pub(crate) fn main_pane_width_without(&self, away: PutAway) -> Option<f32> {
         let window = self.frame.window_width.get();
-        let beside = self.panes();
+        let beside = self.panes_without(away);
         let taken = |pane: Option<f32>| pane.map_or(0.0, |w| w + SPLITTER_WIDTH);
-        let strip = self.strip_width();
+        let strip = self.strip_width_without(away);
         (window > 0.0).then(|| window - strip - taken(beside.list) - taken(beside.panel))
     }
 
@@ -1970,7 +1990,7 @@ fn facts_bar(controls: El, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         None => review_facts(controls, s, theme, kit).children(snapshot_badge(s, theme, kit)),
     };
     // All files draws the text of a file, and its diff only when that is asked for.
-    if s.tab() == WindowTab::Code && s.main_view_mode != crate::MainViewMode::Diff {
+    if !s.offers_layouts() {
         return controls;
     }
     controls.child(crate::changes_ui::layout_at_end(s, theme, kit))

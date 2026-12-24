@@ -93,7 +93,8 @@ impl Tooltips {
 pub(crate) fn look(s: &AppState, theme: &GuiTheme, kit: &Kit, window: f32) -> HelpLook {
     let waits = s.tooltips.asked == Asked::Nothing
         // One thing at a time says what is under the mouse.
-        || s.link_card.previews.is_showing(Instant::now());
+        || s.link_card.previews.is_showing(Instant::now())
+        || s.split_note_shows();
     let room = window - 2.0 * (MARGIN + PADDING);
     HelpLook::system(true)
         // The one its text is the easiest to read on.

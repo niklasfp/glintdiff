@@ -62,18 +62,21 @@ fn a_diff_without_room_for_two_sides_is_unified_and_keeps_its_place() {
         "the one that shows is marked"
     );
     stays(&rt);
-    // The key and the button say why there is no split view.
+    // The key and the button make the room, and the line stays where it is.
     for by_key in [true, false] {
-        rt.update(|s, _| s.status_message = None);
         if by_key {
             text_key(&mut rt, "s");
         } else {
             click(&mut rt, "btn-layout-split");
         }
         settle(&mut rt);
+        assert!(!rt.state.panel_shown());
+        assert_eq!(layout_drawn(&rt), SPLIT);
+        stays(&rt);
+        click(&mut rt, COMMENTS_BUTTON_KEY);
+        settle(&mut rt);
         assert_eq!(layout_drawn(&rt), UNIFIED);
-        let said = rt.state.status_message.clone().unwrap();
-        assert!(said.contains("too narrow for the split view"), "{said}");
+        stays(&rt);
     }
 
     // With the room, the layout that was picked is back, and so is the line.

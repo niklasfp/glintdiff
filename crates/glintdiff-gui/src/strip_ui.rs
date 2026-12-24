@@ -27,6 +27,7 @@ use crate::frame_ui::{
     shortcut,
 };
 use crate::open_items::{ItemStatus, OpenItem};
+use crate::split_room::PutAway;
 use crate::switcher_folders::SwitcherFrom;
 use crate::theme::GuiTheme;
 use crate::{AppState, DEFAULT_INSPECTOR_WIDTH, DEFAULT_NAV_WIDTH, FocusPane};
@@ -77,7 +78,12 @@ impl AppState {
 
     /// How wide the strip is.
     pub fn strip_width(&self) -> f32 {
-        if self.strip_expanded() {
+        self.strip_width_without(PutAway::default())
+    }
+
+    /// [`Self::strip_width`] as it would be with `away` put away.
+    pub(crate) fn strip_width_without(&self, away: PutAway) -> f32 {
+        if self.strip_expanded() && !away.names {
             self.expanded_width()
         } else {
             STRIP_WIDTH
@@ -125,13 +131,16 @@ impl AppState {
     /// room for the names, and else only about this window as it is now.
     pub fn toggle_strip(&mut self) {
         let had = self.focused_pane();
-        let expand = !self.strip_expanded();
+        self.show_names(!self.strip_expanded());
+        self.keep_keyboard_beside_strip(had);
+    }
+
+    pub(crate) fn show_names(&mut self, expand: bool) {
         if self.has_room_for_names() {
             self.strip.chosen = Some(expand);
         } else {
             self.strip.brought_out.set(expand);
         }
-        self.keep_keyboard_beside_strip(had);
     }
 
     /// In a narrow window the list can fold away for the names: whatever had the keyboard there

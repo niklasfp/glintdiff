@@ -24,9 +24,10 @@ use crate::finish_ui::{FinishUi, SideForm};
 use crate::frame_ui::WindowTab;
 use crate::review_bar::BarUi;
 use crate::rows::NavRows;
+use crate::split_room::{PutAway, SPLIT_KEY, SplitNote, SplitRoom};
 use crate::theme::GuiTheme;
 use crate::views::rows_land_at_once;
-use crate::{AppState, DiffLayoutMode, InspectorTab, NavFilter, WorkspaceView};
+use crate::{AppState, DiffLayoutMode, InspectorTab, MainViewMode, NavFilter, WorkspaceView};
 
 /// The button above the list that says which part of the review is shown.
 pub const SCOPE_BUTTON_KEY: &str = "scope-button";
@@ -57,6 +58,7 @@ pub struct ChangesUi {
     pub(crate) hand_off: bool,
     pub(crate) finish: FinishUi,
     pub(crate) bar: BarUi,
+    pub(crate) split_note: SplitNote,
 }
 
 impl ChangesUi {
@@ -475,43 +477,43 @@ fn scope_row_key(at: usize) -> String {
 /// lines wrap and a longer name runs out of its side, so the diff is drawn Unified.
 const MIN_SPLIT_COLUMNS: usize = 40;
 
-const SPLIT_NEEDS_ROOM: &str = "The diff is too narrow for the split view. \
-    Close the panel beside it or widen the window.";
-
 /// How wide the main pane is at least when the diff is drawn Split.
 pub(crate) fn split_width(fonts: &ResolvedFonts) -> f32 {
     crate::views::code_width(MIN_SPLIT_COLUMNS, fonts, crate::views::SPLIT_GUTTER, 2.0)
 }
 
 impl AppState {
-    /// Whether the main pane has room for the two sides of the Split layout.
-    fn split_fits(&self) -> bool {
-        let fonts = ResolvedFonts::from_config(&self.effective_fonts());
-        self.main_pane_width()
-            .is_none_or(|width| width >= split_width(&fonts))
-    }
-
     /// The layout the diff is drawn in: the one that was picked, and Unified while the pane is
     /// too narrow for Split. The pick stays, so Split is back as soon as there is room.
     pub fn shown_layout(&self) -> DiffLayoutMode {
         match self.diff_layout {
-            DiffLayoutMode::SideBySide if !self.split_fits() => DiffLayoutMode::Unified,
+            DiffLayoutMode::SideBySide if !self.split_fits_without(PutAway::default()) => {
+                DiffLayoutMode::Unified
+            }
             picked => picked,
         }
     }
 
-    /// `s`: the other layout.
-    pub fn toggle_layout(&mut self) {
-        self.pick_layout(self.shown_layout().toggle());
+    /// Whether the page has the switch between the layouts: All files draws the text of a file,
+    /// and its diff only when that is asked for.
+    pub(crate) fn offers_layouts(&self) -> bool {
+        self.tab() != WindowTab::Code || self.main_view_mode == MainViewMode::Diff
     }
 
-    /// Draws the diff in `layout` from here on. Where the pane has no room for Split it says so,
-    /// and the pick stays what it was, also when Unified is asked for, which shows already.
+    /// `s`: the other layout.
+    pub fn toggle_layout(&mut self) {
+        if self.offers_layouts() {
+            self.pick_layout(self.shown_layout().toggle());
+        } else {
+            self.diff_layout = self.diff_layout.toggle();
+        }
+    }
+
+    /// Draws the diff in `layout` from here on. For Split it makes the room where that can be
+    /// made ([`Self::make_room_for_split`]); where it cannot, the pick stays what it was.
     pub(crate) fn pick_layout(&mut self, layout: DiffLayoutMode) {
-        if self.split_fits() {
+        if layout == DiffLayoutMode::Unified || self.make_room_for_split() {
             self.diff_layout = layout;
-        } else if layout == DiffLayoutMode::SideBySide {
-            self.status_message = Some(SPLIT_NEEDS_ROOM.into());
         }
     }
 }
@@ -596,15 +598,15 @@ pub(crate) fn layout_buttons(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     }
 }
 
-/// The switch between the layouts, as high as the buttons beside it. Split is off while the pane
-/// has no room for it, and takes a press only to say so.
+/// The switch between the layouts, as high as the buttons beside it. Split is off while there is
+/// no room for it and none can be made, and takes a press only to say so.
 fn layout_switch(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let shown = s.shown_layout();
     let key = |layout| match layout {
-        DiffLayoutMode::SideBySide => "btn-layout-split",
+        DiffLayoutMode::SideBySide => SPLIT_KEY,
         DiffLayoutMode::Unified => "btn-layout-unified",
     };
-    let fits = s.split_fits();
+    let no_room = s.split_room() == SplitRoom::None;
     let mut switch = crate::code_sides::switch_frame(
         "layout-switch",
         "How the diff is drawn",
@@ -613,7 +615,7 @@ fn layout_switch(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     );
     for layout in [DiffLayoutMode::SideBySide, DiffLayoutMode::Unified] {
         let active = layout == shown;
-        let off = layout == DiffLayoutMode::SideBySide && !fits;
+        let off = layout == DiffLayoutMode::SideBySide && no_room;
         let mut part = crate::code_sides::switch_part(key(layout), layout.label(), active, theme)
             .px(8.0)
             .py(2.0)
@@ -627,14 +629,21 @@ fn layout_switch(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                         (false, false) => theme.ink_secondary,
                     }),
             );
-        part = if off {
-            part.help(SPLIT_NEEDS_ROOM)
+        part = match layout {
+            DiffLayoutMode::SideBySide => part.help(s.split_help()),
+            DiffLayoutMode::Unified => part.help("Unified (s)"),
+        };
+        if off {
+            part = part
                 .hover(theme.bg)
                 .aria_disabled(true)
                 .aria_disabled_pressable(true)
-        } else {
-            part.help(format!("{} (s)", layout.label()))
-        };
+                .on_hover_change(|st: &mut AppState, inside: bool, tx: &mut Tx| {
+                    if inside || !st.changes.split_note.quiet() {
+                        tx.live_only();
+                    }
+                });
+        }
         switch = switch.child(part);
     }
     switch

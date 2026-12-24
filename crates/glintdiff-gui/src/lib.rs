@@ -63,6 +63,7 @@ pub mod review_queue_ui;
 pub mod rows;
 pub mod search_ui;
 pub mod settings;
+pub mod split_room;
 pub mod strip_ui;
 pub mod submodule_ui;
 pub mod suggestion_ui;
@@ -4328,6 +4329,7 @@ pub fn handle_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     }
     s.quiet_row_card();
     s.changes.bar.quiet();
+    s.changes.split_note.quiet();
     // A pane that was hidden since the last key no longer has the keyboard.
     s.settle_focus();
     let held = s.pane_focus_held();
@@ -7285,6 +7287,13 @@ pub const SCENES: &[SceneDef] = &[
         s.sample_items_for_scene();
         switcher_scene(s);
     }),
+    // A press on Split where nothing beside the diff can make room for it.
+    ("split-no-room", |s| {
+        s.open_hand_off();
+        s.nav_open = false;
+        s.inspector_width = 700.0;
+        s.changes.split_note.ask();
+    }),
     // As **+** opens it: the repositories opened before come first.
     ("switcher-repositories", |s| {
         s.sample_items_for_scene();
@@ -8424,6 +8433,7 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     s.track_list_place();
     let mut changed = s.poll_watcher();
     changed |= s.tooltips.poll(now);
+    changed |= s.poll_split_note(now, tx);
     // A pane that was hidden no longer has the keyboard.
     s.settle_focus();
     let held = s.pane_focus_held();

@@ -50,6 +50,7 @@ mod settings_logins;
 mod settings_unfinished;
 mod settings_unsaved;
 mod shared_file;
+mod split_room;
 mod strip;
 mod suggestions;
 mod switcher;

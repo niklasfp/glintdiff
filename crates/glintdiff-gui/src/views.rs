@@ -238,6 +238,7 @@ pub fn render_app(
     // The open list of a choice in Settings.
     overlays.extend(settings_layer);
     crate::review_bar::mount_tooltip(s, theme, kit, &mut overlays);
+    crate::split_room::mount_note(s, theme, kit, &mut overlays);
     // So does the list of what can be typed under the field it is for.
     crate::filter_ui::mount_list(s, theme, kit, &mut overlays);
     // A link's preview card floats over whatever the link is in.

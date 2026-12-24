@@ -2,7 +2,6 @@
 
 use super::commits::{long_file_fixture, to_commits};
 use super::*;
-use crate::changes_ui::COMMENTS_BUTTON_KEY;
 use crate::file_head::FileAct;
 use crate::frame_ui::{PAGE_BAR_KEY, WindowTab};
 
@@ -83,33 +82,45 @@ fn a_press_picks_the_layout_it_names_and_the_one_that_shows_is_marked() {
     marked(&rt, Unified);
 }
 
+/// Where nothing beside the diff can give Split its room it is off and says why, and what was
+/// picked before stays. Unified can always be picked, also while it shows for want of room.
 #[test]
 fn without_room_split_is_off_and_says_why_and_the_pick_stays() {
     use DiffLayoutMode::{SideBySide, Unified};
     let fx = create_fixture();
     for pick in [SideBySide, Unified] {
-        let mut rt = window_of(&fx, 1320.0, Default::default());
-        rt.update(move |s, _| s.diff_layout = pick);
+        // A form is not put away for Split.
+        let mut rt = window_of(&fx, 1000.0, Default::default());
+        rt.update(move |s, _| {
+            s.diff_layout = pick;
+            s.nav_open = false;
+        });
         settle(&mut rt);
         assert!(!is_off(&rt, SPLIT));
-        click(&mut rt, COMMENTS_BUTTON_KEY);
+        rt.update(|s, _| s.open_hand_off());
         settle(&mut rt);
         marked(&rt, Unified);
         assert!(is_off(&rt, SPLIT) && !is_off(&rt, UNIFIED));
         let why = help_of_key(&rt, SPLIT).expect("it says why");
-        assert!(why.contains("too narrow for the split view"), "{why}");
-        // Neither part changes the pick, and the one that is off says why.
-        for (key, says) in [(UNIFIED, false), (SPLIT, true)] {
-            rt.update(|s, _| s.status_message = None);
-            click(&mut rt, key);
-            settle(&mut rt);
-            marked(&rt, Unified);
-            let said = rt.state.status_message.clone().unwrap_or_default();
-            assert_eq!(said == why, says, "{key}: {said}");
-        }
-        click(&mut rt, COMMENTS_BUTTON_KEY);
+        assert_eq!(
+            why,
+            "Split has no room beside Hand off. Close it or widen the window."
+        );
+        click(&mut rt, SPLIT);
+        settle(&mut rt);
+        marked(&rt, Unified);
+        assert_eq!(rt.state.status_message.as_deref(), Some(why.as_str()));
+        assert_eq!(rt.state.diff_layout, pick);
+        rt.update(|s, _| s.close_side_form());
         settle(&mut rt);
         marked(&rt, pick);
+
+        rt.update(|s, _| s.open_hand_off());
+        settle(&mut rt);
+        click(&mut rt, UNIFIED);
+        rt.update(|s, _| s.close_side_form());
+        settle(&mut rt);
+        marked(&rt, Unified);
     }
 }
 

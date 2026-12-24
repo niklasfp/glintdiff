@@ -20,7 +20,7 @@ use rune::{Cursor, El, Key, KeyEvent, TextStyle, Tx, col, el, row, text};
 use rune_kit::{Kit, TextInput};
 
 use crate::focus_ui::{MAIN_PANE_EMPTY_KEY, Move, NAV_PANE_KEY, NAV_SCROLL_KEY, pane_region};
-use crate::frame_ui::{Panes, WindowTab, fit_panes};
+use crate::frame_ui::WindowTab;
 use crate::history_ui::{
     COMMIT_FILTER_KEY, COMMIT_INSPECTOR_KEY, COMMIT_LIST_KEY, COMMIT_SCROLL_KEY, CommitFile,
     CommitInspector, HistoryUi, InspectorRow,
@@ -337,16 +337,14 @@ const ONLY_READ: &str = "This is one commit, to read. Press \\ for the file in t
 impl AppState {
     // ----- The layout ---------------------------------------------------------------------
 
-    /// Which panes of the side fit in `room` points: the list and the message of the commit
-    /// beside its diff.
-    pub(crate) fn commit_panes(&self, room: f32) -> Panes {
-        let message = self.history.message_open && self.history.inspector.is_some();
-        fit_panes(
-            room,
-            self.nav_open.then_some(self.nav_width),
-            message.then_some(self.frame.commit_width.unwrap_or(COMMIT_WIDTH)),
-            self.frame.list_brought_out,
-        )
+    /// Whether the message of the open commit is to show beside its diff where there is room.
+    pub(crate) fn message_wanted(&self) -> bool {
+        self.history.message_open && self.history.inspector.is_some()
+    }
+
+    /// How wide it is then.
+    pub(crate) fn commit_width(&self) -> f32 {
+        self.frame.commit_width.unwrap_or(COMMIT_WIDTH)
     }
 
     /// Whether the message of the open commit is on screen.
