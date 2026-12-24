@@ -6,13 +6,16 @@
 //! apart, a block for each; with more files, one solid band for each group of the list, in which
 //! neighbours in the same state are one piece of colour. [`ReviewBar::parts`] lays it out in the
 //! width there is. The picture, a press and the text under the pointer all go by those parts,
-//! so a press goes where the text says. It is one drawing, with no element per file.
+//! so a press goes where the text says. It is one drawing, with no element per file. What is not
+//! reviewed has the colour of its group ([`GuiTheme::group_color`]), which the group's name has
+//! beside it in the list and on the Overview; reviewed and changed since win over it.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
 
+use glintdiff_core::classify::TriageBucket;
 use glintdiff_core::preview::in_place_of_counts;
 use glintdiff_core::store::DerivedStatus;
 use rune::{
@@ -40,7 +43,7 @@ const BLOCK_ROOM: f32 = 12.0;
 const BLOCK_ROOM_AGAIN: f32 = 14.0;
 /// The least width of a block. Files that would be narrower are joined.
 const MIN_PART: f32 = 4.0;
-/// The least width of a band, and of a piece of colour in it that is not the grey of the rest.
+/// The least width of a band, and of a piece of colour in it that says something was done.
 const MIN_BAND: f32 = 8.0;
 const MIN_PIECE: f32 = 2.0;
 /// The room between two parts, and between two groups of the list.
@@ -78,6 +81,9 @@ pub struct BarFile {
     pub listed: bool,
     /// Which of the list's groups it is in.
     pub group: usize,
+    /// What kind of file it is, whatever the list is sorted by: its colour while it is not
+    /// reviewed.
+    pub kind: TriageBucket,
 }
 
 /// How the files are drawn.
@@ -118,6 +124,7 @@ pub struct Piece {
     pub x: f32,
     pub width: f32,
     pub state: BarState,
+    pub kind: TriageBucket,
     /// The list shows its files.
     pub listed: bool,
 }
@@ -223,6 +230,7 @@ impl ReviewBar {
                     || threads.contains(path),
                 listed: listed.contains(&entry),
                 group,
+                kind: file.base_bucket,
             });
         }
         bar.spoken = bar.in_words(s);
@@ -343,7 +351,8 @@ impl ReviewBar {
         let mut add = |piece: Piece| match pieces.last_mut() {
             Some(last)
                 if (last.group, last.state, last.listed)
-                    == (piece.group, piece.state, piece.listed) =>
+                    == (piece.group, piece.state, piece.listed)
+                    && (last.kind == piece.kind || last.state != BarState::NotReviewed) =>
             {
                 last.width = piece.x + piece.width - last.x;
             }
@@ -358,6 +367,7 @@ impl ReviewBar {
                 x,
                 width,
                 state,
+                kind: file.kind,
                 listed: file.listed,
             };
             if done > 0.0 {
@@ -492,10 +502,11 @@ impl BarHover {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct BarColors {
+pub(crate) struct BarColors {
     reviewed: Color,
     changed: Color,
-    not_reviewed: Color,
+    /// Of what is not reviewed, by [`TriageBucket`].
+    groups: [Color; 6],
     ring: Color,
     dot: Color,
     /// What the bar is drawn on.
@@ -503,22 +514,22 @@ struct BarColors {
 }
 
 impl BarColors {
-    fn of(theme: &GuiTheme) -> Self {
+    pub(crate) fn of_theme(theme: &GuiTheme) -> Self {
         Self {
             reviewed: theme.good,
             changed: theme.warn,
-            not_reviewed: theme.muted.alpha(0.5),
+            groups: TriageBucket::ALL.map(|group| theme.group_color(group)),
             ring: theme.ink,
             dot: theme.overview_comment,
             ground: theme.bar,
         }
     }
 
-    fn of_state(&self, state: BarState) -> Color {
+    pub(crate) fn of(&self, state: BarState, kind: TriageBucket) -> Color {
         match state {
             BarState::Reviewed => self.reviewed,
             BarState::Changed => self.changed,
-            BarState::NotReviewed => self.not_reviewed,
+            BarState::NotReviewed => self.groups[kind as usize],
         }
     }
 }
@@ -674,6 +685,16 @@ fn bar_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
+/// The kind whose colour a block of `files` has: of joined ones that of the largest file that
+/// is not reviewed.
+pub(crate) fn kind_of(files: &[BarFile]) -> TriageBucket {
+    let left = files.iter().filter(|f| f.state == BarState::NotReviewed);
+    let largest = left.max_by(|a, b| a.weight.total_cmp(&b.weight));
+    largest
+        .or(files.first())
+        .map_or(TriageBucket::Source, |file| file.kind)
+}
+
 /// The bands of `bar`, the mark of the file in the pane and the dots of comments.
 fn draw_bands(
     bar: &ReviewBar,
@@ -713,7 +734,7 @@ fn draw_bands(
         shape = shape.rounded_rect_corners(
             [left, DOT_ROOM, right - left, PART_HEIGHT],
             [l, r, r, l],
-            fade(colors.of_state(piece.state), piece.listed),
+            fade(colors.of(piece.state, piece.kind), piece.listed),
         );
     }
     let mut last_dot = f32::NEG_INFINITY;
@@ -745,7 +766,7 @@ fn draw_bands(
 pub(crate) fn render(s: &AppState, theme: &GuiTheme) -> El {
     let (bar, version) = s.review_bar_versioned();
     let ui = &s.changes.bar;
-    ui.show(&bar, version, BarColors::of(theme));
+    ui.show(&bar, version, BarColors::of_theme(theme));
     let drawn = ui.drawn.clone();
     let shown_as = ui.form.clone();
     let canvas = el()
@@ -777,7 +798,7 @@ pub(crate) fn render(s: &AppState, theme: &GuiTheme) -> El {
                 let ground = if changed {
                     colors.changed
                 } else {
-                    colors.not_reviewed
+                    colors.of(BarState::NotReviewed, kind_of(files))
                 };
                 let share = reviewed / whole.max(f32::EPSILON);
                 if share < 1.0 {

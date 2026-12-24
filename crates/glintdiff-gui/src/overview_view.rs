@@ -826,13 +826,18 @@ fn map(s: &AppState, page: &OverviewPage, width: f32, look: &Look) -> Option<El>
 
 fn group_title(group: &MapGroup, look: &Look) -> El {
     let again = group.bucket == glintdiff_core::classify::TriageBucket::StaleOrFlagged;
-    text(crate::changes_ui::bucket_title(group.bucket))
+    let name = text(crate::changes_ui::bucket_title(group.bucket))
         .font(look.small_semibold())
         .color(if again {
             look.theme.warn
         } else {
             look.theme.muted
-        })
+        });
+    row()
+        .gap(6.0)
+        .center_y()
+        .child(look.theme.group_mark(group.bucket))
+        .child(name)
 }
 
 /// How a file stands, in a few words, with the colour of its card.

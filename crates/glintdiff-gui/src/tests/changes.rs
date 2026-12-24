@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use glintdiff_core::classify::TriageBucket;
 use glintdiff_core::providers::ReviewVerdict;
 use glintdiff_core::store::{DerivedStatus, ReviewComment, ReviewStatus};
 
@@ -14,7 +15,8 @@ use crate::changes_ui::{
 };
 use crate::finish_ui::{COPY_PROMPT_KEY, FORM_COMMENTS_KEY, SEND_KEY, SideForm, VERDICTS_KEY};
 use crate::frame_ui::WindowTab;
-use crate::review_bar::{BarForm, BarState, Part, REVIEW_BAR_KEY, ReviewBar};
+use crate::review_bar::{BarColors, BarForm, BarState, Part, REVIEW_BAR_KEY, ReviewBar};
+use crate::theme::GuiTheme;
 use crate::{NavFilter, NavViewMode, PUBLISH_INPUT_KEY};
 
 pub(super) fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
@@ -252,6 +254,11 @@ fn a_band_is_coloured_where_its_reviewed_and_changed_files_are() {
                 commented: false,
                 listed: true,
                 group: usize::from(entry >= 200),
+                kind: if entry >= 200 {
+                    TriageBucket::Docs
+                } else {
+                    TriageBucket::Source
+                },
             })
             .collect(),
         ..ReviewBar::default()
@@ -292,6 +299,96 @@ fn a_band_is_coloured_where_its_reviewed_and_changed_files_are() {
     }
     assert_eq!(bar.parts(WIDTH, BarForm::Bands), parts);
     assert!(bar.pieces(WIDTH).iter().any(|p| !p.listed));
+}
+
+/// What is not reviewed has the colour of its group; what was done to a file wins over it.
+#[test]
+fn what_is_not_reviewed_has_the_colour_of_its_group() {
+    const WIDTH: f32 = 860.0;
+    let theme = GuiTheme::dark();
+    let colors = BarColors::of_theme(&theme);
+    let fx = create_rows_fixture(200);
+    let mut rt = window_of(&fx);
+    show_whole_list(&mut rt);
+    let kinds = |s: &AppState| -> Vec<TriageBucket> {
+        let bar = bar_of(s);
+        let kind = |f: &crate::review_bar::BarFile| s.entries[f.entry].base_bucket;
+        assert!(bar.files.iter().all(|file| file.kind == kind(file)));
+        let pieces = bar.pieces(WIDTH);
+        for piece in &pieces {
+            let color = colors.of(piece.state, piece.kind);
+            assert_eq!(color, theme.group_color(piece.kind));
+        }
+        pieces.iter().map(|piece| piece.kind).collect()
+    };
+    let by_group = kinds(&rt.state);
+    assert!(by_group.len() > 1, "{by_group:?}");
+    let mut each_once = by_group.clone();
+    each_once.dedup();
+    assert_eq!(by_group, each_once);
+    // In an order without groups every file still has the colour of its kind.
+    for order in [NavViewMode::DirectoryTree, NavViewMode::FlatChurn] {
+        rt.update(move |s, _| s.set_list_order(order));
+        show_whole_list(&mut rt);
+        assert!(bar_of(&rt.state).groups.is_empty());
+        let seen = kinds(&rt.state);
+        assert!(by_group.iter().all(|kind| seen.contains(kind)), "{seen:?}");
+    }
+    // A file with a question is among the ones to look at, and still what it was.
+    rt.update(|s, _| {
+        s.set_list_order(NavViewMode::TriageGroups);
+        s.entries[0].status = DerivedStatus::Question;
+        s.entries[0].effective_bucket = TriageBucket::StaleOrFlagged;
+        s.nav_rows_changed();
+    });
+    settle(&mut rt);
+    assert_eq!(bar_of(&rt.state).groups[0], "Stale / Flagged");
+    kinds(&rt.state);
+
+    // Files joined into one block have the colour of the largest that is not reviewed.
+    let mut files = bar_of(&rt.state).files[..3].to_vec();
+    let kinds = [
+        TriageBucket::Docs,
+        TriageBucket::Source,
+        TriageBucket::Tests,
+    ];
+    for ((file, kind), weight) in files.iter_mut().zip(kinds).zip([9.0, 5.0, 2.0]) {
+        (file.kind, file.weight, file.state) = (kind, weight, BarState::NotReviewed);
+    }
+    assert_eq!(crate::review_bar::kind_of(&files), TriageBucket::Docs);
+    files[0].state = BarState::Reviewed;
+    assert_eq!(crate::review_bar::kind_of(&files), TriageBucket::Source);
+
+    for kind in TriageBucket::ALL {
+        assert_eq!(colors.of(BarState::Reviewed, kind), theme.good);
+        assert_eq!(colors.of(BarState::Changed, kind), theme.warn);
+    }
+}
+
+/// The name of a group has its colour beside it, in the list and on the Overview.
+#[test]
+fn the_name_of_a_group_has_its_colour_beside_it() {
+    let fx = create_rows_fixture(3);
+    let mut rt = window_of(&fx);
+    show_whole_list(&mut rt);
+    let theme = GuiTheme::dark();
+    let marks = |rt: &Runtime<AppState>| -> Vec<rune::Color> {
+        let marks = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref() == Some(crate::theme::GROUP_MARK_KEY) && !e.exiting);
+        marks.map(|e| e.fill).collect()
+    };
+    let expected: Vec<rune::Color> = TriageBucket::ALL
+        .into_iter()
+        .filter(|kind| rt.state.entries.iter().any(|e| e.effective_bucket == *kind))
+        .map(|kind| theme.group_color(kind))
+        .collect();
+    assert!(expected.len() > 1);
+    assert_eq!(marks(&rt), expected, "in the list");
+    rt.update(|s, tx| s.show_tab(WindowTab::Overview, Some(tx)));
+    settle(&mut rt);
+    assert_eq!(marks(&rt), expected, "on the Overview");
 }
 
 #[test]

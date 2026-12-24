@@ -1,13 +1,17 @@
 //! Desktop color palettes and typography helpers for `glintdiff-gui`,
 //! derived directly from `glintdiff_core::theme::Theme`.
 
+use glintdiff_core::classify::TriageBucket;
 use glintdiff_core::comment_labels::SystemLabel;
 use glintdiff_core::font_settings::{ResolvedFonts, TextMetrics};
 use glintdiff_core::markdown::AlertKind;
 use glintdiff_core::store::DerivedStatus;
 use glintdiff_core::theme::{Rgb, SyntaxPalette, Theme};
-use rune::{Color, TextStyle};
+use rune::{Color, El, TextStyle, el};
 use rune_kit::{Kit, PaletteSeed, ScrollBarStyle};
+
+/// The key of [`GuiTheme::group_mark`] beside each name.
+pub(crate) const GROUP_MARK_KEY: &str = "group-mark";
 
 fn srgb_u8(v: u8) -> f32 {
     let c = v as f32 / 255.0;
@@ -101,6 +105,8 @@ pub struct GuiTheme {
     /// that is not committed yet draws.
     blame_colors: [Color; 5],
     blame_uncommitted: Color,
+    /// The colour of each group of changed files, in the order of [`TriageBucket::ALL`].
+    group_colors: [Color; 6],
     pub scrim: Color,
 
     pub status_unreviewed: Color,
@@ -139,6 +145,23 @@ impl GuiTheme {
             .position(|bucket| *bucket == age)
             .unwrap_or(0);
         self.blame_colors[index]
+    }
+
+    /// The colour of a group of changed files: of what is not reviewed yet in it, and of the
+    /// mark beside its name.
+    pub const fn group_color(&self, group: TriageBucket) -> Color {
+        self.group_colors[group as usize]
+    }
+
+    /// The small mark in the colour of `group` that stands beside its name.
+    pub(crate) fn group_mark(&self, group: TriageBucket) -> El {
+        let side = 0.75 * self.fonts.small.size;
+        el().key(GROUP_MARK_KEY)
+            .w(side)
+            .h(side)
+            .radius(2.0)
+            .fill(self.group_color(group))
+            .a11y_hidden()
     }
 
     /// Builds a desktop `GuiTheme` from a resolved `glintdiff_core::theme::Theme`.
@@ -207,6 +230,7 @@ impl GuiTheme {
             blame_colors: glintdiff_core::blame::BlameAge::all()
                 .map(|age| from_rgb(theme.blame_color(age))),
             blame_uncommitted: from_rgb(theme.blame.uncommitted),
+            group_colors: TriageBucket::ALL.map(|group| from_rgb(theme.group_color(group))),
             scrim: from_rgb(theme.chrome.scrim).alpha(scrim_alpha),
 
             status_unreviewed: from_rgb(theme.status.unreviewed),

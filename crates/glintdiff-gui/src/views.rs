@@ -450,9 +450,12 @@ fn nav_row_el(s: &AppState, rows: &NavRows, index: usize, theme: &GuiTheme, kit:
                 .px(6.0)
                 .py(4.0)
                 .radius(4.0)
+                .gap(6.0)
+                .center_y()
                 .on_press(move |st: &mut AppState| {
                     st.toggle_bucket(bucket);
                 })
+                .child(theme.group_mark(bucket))
                 .child(
                     text(format!("{arrow} {} ({count})", bucket_title(bucket)))
                         .font(theme.section_heading(kit))
