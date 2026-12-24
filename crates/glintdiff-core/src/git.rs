@@ -781,17 +781,21 @@ fn head_branch_name(repo: &gix::Repository, head_id: Option<gix::ObjectId>) -> S
 /// Answers, in memory, whether the file system of `repo` has symbolic links, for a repository
 /// `gix` does not trust because it belongs to another user. `gix` would find out by writing a
 /// link into the working tree with every listing, since it does not take the repository's own
-/// word there.
+/// word there. The answer is a section of its own for the same reason: added to the `[core]` of
+/// the repository it would not be taken either.
 fn say_whether_links_work(repo: &mut gix::Repository) -> Result<()> {
     if repo.git_dir_trust() == gix::sec::Trust::Full {
         return Ok(());
     }
     let configured = repo.config_snapshot().boolean("core.symlinks");
-    let answer = configured.unwrap_or(!cfg!(windows)).to_string();
+    let answer = configured.unwrap_or(!cfg!(windows));
     let failed = |e: &dyn std::fmt::Display| CoreError::Git(format!("configure links: {e}"));
     let mut config = repo.config_snapshot_mut();
     config
-        .set_raw_value("core.symlinks", answer.as_str())
+        .append_config(
+            [format!("core.symlinks={answer}")],
+            gix::config::Source::Api,
+        )
         .map_err(|e| failed(&e))?;
     config.commit().map_err(|e| failed(&e))?;
     Ok(())
@@ -4108,6 +4112,35 @@ mod tests {
         );
     }
 
+    /// Gives the folder `dir` a time of long ago, and says whether anything was made or removed
+    /// in it since. A time taken from the clock could be the very one a write gives it.
+    fn folder_watch(dir: &Path) -> impl Fn() -> bool {
+        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        options.read(true);
+        #[cfg(windows)]
+        {
+            // FILE_FLAG_BACKUP_SEMANTICS, without which Windows opens no folder.
+            std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0200_0000);
+            options.write(true);
+        }
+        options.open(dir).unwrap().set_modified(long_ago).unwrap();
+        let dir = dir.to_path_buf();
+        move || std::fs::metadata(&dir).unwrap().modified().unwrap() != long_ago
+    }
+
+    /// The two tests below rely on that: what `gix` writes is gone again when it has its answer.
+    #[test]
+    fn a_folder_watch_sees_a_file_that_was_removed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let written = folder_watch(dir.path());
+        assert!(!written());
+        std::fs::write(dir.path().join("probe"), "").unwrap();
+        std::fs::remove_file(dir.path().join("probe")).unwrap();
+        assert!(written());
+    }
+
     /// Nothing is written to the working tree to learn what its file system can do, which is
     /// what `gix` does in a repository of another user.
     #[test]
@@ -4127,13 +4160,13 @@ mod tests {
             path: "a.sh".to_string(),
             base: Some((entry.mode(), entry.object_id())),
         };
-        let changed = || std::fs::metadata(dir.path()).unwrap().modified().unwrap();
-        let before = changed();
+        let written = folder_watch(dir.path());
         assert!(only_disk_has_crlf(&repo, &dir.path().join("a.sh"), &candidate).unwrap());
-        assert_eq!(changed(), before, "something was written next to the file");
+        assert!(!written(), "something was written next to the file");
     }
 
-    /// Nor are the changes listed with one.
+    /// Nor are the changes listed with one, whatever the repository says about links and whether
+    /// or not the reader's own configuration or environment (`GIT_EDITOR`) has a `[core]` too.
     #[test]
     fn changes_are_listed_without_a_write_in_a_repository_of_another_user() {
         for links in [None, Some("true"), Some("false")] {
@@ -4148,19 +4181,28 @@ mod tests {
                 run_git(dir.path(), &["config", "core.symlinks", links]);
             }
 
-            let not_ours =
-                gix::open::Options::default().with_enforced_trust(gix::sec::Trust::Reduced);
-            let git = GitRepository::of(gix::open_opts(dir.path(), not_ours).unwrap(), dir.path());
-            let git = git.unwrap();
-            let target = DiffTarget::UncommittedOnly;
-            let ctx = git.resolve_context(None, None, None).unwrap();
-            let changed = || std::fs::metadata(dir.path()).unwrap().modified().unwrap();
-            let before = changed();
-            let rows = git.list_changes(&ctx, &target, None).unwrap();
-            let paths: Vec<&str> = rows.iter().map(|row| row.path.as_str()).collect();
-            assert_eq!(paths, ["a.rs", "b.rs"], "{links:?}");
-            git.list_repo_files(&ctx, &target).unwrap();
-            assert_eq!(changed(), before, "{links:?}: something was written");
+            for own_core in [None, Some("core.editor=true")] {
+                let case = format!("core.symlinks {links:?}, a [core] of the reader {own_core:?}");
+                // Isolated: nothing of the machine the test runs on is read.
+                let not_ours = gix::open::Options::isolated()
+                    .with_enforced_trust(gix::sec::Trust::Reduced)
+                    .config_overrides(own_core);
+                let repo = gix::open_opts(dir.path(), not_ours).unwrap();
+                let git = GitRepository::of(repo, dir.path()).unwrap();
+                let target = DiffTarget::UncommittedOnly;
+                let written = folder_watch(dir.path());
+                let ctx = git.resolve_context(None, None, None).unwrap();
+                let rows = git.list_changes(&ctx, &target, None).unwrap();
+                let paths: Vec<&str> = rows.iter().map(|row| row.path.as_str()).collect();
+                assert_eq!(paths, ["a.rs", "b.rs"], "{case}");
+                git.list_repo_files(&ctx, &target).unwrap();
+                assert!(!written(), "{case}: something was written");
+
+                // What the repository says of itself is still what is gone by.
+                let links_work = git.repo.to_thread_local().filesystem_options().unwrap();
+                let expected = links.map_or(!cfg!(windows), |links| links == "true");
+                assert_eq!(links_work.symlink, expected, "{case}");
+            }
         }
     }
 
