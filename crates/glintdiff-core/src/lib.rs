@@ -2153,6 +2153,12 @@ impl ReviewWorkspace {
             {
                 self.store.set_github_remote_host(&repo.host)?;
             }
+        } else if let Some(key) = self.pull_request_key() {
+            // Nobody can be asked, which is not the same as nothing new.
+            let gone =
+                CoreError::PullRequest(providers::remote_is_gone(key.number(), key.remote()));
+            host = HostState::Failed(SyncFailure::of(None, &gone));
+            warnings.push(format!("GitHub sync: {gone}"));
         }
 
         // 2. Find the references across branch name, commits, and (newly fetched) PR text.
@@ -2338,14 +2344,22 @@ impl ReviewWorkspace {
         stored: Option<&PullRequestInfo>,
         purpose: &str,
     ) -> Result<Box<dyn PullRequestProvider>> {
-        let remote_url = self.review_remote_url().ok_or_else(|| {
-            CoreError::Config(format!(
-                "repository has no Git remote configured for PR {purpose}"
-            ))
-        })?;
+        let remote_url = self
+            .review_remote_url()
+            .ok_or_else(|| match self.pull_request_key() {
+                Some(key) => CoreError::NotAsConfirmed(format!(
+                    "Nothing was sent: {}",
+                    providers::remote_is_gone(key.number(), key.remote())
+                )),
+                None => CoreError::Config(format!(
+                    "repository has no Git remote configured for PR {purpose}"
+                )),
+            })?;
         let asked = providers::github_repo_asked(&remote_url, config)?;
         let sent_to = providers::RepositoryAddress::asked(&asked, &remote_url);
-        if let Some(why) = providers::not_where_it_was_read(number, stored, &sent_to) {
+        let setting = config.github.host.as_deref();
+        let ssh_host = providers::host_of_ssh_only(&sent_to, &remote_url, setting);
+        if let Some(why) = providers::not_where_it_was_read(number, stored, &sent_to, ssh_host) {
             return Err(CoreError::NotAsConfirmed(why));
         }
         build_github_provider(&remote_url, config, self.git.workdir())

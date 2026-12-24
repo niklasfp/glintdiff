@@ -13,6 +13,7 @@ pub mod github;
 pub mod github_queue;
 
 pub use address::RepositoryAddress;
+pub(crate) use address::host_of_ssh_only;
 pub use error::{ProviderError, ProviderErrorKind};
 pub use facts::{ChecksRead, MergeState, PrFacts, ReviewerVerdict};
 
@@ -1374,10 +1375,13 @@ fn other_pull_request(
 /// go to: `stored`, the pull request as it was read, is not of that repository, or does not say
 /// which one it is of. `None` when it is. A number alone says nothing: a remote can lead to
 /// another repository by now, whose pull request of that number is somebody else's.
+/// `ssh_host` is the host of `sent_to` when only an SSH remote says it: that can be a name of
+/// the user's SSH configuration.
 pub(crate) fn not_where_it_was_read(
     number: u64,
     stored: Option<&PullRequestInfo>,
     sent_to: &RepositoryAddress,
+    ssh_host: Option<&str>,
 ) -> Option<String> {
     let read_from = stored
         .filter(|pr| pr.number == number)
@@ -1385,13 +1389,34 @@ pub(crate) fn not_where_it_was_read(
     let Some(read_from) = read_from else {
         return Some(other_pull_request(number, None, None));
     };
-    (!read_from.is_same(sent_to)).then(|| {
-        format!(
+    if read_from.is_same(sent_to) {
+        return None;
+    }
+    let host = read_from.host();
+    if let Some(ssh_host) = ssh_host.filter(|ssh| !ssh.eq_ignore_ascii_case(host)) {
+        // Another address would take the remote away from the key that name stands for.
+        return Some(format!(
             "Nothing was sent: PR #{number} was read from {read_from}, and the Git remote leads \
-             to {sent_to}. If the repository was renamed to {read_from}, give the remote that \
-             address (git remote set-url); if it was renamed to {sent_to}, sync. Then send."
-        )
-    })
+             to {sent_to}. If {ssh_host} is a name for {host} in your SSH configuration, leave \
+             the remote as it is and set `[github] host = \"{host}\"`; if the repository was \
+             moved to {sent_to}, sync. Then send."
+        ));
+    }
+    Some(format!(
+        "Nothing was sent: PR #{number} was read from {read_from}, and the Git remote leads to \
+         {sent_to}. If the repository was renamed to {read_from}, give the remote that address \
+         (git remote set-url); if it was renamed to {sent_to}, sync. Then send."
+    ))
+}
+
+/// What there is to say when `remote`, through which pull request `number` was fetched, has no
+/// address in the repository any more.
+pub(crate) fn remote_is_gone(number: u64, remote: &str) -> String {
+    format!(
+        "PR #{number} was fetched through the Git remote {remote}, which this repository does \
+         not have now. Restore it (git remote rename, or git remote add), or open the pull \
+         request again."
+    )
 }
 
 /// Why what a sync read of a pull request that was fetched for review is not kept: `read` is

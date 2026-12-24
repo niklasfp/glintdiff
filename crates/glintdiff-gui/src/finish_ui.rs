@@ -5,7 +5,10 @@
 //! the diff beside it stays in use, and what was typed stays when the form is put away. It
 //! lists the comments that go out, by the rule the request is built with
 //! (`glintdiff_core::providers::publish_sends`), and nothing is sent but by its button, which
-//! refuses when the comments stored by then are not the ones it lists.
+//! refuses when the comments stored by then are not the ones it lists. A review goes to the
+//! pull request its form was started for ([`WrittenFor`]) or nowhere: when the review on
+//! screen is of another one by then, the button is off until the reviewer has said, with a
+//! button of its own, that the words are for that one.
 //!
 //! Hand off takes its place for work without a pull request: the open comments as a prompt
 //! for a coding agent, or as a file.
@@ -20,9 +23,9 @@ use glintdiff_core::export::{ExportFormat, ExportOptions, ExportProgress, render
 use glintdiff_core::focus::FocusPane;
 use glintdiff_core::git::FileChangeStat;
 use glintdiff_core::providers::{
-    PublishDefaults, PublishReviewRequest, REVIEW_NOT_SENT, REVIEW_ON_ITS_WAY, RepositoryAddress,
-    ReviewVerdict, belongs_to_another, build_publish_request_from_comments, changed_since_shown,
-    outside_sentence, publish_sends,
+    PublishDefaults, PublishReviewRequest, PullRequestInfo, REVIEW_NOT_SENT, REVIEW_ON_ITS_WAY,
+    RepositoryAddress, ReviewVerdict, belongs_to_another, build_publish_request_from_comments,
+    changed_since_shown, outside_sentence, publish_sends,
 };
 use glintdiff_core::store::{CommentState, DerivedStatus, ReviewComment};
 use glintdiff_core::worker::WorkerReq;
@@ -45,6 +48,8 @@ pub const VERDICTS_KEY: &str = "finish-verdicts";
 pub const FORM_COMMENTS_KEY: &str = "form-comments";
 /// The one button that sends the review.
 pub const SEND_KEY: &str = "finish-send";
+/// Takes another pull request for what was typed for the form's own. It sends nothing.
+pub const USE_FOR_KEY: &str = "finish-use-for";
 pub const COPY_PROMPT_KEY: &str = "hand-off-copy";
 pub const EXPORT_MARKDOWN_KEY: &str = "hand-off-markdown";
 pub const EXPORT_JSON_KEY: &str = "hand-off-json";
@@ -64,8 +69,10 @@ pub enum SideForm {
 pub struct FinishUi {
     /// The verdict the reviewer picked. Until then it follows the comments.
     pub(crate) picked: Option<ReviewVerdict>,
-    /// The pull request the reviewer has read the form for: its number and its repository.
-    opened_for: Option<(u64, Option<RepositoryAddress>)>,
+    /// The pull request the form was started for. It stays while there are words or a picked
+    /// verdict, whatever hides the form or is read meanwhile, and only the reviewer changes it
+    /// ([`AppState::use_for`]).
+    written_for: Option<WrittenFor>,
     /// The comment the list's cursor is on.
     pub(crate) cursor: Option<i64>,
     /// The words of the review that is on its way.
@@ -76,23 +83,56 @@ pub struct FinishUi {
     failure: Option<String>,
 }
 
+/// The pull request a review is written for. A number alone does not say which one that is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WrittenFor {
+    number: u64,
+    /// `None` when the address of the pull request does not say it.
+    repository: Option<RepositoryAddress>,
+    host_name: String,
+}
+
+impl WrittenFor {
+    fn of(pr: &PullRequestInfo) -> Self {
+        Self {
+            number: pr.number,
+            repository: RepositoryAddress::of(pr),
+            host_name: pr.host_name(),
+        }
+    }
+
+    fn is(&self, pr: Option<&PullRequestInfo>) -> bool {
+        belongs_to_another(self.number, self.repository.as_ref(), pr).is_none()
+    }
+
+    fn name(&self) -> String {
+        match &self.repository {
+            Some(repository) => format!("PR #{} of {}", self.number, repository.short_name()),
+            None => format!("PR #{} of an unknown repository", self.number),
+        }
+    }
+}
+
 /// What was typed and picked for a review that the host has not taken. It belongs to that
 /// review and never shows in the form of another.
 struct UnsentReview {
     /// The session of the review.
     session: i64,
-    pull_request: u64,
+    written_for: WrittenFor,
     summary: TextEdit,
     picked: Option<ReviewVerdict>,
 }
 
 impl FinishUi {
-    /// What stays when another review shows: words of a review are kept until it is back.
+    /// What stays when another review shows: words of a review are kept until it is back. Which
+    /// pull request the form was started for stays too, so that words that are still in it are
+    /// not taken for the other review's.
     pub(crate) fn for_another_review(self) -> Self {
         Self {
             on_its_way: self.on_its_way,
             not_sent: self.not_sent,
             failure: self.failure,
+            written_for: self.written_for,
             ..Self::default()
         }
     }
@@ -180,7 +220,9 @@ impl AppState {
 
     /// Opens Finish review beside the diff, as it was left. The name is older than the form.
     pub fn open_publish_modal(&mut self) {
-        if self.browsing_is_read_only() {
+        // A commit that is read does not refuse it, as it does a mark or a comment: the form is
+        // of the whole review, and opens beside its changes.
+        if self.refuses_older_files() {
             return;
         }
         if self.is_publishing() {
@@ -228,31 +270,71 @@ impl AppState {
         if self.tab() != WindowTab::Changes || self.covers_review() {
             self.show_tab(WindowTab::Changes, None);
         }
-        if !(self.publish_open && form == SideForm::Finish) {
-            self.set_finish_form(form == SideForm::Finish);
+        if form == SideForm::HandOff {
+            self.publish_open = false;
+        } else if !self.publish_open {
+            self.start_finish_form();
         }
         self.changes.hand_off = form == SideForm::HandOff;
         self.give_panel_its_place();
         self.focus = FocusPane::Inspector;
     }
 
-    /// Shows Finish review for the pull request that is known now, or puts it away.
-    fn set_finish_form(&mut self, open: bool) {
-        self.publish_open = open;
-        let pr = self.external.pull_request.as_ref().filter(|_| open);
-        self.changes.finish.opened_for = pr.map(|pr| (pr.number, RepositoryAddress::of(pr)));
+    /// Shows Finish review. With nothing typed or picked it is for the pull request there is;
+    /// else it is for the one it was started for.
+    fn start_finish_form(&mut self) {
+        self.publish_open = true;
+        let begun =
+            !self.publish_summary.text.trim().is_empty() || self.changes.finish.picked.is_some();
+        if !begun {
+            let pr = self.external.pull_request.as_ref();
+            self.changes.finish.written_for = pr.map(WrittenFor::of);
+        }
     }
 
-    /// What the form says once the pull request that is known now is not the one it was opened
-    /// for. The form stays, since somebody may be typing in it, and the first press of its
-    /// button sends nothing.
+    /// Why the form cannot be sent: it was started for another pull request than the one of the
+    /// review on screen. `None` when it is the same.
     fn finish_is_of_another(&self) -> Option<String> {
-        let (number, repository) = self.changes.finish.opened_for.as_ref()?;
+        let own = self.changes.finish.written_for.as_ref();
         let now = self.external.pull_request.as_ref();
-        let why = belongs_to_another(*number, repository.as_ref(), now)?;
-        Some(format!(
-            "The form was opened for PR #{number}: {why}. Look once more, then send."
-        ))
+        if own.is_some_and(|own| own.is(now)) {
+            return None;
+        }
+        let own = own.map_or_else(
+            || "It is not known which pull request this review was written for.".to_string(),
+            |own| format!("This review was written for {}.", own.name()),
+        );
+        Some(match now {
+            Some(now) => format!(
+                "{own} What is open here is {} now.",
+                WrittenFor::of(now).name()
+            ),
+            None => format!("{own} No pull request is known here now."),
+        })
+    }
+
+    /// The pull request the reviewer can take in place of the form's own.
+    fn other_pull_request(&self) -> Option<WrittenFor> {
+        self.finish_is_of_another()?;
+        self.external.pull_request.as_ref().map(WrittenFor::of)
+    }
+
+    /// The reviewer's word that what was typed is for `other`, the pull request the button they
+    /// pressed names. Sends nothing.
+    fn use_for(&mut self, other: &WrittenFor) {
+        let now = self.external.pull_request.as_ref().map(WrittenFor::of);
+        if now.as_ref() != Some(other) {
+            self.status_message =
+                Some("The pull request has changed again. Look once more.".to_string());
+            return;
+        }
+        self.status_message = Some(format!(
+            "The review is for {} now. Nothing was sent.",
+            other.name()
+        ));
+        self.changes.finish.written_for = now;
+        // The button is gone, and the keyboard goes to the words it was about.
+        self.pending_focus = Some(PUBLISH_INPUT_KEY);
     }
 
     // ----- What goes out ------------------------------------------------------------------
@@ -287,29 +369,25 @@ impl AppState {
     }
 
     fn request_of(&self, comments: &[ReviewComment], summary: &str) -> PublishReviewRequest {
-        let pr = self.external.pull_request.as_ref();
-        let request = build_publish_request_from_comments(
-            pr.map_or(0, |pr| pr.number),
+        let own = self.changes.finish.written_for.as_ref();
+        let mut request = build_publish_request_from_comments(
+            own.map_or(0, |own| own.number),
             self.publish_verdict(),
             summary,
             comments,
             &self.comment_labels,
             &self.summary.commented_outside,
         );
-        match pr {
-            Some(pr) => request.confirmed_for(pr),
-            None => request,
-        }
+        // Never of the pull request there is by now: that is not the one it was written for.
+        request.repository = own.and_then(|own| own.repository.clone());
+        request
     }
 
     /// The button of Finish review, drawn with `drawn`: sends the review. One at a time, and
-    /// only what the form showed when the button was pressed.
+    /// only what the form showed when the button was pressed. Which pull request that goes to
+    /// is never decided here: the form's own, or nothing is sent.
     pub fn send_review(&mut self, drawn: &PublishReviewRequest) {
         let verdict = drawn.verdict;
-        let Some(pr) = self.external.pull_request.clone() else {
-            self.publish_open = false;
-            return;
-        };
         if self.is_publishing() {
             self.status_message = Some("A review is already being published.".to_string());
             return;
@@ -329,15 +407,17 @@ impl AppState {
             self.publish_open = false;
             return;
         };
+        let session = ws.session.id;
+        if let Some(why) = self.finish_is_of_another() {
+            self.status_message = Some(format!("Nothing was sent. {why}"));
+            return;
+        }
+        let Some(written_for) = self.changes.finish.written_for.clone() else {
+            return;
+        };
         // A list that came in between the frame and the press has not been read.
         if let Some(why) = changed_since_shown(drawn, &self.review_to_send()) {
             self.status_message = Some(why);
-            return;
-        }
-        let session = ws.session.id;
-        if let Some(why) = self.finish_is_of_another() {
-            self.set_finish_form(true);
-            self.status_message = Some(format!("Nothing was sent. {why}"));
             return;
         }
         // The list is a moment old: a comment can have been saved, resolved or edited since, by
@@ -356,7 +436,7 @@ impl AppState {
         self.settle_focus();
         self.changes.finish.on_its_way = Some(UnsentReview {
             session,
-            pull_request: pr.number,
+            written_for,
             summary: std::mem::take(&mut self.publish_summary),
             picked: self.changes.finish.picked.take(),
         });
@@ -375,7 +455,7 @@ impl AppState {
         if let Some(review) = &self.changes.finish.on_its_way {
             let here = self.session_id() == Some(review.session);
             if !here {
-                said = format!("Pull request #{}: {said}", review.pull_request);
+                said = format!("Pull request #{}: {said}", review.written_for.number);
             }
             if !review.summary.text.trim().is_empty() {
                 said.push_str(if here && !self.is_switching_review() {
@@ -394,7 +474,8 @@ impl AppState {
 
     /// The worker did not send the review: the comments, or the pull request, are not the ones
     /// of the form any more. They are loaded again, and the form the reviewer is still at
-    /// shows them with the words that were typed.
+    /// shows them with the words that were typed. It is for the pull request it was for: one
+    /// that was read instead is the reviewer's to take.
     pub(crate) fn review_refused(&mut self, why: &str) {
         let session = self.changes.finish.on_its_way.as_ref().map(|r| r.session);
         self.review_not_sent(why);
@@ -408,7 +489,7 @@ impl AppState {
         }
         if self.tab() == WindowTab::Changes && !self.covers_review() && !self.changes.hand_off {
             self.take_unsent_back();
-            self.set_finish_form(true);
+            self.publish_open = true;
         }
     }
 
@@ -425,7 +506,7 @@ impl AppState {
     }
 
     /// What was typed and picked for a review of this session that was not sent is back in
-    /// the form, unless another one was begun.
+    /// the form, with the pull request it was for, unless another one was begun.
     fn take_unsent_back(&mut self) {
         let finish = &mut self.changes.finish;
         let session = self.workspace.as_ref().map(|ws| ws.session.id);
@@ -436,6 +517,7 @@ impl AppState {
             let review = finish.not_sent.remove(at);
             self.publish_summary = review.summary;
             finish.picked = review.picked;
+            finish.written_for = Some(review.written_for);
         }
     }
 
@@ -532,6 +614,10 @@ fn form_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 SideForm::Finish => vec![PUBLISH_INPUT_KEY, VERDICTS_KEY],
                 SideForm::HandOff => Vec::new(),
             };
+            let takes_another = form == SideForm::Finish && s.other_pull_request().is_some();
+            if takes_another {
+                parts.insert(0, USE_FOR_KEY);
+            }
             if has_comments {
                 parts.push(FORM_COMMENTS_KEY);
             }
@@ -642,6 +728,10 @@ pub(crate) fn render(form: SideForm, s: &AppState, theme: &GuiTheme, kit: &Kit) 
         .fill(theme.panel)
         .on_key_preview(form_key)
         .child(panel_heading(title, AppState::close_side_form, theme, kit))
+        .children(match form {
+            SideForm::Finish => another_pull_request(s, theme, kit),
+            SideForm::HandOff => None,
+        })
         .child(
             kit.scroll_bar(
                 col()
@@ -672,6 +762,32 @@ fn note(words: impl Into<String>, color: Color, theme: &GuiTheme, kit: &Kit) -> 
         .wrap()
         .font(theme.small(kit))
         .color(color)
+}
+
+/// What the form says once the review on screen is of another pull request than the one it
+/// was started for, with the one button that takes that one. It does not scroll with the form,
+/// so that the reason is in view while the button that sends is off, and it is at the other
+/// end of the form from that button.
+fn another_pull_request(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
+    let why = s.finish_is_of_another()?;
+    let take = s.other_pull_request().map(|other| {
+        let label = format!("Use for {}", other.name());
+        quiet_button(USE_FOR_KEY, label, theme, kit)
+            .on_press(move |st: &mut AppState| st.use_for(&other))
+    });
+    Some(
+        col()
+            .key("finish-another-card")
+            .role("alert")
+            .w_full()
+            .px(12.0)
+            .py(9.0)
+            .gap(7.0)
+            .fill(theme.warn.alpha(0.1))
+            .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
+            .child(note(why, theme.ink, theme, kit).key("finish-another"))
+            .children(take.map(|button| row().w_full().child(button))),
+    )
 }
 
 fn finish_body(
@@ -736,10 +852,6 @@ fn finish_body(
         .w_full()
         .padding(12.0)
         .gap(12.0)
-        .children(
-            s.finish_is_of_another()
-                .map(|why| note(why, theme.warn, theme, kit).key("finish-another")),
-        )
         .child(col().key(PUBLISH_INPUT_KEY).w_full().child(input))
         .child(verdicts(s, &defaults, theme, kit))
         .children(what_is_left(s, theme, kit))
@@ -906,11 +1018,13 @@ fn what_is_left(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
     Some(lines)
 }
 
-fn quiet_button(key: &'static str, label: &'static str, theme: &GuiTheme, kit: &Kit) -> El {
+fn quiet_button(key: &'static str, label: impl Into<String>, theme: &GuiTheme, kit: &Kit) -> El {
+    let label = label.into();
     row()
         .key(key)
         .role("button")
-        .label(label)
+        .label(label.clone())
+        .min_w(0.0)
         .focusable(true)
         .keyboard_focus_only()
         .press_on_return()
@@ -921,7 +1035,14 @@ fn quiet_button(key: &'static str, label: &'static str, theme: &GuiTheme, kit: &
         .border(1.0, theme.border)
         .hover_border(theme.accent)
         .cursor(Cursor::Pointer)
-        .child(text(label).font(theme.small(kit)).color(theme.ink))
+        .child(
+            text(label)
+                .font(theme.small(kit))
+                .color(theme.ink)
+                .wrap()
+                .shrink()
+                .min_w(0.0),
+        )
 }
 
 fn main_button(
@@ -967,23 +1088,30 @@ fn finish_footer(s: &AppState, drawn: Rc<PublishReviewRequest>, theme: &GuiTheme
         ReviewVerdict::Approve => "Approve",
         ReviewVerdict::RequestChanges => "Request changes",
     };
+    let target = s.changes.finish.written_for.as_ref();
+    let goes = target.map_or_else(String::new, |target| {
+        format!("Goes to {} on {}, as you.", target.name(), target.host_name)
+    });
+    let color = verdict_color(verdict, theme);
+    let mut send = main_button(SEND_KEY, label, color, theme, kit)
+        .on_press(move |st: &mut AppState| st.send_review(&drawn));
+    if s.finish_is_of_another().is_some() {
+        // It keeps its place and the keyboard, and takes a press only to say why it is off.
+        send = send
+            .opacity(0.4)
+            .aria_disabled(true)
+            .aria_disabled_pressable(true)
+            .description("Off: the review was written for another pull request.");
+    }
     footer()
         .border_sides([1.0, 0.0, 0.0, 0.0], theme.border_subtle)
         .child(
-            note(
-                format!("Goes to {} as you.", s.host_name()),
-                theme.muted,
-                theme,
-                kit,
-            )
-            .key("finish-host")
-            .grow(1.0)
-            .min_w(80.0),
+            note(goes, theme.muted, theme, kit)
+                .key("finish-host")
+                .grow(1.0)
+                .min_w(80.0),
         )
-        .child(
-            main_button(SEND_KEY, label, verdict_color(verdict, theme), theme, kit)
-                .on_press(move |st: &mut AppState| st.send_review(&drawn)),
-        )
+        .child(send)
 }
 
 fn hand_off_body(listed: &[usize], theme: &GuiTheme, kit: &Kit) -> El {

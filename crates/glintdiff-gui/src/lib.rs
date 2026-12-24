@@ -2612,9 +2612,12 @@ impl AppState {
     /// an older commit has it, or what one commit changed. It refuses a write with a sentence.
     /// The one answer both the keys and the assistant drafts use.
     pub(crate) fn browsing_is_read_only(&mut self) -> bool {
-        if self.refuses_on_commit() {
-            return true;
-        }
+        self.refuses_on_commit() || self.refuses_older_files()
+    }
+
+    /// [`Self::browsing_is_read_only`] without the commit that is read on Commits: that one is
+    /// read beside the review, which can be finished from there.
+    pub(crate) fn refuses_older_files(&mut self) -> bool {
         let refusal = if self.is_read_only_browse() {
             glintdiff_core::refs::BROWSE_WRITE_REFUSAL
         } else if self.reads_old_version() {
@@ -6135,6 +6138,17 @@ pub const SCENES: &[SceneDef] = &[
     ("finish-review", |s| {
         changes_ui::changes_scene(s, true);
         s.open_publish_modal();
+    }),
+    ("finish-another", |s| {
+        // Words typed for one pull request, whose number is of another repository since a sync.
+        changes_ui::changes_scene(s, true);
+        s.open_publish_modal();
+        s.publish_summary = rune::TextEdit::new("Close to done. Two questions below.");
+        let mut context = s.external.clone();
+        if let Some(pr) = &mut context.pull_request {
+            pr.url = format!("https://github.com/someone/else/pull/{}", pr.number);
+        }
+        s.set_external(context);
     }),
     ("hand-off", |s| {
         changes_ui::changes_scene(s, false);

@@ -2,6 +2,7 @@
 //! words and the comments of Finish review belong.
 
 use glintdiff_core::providers::ReviewVerdict;
+use glintdiff_core::refs::BrowseRef;
 use glintdiff_core::store::{DerivedStatus, ReviewStatus};
 use glintdiff_core::worker::WorkerResp;
 
@@ -12,7 +13,7 @@ use super::changes::{
 use super::*;
 use crate::PUBLISH_INPUT_KEY;
 use crate::changes_ui::{GO_ON_KEY, GoOn};
-use crate::finish_ui::SEND_KEY;
+use crate::finish_ui::{SEND_KEY, USE_FOR_KEY};
 use crate::review_bar::BarState;
 
 const SINCE: &str = "Since your last review";
@@ -331,72 +332,431 @@ fn synced(rt: &mut Runtime<AppState>, url: &str) {
     settle(rt);
 }
 
-/// The remote leads to another repository by now, and a sync read the pull request that has
-/// the same number there: the form says so, and its button sends nothing before that was read.
-#[test]
-fn the_form_sends_nothing_when_its_number_is_of_another_repository_by_now() {
-    let fx = create_fixture();
-    let host = Host::start();
-    let mut rt = finish_window(&fx, Some(&host));
-    let pr = rt.state.external.pull_request.clone().unwrap();
-    let other = format!("https://github.com/someone/else/pull/{}", pr.number);
-    text_key(&mut rt, "P");
-    press(&mut rt, Key::Text("Fir".into()), plain());
-    synced(&mut rt, &pr.url);
-    assert!(rt.find("finish-another").is_none(), "the same one again");
+/// The Git remote leads to someone/else by now, and another program stored what has the number
+/// of the pull request there. The window has not read it. Gives back both addresses.
+fn number_is_of_another_repository(rt: &Runtime<AppState>, fx: &Fixture) -> (String, String) {
+    let there = "https://github.com/someone/else.git";
+    git_in(
+        &fx.config.repo_path,
+        &["remote", "set-url", "origin", there],
+    );
+    let own = rt.state.external.pull_request.clone().unwrap();
+    let mut other = own.clone();
+    other.url = format!("https://github.com/someone/else/pull/{}", own.number);
+    let ws = rt.state.workspace.as_ref().unwrap();
+    ws.store.upsert_pr_cache(ws.session.id, &other).unwrap();
+    (own.url, other.url)
+}
 
-    let drawn = rt.state.review_to_send();
+/// What the form says while it is of another pull request than the one there is: both by name,
+/// a button that takes the new one, and a **Send** that is off.
+fn assert_waits_for_the_reader(rt: &Runtime<AppState>) {
+    let told = text_of_key(rt, "finish-another");
+    for name in ["PR #55 of acme/repo", "PR #55 of someone/else"] {
+        assert!(told.contains(name), "{name}: {told}");
+    }
+    let (role, name, _) = accessible(rt, USE_FOR_KEY);
+    assert_eq!(role, "button");
+    assert_eq!(name, "Use for PR #55 of someone/else");
+    assert!(send_is_off(rt));
+    // The line beside the button goes on naming the one the words are for.
+    let goes = text_of_key(rt, "finish-host");
+    assert!(goes.contains("PR #55 of acme/repo"), "{goes}");
+}
+
+fn send_is_off(rt: &Runtime<AppState>) -> bool {
+    accessible(rt, SEND_KEY)
+        .2
+        .iter()
+        .any(|state| state == "disabled")
+}
+
+/// A form with words for acme/repo#55 whose number is of someone/else since a sync.
+fn form_of_another(fx: &Fixture, host: &Host) -> (Runtime<AppState>, String, String) {
+    let mut rt = finish_window(fx, Some(host));
+    text_key(&mut rt, "P");
+    let goes = text_of_key(&rt, "finish-host");
+    assert!(goes.contains("PR #55 of acme/repo"), "{goes}");
+    press(&mut rt, Key::Text("Fir".into()), plain());
+    let (own, other) = number_is_of_another_repository(&rt, fx);
     synced(&mut rt, &other);
     // The form stays with the keyboard: somebody may be typing.
     assert!(field_has_focus(&rt, PUBLISH_INPUT_KEY));
     press(&mut rt, Key::Text("st.".into()), plain());
     assert_eq!(rt.state.publish_summary.text, "First.");
-    let told = text_of_key(&rt, "finish-another");
-    assert!(told.contains("#55 of github.com/someone/else"), "{told}");
-    // Neither a button that was drawn before, nor the first press of the one drawn since.
+    assert_waits_for_the_reader(&rt);
+    (rt, own, other)
+}
+
+fn assert_nothing_went_out(rt: &Runtime<AppState>, host: &Host) {
+    assert!(host.reviews().is_empty(), "{:?}", host.reviews());
+    assert!(!rt.state.is_publishing());
+    assert!(rt.state.publish_open);
+    assert_eq!(rt.state.publish_summary.text, "First.");
+    assert_waits_for_the_reader(rt);
+}
+
+/// Neither a button that was drawn before, nor the one there is, nor a second press, nor a
+/// held Return sends to a pull request that took the place of the form's own.
+#[test]
+fn the_form_sends_nothing_when_its_number_is_of_another_repository_by_now() {
+    let fx = create_fixture();
+    let host = Host::start();
+    let mut rt = finish_window(&fx, Some(&host));
+    text_key(&mut rt, "P");
+    let own = rt.state.external.pull_request.clone().unwrap().url;
+    synced(&mut rt, &own);
+    assert!(rt.find("finish-another").is_none(), "the same one again");
+    assert!(!send_is_off(&rt));
+    press(&mut rt, Key::Text("First.".into()), plain());
+    let drawn = rt.state.review_to_send();
+    let (_, other) = number_is_of_another_repository(&rt, &fx);
+    synced(&mut rt, &other);
     rt.update(move |s, _| s.send_review(&drawn));
     settle(&mut rt);
     assert!(said(&rt).starts_with("Nothing was sent"), "{}", said(&rt));
-    press_send(&mut rt);
-    assert!(said(&rt).starts_with("Nothing was sent"), "{}", said(&rt));
-    assert!(!rt.state.is_publishing() && host.reviews().is_empty());
-    assert!(rt.state.publish_open);
-    assert_eq!(rt.state.publish_summary.text, "First.");
-    assert!(rt.find("finish-another").is_none(), "it was read");
-    // What is confirmed now is that one, which is not the one that is stored here.
-    press_send(&mut rt);
-    assert!(
-        said(&rt).contains("of github.com/acme/repo now"),
-        "{}",
-        said(&rt)
-    );
-    assert!(host.reviews().is_empty());
+    assert_nothing_went_out(&rt, &host);
+
+    // A double click, and a third press.
+    for _ in 0..3 {
+        press_send(&mut rt);
+        assert!(said(&rt).starts_with("Nothing was sent"), "{}", said(&rt));
+        assert_nothing_went_out(&rt, &host);
+    }
+
+    rt.update(|_, tx| tx.focus(SEND_KEY, true));
+    settle(&mut rt);
+    let enter = || KeyEvent {
+        key: Key::Enter,
+        mods: plain(),
+    };
+    rt.key(enter());
+    rt.frame(1.0 / 60.0);
+    for _ in 0..10 {
+        rt.repeat_key(enter());
+        rt.frame(1.0 / 60.0);
+    }
+    settle(&mut rt);
+    rt.update(|s, _| s.settle());
+    settle(&mut rt);
+    assert_nothing_went_out(&rt, &host);
+    assert!(field_has_focus(&rt, SEND_KEY), "the keyboard stays");
 }
 
-/// Another program stored the pull request of another repository: the worker refuses, and the
-/// form that is back is for that one, so that the next press is not refused for the same.
+/// The words, or a verdict that was picked, stay with the pull request they are for, whatever
+/// hides the form and whatever is read meanwhile. A form with neither is for the one there is.
 #[test]
-fn a_form_that_is_back_after_a_refusal_is_for_the_stored_pull_request() {
+fn a_form_that_was_put_away_is_still_for_its_own_pull_request() {
+    type Hide = fn(&mut Runtime<AppState>);
+    let ways: [(&str, Hide); 4] = [
+        ("Esc", |rt| press(rt, Key::Escape, plain())),
+        ("Hand off", |rt| rt.update(|s, _| s.open_hand_off())),
+        ("another tab", |rt| {
+            rt.update(|s, _| {
+                s.close_side_form();
+                s.show_tab(crate::frame_ui::WindowTab::Code, None);
+            })
+        }),
+        ("the side panel", |rt| {
+            rt.update(|s, _| s.toggle_side_panel())
+        }),
+    ];
+    for (way, hide) in ways {
+        for words in [true, false] {
+            let fx = create_fixture();
+            let host = Host::start();
+            let mut rt = finish_window(&fx, Some(&host));
+            text_key(&mut rt, "P");
+            if words {
+                press(&mut rt, Key::Text("First.".into()), plain());
+            } else {
+                click(&mut rt, "verdict-approve");
+            }
+            settle(&mut rt);
+            hide(&mut rt);
+            settle(&mut rt);
+            assert_ne!(
+                rt.state.side_form(),
+                Some(crate::finish_ui::SideForm::Finish)
+            );
+            let (_, other) = number_is_of_another_repository(&rt, &fx);
+            synced(&mut rt, &other);
+            rt.update(|s, _| s.open_publish_modal());
+            settle(&mut rt);
+            assert!(rt.state.publish_open, "{way}");
+            assert_waits_for_the_reader(&rt);
+            press_send(&mut rt);
+            assert!(host.reviews().is_empty(), "{way}, words: {words}");
+            assert_waits_for_the_reader(&rt);
+        }
+    }
+
+    let fx = create_fixture();
+    let host = Host::start();
+    let mut rt = finish_window(&fx, Some(&host));
+    text_key(&mut rt, "P");
+    press(&mut rt, Key::Escape, plain());
+    let (_, other) = number_is_of_another_repository(&rt, &fx);
+    synced(&mut rt, &other);
+    text_key(&mut rt, "P");
+    assert!(rt.find("finish-another").is_none(), "nothing was begun");
+    let goes = text_of_key(&rt, "finish-host");
+    assert!(goes.contains("PR #55 of someone/else"), "{goes}");
+    assert!(!send_is_off(&rt));
+}
+
+/// The other two sides of Code and the diff of a commit hide the form and leave it open. It is
+/// for its own pull request when Changed is back, by whichever way, also when another one was
+/// read while a commit was on screen.
+#[test]
+fn a_form_under_the_other_sides_of_code_is_still_for_its_own_pull_request() {
+    type Step = fn(&mut Runtime<AppState>);
+    let ways: [(&str, Step, Step); 5] = [
+        ("Commits", |rt| text_key(rt, "3"), |rt| text_key(rt, "2")),
+        (
+            "a commit, and Esc",
+            |rt| {
+                text_key(rt, "3");
+                settle(rt);
+                press(rt, Key::Enter, plain());
+                settle(rt);
+                assert!(rt.state.history.inspector.is_some(), "a commit is open");
+            },
+            |rt| press(rt, Key::Escape, plain()),
+        ),
+        ("All files", |rt| text_key(rt, "4"), |rt| text_key(rt, "2")),
+        ("P", |rt| text_key(rt, "3"), |rt| text_key(rt, "P")),
+        (
+            "the button in the title bar",
+            |rt| text_key(rt, "3"),
+            |rt| click(rt, crate::frame_ui::PRIMARY_ACTION_KEY),
+        ),
+    ];
+    for (way, there, back) in ways {
+        let fx = create_fixture();
+        let host = Host::start();
+        let mut rt = finish_window(&fx, Some(&host));
+        text_key(&mut rt, "P");
+        press(&mut rt, Key::Text("First.".into()), plain());
+        // The keys of the sides are letters of the summary while it has the keyboard.
+        rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
+        settle(&mut rt);
+        there(&mut rt);
+        settle(&mut rt);
+        assert_ne!(rt.state.tab(), crate::frame_ui::WindowTab::Changes, "{way}");
+        assert!(rt.find(SEND_KEY).is_none(), "{way}");
+        let (_, other) = number_is_of_another_repository(&rt, &fx);
+        synced(&mut rt, &other);
+
+        back(&mut rt);
+        settle(&mut rt);
+        assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::Changes, "{way}");
+        assert_waits_for_the_reader(&rt);
+        press_send(&mut rt);
+        assert_nothing_went_out(&rt, &host);
+    }
+}
+
+/// A review that was still being sent when the files at a commit were opened, and was refused
+/// there, has its words back in its form after the way back, for its own pull request.
+#[test]
+fn the_files_at_a_commit_leave_the_words_to_their_pull_request() {
     let fx = create_fixture();
     let host = Host::start();
     let mut rt = finish_window(&fx, Some(&host));
     text_key(&mut rt, "P");
     press(&mut rt, Key::Text("First.".into()), plain());
-    let mut other = rt.state.external.pull_request.clone().unwrap();
-    other.url = format!("https://github.com/someone/else/pull/{}", other.number);
-    let ws = rt.state.workspace.as_ref().unwrap();
-    ws.store.upsert_pr_cache(ws.session.id, &other).unwrap();
+    number_is_of_another_repository(&rt, &fx);
+    rt.update(|s, _| s.hold_answers());
+    click(&mut rt, SEND_KEY);
+    settle(&mut rt);
+    assert!(rt.state.is_publishing());
+    let files = BrowseRef::new(super::files_at_commit::rev(&fx, "main"), "main");
+    rt.update(move |s, _| {
+        s.request_browse(files);
+        s.confirm_switch();
+    });
+    all_answers(&mut rt);
+    assert!(rt.state.is_read_only_browse());
+    text_key(&mut rt, "P");
+    settle(&mut rt);
+    assert!(!rt.state.publish_open, "there is nothing to finish here");
+
+    press(&mut rt, Key::Escape, plain());
+    settle(&mut rt);
+    assert!(!rt.state.switch_awaits_answer(), "nothing is lost");
+    all_answers(&mut rt);
+    assert!(!rt.state.is_read_only_browse());
+    text_key(&mut rt, "P");
+    assert_waits_for_the_reader(&rt);
     press_send(&mut rt);
-    assert!(host.reviews().is_empty());
-    assert!(
-        said(&rt).contains("github.com/someone/else"),
-        "{}",
-        said(&rt)
-    );
-    assert!(rt.state.publish_open);
+    assert_nothing_went_out(&rt, &host);
+}
+
+/// The one button that takes the other pull request sends nothing itself, also not when it is
+/// pressed twice. What is sent afterwards reaches that one.
+#[test]
+fn the_words_go_to_another_pull_request_once_the_reader_said_so() {
+    let fx = create_fixture();
+    let host = Host::start();
+    let (mut rt, _, _) = form_of_another(&fx, &host);
+    let [x, y, w, h] = element_rect(&rt, USE_FOR_KEY);
+    let send = element_rect(&rt, SEND_KEY);
+    assert!(y + h < send[1], "it is away from the button that sends");
+    for _ in 0..2 {
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        settle(&mut rt);
+    }
+    rt.update(|s, _| s.settle());
+    settle(&mut rt);
+    assert!(host.reviews().is_empty(), "it only takes it");
+    assert!(rt.find("finish-another").is_none());
     assert_eq!(rt.state.publish_summary.text, "First.");
-    let shown = rt.state.external.pull_request.as_ref().unwrap();
-    assert_eq!(shown.url, other.url);
+    assert!(
+        rt.state.changes.finish.picked.is_none(),
+        "no verdict either"
+    );
+    assert!(field_has_focus(&rt, PUBLISH_INPUT_KEY));
+    let goes = text_of_key(&rt, "finish-host");
+    assert!(goes.contains("PR #55 of someone/else"), "{goes}");
+    assert!(!send_is_off(&rt));
+
+    press_send(&mut rt);
+    let reviews = host.reviews();
+    assert_eq!(reviews.len(), 1, "{}", said(&rt));
+    let sent = &reviews[0]["arguments"];
+    assert_eq!(
+        (&sent["owner"], &sent["repo"]),
+        (&"someone".into(), &"else".into())
+    );
+    assert!(sent["body"].as_str().unwrap().starts_with("First."));
+}
+
+/// The button is for the pull request it names, not for one that was read after it was drawn.
+#[test]
+fn only_the_pull_request_the_button_names_is_taken() {
+    let fx = create_fixture();
+    let host = Host::start();
+    let (mut rt, _, _) = form_of_another(&fx, &host);
+    let [x, y, w, h] = element_rect(&rt, USE_FOR_KEY);
+    let mut context = rt.state.external.clone();
+    context.pull_request.as_mut().unwrap().url = "https://github.com/a/third/pull/55".into();
+    // An answer that is applied before the next frame is built.
+    rt.state.set_external(context);
+    rt.pointer_down(x + w / 2.0, y + h / 2.0);
+    rt.pointer_up(x + w / 2.0, y + h / 2.0);
+    settle(&mut rt);
+    let told = text_of_key(&rt, "finish-another");
+    assert!(told.contains("PR #55 of a/third"), "{told}");
+    assert!(send_is_off(&rt));
+}
+
+/// The remote is put right and the first pull request is read again: the form is simply valid.
+#[test]
+fn a_form_goes_on_when_its_own_pull_request_is_back() {
+    let fx = create_fixture();
+    let host = Host::start();
+    let (mut rt, own, _) = form_of_another(&fx, &host);
+    let there = "https://github.com/acme/repo.git";
+    git_in(
+        &fx.config.repo_path,
+        &["remote", "set-url", "origin", there],
+    );
+    let ws = rt.state.workspace.as_ref().unwrap();
+    let mut back = rt.state.external.pull_request.clone().unwrap();
+    back.url = own.clone();
+    ws.store.upsert_pr_cache(ws.session.id, &back).unwrap();
+    synced(&mut rt, &own);
+    assert!(rt.find("finish-another").is_none());
+    assert!(!send_is_off(&rt));
+    press_send(&mut rt);
+    let reviews = host.reviews();
+    assert_eq!(reviews.len(), 1, "{}", said(&rt));
+    let sent = &reviews[0]["arguments"];
+    assert_eq!(
+        (&sent["owner"], &sent["repo"]),
+        (&"acme".into(), &"repo".into())
+    );
+}
+
+/// The Tab key gets to the button of the warning, and Return on it does what a press does.
+#[test]
+fn the_other_pull_request_is_taken_without_the_mouse() {
+    let fx = create_fixture();
+    let host = Host::start();
+    let (mut rt, _, _) = form_of_another(&fx, &host);
+    press(&mut rt, Key::Tab, shift());
+    assert!(field_has_focus(&rt, USE_FOR_KEY));
+    press(&mut rt, Key::Tab, plain());
+    assert!(field_has_focus(&rt, PUBLISH_INPUT_KEY));
+    press(&mut rt, Key::Tab, shift());
+    press(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert!(rt.find("finish-another").is_none());
+    assert!(field_has_focus(&rt, PUBLISH_INPUT_KEY));
+    assert!(host.reviews().is_empty());
+}
+
+/// Another program stored the pull request of another repository, to which the remote leads:
+/// only the pull request the review was confirmed for says that it is not this one. The form
+/// that is back is still for its own, and no second press sends it to the other.
+#[test]
+fn a_form_that_is_back_after_a_refusal_is_still_for_its_own_pull_request() {
+    for words in [true, false] {
+        let fx = create_fixture();
+        let host = Host::start();
+        let mut rt = finish_window(&fx, Some(&host));
+        text_key(&mut rt, "P");
+        if words {
+            press(&mut rt, Key::Text("First.".into()), plain());
+        }
+        let (_, other) = number_is_of_another_repository(&rt, &fx);
+        assert!(rt.find("finish-another").is_none(), "it is not known here");
+        press_send(&mut rt);
+        assert!(host.reviews().is_empty());
+        assert!(
+            said(&rt).contains("github.com/someone/else"),
+            "{}",
+            said(&rt)
+        );
+        let shown = rt.state.external.pull_request.as_ref().unwrap();
+        assert_eq!(shown.url, other);
+        for _ in 0..2 {
+            press_send(&mut rt);
+            assert!(host.reviews().is_empty(), "words: {words}");
+            assert!(rt.state.publish_open);
+            assert_eq!(rt.state.publish_summary.text.is_empty(), !words);
+            assert_waits_for_the_reader(&rt);
+        }
+    }
+}
+
+/// Words typed while another review of the repository is on its way are not that one's.
+#[test]
+fn words_typed_while_another_review_arrives_are_not_for_its_pull_request() {
+    let fx = create_fixture();
+    let mut rt = finish_window(&fx, None);
+    text_key(&mut rt, "P");
+    press(&mut rt, Key::Text("First.".into()), plain());
+    // As the switch leaves the form: put away, with the words still there.
+    rt.update(|s, _| {
+        s.publish_open = false;
+        s.changes.for_another_review();
+        let mut context = s.external.clone();
+        let pr = context.pull_request.as_mut().unwrap();
+        pr.number = 56;
+        pr.url = "https://github.com/acme/repo/pull/56".into();
+        s.set_external(context);
+        s.open_publish_modal();
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.publish_summary.text, "First.");
+    let told = text_of_key(&rt, "finish-another");
+    for name in ["PR #55 of acme/repo", "PR #56 of acme/repo"] {
+        assert!(told.contains(name), "{name}: {told}");
+    }
+    assert!(send_is_off(&rt));
 }
 
 #[test]
