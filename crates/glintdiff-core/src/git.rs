@@ -2959,9 +2959,56 @@ fn has_crlf(bytes: &[u8]) -> bool {
     bytes.windows(2).any(|pair| pair == b"\r\n")
 }
 
+/// Whether nothing but the `\r\n` of the file at `path` on disk differs from the base: neither
+/// line endings nor the mode of what is in the index, which is where a committed or a staged
+/// change shows, nor the executable bit on disk. When it cannot be told, something does: there
+/// is no single entry for the path, Git was told not to look at the file on disk, or the blob
+/// cannot be read or is over the load cap.
+///
+/// Other content in the index is no reason to list the file: a listing that includes the
+/// working tree compares the file on disk, and one that was put back is no change.
+fn only_disk_has_crlf(repo: &gix::Repository, path: &Path, candidate: &Candidate) -> Result<bool> {
+    use gix::index::entry::{Flags, Stage};
+
+    // A symbolic link that is a file on disk is another kind of entry.
+    let Some((base_mode, base_id)) = candidate.base.filter(|(mode, _)| !mode.is_link()) else {
+        return Ok(false);
+    };
+    let index = repo
+        .index_or_empty()
+        .map_err(|e| CoreError::Git(format!("read index: {e}")))?;
+    let name = candidate.path.as_str();
+    let Some(entry) = index.entry_by_path_and_stage(name.into(), Stage::Unconflicted) else {
+        return Ok(false);
+    };
+    let not_looked_at = Flags::ASSUME_VALID | Flags::SKIP_WORKTREE | Flags::INTENT_TO_ADD;
+    if entry.flags.intersects(not_looked_at) || entry.mode.to_tree_entry_mode() != Some(base_mode) {
+        return Ok(false);
+    }
+    // Where `core.fileMode` is off, as on Windows, the bit on disk says nothing.
+    let Ok(options) = repo.filesystem_options() else {
+        return Ok(false);
+    };
+    if options.executable_bit {
+        let Ok(meta) = gix::index::fs::Metadata::from_path_no_follow(path) else {
+            return Ok(false);
+        };
+        if meta.is_executable() != base_mode.is_executable() {
+            return Ok(false);
+        }
+    }
+    // The base's own blob has none: the caller compared it with the file without them.
+    if entry.id == base_id {
+        return Ok(true);
+    }
+    let stored = read_blob_bounded(repo, entry.id, TEXT_READ_CAP);
+    Ok(stored.is_ok_and(|(bytes, _, _)| bytes.is_some_and(|bytes| !has_crlf(&bytes))))
+}
+
 /// Whether the file at `path`, `size` bytes long, is the base's blob but for the `\r\n` its
 /// lines end with, and Git takes those out when it stores the file, as Git for Windows does
-/// unless it is told otherwise. To Git such a file is not changed. The file is read whole only
+/// unless it is told otherwise. To Git such a file is not changed, unless line endings or a
+/// mode were committed or staged (see [`only_disk_has_crlf`]). The file is read whole only
 /// when its size allows for it, and Git's configuration only when the content is the base's. No
 /// program is started for it: a file with a filter driver stays listed.
 fn is_base_with_crlf(
@@ -2989,7 +3036,7 @@ fn is_base_with_crlf(
     if stored.len() as u64 != base_size || blob_id_of(repo, &stored)? != base {
         return Ok(false);
     }
-    if !has_no_filter_driver(repo, &candidate.path) {
+    if !only_disk_has_crlf(repo, path, candidate)? || !has_no_filter_driver(repo, &candidate.path) {
         return Ok(false);
     }
     // A configuration Git itself would refuse says nothing about the file: it stays listed.

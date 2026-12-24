@@ -1223,15 +1223,150 @@ fn a_filter_driver_is_not_started_to_look_at_line_endings() {
     let to = trace.to_str().unwrap().replace('\\', "/");
     let driver = format!("echo ran >> '{to}'; cat");
     git(repo, &["config", "filter.probe.clean", &driver]);
-    write(repo, ".git/info/attributes", "*.rs filter=probe\n");
     write(repo, "a.rs", "one\r\ntwo\r\nthree\r\n");
-    // It leaves a trace when it runs, as it does for Git.
-    git(repo, &["hash-object", "--path=a.rs", "a.rs"]);
-    std::fs::remove_file(&trace).expect("the driver runs");
+    // Named at the file, or by a macro.
+    for attributes in [
+        "*.rs filter=probe\n",
+        "[attr]mine filter=probe\n*.rs mine\n",
+    ] {
+        write(repo, ".git/info/attributes", attributes);
+        // It leaves a trace when it runs, as it does for Git.
+        git(repo, &["hash-object", "--path=a.rs", "a.rs"]);
+        std::fs::remove_file(&trace).expect("the driver runs");
 
-    let rows = listed_rows(repo, DiffTarget::BranchAndWorkingTree);
-    assert!(!trace.exists(), "listing the changes ran the driver");
-    row(&rows, "a.rs");
+        let rows = listed_rows(repo, DiffTarget::BranchAndWorkingTree);
+        assert!(!trace.exists(), "{attributes}: listing the changes ran it");
+        row(&rows, "a.rs");
+    }
+}
+
+/// The base has `a.sh` with `\n`, stored with the attributes `rule`; `feat` starts there.
+fn repo_with_rule(rule: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "core.autocrlf", "false"]);
+    write(repo, ".gitattributes", format!("*.sh {rule}\n"));
+    write(repo, "a.sh", "one\ntwo\nthree\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "base"]);
+    git(repo, &["checkout", "-b", "feat"]);
+    dir
+}
+
+/// Puts `content` into the index as it is, which is how a file with `\r\n` gets into a
+/// repository that converts line endings: from a tool that does not, or before the rule.
+fn stage_as_it_is(repo: &Path, path: &str, content: &str) {
+    write(repo, ".git/staged", content);
+    let out = Command::new("git")
+        .args(["hash-object", "-w", "--no-filters", ".git/staged"])
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let id = String::from_utf8(out.stdout).unwrap();
+    let entry = format!("100644,{},{path}", id.trim());
+    git(repo, &["update-index", "--cacheinfo", &entry]);
+}
+
+fn listed_paths(repo: &Path, target: DiffTarget) -> Vec<String> {
+    let rows = listed_rows(repo, target);
+    rows.into_iter().map(|row| row.path).collect()
+}
+
+/// Line endings that were committed or staged are a change of what the repository stores, also
+/// where Git would take them out of the file on disk.
+#[test]
+fn line_endings_that_were_committed_or_staged_are_listed() {
+    let on_windows = "one\r\ntwo\r\nthree\r\n";
+    for rule in ["text", "text eol=lf"] {
+        let dir = repo_with_rule(rule);
+        let repo = dir.path();
+        write(repo, "a.sh", on_windows);
+        for target in [
+            DiffTarget::BranchAndWorkingTree,
+            DiffTarget::SinceLastReview,
+            DiffTarget::UncommittedOnly,
+        ] {
+            let on_disk_only = listed_paths(repo, target.clone());
+            assert!(on_disk_only.is_empty(), "{rule}: {target:?}");
+        }
+
+        stage_as_it_is(repo, "a.sh", on_windows);
+        for target in [
+            DiffTarget::BranchAndWorkingTree,
+            DiffTarget::SinceLastReview,
+            DiffTarget::UncommittedOnly,
+        ] {
+            let staged = listed_paths(repo, target.clone());
+            assert_eq!(staged, ["a.sh"], "{rule}, staged: {target:?}");
+        }
+
+        git(repo, &["commit", "-m", "line endings"]);
+        for target in [
+            DiffTarget::BranchAndWorkingTree,
+            DiffTarget::SinceLastReview,
+            DiffTarget::CommittedOnly,
+        ] {
+            let committed = listed_paths(repo, target.clone());
+            assert_eq!(committed, ["a.sh"], "{rule}, committed: {target:?}");
+        }
+    }
+}
+
+/// A file with other line endings on disk stays listed when anything else about it differs in
+/// what is staged, or when Git was told not to look at the file on disk.
+#[test]
+fn line_endings_hide_nothing_else_that_was_staged() {
+    type Step = fn(&Path);
+    let steps: [(&str, Step); 5] = [
+        ("executable", |repo| {
+            git(repo, &["update-index", "--chmod=+x", "a.sh"]);
+        }),
+        ("taken out of the index", |repo| {
+            git(repo, &["rm", "--cached", "a.sh"]);
+        }),
+        ("only announced", |repo| {
+            git(repo, &["rm", "--cached", "a.sh"]);
+            git(repo, &["add", "--intent-to-add", "a.sh"]);
+        }),
+        ("not looked at", |repo| {
+            stage_as_it_is(repo, "a.sh", "one\n2\nthree\n");
+            git(repo, &["commit", "-m", "change"]);
+            git(repo, &["update-index", "--assume-unchanged", "a.sh"]);
+        }),
+        ("left out of the checkout", |repo| {
+            stage_as_it_is(repo, "a.sh", "one\n2\nthree\n");
+            git(repo, &["commit", "-m", "change"]);
+            git(repo, &["update-index", "--skip-worktree", "a.sh"]);
+        }),
+    ];
+    for (name, step) in steps {
+        let dir = repo_with_rule("text");
+        let repo = dir.path();
+        write(repo, "a.sh", "one\r\ntwo\r\nthree\r\n");
+        step(repo);
+        let listed = listed_paths(repo, DiffTarget::BranchAndWorkingTree);
+        assert_eq!(listed, ["a.sh"], "{name}");
+    }
+}
+
+/// The executable bit of the file on disk counts where Git looks at it.
+#[cfg(unix)]
+#[test]
+fn line_endings_do_not_hide_a_file_that_was_made_executable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = repo_with_rule("text");
+    let repo = dir.path();
+    write(repo, "a.sh", "one\r\ntwo\r\nthree\r\n");
+    let executable = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(repo.join("a.sh"), executable).unwrap();
+    let listed = || listed_paths(repo, DiffTarget::UncommittedOnly);
+    git(repo, &["config", "core.fileMode", "true"]);
+    assert_eq!(listed(), ["a.sh"]);
+    git(repo, &["config", "core.fileMode", "false"]);
+    assert!(listed().is_empty());
 }
 
 /// A directory that became a file leaves the files it held without a place on disk. Looking
