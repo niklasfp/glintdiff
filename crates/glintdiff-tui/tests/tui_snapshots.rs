@@ -17895,6 +17895,19 @@ query = "is:snoozed"
     }
 
     #[test]
+    fn a_small_terminal_shows_the_line_that_is_typed_in_settings() {
+        let (_dir, mut model) = model_with(AppConfig::default(), ReviewQueue::default());
+        open_views_settings(&mut model);
+        for _ in 0..8 {
+            let _ = update(&mut model, Msg::MoveDown);
+        }
+        let _ = update(&mut model, Msg::OverlayConfirm);
+        type_text(&mut model, "Broken");
+        let screen = render_to_string(&mut model, 40, 12);
+        assert!(screen.contains("Broken▏"), "{screen}");
+    }
+
+    #[test]
     fn settings_views_start_from_the_builtins_and_a_save_writes_the_edited_list() {
         let (dir, mut model) = model_with(AppConfig::default(), ReviewQueue::default());
         open_views_settings(&mut model);

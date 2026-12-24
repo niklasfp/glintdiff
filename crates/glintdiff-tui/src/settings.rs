@@ -1041,8 +1041,9 @@ pub fn render_settings_overlay(
             "─".repeat(v_chunks[2].width as usize),
             Style::default().fg(t.border),
         );
+        // Where there is no room for both, what is typed shows and the hint does not.
         let [typed_area, hint_area] =
-            Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(v_chunks[2]);
+            Layout::vertical([Constraint::Length(2), Constraint::Fill(1)]).areas(v_chunks[2]);
         frame.render_widget(
             Paragraph::new(vec![rule, typed]).style(t.surface_style()),
             typed_area,

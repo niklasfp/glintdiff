@@ -1057,15 +1057,32 @@ pub fn complete(text: &str, caret: usize, listed: &Listed) -> Suggestions {
 
 /// Where the term that is typed at `caret`, in `part` as the text is read, really ends. What
 /// follows an open quote is read as part of the value, and so is a filter right after the
-/// caret: neither is what is being typed.
+/// caret: neither is what is being typed. A name the caret is in is typed as a whole, also
+/// where the rest of it is the name of another filter.
 fn end_of_typed(text: &str, part: &Part, caret: usize) -> usize {
     let after = &text[caret..part.span.end];
     if !has_open_quote(&text[part.span.start..caret]) {
+        let term = &text[part.span.start..part.span.end];
+        let name_end = term
+            .find([':', '"'])
+            .filter(|&at| term[at..].starts_with(':'))
+            .map(|at| part.span.start + at)
+            .filter(|&at| caret <= at);
+        // Without what an open quote after the caret runs over.
+        let end = match name_end {
+            _ if !has_open_quote(after) => part.span.end,
+            Some(at) => at + 1,
+            None => caret,
+        };
+        let name = |at: usize| text[part.span.start..at].trim_start_matches('-');
+        if name_end.is_some_and(|at| kind(name(at)).is_some()) {
+            return end;
+        }
         let next = after.strip_prefix('-').unwrap_or(after);
         let is_filter = next
             .split_once(':')
             .is_some_and(|(name, _)| kind(name).is_some());
-        return if is_filter { caret } else { part.span.end };
+        return if is_filter { caret } else { end };
     }
     // The next quote closes this one where a value can end, and not where another one starts.
     let closes = after.find('"').filter(|&at| {
@@ -1154,11 +1171,13 @@ impl Suggestions {
         let insert = &self.items.get(index)?.insert;
         let (before, after) = (text.get(..self.range.start)?, text.get(self.range.end..)?);
         let mut written = format!("{before}{insert}");
+        // A name in the place of another keeps the value that is there.
+        let is_name = insert.ends_with(':') && text[self.range.clone()].ends_with(':');
         if !insert.ends_with(':') && after.is_empty() {
             written.push(' ');
         }
         let caret = written.len();
-        if after.starts_with(|c: char| !c.is_whitespace()) {
+        if !is_name && after.starts_with(|c: char| !c.is_whitespace()) {
             written.push(' ');
         }
         written.push_str(after);
@@ -1972,8 +1991,58 @@ mod tests {
             // A filter that was typed right before another one.
             ("ci:f|repo:acme/app", "ci:failing| repo:acme/app"),
             ("ci:f|ail", "ci:failing |"),
+            // The caret is before the quote.
+            (
+                "label:|\"nee ci:failing refresh",
+                "label:\"needs review\"| \"nee ci:failing refresh",
+            ),
+            (
+                "-label:n|\"ee ci:failing refresh",
+                "-label:\"needs review\"| \"ee ci:failing refresh",
+            ),
+            (
+                "lab|le:\"nee ci:failing refresh",
+                "label:|\"nee ci:failing refresh",
+            ),
+            (
+                "ci:f|label:\"nee ci:failing refresh",
+                "ci:failing| label:\"nee ci:failing refresh",
+            ),
         ] {
             assert_eq!(accepted(typed), expected, "{typed}");
+        }
+    }
+
+    /// The caret in the name of a filter: that filter is what is being typed, though a part of
+    /// its name is the name of another, and an open quote after it stays as it is.
+    #[test]
+    fn a_suggestion_in_a_name_is_for_the_whole_name() {
+        let accepted = |marked: &str| -> Vec<String> {
+            let caret = marked.find('|').unwrap();
+            let text = marked.replace('|', "");
+            let found = complete(&text, caret, &listed());
+            (0..found.items.len())
+                .map(|index| found.accept(&text, index).unwrap().0)
+                .collect()
+        };
+        for typed in ["la|bel", "-la|bel"] {
+            let all = accepted(&format!("{typed}:\"nee ci:failing refresh"));
+            for text in &all {
+                assert!(text.ends_with(" \"nee ci:failing refresh"), "{text}");
+            }
+            assert!(!all.is_empty(), "{typed}");
+        }
+        for typed in [
+            "user|-review-requested",
+            "user-|review-requested",
+            "-user|-review-requested",
+            "team|-review-requested",
+            "team-|review-requested",
+        ] {
+            for text in accepted(&format!("{typed}:@me refresh")) {
+                assert!(text.matches("review-requested:").count() <= 1, "{text}");
+                assert!(text.ends_with(" refresh"), "{text}");
+            }
         }
     }
 
