@@ -1040,13 +1040,12 @@ fn sections(cx: &Cx<'_>, width: f32) -> El {
         })
         .child(col().grow(1.0).min_w(0.0).child(search));
     if !query.is_empty() {
-        search_row = search_row.child(
-            button("settings-search-clear", "×", cx, |st: &mut AppState| {
-                st.settings.search_query.clear();
-            })
-            .label("Clear the search")
-            .px(7.0),
-        );
+        let clear = button("settings-search-clear", "×", cx, |st: &mut AppState| {
+            st.settings.search_query.clear();
+        })
+        .label("Clear the search")
+        .px(9.0);
+        search_row = search_row.child(crate::theme::GuiTheme::beside_field(clear, kit));
     }
 
     let only = row()

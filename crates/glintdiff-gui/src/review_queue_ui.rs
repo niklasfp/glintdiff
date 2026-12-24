@@ -70,8 +70,6 @@ pub const QUEUE_EDIT_VIEWS_KEY: &str = "queue-edit-views";
 pub const QUEUE_SAVE_VIEW_CARD_KEY: &str = "queue-save-view-card";
 /// Rune key of the name input of that card.
 pub const QUEUE_SAVE_VIEW_NAME_KEY: &str = "queue-save-view-name";
-/// Rune key of what Save as view says about the filter line when it cannot start.
-pub const QUEUE_SAVE_VIEW_NOTICE_KEY: &str = "queue-save-view-notice";
 /// Rune key of what the filter line says when what was typed does not parse.
 pub const QUEUE_FILTER_ERROR_KEY: &str = "queue-filter-error";
 /// Rune key of the question how long to snooze a row.
@@ -348,8 +346,6 @@ pub struct QueueUi {
     pub(crate) save_view_writing: bool,
     /// The name input of that card.
     pub save_view_name: rune::TextEdit,
-    /// Why Save as view could not start: the filter line is empty or cannot be read.
-    pub(crate) save_view_notice: Option<&'static str>,
 }
 
 impl QueueUi {
@@ -381,6 +377,11 @@ impl QueueUi {
     /// Whether a run that asks the hosts is on its way.
     pub fn is_running(&self) -> bool {
         self.run.is_some()
+    }
+
+    /// Whether something is typed in the filter line, and can be read.
+    pub(crate) fn has_usable_filter(&self) -> bool {
+        self.filter_query.is_some() && self.filter_error.is_none()
     }
 
     pub(crate) fn chosen(&self) -> Option<&ViewQuery> {
@@ -1037,7 +1038,6 @@ impl AppState {
             return;
         }
         self.queue.filter_text = text.clone();
-        self.queue.save_view_notice = None;
         if text.trim().is_empty() {
             self.queue.filter_query = None;
             self.queue.filter_error = None;
@@ -1402,8 +1402,8 @@ impl AppState {
         let Some((view, query)) = ui.views.get(index) else {
             return;
         };
-        if ui.filter.text.trim().is_empty() || ui.filter_error.is_some() {
-            ui.save_view_notice = Some(SAVE_FILTER_FIRST);
+        if !ui.has_usable_filter() {
+            self.status_message = Some(SAVE_FILTER_FIRST.to_string());
             ui.save_view = None;
             ui.save_view_from = None;
             return;
@@ -1413,7 +1413,6 @@ impl AppState {
         ui.save_view_from = Some(query.clone());
         ui.save_view = Some(form);
         ui.save_view_name = rune::TextEdit::default();
-        ui.save_view_notice = None;
         // The name is typed at once: Home's keys do not get the letters.
         self.pending_focus = Some(QUEUE_SAVE_VIEW_NAME_KEY);
     }
@@ -1544,7 +1543,6 @@ impl AppState {
             self.queue.queue = ReviewQueue::default();
             self.queue.snooze = None;
             self.cancel_save_queue_view();
-            self.queue.save_view_notice = None;
             self.queue_details_dropped();
             self.queue_rows_changed();
             self.delete_queue_files();

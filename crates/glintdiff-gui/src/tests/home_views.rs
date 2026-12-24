@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::review_queue_ui::{
-    QUEUE_EDIT_VIEWS_KEY, QUEUE_SAVE_VIEW_CARD_KEY, QUEUE_SAVE_VIEW_KEY, QUEUE_SAVE_VIEW_NAME_KEY,
-    QUEUE_SAVE_VIEW_NOTICE_KEY, QueueScene,
+    QUEUE_EDIT_VIEWS_KEY, QUEUE_FILTER_ERROR_KEY, QUEUE_FILTER_KEY, QUEUE_SAVE_VIEW_CARD_KEY,
+    QUEUE_SAVE_VIEW_KEY, QUEUE_SAVE_VIEW_NAME_KEY, QueueScene,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,13 +30,7 @@ fn save_as_view_keeps_the_view_with_the_filter_and_its_rows_are_the_ones_on_scre
     let mut rt = page_with_rows(&cfg_path);
 
     // Nothing to save without a filter.
-    click(&mut rt, QUEUE_SAVE_VIEW_KEY);
-    settle(&mut rt);
-    assert_eq!(
-        text_of_key(&rt, QUEUE_SAVE_VIEW_NOTICE_KEY),
-        SAVE_FILTER_FIRST
-    );
-    assert!(rt.find(QUEUE_SAVE_VIEW_CARD_KEY).is_none());
+    assert!(rt.find(QUEUE_SAVE_VIEW_KEY).is_none());
 
     rt.update(|s, _| s.set_review_queue_filter("ci:passing"));
     settle(&mut rt);
@@ -50,7 +44,6 @@ fn save_as_view_keeps_the_view_with_the_filter_and_its_rows_are_the_ones_on_scre
     assert!(!shown.is_empty());
     click(&mut rt, QUEUE_SAVE_VIEW_KEY);
     settle(&mut rt);
-    assert!(rt.find(QUEUE_SAVE_VIEW_NOTICE_KEY).is_none());
     assert_eq!(
         text_of_key(&rt, "queue-save-view-query"),
         "review-requested:@me ci:passing"
@@ -103,6 +96,47 @@ fn save_as_view_keeps_the_view_with_the_filter_and_its_rows_are_the_ones_on_scre
             .unwrap()
             .starts_with("Added view Passing CI. The built-in views are kept as your own.")
     );
+}
+
+#[test]
+fn save_as_view_is_there_with_a_filter_that_can_be_used_and_leaves_the_field_alone() {
+    for size in [13.0, 20.0] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = glintdiff_core::config::AppConfig::default();
+        config.ui.fonts.interface.size = size;
+        let (mut rt, _) = page_window_counting(&dir.path().join("config.toml"));
+        rt.update(|s, _| s.app_config.ui.fonts = config.ui.fonts.clone());
+        settle(&mut rt);
+
+        // An empty line is only the field, and the key says what it needs.
+        let empty = rect_of_key(&rt, QUEUE_FILTER_KEY);
+        assert!(rt.find(QUEUE_SAVE_VIEW_KEY).is_none());
+        window_key(&mut rt, Key::Text("S".into()), plain());
+        assert_eq!(rt.state.status_message.as_deref(), Some(SAVE_FILTER_FIRST));
+        assert!(rt.state.queue.save_view.is_none());
+
+        // What cannot be read has a sentence of its own, which says nothing about saving.
+        rt.update(|s, _| s.set_review_queue_filter("ci:no"));
+        settle(&mut rt);
+        assert!(rt.find(QUEUE_SAVE_VIEW_KEY).is_none());
+        let sentence = text_of_key(&rt, QUEUE_FILTER_ERROR_KEY);
+        assert!(!sentence.to_lowercase().contains("save"), "{sentence}");
+        rt.update(|s, _| s.status_message = None);
+        window_key(&mut rt, Key::Text("S".into()), plain());
+        assert_eq!(rt.state.status_message.as_deref(), Some(SAVE_FILTER_FIRST));
+        assert_eq!(rect_of_key(&rt, QUEUE_FILTER_KEY), empty);
+
+        rt.update(|s, _| s.set_review_queue_filter("ci:passing"));
+        settle(&mut rt);
+        let field = rect_of_key(&rt, QUEUE_FILTER_KEY);
+        assert_eq!(field, empty, "the field moved when the button came");
+        let button = rect_of_key(&rt, QUEUE_SAVE_VIEW_KEY);
+        assert_eq!((button[1], button[3]), (field[1], field[3]));
+        assert_eq!(
+            help_of_key(&rt, QUEUE_SAVE_VIEW_KEY).as_deref(),
+            Some("Keep this filter as a view in the list on the left (S)")
+        );
+    }
 }
 
 /// Home on the Review Queue with the scene's queue, in a window that takes keys,
@@ -250,13 +284,8 @@ fn save_as_view_closes_on_tab_switch_and_respects_snooze_modal_esc_order() {
     std::fs::write(&cfg_path, "[review_queue]\nenabled = true\n").unwrap();
     let (mut rt, _) = page_window_counting(&cfg_path);
 
-    // Clicking Save as view with empty filter shows a notice; editing filter clears it.
-    click(&mut rt, QUEUE_SAVE_VIEW_KEY);
-    settle(&mut rt);
-    assert!(rt.state.queue.save_view_notice.is_some());
     rt.update(|s, _| s.set_review_queue_filter("ci:passing"));
     settle(&mut rt);
-    assert!(rt.state.queue.save_view_notice.is_none());
 
     // Open Save as view on Needs review, then switch tab: card closes cleanly so another
     // tab's listing can never be copied under the original tab's query.
@@ -295,7 +324,7 @@ fn save_as_view_closes_on_tab_switch_and_respects_snooze_modal_esc_order() {
     settle(&mut rt);
     assert!(rt.state.queue.save_view.is_none());
 
-    // Closing the Home overlay clears any open save_view card and notice.
+    // Closing the Home overlay clears any open save_view card.
     click(&mut rt, QUEUE_SAVE_VIEW_KEY);
     settle(&mut rt);
     assert!(rt.state.queue.save_view.is_some());
@@ -304,7 +333,6 @@ fn save_as_view_closes_on_tab_switch_and_respects_snooze_modal_esc_order() {
         s.close_home();
     });
     assert!(rt.state.queue.save_view.is_none());
-    assert!(rt.state.queue.save_view_notice.is_none());
 }
 
 #[test]

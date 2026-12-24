@@ -39,7 +39,7 @@ use crate::pane_line::PaneLine;
 use crate::repositories_ui::render_repositories;
 use crate::review_queue_ui::{
     QUEUE_EDIT_VIEWS_KEY, QUEUE_FILTER_ERROR_KEY, QUEUE_FILTER_KEY, QUEUE_SAVE_VIEW_KEY,
-    QUEUE_SAVE_VIEW_NOTICE_KEY, queue_button, queue_row, row_height, save_view_card,
+    queue_button, queue_row, row_height, save_view_card,
 };
 use crate::theme::GuiTheme;
 use crate::{AppState, OPEN_PR_INPUT_KEY, PALETTE_INPUT_KEY};
@@ -76,6 +76,9 @@ pub const PLACES_WIDTH: f32 = 212.0;
 /// The least width at which the rows, and the details beside them, can be read.
 const MIN_ROWS_WIDTH: f32 = 300.0;
 const MIN_DETAILS_WIDTH: f32 = 320.0;
+
+/// How much wider than its words the room is that the filter line keeps free for Save as view.
+const SAVE_VIEW_INSET: f32 = 16.0;
 
 /// At most this many characters of a sentence from a host stand above the rows.
 const MAX_SENTENCE_CHARS: usize = 300;
@@ -296,7 +299,6 @@ impl AppState {
     pub(crate) fn leave_home_questions(&mut self) {
         self.queue.snooze = None;
         self.cancel_save_queue_view();
-        self.queue.save_view_notice = None;
     }
 
     /// Home comes on screen: what is known shows at once, and what is stale is asked for.
@@ -1103,15 +1105,31 @@ fn render_list(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .on_press(|st: &mut AppState| st.refresh_review_queue()),
     );
 
-    let filter = TextInput::new(&ui.filter)
+    let mut filter = TextInput::new(&ui.filter)
         .label("Filter the Review Queue")
         .placeholder("Filter: ci:failing repo:acme/app")
         .width(None)
         .invalid(ui.filter_error.is_some())
         .on_edit(|st: &mut AppState| &mut st.queue.filter)
         .on_change(|st: &mut AppState, _| st.queue_filter_edited())
-        .on_submit(|_: &mut AppState, tx: &mut Tx| tx.focus_when_shown(HOME_KEY, false))
-        .build(kit);
+        .on_submit(|_: &mut AppState, tx: &mut Tx| tx.focus_when_shown(HOME_KEY, false));
+    // Over the end of the field, which keeps its place and width when the button comes.
+    let mut save = None;
+    if ui.has_usable_filter() {
+        let label = rune::text::measure(SAVE_AS_VIEW, &[], theme.small(kit), None).0;
+        filter = filter.trailing(el().key("queue-save-view-room").w(label + SAVE_VIEW_INSET));
+        save = Some(GuiTheme::beside_field(
+            queue_button(
+                QUEUE_SAVE_VIEW_KEY,
+                SAVE_AS_VIEW,
+                "Keep this filter as a view in the list on the left (S)",
+                theme,
+                kit,
+                |st| st.begin_save_queue_view(),
+            ),
+            kit,
+        ));
+    }
 
     let mut list = col()
         .key(HOME_LIST_KEY)
@@ -1129,33 +1147,19 @@ fn render_list(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
                 .child(place_header(name, s, theme, kit, buttons))
                 .child(
-                    row()
+                    col()
+                        .key(QUEUE_FILTER_KEY)
                         .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            col()
-                                .key(QUEUE_FILTER_KEY)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .child(filter),
-                        )
-                        .child(queue_button(
-                            QUEUE_SAVE_VIEW_KEY,
-                            SAVE_AS_VIEW,
-                            "Keep the view with the filter as a view of its own (S)",
-                            theme,
-                            kit,
-                            |st| st.begin_save_queue_view(),
-                        )),
+                        .child(filter.build(kit))
+                        .children(save.map(|save| {
+                            row()
+                                .key("queue-save-view-layer")
+                                .absolute(0.0, 0.0)
+                                .w_full()
+                                .child(el().grow(1.0))
+                                .child(save)
+                        })),
                 )
-                .children(ui.save_view_notice.map(|notice| {
-                    text(notice)
-                        .key(QUEUE_SAVE_VIEW_NOTICE_KEY)
-                        .wrap()
-                        .font(theme.small(kit))
-                        .color(theme.warn)
-                }))
                 .children(
                     ui.save_view
                         .as_ref()
