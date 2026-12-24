@@ -601,11 +601,16 @@ pub fn review_title<'a>(ctx: &'a RepoContext, pr: Option<&'a PullRequestInfo>) -
     }
 }
 
-/// What a review is of, for a sentence: ``branch `feat/x` `` or ``pull request #123``.
+/// What a review is of, for a sentence: ``branch `feat/x` ``, ``tag `v1.4` `` or
+/// ``pull request #123``.
 pub fn review_phrase(ctx: &RepoContext) -> String {
     match PullRequestKey::from_review_name(&ctx.branch_name) {
         Some(key) => format!("pull request #{}", key.number()),
-        None => format!("branch `{}`", ctx.branch()),
+        // A tag is shown with the word in front, which no branch name can have.
+        None => match ctx.branch().strip_prefix("tag ") {
+            Some(tag) => format!("tag `{tag}`"),
+            None => format!("branch `{}`", ctx.branch()),
+        },
     }
 }
 
@@ -1891,6 +1896,8 @@ mod tests {
         comparison.head_branch = Some("HEAD@deadbeef".into());
         assert_eq!(review_branch(&comparison, None), "HEAD@deadbeef");
         assert_eq!(review_phrase(&comparison), "branch `HEAD@deadbeef`");
+        comparison.head_branch = Some("tag v1.4".into());
+        assert_eq!(review_phrase(&comparison), "tag `v1.4`");
     }
 
     #[test]

@@ -455,7 +455,7 @@ pub(crate) fn no_match(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         )
 }
 
-/// The open list of orders, under its button.
+/// The open list of orders, under its button. It dims nothing.
 pub(crate) fn mount_order_menu(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El>) {
     let Some(at) = s.list_ui.order_menu else {
         return;
@@ -497,6 +497,7 @@ pub(crate) fn mount_order_menu(s: &AppState, theme: &GuiTheme, kit: &Kit, overla
         .padding(6.0)
         .fill(theme.bg)
         .border(1.0, theme.border)
+        .shadow(4.0, 16.0, theme.scrim)
         .child(
             col()
                 .key(ORDER_ROWS_KEY)
@@ -507,7 +508,6 @@ pub(crate) fn mount_order_menu(s: &AppState, theme: &GuiTheme, kit: &Kit, overla
                 .w_full()
                 .children(rows),
         );
-    overlays.push(crate::dialog_ui::scrim("list-order-scrim", theme));
     overlays.push(
         crate::dialog_ui::modal(card, ORDER_MENU_KEY, |st: &mut AppState| {
             st.list_ui.order_menu = None

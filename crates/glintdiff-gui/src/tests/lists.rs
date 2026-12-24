@@ -370,6 +370,8 @@ fn the_menu_chooses_the_order_with_the_pointer_and_with_the_keys() {
         assert!(top >= button[1] + button[3] && top < button[1] + button[3] + 12.0);
         assert!(left >= 0.0 && left <= button[0] && left + width > button[0]);
         assert!(height > 5.0 * 15.0);
+        let mut keys = rt.elements().into_iter().filter_map(|e| e.key);
+        assert!(keys.all(|key| !key.contains("scrim")), "nothing is dimmed");
         // The one in use has the tick, and only that one.
         let in_use = rt.state.nav_mode;
         for (row, shown) in NavViewMode::ALL.into_iter().enumerate() {

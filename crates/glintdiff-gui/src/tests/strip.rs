@@ -696,3 +696,21 @@ fn the_key_of_the_strip_does_nothing_to_a_comment() {
     press(&mut rt, Key::Text("b".into()), command());
     assert_ne!(blocks(&rt), before);
 }
+
+/// Home and Settings say whether they are on screen. **+** and the switch of the width lead to
+/// no page, so neither is something that is off.
+#[test]
+fn only_what_leads_to_a_page_says_whether_it_is_on() {
+    let fx = create_fixture();
+    let mut rt = window_of(&fx);
+    for expanded in [true, false] {
+        rt.update(move |s, _| s.set_strip_for_scene(expanded));
+        settle(&mut rt);
+        for key in ["btn-home", "btn-settings"] {
+            assert_eq!(accessible(&rt, key).2, ["unchecked"], "{key}");
+        }
+        for key in ["btn-open-more", STRIP_SWITCH_KEY] {
+            assert_eq!(accessible(&rt, key).2, Vec::<String>::new(), "{key}");
+        }
+    }
+}

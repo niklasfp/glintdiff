@@ -333,9 +333,12 @@ pub(crate) fn fit_panes(
     }
     if let (Some(wanted), Some(_)) = (list, panel) {
         let left = room - taken(panel) - SPLITTER_WIDTH - MIN_MAIN_WIDTH;
-        if left >= MIN_NAV_WIDTH.min(wanted) {
+        let least = MIN_NAV_WIDTH.min(wanted);
+        // The line of the panel stops where the list has its least width, give or take what
+        // rounding does: the list must not fold away there.
+        if left > least - 0.5 {
             return Panes {
-                list: Some(left),
+                list: Some(left.max(least)),
                 panel,
             };
         }

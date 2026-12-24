@@ -98,7 +98,9 @@ impl AppState {
 
     /// Whether the window has room for the names beside the panes: beside the list, the main pane
     /// and the panel on the right, and beside the list and a diff in the Split layout, so that
-    /// the names never cost a reader that layout. The panes count as wide as they start out,
+    /// the names never cost a reader that layout. They can cost a column of the Overview, and
+    /// that is meant: at 1320 points the page has two beside the names, where it has three
+    /// beside the icons, and it reads as well in two. The panes count as wide as they start out,
     /// and also while they are hidden: the strip changes with the window and the size of the
     /// fonts, and never because a pane opened or its line was dragged.
     fn has_room_for_names(&self) -> bool {
@@ -350,8 +352,8 @@ struct Tile {
     name: &'static str,
     /// What it leads to is on screen.
     active: bool,
-    /// It leads somewhere, and says whether that is on screen. The switch of the width does not:
-    /// its name is what a press does.
+    /// It leads to a page, and says whether that is on screen. **+** and the switch of the width
+    /// do not: their names are what a press does.
     leads: bool,
 }
 
@@ -705,7 +707,7 @@ pub(crate) fn render_strip(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         glyph: &PLUS_ICON,
         name: "Open something else",
         active: false,
-        leads: true,
+        leads: false,
     };
     let settings = Tile {
         key: "btn-settings",

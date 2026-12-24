@@ -82,7 +82,7 @@ pub struct OutlineUi {
     /// Put away.
     hidden: bool,
     /// How high the reader made it.
-    height: Option<f32>,
+    pub(crate) height: Option<f32>,
     /// It has the keyboard of the left pane, by side of the Code tab: each keeps its own.
     keyboard: [bool; CODE_SIDES.len()],
     /// How high the left pane is, once it was laid out, and the window.

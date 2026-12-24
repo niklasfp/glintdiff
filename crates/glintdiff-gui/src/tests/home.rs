@@ -2903,3 +2903,64 @@ fn a_filter_typed_letter_by_letter_comes_back_to_the_chosen_row() {
     settle(&mut rt);
     assert_ne!(chosen(&rt), Some(398));
 }
+
+/// The facts of a row are whole or not there: half a size reads as another number. With less
+/// room the size goes first, then how far the review is, then that it changed.
+#[test]
+fn a_row_shows_what_has_room_whole_and_the_checks_and_threads_longest() {
+    let (_, scene) = crate::SCENES
+        .iter()
+        .find(|(name, _)| *name == crate::HOME_LOCAL_SCENE)
+        .unwrap();
+    let mut state = AppState::from_config(create_fixture().config, false);
+    scene(&mut state);
+    let mut rt = window_runtime(state);
+    let mut seen = Vec::new();
+    for width in (760..=1700).step_by(20) {
+        rt.viewport.0 = width as f32;
+        rt.update(|_, _| ());
+        settle(&mut rt);
+        let row = rt.state.queue.rows()[0].row.item.key.clone();
+        let key = crate::home_ui::home_row_key(&row);
+        let [left, top, wide, high] = element_rect(&rt, &key);
+        assert!(
+            (wide - crate::review_queue_ui::home_rows_width(&rt.state)).abs() < 1.0,
+            "{width}: a row is as wide as it is taken to be"
+        );
+        let words: Vec<(String, [f32; 4])> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.rect[0] >= left && e.rect[0] < left + wide)
+            // The second line; what Home covers has text at other heights.
+            .filter(|e| e.rect[1] > top + 0.5 * high - 4.0 && e.rect[1] < top + 0.5 * high + 4.0)
+            .filter_map(|e| Some((e.text?, e.rect)))
+            .collect();
+        let has = |part: &str| {
+            let found = words.iter().find(|(text, _)| text.contains(part));
+            found.is_some_and(|(text, [x, _, w, _])| {
+                let whole = x + w <= left + wide - 11.0 && !text.contains('…');
+                assert!(whole, "{width}: {text}");
+                true
+            })
+        };
+        let shown = [
+            has("unresolved"),
+            has("changed since you opened it"),
+            has("3 of 6 files marked reviewed"),
+            has("2 local drafts"),
+            has("+"),
+        ];
+        assert!(shown[0], "{width}: {words:?}");
+        assert!(
+            shown.is_sorted_by(|a, b| a >= b),
+            "{width}: {shown:?} {words:?}"
+        );
+        seen.push((width, shown));
+    }
+    let at = |width: i32| seen.iter().find(|(at, _)| *at == width).unwrap().1;
+    assert_eq!(at(1320)[..2], [true; 2], "with the names in the strip");
+    assert_eq!(at(880), [true; 5], "the rows have the page for themselves");
+    // Of what this machine knows, the end goes first.
+    assert!(seen.iter().any(|(_, shown)| shown[2] && !shown[3]));
+    assert!(seen.iter().any(|(_, shown)| shown[3] && !shown[4]));
+}
