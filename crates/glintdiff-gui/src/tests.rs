@@ -32,6 +32,7 @@ mod home_cards;
 mod home_filter;
 mod home_views;
 mod late_answers;
+mod layout_switch;
 mod lists;
 mod narrow_panes;
 mod open_items;
@@ -3571,7 +3572,8 @@ fn side_panel_icons_follow_the_font_size_and_the_theme() {
         // The bar of Changed has the text buttons.
         rt.update(|s, tx| s.show_tab(crate::frame_ui::WindowTab::Changes, Some(tx)));
         settle(&mut rt);
-        assert_eq!(height, rect_of_key(&rt, "btn-layout")[3]);
+        assert_eq!(height, rect_of_key(&rt, "btn-ws")[3]);
+        assert_eq!(height, rect_of_key(&rt, "layout-switch")[3]);
         heights.push(height);
     }
     assert!(heights[1] > heights[0], "{heights:?}");

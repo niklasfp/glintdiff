@@ -482,11 +482,17 @@ impl AppState {
         }
     }
 
-    /// `s`: the other layout. Where the pane has no room for Split, it says so.
+    /// `s`: the other layout.
     pub fn toggle_layout(&mut self) {
+        self.pick_layout(self.shown_layout().toggle());
+    }
+
+    /// Draws the diff in `layout` from here on. Where the pane has no room for Split it says so,
+    /// and the pick stays what it was, also when Unified is asked for, which shows already.
+    pub(crate) fn pick_layout(&mut self, layout: DiffLayoutMode) {
         if self.split_fits() {
-            self.diff_layout = self.diff_layout.toggle();
-        } else {
+            self.diff_layout = layout;
+        } else if layout == DiffLayoutMode::SideBySide {
             self.status_message = Some(SPLIT_NEEDS_ROOM.into());
         }
     }
@@ -494,53 +500,145 @@ impl AppState {
 
 // ----- The bar of the page ----------------------------------------------------------------
 
-/// The controls of the page's bar: every file of the review, and how the diff is drawn.
-pub(crate) fn page_controls(controls: El, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+/// How the bar of Changed lies in the room it has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BarLines {
+    One,
+    /// How far the review is and how the diff is drawn go below the bar of the files.
+    Two,
+    /// The bar of the files goes below the buttons as well.
+    BelowButtons,
+}
+
+impl AppState {
+    /// Decided here and not left to the row to wrap, which would put a control on a line of its
+    /// own. The widths are the ones at the usual size of the interface font.
+    pub(crate) fn bar_lines(&self, theme: &GuiTheme) -> BarLines {
+        const SWITCH: f32 = 300.0;
+        const BUTTONS: f32 = 135.0;
+        const LAYOUT: f32 = 156.0;
+        const LETTER: f32 = 6.0;
+        let Some(room) = self.main_pane_width().map(|width| width - 16.0) else {
+            return BarLines::One;
+        };
+        let scale = theme.fonts.interface_scale;
+        let switch = if self.list_shown() { 0.0 } else { SWITCH };
+        let first = (switch + BUTTONS) * scale + crate::review_bar::MIN_WIDTH;
+        let (reviewed, again) = progress_words(self);
+        let words = (reviewed.len() + again.map_or(0, |again| again.len() + 1)) as f32 * LETTER;
+        if first > room {
+            BarLines::BelowButtons
+        } else if first + (LAYOUT + words) * scale > room {
+            BarLines::Two
+        } else {
+            BarLines::One
+        }
+    }
+}
+
+/// How far the review has come, and how the diff is drawn at the end of the line.
+pub(crate) fn review_controls(controls: El, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     controls
-        .child(crate::review_bar::render(s, theme))
         .child(progress(s, theme, kit))
+        .child(layout_at_end(s, theme, kit))
+}
+
+/// [`layout_buttons`] at the right end of the line they are on.
+pub(crate) fn layout_at_end(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    row()
+        .key("layout-at-end")
+        .grow(1.0)
+        .justify_end()
         .child(layout_buttons(s, theme, kit))
 }
 
 /// How a diff is drawn, wherever one is: the choice is one for all of them.
 pub(crate) fn layout_buttons(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    use crate::frame_ui::bar_button;
-    let layout = bar_button("btn-layout", s.shown_layout().label(), false, theme, kit)
-        .help("Split or unified (s)")
-        .on_press(|st: &mut AppState| st.toggle_layout());
-    let whitespace = bar_button("btn-ws", "-w", s.diff_opts.ignore_whitespace, theme, kit)
-        .help("Ignore changes of whitespace (w)")
-        .on_press(|st: &mut AppState| st.toggle_whitespace());
+    let whitespace =
+        crate::frame_ui::bar_button("btn-ws", "-w", s.diff_opts.ignore_whitespace, theme, kit)
+            .help("Ignore changes of whitespace (w)")
+            .on_press(|st: &mut AppState| st.toggle_whitespace());
     row()
         .key("layout-buttons")
         .gap(8.0)
-        .child(layout)
+        .center_y()
+        .child(layout_switch(s, theme, kit))
         .child(whitespace)
+}
+
+/// The switch between the layouts, as high as the buttons beside it. Split is off while the pane
+/// has no room for it, and takes a press only to say so.
+fn layout_switch(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    let shown = s.shown_layout();
+    let key = |layout| match layout {
+        DiffLayoutMode::SideBySide => "btn-layout-split",
+        DiffLayoutMode::Unified => "btn-layout-unified",
+    };
+    let fits = s.split_fits();
+    let mut switch = crate::code_sides::switch_frame(
+        "layout-switch",
+        "How the diff is drawn",
+        key(shown),
+        theme,
+    );
+    for layout in [DiffLayoutMode::SideBySide, DiffLayoutMode::Unified] {
+        let active = layout == shown;
+        let off = layout == DiffLayoutMode::SideBySide && !fits;
+        let mut part = crate::code_sides::switch_part(key(layout), layout.label(), active, theme)
+            .px(8.0)
+            .py(2.0)
+            .on_press(move |st: &mut AppState| st.pick_layout(layout))
+            .child(
+                text(layout.label())
+                    .font(theme.small(kit))
+                    .color(match (off, active) {
+                        (true, _) => theme.muted.alpha(0.45),
+                        (false, true) => theme.ink,
+                        (false, false) => theme.ink_secondary,
+                    }),
+            );
+        part = if off {
+            part.help(SPLIT_NEEDS_ROOM)
+                .hover(theme.bg)
+                .aria_disabled(true)
+                .aria_disabled_pressable(true)
+        } else {
+            part.help(format!("{} (s)", layout.label()))
+        };
+        switch = switch.child(part);
+    }
+    switch
+}
+
+/// How far the review has come, and how much of it has to be looked at again.
+fn progress_words(s: &AppState) -> (String, Option<String>) {
+    let summary = &s.summary;
+    (
+        format!(
+            "{}/{} reviewed",
+            summary.reviewed_files, summary.total_files
+        ),
+        (summary.stale_files > 0).then(|| format!("{} to look at again", summary.stale_files)),
+    )
 }
 
 /// How far the review has come, in few words: the bar shows the rest.
 /// Nothing where there is no file, and while the changes are being listed.
 fn progress(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    let line = row().key("toolbar-progress");
     if s.summary.total_files == 0 {
-        return row().key("toolbar-progress");
+        return line;
     }
-    let mut line = row().key("toolbar-progress").gap(6.0).center_y().child(
-        text(format!(
-            "{}/{} reviewed",
-            s.summary.reviewed_files, s.summary.total_files
-        ))
-        .key("toolbar-progress-text")
-        .font(theme.small(kit))
-        .color(theme.ink_secondary),
-    );
-    if s.summary.stale_files > 0 {
-        line = line.child(
-            text(format!("{} to look at again", s.summary.stale_files))
+    let (reviewed, again) = progress_words(s);
+    line.gap(6.0)
+        .center_y()
+        .child(
+            text(reviewed)
+                .key("toolbar-progress-text")
                 .font(theme.small(kit))
-                .color(theme.warn),
-        );
-    }
-    line
+                .color(theme.ink_secondary),
+        )
+        .children(again.map(|again| text(again).font(theme.small(kit)).color(theme.warn)))
 }
 
 /// Comments and Ask, at the end of the page's bar above the panel they open.

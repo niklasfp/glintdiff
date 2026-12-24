@@ -47,7 +47,7 @@ const MIN_PIECE: f32 = 2.0;
 const PART_GAP: f32 = 1.0;
 const GROUP_GAP: f32 = 5.0;
 /// The bar keeps this width before the controls beside it go onto another line.
-const MIN_WIDTH: f32 = 160.0;
+pub(crate) const MIN_WIDTH: f32 = 160.0;
 /// The room above the parts for the dots of comments.
 const DOT_ROOM: f32 = 7.0;
 const PART_HEIGHT: f32 = 12.0;

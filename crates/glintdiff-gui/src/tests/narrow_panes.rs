@@ -56,7 +56,11 @@ fn a_diff_without_room_for_two_sides_is_unified_and_keeps_its_place() {
     settle(&mut rt);
     assert!(rt.state.panel_shown());
     assert_eq!(layout_drawn(&rt), UNIFIED);
-    assert_eq!(accessible(&rt, "btn-layout").1, UNIFIED.label());
+    assert_eq!(
+        accessible(&rt, "btn-layout-unified").2,
+        ["selected"],
+        "the one that shows is marked"
+    );
     stays(&rt);
     // The key and the button say why there is no split view.
     for by_key in [true, false] {
@@ -64,7 +68,7 @@ fn a_diff_without_room_for_two_sides_is_unified_and_keeps_its_place() {
         if by_key {
             text_key(&mut rt, "s");
         } else {
-            click(&mut rt, "btn-layout");
+            click(&mut rt, "btn-layout-split");
         }
         settle(&mut rt);
         assert_eq!(layout_drawn(&rt), UNIFIED);

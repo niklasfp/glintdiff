@@ -90,17 +90,7 @@ pub(crate) fn switch(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     // Below each other there is room for the counts again.
     let (all_fits, names_fit) = s.switch_fits(theme);
     let counts = all_fits || !names_fit;
-    let mut switch = row()
-        .key(SIDE_SWITCH_KEY)
-        .role("tablist")
-        .label("What the list shows")
-        .focus_group()
-        .focus_group_active(shown.key())
-        .gap(2.0)
-        .padding(2.0)
-        .radius(7.0)
-        .fill(theme.bg)
-        .border(1.0, theme.border);
+    let mut switch = switch_frame(SIDE_SWITCH_KEY, "What the list shows", shown.key(), theme);
     for side in CODE_SIDES {
         if side.is_of_review() && s.is_read_only_browse() {
             continue;
@@ -121,31 +111,63 @@ pub(crate) fn switch(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         if counts && let Some(number) = s.side_number(side) {
             label = label.child(text(number).font(theme.small(kit)).color(theme.muted));
         }
-        let segment = row()
-            .key(side.key())
-            .role("tab")
-            .label(spoken)
-            .a11y_selected(active)
+        let part = switch_part(side.key(), spoken, active, theme)
             .help(format!("{} ({})", side.help(), side.digit()))
-            .focusable(true)
-            .keyboard_focus_only()
-            .press_on_return()
             .grow(1.0)
-            .center()
             // In the page's bar it is as wide as it needs to be.
             .px(if s.list_shown() { 2.0 } else { 4.0 })
             .py(4.0)
-            .radius(5.0)
-            .cursor(Cursor::Pointer)
             .on_press(move |st: &mut AppState, tx: &mut Tx| st.show_tab(side, Some(tx)))
             .child(label);
-        switch = switch.child(if active {
-            segment.fill(theme.selected_bg)
-        } else {
-            segment.hover(theme.hover)
-        });
+        switch = switch.child(part);
     }
     switch
+}
+
+/// What the parts of a switch are in: this one, and the one between the layouts of a diff.
+/// `shown` is the part that is marked.
+pub(crate) fn switch_frame(
+    key: &'static str,
+    label: &'static str,
+    shown: &'static str,
+    theme: &GuiTheme,
+) -> El {
+    row()
+        .key(key)
+        .role("tablist")
+        .label(label)
+        .focus_group()
+        .focus_group_active(shown)
+        .gap(2.0)
+        .padding(2.0)
+        .radius(7.0)
+        .fill(theme.bg)
+        .border(1.0, theme.border)
+}
+
+/// One part of a switch, marked while it is the `active` one.
+pub(crate) fn switch_part(
+    key: &'static str,
+    spoken: impl Into<String>,
+    active: bool,
+    theme: &GuiTheme,
+) -> El {
+    let part = row()
+        .key(key)
+        .role("tab")
+        .label(spoken)
+        .a11y_selected(active)
+        .focusable(true)
+        .keyboard_focus_only()
+        .press_on_return()
+        .center()
+        .radius(5.0)
+        .cursor(Cursor::Pointer);
+    if active {
+        part.fill(theme.selected_bg)
+    } else {
+        part.hover(theme.hover)
+    }
 }
 
 /// The column on the left: the buttons and the switch, and `list` below them. They are beside the pane of the list and not in it, so `Enter` and the arrows on a

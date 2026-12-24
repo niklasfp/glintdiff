@@ -25,6 +25,7 @@ use glintdiff_core::store::{DerivedStatus, DiffSide};
 use rune::{ChromeInsets, Cursor, El, Icon, ScrollAnchor, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
+use crate::changes_ui::BarLines;
 use crate::commits_ui::{COMMIT_PANE_KEY, ListCursor};
 use crate::finish_ui::SideForm;
 use crate::focus_ui::{
@@ -1739,32 +1740,50 @@ pub(crate) fn tab_words(sentence: &str) -> String {
 /// tab's own controls, which go onto further lines in a narrow window, how a diff is drawn, and
 /// what opens the panel on the right at its end.
 pub(crate) fn page_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let controls = row()
-        .key("page-controls")
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(8.0)
-        .center_y()
-        .flex_wrap();
-    let controls = match s.tab() {
-        // Its page starts with what a bar would say.
-        WindowTab::Overview => controls,
-        WindowTab::Changes => crate::changes_ui::page_controls(controls, s, theme, kit),
-        WindowTab::Code | WindowTab::History => facts_bar(controls, s, theme, kit),
+    let controls = |key: &'static str| {
+        row()
+            .key(key)
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
     };
+    let (first, second) = (controls("page-controls"), controls("page-controls-below"));
     let switch = crate::code_sides::top_in_bar(s, theme, kit);
-    let below = switch.is_some() && s.controls_go_below_switch(theme);
+    // What is beside the switch, and what goes below it.
+    let (beside, below) = match s.tab() {
+        // Its page starts with what a bar would say.
+        WindowTab::Overview => (Some(first), None),
+        WindowTab::Changes => {
+            let bar = crate::review_bar::render(s, theme);
+            let rest = |controls| crate::changes_ui::review_controls(controls, s, theme, kit);
+            match s.bar_lines(theme) {
+                BarLines::One => (Some(rest(first.child(bar))), None),
+                BarLines::Two => (Some(first.child(bar)), Some(rest(second))),
+                BarLines::BelowButtons => (None, Some(rest(second.child(bar)))),
+            }
+        }
+        WindowTab::Code | WindowTab::History => {
+            if switch.is_some() && s.controls_go_below_switch(theme) {
+                (None, Some(facts_bar(second, s, theme, kit)))
+            } else {
+                (Some(facts_bar(first, s, theme, kit)), None)
+            }
+        }
+    };
     let line = row()
         .key("page-bar-line")
         .w_full()
         .gap(8.0)
         .items_start()
         .children(switch);
-    let (line, controls) = if below {
-        let space = el().key("page-bar-space").grow(1.0).min_w(0.0);
-        (line.child(space), Some(controls.w_full()))
-    } else {
-        (line.child(controls), None)
+    let line = match beside {
+        Some(controls) => line.child(controls),
+        // With large text the buttons at the end go below the switch too, before one is cut.
+        None => line
+            .child(el().key("page-bar-space").grow(1.0).min_w(0.0))
+            .flex_wrap(),
     };
     let line = match s.tab() {
         WindowTab::Changes => line.child(crate::changes_ui::panel_buttons(s, theme, kit)),
@@ -1781,7 +1800,7 @@ pub(crate) fn page_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .fill(theme.panel)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
         .child(line)
-        .children(controls)
+        .children(below.map(|controls| controls.w_full()))
 }
 
 /// A button of a page's bar.
@@ -1894,13 +1913,11 @@ fn facts_bar(controls: El, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         ),
         None => review_facts(controls, s, theme, kit).children(snapshot_badge(s, theme, kit)),
     };
-    match s.tab() {
-        // At the end of the line, where they are on Changed.
-        WindowTab::History => controls
-            .child(el().key("page-bar-room").grow(1.0))
-            .child(crate::changes_ui::layout_buttons(s, theme, kit)),
-        _ => controls,
+    // All files draws the text of a file, and its diff only when that is asked for.
+    if s.tab() == WindowTab::Code && s.main_view_mode != crate::MainViewMode::Diff {
+        return controls;
     }
+    controls.child(crate::changes_ui::layout_at_end(s, theme, kit))
 }
 
 /// The navigator lists the files `tab` shows.

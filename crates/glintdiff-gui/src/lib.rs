@@ -7339,6 +7339,10 @@ pub const SCENES: &[SceneDef] = &[
         }
     }),
     ("repo-view", |s| repo_view_scene(s, false)),
+    ("repo-view-diff", |s| {
+        repo_view_scene(s, false);
+        s.toggle_diff_source_mode();
+    }),
     ("repo-view-preview", |s| repo_view_scene(s, true)),
     ("commits", |s| commits_scene(s, false)),
     ("commits-message", |s| commits_scene(s, true)),

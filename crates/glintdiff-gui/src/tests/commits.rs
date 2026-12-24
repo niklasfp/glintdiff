@@ -643,7 +643,8 @@ fn a_diff_is_drawn_the_same_way_on_both_sides() {
     let fx = long_file_fixture();
     let mut rt = window(&fx);
     let layout = rt.state.shown_layout();
-    click(&mut rt, "btn-layout");
+    assert_eq!(layout, DiffLayoutMode::SideBySide);
+    click(&mut rt, "btn-layout-unified");
     click(&mut rt, "btn-ws");
     settle(&mut rt);
     assert_ne!(rt.state.shown_layout(), layout);
