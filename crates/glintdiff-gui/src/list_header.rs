@@ -39,6 +39,14 @@ static ORDER_ICON: Icon = Icon {
     body: r#"<path d="M4.5 3V12M4.5 12L2.5 10M4.5 12L6.5 10M8.5 4H13M8.5 7.5H12M8.5 11H11" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+/// The arrow of the order's button. It is drawn and not written: the fonts of some systems have
+/// a much wider one, for which the line has no room beside the name in the list's usual width.
+static ARROW: Icon = Icon {
+    name: "glintdiff-list-order-arrow",
+    view: 10.0,
+    body: r#"<path d="M2 2.7H8L5 9Z" fill="currentColor"/>"#,
+};
+
 /// What the lists of files hold beyond their rows.
 #[derive(Default)]
 pub struct ListUi {
@@ -344,8 +352,9 @@ fn order_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .iter()
         .map(|(_, filter)| width(filter.label()) + 2.0 * CHIP_INSET + CHIP_GAP)
         .sum();
+    let arrow = theme.fonts.small.size / 2.0;
     // The border and the gap before the button too.
-    let named = width(&label) + width("▾") + ORDER_GAP + 2.0 * ORDER_INSET + 2.0 + CHIP_GAP;
+    let named = width(&label) + arrow + ORDER_GAP + 2.0 * ORDER_INSET + 2.0 + CHIP_GAP;
     let room = s.list_width() - 2.0 * INSET - 2.0;
     let button = row()
         .key(ORDER_BUTTON_KEY)
@@ -375,12 +384,7 @@ fn order_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 .font(theme.small(kit))
                 .color(theme.ink_secondary),
         )
-        .child(
-            text("▾")
-                .font(theme.small(kit))
-                .color(theme.muted)
-                .a11y_hidden(),
-        )
+        .child(icon(&ARROW, arrow).color(theme.muted).a11y_hidden())
 }
 
 /// Which files of the repository are shown.
