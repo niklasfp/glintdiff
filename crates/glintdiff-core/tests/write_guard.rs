@@ -265,6 +265,75 @@ fn a_new_address_of_the_remote_counts_at_once() {
     );
 }
 
+/// The remote a pull request was fetched through can be renamed or removed. A write and a sync
+/// name it, and say what to do about it.
+#[test]
+fn a_fetched_pull_request_names_the_remote_that_is_gone() {
+    let dir = repo("https://github.com/acme/app.git");
+    let (ws, _) = open_fetched(&dir);
+    store(&ws, APP);
+    git(dir.path(), &["remote", "rename", "origin", "upstream"]);
+    let host = counting_host();
+    let config = config_for(host.url(), None);
+    let says = |why: &str| {
+        for part in [
+            "PR #7",
+            "remote origin",
+            "git remote",
+            "open the pull request again",
+        ] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+    };
+    says(&refused(&ws, None, &confirmed(APP)).expect("there is no such remote"));
+    let report = ws.sync_external_context(&config).unwrap();
+    assert!(
+        !report.warnings.is_empty(),
+        "a sync that asked nobody says so"
+    );
+    says(&report.warnings[0]);
+    let glintdiff_core::overview::HostState::Failed(failure) = &report.host else {
+        panic!("{:?}", report.host);
+    };
+    says(&failure.message);
+    assert!(host.requests().is_empty());
+    assert_eq!(stored_url(&ws), APP, "nothing is lost");
+
+    // With its name back everything goes on.
+    git(dir.path(), &["remote", "rename", "upstream", "origin"]);
+    assert_eq!(refused(&ws, None, &confirmed(APP)), None);
+}
+
+/// The host of an SSH remote can be a name of the user's SSH configuration. The advice for that
+/// is the setting: another address would take the remote away from its key.
+#[test]
+fn an_ssh_name_of_the_host_is_answered_with_the_setting() {
+    let dir = repo("git@github.com-work:acme/app.git");
+    let ws = open(&dir);
+    store(&ws, APP);
+    let why = refused(&ws, None, &confirmed(APP)).expect("github.com-work is not github.com");
+    for part in [
+        "github.com-work",
+        "SSH",
+        "[github]",
+        "host = \"github.com\"",
+    ] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
+    assert!(!why.contains("set-url"), "{why}");
+    assert_eq!(refused(&ws, Some("github.com"), &confirmed(APP)), None);
+
+    // It is no advice for a web address, nor where only the repository is another.
+    for remote in [
+        "https://git.example.com/acme/app.git",
+        "git@github.com:acme/old-name.git",
+    ] {
+        move_remote(&dir, remote);
+        let why = refused(&ws, None, &confirmed(APP)).unwrap();
+        assert!(why.contains("set-url") && !why.contains("SSH"), "{why}");
+    }
+}
+
 /// `[github] host` may be written with a port or a slash at its end. A port counts only
 /// against another port: most addresses do not say one.
 #[test]

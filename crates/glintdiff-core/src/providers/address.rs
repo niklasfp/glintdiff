@@ -31,6 +31,20 @@ impl RepositoryAddress {
         name(self) == name(other) && !two_servers
     }
 
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// The repository as a reader names it: `owner/repo` on github.com, and with its host
+    /// anywhere else, so that two different ones never read the same.
+    pub fn short_name(&self) -> String {
+        if self.host.eq_ignore_ascii_case("github.com") && self.port.is_none() {
+            format!("{}/{}", self.owner, self.repo)
+        } else {
+            self.to_string()
+        }
+    }
+
     /// The repository `pull_request` is of, by its address. `None` when that does not say.
     pub fn of(pull_request: &PullRequestInfo) -> Option<Self> {
         let repo = pull_request.url.parse::<PullRequestRef>().ok()?.repo?;
@@ -73,6 +87,17 @@ impl fmt::Display for RepositoryAddress {
         }
         write!(f, "/{}/{}", self.owner, self.repo)
     }
+}
+
+/// The host requests for `sent_to` go to when only the SSH remote at `remote_url` names it, and
+/// neither `[github] host` nor a web address does.
+pub(crate) fn host_of_ssh_only<'a>(
+    sent_to: &'a RepositoryAddress,
+    remote_url: &str,
+    setting: Option<&str>,
+) -> Option<&'a str> {
+    let set = setting.is_some_and(|host| !host.trim().is_empty());
+    (!set && authority(remote_url).is_none()).then(|| sent_to.host())
 }
 
 /// `host` or `host:port` without a user, of an `http(s)` address.

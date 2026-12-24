@@ -6167,6 +6167,17 @@ pub const SCENES: &[SceneDef] = &[
         changes_ui::changes_scene(s, true);
         s.open_publish_modal();
     }),
+    ("finish-another", |s| {
+        // Words typed for one pull request, whose number is of another repository since a sync.
+        changes_ui::changes_scene(s, true);
+        s.open_publish_modal();
+        s.publish_summary = rune::TextEdit::new("Close to done. Two questions below.");
+        let mut context = s.external.clone();
+        if let Some(pr) = &mut context.pull_request {
+            pr.url = format!("https://github.com/someone/else/pull/{}", pr.number);
+        }
+        s.set_external(context);
+    }),
     ("hand-off", |s| {
         changes_ui::changes_scene(s, false);
         s.open_hand_off();
