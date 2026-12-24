@@ -30,6 +30,7 @@ use rune::{El, Key, KeyEvent, TextEdit, col, row, text};
 use rune_kit::Kit;
 
 use crate::AppState;
+use crate::switcher_folders::SwitcherFrom;
 use crate::theme::GuiTheme;
 
 /// Rune key of the prompt's text input, for focusing it when the prompt opens.
@@ -104,6 +105,7 @@ impl AppState {
         if !self.show_switcher() {
             return;
         }
+        self.switcher.from = SwitcherFrom::PullRequest;
         // What was typed to find something else is not a pull request to try again.
         if self.open_pr.input.text.parse::<PullRequestRef>().is_err() {
             self.open_pr.input = TextEdit::default();
@@ -139,8 +141,13 @@ impl AppState {
         self.open_pr.unmatched = None;
         self.open_pr.pick = 0;
         self.switcher.picked = None;
+        self.switcher.from = SwitcherFrom::Name;
         // The suggestions come from the queue's snapshot, read now if Home has not been.
         self.review_queue_prompt_opened();
+        // So are the repositories opened before. On Home they were looked at already.
+        if !self.shows_home() {
+            self.repositories_shown();
+        }
         // Listed again, so a worktree or branch that was added since is there.
         if self.workspace.is_some() {
             self.request_worktrees();
@@ -157,6 +164,14 @@ impl AppState {
             .text
             .parse::<PullRequestRef>()
             .is_ok_and(|reference| reference.repo.is_none())
+    }
+
+    /// Whether the repositories opened before are offered as the ones to open a number in: while
+    /// none is open and a number is typed, or `#` asked for one.
+    pub(crate) fn offers_repositories_for_a_number(&self) -> bool {
+        let asked_for = self.switcher.from == SwitcherFrom::PullRequest
+            && self.open_pr.input.text.trim().is_empty();
+        self.workspace.is_none() && (self.typed_a_number() || asked_for)
     }
 
     /// What the pull request being opened is doing: the step of the fetch, then the switch
@@ -477,15 +492,14 @@ pub(crate) fn number_repositories(s: &AppState, theme: &GuiTheme, kit: &Kit) -> 
 
 /// The keys the switcher has for opening a pull request: `Esc` closes it (or stops what it is
 /// busy with), and while no repository is open the arrows choose the one a number is opened in.
-/// They do that while a number is typed, and when there is nothing else to choose.
+/// They do that while those are what is listed ([`AppState::offers_repositories_for_a_number`]).
 pub(crate) fn open_pull_request_key(s: &mut AppState, e: &KeyEvent) -> bool {
     match e.key {
         Key::Escape => s.close_open_pull_request(),
         Key::Up | Key::Down
-            if s.workspace.is_none()
+            if s.offers_repositories_for_a_number()
                 && !s.open_pull_request_is_busy()
-                && !s.recent_repositories().is_empty()
-                && (s.typed_a_number() || !s.switcher_rows().iter().any(|row| row.opens())) =>
+                && !s.recent_repositories().is_empty() =>
         {
             let last = s.recent_repositories().len() - 1;
             let pick = s.open_pr.pick.min(last);

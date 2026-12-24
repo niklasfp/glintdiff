@@ -66,6 +66,7 @@ pub mod settings;
 pub mod strip_ui;
 pub mod submodule_ui;
 pub mod suggestion_ui;
+pub mod switcher_folders;
 pub mod switcher_ui;
 pub mod symbols_ui;
 pub mod syntax;
@@ -4368,9 +4369,12 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     // alone stays "jump back", on macOS too, where `⌘` is not Ctrl. The window's chords do
     // nothing behind an open dialog, as nothing behind it takes a key; `⌘K` still closes its
     // own dialog.
-    if chord_char == Some('o') && (e.mods.shift || (e.mods.logo && !e.mods.ctrl)) {
+    // The switcher has a line for it, so it works there too.
+    if repository_ui::is_open_repository_chord(e) {
         s.pending_g = false;
-        if !s.dialog_open() {
+        if s.open_pr.open {
+            s.open_switcher_row(&switcher_ui::SwitcherRow::OpenFolder);
+        } else if !s.dialog_open() {
             s.choose_repository();
         }
         return true;
@@ -4391,7 +4395,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if chord_char == Some('l') && !e.mods.shift && !e.mods.alt {
         s.pending_g = false;
         if s.open_pr.open || !s.dialog_open() {
-            s.toggle_switcher();
+            s.toggle_switcher(switcher_folders::SwitcherFrom::Name);
             if s.open_pr.open {
                 tx.focus_when_shown(OPEN_PR_INPUT_KEY, false);
                 s.pending_focus = None;
@@ -7281,6 +7285,12 @@ pub const SCENES: &[SceneDef] = &[
         s.sample_items_for_scene();
         switcher_scene(s);
     }),
+    // As **+** opens it: the repositories opened before come first.
+    ("switcher-repositories", |s| {
+        s.sample_items_for_scene();
+        switcher_scene(s);
+        s.switcher.from = switcher_folders::SwitcherFrom::Strip;
+    }),
     // Filtered to a branch and the tags, with what the branch offers below the list.
     ("switcher-refs", |s| {
         switcher_scene(s);
@@ -7957,6 +7967,7 @@ fn commits_scene(s: &mut AppState, message: bool) {
 /// The switcher over the sample worktrees, branches, tags and fetched pull requests.
 fn switcher_scene(s: &mut AppState) {
     s.open_switcher();
+    s.repositories_scene();
     // The listings the switcher asked for would replace the samples.
     s.worktrees_seq += 1;
     s.worktrees_loading = false;
@@ -8439,6 +8450,8 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.poll_quit(tx);
     // A pull request being fetched for review reports back from its own thread.
     changed |= s.poll_open_pull_request();
+    // A path typed in the switcher is looked up on a thread too.
+    changed |= s.poll_typed_folder();
     // An import of issue tracker patterns asked GitHub from its own thread.
     changed |= s.poll_pattern_import();
     // The repositories opened before are read, looked at and counted on threads of their own.

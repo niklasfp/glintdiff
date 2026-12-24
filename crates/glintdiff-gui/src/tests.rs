@@ -53,6 +53,7 @@ mod shared_file;
 mod strip;
 mod suggestions;
 mod switcher;
+mod switcher_folders;
 mod switcher_refs;
 mod tooltips;
 mod unread_file;
@@ -26781,7 +26782,11 @@ fn the_windows_chords_and_menu_do_nothing_behind_a_dialog() {
         // and the zoom keys leave the code font alone; each leaves the dialog open, but for
         // the dialog that is its own.
         let size = rt.state.effective_fonts().code.size;
-        window_key(&mut rt, Key::Command('o'), command_o);
+        // The switcher has a line for `⌘O`, which is tried last.
+        let has_command_o = rt.state.open_pr.open;
+        if !has_command_o {
+            window_key(&mut rt, Key::Command('o'), command_o);
+        }
         assert!(rt.file_dialog().is_none(), "{name}: ⌘O");
         for chord in ['=', '-', '0'] {
             window_key(&mut rt, Key::Command(chord), command());
@@ -26809,6 +26814,12 @@ fn the_windows_chords_and_menu_do_nothing_behind_a_dialog() {
         }
         assert!(!rt.state.settings.open, "{name}: ⌘, opened Settings");
         assert!((case.is_open)(&rt.state), "{name}: ⌘,");
+
+        if has_command_o {
+            window_key(&mut rt, Key::Command('o'), command_o);
+            assert!(rt.file_dialog().is_some(), "{name}: ⌘O");
+            assert!(!(case.is_open)(&rt.state), "{name}: the picker takes over");
+        }
     }
 }
 

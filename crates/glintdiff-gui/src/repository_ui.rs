@@ -214,7 +214,11 @@ impl RepositoryUi {
 /// a parent repository.
 ///
 /// `remedy` is what a sentence about a folder that is gone tells the reviewer to do.
-fn repository_root(folder: &Path, exact_workdir: bool, remedy: &str) -> Result<PathBuf, String> {
+pub(crate) fn repository_root(
+    folder: &Path,
+    exact_workdir: bool,
+    remedy: &str,
+) -> Result<PathBuf, String> {
     let shown = folder.display();
     let Ok(folder) = std::path::absolute(folder) else {
         return Err(format!("{shown} is not a folder that can be opened."));
@@ -254,7 +258,7 @@ fn repository_root(folder: &Path, exact_workdir: bool, remedy: &str) -> Result<P
 }
 
 /// Whether two paths name the same folder, through links and other spellings.
-fn same_folder(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_folder(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
@@ -1103,6 +1107,16 @@ pub const OPEN_REPOSITORY_KEY_LABEL: &str = if cfg!(target_os = "macos") {
 } else {
     "Ctrl+Shift+O"
 };
+
+/// Whether `e` is that key. With `⌘` and `⇧` it is on macOS too.
+pub(crate) fn is_open_repository_chord(e: &KeyEvent) -> bool {
+    let letter = match &e.key {
+        Key::Command(letter) => letter.eq_ignore_ascii_case(&'o'),
+        Key::Text(t) => (e.mods.cmd || e.mods.ctrl) && t.eq_ignore_ascii_case("o"),
+        _ => false,
+    };
+    letter && (e.mods.shift || (e.mods.logo && !e.mods.ctrl))
+}
 
 /// Settings shortcut label for the current platform.
 pub const SETTINGS_KEY_LABEL: &str = if cfg!(target_os = "macos") {

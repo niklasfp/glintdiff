@@ -236,6 +236,11 @@ impl RepositoriesUi {
         &self.listed
     }
 
+    /// Another number with every change of what is listed.
+    pub(crate) fn version(&self) -> u64 {
+        self.revision
+    }
+
     /// What is uncommitted in the working tree at `path`: `None` until it was counted,
     /// `Some(None)` when it cannot be told.
     pub fn uncommitted(&self, path: &Path) -> Option<Option<usize>> {
@@ -657,10 +662,12 @@ impl AppState {
             changed = true;
             list_changed |= self.list_answered(answer);
         }
-        if list_changed && self.shows_home() {
-            // Another window opened one, say: it is looked at like the rest, and the pull
-            // requests of the queue may have a clone now.
+        if list_changed && (self.shows_home() || self.open_pr.open) {
+            // Another window opened one, say: it is looked at like the rest.
             self.look_at_repositories();
+        }
+        if list_changed && self.shows_home() {
+            // The pull requests of the queue may have a clone now.
             self.queue_clones_changed();
         }
         if let Some(looking) = &mut self.repositories.glancing {
@@ -820,6 +827,7 @@ impl AppState {
         ];
         self.repositories = RepositoriesUi {
             generation: self.repositories.generation + 1,
+            revision: self.repositories.revision,
             ..RepositoriesUi::default()
         };
         let ui = &mut self.repositories;
@@ -880,6 +888,7 @@ impl AppState {
         self.home = Default::default();
         self.repositories = RepositoriesUi {
             generation: self.repositories.generation + 1,
+            revision: self.repositories.revision,
             ..RepositoriesUi::default()
         };
         self.nav_values_changed();

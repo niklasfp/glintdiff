@@ -27,6 +27,7 @@ use crate::frame_ui::{
     shortcut,
 };
 use crate::open_items::{ItemStatus, OpenItem};
+use crate::switcher_folders::SwitcherFrom;
 use crate::theme::GuiTheme;
 use crate::{AppState, DEFAULT_INSPECTOR_WIDTH, DEFAULT_NAV_WIDTH, FocusPane};
 
@@ -758,9 +759,11 @@ pub(crate) fn render_strip(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         strip.child(item_tiles(s, theme, kit))
     };
     strip
-        .child(inset(
-            tile(more, s, theme, kit).on_press(|st: &mut AppState| st.toggle_switcher()),
-        ))
+        .child(inset(tile(more, s, theme, kit).on_press(
+            |st: &mut AppState| {
+                st.toggle_switcher(SwitcherFrom::Strip);
+            },
+        )))
         .child(el().grow(1.0).min_h(0.0))
         .child(inset(
             tile(settings, s, theme, kit).on_press(|st: &mut AppState| st.toggle_settings()),

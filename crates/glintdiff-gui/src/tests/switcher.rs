@@ -89,8 +89,10 @@ fn typing_filters_the_list_and_the_arrows_walk_what_is_left() {
     );
     press(&mut rt, Key::Down, plain());
     assert_eq!(rt.state.switcher_choice(), Some(idle.clone()));
-    // The last row stays chosen, and typing on lets go of the choice.
+    // After the last row comes the line below the list, and typing on lets go of the choice.
     press(&mut rt, Key::Down, plain());
+    assert_eq!(rt.state.switcher_choice(), Some(SwitcherRow::OpenFolder));
+    press(&mut rt, Key::Up, plain());
     assert_eq!(rt.state.switcher_choice(), Some(idle.clone()));
     press(&mut rt, Key::Up, plain());
     assert_eq!(

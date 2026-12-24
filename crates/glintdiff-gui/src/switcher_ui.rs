@@ -1,16 +1,17 @@
 //! The switcher: one list of everything the window can show, under the name in the title bar.
 //! `⌘L`, `gw`, **+** in the strip and the name itself open it.
 //!
-//! It lists what is open, pull requests of the Review Queue, and of the repository its worktrees,
-//! the pull requests fetched into it, its branches and its tags. What is typed filters the list; a
-//! number, `owner/repo#123` or a URL is a pull request that can be opened, and the dialog then
-//! shows the steps of fetching it. What a row offers besides opening it is one list, [`Offer`],
-//! which its keys, its menu, its button and the footer all go by.
+//! It lists what is open, pull requests of the Review Queue, the repositories opened before, and
+//! of the repository its worktrees, the pull requests fetched into it, its branches and its tags.
+//! What is typed filters the list; a number, `owner/repo#123` or a URL is a pull request that can
+//! be opened, and the dialog then shows the steps of fetching it; a path is a folder to open. What
+//! a row offers besides opening it is one list, [`Offer`], which its keys, its menu, its button
+//! and the footer all go by.
 //!
-//! Two modules do what a row asks for: `pull_request_ui` has the text field and everything
-//! about fetching a pull request (the dialog is open while [`OpenPullRequestUi::open`] is), and
-//! `worktree_ui` what can be done with a worktree. This one has the rows, the cursor and the
-//! card.
+//! Three modules do what a row asks for: `pull_request_ui` has the text field and everything
+//! about fetching a pull request (the dialog is open while [`OpenPullRequestUi::open`] is),
+//! `worktree_ui` what can be done with a worktree, and `switcher_folders` what leads to another
+//! repository. This one has the rows, the cursor and the card.
 //!
 //! [`OpenPullRequestUi::open`]: crate::pull_request_ui::OpenPullRequestUi::open
 
@@ -18,6 +19,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use glintdiff_core::pull_request::{FetchedPullRequest, PullRequestKey, PullRequestRef};
@@ -31,14 +33,19 @@ use rune::{
 };
 use rune_kit::{Kit, TextInput};
 
-use crate::frame_ui::{BRANCH_ICON, PULL_REQUEST_ICON, TAG_ICON};
+use crate::frame_ui::{BRANCH_ICON, FILES_ICON, PULL_REQUEST_ICON, TAG_ICON};
 use crate::links_ui::linked_text;
 use crate::open_items::OpenItem;
 use crate::pull_request_ui::{
     OPEN_PR_CHOOSE_FOLDER_KEY, OPEN_PR_INPUT_KEY, number_repositories, open_pull_request_key,
 };
+use crate::repository_ui::{OPEN_REPOSITORY_KEY_LABEL, is_open_repository_chord};
 use crate::review_queue_ui::RowOrigin;
 use crate::strip_ui::OpenKind;
+use crate::switcher_folders::{
+    FOLDER_HEADING, OPEN_FOLDER_ROW_KEY, RECENT_HEADING, SwitcherFrom, TypedFolder,
+    switcher_repository_key,
+};
 use crate::theme::GuiTheme;
 use crate::views::rows_land_at_once;
 use crate::worktree_ui::{worktree_row, worktree_row_key};
@@ -75,6 +82,12 @@ pub enum SwitcherRow {
     Branch(String),
     /// A tag, by its full name.
     Tag(String),
+    /// A repository opened before, by the folder it was opened at last.
+    Repository(PathBuf),
+    /// The repository of the folder whose path is typed, by its working tree.
+    Folder(PathBuf),
+    /// The folder picker: not in the list but on a line of its own below it, always in sight.
+    OpenFolder,
 }
 
 /// What can be done with a row of the switcher.
@@ -134,7 +147,12 @@ impl SwitcherRow {
         use Offer::*;
         match self {
             Self::Heading(_) | Self::Note(_) => &[],
-            Self::Typed(_) | Self::Item(_) | Self::PullRequest(..) => &[Open],
+            Self::Typed(_)
+            | Self::Item(_)
+            | Self::PullRequest(..)
+            | Self::Repository(_)
+            | Self::Folder(_)
+            | Self::OpenFolder => &[Open],
             Self::Worktree(_) => &[Open, Compare, Files, CopyPath, Editor],
             Self::Fetched(_) => &[Open, Files],
             Self::Branch(_) => &[Compare, Files, CopyName],
@@ -155,6 +173,9 @@ impl SwitcherRow {
             Self::Fetched(name) => format!("switcher-fetched-{name}"),
             Self::Branch(name) => format!("switcher-branch-{name}"),
             Self::Tag(name) => format!("switcher-tag-{name}"),
+            Self::Repository(folder) => switcher_repository_key(folder),
+            Self::Folder(_) => TYPED_ROW_KEY.to_string(),
+            Self::OpenFolder => OPEN_FOLDER_ROW_KEY.to_string(),
         }
     }
 }
@@ -179,6 +200,9 @@ struct Stamp {
     worktrees: (u64, bool),
     branches: (u64, bool),
     counts_failed: bool,
+    repositories: u64,
+    folder: u64,
+    from: SwitcherFrom,
 }
 
 /// The switcher's cursor and its rows.
@@ -186,6 +210,10 @@ struct Stamp {
 pub struct SwitcherUi {
     /// The row the arrow keys chose. `None`: the one `Enter` opens without a choice.
     pub picked: Option<SwitcherRow>,
+    /// What it was opened with.
+    pub from: SwitcherFrom,
+    /// The path that is typed.
+    pub(crate) folder: TypedFolder,
     rows: RefCell<Option<(Stamp, Rc<Vec<SwitcherRow>>)>>,
     /// Counts the lists that were made, so the drawn one is built again with each.
     made: Cell<u64>,
@@ -198,12 +226,13 @@ impl AppState {
 
     /// `⌘L`, `gw`, **+** and the name in the title bar: opens the switcher with nothing typed,
     /// or closes it.
-    pub fn toggle_switcher(&mut self) {
+    pub fn toggle_switcher(&mut self, from: SwitcherFrom) {
         if self.open_pr.open {
             self.close_open_pull_request();
             return;
         }
         self.open_switcher();
+        self.switcher.from = from;
     }
 
     /// Opens the switcher with nothing typed. A pull request that is being fetched shows with
@@ -225,6 +254,9 @@ impl AppState {
             worktrees: (self.worktrees_seq, self.worktrees_loading),
             branches: (self.branches.version, self.branches.loading),
             counts_failed: self.branches.counts_error.is_some(),
+            repositories: self.repositories.version(),
+            folder: self.switcher.folder.version(),
+            from: self.switcher.from,
         };
         let mut kept = self.switcher.rows.borrow_mut();
         if let Some((of, rows)) = kept.as_ref()
@@ -298,6 +330,15 @@ impl AppState {
                 vec![SwitcherRow::Typed(reference.to_string())],
             );
         }
+        // A folder that can be opened is what was typed; that there is none is said last, since
+        // the words can be part of a name just as well.
+        let mut folder: Vec<SwitcherRow> = self.typed_folder_row().into_iter().collect();
+        let no_folder = folder.extract_if(.., |row| !row.opens()).collect();
+        group(FOLDER_HEADING, folder);
+        let mut repositories = self.switcher_repositories(typed);
+        if self.repositories_come_first() {
+            group(RECENT_HEADING, std::mem::take(&mut repositories));
+        }
         let items = self.open_items.items().iter();
         group(
             "OPEN",
@@ -313,6 +354,7 @@ impl AppState {
                 .collect(),
         );
         if self.workspace.is_none() {
+            group(FOLDER_HEADING, no_folder);
             return rows;
         }
 
@@ -333,6 +375,7 @@ impl AppState {
             worktrees.push(SwitcherRow::Note(note));
         }
         group("WORKTREES", worktrees);
+        group(RECENT_HEADING, repositories);
 
         let refs = &self.branches.refs;
         let requests = refs.pull_requests.iter().filter(|request| {
@@ -386,6 +429,7 @@ impl AppState {
                 .map(|entry| SwitcherRow::Tag(entry.full_name.clone()))
                 .collect(),
         );
+        group(FOLDER_HEADING, no_folder);
         if refs.truncated {
             rows.push(SwitcherRow::Note(
                 "There are more branches and tags than are listed here.".to_string(),
@@ -397,11 +441,12 @@ impl AppState {
     // ----- The choice ---------------------------------------------------------------------
 
     /// The row `Enter` opens: the one that was chosen while it is in the list, else what was
-    /// typed when it is a pull request, else the first row that leads somewhere else.
+    /// typed when it is a pull request or a folder, else the first row that leads somewhere
+    /// else. With nothing to list and nothing typed it is the folder picker.
     pub fn switcher_choice(&self) -> Option<SwitcherRow> {
         let rows = self.switcher_rows();
         if let Some(picked) = &self.switcher.picked
-            && rows.contains(picked)
+            && (rows.contains(picked) || *picked == SwitcherRow::OpenFolder)
         {
             return Some(picked.clone());
         }
@@ -412,21 +457,28 @@ impl AppState {
                 .is_some_and(|w| w.key() == *key && self.config.target.is_checked_out()),
             _ => false,
         };
-        rows.iter().find(|row| row.opens() && !here(row)).cloned()
+        let first = rows.iter().find(|row| row.opens() && !here(row)).cloned();
+        let nothing_typed = self.open_pr.input.text.trim().is_empty();
+        first.or_else(|| (rows.is_empty() && nothing_typed).then_some(SwitcherRow::OpenFolder))
     }
 
-    /// Moves the choice to the row after or before it. Returns the row it is on.
+    /// Moves the choice to the row after or before it, the folder picker being the last. Returns
+    /// the row it is on.
     fn step_switcher(&mut self, back: bool) -> Option<SwitcherRow> {
         let rows = self.switcher_rows();
         let at = self
             .switcher_choice()
             .and_then(|choice| rows.iter().position(|row| *row == choice));
+        let picker = self.switcher_choice() == Some(SwitcherRow::OpenFolder);
         let next = match (at, back) {
+            (None, false) if picker => None,
             (None, false) => rows.iter().find(|row| row.opens()),
+            (None, true) if picker => rows.iter().rev().find(|row| row.opens()),
             (None, true) => None,
             (Some(at), false) => rows[at + 1..].iter().find(|row| row.opens()),
             (Some(at), true) => rows[..at].iter().rev().find(|row| row.opens()),
         };
+        let next = next.or((!back).then_some(&SwitcherRow::OpenFolder));
         if let Some(row) = next.or_else(|| at.map(|at| &rows[at])) {
             self.switcher.picked = Some(row.clone());
         }
@@ -452,6 +504,11 @@ impl AppState {
             SwitcherRow::Fetched(name) => self.open_fetched(name),
             SwitcherRow::Branch(name) => self.compare_branch(name),
             SwitcherRow::Tag(_) => self.browse_switcher_row(row),
+            SwitcherRow::Repository(folder) | SwitcherRow::Folder(folder) => {
+                self.close_open_pull_request();
+                self.open_worktree_from_home(folder);
+            }
+            SwitcherRow::OpenFolder => self.choose_folder_from_switcher(),
         }
     }
 
@@ -575,6 +632,10 @@ pub fn switcher_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         s.close_open_pull_request();
         return true;
     }
+    if is_open_repository_chord(e) {
+        s.open_switcher_row(&SwitcherRow::OpenFolder);
+        return true;
+    }
     if !s.open_pull_request_is_busy()
         && let Some(row) = s.switcher_choice()
     {
@@ -601,10 +662,16 @@ pub fn switcher_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     }
     match ListKey::from_event(e) {
         Some(ListKey::Accept) => {
-            match s.switcher_choice() {
-                Some(row) => s.open_switcher_row(&row),
+            let folder = s.typed_folder_not_looked_at();
+            match (folder, s.switcher_choice()) {
+                // Pasted and confirmed at once: it is looked at as it is opened.
+                (Some(folder), _) if s.switcher.picked.is_none() => {
+                    s.close_open_pull_request();
+                    s.open_repository(folder);
+                }
+                (_, Some(row)) => s.open_switcher_row(&row),
                 // Nothing in the list is what was typed: why it is no pull request either.
-                None => s.submit_open_pull_request(),
+                (_, None) => s.submit_open_pull_request(),
             }
             true
         }
@@ -614,7 +681,7 @@ pub fn switcher_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 if first.as_ref() == Some(&row) {
                     // All the way up, so the heading above the first row shows too.
                     tx.scroll_to_y(SWITCHER_SCROLL_KEY, 0.0);
-                } else {
+                } else if row != SwitcherRow::OpenFolder {
                     tx.scroll_into_view_in(SWITCHER_SCROLL_KEY, row.key());
                 }
             }
@@ -654,7 +721,7 @@ pub(crate) fn mount(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
     } else {
         let input = TextInput::new(&s.open_pr.input)
             .label("Find what to open")
-            .placeholder("Find, or type 412, owner/repo#412 or a link")
+            .placeholder("Find, or type 412, owner/repo#412, a link or a folder")
             .width(None)
             .on_edit(|st: &mut AppState| &mut st.open_pr.input)
             .on_change(|st: &mut AppState, tx: &mut Tx| {
@@ -669,10 +736,10 @@ pub(crate) fn mount(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
         if let Some(list) = rows(s, theme, kit) {
             card = card.child(list);
         }
-        if s.workspace.is_none() {
+        if s.offers_repositories_for_a_number() {
             card = card.child(number_repositories(s, theme, kit));
         }
-        card
+        card.child(open_folder_line(s, theme, kit))
     };
 
     if let Some(error) = &s.open_pr.error {
@@ -906,6 +973,49 @@ fn row_el(s: &AppState, of: &SwitcherRow, chosen: bool, theme: &GuiTheme, kit: &
             Some(entry) => ref_row(s, of, entry, theme, kit),
             None => return el(),
         },
+        SwitcherRow::Repository(folder) => match s.listed_repository(folder) {
+            Some(repository) => {
+                let name = repository.name.clone();
+                folder_row(s, name, folder, theme, kit)
+            }
+            None => return el(),
+        },
+        SwitcherRow::Folder(root) => {
+            let name = format!("Open {}", s.config_paths.display(root));
+            let detail = if s.typed_folder_is_inside() {
+                "The repository that folder is in"
+            } else {
+                "A repository on this machine"
+            };
+            let label = format!("{name}. {detail}");
+            lines(
+                &FILES_ICON,
+                text(name).truncate_middle(),
+                text(detail),
+                None,
+                theme,
+                kit,
+            )
+            .label(label)
+        }
+        SwitcherRow::OpenFolder => row()
+            .gap(8.0)
+            .center_y()
+            .label("Open a folder")
+            .help("Choose the folder of a repository")
+            .child(
+                icon(&FILES_ICON, 16.0)
+                    .color(theme.ink_secondary)
+                    .a11y_hidden(),
+            )
+            .child(
+                text("Open a Folder…")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .font(theme.ui(kit))
+                    .color(theme.ink),
+            )
+            .child(small(OPEN_REPOSITORY_KEY_LABEL.to_string())),
     };
     let card = if of.offers().len() > 1 {
         let of = of.clone();
@@ -935,8 +1045,38 @@ fn row_el(s: &AppState, of: &SwitcherRow, chosen: bool, theme: &GuiTheme, kit: &
     card
 }
 
+/// **Open a Folder…**, below the list and not in it, so it is in sight however long the list is.
+fn open_folder_line(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    let chosen = s.switcher_choice() == Some(SwitcherRow::OpenFolder);
+    col()
+        .w_full()
+        .pt(6.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], theme.border_subtle)
+        .child(row_el(s, &SwitcherRow::OpenFolder, chosen, theme, kit))
+}
+
+/// A repository opened before, with its folder, which tells two of one name apart.
+fn folder_row(s: &AppState, name: String, folder: &Path, theme: &GuiTheme, kit: &Kit) -> El {
+    let shown = s.config_paths.display(folder);
+    let label = format!("Open {name}, {shown}");
+    let shown = text(shown).truncate_middle();
+    lines(&FILES_ICON, text(name), shown, None, theme, kit).label(label)
+}
+
 /// A row of an icon, a name with what it is on the line below, and what can be done to it.
 fn two_lines(
+    glyph: &'static rune::Icon,
+    name: El,
+    detail: El,
+    end: Option<El>,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
+    lines(glyph, name, detail.truncate(), end, theme, kit)
+}
+
+/// [`two_lines`], with `detail` shortened the way its caller chose.
+fn lines(
     glyph: &'static rune::Icon,
     name: El,
     detail: El,
@@ -954,7 +1094,7 @@ fn two_lines(
                 .min_w(0.0)
                 .gap(2.0)
                 .child(name.truncate().font(theme.ui(kit)).color(theme.ink))
-                .child(detail.truncate().font(theme.small(kit)).color(theme.muted)),
+                .child(detail.font(theme.small(kit)).color(theme.muted)),
         )
         .children(end)
 }

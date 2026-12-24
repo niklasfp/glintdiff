@@ -643,8 +643,10 @@ fn the_open_pull_request_prompt_suggests_rows_of_the_first_view() {
     assert_eq!(rt.state.queue.suggestions().len(), 1);
     assert_eq!(rt.state.queue.suggestions()[0].row.item.key.number, 2);
 
-    // `↓` chooses it; an edit of what is typed lets go of it again.
+    // The arrows choose it, here on the way back from the line below the list; an edit of what is
+    // typed lets go of it again.
     window_key(&mut rt, Key::Down, plain());
+    window_key(&mut rt, Key::Up, plain());
     assert_eq!(rt.state.switcher.picked, Some(suggested(&rt.state)));
     click_shown(&mut rt, crate::pull_request_ui::OPEN_PR_INPUT_KEY);
     // A space leaves the same suggestions, so only the edit can let go of the choice.
@@ -658,6 +660,7 @@ fn the_open_pull_request_prompt_suggests_rows_of_the_first_view() {
     rt.update(|s, _| s.open_pr.input = rune::TextEdit::new("infra".to_string()));
     frames(&mut rt);
     window_key(&mut rt, Key::Down, plain());
+    window_key(&mut rt, Key::Up, plain());
     assert_eq!(rt.state.switcher.picked, Some(suggested(&rt.state)));
     window_key(&mut rt, Key::Enter, plain());
     frames(&mut rt);

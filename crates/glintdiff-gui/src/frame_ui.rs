@@ -38,6 +38,7 @@ use crate::panel_toggle::{SidePanel, toggle_button};
 use crate::places::MainPlace;
 use crate::rows::NavRows;
 use crate::strip_ui::{OpenKind, SETTINGS_ICON};
+use crate::switcher_folders::SwitcherFrom;
 use crate::theme::GuiTheme;
 use crate::{
     AppState, InspectorTab, MIN_INSPECTOR_WIDTH, MIN_NAV_WIDTH, MainViewMode, NavScope,
@@ -1623,7 +1624,7 @@ fn name_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         })
         .hover(theme.hover)
         .cursor(Cursor::Pointer)
-        .on_press(|st: &mut AppState| st.toggle_switcher())
+        .on_press(|st: &mut AppState| st.toggle_switcher(SwitcherFrom::Name))
         .child(name)
         .child(
             text("▾")

@@ -352,7 +352,10 @@ impl OpenItems {
     pub(crate) fn of_worktree(&self, path: &Path) -> Option<u64> {
         self.items
             .iter()
-            .find(|item| item.target.is_checked_out() && item.tree == path)
+            .find(|item| {
+                // The path is written with its links or without them.
+                item.target.is_checked_out() && (item.tree == path || item.workdir == path)
+            })
             .map(|item| item.id)
     }
 
