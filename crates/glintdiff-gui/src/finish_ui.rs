@@ -39,6 +39,7 @@ use crate::changes_ui::panel_heading;
 use crate::focus_ui::{SIDE_PANEL_KEY, SIDE_PANEL_SCROLL_KEY, pane_region};
 use crate::frame_ui::WindowTab;
 use crate::theme::GuiTheme;
+use crate::unsaved_ui::Unsaved;
 use crate::views::rows_land_at_once;
 use crate::{AppState, InspectorTab, PUBLISH_INPUT_KEY};
 
@@ -137,14 +138,17 @@ impl FinishUi {
         }
     }
 
-    pub(crate) fn unsaved(&self) -> impl Iterator<Item = &'static str> {
-        let typed = |review: &UnsentReview| !review.summary.text.trim().is_empty();
-        let on_its_way = self.on_its_way.as_ref().is_some_and(typed);
-        let not_sent = self.not_sent.iter().any(typed);
+    /// The summaries that would be lost with the window, each with its pull request.
+    pub(crate) fn unsaved(&self) -> impl Iterator<Item = Unsaved> {
+        let on_its_way = self.on_its_way.iter().map(|r| (REVIEW_ON_ITS_WAY, r));
+        let not_sent = self.not_sent.iter().map(|r| (REVIEW_NOT_SENT, r));
         on_its_way
-            .then_some(REVIEW_ON_ITS_WAY)
-            .into_iter()
-            .chain(not_sent.then_some(REVIEW_NOT_SENT))
+            .chain(not_sent)
+            .filter(|(_, review)| !review.summary.text.trim().is_empty())
+            .map(|(what, review)| {
+                let place = Some(review.written_for.name());
+                Unsaved::text(what, place, &review.summary.text)
+            })
     }
 
     /// The review that was on its way will not be answered for.
@@ -311,6 +315,12 @@ impl AppState {
             ),
             None => format!("{own} No pull request is known here now."),
         })
+    }
+
+    /// The pull request the summary in the form is written for.
+    pub(crate) fn summary_is_for(&self) -> Option<String> {
+        let own = self.changes.finish.written_for.as_ref();
+        own.map(WrittenFor::name)
     }
 
     /// The pull request the reviewer can take in place of the form's own.

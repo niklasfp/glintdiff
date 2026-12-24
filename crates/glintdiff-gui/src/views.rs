@@ -3506,6 +3506,26 @@ fn palette_row_el(
     r
 }
 
+impl AppState {
+    /// Where the comment in the composer goes: a line, a file, or the branch.
+    pub(crate) fn composer_place(&self) -> String {
+        // An edit names the comment's own file, which need not be the one in the pane.
+        let path = match &self.composer_editing {
+            Some(target) => target.path.as_deref(),
+            None => self.selected_path.as_deref(),
+        };
+        match (path, self.composer_line) {
+            // A line of the old file is not the line of that number the reviewer sees at right.
+            (Some(p), Some(l)) if self.composer_side == DiffSide::Old => {
+                format!("{p}:{l} (old side)")
+            }
+            (Some(p), Some(l)) => format!("{p}:{l}"),
+            (Some(p), None) => p.to_string(),
+            _ => "branch".to_string(),
+        }
+    }
+}
+
 fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El>) {
     if !s.composer_open {
         return;
@@ -3561,18 +3581,7 @@ fn mount_composer(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<
         Some(_) => ("Edit review comment", "Edit comment", "Save Edit"),
         None => ("New review comment", "Comment", "Save Comment"),
     };
-    // An edit names the comment's own file, which need not be the one in the pane.
-    let path = match &s.composer_editing {
-        Some(target) => target.path.as_deref(),
-        None => s.selected_path.as_deref(),
-    };
-    let anchor = match (path, s.composer_line) {
-        // A line of the old file is not the line of that number the reviewer sees at right.
-        (Some(p), Some(l)) if s.composer_side == DiffSide::Old => format!("{p}:{l} (old side)"),
-        (Some(p), Some(l)) => format!("{p}:{l}"),
-        (Some(p), None) => p.to_string(),
-        _ => "branch".to_string(),
-    };
+    let anchor = s.composer_place();
 
     let dialog = col()
         .key("comment-composer")

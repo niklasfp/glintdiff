@@ -29,17 +29,13 @@ use std::time::Duration;
 
 use chrono::Utc;
 use glintdiff_core::ReviewWorkspace;
-use glintdiff_core::assistant::code_mode::AssistantMode;
 use glintdiff_core::assistant::runner::AssistantRunners;
 use glintdiff_core::git::{DiffTarget, GitRepository};
 use glintdiff_core::pull_request::PullRequestRef;
 use glintdiff_core::recent::{RecentRepositories, repository_name};
-use glintdiff_core::thread_actions::REPLY_DRAFT;
 use glintdiff_core::watch::DirtyWatcher;
 use glintdiff_core::worker::WorkerNotify;
-use rune::{
-    El, FileDialogOptions, FileDialogResult, Key, KeyEvent, MenuItem, Tx, col, el, row, text,
-};
+use rune::{El, FileDialogOptions, FileDialogResult, Key, KeyEvent, MenuItem, Tx};
 use rune_kit::Kit;
 
 use crate::WorkspaceView;
@@ -47,6 +43,7 @@ use crate::home_ui::HOME_KEY;
 use crate::open_items::ItemTarget;
 use crate::pull_request_ui::repository_label;
 use crate::theme::GuiTheme;
+use crate::unsaved_ui::{Unsaved, UnsavedConfirmKeys, mount_unsaved_confirm_dialog, scroll_key};
 use crate::worker::AfterReload;
 use crate::{AppState, COMPOSER_INPUT_KEY, GuiConfig, PUBLISH_INPUT_KEY};
 
@@ -57,6 +54,8 @@ pub const SWITCH_DIALOG_KEY: &str = "switch-repository-dialog";
 pub const SWITCH_KEEP_KEY: &str = "switch-repository-keep";
 /// Rune key of the button that gives the text up and goes on.
 pub const SWITCH_DISCARD_KEY: &str = "switch-repository-discard";
+/// Rune key of the list of what would be lost.
+pub const SWITCH_DRAFTS_KEY: &str = "switch-repository-drafts";
 
 /// Everything opened on a background thread for a repository switch, ready to attach on the
 /// UI thread without blocking.
@@ -117,8 +116,8 @@ pub(crate) enum Switch {
 /// A switch that waits for the answer to "give up what is not saved?".
 pub(crate) struct PendingSwitch {
     switch: Switch,
-    /// What would be lost, each as a line of the dialog.
-    drafts: Vec<&'static str>,
+    /// What would be lost.
+    drafts: Vec<Unsaved>,
     /// The button `Enter` presses. It starts on the one that loses nothing.
     discard_selected: bool,
 }
@@ -142,7 +141,7 @@ impl PendingSwitch {
         }
     }
 
-    pub(crate) fn drafts(&self) -> &[&'static str] {
+    pub(crate) fn drafts(&self) -> &[Unsaved] {
         &self.drafts
     }
 }
@@ -565,53 +564,6 @@ impl AppState {
         }
     }
 
-    /// What a switch would lose: text the reviewer typed and has not saved or sent, and an
-    /// answer that is still being written. One line each, as the dialog lists them.
-    ///
-    /// Looks at the text buffers directly rather than the modal-open flags, so text that was
-    /// hidden without being explicitly cancelled is never silently lost.
-    pub(crate) fn unsaved_drafts(&self) -> Vec<&'static str> {
-        let typed = |edit: &rune::TextEdit| !edit.text.trim().is_empty();
-        let mut drafts = Vec::new();
-        if typed(&self.composer_body) {
-            drafts.push("The comment you are writing");
-        }
-        if typed(&self.publish_summary) {
-            drafts.push("The review summary you are writing");
-        }
-        drafts.extend(self.changes.finish.unsaved());
-        let reply_confirming = matches!(
-            &self.thread_dialog,
-            Some(crate::thread_actions_ui::ThreadDialog::Confirm { pending, .. })
-                if matches!(pending.action, glintdiff_core::thread_actions::ThreadAction::Reply(_))
-        );
-        // One put aside, or one GitHub refused, waits for its thread's composer to open again.
-        let kept = self.thread_actions.kept_reply_drafts(self.pr_threads());
-        if (typed(&self.thread_reply) || reply_confirming) && !kept.contains(&REPLY_DRAFT) {
-            drafts.push(REPLY_DRAFT);
-        }
-        drafts.extend(kept);
-        if self.thread_actions.reply_on_its_way() {
-            drafts.push("The reply GitHub has not taken yet");
-        }
-        if typed(&self.assistant_input) {
-            drafts.push("The question to the assistant you have not sent");
-        }
-        if self
-            .assistant_runners
-            .is_busy(AssistantMode::ReviewReadOnly)
-        {
-            drafts.push("The answer the assistant is still writing");
-        }
-        if self.assistant_runners.is_busy(AssistantMode::Code) {
-            drafts.push("The change the Code Mode agent is still making");
-        }
-        if self.patterns_ui.form.draft_is_unsaved() {
-            drafts.push("The issue tracker pattern you are adding");
-        }
-        drafts
-    }
-
     // ----- The question -------------------------------------------------------------------
 
     /// "Keep editing": the switch is dropped and nothing changes.
@@ -696,7 +648,7 @@ impl AppState {
         let switch = Switch::Target { target, then };
         let mut drafts = self.unsaved_drafts();
         // It is kept with its review, whichever one shows.
-        drafts.retain(|draft| *draft != glintdiff_core::providers::REVIEW_NOT_SENT);
+        drafts.retain(|draft| draft.what != glintdiff_core::providers::REVIEW_NOT_SENT);
         if drafts.is_empty() {
             self.switch_now(switch, false);
         } else {
@@ -1277,10 +1229,10 @@ pub fn menu_items(menu: &FileMenu) -> Vec<MenuItem<AppState>> {
     ]
 }
 
-/// Keys of the question about unsaved text: `Esc` keeps editing, `Tab` and the arrows move
-/// between the two buttons, `Enter` presses the one that is selected, which is "Keep
+/// Keys of the question about unsaved text: `Esc` keeps editing, `Tab`, `←` and `→` move between
+/// the two buttons, the other arrows and the page keys scroll the list, `Enter` presses the one that is selected, which is "Keep
 /// editing" until it is moved.
-pub fn switch_confirm_key(s: &mut AppState, e: &KeyEvent) -> bool {
+pub fn switch_confirm_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(pending) = &mut s.repository.confirm else {
         return false;
     };
@@ -1296,113 +1248,11 @@ pub fn switch_confirm_key(s: &mut AppState, e: &KeyEvent) -> bool {
         }
         // Nothing else answers: a focused button is answered with `Enter`, as the selection
         // says, and not with `Space`.
-        _ => {}
+        _ => {
+            scroll_key(SWITCH_DRAFTS_KEY, &e.key, tx);
+        }
     }
     true
-}
-
-/// Element keys for an unsaved-drafts confirmation modal dialog.
-pub(crate) struct UnsavedConfirmKeys {
-    pub(crate) scrim: &'static str,
-    pub(crate) layer: &'static str,
-    pub(crate) dialog: &'static str,
-    pub(crate) drafts: &'static str,
-    pub(crate) discard: &'static str,
-    pub(crate) keep: &'static str,
-}
-
-/// Mounts a modal confirmation dialog listing unsaved drafts, with a danger discard button on
-/// the left and a default-selected "Keep editing" button on the right.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn mount_unsaved_confirm_dialog(
-    keys: UnsavedConfirmKeys,
-    title: &'static str,
-    drafts: &[impl std::fmt::Display],
-    discard_label: &'static str,
-    discard_selected: bool,
-    on_discard: impl Fn(&mut AppState, &mut Tx) + 'static,
-    on_keep: impl Fn(&mut AppState, &mut Tx) + 'static,
-    theme: &GuiTheme,
-    kit: &Kit,
-    overlays: &mut Vec<El>,
-) {
-    let scrim = crate::dialog_ui::scrim(keys.scrim, theme);
-
-    let mut lost = col().key(keys.drafts).w_full().gap(3.0);
-    for draft in drafts {
-        lost = lost.child(
-            text(format!("• {draft}"))
-                .wrap()
-                .font(theme.ui(kit))
-                .color(theme.ink),
-        );
-    }
-
-    let button = |key: &'static str, label: &'static str, selected: bool, danger: bool| {
-        let ink = if danger { theme.crit } else { theme.ink };
-        row()
-            .key(key)
-            .role("button")
-            .label(label)
-            .checked(selected)
-            .px(12.0)
-            .py(5.0)
-            .radius(5.0)
-            .fill(theme.panel)
-            .border(
-                if selected { 2.0 } else { 1.0 },
-                if selected {
-                    theme.border_focus
-                } else {
-                    theme.border
-                },
-            )
-            .child(text(label).font(theme.small(kit)).color(ink))
-    };
-
-    let dialog = col()
-        .key(keys.dialog)
-        .role("dialog")
-        .label(title)
-        .w(520.0)
-        .radius(9.0)
-        .padding(16.0)
-        .gap(10.0)
-        .fill(theme.bg)
-        .border(1.0, theme.warn)
-        .child(text(title).font(theme.ui_semibold(kit)).color(theme.ink))
-        .child(
-            text("This is not saved and will be lost:")
-                .font(theme.ui(kit))
-                .color(theme.muted),
-        )
-        .child(lost)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .pt(4.0)
-                .child(el().grow(1.0))
-                .child(
-                    button(keys.discard, discard_label, discard_selected, true)
-                        .on_press(on_discard),
-                )
-                .child(
-                    button(keys.keep, "Keep editing", !discard_selected, false).on_press(on_keep),
-                ),
-        );
-
-    let layer = col()
-        .key(keys.layer)
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .pt(120.0)
-        .items_center()
-        .child(crate::dialog_ui::modal_trap(dialog, keys.dialog));
-
-    overlays.push(scrim);
-    overlays.push(layer);
 }
 
 /// Mounts the question about unsaved text when a switch waits for its answer.
@@ -1416,7 +1266,7 @@ pub fn mount_switch_confirm(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays:
             scrim: "switch-repository-scrim",
             layer: "switch-repository-layer",
             dialog: SWITCH_DIALOG_KEY,
-            drafts: "switch-repository-drafts",
+            drafts: SWITCH_DRAFTS_KEY,
             discard: SWITCH_DISCARD_KEY,
             keep: SWITCH_KEEP_KEY,
         },

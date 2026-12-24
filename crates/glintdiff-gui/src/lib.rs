@@ -69,6 +69,7 @@ pub mod syntax;
 pub mod syntax_run;
 pub mod theme;
 pub mod thread_actions_ui;
+pub mod unsaved_ui;
 pub mod updates_ui;
 pub mod views;
 pub mod worker;
@@ -4363,7 +4364,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.switch_awaits_answer() {
         s.pending_g = false;
-        return repository_ui::switch_confirm_key(s, e);
+        return repository_ui::switch_confirm_key(s, e, tx);
     }
 
     // Open Repository: `⌘O` on macOS, and `Ctrl+Shift+O` (`⌘⇧O`) everywhere. `Ctrl-o`
@@ -5762,6 +5763,8 @@ pub const QUIT_CONFIRM_UPDATE_SCENE: &str = "quit-confirm-update";
 /// Opens the quit-confirmation modal with realistic unsaved drafts and an active assistant task
 /// for deterministic headless scenes.
 fn quit_confirm_scene(s: &mut AppState, reason: rune::QuitReason) {
+    use unsaved_ui::Unsaved;
+
     s.switch_workspace_view(WorkspaceView::Review, None);
     s.diff_layout = DiffLayoutMode::SideBySide;
     s.inspector_open = false;
@@ -5782,9 +5785,19 @@ fn quit_confirm_scene(s: &mut AppState, reason: rune::QuitReason) {
     s.open_quit_confirm_scene(
         reason,
         vec![
-            "The comment you are writing",
-            "The question to the assistant you have not sent",
-            "The answer the assistant is still writing",
+            Unsaved::text(
+                "The comment you are writing",
+                Some("src/orders/checkout.rs:48".into()),
+                "This rounds the discount twice: once here and once in the total. Should the \
+                 line keep the exact amount, so that only the total is rounded? The tests for \
+                 the export expect that.",
+            ),
+            Unsaved::text(
+                "The question to the assistant you have not sent",
+                None,
+                "Which callers pass a discount of more than 100?",
+            ),
+            Unsaved::named("The answer the assistant is still writing"),
         ],
     );
 }

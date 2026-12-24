@@ -50,6 +50,7 @@ mod shared_file;
 mod suggestions;
 mod switcher;
 mod switcher_refs;
+mod unsaved;
 
 use crate::compare_ui::CompareMode;
 use crate::{
@@ -6385,7 +6386,7 @@ fn unsaved_text_is_not_given_up_without_asking() {
     assert!(
         frame_texts(&rt)
             .iter()
-            .any(|t| t == "• The comment you are writing"),
+            .any(|t| t == "The comment you are writing"),
         "{:?}",
         frame_texts(&rt)
     );
@@ -19183,7 +19184,8 @@ fn a_thread_dialog_closes_when_its_thread_leaves_and_keeps_the_reply() {
     assert!(
         rt.state
             .unsaved_drafts()
-            .contains(&"The reply to a GitHub thread you are writing")
+            .iter()
+            .any(|draft| draft == &"The reply to a GitHub thread you are writing")
     );
     let mut gone = github_threads_context_to_act_on(&rt);
     gone.pull_request

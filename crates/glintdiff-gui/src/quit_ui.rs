@@ -17,8 +17,9 @@ use glintdiff_core::assistant::runner::AssistantRunners;
 use rune::{El, Key, KeyEvent, QuitReason, QuitResponse, TextEdit, Tx};
 use rune_kit::Kit;
 
-use crate::repository_ui::{SWITCH_DIALOG_KEY, UnsavedConfirmKeys, mount_unsaved_confirm_dialog};
+use crate::repository_ui::SWITCH_DIALOG_KEY;
 use crate::theme::GuiTheme;
+use crate::unsaved_ui::{Unsaved, UnsavedConfirmKeys, mount_unsaved_confirm_dialog, scroll_key};
 use crate::{AppState, COMPOSER_INPUT_KEY, PUBLISH_INPUT_KEY};
 
 /// Rune key of the quit-confirmation dialog. It takes the keyboard while open.
@@ -28,14 +29,17 @@ pub const QUIT_KEEP_KEY: &str = "quit-confirm-keep";
 /// Rune key of the button that discards unsaved drafts and quits (or restarts to update).
 pub const QUIT_DISCARD_KEY: &str = "quit-confirm-discard";
 
+/// Rune key of the list of what would be lost.
+pub const QUIT_DRAFTS_KEY: &str = "quit-confirm-drafts";
+
 /// What the status line says while a quit waits for the settings to be written.
 const SAVING: &str = "Saving the settings before GlintDiff closes…";
 
 /// A quit or update-restart request waiting for the reviewer's confirmation.
 pub(crate) struct PendingQuit {
     reason: QuitReason,
-    /// What would be lost, each as a line of the dialog.
-    drafts: Vec<&'static str>,
+    /// What would be lost.
+    drafts: Vec<Unsaved>,
     /// The button `Enter` presses. Starts on "Keep editing" so an accidental `Enter` loses nothing.
     discard_selected: bool,
 }
@@ -64,7 +68,7 @@ impl PendingQuit {
         }
     }
 
-    pub(crate) fn drafts(&self) -> &[&'static str] {
+    pub(crate) fn drafts(&self) -> &[Unsaved] {
         &self.drafts
     }
 }
@@ -123,10 +127,13 @@ impl AppState {
     /// Allows the quit when nothing would be lost, and asks otherwise.
     fn ask_to_quit(&mut self, reason: QuitReason, tx: &mut Tx) -> QuitResponse {
         let mut drafts = self.unsaved_drafts();
-        drafts.extend(self.settings.unfinished(&self.app_config));
+        let unfinished = self.settings.unfinished(&self.app_config);
+        drafts.extend(unfinished.into_iter().map(Unsaved::named));
         let answered = self.quit_answer.is_some();
         if !answered && self.settings.writes.is_writing() {
-            drafts.push("A change in Settings that is still being saved");
+            drafts.push(Unsaved::named(
+                "A change in Settings that is still being saved",
+            ));
         }
         if drafts.is_empty() && (answered || !self.has_unsaved_settings()) {
             self.quit_confirm = None;
@@ -239,11 +246,7 @@ impl AppState {
     }
 
     /// Opens the quit-confirmation dialog with canned drafts for deterministic headless scenes.
-    pub(crate) fn open_quit_confirm_scene(
-        &mut self,
-        reason: QuitReason,
-        drafts: Vec<&'static str>,
-    ) {
+    pub(crate) fn open_quit_confirm_scene(&mut self, reason: QuitReason, drafts: Vec<Unsaved>) {
         self.quit_confirm = Some(PendingQuit {
             reason,
             drafts,
@@ -260,7 +263,8 @@ pub fn on_quit_request(s: &mut AppState, reason: QuitReason, tx: &mut Tx) -> Qui
 }
 
 /// Keys of the quit-confirmation dialog: `Esc` keeps editing, `Tab` and the horizontal arrows
-/// move between the two buttons, `Enter` presses the selected button (starting on "Keep editing").
+/// move between the two buttons, the other arrows and the page keys scroll the list, `Enter`
+/// presses the selected button (starting on "Keep editing").
 pub fn quit_confirm_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(pending) = &mut s.quit_confirm else {
         return false;
@@ -275,8 +279,10 @@ pub fn quit_confirm_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 s.cancel_quit(tx);
             }
         }
-        // Ignore all other keys while awaiting an explicit answer.
-        _ => {}
+        // Nothing else answers.
+        _ => {
+            scroll_key(QUIT_DRAFTS_KEY, &e.key, tx);
+        }
     }
     true
 }
@@ -287,16 +293,17 @@ pub fn mount_quit_confirm(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &
         return;
     };
 
-    let mut drafts: Vec<String> = pending.drafts().iter().map(|d| (*d).to_string()).collect();
+    let mut drafts = pending.drafts().to_vec();
     if s.has_unsaved_settings() {
-        drafts.extend(crate::settings::unsaved_names(s, theme, kit));
+        let names = crate::settings::unsaved_names(s, theme, kit);
+        drafts.extend(names.into_iter().map(Unsaved::named));
     }
     mount_unsaved_confirm_dialog(
         UnsavedConfirmKeys {
             scrim: "quit-confirm-scrim",
             layer: "quit-confirm-layer",
             dialog: QUIT_DIALOG_KEY,
-            drafts: "quit-confirm-drafts",
+            drafts: QUIT_DRAFTS_KEY,
             discard: QUIT_DISCARD_KEY,
             keep: QUIT_KEEP_KEY,
         },

@@ -216,6 +216,25 @@ pub const REPLY_DRAFT: &str = "The reply to a GitHub thread you are writing";
 pub const REPLY_DRAFT_OF_GONE_THREAD: &str =
     "The reply you kept for a GitHub thread that is not in the pull request any more";
 
+/// A reply that waits for its thread's composer to open again: put aside, or not taken by GitHub.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeptReply<'a> {
+    pub thread_id: &'a str,
+    /// `None` when the pull request does not have the thread any more.
+    pub thread: Option<&'a PrReviewThread>,
+    pub text: &'a str,
+}
+
+impl KeptReply<'_> {
+    /// Its line in the question about unsaved text.
+    pub fn draft(&self) -> &'static str {
+        match self.thread {
+            Some(_) => REPLY_DRAFT,
+            None => REPLY_DRAFT_OF_GONE_THREAD,
+        }
+    }
+}
+
 /// The thread actions of one frontend: the one on its way, and the replies GitHub did not
 /// take, kept per thread for the next time its reply composer opens. One per frontend, in
 /// memory only; neither frontend keeps this state itself.
@@ -324,19 +343,44 @@ impl ThreadActions {
         self.kept_replies.get(thread_id).map(String::as_str)
     }
 
-    /// What leaving the review would lose of the kept replies, each as a line for the question
-    /// about unsaved text: [`REPLY_DRAFT`] for a thread of `shown`, the threads of the pull
-    /// request as it was last read, and [`REPLY_DRAFT_OF_GONE_THREAD`] for one that is not
-    /// there any more.
+    /// The replies that are kept, the ones to a thread of `shown` first and in its order: the
+    /// threads of the pull request as it was last read. The rest are of threads it does not have
+    /// any more.
+    pub fn kept_replies<'a>(&'a self, shown: &'a [PrReviewThread]) -> Vec<KeptReply<'a>> {
+        let mut kept: Vec<KeptReply<'a>> = shown
+            .iter()
+            .filter_map(|thread| {
+                Some(KeptReply {
+                    thread_id: &thread.id,
+                    thread: Some(thread),
+                    text: self.kept_reply(&thread.id)?,
+                })
+            })
+            .collect();
+        let mut gone: Vec<KeptReply<'a>> = self
+            .kept_replies
+            .iter()
+            .filter(|(id, _)| !shown.iter().any(|thread| &thread.id == *id))
+            .map(|(id, text)| KeptReply {
+                thread_id: id,
+                thread: None,
+                text,
+            })
+            .collect();
+        gone.sort_by_key(|reply| reply.thread_id);
+        kept.extend(gone);
+        kept
+    }
+
+    /// What leaving the review would lose of the kept replies, each kind once
+    /// ([`KeptReply::draft`]), for a question about unsaved text that shows no text.
     pub fn kept_reply_drafts(&self, shown: &[PrReviewThread]) -> Vec<&'static str> {
-        let is_shown = |id: &String| shown.iter().any(|thread| &thread.id == id);
-        let mut drafts = Vec::new();
-        if self.kept_replies.keys().any(is_shown) {
-            drafts.push(REPLY_DRAFT);
-        }
-        if self.kept_replies.keys().any(|id| !is_shown(id)) {
-            drafts.push(REPLY_DRAFT_OF_GONE_THREAD);
-        }
+        let mut drafts: Vec<_> = self
+            .kept_replies(shown)
+            .iter()
+            .map(KeptReply::draft)
+            .collect();
+        drafts.dedup();
         drafts
     }
 
@@ -561,6 +605,19 @@ mod tests {
             actions.kept_reply_drafts(&threads[1..]),
             [REPLY_DRAFT, REPLY_DRAFT_OF_GONE_THREAD]
         );
+        let kept = |shown: &[PrReviewThread]| -> Vec<(String, bool, String)> {
+            let replies = actions.kept_replies(shown);
+            let told = |r: &KeptReply| (r.thread_id.into(), r.thread.is_some(), r.text.into());
+            replies.iter().map(told).collect()
+        };
+        assert_eq!(
+            kept(&threads[1..]),
+            [
+                ("PRRT_2".into(), true, "Done.".into()),
+                ("PRRT_1".into(), false, "Fixed.".into())
+            ]
+        );
+        assert_eq!(actions.kept_reply_drafts(&threads), [REPLY_DRAFT]);
         actions.review_changed();
         assert!(actions.kept_reply_drafts(&[]).is_empty());
     }
