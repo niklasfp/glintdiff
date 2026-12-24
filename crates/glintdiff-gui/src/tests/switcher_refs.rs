@@ -200,6 +200,7 @@ fn a_row_says_what_is_known_of_it() {
             for row in &mut s.branches.refs.rows {
                 (row.ahead, row.counts_unavailable) = (None, unavailable);
             }
+            s.branches.counts_in_flight = !unavailable;
             s.branches.version += 1;
         });
         settle(&mut rt);
@@ -240,15 +241,17 @@ fn every_kind_of_row_is_opened_compared_and_read_by_key() {
         assert_eq!(compared(&rt.state), Some(head), "{row:?}");
     }
 
-    // The files are read with `Enter` on a tag and with `⌘Enter` on the others.
-    for (row, mods) in [
-        (tag(), plain()),
-        (branch(IDLE), command()),
-        (request(), command()),
+    // The files are read with `Enter` on a tag, with `⌘Enter` on a branch and a pull request,
+    // and with `⌘B` on a worktree, whose two first keys do something else.
+    for (row, key, mods) in [
+        (tag(), Key::Enter, plain()),
+        (branch(IDLE), Key::Enter, command()),
+        (request(), Key::Enter, command()),
+        (linked(), Key::Text("b".into()), command()),
     ] {
         let mut rt = window(&fx);
         go_to(&mut rt, &row);
-        press(&mut rt, Key::Enter, mods);
+        press(&mut rt, key, mods);
         settle(&mut rt);
         assert_eq!(rt.state.tab(), WindowTab::Code, "{row:?}");
         assert!(rt.state.is_read_only_browse(), "{row:?}");
@@ -426,7 +429,7 @@ fn a_folder_that_is_not_there_is_not_opened_and_can_be_compared() {
 }
 
 #[test]
-fn the_rows_on_screen_are_counted_first() {
+fn only_the_rows_on_screen_are_counted() {
     let fx = fixture();
     let mut rt = window(&fx);
     over_the_sample(&mut rt);
@@ -439,25 +442,23 @@ fn the_rows_on_screen_are_counted_first() {
             (request.ahead, request.counts_unavailable) = (None, false);
         }
         let rows = s.switcher_rows();
-        let first = rows
+        let of = |row: SwitcherRow| rows.iter().position(|at| *at == row).unwrap();
+        let worktrees = rows
             .iter()
-            .position(|row| *row == branch("refs/remotes/upstream/trunk"));
-        s.switcher.in_view = first.unwrap()..first.unwrap() + 1;
+            .position(|row| matches!(row, SwitcherRow::Worktree(_)));
+        let request = SwitcherRow::Fetched("refs/glintdiff/pr/origin/142/head".into());
+        s.switcher.in_view = worktrees.unwrap()..of(request) + 1;
         s.request_branch_counts();
     });
     let asked = &rt.state.branches.pending_keys;
-    assert_eq!(asked[0], "refs/remotes/upstream/trunk", "{asked:?}");
-    // Then the others: the branch of a worktree too, a pull request, and never a tag.
-    for key in [
-        "refs/heads/feat/repo-view",
-        "refs/glintdiff/pr/origin/142/head",
-    ] {
+    // The branch of a worktree too, and a pull request.
+    for key in ["refs/heads/main", "refs/glintdiff/pr/origin/142/head"] {
         assert!(asked.iter().any(|asked| asked == key), "{key} in {asked:?}");
     }
-    assert!(
-        !asked.iter().any(|asked| asked.starts_with("refs/tags/")),
-        "{asked:?}"
-    );
+    // Nothing below them.
+    for below in ["refs/heads/feat/repo-view", "refs/remotes/upstream/trunk"] {
+        assert!(!asked.iter().any(|asked| asked == below), "{asked:?}");
+    }
 }
 
 #[test]
@@ -551,4 +552,81 @@ fn what_could_not_be_read_is_said_in_the_list() {
     });
     settle(&mut rt);
     assert_eq!(notes(&rt.state), ["The refs cannot be read."]);
+}
+
+#[test]
+fn the_footer_names_every_key_of_a_worktree() {
+    let fx = fixture();
+    let mut rt = window(&fx);
+    go_to(&mut rt, &linked());
+    let drawn = drawn_text(&rt);
+    let footer = if cfg!(target_os = "macos") {
+        "Enter open · ⌘Enter compare · ⌘B its files · ⇧⌘C copy path · ⌘E editor"
+    } else {
+        "Enter open · Ctrl+Enter compare · Ctrl+B its files · Ctrl+Shift+C copy path · Ctrl+E editor"
+    };
+    assert!(drawn.contains(footer), "{drawn}");
+}
+
+/// `count` more branches than the fixture has, all of the commit that is checked out.
+fn with_branches(count: usize) -> Fixture {
+    let fx = fixture();
+    let names: Vec<String> = (1..=count).map(|n| format!("topic/{n:03}")).collect();
+    for name in names {
+        let out = Command::new("git")
+            .args(["branch", "-q", &name])
+            .current_dir(&fx.config.repo_path)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "{name}");
+    }
+    fx
+}
+
+fn counted(s: &AppState, name: &str) -> bool {
+    let entry = s.branches.refs.find(&format!("refs/heads/{name}"));
+    entry.expect(name).ahead.is_some()
+}
+
+#[test]
+fn a_branch_is_counted_once_it_is_on_screen() {
+    let fx = with_branches(60);
+    let mut rt = window(&fx);
+    open(&mut rt);
+    let all = |s: &AppState| {
+        let rows = s.branches.refs.rows.iter();
+        rows.filter(|row| row.ahead.is_some()).count()
+    };
+    let first = all(&rt.state);
+    assert!((1..30).contains(&first), "{first} counted");
+    assert!(!counted(&rt.state, "topic/060"));
+
+    // The rows a filter leaves, also when they take the place of as many others.
+    for (typed, last) in [("topic/03", "topic/035"), ("topic/04", "topic/045")] {
+        rt.update(|s, _| s.open_pr.input = rune::TextEdit::new(typed));
+        settle(&mut rt);
+        assert!(counted(&rt.state, &format!("{typed}0")), "{typed}");
+        assert!(counted(&rt.state, last), "{typed}");
+    }
+    assert!(!counted(&rt.state, "topic/060"));
+
+    // What the wheel brings.
+    rt.update(|s, _| s.open_pr.input = rune::TextEdit::default());
+    settle(&mut rt);
+    let [x, y] = rect_center(element_rect(&rt, crate::switcher_ui::SWITCHER_SCROLL_KEY));
+    rt.wheel(x, y, -100_000.0);
+    settle(&mut rt);
+    assert!(counted(&rt.state, "topic/060"));
+    let middle = rt.state.branches.refs.rows.iter();
+    let left = middle.filter(|row| row.is_branch() && row.ahead.is_none());
+    assert!(left.count() > 10, "what was passed over is not counted");
+
+    // And what the arrow keys bring, row by row.
+    let mut rt = window(&fx);
+    go_to(&mut rt, &branch("refs/heads/topic/025"));
+    assert!(counted(&rt.state, "topic/025"));
+    let drawn = drawn_text(&rt);
+    let row = drawn.split("topic/025").nth(1).expect("the row is drawn");
+    let row = row.split("topic/026").next().unwrap();
+    assert!(row.contains("↑2"), "{row}");
 }

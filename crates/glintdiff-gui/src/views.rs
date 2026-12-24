@@ -3389,9 +3389,12 @@ fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             }
         },
     );
-    // The files at a commit have two of the sides.
+    // The files at a commit have two of the sides, and no review to go over to.
     let msg = match msg.strip_prefix("1-4 views") {
-        Some(rest) if hints && s.is_read_only_browse() => Cow::from(format!("3/4 views{rest}")),
+        Some(rest) if hints && s.is_read_only_browse() => {
+            let rest = rest.replace(" · \\ this line in the review", "");
+            Cow::from(format!("3/4 views{rest}"))
+        }
         _ => Cow::from(msg),
     };
     let msg: Cow<'_, str> = if cfg!(target_os = "macos") || s.status_message.is_some() {

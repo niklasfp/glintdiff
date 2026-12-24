@@ -488,7 +488,7 @@ fn pr_and_jira_inspector_and_publish_confirmation_modal() {
     assert!(rt.find("issue-0-doc-0").is_some());
     assert!(drawn_text(&rt).contains("Clamp pct to 0..=100"));
 
-    // `P` opens Finish review beside the diff, on the Changes tab, and `Esc` puts it away.
+    // `P` opens Finish review beside the diff, on the side Changed, and `Esc` puts it away.
     let press = |rt: &mut Runtime<AppState>, key: Key| {
         let ev = KeyEvent {
             key,
@@ -9015,7 +9015,7 @@ fn create_symbols_fixture() -> Fixture {
 }
 
 /// A runtime showing `path`: on the Code tab with the AST Symbols tab open when `source`, else
-/// its diff on the Changes tab.
+/// its diff on the side Changed.
 fn symbols_runtime(fx: &Fixture, path: &str, source: bool) -> Runtime<AppState> {
     let mut state = AppState::from_config(fx.config.clone(), false);
     assert!(state.startup_error.is_none(), "{:?}", state.startup_error);
@@ -22929,6 +22929,7 @@ fn gui_counts_without_a_base_stop_asking() {
         }
     }
     state.background.set_wait(false);
+    state.switcher.in_view = 0..state.switcher_rows().len();
     state.request_branch_counts();
     let seq = state.branches.counts_seq;
     assert!(!state.branches.pending_keys.is_empty());

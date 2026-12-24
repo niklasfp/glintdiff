@@ -16,7 +16,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -104,6 +104,11 @@ impl Offer {
         }
     }
 
+    /// Whether it shows nothing here: it copies, or opens another app.
+    const fn leaves(self) -> bool {
+        matches!(self, Self::CopyPath | Self::CopyName | Self::Editor)
+    }
+
     /// What the footer calls it, after its key.
     const fn hint(self) -> &'static str {
         match self {
@@ -130,7 +135,7 @@ impl SwitcherRow {
         match self {
             Self::Heading(_) | Self::Note(_) => &[],
             Self::Typed(_) | Self::Item(_) | Self::PullRequest(..) => &[Open],
-            Self::Worktree(_) => &[Open, Compare, CopyPath, Editor, Files],
+            Self::Worktree(_) => &[Open, Compare, Files, CopyPath, Editor],
             Self::Fetched(_) => &[Open, Files],
             Self::Branch(_) => &[Compare, Files, CopyName],
             // A tag is a place in the history more often than work to look over.
@@ -184,7 +189,7 @@ pub struct SwitcherUi {
     rows: RefCell<Option<(Stamp, Rc<Vec<SwitcherRow>>)>>,
     /// Counts the lists that were made, so the drawn one is built again with each.
     made: Cell<u64>,
-    /// The rows on screen: their branches are counted first.
+    /// The rows on screen: their branches are counted.
     pub(crate) in_view: Range<usize>,
 }
 
@@ -234,19 +239,17 @@ impl AppState {
     }
 
     /// The branches and fetched pull requests in the list whose distance from the default branch
-    /// is not counted yet: the ones on screen first, then the others in the order they are listed.
+    /// is not counted yet, of the rows on screen: what is out of sight is counted once it is
+    /// scrolled there, so a long list does not hold up the files the same worker loads.
     pub(crate) fn switcher_tips(&self) -> Vec<AheadBehindTip> {
         let rows = self.switcher_rows();
         let refs = &self.branches.refs;
-        let entries: HashMap<&str, &RefEntry> = (refs.rows.iter())
-            .map(|entry| (entry.full_name.as_str(), entry))
-            .collect();
         let pending = |row: &SwitcherRow| match row {
-            SwitcherRow::Branch(name) => entries.get(name.as_str()).copied().and_then(uncounted),
+            SwitcherRow::Branch(name) => refs.find(name).and_then(uncounted),
             SwitcherRow::Worktree(key) => {
                 let worktree = self.worktrees.iter().find(|w| w.key() == *key)?;
                 let name = branch_ref(worktree.head_branch.as_deref()?);
-                entries.get(name.as_str()).copied().and_then(uncounted)
+                refs.find(&name).and_then(uncounted)
             }
             SwitcherRow::Fetched(name) => {
                 let request = self.fetched_request(name)?;
@@ -259,14 +262,9 @@ impl AppState {
             _ => None,
         };
         let shown = &self.switcher.in_view;
-        let shown = shown.start.min(rows.len())..shown.end.min(rows.len());
-        let (first, last) = (shown.start, shown.end.max(shown.start));
-        let order = rows[first..last]
-            .iter()
-            .chain(&rows[..first])
-            .chain(&rows[last..]);
+        let shown = rows.iter().take(shown.end).skip(shown.start);
         let mut tips: Vec<AheadBehindTip> = Vec::new();
-        for tip in order.filter_map(pending) {
+        for tip in shown.filter_map(pending) {
             // A worktree and the branch it has checked out are counted once.
             if tips.iter().all(|other| other.key != tip.key) {
                 tips.push(tip);
@@ -558,8 +556,8 @@ fn uncounted(entry: &RefEntry) -> Option<AheadBehindTip> {
 
 /// The keys of the open switcher. The card installs it as its key preview too, so they work
 /// from the text field: `↑` / `↓` choose a row, `Enter` opens it and `Esc` closes the switcher
-/// or stops what it is busy with. `⌘Enter`, `⇧⌘C` and `⌘E` are for the rows that offer something
-/// for them ([`SwitcherRow::offers`]); elsewhere they are what they always are.
+/// or stops what it is busy with. `⌘Enter`, `⌘B`, `⇧⌘C` and `⌘E` are for the rows that offer
+/// something for them ([`SwitcherRow::offers`]); elsewhere they are what they always are.
 pub fn switcher_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     // While an input method composes, the keys that walk its candidates are its own.
     if s.open_pr.input.preedit().is_some() {
@@ -586,6 +584,7 @@ pub fn switcher_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             (Key::Enter, _) if command => offers.get(1),
             (_, "c") if e.mods.shift => offers.iter().find(copy),
             (_, "e") if !e.mods.shift => offers.iter().find(|offer| **offer == Offer::Editor),
+            (_, "b") if !e.mods.shift => offers.iter().find(|offer| **offer == Offer::Files),
             _ => None,
         };
         if let Some(offer) = offer {
@@ -812,8 +811,11 @@ fn rows(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
         .no_scroll_anchor()
         .on_visible_rows(|st: &mut AppState, in_view| {
             st.switcher.in_view = in_view;
-            // Nothing the view draws depends on it.
-            false
+            let before = st.branches.counts_seq;
+            st.request_branch_counts();
+            // Nothing the view draws depends on the range, but the counts can be here at once
+            // where each answer is waited for.
+            st.branches.counts_seq != before && !st.branches.counts_in_flight
         });
     Some(
         kit.scroll_bar(
@@ -1141,7 +1143,7 @@ fn row_menu(of: SwitcherRow, at: PointerPress, tx: &mut Tx) {
     for (index, offer) in of.offers().iter().enumerate() {
         let (id, words) = offer.menu();
         // What shows something else comes first, what copies or leaves the app after it.
-        if index == 2 {
+        if index > 0 && offer.leaves() && !of.offers()[index - 1].leaves() {
             menu = menu.separator();
         }
         menu = menu.item(PopupItem::new(id, words));
@@ -1202,10 +1204,10 @@ fn item_row(s: &AppState, item: &OpenItem, theme: &GuiTheme, kit: &Kit) -> El {
 
 /// The keys for what a row offers, in one line.
 fn offers_hint(offers: &[Offer]) -> String {
-    let (command, copy, editor) = if cfg!(target_os = "macos") {
-        ("⌘Enter", "⇧⌘C", "⌘E")
+    let (command, files, copy, editor) = if cfg!(target_os = "macos") {
+        ("⌘Enter", "⌘B", "⇧⌘C", "⌘E")
     } else {
-        ("Ctrl+Enter", "Ctrl+Shift+C", "Ctrl+E")
+        ("Ctrl+Enter", "Ctrl+B", "Ctrl+Shift+C", "Ctrl+E")
     };
     let mut hints = Vec::new();
     if offers.len() < 2 {
@@ -1215,10 +1217,11 @@ fn offers_hint(offers: &[Offer]) -> String {
         let key = match (index, offer) {
             (0, _) => "Enter",
             (1, _) => command,
+            (_, Offer::Files) => files,
             (_, Offer::CopyPath | Offer::CopyName) => copy,
             (_, Offer::Editor) => editor,
-            // In the menu alone.
-            _ => continue,
+            // What a row opens and compares is always one of its first two.
+            (_, Offer::Open | Offer::Compare) => continue,
         };
         hints.push(format!("{key} {}", offer.hint()));
     }
@@ -1253,7 +1256,7 @@ fn footer(s: &AppState, busy: bool, theme: &GuiTheme, kit: &Kit) -> El {
         text(hint)
             .grow(1.0)
             .min_w(0.0)
-            .truncate()
+            .wrap()
             .font(theme.small(kit))
             .color(theme.muted),
     );

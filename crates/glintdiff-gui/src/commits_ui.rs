@@ -823,6 +823,7 @@ fn commit_list_row(s: &AppState, list: &CommitList, at: usize, theme: &GuiTheme,
                 (false, false) => "There are more commits than are listed.",
             };
             let more = small(said).color(theme.info).cursor(Cursor::Pointer);
+            let more = more.role("button").label(said);
             more.on_press(move |st: &mut AppState| st.load_more_commits(own))
         }
         CommitRow::BeforeHeading => {
@@ -974,13 +975,16 @@ pub(crate) fn commit_head(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<E
     }
     let detail = &s.history.inspector.as_ref()?.detail;
     let context = &s.workspace.as_ref()?.context;
-    let of_review = context
-        .commits
-        .iter()
-        .any(|commit| commit.oid == detail.oid);
-    let what = match of_review {
-        true => "One commit of this review",
-        false => "One commit, not part of this review",
+    // The review names its newest commits only; the list here reads on past them.
+    let own = s.history.own.iter().flat_map(|log| &log.entries);
+    let of_review = (context.commits.iter().map(|commit| &commit.oid))
+        .chain(own.map(|entry| &entry.oid))
+        .any(|oid| *oid == detail.oid);
+    let what = match (of_review, context.commits_cut) {
+        (true, _) => "One commit of this review",
+        (false, false) => "One commit, not part of this review",
+        // It can be one of those that were not read.
+        (false, true) => "One commit",
     };
     let small = |said: String, color| text(said).font(theme.small(kit)).color(color);
     let browsed = detail.oid.clone();

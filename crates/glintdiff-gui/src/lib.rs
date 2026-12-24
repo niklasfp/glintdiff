@@ -452,9 +452,9 @@ pub enum PaletteAction {
     GoToDefinition,
     /// Peek Definition (`K`) from the cursor line.
     PeekDefinition,
-    /// Show one of the four tabs.
+    /// Show the Overview or one of the three sides of Code.
     ShowTab(frame_ui::WindowTab),
-    /// The file and line on screen in Code instead of Changes, or back (`\`).
+    /// The file and line on screen in All files instead of Changed, or back (`\`).
     CrossOver,
     /// Hide or show the file list.
     ToggleFileList,
@@ -7745,8 +7745,6 @@ fn commits_scene(s: &mut AppState, message: bool) {
     s.status_message = None;
 }
 
-/// The files at a ref that is not the checked-out head, an item of its own beside the review,
-/// with the banner that leads back.
 /// The switcher over the sample worktrees, branches, tags and fetched pull requests.
 fn switcher_scene(s: &mut AppState) {
     s.open_switcher();
@@ -7759,6 +7757,8 @@ fn switcher_scene(s: &mut AppState) {
     s.branches.version = version;
 }
 
+/// The files at a ref that is not the checked-out head, an item of its own beside the review,
+/// with the banner that leads back.
 fn browse_ref_scene(s: &mut AppState) {
     s.switch_workspace_view(WorkspaceView::Repo, None);
     let Some(ws) = s.workspace.as_ref() else {

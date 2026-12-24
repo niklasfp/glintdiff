@@ -8,7 +8,7 @@
 //! therefore costs next to no memory.
 //!
 //! **An item follows the review, not the other way round.** Whatever changes the review on
-//! screen (the switcher, a comparison from the Branches list, a pull request, a folder dropped
+//! screen (the switcher, a comparison, a pull request, a folder dropped
 //! on the window, `--pr`) goes through the same two moments: [`AppState::leave_item`] while the
 //! review left behind is still there, and [`AppState::follow_review`] once the new one is. So
 //! nothing that opens a review has to know the strip, and a review that is opened again some
@@ -128,9 +128,10 @@ pub struct OpenItem {
     base: Option<String>,
 }
 
-/// The files at a commit that were asked for, until they are open.
+/// The files at a commit that were asked for. They go with what is on its way
+/// ([`crate::on_its_way::OnItsWay`]), so nothing is left of them when they do not come.
 #[derive(Clone, Debug)]
-struct FilesAsked {
+pub(crate) struct FilesAsked {
     target: DiffTarget,
     /// The file the reader was in, and whether it was asked for in the version of it that is
     /// there: then it shows also where these files are open already, at another one.
@@ -212,8 +213,6 @@ pub struct OpenItems {
     /// Where the reader was in the item that is being opened, until its tab shows
     /// ([`AppState::show_arriving_item`]).
     arriving: Option<ReviewPlace>,
-    /// What the files at a commit were asked for with.
-    files_asked: Option<FilesAsked>,
     /// Counts the changes to which items there are and what they are called.
     version: u64,
 }
@@ -271,9 +270,9 @@ impl AppState {
             return;
         };
         self.open_items.new = None;
-        let asked = self.on_its_way.unwrap_or_default();
-        let passed = asked.passes == Some(id) && for_pull_request;
-        let closed = asked.closes == Some(id);
+        let asked = self.on_its_way.as_ref();
+        let passed = asked.is_some_and(|asked| asked.passes == Some(id)) && for_pull_request;
+        let closed = asked.is_some_and(|asked| asked.closes == Some(id));
         if passed || closed {
             self.open_items.items.retain(|item| item.id != id);
             self.open_items.version += 1;
@@ -424,7 +423,7 @@ impl AppState {
             opened_from: None,
             base: None,
         };
-        if let Some(asked) = &self.open_items.files_asked
+        if let Some(asked) = self.files_asked()
             && asked.target == item.target
         {
             item.opened_from = asked.from;
@@ -537,7 +536,7 @@ impl AppState {
     /// panel the reader had. The worker has to run: Commits asks it for them at once.
     pub(crate) fn show_arriving_item(&mut self) {
         let mut arriving = self.open_items.arriving.take();
-        let asked = self.open_items.files_asked.take();
+        let asked = self.files_asked().cloned();
         let asked = asked.filter(|asked| asked.target == self.config.target);
         let asked = asked.filter(|asked| arriving.is_none() || asked.of_place);
         if let Some(place) = arriving.as_mut().filter(|_| asked.is_some()) {
@@ -633,8 +632,8 @@ impl AppState {
         };
         let stopped = self.is_opening_repository();
         // Asked for once more, it still takes the place of the item that is being closed.
-        let again = self.asked_for_item(id);
-        self.ask(closes.or(again.and_then(|asked| asked.closes)));
+        let again = self.asked_for_item(id).and_then(|asked| asked.closes);
+        self.ask(closes.or(again));
         if let Some(asked) = &mut self.on_its_way {
             asked.item = Some(id);
         }
@@ -704,14 +703,21 @@ impl AppState {
             true => self.item_beside_files(),
             false => self.open_items.active,
         };
-        self.open_items.files_asked = Some(FilesAsked {
+        let asked = FilesAsked {
             target: target.clone(),
             place: self.place_in_tree(&browse.rev),
             of_place,
             from,
             base: self.review_base(),
-        });
-        self.request_target_switch(target);
+        };
+        self.ask_for_target(&target);
+        self.on_its_way.get_or_insert_default().files = Some(asked);
+        self.request_target_switch_with(target, AfterReload::Switched);
+    }
+
+    /// The files at a commit that are on their way, or have just come.
+    fn files_asked(&self) -> Option<&FilesAsked> {
+        self.on_its_way.as_ref()?.files.as_ref()
     }
 
     /// From the files at a commit to the item they were opened from, or to what is checked out
@@ -810,17 +816,17 @@ impl AppState {
         if active != Some(id) {
             items.remove(at);
             self.open_items.version += 1;
-            if let Some(asked) = self.asked_for_item(id) {
+            if let Some(closes) = self.asked_for_item(id).map(|asked| asked.closes) {
                 self.call_off_item();
                 // It was to take the place of the item on screen: another one does.
-                if let Some(active) = active.filter(|active| asked.closes == Some(*active)) {
+                if let Some(active) = active.filter(|active| closes == Some(*active)) {
                     self.close_item(active);
                 }
             }
             return;
         }
         // Another one is on its way already: it is the one that takes its place.
-        let next = self.on_its_way.and_then(|asked| asked.item);
+        let next = self.on_its_way.as_ref().and_then(|asked| asked.item);
         let next = next.filter(|next| *next != id && self.asked_for_item(*next).is_some());
         if let Some(next) = next {
             self.go_to_item(next, Some(id));

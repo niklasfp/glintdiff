@@ -1,4 +1,4 @@
-//! How far a review has come: Home, the strip, the switcher, the Overview and the Changes tab say
+//! How far a review has come: Home, the strip, the switcher, the Overview and the side Changed say
 //! the same of the same review, and a review that is not open is said to be marked, not reviewed.
 
 use super::home::home_with_a_fetched_row;

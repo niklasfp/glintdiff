@@ -76,7 +76,7 @@ impl AppState {
         });
     }
 
-    /// Applies a listing and asks for the counts of the rows in view.
+    /// Applies a listing and asks for the counts of the rows on screen.
     pub fn apply_branches_loaded(&mut self, seq: u64, refs: RefList, error: Option<String>) {
         if seq != self.branches.seq {
             return;

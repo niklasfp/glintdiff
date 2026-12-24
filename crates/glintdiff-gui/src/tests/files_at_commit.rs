@@ -5,7 +5,7 @@ use glintdiff_core::refs::BrowseRef;
 
 use super::code::*;
 use super::commits::{WayBack, history_fixture};
-use super::open_items::{active, reading};
+use super::open_items::{Reading, active, reading};
 use super::*;
 use crate::code_sides::SIDE_SWITCH_KEY;
 use crate::commits_ui::BACK_TO_REVIEW_KEY;
@@ -29,7 +29,7 @@ fn window(fx: &Fixture) -> Runtime<AppState> {
     rt
 }
 
-fn rev(fx: &Fixture, name: &str) -> String {
+pub(super) fn rev(fx: &Fixture, name: &str) -> String {
     let out = Command::new("git")
         .args(["rev-parse", name])
         .current_dir(&fx.config.repo_path)
@@ -348,4 +348,103 @@ fn a_commit_that_is_gone_is_said_and_the_review_stays() {
     browse(&fx, &mut rt, "v1.0.0");
     settle(&mut rt);
     assert_eq!(rt.state.browse_ref().unwrap().label, "v1.0.0");
+}
+
+/// The files of a version, left at another line than the one the version is read at, and asked
+/// for again with the version in the pane. Returns where they were left.
+fn left_and_asked_again(rt: &mut Runtime<AppState>) -> Reading {
+    text_key(rt, "H");
+    settle(rt);
+    for _ in 0..3 {
+        text_key(rt, "<");
+        settle(rt);
+    }
+    text_key(rt, "g");
+    text_key(rt, "O");
+    settle(rt);
+    assert!(rt.state.is_read_only_browse());
+    go_to(rt, 40);
+    let left = reading(rt);
+    press(rt, Key::Escape, plain());
+    settle(rt);
+    assert!(!rt.state.is_read_only_browse());
+    left
+}
+
+#[test]
+fn files_that_were_not_opened_after_all_leave_their_item_where_it_was() {
+    let fx = versions_fixture();
+    let ways: [(&str, WayBack); 3] = [
+        ("the text is kept", |rt| {
+            rt.update(|s, _| s.assistant_input = rune::TextEdit::new("Why?"));
+            text_key(rt, "g");
+            text_key(rt, "O");
+            settle(rt);
+            assert!(rt.state.switch_awaits_answer());
+            press(rt, Key::Escape, plain());
+            settle(rt);
+            rt.update(|s, _| s.assistant_input = rune::TextEdit::default());
+        }),
+        ("they are called off", |rt| {
+            rt.update(|s, _| s.hold_answers());
+            text_key(rt, "g");
+            text_key(rt, "O");
+            assert!(rt.state.is_switching_review());
+            rt.update(|s, _| s.call_off_review_switch());
+            deliver(rt);
+        }),
+        ("the review is asked for instead", |rt| {
+            rt.update(|s, _| s.hold_answers());
+            text_key(rt, "g");
+            text_key(rt, "O");
+            press(rt, Key::Text("1".into()), command());
+            deliver(rt);
+        }),
+    ];
+    for (way, not_opened) in ways {
+        let mut rt = code_on(&fx, 250);
+        let left = left_and_asked_again(&mut rt);
+        not_opened(&mut rt);
+        assert!(!rt.state.is_read_only_browse(), "{way}");
+        press(&mut rt, Key::Text("2".into()), command());
+        deliver(&mut rt);
+        settle(&mut rt);
+        assert!(rt.state.is_read_only_browse(), "{way}");
+        assert_eq!(reading(&rt), left, "{way}");
+    }
+}
+
+#[test]
+fn files_opened_after_the_question_show_the_version_that_was_asked_for() {
+    let fx = versions_fixture();
+    let mut rt = code_on(&fx, 250);
+    let left = left_and_asked_again(&mut rt);
+    rt.update(|s, _| s.assistant_input = rune::TextEdit::new("Why?"));
+    text_key(&mut rt, "g");
+    text_key(&mut rt, "O");
+    settle(&mut rt);
+    rt.update(|s, _| s.confirm_switch());
+    settle(&mut rt);
+    assert!(rt.state.is_read_only_browse());
+    assert_ne!(reading(&rt), left);
+    is_on(&rt, 250, "opened at the line of the version");
+}
+
+#[test]
+fn nothing_leads_over_to_a_review_where_there_is_none() {
+    let fx = history_fixture(3, 2);
+    let mut rt = window(&fx);
+    text_key(&mut rt, "4");
+    rt.update(|s, _| s.status_message = None);
+    settle(&mut rt);
+    let hint = "\\ this line in the review";
+    assert!(drawn_text(&rt).contains(hint));
+    browse(&fx, &mut rt, "v1.0.0");
+    settle(&mut rt);
+    rt.update(|s, _| s.status_message = None);
+    settle(&mut rt);
+    let drawn = drawn_text(&rt);
+    assert!(drawn.contains("3/4 views"), "{drawn}");
+    assert!(drawn.contains("Esc back to the review"), "{drawn}");
+    assert!(!drawn.contains(hint), "{drawn}");
 }

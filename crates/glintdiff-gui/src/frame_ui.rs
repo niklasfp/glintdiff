@@ -1320,7 +1320,6 @@ pub(crate) static COMPARE_ICON: Icon = Icon {
     ),
 };
 
-/// A magnifying glass: the command palette.
 /// A folder: the files at a commit.
 pub(crate) static FILES_ICON: Icon = Icon {
     name: "glintdiff-files",
@@ -1328,6 +1327,7 @@ pub(crate) static FILES_ICON: Icon = Icon {
     body: r#"<path d="M1.5 12V3.5H5.8L7.3 5.2H13.5V12Z" stroke="currentColor" stroke-width="1" fill="none" stroke-linejoin="round"/>"#,
 };
 
+/// A magnifying glass: the command palette.
 static SEARCH_ICON: Icon = Icon {
     name: "glintdiff-search",
     view: 15.0,

@@ -550,7 +550,12 @@ impl FreePlay {
         if items.len() > 1 {
             let id = items[dice.roll(items.len() as u64) as usize].id;
             // Half of the time the one that is on its way.
-            let asked = self.rt.state.on_its_way.and_then(|asked| asked.item);
+            let asked = self
+                .rt
+                .state
+                .on_its_way
+                .as_ref()
+                .and_then(|asked| asked.item);
             let id = asked.filter(|_| dice.roll(2) == 0).unwrap_or(id);
             if self.rt.state.open_items.active() != Some(id) {
                 let item = self.rt.state.open_items.get(id).expect("an open item");

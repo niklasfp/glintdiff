@@ -903,3 +903,38 @@ fn a_row_says_the_day_and_the_time_of_its_commit() {
         assert!(drawn.contains(time), "{time} is missing:\n{drawn}");
     }
 }
+
+#[test]
+fn a_commit_past_the_cut_of_the_review_is_not_called_foreign() {
+    let fx = history_fixture(3, 205);
+    let mut rt = window_of(&fx, 1320.0);
+    assert!(rt.state.workspace.as_ref().unwrap().context.commits_cut);
+    let head_of = |rt: &mut Runtime<AppState>, name: &str| {
+        let oid = super::files_at_commit::rev(&fx, name);
+        rt.update(move |s, _| s.show_commit(oid, None));
+        settle(rt);
+        assert_eq!(
+            rt.state.history.open_oid(),
+            Some(super::files_at_commit::rev(&fx, name).as_str())
+        );
+        let drawn = drawn_text(rt);
+        let said = drawn.lines().find(|line| line.contains("One commit"));
+        said.expect("the head over the diff").to_string()
+    };
+    let (own_2, login) = ("feat/session~203", "fix/login");
+    let of_review = "One commit of this review";
+    assert!(head_of(&mut rt, "feat/session").contains(of_review));
+    // Whether these are among the commits that were not read is not known.
+    for name in [own_2, login] {
+        let head = head_of(&mut rt, name);
+        assert!(!head.contains("this review"), "{name}: {head}");
+    }
+    while rt.state.history.log_of(true).can_load_more() {
+        rt.update(|s, _| s.load_more_commits(true));
+        settle(&mut rt);
+    }
+    let head = head_of(&mut rt, own_2);
+    assert!(head.contains(of_review), "{head}");
+    // One that is in neither can still be one that was not read.
+    assert!(!head_of(&mut rt, login).contains("this review"));
+}

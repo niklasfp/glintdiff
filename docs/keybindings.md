@@ -199,12 +199,12 @@ On Linux and Windows `Ctrl` takes the place of `⌘`.
 choose a row, `Enter` opens it, and `Esc` or `⌘L` closes the switcher, or stops a fetch that is
 on its way. What else a row offers is named below the list, and a right click has all of it:
 
-| Row | `Enter` | `⌘Enter` | `⇧⌘C` | `⌘E` |
-| --- | --- | --- | --- | --- |
-| Worktree | Open it | Compare its branch with this review's base | Copy its path | Open its folder in the editor |
-| Branch | Compare it with this review's base | Open its files | Copy its name | |
-| Tag | Open its files | Compare it with this review's base | Copy its name | |
-| Fetched pull request | Open it | Open its files | | |
+| Row | `Enter` | `⌘Enter` | `⌘B` | `⇧⌘C` | `⌘E` |
+| --- | --- | --- | --- | --- | --- |
+| Worktree | Open it | Compare its branch with this review's base | Open the files at its commit | Copy its path | Open its folder in the editor |
+| Branch | Compare it with this review's base | Open its files | As `⌘Enter` | Copy its name | |
+| Tag | Open its files | Compare it with this review's base | As `Enter` | Copy its name | |
+| Fetched pull request | Open it | Open its files | As `⌘Enter` | | |
 
 A number opens that pull request of this repository. With no repository open, `↓` / `↑` choose
 the repository a bare number is opened in.
