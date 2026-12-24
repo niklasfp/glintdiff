@@ -211,6 +211,52 @@ fn all_answers(rt: &mut Runtime<AppState>) {
     }
 }
 
+/// The pull request the host has for a branch of the same name is somebody else's: there is no
+/// form for it, `P` hands the comments off, and asking for the form says why there is none.
+#[test]
+fn a_compared_remote_branch_has_no_form_to_send() {
+    let fx = create_fixture();
+    let repo = &fx.config.repo_path;
+    let from = "feat/safe-discount";
+    git_in(repo, &["update-ref", "refs/remotes/alice/fix", from]);
+    let mut rt = window_of(&fx);
+    let target = {
+        let ws = rt.state.workspace.as_ref().unwrap();
+        let refs = glintdiff_core::refs::list_refs(&ws.git, 0).unwrap();
+        let entry = refs.find("refs/remotes/alice/fix").unwrap();
+        let target = entry.compare_target("main").unwrap();
+        let session = ws.store.ensure_session(&entry_name(&target), None, None);
+        let stored = ws
+            .store
+            .upsert_pr_cache(session.unwrap().id, &sample_pull_request());
+        stored.unwrap();
+        target
+    };
+    rt.update(|s, _| s.request_target_switch(target));
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.workspace.as_ref().unwrap().context.branch(),
+        "alice/fix"
+    );
+    assert!(rt.state.external.pull_request.is_none());
+    text_key(&mut rt, "P");
+    settle(&mut rt);
+    assert!(!rt.state.publish_open && rt.state.changes.hand_off);
+    rt.update(|s, _| s.open_publish_modal());
+    settle(&mut rt);
+    assert!(!rt.state.publish_open);
+    let said = said(&rt);
+    assert!(said.contains("the remote branch `alice/fix`"), "{said}");
+}
+
+/// The name of the review a comparison is.
+fn entry_name(target: &DiffTarget) -> String {
+    match target {
+        DiffTarget::Range { name, .. } => name.clone().unwrap(),
+        _ => unreachable!("not a comparison"),
+    }
+}
+
 #[test]
 fn a_review_that_was_not_sent_gives_its_words_back_to_its_own_review() {
     let fx = create_fixture();

@@ -30,7 +30,9 @@ use glintdiff_core::crash;
 use glintdiff_core::export::{ExportFormat, ExportOptions, ExportProgress, render_export};
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::providers::ExternalReviewContext;
-use glintdiff_core::pull_request::{open_pull_request, review_branch, review_phrase, review_title};
+use glintdiff_core::pull_request::{
+    open_pull_request, review_branch, review_phrase, review_title, without_pull_request,
+};
 use glintdiff_core::references::IssuePin;
 use glintdiff_core::review_scope::scope_note;
 use glintdiff_core::updates::{
@@ -1011,6 +1013,10 @@ fn main() -> Result<()> {
                         for note in pr.discussion.notes() {
                             println!("  {note}");
                         }
+                    }
+                    // Why it was not looked for is among the warnings.
+                    None if without_pull_request(&ws.context, &ws.target).is_some() => {
+                        println!("  PR: not looked up for {}", review_phrase(&ws.context));
                     }
                     None => println!("  PR: none found for {}", review_phrase(&ws.context)),
                 }

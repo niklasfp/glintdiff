@@ -44,6 +44,7 @@ use glintdiff_core::providers::{
 };
 use glintdiff_core::pull_request::{
     OpenedPullRequest, PullRequestKey, PullRequestRef, reopen_reference, review_noun, review_title,
+    without_pull_request,
 };
 use glintdiff_core::references::IssuePin;
 use glintdiff_core::refs::WorktreeInfo;
@@ -7413,9 +7414,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             if model.publishing_review.is_some() {
                 model.status_message = Some("A review is already being published.".to_string());
             } else if !open_publish_dialog(model) {
-                model.status_message = Some(
-                    "No cached PR for this branch — press S to sync GitHub PR first.".to_string(),
-                );
+                let none = without_pull_request(&model.context, &model.target);
+                model.status_message = none.or_else(|| {
+                    Some("No cached PR for this branch — press S to sync GitHub PR first.".into())
+                });
             }
         }
         Msg::ResolveSelectedComment | Msg::ReopenSelectedComment

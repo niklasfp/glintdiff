@@ -106,7 +106,7 @@ use crate::providers::{
     PullRequestProvider, SyncReport, build_atlassian_provider, build_github_issue_provider,
     build_github_provider, fetch_github_autolinks,
 };
-use crate::pull_request::{PRUNE_AFTER_DAYS, PullRequestKey, review_branch};
+use crate::pull_request::{PRUNE_AFTER_DAYS, PullRequestKey, review_branch, without_pull_request};
 use crate::range_marks::{FileMarks, KnownMerges, SideMark, Sides, Standing};
 use crate::references::{
     IssuePin, IssueReference, IssueRoute, LinkResolver, collect_references, is_github_host,
@@ -2052,8 +2052,17 @@ impl ReviewWorkspace {
     /// Reads cached PR metadata, the review's issue references and their cached details from
     /// `.git/glintdiff.db` without performing any network calls.
     pub fn load_cached_external_context(&self) -> Result<ExternalReviewContext> {
-        let pull_request = self.store.get_pr_cache(self.session.id)?;
-        self.external_context(pull_request, None)
+        self.external_context(self.stored_pull_request()?, None)
+    }
+
+    /// The pull request of this review as it was read last. One that was stored for a review
+    /// that has none ([`without_pull_request`]) is somebody else's and is left out, so nothing
+    /// shows it and nothing is sent to it.
+    fn stored_pull_request(&self) -> Result<Option<PullRequestInfo>> {
+        match without_pull_request(&self.context, &self.target) {
+            Some(_) => Ok(None),
+            None => self.store.get_pr_cache(self.session.id),
+        }
     }
 
     /// Pins the review's primary issue, clears it, or goes back to deducing it. The choice is
@@ -2095,19 +2104,24 @@ impl ReviewWorkspace {
         let mut warnings = Vec::new();
         let mut host = HostState::NotAsked;
         let mut failures = Vec::new();
-        let mut pull_request = self.store.get_pr_cache(self.session.id)?;
+        let mut pull_request = self.stored_pull_request()?;
+        let no_pull_request = without_pull_request(&self.context, &self.target);
         // The remote that hosts what is reviewed: a pull request's own remote, else the primary.
         let remote_url = self.review_remote_url();
         let configured_host = config.github.host.as_deref();
 
         // 1. Sync GitHub Pull Request metadata if a remote URL is present. A pull request
         //    review is looked up by its number; a branch review asks for the branch's pull
-        //    request.
+        //    request; a review of anything else asks for none.
         if let Some(remote_url) = remote_url.as_deref() {
             let mut github_answered = false;
             let mut newer = None;
-            match build_github_provider(remote_url, config, self.git.workdir()) {
-                Ok(provider) => {
+            let provider = no_pull_request
+                .is_none()
+                .then(|| build_github_provider(remote_url, config, self.git.workdir()));
+            match provider {
+                None => {}
+                Some(Ok(provider)) => {
                     let synced = match self.pull_request_key() {
                         Some(key) => {
                             self.sync_pull_request(&key, provider.as_ref())
@@ -2140,7 +2154,7 @@ impl ReviewWorkspace {
                         }
                     }
                 }
-                Err(e) => {
+                Some(Err(e)) => {
                     host = HostState::Failed(SyncFailure::of(None, &e));
                     warnings.push(format!("GitHub provider: {e}"));
                 }
@@ -2231,6 +2245,9 @@ impl ReviewWorkspace {
             }
         }
 
+        // Last, because the apps show the first one, and what failed matters more.
+        warnings.extend(no_pull_request);
+
         // 4. Read everything back from the cache, so a failed fetch falls back to what was
         //    stored before.
         let context = self.external_context(pull_request, configured_host)?;
@@ -2286,6 +2303,11 @@ impl ReviewWorkspace {
         config: &AppConfig,
         request: &PublishReviewRequest,
     ) -> Result<String> {
+        if let Some(why) = without_pull_request(&self.context, &self.target) {
+            return Err(CoreError::NotAsConfirmed(format!(
+                "Nothing was sent. {why}"
+            )));
+        }
         let read = self.store.get_pr_cache(self.session.id)?;
         let own = match self.pull_request_key() {
             Some(key) => Some(key.number()),
@@ -2379,6 +2401,9 @@ impl ReviewWorkspace {
     ) -> thread_actions::ThreadOutcome {
         use thread_actions::{ThreadAction, ThreadOutcome};
         let sent = (|| -> Result<String> {
+            if let Some(why) = without_pull_request(&self.context, &self.target) {
+                return Err(CoreError::Provider(why));
+            }
             let cached = self.store.get_pr_cache(self.session.id)?;
             let pr = cached.ok_or_else(|| {
                 CoreError::Provider("this review has no pull request".to_string())

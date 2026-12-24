@@ -20,6 +20,7 @@ use ratatui::widgets::Paragraph;
 use glintdiff_core::description::{Description, parse_prepared};
 use glintdiff_core::markdown::{MarkdownDoc, MdBlock, MdBlockKind, MdSpan, plain_text_doc};
 use glintdiff_core::providers::{DiscussionEntry, IssueRow, PullRequestInfo};
+use glintdiff_core::pull_request::without_pull_request;
 use glintdiff_core::references::{IssuePin, LinkResolver};
 use glintdiff_core::review_threads::location_label;
 
@@ -451,7 +452,10 @@ fn tab_rows(model: &AppModel, active: bool, width: u16) -> TabRows {
     match &model.external.pull_request {
         Some(pr) => pull_request_lines(model, pr, &mut out),
         None => out.plain(
-            " No cached PR (press S to sync GitHub)",
+            match without_pull_request(&model.context, &model.target) {
+                Some(_) => " Only a local branch has its PR looked up",
+                None => " No cached PR (press S to sync GitHub)",
+            },
             Style::default().fg(t.muted),
         ),
     }

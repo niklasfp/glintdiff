@@ -27,6 +27,7 @@ use glintdiff_core::providers::{
     RepositoryAddress, ReviewVerdict, belongs_to_another, build_publish_request_from_comments,
     changed_since_shown, outside_sentence, publish_sends,
 };
+use glintdiff_core::pull_request::without_pull_request;
 use glintdiff_core::store::{CommentState, DerivedStatus, ReviewComment};
 use glintdiff_core::worker::WorkerReq;
 use rune::{
@@ -237,11 +238,17 @@ impl AppState {
             return;
         }
         if self.external.pull_request.is_none() {
-            self.status_message = Some(
-                "No pull request is known for this branch. Press S to look for one, or hand \
-                 the comments off."
-                    .to_string(),
-            );
+            let none = self
+                .workspace
+                .as_ref()
+                .and_then(|ws| without_pull_request(&ws.context, &ws.target));
+            self.status_message = none.or_else(|| {
+                Some(
+                    "No pull request is known for this branch. Press S to look for one, or hand \
+                     the comments off."
+                        .to_string(),
+                )
+            });
             return;
         }
         self.take_unsent_back();

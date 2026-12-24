@@ -570,6 +570,43 @@ fn run_search(
     }
 }
 
+/// The pull request the host has for a branch of the same name is somebody else's: `P` opens
+/// no dialog for it, and says why.
+#[test]
+fn a_compared_remote_branch_offers_no_pull_request_to_publish_to() {
+    let dir = setup_repo();
+    git(
+        dir.path(),
+        &["update-ref", "refs/remotes/alice/fix", "HEAD"],
+    );
+    let target = DiffTarget::Range {
+        base: "main".into(),
+        head: "refs/remotes/alice/fix".into(),
+        name: Some("alice/fix (ref refs/remotes/alice/fix)".into()),
+        part: glintdiff_core::review_scope::RangePart::All,
+    };
+    let ws = ReviewWorkspace::open(dir.path(), None, target).unwrap();
+    let stored = glintdiff_core::providers::PullRequestInfo {
+        provider: "github".into(),
+        number: 7,
+        url: "https://github.com/acme/app/pull/7".into(),
+        ..Default::default()
+    };
+    ws.store.upsert_pr_cache(ws.session.id, &stored).unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    assert!(model.external.pull_request.is_none());
+    let effects = update(&mut model, Msg::OpenPublishReview);
+    assert!(effects.is_empty(), "{effects:?}");
+    assert_eq!(model.overlay, Overlay::None);
+    let said = model.status_message.clone().unwrap();
+    assert!(said.contains("the remote branch `alice/fix`"), "{said}");
+    model.inspector_open = true;
+    model.inspector_tab = InspectorTab::PrAndIssues;
+    let screen = render_to_string(&mut model, 160, 36);
+    assert!(screen.contains("Only a local branch has its PR"));
+    assert!(!screen.contains("press S to sync"));
+}
+
 #[test]
 fn responsive_split_vs_unified_layout_and_triage_groups() {
     let dir = setup_repo();

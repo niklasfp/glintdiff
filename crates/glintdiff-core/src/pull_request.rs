@@ -609,6 +609,35 @@ pub fn review_phrase(ctx: &RepoContext) -> String {
     }
 }
 
+/// Why the review of `target` has no pull request to look for, show or send a review to; `None`
+/// when it can have one.
+///
+/// A branch review's pull request is looked up at the host by the name of its branch, so only a
+/// branch of this repository has one: the checked-out branch, or a local one that is compared.
+/// What a remote branch is shown as (`alice/fix`) can be the name of a branch the host has too,
+/// with a pull request that is somebody else's.
+pub fn without_pull_request(ctx: &RepoContext, target: &DiffTarget) -> Option<String> {
+    let head = target.range_head()?;
+    if PullRequestKey::from_target(target).is_some() {
+        return None;
+    }
+    let local = head.strip_prefix("refs/heads/").unwrap_or(head);
+    if ctx.head_branch.as_deref() == Some(local) {
+        return None;
+    }
+    let what = if let Some(branch) = head.strip_prefix("refs/remotes/") {
+        format!("the remote branch `{branch}`")
+    } else if let Some(tag) = head.strip_prefix("refs/tags/") {
+        format!("the tag `{tag}`")
+    } else {
+        format!("`{}`", ctx.branch())
+    };
+    Some(format!(
+        "Only a local branch has its pull request looked up, and this review is of {what}. Open \
+         the pull request by its number to review it there."
+    ))
+}
+
 /// What a diff target reviews, for a sentence: a pull request, or a revision range (a fetched
 /// commit, a comparison with another worktree's branch).
 pub fn review_noun(target: &DiffTarget) -> &'static str {
@@ -1862,6 +1891,44 @@ mod tests {
         comparison.head_branch = Some("HEAD@deadbeef".into());
         assert_eq!(review_branch(&comparison, None), "HEAD@deadbeef");
         assert_eq!(review_phrase(&comparison), "branch `HEAD@deadbeef`");
+    }
+
+    #[test]
+    fn a_detached_comparison_has_no_pull_request_and_a_fetched_one_has() {
+        let mut ctx = RepoContext {
+            workdir: "/work".into(),
+            git_dir: "/work/.git".into(),
+            git_common_dir: "/work/.git".into(),
+            branch_name: "HEAD@deadbeef (worktree old-experiment)".into(),
+            head_branch: Some("HEAD@deadbeef".into()),
+            head_oid: None,
+            base_ref: "main".into(),
+            base_oid: None,
+            merge_base_oid: None,
+            on_base_branch: false,
+            commits: Vec::new(),
+            commits_cut: false,
+            part: crate::review_scope::ResolvedPart::All,
+        };
+        let range = |head: &str| DiffTarget::Range {
+            base: "main".into(),
+            head: head.into(),
+            name: None,
+            part: crate::review_scope::RangePart::All,
+        };
+        let why = without_pull_request(&ctx, &range(&"deadbeef".repeat(5))).unwrap();
+        assert!(why.contains("`HEAD@deadbeef`"), "{why}");
+        // The checked-out branch is asked for as it always was.
+        assert_eq!(without_pull_request(&ctx, &DiffTarget::default()), None);
+
+        ctx.head_branch = None;
+        let fetched = PullRequestKey::new("origin", 7).unwrap().target();
+        assert_eq!(without_pull_request(&ctx, &fetched), None);
+        ctx.head_branch = Some("feat/x".into());
+        for head in ["feat/x", "refs/heads/feat/x"] {
+            assert_eq!(without_pull_request(&ctx, &range(head)), None, "{head}");
+        }
+        assert!(without_pull_request(&ctx, &range("refs/remotes/feat/x")).is_some());
     }
 
     #[test]
