@@ -1072,6 +1072,10 @@ pub(crate) fn next_file_row_el(s: &AppState, stamp: u64, theme: &GuiTheme, kit: 
     // With large text the words stand above the path.
     let words = row().grow(1.0).min_w(0.0).gap(6.0).center_y();
     let mut words = crate::views::wrap_when_enlarged(words, theme);
+    if path.is_some() {
+        // Where they do not fit beside the button, it goes below them.
+        words = words.min_w(rune::text::advance(&lead, theme.small(kit)).ceil());
+    }
     let lead = small(lead, theme.muted).key("next-file-lead").wrap();
     // A path gives way to the words before it, and a sentence alone takes another line.
     words = words.child(match path {
