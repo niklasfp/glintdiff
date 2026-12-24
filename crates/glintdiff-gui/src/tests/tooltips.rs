@@ -406,13 +406,14 @@ fn no_tooltip_of_any_scene_is_one_line_that_cannot_end() {
     std::fs::create_dir_all(repo.join(&folder)).unwrap();
     let long = "one_name_that_goes_on_for_longer_than_any_line_of_a_tooltip_has_room_for";
     let text = format!("pub fn {long}() {{}}\n");
-    std::fs::write(repo.join(format!("{folder}/{long}.rs")), text).unwrap();
+    std::fs::write(repo.join(format!("{folder}/{long}.rs")), &text).unwrap();
+    std::fs::write(repo.join(format!("{folder}/{long}_too.rs")), &text).unwrap();
     super::changes::git_in(repo, &["branch", "-m", &format!("feat/{long}")]);
     super::changes::git_in(repo, &["add", "-A"]);
     super::changes::git_in(repo, &["commit", "-qm", &format!("add {long}")]);
     let mut seen = 0;
     let mut found = std::collections::BTreeMap::<String, Vec<&str>>::new();
-    for_each_scene(&fx, true, |scene, rt| {
+    let mut look = |scene: &'static str, rt: &mut Rt| {
         for e in rt.elements() {
             let help = e.help.as_deref().unwrap_or_default();
             seen += usize::from(help.contains(crate::tooltips::MAY_END));
@@ -425,7 +426,18 @@ fn no_tooltip_of_any_scene_is_one_line_that_cannot_end() {
                     .push(scene);
             }
         }
-    });
+    };
+    for_each_scene(&fx, true, &mut look);
+    // The scenes before this one leave a review without the long path.
+    let unread = "file-not-read";
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    scene_named(unread)(&mut state);
+    let mut rt = window(state, (1320.0, 820.0));
+    let key = Some(crate::unread_file::PATH_KEY);
+    let path = rt.elements().into_iter().find(|e| e.key.as_deref() == key);
+    let help = path.expect("the path").help.unwrap_or_default();
+    assert!(help.replace(crate::tooltips::MAY_END, "").contains(long));
+    look(unread, &mut rt);
     assert!(found.is_empty(), "{found:#?}");
     assert!(seen > 50, "{seen} long tooltips");
 }

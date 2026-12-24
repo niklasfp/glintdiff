@@ -5766,12 +5766,14 @@ fn definitions_scene(s: &mut AppState) {
     });
 }
 
-/// The next file could not be read: the pane says so in place of the one before it.
+/// Another file could not be read, the one with the longest path: the pane says so in place of
+/// the one before it.
 fn unreadable_file_scene(s: &mut AppState) {
     main_pane_scene(s);
     let shown = s.shown_path().map(str::to_string);
-    let mut paths = s.ordered_visible_paths().into_iter();
-    if let Some(next) = paths.find(|path| Some(path) != shown.as_ref()) {
+    let paths = s.entries.iter().map(|entry| entry.stat.path.clone());
+    let others = paths.filter(|path| Some(path) != shown.as_ref());
+    if let Some(next) = others.max_by_key(String::len) {
         s.hold_pending_load(&next);
         s.fail_pending_load("Permission denied (os error 13)");
     }
