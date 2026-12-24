@@ -370,7 +370,7 @@ fn tile(tile: Tile, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         false => button,
     };
     let button = button
-        .help(tile.help)
+        .help(crate::tooltips::wrappable(&tile.help))
         .h(TILE)
         .fill(if tile.active {
             theme.selected_bg

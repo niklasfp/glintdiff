@@ -921,7 +921,11 @@ fn file_row(file: &FileChangeStat, theme: &GuiTheme, kit: &Kit) -> El {
     let row = row()
         .role("button")
         .label(format!("{} {}", file.kind.badge(), file.path))
-        .help_when_descendant_truncated(cut_part(&file.path), &file.path, None)
+        .help_when_descendant_truncated(
+            cut_part(&file.path),
+            crate::tooltips::wrappable(&file.path),
+            None,
+        )
         .w_full()
         .pl(8.0 + FILE_INDENT)
         .pr(8.0)

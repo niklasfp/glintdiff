@@ -529,7 +529,7 @@ fn a_row_of_the_list_has_the_whole_name_of_its_file_first() {
                 assert!(!name.text_cut || width < 300.0, "{case}");
                 // Under the pointer only what cannot be read in the row.
                 let cut = folder.as_ref().is_some_and(|folder| folder.text_cut);
-                assert_eq!(row.help.as_deref(), cut.then_some(path), "{case}");
+                assert_eq!(help_as_read(&row).as_deref(), cut.then_some(path), "{case}");
                 // Read out in one piece, however much of it is drawn.
                 let said = row.accessible_name.as_deref().unwrap();
                 assert_eq!(said.matches(path).count(), 1, "{said}");
@@ -544,6 +544,12 @@ fn a_row_of_the_list_has_the_whole_name_of_its_file_first() {
             }
         }
     }
+}
+
+/// The text under the pointer without the invisible places where a long one may break.
+fn help_as_read(row: &rune::ElementInfo) -> Option<String> {
+    let help = row.help.as_deref()?;
+    Some(help.replace(crate::tooltips::MAY_END, ""))
 }
 
 /// A name that is longer than the list is cut at its end, and only then.
@@ -564,7 +570,7 @@ fn a_name_longer_than_the_list_is_cut_and_said_whole() {
     let (whole, name, _) = row(&long);
     assert!(name.text_cut);
     assert!(name.rect[0] + name.rect[2] <= whole.rect[0] + whole.rect[2]);
-    assert_eq!(whole.help.as_deref(), Some(long.as_str()));
+    assert_eq!(help_as_read(whole).as_deref(), Some(long.as_str()));
     assert!(
         rows.iter()
             .filter(|r| r.0.key != whole.key)

@@ -54,6 +54,7 @@ mod strip;
 mod suggestions;
 mod switcher;
 mod switcher_refs;
+mod tooltips;
 mod unread_file;
 mod unsaved;
 

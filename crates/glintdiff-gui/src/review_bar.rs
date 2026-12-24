@@ -555,6 +555,11 @@ impl BarUi {
         }
     }
 
+    /// The text under the pointer goes, as a tooltip does, until the pointer moves again.
+    pub(crate) fn quiet(&mut self) {
+        self.hover = None;
+    }
+
     /// The form of `bar` in the width it has on screen.
     pub(crate) fn form(&self, bar: &ReviewBar) -> BarForm {
         bar.form(self.width.get(), self.form.get())
@@ -562,6 +567,18 @@ impl BarUi {
 }
 
 impl AppState {
+    /// The bar has other files or other states than the ones its text was made from.
+    pub(crate) fn quiet_changed_bar(&mut self) -> bool {
+        let bar = &self.changes.bar;
+        let old = bar.hover.is_some()
+            && bar.drawn.borrow().is_some()
+            && bar.drawn_version.get() != self.review_bar_versioned().1;
+        if old {
+            self.changes.bar.quiet();
+        }
+        old
+    }
+
     /// The pointer on the last file of the bar, for a scene.
     pub(crate) fn point_at_end_of_bar(&mut self) {
         // Where a part is as a share of the bar is much the same at every width.
@@ -819,7 +836,7 @@ pub(crate) fn render(s: &AppState, theme: &GuiTheme) -> El {
             match pressed {
                 Some(at) => {
                     st.open_bar_file(at, tx);
-                    st.changes.bar.hover = st.bar_text_at(d.x);
+                    st.changes.bar.quiet();
                 }
                 None => tx.live_only(),
             }

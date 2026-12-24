@@ -535,7 +535,10 @@ fn chip_el(chip: &Chip, theme: &GuiTheme, kit: &Kit) -> El {
         .key(filter_chip_key(index))
         .role("button")
         .label(format!("Remove filter: {}", chip.words))
-        .help(format!("{}: press to take it out", chip.term))
+        .help(crate::tooltips::wrappable(&format!(
+            "{}: press to take it out",
+            chip.term
+        )))
         .focusable(true)
         .keyboard_focus_only()
         .press_on_return()

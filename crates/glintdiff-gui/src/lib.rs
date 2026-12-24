@@ -71,6 +71,7 @@ pub mod syntax;
 pub mod syntax_run;
 pub mod theme;
 pub mod thread_actions_ui;
+pub mod tooltips;
 pub mod unread_file;
 pub mod unsaved_ui;
 pub mod updates_ui;
@@ -659,6 +660,7 @@ pub struct AppState {
     pub queue: review_queue_ui::QueueUi,
     /// The preview card of the issue or pull request link under the pointer.
     pub link_card: link_card_ui::LinkCardUi,
+    pub tooltips: tooltips::Tooltips,
     /// The notice about a crash of an earlier run, and the dialog with its report.
     pub crash: crash_ui::CrashUi,
     /// What opens, replaces and closes the repository in this window: the question asked
@@ -1209,6 +1211,7 @@ impl AppState {
             repositories: repositories_ui::RepositoriesUi::default(),
             queue: review_queue_ui::QueueUi::default(),
             link_card: Default::default(),
+            tooltips: Default::default(),
             crash: crash_ui::CrashUi::default(),
             repository: repository_ui::RepositoryUi::default(),
             cold_trim: cold_trim::ColdTrim::default(),
@@ -4189,6 +4192,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let theme = GuiTheme::from_core(&core_theme)
         .with_fonts(ResolvedFonts::from_config(&s.effective_fonts()));
     let kit = theme.kit();
+    cx.help_look(tooltips::look(s, &theme, &kit, cx.window_width()));
     s.frame.window_width.set(cx.window_width());
     s.outline.window_height.set(cx.window_height());
     s.fit_strip(&theme.fonts);
@@ -4323,6 +4327,7 @@ pub fn handle_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     s.quiet_row_card();
+    s.changes.bar.quiet();
     // A pane that was hidden since the last key no longer has the keyboard.
     s.settle_focus();
     let held = s.pane_focus_held();
@@ -8391,6 +8396,7 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     s.follow_layout(tx);
     s.track_list_place();
     let mut changed = s.poll_watcher();
+    changed |= s.tooltips.poll(now);
     // A pane that was hidden no longer has the keyboard.
     s.settle_focus();
     let held = s.pane_focus_held();
@@ -8445,6 +8451,7 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.apply_pending_scroll(tx);
     changed |= s.follow_reader_in_outline(tx);
     s.follow_file_menu();
+    changed |= s.quiet_changed_bar();
     s.keep_window_layout();
     changed |= s.apply_home_scroll(tx);
     changed |= s.focus_filter_menu(tx);

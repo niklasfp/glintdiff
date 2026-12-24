@@ -1954,7 +1954,7 @@ fn render_markdown(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme)
 fn linked_image(image: El, url: String) -> El {
     image
         .role("link")
-        .help(url.clone())
+        .help(crate::tooltips::wrappable(&url))
         .cursor(Cursor::Pointer)
         .on_press(move |st: &mut AppState, tx: &mut Tx| st.open_preview_link(&url, tx))
 }

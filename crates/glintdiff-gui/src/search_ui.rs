@@ -1009,7 +1009,7 @@ fn match_row_el(
         .radius(5.0)
         .center_y()
         .cursor(Cursor::Pointer)
-        .help(found.place())
+        .help(crate::tooltips::wrappable(&found.place()))
         .on_press(move |st: &mut AppState| st.select_search_result(&path, line, column))
         .child(
             text(format!("{line:>4}"))

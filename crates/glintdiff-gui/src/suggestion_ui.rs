@@ -259,7 +259,7 @@ pub(crate) fn render_in_panel(
             text(place.clone())
                 .min_w(0.0)
                 .truncate()
-                .help(place)
+                .help(crate::tooltips::wrappable(&place))
                 .font(theme.mono_small(kit))
                 .color(theme.accent),
         );

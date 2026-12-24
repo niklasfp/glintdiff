@@ -253,6 +253,10 @@ pub fn render_app(
                 st.open_dropped(paths);
             },
         )
+        .on_pointer_move_local(|st: &mut AppState, _, tx: &mut Tx| {
+            st.tooltips.mouse_moved();
+            tx.live_only();
+        })
         .child(root);
     for ov in overlays {
         layered = layered.child(ov);
@@ -718,7 +722,11 @@ fn render_file_row(
         )
         .child(name_and_folder(&entry.stat.path, theme, kit))
         // The whole path, where a part of it gave way.
-        .help_when_descendant_truncated(cut_part(&entry.stat.path), &entry.stat.path, None);
+        .help_when_descendant_truncated(
+            cut_part(&entry.stat.path),
+            crate::tooltips::wrappable(&entry.stat.path),
+            None,
+        );
 
     let notes = entry.open_comments + entry.addressed_comments;
     if notes > 0 {

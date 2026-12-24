@@ -889,7 +889,7 @@ fn file_card(s: &AppState, at: usize, width: f32, look: &Look) -> El {
         .key(map_card_key(&path))
         .role("button")
         .label(spoken)
-        .help(path)
+        .help(crate::tooltips::wrappable(&path))
         .focusable(true)
         .keyboard_focus_only()
         .press_on_return()
@@ -1160,7 +1160,7 @@ fn uncommitted(s: &AppState, look: &Look) -> Option<El> {
             row()
                 .key(format!("overview-uncommitted-{at}"))
                 .role("button")
-                .help(format!("Open {path}"))
+                .help(crate::tooltips::wrappable(&format!("Open {path}")))
                 .focusable(true)
                 .keyboard_focus_only()
                 .press_on_return()
@@ -1425,7 +1425,7 @@ fn thread_card(s: &AppState, at: usize, thread: &PrReviewThread, chars: usize, l
             .truncate()
             .grow(1.0)
             .min_w(0.0)
-            .help(place),
+            .help(crate::tooltips::wrappable(&place)),
         );
     if thread.is_resolved {
         head = head.child(look.small("resolved", theme.good));
@@ -1558,7 +1558,9 @@ fn comment_card(s: &AppState, comment: &ReviewComment, chars: usize, look: &Look
             .truncate()
             .grow(1.0)
             .min_w(0.0)
-            .help(comment_location::location_label(comment)),
+            .help(crate::tooltips::wrappable(
+                &comment_location::location_label(comment),
+            )),
         );
     if comment.state == CommentState::Addressed {
         head = head.child(look.small("addressed", theme.info));

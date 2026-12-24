@@ -1610,7 +1610,7 @@ fn column_el(s: &AppState, index: usize, theme: &GuiTheme, kit: &Kit) -> El {
         .role("button")
         .label(spoken.clone())
         .checked(chosen)
-        .help(spoken)
+        .help(crate::tooltips::wrappable(&spoken))
         .cursor(Cursor::Pointer)
         .hover(theme.hover)
         .radius(5.0)
