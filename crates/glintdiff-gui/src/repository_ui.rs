@@ -83,8 +83,16 @@ pub(crate) enum OpenFor {
 
 /// Outcome of probing a folder off the UI thread (strictly read-only; writes no database).
 enum ProbeOutcome {
-    AlreadyOpen { root: PathBuf, open_for: OpenFor },
-    Ready { root: PathBuf, open_for: OpenFor },
+    AlreadyOpen {
+        root: PathBuf,
+        open_for: OpenFor,
+    },
+    Ready {
+        root: PathBuf,
+        /// `root` with its links resolved, which is how the items of the strip name it.
+        tree: PathBuf,
+        open_for: OpenFor,
+    },
     Error(String),
 }
 
@@ -287,7 +295,12 @@ fn probe_folder(
     if current_open.is_some_and(|open| same_folder(open, &root)) {
         ProbeOutcome::AlreadyOpen { root, open_for }
     } else {
-        ProbeOutcome::Ready { root, open_for }
+        let tree = root.canonicalize().unwrap_or_else(|_| root.clone());
+        ProbeOutcome::Ready {
+            root,
+            tree,
+            open_for,
+        }
     }
 }
 
@@ -525,12 +538,14 @@ impl AppState {
             },
             ProbeOutcome::Ready {
                 root,
+                tree,
                 open_for: OpenFor::CheckedOut,
             } => ProbeOutcome::Ready {
                 open_for: self
-                    .checked_out_at(&root)
+                    .checked_out_at(&tree)
                     .map_or(OpenFor::Nothing, OpenFor::Item),
                 root,
+                tree,
             },
             outcome => outcome,
         };
@@ -549,7 +564,7 @@ impl AppState {
                     self.status_message = Some(already);
                 }
             },
-            ProbeOutcome::Ready { root, open_for } => {
+            ProbeOutcome::Ready { root, open_for, .. } => {
                 let switch = Switch::Open {
                     path: root,
                     open_for,

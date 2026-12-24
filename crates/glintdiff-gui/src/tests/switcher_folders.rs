@@ -427,7 +427,15 @@ fn a_path_of_another_open_item_leads_to_that_item_as_it_was_left() {
     use glintdiff_core::git::DiffTarget;
     let repos = Repos::new();
     let (app, platform) = (repos.make("app"), repos.make("platform"));
-    for looked_up in [false, true] {
+    let mut cases = vec![(app.clone(), false), (app.clone(), true)];
+    #[cfg(unix)]
+    {
+        let link = repos.folder.path().join("link");
+        std::os::unix::fs::symlink(&app, &link).unwrap();
+        cases.extend([(link.clone(), false), (link, true)]);
+    }
+    for (path, looked_up) in cases {
+        let case = format!("{} {looked_up}", path.display());
         let mut rt = repos.window(&app);
         rt.update(|s, _| s.request_target_switch(DiffTarget::UncommittedOnly));
         settle(&mut rt);
@@ -437,7 +445,7 @@ fn a_path_of_another_open_item_leads_to_that_item_as_it_was_left() {
 
         open(&mut rt);
         let poll = rt.poll.take();
-        rt.state.open_pr.input = rune::TextEdit::new(app.display().to_string());
+        rt.state.open_pr.input = rune::TextEdit::new(path.display().to_string());
         if looked_up {
             rt.poll = poll;
             settle(&mut rt);
@@ -445,10 +453,14 @@ fn a_path_of_another_open_item_leads_to_that_item_as_it_was_left() {
         press(&mut rt, Key::Enter, plain());
         rt.poll = poll;
         settle(&mut rt);
-        assert_eq!(open_repository_path(&rt.state), Some(canonical(&app)));
-        assert_eq!(rt.state.open_items.items().len(), 2);
+        assert_eq!(
+            open_repository_path(&rt.state),
+            Some(canonical(&app)),
+            "{case}"
+        );
+        assert_eq!(rt.state.open_items.items().len(), 2, "{case}");
         let shown = &rt.state.workspace.as_ref().unwrap().target;
-        assert_eq!(*shown, DiffTarget::UncommittedOnly, "{looked_up}");
+        assert_eq!(*shown, DiffTarget::UncommittedOnly, "{case}");
     }
 }
 
