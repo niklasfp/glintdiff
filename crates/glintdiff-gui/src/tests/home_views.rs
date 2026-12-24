@@ -106,6 +106,8 @@ fn save_as_view_is_there_with_a_filter_that_can_be_used_and_leaves_the_field_alo
         config.ui.fonts.interface.size = size;
         let (mut rt, _) = page_window_counting(&dir.path().join("config.toml"));
         rt.update(|s, _| s.app_config.ui.fonts = config.ui.fonts.clone());
+        // Until the button beside the field has the size the font gives it.
+        settle(&mut rt);
         settle(&mut rt);
 
         // An empty line is only the field, and the key says what it needs.
@@ -141,7 +143,7 @@ fn save_as_view_is_there_with_a_filter_that_can_be_used_and_leaves_the_field_alo
 
 /// Home on the Review Queue with the scene's queue, in a window that takes keys,
 /// with `providers` counting every time a host would be asked.
-fn page_window_counting(cfg_path: &Path) -> (Runtime<AppState>, Arc<AtomicUsize>) {
+pub(super) fn page_window_counting(cfg_path: &Path) -> (Runtime<AppState>, Arc<AtomicUsize>) {
     let mut state = AppState::from_config(create_fixture().config, false);
     state.config_paths = ConfigPaths::for_file(cfg_path);
     crate::home_scene(&mut state, QueueScene::Rows, 0, false);

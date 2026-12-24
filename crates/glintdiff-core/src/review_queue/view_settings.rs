@@ -1017,8 +1017,8 @@ mod tests {
         refused(
             "B",
             "is:open",
-            "The query cannot be used: \"open\" is not a value for is:. The values are draft, \
-             ready, bot and snoozed.",
+            "The query cannot be used: \"open\" is not something is: knows. It knows draft, ready, \
+             bot and snoozed.",
         );
         assert_eq!(list, views);
     }

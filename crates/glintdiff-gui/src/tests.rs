@@ -25,6 +25,7 @@ mod frame;
 mod history;
 mod home;
 mod home_cards;
+mod home_filter;
 mod home_views;
 mod late_answers;
 mod lists;
@@ -26830,6 +26831,13 @@ fn dialog_cases(elsewhere: &std::path::Path) -> Vec<DialogCase> {
             closes_outside: true,
         },
         DialogCase {
+            name: "filter-menu",
+            card: crate::filter_ui::FILTER_MENU_KEY,
+            open: scene(crate::HOME_FILTER_MENU_SCENE),
+            is_open: |s| s.queue.menu.is_some(),
+            closes_outside: true,
+        },
+        DialogCase {
             name: "snooze",
             card: crate::review_queue_ui::QUEUE_SNOOZE_KEY,
             open: scene(crate::HOME_SNOOZE_SCENE),
@@ -27077,7 +27085,7 @@ fn escape_closes_every_dialog_and_the_keyboard_goes_back() {
         frames(&mut rt);
         assert!(!(case.is_open)(&rt.state), "{name}: Esc left it open");
         assert!(rt.find(case.card).is_none(), "{name}");
-        if case.name == "snooze" {
+        if ["snooze", "filter-menu"].contains(&case.name) {
             // Home has the keyboard behind the question.
             continue;
         }

@@ -17878,7 +17878,16 @@ query = "is:snoozed"
         );
         let _ = retype_and_confirm(&mut model, "Security");
         assert!(settings_prompt(&model).0.ends_with("· Query"));
-        type_text(&mut model, "org:acme milestone:q4");
+        // What can be typed is a press of ? or Tab away.
+        let _ = update(&mut model, Msg::OverlayChar('?'));
+        let screen = render_to_string(&mut model, 160, 48);
+        assert!(screen.contains("What the checks came to"), "{screen}");
+        type_text(&mut model, "own");
+        let _ = update(&mut model, Msg::OverlayCancel);
+        assert_eq!(settings_prompt(&model).1, "own", "Esc closed the list");
+        let _ = update(&mut model, Msg::OverlayTab);
+        assert_eq!(settings_prompt(&model).1, "org:");
+        type_text(&mut model, "acme milestone:q4");
         let screen = render_to_string(&mut model, 160, 48);
         assert!(
             screen.contains("\"milestone:\" is not a filter GlintDiff knows."),

@@ -13,6 +13,7 @@ use glintdiff_core::config::{
     MAX_REVIEW_QUEUE_REFRESH_MINUTES, MIN_REVIEW_QUEUE_REFRESH_MINUTES, ReviewQueueConfig,
 };
 use glintdiff_core::review_queue::QueueView;
+use glintdiff_core::review_queue::filters::Listed;
 use glintdiff_core::review_queue::view_settings::{
     ABOUT, ADD_VIEW, BUILTIN_NOTE, HEADING, HOME_HEADING, HOME_VIEW_HINT, HOME_VIEW_TITLE,
     NAME_HINT, QUERY_HINT, QueryCheck, RESTORE_BUILTINS, ViewForm, ViewRow, check_query,
@@ -25,6 +26,8 @@ use ratatui::text::{Line, Span};
 use super::{
     CURSOR_MARK, SettingsEditTarget, SettingsOverlayState, SettingsSection, SettingsTextEdit,
 };
+use crate::filter_help::{FilterHelp, TYPING_HINT};
+use crate::state::Msg;
 use crate::theme::TuiTheme;
 
 /// What the cursor rests on in the section: the queue's switch or refresh age, a view, one of
@@ -229,6 +232,53 @@ impl SettingsOverlayState {
         }
     }
 
+    /// The query of the view being added or edited is what is typed.
+    pub(crate) fn types_view_query(&self) -> bool {
+        self.editing
+            .as_ref()
+            .is_some_and(|edit| edit.target == SettingsEditTarget::QueueViewQuery)
+    }
+
+    /// A key in the query prompt that its list of what can be typed takes: `?` lists every
+    /// filter, `Tab` completes, the arrows and `Enter` choose and take, and `Esc` closes the
+    /// list alone. Returns whether it was one.
+    pub(crate) fn query_help_key(&mut self, msg: &Msg) -> bool {
+        if !self.types_view_query() {
+            return false;
+        }
+        let help = &mut self.query_help;
+        let written = match msg {
+            Msg::OverlayTab => help.complete(),
+            Msg::OverlayConfirm if help.has_chosen() => help.take(None),
+            Msg::OverlayCancel if help.is_open() => {
+                help.close();
+                None
+            }
+            Msg::MoveDown | Msg::MoveUp if help.is_open() => {
+                help.step(matches!(msg, Msg::MoveDown));
+                None
+            }
+            Msg::OverlayChar('?') if help.asks_here() => {
+                help.ask();
+                None
+            }
+            _ => return false,
+        };
+        if let (Some(text), Some(edit)) = (written, &mut self.editing) {
+            edit.buffer = text;
+        }
+        true
+    }
+
+    /// The query may have changed: works out what can be typed next, for a queue that holds
+    /// `listed`, or that no query is typed any more.
+    pub(crate) fn follow_view_query(&mut self, listed: Option<&Listed>) {
+        match (&self.editing, listed) {
+            (Some(edit), Some(listed)) => self.query_help.follow(&edit.buffer, listed),
+            _ => self.query_help = FilterHelp::default(),
+        }
+    }
+
     /// The prompt of the query of the view being added or edited.
     fn view_query_prompt(&self) -> SettingsTextEdit {
         SettingsTextEdit {
@@ -296,19 +346,31 @@ impl SettingsOverlayState {
 
 /// What the query prompt says under what is typed: the hint while it is empty, else what the
 /// query does or what is wrong with it. The second value says whether it is a problem.
-pub(super) fn query_prompt_hint(buffer: &str) -> (String, bool) {
+pub(super) fn query_prompt_hint(st: &SettingsOverlayState, buffer: &str) -> (String, bool) {
     if buffer.trim().is_empty() {
-        return (QUERY_HINT.to_string(), false);
+        return (format!("{QUERY_HINT} · {TYPING_HINT}"), false);
+    }
+    if st.query_help.is_unfinished() {
+        return (TYPING_HINT.to_string(), false);
+    }
+    if let Some(sentence) = st.query_help.sentence(true) {
+        return (sentence, true);
     }
     let check = check_query(buffer);
     (check.sentence().to_string(), check.problem().is_some())
 }
 
 /// The query being typed, with the term a problem is about marked.
-pub(super) fn query_prompt_spans<'a>(buffer: &str, theme: &TuiTheme) -> Vec<Span<'a>> {
+pub(super) fn query_prompt_spans<'a>(
+    st: &SettingsOverlayState,
+    buffer: &str,
+    theme: &TuiTheme,
+) -> Vec<Span<'a>> {
     let typed = Style::default().fg(theme.ink).add_modifier(Modifier::BOLD);
     match check_query(buffer) {
-        QueryCheck::Problem(problem) if !buffer.trim().is_empty() => {
+        QueryCheck::Problem(problem)
+            if !buffer.trim().is_empty() && !st.query_help.is_unfinished() =>
+        {
             let (before, marked, after) = problem.split(buffer);
             vec![
                 Span::styled(before.to_string(), typed),

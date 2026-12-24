@@ -23,6 +23,7 @@ pub mod crash_ui;
 pub mod description_ui;
 pub mod dialog_ui;
 pub mod file_time;
+pub mod filter_ui;
 pub mod finish_ui;
 pub mod focus_ui;
 pub mod frame_ui;
@@ -4538,6 +4539,10 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return palette_key(s, e, tx);
     }
 
+    if s.queue.menu.is_some() && s.shows_home() && !s.settings.open {
+        s.pending_g = false;
+        return filter_ui::menu_key(s, e, tx);
+    }
     if s.list_ui.order_menu.is_some() {
         s.pending_g = false;
         list_header::order_menu_key(s, e, tx);
@@ -5294,6 +5299,16 @@ pub const HOME_SNOOZE_SCENE: &str = "home-snooze";
 pub const HOME_SNOOZED_SCENE: &str = "home-snoozed";
 /// Home asking for the name of the view Save as view keeps.
 pub const HOME_SAVE_VIEW_SCENE: &str = "home-save-view";
+/// Home with the menu of filters open and two of them picked.
+pub const HOME_FILTER_MENU_SCENE: &str = "home-filter-menu";
+/// Home with filters set, each with its chip.
+pub const HOME_FILTER_CHIPS_SCENE: &str = "home-filter-chips";
+/// Home with the keyboard in the empty filter line, which lists what can be typed.
+pub const HOME_FILTER_EMPTY_SCENE: &str = "home-filter-empty";
+/// Home while the value of a filter is typed.
+pub const HOME_FILTER_TYPING_SCENE: &str = "home-filter-typing";
+/// Home with a filter that cannot be read, and what would be right.
+pub const HOME_FILTER_MISTAKE_SCENE: &str = "home-filter-mistake";
 /// The repositories on Home, with the Review Queue on.
 pub const HOME_REPOSITORIES_SCENE: &str = "home-repositories";
 /// The repositories on Home while the Review Queue is off.
@@ -6761,6 +6776,27 @@ pub const SCENES: &[SceneDef] = &[
         s.begin_save_queue_view();
         s.queue.save_view_name = TextEdit::new("Passing CI");
         s.save_view_name_changed();
+    }),
+    (HOME_FILTER_MENU_SCENE, |s| {
+        home_rows_scene(s);
+        s.set_review_queue_filter("ci:failing repo:acme/app");
+        s.toggle_filter_menu();
+    }),
+    (HOME_FILTER_CHIPS_SCENE, |s| {
+        home_rows_scene(s);
+        s.set_review_queue_filter("repo:acme/app is:ready -label:dependencies size:50..500");
+    }),
+    (HOME_FILTER_EMPTY_SCENE, |s| {
+        home_rows_scene(s);
+        s.filter_typing_scene("");
+    }),
+    (HOME_FILTER_TYPING_SCENE, |s| {
+        home_rows_scene(s);
+        s.filter_typing_scene("ci:failing repo:");
+    }),
+    (HOME_FILTER_MISTAKE_SCENE, |s| {
+        home_rows_scene(s);
+        s.set_review_queue_filter("repo:acme/app is:ready ci:failed");
     }),
     (HOME_REPOSITORIES_SCENE, |s| {
         home_rows_scene(s);
@@ -8434,6 +8470,7 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.follow_reader_in_outline(tx);
     s.keep_window_layout();
     changed |= s.apply_home_scroll(tx);
+    changed |= s.focus_filter_menu(tx);
     changed |= s.apply_settings_scroll(tx);
     changed |= s.keep_tab_scroll(tx);
     changed |= s.poll_assistant_panel(tx);

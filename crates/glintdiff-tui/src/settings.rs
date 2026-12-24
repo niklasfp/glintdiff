@@ -25,6 +25,7 @@ use glintdiff_core::settings_changes::{
 };
 use glintdiff_core::trusted_worktrees::{self, TrustedList};
 
+use crate::filter_help::FilterHelp;
 use crate::state::AppModel;
 use crate::theme::TuiTheme;
 use crate::view::{border_track, render_scrollbar};
@@ -232,6 +233,8 @@ pub struct SettingsOverlayState {
     /// The Review Queue view being added or edited, and what the last action did. The views
     /// themselves are `draft.review_queue.views`.
     pub views: ViewForm,
+    /// What can be typed next into the query of that view, and which of it is chosen.
+    pub(crate) query_help: FilterHelp,
     /// The worktrees trusted for Code Mode, as last read. Not part of `draft`: "Stop
     /// trusting" is written at once.
     pub trusted: TrustedList,
@@ -282,6 +285,7 @@ impl SettingsOverlayState {
             confirm_remove: None,
             labels: LabelForm::default(),
             views: ViewForm::default(),
+            query_help: FilterHelp::default(),
             trusted: model.trusted.list().clone(),
             validation_errors: Vec::new(),
             saving: false,
@@ -996,9 +1000,9 @@ pub fn render_settings_overlay(
         )];
         // A view's query says as it is typed what it does, or what is wrong with it.
         let (hint, problem) = if edit.target == SettingsEditTarget::QueueViewQuery {
-            typed.extend(views::query_prompt_spans(&edit.buffer, t));
+            typed.extend(views::query_prompt_spans(settings, &edit.buffer, t));
             typed.push(Span::styled("▏", Style::default().fg(t.ink)));
-            views::query_prompt_hint(&edit.buffer)
+            views::query_prompt_hint(settings, &edit.buffer)
         } else {
             typed.push(Span::styled(
                 format!("{}▏", edit.buffer),
@@ -1018,6 +1022,15 @@ pub fn render_settings_overlay(
             ),
         ];
         frame.render_widget(Paragraph::new(lines).style(t.surface_style()), v_chunks[2]);
+        if edit.target == SettingsEditTarget::QueueViewQuery {
+            // Over the section, right above the line it is about.
+            let room = Rect {
+                x: v_chunks[1].x + 1,
+                width: v_chunks[1].width.saturating_sub(2),
+                ..v_chunks[1]
+            };
+            settings.query_help.render(t, None, frame, room, true);
+        }
     } else {
         let status_line = if let Some(first_err) = settings
             .validation_errors

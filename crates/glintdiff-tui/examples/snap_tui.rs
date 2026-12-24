@@ -127,6 +127,9 @@ const SCENES: &[&str] = &[
     "queue-confirm",
     "queue-picker",
     "queue-save-view",
+    "queue-filters",
+    "queue-filter-typing",
+    "queue-filter-mistake",
     "queue-local-first",
     "queue-snooze",
     "queue-snoozed",
@@ -2033,6 +2036,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         | "queue-confirm"
         | "queue-picker"
         | "queue-save-view"
+        | "queue-filters"
+        | "queue-filter-typing"
+        | "queue-filter-mistake"
         | "queue-local-first"
         | "queue-snooze"
         | "queue-snoozed"
@@ -2082,6 +2088,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = update(&mut model, Msg::Queue(QueueMsg::SaveViewStart));
                     for ch in "Passing CI".chars() {
                         let _ = update(&mut model, Msg::Queue(QueueMsg::SaveViewChar(ch)));
+                    }
+                }
+                // `?`: every filter there is. Then a value that is typed, and one that is none.
+                "queue-filters" => {
+                    let _ = update(&mut model, Msg::Queue(QueueMsg::FilterList));
+                }
+                "queue-filter-typing" | "queue-filter-mistake" => {
+                    let _ = update(&mut model, Msg::Queue(QueueMsg::FilterFocus));
+                    let text = match scene.as_str() {
+                        "queue-filter-typing" => "ci:failing repo:",
+                        _ => "repo:acme/app ci:failed ",
+                    };
+                    for ch in text.chars() {
+                        let _ = update(&mut model, Msg::Queue(QueueMsg::FilterChar(ch)));
                     }
                 }
                 // A pull request of a repository with no clone here.

@@ -87,6 +87,7 @@ switcher. Where a key means something else there, that table counts.
 | `Enter` / `r` / `[` `]` (`Tab` `Shift-Tab`) / `f` or `/` / `Esc` or `q` in the Review Queue (`glintdiff`) | Open the pull request under the cursor in its clone / fetch the view now / previous or next view (`Tab` `Shift-Tab` only while no details show) / filter the rows (`Enter` keeps the filter, `Esc` clears it) / close (in `glintdiff queue`: quit). While the queue is off only `Enter` (turn it on), `Esc` and `q` do anything. Before switching to another repository over unsent text the queue asks; `Tab` or the arrows pick **Stay** or **Discard and open**, `Enter` chooses, `Esc` stays |
 | `Tab` / `p` in the Review Queue (`glintdiff`) | Give the details of the pull request under the cursor the keyboard, so `j` / `k`, `Ctrl-d` / `Ctrl-u`, `PageDown` / `PageUp`, `g` / `G` scroll them (`Tab` or `Esc` gives it back to the rows) / hide or show the details. While the details are hidden, or the terminal has no room for them, `Tab` picks the next view |
 | `S` / `E` in the Review Queue (`glintdiff`) | Save the view with the filter as a view of its own, after asking for its name (`Enter` saves, `Esc` cancels) / open the views in Settings (in `glintdiff queue`, which has no Settings, it says where views are edited). **Save as view** and **Edit views** next to the filter in `glintdiff-gui` |
+| `?` / `Tab` / `↑` `↓` / `Enter` / `Esc` in the filter line of the Review Queue (`glintdiff`) | List every filter where one can start (also from the rows) / complete what is typed, or write what would be right in the place of a mistake / choose in the list while it shows, else move through the rows / take what is chosen, else keep the filter / close the list, then clear the filter. The query of a view in Settings has the same keys, where `Esc` then cancels the edit |
 | `j` / `k`, `Ctrl-d` / `Ctrl-u`, `gg` / `G` in the `PR & Jira` tab (`glintdiff`) | Go to the next / previous row the cursor rests on (the pull request, its threads, the issues) while it is in view, and scroll one row otherwise, which is how a long description is read; scroll half a page; jump to the top / bottom (in `glintdiff-gui`: scroll the panel) |
 | `j` / `k` in the `Comments` tab | Go to the next / previous comment. In `glintdiff`, scroll one row first while the comment under the cursor goes on below / above the panel, which is how a comment taller than the panel is read; in `glintdiff-gui` the panel scrolls the comment into view |
 | `H` in the `Comments` tab | Which comments the tab lists, in turn: all of them, yours (`Mine`), or the threads from GitHub (`GitHub`). Only while the tab is shown and the review has threads from GitHub; without any, the tab lists every comment and `H` does nothing. The choice lasts until the app shows another review. The filter row above the list shows the choice, and a click on one of its labels picks it, in both apps |
@@ -128,7 +129,8 @@ Every click does what a key does, and the keys work as before:
   a label of the filter row of `Comments` (`All`, `Mine`, `GitHub`) lists those comments, as `H`
   does.
 - In the Review Queue a click on a row selects it and a click on the selected row opens it, a
-  click on a view's tab shows that view and a click on the filter line starts typing a filter. In
+  click on a view's tab shows that view and a click on the filter line starts typing a filter; a
+  click on a line of the list under it writes that filter. In
   the terminal app the wheel over the details scrolls them, and over the rows moves the cursor. While
   the queue is off, only a click on the footer's **Enter: turn the queue on** turns it on. On
   the desktop app's Home a click on a row selects it and shows its details (in a narrow window,
@@ -302,7 +304,11 @@ title bar take the keyboard from assistive technology, and `Enter` or `Space` pr
 - **On a view of Home:** `Enter` / `Space` open the selected pull request and `o` opens it in the
   browser; `f` or `/` goes to the filter line, where `Enter` gives the keyboard back to the rows;
   `r` refreshes; `z` asks how long to snooze (`c` until it changes, `t` until tomorrow, `Tab` /
-  `←` / `→` and `Enter`, `Esc` cancels) and `u` brings back; `S` saves the filter as a view. In a
+  `←` / `→` and `Enter`, `Esc` cancels) and `u` brings back; `S` saves the filter as a view. `F`
+  opens the menu of filters, where the arrows, `j` / `k` and `Tab` move, `Enter` / `Space` pick or
+  take out, `c` clears the filter and `Esc` or `F` closes. While the list under the filter line
+  shows (the query of a view in Settings has the same one), `↓` / `↑` choose, `Enter` takes what
+  is chosen, `Tab` that or the first, and `Esc` closes the list alone; `↓` opens it again. In a
   narrow window, where the rows and the details take turns, `l` / `→` or **Details ›** shows the
   details and `h` / `←`, `Esc` or **‹ Rows** the rows again.
 - **On Repositories of Home:** `Enter` / `Space` open the selected worktree, `o` opens the folder

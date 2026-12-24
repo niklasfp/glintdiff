@@ -48,6 +48,7 @@ use glintdiff_core::pull_request::{
 use glintdiff_core::references::IssuePin;
 use glintdiff_core::refs::WorktreeInfo;
 use glintdiff_core::review_queue::QueueItemKey;
+use glintdiff_core::review_queue::filters::Listed;
 use glintdiff_core::review_queue::run::{LocalRequest, QueueRequest};
 use glintdiff_core::review_scope::{MarkOutcome, RangePart, scope_note};
 use glintdiff_core::review_threads::{
@@ -8633,6 +8634,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
 
             if st.editing.is_some() {
                 match msg {
+                    _ if st.query_help_key(&msg) => {}
                     Msg::OverlayCancel => {
                         st.cancel_text_edit();
                     }
@@ -8654,6 +8656,10 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     }
                     _ => {}
                 }
+                let listed = st
+                    .types_view_query()
+                    .then(|| Listed::of(model.queue.queue.all_rows()));
+                st.follow_view_query(listed.as_ref());
                 model.overlay = Overlay::Settings(st);
                 return effects;
             }

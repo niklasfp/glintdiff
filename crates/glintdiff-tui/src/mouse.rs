@@ -62,6 +62,10 @@ pub enum Hit {
     QueueView(usize),
     /// The filter line of the Review Queue.
     QueueFilter,
+    /// The list of what can be typed into a filter, which covers what is under it.
+    FilterList,
+    /// A line of that list: its index.
+    FilterSuggestion(usize),
     /// What the card of a Code Mode request is about: the wheel scrolls it.
     PermissionRequest,
     /// The details of the Review Queue's selected pull request: the wheel scrolls them.
@@ -433,6 +437,8 @@ pub(crate) fn click(model: &mut AppModel, column: u16, row: u16) -> Vec<Effect> 
         | Hit::Action(_)
         | Hit::QueueView(_)
         | Hit::QueueFilter
+        | Hit::FilterList
+        | Hit::FilterSuggestion(_)
         | Hit::PermissionRequest
         | Hit::QueueDetail => {}
     }

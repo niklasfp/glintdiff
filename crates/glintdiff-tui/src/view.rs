@@ -3196,6 +3196,9 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     "               S Save the view with the filter as a view   E Edit the views in Settings",
                 ),
                 Line::raw(
+                    "               While filtering: ? List the filters   Tab Complete or put right   ↑/↓ Choose   Enter Take or keep",
+                ),
+                Line::raw(
                     "               z Snooze (until it changes or tomorrow)   u Bring back   N Next in the queue (in a review)",
                 ),
                 Line::raw(

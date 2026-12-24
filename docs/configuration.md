@@ -378,6 +378,8 @@ From the queue, **Edit views** (`E` in the terminal app) opens Settings at the v
 
 A query is a list of terms separated by spaces and combined with AND. A leading `-` negates a term, and a value with spaces is quoted: `label:"needs review"`. A bare word (without a qualifier) matches a case-insensitive substring of the title, the repository path, the author login or `#number`.
 
+The filter line of the queue and the query of a view in Settings help with it alike: they list what can be typed (at once in the desktop app, `?` in the terminal app), complete it, and say what is wrong and what would be right ([Home](features.md#home-recent-repositories-and-file-menu-desktop-app), [terminal app](features.md#the-review-queue-terminal-app)).
+
 | Qualifier | Matches when |
 | --- | --- |
 | `review-requested:@me` | a review is requested of you |

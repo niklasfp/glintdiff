@@ -32,6 +32,7 @@ use rune::{Cursor, El, Icon, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, 
 use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{Kit, TextInput};
 
+use crate::filter_ui::{self, FilterField};
 use crate::focus_ui::Move;
 use crate::frame_ui::SPLITTER_WIDTH;
 use crate::home_detail_ui::{HOME_DETAIL_SCROLL_KEY, HomeDetail, render_detail};
@@ -226,6 +227,14 @@ impl HomeUi {
         )
     }
 
+    /// How wide the page is, in points; without end before the first frame.
+    pub(crate) fn page_width(&self) -> f32 {
+        match self.width.get() {
+            width if width > 0.0 => width,
+            _ => f32::MAX,
+        }
+    }
+
     /// A frame is built for a page `width` points wide.
     pub(crate) fn set_width(&self, width: f32) {
         self.width.set(width.max(0.0));
@@ -298,6 +307,7 @@ impl AppState {
     /// place, view or Home.
     pub(crate) fn leave_home_questions(&mut self) {
         self.queue.snooze = None;
+        self.queue.menu = None;
         self.cancel_save_queue_view();
     }
 
@@ -607,7 +617,7 @@ impl AppState {
 /// request, `N` the next row of the queue, `⌘\` / `Ctrl+\` (or `⌘B` / `Ctrl+B`) folds the
 /// places, and `Esc`, `q` and `Q` go back to the review underneath.
 ///
-/// On a view: `f` or `/` the filter, `o` opens it in the browser, `z` / `u` snooze and bring
+/// On a view: `f` or `/` the filter, `F` the menu of filters, `o` opens it in the browser, `z` / `u` snooze and bring
 /// back, `S` saves the filter as a view and `E` edits the views; in a narrow window `l` / `→`
 /// shows the details and `h` / `←` the rows again. On Repositories: `o` opens a folder and `x`
 /// takes a repository out of the list.
@@ -712,6 +722,7 @@ fn queue_key(s: &mut AppState, letter: &str, tx: &mut Tx) -> bool {
             tx.focus_when_shown(QUEUE_FILTER_KEY, false);
             s.pending_focus = None;
         }
+        "F" => s.toggle_filter_menu(),
         "o" => {
             let url = s.home.pane.detail.as_ref().map(|d| d.url.clone());
             if let Some(url) = url.filter(|url| !url.is_empty()) {
@@ -1105,14 +1116,21 @@ fn render_list(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .on_press(|st: &mut AppState| st.refresh_review_queue()),
     );
 
+    let mistake = s.said_mistake(FilterField::Line, ui.mistake.as_ref());
     let mut filter = TextInput::new(&ui.filter)
         .label("Filter the Review Queue")
-        .placeholder("Filter: ci:failing repo:acme/app")
+        .placeholder("Type a word, or a filter such as ci:failing")
         .width(None)
-        .invalid(ui.filter_error.is_some())
+        .invalid(mistake.is_some())
+        .decorations(
+            mistake
+                .map(|mistake| filter_ui::mark(mistake, theme))
+                .into_iter()
+                .collect::<Vec<_>>(),
+        )
         .on_edit(|st: &mut AppState| &mut st.queue.filter)
         .on_change(|st: &mut AppState, _| st.queue_filter_edited())
-        .on_submit(|_: &mut AppState, tx: &mut Tx| tx.focus_when_shown(HOME_KEY, false));
+        .on_submit(filter_ui::line_submitted);
     // Over the end of the field, which keeps its place and width when the button comes.
     let mut save = None;
     if ui.has_usable_filter() {
@@ -1147,31 +1165,36 @@ fn render_list(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
                 .child(place_header(name, s, theme, kit, buttons))
                 .child(
-                    col()
-                        .key(QUEUE_FILTER_KEY)
+                    row()
                         .w_full()
-                        .child(filter.build(kit))
-                        .children(save.map(|save| {
-                            row()
-                                .key("queue-save-view-layer")
-                                .absolute(0.0, 0.0)
-                                .w_full()
-                                .child(el().grow(1.0))
-                                .child(save)
-                        })),
+                        .gap(8.0)
+                        .child(filter_ui::filter_button(s, theme, kit))
+                        .child(
+                            filter_ui::with_help(
+                                col().key(QUEUE_FILTER_KEY).grow(1.0).min_w(0.0),
+                                FilterField::Line,
+                            )
+                            .child(filter_ui::with_list(filter, FilterField::Line, s).build(kit))
+                            .children(save.map(|save| {
+                                row()
+                                    .key("queue-save-view-layer")
+                                    .absolute(0.0, 0.0)
+                                    .w_full()
+                                    .child(el().grow(1.0))
+                                    .child(save)
+                            })),
+                        ),
                 )
+                .children(filter_ui::chips(s, theme, kit))
+                .children(mistake.map(|mistake| {
+                    let key = QUEUE_FILTER_ERROR_KEY;
+                    filter_ui::mistake_el(mistake, FilterField::Line, key, theme, kit)
+                }))
                 .children(
                     ui.save_view
                         .as_ref()
                         .map(|form| save_view_card(s, form, theme, kit)),
-                )
-                .children(ui.filter_error.as_ref().map(|error| {
-                    text(error.clone())
-                        .key(QUEUE_FILTER_ERROR_KEY)
-                        .wrap()
-                        .font(theme.small(kit))
-                        .color(theme.crit)
-                })),
+                ),
         );
 
     // What went wrong for an account stands above the rows it still has.
@@ -1322,5 +1345,7 @@ pub(crate) fn home_status(s: &AppState) -> String {
         true => "u bring back",
         false => "z snooze",
     };
-    format!("{fresh}j/k move · Enter open · {snooze} · f filter · r refresh · [ ] views{back}")
+    format!(
+        "{fresh}j/k move · Enter open · {snooze} · f filter · F filter menu · r refresh · [ ] views{back}"
+    )
 }

@@ -7,6 +7,7 @@
 
 use std::fmt;
 
+use crate::review_queue::filters::{self, NotKnown, ORDERS, Part, PartOf, Takes};
 use crate::review_queue::text::clipped_line;
 use crate::review_queue::{
     CiRollup, Known, QueueItem, QueueRow, Reviewer, ThreadCount, changed_since_opened,
@@ -131,7 +132,7 @@ pub enum SortKey {
 
 /// One filter a term applies to a row.
 #[derive(Clone, Debug, PartialEq)]
-enum Filter {
+pub(super) enum Filter {
     Bare(String),
     ReviewRequestedMe,
     UserReviewRequestedMe,
@@ -166,7 +167,7 @@ struct Term {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum NumberRange {
+pub(super) enum NumberRange {
     Less(u64),
     Greater(u64),
     Between(u64, u64),
@@ -183,14 +184,14 @@ impl NumberRange {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Why {
+pub(super) enum Why {
     Me,
     Team,
     CodeOwner,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LocalKind {
+pub(super) enum LocalKind {
     Cloned,
     Started,
     Drafts,
@@ -324,12 +325,27 @@ impl Term {
 
 impl ViewQuery {
     pub fn parse(text: &str) -> std::result::Result<Self, QueryError> {
-        let mut parser = Parser {
-            text,
-            bytes: text.as_bytes(),
-            pos: 0,
-        };
-        parser.run()
+        let mut terms = Vec::new();
+        let mut sort = (SortKey::Updated, true);
+        let mut sort_named = false;
+        for part in parse_terms(text) {
+            match part.read? {
+                PartOf::Filter(filter) => terms.push(Term {
+                    filter,
+                    negated: part.negated,
+                }),
+                PartOf::Order(key, descending) => {
+                    sort = (key, descending);
+                    sort_named = true;
+                }
+            }
+        }
+        Ok(Self {
+            text: text.to_string(),
+            terms,
+            sort,
+            sort_named,
+        })
     }
 
     /// Whether the row belongs in the view, given who is looking, for a row that is not
@@ -351,6 +367,17 @@ impl ViewQuery {
             }
         }
         answer
+    }
+
+    /// What is not known about the row, where [`Self::matches_with`] cannot tell because of it.
+    pub(super) fn not_known(&self, row: &QueueRow, viewer: &str, snoozed: bool) -> NotKnown {
+        let mut not_known = NotKnown::default();
+        for term in &self.terms {
+            if term.evaluate(row, viewer, snoozed) == Tri::Unknown {
+                not_known.add(&term.filter);
+            }
+        }
+        not_known
     }
 
     /// What the planner fetches for this view.
@@ -445,35 +472,39 @@ struct Parser<'a> {
     pos: usize,
 }
 
-impl Parser<'_> {
-    fn run(&mut self) -> std::result::Result<ViewQuery, QueryError> {
-        let mut terms = Vec::new();
-        let mut sort = (SortKey::Updated, true);
-        let mut sort_named = false;
-        loop {
-            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
-                self.pos += 1;
-            }
-            if self.pos >= self.bytes.len() {
-                break;
-            }
-            match self.term()? {
-                ParsedTerm::Filter(term) => terms.push(term),
-                ParsedTerm::Sort(chosen) => {
-                    sort = chosen;
-                    sort_named = true;
-                }
-            }
+/// Every term of `text` in the order they are written, also the ones after one that cannot be
+/// read.
+pub(super) fn parse_terms(text: &str) -> Vec<Part> {
+    let mut parser = Parser {
+        text,
+        bytes: text.as_bytes(),
+        pos: 0,
+    };
+    let mut parts = Vec::new();
+    loop {
+        while parser
+            .bytes
+            .get(parser.pos)
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            parser.pos += 1;
         }
-        Ok(ViewQuery {
-            text: self.text.to_string(),
-            terms,
-            sort,
-            sort_named,
-        })
+        if parser.pos >= parser.bytes.len() {
+            return parts;
+        }
+        let start = parser.pos;
+        let read = parser.term();
+        parts.push(Part {
+            span: start..parser.pos,
+            negated: parser.bytes[start] == b'-',
+            read,
+        });
     }
+}
 
-    fn term(&mut self) -> std::result::Result<ParsedTerm, QueryError> {
+impl Parser<'_> {
+    /// Reads the term that starts here, and goes on to its end whether it can be read or not.
+    fn term(&mut self) -> std::result::Result<PartOf, QueryError> {
         let start = self.pos;
         let mut negated = false;
         if self.bytes[self.pos] == b'-' {
@@ -521,35 +552,13 @@ impl Parser<'_> {
             if value.is_empty() {
                 return Err(QueryError::new(start, end, "A filter cannot be empty."));
             }
-            return Ok(ParsedTerm::Filter(Term {
-                filter: Filter::Bare(value.to_string()),
-                negated,
-            }));
+            return Ok(PartOf::Filter(Filter::Bare(value.to_string())));
         };
 
         let qualifier = raw[..colon].to_ascii_lowercase();
         let value = unquote(&raw[colon + 1..]);
-        let span = start..end;
-
-        if qualifier == "sort" {
-            if negated {
-                return Err(QueryError::new(
-                    span.start,
-                    span.end,
-                    "\"sort:\" cannot be negated.",
-                ));
-            }
-            return Ok(ParsedTerm::Sort(parse_sort(value, span)?));
-        }
-
-        let filter = parse_filter(&qualifier, value, span)?;
-        Ok(ParsedTerm::Filter(Term { filter, negated }))
+        parse_term(&qualifier, value, negated, start..end)
     }
-}
-
-enum ParsedTerm {
-    Filter(Term),
-    Sort((SortKey, bool)),
 }
 
 fn qualifier_colon(raw: &str) -> Option<usize> {
@@ -584,23 +593,21 @@ fn parse_sort(
     } else {
         (value, true)
     };
-    let key = match name.to_ascii_lowercase().as_str() {
-        "updated" => SortKey::Updated,
-        "created" => SortKey::Created,
-        "size" => SortKey::Size,
-        "repo" => SortKey::Repo,
-        _ => {
-            return Err(QueryError::new(
-                span.start,
-                span.end,
-                format!(
-                    "\"{}\" is not a sort. The keys are updated, created, size and repo.",
-                    echo(value)
-                ),
-            ));
-        }
+    let Some(order) = ORDERS
+        .iter()
+        .find(|order| order.word.eq_ignore_ascii_case(name))
+    else {
+        return Err(QueryError::new(
+            span.start,
+            span.end,
+            format!(
+                "\"{}\" is not a sort. The keys are {}.",
+                echo(value),
+                filters::listed_words(ORDERS.iter().map(|order| order.word))
+            ),
+        ));
     };
-    Ok((key, descending))
+    Ok((order.key, descending))
 }
 
 /// A value echoed in an error sentence: one short line, never the whole of a long token.
@@ -610,30 +617,54 @@ fn echo(text: &str) -> String {
     clipped_line(text, MAX_ERROR_ECHO_CHARS)
 }
 
-fn parse_filter(
+/// Reads `qualifier:value` by the list of the filters, [`filters::KINDS`]: what is not on it
+/// is not a filter.
+fn parse_term(
     qualifier: &str,
     value: &str,
+    negated: bool,
     span: std::ops::Range<usize>,
-) -> std::result::Result<Filter, QueryError> {
+) -> std::result::Result<PartOf, QueryError> {
     let error = |message: String| QueryError::new(span.start, span.end, message);
-    let unknown_value = |values: &str| {
-        error(format!(
-            "\"{}\" is not a value for {}:. The values are {values}.",
-            echo(value),
+    let Some(kind) = filters::kind(qualifier) else {
+        return Err(error(format!(
+            "\"{}:\" is not a filter GlintDiff knows.",
             echo(qualifier)
-        ))
+        )));
     };
 
-    Ok(match qualifier {
-        "review-requested" => {
-            require_me(qualifier, value, &span)?;
-            Filter::ReviewRequestedMe
+    Ok(PartOf::Filter(match &kind.takes {
+        Takes::Order => {
+            if negated {
+                return Err(error(format!("\"{qualifier}:\" cannot be negated.")));
+            }
+            let (key, descending) = parse_sort(value, span)?;
+            return Ok(PartOf::Order(key, descending));
         }
-        "user-review-requested" => {
-            require_me(qualifier, value, &span)?;
-            Filter::UserReviewRequestedMe
-        }
-        "team-review-requested" => {
+        Takes::Words(words) => match (kind.word(value), *words) {
+            (Some(word), _) => word.means.clone(),
+            (None, [only]) if only.word == "@me" => {
+                return Err(error(format!(
+                    "\"{qualifier}:\" accepts only @me, not \"{}\".",
+                    echo(value)
+                )));
+            }
+            (None, [only]) => {
+                return Err(error(format!(
+                    "\"{}\" is not something {qualifier}: knows. It knows only {}.",
+                    echo(value),
+                    only.word
+                )));
+            }
+            (None, _) => {
+                return Err(error(format!(
+                    "\"{}\" is not something {qualifier}: knows. It knows {}.",
+                    echo(value),
+                    kind.word_list()
+                )));
+            }
+        },
+        Takes::Team => {
             if value
                 .split_once('/')
                 .is_none_or(|(org, team)| org.is_empty() || team.is_empty())
@@ -644,21 +675,8 @@ fn parse_filter(
             }
             Filter::TeamReviewRequested(value.to_string())
         }
-        "reviewed-by" => {
-            require_me(qualifier, value, &span)?;
-            Filter::ReviewedByMe
-        }
-        "in" => {
-            if !value.eq_ignore_ascii_case("queue") {
-                return Err(error(format!(
-                    "\"{}\" is not a value for in:. The only value is queue.",
-                    echo(value)
-                )));
-            }
-            Filter::InQueue
-        }
-        "author" => Filter::Author(user_ref(qualifier, value, &span)?),
-        "assignee" => {
+        Takes::Author => Filter::Author(user_ref(qualifier, value, &span)?),
+        Takes::Assignee => {
             let who = user_ref(qualifier, value, &span)?;
             if matches!(who, UserRef::App(_)) {
                 return Err(error(format!(
@@ -668,7 +686,7 @@ fn parse_filter(
             }
             Filter::Assignee(who)
         }
-        "repo" => {
+        Takes::Repository => {
             if value
                 .split_once('/')
                 .is_none_or(|(owner, repo)| owner.is_empty() || repo.is_empty())
@@ -680,55 +698,12 @@ fn parse_filter(
             }
             Filter::Repo(value.to_string())
         }
-        "org" => non_empty(qualifier, value, &span, Filter::Org)?,
-        "label" => non_empty(qualifier, value, &span, Filter::Label)?,
-        "base" => non_empty(qualifier, value, &span, Filter::Base)?,
-        "is" => match value.to_ascii_lowercase().as_str() {
-            "draft" => Filter::Draft(true),
-            "ready" => Filter::Draft(false),
-            "bot" => Filter::Bot,
-            "snoozed" => Filter::Snoozed,
-            _ => return Err(unknown_value("draft, ready, bot and snoozed")),
-        },
-        "threads" => match value.to_ascii_lowercase().as_str() {
-            "resolved" => Filter::ThreadsResolved(true),
-            "unresolved" => Filter::ThreadsResolved(false),
-            _ => return Err(unknown_value("resolved and unresolved")),
-        },
-        "re-review" => match value.to_ascii_lowercase().as_str() {
-            "yes" => Filter::ReReview(true),
-            "no" => Filter::ReReview(false),
-            _ => return Err(unknown_value("yes and no")),
-        },
-        "ci" => Filter::Ci(match value.to_ascii_lowercase().as_str() {
-            "passing" => CiRollup::Passing,
-            "failing" => CiRollup::Failing,
-            "pending" => CiRollup::Pending,
-            "none" => CiRollup::None,
-            _ => return Err(unknown_value("passing, failing, pending and none")),
-        }),
-        "size" => Filter::Size(number_range(qualifier, value, &span)?),
-        "files" => Filter::Files(number_range(qualifier, value, &span)?),
-        "why" => Filter::Why(match value.to_ascii_lowercase().as_str() {
-            "me" => Why::Me,
-            "team" => Why::Team,
-            "codeowner" => Why::CodeOwner,
-            _ => return Err(unknown_value("me, team and codeowner")),
-        }),
-        "local" => Filter::Local(match value.to_ascii_lowercase().as_str() {
-            "cloned" => LocalKind::Cloned,
-            "started" => LocalKind::Started,
-            "drafts" => LocalKind::Drafts,
-            "changed" => LocalKind::Changed,
-            _ => return Err(unknown_value("cloned, started, drafts and changed")),
-        }),
-        _ => {
-            return Err(error(format!(
-                "\"{}:\" is not a filter GlintDiff knows.",
-                echo(qualifier)
-            )));
-        }
-    })
+        Takes::Owner => non_empty(qualifier, value, &span, Filter::Org)?,
+        Takes::Label => non_empty(qualifier, value, &span, Filter::Label)?,
+        Takes::Branch => non_empty(qualifier, value, &span, Filter::Base)?,
+        Takes::Lines => Filter::Size(number_range(qualifier, value, &span)?),
+        Takes::Files => Filter::Files(number_range(qualifier, value, &span)?),
+    }))
 }
 
 fn non_empty(
@@ -745,25 +720,6 @@ fn non_empty(
         ));
     }
     Ok(build(value.to_string()))
-}
-
-fn require_me(
-    qualifier: &str,
-    value: &str,
-    span: &std::ops::Range<usize>,
-) -> std::result::Result<(), QueryError> {
-    if value.eq_ignore_ascii_case("@me") {
-        return Ok(());
-    }
-    Err(QueryError::new(
-        span.start,
-        span.end,
-        format!(
-            "\"{}:\" accepts only @me, not \"{}\".",
-            echo(qualifier),
-            echo(value)
-        ),
-    ))
 }
 
 fn user_ref(
@@ -1158,8 +1114,9 @@ mod tests {
             QueryError {
                 start: 0,
                 end: 9,
-                message: "\"merged\" is not a value for is:. The values are draft, ready, bot and snoozed."
-                    .to_string(),
+                message:
+                    "\"merged\" is not something is: knows. It knows draft, ready, bot and snoozed."
+                        .to_string(),
             }
         );
     }
@@ -1246,11 +1203,11 @@ mod tests {
             ),
             (
                 "ci:green",
-                "\"green\" is not a value for ci:. The values are passing, failing, pending and none.",
+                "\"green\" is not something ci: knows. It knows passing, failing, pending and none.",
             ),
             (
                 "in:reviewed",
-                "\"reviewed\" is not a value for in:. The only value is queue.",
+                "\"reviewed\" is not something in: knows. It knows only queue.",
             ),
             ("size:<x", "\"size:\" needs a number, not \"x\"."),
             ("size:<+5", "\"size:\" needs a number, not \"+5\"."),

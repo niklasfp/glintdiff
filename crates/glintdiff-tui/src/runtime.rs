@@ -1734,6 +1734,10 @@ pub fn map_key_event(key: KeyEvent, overlay: &Overlay, half_page: usize) -> Opti
                     KeyCode::Esc => Some(Msg::OverlayCancel),
                     KeyCode::Enter => Some(Msg::OverlayConfirm),
                     KeyCode::Backspace => Some(Msg::OverlayBackspace),
+                    // The query of a view has a list of what can be typed.
+                    KeyCode::Tab if st.types_view_query() => Some(Msg::OverlayTab),
+                    KeyCode::Down if st.types_view_query() => Some(Msg::MoveDown),
+                    KeyCode::Up if st.types_view_query() => Some(Msg::MoveUp),
                     KeyCode::Char(c) => Some(Msg::OverlayChar(c)),
                     _ => None,
                 };
