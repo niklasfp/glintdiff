@@ -3008,17 +3008,8 @@ fn only_disk_has_crlf(repo: &gix::Repository, path: &Path, candidate: &Candidate
     if entry.flags.intersects(not_looked_at) || entry.mode.to_tree_entry_mode() != Some(base_mode) {
         return Ok(false);
     }
-    // Where `core.fileMode` is off, as on Windows, the bit on disk says nothing.
-    let Ok(options) = repo.filesystem_options() else {
+    if !mode_on_disk_is(repo, path, base_mode) {
         return Ok(false);
-    };
-    if options.executable_bit {
-        let Ok(meta) = gix::index::fs::Metadata::from_path_no_follow(path) else {
-            return Ok(false);
-        };
-        if meta.is_executable() != base_mode.is_executable() {
-            return Ok(false);
-        }
     }
     // The base's own blob has none: the caller compared it with the file without them.
     if entry.id == base_id {
@@ -3026,6 +3017,23 @@ fn only_disk_has_crlf(repo: &gix::Repository, path: &Path, candidate: &Candidate
     }
     let stored = read_blob_bounded(repo, entry.id, TEXT_READ_CAP);
     Ok(stored.is_ok_and(|(bytes, _, _)| bytes.is_some_and(|bytes| !has_crlf(&bytes))))
+}
+
+/// Whether the executable bit of the file at `path` is the one of `mode`, or says nothing: on a
+/// system without one, or where Git was told not to look at it. `false` when it cannot be told.
+///
+/// `core.fileMode` is read alone: `gix` gives it with everything else the file system can do,
+/// and in a repository of another user it finds that out with a file in the working tree.
+fn mode_on_disk_is(repo: &gix::Repository, path: &Path, mode: gix::objs::tree::EntryMode) -> bool {
+    if !cfg!(unix) {
+        return true;
+    }
+    match repo.config_snapshot().try_boolean("core.fileMode") {
+        Ok(Some(false)) => true,
+        Ok(Some(true) | None) => gix::index::fs::Metadata::from_path_no_follow(path)
+            .is_ok_and(|meta| meta.is_executable() == mode.is_executable()),
+        Err(_) => false,
+    }
 }
 
 /// Whether the file at `path`, `size` bytes long, is the base's blob but for the `\r\n` its
@@ -4073,6 +4081,31 @@ mod tests {
             args,
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    /// Nothing is written to the working tree to learn what its file system can do, which is
+    /// what `gix` does in a repository of another user.
+    #[test]
+    fn line_endings_are_looked_at_without_a_write_in_a_repository_of_another_user() {
+        let dir = tempfile::tempdir().unwrap();
+        run_git(dir.path(), &["init", "-b", "main"]);
+        std::fs::write(dir.path().join("a.sh"), "one\ntwo\n").unwrap();
+        run_git(dir.path(), &["add", "a.sh"]);
+        run_git(dir.path(), &["commit", "-m", "init"]);
+        std::fs::write(dir.path().join("a.sh"), "one\r\ntwo\r\n").unwrap();
+
+        let not_ours = gix::open::Options::default().with_enforced_trust(gix::sec::Trust::Reduced);
+        let repo = gix::open_opts(dir.path(), not_ours).unwrap();
+        let tree = repo.head_tree().unwrap();
+        let entry = tree.lookup_entry_by_path("a.sh").unwrap().unwrap();
+        let candidate = Candidate {
+            path: "a.sh".to_string(),
+            base: Some((entry.mode(), entry.object_id())),
+        };
+        let changed = || std::fs::metadata(dir.path()).unwrap().modified().unwrap();
+        let before = changed();
+        assert!(only_disk_has_crlf(&repo, &dir.path().join("a.sh"), &candidate).unwrap());
+        assert_eq!(changed(), before, "something was written next to the file");
     }
 
     /// Submodule pointers are index entries of mode 160000 naming a commit of another

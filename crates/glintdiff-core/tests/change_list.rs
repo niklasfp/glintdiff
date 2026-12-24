@@ -1367,6 +1367,15 @@ fn line_endings_do_not_hide_a_file_that_was_made_executable() {
     assert_eq!(listed(), ["a.sh"]);
     git(repo, &["config", "core.fileMode", "false"]);
     assert!(listed().is_empty());
+    // Git looks at it unless it is told not to.
+    git(repo, &["config", "--unset", "core.fileMode"]);
+    assert_eq!(listed(), ["a.sh"]);
+    // What cannot be read says nothing, whatever the bit is.
+    let not_executable = std::fs::Permissions::from_mode(0o644);
+    std::fs::set_permissions(repo.join("a.sh"), not_executable).unwrap();
+    assert!(listed().is_empty());
+    git(repo, &["config", "core.fileMode", "perhaps"]);
+    assert_eq!(listed(), ["a.sh"]);
 }
 
 /// A directory that became a file leaves the files it held without a place on disk. Looking
