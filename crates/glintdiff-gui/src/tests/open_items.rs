@@ -542,6 +542,8 @@ pub(super) fn reading_two_files(fx: &Fixture, tab: WindowTab) -> (Runtime<AppSta
     use crate::preview::DIFF_SCROLL_KEY;
 
     let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    // The scroll positions are compared to the last bit, in panes as wide as beside icons.
+    rt.update(|s, _| s.set_strip_for_scene(false));
     settle(&mut rt);
     read_at(&mut rt, DIFF_SCROLL_KEY, 220);
     let changes = reading(&rt);
@@ -754,6 +756,8 @@ fn the_overview_and_an_open_commit_come_back_where_they_were_scrolled() {
     let key = long_pull_request(&fx);
     commit_with_long_message(&fx.config.repo_path);
     let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    // Only icons in the strip: the Overview has room to show the description whole.
+    rt.update(|s, _| s.set_strip_for_scene(false));
     settle(&mut rt);
     let target = key.target();
     rt.update(move |s, _| s.request_target_switch(target));
@@ -875,6 +879,7 @@ fn a_tile_of_the_strip_shows_no_name_that_would_be_cut_off() {
     let fx = create_worktree_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
     state.sample_items_for_scene();
+    state.set_strip_for_scene(false);
     let mut rt = window_runtime(state);
     settle(&mut rt);
     let in_strip: Vec<String> = rt

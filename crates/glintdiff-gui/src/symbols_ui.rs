@@ -339,7 +339,7 @@ impl AppState {
         WindowLayout {
             outline_shown: !self.outline.hidden,
             outline_height: self.outline.height,
-            strip_expanded: self.strip.expanded,
+            strip_expanded: self.strip.chosen,
         }
     }
 
@@ -352,7 +352,7 @@ impl AppState {
             self.outline.keeper = LayoutKeeper::start(file.to_path_buf(), layout);
             self.outline.hidden = !layout.outline_shown;
             self.outline.height = layout.outline_height;
-            self.strip.expanded = layout.strip_expanded;
+            self.strip.chosen = layout.strip_expanded;
             self.sync_symbol_list();
         }
         self

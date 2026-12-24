@@ -1190,6 +1190,7 @@ fn render_list(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                     text(says)
                         .key(home_note_key(index))
                         .wrap()
+                        .w_full()
                         .font(theme.small(kit))
                         .color(theme.ink),
                 ),

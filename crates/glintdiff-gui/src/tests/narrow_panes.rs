@@ -4,7 +4,7 @@
 use super::open_items::{read_at, reading};
 use super::*;
 use crate::changes_ui::COMMENTS_BUTTON_KEY;
-use crate::file_head::{FileAct, MORE_KEY};
+use crate::file_head::{COUNTS_KEY, FileAct, MORE_KEY, SECOND_LINE_KEY};
 use crate::preview::{DIFF_SCROLL_KEY, SOURCE_SCROLL_KEY};
 use crate::views::{FILE_PATH_COLUMN_KEY, FILE_PATH_KEY};
 
@@ -148,6 +148,14 @@ pub(super) fn two_lines_at_most(
 ) {
     let [left, top, width, height] = element_rect(rt, header);
     let hidden = rt.state.file_head_hidden();
+    // What is cut has a tooltip with the whole of it.
+    if rt.find(COUNTS_KEY).is_some() {
+        assert_eq!(
+            help_of_key(rt, COUNTS_KEY),
+            None,
+            "{case}: the counts are cut"
+        );
+    }
     let mut buttons: Vec<(&str, [f32; 4])> = Vec::new();
     for act in acts {
         let drawn = rt.find(act.key()).is_some();
@@ -263,11 +271,17 @@ fn a_name_longer_than_its_line_is_drawn_whole() {
     assert!(height(&rt, 1) > 50.0, "{}", height(&rt, 1));
 }
 
-/// A header whose buttons take another line pushes the code down once, and it does not slide.
+/// A header whose buttons take another line pushes the code down once. Nothing of the two slides
+/// or fades to its place: the button that marks the file is under the pointer that aims at it.
 #[test]
 fn the_code_does_not_slide_when_the_file_header_takes_another_line() {
     let fx = create_fixture();
-    for (tab, scroll) in [("2", DIFF_SCROLL_KEY), ("4", SOURCE_SCROLL_KEY)] {
+    // The second line is new, and the button on the first one moves with the width.
+    let on_changed: &[&str] = &["btn-mark-reviewed", SECOND_LINE_KEY];
+    for (tab, scroll, parts) in [
+        ("2", DIFF_SCROLL_KEY, on_changed),
+        ("4", SOURCE_SCROLL_KEY, &[SECOND_LINE_KEY]),
+    ] {
         let mut state = AppState::from_config(fx.config.clone(), false);
         state.select_file(PRICING);
         let mut rt = Runtime::new(state, view, (760.0, 820.0), Env::new(true, 2.0));
@@ -280,15 +294,29 @@ fn the_code_does_not_slide_when_the_file_header_takes_another_line() {
             s.inspector_open = false;
         });
         settle(&mut rt);
-        let top = |rt: &Runtime<AppState>| element_rect(rt, scroll)[1];
+        // Where the code is drawn, not where it is going.
+        let top = |rt: &Runtime<AppState>| rt.presented(scroll).expect("the code").0[1];
         let before = top(&rt);
         rt.update(|s, _| s.inspector_open = true);
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
         let landed = top(&rt);
+        let head = |rt: &Runtime<AppState>| -> Vec<([f32; 4], f32)> {
+            let drawn = parts.iter().map(|key| rt.presented(key));
+            drawn
+                .map(|part| part.expect("a part of the header"))
+                .collect()
+        };
+        let head_landed = head(&rt);
         settle(&mut rt);
         assert!(landed > before + 10.0, "tab {tab}: {before} to {landed}");
         assert_eq!(top(&rt), landed, "tab {tab}");
+        for (now, landed) in head(&rt).into_iter().zip(head_landed) {
+            // The side panel that opens moves its neighbours by parts of a point.
+            let moved = (now.0[0] - landed.0[0]).abs() + (now.0[1] - landed.0[1]).abs();
+            assert!(moved < 1.0, "tab {tab}: {landed:?} to {now:?}");
+            assert_eq!(landed.1, 1.0, "tab {tab}: it fades in");
+        }
     }
 }
 

@@ -413,6 +413,8 @@ fn the_overview_and_an_open_commit_keep_their_scroll_position() {
     let fx = crossing_fixture();
     commit_with_long_message(&fx.config.repo_path);
     let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    // Only icons in the strip: the Overview has room to show the description whole.
+    rt.update(|s, _| s.set_strip_for_scene(false));
     settle(&mut rt);
     let commit = read_long_commit(&mut rt);
     let mut context = rt.state.external.clone();

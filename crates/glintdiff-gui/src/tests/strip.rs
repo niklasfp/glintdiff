@@ -8,7 +8,9 @@ use super::*;
 use crate::focus_ui::NAV_PANE_KEY;
 use crate::frame_ui::WindowTab;
 use crate::preview::DIFF_SCROLL_KEY;
-use crate::strip_ui::{STRIP_KEY, STRIP_SHORTCUT, STRIP_SWITCH_KEY, STRIP_WIDTH, open_item_key};
+use crate::strip_ui::{
+    OpenKind, STRIP_KEY, STRIP_SHORTCUT, STRIP_SWITCH_KEY, STRIP_WIDTH, open_item_key,
+};
 
 fn width(rt: &Runtime<AppState>) -> f32 {
     element_rect(rt, STRIP_KEY)[2]
@@ -45,11 +47,11 @@ fn read_in(rt: &Runtime<AppState>, key: &str) -> Vec<String> {
     texts.into_iter().map(|(_, _, text)| text).collect()
 }
 
+/// A window with room for the names, in which nobody has chosen anything.
 fn wide(fx: &Fixture) -> Runtime<AppState> {
     let mut rt = window_of(fx);
-    click(&mut rt, STRIP_SWITCH_KEY);
     rest(&mut rt);
-    assert!(rt.state.strip_expanded());
+    assert!(rt.state.strip_expanded() && rt.state.strip.chosen.is_none());
     rt
 }
 
@@ -84,8 +86,6 @@ fn two_repositories_on_one_branch_and_two_worktrees_of_one_can_be_told_apart() {
         ids.map(|id| read_in(rt, &open_item_key(id))).collect()
     };
     // Only the names of the repositories differ, and that is enough.
-    click(&mut rt, STRIP_SWITCH_KEY);
-    rest(&mut rt);
     assert_eq!(
         texts(&rt),
         [["shop", "feat/totals"], ["forge", "feat/totals"]]
@@ -144,7 +144,91 @@ fn two_repositories_on_one_branch_and_two_worktrees_of_one_can_be_told_apart() {
     let last = active(&rt.state).id;
     rt.update(|s, _| s.close_item(last));
     rest(&mut rt);
-    assert_eq!(rt.state.open_items.items()[0].folder, None);
+    assert_eq!(rt.state.open_items.items()[0].apart, None);
+}
+
+/// The names of all items, as the tooltip and assistive technology have them.
+fn spoken_names(rt: &Runtime<AppState>) -> Vec<String> {
+    rt.state
+        .open_items
+        .items()
+        .iter()
+        .map(|item| item.spoken())
+        .collect()
+}
+
+/// A worktree, its branch compared with the base, and the same branch compared as a branch are
+/// three reviews of one repository: the words say which is which.
+#[test]
+fn a_worktree_and_the_comparisons_of_its_branch_can_be_told_apart() {
+    let (fx, linked) = open_work_fixture();
+    git_in(&fx.config.repo_path, &["tag", "feat/linked", "feat/linked"]);
+    let mut rt = window_of(&fx);
+    open(&mut rt, &linked);
+    let checked_out = active(&rt.state).id;
+    rt.update(|s, _| s.switch_to_item_at(1));
+    rest(&mut rt);
+    let compare = |rt: &mut Runtime<AppState>, target: DiffTarget| {
+        rt.update(move |s, _| s.request_target_switch(target));
+        rest(rt);
+        assert_eq!(rt.state.open_title().unwrap().kind, OpenKind::Comparison);
+        active(&rt.state).id
+    };
+    let of_ref = |rt: &Runtime<AppState>, name: &str| {
+        let git = &rt.state.workspace.as_ref().unwrap().git;
+        let refs = glintdiff_core::refs::list_refs(git, 0).unwrap();
+        refs.find(name).unwrap().compare_target("main").unwrap()
+    };
+    let branch = of_ref(&rt, "refs/heads/feat/linked");
+    let branch = compare(&mut rt, branch);
+    // The branch itself, without the name its marks and comments are kept under, which stays.
+    let context = &rt.state.workspace.as_ref().unwrap().context;
+    assert_eq!(context.branch(), "feat/linked");
+    assert_eq!(
+        context.branch_name,
+        "feat/linked (ref refs/heads/feat/linked)"
+    );
+    let lines = |rt: &Runtime<AppState>, id: u64| read_in(rt, &open_item_key(id));
+    let repository = rt.state.open_title().unwrap().repository;
+    assert_eq!(lines(&rt, branch), [&repository, "Compare feat/linked"]);
+    assert_eq!(lines(&rt, checked_out), [&repository, "feat/linked"]);
+    assert!(read_in(&rt, "titlebar-name").contains(&"Compare feat/linked".to_string()));
+
+    let of_worktree = {
+        let git = &rt.state.workspace.as_ref().unwrap().git;
+        let worktrees = glintdiff_core::refs::list_worktrees(git, &Default::default()).unwrap();
+        let of_linked = worktrees
+            .iter()
+            .find(|w| w.head_branch.as_deref() == Some("feat/linked"));
+        glintdiff_core::refs::comparison_target("main", of_linked.unwrap()).unwrap()
+    };
+    let worktree = compare(&mut rt, of_worktree);
+    let tag = of_ref(&rt, "refs/tags/feat/linked");
+    let tag = compare(&mut rt, tag);
+    assert_eq!(lines(&rt, branch)[1..], ["Compare feat/linked", "branch"]);
+    let told = &lines(&rt, worktree)[2];
+    assert!(told.starts_with("worktree "), "{told}");
+    assert_eq!(lines(&rt, tag)[1..], ["Compare tag feat/linked"]);
+    assert_eq!(lines(&rt, checked_out), [&repository, "feat/linked"]);
+
+    let mut names = spoken_names(&rt);
+    assert!(
+        names.contains(&format!("{repository}, compare feat/linked, branch")),
+        "{names:?}"
+    );
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), 5, "{names:?}");
+    // The palette says the same words.
+    let palette = rt.state.item_palette_entries();
+    for name in &names {
+        assert!(
+            palette
+                .iter()
+                .any(|(label, ..)| *label == format!("Close {name}")),
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -154,15 +238,16 @@ fn an_item_says_its_repository_and_what_is_open_whatever_its_kind() {
     state.sample_items_for_scene();
     let mut rt = polled_window(state);
     rest(&mut rt);
-    click(&mut rt, STRIP_SWITCH_KEY);
-    rest(&mut rt);
     let of = |rt: &Runtime<AppState>, name: &str| {
         read_in(rt, &open_item_key(id_of(&rt.state, name))).join(" / ")
     };
     let retry = "Retry failed webhooks with backoff";
     assert_eq!(of(&rt, retry), format!("acme-platform / #412 / {retry}"));
-    assert_eq!(of(&rt, "3f2c1ab"), "acme-platform / 3f2c1ab");
-    assert_eq!(of(&rt, "release/2.4"), "acme-platform / release/2.4");
+    assert_eq!(of(&rt, "3f2c1ab"), "acme-platform / at 3f2c1ab");
+    assert_eq!(
+        of(&rt, "release/2.4"),
+        "acme-platform / Compare release/2.4"
+    );
     // Home, + and Settings have their names, and the tooltips are what they were.
     for (key, name) in [
         ("btn-home", "Home"),
@@ -194,9 +279,15 @@ fn an_item_says_its_repository_and_what_is_open_whatever_its_kind() {
 #[test]
 fn the_button_the_key_and_the_palette_switch_the_width() {
     let fx = create_fixture();
-    let mut rt = window_of(&fx);
-    assert!(!rt.state.strip_expanded(), "icons for who chose nothing");
+    let mut rt = wide(&fx);
+    let expanded = width(&rt);
+    assert!(expanded > 200.0, "names for who chose nothing");
+    click(&mut rt, STRIP_SWITCH_KEY);
+    rest(&mut rt);
     assert_eq!(width(&rt), STRIP_WIDTH);
+    // Its name is what a press does, so it is not a switch that is on or off.
+    let states = |rt: &Runtime<AppState>| accessible(rt, STRIP_SWITCH_KEY).2;
+    assert_eq!(states(&rt), Vec::<String>::new());
     let place = |rt: &Runtime<AppState>| {
         let [x, y, _, h] = element_rect(rt, STRIP_SWITCH_KEY);
         (x, y, h)
@@ -207,8 +298,8 @@ fn the_button_the_key_and_the_palette_switch_the_width() {
 
     click(&mut rt, STRIP_SWITCH_KEY);
     rest(&mut rt);
-    let expanded = width(&rt);
-    assert!(expanded > 200.0);
+    assert_eq!(width(&rt), expanded);
+    assert_eq!(states(&rt), Vec::<String>::new());
     assert_eq!(place(&rt), collapsed, "the button moved");
     assert_eq!(element_rect(&rt, "btn-home")[..2], home[..2]);
     let shown = help_of_key(&rt, STRIP_SWITCH_KEY).unwrap();
@@ -335,28 +426,41 @@ fn the_width_is_as_it_was_left_at_the_next_start_and_in_another_review() {
     };
 
     let mut rt = start();
-    assert!(!rt.state.strip_expanded());
+    assert!(rt.state.strip_expanded(), "names for who chose nothing");
     rt.state.finish_window_layout();
     assert!(!file.exists(), "nothing was chosen");
 
+    // A narrow window has no room for them, and its switch is about that window.
+    let mut rt = start();
+    resize(&mut rt, 760.0);
+    assert!(!rt.state.strip_expanded());
+    switch_by_key(&mut rt);
+    assert!(rt.state.strip_expanded());
+    switch_by_key(&mut rt);
+    // Another pane is changed, which writes the file and still says nothing of the strip.
+    rt.update(|s, _| s.toggle_outline());
+    rest(&mut rt);
+    rt.state.finish_window_layout();
+    let left = WindowLayout::load(&file);
+    assert_eq!((left.strip_expanded, left.outline_shown), (None, false));
+    assert!(start().state.strip_expanded());
+
+    // The icons, chosen where there was room for the names.
     let mut rt = start();
     switch_by_key(&mut rt);
     open(&mut rt, &linked);
     assert_eq!(active(&rt.state).title.name, "feat/linked");
-    assert!(rt.state.strip_expanded());
-    // A narrow window has no room for it, which is no choice.
-    resize(&mut rt, 760.0);
     assert!(!rt.state.strip_expanded());
     rt.state.finish_window_layout();
-    let left = WindowLayout::load(&file);
-    assert!(left.strip_expanded && left.outline_shown);
+    assert_eq!(WindowLayout::load(&file).strip_expanded, Some(false));
 
     let mut rt = start();
-    assert!(rt.state.strip_expanded());
+    assert!(!rt.state.strip_expanded());
     click(&mut rt, STRIP_SWITCH_KEY);
     rest(&mut rt);
     rt.state.finish_window_layout();
-    assert!(!start().state.strip_expanded());
+    assert_eq!(WindowLayout::load(&file).strip_expanded, Some(true));
+    assert!(start().state.strip_expanded());
 }
 
 #[test]
@@ -386,19 +490,83 @@ fn a_narrow_window_shows_the_icons_until_the_names_are_asked_for_there() {
     resize(&mut rt, 900.0);
     assert!(!rt.state.strip_expanded());
 
-    // Collapsed by hand there is collapsed for good.
+    // Put away by hand there, they are back with the room: nothing was chosen.
+    for _ in 0..2 {
+        click(&mut rt, STRIP_SWITCH_KEY);
+        rest(&mut rt);
+    }
+    assert!(!rt.state.strip_expanded());
+    assert_eq!(rt.state.strip.chosen, None);
+    resize(&mut rt, 1320.0);
+    assert!(rt.state.strip_expanded());
+
+    // Nor does it change what was chosen where there was room.
     click(&mut rt, STRIP_SWITCH_KEY);
     rest(&mut rt);
+    resize(&mut rt, 900.0);
     click(&mut rt, STRIP_SWITCH_KEY);
     rest(&mut rt);
+    assert!(rt.state.strip_expanded());
     resize(&mut rt, 1320.0);
     assert!(!rt.state.strip_expanded());
+    assert_eq!(rt.state.strip.chosen, Some(false));
+}
+
+/// A wider window never shows less: the names come once the diff keeps its two sides beside
+/// them, and a list that was dragged wide gives way instead of going.
+#[test]
+fn the_names_take_neither_split_nor_the_list_away() {
+    let fx = create_fixture();
+    let mut rt = wide(&fx);
+    rt.update(|s, _| s.diff_layout = crate::DiffLayoutMode::SideBySide);
+    let mut names_from = None;
+    let mut had_split = false;
+    for window in (1000..1400).step_by(4) {
+        resize(&mut rt, window as f32);
+        let split = rt.state.shown_layout() == crate::DiffLayoutMode::SideBySide;
+        assert!(split || !had_split, "{window} wide");
+        had_split = split;
+        if rt.state.strip_expanded() {
+            names_from.get_or_insert(window);
+        } else {
+            assert_eq!(names_from, None, "{window} wide");
+        }
+    }
+    let from = names_from.expect("names in a wide window");
+    assert!((1200..1260).contains(&from), "{from}");
+
+    // Larger text needs more of the window for both.
+    rt.update(|s, _| {
+        s.app_config.ui.fonts.code.size = 14.0;
+        s.app_config.ui.fonts.interface.size = 15.0;
+    });
+    resize(&mut rt, from as f32 + 20.0);
+    assert!(!rt.state.strip_expanded());
+    rt.update(|s, _| s.app_config.ui.fonts = Default::default());
+    rest(&mut rt);
+    assert!(rt.state.strip_expanded());
+
+    rt.update(|s, _| {
+        s.nav_width = 380.0;
+        s.inspector_open = true;
+    });
+    for window in (1000..1400).step_by(20) {
+        resize(&mut rt, window as f32);
+        let list = rt.state.panes().list;
+        assert!(
+            list.is_some_and(|w| w >= crate::MIN_NAV_WIDTH),
+            "{window} wide: {list:?}"
+        );
+        assert!(rt.state.panes().panel.is_some(), "{window} wide");
+        assert_eq!(rt.state.nav_width, 380.0, "what the reader made it");
+    }
+    assert_eq!(rt.state.panes().list, Some(380.0), "there is room again");
 }
 
 #[test]
 fn a_panel_beside_the_diff_never_changes_the_strip() {
     let fx = create_fixture();
-    for window in [1320.0, 1200.0, 1100.0, 1000.0] {
+    for window in [1320.0, 1240.0, 1200.0, 1100.0, 1000.0] {
         let mut rt = wide(&fx);
         resize(&mut rt, window);
         let before = width(&rt);
@@ -460,7 +628,7 @@ fn a_switch_moves_neither_the_reader_nor_the_keyboard() {
 fn the_keyboard_of_a_list_that_gives_way_to_the_names_goes_to_the_file() {
     let fx = create_fixture();
     let mut rt = window_of(&fx);
-    resize(&mut rt, 1100.0);
+    resize(&mut rt, 1000.0);
     rt.update(|s, tx| {
         s.inspector_open = true;
         s.focus_pane(FocusPane::Files, tx);
@@ -482,6 +650,8 @@ fn reduced_motion_changes_the_width_at_once() {
     rt.set_system_reduced_motion(true);
     frames(&mut rt);
     let presented = |rt: &Runtime<AppState>| rt.presented(STRIP_KEY).unwrap().0[2];
+    rt.update(|s, _| s.toggle_strip());
+    rt.frame(1.0 / 60.0);
     assert_eq!(presented(&rt), STRIP_WIDTH);
     rt.update(|s, _| s.toggle_strip());
     rt.frame(1.0 / 60.0);
@@ -493,6 +663,7 @@ fn reduced_motion_changes_the_width_at_once() {
 fn the_title_bar_does_not_say_the_repository_twice() {
     let fx = create_fixture();
     let mut rt = window_of(&fx);
+    switch_by_key(&mut rt);
     let title = rt.state.open_title().unwrap();
     let name = "titlebar-name";
     assert!(read_in(&rt, name).contains(&title.repository));
@@ -508,4 +679,20 @@ fn the_title_bar_does_not_say_the_repository_twice() {
         rest(&mut rt);
         assert_eq!(read_in(&rt, name), shown, "{tab:?}");
     }
+}
+
+/// `⌘B` in the composer says whether the comment blocks; with `⇧` it is the key of the strip.
+#[test]
+fn the_key_of_the_strip_does_nothing_to_a_comment() {
+    let fx = create_fixture();
+    let mut rt = wide(&fx);
+    rt.update(|s, _| s.open_composer(None, None));
+    rest(&mut rt);
+    let blocks = |rt: &Runtime<AppState>| key_shown(rt, "composer-blocking");
+    let before = blocks(&rt);
+    switch_by_key(&mut rt);
+    assert_eq!(blocks(&rt), before);
+    assert!(rt.state.strip_expanded(), "nothing changes behind a dialog");
+    press(&mut rt, Key::Text("b".into()), command());
+    assert_ne!(blocks(&rt), before);
 }

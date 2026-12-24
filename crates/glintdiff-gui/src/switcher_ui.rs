@@ -1174,8 +1174,8 @@ fn item_row(s: &AppState, item: &OpenItem, theme: &GuiTheme, kit: &Kit) -> El {
     if status.waiting {
         detail.push("an agent waits for your answer".to_string());
     }
-    if let Some(folder) = &item.folder {
-        detail.insert(1, format!("in {folder}"));
+    if let Some(apart) = &item.apart {
+        detail.insert(1, apart.clone());
     }
     if s.open_items.active() == Some(id) {
         detail.push("on screen".to_string());

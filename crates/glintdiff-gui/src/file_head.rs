@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use rune::{Align, Cursor, El, Key, KeyEvent, LiveRegion, Side, Tx, col, el, row, text};
 use rune_kit::Kit;
 
+use crate::frame_ui::WindowTab;
 use crate::theme::GuiTheme;
 use crate::{AppState, COMPOSER_INPUT_KEY, MainViewMode};
 
@@ -22,6 +23,8 @@ const MORE_ROWS_KEY: &str = "file-more-rows";
 /// The line of the path, and the one below it when there are two.
 pub const FIRST_LINE_KEY: &str = "file-head-first";
 pub const SECOND_LINE_KEY: &str = "file-head-second";
+/// How much there is.
+pub const COUNTS_KEY: &str = "file-head-counts";
 const MORE_MENU_WIDTH: f32 = 210.0;
 
 const GAP: f32 = 8.0;
@@ -127,8 +130,11 @@ impl FileAct {
         }
     }
 
-    fn help(self) -> &'static str {
+    fn help(self, s: &AppState) -> &'static str {
         match self {
+            Self::Comment if s.composes_on_first_hunk() => {
+                "Comment on the first line of the first hunk"
+            }
             Self::Comment => "Comment on the file",
             Self::Source => "The text of the file (o)",
             Self::Diff => "What changed in the file (o)",
@@ -273,6 +279,8 @@ impl Widths {
 pub struct FileHeadUi {
     /// What the cursor is on while the menu is open.
     pub(crate) menu: Option<FileAct>,
+    /// The file and the tab it was opened for.
+    menu_of: Option<(String, WindowTab)>,
     hidden: RefCell<Vec<FileAct>>,
 }
 
@@ -290,15 +298,24 @@ impl AppState {
     pub fn toggle_file_menu(&mut self) {
         if self.file_head.menu.take().is_none() {
             self.file_head.menu = self.file_head.hidden.borrow().first().copied();
+            self.file_head.menu_of = self.file_of_menu();
             if self.file_head.menu.is_some() {
                 self.pending_focus = Some(MORE_ROWS_KEY);
             }
         }
     }
 
-    /// Called by the poll of every frame. A pane that grew has buttons again: the cursor of the
-    /// open menu is on something that is still in it, and an empty menu is closed.
+    fn file_of_menu(&self) -> Option<(String, WindowTab)> {
+        Some((self.shown_path()?.to_string(), self.tab()))
+    }
+
+    /// Called by the poll of every frame, after what has arrived. The menu is about one file and
+    /// goes with it. A pane that grew has buttons again: the cursor of the open menu is on
+    /// something that is still in it, and an empty menu is closed.
     pub(crate) fn follow_file_menu(&mut self) {
+        if self.file_head.menu.is_some() && self.file_head.menu_of != self.file_of_menu() {
+            self.file_head.menu = None;
+        }
         let drawn = self.frame.window_width.get() > 0.0;
         if let Some(act) = self.file_head.menu.filter(|_| drawn) {
             let hidden = self.file_head.hidden.borrow();
@@ -354,6 +371,7 @@ pub(crate) fn render(head: FileHead, s: &AppState, theme: &GuiTheme, kit: &Kit) 
     let mut others: Vec<El> = Vec::new();
     others.extend(head.counts.map(|words| {
         text(words.clone())
+            .key(COUNTS_KEY)
             .truncate()
             .shrink()
             .min_w(0.0)
@@ -367,15 +385,7 @@ pub(crate) fn render(head: FileHead, s: &AppState, theme: &GuiTheme, kit: &Kit) 
     }
     s.file_head.hidden.replace(hidden);
 
-    let line = |key: &'static str| {
-        row()
-            .key(key)
-            .instant_changes()
-            .w_full()
-            .min_w(0.0)
-            .gap(GAP)
-            .center_y()
-    };
+    let line = |key: &'static str| row().key(key).w_full().min_w(0.0).gap(GAP).center_y();
     let path = crate::views::path_column(head.path, name_width, s, theme, kit);
     let mark = head.mark.map(|(words, reviewed)| {
         row()
@@ -399,7 +409,8 @@ pub(crate) fn render(head: FileHead, s: &AppState, theme: &GuiTheme, kit: &Kit) 
     };
     col()
         .key(head.key)
-        // Another height lands at once here and in the code below, which would slide otherwise.
+        // The buttons are where they belong at once when the width or the number of lines
+        // changes. They would slide there otherwise, away from the pointer.
         .instant_changes()
         .w_full()
         .px(12.0)
@@ -432,7 +443,7 @@ fn button(act: FileAct, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .key(act.key())
         .role("button")
         .label(act.name())
-        .help(act.help())
+        .help(act.help(s))
         .px(BUTTON_INSET)
         .py(4.0)
         .radius(5.0)
@@ -561,7 +572,7 @@ pub(crate) fn mount_menu(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &m
                 .w_full()
                 .children(rows),
         );
-    overlays.push(crate::dialog_ui::scrim("file-more-scrim", theme));
+    // A small menu beside its button and no question: the window behind it is not dimmed.
     overlays.push(
         crate::dialog_ui::modal(card, MORE_MENU_KEY, |st: &mut AppState| {
             st.file_head.menu = None
@@ -611,7 +622,10 @@ pub(crate) fn acts_of_source(s: &AppState, changed: bool, gone: bool) -> Vec<Fil
 pub(crate) fn menu_scene(s: &mut AppState) {
     s.main_view_mode = MainViewMode::Diff;
     s.inspector_open = true;
+    // The pane is wide enough for one line then, which has no room for every button.
+    s.set_strip_for_scene(false);
     s.file_head.menu = Some(FileAct::Editor);
+    s.file_head.menu_of = s.file_of_menu();
 }
 
 #[cfg(test)]

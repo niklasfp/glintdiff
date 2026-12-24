@@ -16,12 +16,12 @@
 //!
 //! The list lives as long as the window. It is not stored: a start begins with an empty strip.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use glintdiff_core::git::{DiffTarget, RepoContext};
 use glintdiff_core::history::CommitLogQuery;
 use glintdiff_core::pull_request::PullRequestKey;
-use glintdiff_core::refs::{BrowseRef, WorktreeInfo, review_name};
+use glintdiff_core::refs::{BrowseRef, WorktreeInfo, review_name, told_apart_by};
 use glintdiff_core::review_queue::{Known, QueueRow};
 use glintdiff_core::review_scope::RangePart;
 use glintdiff_core::store::FilesDone;
@@ -110,9 +110,10 @@ impl CommitPlace {
 pub struct OpenItem {
     pub id: u64,
     pub title: OpenTitle,
-    /// The part of its path that tells it from another item that reads the same, if there is one
+    /// What tells it from another item that reads the same, if there is one: the folder
+    /// (`in archive`), or what of the repository it is (`worktree wt-2`)
     /// ([`AppState::items_changed`]).
-    pub folder: Option<String>,
+    pub apart: Option<String>,
     /// The working tree it is opened from, as it was opened and with its links resolved.
     workdir: PathBuf,
     tree: PathBuf,
@@ -209,8 +210,8 @@ impl OpenItem {
     /// The whole of it in words: what it is, and where, when something else reads the same.
     pub fn spoken(&self) -> String {
         let title = self.title.spoken();
-        match &self.folder {
-            Some(folder) => format!("{title}, in {folder}"),
+        match &self.apart {
+            Some(apart) => format!("{title}, {apart}"),
             None => title,
         }
     }
@@ -227,42 +228,75 @@ impl OpenItem {
         }
     }
 
-    /// Whether both say the same in the strip and only the folder tells them apart. Of one
-    /// repository that is two worktrees: anything else has another icon.
-    fn reads_like(&self, other: &Self) -> bool {
-        let worktrees = self.target.is_checked_out() && other.target.is_checked_out();
-        self.id != other.id
-            && self.title.repository == other.title.repository
-            && self.title.number() == other.title.number()
-            && self.title.name == other.title.name
-            && (worktrees || self.repository != other.repository)
+    /// What tells it from those of `items` that read the same: the folder where that is another
+    /// one, and of two reviews that one repository has under a name (the branch of a worktree and
+    /// the same branch compared by itself) what each was made from.
+    fn told_apart(&self, items: &[Self], home: Option<&str>) -> Option<String> {
+        let alike =
+            || (items.iter()).filter(|other| self.id != other.id && self.title == other.title);
+        let others: Vec<String> = alike().map(Self::folder_text).collect();
+        let folder = telling_part(&self.folder_text(), &others, home)
+            // Its name says it already.
+            .filter(|folder| *folder != self.title.repository)
+            .map(|folder| format!("in {folder}"));
+        let beside = alike()
+            .any(|other| !self.target.is_checked_out() && self.repository == other.repository);
+        let made_from = beside.then(|| told_apart_by(&self.review)).flatten();
+        let words: Vec<String> = folder.into_iter().chain(made_from).collect();
+        (!words.is_empty()).then(|| words.join(", "))
     }
+
+    fn folder_text(&self) -> String {
+        self.folder_path().to_string_lossy().into_owned()
+    }
+}
+
+/// The names in `path`, from the outermost folder to the innermost. A drive or a server of Windows
+/// is the first of them. It goes by the text, so it reads a path of any system the same on
+/// every one.
+fn path_parts(path: &str) -> Vec<&str> {
+    if !is_windows_path(path) {
+        return path.split('/').filter(|part| !part.is_empty()).collect();
+    }
+    // Without the `\\?\` a resolved path starts with, and its `UNC` before a server.
+    let (path, verbatim) = match path.strip_prefix(r"\\?\") {
+        Some(rest) => (rest, true),
+        None => (path, false),
+    };
+    let path = path
+        .strip_prefix(r"UNC\")
+        .filter(|_| verbatim)
+        .unwrap_or(path);
+    let parts = path.split(['\\', '/']);
+    parts.filter(|part| !part.is_empty()).collect()
+}
+
+/// Whether `path` starts with a drive (`C:`) or a server (`\\server`).
+fn is_windows_path(path: &str) -> bool {
+    let start = path.as_bytes();
+    path.starts_with(r"\\") || start.len() > 1 && start[0].is_ascii_alphabetic() && start[1] == b':'
 }
 
 /// The shortest part of the path `folder` that none of `others` has at its place, seen from the
 /// end: `work` of `work/shop` beside `archive/shop`. The home folder is `~`, so nobody's name is
 /// in it. `None` without others.
-fn telling_part(folder: &Path, others: &[&Path], home: Option<&Path>) -> Option<String> {
-    let parts = |path: &Path| -> Vec<String> {
-        let (under_home, rest) = match home.and_then(|home| path.strip_prefix(home).ok()) {
-            Some(rest) => (true, rest),
-            None => (false, path),
-        };
-        let names = rest.components().filter_map(|part| match part {
-            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
-            _ => None,
-        });
-        let start = under_home.then(|| "~".to_string());
-        start.into_iter().chain(names).collect()
+fn telling_part(folder: &str, others: &[String], home: Option<&str>) -> Option<String> {
+    let home = home.map(path_parts).filter(|home| !home.is_empty());
+    let parts = |path| {
+        let mut parts = path_parts(path);
+        if let Some(home) = home.as_ref().filter(|home| parts.starts_with(home)) {
+            parts.splice(..home.len(), ["~"]);
+        }
+        parts
     };
     let own = parts(folder);
-    let mut others: Vec<Vec<String>> = others.iter().map(|other| parts(other)).collect();
+    let mut others: Vec<Vec<&str>> = others.iter().map(|other| parts(other)).collect();
     others.retain(|other| *other != own);
     if others.is_empty() {
         return None;
     }
     // How many parts each has in common with this one, from the end.
-    let common = |other: &Vec<String>| {
+    let common = |other: &Vec<&str>| {
         let pairs = own.iter().rev().zip(other.iter().rev());
         pairs.take_while(|(a, b)| a == b).count()
     };
@@ -274,7 +308,8 @@ fn telling_part(folder: &Path, others: &[&Path], home: Option<&Path>) -> Option<
     let start = own.len().saturating_sub(most + 1);
     let part = own.get(start..end).filter(|part| !part.is_empty());
     // One of them is the end of another: its whole path is what there is to say.
-    Some(part.unwrap_or(&own).join(std::path::MAIN_SEPARATOR_STR))
+    let separator = if is_windows_path(folder) { r"\" } else { "/" };
+    Some(part.unwrap_or(&own).join(separator))
 }
 
 /// The items of the strip, in the order they were opened.
@@ -490,7 +525,7 @@ impl AppState {
         let mut item = OpenItem {
             id: self.open_items.last_id + 1,
             title,
-            folder: None,
+            apart: None,
             workdir: workdir.to_path_buf(),
             tree,
             repository,
@@ -535,19 +570,11 @@ impl AppState {
     fn items_changed(&mut self) {
         self.open_items.version += 1;
         let items = &self.open_items.items;
-        let home = self.config_paths.home();
-        let folders: Vec<Option<String>> = items
-            .iter()
-            .map(|item| {
-                let alike = items.iter().filter(|other| item.reads_like(other));
-                let others: Vec<&Path> = alike.map(OpenItem::folder_path).collect();
-                telling_part(item.folder_path(), &others, home)
-                    // Its name says it already.
-                    .filter(|folder| *folder != item.title.repository)
-            })
-            .collect();
-        for (item, folder) in self.open_items.items.iter_mut().zip(folders) {
-            item.folder = folder;
+        let home = self.config_paths.home().map(Path::to_string_lossy);
+        let told = |item: &OpenItem| item.told_apart(items, home.as_deref());
+        let apart: Vec<Option<String>> = items.iter().map(told).collect();
+        for (item, apart) in self.open_items.items.iter_mut().zip(apart) {
+            item.apart = apart;
         }
     }
 
@@ -1031,7 +1058,7 @@ impl AppState {
                     repository: repository.to_string(),
                     name: name.to_string(),
                 },
-                folder: None,
+                apart: None,
                 workdir: folder.clone(),
                 tree: folder,
                 repository: PathBuf::from(format!("/work/{repository}/.git")),
@@ -1057,13 +1084,12 @@ mod tests {
     use super::*;
 
     fn told(folder: &str, others: &[&str]) -> Option<String> {
-        let others: Vec<&Path> = others.iter().map(Path::new).collect();
-        telling_part(
-            Path::new(folder),
-            &others,
-            Some(Path::new("/home/reviewer")),
-        )
-        .map(|part| part.replace(std::path::MAIN_SEPARATOR, "/"))
+        told_at_home(folder, others, "/home/reviewer")
+    }
+
+    fn told_at_home(folder: &str, others: &[&str], home: &str) -> Option<String> {
+        let others: Vec<String> = others.iter().map(|other| other.to_string()).collect();
+        telling_part(folder, &others, Some(home))
     }
 
     #[test]
@@ -1092,5 +1118,25 @@ mod tests {
         assert_eq!(told("/srv/shop", &["/shop"]).unwrap(), "srv");
         // The same folder twice cannot be told apart.
         assert_eq!(told(home, &[home]), None);
+        // Another folder whose name only starts like it is not under it.
+        assert_eq!(told("/home/reviewer2/shop", &[home]).unwrap(), "reviewer2");
+    }
+
+    /// As text, so this holds on every system the tests run on.
+    #[test]
+    fn a_path_of_windows_has_its_drive_and_its_server() {
+        let told = |folder: &str, other: &str| {
+            told_at_home(folder, &[other], r"C:\Users\reviewer").unwrap()
+        };
+        assert_eq!(told(r"C:\src\shop", r"D:\src\shop"), "C:");
+        assert_eq!(told(r"D:\src\shop", r"C:\src\shop"), "D:");
+        // As a resolved path is written there.
+        let (here, there) = (r"\\?\C:\src\shop", r"\\?\D:\src\shop");
+        assert_eq!(told(here, there), "C:");
+        assert_eq!(told(here, r"D:\work\shop"), "src");
+        let (home, server) = (r"\\?\C:\Users\reviewer\shop", r"\\?\UNC\build\src\shop");
+        assert_eq!(told(home, server), "~");
+        assert_eq!(told(server, home), "src");
+        assert_eq!(told(r"\\build\src\shop", r"\\other\src\shop"), "build");
     }
 }

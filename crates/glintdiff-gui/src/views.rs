@@ -1408,6 +1408,20 @@ pub(crate) fn code_columns(
     (text / code_char.max(1.0)).floor().max(8.0) as usize
 }
 
+/// How wide a pane is in which each of the `sides` has room for `columns` characters: the
+/// other way round of [`code_columns`].
+pub(crate) fn code_width(
+    columns: usize,
+    fonts: &ResolvedFonts,
+    gutter: (f32, f32, f32),
+    sides: f32,
+) -> f32 {
+    let code_char = MONO_ADVANCE * fonts.mono.size + fonts.code_letter_spacing;
+    let small_char = MONO_ADVANCE * fonts.mono_small.size + fonts.code_letter_spacing;
+    let text = columns as f32 * code_char.max(1.0);
+    ((text + gutter.0 + gutter.1 * small_char + gutter.2 * code_char) * sides).ceil()
+}
+
 /// The height a row of code is taken to have until it has been laid out, measured and
 /// placed: the average over the rows of the file, from how long its lines are and how many
 /// characters fit the pane before a line wraps. `gutter` is what a row spends on padding,

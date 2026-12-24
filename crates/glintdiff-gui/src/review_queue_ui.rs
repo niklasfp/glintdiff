@@ -1690,16 +1690,22 @@ pub(crate) fn queue_row(
                 .font(small)
                 .color(theme.muted),
         );
+    let size = size_text(item.size.as_ref());
     let mut fact = |words: String, color: rune::Color| {
         if !words.is_empty() {
-            let line = text(words).font(small).color(color);
+            // The size gives way before the checks and the threads do.
+            let gives_way = words == size;
+            let mut line = text(words).font(small).color(color);
+            if gives_way {
+                line = line.truncate().shrink();
+            }
             facts = std::mem::replace(&mut facts, el()).child(line);
         }
     };
     if item.is_draft {
         fact("draft".to_string(), theme.muted);
     }
-    fact(size_text(item.size.as_ref()), theme.muted);
+    fact(size.clone(), theme.muted);
     let badge = ci_badge(&item.ci);
     if !badge.is_empty() {
         fact(

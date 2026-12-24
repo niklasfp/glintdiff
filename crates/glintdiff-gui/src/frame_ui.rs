@@ -318,8 +318,9 @@ pub struct Panes {
 }
 
 /// Which panes fit beside the main pane in a page `room` points wide. When both are wanted and
-/// do not fit, the file list folds away, or the side panel while the list was asked for
-/// (`list_first`). The one that shows gives way until the main pane has its room.
+/// do not fit, the file list gets narrower, down to its least width. Where that is not enough
+/// it folds away, or the side panel while the list was asked for (`list_first`). The one that
+/// shows gives way until the main pane has its room.
 pub(crate) fn fit_panes(
     room: f32,
     list: Option<f32>,
@@ -329,6 +330,15 @@ pub(crate) fn fit_panes(
     let taken = |width: Option<f32>| width.map_or(0.0, |w| w + SPLITTER_WIDTH);
     if room - taken(list) - taken(panel) >= MIN_MAIN_WIDTH {
         return Panes { list, panel };
+    }
+    if let (Some(wanted), Some(_)) = (list, panel) {
+        let left = room - taken(panel) - SPLITTER_WIDTH - MIN_MAIN_WIDTH;
+        if left >= MIN_NAV_WIDTH.min(wanted) {
+            return Panes {
+                list: Some(left),
+                panel,
+            };
+        }
     }
     let narrowed = |width: f32, least: f32| {
         width
@@ -1495,7 +1505,7 @@ fn name_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             "Home".to_string()
         }
         Some(title) => {
-            let mut spoken = title.spoken();
+            let (mut spoken, shown) = (title.spoken(), title.shown());
             // The strip says both beside its names, a hand's breadth away.
             if !s.strip_expanded() {
                 name = name
@@ -1515,7 +1525,7 @@ fn name_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                         .color(theme.muted),
                 );
             }
-            name = name.child(strong(title.name));
+            name = name.child(strong(shown));
             // A pull request and the files at a commit are not checked out here: which worktree
             // is open says nothing about them, and the name needs the room.
             let here = !matches!(title.kind, OpenKind::PullRequest(_) | OpenKind::Files);
@@ -1923,6 +1933,24 @@ mod frame_tests {
             fit_panes(narrow, list, None, false),
             Panes { list, panel: None }
         );
+    }
+
+    #[test]
+    fn a_list_gets_narrower_before_it_folds_away() {
+        let (wide, panel) = (Some(380.0), Some(310.0));
+        let beside = 310.0 + 2.0 * SPLITTER_WIDTH + MIN_MAIN_WIDTH;
+        for first in [false, true] {
+            let list = |room: f32| fit_panes(room, wide, panel, first).list;
+            assert_eq!(list(beside + 380.0), wide);
+            assert_eq!(list(beside + 379.0), Some(379.0));
+            assert_eq!(list(beside + MIN_NAV_WIDTH), Some(MIN_NAV_WIDTH));
+        }
+        // Below its least width one of the two goes, and the other has the room.
+        let narrow = beside + MIN_NAV_WIDTH - 1.0;
+        let without = Panes { list: None, panel };
+        assert_eq!(fit_panes(narrow, wide, panel, false), without);
+        let asked = fit_panes(narrow, wide, panel, true);
+        assert_eq!((asked.list, asked.panel), (wide, None));
     }
 
     #[test]

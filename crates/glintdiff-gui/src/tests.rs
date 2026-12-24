@@ -6264,6 +6264,7 @@ fn another_repository_replaces_the_review_and_keeps_nothing_of_the_one_before() 
     state.collapsed_dirs.insert("src".into());
     state.show_tab(crate::frame_ui::WindowTab::Code, None);
     state.open_palette();
+    state.set_strip_for_scene(false);
     let mut rt = polled_window(state);
     let stamp = rt.state.main_rows_stamp();
 
@@ -6291,7 +6292,8 @@ fn another_repository_replaces_the_review_and_keeps_nothing_of_the_one_before() 
             .any(|t| t.starts_with("feature/proj-97-retry-webhooks")),
         "{texts:?}"
     );
-    // No text names the one before: only its item in the strip does, for its tooltip.
+    // No text names the one before: only its item in the strip does, and that by its tooltip
+    // while the strip shows icons.
     assert!(!texts.iter().any(|t| t.contains("proj-128")), "{texts:?}");
     let items: Vec<&str> = (s.open_items.items().iter())
         .map(|item| item.title.name.as_str())
@@ -16651,6 +16653,8 @@ fn a_long_table_in_a_description_builds_the_rows_in_view_and_copies_whole() {
     body.push_str("\nAfter the table.\n");
     let mut rt = pr_tab_with_description(&fx, &body);
     rt.on_key = Some(handle_key);
+    // Only icons in the strip: the Overview has room to show the description whole.
+    rt.update(|s, _| s.set_strip_for_scene(false));
     settle_frames(&mut rt);
     let built = built_table_rows(&rt);
     assert_eq!(built.first(), Some(&0));
@@ -26438,7 +26442,11 @@ fn accessible_keys(rt: &Runtime<AppState>) -> Vec<String> {
 fn window_with_dialog(fx: &Fixture, case: &DialogCase) -> (Runtime<AppState>, String) {
     let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
     settle(&mut rt);
-    rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+    rt.update(|s, tx| {
+        // Only icons in the strip: the list is beside every dialog then.
+        s.set_strip_for_scene(false);
+        s.focus_pane(FocusPane::Files, tx);
+    });
     if case.name == "file-more" {
         // The comments take the room of some buttons, which are in the menu then.
         rt.update(|s, _| s.inspector_open = true);

@@ -1,15 +1,17 @@
 //! The strip on the left edge of the window: Home, the work that is open, **+**, Settings and the
 //! switch between its two widths.
 //!
-//! **Collapsed** it shows icons, **expanded** the names beside them. Which of the two the reader
-//! wants is what they pressed last ([`StripUi`]) and is kept for the next start. A window that has
-//! no room for the names beside the panes shows the icons all the same, until they are asked for
-//! there. The icons and the switch are at the same place in both.
+//! **Collapsed** it shows icons, **expanded** the names beside them. It is expanded until the reader
+//! chooses otherwise, and what they choose ([`StripUi`]) is kept for the next start. A window that
+//! has no room for the names beside the panes shows the icons all the same. There the switch
+//! brings the names out and puts them away again, which is no choice and holds until there is
+//! room. The icons and the switch are at the same place in both.
 
 use std::cell::Cell;
 use std::ffi::OsStr;
 use std::path::Component;
 
+use glintdiff_core::font_settings::ResolvedFonts;
 use glintdiff_core::git::{DiffTarget, RepoContext};
 use glintdiff_core::overview::host_line;
 use glintdiff_core::pull_request::{PullRequestKey, review_title};
@@ -19,6 +21,7 @@ use rune::{
 };
 use rune_kit::Kit;
 
+use crate::changes_ui::split_width;
 use crate::frame_ui::{
     BRANCH_ICON, COMPARE_ICON, FILES_ICON, MIN_MAIN_WIDTH, PULL_REQUEST_ICON, SPLITTER_WIDTH,
     shortcut,
@@ -51,18 +54,24 @@ const INSET: f32 = 8.0;
 /// How the strip is, beyond what it lists. It belongs to the window.
 #[derive(Debug, Default)]
 pub struct StripUi {
-    /// The reader wants the names: what the switch was pressed to last.
-    pub(crate) expanded: bool,
-    /// They were asked for in a window that has no room for them, which holds until it has.
+    /// Whether the reader wants the names, once they have chosen in a window with room for them.
+    pub(crate) chosen: Option<bool>,
+    /// The names were asked for in a window that has no room for them, which holds until it has.
     brought_out: Cell<bool>,
-    /// The scale of the interface font the last view was built with; `0.0` before the first.
+    /// The scale of the interface font the last view was built with, and how wide the main pane
+    /// has to be for the Split layout; `0.0` before the first.
     scale: Cell<f32>,
+    split: Cell<f32>,
 }
 
 impl AppState {
     /// Whether the strip shows names.
     pub fn strip_expanded(&self) -> bool {
-        self.strip.expanded && (self.strip.brought_out.get() || self.has_room_for_names())
+        if self.has_room_for_names() {
+            self.strip.chosen.unwrap_or(true)
+        } else {
+            self.strip.brought_out.get()
+        }
     }
 
     /// How wide the strip is.
@@ -87,30 +96,38 @@ impl AppState {
         .round()
     }
 
-    /// Whether the window has room for the names beside the list, the main pane and the panel on
-    /// the right. They count as wide as they start out, and also while they are hidden: the strip
-    /// changes with the window and never because a pane opened or its line was dragged.
+    /// Whether the window has room for the names beside the panes: beside the list, the main pane
+    /// and the panel on the right, and beside the list and a diff in the Split layout, so that
+    /// the names never cost a reader that layout. The panes count as wide as they start out,
+    /// and also while they are hidden: the strip changes with the window and the size of the
+    /// fonts, and never because a pane opened or its line was dragged.
     fn has_room_for_names(&self) -> bool {
         let window = self.frame.window_width.get();
-        let panes = DEFAULT_NAV_WIDTH + DEFAULT_INSPECTOR_WIDTH + 2.0 * SPLITTER_WIDTH;
-        window <= 0.0 || window >= self.expanded_width() + panes + MIN_MAIN_WIDTH
+        let panel = DEFAULT_INSPECTOR_WIDTH + SPLITTER_WIDTH;
+        let main = (MIN_MAIN_WIDTH + panel).max(self.strip.split.get());
+        let list = DEFAULT_NAV_WIDTH + SPLITTER_WIDTH;
+        window <= 0.0 || window >= self.expanded_width() + list + main
     }
 
     /// Called by every view, before anything asks how wide the strip is.
-    pub(crate) fn fit_strip(&self, scale: f32) {
-        self.strip.scale.set(scale);
+    pub(crate) fn fit_strip(&self, fonts: &ResolvedFonts) {
+        self.strip.scale.set(fonts.interface_scale);
+        self.strip.split.set(split_width(fonts));
         if self.has_room_for_names() {
             self.strip.brought_out.set(false);
         }
     }
 
-    /// `⇧⌘B`: shows the names in the strip, or its icons alone.
+    /// `⇧⌘B`: shows the names in the strip, or its icons alone. That is a choice where there is
+    /// room for the names, and else only about this window as it is now.
     pub fn toggle_strip(&mut self) {
         let had = self.focused_pane();
         let expand = !self.strip_expanded();
-        self.strip.expanded = expand;
-        let brought_out = expand && !self.has_room_for_names();
-        self.strip.brought_out.set(brought_out);
+        if self.has_room_for_names() {
+            self.strip.chosen = Some(expand);
+        } else {
+            self.strip.brought_out.set(expand);
+        }
         self.keep_keyboard_beside_strip(had);
     }
 
@@ -123,10 +140,10 @@ impl AppState {
         }
     }
 
-    /// The names show, whatever the width of the window.
-    pub(crate) fn expand_strip_for_scene(&mut self) {
-        self.strip.expanded = true;
-        self.strip.brought_out.set(true);
+    /// The names show, or do not, whatever the width of the window.
+    pub(crate) fn set_strip_for_scene(&mut self, expanded: bool) {
+        self.strip.chosen = Some(expanded);
+        self.strip.brought_out.set(expanded);
     }
 }
 
@@ -182,6 +199,16 @@ impl OpenTitle {
         }
     }
 
+    /// What is written of it below the repository, or beside it. The words say what the icon
+    /// says of a comparison and of files that are only read.
+    pub fn shown(&self) -> String {
+        match self.kind {
+            OpenKind::Comparison => format!("Compare {}", self.name),
+            OpenKind::Files => format!("at {}", self.name),
+            OpenKind::PullRequest(_) | OpenKind::Worktree => self.name.clone(),
+        }
+    }
+
     /// The whole of it in words, for a tooltip and assistive technology.
     pub fn spoken(&self) -> String {
         match self.kind {
@@ -189,7 +216,8 @@ impl OpenTitle {
                 format!("{} #{number}, {}", self.repository, self.name)
             }
             OpenKind::Files => format!("{}, the files at {}", self.repository, self.name),
-            _ => format!("{}, {}", self.repository, self.name),
+            OpenKind::Comparison => format!("{}, compare {}", self.repository, self.name),
+            OpenKind::Worktree => format!("{}, {}", self.repository, self.name),
         }
     }
 }
@@ -322,6 +350,9 @@ struct Tile {
     name: &'static str,
     /// What it leads to is on screen.
     active: bool,
+    /// It leads somewhere, and says whether that is on screen. The switch of the width does not:
+    /// its name is what a press does.
+    leads: bool,
 }
 
 fn tile(tile: Tile, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
@@ -331,11 +362,13 @@ fn tile(tile: Tile, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     } else {
         theme.ink_secondary
     };
-    let button = strip_button(expanded)
-        .key(tile.key)
-        .label(tile.label)
+    let button = strip_button(expanded).key(tile.key).label(tile.label);
+    let button = match tile.leads {
+        true => button.checked(tile.active),
+        false => button,
+    };
+    let button = button
         .help(tile.help)
-        .checked(tile.active)
         .h(TILE)
         .fill(if tile.active {
             theme.selected_bg
@@ -385,6 +418,7 @@ fn home_tile(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         glyph: &HOME_ICON,
         name: "Home",
         active: on_home,
+        leads: true,
     };
     let tile = tile(home, s, theme, kit).on_press(|st: &mut AppState| st.toggle_home());
     if count == 0 {
@@ -481,8 +515,8 @@ fn small_item(
         })
 }
 
-/// What an item shows beside its icon: the repository, what of it is open, and the folder where
-/// another item says the same. `width` is how wide the strip is.
+/// What an item shows beside its icon: the repository, what of it is open, and what tells it from
+/// another item that says the same. `width` is how wide the strip is.
 fn named_item(
     tile: El,
     item: &OpenItem,
@@ -503,7 +537,7 @@ fn named_item(
             .color(theme.ink_secondary)
             .a11y_hidden()
     });
-    let name = line(item.title.name.clone())
+    let name = line(item.title.shown())
         .shrink()
         .font(if active {
             theme.ui_semibold(kit)
@@ -511,7 +545,6 @@ fn named_item(
             theme.ui(kit)
         })
         .color(ink);
-    let folder = item.folder.as_ref();
     // Both insets of the strip, the icon, the room at the end and the line around the strip.
     let bar = width - 2.0 * INSET - TILE - INSET - 1.0;
     // Beside the repository, whose name is the short one, so what is open keeps its room.
@@ -534,7 +567,7 @@ fn named_item(
         .gap(1.0)
         .child(repository)
         .child(row().w_full().gap(5.0).children(number).child(name))
-        .children(folder.map(|folder| quiet(format!("in {folder}"))))
+        .children(item.apart.clone().map(quiet))
         .children((item.title.kind != OpenKind::Files).then(|| {
             row()
                 .pt(3.0)
@@ -672,6 +705,7 @@ pub(crate) fn render_strip(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         glyph: &PLUS_ICON,
         name: "Open something else",
         active: false,
+        leads: true,
     };
     let settings = Tile {
         key: "btn-settings",
@@ -680,6 +714,7 @@ pub(crate) fn render_strip(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         glyph: &SETTINGS_ICON,
         name: "Settings",
         active: s.settings.open,
+        leads: true,
     };
     let (verb, glyph) = match expanded {
         true => ("Collapse", &COLLAPSE_ICON),
@@ -692,6 +727,7 @@ pub(crate) fn render_strip(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         glyph,
         name: verb,
         active: false,
+        leads: false,
     };
     let strip = col()
         .key(STRIP_KEY)

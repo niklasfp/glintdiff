@@ -26,8 +26,9 @@ pub struct WindowLayout {
     pub outline_shown: bool,
     /// How high the reader made the Outline, in points. `None` while that is left to the app.
     pub outline_height: Option<f32>,
-    /// The strip shows names beside its icons, where the window has room for them.
-    pub strip_expanded: bool,
+    /// Whether the strip shows names beside its icons, where the window has room for them.
+    /// `None` until somebody has chosen.
+    pub strip_expanded: Option<bool>,
 }
 
 impl Default for WindowLayout {
@@ -35,7 +36,7 @@ impl Default for WindowLayout {
         Self {
             outline_shown: true,
             outline_height: None,
-            strip_expanded: false,
+            strip_expanded: None,
         }
     }
 }
@@ -45,8 +46,8 @@ struct Stored {
     version: u32,
     outline: StoredOutline,
     /// Read as whatever it is: a version that does not know it leaves it out, and one that says
-    /// nothing leaves the rest.
-    #[serde(default)]
+    /// nothing leaves the rest. It is there once somebody has chosen.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     strip: serde_json::Value,
 }
 
@@ -73,7 +74,7 @@ impl WindowLayout {
         Self {
             outline_shown: outline.shown,
             outline_height: outline.height.filter(|h| *h > 0.0 && *h <= MAX_HEIGHT),
-            strip_expanded: strip["expanded"].as_bool().unwrap_or(false),
+            strip_expanded: strip["expanded"].as_bool(),
         }
     }
 
@@ -85,7 +86,10 @@ impl WindowLayout {
                 shown: self.outline_shown,
                 height: self.outline_height,
             },
-            strip: serde_json::json!({ "expanded": self.strip_expanded }),
+            strip: match self.strip_expanded {
+                Some(expanded) => serde_json::json!({ "expanded": expanded }),
+                None => serde_json::Value::Null,
+            },
         };
         let text = serde_json::to_string_pretty(&stored)
             .map_err(|e| CoreError::Io(std::io::Error::other(e)))?;
@@ -106,12 +110,19 @@ mod tests {
             WindowLayout {
                 outline_shown: false,
                 outline_height: Some(312.5),
-                strip_expanded: true,
+                strip_expanded: Some(true),
+            },
+            WindowLayout {
+                strip_expanded: Some(false),
+                ..WindowLayout::default()
             },
             WindowLayout::default(),
         ] {
             layout.save(&file).unwrap();
             assert_eq!(WindowLayout::load(&file), layout);
+            // What nobody chose is not in the file.
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(text.contains("strip"), layout.strip_expanded.is_some());
         }
     }
 
@@ -143,7 +154,7 @@ mod tests {
             let text = format!(r#"{{"version":1,"outline":{{"shown":false}}{strip}}}"#);
             std::fs::write(&file, text).unwrap();
             let read = WindowLayout::load(&file);
-            assert_eq!((read.outline_shown, read.strip_expanded), (false, false));
+            assert_eq!((read.outline_shown, read.strip_expanded), (false, None));
         }
     }
 }

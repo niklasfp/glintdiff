@@ -46,6 +46,8 @@ fn look_up_in(rt: &mut Runtime<AppState>, clone: &Path) {
 fn a_pull_request_has_come_as_far_on_home_as_in_the_strip_and_on_changes() {
     let fx = create_fixture();
     let mut rt = home_with_a_fetched_row(&fx);
+    // Only icons in the strip: a row has room for all it says.
+    rt.update(|s, _| s.set_strip_for_scene(false));
     let clone = fx.config.repo_path.clone();
     look_up_in(&mut rt, &clone);
     let row = home_row_key(&rt.state.home_selected().unwrap().row.item.key);

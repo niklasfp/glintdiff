@@ -2837,6 +2837,13 @@ impl AppState {
         self.open_composer_on(anchor, Some(h_idx));
     }
 
+    /// Whether [`Self::open_composer`] without a line and a hunk is about a line of the diff, the
+    /// first one its first hunk shows, and not about the file.
+    pub(crate) fn composes_on_first_hunk(&self) -> bool {
+        let hunks = self.focused.as_ref().map_or(0, |f| f.diff.hunks.len());
+        !self.preview.active && self.main_view_mode == MainViewMode::Diff && hunks > 0
+    }
+
     /// Opens the comment composer on exactly what is given: a line of one side of the file in
     /// the pane and the hunk it is in, either of which there may be none of. Without both the
     /// comment is on the file (on the branch, when no file is selected).
@@ -4210,7 +4217,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let kit = theme.kit();
     s.frame.window_width.set(cx.window_width());
     s.outline.window_height.set(cx.window_height());
-    s.fit_strip(theme.fonts.interface_scale);
+    s.fit_strip(&theme.fonts);
     s.no_file_head_yet();
     s.home.set_width(cx.window_width() - s.strip_width());
     let mut insets = cx.chrome_insets();
@@ -4319,9 +4326,14 @@ pub fn composer_key(s: &mut AppState, e: &KeyEvent) -> bool {
         Key::Tab if s.composer_body.preedit().is_none() => {
             s.composer_label.cycle(&s.comment_labels);
         }
-        // `Ctrl-B` (or `⌘B`) makes the comment block, or stop blocking.
-        Key::Command('b' | 'B') => s.composer_label.toggle_blocking(&s.comment_labels),
-        Key::Text(ref t) if (e.mods.ctrl || e.mods.cmd) && t.eq_ignore_ascii_case("b") => {
+        // `Ctrl-B` (or `⌘B`) makes the comment block, or stop blocking. With `⇧` it is the key of
+        // the strip, which does nothing behind the composer.
+        Key::Command('b' | 'B') if !e.mods.shift => {
+            s.composer_label.toggle_blocking(&s.comment_labels)
+        }
+        Key::Text(ref t)
+            if (e.mods.ctrl || e.mods.cmd) && !e.mods.shift && t.eq_ignore_ascii_case("b") =>
+        {
             s.composer_label.toggle_blocking(&s.comment_labels);
         }
         _ => return false,
@@ -7262,16 +7274,17 @@ pub const SCENES: &[SceneDef] = &[
     }),
     (ACTIVITY_SCENE, |s| activity_scene(s, false)),
     (ACTIVITY_STATIC_SCENE, |s| activity_scene(s, true)),
-    // The strip with open work of every kind, and the switcher over it.
+    // The strip with open work of every kind, as icons, and the switcher over it.
     (OPEN_ITEMS_SCENE, |s| {
         s.diff_layout = DiffLayoutMode::SideBySide;
         s.sample_items_for_scene();
+        s.set_strip_for_scene(false);
     }),
     // The same with its names, also where the window is narrow.
     (STRIP_EXPANDED_SCENE, |s| {
         s.diff_layout = DiffLayoutMode::SideBySide;
         s.sample_items_for_scene();
-        s.expand_strip_for_scene();
+        s.set_strip_for_scene(true);
     }),
     (SWITCHER_SCENE, |s| {
         s.sample_items_for_scene();
@@ -8366,7 +8379,6 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     s.track_top_row(tx);
     s.follow_layout(tx);
     s.track_list_place();
-    s.follow_file_menu();
     let mut changed = s.poll_watcher();
     // A pane that was hidden no longer has the keyboard.
     s.settle_focus();
@@ -8421,6 +8433,7 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.preview.apply_pending_scroll(tx);
     changed |= s.apply_pending_scroll(tx);
     changed |= s.follow_reader_in_outline(tx);
+    s.follow_file_menu();
     s.keep_window_layout();
     changed |= s.apply_home_scroll(tx);
     changed |= s.apply_settings_scroll(tx);

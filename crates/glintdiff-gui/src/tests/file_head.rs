@@ -174,6 +174,87 @@ fn a_choice_in_the_menu_does_what_the_button_does() {
     assert!(!rt.state.diff_opts.expand_all_context && !is_open(&rt));
 }
 
+/// It is about the file it was opened over: when another one arrives in the pane, a press on
+/// **Editor** would mean that one.
+#[test]
+fn the_menu_goes_with_the_file_it_was_opened_for() {
+    let fx = create_fixture();
+    let mut rt = narrow(&fx);
+    let other = "tests/pricing_test.rs";
+    rt.state.hold_answers();
+    rt.update(|s, _| s.select_file(other));
+    settle(&mut rt);
+    // Opened while the other file is on its way.
+    open(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some(PRICING));
+    let arrive = |rt: &mut Runtime<AppState>| {
+        while rt.state.release_answer() {
+            settle(rt);
+        }
+    };
+    arrive(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some(other));
+    assert!(!is_open(&rt));
+    // The same file read again is no other one.
+    open(&mut rt);
+    rt.update(|s, _| s.reload_shown_file());
+    arrive(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some(other));
+    assert!(is_open(&rt));
+}
+
+/// The tooltip of **+ Comment** says where the composer opens.
+#[test]
+fn the_comment_button_says_what_the_comment_is_on() {
+    let fx = create_fixture();
+    std::fs::write(fx.config.repo_path.join("NOTES.md"), "# Notes\n\nText.\n").unwrap();
+    let mut rt = window_of(&fx);
+    for (path, help, on_line) in [
+        (PRICING, "Comment on the first line of the first hunk", true),
+        ("NOTES.md", "Comment on the file", false),
+    ] {
+        rt.update(|s, _| s.select_file(path));
+        settle(&mut rt);
+        if !on_line && !rt.state.preview.active {
+            rt.update(|s, _| s.toggle_full_context());
+            settle(&mut rt);
+            rt.update(|s, _| s.toggle_preview());
+            settle(&mut rt);
+            assert!(rt.state.preview.active);
+        }
+        assert_eq!(
+            help_of_key(&rt, FileAct::Comment.key()).unwrap(),
+            help,
+            "{path}"
+        );
+        click(&mut rt, FileAct::Comment.key());
+        settle(&mut rt);
+        assert!(rt.state.composer_open, "{path}");
+        assert_eq!(rt.state.composer_line.is_some(), on_line, "{path}");
+        press(&mut rt, Key::Escape, plain());
+        settle(&mut rt);
+    }
+}
+
+/// The menu is small and beside its button: the window behind it keeps its colours. A press
+/// there closes the menu and does nothing else.
+#[test]
+fn the_menu_does_not_dim_the_window() {
+    let fx = create_fixture();
+    let mut rt = narrow(&fx);
+    open(&mut rt);
+    let scrims = rt.elements().into_iter().filter_map(|e| e.key);
+    let scrims: Vec<String> = scrims.filter(|key| key.contains("scrim")).collect();
+    assert!(scrims.is_empty(), "{scrims:?}");
+    let marked = rt.state.summary.reviewed_files;
+    let (x, y) = rt.find("btn-mark-reviewed").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    assert!(!is_open(&rt));
+    assert_eq!(rt.state.summary.reviewed_files, marked);
+}
+
 /// The cursor of the open menu stays on what it is on, and the menu goes with its last row.
 #[test]
 fn a_menu_whose_buttons_have_room_again_is_closed() {

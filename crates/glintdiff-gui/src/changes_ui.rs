@@ -460,14 +460,17 @@ const MIN_SPLIT_COLUMNS: usize = 40;
 const SPLIT_NEEDS_ROOM: &str = "The diff is too narrow for the split view. \
     Close the panel beside it or widen the window.";
 
+/// How wide the main pane is at least when the diff is drawn Split.
+pub(crate) fn split_width(fonts: &ResolvedFonts) -> f32 {
+    crate::views::code_width(MIN_SPLIT_COLUMNS, fonts, crate::views::SPLIT_GUTTER, 2.0)
+}
+
 impl AppState {
     /// Whether the main pane has room for the two sides of the Split layout.
     fn split_fits(&self) -> bool {
         let fonts = ResolvedFonts::from_config(&self.effective_fonts());
-        self.main_pane_width().is_none_or(|width| {
-            crate::views::code_columns(width, &fonts, crate::views::SPLIT_GUTTER, 2.0)
-                >= MIN_SPLIT_COLUMNS
-        })
+        self.main_pane_width()
+            .is_none_or(|width| width >= split_width(&fonts))
     }
 
     /// The layout the diff is drawn in: the one that was picked, and Unified while the pane is
