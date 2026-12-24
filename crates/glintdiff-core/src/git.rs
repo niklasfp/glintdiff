@@ -778,6 +778,25 @@ fn head_branch_name(repo: &gix::Repository, head_id: Option<gix::ObjectId>) -> S
     }
 }
 
+/// Answers, in memory, whether the file system of `repo` has symbolic links, for a repository
+/// `gix` does not trust because it belongs to another user. `gix` would find out by writing a
+/// link into the working tree with every listing, since it does not take the repository's own
+/// word there.
+fn say_whether_links_work(repo: &mut gix::Repository) -> Result<()> {
+    if repo.git_dir_trust() == gix::sec::Trust::Full {
+        return Ok(());
+    }
+    let configured = repo.config_snapshot().boolean("core.symlinks");
+    let answer = configured.unwrap_or(!cfg!(windows)).to_string();
+    let failed = |e: &dyn std::fmt::Display| CoreError::Git(format!("configure links: {e}"));
+    let mut config = repo.config_snapshot_mut();
+    config
+        .set_raw_value("core.symlinks", answer.as_str())
+        .map_err(|e| failed(&e))?;
+    config.commit().map_err(|e| failed(&e))?;
+    Ok(())
+}
+
 /// Thread-safe handle to a discovered Git repository (`gix::ThreadSafeRepository`).
 #[derive(Clone)]
 pub struct GitRepository {
@@ -796,6 +815,12 @@ impl GitRepository {
                 path.display()
             ))
         })?;
+        Self::of(local, path)
+    }
+
+    /// The repository `gix` opened for `path`.
+    fn of(mut local: gix::Repository, path: &Path) -> Result<Self> {
+        say_whether_links_work(&mut local)?;
         let workdir = local
             .workdir()
             .ok_or_else(|| CoreError::BareRepository(path.to_path_buf()))?
@@ -4106,6 +4131,37 @@ mod tests {
         let before = changed();
         assert!(only_disk_has_crlf(&repo, &dir.path().join("a.sh"), &candidate).unwrap());
         assert_eq!(changed(), before, "something was written next to the file");
+    }
+
+    /// Nor are the changes listed with one.
+    #[test]
+    fn changes_are_listed_without_a_write_in_a_repository_of_another_user() {
+        for links in [None, Some("true"), Some("false")] {
+            let dir = tempfile::tempdir().unwrap();
+            run_git(dir.path(), &["init", "-b", "main"]);
+            std::fs::write(dir.path().join("a.rs"), "one\n").unwrap();
+            run_git(dir.path(), &["add", "a.rs"]);
+            run_git(dir.path(), &["commit", "-m", "init"]);
+            std::fs::write(dir.path().join("a.rs"), "two\n").unwrap();
+            std::fs::write(dir.path().join("b.rs"), "new\n").unwrap();
+            if let Some(links) = links {
+                run_git(dir.path(), &["config", "core.symlinks", links]);
+            }
+
+            let not_ours =
+                gix::open::Options::default().with_enforced_trust(gix::sec::Trust::Reduced);
+            let git = GitRepository::of(gix::open_opts(dir.path(), not_ours).unwrap(), dir.path());
+            let git = git.unwrap();
+            let target = DiffTarget::UncommittedOnly;
+            let ctx = git.resolve_context(None, None, None).unwrap();
+            let changed = || std::fs::metadata(dir.path()).unwrap().modified().unwrap();
+            let before = changed();
+            let rows = git.list_changes(&ctx, &target, None).unwrap();
+            let paths: Vec<&str> = rows.iter().map(|row| row.path.as_str()).collect();
+            assert_eq!(paths, ["a.rs", "b.rs"], "{links:?}");
+            git.list_repo_files(&ctx, &target).unwrap();
+            assert_eq!(changed(), before, "{links:?}: something was written");
+        }
     }
 
     /// Submodule pointers are index entries of mode 160000 naming a commit of another
