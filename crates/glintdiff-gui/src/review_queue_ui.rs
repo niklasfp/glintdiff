@@ -37,6 +37,7 @@ use glintdiff_core::config::AppConfig;
 use glintdiff_core::providers::github_queue::queue_providers;
 use glintdiff_core::pull_request::{PullRequestKey, PullRequestRef};
 use glintdiff_core::review_queue::detail::ci_text;
+use glintdiff_core::review_queue::filters::{Chip, Menu, Mistake, Written, mistake};
 use glintdiff_core::review_queue::local::LocalScan;
 use glintdiff_core::review_queue::query::{Source, ViewQuery};
 use glintdiff_core::review_queue::run::{ProviderSlots, QueueEvent, QueueRequest, ReviewQueueRun};
@@ -57,6 +58,7 @@ use rune::{El, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, TextInput};
 
 use crate::AppState;
+use crate::filter_ui::{FilterField, FilterHelp};
 use crate::home_ui::{HomePlace, home_row_key};
 use crate::theme::GuiTheme;
 
@@ -70,8 +72,6 @@ pub const QUEUE_EDIT_VIEWS_KEY: &str = "queue-edit-views";
 pub const QUEUE_SAVE_VIEW_CARD_KEY: &str = "queue-save-view-card";
 /// Rune key of the name input of that card.
 pub const QUEUE_SAVE_VIEW_NAME_KEY: &str = "queue-save-view-name";
-/// Rune key of what Save as view says about the filter line when it cannot start.
-pub const QUEUE_SAVE_VIEW_NOTICE_KEY: &str = "queue-save-view-notice";
 /// Rune key of what the filter line says when what was typed does not parse.
 pub const QUEUE_FILTER_ERROR_KEY: &str = "queue-filter-error";
 /// Rune key of the question how long to snooze a row.
@@ -317,10 +317,19 @@ pub struct QueueUi {
     pub filter: rune::TextEdit,
     /// The text the filter was last read from.
     filter_text: String,
-    /// The filter last typed that parses; `None` while the line is empty.
+    /// What of the filter line can be read, which is what the rows and the chips show; `None`
+    /// while nothing can.
     filter_query: Option<ViewQuery>,
-    /// Why what is typed now does not parse: the rows keep the last filter that did.
-    pub(crate) filter_error: Option<String>,
+    /// What of the line cannot be read, and what would be right.
+    pub(crate) mistake: Option<Mistake>,
+    /// The filters that are set, as the chips under the line show them.
+    pub(crate) chips: Vec<Chip>,
+    /// The open menu of filters: its groups with their counts, worked out with the rows.
+    pub(crate) menu: Option<Menu>,
+    /// The row of the menu the keyboard goes to once it shows.
+    pub(crate) menu_focus: Option<String>,
+    /// What the line keeps for its list of what can be typed.
+    pub(crate) help: FilterHelp,
     /// The rows of the chosen view under the filter, worked out when they change.
     pub(crate) shown: Vec<ShownRow>,
     /// How many rows each view has, as the list of views says; worked out with the rows.
@@ -348,8 +357,6 @@ pub struct QueueUi {
     pub(crate) save_view_writing: bool,
     /// The name input of that card.
     pub save_view_name: rune::TextEdit,
-    /// Why Save as view could not start: the filter line is empty or cannot be read.
-    pub(crate) save_view_notice: Option<&'static str>,
 }
 
 impl QueueUi {
@@ -381,6 +388,11 @@ impl QueueUi {
     /// Whether a run that asks the hosts is on its way.
     pub fn is_running(&self) -> bool {
         self.run.is_some()
+    }
+
+    /// Whether something is typed in the filter line, and can be read.
+    pub(crate) fn has_usable_filter(&self) -> bool {
+        self.filter_query.is_some() && self.mistake.is_none()
     }
 
     pub(crate) fn chosen(&self) -> Option<&ViewQuery> {
@@ -1029,38 +1041,46 @@ impl AppState {
         self.refresh_review_queue_view(false);
     }
 
-    /// Reads the filter line again after an edit. What does not parse leaves the rows under
-    /// the last filter that did, and says why.
+    /// Reads the filter line again after an edit. A term that cannot be read is said to be a
+    /// mistake, and the rows are the ones of the others.
     pub(crate) fn queue_filter_edited(&mut self) {
         let text = self.queue.filter.text.clone();
         if text == self.queue.filter_text {
             return;
         }
+        self.quiet_row_card();
+        self.queue.help.typed();
         self.queue.filter_text = text.clone();
-        self.queue.save_view_notice = None;
-        if text.trim().is_empty() {
-            self.queue.filter_query = None;
-            self.queue.filter_error = None;
-        } else {
-            match ViewQuery::parse(&text) {
-                Ok(query) => {
-                    self.queue.filter_query = Some(query);
-                    self.queue.filter_error = None;
-                }
-                Err(error) => {
-                    self.queue.filter_error = Some(error.message);
-                    return;
-                }
-            }
-        }
+        let written = Written::read(&text);
+        self.queue.chips = written.chips();
+        self.queue.filter_query = written.query();
+        self.queue.mistake = mistake(&text, &self.filter_listed(FilterField::Line));
         self.home_filter_changing();
         self.queue_rows_changed();
+        self.save_view_follows_filter();
+    }
+
+    /// The card of Save as view keeps what is on screen: the filter it is about changed.
+    fn save_view_follows_filter(&mut self) {
+        let ui = &mut self.queue;
+        if ui.save_view.is_none() || ui.save_view_writing {
+            return;
+        }
+        if !ui.has_usable_filter() {
+            self.cancel_save_queue_view();
+            return;
+        }
+        let view = ui.views.get(ui.view_index()).map(|(view, _)| view);
+        if let (Some(form), Some(view)) = (&mut ui.save_view, view) {
+            let name = std::mem::take(&mut form.draft.name);
+            form.begin_save_filter(&view.query, &ui.filter.text);
+            form.draft.name = name;
+        }
     }
 
     /// Sets the filter line, as typing it would.
     pub fn set_review_queue_filter(&mut self, filter: &str) {
-        self.queue.filter = rune::TextEdit::new(filter.to_string());
-        self.queue_filter_edited();
+        self.write_filter(FilterField::Line, filter, filter.len());
     }
 
     /// Works the rows of the chosen view out again: the queue, the view or the filter
@@ -1089,6 +1109,7 @@ impl AppState {
                 ui.accounts.clear();
             }
         }
+        self.work_out_filter_menu();
         self.restore_home_anchor(anchor);
     }
 
@@ -1402,8 +1423,8 @@ impl AppState {
         let Some((view, query)) = ui.views.get(index) else {
             return;
         };
-        if ui.filter.text.trim().is_empty() || ui.filter_error.is_some() {
-            ui.save_view_notice = Some(SAVE_FILTER_FIRST);
+        if !ui.has_usable_filter() {
+            self.status_message = Some(SAVE_FILTER_FIRST.to_string());
             ui.save_view = None;
             ui.save_view_from = None;
             return;
@@ -1413,7 +1434,6 @@ impl AppState {
         ui.save_view_from = Some(query.clone());
         ui.save_view = Some(form);
         ui.save_view_name = rune::TextEdit::default();
-        ui.save_view_notice = None;
         // The name is typed at once: Home's keys do not get the letters.
         self.pending_focus = Some(QUEUE_SAVE_VIEW_NAME_KEY);
     }
@@ -1456,8 +1476,7 @@ impl AppState {
         let waited = self.queue.save_view_writing;
         if waited {
             self.cancel_save_queue_view();
-            self.queue.filter = rune::TextEdit::default();
-            self.queue_filter_edited();
+            self.set_review_queue_filter("");
         }
         let next_views = self.app_config.review_queue.usable_views();
         // Save as view adds the view at the end of the list.
@@ -1544,7 +1563,6 @@ impl AppState {
             self.queue.queue = ReviewQueue::default();
             self.queue.snooze = None;
             self.cancel_save_queue_view();
-            self.queue.save_view_notice = None;
             self.queue_details_dropped();
             self.queue_rows_changed();
             self.delete_queue_files();
@@ -1752,6 +1770,7 @@ pub(crate) fn queue_row(
     );
 
     let opens = key.clone();
+    let left = key.clone();
     col()
         .key(home_row_key(&key))
         .role("button")
@@ -1769,7 +1788,14 @@ pub(crate) fn queue_row(
         // Only chooses it, also in a narrow window, where the details take the rows' place by
         // `→` or the Details button: were they to take it on the first press, the second of a
         // double click would land on them.
+        .on_pointer_move_local(move |st: &mut AppState, at, tx| st.rest_on_home_row(index, at, tx))
+        .on_hover_change(move |st: &mut AppState, inside, _| {
+            if !inside {
+                st.leave_home_row(&left);
+            }
+        })
         .on_press(move |st: &mut AppState| {
+            st.quiet_row_card();
             if let Some(at) = st.queue.shown.iter().position(|r| r.row.item.key == key) {
                 st.select_home_row(at);
             }

@@ -372,11 +372,13 @@ The list is one setting, written as `[[review_queue.views]]` tables (an empty li
 
 Home has one setting of its own: **Opens on the view** (`home_view`), chosen from *First view* and each usable view by name (a list in the desktop app, `←` / `→` in the terminal app, where `d` resets it). Only the desktop app has a Home; the setting is in both, so a machine reached over SSH can be set up from the terminal.
 
-From the queue, **Edit views** (`E` in the terminal app) opens Settings at the views. **Save as view** (`S`) keeps the chosen view with the filter line as a view of its own: it asks for a name, adds the view after the others and selects it with the filter cleared, so its rows are the ones that were on screen. A custom search saved this way starts from the listing of the view it was made from, so GitHub is not asked again until it is older than `refresh_after_minutes`. In the desktop app the name is typed into a card under the filter line, and `Esc` closes it without saving. Only the views are changed in `config.toml`; a file that cannot be read is left as it is, and nothing is added. `glintdiff queue` has no review to open Settings over, so `E` there says where the views are edited.
+From the queue, **Edit views** (`E` in the terminal app) opens Settings at the views. **Save as view** (`S`) keeps the chosen view with the filter line as a view of its own, once there is a filter that can be read (the desktop app shows the button only then): it asks for a name, adds the view after the others and selects it with the filter cleared, so its rows are the ones that were on screen. A custom search saved this way starts from the listing of the view it was made from, so GitHub is not asked again until it is older than `refresh_after_minutes`. In the desktop app the name is typed into a card under the filter line, and `Esc` closes it without saving. Only the views are changed in `config.toml`; a file that cannot be read is left as it is, and nothing is added. `glintdiff queue` has no review to open Settings over, so `E` there says where the views are edited.
 
 ### View queries
 
 A query is a list of terms separated by spaces and combined with AND. A leading `-` negates a term, and a value with spaces is quoted: `label:"needs review"`. A bare word (without a qualifier) matches a case-insensitive substring of the title, the repository path, the author login or `#number`.
+
+The filter line of the queue and the query of a view in Settings help with it alike: they list what can be typed (at once in the desktop app, `?` in the terminal app), complete it, and say what is wrong and what would be right ([Home](features.md#home-recent-repositories-and-file-menu-desktop-app), [terminal app](features.md#the-review-queue-terminal-app)).
 
 | Qualifier | Matches when |
 | --- | --- |

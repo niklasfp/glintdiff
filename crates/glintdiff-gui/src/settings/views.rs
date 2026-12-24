@@ -7,6 +7,7 @@
 //! configured the list is the built-in views, and the first change keeps them.
 
 use glintdiff_core::config::{MAX_REVIEW_QUEUE_REFRESH_MINUTES, ReviewQueueConfig};
+use glintdiff_core::review_queue::filters::Mistake;
 use glintdiff_core::review_queue::query::ViewQuery;
 use glintdiff_core::review_queue::view_settings::{
     ABOUT, ADD_VIEW, BUILTIN_NOTE, HEADING, HOME_SEARCH_TERMS, HOME_VIEW_HINT, HOME_VIEW_TITLE,
@@ -23,6 +24,7 @@ use super::page::{
 };
 use super::text_edit_from;
 use crate::AppState;
+use crate::filter_ui::{FilterField, mark, mistake_el, with_help, with_list};
 
 /// Key of what the views are, above their list: where Edit views scrolls to.
 pub const VIEWS_NOTE_KEY: &str = "settings-views-note";
@@ -127,6 +129,13 @@ impl AppState {
         settings.views.notice = None;
         let query = settings.views.draft.query.trim().to_string();
         self.settings.view_preview = self.view_lists_now(&query);
+        self.settings.view_mistake = self.view_query_mistake();
+    }
+
+    /// The query was typed into, or something was written there for the reader.
+    pub(crate) fn view_query_edited(&mut self) {
+        self.settings.view_help.typed();
+        self.queue_view_draft_changed();
     }
 
     /// `3 pull requests now, the first is #1203`, from the lists the queue has. `None` when
@@ -499,9 +508,9 @@ fn view_row(view: &ViewRow, last: usize, cx: &Cx<'_>) -> El {
 
 /// What the query in the card does, or what is wrong with it, with the term it is about
 /// marked; and what it lists now.
-fn query_check(cx: &Cx<'_>, check: Option<&QueryCheck>) -> El {
+fn query_check(cx: &Cx<'_>, check: Option<&QueryCheck>, mistake: Option<&Mistake>) -> El {
     let (theme, kit) = (cx.theme, cx.kit);
-    let Some(check) = check else {
+    let Some(check) = check.filter(|check| check.problem().is_none() || mistake.is_some()) else {
         return note_el(VIEW_QUERY_CHECK_KEY, QUERY_HINT, Tone::Quiet, cx);
     };
     let mut out = col().w_full().gap(3.0);
@@ -528,12 +537,21 @@ fn query_check(cx: &Cx<'_>, check: Option<&QueryCheck>) -> El {
     if let Some(now) = &cx.s.settings.view_preview {
         out = out.child(note_el("settings-view-preview", now, Tone::Good, cx));
     }
-    let tone = if check.problem().is_some() {
-        Tone::Problem
-    } else {
-        Tone::Quiet
-    };
-    out.child(note_el(VIEW_QUERY_CHECK_KEY, check.sentence(), tone, cx))
+    match mistake {
+        Some(mistake) => out.child(mistake_el(
+            mistake,
+            FilterField::View,
+            VIEW_QUERY_CHECK_KEY,
+            theme,
+            kit,
+        )),
+        None => out.child(note_el(
+            VIEW_QUERY_CHECK_KEY,
+            check.sentence(),
+            Tone::Quiet,
+            cx,
+        )),
+    }
 }
 
 /// The view being added or edited: its name and query, and what it lists.
@@ -541,6 +559,8 @@ fn view_card(cx: &Cx<'_>) -> El {
     let (theme, kit) = (cx.theme, cx.kit);
     let form = &cx.s.settings.views;
     let check = form.draft_query_check();
+    let mistake =
+        cx.s.said_mistake(FilterField::View, cx.s.settings.view_mistake.as_ref());
     let name_problem = form
         .draft_name_problem(&cx.config().review_queue.views)
         .or_else(|| {
@@ -561,23 +581,27 @@ fn view_card(cx: &Cx<'_>) -> El {
         .on_submit(|st: &mut AppState, _| st.submit_queue_view())
         .build(kit)
         .key(VIEW_NAME_INPUT_KEY);
-    let query = TextInput::new(&cx.s.settings.view_query)
-        .label("View query")
-        .placeholder("review-requested:@me label:security")
-        .width(None)
-        .invalid(
-            check
-                .as_ref()
-                .is_some_and(|check| check.problem().is_some()),
-        )
-        .on_edit(|st: &mut AppState| &mut st.settings.view_query)
-        .on_change(|st: &mut AppState, _| {
-            st.settings.views.notice = None;
-            st.queue_view_draft_changed();
-        })
-        .on_submit(|st: &mut AppState, _| st.submit_queue_view())
-        .build(kit)
-        .key(VIEW_QUERY_INPUT_KEY);
+    let query = with_list(
+        TextInput::new(&cx.s.settings.view_query)
+            .label("View query")
+            .placeholder("review-requested:@me label:security")
+            .width(None)
+            .invalid(mistake.is_some())
+            .decorations(
+                mistake
+                    .map(|mistake| mark(mistake, theme))
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+            )
+            .on_edit(|st: &mut AppState| &mut st.settings.view_query)
+            .on_change(|st: &mut AppState, _| st.view_query_edited())
+            .on_submit(|st: &mut AppState, _| st.submit_queue_view()),
+        FilterField::View,
+        cx.s,
+    )
+    .build(kit)
+    .key(VIEW_QUERY_INPUT_KEY);
+    let query = with_help(col().w_full(), FilterField::View).child(query);
     let title = form.draft_title();
     card("settings-view-card", &title, cx)
         .child(
@@ -587,7 +611,7 @@ fn view_card(cx: &Cx<'_>) -> El {
         )
         .child(card_field("Name", name, cx))
         .child(card_field("Shows", query, cx))
-        .child(query_check(cx, check.as_ref()))
+        .child(query_check(cx, check.as_ref(), mistake))
         .child(card_actions(
             cx,
             "settings-view",

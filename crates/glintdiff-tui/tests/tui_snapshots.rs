@@ -17850,6 +17850,63 @@ query = "is:snoozed"
         }
     }
 
+    /// `Enter` on a query that cannot be used says why, also where the last term could still
+    /// become right, and the correction and the keys are whole at any width.
+    #[test]
+    fn a_refused_query_of_a_view_says_why_on_the_screen() {
+        for (cols, typed, right) in [
+            (156, "org:acme ci:failed", "ci:failing"),
+            (120, "org:acme ci:failed", "ci:failing"),
+            (156, "org:acme threads:un", "threads:unresolved"),
+            (80, "org:acme ci:failed", "ci:failing"),
+        ] {
+            let (_dir, mut model) = model_with(AppConfig::default(), ReviewQueue::default());
+            open_views_settings(&mut model);
+            for _ in 0..8 {
+                let _ = update(&mut model, Msg::MoveDown);
+            }
+            let _ = update(&mut model, Msg::OverlayConfirm);
+            type_text(&mut model, "Broken");
+            let _ = update(&mut model, Msg::OverlayConfirm);
+            type_text(&mut model, typed);
+            let words = |model: &mut AppModel| {
+                let screen = render_to_string(model, cols, 40);
+                let (_, prompt) = screen.split_once("· Query:").unwrap();
+                let words: Vec<&str> = prompt
+                    .split(|c: char| c.is_whitespace() || c == '│')
+                    .filter(|word| !word.is_empty())
+                    .collect();
+                words.join(" ")
+            };
+            assert!(!words(&mut model).contains("cannot be used"), "{typed}");
+            let _ = update(&mut model, Msg::OverlayConfirm);
+            let said = words(&mut model);
+            for expected in [
+                "The query cannot be used: ",
+                &format!("Did you mean {right}? Tab writes it."),
+                "[Enter: apply · Esc: cancel]",
+            ] {
+                assert!(said.contains(expected), "{cols}, {expected}: {said}");
+            }
+            // The next letter starts over.
+            type_text(&mut model, "x");
+            assert!(!words(&mut model).contains("cannot be used"), "{typed}");
+        }
+    }
+
+    #[test]
+    fn a_small_terminal_shows_the_line_that_is_typed_in_settings() {
+        let (_dir, mut model) = model_with(AppConfig::default(), ReviewQueue::default());
+        open_views_settings(&mut model);
+        for _ in 0..8 {
+            let _ = update(&mut model, Msg::MoveDown);
+        }
+        let _ = update(&mut model, Msg::OverlayConfirm);
+        type_text(&mut model, "Broken");
+        let screen = render_to_string(&mut model, 40, 12);
+        assert!(screen.contains("Broken▏"), "{screen}");
+    }
+
     #[test]
     fn settings_views_start_from_the_builtins_and_a_save_writes_the_edited_list() {
         let (dir, mut model) = model_with(AppConfig::default(), ReviewQueue::default());
@@ -17878,7 +17935,16 @@ query = "is:snoozed"
         );
         let _ = retype_and_confirm(&mut model, "Security");
         assert!(settings_prompt(&model).0.ends_with("· Query"));
-        type_text(&mut model, "org:acme milestone:q4");
+        // What can be typed is a press of ? or Tab away.
+        let _ = update(&mut model, Msg::OverlayChar('?'));
+        let screen = render_to_string(&mut model, 160, 48);
+        assert!(screen.contains("What the checks came to"), "{screen}");
+        type_text(&mut model, "own");
+        let _ = update(&mut model, Msg::OverlayCancel);
+        assert_eq!(settings_prompt(&model).1, "own", "Esc closed the list");
+        let _ = update(&mut model, Msg::OverlayTab);
+        assert_eq!(settings_prompt(&model).1, "org:");
+        type_text(&mut model, "acme milestone:q4");
         let screen = render_to_string(&mut model, 160, 48);
         assert!(
             screen.contains("\"milestone:\" is not a filter GlintDiff knows."),
@@ -17888,6 +17954,14 @@ query = "is:snoozed"
         let (_, buffer, hint) = settings_prompt(&model);
         assert_eq!(buffer, "org:acme milestone:q4");
         assert!(hint.starts_with("The query cannot be used:"), "{hint}");
+        let screen = render_to_string(&mut model, 160, 48);
+        let (_, under_the_query) = screen.split_once("· Query:").unwrap();
+        assert!(
+            under_the_query.contains(
+                "The query cannot be used: \"milestone:\" is not a filter GlintDiff knows."
+            ),
+            "{screen}"
+        );
         assert!(settings_state(&model).draft.review_queue.views.is_empty());
 
         // A custom search says so as it is typed, and Enter adds it after the built-ins.

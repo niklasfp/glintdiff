@@ -26,6 +26,7 @@ pub mod description_ui;
 pub mod dialog_ui;
 pub mod file_head;
 pub mod file_time;
+pub mod filter_ui;
 pub mod finish_ui;
 pub mod focus_ui;
 pub mod frame_ui;
@@ -458,6 +459,8 @@ pub enum PaletteAction {
     ShowReviewQueue,
     /// Ask the hosts for the Review Queue again.
     RefreshReviewQueue,
+    /// Show Home with the menu of filters open (`F` there).
+    FilterReviewQueue,
     /// Open the next pull request of the Review Queue (`N`).
     NextInReviewQueue,
     /// Go to Definition (`gd`) from the cursor line.
@@ -3923,6 +3926,11 @@ impl AppState {
                 PaletteAction::RefreshReviewQueue,
             ));
             file.push((
+                "Filter Pull Requests…".to_string(),
+                Some("F on Home".to_string()),
+                PaletteAction::FilterReviewQueue,
+            ));
+            file.push((
                 "Next in Review Queue".to_string(),
                 Some("N".to_string()),
                 PaletteAction::NextInReviewQueue,
@@ -4035,6 +4043,7 @@ impl AppState {
                 | PaletteAction::ShowHome
                 | PaletteAction::ShowReviewQueue
                 | PaletteAction::RefreshReviewQueue
+                | PaletteAction::FilterReviewQueue
                 | PaletteAction::ResetPaneSizes
                 | PaletteAction::GoToOutline
                 | PaletteAction::ToggleOutline
@@ -4134,6 +4143,7 @@ impl AppState {
             }
             PaletteAction::ShowReviewQueue => self.show_review_queue(),
             PaletteAction::RefreshReviewQueue => self.refresh_review_queue_on_home(),
+            PaletteAction::FilterReviewQueue => self.show_filter_menu_on_home(),
             PaletteAction::NextInReviewQueue => self.next_in_review_queue(),
             PaletteAction::GoToDefinition => {
                 if self.acts_on_drawn_rows() {
@@ -4348,6 +4358,7 @@ pub fn handle_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if e.key == Key::Escape && s.dismiss_link_card() {
         return true;
     }
+    s.quiet_row_card();
     // A pane that was hidden since the last key no longer has the keyboard.
     s.settle_focus();
     let held = s.pane_focus_held();
@@ -4560,6 +4571,10 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         s.pending_g = false;
         file_head::menu_key(s, e, tx);
         return true;
+    }
+    if s.queue.menu.is_some() && s.shows_home() && !s.settings.open {
+        s.pending_g = false;
+        return filter_ui::menu_key(s, e, tx);
     }
     if s.list_ui.order_menu.is_some() {
         s.pending_g = false;
@@ -5280,6 +5295,8 @@ pub const HOME_SCENE: &str = "home";
 pub const HOME_LOADING_SCENE: &str = "home-details-loading";
 /// Home with a pull request chosen that has no clone here.
 pub const HOME_UNCLONED_SCENE: &str = "home-uncloned";
+/// Home with the pointer resting on a row, whose card shows.
+pub const HOME_ROW_CARD_SCENE: &str = "home-row-card";
 /// Home with the places folded away by hand.
 pub const HOME_FOLDED_SCENE: &str = "home-folded";
 /// Home in a narrow window. Rendered as wide as it is laid out for (`--size 760x820`).
@@ -5305,6 +5322,16 @@ pub const HOME_SNOOZE_SCENE: &str = "home-snooze";
 pub const HOME_SNOOZED_SCENE: &str = "home-snoozed";
 /// Home asking for the name of the view Save as view keeps.
 pub const HOME_SAVE_VIEW_SCENE: &str = "home-save-view";
+/// Home with the menu of filters open and two of them picked.
+pub const HOME_FILTER_MENU_SCENE: &str = "home-filter-menu";
+/// Home with filters set, each with its chip.
+pub const HOME_FILTER_CHIPS_SCENE: &str = "home-filter-chips";
+/// Home with the keyboard in the empty filter line, which lists what can be typed.
+pub const HOME_FILTER_EMPTY_SCENE: &str = "home-filter-empty";
+/// Home while the value of a filter is typed.
+pub const HOME_FILTER_TYPING_SCENE: &str = "home-filter-typing";
+/// Home with a filter that cannot be read, and what would be right.
+pub const HOME_FILTER_MISTAKE_SCENE: &str = "home-filter-mistake";
 /// The repositories on Home, with the Review Queue on.
 pub const HOME_REPOSITORIES_SCENE: &str = "home-repositories";
 /// The repositories on Home while the Review Queue is off.
@@ -6709,6 +6736,10 @@ pub const SCENES: &[SceneDef] = &[
     (HOME_LOADING_SCENE, |s| {
         home_scene(s, review_queue_ui::QueueScene::Rows, 0, true)
     }),
+    (HOME_ROW_CARD_SCENE, |s| {
+        home_rows_scene(s);
+        s.home_row_card_scene(2, [430.0, 215.0, 1.0, 46.0]);
+    }),
     (HOME_FOLDED_SCENE, |s| {
         home_rows_scene(s);
         s.toggle_home_places();
@@ -6774,6 +6805,27 @@ pub const SCENES: &[SceneDef] = &[
         s.begin_save_queue_view();
         s.queue.save_view_name = TextEdit::new("Passing CI");
         s.save_view_name_changed();
+    }),
+    (HOME_FILTER_MENU_SCENE, |s| {
+        home_rows_scene(s);
+        s.set_review_queue_filter("ci:failing repo:acme/app");
+        s.toggle_filter_menu();
+    }),
+    (HOME_FILTER_CHIPS_SCENE, |s| {
+        home_rows_scene(s);
+        s.set_review_queue_filter("repo:acme/app is:ready -label:dependencies size:50..500");
+    }),
+    (HOME_FILTER_EMPTY_SCENE, |s| {
+        home_rows_scene(s);
+        s.filter_typing_scene("");
+    }),
+    (HOME_FILTER_TYPING_SCENE, |s| {
+        home_rows_scene(s);
+        s.filter_typing_scene("ci:failing repo:");
+    }),
+    (HOME_FILTER_MISTAKE_SCENE, |s| {
+        home_rows_scene(s);
+        s.set_review_queue_filter("repo:acme/app is:ready ci:failed");
     }),
     (HOME_REPOSITORIES_SCENE, |s| {
         home_rows_scene(s);
@@ -8436,6 +8488,7 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     s.follow_file_menu();
     s.keep_window_layout();
     changed |= s.apply_home_scroll(tx);
+    changed |= s.focus_filter_menu(tx);
     changed |= s.apply_settings_scroll(tx);
     changed |= s.keep_tab_scroll(tx);
     changed |= s.poll_assistant_panel(tx);

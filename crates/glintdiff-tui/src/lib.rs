@@ -24,6 +24,7 @@ pub mod code_mode_view;
 pub mod comment_view;
 mod config_save;
 pub mod crash_view;
+mod filter_help;
 pub mod graphics;
 pub mod history_view;
 pub mod link_card;

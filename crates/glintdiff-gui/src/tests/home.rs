@@ -34,7 +34,7 @@ use crate::review_queue_ui::{
     QueueProviders, RowOrigin, queue_suggestion_key,
 };
 
-fn item(repo: &str, number: u64, title: &str) -> QueueItem {
+pub(super) fn item(repo: &str, number: u64, title: &str) -> QueueItem {
     let at = glintdiff_core::comment_time::sample_written_at();
     QueueItem {
         key: QueueItemKey {
@@ -197,7 +197,7 @@ fn fake_providers(
     })
 }
 
-fn numbers(state: &AppState) -> Vec<u64> {
+pub(super) fn numbers(state: &AppState) -> Vec<u64> {
     state
         .queue
         .rows()
@@ -206,12 +206,12 @@ fn numbers(state: &AppState) -> Vec<u64> {
         .collect()
 }
 
-fn take_calls(calls: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+pub(super) fn take_calls(calls: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
     std::mem::take(&mut *calls.lock().unwrap())
 }
 
 /// Fills `queue` with `items` as the involvement listing of a run that finished at `now`.
-fn fill(queue: &mut ReviewQueue, items: Vec<QueueItem>, now: DateTime<Utc>) {
+pub(super) fn fill(queue: &mut ReviewQueue, items: Vec<QueueItem>, now: DateTime<Utc>) {
     let view = ViewQuery::parse("review-requested:@me").unwrap();
     let request = queue
         .refresh_request(&view, now, std::time::Duration::from_secs(60), true)
@@ -477,7 +477,7 @@ fn leaving_home_stops_the_run_on_its_way() {
 }
 
 #[test]
-fn a_filter_that_does_not_parse_says_why_and_keeps_the_rows() {
+fn a_filter_with_a_term_that_cannot_be_read_says_why_and_shows_the_rows_of_the_rest() {
     let mut state = AppState::from_config(create_fixture().config, false);
     state.no_repository_scene();
     let now = state.clock.now();
@@ -495,20 +495,22 @@ fn a_filter_that_does_not_parse_says_why_and_keeps_the_rows() {
 
     state.set_review_queue_filter("infra");
     assert_eq!(numbers(&state), [2]);
-    assert_eq!(state.queue.filter_error, None);
+    assert!(state.queue.mistake.is_none());
 
     state.set_review_queue_filter("infra frobnicate:yes");
-    let error = state.queue.filter_error.clone().expect("a parse error");
+    let error = state.queue.mistake.clone().expect("a parse error").says;
     assert!(error.contains("frobnicate"), "{error}");
-    // The rows keep the last filter that parsed.
+    // The rows are the ones of the terms that can be read.
     assert_eq!(numbers(&state), [2]);
     let rt = runtime(state, true);
     assert_eq!(text_of_key(&rt, QUEUE_FILTER_ERROR_KEY), error);
     let mut state = rt.state;
+    state.set_review_queue_filter("frobnicate:yes token");
+    assert_eq!(numbers(&state), [1]);
 
     state.set_review_queue_filter("");
     assert_eq!(numbers(&state).len(), 2);
-    assert_eq!(state.queue.filter_error, None);
+    assert!(state.queue.mistake.is_none());
 }
 
 #[test]
@@ -1921,7 +1923,8 @@ fn save_as_view_on_the_page_keeps_the_selected_pull_request() {
         s.save_view_name_changed();
         s.save_queue_view();
     });
-    frames(&mut rt);
+    // The filter's chips are gone with it, and the rows glide up into their place.
+    settle(&mut rt);
     assert_eq!(
         rt.state.queue.views()[rt.state.queue.view_index()].0.name,
         "Open ones"
@@ -2194,6 +2197,9 @@ fn a_link_to_a_pull_request_the_page_read_shows_its_details_at_once() {
         .position(|r| r.row.item.key.number == 412)
         .unwrap();
     rt.update(|s, _| s.select_home_row(rich));
+    frames(&mut rt);
+    let other = usize::from(rich == 0);
+    rt.update(|s, _| s.select_home_row(other));
     frames(&mut rt);
     rt.update(|s, tx| {
         s.hover_link(Some("https://github.com/acme/app/pull/412"), None, tx);

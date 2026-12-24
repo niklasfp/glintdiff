@@ -13,6 +13,7 @@
 //! the pull requests the reviewer snoozed, on this machine only.
 
 pub mod detail;
+pub mod filters;
 pub mod local;
 pub mod provider;
 pub mod query;

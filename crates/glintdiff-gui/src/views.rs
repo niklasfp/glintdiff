@@ -217,6 +217,7 @@ pub fn render_app(
     crate::thread_actions_ui::mount_thread_dialog(s, theme, kit, &mut overlays);
     crate::switcher_ui::mount(s, theme, kit, &mut overlays);
     crate::review_queue_ui::mount_snooze_question(s, theme, kit, &mut overlays);
+    crate::filter_ui::mount_menu(s, theme, kit, &mut overlays);
     crate::code_mode_ui::mount_trust_dialog(s, theme, kit, &mut overlays);
     mount_def_picker(s, theme, kit, &mut overlays);
     mount_peek_modal(s, theme, kit, &mut overlays);
@@ -236,6 +237,8 @@ pub fn render_app(
     // The open list of a choice in Settings.
     overlays.extend(settings_layer);
     crate::review_bar::mount_tooltip(s, theme, kit, &mut overlays);
+    // So does the list of what can be typed under the field it is for.
+    crate::filter_ui::mount_list(s, theme, kit, &mut overlays);
     // A link's preview card floats over whatever the link is in.
     crate::link_card_ui::mount_link_card(s, theme, kit, &mut overlays);
 

@@ -33,6 +33,7 @@ use crate::activity::{Activity, ActivityKind};
 use crate::comment_time::Clock;
 use crate::error::Result;
 use crate::providers::error::{ProviderError, ProviderErrorKind};
+use crate::review_queue::filters::Leaves;
 use crate::review_queue::query::{HostSearch, SortKey, Source, Tri, ViewQuery};
 use crate::review_queue::run::{LocalRequest, QueueEvent, QueueRequest, QueueStep};
 use crate::review_queue::snooze::{Snooze, SnoozeChanges, SnoozeUntil, Snoozes, same_pull_request};
@@ -281,6 +282,15 @@ pub struct ReviewQueue {
     /// Snoozed pull requests a listing fetched here stopped listing: their snoozes are dropped
     /// when the snoozes are next kept, if no listing holds them by then.
     unlisted: Vec<QueueItemKey>,
+}
+
+/// The answer of two queries a row has to belong to both of.
+fn both(a: Tri, b: Tri) -> Tri {
+    match (a, b) {
+        (Tri::No, _) | (_, Tri::No) => Tri::No,
+        (Tri::Yes, Tri::Yes) => Tri::Yes,
+        _ => Tri::Unknown,
+    }
 }
 
 impl ReviewQueue {
@@ -751,12 +761,77 @@ impl ReviewQueue {
         self.visible(view, filter).map(|rows| rows.len())
     }
 
+    /// How many rows [`Self::rows`] would give for `view` with both `filter` and one of
+    /// `added`, for each of them, in one pass over the rows the queue holds. No host is asked.
+    pub fn leaves(
+        &self,
+        view: &ViewQuery,
+        filter: &ViewQuery,
+        added: &[&ViewQuery],
+    ) -> Vec<Leaves> {
+        let mut leaves = vec![Leaves::default(); added.len()];
+        let shows_snoozed = view.shows_snoozed() || filter.shows_snoozed();
+        self.each_listed(view, |row, viewer, snoozed| {
+            let before = both(
+                view.matches_with(row, viewer, snoozed),
+                filter.matches_with(row, viewer, snoozed),
+            );
+            if before == Tri::No {
+                return;
+            }
+            for (added, leaves) in added.iter().zip(&mut leaves) {
+                if snoozed && !shows_snoozed && !added.shows_snoozed() {
+                    continue;
+                }
+                match both(before, added.matches_with(row, viewer, snoozed)) {
+                    Tri::No => {}
+                    Tri::Yes => leaves.rows += 1,
+                    Tri::Unknown => {
+                        leaves.rows += 1;
+                        leaves.unknown += 1;
+                        for query in [view, filter, added] {
+                            leaves.why.join(query.not_known(row, viewer, snoozed));
+                        }
+                    }
+                }
+            }
+        });
+        leaves
+    }
+
     /// The rows of `view` and `filter`, unsorted; `None` while no account has the listing.
     /// A snoozed row is left out unless the view or the filter asks for snoozed rows.
     fn visible(&self, view: &ViewQuery, filter: Option<&ViewQuery>) -> Option<Vec<VisibleRow<'_>>> {
-        let source = SourceKey::of(view)?;
         let shows_snoozed = view.shows_snoozed() || filter.is_some_and(ViewQuery::shows_snoozed);
         let mut rows = Vec::new();
+        let any = self.each_listed(view, |row, viewer, snoozed| {
+            if snoozed && !shows_snoozed {
+                return;
+            }
+            let answer = both(
+                view.matches_with(row, viewer, snoozed),
+                filter.map_or(Tri::Yes, |filter| filter.matches_with(row, viewer, snoozed)),
+            );
+            if answer != Tri::No {
+                rows.push(VisibleRow {
+                    row,
+                    uncertain: answer == Tri::Unknown,
+                });
+            }
+        });
+        any.then_some(rows)
+    }
+
+    /// Hands every row of the listings `view` reads to `each`, with the login of its account
+    /// and whether it is snoozed; `false` while no account has the listing.
+    fn each_listed<'a>(
+        &'a self,
+        view: &ViewQuery,
+        mut each: impl FnMut(&'a QueueRow, &str, bool),
+    ) -> bool {
+        let Some(source) = SourceKey::of(view) else {
+            return false;
+        };
         let mut any = false;
         for account in &self.accounts {
             let listed: Vec<&QueueRow> = match &source {
@@ -840,34 +915,10 @@ impl ReviewQueue {
                         holds_updated(snooze, updated_at)
                     })
                 };
-                if snoozed && !shows_snoozed {
-                    continue;
-                }
-                let answer = match (view.matches_with(row, viewer, snoozed), filter) {
-                    (Tri::No, _) => Tri::No,
-                    (answer, None) => answer,
-                    (answer, Some(filter)) => {
-                        match (answer, filter.matches_with(row, viewer, snoozed)) {
-                            (_, Tri::No) => Tri::No,
-                            (Tri::Yes, Tri::Yes) => Tri::Yes,
-                            _ => Tri::Unknown,
-                        }
-                    }
-                };
-                match answer {
-                    Tri::No => {}
-                    Tri::Yes => rows.push(VisibleRow {
-                        row,
-                        uncertain: false,
-                    }),
-                    Tri::Unknown => rows.push(VisibleRow {
-                        row,
-                        uncertain: true,
-                    }),
-                }
+                each(row, viewer, snoozed);
             }
         }
-        any.then_some(rows)
+        any
     }
 
     /// The row after `current` in `view` under `filter`, in the order [`Self::rows`] gives,

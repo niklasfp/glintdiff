@@ -65,9 +65,8 @@ pub const RESTORE_BUILTINS: &str = "Restore built-in views";
 pub const SAVE_AS_VIEW: &str = "Save as view";
 /// Label of the queue's action that shows the views in Settings.
 pub const EDIT_VIEWS: &str = "Edit views";
-/// What Save as view says while the filter line is empty or cannot be read.
-pub const SAVE_FILTER_FIRST: &str = "Type a filter that can be read first: Save as view keeps \
-     the view with the filter as a view of its own.";
+/// What the key of Save as view says while the filter line is empty or cannot be read.
+pub const SAVE_FILTER_FIRST: &str = "Type a filter first.";
 /// What the name field says a name may be.
 pub const NAME_HINT: &str = "one line, not used by another view · e.g. Security";
 /// What the query field says a query may hold.
@@ -1018,8 +1017,8 @@ mod tests {
         refused(
             "B",
             "is:open",
-            "The query cannot be used: \"open\" is not a value for is:. The values are draft, \
-             ready, bot and snoozed.",
+            "The query cannot be used: \"open\" is not something is: knows. It knows draft, ready, \
+             bot and snoozed.",
         );
         assert_eq!(list, views);
     }

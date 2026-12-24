@@ -347,15 +347,18 @@ pub fn sample_items() -> Vec<QueueItem> {
     billing.size = size(940, 310, 31);
     billing.requested = vec![team("platform", false)];
     billing.updated_at = sample_fetched_at() - TimeDelta::hours(3);
+    billing.labels = vec!["needs review".to_string()];
 
     let mut image = item("acme/infra", 77, "Bump base image", "dependabot");
     image.author.is_bot = true;
     image.size = size(4, 4, 1);
     image.requested = vec![you()];
     image.updated_at = sample_fetched_at() - TimeDelta::days(2);
+    image.labels = vec!["dependencies".to_string()];
 
     let mut onboarding = item("acme/web", 1203, "New onboarding flow", "lee");
     onboarding.is_draft = true;
+    onboarding.labels = vec!["bug".to_string(), "needs review".to_string()];
     onboarding.requested = vec![team("design", true)];
     onboarding.updated_at = sample_fetched_at() - TimeDelta::minutes(40);
 

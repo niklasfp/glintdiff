@@ -43,7 +43,7 @@ use crate::references::{
     IssueRoute, LinkResolver, ReferenceKind, is_github_host, is_jira_shaped, issue_route,
 };
 use crate::review_queue::detail::{DetailCache, PreparedDetail};
-use crate::review_queue::{CiRollup, DiffSize, Known, QueueItem, ReviewQueue};
+use crate::review_queue::{CiRollup, DiffSize, Known, QueueItem, QueueItemKey, ReviewQueue};
 use crate::store::{ReviewStore, is_bidi_control};
 
 /// How long the pointer rests on a link before its details are fetched.
@@ -159,6 +159,37 @@ impl LinkTarget {
             reference: key,
             kind: CardKind::Issue,
         })
+    }
+
+    /// The card target of a pull request the Review Queue lists, whatever host it is on.
+    pub fn of_queue_item(item: &QueueItem) -> Self {
+        let key = &item.key;
+        let (owner, repo) = key
+            .repo_path
+            .split_once('/')
+            .unwrap_or((key.repo_path.as_str(), ""));
+        Self {
+            url: item.url.clone(),
+            reference: format!("{}#{}", key.repo_path, key.number),
+            kind: CardKind::PullRequest,
+            route: TargetRoute::GitHub {
+                host: key.host.clone(),
+                owner: owner.to_string(),
+                repo: repo.to_string(),
+                number: key.number,
+            },
+        }
+    }
+
+    /// Whether it is the pull request or issue `key` names.
+    pub fn is_queue_item(&self, key: &QueueItemKey) -> bool {
+        matches!(
+            &self.route,
+            TargetRoute::GitHub { host, owner, repo, number }
+                if *number == key.number
+                    && same_host(host, &key.host)
+                    && format!("{owner}/{repo}").eq_ignore_ascii_case(&key.repo_path)
+        )
     }
 
     /// The host the details come from, for the sentences of a card that has none.
@@ -1120,8 +1151,10 @@ enum Cached {
 struct Hover {
     target: LinkTarget,
     since: Instant,
-    /// What the app already held, which is shown at once and never fetched.
+    /// What the app already held, which is never fetched.
     local: Option<CardDetails>,
+    /// What is held waits for the dwell too, instead of showing at once.
+    waits: bool,
 }
 
 /// The preview card of one frontend: the link under the pointer (or the one the reader
@@ -1236,11 +1269,24 @@ impl LinkPreviews {
                     target,
                     since: now,
                     local,
+                    waits: false,
                 });
                 true
             }
             (None, _) => self.hover.take().is_some(),
         }
+    }
+
+    /// The pointer rests from `now` on something that is no link, such as a row of a list, and
+    /// whose card says what the app holds about it (`details`). Nothing is ever fetched for it,
+    /// and the card waits for the dwell all the same: the pointer crosses rows on its way.
+    pub fn rest_on(&mut self, target: LinkTarget, details: CardDetails, now: Instant) {
+        self.hover = Some(Hover {
+            target,
+            since: now,
+            local: Some(details),
+            waits: true,
+        });
     }
 
     /// Shows the card of `target` at once, without the dwell: the reader asked for it.
@@ -1250,6 +1296,7 @@ impl LinkPreviews {
             target,
             since,
             local,
+            waits: false,
         });
     }
 
@@ -1268,9 +1315,9 @@ impl LinkPreviews {
     /// clock. A key such as `Esc` takes a card down only while this holds.
     pub fn is_showing(&self, now: Instant) -> bool {
         self.hover.as_ref().is_some_and(|hover| {
-            hover.local.is_some()
-                || self.cache.contains_key(&hover.target.url)
-                || now.saturating_duration_since(hover.since) >= DWELL
+            now.saturating_duration_since(hover.since) >= DWELL
+                || !hover.waits
+                    && (hover.local.is_some() || self.cache.contains_key(&hover.target.url))
         })
     }
 
@@ -1349,7 +1396,8 @@ impl LinkPreviews {
     pub fn next_wake(&self, now: Instant) -> Option<Duration> {
         let hover = self.hover.as_ref()?;
         if hover.local.is_some() {
-            return None;
+            let left = DWELL.saturating_sub(now.saturating_duration_since(hover.since));
+            return (hover.waits && !left.is_zero()).then_some(left);
         }
         match self.cache.get(&hover.target.url) {
             Some(Cached::Asked { .. }) => None,
@@ -1424,6 +1472,9 @@ impl LinkPreviews {
     /// known about it that has not been rested on for [`DWELL`] yet.
     pub fn card(&self, now: Instant, clock: &Clock) -> Option<PreviewCard> {
         let hover = self.hover.as_ref()?;
+        if hover.waits && now.saturating_duration_since(hover.since) < DWELL {
+            return None;
+        }
         let body = if let Some(local) = &hover.local {
             CardBody::Ready(local.clone())
         } else {
@@ -1842,6 +1893,30 @@ mod tests {
         assert!(previews.card(start, &sample_clock()).is_some());
         assert_eq!(previews.due(start + DWELL * 2), None);
         assert_eq!(previews.next_wake(start), None);
+    }
+
+    #[test]
+    fn what_is_known_about_a_row_waits_for_the_dwell_and_is_never_fetched() {
+        let mut previews = LinkPreviews::default();
+        let start = Instant::now();
+        let clock = sample_clock();
+        let row = sample::pull_request_target();
+        previews.rest_on(row.clone(), sample::pull_request_details(), start);
+        let early = start + DWELL / 2;
+        assert_eq!(previews.card(early, &clock), None);
+        assert!(!previews.is_showing(early));
+        assert_eq!(previews.next_wake(early), Some(DWELL - DWELL / 2));
+        let late = start + DWELL;
+        assert!(previews.is_showing(late));
+        assert!(previews.card(late, &clock).is_some());
+        assert_eq!(previews.next_wake(late), None);
+        assert_eq!(previews.due(late + DWELL), None);
+
+        // An outcome kept for a link to the same pull request does not shorten the wait.
+        previews.answer(&row.url, FetchOutcome::NotFound, late);
+        previews.rest_on(row, sample::pull_request_details(), late);
+        assert_eq!(previews.card(late, &clock), None);
+        assert!(!previews.is_showing(late));
     }
 
     #[test]

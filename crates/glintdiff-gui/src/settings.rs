@@ -241,6 +241,10 @@ pub struct GuiSettingsState {
     pub view_name: TextEdit,
     pub view_query: TextEdit,
     pub view_card: bool,
+    /// What the query's field keeps for its list of what can be typed.
+    pub(crate) view_help: crate::filter_ui::FilterHelp,
+    /// What is wrong with the query, and what would be right. Worked out when it changes.
+    pub(crate) view_mistake: Option<glintdiff_core::review_queue::filters::Mistake>,
     /// What the query of that card lists now. Worked out when it changes.
     pub view_preview: Option<String>,
     /// The list of views Home can open on.

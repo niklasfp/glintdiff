@@ -284,6 +284,18 @@ impl GuiTheme {
         self.alert_colors[kind as usize]
     }
 
+    /// `button` with the height and the corners of a text field, for the line it shares with one.
+    /// The field grows with the interface font, and so does the button.
+    pub(crate) fn beside_field(button: rune::El, kit: &Kit) -> rune::El {
+        const FIELD_HEIGHT: f32 = 28.0;
+        const FIELD_PADDING: f32 = 12.0;
+        button
+            .h(FIELD_HEIGHT.max(kit.ty.ui_compact.line_px() + FIELD_PADDING))
+            .py(0.0)
+            .center_y()
+            .radius(kit.radius.md)
+    }
+
     pub fn kit(&self) -> Kit {
         let mut k = Kit::from_palette(PaletteSeed {
             bg: self.bg,

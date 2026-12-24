@@ -82,6 +82,7 @@ impl AppState {
             || self.thread_dialog.is_some()
             || self.open_pr.open
             || (self.queue.snooze.is_some() && self.shows_home() && !self.settings.open)
+            || (self.queue.menu.is_some() && self.shows_home() && !self.settings.open)
             || self.code_trust.is_some()
             || self.def_picker.is_some()
             || self.peek_snippet.is_some()
