@@ -1071,7 +1071,7 @@ impl AppState {
             // The page says it on the row.
             && !self.settings.open
         {
-            self.status_message = Some(format!(
+            self.say_failed(format!(
                 "Not saved: {why}. The change lasts until GlintDiff is closed."
             ));
         }
@@ -1170,7 +1170,7 @@ impl AppState {
                     .problems
                     .insert(row, format!("Not changed: {why}."));
                 if known.is_none() && !self.settings.open {
-                    self.status_message = Some(format!("The assistant was not changed: {why}."));
+                    self.say_failed(format!("The assistant was not changed: {why}."));
                 }
             }
         }

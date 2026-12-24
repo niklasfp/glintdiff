@@ -250,12 +250,13 @@ impl AppState {
         };
         let outcome = autolink_settings::store_imported(&ws.store, fetched);
         // Said on the status bar too: Settings may have been closed in the meantime.
-        self.status_message = Some(match &outcome {
-            Ok(report) => report.message.clone(),
-            Err(message) => message.clone(),
-        });
+        let said = match &outcome {
+            Ok(report) => Ok(report.message.clone()),
+            Err(message) => Err(message.clone()),
+        };
         let changed = self.patterns_ui.form.finish_import(outcome);
         self.patterns_ui.form.reload(&ws.store);
+        self.say_outcome(said);
         if changed {
             self.reload_review_links();
         }

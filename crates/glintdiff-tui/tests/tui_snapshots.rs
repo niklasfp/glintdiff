@@ -3931,6 +3931,26 @@ fn submodule_pointers_are_navigator_rows_with_a_body_of_their_own() {
     assert!(screen.contains("D tool +0 -2 +1111111"), "{screen}");
     assert!(screen.contains("M src/lib.rs +1 -1"), "{screen}");
 
+    // The list to jump from and the files of a commit say the same.
+    let items = model.build_fuzzy_items("");
+    let detail = |path: &str| {
+        let item = items.iter().find(|item| item.label == path);
+        item.expect(path).detail.clone()
+    };
+    assert_eq!(detail("vendor/dep"), "S 1111111..2222222");
+    assert_eq!(detail("tool"), "D +0 -2 +1111111");
+    let mut commits = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    for key in ['g', 'c', '\n'] {
+        let key = match key {
+            '\n' => crossterm::event::KeyCode::Enter,
+            key => crossterm::event::KeyCode::Char(key),
+        };
+        press(&mut commits, &mut ws, key);
+    }
+    let screen = render_to_string(&mut commits, 150, 40);
+    assert!(screen.contains("vendor/dep  1111111..2222222"), "{screen}");
+    assert!(screen.contains("src/lib.rs  +1 -1"), "{screen}");
+
     // The body of a pointer row: what happened, the path and both commit ids in full.
     select_changed_row(&mut model, &mut ws, "vendor/dep");
     assert!(model.shows_submodule_pointer());
@@ -4115,7 +4135,8 @@ fn a_binary_file_replaced_by_a_submodule_still_names_the_pointer() {
         "{screen}"
     );
     assert!(screen.contains("Binary file (8 -> 0 bytes)"), "{screen}");
-    assert!(screen.contains("D blob.bin +0 -0 +1111111"), "{screen}");
+    // Its lines were not counted: the row says what it is, and never that there are none.
+    assert!(screen.contains("D blob.bin Binary +1111111"), "{screen}");
 }
 
 fn settings_body_lines(screen: &str) -> Vec<String> {

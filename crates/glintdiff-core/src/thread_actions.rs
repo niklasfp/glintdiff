@@ -251,6 +251,8 @@ pub struct ThreadActions {
 pub struct Finished {
     /// What the status line says.
     pub message: String,
+    /// Whether that is that something went wrong.
+    pub failed: bool,
     /// The review's context read again after the action, to show as a sync's. `None` when
     /// the action failed, the pull request could not be read, or the app shows another
     /// review now.
@@ -404,6 +406,7 @@ impl ThreadActions {
         let elsewhere = std::mem::take(&mut self.running_elsewhere);
         self.running = None;
         let message = outcome.message(&action);
+        let failed = !matches!(outcome, ThreadOutcome::Done(_));
         if let (ThreadAction::Reply(body), false, false) = (&action, outcome.done(), elsewhere) {
             self.keep_reply(thread_id, body);
         }
@@ -411,7 +414,11 @@ impl ThreadActions {
             ThreadOutcome::Done(report) if !elsewhere => Some(report),
             _ => None,
         };
-        Finished { message, report }
+        Finished {
+            message,
+            failed,
+            report,
+        }
     }
 
     /// The worker stopped: the action on its way will not be answered. A reply in it is kept

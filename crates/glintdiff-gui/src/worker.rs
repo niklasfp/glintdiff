@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use glintdiff_core::comment_location::{self, Anchor};
 use glintdiff_core::git::{DiffTarget, FileChangeStat};
 use glintdiff_core::nav::{DefinitionMatch, PeekSnippet};
+use glintdiff_core::overview::HostState;
 use glintdiff_core::providers::PublishReviewRequest;
 use glintdiff_core::refs::BrowseRef;
 use glintdiff_core::shown_file::{ShownChange, ShownFile, mark_refusal};
@@ -838,7 +839,7 @@ impl AppState {
         // An action on a GitHub thread that was on its way will not be answered.
         self.thread_actions.stopped();
         self.pull_request_switch_stopped();
-        self.status_message = Some(match reason {
+        self.say_failed(match reason {
             Some(reason) => format!("Repository work stopped: {reason}"),
             None => "Repository work stopped unexpectedly. Restart GlintDiff to load files again."
                 .to_string(),
@@ -899,9 +900,8 @@ impl AppState {
                     self.base_not_resolved();
                     self.open_pr.fetching = None;
                     self.queue_opening_ended();
-                    self.status_message = Some(
-                        "Repository work has stopped. Restart GlintDiff to switch or reload."
-                            .to_string(),
+                    self.say_failed(
+                        "Repository work has stopped. Restart GlintDiff to switch or reload.",
                     );
                 }
                 // Nothing is open to switch: the target is the one a repository would open
@@ -2245,7 +2245,7 @@ impl AppState {
                 if let Some(error) = error {
                     // The rows that could not be read keep their placeholder and are not
                     // asked for again; the rows after them still are.
-                    self.status_message = Some(format!(
+                    self.say_failed(format!(
                         "Could not count the changes of every file: {error}"
                     ));
                 }
@@ -2446,9 +2446,12 @@ impl AppState {
                     .first()
                     .map(|w| format!(" · {w}"))
                     .unwrap_or_default();
+                let failed =
+                    matches!(report.host, HostState::Failed(_)) || !report.failures.is_empty();
                 self.keep_sync(&report);
                 self.set_external(report.context);
-                self.status_message = Some(format!("Synced {pr_part}, {issue_part}{warn}"));
+                let said = format!("Synced {pr_part}, {issue_part}{warn}");
+                self.say_outcome(if failed { Err(said) } else { Ok(said) });
             }
             WorkerResp::OverviewLoaded { seq, facts } => self.overview_arrived(seq, *facts),
             WorkerResp::ExportSaved { message } => self.status_message = Some(message),
@@ -2489,7 +2492,10 @@ impl AppState {
                     self.keep_sync(&report);
                     self.set_external(report.context);
                 }
-                self.status_message = Some(finished.message);
+                self.say_outcome(match finished.failed {
+                    true => Err(finished.message),
+                    false => Ok(finished.message),
+                });
             }
             // The GUI imports patterns on its own thread (`settings/patterns.rs`).
             WorkerResp::PatternsImported { .. } => {}
@@ -2632,18 +2638,18 @@ impl AppState {
             }
             WorkerTask::CommitLog => {
                 if self.commit_log_failed(seq) {
-                    self.status_message = Some(format!("Commits: {message}"));
+                    self.say_failed(format!("Commits: {message}"));
                 }
             }
             WorkerTask::CommitDetail => {
                 if seq == self.history.inspector_seq {
                     self.open_commit_failed();
-                    self.status_message = Some(format!("Commit: {message}"));
+                    self.say_failed(format!("Commit: {message}"));
                 }
             }
             WorkerTask::FileHistory => {
                 if self.file_time_failed(seq) {
-                    self.status_message = Some(format!("File history: {message}"));
+                    self.say_failed(format!("File history: {message}"));
                 }
             }
             WorkerTask::FileDossier => {

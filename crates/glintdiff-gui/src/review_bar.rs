@@ -562,7 +562,6 @@ impl BarUi {
 }
 
 impl AppState {
-    /// What the bar says of the file a press at `x` goes to, and the middle of its part.
     /// The pointer on the last file of the bar, for a scene.
     pub(crate) fn point_at_end_of_bar(&mut self) {
         // Where a part is as a share of the bar is much the same at every width.
@@ -570,6 +569,7 @@ impl AppState {
         self.changes.bar.hover = self.bar_text_at(599.0);
     }
 
+    /// What the bar says of the file a press at `x` goes to, and the middle of its part.
     fn bar_text_at(&self, x: f32) -> Option<BarHover> {
         let width = self.changes.bar.width.get();
         let bar = self.review_bar_versioned().0;
@@ -581,9 +581,10 @@ impl AppState {
         let mut facts = Vec::new();
         if let Some(said) = in_place_of_counts(stat) {
             facts.push(said);
-        } else if !stat.stats_pending {
+        } else if !stat.stats_pending && !stat.is_submodule() {
             facts.push(format!("+{} −{}", stat.additions, stat.deletions));
         }
+        facts.extend(stat.submodule.as_ref().map(|pointer| pointer.compact()));
         let hunks = self
             .focused
             .as_ref()

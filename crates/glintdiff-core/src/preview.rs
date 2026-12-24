@@ -953,6 +953,20 @@ pub fn in_place_of_counts(stat: &crate::git::FileChangeStat) -> Option<String> {
     })
 }
 
+/// What changed in a file, after its badge in a line of text: its line counts or what stands
+/// in their place ([`in_place_of_counts`]), and the short commit ids of a submodule. `…` while
+/// the counts are on their way.
+pub fn changed_text(stat: &crate::git::FileChangeStat) -> String {
+    if !stat.has_counts() {
+        return "…".to_string();
+    }
+    let counts = || format!("+{} -{}", stat.additions, stat.deletions);
+    let lines = (!stat.is_submodule()).then(|| in_place_of_counts(stat).unwrap_or_else(counts));
+    let pointer = stat.submodule.as_ref().map(|pointer| pointer.compact());
+    let parts: Vec<String> = lines.into_iter().chain(pointer).collect();
+    parts.join(" ")
+}
+
 /// The signed difference between two byte counts: `+7.8 KiB`, `-812 B`, `±0 B`.
 pub fn format_byte_delta(old: u64, new: u64) -> String {
     match new.cmp(&old) {
@@ -987,6 +1001,43 @@ mod tests {
         assert_eq!(said("a.rs", false, true, (4 << 20, 0)).unwrap(), "4.0 MiB");
         assert_eq!(said("a.rs", false, false, (5, 9)), None);
         assert_eq!(said("a.svg", false, false, (5, 9)), None);
+    }
+
+    #[test]
+    fn a_line_of_text_says_what_changed_in_each_kind_of_file() {
+        use crate::git::{FileChangeKind, FileChangeStat, SubmoduleChange};
+        let file = FileChangeStat {
+            path: "tool".into(),
+            kind: FileChangeKind::Deleted,
+            deletions: 2,
+            net_diff_hash: "hash".into(),
+            ..Default::default()
+        };
+        assert_eq!(changed_text(&file), "+0 -2");
+        let replaced = FileChangeStat {
+            submodule: Some(SubmoduleChange {
+                old_commit: None,
+                new_commit: Some("1".repeat(40)),
+            }),
+            ..file.clone()
+        };
+        assert_eq!(changed_text(&replaced), "+0 -2 +1111111");
+        let submodule = FileChangeStat {
+            kind: FileChangeKind::Submodule,
+            ..replaced.clone()
+        };
+        assert_eq!(changed_text(&submodule), "+1111111");
+        let binary = FileChangeStat {
+            is_binary: true,
+            ..file.clone()
+        };
+        assert_eq!(changed_text(&binary), "Binary");
+        let pending = FileChangeStat {
+            stats_pending: true,
+            net_diff_hash: String::new(),
+            ..file
+        };
+        assert_eq!(changed_text(&pending), "…");
     }
 
     /// A solid-colour RGBA image encoded as PNG.

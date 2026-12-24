@@ -1066,4 +1066,6 @@ fn a_press_on_a_definition_does_what_enter_does() {
     assert!(by_press.state.def_picker.is_none());
     assert!(by_press.state.peek_snippet.is_none());
     assert_eq!(place(&by_press.state), place(&by_key.state));
+    let opened = by_press.state.shown_path();
+    assert_eq!(opened, Some("src/pricing_test.rs"));
 }

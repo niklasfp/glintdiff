@@ -1068,10 +1068,14 @@ impl AppState {
     /// stderr instead (`main.rs`), so that its picture does not depend on where the settings of
     /// whoever renders it are kept.
     pub fn with_moved_settings_notice(mut self) -> Self {
+        let is_problem = self.status_is_failure();
         self.status_message = config_paths::startup_status(
             self.status_message.take(),
             self.config_paths.moved_notice(),
         );
+        if is_problem {
+            self.failed_status = self.status_message.clone();
+        }
         self
     }
 
@@ -1334,8 +1338,8 @@ impl AppState {
             shown_as: None,
             look_after_load: None,
             code_agent: None,
+            failed_status: initial_status.clone(),
             status_message: initial_status,
-            failed_status: None,
             palette_open: false,
             palette_query: TextEdit::default(),
             palette_index: 0,
@@ -1467,8 +1471,8 @@ impl AppState {
     /// `XDG_CONFIG_HOME` from the shell's startup files is missing, so the paths that notice
     /// names may not be the ones a start with it would use.
     pub fn with_startup_notice(mut self, notice: Option<String>) -> Self {
-        if notice.is_some() {
-            self.status_message = notice;
+        if let Some(notice) = notice {
+            self.say_failed(notice);
         }
         self
     }
@@ -2078,6 +2082,17 @@ impl AppState {
         let what = what.into();
         self.failed_status = Some(what.clone());
         self.status_message = Some(what);
+    }
+
+    /// Says how something ended: well, or as [`Self::say_failed`] does.
+    pub(crate) fn say_outcome(&mut self, outcome: Result<String, String>) {
+        match outcome {
+            Ok(said) => {
+                self.failed_status = None;
+                self.status_message = Some(said);
+            }
+            Err(why) => self.say_failed(why),
+        }
     }
 
     /// Whether what the status bar says is that something went wrong.
@@ -2984,10 +2999,10 @@ impl AppState {
             self.composer_editing = None;
             self.composer_body = TextEdit::default();
         }
-        self.status_message = Some(match outcome {
-            Ok(EditOutcome::Edited) => "Saved the edited comment.".to_string(),
-            Ok(EditOutcome::Unchanged) => "Comment unchanged.".to_string(),
-            Err(e) => format!("Edit failed: {e}"),
+        self.say_outcome(match outcome {
+            Ok(EditOutcome::Edited) => Ok("Saved the edited comment.".to_string()),
+            Ok(EditOutcome::Unchanged) => Ok("Comment unchanged.".to_string()),
+            Err(e) => Err(format!("Edit failed: {e}")),
         });
         self.refresh_entries();
         if let Some(path) = self.selected_path.clone() {
@@ -3105,6 +3120,7 @@ impl AppState {
     pub fn open_in_editor(&mut self, line: u32) {
         // `line` is a line of the file in the pane.
         if self.editor_unavailable()
+            || self.open_unread_in_editor()
             || !self.acts_on_shown_file()
             || self.refuse_editor_at_submodule()
         {
@@ -3478,21 +3494,11 @@ impl AppState {
                     out.push(PaletteEntry {
                         group: PaletteGroup::Files,
                         label: e.stat.path.clone(),
-                        hint: Some(if !e.stat.has_counts() {
-                            // The line counts have not arrived yet.
-                            format!("{} …", e.stat.kind.badge())
-                        } else if let Some(said) =
-                            glintdiff_core::preview::in_place_of_counts(&e.stat)
-                        {
-                            format!("{} {said}", e.stat.kind.badge())
-                        } else {
-                            format!(
-                                "{} +{} -{}",
-                                e.stat.kind.badge(),
-                                e.stat.additions,
-                                e.stat.deletions
-                            )
-                        }),
+                        hint: Some(format!(
+                            "{} {}",
+                            e.stat.kind.badge(),
+                            glintdiff_core::preview::changed_text(&e.stat)
+                        )),
                         action: PaletteAction::SelectFile(e.stat.path.clone()),
                     });
                 }
@@ -3963,10 +3969,10 @@ impl AppState {
         );
         self.theme_spec = res.requested;
         self.refresh_mermaid_theme(system_dark);
-        self.status_message = Some(
-            res.fallback_warning
-                .unwrap_or_else(|| format!("Theme: {}", res.theme.label)),
-        );
+        self.say_outcome(match res.fallback_warning {
+            Some(warning) => Err(warning),
+            None => Ok(format!("Theme: {}", res.theme.label)),
+        });
     }
 
     /// Cycles live to the next available built-in or user theme in `theme_registry`.

@@ -4372,10 +4372,9 @@ impl AppModel {
                     items.push(FuzzyItem {
                         label: e.stat.path.clone(),
                         detail: format!(
-                            "{} +{} -{}",
+                            "{} {}",
                             e.stat.kind.badge(),
-                            e.stat.additions,
-                            e.stat.deletions
+                            glintdiff_core::preview::changed_text(&e.stat)
                         ),
                         path: e.stat.path.clone(),
                         line: None,

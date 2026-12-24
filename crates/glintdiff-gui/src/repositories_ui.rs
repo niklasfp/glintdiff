@@ -393,8 +393,7 @@ impl AppState {
         });
         if !sent {
             self.repositories.keeper = None;
-            self.status_message =
-                Some("The list of recent repositories could not be used.".to_string());
+            self.say_failed("The list of recent repositories could not be used.");
         }
     }
 
@@ -413,7 +412,7 @@ impl AppState {
             Err(why) => {
                 // A repository is open all the same: said where nothing else is.
                 if self.status_message.is_none() || answer.says.is_some() {
-                    self.status_message = Some(why);
+                    self.say_failed(why);
                 }
                 false
             }
@@ -542,25 +541,17 @@ impl AppState {
             return;
         };
         let generation = self.repositories.generation;
-        let not_deleted = |e: String| {
-            Some(format!(
+        if let Some(keeper) = &mut self.repositories.keeper {
+            let op = (ListOp::Clear, file.clone(), generation);
+            if keeper.ops.send(op).is_ok() {
+                keeper.pending += 1;
+                return;
+            }
+        }
+        if let Err(e) = RecentRepositories::clear(&file) {
+            self.say_failed(format!(
                 "The list of recent repositories could not be deleted: {e}"
-            ))
-        };
-        match &mut self.repositories.keeper {
-            Some(keeper) => {
-                let op = (ListOp::Clear, file.clone(), generation);
-                if keeper.ops.send(op).is_ok() {
-                    keeper.pending += 1;
-                } else if let Err(e) = RecentRepositories::clear(&file) {
-                    self.status_message = not_deleted(e.to_string());
-                }
-            }
-            None => {
-                if let Err(e) = RecentRepositories::clear(&file) {
-                    self.status_message = not_deleted(e.to_string());
-                }
-            }
+            ));
         }
     }
 

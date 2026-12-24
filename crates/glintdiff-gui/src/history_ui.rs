@@ -828,7 +828,8 @@ impl AppState {
         self.load_commit_file(path, &oid);
     }
 
-    /// The file of the open commit whose diff is in the pane or on its way there.
+    /// The file of the open commit whose diff is in the pane or on its way there, or could not
+    /// be read.
     pub(crate) fn commit_file_shown(&self) -> Option<&str> {
         if self.tab() != WindowTab::History {
             return None;
@@ -836,9 +837,8 @@ impl AppState {
         let rev = self.history.open_oid()?;
         match self.pending_load() {
             Some(load) => (load.version() == Some(rev)).then_some(load.path.as_str()),
-            None => (self.focused_rev.as_deref() == Some(rev))
-                .then(|| self.shown_path())
-                .flatten(),
+            None if self.focused_rev.as_deref() == Some(rev) => self.shown_path(),
+            None => self.unread_file().and_then(|unread| unread.of_commit(rev)),
         }
     }
 

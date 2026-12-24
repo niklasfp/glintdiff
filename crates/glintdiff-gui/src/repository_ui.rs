@@ -796,7 +796,7 @@ impl AppState {
                     self.pending_focus = Some(SWITCH_DIALOG_KEY);
                 }
             }
-            Err(why) => self.status_message = Some(why),
+            Err(why) => self.say_failed(why),
         }
     }
 
@@ -1224,8 +1224,8 @@ pub fn menu_items(menu: &FileMenu) -> Vec<MenuItem<AppState>> {
 }
 
 /// Keys of the question about unsaved text: `Esc` keeps editing, `Tab`, `←` and `→` move between
-/// the two buttons, the other arrows and the page keys scroll the list, `Enter` presses the one that is selected, which is "Keep
-/// editing" until it is moved.
+/// the two buttons, the other arrows and the page keys scroll the list, `Enter` presses the
+/// button that is selected, which is "Keep editing" until it is moved.
 pub fn switch_confirm_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(pending) = &mut s.repository.confirm else {
         return false;

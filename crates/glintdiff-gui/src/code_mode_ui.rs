@@ -205,7 +205,7 @@ impl AppState {
     fn code_disk_answered(&mut self, answer: DiskAnswer) {
         if let Some(error) = answer.trust_error {
             self.code_wanted = false;
-            self.status_message = Some(format!(
+            self.say_failed(format!(
                 "Could not record the trust, so Code Mode stays off: {error}"
             ));
             return;
@@ -317,9 +317,8 @@ impl AppState {
             .code_mode_trust_file()
             .map(Path::to_path_buf)
         else {
-            self.status_message = Some(
-                "There is no state directory to keep the trust in, so Code Mode stays off."
-                    .to_string(),
+            self.say_failed(
+                "There is no state directory to keep the trust in, so Code Mode stays off.",
             );
             return;
         };
@@ -505,15 +504,15 @@ impl AppState {
                 }
                 self.look_at_shown_file(Some(self.code_agent_name()));
                 self.refresh_entries();
-                self.status_message = Some(match &result {
-                    Ok(summary) => match summary.files_modified.filter(|n| *n > 0) {
+                self.say_outcome(match &result {
+                    Ok(summary) => Ok(match summary.files_modified.filter(|n| *n > 0) {
                         Some(count) => {
                             format!("Code Mode answered. {}", files_modified_chip(count))
                         }
                         None => "Code Mode answered.".to_string(),
-                    },
-                    Err(AssistantError::Cancelled) => "Code Mode stopped.".to_string(),
-                    Err(e) => format!("Code Mode: {e}"),
+                    }),
+                    Err(AssistantError::Cancelled) => Ok("Code Mode stopped.".to_string()),
+                    Err(e) => Err(format!("Code Mode: {e}")),
                 });
             }
         }

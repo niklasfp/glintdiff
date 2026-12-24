@@ -1519,3 +1519,36 @@ fn a_narrow_window_cuts_nothing_of_the_forms_off() {
     settle(&mut rt);
     inside(&rt, &["scope-rows"]);
 }
+
+/// The palette and the text of the bar say of a submodule what its row in the list says.
+#[test]
+fn the_palette_and_the_bar_show_the_commits_of_a_submodule_and_no_counts() {
+    let fx = create_submodule_fixture();
+    let mut rt = window_of(&fx);
+    let (old, new) = (&POINTER_1[..7], &POINTER_2[..7]);
+    let hints = rt.state.filtered_palette_entries();
+    let hint = |path: &str| {
+        let entry = hints.iter().find(|entry| entry.label == path);
+        entry.expect(path).hint.clone().unwrap()
+    };
+    assert_eq!(hint("src/lib.rs"), "M +1 -1");
+    assert_eq!(hint("tool"), format!("D +0 -2 +{old}"));
+
+    let [x, y, w, h] = element_rect(&rt, REVIEW_BAR_KEY);
+    let bar = bar_of(&rt.state);
+    for (path, commits) in [
+        ("vendor/dep", format!("{old}..{new}")),
+        ("vendor/gone", format!("-{old}")),
+        ("vendor/new", format!("+{new}")),
+    ] {
+        assert_eq!(hint(path), format!("S {commits}"));
+        let mut files = 0..bar.files.len();
+        let at = files.find(|&at| bar_path(&rt.state, at) == path).unwrap();
+        let part = bar_parts(&bar, w)[at].clone();
+        rt.pointer_move(x + part.x + part.width / 2.0, y + h / 2.0);
+        settle(&mut rt);
+        let (_, said, _) = accessible(&rt, crate::review_bar::REVIEW_BAR_TOOLTIP_KEY);
+        let expected = format!("{path} · {commits} · not reviewed");
+        assert!(said.contains(&expected), "{said}");
+    }
+}

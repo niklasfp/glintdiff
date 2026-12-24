@@ -4034,7 +4034,8 @@ pub(crate) fn render_horizontal_scrollbar(
     frame.render_stateful_widget(scrollbar, track, &mut state);
 }
 
-/// What changed in a navigator row, after its name: the line counts of a file, the short
+/// What changed in a navigator row, after its name: the line counts of a file, or what it is
+/// where its lines are not counted (`Image`, `Binary`, the size of a very large one), the short
 /// ids of a submodule pointer (`abc1234..def5678`), or both for a file that shares its path
 /// with one. `room` is the width left for it: where both ids of a moved pointer do not fit,
 /// the row names the new one only (`..def5678`).
@@ -4045,7 +4046,11 @@ fn change_spans(stat: &FileChangeStat, t: &TuiTheme, room: usize) -> Vec<Span<'s
         // The line counts are on their way: one mark where they will be.
         return vec![Span::styled(" …", Style::default().fg(t.muted))];
     }
-    if !stat.is_submodule() {
+    if let Some(said) = glintdiff_core::preview::in_place_of_counts(stat) {
+        let said = format!(" {said}");
+        used = said.len();
+        spans.push(Span::styled(said, Style::default().fg(t.muted)));
+    } else if !stat.is_submodule() {
         let added = format!(" +{}", stat.additions);
         let deleted = format!(" -{}", stat.deletions);
         used = added.len() + deleted.len();

@@ -1427,7 +1427,7 @@ pub fn render_inspector(model: &mut AppModel, frame: &mut Frame<'_>, inner: Rect
                     ),
                     Span::styled(file.path.clone(), Style::default().fg(t.ink)),
                     Span::styled(
-                        format!("  +{} -{}", file.additions, file.deletions),
+                        format!("  {}", glintdiff_core::preview::changed_text(file)),
                         Style::default().fg(t.muted),
                     ),
                 ])

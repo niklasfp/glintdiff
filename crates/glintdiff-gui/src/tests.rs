@@ -22,6 +22,7 @@ mod changes;
 mod code;
 mod code_now;
 mod commits;
+mod failures;
 mod file_head;
 mod files_at_commit;
 mod finish_rules;
@@ -20353,6 +20354,7 @@ fn a_file_history_error_clears_its_own_loading() {
     state.apply_worker_error(seq, WorkerTask::FileHistory, "no".into());
     assert!(!loading(&state));
     assert_eq!(state.status_message.as_deref(), Some("File history: no"));
+    assert!(state.status_is_failure());
     // A file history's failure does not touch the log's page.
     assert!(state.history.log.loading);
 }
@@ -29320,7 +29322,7 @@ fn with_reduced_motion_what_is_opened_is_there_at_once() {
         ("the Overview", |s| {
             s.show_tab(crate::frame_ui::WindowTab::Overview, None)
         }),
-        ("the Code tab", |s| {
+        ("the changes", |s| {
             s.show_tab(crate::frame_ui::WindowTab::Changes, None)
         }),
         ("the palette", |s| s.palette_open = true),
@@ -30222,7 +30224,7 @@ fn quit_defers_for_every_unsaved_draft_kind_and_lists_it_in_the_modal() {
     let fx = create_fixture();
 
     type DraftCase = (&'static str, &'static str, fn(&mut AppState));
-    let cases: [DraftCase; 7] = [
+    let cases: [DraftCase; 9] = [
         ("comment draft", "The comment you are writing", |s| {
             s.open_composer(None, None);
             s.composer_body = rune::TextEdit::new("Draft comment");
@@ -30274,6 +30276,22 @@ fn quit_defers_for_every_unsaved_draft_kind_and_lists_it_in_the_modal() {
             "The issue tracker pattern you are adding",
             |s| {
                 s.patterns_ui.form.draft.prefix = "PROJ-".into();
+            },
+        ),
+        (
+            "changed pattern",
+            "The issue tracker pattern you are editing",
+            |s| {
+                s.patterns_ui.form.draft.prefix = "PROJ-".into();
+                s.patterns_ui.form.draft.editing = Some("PROJ-".into());
+            },
+        ),
+        (
+            "name of a view",
+            "The name of the view you are saving",
+            |s| {
+                s.queue.save_view = Some(Default::default());
+                s.queue.save_view_name = rune::TextEdit::new("Passing CI");
             },
         ),
     ];

@@ -25,7 +25,7 @@ threads).
 
 ## The two apps
 
-There are two frontends over the same pure-Rust engine and shared `.git/glintdiff.db` review state. Both are built to stay fast and low on memory on large branches: the per-file statistics of the change list are computed once, in parallel, and kept in `.git/glintdiff.db`, so opening the same review again does not diff every file; diffs and highlighting are computed only for the file in view. The workspace has two views: **Review View** opens on the `Comments` tab, followed by `AST Symbols`, `PR & Jira` and `AI`; **Repo View** ([below](#repo-view)) shows `AST Symbols`, `File Info` and `AI`. The desktop app has the symbols in the [Outline](#the-outline-of-the-desktop-app) and not in a tab.
+There are two frontends over the same pure-Rust engine and shared `.git/glintdiff.db` review state. Both are built to stay fast and low on memory on large branches: the per-file statistics of the change list are computed once, in parallel, and kept in `.git/glintdiff.db`, so opening the same review again does not diff every file; diffs and highlighting are computed only for the file in view. The terminal app has two views with a side panel each: **Review View** opens on the `Comments` tab, followed by `AST Symbols`, `PR & Jira` and `AI`; **Repo View** ([below](#repo-view)) shows `AST Symbols`, `File Info` and `AI`. The desktop app has two tabs instead, **Overview** and **Code** ([below](#the-window-of-the-desktop-app)).
 
 Both open at once, whatever the size of the change. The window or terminal is drawn before anything is listed; the changed files follow, then each file's line counts. A row shows `…` where its counts will be, and no row moves when they arrive.
 
@@ -34,7 +34,7 @@ Both open at once, whatever the size of the change. The window or terminal is dr
 | **`glintdiff`** | Terminal UI (`ratatui`) + CLI + MCP server | Runs anywhere (including SSH), Vim-native, `summary`, `export`, and `mcp` handoff |
 | **`glintdiff-gui`** | Native GPU desktop app (Anomaly Rune) | Hardware-accelerated dark/light UI, 80-language `rune_kit::syntax`, `⌘K` / `Ctrl+K` command palette |
 
-Both can be driven from the keyboard alone. The workspace has three panes (the list of files, the main pane with the diff, the side panel); `Tab` and `Shift-Tab` give the keyboard to the next one that shows, and the keys that move act on the pane that has it. In the diff and the Source view they move a cursor line, which is the line a comment, a hunk mark or a jump to a definition starts from. In `glintdiff-gui` the pane that has the keyboard is drawn with a ring and the cursor line is marked across its row; a click sets both. The keys are listed in [Keybindings](keybindings.md).
+Both can be driven from the keyboard alone. Where the code is read there are three panes (the list of files, the main pane with the diff, the side panel); `Tab` and `Shift-Tab` give the keyboard to the next one that shows, and the keys that move act on the pane that has it. In the diff and the Source view they move a cursor line, which is the line a comment, a hunk mark or a jump to a definition starts from. In `glintdiff-gui` the pane that has the keyboard is drawn with a ring and the cursor line is marked across its row; a click sets both. The keys are listed in [Keybindings](keybindings.md).
 
 ## The window of the desktop app
 

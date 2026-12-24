@@ -7,7 +7,7 @@
 //!
 //! Headless snapshot examples (only in a build with `--features tooling`):
 //!   glintdiff-gui --repo . --snap diff.png --scene diff --theme dark --size 1320x820 --scale 2
-//!   glintdiff-gui --repo . --snap inspector.png --scene inspector --theme light --size 1320x820 --scale 2
+//!   glintdiff-gui --repo . --snap overview.png --scene overview --theme light --size 1320x820 --scale 2
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::AtomicBool;

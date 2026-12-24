@@ -184,3 +184,87 @@ fn a_file_of_a_commit_that_could_not_be_read_says_so_below_the_commit() {
     frames(&mut rt);
     assert_eq!(rt.state.shown_path(), Some(path.as_str()));
 }
+
+/// An editor that is not there: the status says which file it was to open at which line.
+fn with_an_editor(rt: &mut Runtime<AppState>) {
+    rt.update(|s, _| s.app_config.editor.command = Some("no-editor-{line}-{path}".into()));
+}
+
+#[test]
+fn e_does_what_the_editor_button_does() {
+    let fx = create_fixture();
+    let mut rt = window(&fx);
+    with_an_editor(&mut rt);
+    rt.update(|s, _| s.select_file(PRICING_TEST));
+    fail(&mut rt, WorkerTask::File);
+    click_then_frame(&mut rt, EDITOR_KEY);
+    let by_button = rt.state.status_message.take().expect("the editor is asked");
+    assert!(by_button.contains("no-editor-1-"), "{by_button}");
+    assert!(by_button.contains(PRICING_TEST), "{by_button}");
+    text_key(&mut rt, "e");
+    assert_eq!(rt.state.status_message, Some(by_button));
+}
+
+#[test]
+fn a_file_that_is_not_on_disk_has_no_editor() {
+    let fx = create_fixture();
+    let mut rt = window(&fx);
+    with_an_editor(&mut rt);
+    rt.update(|s, _| s.select_file(PRICING_TEST));
+    std::fs::remove_file(fx.config.repo_path.join(PRICING_TEST)).unwrap();
+    fail(&mut rt, WorkerTask::File);
+    assert!(rt.find(TRY_AGAIN_KEY).is_some());
+    assert!(rt.find(EDITOR_KEY).is_none());
+    text_key(&mut rt, "e");
+    let said = rt.state.status_message.clone().unwrap_or_default();
+    assert_eq!(said, format!("There is no file {PRICING_TEST} on disk."));
+}
+
+/// File `at` of the two of a commit, which could not be read.
+fn unread_file_of_a_commit(at: usize) -> (Fixture, Runtime<AppState>, [String; 2]) {
+    let fx = create_fixture();
+    let head = files_at_commit::rev(&fx, "HEAD");
+    let mut rt = polled_window(state_of(&fx));
+    settle(&mut rt);
+    rt.update(move |s, _| s.show_commit(head, None));
+    settle(&mut rt);
+    let commit = rt.state.history.inspector.as_ref().expect("a commit");
+    let mut files = commit.detail.files.iter().map(|file| file.path.clone());
+    let files = [files.next().unwrap(), files.next().expect("two files")];
+    assert_eq!(rt.state.commit_file_shown(), Some(files[0].as_str()));
+    let named = files[at].clone();
+    rt.update(move |s, _| {
+        s.hold_answers();
+        s.clear_pane();
+        s.show_commit_file(&named);
+    });
+    fail(&mut rt, WorkerTask::File);
+    assert_eq!(text_of_key(&rt, PATH_KEY), files[at]);
+    (fx, rt, files)
+}
+
+fn state_of(fx: &Fixture) -> AppState {
+    AppState::from_config(fx.config.clone(), false)
+}
+
+#[test]
+fn the_next_file_of_a_commit_is_after_the_one_that_could_not_be_read() {
+    let (_fx, mut rt, files) = unread_file_of_a_commit(0);
+    // Its row is the one that shows.
+    assert_eq!(rt.state.commit_file_shown(), Some(files[0].as_str()));
+    text_key(&mut rt, "]");
+    rt.update(|s, _| s.settle());
+    frames(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some(files[1].as_str()));
+    assert_eq!(rt.state.commit_file_shown(), Some(files[1].as_str()));
+}
+
+#[test]
+fn the_other_side_shows_the_file_of_a_commit_that_could_not_be_read() {
+    let (_fx, mut rt, files) = unread_file_of_a_commit(1);
+    text_key(&mut rt, "\\");
+    rt.update(|s, _| s.settle());
+    frames(&mut rt);
+    assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::Changes);
+    assert_eq!(rt.state.shown_path(), Some(files[1].as_str()));
+}

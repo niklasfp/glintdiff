@@ -876,14 +876,24 @@ impl AppState {
             .updates_state_file()
             .map(Path::to_path_buf);
         self.updates.check_now(channel, state_file);
-        self.status_message = Some(self.updates.status.status_line());
+        self.say_update_status();
+    }
+
+    /// Says how the update check stands.
+    fn say_update_status(&mut self) {
+        let status = &self.updates.status;
+        let said = status.status_line();
+        self.say_outcome(match status {
+            UpdateStatus::Error { .. } => Err(said),
+            _ => Ok(said),
+        });
     }
 
     /// Requests restart-to-update on a verified staged update, chaining through
     /// [`QuitReason::Update`] consent.
     pub fn restart_to_update(&mut self) {
         if self.updates.restart_to_update() {
-            self.status_message = Some(self.updates.status.status_line());
+            self.say_update_status();
         }
     }
 
@@ -902,7 +912,7 @@ impl AppState {
                 | UpdateStatus::UpToDate { .. }
                 | UpdateStatus::NoStableRelease { .. }
                 | UpdateStatus::Error { .. } => {
-                    self.status_message = Some(self.updates.status.status_line());
+                    self.say_update_status();
                 }
                 _ => {}
             }

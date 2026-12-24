@@ -118,10 +118,18 @@ impl AppState {
         if self.patterns_ui.form.draft_is_unsaved() {
             let draft = &self.patterns_ui.form.draft;
             drafts.push(Unsaved::text(
-                "The issue tracker pattern you are adding",
+                match draft.editing {
+                    Some(_) => "The issue tracker pattern you are editing",
+                    None => "The issue tracker pattern you are adding",
+                },
                 None,
                 &format!("{} {}", draft.prefix, draft.template),
             ));
+        }
+        let name = &self.queue.save_view_name;
+        if self.queue.save_view.is_some() && typed(name) {
+            let what = "The name of the view you are saving";
+            drafts.push(Unsaved::text(what, None, &name.text));
         }
         drafts
     }

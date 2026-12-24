@@ -1514,7 +1514,9 @@ impl AppState {
     /// that was closed meanwhile stays closed.
     pub(crate) fn queue_view_not_saved(&mut self, mut form: ViewForm, why: Option<String>) {
         if !std::mem::take(&mut self.queue.save_view_writing) {
-            self.status_message = why.or(self.status_message.take());
+            if let Some(why) = why {
+                self.say_failed(why);
+            }
             return;
         }
         if let Some(sentence) = why {

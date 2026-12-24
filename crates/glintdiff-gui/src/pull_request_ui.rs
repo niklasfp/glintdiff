@@ -404,7 +404,7 @@ impl AppState {
                 if self.open_pr.open {
                     self.open_pr.error = Some(message);
                 } else {
-                    self.status_message = Some(message);
+                    self.say_failed(message);
                 }
             }
         }

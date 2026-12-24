@@ -2565,9 +2565,6 @@ pub(crate) enum CardPlace {
     CommentsTab,
 }
 
-/// What a comment published to GitHub has where its Edit button would be: "published to
-/// GitHub", a link to it there when there is one, and `Reply`, which replies in its thread on
-/// GitHub (said to need a sync while that thread has not been read).
 /// In the place of a file over the load limit: `note`, which says so, and the button that loads
 /// it whole. With little room the button goes below the note.
 fn not_loaded_row(
@@ -2602,6 +2599,9 @@ fn not_loaded_row(
         )
 }
 
+/// What a comment published to GitHub has where its Edit button would be: "published to
+/// GitHub", a link to it there when there is one, and `Reply`, which replies in its thread on
+/// GitHub (said to need a sync while that thread has not been read).
 fn published_controls(s: &AppState, c: &ReviewComment, theme: &GuiTheme, kit: &Kit) -> El {
     let cid = c.id;
     let thread = s.published_thread(cid);

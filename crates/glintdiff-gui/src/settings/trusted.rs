@@ -89,9 +89,12 @@ impl AppState {
         }
         // Settings was closed meanwhile: said where it is seen.
         if !self.settings.open
-            && let Some(notice) = self.trusted.list().notice()
+            && let Some(notice) = self.trusted.list().notice().cloned()
         {
-            self.status_message = Some(notice.text.clone());
+            self.say_outcome(match notice.is_error {
+                true => Err(notice.text),
+                false => Ok(notice.text),
+            });
         }
         true
     }

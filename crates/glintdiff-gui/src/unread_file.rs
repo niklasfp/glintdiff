@@ -25,6 +25,15 @@ pub(crate) struct UnreadFile {
     why: String,
     /// Where the reader was in the file the pane showed until then.
     left: Option<MainPlace>,
+    /// Whether there was a file at the path on disk.
+    on_disk: bool,
+}
+
+impl UnreadFile {
+    /// Its path, when it is the file as the commit `rev` has it.
+    pub(crate) fn of_commit(&self, rev: &str) -> Option<&str> {
+        (self.asked.rev.as_deref() == Some(rev)).then_some(self.asked.path.as_str())
+    }
 }
 
 impl AppState {
@@ -40,7 +49,13 @@ impl AppState {
         self.selected_path = Some(asked.path.clone());
         // It is where the reader is: a tab that is shown again asks for it once more.
         self.returning_to = Some(asked.clone());
-        self.unread = Some(UnreadFile { asked, why, left });
+        let workdir = self.workspace.as_ref().map(|ws| &ws.context.workdir);
+        self.unread = Some(UnreadFile {
+            on_disk: workdir.is_some_and(|dir| dir.join(&asked.path).is_file()),
+            asked,
+            why,
+            left,
+        });
     }
 
     /// The file the pane says could not be read. `None` once another one is on its way.
@@ -78,19 +93,26 @@ impl AppState {
     }
 
     /// Whether the editor can open the file that could not be read: it is on disk, as the review
-    /// has it.
+    /// has it. A submodule is a folder there.
     fn editor_may_help(&self) -> bool {
-        let Some(unread) = self
-            .unread_file()
-            .filter(|unread| unread.asked.rev.is_none())
-        else {
+        self.unread_file()
+            .is_some_and(|unread| unread.on_disk && unread.asked.rev.is_none())
+            && self.config.target.is_checked_out()
+            && !self.is_read_only_browse()
+    }
+
+    /// **Editor** and `e` for the file that could not be read. Returns whether the pane is of
+    /// one.
+    pub(crate) fn open_unread_in_editor(&mut self) -> bool {
+        let Some(path) = self.unread_file().map(|unread| unread.asked.path.clone()) else {
             return false;
         };
-        let path = &unread.asked.path;
-        let mut entries = self.entries.iter();
-        let is_submodule =
-            entries.any(|entry| entry.stat.path == *path && entry.stat.is_submodule_now());
-        self.config.target.is_checked_out() && !self.is_read_only_browse() && !is_submodule
+        if self.editor_may_help() {
+            self.launch_editor(1);
+        } else {
+            self.status_message = Some(format!("There is no file {path} on disk."));
+        }
+        true
     }
 }
 
@@ -117,7 +139,7 @@ pub(crate) fn render(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
     let editor = s.editor_may_help().then(|| {
         button(EDITOR_KEY, "Editor", false)
             .help("Open the file in your editor")
-            .on_press(|st: &mut AppState| st.launch_editor(1))
+            .on_press(|st: &mut AppState| st.open_in_editor(1))
     });
     Some(
         col()

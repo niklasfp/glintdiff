@@ -116,13 +116,14 @@ impl AppState {
         let Some(ws) = &self.workspace else {
             return;
         };
-        self.status_message = Some(match ws.store.accept_comment_proposal(id) {
+        let outcome = match ws.store.accept_comment_proposal(id) {
             Ok(_) => {
                 self.suggestion_was_answered(id, SuggestionAnswer::Added);
-                "Added the suggestion to your comments.".to_string()
+                Ok("Added the suggestion to your comments.".to_string())
             }
-            Err(e) => format!("Could not add the suggestion: {e}"),
-        });
+            Err(e) => Err(format!("Could not add the suggestion: {e}")),
+        };
+        self.say_outcome(outcome);
         self.show_stored_comment();
     }
 
@@ -134,13 +135,14 @@ impl AppState {
         let Some(ws) = &self.workspace else {
             return;
         };
-        self.status_message = Some(match ws.store.dismiss_comment_proposal(id) {
+        let outcome = match ws.store.dismiss_comment_proposal(id) {
             Ok(()) => {
                 self.suggestion_was_answered(id, SuggestionAnswer::Dismissed);
-                "Dismissed the suggestion.".to_string()
+                Ok("Dismissed the suggestion.".to_string())
             }
-            Err(e) => format!("Could not dismiss the suggestion: {e}"),
-        });
+            Err(e) => Err(format!("Could not dismiss the suggestion: {e}")),
+        };
+        self.say_outcome(outcome);
         self.refresh_entries();
     }
 

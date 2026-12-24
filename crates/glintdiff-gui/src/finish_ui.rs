@@ -426,7 +426,7 @@ impl AppState {
         };
         let session = ws.session.id;
         if let Some(why) = self.finish_is_of_another() {
-            self.status_message = Some(format!("Nothing was sent. {why}"));
+            self.say_failed(format!("Nothing was sent. {why}"));
             return;
         }
         let Some(written_for) = self.changes.finish.written_for.clone() else {
@@ -434,7 +434,7 @@ impl AppState {
         };
         // A list that came in between the frame and the press has not been read.
         if let Some(why) = changed_since_shown(drawn, &self.review_to_send()) {
-            self.status_message = Some(why);
+            self.say_failed(why);
             return;
         }
         // The list is a moment old: a comment can have been saved, resolved or edited since, by
@@ -486,7 +486,7 @@ impl AppState {
         if self.is_switching_review() {
             self.changes.finish.failure = Some(said.clone());
         }
-        self.status_message = Some(said);
+        self.say_failed(said);
     }
 
     /// The worker did not send the review: the comments, or the pull request, are not the ones
