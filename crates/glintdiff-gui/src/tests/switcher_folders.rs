@@ -26,6 +26,16 @@ impl Repos {
         scratch_repository(self.folder.path(), name, &branch, APP_FILE, None)
     }
 
+    /// A link to `repository`, on a system where everybody may make one.
+    fn link_to(&self, repository: &Path) -> Option<std::path::PathBuf> {
+        let link = self.folder.path().join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(repository, &link).unwrap();
+        #[cfg(not(unix))]
+        let _ = repository;
+        cfg!(unix).then_some(link)
+    }
+
     /// Puts `repository` first in the list, as another window does.
     fn opened(&self, repository: &Path) {
         let paths = scratch_home_paths(self.home.path());
@@ -376,13 +386,8 @@ fn a_path_of_the_repository_on_screen_leads_to_what_is_checked_out_there() {
     use glintdiff_core::git::DiffTarget;
     let repos = Repos::new();
     let app = repos.make("app");
-    let mut paths = vec![app.clone(), app.join("src")];
-    #[cfg(unix)]
-    {
-        let link = repos.folder.path().join("link");
-        std::os::unix::fs::symlink(&app, &link).unwrap();
-        paths.push(link);
-    }
+    let mut paths = Vec::from([app.clone(), app.join("src")]);
+    paths.extend(repos.link_to(&app));
     let kind = |rt: &Runtime<AppState>| {
         let id = rt.state.open_items.active().expect("an item");
         rt.state.open_items.get(id).unwrap().title.kind
@@ -427,13 +432,11 @@ fn a_path_of_another_open_item_leads_to_that_item_as_it_was_left() {
     use glintdiff_core::git::DiffTarget;
     let repos = Repos::new();
     let (app, platform) = (repos.make("app"), repos.make("platform"));
-    let mut cases = vec![(app.clone(), false), (app.clone(), true)];
-    #[cfg(unix)]
-    {
-        let link = repos.folder.path().join("link");
-        std::os::unix::fs::symlink(&app, &link).unwrap();
-        cases.extend([(link.clone(), false), (link, true)]);
-    }
+    let mut paths = Vec::from([app.clone()]);
+    paths.extend(repos.link_to(&app));
+    let cases = paths
+        .into_iter()
+        .flat_map(|path| [(path.clone(), false), (path, true)]);
     for (path, looked_up) in cases {
         let case = format!("{} {looked_up}", path.display());
         let mut rt = repos.window(&app);
