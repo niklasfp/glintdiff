@@ -285,16 +285,19 @@ push entry as well as the release build — and the repository's caches already 
 that are kept. An entry that is used once a day is among the first to go, so cold nights are
 likely; the longer nightly limit below is what makes them pass. A run started by hand without
 the nightly switch still restores the plain key, whose Windows and macOS entries nothing
-refreshes any more: after a week such a run is cold on Windows too, inside the unchanged 25
-minutes.
+refreshes any more: after a week such a run is cold on Windows and macOS, and so is the first one
+of a branch. Its desktop job may take 45 minutes: building takes about 17 of them on a cold
+Windows and the tests about 15 more, and a job stopped by its limit saves no cache for the next
+run.
 
-Only a nightly allows the desktop job 75 minutes and the root-workspace job 35, instead of 25
-and 20: the release build has nothing to reuse in two cases — the first night, when no cache
-entry exists yet, and after the entry has been evicted or a new Rust release has changed the
-cache key (the toolchain is part of it). A change to a `Cargo.toml` or a `Cargo.lock` does not
-make a night cold: rust-cache restores the previous entry through its key prefix and saves a new
-one afterwards. A warm night still compiles the crates that carry the nightly version and
-everything above them, because that version changes from night to night.
+A pull request and a push allow the desktop job 25 minutes, and every run but a nightly allows
+the root-workspace job 20. Only a nightly allows them 75 and 35: the release build has nothing
+to reuse in two cases — the first night, when no cache entry exists yet, and after the entry
+has been evicted or a new Rust release has changed the cache key (the toolchain is part of it).
+A change to a `Cargo.toml` or a `Cargo.lock` does not make a night cold: rust-cache restores
+the previous entry through its key prefix and saves a new one afterwards. A warm night still
+compiles the crates that carry the nightly version and everything above them, because that
+version changes from night to night.
 
 ### Nightly build artifacts
 
