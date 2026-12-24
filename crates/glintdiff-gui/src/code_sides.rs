@@ -1,8 +1,8 @@
 //! The three sides of the Code tab and the switch between them: the files the review changes,
 //! its commits, and every file of the repository. The switch is at the top of the list on the
-//! left, whichever list that is, with the button that hides the list beside it. While the list
-//! is hidden the page's bar starts with the two, at the very same place: neither ever moves
-//! under the pointer.
+//! left, whichever list that is, with the buttons that hide the list and the Outline below it.
+//! While the list is hidden the page's bar starts with all three, at the very same place: none of
+//! them ever moves under the pointer.
 //!
 //! Inside the window each side is a [`WindowTab`] of its own with a place of its own, so what
 //! is true of a tab (its keyboard, its panes, what it comes back with) is true of a side.
@@ -21,7 +21,7 @@ pub const SIDE_SWITCH_KEY: &str = "code-sides";
 /// The room above the switch, in the list's header and in the page's bar alike.
 pub(crate) const SWITCH_TOP: f32 = 6.0;
 
-/// What a button at the head of the list takes, with the gap beside it. There is room for two.
+/// What a button at the head of the list takes, with the gap beside it, and how many there are.
 const HEAD_BUTTON: f32 = 32.0;
 const HEAD_BUTTONS: f32 = 2.0;
 /// What the names of the sides take in the default font with everything around them, and what a
@@ -148,8 +148,7 @@ pub(crate) fn switch(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     switch
 }
 
-/// The column on the left: the button that hides the list and the switch, and `list` below
-/// them. The two are beside the pane of the list and not in it, so `Enter` and the arrows on a
+/// The column on the left: the buttons and the switch, and `list` below them. They are beside the pane of the list and not in it, so `Enter` and the arrows on a
 /// side of the switch are the switch's and not a step in the list.
 pub(crate) fn list_column(s: &AppState, list: El, theme: &GuiTheme, kit: &Kit) -> El {
     let mut switch = switch(s, theme, kit).grow(1.0).min_w(0.0);
@@ -162,7 +161,6 @@ pub(crate) fn list_column(s: &AppState, list: El, theme: &GuiTheme, kit: &Kit) -
         .w(s.list_width())
         .h_full()
         .fill(theme.panel)
-        .border_sides([0.0, 1.0, 0.0, 0.0], theme.border)
         .child(row().w_full().px(8.0).pt(SWITCH_TOP).pb(6.0).child(top))
         .child(list)
 }
@@ -174,6 +172,9 @@ pub(crate) fn top_in_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El
 }
 
 fn top(s: &AppState, theme: &GuiTheme) -> El {
-    let toggle = toggle_button(SidePanel::Navigator, s, theme);
-    row().gap(6.0).center_y().child(toggle)
+    row()
+        .gap(6.0)
+        .center_y()
+        .child(toggle_button(SidePanel::Navigator, s, theme))
+        .child(toggle_button(SidePanel::Outline, s, theme))
 }

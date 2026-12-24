@@ -19,6 +19,7 @@ use glintdiff_core::workspace_view::SourceDiffGutter;
 use glintdiff_core::{FocusedFileView, SourceFileView};
 
 use crate::focus_ui::NavHeading;
+use crate::symbols_ui::OutlineSearch;
 use crate::{AppState, MainViewMode};
 
 /// What the main pane held of the review.
@@ -34,6 +35,7 @@ pub(crate) struct ParkedPane {
     cursor: Option<(DiffSide, u32, Option<usize>)>,
     expanded_gaps: BTreeMap<usize, usize>,
     expand_all_context: bool,
+    outline: Option<OutlineSearch>,
     /// It is not what was asked for last ([`AppState::pane_holds`]).
     is_old: bool,
 }
@@ -68,6 +70,7 @@ impl AppState {
             cursor: self.active_diff_cursor.take(),
             expanded_gaps: std::mem::take(&mut self.diff_opts.expanded_gaps),
             expand_all_context: std::mem::take(&mut self.diff_opts.expand_all_context),
+            outline: self.outline_search(),
             is_old: self.take_load_dropped(),
         }));
         self.clear_pane();
@@ -98,6 +101,9 @@ impl AppState {
             MainViewMode::Source => self.start_syntax_for_source(false),
         }
         self.sync_symbol_list();
+        if let Some(outline) = parked.outline {
+            self.restore_outline_search(outline);
+        }
         self.sync_preview_after_load(false);
         self.rebuild_file_info();
         // What was to be looked at meanwhile is the file that is back.
@@ -129,6 +135,7 @@ impl AppState {
         self.clear_syntax();
         self.main_file_changed();
         self.sync_symbol_list();
+        self.outline_follows_afresh();
         self.sync_preview_after_load(false);
     }
 }

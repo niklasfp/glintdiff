@@ -161,6 +161,18 @@ fn a_file_header_has_room_for_the_name_of_the_file_at_every_width() {
                 "{case}: {path:?} in {column:?}"
             );
             assert!(button[0] + button[2] <= left + wide, "{case}: {button:?}");
+            // What matters most stays on the first line, whatever the others need.
+            if tab == "2" {
+                let middle = path[1] + path[3] / 2.0;
+                assert!(
+                    button[1] <= middle && middle <= button[1] + button[3],
+                    "{case}: {button:?} beside {path:?}"
+                );
+                for other in ["btn-file-comment", "btn-jump-back", "btn-open-editor"] {
+                    let [x, _, w, _] = element_rect(&rt, other);
+                    assert!(x + w <= button[0], "{case}: {other}");
+                }
+            }
         }
     }
 }
@@ -238,27 +250,19 @@ fn a_selection_of_code_that_a_change_of_layout_ends_is_said() {
     assert!(said.contains("nothing is selected any more"), "{said}");
 }
 
-/// Going to another file changes the symbols under it and no other row of the list.
+/// Going to another file changes the Outline and no row of the list.
 #[test]
 fn the_list_is_not_built_again_for_another_file_in_the_pane() {
     let fx = create_fixture();
     let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
     settle(&mut rt);
-    let listed = |rt: &Runtime<AppState>| rt.state.nav_listed_versioned().1;
-    // Where the symbols are in the list.
-    let symbols = |rt: &Runtime<AppState>| {
-        let rows = rt.state.nav_rows();
-        let is_symbol =
-            |row: &crate::rows::NavRow| matches!(row, crate::rows::NavRow::Symbol { .. });
-        rows.rows().position(is_symbol)
-    };
+    let listed = |rt: &Runtime<AppState>| rt.state.nav_rows_versioned().1;
     let (before, mut seen) = (listed(&rt), Vec::new());
     for _ in 0..rt.state.entries.len() {
-        seen.push(symbols(&rt));
+        seen.push(rt.state.symbols.path().map(str::to_string));
         text_key(&mut rt, "]");
         settle(&mut rt);
     }
-    assert!(seen.iter().flatten().count() > 0, "{seen:?}");
     assert!(seen.windows(2).any(|w| w[0] != w[1]), "{seen:?}");
     assert_eq!(listed(&rt), before);
 }

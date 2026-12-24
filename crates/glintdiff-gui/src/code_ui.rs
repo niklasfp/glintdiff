@@ -1,13 +1,12 @@
-//! The side All files: any file of the repository as the item that is open has it, with its search,
-//! its outline and what is known about it.
+//! The side All files: any file of the repository as the item that is open has it, with its
+//! search, its history and what is known about it.
 //!
 //! What the page holds beyond the file in the main pane is in [`CodeUi`]: which side of the
 //! list on the left shows and its search (`search_ui.rs`), and the commits above the file with
 //! the way back from an older version (`file_time.rs`).
 //!
-//! The side panel is one page here: the outline of the file above what is known about it and
-//! who has worked on it. [`InspectorTab::AstSymbols`] and [`InspectorTab::FileInfo`] are its two
-//! parts and say which one the panel's keys are for; the assistant is beside it.
+//! The side panel has what is known about the file and who has worked on it, and beside that the
+//! assistant. The symbols of the file are in the Outline below the list (`symbols_ui.rs`).
 
 use rune::{Cursor, El, ScrollSpec, col, row, text};
 use rune_kit::Kit;
@@ -200,13 +199,9 @@ pub(crate) fn review_line(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<E
     )
 }
 
-/// Whether the side panel shows the page about the file: the outline and the facts.
+/// Whether the side panel shows the page about the file.
 pub(crate) fn shows_file_page(s: &AppState) -> bool {
-    s.tab() == WindowTab::Code
-        && matches!(
-            s.inspector_tab,
-            InspectorTab::AstSymbols | InspectorTab::FileInfo
-        )
+    s.tab() == WindowTab::Code && s.panel_tab() == Some(InspectorTab::FileInfo)
 }
 
 /// The button that shows the page about the file instead of the assistant.
@@ -220,7 +215,7 @@ pub(crate) fn file_page_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El 
         .fill(if active { theme.selected_bg } else { theme.bar })
         .on_press(|st: &mut AppState| {
             if !shows_file_page(st) {
-                st.show_inspector_tab(InspectorTab::AstSymbols);
+                st.show_inspector_tab(InspectorTab::FileInfo);
             }
         })
         .child(text("This file").font(theme.small(kit)).color(if active {
@@ -230,29 +225,9 @@ pub(crate) fn file_page_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El 
         }))
 }
 
-/// The page about the file: its outline, then what is known about it. Each scrolls on its own,
-/// and the heading of each takes the panel's keys to it.
+/// The page about the file: what is known about it and who has worked on it.
 pub(crate) fn render_file_page(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let heading = |key: &'static str, label: &'static str, tab: InspectorTab| {
-        let active = s.inspector_tab == tab;
-        row()
-            .key(key)
-            .role("button")
-            .label(label)
-            .checked(active)
-            .w_full()
-            .px(12.0)
-            .pt(10.0)
-            .pb(4.0)
-            .cursor(Cursor::Pointer)
-            .on_press(move |st: &mut AppState| st.show_inspector_tab(tab))
-            .child(
-                text(label)
-                    .font(theme.section_heading(kit))
-                    .color(if active { theme.accent } else { theme.muted }),
-            )
-    };
-    let facts = kit.scroll_bar(
+    kit.scroll_bar(
         col()
             .key(FILE_FACTS_SCROLL_KEY)
             .w_full()
@@ -262,30 +237,9 @@ pub(crate) fn render_file_page(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El 
             .child(
                 col()
                     .w_full()
-                    // In line with the heading above.
                     .px(12.0)
-                    .pb(8.0)
+                    .py(8.0)
                     .child(crate::views::render_file_info_body(s, theme, kit)),
             ),
-    );
-    let part = || col().w_full().grow(1.0).flex_basis(0.0).min_h(0.0);
-    col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .child(
-            part()
-                .child(heading("tab-ast", "Outline", InspectorTab::AstSymbols))
-                .child(crate::symbols_ui::render_symbols_tab(s, theme, kit)),
-        )
-        .child(
-            part()
-                .border_sides([1.0, 0.0, 0.0, 0.0], theme.border_subtle)
-                .child(heading(
-                    "tab-file-info",
-                    "About this file",
-                    InspectorTab::FileInfo,
-                ))
-                .child(facts),
-        )
+    )
 }

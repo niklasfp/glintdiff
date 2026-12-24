@@ -33,6 +33,14 @@ pub fn from_rgb(c: Rgb) -> Color {
     }
 }
 
+/// `color` moved towards `ink` until it has 3:1 against `bg`.
+fn seen_on(color: Rgb, bg: Rgb, ink: Rgb) -> Rgb {
+    (0..=20)
+        .map(|step| color.mix(ink, step as f32 / 20.0))
+        .find(|color| color.contrast_ratio(bg) >= 3.0)
+        .unwrap_or(ink)
+}
+
 /// Semantic desktop palette supporting built-in presets, accessibility palettes, and custom themes.
 #[derive(Clone, Debug)]
 pub struct GuiTheme {
@@ -47,6 +55,9 @@ pub struct GuiTheme {
     pub border: Color,
     pub border_subtle: Color,
     pub border_focus: Color,
+    /// The line between two panes, which can be dragged: at least 3:1 against `bg`, also in a
+    /// theme of the reader's own.
+    pub pane_line: Color,
     /// Background of the line the cursor of the main pane is on.
     pub cursor_bg: Color,
     pub ink: Color,
@@ -146,6 +157,11 @@ impl GuiTheme {
             border: from_rgb(theme.chrome.border),
             border_subtle: from_rgb(theme.chrome.border_subtle),
             border_focus: from_rgb(theme.chrome.border_focus),
+            pane_line: from_rgb(seen_on(
+                theme.chrome.border,
+                theme.chrome.bg,
+                theme.chrome.ink,
+            )),
             cursor_bg: from_rgb(theme.diff.cursor_bg),
             ink: from_rgb(theme.chrome.ink),
             ink_secondary: from_rgb(theme.chrome.ink_secondary),

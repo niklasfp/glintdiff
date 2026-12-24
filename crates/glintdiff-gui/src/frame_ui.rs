@@ -55,9 +55,9 @@ pub const PAGE_BAR_KEY: &str = "page-bar";
 pub const PRIMARY_ACTION_KEY: &str = "btn-primary-action";
 
 /// The narrowest the main pane gets before a pane beside it folds away.
-const MIN_MAIN_WIDTH: f32 = 340.0;
-/// The line between two panes that is dragged to resize them.
-pub(crate) const SPLITTER_WIDTH: f32 = 5.0;
+pub(crate) const MIN_MAIN_WIDTH: f32 = 340.0;
+/// The room of the line between two panes (`pane_line.rs`), which takes the pointer.
+pub(crate) const SPLITTER_WIDTH: f32 = 9.0;
 
 /// The Overview and the three sides of the Code tab. Home and Settings have none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -130,13 +130,8 @@ impl WindowTab {
     /// and History have no side panel.
     pub const fn panel_tabs(self) -> &'static [InspectorTab] {
         match self {
-            // Its symbols are in the list, under their file.
             Self::Changes => &[InspectorTab::Comments, InspectorTab::Assistant],
-            Self::Code => &[
-                InspectorTab::AstSymbols,
-                InspectorTab::FileInfo,
-                InspectorTab::Assistant,
-            ],
+            Self::Code => &[InspectorTab::FileInfo, InspectorTab::Assistant],
             Self::Overview | Self::History => &[],
         }
     }
@@ -1115,9 +1110,14 @@ impl AppState {
         if of_review && self.refuses_review_of_files() {
             return;
         }
-        if tab == InspectorTab::PrAndIssues {
-            self.show_tab(WindowTab::Overview, None);
-            return;
+        match tab {
+            InspectorTab::PrAndIssues => {
+                self.show_tab(WindowTab::Overview, None);
+                return;
+            }
+            // The symbols of the file are below the list of files.
+            InspectorTab::AstSymbols => return self.go_to_outline(),
+            _ => {}
         }
         match self.tab() {
             WindowTab::Overview => self.show_tab(WindowTab::Changes, None),
@@ -1126,14 +1126,6 @@ impl AppState {
             }
             WindowTab::History => self.show_tab(WindowTab::Code, None),
             WindowTab::Changes | WindowTab::Code => {}
-        }
-        if self.tab() == WindowTab::Changes && tab == InspectorTab::AstSymbols {
-            // They are in the list there, under the file in the pane.
-            if !self.list_shown() {
-                self.nav_open = true;
-                self.frame.list_brought_out = true;
-            }
-            return;
         }
         let tabs = self.tab().panel_tabs();
         self.close_side_form();

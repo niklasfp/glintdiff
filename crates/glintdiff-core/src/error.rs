@@ -59,8 +59,8 @@ pub enum CoreError {
     PullRequest(String),
 
     /// A review was not sent because it is not the one the reviewer confirmed any more: its
-    /// comments have changed, or it is a review of another pull request. The message is a
-    /// complete sentence for the user.
+    /// comments have changed, it is a review of another pull request, or it would go to another
+    /// repository. The message is a complete sentence for the user.
     #[error("{0}")]
     NotAsConfirmed(String),
 

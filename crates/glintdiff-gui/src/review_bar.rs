@@ -2,10 +2,11 @@
 //! list, each as wide as its change is large.
 //!
 //! [`ReviewBar`] is what the bar shows, made once per change of the list, the review or the
-//! file in the pane. [`ReviewBar::parts`] lays it out in the width there is and joins files
-//! that would be too small to see. The picture, a press and the text under the pointer all go
-//! by those parts, so a press goes where the text says. It is one drawing, with no element
-//! per file.
+//! file in the pane. It has two forms ([`BarForm`]): while the files get blocks that can be told
+//! apart, a block for each; with more files, one solid band for each group of the list, in which
+//! neighbours in the same state are one piece of colour. [`ReviewBar::parts`] lays it out in the
+//! width there is. The picture, a press and the text under the pointer all go by those parts,
+//! so a press goes where the text says. It is one drawing, with no element per file.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -14,12 +15,13 @@ use std::rc::Rc;
 
 use glintdiff_core::store::DerivedStatus;
 use rune::{
-    Align, Color, Cursor, Drag, El, Key, KeyEvent, LiveRegion, LiveRev, Phase, PointerEvent, Side,
-    Tx, col, el, row, text,
+    Align, Color, Cursor, Drag, El, Key, KeyEvent, LiveRegion, LiveRev, Phase, PointerEvent, Shape,
+    Side, Tx, col, el, row, text,
 };
 use rune_kit::Kit;
 
 use crate::AppState;
+use crate::frame_ui::WindowTab;
 use crate::rows::{NavInputs, NavRow, NavRows};
 use crate::theme::GuiTheme;
 use crate::{NavFilter, NavScope, NavViewMode};
@@ -28,9 +30,18 @@ pub const REVIEW_BAR_KEY: &str = "review-bar";
 pub const REVIEW_BAR_TOOLTIP_KEY: &str = "review-bar-tooltip";
 const FRAME_KEY: &str = "review-bar-frame";
 const TOOLTIP_ANCHOR_KEY: &str = "review-bar-tooltip-anchor";
+pub(crate) const TOOLTIP_PATH_KEY: &str = "review-bar-tooltip-path";
 
-/// The least width of a part. Files that would be narrower are joined.
+/// The width a file has to have on average for the files to be drawn as blocks, and the one
+/// at which bands become blocks again. They differ, so a window that is resized around either
+/// does not go back and forth.
+const BLOCK_ROOM: f32 = 12.0;
+const BLOCK_ROOM_AGAIN: f32 = 14.0;
+/// The least width of a block. Files that would be narrower are joined.
 const MIN_PART: f32 = 4.0;
+/// The least width of a band, and of a piece of colour in it that is not the grey of the rest.
+const MIN_BAND: f32 = 8.0;
+const MIN_PIECE: f32 = 2.0;
 /// The room between two parts, and between two groups of the list.
 const PART_GAP: f32 = 1.0;
 const GROUP_GAP: f32 = 5.0;
@@ -65,13 +76,24 @@ pub struct BarFile {
     /// The list shows it: neither its filter nor a closed group leaves it out.
     pub listed: bool,
     /// Which of the list's groups it is in.
-    group: usize,
+    pub group: usize,
+}
+
+/// How the files are drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarForm {
+    /// A block for each file, with a gap beside it.
+    Blocks,
+    /// A solid band for each group of the list.
+    Bands,
 }
 
 /// Every file of the review in the order of the list.
 #[derive(Debug, Default, PartialEq)]
 pub struct ReviewBar {
     pub files: Vec<BarFile>,
+    /// The names of the groups, by [`BarFile::group`]. A list without groups has none.
+    pub groups: Vec<&'static str>,
     /// The selected file, and the one that comes after it ([`AppState::next_file`]), as
     /// indexes into `files`.
     pub current: Option<usize>,
@@ -88,12 +110,30 @@ pub struct Part {
     pub width: f32,
 }
 
+/// Neighbours of a band that are drawn as one piece.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Piece {
+    pub group: usize,
+    pub x: f32,
+    pub width: f32,
+    pub state: BarState,
+    /// The list shows its files.
+    pub listed: bool,
+}
+
 /// Where a file is in the bar: its index in `AppState::entries` and the group it is in.
 pub(crate) type BarPlace = (usize, usize);
 
+/// The files in the order of the list, with the names of its groups.
+#[derive(Debug, Default)]
+pub(crate) struct BarOrder {
+    pub(crate) places: Vec<BarPlace>,
+    pub(crate) groups: Vec<&'static str>,
+}
+
 impl ReviewBar {
     /// The files in the order of the list, also those a filter or a closed group leaves out.
-    pub(crate) fn order(s: &AppState) -> Vec<BarPlace> {
+    pub(crate) fn order(s: &AppState) -> BarOrder {
         let nothing_closed = (HashSet::new(), HashSet::new());
         let rows = NavRows::build(&NavInputs {
             entries: &s.entries,
@@ -106,22 +146,26 @@ impl ReviewBar {
                 NavScope::Changed => s.nav_mode,
             },
             filter: NavFilter::All,
+            needle: "",
             collapsed_buckets: &nothing_closed.0,
             collapsed_dirs: &nothing_closed.1,
             counts_settled: s.counts_settled(),
         });
-        let mut group = 0;
-        let mut order = Vec::with_capacity(s.entries.len());
+        let mut order = BarOrder::default();
+        order.places.reserve(s.entries.len());
         for (at, row) in rows.rows().enumerate() {
-            if matches!(row, NavRow::Bucket { .. }) {
-                group += 1;
+            if let NavRow::Bucket { bucket, .. } = row {
+                order.groups.push(bucket.label());
             }
-            order.extend(rows.entry(at).map(|entry| (entry, group)));
+            let group = order.groups.len().saturating_sub(1);
+            order
+                .places
+                .extend(rows.entry(at).map(|entry| (entry, group)));
         }
         order
     }
 
-    pub(crate) fn build(s: &AppState, order: &[BarPlace]) -> Self {
+    pub(crate) fn build(s: &AppState, order: &BarOrder) -> Self {
         let list = s.nav_rows();
         let listed: HashSet<usize> = (0..list.len()).filter_map(|row| list.entry(row)).collect();
         let threads: HashSet<&str> = s
@@ -133,8 +177,11 @@ impl ReviewBar {
         let selected = s.selected_path.as_deref();
         let next = s.next_file();
 
-        let mut bar = Self::default();
-        for &(entry, group) in order {
+        let mut bar = Self {
+            groups: order.groups.clone(),
+            ..Self::default()
+        };
+        for &(entry, group) in &order.places {
             let Some(file) = s.entries.get(entry) else {
                 continue;
             };
@@ -214,8 +261,126 @@ impl ReviewBar {
         words
     }
 
-    /// The pieces the bar is drawn in when it is `width` wide.
-    pub fn parts(&self, width: f32) -> Vec<Part> {
+    /// How the files are drawn in a bar `width` wide that was drawn as `was` until now.
+    pub fn form(&self, width: f32, was: Option<BarForm>) -> BarForm {
+        let least = match was {
+            Some(BarForm::Bands) => BLOCK_ROOM_AGAIN,
+            _ => BLOCK_ROOM,
+        };
+        if width >= least * self.files.len() as f32 {
+            BarForm::Blocks
+        } else {
+            BarForm::Bands
+        }
+    }
+
+    /// Where every file is in a bar `width` wide.
+    pub fn parts(&self, width: f32, form: BarForm) -> Vec<Part> {
+        match form {
+            BarForm::Blocks => self.blocks(width),
+            BarForm::Bands => self.places_in_bands(width),
+        }
+    }
+
+    /// Every file at its own place in the band of its group, side by side without a gap.
+    fn places_in_bands(&self, width: f32) -> Vec<Part> {
+        let mut bands: Vec<(Range<usize>, f32)> = Vec::new();
+        for (at, file) in self.files.iter().enumerate() {
+            match bands.last_mut() {
+                Some((files, weight)) if self.files[files.start].group == file.group => {
+                    files.end = at + 1;
+                    *weight += file.weight;
+                }
+                _ => bands.push((at..at + 1, file.weight)),
+            }
+        }
+        let gaps = GROUP_GAP * bands.len().saturating_sub(1) as f32;
+        let room = (width - gaps).max(0.0);
+        // A small group has a band that can be seen; the others share what is left.
+        let least = MIN_BAND.min(room / bands.len().max(1) as f32);
+        let mut small = vec![false; bands.len()];
+        let per_weight = loop {
+            let few = small.iter().filter(|small| **small).count();
+            let weight: f32 = bands
+                .iter()
+                .zip(&small)
+                .filter(|(_, small)| !**small)
+                .map(|((_, weight), _)| weight)
+                .sum();
+            let per_weight = (room - least * few as f32) / weight.max(f32::EPSILON);
+            let narrow =
+                (0..bands.len()).find(|&at| !small[at] && bands[at].1 * per_weight < least);
+            match narrow {
+                Some(at) => small[at] = true,
+                None => break per_weight,
+            }
+        };
+        let mut parts = Vec::with_capacity(self.files.len());
+        let mut left = 0.0;
+        for ((files, weight), small) in bands.into_iter().zip(small) {
+            let band = if small { least } else { weight * per_weight };
+            let mut before = 0.0;
+            for at in files {
+                let x = left + band * before / weight;
+                before += self.files[at].weight;
+                parts.push(Part {
+                    files: at..at + 1,
+                    x,
+                    width: left + band * before / weight - x,
+                });
+            }
+            left += band + GROUP_GAP;
+        }
+        parts
+    }
+
+    /// The bands as they are drawn, with neighbours in the same state as one piece. A piece
+    /// that says something was done to a file is wide enough to be seen, and comes after what
+    /// it lies on.
+    pub fn pieces(&self, width: f32) -> Vec<Piece> {
+        let mut pieces: Vec<Piece> = Vec::new();
+        let mut add = |piece: Piece| match pieces.last_mut() {
+            Some(last)
+                if (last.group, last.state, last.listed)
+                    == (piece.group, piece.state, piece.listed) =>
+            {
+                last.width = piece.x + piece.width - last.x;
+            }
+            _ if piece.width > 0.0 => pieces.push(piece),
+            _ => {}
+        };
+        for part in self.places_in_bands(width) {
+            let file = &self.files[part.files.start];
+            let done = part.width * file.reviewed;
+            let piece = |x: f32, width: f32, state| Piece {
+                group: file.group,
+                x,
+                width,
+                state,
+                listed: file.listed,
+            };
+            if done > 0.0 {
+                add(piece(part.x, done, BarState::Reviewed));
+            }
+            let rest = match file.state {
+                BarState::Changed => BarState::Changed,
+                _ => BarState::NotReviewed,
+            };
+            add(piece(part.x + done, part.width - done, rest));
+        }
+        for piece in &mut pieces {
+            if piece.state != BarState::NotReviewed && piece.width < MIN_PIECE {
+                piece.x = (piece.x + (piece.width - MIN_PIECE) / 2.0)
+                    .clamp(0.0, (width - MIN_PIECE).max(0.0));
+                piece.width = MIN_PIECE;
+            }
+        }
+        pieces.sort_by_key(|piece| piece.state as u8);
+        pieces
+    }
+
+    /// The blocks the files are drawn as when the bar is `width` wide.
+    fn blocks(&self, width: f32) -> Vec<Part> {
         let total: f32 = self.files.iter().map(|file| file.weight).sum();
         if total <= 0.0 || width <= 0.0 {
             return Vec::new();
@@ -273,8 +438,8 @@ impl ReviewBar {
     }
 
     /// The part at `x`, or the nearest one.
-    fn part_at(&self, x: f32, width: f32) -> Option<Part> {
-        let mut parts = self.parts(width).into_iter().peekable();
+    fn part_at(&self, x: f32, width: f32, form: BarForm) -> Option<Part> {
+        let mut parts = self.parts(width, form).into_iter().peekable();
         while let Some(part) = parts.next() {
             let end = part.x + part.width;
             match parts.peek() {
@@ -298,8 +463,8 @@ impl ReviewBar {
     }
 
     /// The file a press at `x` of a bar `width` wide goes to.
-    pub fn file_at(&self, x: f32, width: f32) -> Option<usize> {
-        self.part_at(x, width).map(|part| self.file_of(&part))
+    pub fn file_at(&self, x: f32, width: f32, form: BarForm) -> Option<usize> {
+        self.part_at(x, width, form).map(|part| self.file_of(&part))
     }
 }
 
@@ -307,7 +472,22 @@ impl ReviewBar {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BarHover {
     centre: f32,
-    text: String,
+    group: Option<&'static str>,
+    path: String,
+    /// What there is to know of the file: its lines, how far it is, comments.
+    facts: String,
+}
+
+impl BarHover {
+    fn text(&self) -> String {
+        let group = self.group.map(|group| format!("{group} · "));
+        format!(
+            "{}{} · {}",
+            group.unwrap_or_default(),
+            self.path,
+            self.facts
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -317,6 +497,8 @@ struct BarColors {
     not_reviewed: Color,
     ring: Color,
     dot: Color,
+    /// What the bar is drawn on.
+    ground: Color,
 }
 
 impl BarColors {
@@ -327,6 +509,15 @@ impl BarColors {
             not_reviewed: theme.muted.alpha(0.5),
             ring: theme.ink,
             dot: theme.overview_comment,
+            ground: theme.bar,
+        }
+    }
+
+    fn of_state(&self, state: BarState) -> Color {
+        match state {
+            BarState::Reviewed => self.reviewed,
+            BarState::Changed => self.changed,
+            BarState::NotReviewed => self.not_reviewed,
         }
     }
 }
@@ -343,6 +534,8 @@ pub struct BarUi {
     drawn_version: Cell<u64>,
     rev: LiveRev,
     width: Cell<f32>,
+    /// The form it has on screen.
+    form: Rc<Cell<Option<BarForm>>>,
 }
 
 impl BarUi {
@@ -350,26 +543,43 @@ impl BarUi {
         let same = self.drawn_version.get() == version
             && matches!(&*self.drawn.borrow(), Some((_, drawn)) if *drawn == colors);
         if !same {
+            // Another review starts with the form its own files ask for.
+            let files = |bar: &ReviewBar| bar.files.len();
+            if self.drawn.borrow().as_ref().map(|(was, _)| files(was)) != Some(files(bar)) {
+                self.form.set(None);
+            }
             *self.drawn.borrow_mut() = Some((bar.clone(), colors));
             self.drawn_version.set(version);
             self.rev.bump();
         }
     }
+
+    /// The form of `bar` in the width it has on screen.
+    pub(crate) fn form(&self, bar: &ReviewBar) -> BarForm {
+        bar.form(self.width.get(), self.form.get())
+    }
 }
 
 impl AppState {
     /// What the bar says of the file a press at `x` goes to, and the middle of its part.
+    /// The pointer on the last file of the bar, for a scene.
+    pub(crate) fn point_at_end_of_bar(&mut self) {
+        // Where a part is as a share of the bar is much the same at every width.
+        self.changes.bar.width.set(600.0);
+        self.changes.bar.hover = self.bar_text_at(599.0);
+    }
+
     fn bar_text_at(&self, x: f32) -> Option<BarHover> {
         let width = self.changes.bar.width.get();
         let bar = self.review_bar_versioned().0;
-        let part = bar.part_at(x, width)?;
+        let part = bar.part_at(x, width, self.changes.bar.form(&bar))?;
         let at = bar.file_of(&part);
         let file = &bar.files[at];
         let entry = self.entries.get(file.entry)?;
         let stat = &entry.stat;
-        let mut text = stat.path.clone();
+        let mut facts = Vec::new();
         if !stat.stats_pending && !stat.is_binary {
-            text.push_str(&format!("  +{} −{}", stat.additions, stat.deletions));
+            facts.push(format!("+{} −{}", stat.additions, stat.deletions));
         }
         let hunks = self
             .focused
@@ -377,34 +587,36 @@ impl AppState {
             .filter(|f| f.stat.path == stat.path && file.state == BarState::NotReviewed)
             .map(|f| f.hunk_progress)
             .filter(|hunks| hunks.reviewed_hunks > 0);
-        text.push_str(&match (file.state, hunks) {
+        facts.push(match (file.state, hunks) {
             (_, Some(hunks)) => format!(
-                " · {} of {} hunks reviewed",
+                "{} of {} hunks reviewed",
                 hunks.reviewed_hunks, hunks.total_hunks
             ),
-            (BarState::Reviewed, _) => " · reviewed".to_string(),
-            (BarState::Changed, _) => " · changed after you reviewed it".to_string(),
-            (BarState::NotReviewed, _) => " · not reviewed".to_string(),
+            (BarState::Reviewed, _) => "reviewed".to_string(),
+            (BarState::Changed, _) => "changed after you reviewed it".to_string(),
+            (BarState::NotReviewed, _) => "not reviewed".to_string(),
         });
         match entry.open_comments + entry.addressed_comments {
             0 => {}
-            1 => text.push_str(" · 1 comment"),
-            n => text.push_str(&format!(" · {n} comments")),
+            1 => facts.push("1 comment".to_string()),
+            n => facts.push(format!("{n} comments")),
         }
         if bar.next == Some(at) {
-            text.push_str(" · next");
+            facts.push("next".to_string());
         }
         if !file.listed {
-            text.push_str(" · not in the list as it is filtered");
+            facts.push("not in the list as it is filtered".to_string());
         }
         match part.files.len() - 1 {
             0 => {}
-            1 => text.push_str(" · 1 more file here"),
-            n => text.push_str(&format!(" · {n} more files here")),
+            1 => facts.push("1 more file here".to_string()),
+            n => facts.push(format!("{n} more files here")),
         }
         Some(BarHover {
             centre: ((part.x + part.width / 2.0) / width).clamp(0.0, 1.0),
-            text,
+            group: bar.groups.get(file.group).copied(),
+            path: stat.path.clone(),
+            facts: facts.join(" · "),
         })
     }
 
@@ -441,20 +653,93 @@ fn bar_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
+/// The bands of `bar`, the mark of the file in the pane and the dots of comments.
+fn draw_bands(
+    bar: &ReviewBar,
+    colors: &BarColors,
+    width: f32,
+    scale: f32,
+    mut shape: Shape,
+) -> Shape {
+    const ROUND: f32 = 3.0;
+    let fade = |color: Color, listed: bool| match listed {
+        true => color,
+        false => color.alpha(color.a * 0.35),
+    };
+    // On whole pixels: two pieces that meet inside one would leave a line between them.
+    let snap = |x: f32| (x * scale).round() / scale;
+    let parts = bar.parts(width, BarForm::Bands);
+    let mut ends: Vec<[f32; 2]> = Vec::new();
+    let mut group = None;
+    for (part, file) in parts.iter().zip(&bar.files) {
+        let end = part.x + part.width;
+        match ends.last_mut() {
+            Some(band) if group == Some(file.group) => band[1] = end,
+            _ => ends.push([part.x, end]),
+        }
+        group = Some(file.group);
+    }
+    for piece in bar.pieces(width) {
+        let (left, right) = (snap(piece.x), snap(piece.x + piece.width));
+        // Round where a band starts and ends.
+        let at_end = |side: usize, x: f32| ends.iter().any(|band| (band[side] - x).abs() < 0.5);
+        let l = if at_end(0, piece.x) { ROUND } else { 0.0 };
+        let r = if at_end(1, piece.x + piece.width) {
+            ROUND
+        } else {
+            0.0
+        };
+        shape = shape.rounded_rect_corners(
+            [left, DOT_ROOM, right - left, PART_HEIGHT],
+            [l, r, r, l],
+            fade(colors.of_state(piece.state), piece.listed),
+        );
+    }
+    let mut last_dot = f32::NEG_INFINITY;
+    for (part, file) in parts.iter().zip(&bar.files) {
+        let left = (part.x + part.width / 2.0 - 2.0).clamp(0.0, (width - 4.0).max(0.0));
+        if file.commented && left >= last_dot + 5.0 {
+            shape = shape.rounded_rect([left, 1.0, 4.0, 4.0], 2.0, fade(colors.dot, file.listed));
+            last_dot = left;
+        }
+    }
+    // The file in the pane: a mark across the band, as wide as the file and never too thin to
+    // find, with the ground around it so that it stands out on every colour.
+    if let Some(part) = bar.current.and_then(|at| parts.get(at)) {
+        let mark = part.width.max(4.0);
+        let left = (part.x + (part.width - mark) / 2.0).clamp(1.5, (width - mark - 1.5).max(1.5));
+        let (left, top, tall) = (snap(left), DOT_ROOM - 1.0, PART_HEIGHT + 4.0);
+        shape = shape
+            .rounded_rect(
+                [left - 1.5, top - 1.5, mark + 3.0, tall + 3.0],
+                3.0,
+                colors.ground,
+            )
+            .rounded_rect([left, top, mark, tall], 2.0, colors.ring);
+    }
+    shape
+}
+
 /// The bar, for the bar of the side Changed.
-pub(crate) fn render(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+pub(crate) fn render(s: &AppState, theme: &GuiTheme) -> El {
     let (bar, version) = s.review_bar_versioned();
     let ui = &s.changes.bar;
     ui.show(&bar, version, BarColors::of(theme));
     let drawn = ui.drawn.clone();
+    let shown_as = ui.form.clone();
     let canvas = el()
-        .shape_with_live(&ui.rev, move |size, _scale, mut shape| {
+        .shape_with_live(&ui.rev, move |size, scale, mut shape| {
             shape.clear();
             let drawn = drawn.borrow();
             let Some((bar, colors)) = drawn.as_ref() else {
                 return shape;
             };
-            for part in bar.parts(size[0]) {
+            let form = bar.form(size[0], shown_as.get());
+            shown_as.set(Some(form));
+            if form == BarForm::Bands {
+                return draw_bands(bar, colors, size[0], scale, shape);
+            }
+            for part in bar.parts(size[0], form) {
                 let files = &bar.files[part.files.clone()];
                 let fade = |color: Color| {
                     if files.iter().any(|f| f.listed) {
@@ -522,7 +807,10 @@ pub(crate) fn render(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .on_drag(|st: &mut AppState, d: &mut Drag, tx: &mut Tx| {
             st.changes.bar.width.set(d.w);
             let pressed = matches!(d.phase, Phase::Down)
-                .then(|| st.review_bar_versioned().0.file_at(d.x, d.w))
+                .then(|| {
+                    let bar = st.review_bar_versioned().0;
+                    bar.file_at(d.x, d.w, st.changes.bar.form(&bar))
+                })
                 .flatten();
             match pressed {
                 Some(at) => {
@@ -549,32 +837,55 @@ pub(crate) fn render(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .child(canvas)
         .children(ui.hover.as_ref().map(|hover| {
             el().key(TOOLTIP_ANCHOR_KEY)
-                .pin(None, Some(0.0), None, None)
+                .pin(None, Some(0.0), None, Some(0.0))
                 .left_frac(hover.centre)
                 .w(0.0)
                 .a11y_hidden()
         }));
-    let mut frame = row().key(FRAME_KEY).grow(1.0).min_w(MIN_WIDTH).child(track);
-    if let Some(hover) = &ui.hover {
-        frame = frame.child(
-            col()
-                .key(REVIEW_BAR_TOOLTIP_KEY)
-                .px(8.0)
-                .py(4.0)
-                .radius(5.0)
-                .fill(theme.bar)
-                .border(1.0, theme.border)
-                .role("tooltip")
-                .label(hover.text.clone())
-                .child(
-                    text(hover.text.clone())
-                        .wrap()
-                        .font(theme.small(kit))
-                        .color(theme.ink),
-                )
-                .anchored_fit(TOOLTIP_ANCHOR_KEY, Side::Bottom, Align::Center, 6.0)
-                .anchored_margin(4.0),
-        );
+    row().key(FRAME_KEY).grow(1.0).min_w(MIN_WIDTH).child(track)
+}
+
+/// The text of the part under the pointer, just below the bar. It is a layer of the window and
+/// not of the bar, so that nothing beside or below the bar is drawn over it or cuts it off, and
+/// it takes no pointer. Where a path is too long for the window its first folders give way.
+pub(crate) fn mount_tooltip(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El>) {
+    if s.tab() != WindowTab::Changes || s.covers_review() || s.dialog_open() {
+        return;
     }
-    frame
+    let Some(hover) = &s.changes.bar.hover else {
+        return;
+    };
+    let name = |name: String| text(name).font(theme.small(kit)).color(theme.ink);
+    overlays.push(
+        col()
+            .key(REVIEW_BAR_TOOLTIP_KEY)
+            .px(8.0)
+            .py(5.0)
+            .gap(2.0)
+            .radius(5.0)
+            .fill(theme.bar)
+            .border(1.0, theme.border)
+            .shadow(2.0, 8.0, theme.scrim)
+            .role("tooltip")
+            .label(hover.text())
+            .child(
+                row()
+                    .min_w(0.0)
+                    .children(hover.group.map(|group| name(format!("{group} · "))))
+                    .child(
+                        name(hover.path.clone())
+                            .key(TOOLTIP_PATH_KEY)
+                            .truncate_head()
+                            .shrink()
+                            .min_w(0.0),
+                    ),
+            )
+            .child(
+                text(hover.facts.clone())
+                    .wrap()
+                    .font(theme.small(kit))
+                    .color(theme.ink_secondary),
+            )
+            .anchored_fit(TOOLTIP_ANCHOR_KEY, Side::Bottom, Align::Center, 6.0),
+    );
 }

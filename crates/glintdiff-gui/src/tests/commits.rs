@@ -12,6 +12,7 @@ use crate::commits_ui::{
 };
 use crate::focus_ui::NAV_SCROLL_KEY;
 use crate::frame_ui::WindowTab;
+use crate::panel_toggle::SidePanel;
 
 const FEATURE: &str = "refs/heads/feat/session";
 const OTHER: &str = "refs/heads/fix/login";
@@ -98,7 +99,7 @@ pub(super) fn history_fixture(below: usize, own: usize) -> Fixture {
 
 /// The same with a branch that adds a file of 400 lines, and after it a commit that changes
 /// line 200 and line 300 of it, adds a second file and removes the one of the first commit.
-fn long_file_fixture() -> Fixture {
+pub(super) fn long_file_fixture() -> Fixture {
     let fx = history_fixture(3, 1);
     let write = |changed: &str| {
         let lines = (1..=400).map(|at| match at {
@@ -134,7 +135,7 @@ fn window(fx: &Fixture) -> Runtime<AppState> {
 }
 
 /// The same `width` points wide.
-fn window_of(fx: &Fixture, width: f32) -> Runtime<AppState> {
+pub(super) fn window_of(fx: &Fixture, width: f32) -> Runtime<AppState> {
     let state = AppState::from_config(fx.config.clone(), false);
     let mut rt = Runtime::new(state, view, (width, 700.0), Env::new(true, 2.0));
     rt.on_key = Some(handle_key);
@@ -144,7 +145,7 @@ fn window_of(fx: &Fixture, width: f32) -> Runtime<AppState> {
     rt
 }
 
-fn to_commits(rt: &mut Runtime<AppState>) {
+pub(super) fn to_commits(rt: &mut Runtime<AppState>) {
     text_key(rt, "3");
     settle(rt);
     assert_eq!(rt.state.tab(), WindowTab::History);
@@ -173,7 +174,7 @@ fn on_commit(s: &AppState) -> Option<String> {
     }
 }
 
-fn open_commit(s: &AppState) -> String {
+pub(super) fn open_commit(s: &AppState) -> String {
     let open = s.history.inspector.as_ref().expect("a commit");
     open.detail.subject.clone()
 }
@@ -277,6 +278,9 @@ fn a_repository_on_its_default_branch_lists_its_history_and_every_branch() {
 fn the_first_page_of_a_long_history_shows_at_once_and_scrolling_reads_on() {
     let fx = history_fixture(900, 230);
     let mut rt = window(&fx);
+    // The list with the whole column to itself.
+    rt.update(|s, _| s.hide_outline());
+    settle(&mut rt);
     let pages = |s: &AppState| (s.history.own.as_ref().unwrap().len(), s.history.log.len());
     assert_eq!(pages(&rt.state), (200, 200), "a page of each, not all");
     let built = built_keys(&rt, "commit-").len();
@@ -442,6 +446,9 @@ fn a_commit_of_many_files_leaves_the_next_one_within_reach() {
     commit_in(&fx, &["add", "."]);
     commit_in(&fx, &["commit", "-q", "-m", "Many files"]);
     let mut rt = window(&fx);
+    // The list with the whole column to itself.
+    rt.update(|s, _| s.hide_outline());
+    settle(&mut rt);
     assert_eq!(listed_files(&rt.state).len(), 15);
     let next = rt.state.history.listed(true, 1).unwrap().oid.clone();
     assert!(
@@ -509,8 +516,12 @@ fn the_switch_and_the_way_back_stand_still() {
     let fx = long_file_fixture();
     for width in [1320.0, 760.0] {
         let mut rt = window_of(&fx, width);
-        let sides = crate::code_sides::CODE_SIDES;
-        let switch = |rt: &Runtime<AppState>| sides.map(|side| element_rect(rt, side.key()));
+        let sides = crate::code_sides::CODE_SIDES.map(|side| side.key());
+        let buttons = [SidePanel::Navigator, SidePanel::Outline].map(|panel| panel.toggle_key());
+        let switch = |rt: &Runtime<AppState>| {
+            let head = buttons.iter().chain(&sides);
+            head.map(|key| element_rect(rt, key)).collect::<Vec<_>>()
+        };
         let at = switch(&rt);
         for side in ["2", "4", "3"] {
             text_key(&mut rt, side);
@@ -527,12 +538,14 @@ fn the_switch_and_the_way_back_stand_still() {
             text_key(&mut rt, side);
             settle(&mut rt);
             assert!(!rt.state.list_shown());
-            let [x, y, ..] = element_rect(&rt, crate::code_sides::SIDE_SWITCH_KEY);
+            let places = |rt: &Runtime<AppState>| {
+                let head = [buttons[0], buttons[1], crate::code_sides::SIDE_SWITCH_KEY];
+                head.map(|key| element_rect(rt, key)).map(|r| (r[0], r[1]))
+            };
+            let without_list = places(&rt);
             rt.update(|s, _| s.toggle_file_list());
             settle(&mut rt);
-            let [with_list_x, with_list_y, ..] =
-                element_rect(&rt, crate::code_sides::SIDE_SWITCH_KEY);
-            assert_eq!((x, y), (with_list_x, with_list_y), "{side} at {width}");
+            assert_eq!(places(&rt), without_list, "{side} at {width}");
             rt.update(|s, _| s.toggle_file_list());
             settle(&mut rt);
         }
@@ -556,8 +569,8 @@ fn the_switch_and_the_way_back_stand_still() {
     }
 }
 
-/// The head of the list keeps room for a second button beside the one that hides the list, and
-/// cuts no name of the switch, however many files and commits there are and however narrow the
+/// The head of the list has room for the buttons that hide the list and the Outline, and cuts no
+/// name of the switch, however many files and commits there are and however narrow the
 /// list was made.
 #[test]
 fn the_switch_is_whole_beside_two_buttons_at_every_width_of_the_list() {
@@ -577,6 +590,10 @@ fn the_switch_is_whole_beside_two_buttons_at_every_width_of_the_list() {
             settle(&mut rt);
             let case = format!("{files} files, {commits} commits, {list} wide");
             let switch = element_rect(&rt, crate::code_sides::SIDE_SWITCH_KEY);
+            for button in [SidePanel::Navigator, SidePanel::Outline] {
+                let [x, _, w, _] = element_rect(&rt, button.toggle_key());
+                assert!(w > 20.0 && x + w <= switch[0], "{case}: {button:?}");
+            }
             let sides = keys.map(|key| element_rect(&rt, key));
             for [x, _, w, _] in sides {
                 assert!(
@@ -584,8 +601,8 @@ fn the_switch_is_whole_beside_two_buttons_at_every_width_of_the_list() {
                     "{case}: {sides:?} in {switch:?}"
                 );
             }
-            // What is written in it: whole in its side, and in one line only while a second
-            // button fits beside it as well.
+            // What is written in it: whole in its side, and in one line only while both buttons
+            // fit beside it as well.
             let elements = rt.elements();
             let mut written = 0.0;
             for (key, side) in keys.iter().zip(sides) {

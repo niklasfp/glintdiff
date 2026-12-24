@@ -7,13 +7,15 @@ use glintdiff_core::assistant::code_mode::{
     PERMISSION_ARMING, PermissionArming, PermissionDecision, PermissionPrompt,
 };
 use glintdiff_core::assistant::permission_change::sample::{self, Sample};
-use glintdiff_core::assistant::{AssistantError, AssistantEvent, RunnerUpdate, panel};
+use glintdiff_core::assistant::{
+    AssistantError, AssistantEvent, ChatEntry, QuickAction, RunnerUpdate, panel,
+};
 use glintdiff_core::config::AssistantBackend;
 
 use super::*;
 use crate::assistant_panel_ui::{
     ASSISTANT_ABOUT_KEY, ASSISTANT_FOOTER_KEY, ASSISTANT_NAME_KEY, ASSISTANT_SETUP_KEY,
-    conversation_key,
+    WHOLE_BRANCH, conversation_key,
 };
 use crate::code_mode_ui::{
     FILES_CHIP_KEY, NOT_IN_VIEW_MESSAGE, PERMISSION_ALLOW_EDITS_KEY, PERMISSION_ALLOW_ONCE_KEY,
@@ -425,9 +427,59 @@ fn a_question_keeps_the_file_it_was_about() {
     let name = rt
         .elements()
         .into_iter()
+        // It is in the lists on the left too.
+        .filter(|e| e.rect[0] >= row[0])
         .find(|e| e.text.as_deref() == Some("pricing.rs") && e.rect[1] >= row[1] - 0.5)
         .expect("the file's name on the question");
     assert!(name.rect[1] <= row[1] + row[3]);
+}
+
+/// A question of a button that is about the branch says so, and takes nothing of the file that
+/// happens to be in the pane with it, in the panel and in what is sent.
+#[test]
+fn a_question_about_the_branch_is_not_about_the_file_in_the_pane() {
+    let fx = create_fixture();
+    for code in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let mut rt = window(&fx, home.path());
+        rt.update(move |s, _| {
+            s.app_config.assistant.acp.command = "/nowhere/opencode acp".into();
+            s.active_diff_cursor = Some((DiffSide::New, 2, None));
+            let context = s.assistant_context();
+            assert!(context.focused_path.is_some());
+            let asked = QuickAction::SummarizeBranch.prompt(&context).unwrap();
+            match code {
+                true => {
+                    s.enter_code_mode();
+                    s.ask_code(&asked);
+                }
+                false => {
+                    s.run_assistant_quick_action(QuickAction::SummarizeBranch);
+                }
+            }
+            s.cancel_assistant();
+        });
+        settle(&mut rt);
+        let asked = |s: &AppState| {
+            let chat = match code {
+                true => &s.code_assistant,
+                false => &s.assistant,
+            };
+            chat.entries.iter().find_map(|entry| match entry {
+                ChatEntry::User { about, .. } => Some(about.clone()),
+                _ => None,
+            })
+        };
+        assert_eq!(asked(&rt.state), Some(None), "code: {code}");
+        let row = rect_of_key(&rt, "assistant-user-0");
+        let words: Vec<String> = (rt.elements().into_iter())
+            .filter(|e| e.rect[0] >= row[0] && e.rect[1] >= row[1] - 0.5)
+            .filter(|e| e.rect[1] + e.rect[3] <= row[1] + row[3] + 0.5)
+            .filter_map(|e| e.text)
+            .collect();
+        assert!(words.iter().any(|w| w == WHOLE_BRANCH), "{words:?}");
+        assert!(!words.iter().any(|w| w.contains("pricing.rs")), "{words:?}");
+    }
 }
 
 #[test]

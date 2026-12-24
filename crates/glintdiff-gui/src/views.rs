@@ -18,8 +18,8 @@ use glintdiff_core::font_settings::ResolvedFonts;
 use glintdiff_core::git::{DiffTarget, FlatTreeRow};
 use glintdiff_core::store::{CommentState, DerivedStatus, DiffSide, ReviewComment};
 use rune::{
-    ChromeInsets, Color, Cursor, Drag, El, GrowthSpec, KeyEvent, Phase, PointerEvent, ScrollSpec,
-    Spring, Tx, col, el, row, text,
+    ChromeInsets, Color, Cursor, El, GrowthSpec, KeyEvent, PointerEvent, ScrollSpec, Spring, Tx,
+    col, el, row, text,
 };
 use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{Kit, TextInput};
@@ -27,10 +27,11 @@ use rune_kit::{Kit, TextInput};
 use crate::changes_ui::bucket_title;
 use crate::description_ui::render_comment_body;
 use crate::focus_ui::{
-    MAIN_PANE_EMPTY_KEY, MAIN_PANE_KEY, NAV_PANE_KEY, NAV_SCROLL_KEY, NavHeading, SIDE_PANEL_KEY,
+    MAIN_PANE_EMPTY_KEY, MAIN_PANE_KEY, NAV_SCROLL_KEY, NavHeading, SIDE_PANEL_KEY,
     SIDE_PANEL_SCROLL_KEY, pane_region, track_side_panel_scroll,
 };
 use crate::frame_ui::WindowTab;
+use crate::pane_line::PaneLine;
 use crate::quit_ui::mount_quit_confirm;
 use crate::repository_ui::mount_switch_confirm;
 use crate::rows::{
@@ -38,15 +39,12 @@ use crate::rows::{
     unified_line_anchor,
 };
 use crate::submodule_ui::{change_labels, pointer_card};
-use crate::symbols_ui::render_symbols_tab;
 use crate::syntax::{diff_code_el, diff_code_el_interactive, syntax_theme};
 use crate::theme::{GuiTheme, from_rgb};
 use crate::{
-    AppState, COMPOSER_INPUT_KEY, DEFAULT_INSPECTOR_WIDTH, DEFAULT_NAV_WIDTH, DiffLayoutMode,
-    InspectorTab, MAX_INSPECTOR_WIDTH, MAX_NAV_WIDTH, MIN_INSPECTOR_WIDTH, MIN_NAV_WIDTH,
-    MainViewMode, NavFilter, NavScope, NavViewMode, PALETTE_INPUT_KEY, PALETTE_SCROLL_KEY,
-    ThemePickerGroup, WorkspaceView, diff_line_element_key, source_line_element_key,
-    source_line_number_key,
+    AppState, COMPOSER_INPUT_KEY, DiffLayoutMode, InspectorTab, MainViewMode, NavScope,
+    NavViewMode, PALETTE_INPUT_KEY, PALETTE_SCROLL_KEY, ThemePickerGroup, WorkspaceView,
+    diff_line_element_key, source_line_element_key, source_line_number_key,
 };
 use glintdiff_core::workspace_view::{SourceGutterChange, TreeBadge};
 
@@ -116,7 +114,7 @@ pub fn render_app(
             };
             page_row = page_row
                 .child(crate::code_sides::list_column(s, list, theme, kit))
-                .child(render_nav_splitter(theme));
+                .child(crate::pane_line::render(s, PaneLine::List, theme));
         }
         panes = match s.tab() {
             WindowTab::Overview => panes.child(crate::overview_view::render(s, theme, kit)),
@@ -127,7 +125,7 @@ pub fn render_app(
         };
         if s.panel_shown() {
             panes = panes
-                .child(render_inspector_splitter(theme))
+                .child(crate::pane_line::render(s, PaneLine::Panel, theme))
                 .child(match s.side_form() {
                     Some(form) => crate::finish_ui::render(form, s, theme, kit),
                     None => render_inspector(s, theme, kit),
@@ -213,6 +211,7 @@ pub fn render_app(
     mount_palette(s, theme, kit, &mut overlays);
     mount_composer(s, theme, kit, &mut overlays);
     crate::changes_ui::mount_scope_menu(s, theme, kit, &mut overlays);
+    crate::list_header::mount_order_menu(s, theme, kit, &mut overlays);
     crate::thread_actions_ui::mount_thread_dialog(s, theme, kit, &mut overlays);
     crate::switcher_ui::mount(s, theme, kit, &mut overlays);
     crate::review_queue_ui::mount_snooze_question(s, theme, kit, &mut overlays);
@@ -234,6 +233,7 @@ pub fn render_app(
     );
     // The open list of a choice in Settings.
     overlays.extend(settings_layer);
+    crate::review_bar::mount_tooltip(s, theme, kit, &mut overlays);
     // A link's preview card floats over whatever the link is in.
     crate::link_card_ui::mount_link_card(s, theme, kit, &mut overlays);
 
@@ -287,56 +287,6 @@ pub(crate) fn wrap_when_enlarged(controls: El, theme: &GuiTheme) -> El {
     } else {
         controls
     }
-}
-
-/// A row mixing code-font and interface-font text. The two fonts are sized independently, so
-/// once they differ from the defaults the row centres them instead of top-aligning.
-pub(crate) fn symbol_row(theme: &GuiTheme) -> El {
-    if theme.fonts == ResolvedFonts::default() {
-        row()
-    } else {
-        row().center_y()
-    }
-}
-
-fn render_nav_splitter(theme: &GuiTheme) -> El {
-    el().key("nav-splitter")
-        .w(5.0)
-        .h_full()
-        .fill(theme.border_subtle.alpha(0.5))
-        .cursor(Cursor::ResizeColumn)
-        .on_drag(
-            |st: &mut AppState, d: &mut Drag, _tx: &mut Tx| match d.phase {
-                // From the width it has, which a narrow window can have taken some of.
-                Phase::Down => d.data = st.list_width(),
-                Phase::Move | Phase::Up => {
-                    st.nav_width = (d.data + d.dx).clamp(MIN_NAV_WIDTH, MAX_NAV_WIDTH);
-                }
-            },
-        )
-        .on_double_press(|st: &mut AppState| {
-            st.nav_width = DEFAULT_NAV_WIDTH;
-        })
-}
-
-fn render_inspector_splitter(theme: &GuiTheme) -> El {
-    el().key("inspector-splitter")
-        .w(5.0)
-        .h_full()
-        .fill(theme.border_subtle.alpha(0.5))
-        .cursor(Cursor::ResizeColumn)
-        .on_drag(
-            |st: &mut AppState, d: &mut Drag, _tx: &mut Tx| match d.phase {
-                Phase::Down => d.data = st.panel_width(),
-                Phase::Move | Phase::Up => {
-                    st.inspector_width =
-                        (d.data - d.dx).clamp(MIN_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH);
-                }
-            },
-        )
-        .on_double_press(|st: &mut AppState| {
-            st.inspector_width = DEFAULT_INSPECTOR_WIDTH;
-        })
 }
 
 /// The banner over the files at a commit: what is read, that it is read-only, and the one step
@@ -393,100 +343,11 @@ fn render_dirty_banner(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         )
 }
 
-/// Repo View's navigator header: the file count, the path filter and the language and
-/// generated chips. It lives in one function so the `Files | Commits` sub-view can sit beside
-/// it without reworking this header.
-fn repo_tree_filter_header(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let summary = s
-        .tree_filter_summary()
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("{} files", s.repo_files_shown().len()));
-    let language = s
-        .tree_filters
-        .language
-        .clone()
-        .unwrap_or_else(|| "All languages".to_string());
-    let chip = |key: &'static str, label: String, active: bool| {
-        row()
-            .key(key)
-            .px(6.0)
-            .py(2.0)
-            .radius(4.0)
-            .cursor(Cursor::Pointer)
-            .fill(if active { theme.selected_bg } else { theme.bar })
-            .border(
-                1.0,
-                if active {
-                    theme.accent
-                } else {
-                    theme.border_subtle
-                },
-            )
-            .child(text(label).font(theme.small(kit)).color(if active {
-                theme.accent
-            } else {
-                theme.muted
-            }))
-    };
-    col()
-        .w_full()
-        .gap(5.0)
-        .child(crate::search_ui::list_segments(s, theme, kit))
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(text(summary).font(theme.mono_small(kit)).color(theme.muted)),
-        )
-        .child(
-            col().key(crate::TREE_FILTER_INPUT_KEY).w_full().child(
-                TextInput::new(&s.tree_filter_path)
-                    .label("Filter repository files by path")
-                    .placeholder("Filter paths…")
-                    .width(None)
-                    .on_edit(|st: &mut AppState| &mut st.tree_filter_path)
-                    .on_change(|st: &mut AppState, _| st.sync_tree_filter_path())
-                    .build(kit),
-            ),
-        )
-        .child(
-            wrap_when_enlarged(row().w_full().gap(4.0), theme)
-                .child(
-                    chip("chip-language", language, s.tree_filters.language.is_some())
-                        .on_press(|st: &mut AppState| st.cycle_tree_language()),
-                )
-                .child(
-                    chip(
-                        "chip-generated",
-                        "Hide generated".to_string(),
-                        s.tree_filters.hide_generated,
-                    )
-                    .on_press(|st: &mut AppState| st.toggle_hide_generated()),
-                ),
-        )
-}
-
 fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     if s.search_list_shown() {
         return crate::search_ui::render_search_list(s, theme, kit);
     }
-    let filter_pill = |id: &'static str, f: NavFilter| {
-        let active = s.nav_filter == f;
-        row()
-            .key(id)
-            .px(6.0)
-            .py(2.0)
-            .radius(4.0)
-            .fill(if active { theme.selected_bg } else { theme.bar })
-            .on_press(move |st: &mut AppState| st.nav_filter = f)
-            .child(text(f.label()).font(theme.small(kit)).color(if active {
-                theme.accent
-            } else {
-                theme.muted
-            }))
-    };
-
-    let mut header = col()
+    let header = col()
         .w_full()
         .px(8.0)
         .py(8.0)
@@ -498,42 +359,17 @@ fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 .flatten(),
         )
         .children(
-            (s.view() == WorkspaceView::Repo).then(|| repo_tree_filter_header(s, theme, kit)),
-        );
-
-    if s.nav_scope == NavScope::Changed {
-        header = header.child(
-            row()
-                .w_full()
-                .gap(4.0)
-                .center_y()
-                .flex_wrap()
-                .child(filter_pill("flt-all", NavFilter::All))
-                .child(filter_pill("flt-unrev", NavFilter::UnreviewedOnly))
-                .child(filter_pill("flt-stale", NavFilter::FlaggedOrStaleOnly))
-                .child(el().grow(1.0))
-                .child(
-                    row()
-                        .key("btn-nav-mode")
-                        .px(6.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .cursor(Cursor::Pointer)
-                        .fill(theme.bar)
-                        .on_press(|st: &mut AppState| st.nav_mode = st.nav_mode.next())
-                        .child(
-                            text(s.nav_mode.label())
-                                .font(theme.small(kit))
-                                .color(theme.ink_secondary),
-                        ),
-                ),
-        );
-    }
+            (s.view() == WorkspaceView::Repo)
+                .then(|| crate::search_ui::list_segments(s, theme, kit)),
+        )
+        .child(crate::list_header::render(s, s.nav_scope, theme, kit));
 
     let list = col().w_full().padding(6.0).gap(2.0);
     let (rows, version) = s.nav_rows_versioned();
     let tree = s.nav_scope == NavScope::AllFiles || s.nav_mode == NavViewMode::DirectoryTree;
-    let list = if rows.is_empty() {
+    let list = if rows.is_empty() && s.list_is_searched() && !s.is_listing_repo_files() {
+        list.child(crate::list_header::no_match(s, theme, kit))
+    } else if rows.is_empty() {
         list.child(
             text(
                 if s.nav_scope == NavScope::AllFiles && s.is_listing_repo_files() {
@@ -572,24 +408,14 @@ fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             })
     };
 
-    let pane = col()
-        .key(NAV_PANE_KEY)
+    let list = col()
+        .key(NAV_SCROLL_KEY)
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(header)
-        .child(
-            kit.scroll_bar(
-                col()
-                    .key(NAV_SCROLL_KEY)
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(ScrollSpec::default())
-                    .child(list),
-            ),
-        );
-    pane_region(pane, FocusPane::Files, "File navigator", s, theme)
+        .scroll(ScrollSpec::default())
+        .child(list);
+    crate::symbols_ui::pane_with_outline(s, "File navigator", header, list, theme, kit)
 }
 
 /// Row `index` of the file navigator. What a row shows is read from `entries` here, when
@@ -615,9 +441,7 @@ fn nav_row_el(s: &AppState, rows: &NavRows, index: usize, theme: &GuiTheme, kit:
                 .py(4.0)
                 .radius(4.0)
                 .on_press(move |st: &mut AppState| {
-                    if !st.collapsed_buckets.remove(&bucket) {
-                        st.collapsed_buckets.insert(bucket);
-                    }
+                    st.toggle_bucket(bucket);
                 })
                 .child(
                     text(format!("{arrow} {} ({count})", bucket_title(bucket)))
@@ -626,7 +450,6 @@ fn nav_row_el(s: &AppState, rows: &NavRows, index: usize, theme: &GuiTheme, kit:
                 );
             nav_cursor_mark(heading, s, &NavHeading::Bucket(bucket), theme)
         }
-        Some(NavRow::Symbol { item }) => crate::changes_ui::symbol_row(s, *item, theme, kit),
         Some(NavRow::Entry { entry }) => match s.entries.get(*entry) {
             Some(entry) => render_file_row(entry, s.selected_path.as_deref(), theme, kit),
             None => el(),
@@ -653,7 +476,7 @@ fn nav_row_el(s: &AppState, rows: &NavRows, index: usize, theme: &GuiTheme, kit:
 /// Marks the heading or folder the navigator's cursor rests on, while the navigator has the
 /// keyboard. (On a file the cursor is the selection, which the file's row shows.)
 fn nav_cursor_mark(row: El, s: &AppState, heading: &NavHeading, theme: &GuiTheme) -> El {
-    if s.focused_pane() == FocusPane::Files && s.nav_cursor_is_on(heading) {
+    if s.list_has_keyboard() && s.nav_cursor_is_on(heading) {
         row.fill(theme.selected_bg).border(1.0, theme.border_focus)
     } else {
         row
@@ -777,15 +600,19 @@ fn render_tree_row(
                 };
             }
 
-            frow = frow.child(col().grow(1.0).min_w(0.0).clip_rounded(0.0).child(
-                text(name.clone()).truncate().font(theme.small(kit)).color(
-                    if entry.is_some() || is_selected {
-                        theme.ink
-                    } else {
-                        theme.ink_secondary
-                    },
+            frow = frow.child(
+                col().grow(1.0).min_w(0.0).clip_rounded(0.0).child(
+                    text(name.clone())
+                        .truncate()
+                        .help_when_truncated(path.clone())
+                        .font(theme.small(kit))
+                        .color(if entry.is_some() || is_selected {
+                            theme.ink
+                        } else {
+                            theme.ink_secondary
+                        }),
                 ),
-            ));
+            );
 
             if let Some(e) = entry {
                 frow = frow.children(change_labels(&e.stat, theme, kit));
@@ -793,6 +620,56 @@ fn render_tree_row(
             frow
         }
     }
+}
+
+/// Keys of the parts of a path in a row of a file list.
+const ROW_PATH_KEY: &str = "path";
+const ROW_NAME_KEY: &str = "name";
+const ROW_FOLDER_KEY: &str = "folder";
+
+/// A path as the row of a list has it: the name first, whole while the row has room for it, and
+/// the folder after it in what is left, where its first parts give way.
+pub(crate) fn name_and_folder(path: &str, theme: &GuiTheme, kit: &Kit) -> El {
+    let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let line = row()
+        .key(ROW_PATH_KEY)
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .clip_rounded(0.0)
+        .child(
+            text(name.to_string())
+                .key(ROW_NAME_KEY)
+                .truncate()
+                // Read out as the path it is, in one piece.
+                .label(path.to_string())
+                .font(theme.small(kit))
+                .color(theme.ink),
+        );
+    if folder.is_empty() {
+        return line;
+    }
+    // It asks for no width of its own, so the name never gives way to it.
+    line.child(
+        text(folder.to_string())
+            .key(ROW_FOLDER_KEY)
+            .truncate_head()
+            .w(0.0)
+            .grow(1.0)
+            .a11y_hidden()
+            .font(theme.small(kit))
+            .color(theme.muted),
+    )
+}
+
+/// The part of [`name_and_folder`] that is cut first.
+pub(crate) fn cut_part(path: &str) -> String {
+    let part = match path.contains('/') {
+        true => ROW_FOLDER_KEY,
+        false => ROW_NAME_KEY,
+    };
+    format!("{ROW_PATH_KEY}/{part}")
 }
 
 fn render_file_row(
@@ -833,14 +710,9 @@ fn render_file_row(
                 .font(theme.mono_small(kit))
                 .color(theme.muted),
         )
-        .child(
-            col().grow(1.0).min_w(0.0).clip_rounded(0.0).child(
-                text(entry.stat.path.clone())
-                    .truncate()
-                    .font(theme.small(kit))
-                    .color(theme.ink),
-            ),
-        );
+        .child(name_and_folder(&entry.stat.path, theme, kit))
+        // The whole path, where a part of it gave way.
+        .help_when_descendant_truncated(cut_part(&entry.stat.path), &entry.stat.path, None);
 
     let notes = entry.open_comments + entry.addressed_comments;
     if notes > 0 {
@@ -891,12 +763,20 @@ fn loading_label(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
 
 /// Where a file header has the path, and beside it the file that is being loaded: what the
 /// buttons leave of the line, or a line of its own. It is never narrower than the name of the
-/// file, so the buttons that do not fit beside that go on the next line.
-fn path_column(path: &str, narrow: bool, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+/// file, so the buttons that do not fit beside that go on the next line. `taken` is what stands
+/// beside all of these lines.
+fn path_column(
+    path: &str,
+    narrow: bool,
+    taken: f32,
+    s: &AppState,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
     let name = path.rsplit('/').next().unwrap_or(path).chars().count();
-    let line = s
-        .main_pane_width()
-        .map_or(f32::INFINITY, |pane| (pane - FILE_HEADER_INSET).max(0.0));
+    let line = s.main_pane_width().map_or(f32::INFINITY, |pane| {
+        (pane - FILE_HEADER_INSET - taken).max(0.0)
+    });
     let room = file_name_width(name, theme).min(line);
     let column = row()
         .key(FILE_PATH_COLUMN_KEY)
@@ -911,13 +791,23 @@ fn path_column(path: &str, narrow: bool, s: &AppState, theme: &GuiTheme, kit: &K
         })
         .children(loading_label(s, theme, kit));
     if narrow {
-        return column.w_full();
+        // As high as a button, for the one at the end of its line.
+        return column.w_full().min_h(theme.fonts.small.line_height + 8.0);
     }
     column.w(room).grow(1.0)
 }
 
 /// What a file header takes from the width of its pane at both sides, rounded up.
 const FILE_HEADER_INSET: f32 = 32.0;
+
+/// The space at both sides of the words of the button that marks a file.
+const MARK_BUTTON_INSET: f32 = 10.0;
+
+/// What the button that marks a file takes of the header's width, with the gap before it. Never
+/// less than it is: the words are counted at the width of a wide letter.
+fn mark_button_width(words: &str, theme: &GuiTheme) -> f32 {
+    words.chars().count() as f32 * 0.65 * theme.fonts.small.size + 2.0 * MARK_BUTTON_INSET + 8.0
+}
 
 /// How wide a file name of `chars` characters is in a file header, with the ellipsis of the
 /// folders before it.
@@ -976,19 +866,35 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
     let narrow = s.main_pane_is_narrow(theme);
     // A submodule pointer has no file behind it: the header offers nothing that needs one.
     let has_file = !focused.stat.is_submodule();
-    let file_header =
+    let mark = if focused.shown_reviewed {
+        // There is more of the file than what is marked.
+        "◐ Reviewed here"
+    } else if read {
+        "✓ Reviewed"
+    } else {
+        "Mark Reviewed"
+    };
+    // The path and what is less important than the mark, in as many lines as they need.
+    let beside_mark =
         row()
-            .key("diff-file-header")
-            // Another height lands at once here and in the code below, which would slide otherwise.
             .instant_changes()
-            .w_full()
-            .px(12.0)
-            .py(8.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .flex_wrap()
             .gap(8.0)
             .center_y()
-            .fill(theme.panel)
-            .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
-            .child(path_column(&focused.stat.path, narrow, s, theme, kit))
+            .child(path_column(
+                &focused.stat.path,
+                narrow,
+                if of_commit {
+                    0.0
+                } else {
+                    mark_button_width(mark, theme)
+                },
+                s,
+                theme,
+                kit,
+            ))
             .child(
                 text(if !has_file {
                     "Submodule".to_string()
@@ -1101,30 +1007,28 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
                             .child(text("Editor").font(theme.small(kit)).color(theme.ink))
                     },
                 ),
-            )
-            .children((!of_commit).then(|| {
-                row()
-                    .key("btn-mark-reviewed")
-                    .px(10.0)
-                    .py(4.0)
-                    .radius(5.0)
-                    .fill(if read { theme.good } else { theme.accent })
-                    .on_press(|st: &mut AppState| st.toggle_focused_file_reviewed())
-                    .child(
-                        text(if focused.shown_reviewed {
-                            // There is more of the file than what is marked.
-                            "◐ Reviewed here"
-                        } else if read {
-                            "✓ Reviewed"
-                        } else {
-                            "Mark Reviewed"
-                        })
-                        .font(theme.small(kit))
-                        .color(theme.on_accent),
-                    )
-            }));
-
-    let file_header = file_header.flex_wrap();
+            );
+    let mark_button = row()
+        .key("btn-mark-reviewed")
+        .px(MARK_BUTTON_INSET)
+        .py(4.0)
+        .radius(5.0)
+        .fill(if read { theme.good } else { theme.accent })
+        .on_press(|st: &mut AppState| st.toggle_focused_file_reviewed())
+        .child(text(mark).font(theme.small(kit)).color(theme.on_accent));
+    let file_header = row()
+        .key("diff-file-header")
+        // Another height lands at once here and in the code below, which would slide otherwise.
+        .instant_changes()
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(8.0)
+        .fill(theme.panel)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+        .child(beside_mark)
+        // At the end of the first line, however many the others take.
+        .children((!of_commit).then(|| col().child(mark_button)));
 
     let mut content = main_content("diff-content", 6.0);
 
@@ -1450,7 +1354,7 @@ fn render_source_pane(
                         .color(theme.accent),
                 )
         }))
-        .child(path_column(&sv.path, narrow, s, theme, kit));
+        .child(path_column(&sv.path, narrow, 0.0, s, theme, kit));
     if gone.is_none() {
         header = header.child(
             text(format!("{line_count} lines · {} B", sv.blob.size))
@@ -3281,8 +3185,8 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 
     let mut body = col().w_full().padding(8.0).gap(6.0);
     match shown {
-        // The symbols tab pins its filter above its own scrolling list. The pull request is
-        // no tab here: it is the Overview.
+        // The symbols are in the Outline, below the list of files. The pull request is no tab
+        // here: it is the Overview.
         // The assistant keeps its question box in view below its conversation.
         InspectorTab::AstSymbols | InspectorTab::PrAndIssues | InspectorTab::Assistant => {}
         InspectorTab::Comments => {
@@ -3301,7 +3205,6 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     );
     let file_page = crate::code_ui::shows_file_page(s);
     if s.tab() == crate::frame_ui::WindowTab::Code {
-        // The outline and the facts are one page, whose headings are inside.
         tab_row = tab_row
             .child(crate::code_ui::file_page_button(s, theme, kit))
             .child(tab_btn(
@@ -3330,37 +3233,28 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 
     // Code Mode sets its tab apart with an amber edge.
     let code = s.code_mode() && shown == InspectorTab::Assistant;
-    let pane = col()
+    let mut pane = col()
         .key(SIDE_PANEL_KEY)
         .w(s.panel_width())
         .h_full()
-        .fill(theme.panel)
-        .border_sides(
-            if code {
-                [2.0, 2.0, 2.0, 2.0]
-            } else {
-                [0.0, 0.0, 0.0, 1.0]
-            },
-            if code { theme.warn } else { theme.border },
-        )
-        .child(tab_row)
-        .child(match shown {
-            _ if file_page => crate::code_ui::render_file_page(s, theme, kit),
-            InspectorTab::AstSymbols => render_symbols_tab(s, theme, kit),
-            InspectorTab::Assistant => {
-                crate::assistant_panel_ui::render_assistant_tab(s, theme, kit)
-            }
-            _ => kit.scroll_bar(track_side_panel_scroll(
-                col()
-                    .key(SIDE_PANEL_SCROLL_KEY)
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(ScrollSpec::default())
-                    .child(body),
-                s,
-            )),
-        });
+        .fill(theme.panel);
+    if code {
+        pane = pane.border_sides([2.0; 4], theme.warn);
+    }
+    let pane = pane.child(tab_row).child(match shown {
+        _ if file_page => crate::code_ui::render_file_page(s, theme, kit),
+        InspectorTab::Assistant => crate::assistant_panel_ui::render_assistant_tab(s, theme, kit),
+        _ => kit.scroll_bar(track_side_panel_scroll(
+            col()
+                .key(SIDE_PANEL_SCROLL_KEY)
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(body),
+            s,
+        )),
+    });
     pane_region(pane, FocusPane::Inspector, "Side panel", s, theme)
 }
 

@@ -26,8 +26,10 @@ use crate::history_ui::{
     CommitInspector, HistoryUi, InspectorRow,
 };
 use crate::open_items::CommitPlace;
+use crate::pane_line::PaneLine;
 use crate::places::MainPlace;
 use crate::theme::GuiTheme;
+use crate::views::{cut_part, name_and_folder};
 
 /// The message of the open commit, beside its diff.
 pub const COMMIT_PANE_KEY: &str = "commit-pane";
@@ -40,9 +42,9 @@ pub const COMMIT_MESSAGE_KEY: &str = "commit-message";
 /// Reads the files of the commit.
 pub const COMMIT_BROWSE_KEY: &str = "commit-browse";
 
-const COMMIT_WIDTH: f32 = 380.0;
-const MIN_COMMIT_WIDTH: f32 = 300.0;
-const MAX_COMMIT_WIDTH: f32 = 760.0;
+pub(crate) const COMMIT_WIDTH: f32 = 380.0;
+pub(crate) const MIN_COMMIT_WIDTH: f32 = 300.0;
+pub(crate) const MAX_COMMIT_WIDTH: f32 = 760.0;
 /// How many files of a commit are listed at first: the next commit is never further away than
 /// that, however much this one changes.
 const FILES_AT_FIRST: usize = 15;
@@ -319,7 +321,7 @@ impl AppState {
     /// keyboard, else the open one.
     fn commit_for_key(&self) -> Option<String> {
         match &self.history.cursor {
-            ListCursor::Commit(oid) if self.focused_pane() == FocusPane::Files => Some(oid.clone()),
+            ListCursor::Commit(oid) if self.list_has_keyboard() => Some(oid.clone()),
             _ => self.history.open_oid().map(str::to_string),
         }
     }
@@ -730,24 +732,14 @@ pub(crate) fn render_list(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 drawn != (st.history.version, st.history.is_loading())
             })
     };
-    let pane = col()
-        .key(NAV_PANE_KEY)
+    let list = col()
+        .key(NAV_SCROLL_KEY)
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(header)
-        .child(
-            kit.scroll_bar(
-                col()
-                    .key(NAV_SCROLL_KEY)
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(Default::default())
-                    .child(rows),
-            ),
-        );
-    pane_region(pane, FocusPane::Files, "Commits", s, theme)
+        .scroll(Default::default())
+        .child(rows);
+    crate::symbols_ui::pane_with_outline(s, "Commits", header, list, theme, kit)
 }
 
 fn commit_list_row(s: &AppState, list: &CommitList, at: usize, theme: &GuiTheme, kit: &Kit) -> El {
@@ -850,7 +842,7 @@ fn commit_list_row(s: &AppState, list: &CommitList, at: usize, theme: &GuiTheme,
         true => drawn.fill(theme.selected_bg),
         false => drawn.hover(theme.hover),
     };
-    let on_cursor = *cursor == history.cursor && s.focused_pane() == FocusPane::Files;
+    let on_cursor = *cursor == history.cursor && s.list_has_keyboard();
     match on_cursor {
         true => drawn.border(1.0, theme.border_focus),
         false => drawn,
@@ -924,13 +916,12 @@ fn commit_row(s: &AppState, said: Said<'_>, theme: &GuiTheme, kit: &Kit) -> El {
 
 /// A file the commit changes: how, its name before its folder, and by how much.
 fn file_row(file: &FileChangeStat, theme: &GuiTheme, kit: &Kit) -> El {
-    let (folder, name) = file.path.rsplit_once('/').unwrap_or(("", &file.path));
     let path = file.path.clone();
     let count = |said: String, color| text(said).font(theme.mono_small(kit)).color(color);
     let row = row()
         .role("button")
         .label(format!("{} {}", file.kind.badge(), file.path))
-        .help_when_truncated(file.path.clone())
+        .help_when_descendant_truncated(cut_part(&file.path), &file.path, None)
         .w_full()
         .pl(8.0 + FILE_INDENT)
         .pr(8.0)
@@ -943,22 +934,7 @@ fn file_row(file: &FileChangeStat, theme: &GuiTheme, kit: &Kit) -> El {
             st.show_commit_file(&path);
         })
         .child(count(file.kind.badge().to_string(), theme.info))
-        .child(
-            text(name.to_string())
-                .truncate()
-                .shrink()
-                .min_w(0.0)
-                .font(theme.small(kit))
-                .color(theme.ink),
-        )
-        .child(
-            text(folder.to_string())
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0)
-                .font(theme.small(kit))
-                .color(theme.muted),
-        );
+        .child(name_and_folder(&file.path, theme, kit));
     if file.stats_pending {
         return row;
     }
@@ -1117,7 +1093,10 @@ pub(crate) fn render_message(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Vec<E
     let Some(commit) = commit else {
         return Vec::new();
     };
-    vec![commit_splitter(theme), message_pane(s, commit, theme, kit)]
+    vec![
+        crate::pane_line::render(s, PaneLine::Commit, theme),
+        message_pane(s, commit, theme, kit),
+    ]
 }
 
 fn message_pane(s: &AppState, commit: &CommitInspector, theme: &GuiTheme, kit: &Kit) -> El {
@@ -1196,24 +1175,6 @@ fn message_pane(s: &AppState, commit: &CommitInspector, theme: &GuiTheme, kit: &
             ),
         );
     pane_region(pane, FocusPane::Inspector, "Message", s, theme)
-}
-
-fn commit_splitter(theme: &GuiTheme) -> El {
-    el().key("commit-splitter")
-        .w(crate::frame_ui::SPLITTER_WIDTH)
-        .h_full()
-        .fill(theme.border_subtle.alpha(0.5))
-        .cursor(Cursor::ResizeColumn)
-        .on_drag(
-            |st: &mut AppState, d: &mut rune::Drag, _tx: &mut Tx| match d.phase {
-                rune::Phase::Down => d.data = st.panes().panel.unwrap_or(COMMIT_WIDTH),
-                rune::Phase::Move | rune::Phase::Up => {
-                    let width = (d.data - d.dx).clamp(MIN_COMMIT_WIDTH, MAX_COMMIT_WIDTH);
-                    st.frame.commit_width = Some(width);
-                }
-            },
-        )
-        .on_double_press(|st: &mut AppState| st.frame.commit_width = None)
 }
 
 /// A button of the side.

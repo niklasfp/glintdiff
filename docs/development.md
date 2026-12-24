@@ -125,8 +125,9 @@ collapsible side panel. In the TUI the side panel has `Comments`, `AST Symbols`,
 `AI`; it opens on `Comments`, and `1`–`4` show a tab by its place in that order. The desktop app
 puts two tabs above the panes: Overview (`1`, one page about the review as a whole, with what the
 TUI has in `PR & Jira`) and Code, whose list on the left has three sides: Changed (`2`), Commits
-(`3`) and All files (`4`). Its strip on the left holds the open work, of which only the review on
-screen is loaded ([Features](features.md#the-window-of-the-desktop-app)).
+(`3`) and All files (`4`), each with the symbols of the file in the pane in the Outline below the
+list. Its strip on the left holds the open work, of which only the review on screen is loaded
+([Features](features.md#the-window-of-the-desktop-app)).
 The TUI shows side-by-side from 120 columns wide by default and collapses to unified below that
 (`[diff] side_by_side_min_cols` changes the threshold, `s` switches); the desktop app starts in
 Split and `s` toggles it.

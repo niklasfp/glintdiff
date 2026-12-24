@@ -38,7 +38,7 @@ switcher. Where a key means something else there, that table counts.
 | `+` / `-` / `0` (Mermaid diagram, `glintdiff-gui`) | Zoom in / zoom out / return to the fitted size, while the pointer is on the diagram card or the diagram has focus. `⌘` or `Ctrl` with the wheel, or a pinch, zooms about the pointer. Drag pans while zoomed in. A plain wheel still scrolls the document, and at the fitted size a wide diagram still scrolls sideways. The terminal app does not draw diagrams, so it has none of these |
 | `I` (preview of a changed image) | Compare the old and the new picture in the next way: 2-up, Swipe, Onion Skin, Difference in `glintdiff-gui`; Side by side, Flip, Difference in `glintdiff` (see [Features](features.md#comparing-a-changed-image)) |
 | `<` / `>` (preview of a changed image) | `glintdiff-gui`: move the Swipe divider left / right, or make the new picture less / more opaque in Onion Skin, 5% at a time. `glintdiff`: show the old / the new picture in Flip |
-| `t` | Cycle navigator view (`Triage Groups` → `Directory Tree` → `Flat`) |
+| `t` | Go through the orders of the changed files: groups, folders, largest change first, by path, unreviewed first. The desktop app says the new one in the status bar and has them as a menu too, **Order** above the list |
 | `a` | Toggle navigator scope (`Changed` ↔ `All Files`) |
 | `u` / `f` | Filter `Unreviewed only` / `Flagged or Stale only` (**Look again** in the desktop app) |
 | `b` / `[` | Toggle the file navigator on the left |
@@ -53,7 +53,7 @@ switcher. Where a key means something else there, that table counts.
 | `i` / `]` | Toggle the side panel on the right / go to the next tab of the view shown. Review View: `Comments` / `AST` / `PR & Jira` / `AI`; Repo View: `AST` / `File Info` / `AI` |
 | `1` / `2` / `3` / `4` | Show a side panel tab by its place in the view shown. Review View: `Comments` / `AST` / `PR & Jira` / `AI`; Repo View: `AST` / `File Info` / `AI`, where `4` does nothing. The panel opens when it is hidden, and the keyboard stays in the pane that has it |
 | `gt` / `gT` | Show the next / previous tab of the side panel in the view shown, wrapping around, and open the panel when it is hidden. The keyboard stays in the pane that has it. `t` and `T` alone keep their meaning |
-| `Enter` / `Space` in the `AST` tab | Jump to the symbol under the cursor: its first line in Source view; in Diff view its line on the new side, or on the old side for a removed symbol. `Ctrl-o` returns to where you were. The symbol you are reading is marked in the list. In `glintdiff-gui` a click on a row does the same, and the list takes the keyboard when you click in it or `Tab` to it |
+| `Enter` / `Space` in the `AST` tab | Jump to the symbol under the cursor: its first line in Source view; in Diff view its line on the new side, or on the old side for a removed symbol. `Ctrl-o` returns to where you were. The symbol you are reading is marked in the list. In `glintdiff-gui` the symbols are in the Outline below the files, with the same keys (see [In the desktop app](#in-the-desktop-app)) |
 | `/` in the `AST` tab | Filter the symbol list as you type: fuzzy and case-insensitive on the name, and a kind label with a colon keeps that kind (`fn:`, `struct:parse`). `↓` / `↑` move through the matches, `Enter` jumps to the first match, `Esc` clears the filter. Everywhere else `/` is the fuzzy jump |
 | `A` | Ask the review assistant (`Tab` cycles the quick actions of the view and mode on screen; `Esc` stops an answer, `C` clears the conversation) |
 | `Enter` / `x` in the `AI` tab (`glintdiff`) | Accept a proposed draft comment or jump to a cited line / dismiss the draft. In `glintdiff-gui` a suggested comment has buttons, in the conversation and in the diff, and a cited line is a link |
@@ -76,7 +76,7 @@ switcher. Where a key means something else there, that table counts.
 | `g/` (`⇧⌘F` / `Ctrl+Shift+F` in the GUI, and "Search Repository…" in its command palette) | Search the whole repository: type what to look for, `Enter` searches the files of the active diff target, `Enter` again opens the match under the cursor in Repo View's Source view through the jump history. `Tab` / `Shift-Tab` (and `↑` / `↓`) move the selection, `Alt-r` switches literal / regular expression and `Alt-c` matching case (the desktop app also has a `.*` and an `Aa` chip), `Esc` stops the search and closes it. The list says how many matches there are, in how many files, and when a cap shaped it |
 | `gf` (`⌘F` / `Ctrl+F` in the GUI, and "Find in File…" in its command palette) | Find in the file the Source view shows: in `glintdiff` a one-line bar at the bottom of the pane, in `glintdiff-gui` a bar above the pane. Type the query, `Enter` / `Tab` go to the next match and `Shift-Tab` to the previous one, `Alt-r` / `Alt-c` switch the regular expression and matching case (a `.*` and an `Aa` chip in the desktop app), `Esc` closes it. A file loaded whole with `L` is not searched past `2 MiB` |
 | `gr` (in both apps, and "Find Textual References" in the GUI's command palette) | The textual references of the symbol under the cursor: the same identifier written in files of the same language family, found with the same scanner. Textual, not semantic; the list names the symbol and is labelled **Textual references (same language family, capped)**. `Enter` opens a reference in Repo View's Source view |
-| `gF` (in both apps, and "Filter Files by Path" in the GUI's command palette) | Repo View's file tree filters. In `glintdiff`: a dialog whose path is typed, whose language is picked with `←` / `→`, whose generated and vendored files are hidden with `Space`, and whose rows `Tab` moves between (`Enter` or `Esc` closes it). In `glintdiff-gui`: the path field and the language and generated chips under the navigator's header; the command palette also has "Filter Files by Language", "Show or Hide Generated and Vendored Files" and "Show All Files Again" |
+| `gF` (in both apps, and "Filter Files by Name or Folder" in the GUI's command palette) | Filter the list of files. In `glintdiff`, for Repo View's tree: a dialog whose path is typed, whose language is picked with `←` / `→`, whose generated and vendored files are hidden with `Space`, and whose rows `Tab` moves between (`Enter` or `Esc` closes it). In `glintdiff-gui`: the field above the list of Changed or All files, where `↓` goes into the list, `Enter` opens the first match and `Esc` clears the text, then gives the keyboard back to the list (in Commits it is the filter of the commits, as `f`); the command palette also has "Filter Files by Language", "Show or Hide Generated and Vendored Files" and "Show All Files Again" |
 | `S` / `P` | Sync GitHub PR & Jira context / open the Publish PR Review confirmation (in `glintdiff-gui`, **Finish review**) |
 | `#` | Open a pull request by number or URL and review it without checking it out (`Enter` opens, `Esc` cancels or stops the fetch) |
 | `Q` | Open the Review Queue over the review: the open pull requests that wait for you across repositories (see [Features](features.md#the-review-queue-terminal-app)). `glintdiff queue` shows it on the whole screen, with the same keys. |
@@ -179,6 +179,11 @@ On Linux and Windows `Ctrl` takes the place of `⌘`.
 | `A` | Show the assistant beside the changes or the file, with the keyboard in its question box |
 | `gt` / `gT` | Next / previous tab of the panel on the right |
 | `⌘B` / `b` | Show or hide the list on the left. In Commits only `⌘B` does it. In a window too narrow for both the list and the panel on the right, the list folds away and `b` shows it in the panel's place |
+| `⌥←` / `⌥→` (`Alt`) | Move the line beside the pane that has the keyboard to the left / right: the one of the list, of the panel on the right, of the message in Commits or of the details on Home. From the main pane it is the line of the list, or of the panel while the list is hidden. **Reset Pane Sizes** in the command palette puts them all back |
+| `⌥↑` / `⌥↓` (`Alt`) | Move the line between the list and the Outline up / down |
+| `gs` | Go to the Outline below the list, on every side of Code. It comes on screen when it is put away or the list is hidden |
+| `a` in the Outline | Only the symbols that changed / all symbols of the file |
+| `/`, `Esc` in the Outline | Search it as you type: `↓` / `↑` move through the matches, `Enter` goes to the first / take the search away |
 | `gc` | To the commits, and from there to all files, with the keyboard in the list |
 | `g/` / `⇧⌘F` | Search the repository in the list of All files. `Enter` in the field searches, then opens the match under the cursor; after `g/` on a search that is there it runs it again; `↓` / `↑` show the next / previous match; `Tab` gives the list the keyboard; `Alt-r` and `Alt-c` switch the regular expression and matching case; `Esc` ends the search and shows the files |
 | `gr` | The uses of the symbol under the cursor in the list of All files, found by name. The list has the keyboard |
@@ -225,8 +230,10 @@ title bar take the keyboard from assistive technology, and `Enter` or `Space` pr
   - **Files:** the cursor goes over every row. A file is selected as the cursor reaches it;
     on a group heading or a folder `h` / `←` collapses it, `l` / `→` expands it, and `Enter` /
     `Space` do either. `l`, `→`, `Enter` or `Space` on a file hand the keyboard to the main
-    pane. In Changed `l` / `→` on the file in the pane goes to its changed symbols first, when
-    it has any; `Enter` / `Space` on a symbol go to its line, and `h` / `←` back to the file.
+    pane.
+  - **Outline:** the cursor goes over the symbols and the main pane stays. `Enter` / `Space` go
+    to the symbol's line, `h` / `←` go to the symbol it is in, and `l` / `→` hand the keyboard
+    to the main pane.
   - **Diff and Source view:** the cursor line moves, and the view scrolls only as far as it
     takes to keep that line in view. The cursor line is marked across its whole row, at half
     strength while another pane has the keyboard. In the Split layout a key puts the cursor
@@ -238,8 +245,7 @@ title bar take the keyboard from assistive technology, and `Enter` or `Space` pr
   - **Side panel:** `Comments` moves its comment cursor (`Enter` / `Space` go to the
     comment, `R` / `o` resolve / reopen it (a thread from GitHub after a confirmation), `c`
     replies to a thread from GitHub, `U` edits it, `z` folds or opens its card in the diff);
-    the `AST` tab moves its list cursor (`Enter` / `Space` jump to the symbol); the other
-    tabs scroll. `h` / `←` goes back to the main pane.
+    the other tabs scroll. `h` / `←` goes back to the main pane.
 - `D` in All files, or a press on a line's gutter mark, opens that file and line in Changed.
 - `o` in All files switches a changed file between its diff and its whole text; in Commits it
   shows the file as the commit has it.
@@ -249,9 +255,9 @@ title bar take the keyboard from assistive technology, and `Enter` or `Space` pr
   the file turns the gutter on as `B` does.
 - In Commits the list, the diff and the message of the commit are three panes, and `Tab` goes
   through them. In the message `j` / `k` move over its rows, and `Enter` on a parent opens it.
-- In All files `j` / `k` in **About this file** move over the rows and recent commits, `Enter`
+- In All files `j` / `k` in **This file** move over the rows and recent commits, `Enter`
   opens one, and the **File history** row does what `H` does; a press does the same. `gt` / `gT`
-  go between the outline, the facts and the assistant.
+  go between the facts and the assistant.
 - `n` / `p` go to the next / previous hunk from any pane.
 - `x` / `X` mark / flag the hunk the cursor is in, `E` shows 20 more lines of the context
   hidden around it, `F` toggles the whole file, `c` comments on the cursor line, on the
@@ -331,7 +337,7 @@ the file in the pane is not the selected one or another version of it has just a
 the first press shows the line, the second acts. They do nothing while a rendered preview
 covers the diff.
 
-While a text field has the keyboard (the filter of the `AST` tab, a dialog, the
+While a text field has the keyboard (the search of the Outline, a dialog, the
 assistant's input) these keys are text.
 
 These keys of the table are keys of `glintdiff` only: `V`, `W`, `L`, `u` / `f`, `y`, `*`

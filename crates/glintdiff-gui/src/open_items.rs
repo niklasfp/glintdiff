@@ -25,7 +25,7 @@ use glintdiff_core::refs::{BrowseRef, WorktreeInfo, review_name};
 use glintdiff_core::review_queue::{Known, QueueRow};
 use glintdiff_core::review_scope::RangePart;
 use glintdiff_core::store::FilesDone;
-use glintdiff_core::workspace_view::WorkspaceViews;
+use glintdiff_core::workspace_view::{TreeFilters, WorkspaceViews};
 
 use crate::code_ui::CodePlace;
 use crate::commits_ui::ListCursor;
@@ -49,6 +49,8 @@ pub(crate) struct ReviewPlace {
     pub(crate) page: CodePlace,
     /// The commit's diff that was in the pane, and the list it was chosen from.
     pub(crate) commits: Option<MainPlace>,
+    /// What its lists of files were filtered by.
+    pub(crate) filters: TreeFilters,
     pub(crate) history: HistoryPlace,
     /// The side of Code that shows when the reader goes there from the Overview.
     pub(crate) side: Option<WindowTab>,
@@ -338,6 +340,7 @@ impl AppState {
             code: self.code_place_kept(),
             page: self.code_page_place(),
             commits: self.frame.commits_place.clone(),
+            filters: self.tree_filters.clone(),
             history: self.history_place(),
             side: Some(self.code_side()),
             overview: self.frame.overview_offset(),
@@ -561,6 +564,8 @@ impl AppState {
         self.restore_view_state();
         let page = arriving.as_ref().map(|place| place.page.clone());
         self.restore_code_page(page.unwrap_or_default());
+        let filters = arriving.as_ref().map(|place| place.filters.clone());
+        self.restore_list_filters(filters.unwrap_or_default());
         if let Some(place) = arriving {
             self.frame.changes_place = place.changes;
             self.frame.code_place = place.code;

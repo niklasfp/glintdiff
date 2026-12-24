@@ -3,6 +3,7 @@
 
 use glintdiff_core::providers::ReviewVerdict;
 use glintdiff_core::store::{DerivedStatus, ReviewStatus};
+use glintdiff_core::worker::WorkerResp;
 
 use super::changes::{
     Author, Host, add_comment, bar_of, choose_part, finish_window, form_bodies, git_in, press_send,
@@ -311,6 +312,91 @@ fn home_stays_when_a_review_is_not_sent_and_its_words_are_kept_under_it() {
         assert_eq!(rt.state.publish_verdict(), ReviewVerdict::Approve);
         assert!(field_has_focus(&rt, PUBLISH_INPUT_KEY));
     }
+}
+
+/// Reads the stored pull request again as a sync that was on its way does, at `url`.
+fn synced(rt: &mut Runtime<AppState>, url: &str) {
+    let url = url.to_string();
+    rt.update(move |s, _| {
+        let mut context = s.external.clone();
+        context.pull_request.as_mut().unwrap().url = url;
+        let report = glintdiff_core::providers::SyncReport {
+            context,
+            ..Default::default()
+        };
+        s.apply_worker_resp(WorkerResp::ExternalSynced {
+            report: Box::new(report),
+        });
+    });
+    settle(rt);
+}
+
+/// The remote leads to another repository by now, and a sync read the pull request that has
+/// the same number there: the form says so, and its button sends nothing before that was read.
+#[test]
+fn the_form_sends_nothing_when_its_number_is_of_another_repository_by_now() {
+    let fx = create_fixture();
+    let host = Host::start();
+    let mut rt = finish_window(&fx, Some(&host));
+    let pr = rt.state.external.pull_request.clone().unwrap();
+    let other = format!("https://github.com/someone/else/pull/{}", pr.number);
+    text_key(&mut rt, "P");
+    press(&mut rt, Key::Text("Fir".into()), plain());
+    synced(&mut rt, &pr.url);
+    assert!(rt.find("finish-another").is_none(), "the same one again");
+
+    let drawn = rt.state.review_to_send();
+    synced(&mut rt, &other);
+    // The form stays with the keyboard: somebody may be typing.
+    assert!(field_has_focus(&rt, PUBLISH_INPUT_KEY));
+    press(&mut rt, Key::Text("st.".into()), plain());
+    assert_eq!(rt.state.publish_summary.text, "First.");
+    let told = text_of_key(&rt, "finish-another");
+    assert!(told.contains("#55 of github.com/someone/else"), "{told}");
+    // Neither a button that was drawn before, nor the first press of the one drawn since.
+    rt.update(move |s, _| s.send_review(&drawn));
+    settle(&mut rt);
+    assert!(said(&rt).starts_with("Nothing was sent"), "{}", said(&rt));
+    press_send(&mut rt);
+    assert!(said(&rt).starts_with("Nothing was sent"), "{}", said(&rt));
+    assert!(!rt.state.is_publishing() && host.reviews().is_empty());
+    assert!(rt.state.publish_open);
+    assert_eq!(rt.state.publish_summary.text, "First.");
+    assert!(rt.find("finish-another").is_none(), "it was read");
+    // What is confirmed now is that one, which is not the one that is stored here.
+    press_send(&mut rt);
+    assert!(
+        said(&rt).contains("of github.com/acme/repo now"),
+        "{}",
+        said(&rt)
+    );
+    assert!(host.reviews().is_empty());
+}
+
+/// Another program stored the pull request of another repository: the worker refuses, and the
+/// form that is back is for that one, so that the next press is not refused for the same.
+#[test]
+fn a_form_that_is_back_after_a_refusal_is_for_the_stored_pull_request() {
+    let fx = create_fixture();
+    let host = Host::start();
+    let mut rt = finish_window(&fx, Some(&host));
+    text_key(&mut rt, "P");
+    press(&mut rt, Key::Text("First.".into()), plain());
+    let mut other = rt.state.external.pull_request.clone().unwrap();
+    other.url = format!("https://github.com/someone/else/pull/{}", other.number);
+    let ws = rt.state.workspace.as_ref().unwrap();
+    ws.store.upsert_pr_cache(ws.session.id, &other).unwrap();
+    press_send(&mut rt);
+    assert!(host.reviews().is_empty());
+    assert!(
+        said(&rt).contains("github.com/someone/else"),
+        "{}",
+        said(&rt)
+    );
+    assert!(rt.state.publish_open);
+    assert_eq!(rt.state.publish_summary.text, "First.");
+    let shown = rt.state.external.pull_request.as_ref().unwrap();
+    assert_eq!(shown.url, other.url);
 }
 
 #[test]

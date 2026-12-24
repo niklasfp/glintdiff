@@ -1,0 +1,440 @@
+//! What is confirmed for a pull request reaches that pull request or nobody: the remote, the
+//! pull request that was read and the one that was confirmed can each be another by the time a
+//! review is sent. The hosts here are servers of this process.
+
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use glintdiff_core::ReviewWorkspace;
+use glintdiff_core::assistant::testing::{MockReply, MockServer};
+use glintdiff_core::comment_labels::LabelSet;
+use glintdiff_core::config::{AppConfig, GitHubBackend, McpServerConfig};
+use glintdiff_core::error::{CoreError, Result};
+use glintdiff_core::git::DiffTarget;
+use glintdiff_core::providers::{
+    PublishReviewRequest, PullRequestInfo, PullRequestLookup, PullRequestProvider, ReviewVerdict,
+    build_publish_request_from_comments,
+};
+use glintdiff_core::pull_request::PullRequestKey;
+
+const APP: &str = "https://github.com/acme/app/pull/7";
+const ELSE: &str = "https://github.com/someone/else/pull/7";
+
+fn git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+}
+
+/// A repository with `origin` at `remote`, on a branch `feat` one commit ahead of `main`.
+fn repo(remote: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q", "-b", "main"]);
+    git(dir.path(), &["remote", "add", "origin", remote]);
+    std::fs::write(dir.path().join("a"), "1\n").unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-qm", "one"]);
+    git(dir.path(), &["checkout", "-qb", "feat"]);
+    std::fs::write(dir.path().join("a"), "2\n").unwrap();
+    git(dir.path(), &["commit", "-qam", "two"]);
+    dir
+}
+
+fn move_remote(dir: &tempfile::TempDir, url: &str) {
+    git(dir.path(), &["remote", "set-url", "origin", url]);
+}
+
+fn open(dir: &tempfile::TempDir) -> ReviewWorkspace {
+    ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap()
+}
+
+/// #7 of `origin` as it was fetched: the commits of `feat`.
+fn open_fetched(dir: &tempfile::TempDir) -> (ReviewWorkspace, PullRequestKey) {
+    for (name, commit) in [("head", "feat"), ("base", "main")] {
+        let name = format!("refs/glintdiff/pr/origin/7/{name}");
+        git(dir.path(), &["update-ref", &name, commit]);
+    }
+    let key = PullRequestKey::new("origin", 7).unwrap();
+    let ws = ReviewWorkspace::open(dir.path(), None, key.target()).unwrap();
+    (ws, key)
+}
+
+fn read_from(url: &str) -> PullRequestInfo {
+    PullRequestInfo {
+        provider: "github".into(),
+        number: 7,
+        url: url.into(),
+        ..Default::default()
+    }
+}
+
+fn store(ws: &ReviewWorkspace, url: &str) {
+    ws.store
+        .upsert_pr_cache(ws.session.id, &read_from(url))
+        .unwrap();
+}
+
+fn stored_url(ws: &ReviewWorkspace) -> String {
+    ws.store.get_pr_cache(ws.session.id).unwrap().unwrap().url
+}
+
+/// The review as it was confirmed while the pull request at `url` was shown.
+fn confirmed(url: &str) -> PublishReviewRequest {
+    build_publish_request_from_comments(
+        7,
+        ReviewVerdict::Comment,
+        "In short",
+        &[],
+        &LabelSet::system(),
+        &Default::default(),
+    )
+    .confirmed_for(&read_from(url))
+}
+
+/// A host that only counts what it is asked for.
+fn counting_host() -> MockServer {
+    MockServer::start(vec![MockReply::json(500, serde_json::json!({})); 8])
+}
+
+fn config_for(url: String, host_setting: Option<&str>) -> AppConfig {
+    let mut config = AppConfig::default();
+    config.github.backend = GitHubBackend::Mcp;
+    config.github.host = host_setting.map(str::to_string);
+    let server = McpServerConfig::StreamableHttp {
+        url,
+        bearer_token_env: None,
+        headers: Default::default(),
+    };
+    config.mcp_servers.insert("github".into(), server);
+    config
+}
+
+/// Sends `request` and says why nothing went out, or `None` when the host was asked.
+fn refused(
+    ws: &ReviewWorkspace,
+    host_setting: Option<&str>,
+    request: &PublishReviewRequest,
+) -> Option<String> {
+    let host = counting_host();
+    let sent = ws.publish_review_to_pr(&config_for(host.url(), host_setting), request);
+    match sent {
+        Err(CoreError::NotAsConfirmed(why)) => {
+            assert!(host.requests().is_empty(), "refused after asking: {why}");
+            assert!(why.starts_with("Nothing was sent"), "{why}");
+            Some(why)
+        }
+        other => {
+            assert!(!host.requests().is_empty(), "{other:?}");
+            None
+        }
+    }
+}
+
+/// A host that answers for one pull request.
+struct Host {
+    url: &'static str,
+    head: Option<String>,
+}
+
+impl PullRequestProvider for Host {
+    fn provider_name(&self) -> &'static str {
+        "github"
+    }
+    fn fetch_for_branch(&self, _: &str) -> Result<Option<PullRequestInfo>> {
+        Ok(Some(read_from(self.url)))
+    }
+    fn fetch_by_number(&self, _: u64) -> Result<Option<PullRequestLookup>> {
+        Ok(Some(PullRequestLookup {
+            info: read_from(self.url),
+            head_sha: self.head.clone(),
+            base_sha: None,
+            head_in_fork: false,
+        }))
+    }
+    fn publish_review(&self, _: &PublishReviewRequest) -> Result<String> {
+        unreachable!("a sync sends nothing")
+    }
+    fn reply_to_thread(&self, _: u64, _: &str, _: &str) -> Result<String> {
+        unreachable!("a sync sends nothing")
+    }
+    fn set_thread_resolved(&self, _: &str, _: bool) -> Result<String> {
+        unreachable!("a sync sends nothing")
+    }
+}
+
+/// A sync asks the remote for the number alone. When it leads to another repository by now,
+/// what that has under the number is not kept in place of the pull request under review.
+#[test]
+fn a_sync_does_not_put_another_repositorys_pull_request_in_place_of_the_fetched_one() {
+    let dir = repo("https://github.com/acme/app.git");
+    let (ws, key) = open_fetched(&dir);
+    store(&ws, APP);
+    move_remote(&dir, "https://github.com/someone/else.git");
+    for head in [Some("f".repeat(40)), None] {
+        let host = Host { url: ELSE, head };
+        let why = match ws.sync_pull_request(&key, &host) {
+            Err(e) => e.to_string(),
+            Ok(kept) => panic!("{kept:?}"),
+        };
+        for part in ["github.com/acme/app", "github.com/someone/else", "again"] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+        assert_eq!(stored_url(&ws), APP);
+        assert!(refused(&ws, None, &confirmed(APP)).is_some());
+        assert!(refused(&ws, None, &confirmed(ELSE)).is_some());
+    }
+
+    // The commit under review under another name is the same pull request: a rename.
+    let head = ws.context.head_oid.clone();
+    ws.sync_pull_request(&key, &Host { url: ELSE, head })
+        .unwrap();
+    assert_eq!(stored_url(&ws), ELSE);
+    // New commits of the pull request itself are said as before.
+    let head = Some("f".repeat(40));
+    let (_, moved) = ws
+        .sync_pull_request(&key, &Host { url: ELSE, head })
+        .unwrap();
+    assert!(moved.is_some_and(|moved| moved.contains("new commits")));
+}
+
+/// Whatever was stored between the confirmation and the send, by a sync here or by another
+/// program: the review goes to the pull request the reviewer read, or nowhere.
+#[test]
+fn a_review_goes_only_to_the_pull_request_it_was_confirmed_for() {
+    let dir = repo("https://github.com/someone/else.git");
+    let ws = open(&dir);
+    store(&ws, ELSE);
+    let why = refused(&ws, None, &confirmed(APP)).expect("not the one that was confirmed");
+    for part in ["github.com/acme/app", "github.com/someone/else"] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
+    assert_eq!(refused(&ws, None, &confirmed(ELSE)), None);
+    // It is not let through for not saying what it was confirmed for.
+    let unsaid = refused(&ws, None, &confirmed(""));
+    assert!(unsaid.is_some());
+}
+
+/// After a rename the advice of the refusal works in the program that runs: the address of the
+/// remote is the one it has now, not the one it had when the repository was opened.
+#[test]
+fn a_new_address_of_the_remote_counts_at_once() {
+    let new = "https://github.com/acme/new-name/pull/7";
+    let dir = repo("https://github.com/acme/app.git");
+    let ws = open(&dir);
+    // The host follows the old name and answers with the new one.
+    store(&ws, new);
+    let why = refused(&ws, None, &confirmed(new)).expect("the remote has the old name");
+    for part in [
+        "github.com/acme/new-name",
+        "github.com/acme/app",
+        "renamed",
+        "git remote set-url",
+    ] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
+    move_remote(&dir, "https://github.com/acme/new-name.git");
+    assert_eq!(refused(&ws, None, &confirmed(new)), None);
+
+    // It is no way round the other rules: a review that was confirmed is refused where the
+    // remote leads by now, also once a sync has read the pull request there.
+    move_remote(&dir, "https://github.com/someone/else.git");
+    assert!(refused(&ws, None, &confirmed(new)).is_some());
+    store(&ws, ELSE);
+    assert!(refused(&ws, None, &confirmed(new)).is_some());
+
+    // A linked worktree reads the same configuration.
+    let linked = tempfile::tempdir().unwrap();
+    let at = linked.path().join("wt");
+    let path = at.to_str().unwrap();
+    git(dir.path(), &["worktree", "add", "-q", "-b", "other", path]);
+    let ws = ReviewWorkspace::open(&at, None, DiffTarget::BranchAndWorkingTree).unwrap();
+    move_remote(&dir, "https://github.com/acme/app.git");
+    assert_eq!(
+        ws.review_remote_url().as_deref(),
+        Some("https://github.com/acme/app.git")
+    );
+}
+
+/// `[github] host` may be written with a port or a slash at its end. A port counts only
+/// against another port: most addresses do not say one.
+#[test]
+fn a_port_or_a_slash_in_the_host_setting_does_not_block_what_is_written() {
+    const PLAIN: &str = "https://git.example.com/acme/app/pull/7";
+    const PORT: &str = "https://git.example.com:8443/acme/app/pull/7";
+    const REMOTE: &str = "https://git.example.com/acme/app.git";
+    const SSH: &str = "ssh://git@git.example.com:2222/acme/app.git";
+    // The pull request, the remote, the setting, and whether it is sent.
+    let cases = [
+        (
+            PORT,
+            "https://git.example.com:8443/acme/app.git",
+            Some("git.example.com:8443"),
+            true,
+        ),
+        (PORT, SSH, Some("git.example.com:8443"), true),
+        (PLAIN, SSH, Some("git.example.com:8443"), true),
+        (PORT, REMOTE, Some("git.example.com"), true),
+        (PLAIN, REMOTE, Some("git.example.com/"), true),
+        (PLAIN, REMOTE, Some(" GIT.example.com:443/ "), true),
+        (PLAIN, SSH, None, true),
+        (
+            PORT,
+            "https://git.example.com:8443/acme/app.git",
+            None,
+            true,
+        ),
+        // Two servers of one machine.
+        (PORT, REMOTE, Some("git.example.com:9443"), false),
+        (
+            PORT,
+            "https://git.example.com:9443/acme/app.git",
+            None,
+            false,
+        ),
+        (
+            PORT,
+            "https://git.example.com:9443/acme/app.git",
+            Some("git.example.com"),
+            false,
+        ),
+        (PLAIN, REMOTE, Some("other.example.com/"), false),
+    ];
+    for (url, remote, setting, sent) in cases {
+        let dir = repo(remote);
+        let ws = open(&dir);
+        store(&ws, url);
+        let why = refused(&ws, setting, &confirmed(url));
+        assert_eq!(
+            why.is_none(),
+            sent,
+            "{url} -> {remote} ({setting:?}): {why:?}"
+        );
+    }
+    // Nor is one of the two confirmed for the other.
+    let dir = repo(REMOTE);
+    let ws = open(&dir);
+    store(&ws, "https://git.example.com:9443/acme/app/pull/7");
+    assert!(refused(&ws, None, &confirmed(PORT)).is_some());
+}
+
+/// A review that was confirmed while a sync was on its way: the sync is answered first, and
+/// stores the pull request the remote has under that number now.
+#[test]
+fn a_review_confirmed_while_a_sync_is_on_its_way_is_not_sent_somewhere_else() {
+    use glintdiff_core::worker::{WorkerFrontend, WorkerHandle, WorkerReq, WorkerResp};
+
+    #[derive(Debug)]
+    struct Front;
+    impl WorkerFrontend for Front {
+        type Syntax = ();
+        type Job = ();
+        type JobDone = ();
+        const THREAD_NAME: &'static str = "write-guard-worker";
+        const PEEK_CONTEXT: (u32, u32) = (1, 2);
+        fn highlight(_: &str, _: &str) {}
+        fn run((): ()) {}
+    }
+
+    let dir = repo("https://github.com/someone/else.git");
+    store(&open(&dir), APP);
+    let (url, reviews) = host_of_someone_else();
+    let config = config_for(url, None);
+    let worker: WorkerHandle<Front> = WorkerHandle::spawn(
+        dir.path().to_path_buf(),
+        None,
+        DiffTarget::BranchAndWorkingTree,
+    );
+    worker.send(WorkerReq::SyncExternal {
+        config: Box::new(config.clone()),
+    });
+    worker.send(WorkerReq::PublishReview {
+        config: Box::new(config),
+        request: Box::new(confirmed(APP)),
+    });
+    let mut synced = None;
+    let why = loop {
+        match worker.recv_timeout(Duration::from_secs(60)).unwrap() {
+            WorkerResp::ExternalSynced { report } => {
+                synced = report.context.pull_request.map(|pr| pr.url);
+            }
+            WorkerResp::PublishRefused { why } => break why,
+            WorkerResp::ReviewPublished { message } => panic!("published: {message}"),
+            _ => {}
+        }
+    };
+    assert_eq!(synced.as_deref(), Some(ELSE), "the branch has that one now");
+    assert!(why.contains("github.com/acme/app"), "{why}");
+    assert_eq!(*reviews.lock().unwrap(), 0);
+}
+
+/// An MCP server for the pull requests of someone/else, which has a #7 of a branch `feat`, and
+/// how many reviews were made there.
+fn host_of_someone_else() -> (String, std::sync::Arc<std::sync::Mutex<usize>>) {
+    use serde_json::{Value, json};
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let reviews = std::sync::Arc::new(std::sync::Mutex::new(0));
+    let made = reviews.clone();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let mut raw = Vec::new();
+            let mut buffer = [0u8; 4096];
+            let body = loop {
+                let n = stream.read(&mut buffer).unwrap_or(0);
+                raw.extend_from_slice(&buffer[..n]);
+                let text = String::from_utf8_lossy(&raw);
+                let body = text.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+                match serde_json::from_str::<Value>(body) {
+                    Ok(body) => break body,
+                    Err(_) if n == 0 => break Value::Null,
+                    Err(_) => {}
+                }
+            };
+            let text = |text: String| json!({"content": [{"type": "text", "text": text}]});
+            let result = match body["method"].as_str().unwrap_or("") {
+                "initialize" => json!({"protocolVersion": "2025-03-26"}),
+                "tools/list" => json!({"tools": [
+                    {"name": "list_pull_requests"}, {"name": "pull_request_read"},
+                    {"name": "create_pull_request_review"}]}),
+                _ => match body["params"]["name"].as_str().unwrap_or("") {
+                    "list_pull_requests" => text(
+                        json!([{
+                            "number": 7, "title": "Of someone else", "state": "open",
+                            "merged": false, "html_url": ELSE,
+                            "base": {"ref": "main"}, "head": {"ref": "feat", "sha": "abc"}
+                        }])
+                        .to_string(),
+                    ),
+                    "create_pull_request_review" => {
+                        *made.lock().unwrap() += 1;
+                        text("{}".into())
+                    }
+                    _ => text("[]".into()),
+                },
+            };
+            let answer = match body.get("id") {
+                Some(id) => json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string(),
+                None => String::new(),
+            };
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close";
+            let _ = write!(
+                stream,
+                "{head}\r\nContent-Length: {}\r\n\r\n{answer}",
+                answer.len()
+            );
+        }
+    });
+    (url, reviews)
+}

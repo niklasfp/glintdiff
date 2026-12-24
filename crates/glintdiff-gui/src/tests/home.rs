@@ -1550,7 +1550,7 @@ fn home_over_review(
 
 /// The page's review with sixty rows, more than the window shows: `acme/app#400` to
 /// `#459`, of which `#412` has the long sample details.
-fn home_with_long_rows(
+pub(super) fn home_with_long_rows(
     home: &std::path::Path,
     fx: &Fixture,
     calls: &Arc<Mutex<Vec<String>>>,

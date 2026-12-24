@@ -1,5 +1,5 @@
-//! The side Changed: what part of the review its list holds, which file is next, the changed
-//! symbols under the file in the pane, and what its panel on the right shows.
+//! The side Changed: what part of the review its list holds, which file is next, and what its
+//! panel on the right shows.
 //!
 //! The parts of a review and what each says come from `glintdiff_core::review_scope`. The bar
 //! of every file is `review_bar`, and the panel's Finish review and Hand off are `finish_ui`.
@@ -17,12 +17,10 @@ use glintdiff_core::git::DiffTarget;
 use glintdiff_core::review_scope::MarkOutcome;
 use glintdiff_core::review_scope::{self, Scope};
 use glintdiff_core::store::{DiffSide, ReviewStatus};
-use glintdiff_core::symbol_list::SymbolList;
 use rune::{Cursor, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::Kit;
 
 use crate::finish_ui::{FinishUi, SideForm};
-use crate::focus_ui::NavHeading;
 use crate::frame_ui::WindowTab;
 use crate::review_bar::BarUi;
 use crate::rows::NavRows;
@@ -52,9 +50,6 @@ const SCOPE_MENU_HEIGHT: f32 = 420.0;
 /// What the side Changed knows beyond the review.
 #[derive(Default)]
 pub struct ChangesUi {
-    /// The changed symbols of the file in the pane. Unlike the side panel's list of Code it
-    /// holds them also while the pane shows the whole file.
-    pub(crate) symbols: SymbolList,
     /// The list of parts is open, with its cursor on this one.
     pub(crate) scope: Option<usize>,
     /// Where the button that opens it was last drawn.
@@ -94,8 +89,9 @@ pub struct NextFile {
 pub(crate) enum GoOn {
     /// Marks this file and goes to the next one to review.
     MarkAndGo(String),
-    /// Marks this file, the last one of the list that was left.
-    MarkLast,
+    /// Marks this file, the last one of the list that was left. So many files the list does not
+    /// show are left too.
+    MarkLast(usize),
     /// Goes to the next one to review: this one is, or cannot be marked here.
     Go(String),
     /// The list has nothing left to review, but it does not show these many files that are.
@@ -220,7 +216,7 @@ impl AppState {
         match self.next_file().filter(|next| next.to_review) {
             Some(next) if can_mark => GoOn::MarkAndGo(next.path),
             Some(next) => GoOn::Go(next.path),
-            None if can_mark => GoOn::MarkLast,
+            None if can_mark => GoOn::MarkLast(self.left_out_of_list(&self.nav_rows())),
             None => match self.left_out_of_list(&self.nav_rows()) {
                 0 => match self.summary.elsewhere.sentence() {
                     Some(left) => GoOn::Elsewhere(left),
@@ -270,7 +266,7 @@ impl AppState {
                 }
             }
             GoOn::Go(next) => self.open_changed_file(&next, tx),
-            GoOn::MarkLast => {
+            GoOn::MarkLast(_) => {
                 if self.mark_shown_file(ReviewStatus::Reviewed) {
                     self.reload_shown_file();
                 }
@@ -284,48 +280,10 @@ impl AppState {
     /// The list shows every changed file: no filter and no closed group.
     fn show_every_changed_file(&mut self) {
         self.nav_filter = NavFilter::All;
+        self.clear_list_search();
         self.collapsed_buckets.clear();
         self.collapsed_dirs.clear();
         self.nav_rows_changed();
-    }
-
-    // ----- The symbols of the file in the pane --------------------------------------------
-
-    /// The changed symbols listed under the selected file, on Changed.
-    pub(crate) fn file_symbols(&self) -> Option<&SymbolList> {
-        let symbols = &self.changes.symbols;
-        (self.view() == WorkspaceView::Review
-            && symbols.path().is_some()
-            && symbols.path() == self.selected_path.as_deref())
-        .then_some(symbols)
-    }
-
-    /// Follows the file in the pane. Called with [`AppState::sync_symbol_list`].
-    pub(crate) fn sync_file_symbols(&mut self) {
-        match &self.focused {
-            Some(focused) => self
-                .changes
-                .symbols
-                .show_changed(&focused.stat.path, &focused.changed_symbols),
-            None => self.changes.symbols.clear(),
-        }
-        if matches!(self.nav_cursor, Some(NavHeading::Symbol(item))
-            if item >= self.changes.symbols.items().len())
-        {
-            self.nav_cursor = None;
-        }
-    }
-
-    /// Goes to the line of a symbol under the selected file.
-    pub(crate) fn open_file_symbol(&mut self, item: usize, tx: &mut Tx) {
-        let Some(symbols) = self.file_symbols() else {
-            return;
-        };
-        let target = symbols.items().get(item).and_then(|item| item.target());
-        let path = symbols.path().map(str::to_string);
-        if let Some(((side, line), path)) = target.zip(path) {
-            self.navigate_to_target(path, line, side, true, Some(tx));
-        }
     }
 
     // ----- The part of the review ---------------------------------------------------------
@@ -537,7 +495,7 @@ impl AppState {
 /// The controls of the page's bar: every file of the review, and how the diff is drawn.
 pub(crate) fn page_controls(controls: El, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     controls
-        .child(crate::review_bar::render(s, theme, kit))
+        .child(crate::review_bar::render(s, theme))
         .child(progress(s, theme, kit))
         .child(layout_buttons(s, theme, kit))
 }
@@ -930,69 +888,6 @@ pub(crate) fn bucket_title(bucket: glintdiff_core::classify::TriageBucket) -> &'
     }
 }
 
-/// A changed symbol under its file: how it changed, what it is and its name. A press goes to
-/// its line.
-pub(crate) fn symbol_row(s: &AppState, item: usize, theme: &GuiTheme, kit: &Kit) -> El {
-    use glintdiff_core::ast::SymbolChangeKind;
-    let symbols = &s.changes.symbols;
-    let Some(symbol) = symbols.items().get(item) else {
-        return el();
-    };
-    let here = s
-        .cursor_line()
-        .and_then(|(side, line)| symbols.current_row(side, line))
-        == Some(item);
-    let heading = NavHeading::Symbol(item);
-    let under_cursor = s.focused_pane() == FocusPane::Files && s.nav_cursor_is_on(&heading);
-    let mut line = row()
-        .key(format!("nav-symbol-{item}"))
-        .w_full()
-        .pl(26.0 + symbols.indent(item) as f32 * 12.0)
-        .pr(8.0)
-        .py(3.0)
-        .gap(6.0)
-        .center_y()
-        .radius(5.0)
-        .cursor(Cursor::Pointer)
-        .hover(theme.hover)
-        .on_press(move |st: &mut AppState, tx: &mut Tx| {
-            st.nav_cursor = Some(NavHeading::Symbol(item));
-            st.open_file_symbol(item, tx);
-        });
-    if under_cursor {
-        line = line.fill(theme.selected_bg).border(1.0, theme.border_focus);
-    }
-    if let Some(change) = symbol.change {
-        let color = match change {
-            SymbolChangeKind::Added => theme.good,
-            SymbolChangeKind::Modified => theme.warn,
-            SymbolChangeKind::Removed => theme.crit,
-        };
-        line = line.child(
-            text(change.badge())
-                .font(theme.mono_small(kit))
-                .color(color),
-        );
-    }
-    line.child(
-        text(symbol.kind.short_label())
-            .font(theme.mono_small(kit))
-            .color(theme.muted),
-    )
-    .child(
-        text(symbol.name.clone())
-            .grow(1.0)
-            .min_w(0.0)
-            .truncate()
-            .font(theme.small(kit))
-            .color(if here {
-                theme.accent
-            } else {
-                theme.ink_secondary
-            }),
-    )
-}
-
 // ----- The end of a file ------------------------------------------------------------------
 
 /// The last row of a file: which file is next and the button that goes there. `stamp` is the
@@ -1009,8 +904,12 @@ pub(crate) fn next_file_row_el(s: &AppState, stamp: u64, theme: &GuiTheme, kit: 
             Some("Mark reviewed and go on"),
         ),
         GoOn::Go(next) => ("Next to review:".to_string(), Some(next), Some("Go on")),
-        GoOn::MarkLast => (
-            "The last file left to review.".to_string(),
+        GoOn::MarkLast(left_out) => (
+            match left_out {
+                0 => "The last file left to review.".to_string(),
+                1 => "The last file of the list. 1 more it does not show is left.".to_string(),
+                n => format!("The last file of the list. {n} more it does not show are left."),
+            },
             None,
             Some("Mark reviewed"),
         ),
@@ -1123,4 +1022,25 @@ pub(crate) fn changes_scene(s: &mut AppState, pull_request: bool) {
         s.all_comments.splice(0..0, comments);
         s.refresh_comment_bodies();
     }
+}
+
+/// A review that is half done: every other run of files is reviewed, with a few that changed
+/// since. Nothing is stored.
+pub(crate) fn half_reviewed_scene(s: &mut AppState) {
+    use glintdiff_core::store::DerivedStatus;
+
+    changes_scene(s, false);
+    let order = s.review_bar_versioned().0;
+    let count = order.files.len();
+    for (at, file) in order.files.iter().enumerate() {
+        let status = match at {
+            _ if at % 23 == 7 => DerivedStatus::Stale,
+            _ if at < count / 3 || (at / 6) % 3 == 0 => DerivedStatus::Reviewed,
+            _ => continue,
+        };
+        s.entries[file.entry].status = status;
+    }
+    let done = |e: &&glintdiff_core::ReviewedFileEntry| e.status == DerivedStatus::Reviewed;
+    s.summary.reviewed_files = s.entries.iter().filter(done).count();
+    s.nav_rows_changed();
 }

@@ -1877,6 +1877,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 hunk_statuses: Vec::new(),
                 hunk_progress: FileHunkProgress::default(),
+                symbols: Vec::new(),
                 changed_symbols: Vec::new(),
                 file_status: DerivedStatus::Unreviewed,
                 shown_reviewed: false,

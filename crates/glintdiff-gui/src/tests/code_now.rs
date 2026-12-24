@@ -1093,12 +1093,7 @@ fn the_headings_about_a_file_are_in_line_with_what_is_below_them() {
     rt.update(|s, _| s.show_inspector_tab(InspectorTab::FileInfo));
     settle(&mut rt);
     let row = text_starts(&rt, "Path");
-    for heading in [
-        "Outline",
-        "About this file",
-        "Recent commits",
-        "Who knows it, by commits",
-    ] {
+    for heading in ["Recent commits", "Who knows it, by commits"] {
         let at = text_starts(&rt, heading);
         assert!(
             (at - row).abs() < 0.5,

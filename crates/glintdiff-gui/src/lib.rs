@@ -35,6 +35,7 @@ pub mod home_detail_ui;
 pub mod home_ui;
 pub mod link_card_ui;
 pub mod links_ui;
+pub mod list_header;
 pub mod login_env;
 pub mod markdown_ui;
 pub mod mermaid_ui;
@@ -43,6 +44,7 @@ pub mod open_items;
 pub mod overview_rail_ui;
 pub mod overview_ui;
 mod overview_view;
+pub mod pane_line;
 pub mod panel_toggle;
 pub(crate) mod parked_pane;
 pub mod places;
@@ -118,7 +120,7 @@ use glintdiff_core::store::{
     AnchorKind, CommentEdit, DerivedStatus, DiffSide, EditOutcome, NewComment, ReviewComment,
     ReviewStatus,
 };
-use glintdiff_core::symbol_list::SymbolList;
+use glintdiff_core::symbol_list::{SymbolItem, SymbolList};
 use glintdiff_core::theme::{Theme, ThemeAppearance, ThemeRegistry};
 use glintdiff_core::watch::DirtyWatcher;
 use glintdiff_core::worker::NavTarget;
@@ -144,7 +146,7 @@ use crate::worker::{AfterReload, Background};
 use glintdiff_core::preview::PreviewKind;
 
 /// What the status bar says while a `g` waits for its second key.
-const G_CHORD_HINT: &str = "g: g top, d definition, b blame, p parent, t/T tab, c commits, w switch to, v changes/code, / search, f find, r uses, F filter, o/O commit of this version, a ask/code, y request";
+const G_CHORD_HINT: &str = "g: g top, d definition, b blame, p parent, t/T tab, c commits, w switch to, v changes/code, / search, f find, r uses, F filter, s outline, o/O commit of this version, a ask/code, y request";
 
 pub const DEFAULT_NAV_WIDTH: f32 = 290.0;
 pub const MIN_NAV_WIDTH: f32 = 180.0;
@@ -220,7 +222,7 @@ impl NavScope {
     }
 }
 
-/// File navigator grouping mode (parity with TUI).
+/// The order the changed files are listed in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NavViewMode {
     #[default]
@@ -232,6 +234,15 @@ pub enum NavViewMode {
 }
 
 impl NavViewMode {
+    /// In the order of the menu, which is the one `t` goes through.
+    pub const ALL: [Self; 5] = [
+        Self::TriageGroups,
+        Self::DirectoryTree,
+        Self::FlatChurn,
+        Self::FlatPath,
+        Self::FlatUnreviewed,
+    ];
+
     pub fn next(self) -> Self {
         match self {
             Self::TriageGroups => Self::DirectoryTree,
@@ -244,11 +255,11 @@ impl NavViewMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::TriageGroups => "Triage",
-            Self::DirectoryTree => "Tree",
-            Self::FlatChurn => "Churn",
-            Self::FlatPath => "Path",
-            Self::FlatUnreviewed => "Unreviewed",
+            Self::TriageGroups => "Groups",
+            Self::DirectoryTree => "Folders",
+            Self::FlatChurn => "Largest change first",
+            Self::FlatPath => "By path",
+            Self::FlatUnreviewed => "Unreviewed first",
         }
     }
 }
@@ -458,6 +469,10 @@ pub enum PaletteAction {
     CrossOver,
     /// Hide or show the file list.
     ToggleFileList,
+    ResetPaneSizes,
+    GoToOutline,
+    ToggleOutline,
+    ChangedOrAllSymbols,
     /// Show the comments beside the changes, or hide them.
     ToggleComments,
     /// Search the whole repository (`⇧⌘F`).
@@ -466,8 +481,10 @@ pub enum PaletteAction {
     FindInFile,
     /// The textual references of the symbol under the cursor (`gr`).
     FindReferences,
-    /// Put the keyboard in the sidebar's repository path filter (`gF`).
+    /// Put the keyboard in the filter field of the list of files (`gF`).
     FilterFilesByPath,
+    /// List the changed files in this order.
+    SetListOrder(NavViewMode),
     /// The next language of the repository tree.
     CycleFileLanguage,
     /// Show or hide the generated and vendored files of the tree.
@@ -504,7 +521,7 @@ fn repo_view_commands() -> [(&'static str, Option<&'static str>, PaletteAction);
             PaletteAction::FindReferences,
         ),
         (
-            "Filter Files by Path",
+            "Filter Files by Name or Folder",
             Some("gF"),
             PaletteAction::FilterFilesByPath,
         ),
@@ -754,11 +771,15 @@ pub struct AppState {
 
     pub nav_open: bool,
     pub nav_width: f32,
+    /// The lines between the panes, as they are dragged.
+    pub pane_lines: pane_line::PaneLines,
     pub nav_scope: NavScope,
     pub nav_mode: NavViewMode,
     pub nav_filter: NavFilter,
     pub collapsed_buckets: HashSet<TriageBucket>,
     pub collapsed_dirs: HashSet<String>,
+    /// The header of the lists of files.
+    pub list_ui: list_header::ListUi,
     pub repo_files: Vec<String>,
     /// What the tree knows about each listed file: its language, and whether it is generated
     /// or vendored. Read on the worker thread once per listing.
@@ -770,13 +791,13 @@ pub struct AppState {
     pub repo_files_target: Option<DiffTarget>,
     /// The repository file listing stopped at its cap, so the tree is incomplete.
     pub repo_files_truncated: bool,
-    /// Repo View's tree filters: path substring, one language, hide generated and vendored.
+    /// What the lists of files are filtered by: a part of the path for both, and for all files
+    /// also one language and whether generated and vendored ones are hidden.
     pub tree_filters: TreeFilters,
-    /// The listed files the filters show, and how many of the listing they are, worked out
+    /// The files of the repository the filters show, worked out
     /// when the listing or a filter changed: never while a frame is drawn.
     pub repo_files_shown: Vec<String>,
-    pub repo_files_summary: Option<String>,
-    /// The sidebar's path filter field.
+    /// The filter field of the lists.
     pub tree_filter_path: TextEdit,
     /// What Code knows beyond the file in its pane.
     pub code: code_ui::CodeUi,
@@ -808,13 +829,12 @@ pub struct AppState {
     pub inspector_open: bool,
     pub inspector_width: f32,
     pub inspector_tab: InspectorTab,
-    /// The AST Symbols tab: symbols of the focused file, the filter and the cursor (shared
-    /// model with the TUI).
+    /// The Outline: the symbols of the file in the main pane, the search in them and the
+    /// cursor.
     pub symbols: SymbolList,
-    /// The text field the filter of the AST Symbols tab is typed into.
+    /// The text field the search of the Outline is typed into.
     pub symbol_filter: TextEdit,
-    /// The keyboard focus is in the AST Symbols tab: its cursor row shows.
-    pub symbol_list_focused: bool,
+    pub outline: symbols_ui::OutlineUi,
 
     /// The pane that has the keyboard. Read it through [`AppState::focused_pane`]: a hidden
     /// pane cannot have it.
@@ -1237,6 +1257,7 @@ impl AppState {
             pending_repo_handoff: None,
             nav_open: true,
             nav_width: DEFAULT_NAV_WIDTH,
+            pane_lines: pane_line::PaneLines::default(),
             nav_scope: if opening_view == WorkspaceView::Repo {
                 NavScope::AllFiles
             } else {
@@ -1246,6 +1267,7 @@ impl AppState {
             nav_filter: NavFilter::All,
             collapsed_buckets,
             collapsed_dirs: HashSet::new(),
+            list_ui: list_header::ListUi::default(),
             repo_files: Vec::new(),
             repo_file_info: Vec::new(),
             repo_files_loaded: false,
@@ -1254,7 +1276,6 @@ impl AppState {
             repo_files_truncated: false,
             tree_filters: TreeFilters::default(),
             repo_files_shown: Vec::new(),
-            repo_files_summary: None,
             tree_filter_path: TextEdit::default(),
             code: code_ui::CodeUi::default(),
             search: None,
@@ -1271,7 +1292,7 @@ impl AppState {
             inspector_tab: InspectorTab::default_for(opening_view),
             symbols: SymbolList::default(),
             symbol_filter: TextEdit::default(),
-            symbol_list_focused: false,
+            outline: symbols_ui::OutlineUi::default(),
             focus: FocusPane::default(),
             nav_cursor: None,
             file_info_cursor: 0,
@@ -1545,7 +1566,7 @@ impl AppState {
                 Some(format!("bucket:{}", bucket.label()))
             }
             Some(focus_ui::NavHeading::Dir(dir)) => Some(format!("dir:{dir}")),
-            Some(focus_ui::NavHeading::Symbol(_)) | None => self.selected_path.clone(),
+            None => self.selected_path.clone(),
         }
     }
 
@@ -1612,13 +1633,13 @@ impl AppState {
         }
     }
 
-    /// The place of the row at the top of the file list ([`rows::NavRows::place_of`]), or `None` while the list does not show it: another
+    /// The row at the top of the file list, or `None` while the list does not show it: another
     /// tab is on screen, the list is hidden, or it has not been brought back to its row yet.
     pub(crate) fn nav_top_row(&self) -> Option<usize> {
         let in_view = self.nav_rows_in_view();
         let shows =
             self.tab_shows_file() && self.pending_nav_scroll.is_none() && !self.search_list_shown();
-        (shows && !in_view.is_empty()).then(|| self.nav_rows().place_of(in_view.start))
+        (shows && !in_view.is_empty()).then_some(in_view.start)
     }
 
     /// Brings the file list back to the row it had at its top, once the list is on screen and
@@ -1641,10 +1662,11 @@ impl AppState {
         }
         self.pending_nav_scroll = None;
         let rows = self.nav_rows();
-        let Some(row) = rows.row_of_place(row) else {
+        // Or the last one, when the list is shorter now.
+        let Some(last) = rows.len().checked_sub(1) else {
             return false;
         };
-        let key = rows.key(row, &self.entries);
+        let key = rows.key(row.min(last), &self.entries);
         tx.scroll_to_anchor(rune::ScrollAnchor::new(key, 0.0));
         true
     }
@@ -1792,23 +1814,14 @@ impl AppState {
         &self.repo_files_shown
     }
 
-    /// How many files the filters show, while they show fewer than all of them.
-    pub fn tree_filter_summary(&self) -> Option<&str> {
-        self.repo_files_summary.as_deref()
-    }
-
-    /// Works out what the tree shows and how many files that is. Called when the listing or a
+    /// Works out what the tree shows. Called when the listing or a
     /// filter changes, never while a frame is drawn.
     pub(crate) fn refresh_repo_files_shown(&mut self) {
-        let shown: Vec<String> = if self.repo_file_info.is_empty() {
+        self.repo_files_shown = if self.repo_file_info.is_empty() {
+            let needle = self.tree_filters.needle();
             self.repo_files
                 .iter()
-                .filter(|path| {
-                    self.tree_filters.path.is_empty()
-                        || path
-                            .to_lowercase()
-                            .contains(&self.tree_filters.path.to_lowercase())
-                })
+                .filter(|path| TreeFilters::is_in_path(path, &needle))
                 .cloned()
                 .collect()
         } else {
@@ -1817,31 +1830,11 @@ impl AppState {
                 .map(|info| info.path.clone())
                 .collect()
         };
-        let total = if self.repo_file_info.is_empty() {
-            self.repo_files.len()
-        } else {
-            self.repo_file_info.len()
-        };
-        self.repo_files_summary = self
-            .tree_filters
-            .summary(shown.len(), total)
-            .map(|summary| summary.to_string());
-        self.repo_files_shown = shown;
     }
 
     /// The languages the tree holds, for the language chip.
     pub fn tree_languages(&self) -> Vec<String> {
         TreeFilters::languages(&self.repo_file_info)
-    }
-
-    /// Applies the path typed into the sidebar's filter field.
-    pub fn sync_tree_filter_path(&mut self) {
-        let typed = self.tree_filter_path.text.clone();
-        if self.tree_filters.path == typed {
-            return;
-        }
-        self.tree_filters.path = typed;
-        self.nav_rows_changed();
     }
 
     /// Moves the language filter to the next language of the tree, or to all of them.
@@ -1867,17 +1860,6 @@ impl AppState {
         self.nav_rows_changed();
     }
 
-    /// Puts the keyboard in Repo View's path filter field (`gF`).
-    pub fn focus_tree_filter(&mut self) {
-        self.switch_workspace_view(WorkspaceView::Repo, None);
-        if !self.list_shown() {
-            self.toggle_file_list();
-        }
-        self.show_code_list(search_ui::CodeList::Files);
-        self.focus = FocusPane::Files;
-        self.pending_focus = Some(TREE_FILTER_INPUT_KEY);
-    }
-
     /// Moves keyboard focus to the diff or source overview rail so arrow / `j`/`k`/`n`/`p` keys
     /// step through marks and announce them. `Esc` returns focus to the main pane.
     pub fn focus_overview_rail(&mut self) {
@@ -1896,9 +1878,7 @@ impl AppState {
 
     /// Shows the whole repository tree again.
     pub fn clear_tree_filters(&mut self) {
-        self.tree_filters = TreeFilters::default();
-        self.tree_filter_path = TextEdit::default();
-        self.nav_rows_changed();
+        self.restore_list_filters(TreeFilters::default());
     }
 
     /// The identifier under the cursor in the file the main pane shows, for `gr`.
@@ -2087,20 +2067,6 @@ impl AppState {
         self.jump_to_review_from_repo(tx);
     }
 
-    /// Opens every folder above `path` in the navigator's tree.
-    pub(crate) fn expand_parents_of(&mut self, path: &str) {
-        let mut parent = std::path::Path::new(path)
-            .parent()
-            .map(std::path::Path::to_path_buf);
-        while let Some(dir) = parent {
-            let dir = dir.to_string_lossy().replace('\\', "/");
-            self.collapsed_dirs.remove(&dir);
-            parent = std::path::Path::new(&dir)
-                .parent()
-                .map(std::path::Path::to_path_buf);
-        }
-    }
-
     /// Shows `tab` in the side panel and opens the panel when it is hidden (`gt`, `gT`). The
     /// keyboard stays with the pane that has it. The pull request is no tab of the panel: it is
     /// the Overview.
@@ -2157,6 +2123,7 @@ impl AppState {
         let Some(ws) = &self.workspace else {
             return false;
         };
+        let context = context.for_question(question);
         let launch = self.turn_launch(ws, context.question(question));
         self.assistant
             .begin_turn_about(question, Subject::of(&context));
@@ -2401,14 +2368,6 @@ impl AppState {
         self.palette_index = 0;
         self.palette_query = TextEdit::default();
         self.pending_focus = Some(PALETTE_INPUT_KEY);
-    }
-
-    /// Toggles collapsed state of a directory in the file tree (preserved across reloads).
-    pub fn toggle_dir_collapsed(&mut self, dir_path: &str) {
-        if !self.collapsed_dirs.remove(dir_path) {
-            self.collapsed_dirs.insert(dir_path.to_string());
-        }
-        self.nav_rows_changed();
     }
 
     /// Toggles between `Diff` and read-only `Source` view for the currently selected file.
@@ -3684,6 +3643,14 @@ impl AppState {
                     PaletteAction::ShowTab(frame_ui::WindowTab::Code),
                 ),
                 ("Toggle File List", Some("b"), PaletteAction::ToggleFileList),
+                ("Reset Pane Sizes", None, PaletteAction::ResetPaneSizes),
+                ("Go to Outline", Some("gs"), PaletteAction::GoToOutline),
+                ("Show or Hide Outline", None, PaletteAction::ToggleOutline),
+                (
+                    "Outline: Changed or All Symbols",
+                    Some("a"),
+                    PaletteAction::ChangedOrAllSymbols,
+                ),
                 ("Toggle Comments", Some("i"), PaletteAction::ToggleComments),
                 ("Toggle Side Panel", None, PaletteAction::ToggleInspector),
                 (
@@ -3713,7 +3680,7 @@ impl AppState {
                     PaletteAction::FindReferences,
                 ),
                 (
-                    "Filter Files by Path",
+                    "Filter Files by Name or Folder",
                     Some("gF"),
                     PaletteAction::FilterFilesByPath,
                 ),
@@ -3733,6 +3700,18 @@ impl AppState {
                     PaletteAction::ClearFileFilters,
                 ),
             ]);
+            if self.view() == WorkspaceView::Review {
+                commands.extend(NavViewMode::ALL.map(|order| {
+                    let name = match order {
+                        NavViewMode::TriageGroups => "Order: Groups",
+                        NavViewMode::DirectoryTree => "Order: Folders",
+                        NavViewMode::FlatChurn => "Order: Largest Change First",
+                        NavViewMode::FlatPath => "Order: By Path",
+                        NavViewMode::FlatUnreviewed => "Order: Unreviewed First",
+                    };
+                    (name, Some("t"), PaletteAction::SetListOrder(order))
+                }));
+            }
             // Code Mode is offered only where it can be.
             if self.code_mode_offered() {
                 commands.push((
@@ -4032,6 +4011,10 @@ impl AppState {
                 | PaletteAction::ShowHome
                 | PaletteAction::ShowReviewQueue
                 | PaletteAction::RefreshReviewQueue
+                | PaletteAction::ResetPaneSizes
+                | PaletteAction::GoToOutline
+                | PaletteAction::ToggleOutline
+                | PaletteAction::ChangedOrAllSymbols
         );
         if !stays_on_page {
             self.close_home();
@@ -4077,6 +4060,12 @@ impl AppState {
             PaletteAction::ToggleInspector => self.toggle_side_panel(),
             PaletteAction::ToggleComments => self.toggle_comments(),
             PaletteAction::ToggleFileList => self.toggle_file_list(),
+            PaletteAction::ResetPaneSizes => self.reset_pane_lines(),
+            PaletteAction::GoToOutline => self.go_to_outline(),
+            PaletteAction::ToggleOutline => self.toggle_outline(),
+            PaletteAction::ChangedOrAllSymbols => {
+                self.switch_changed_symbols();
+            }
             PaletteAction::ShowTab(tab) => self.show_tab(tab, None),
             PaletteAction::CrossOver => self.cross_over(None),
             PaletteAction::ToggleFileTime => self.toggle_file_time(),
@@ -4134,6 +4123,7 @@ impl AppState {
             PaletteAction::FindInFile => self.open_find_in_file(),
             PaletteAction::FindReferences => self.open_references(None),
             PaletteAction::FilterFilesByPath => self.focus_tree_filter(),
+            PaletteAction::SetListOrder(order) => self.set_list_order(order),
             PaletteAction::CycleFileLanguage => self.cycle_tree_language(),
             PaletteAction::ToggleGeneratedFiles => self.toggle_hide_generated(),
             PaletteAction::ClearFileFilters => self.clear_tree_filters(),
@@ -4200,6 +4190,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .with_fonts(ResolvedFonts::from_config(&s.effective_fonts()));
     let kit = theme.kit();
     s.frame.window_width.set(cx.window_width());
+    s.outline.window_height.set(cx.window_height());
     s.home.set_width(cx.window_width() - strip_ui::STRIP_WIDTH);
     let mut insets = cx.chrome_insets();
     insets.leading = insets.leading.max(cx.titlebar_inset());
@@ -4525,6 +4516,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return palette_key(s, e, tx);
     }
 
+    if s.list_ui.order_menu.is_some() {
+        s.pending_g = false;
+        list_header::order_menu_key(s, e, tx);
+        return true;
+    }
     if s.changes.scope.is_some() {
         s.pending_g = false;
         // Nothing behind the list takes a key while it is open.
@@ -4656,6 +4652,13 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     // Settings is over whatever the window shows, and has its own keys.
     if s.settings.open {
         return settings::settings_key(s, e, tx);
+    }
+
+    // `⌥←` / `⌥→`: the line beside the pane that has the keyboard, `⌥↑` / `⌥↓` the one above the
+    // Outline.
+    if s.step_pane_line(e) {
+        s.pending_g = false;
+        return true;
     }
 
     // While Home shows, over a review or alone, the keys are its own.
@@ -4804,10 +4807,17 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             }
             return true;
         }
+        if t == "s" && s.pending_g {
+            s.end_g_chord();
+            s.go_to_outline();
+            return true;
+        }
         if t == "F" && s.pending_g {
             s.end_g_chord();
             s.focus_tree_filter();
-            tx.focus_when_shown(TREE_FILTER_INPUT_KEY, false);
+            if let Some(field) = s.pending_focus {
+                tx.focus_when_shown(field, false);
+            }
             return true;
         }
         if t == "\\" {
@@ -4822,6 +4832,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     s.end_g_chord();
+
+    // The Outline has a few keys of its own while it has the keyboard.
+    if symbols_ui::outline_key(s, e, tx) {
+        return true;
+    }
 
     // The commits have keys of their own while they are shown.
     if commits_ui::commits_key(s, e, tx) {
@@ -5039,7 +5054,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             "t" => {
-                s.nav_mode = s.nav_mode.next();
+                s.set_list_order(s.nav_mode.next());
                 true
             }
             "o" => {
@@ -5581,6 +5596,7 @@ fn sample_raster_scene(
         },
         hunk_statuses: Vec::new(),
         hunk_progress: FileHunkProgress::default(),
+        symbols: Vec::new(),
         changed_symbols: Vec::new(),
         file_status: DerivedStatus::Unreviewed,
         shown_reviewed: false,
@@ -5849,11 +5865,10 @@ pub const SCENES: &[SceneDef] = &[
         s.peek_snippet = None;
         s.def_picker = None;
     }),
-    // The symbols of a file have a tab beside Code; Changes lists them under the file.
     ("inspector", |s| {
         s.show_tab(frame_ui::WindowTab::Code, None);
         s.inspector_open = true;
-        s.inspector_tab = InspectorTab::AstSymbols;
+        s.inspector_tab = InspectorTab::FileInfo;
         s.palette_open = false;
         s.composer_open = false;
         s.publish_open = false;
@@ -5867,6 +5882,12 @@ pub const SCENES: &[SceneDef] = &[
         symbols_scene(s, SymbolsScene::Filtered)
     }),
     ("symbols-empty", |s| symbols_scene(s, SymbolsScene::NoMatch)),
+    ("outline", |s| outline_scene(s, OutlineScene::Changed)),
+    ("outline-all", |s| outline_scene(s, OutlineScene::All)),
+    ("outline-elsewhere", |s| {
+        outline_scene(s, OutlineScene::Elsewhere)
+    }),
+    ("outline-off", |s| outline_scene(s, OutlineScene::Off)),
     ("comments", |s| {
         s.inspector_open = true;
         s.inspector_tab = InspectorTab::Comments;
@@ -6118,6 +6139,33 @@ pub const SCENES: &[SceneDef] = &[
     ("hand-off", |s| {
         changes_ui::changes_scene(s, false);
         s.open_hand_off();
+    }),
+    ("pane-lines", |s| {
+        // The line of the list as it is under the pointer, the other one at rest.
+        changes_ui::changes_scene(s, false);
+        s.inspector_open = true;
+        s.pane_lines.lit = Some(pane_line::PaneLine::List);
+    }),
+    ("changes-half-reviewed", changes_ui::half_reviewed_scene),
+    ("changes-bar-tooltip", |s| {
+        changes_ui::half_reviewed_scene(s);
+        s.inspector_open = true;
+        s.point_at_end_of_bar();
+    }),
+    ("changes-filter", |s| {
+        // A part of the open file's name, so that something is found in any repository.
+        changes_ui::changes_scene(s, false);
+        let path = s.selected_path.clone().unwrap_or_default();
+        let name = path.rsplit('/').next().unwrap_or_default();
+        list_header::filter_scene(s, &name.chars().take(2).collect::<String>());
+    }),
+    ("changes-filter-empty", |s| {
+        changes_ui::changes_scene(s, false);
+        list_header::filter_scene(s, "no such file");
+    }),
+    ("changes-order", |s| {
+        changes_ui::changes_scene(s, false);
+        s.toggle_order_menu();
     }),
     ("changes-scopes", |s| {
         changes_ui::changes_scene(s, false);
@@ -6707,7 +6755,7 @@ pub const SCENES: &[SceneDef] = &[
         s.about_open = false;
         s.show_tab(frame_ui::WindowTab::Code, None);
         s.inspector_open = true;
-        s.inspector_tab = InspectorTab::AstSymbols;
+        s.inspector_tab = InspectorTab::FileInfo;
         let target = s
             .repo_files
             .iter()
@@ -7652,8 +7700,6 @@ fn symbols_scene(s: &mut AppState, scene: SymbolsScene) {
     s.peek_snippet = None;
     s.def_picker = None;
     s.show_tab(frame_ui::WindowTab::Code, None);
-    s.inspector_open = true;
-    s.inspector_tab = InspectorTab::AstSymbols;
 
     s.ensure_repo_files_loaded();
     let mut candidates: Vec<String> = s.selected_path.clone().into_iter().collect();
@@ -7683,9 +7729,8 @@ fn symbols_scene(s: &mut AppState, scene: SymbolsScene) {
         .map(|symbol| symbol.name.clone())
         .unwrap_or_default();
     s.activate_selected_symbol(None);
-    // The keyboard is in the tab, so its cursor row shows.
-    s.symbol_list_focused = true;
-    s.focus = FocusPane::Inspector;
+    // The keyboard is in the list, so its cursor row shows.
+    s.go_to_outline();
     match scene {
         SymbolsScene::Outline => {}
         SymbolsScene::Filtered => {
@@ -7696,8 +7741,71 @@ fn symbols_scene(s: &mut AppState, scene: SymbolsScene) {
     }
 }
 
-/// A scene of Repo View: the repository tree beside a source file, with the side panel on AST
-/// Symbols. The preview scene shows a Markdown file rendered in place of its text.
+enum OutlineScene {
+    Changed,
+    All,
+    /// A search that finds nothing among what changed and something in the whole file.
+    Elsewhere,
+    Off,
+}
+
+/// The Outline below the changed files, with the keyboard in it.
+fn outline_scene(s: &mut AppState, scene: OutlineScene) {
+    s.show_tab(frame_ui::WindowTab::Changes, None);
+    // The changed file with the most to show: changed symbols, and others beside them.
+    let paths: Vec<String> = s
+        .entries
+        .iter()
+        .take(SYMBOL_SCENE_FILES)
+        .map(|entry| entry.stat.path.clone())
+        .collect();
+    let mut best: Option<(usize, String)> = None;
+    for path in paths {
+        s.open_repo_file(&path, true);
+        let symbols = s.symbols.items();
+        let changed = symbols.iter().filter(|item| item.change.is_some()).count();
+        let score = changed.min(symbols.len() - changed);
+        if best.as_ref().is_none_or(|(most, _)| score > *most) {
+            best = Some((score, path));
+        }
+    }
+    if let Some((_, path)) = best {
+        s.select_file(&path);
+        // The reader is in a changed method.
+        let items = s.symbols.items();
+        let changed = |item: &SymbolItem| item.change.is_some() && item.new_line.is_some();
+        let method = (items.iter()).position(|item| changed(item) && item.depth > 0);
+        if let Some(item) = method.or_else(|| items.iter().position(changed)) {
+            s.activate_symbol(item, None);
+        }
+        // Its file is a few rows below the top of the list.
+        let row = s.nav_rows().row_of_file(&path, &s.entries);
+        s.pending_nav_scroll = row.map(|row| row.saturating_sub(4));
+    }
+    // A narrow window shows the list in place of the panel, as `b` does.
+    s.frame.list_brought_out = true;
+    s.go_to_outline();
+    match scene {
+        OutlineScene::Changed => {}
+        OutlineScene::All => s.show_changed_symbols(false),
+        OutlineScene::Elsewhere => {
+            let unchanged = |item: &&SymbolItem| item.change.is_none();
+            let others = s.symbols.items().iter().filter(unchanged);
+            let names: Vec<String> = others.map(|item| item.name.clone()).collect();
+            for name in names {
+                s.set_symbol_filter(&name);
+                if s.symbols.matches_elsewhere() > 0 {
+                    break;
+                }
+            }
+        }
+        OutlineScene::Off => s.toggle_outline(),
+    }
+    s.status_message = None;
+}
+
+/// A scene of Repo View: the repository tree beside a source file, with the side panel on what
+/// is known about the file. The preview scene shows a Markdown file rendered in place of its text.
 fn repo_view_scene(s: &mut AppState, preview: bool) {
     s.switch_workspace_view(WorkspaceView::Repo, None);
     s.ensure_repo_files_loaded();
@@ -7727,7 +7835,7 @@ fn repo_view_scene(s: &mut AppState, preview: bool) {
         }
     }
     s.inspector_open = true;
-    s.inspector_tab = InspectorTab::AstSymbols;
+    s.inspector_tab = InspectorTab::FileInfo;
     s.focus = FocusPane::Diff;
     if preview {
         s.toggle_preview();
@@ -8255,6 +8363,8 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.refresh_mermaid_theme(s.system_dark.get());
     changed |= s.preview.apply_pending_scroll(tx);
     changed |= s.apply_pending_scroll(tx);
+    changed |= s.follow_reader_in_outline(tx);
+    s.keep_window_layout();
     changed |= s.apply_home_scroll(tx);
     changed |= s.apply_settings_scroll(tx);
     changed |= s.keep_tab_scroll(tx);

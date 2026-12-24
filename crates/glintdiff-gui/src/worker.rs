@@ -1694,6 +1694,35 @@ impl AppState {
         self.start_jump(jump, true, tx);
     }
 
+    /// Goes to a line of the file whose change in one commit is in the pane, in that same diff.
+    pub(crate) fn go_to_line_in_commit(
+        &mut self,
+        path: String,
+        side: DiffSide,
+        line: u32,
+        tx: Option<&mut Tx>,
+    ) {
+        // The list can still be of a file the reader has left.
+        if !self.acts_on_shown_file() {
+            return;
+        }
+        if let Some(here) = self.current_jump_location() {
+            self.jump_history.push(here);
+        }
+        self.returning_to = None;
+        self.continue_diff_jump(PendingJump {
+            path,
+            line,
+            column: None,
+            side,
+            comment: None,
+            thread: None,
+            in_diff: true,
+            nearest: false,
+        });
+        self.flush_pending_scroll(tx);
+    }
+
     fn start_jump(&mut self, jump: PendingJump, record_history: bool, tx: Option<&mut Tx>) {
         self.start_jump_in(jump, false, record_history, tx);
     }
@@ -1927,7 +1956,10 @@ impl AppState {
             self.diff_opts.expand_all_context = true;
             let path = jump.path.clone();
             self.background.jump = Some(jump);
-            self.select_file(&path);
+            match self.focused_rev.clone() {
+                Some(rev) => self.load_commit_file(&path, &rev),
+                None => self.select_file(&path),
+            }
             return;
         }
         if !line_visible {

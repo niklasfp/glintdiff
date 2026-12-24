@@ -14,8 +14,8 @@ use crate::changes_ui::{
 };
 use crate::finish_ui::{COPY_PROMPT_KEY, FORM_COMMENTS_KEY, SEND_KEY, SideForm, VERDICTS_KEY};
 use crate::frame_ui::WindowTab;
-use crate::review_bar::{BarState, REVIEW_BAR_KEY, ReviewBar};
-use crate::{NavFilter, PUBLISH_INPUT_KEY};
+use crate::review_bar::{BarForm, BarState, Part, REVIEW_BAR_KEY, ReviewBar};
+use crate::{NavFilter, NavViewMode, PUBLISH_INPUT_KEY};
 
 pub(super) fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -45,6 +45,11 @@ pub(super) fn bar_of(state: &AppState) -> std::rc::Rc<ReviewBar> {
     state.review_bar_versioned().0
 }
 
+/// The parts of `bar` in the form it has at `width`.
+fn bar_parts(bar: &ReviewBar, width: f32) -> Vec<Part> {
+    bar.parts(width, bar.form(width, None))
+}
+
 fn bar_path(state: &AppState, at: usize) -> String {
     state.entries[bar_of(state).files[at].entry]
         .stat
@@ -61,8 +66,7 @@ fn listed_files(state: &AppState) -> Vec<usize> {
 /// Presses the middle of the part of the bar that `file` is in.
 fn press_bar_at(rt: &mut Runtime<AppState>, file: usize) {
     let [x, y, w, h] = element_rect(rt, REVIEW_BAR_KEY);
-    let part = bar_of(&rt.state)
-        .parts(w)
+    let part = bar_parts(&bar_of(&rt.state), w)
         .into_iter()
         .find(|part| part.files.contains(&file))
         .expect("every file is in a part");
@@ -105,20 +109,27 @@ fn assert_bar_is_the_list(state: &AppState) {
         assert!(file.listed);
     }
     for width in [160.0, 420.0, 900.0] {
-        let parts = bar.parts(width);
+        let form = bar.form(width, None);
+        let parts = bar.parts(width, form);
         let held: Vec<usize> = parts.iter().flat_map(|part| part.files.clone()).collect();
         assert_eq!(held, (0..bar.files.len()).collect::<Vec<_>>(), "{width}");
         for (part, next) in parts.iter().zip(parts.iter().skip(1)) {
-            assert!(next.x >= part.x + part.width, "parts lie over each other");
+            assert!(
+                next.x >= part.x + part.width - 0.01,
+                "parts lie over each other"
+            );
         }
         let last = parts.last().unwrap();
         assert!(
             (last.x + last.width - width).abs() < 0.1,
             "{width}: {last:?}"
         );
-        assert!(parts.iter().all(|part| part.width >= 2.0), "{width}");
+        if form == BarForm::Blocks {
+            assert!(parts.iter().all(|part| part.width >= 2.0), "{width}");
+        }
         for part in &parts {
-            let middle = bar.file_at(part.x + part.width / 2.0, width).unwrap();
+            let middle = part.x + part.width / 2.0;
+            let middle = bar.file_at(middle, width, form).unwrap();
             assert!(part.files.contains(&middle));
         }
     }
@@ -138,7 +149,7 @@ fn the_bar_of_a_review_of_one_file_is_that_file() {
     assert_eq!(rt.state.entries.len(), 1);
     assert_bar_is_the_list(&rt.state);
     let bar = bar_of(&rt.state);
-    assert_eq!(bar.parts(400.0).len(), 1);
+    assert_eq!(bar_parts(&bar, 400.0).len(), 1);
     assert_eq!((bar.current, bar.next), (Some(0), None));
     assert_eq!(
         bar.spoken,
@@ -150,7 +161,7 @@ fn the_bar_of_a_review_of_one_file_is_that_file() {
 }
 
 #[test]
-fn the_bar_of_two_thousand_files_is_the_list_with_small_files_joined() {
+fn the_bar_of_two_thousand_files_is_the_list_in_solid_bands() {
     let fx = create_rows_fixture(1996);
     let mut rt = window_of(&fx);
     assert_eq!(rt.state.entries.len(), 2000);
@@ -159,9 +170,11 @@ fn the_bar_of_two_thousand_files_is_the_list_with_small_files_joined() {
 
     let width = element_rect(&rt, REVIEW_BAR_KEY)[2];
     let bar = bar_of(&rt.state);
-    let parts = bar.parts(width);
-    assert!(parts.len() < 300, "{} parts in {width}", parts.len());
-    assert!(parts.iter().any(|part| part.files.len() > 1));
+    assert_eq!(bar.form(width, None), BarForm::Bands);
+    let parts = bar_parts(&bar, width);
+    assert_eq!(parts.len(), 2000, "every file has its place");
+    // One piece of colour for each group.
+    assert_eq!(bar.pieces(width).len(), bar.groups.len());
     // A large change is wider than a small one.
     let width_of = |path: &str| {
         let file = (0..bar.files.len()).find(|&at| bar_path(&rt.state, at) == path);
@@ -195,6 +208,222 @@ fn the_bar_of_two_thousand_files_is_the_list_with_small_files_joined() {
 }
 
 #[test]
+fn few_files_are_blocks_and_many_are_one_band_for_each_group() {
+    // The bar is about this wide in a window of 1320 points.
+    const WIDTH: f32 = 860.0;
+    for (files, form) in [
+        (5, BarForm::Blocks),
+        (60, BarForm::Blocks),
+        (224, BarForm::Bands),
+    ] {
+        let fx = create_rows_fixture(files - 4);
+        let mut rt = window_of(&fx);
+        show_whole_list(&mut rt);
+        assert_eq!(rt.state.entries.len(), files);
+        assert_bar_is_the_list(&rt.state);
+        let bar = bar_of(&rt.state);
+        assert_eq!(bar.form(WIDTH, None), form, "{files}");
+
+        // An untouched review is one calm piece for each group, with a gap between groups only.
+        let pieces = bar.pieces(WIDTH);
+        assert_eq!(pieces.len(), bar.groups.len(), "{files}");
+        assert!(bar.groups.len() > 1);
+        for pair in pieces.windows(2) {
+            let gap = pair[1].x - pair[0].x - pair[0].width;
+            assert!((4.0..6.0).contains(&gap), "{files}: {gap}");
+        }
+        assert!(pieces.iter().all(|piece| {
+            piece.state == BarState::NotReviewed && piece.listed && piece.width >= 8.0
+        }));
+    }
+}
+
+#[test]
+fn a_band_is_coloured_where_its_reviewed_and_changed_files_are() {
+    const WIDTH: f32 = 860.0;
+    let mut bar = ReviewBar {
+        groups: vec!["Source", "Docs"],
+        files: (0..224)
+            .map(|entry| crate::review_bar::BarFile {
+                entry,
+                weight: 10.0,
+                state: BarState::NotReviewed,
+                reviewed: 0.0,
+                commented: false,
+                listed: true,
+                group: usize::from(entry >= 200),
+            })
+            .collect(),
+        ..ReviewBar::default()
+    };
+    for file in &mut bar.files[..50] {
+        (file.state, file.reviewed) = (BarState::Reviewed, 1.0);
+    }
+    bar.files[20].state = BarState::Changed;
+    bar.files[20].reviewed = 0.0;
+    let parts = bar.parts(WIDTH, BarForm::Bands);
+    let at = |file: usize| parts[file].x + parts[file].width / 2.0;
+    let colour = |x: f32| {
+        // The last one drawn is on top.
+        let pieces = bar.pieces(WIDTH);
+        let over = |p: &&crate::review_bar::Piece| x >= p.x && x < p.x + p.width;
+        pieces.iter().rev().find(over).map(|p| p.state)
+    };
+    assert_eq!(colour(at(0)), Some(BarState::Reviewed));
+    assert_eq!(colour(at(20)), Some(BarState::Changed));
+    assert_eq!(colour(at(49)), Some(BarState::Reviewed));
+    assert_eq!(colour(at(51)), Some(BarState::NotReviewed));
+    assert_eq!(colour(at(223)), Some(BarState::NotReviewed));
+    // Two of green around the amber one, the rest of the source, and the docs.
+    assert_eq!(bar.pieces(WIDTH).len(), 5);
+    // One file of two thousand is still seen.
+    let one = |bar: &ReviewBar| {
+        let pieces = bar.pieces(WIDTH);
+        pieces
+            .iter()
+            .find(|p| p.state == BarState::Changed)
+            .map(|p| p.width)
+    };
+    assert!(one(&bar).unwrap() >= 2.0);
+
+    // Files the filter leaves out are quieter, and stay where they are.
+    for file in &mut bar.files[..50] {
+        file.listed = false;
+    }
+    assert_eq!(bar.parts(WIDTH, BarForm::Bands), parts);
+    assert!(bar.pieces(WIDTH).iter().any(|p| !p.listed));
+}
+
+#[test]
+fn the_form_of_the_bar_does_not_flicker_while_the_window_is_resized() {
+    let fx = create_rows_fixture(56);
+    let mut rt = window_of(&fx);
+    show_whole_list(&mut rt);
+    let bar = bar_of(&rt.state);
+    assert_eq!(bar.files.len(), 60);
+    // Over every width and back, a point at a time and shaking on the way.
+    let mut form = None;
+    let mut changes = 0;
+    let there = (200..1200).chain((200..1200).rev());
+    for width in there {
+        for shake in [0.0, 6.0, -6.0] {
+            let now = bar.form(width as f32 + shake, form);
+            changes += usize::from(form.is_some_and(|was| was != now));
+            form = Some(now);
+        }
+    }
+    assert_eq!(changes, 2, "to blocks once, and to bands once");
+}
+
+#[test]
+fn a_press_on_a_band_opens_the_file_the_text_names() {
+    let fx = create_rows_fixture(220);
+    let mut rt = window_of(&fx);
+    show_whole_list(&mut rt);
+    let [x, y, w, h] = element_rect(&rt, REVIEW_BAR_KEY);
+    let bar = bar_of(&rt.state);
+    assert_eq!(bar.form(w, None), BarForm::Bands);
+    for file in [3, 100, 223] {
+        let part = bar_parts(&bar, w)[file].clone();
+        let at = (x + part.x + part.width / 2.0, y + h / 2.0);
+        rt.pointer_move(at.0, at.1);
+        settle(&mut rt);
+        let (_, said, _) = accessible(&rt, crate::review_bar::REVIEW_BAR_TOOLTIP_KEY);
+        let path = bar_path(&rt.state, file);
+        let group = bar.groups[bar.files[file].group];
+        assert!(said.starts_with(&format!("{group} · {path} · +")), "{said}");
+        rt.pointer_down(at.0, at.1);
+        rt.pointer_up(at.0, at.1);
+        settle(&mut rt);
+        assert_eq!(rt.state.selected_path.as_deref(), Some(path.as_str()));
+    }
+}
+
+#[test]
+fn the_text_of_the_bar_lies_over_everything_and_whole_in_the_window() {
+    text_of_bar_is_over_everything((1320.0, 820.0));
+}
+
+#[test]
+fn the_text_of_the_bar_lies_over_everything_and_whole_in_a_narrow_window() {
+    text_of_bar_is_over_everything((760.0, 600.0));
+}
+
+/// The text of the bar is over all that is beside and below it, whole and readable, at both
+/// ends of the bar.
+fn text_of_bar_is_over_everything(window: (f32, f32)) {
+    use crate::review_bar::{REVIEW_BAR_TOOLTIP_KEY, TOOLTIP_PATH_KEY};
+    let fx = create_rows_fixture(56);
+    let deep = "a/folder/within/a/folder/that/goes/on/and/on/for/much/longer/than/any/window/\
+                of/this/size/has/room/for/in/one/line/the_file_at_the_end.rs";
+    for panel in [false, true] {
+        let mut rt = window_of(&fx);
+        rt.viewport = window;
+        rt.update(|s, _| s.inspector_open = panel);
+        show_whole_list(&mut rt);
+        settle(&mut rt);
+        let count = bar_of(&rt.state).files.len();
+        for file in [0, count - 1] {
+            let entry = bar_of(&rt.state).files[file].entry;
+            let name = rt.state.entries[entry].stat.path.clone();
+            for path in [name.as_str(), deep] {
+                rt.update(|s, _| {
+                    s.entries[entry].stat.path = path.to_string();
+                    s.nav_rows_changed();
+                });
+                rt.pointer_move(1.0, 1.0);
+                settle(&mut rt);
+                let [x, y, w, h] = element_rect(&rt, REVIEW_BAR_KEY);
+                // A long path can be in another place of the list.
+                let bar = bar_of(&rt.state);
+                let at = bar.files.iter().position(|f| f.entry == entry).unwrap();
+                let part = bar_parts(&bar, w)[at].clone();
+                rt.pointer_move(x + part.x + part.width / 2.0, y + h / 2.0);
+                settle(&mut rt);
+
+                let case = format!("panel {panel}, {path}");
+                let elements = rt.elements();
+                let tip_at = elements
+                    .iter()
+                    .position(|e| e.key.as_deref() == Some(REVIEW_BAR_TOOLTIP_KEY))
+                    .unwrap_or_else(|| panic!("no text: {case}"));
+                let tip = &elements[tip_at];
+                let [left, top, wide, tall] = tip.rect;
+                assert!(left >= 0.0 && left + wide <= window.0, "{case}: {tip:?}");
+                assert!(top >= y + h && top <= y + h + 12.0, "{case}: {tip:?}");
+                assert!(top + tall <= window.1, "{case}: {tip:?}");
+                assert_eq!(tip.fill.a, 1.0, "{case}");
+                assert_eq!(tip.visible, tip.rect, "cut off: {case}");
+                // Nothing is drawn after it, and nothing but the window is around it.
+                assert!(
+                    elements[tip_at..]
+                        .iter()
+                        .all(|e| e.path.starts_with(&tip.path)),
+                    "{case}: something is over it"
+                );
+                assert_eq!(tip.path.matches('/').count(), 1, "{}", tip.path);
+                assert!(tip.label.as_deref().unwrap().contains(path), "{case}");
+
+                // The name of the file is there, also when its folders are not.
+                let shown = element_rect(&rt, TOOLTIP_PATH_KEY);
+                assert!(shown[0] >= left && shown[0] + shown[2] <= left + wide);
+                let name_len = path.rsplit('/').next().unwrap().len() as f32;
+                assert!(shown[2] > name_len * 4.0, "{case}: {shown:?}");
+
+                // The pointer goes on along the bar and is not taken by the text.
+                rt.pointer_move(x + part.x + part.width / 2.0, y + h - 0.5);
+                settle(&mut rt);
+                assert!(rt.find(REVIEW_BAR_TOOLTIP_KEY).is_some(), "{case}");
+            }
+            rt.update(|s, _| {
+                s.entries[entry].stat.path = name.clone();
+                s.nav_rows_changed();
+            });
+        }
+    }
+}
+
+#[test]
 fn a_file_the_list_leaves_out_stays_in_the_bar_and_opens_from_it() {
     let fx = create_fixture();
     let mut rt = window_of(&fx);
@@ -221,12 +450,12 @@ fn the_bar_names_the_file_under_the_pointer_and_goes_by_the_arrow_keys() {
     let first = bar_path(&rt.state, 0);
     select(&mut rt, &first);
     let [x, y, w, h] = element_rect(&rt, REVIEW_BAR_KEY);
-    let second = bar_of(&rt.state).parts(w)[1].clone();
+    let second = bar_parts(&bar_of(&rt.state), w)[1].clone();
     rt.pointer_move(x + second.x + second.width / 2.0, y + h / 2.0);
     settle(&mut rt);
     let other = bar_path(&rt.state, 1);
     let (_, said, _) = accessible(&rt, crate::review_bar::REVIEW_BAR_TOOLTIP_KEY);
-    assert!(said.starts_with(&other), "{said}");
+    assert!(said.starts_with(&format!("Tests · {other} · +")), "{said}");
     assert!(said.ends_with(" · not reviewed · next"), "{said}");
 
     rt.update(|_, tx| tx.focus(REVIEW_BAR_KEY, true));
@@ -237,6 +466,109 @@ fn the_bar_names_the_file_under_the_pointer_and_goes_by_the_arrow_keys() {
     assert_eq!(
         focused_path(&rt.state),
         Some(bar_path(&rt.state, 0).as_str())
+    );
+}
+
+// ----- The names in the list ----------------------------------------------------------------
+
+/// The rows of files that are drawn: the path, the name and the folder of each.
+fn file_rows(
+    rt: &Runtime<AppState>,
+) -> Vec<(
+    rune::ElementInfo,
+    rune::ElementInfo,
+    Option<rune::ElementInfo>,
+)> {
+    let elements = rt.elements();
+    let part = |row: &rune::ElementInfo, part: &str| {
+        let path = format!("{}/path/{part}", row.path);
+        elements.iter().find(|e| e.path == path).cloned()
+    };
+    elements
+        .iter()
+        .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("file-row-")))
+        .map(|row| (row.clone(), part(row, "name").unwrap(), part(row, "folder")))
+        .collect()
+}
+
+/// With few files and with many, in a wide list and in the narrowest: the name of a file is
+/// there first and whole, its folder gives way, and what was cut is still said.
+#[test]
+fn a_row_of_the_list_has_the_whole_name_of_its_file_first() {
+    for files in [1, 56, 220] {
+        let fx = create_rows_fixture(files);
+        let mut rt = window_of(&fx);
+        let deep = "crates/a_crate/src/with/folders/in/folders/of/folders/and/more/of/them";
+        rt.update(|s, _| {
+            // Deep folders, a name of its own length for each file, and one at the top.
+            for (at, entry) in s.entries.iter_mut().enumerate() {
+                let name = format!("file_{at}_{}.rs", "x".repeat(at % 12));
+                entry.stat.path = match at {
+                    0 => name,
+                    _ => format!("{deep}/{name}"),
+                };
+            }
+            s.nav_mode = NavViewMode::FlatPath;
+        });
+        show_whole_list(&mut rt);
+        assert_eq!(rt.state.entries.len(), files + 4);
+        for width in [220.0, 320.0, 700.0] {
+            rt.update(move |s, _| s.nav_width = width);
+            settle(&mut rt);
+            let rows = file_rows(&rt);
+            assert!(rows.len() >= (files + 4).min(15), "{}", rows.len());
+            for (row, name, folder) in rows {
+                let path = row.key.as_deref().unwrap().strip_prefix("file-row-");
+                let path = path.unwrap();
+                let case = format!("{width}: {path}");
+                let (_, file) = path.rsplit_once('/').unwrap_or(("", path));
+                assert_eq!(name.text.as_deref(), Some(file), "{case}");
+                // Cut only where the row has no room for more of it, the folder gone first.
+                let room = folder.as_ref().map_or(0.0, |folder| folder.rect[2]);
+                assert!(!name.text_cut || room < 1.0, "the name is cut: {case}");
+                assert!(!name.text_cut || width < 300.0, "{case}");
+                // Under the pointer only what cannot be read in the row.
+                let cut = folder.as_ref().is_some_and(|folder| folder.text_cut);
+                assert_eq!(row.help.as_deref(), cut.then_some(path), "{case}");
+                // Read out in one piece, however much of it is drawn.
+                let said = row.accessible_name.as_deref().unwrap();
+                assert_eq!(said.matches(path).count(), 1, "{said}");
+                let Some(folder) = folder else {
+                    assert_eq!(path, file);
+                    continue;
+                };
+                assert_eq!(folder.text.as_deref(), Some(deep), "{case}");
+                assert_eq!(folder.text_cut, width < 700.0, "{case}");
+                assert!(folder.rect[0] >= name.rect[0] + name.rect[2], "{case}");
+                assert_ne!(folder.text_color, name.text_color, "{case}");
+            }
+        }
+    }
+}
+
+/// A name that is longer than the list is cut at its end, and only then.
+#[test]
+fn a_name_longer_than_the_list_is_cut_and_said_whole() {
+    let fx = create_fixture();
+    let mut rt = window_of(&fx);
+    let long = format!("src/{}.rs", "long_name_".repeat(12));
+    let path = long.clone();
+    rt.update(move |s, _| s.entries[0].stat.path = path);
+    show_whole_list(&mut rt);
+    let rows = file_rows(&rt);
+    let row = |path: &str| {
+        let key = format!("file-row-{path}");
+        let row = rows.iter().find(|r| r.0.key.as_deref() == Some(&key));
+        row.unwrap_or_else(|| panic!("no row for {path}"))
+    };
+    let (whole, name, _) = row(&long);
+    assert!(name.text_cut);
+    assert!(name.rect[0] + name.rect[2] <= whole.rect[0] + whole.rect[2]);
+    assert_eq!(whole.help.as_deref(), Some(long.as_str()));
+    assert!(
+        rows.iter()
+            .filter(|r| r.0.key != whole.key)
+            .all(|r| !r.1.text_cut)
     );
 }
 
@@ -328,37 +660,7 @@ fn files_the_filter_hides_are_said_to_be_left_at_the_end() {
     assert_eq!(listed_files(&rt.state).len(), rt.state.entries.len());
 }
 
-// ----- The file: its symbols and hunks ----------------------------------------------------
-
-#[test]
-fn the_symbols_under_the_open_file_take_the_mouse_and_the_keyboard() {
-    let fx = create_fixture();
-    let mut rt = window_of(&fx);
-    select(&mut rt, PRICING);
-    let symbol = changed_symbol(&rt, "discount");
-    let target = rt.state.changes.symbols.items()[0].target().unwrap();
-    click(&mut rt, &symbol);
-    settle(&mut rt);
-    assert_eq!(rt.state.cursor_line(), Some(target));
-
-    // `l` on the file goes in, `h` out again, and `Enter` to the line.
-    select(&mut rt, PRICING);
-    rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
-    settle(&mut rt);
-    text_key(&mut rt, "l");
-    let on_symbol = crate::focus_ui::NavHeading::Symbol(0);
-    assert_eq!(rt.state.nav_cursor, Some(on_symbol.clone()));
-    text_key(&mut rt, "h");
-    assert_ne!(rt.state.nav_cursor, Some(on_symbol));
-    text_key(&mut rt, "l");
-    press(&mut rt, Key::Enter, plain());
-    assert_eq!(rt.state.cursor_line(), Some(target));
-
-    // Only the open file has them.
-    select(&mut rt, PRICING_TEST);
-    let of_test = rt.state.file_symbols().unwrap().path().map(str::to_string);
-    assert_eq!(of_test.as_deref(), Some(PRICING_TEST));
-}
+// ----- The file: its hunks ----------------------------------------------------
 
 #[test]
 fn the_box_of_a_hunk_marks_it_and_fills_the_bar() {

@@ -108,9 +108,11 @@ impl ReviewWorkspace {
         let diff = Self::diff_of(&read, diff_opts);
         let ReadFile { stat, blobs, .. } = read;
         let hunks = diff.hunks.len();
+        let (symbols, changed_symbols) = Self::symbols_of(&stat, &blobs, &diff);
         Ok(FocusedFileView {
             preview: Self::preview_of(&stat, &blobs),
-            changed_symbols: Self::symbols_of(&stat, &blobs, &diff),
+            symbols,
+            changed_symbols,
             stat,
             blobs,
             diff,

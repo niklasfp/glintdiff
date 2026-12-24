@@ -376,6 +376,15 @@ impl GitHubRepoRef {
         }
     }
 
+    /// This repository at the host requests go to: `[github] host` when it is set.
+    pub(crate) fn at_configured_host(mut self, cfg: &GitHubConfig) -> Self {
+        let set = cfg.host.as_deref().map(|h| h.trim().trim_end_matches('/'));
+        if let Some(host) = set.filter(|h| !h.is_empty()) {
+            self.host = host.to_ascii_lowercase();
+        }
+        self
+    }
+
     /// Returns the GraphQL endpoint URL for this GitHub host (GitHub.com or GHES).
     pub fn graphql_url(&self) -> String {
         graphql_url_for_host(&self.host)
@@ -801,12 +810,8 @@ pub struct GitHubRestProvider {
 
 impl GitHubRestProvider {
     /// Creates a provider from the discovered remote repo and user [`GitHubConfig`].
-    pub fn from_config(mut repo: GitHubRepoRef, cfg: &GitHubConfig) -> Result<Self> {
-        if let Some(ref host_override) = cfg.host
-            && !host_override.trim().is_empty()
-        {
-            repo.host = host_override.trim().to_ascii_lowercase();
-        }
+    pub fn from_config(repo: GitHubRepoRef, cfg: &GitHubConfig) -> Result<Self> {
+        let repo = repo.at_configured_host(cfg);
         let token = resolve_github_token(&repo.host, cfg);
         let api_base_url = repo.rest_api_base();
         let graphql_url = repo.graphql_url();
@@ -2766,6 +2771,7 @@ mod tests {
                 verdict: ReviewVerdict::RequestChanges,
                 commit_id: None,
                 published: Vec::new(),
+                repository: None,
                 summary_body: "Please tighten token TTL.".into(),
                 comments: vec![DraftPrComment {
                     path: "src/auth.rs".into(),
@@ -3624,6 +3630,7 @@ mod tests {
                 }],
                 commit_id: None,
                 published: Vec::new(),
+                repository: None,
             })
             .unwrap_err()
     }
@@ -4030,6 +4037,7 @@ mod tests {
             }],
             commit_id: commit_id.map(str::to_string),
             published: Vec::new(),
+            repository: None,
         };
 
         provider
@@ -4582,6 +4590,7 @@ mod tests {
                 comments: Vec::new(),
                 commit_id: None,
                 published: Vec::new(),
+                repository: None,
             })
             .unwrap();
         assert!(published.contains("review-1"));

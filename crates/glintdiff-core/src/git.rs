@@ -716,6 +716,21 @@ pub struct SourceFileBlob {
     pub from_disk: bool,
 }
 
+fn remote_url(repo: &gix::Repository, name: &str) -> Option<String> {
+    let remote = repo.find_remote(name).ok()?;
+    remote
+        .url(gix::remote::Direction::Fetch)
+        .map(|u| u.to_bstring().to_str_lossy().into_owned())
+}
+
+fn primary_remote_url(repo: &gix::Repository) -> Option<String> {
+    remote_url(repo, "origin").or_else(|| {
+        repo.remote_names()
+            .iter()
+            .find_map(|name| remote_url(repo, &name.to_str_lossy()))
+    })
+}
+
 /// The branch `HEAD` is on, or the name its review goes by when it is on none.
 fn head_branch_name(repo: &gix::Repository, head_id: Option<gix::ObjectId>) -> String {
     match repo.head_name() {
@@ -805,29 +820,22 @@ impl GitRepository {
         GitAttributes::with_root(root.as_deref(), &self.git_dir)
     }
 
-    /// Reads the fetch URL of a named Git remote (e.g. `"origin"`), if configured.
-    pub fn remote_url(&self, name: &str) -> Option<String> {
-        let repo = self.repo.to_thread_local();
-        let remote = repo.find_remote(name).ok()?;
-        remote
-            .url(gix::remote::Direction::Fetch)
-            .map(|u| u.to_bstring().to_str_lossy().into_owned())
+    /// The fetch URL the remote `name` has now, of `"origin"` or else the first remote without
+    /// a name. The handle keeps the configuration it was opened with, and a remote can be given
+    /// another address while the app runs, so the configuration is read again. `None` when it
+    /// cannot be read: an address that may be an old one is never handed out.
+    pub(crate) fn current_remote_url(&self, name: Option<&str>) -> Option<String> {
+        let mut repo = self.repo.to_thread_local();
+        repo.reload().ok()?;
+        match name {
+            Some(name) => remote_url(&repo, name),
+            None => primary_remote_url(&repo),
+        }
     }
 
     /// Returns the URL of `"origin"`, or falls back to the first configured Git remote.
     pub fn primary_remote_url(&self) -> Option<String> {
-        if let Some(url) = self.remote_url("origin") {
-            return Some(url);
-        }
-        let repo = self.repo.to_thread_local();
-        for name in repo.remote_names() {
-            if let Ok(remote) = repo.find_remote(name.as_bstr())
-                && let Some(url) = remote.url(gix::remote::Direction::Fetch)
-            {
-                return Some(url.to_bstring().to_str_lossy().into_owned());
-            }
-        }
-        None
+        self.current_remote_url(None)
     }
 
     /// Every configured remote with a fetch URL as `(name, url)`, `origin` first and the rest

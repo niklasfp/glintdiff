@@ -441,7 +441,7 @@ impl AppState {
         let Some(ws) = &self.workspace else {
             return false;
         };
-        let context = self.assistant_context();
+        let context = self.assistant_context().for_question(question);
         let launch = self.turn_launch(ws, context.question(question));
         let code = CodeLaunch {
             browse: self.browse_ref(),

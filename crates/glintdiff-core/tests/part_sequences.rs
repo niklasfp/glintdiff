@@ -918,13 +918,19 @@ fn a_damaged_row_beside_a_record_counts_as_none() {
 }
 
 /// What a sync stores of the pull request of the branch.
-fn has_pull_request(ws: &ReviewWorkspace, number: u64) {
-    let info = glintdiff_core::providers::PullRequestInfo {
+fn pull_request(number: u64) -> glintdiff_core::providers::PullRequestInfo {
+    glintdiff_core::providers::PullRequestInfo {
         provider: "github".into(),
         number,
+        url: format!("https://github.com/acme/platform/pull/{number}"),
         ..Default::default()
-    };
-    ws.store.upsert_pr_cache(ws.session.id, &info).unwrap();
+    }
+}
+
+fn has_pull_request(ws: &ReviewWorkspace, number: u64) {
+    ws.store
+        .upsert_pr_cache(ws.session.id, &pull_request(number))
+        .unwrap();
 }
 
 /// Another branch was checked out while the publish dialog was open: its comments are not sent
@@ -974,7 +980,8 @@ fn a_review_goes_to_its_own_pull_request_or_nowhere() {
             &[],
             &labels,
             &Default::default(),
-        );
+        )
+        .confirmed_for(&pull_request(7));
         let sent = ws.publish_review_to_pr(&config, &request);
         match refused {
             Some(said) => {
@@ -995,6 +1002,117 @@ fn a_review_goes_to_its_own_pull_request_or_nowhere() {
                 );
                 assert!(!host.requests().is_empty(), "the host was not asked");
             }
+        }
+    }
+}
+
+/// The remote can lead to another repository than the one the pull request was read from. That
+/// one has a pull request of the same number too, and it is somebody else's.
+#[test]
+fn nothing_is_written_to_a_pull_request_of_the_same_number_in_another_repository() {
+    use glintdiff_core::assistant::testing::{MockReply, MockServer};
+    use glintdiff_core::comment_labels::LabelSet;
+    use glintdiff_core::config::{AppConfig, GitHubBackend, McpServerConfig};
+    use glintdiff_core::error::CoreError;
+    use glintdiff_core::providers::{
+        PrReviewThread, PullRequestInfo, ReviewVerdict, build_publish_request_from_comments,
+    };
+    use glintdiff_core::thread_actions::{ThreadAction, ThreadOutcome};
+
+    const READ: &str = "https://github.com/acme/platform/pull/7";
+    // Where the pull request was read, the remote by now, `[github] host`, and whether the
+    // host is asked for anything.
+    let cases = [
+        (READ, "https://github.com/acme/platform.git", None, true),
+        (READ, "git@github.com:Acme/Platform.git", None, true),
+        (
+            READ,
+            "ssh://git@ssh.github.com:443/acme/platform.git",
+            None,
+            true,
+        ),
+        (
+            READ,
+            "git@work.alias:acme/platform.git",
+            Some("github.com"),
+            true,
+        ),
+        (READ, "https://github.com/acme/other.git", None, false),
+        (READ, "https://github.com/fork/platform.git", None, false),
+        (
+            READ,
+            "https://git.example.com/acme/platform.git",
+            None,
+            false,
+        ),
+        // Requests go to the host that is set, whatever the remote says.
+        (
+            READ,
+            "https://github.com/acme/platform.git",
+            Some("git.example.com"),
+            false,
+        ),
+        ("", "https://github.com/acme/platform.git", None, false),
+    ];
+    for (read, remote, host_setting, asked) in cases {
+        let case = format!("{read} -> {remote} ({host_setting:?})");
+        let host = MockServer::start(vec![MockReply::json(500, serde_json::json!({})); 8]);
+        let mut config = AppConfig::default();
+        config.github.backend = GitHubBackend::Mcp;
+        config.github.mcp_server = Some("host".into());
+        config.github.host = host_setting.map(str::to_string);
+        let server = McpServerConfig::StreamableHttp {
+            url: host.url(),
+            bearer_token_env: None,
+            headers: Default::default(),
+        };
+        config.mcp_servers.insert("host".into(), server);
+
+        let repo = Repo::new();
+        repo.git(&["remote", "add", "origin", remote]);
+        repo.push("first", &[("a", &[5])]);
+        let ws = repo.open(RangePart::All);
+        let info = PullRequestInfo {
+            provider: "github".into(),
+            number: 7,
+            url: read.into(),
+            threads: vec![PrReviewThread {
+                id: "41".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        ws.store.upsert_pr_cache(ws.session.id, &info).unwrap();
+
+        // A reply first: what follows it, a sync, asks the host too.
+        let reply = ThreadAction::Reply("Done.".into());
+        let outcome = ws.act_on_pr_thread(&config, "41", &reply);
+        assert_eq!(!host.requests().is_empty(), asked, "{case}: {outcome:?}");
+        let ThreadOutcome::Failed(why) = outcome else {
+            panic!("{case}: {outcome:?}");
+        };
+        assert_eq!(why.contains("Nothing was sent"), !asked, "{case}: {why}");
+
+        let before = host.requests().len();
+        let request = build_publish_request_from_comments(
+            7,
+            ReviewVerdict::Comment,
+            "In short",
+            &[],
+            &LabelSet::system(),
+            &Default::default(),
+        )
+        .confirmed_for(&info);
+        let sent = ws.publish_review_to_pr(&config, &request);
+        assert_eq!(host.requests().len() > before, asked, "{case}: {sent:?}");
+        match sent {
+            Err(CoreError::NotAsConfirmed(why)) => {
+                assert!(
+                    !asked && why.starts_with("Nothing was sent"),
+                    "{case}: {why}"
+                );
+            }
+            other => assert!(asked, "{case}: {other:?}"),
         }
     }
 }
@@ -1064,7 +1182,8 @@ fn a_review_whose_comments_changed_since_it_was_confirmed_is_not_sent() {
             &comments,
             &LabelSet::system(),
             &Default::default(),
-        );
+        )
+        .confirmed_for(&pull_request(1));
         change(&repo.open(RangePart::All), id);
         // Refused before anything is asked of the host.
         match ws.publish_review_to_pr(&AppConfig::default(), &request) {

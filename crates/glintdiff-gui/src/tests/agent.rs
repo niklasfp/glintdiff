@@ -384,7 +384,7 @@ fn a_card_left_for_another_tab_comes_back_with_its_change_and_counts_anew() {
         ),
         (
             "another tab of the side panel",
-            |rt| rt.update(|s, _| s.show_inspector_tab(InspectorTab::AstSymbols)),
+            |rt| rt.update(|s, _| s.show_inspector_tab(InspectorTab::FileInfo)),
             |rt| rt.update(|s, _| s.show_inspector_tab(InspectorTab::Assistant)),
         ),
         (

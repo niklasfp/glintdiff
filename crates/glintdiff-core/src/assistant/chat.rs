@@ -662,9 +662,25 @@ impl PromptContext {
         }
     }
 
+    /// What of this goes along with `question`: nothing of the file in the pane with the
+    /// question of a quick action that is about the review as a whole.
+    pub fn for_question(self, question: &str) -> Self {
+        let actions = [
+            &QuickAction::ALL[..],
+            &QuickAction::REPO_ASK,
+            &QuickAction::CODE,
+        ];
+        let is_this = |action: &&QuickAction| action.prompt(&self).as_deref() == Some(question);
+        match actions.into_iter().flatten().find(is_this) {
+            Some(action) if action.is_about_review() => self.of_the_review(),
+            _ => self,
+        }
+    }
+
     /// The reviewer's question wrapped with this context, ready to send.
     pub fn question(&self, question: &str) -> ChatMessage {
-        ChatMessage::user_question(&self.render(), question)
+        let context = self.clone().for_question(question);
+        ChatMessage::user_question(&context.render(), question)
     }
 }
 
@@ -776,6 +792,22 @@ impl QuickAction {
             Self::AddressComments => "address-comments",
             Self::RefactorSymbol => "refactor-symbol",
             Self::WriteTests => "write-tests",
+        }
+    }
+
+    /// Whether it asks about the review as a whole and not about the file in the pane.
+    pub fn is_about_review(self) -> bool {
+        match self {
+            Self::CheckAgainstSpec
+            | Self::SummarizeBranch
+            | Self::SummarizeComments
+            | Self::AddressComments => true,
+            Self::AskAboutHunk
+            | Self::ReviewFile
+            | Self::ExplainFile
+            | Self::ExplainSymbol
+            | Self::RefactorSymbol
+            | Self::WriteTests => false,
         }
     }
 
@@ -1254,6 +1286,25 @@ mod tests {
         assert_eq!(message.display_text(), "Why?");
         assert!(message.text().contains("Focused file: src/lib.rs"));
         assert_eq!(QuickAction::ALL.len(), 4);
+
+        // Of a question about the branch the file in the pane is no part, whichever app asks.
+        for action in [QuickAction::SummarizeBranch, QuickAction::CheckAgainstSpec] {
+            let asked = action.prompt(&ctx).unwrap();
+            let sent = ctx.question(&asked).text();
+            assert!(!sent.contains("src/lib.rs"), "{sent}");
+            assert!(
+                !sent.contains("Cursor line") && !sent.contains("hunk:"),
+                "{sent}"
+            );
+            assert!(sent.contains("Branch: feat/x (base main)") && sent.contains("PROJ-1"));
+            assert_eq!(super::super::panel::Subject::of_question(&sent), None);
+        }
+        let asked = QuickAction::ReviewFile.prompt(&ctx).unwrap();
+        let sent = ctx.question(&asked).text();
+        assert!(sent.contains("Focused file: src/lib.rs"), "{sent}");
+        // The reviewer's own words keep it, also when they started from such a question.
+        let own = QuickAction::SummarizeBranch.prompt(&ctx).unwrap() + " Start with this file.";
+        assert!(ctx.question(&own).text().contains("Focused file"));
         assert_eq!(QuickAction::ReviewFile.key(), "file");
     }
 

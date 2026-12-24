@@ -578,6 +578,9 @@ fn panel_row(s: &AppState, of: PanelRow, first: bool, theme: &GuiTheme, kit: &Ki
     }
 }
 
+/// What stands in the place of a file's name for a question that is about none.
+pub(crate) const WHOLE_BRANCH: &str = "The whole branch";
+
 /// What the reviewer asked, with the name of the file it was about. Turns are set apart by a
 /// line.
 fn question(words: &str, about: Option<&Subject>, first: bool, theme: &GuiTheme, kit: &Kit) -> El {
@@ -589,19 +592,18 @@ fn question(words: &str, about: Option<&Subject>, first: bool, theme: &GuiTheme,
             .font(theme.ui_semibold(kit))
             .color(theme.ink),
     );
-    if let Some(about) = about {
-        line = line.child(
-            text(about.file_name().to_string())
-                .max_w(160.0)
-                .truncate()
-                .help(match &about.place {
-                    Some(place) => format!("{}, {place}", about.path),
-                    None => about.path.clone(),
-                })
-                .font(theme.mono_small(kit))
-                .color(theme.muted),
-        );
-    }
+    line = line.child(match about {
+        Some(about) => text(about.file_name().to_string())
+            .max_w(160.0)
+            .truncate()
+            .help(match &about.place {
+                Some(place) => format!("{}, {place}", about.path),
+                None => about.path.clone(),
+            })
+            .font(theme.mono_small(kit))
+            .color(theme.muted),
+        None => text(WHOLE_BRANCH).font(theme.small(kit)).color(theme.muted),
+    });
     if first {
         return line;
     }
@@ -827,7 +829,7 @@ fn about_line(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             place: Some(place),
         }) => format!("The question is about {path}, {place}"),
         Some(Subject { path, place: None }) => format!("The question is about {path}"),
-        None => "The question is about the whole review".to_string(),
+        None => "The question is about the whole branch".to_string(),
     };
     let mut line = row()
         .key(ASSISTANT_ABOUT_KEY)
@@ -853,7 +855,7 @@ fn about_line(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             }
         }
         None => {
-            line = line.child(text("The whole review").font(font).color(theme.muted));
+            line = line.child(text(WHOLE_BRANCH).font(font).color(theme.muted));
         }
     }
     line

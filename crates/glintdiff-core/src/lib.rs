@@ -66,6 +66,7 @@ pub mod shown_file;
 pub mod stats_fill;
 pub mod store;
 pub mod symbol_list;
+mod symbol_tree;
 #[cfg(all(test, unix))]
 mod test_support;
 pub mod theme;
@@ -74,6 +75,7 @@ pub mod trusted_worktrees;
 pub mod updates;
 pub mod watch;
 pub mod whole_files;
+pub mod window_layout;
 pub mod worker;
 pub mod workspace_view;
 
@@ -82,7 +84,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::ast::{AstSymbol, ChangedSymbol, extract_changed_symbols, extract_symbols};
+use crate::ast::{AstSymbol, ChangedSymbol, changed_symbols_against, extract_symbols};
 use crate::autolinks::{Autolink, ImportStats, template_host};
 use crate::classify::{GitAttributes, TriageBucket, classify_change};
 use crate::config::AppConfig;
@@ -238,6 +240,8 @@ pub struct FocusedFileView {
     pub diff: FileDiff,
     pub hunk_statuses: Vec<DerivedStatus>,
     pub hunk_progress: FileHunkProgress,
+    /// The outline of the new version, as [`SourceFileView::symbols`].
+    pub symbols: Vec<AstSymbol>,
     pub changed_symbols: Vec<ChangedSymbol>,
     pub file_status: DerivedStatus,
     /// As [`ReviewedFileEntry::shown_reviewed`].
@@ -321,6 +325,9 @@ pub struct SourceChange {
     pub file_status: DerivedStatus,
     /// As [`ReviewedFileEntry::shown_reviewed`].
     pub shown_reviewed: bool,
+    /// The symbols of the text that changed and those that were removed. `None` for the last
+    /// text of a deleted file and one without symbols, a binary or cut off one.
+    pub changed_symbols: Option<Vec<ChangedSymbol>>,
     /// The change has no new content: the text shown is the last one of a deleted file.
     deleted: bool,
 }
@@ -1467,7 +1474,7 @@ impl ReviewWorkspace {
         let (hunk_statuses, hunk_progress) =
             derive_hunk_statuses(file_saved, file_status, &saved_hunks, &hunk_keys);
 
-        let changed_symbols = Self::symbols_of(&stat, &blobs, &file_diff);
+        let (symbols, changed_symbols) = Self::symbols_of(&stat, &blobs, &file_diff);
         let comments = self.comments_of_part(&stat.path)?;
         let preview = Self::preview_of(&stat, &blobs);
 
@@ -1478,6 +1485,7 @@ impl ReviewWorkspace {
             diff: file_diff,
             hunk_statuses,
             hunk_progress,
+            symbols,
             changed_symbols,
             file_status,
             shown_reviewed,
@@ -1486,19 +1494,19 @@ impl ReviewWorkspace {
         Ok((view, behind))
     }
 
-    /// The symbols the lines of `diff` are in.
-    fn symbols_of(stat: &FileChangeStat, blobs: &FileBlobs, diff: &FileDiff) -> Vec<ChangedSymbol> {
+    /// The outline of the new version of a changed file, and what `diff` changed in it.
+    fn symbols_of(
+        stat: &FileChangeStat,
+        blobs: &FileBlobs,
+        diff: &FileDiff,
+    ) -> (Vec<AstSymbol>, Vec<ChangedSymbol>) {
         if blobs.is_binary || blobs.truncated {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
-        let (old_lines, new_lines) = diff.changed_line_sets();
-        extract_changed_symbols(
-            &stat.path,
-            &blobs.old_text,
-            &blobs.new_text,
-            &old_lines,
-            &new_lines,
-        )
+        let symbols = extract_symbols(&stat.path, &blobs.new_text);
+        let (old, new) = (&blobs.old_text, &blobs.new_text);
+        let changed = Self::changed_symbols_in(&stat.path, diff, old, new, &symbols);
+        (symbols, changed)
     }
 
     /// What the two sides of a changed file can be previewed as.
@@ -1528,6 +1536,18 @@ impl ReviewWorkspace {
         preview
     }
 
+    /// What `diff` changed among `symbols`, those of the new text, and what it removed.
+    fn changed_symbols_in(
+        path: &str,
+        diff: &FileDiff,
+        old_text: &str,
+        new_text: &str,
+        symbols: &[AstSymbol],
+    ) -> Vec<ChangedSymbol> {
+        let (old_lines, new_lines) = diff.changed_line_sets();
+        changed_symbols_against(path, old_text, (new_text, symbols), &old_lines, &new_lines)
+    }
+
     /// The comments on `path` for a view of its changes in the part of the review that is
     /// shown. A comment on a line of a side that is another version there is left out: the
     /// line of that number is not the one it was written on.
@@ -1554,8 +1574,8 @@ impl ReviewWorkspace {
     /// [`change`](SourceFileView::change), which a mark is stored for, and the gutter
     /// [`WorkspaceView::Repo`](crate::workspace_view::WorkspaceView) draws beside the text.
     /// Both are of that very text, also when the file has another one by now. `stat` is the
-    /// changed row of the file, and `allow_large` what `source` was read with. No AST outline,
-    /// changed symbols or hunk review state is computed.
+    /// changed row of the file, and `allow_large` what `source` was read with. No hunk review
+    /// state is computed.
     pub fn compare_source(
         &self,
         source: &mut SourceFileView,
@@ -1583,6 +1603,18 @@ impl ReviewWorkspace {
             (Some(_), None) => false,
         };
         source.change = if same {
+            let deleted = read.blobs.new_bytes.is_none();
+            // The text of a deleted file is all that was removed, so nothing in it stands out.
+            let changed_symbols = (!deleted && !read.blobs.is_binary && !read.blobs.truncated)
+                .then(|| {
+                    Self::changed_symbols_in(
+                        &read.stat.path,
+                        &diff,
+                        &read.blobs.old_text,
+                        &read.blobs.new_text,
+                        &source.symbols,
+                    )
+                });
             let (stat, marks) = self.ready_for_standing(read.stat)?;
             let Standing {
                 status: file_status,
@@ -1591,7 +1623,8 @@ impl ReviewWorkspace {
             } = self.standing(&stat, &marks);
             Some(Box::new(SourceChange {
                 shown_reviewed,
-                deleted: read.blobs.new_bytes.is_none(),
+                deleted,
+                changed_symbols,
                 stat,
                 diff,
                 file_status,
@@ -2239,26 +2272,24 @@ impl ReviewWorkspace {
     /// Publishes an explicitly human-confirmed review to the configured Pull Request host. What
     /// goes out is what was confirmed, or nothing ([`CoreError::NotAsConfirmed`]): the pull
     /// request has to be that of the review that is open now, since another branch can have
-    /// been checked out, and the comments are read from the store once more.
+    /// been checked out, of the repository it was confirmed for, since a sync can have read
+    /// another one of that number, and of the repository the remote leads to, and the comments
+    /// are read from the store once more.
     pub fn publish_review_to_pr(
         &self,
         config: &AppConfig,
         request: &PublishReviewRequest,
     ) -> Result<String> {
+        let read = self.store.get_pr_cache(self.session.id)?;
         let own = match self.pull_request_key() {
             Some(key) => Some(key.number()),
-            None => self
-                .store
-                .get_pr_cache(self.session.id)?
-                .map(|pr| pr.number),
+            None => read.as_ref().map(|pr| pr.number),
         };
-        if let Some(why) = providers::not_of_this_review(request, own) {
+        if let Some(why) = providers::not_of_this_review(request, own, read.as_ref()) {
             return Err(CoreError::NotAsConfirmed(why));
         }
-        let remote_url = self.review_remote_url().ok_or_else(|| {
-            CoreError::Config("repository has no Git remote configured for PR publishing".into())
-        })?;
-        let provider = build_github_provider(&remote_url, config, self.git.workdir())?;
+        let provider =
+            self.provider_to_write_with(config, request.pr_number, read.as_ref(), "publishing")?;
         let stored = self.store.list_comments(self.session.id, None)?;
         if let Some(why) = providers::changed_since_confirmed(request, &stored) {
             return Err(CoreError::NotAsConfirmed(why));
@@ -2296,26 +2327,36 @@ impl ReviewWorkspace {
         request
     }
 
-    /// Replies to an existing PR review thread after explicit human confirmation.
-    pub fn reply_to_pr_thread(
+    /// The provider everything that is written to pull request `number` goes through. There is
+    /// none ([`CoreError::NotAsConfirmed`]) unless the remote leads to the host and repository
+    /// `stored`, the pull request as it was read last, is of. The address of the remote is read
+    /// once, for that comparison and for the provider.
+    fn provider_to_write_with(
         &self,
         config: &AppConfig,
-        pr_number: u64,
-        thread_id: &str,
-        body: &str,
-    ) -> Result<String> {
+        number: u64,
+        stored: Option<&PullRequestInfo>,
+        purpose: &str,
+    ) -> Result<Box<dyn PullRequestProvider>> {
         let remote_url = self.review_remote_url().ok_or_else(|| {
-            CoreError::Config("repository has no Git remote configured for PR replies".into())
+            CoreError::Config(format!(
+                "repository has no Git remote configured for PR {purpose}"
+            ))
         })?;
-        let provider = build_github_provider(&remote_url, config, self.git.workdir())?;
-        provider.reply_to_thread(pr_number, thread_id, body)
+        let asked = providers::github_repo_asked(&remote_url, config)?;
+        let sent_to = providers::RepositoryAddress::asked(&asked, &remote_url);
+        if let Some(why) = providers::not_where_it_was_read(number, stored, &sent_to) {
+            return Err(CoreError::NotAsConfirmed(why));
+        }
+        build_github_provider(&remote_url, config, self.git.workdir())
     }
 
     /// Does `action` to the review thread `thread_id` of the review's pull request on GitHub,
     /// after explicit human confirmation, and reads the pull request again so the threads show
     /// what it did. The thread is looked up in what was last synced and the action refused
     /// there for the same reasons the apps refuse it, so a request that went stale (the thread
-    /// was resolved meanwhile, the pull request is another one) changes nothing.
+    /// was resolved meanwhile, the pull request is another one, the remote leads to another
+    /// repository) changes nothing.
     pub fn act_on_pr_thread(
         &self,
         config: &AppConfig,
@@ -2338,10 +2379,7 @@ impl ReviewWorkspace {
             if let Some(why) = action.refusal(thread) {
                 return Err(CoreError::Provider(why.to_string()));
             }
-            let remote_url = self.review_remote_url().ok_or_else(|| {
-                CoreError::Config("repository has no Git remote configured for PR writes".into())
-            })?;
-            let provider = build_github_provider(&remote_url, config, self.git.workdir())?;
+            let provider = self.provider_to_write_with(config, pr.number, Some(&pr), "writes")?;
             match action {
                 ThreadAction::Reply(body) => provider.reply_to_thread(pr.number, thread_id, body),
                 ThreadAction::Resolve => provider.set_thread_resolved(thread_id, true),

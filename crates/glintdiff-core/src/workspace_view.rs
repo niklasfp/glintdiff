@@ -489,9 +489,20 @@ impl TreeFilters {
         !self.path.is_empty() || self.language.is_some() || self.hide_generated
     }
 
+    /// The typed part of a path as [`Self::is_in_path`] compares it.
+    pub fn needle(&self) -> String {
+        self.path.to_lowercase()
+    }
+
+    /// Whether the name or a folder of `path` has `needle` in it, without regard to case. An
+    /// empty one is in every path.
+    pub fn is_in_path(path: &str, needle: &str) -> bool {
+        needle.is_empty() || path.to_lowercase().contains(needle)
+    }
+
     /// Whether the tree shows `info`.
     pub fn matches(&self, info: &RepoFileInfo) -> bool {
-        self.matches_with(info, &self.path.to_lowercase())
+        self.matches_with(info, &self.needle())
     }
 
     /// The files of `files` the tree shows. The path filter is lowered once for the listing,
@@ -500,7 +511,7 @@ impl TreeFilters {
         &'a self,
         files: &'a [RepoFileInfo],
     ) -> impl Iterator<Item = &'a RepoFileInfo> + 'a {
-        let needle = self.path.to_lowercase();
+        let needle = self.needle();
         files
             .iter()
             .filter(move |info| self.matches_with(info, &needle))
@@ -512,7 +523,7 @@ impl TreeFilters {
                 .language
                 .as_deref()
                 .is_some_and(|language| info.language != Some(language))
-            && (path_filter.is_empty() || info.path.to_lowercase().contains(path_filter))
+            && Self::is_in_path(&info.path, path_filter)
     }
 
     /// The languages the tree holds, sorted, for the language picker.

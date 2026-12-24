@@ -28,9 +28,13 @@ mod frame;
 mod home;
 mod home_views;
 mod late_answers;
+mod lists;
 mod narrow_panes;
 mod open_items;
+mod outline;
+mod outline_on_commits;
 mod overview;
+mod pane_line;
 mod permission_card;
 mod progress;
 mod repositories;
@@ -1972,7 +1976,8 @@ fn views_that_scroll_have_a_scroll_bar() {
         (
             crate::code_ui::FILE_FACTS_SCROLL_KEY,
             scene("repo-view"),
-            (1320.0, 420.0),
+            // The facts have the panel to themselves, and there are few of them here.
+            (1320.0, 240.0),
         ),
         (
             crate::focus_ui::NAV_SCROLL_KEY,
@@ -3636,14 +3641,13 @@ fn repo_browsing_collapsible_tree_and_source_view_in_the_desktop_app() {
     assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Diff);
     assert!(rt.find("diff-file-header").is_some());
 
-    // 5. The outline of the whole file is beside its source on the Code tab.
+    // 5. The outline of the file is beside its source on the Code tab.
     rt.update(|s, _| {
         s.show_tab(crate::frame_ui::WindowTab::Code, None);
-        s.show_inspector_tab(crate::InspectorTab::AstSymbols);
         s.open_repo_file("src/pricing.rs", true);
     });
     rt.frame(6.0 / 60.0);
-    assert!(rt.find("src-ast-sym-0").is_some());
+    assert!(rt.find("outline-row-0").is_some());
 }
 
 const POINTER_1: &str = "1111111111111111111111111111111111111111";
@@ -3745,13 +3749,13 @@ fn submodule_pointers_are_rows_with_a_body_and_no_file_behind_them() {
         assert!(rt.find(row).is_some(), "{row}");
     }
     assert!(
-        screen.contains("S\nvendor/dep\n1111111..2222222"),
+        screen.contains("S\ndep\nvendor\n1111111..2222222"),
         "{screen}"
     );
-    assert!(screen.contains("S\nvendor/gone\n-1111111"), "{screen}");
-    assert!(screen.contains("S\nvendor/new\n+2222222"), "{screen}");
+    assert!(screen.contains("S\ngone\nvendor\n-1111111"), "{screen}");
+    assert!(screen.contains("S\nnew\nvendor\n+2222222"), "{screen}");
     assert!(screen.contains("D\ntool\n+0\n-2\n+1111111"), "{screen}");
-    assert!(screen.contains("M\nsrc/lib.rs\n+1\n-1"), "{screen}");
+    assert!(screen.contains("M\nlib.rs\nsrc\n+1\n-1"), "{screen}");
 
     // The body of a pointer row: what happened, the path and both commit ids in full.
     click(&mut rt, "file-row-vendor/dep");
@@ -6615,7 +6619,11 @@ fn the_strip_toggles_home_over_the_review() {
         help_of_key(&rt, "btn-home").as_deref(),
         Some("Back to the review (Q)")
     );
-    for panel in [SidePanel::Navigator, SidePanel::Inspector] {
+    for panel in [
+        SidePanel::Navigator,
+        SidePanel::Outline,
+        SidePanel::Inspector,
+    ] {
         let tree = accessibility_tree(&rt).to_string();
         assert!(!tree.contains(panel.toggle_key()), "{panel:?} is reachable");
     }
@@ -9014,18 +9022,18 @@ fn create_symbols_fixture() -> Fixture {
     }
 }
 
-/// A runtime showing `path`: on the Code tab with the AST Symbols tab open when `source`, else
-/// its diff on the side Changed.
+/// A runtime showing `path` with all its symbols in the Outline: its source on All files when
+/// `source`, else its diff on the side Changed.
 fn symbols_runtime(fx: &Fixture, path: &str, source: bool) -> Runtime<AppState> {
     let mut state = AppState::from_config(fx.config.clone(), false);
     assert!(state.startup_error.is_none(), "{:?}", state.startup_error);
     if source {
-        // The side panel has the outline of a file on the Code tab.
         state.show_tab(crate::frame_ui::WindowTab::Code, None);
     }
-    state.inspector_open = true;
-    state.inspector_tab = crate::InspectorTab::AstSymbols;
     state.open_repo_file(path, source);
+    if state.symbols.is_changed_file() {
+        state.show_changed_symbols(false);
+    }
     let mut rt = runtime(state, true);
     rt.frame(1.0 / 60.0);
     rt
@@ -9041,14 +9049,11 @@ fn symbol_item(rt: &Runtime<AppState>, name: &str) -> usize {
         .unwrap_or_else(|| panic!("no symbol named {name}"))
 }
 
-/// The key of the row under the file in the list of Changes for its changed symbol `name`.
+/// The key of the row of the Outline for the changed symbol `name`.
 fn changed_symbol(rt: &Runtime<AppState>, name: &str) -> String {
-    let symbols = rt.state.file_symbols().expect("the symbols of the file");
-    let at = symbols.items().iter().position(|item| item.name == name);
-    format!(
-        "nav-symbol-{}",
-        at.unwrap_or_else(|| panic!("no changed symbol {name}"))
-    )
+    let item = symbol_item(rt, name);
+    assert!(rt.state.symbols.items()[item].change.is_some(), "{name}");
+    crate::symbols_ui::symbol_row_key(item)
 }
 
 fn visible_symbol_names(rt: &Runtime<AppState>) -> Vec<String> {
@@ -9090,14 +9095,13 @@ fn clicking_a_symbol_scrolls_the_code_to_it_in_both_views_and_back_returns() {
     let mut rt = symbols_runtime(&fx, "src/shapes.rs", true);
     assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Source);
     assert!(rt.find(SYMBOL_LIST_KEY).is_some());
-    assert!(rt.find("inspector-scroll").is_some());
     // The cursor of a file's source starts on its first line.
     assert_eq!(cursor_line(&rt), Some((DiffSide::New, 1)));
 
     // Source view: a click on a row of the outline jumps to the symbol's first line, marks
     // the line, stays in Source view and records where the reader was.
     let diagonal = symbol_item(&rt, "diagonal_squared");
-    click_then_frame(&mut rt, &format!("src-ast-sym-{diagonal}"));
+    click_then_frame(&mut rt, &format!("outline-row-{diagonal}"));
     assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Source);
     assert_eq!(cursor_line(&rt), Some((DiffSide::New, 13)));
     assert_eq!(
@@ -9120,7 +9124,7 @@ fn clicking_a_symbol_scrolls_the_code_to_it_in_both_views_and_back_returns() {
         "diagonal_squared"
     );
     assert!(rt.has_focus());
-    assert!(rt.state.symbol_list_focused);
+    assert!(rt.state.outline_has_keyboard());
 
     // The list owns its keys: `k` moves the cursor without moving the code, Enter jumps.
     send_text(&mut rt, "k");
@@ -9156,14 +9160,16 @@ fn clicking_a_symbol_scrolls_the_code_to_it_in_both_views_and_back_returns() {
         Some(area)
     );
 
-    // Changes: the changed symbols are under the file in the list. A removed one goes to its
-    // line on the old side.
+    // Changes opens on the symbols that changed. A removed one goes to its line on the old
+    // side.
     rt.update(|s, _| {
         s.show_tab(crate::frame_ui::WindowTab::Changes, None);
         s.open_repo_file("src/shapes.rs", false);
     });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Diff);
+    rt.update(|s, _| s.show_changed_symbols(true));
+    rt.frame(1.0 / 60.0);
     assert_eq!(
         visible_symbol_names(&rt),
         ["area", "diagonal_squared", "legacy_scale"]
@@ -9196,7 +9202,7 @@ fn a_click_on_a_symbol_far_down_brings_its_line_into_the_pane() {
     // The row is not built until the list is narrowed to it; then a click on it scrolls.
     rt.update(|s, _| s.set_symbol_filter("item_300"));
     rt.frame(1.0 / 60.0);
-    click_then_frame(&mut rt, &format!("src-ast-sym-{item}"));
+    click_then_frame(&mut rt, &format!("outline-row-{item}"));
     for _ in 0..90 {
         rt.frame(1.0 / 60.0);
     }
@@ -9215,8 +9221,8 @@ fn back_returns_to_a_file_that_is_not_in_the_diff_and_an_old_line_to_the_diff() 
     assert_eq!(visible_symbol_names(&rt), ["first", "second", "third"]);
 
     // Two jumps in the outline of an unchanged file.
-    click_then_frame(&mut rt, "src-ast-sym-1");
-    click_then_frame(&mut rt, "src-ast-sym-2");
+    click_then_frame(&mut rt, "outline-row-1");
+    click_then_frame(&mut rt, "outline-row-2");
     assert_eq!(cursor_line(&rt), Some((DiffSide::New, 9)));
 
     // From a changed file, back opens the unchanged one in Source view at the line left,
@@ -9264,7 +9270,7 @@ fn the_symbol_filter_narrows_the_list_and_enter_jumps_to_the_first_match() {
     let mut rt = symbols_runtime(&fx, "src/shapes.rs", true);
     let total = rt.state.symbols.rows().len();
     assert!(rt.find(SYMBOL_FILTER_INPUT_KEY).is_some());
-    assert!(rt.find("ast-symbol-count").is_none());
+    assert!(rt.find("outline-count").is_none());
 
     // With nothing focused `/` is the window's key: the command palette.
     let slash = KeyEvent {
@@ -9282,7 +9288,7 @@ fn the_symbol_filter_narrows_the_list_and_enter_jumps_to_the_first_match() {
     // On the list `/` puts the caret in the filter field instead.
     rt.update(|_, tx| tx.focus(SYMBOL_LIST_KEY, true));
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.symbol_list_focused);
+    assert!(rt.state.outline_has_keyboard());
     send_text(&mut rt, "/");
     assert!(!rt.state.palette_open);
     assert!(rt.state.symbol_filter.focused);
@@ -9297,9 +9303,9 @@ fn the_symbol_filter_narrows_the_list_and_enter_jumps_to_the_first_match() {
     assert_eq!(rt.state.highlighted_line, highlighted);
     let perimeter = symbol_item(&rt, "perimeter");
     let area = symbol_item(&rt, "area");
-    assert!(rt.find(&format!("src-ast-sym-{perimeter}")).is_some());
-    assert!(rt.find(&format!("src-ast-sym-{area}")).is_none());
-    assert!(rt.find("ast-symbol-count").is_some());
+    assert!(rt.find(&format!("outline-row-{perimeter}")).is_some());
+    assert!(rt.find(&format!("outline-row-{area}")).is_none());
+    assert!(rt.find("outline-count").is_some());
     assert_eq!(
         rt.state.symbols.match_count_label(),
         Some(format!("1 of {total}"))
@@ -9310,14 +9316,14 @@ fn the_symbol_filter_narrows_the_list_and_enter_jumps_to_the_first_match() {
     assert_eq!(cursor_line(&rt), Some((DiffSide::New, 9)));
     assert_eq!(rt.state.symbols.query(), "per");
     assert!(!rt.state.symbol_filter.focused);
-    assert!(rt.state.symbol_list_focused);
+    assert!(rt.state.outline_has_keyboard());
 
     // On the list, Esc clears the filter.
     send_key(&mut rt, Key::Escape);
     assert_eq!(rt.state.symbols.query(), "");
     assert_eq!(rt.state.symbol_filter.text, "");
     assert_eq!(rt.state.symbols.rows().len(), total);
-    assert!(rt.find(&format!("src-ast-sym-{area}")).is_some());
+    assert!(rt.find(&format!("outline-row-{area}")).is_some());
 
     // The arrows move through the matches while the field has the caret; `j` is typed.
     send_text(&mut rt, "/");
@@ -9335,18 +9341,26 @@ fn the_symbol_filter_narrows_the_list_and_enter_jumps_to_the_first_match() {
     assert_eq!(rt.state.symbols.query(), "");
     assert_eq!(rt.state.symbol_filter.text, "");
     assert!(!rt.state.symbol_filter.focused);
-    assert!(rt.state.symbol_list_focused);
+    assert!(rt.state.outline_has_keyboard());
 
     // A kind prefix keeps the rows of that kind.
     send_text(&mut rt, "/");
     send_text(&mut rt, "fn:");
     assert_eq!(
         visible_symbol_names(&rt),
-        ["area", "perimeter", "diagonal_squared"]
+        ["area", "perimeter", "diagonal_squared", "legacy_scale"]
     );
 
     // The clear button empties the filter too.
-    click_then_frame(&mut rt, "ast-symbol-filter-clear");
+    let clear = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.accessible_name.as_deref() == Some("Clear the search (Esc)"))
+        .expect("a clear button");
+    let [x, y] = rect_center(clear.rect);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.symbols.query(), "");
     assert_eq!(rt.state.symbol_filter.text, "");
 
@@ -9371,7 +9385,6 @@ const INVOICE_CS: &str = "namespace Acme.Platform {\n    class Invoice {\n      
 #[test]
 fn members_are_indented_under_their_type_and_filter_and_jump_by_their_kind() {
     use crate::symbols_ui::{SYMBOL_LIST_KEY, symbol_row_key};
-    use glintdiff_core::symbol_list::SymbolSource;
 
     let fx = create_symbols_fixture();
     std::fs::write(fx.config.repo_path.join("src/Invoice.cs"), INVOICE_CS).unwrap();
@@ -9381,23 +9394,28 @@ fn members_are_indented_under_their_type_and_filter_and_jump_by_their_kind() {
         ["Invoice", "Invoice", "~Invoice", "Total", "Send"]
     );
 
-    // The outline indents the members under their class: each card starts further right and
-    // is narrower by the same amount, so its centre moves by half the indentation.
-    let card_x = |rt: &Runtime<AppState>, item: usize| {
-        let key = format!("{}-card", symbol_row_key(SymbolSource::Outline, item));
-        rt.find(&key).unwrap_or_else(|| panic!("no {key}")).0
+    // The outline indents the members under their class.
+    let name_x = |rt: &Runtime<AppState>, item: usize| {
+        let key = symbol_row_key(item);
+        let elements = rt.elements();
+        let row = elements
+            .iter()
+            .position(|e| e.key.as_deref() == Some(&key))
+            .unwrap_or_else(|| panic!("no {key}"));
+        let first = elements.iter().find(|e| e.parent == Some(row));
+        first.expect("what the row says").rect[0]
     };
-    let class = card_x(&rt, 0);
+    let class = name_x(&rt, 0);
     for member in 1..5 {
-        let shift = card_x(&rt, member) - class;
+        let shift = name_x(&rt, member) - class;
         assert!(
-            (shift - 6.0).abs() < 0.01,
+            (shift - 12.0).abs() < 0.01,
             "member {member} moved by {shift}"
         );
     }
 
-    // A kind prefix keeps the members of that kind, each named with its class and no longer
-    // indented, and Enter jumps to the first.
+    // A kind prefix keeps the members of that kind under their class, and Enter jumps to the
+    // first.
     rt.update(|_, tx| tx.focus(SYMBOL_LIST_KEY, true));
     rt.frame(1.0 / 60.0);
     for (filter, name, line) in [
@@ -9407,17 +9425,11 @@ fn members_are_indented_under_their_type_and_filter_and_jump_by_their_kind() {
     ] {
         send_text(&mut rt, "/");
         send_text(&mut rt, filter);
-        assert_eq!(visible_symbol_names(&rt), [name], "{filter}");
-        assert_eq!(rt.state.symbols.qualifier(0).as_deref(), Some("Invoice."));
-        let item = rt.state.symbols.rows()[0].item;
-        assert!(
-            rt.find(&format!(
-                "{}-card",
-                symbol_row_key(SymbolSource::Outline, item)
-            ))
-            .is_some()
-        );
-        assert!((card_x(&rt, item) - class).abs() < 0.01, "{filter}");
+        assert_eq!(visible_symbol_names(&rt), ["Invoice", name], "{filter}");
+        let item = rt.state.symbols.selected().map(|item| item.name.clone());
+        assert_eq!(item.as_deref(), Some(name), "{filter}");
+        let item = rt.state.symbols.rows()[1].item;
+        assert!((name_x(&rt, item) - class - 12.0).abs() < 0.01, "{filter}");
         send_key(&mut rt, Key::Enter);
         assert_eq!(cursor_line(&rt), Some((DiffSide::New, line)), "{filter}");
         // Esc on the list clears the filter for the next one.
@@ -9433,7 +9445,7 @@ fn a_symbol_filter_without_matches_says_so_and_enter_does_nothing() {
     let fx = create_symbols_fixture();
     let mut rt = symbols_runtime(&fx, "src/shapes.rs", true);
     let before = cursor_line(&rt);
-    assert!(rt.find("ast-symbols-empty").is_none());
+    assert!(rt.find("outline-empty").is_none());
 
     rt.update(|_, tx| tx.focus(SYMBOL_LIST_KEY, true));
     rt.frame(1.0 / 60.0);
@@ -9444,8 +9456,8 @@ fn a_symbol_filter_without_matches_says_so_and_enter_does_nothing() {
         rt.state.symbols.empty_message().as_deref(),
         Some("No symbols match \"zzz\".")
     );
-    assert!(rt.find("ast-symbols-empty").is_some());
-    assert!(rt.find("src-ast-sym-0").is_none());
+    assert!(rt.find("outline-empty").is_some());
+    assert!(rt.find("outline-row-0").is_none());
 
     send_key(&mut rt, Key::Enter);
     assert_eq!(cursor_line(&rt), before);
@@ -9453,17 +9465,17 @@ fn a_symbol_filter_without_matches_says_so_and_enter_does_nothing() {
     assert!(rt.state.symbol_filter.focused);
 
     send_key(&mut rt, Key::Escape);
-    assert!(rt.find("ast-symbols-empty").is_none());
-    assert!(rt.find("src-ast-sym-0").is_some());
+    assert!(rt.find("outline-empty").is_none());
+    assert!(rt.find("outline-row-0").is_some());
 
     // A file without symbols says that instead of showing an empty panel.
-    rt.update(|s, _| s.symbols.show_changed("src/shapes.rs", &[]));
+    rt.update(|s, _| s.symbols.show_file("src/shapes.rs", &[], Some(&[])));
     rt.frame(1.0 / 60.0);
     assert_eq!(
         rt.state.symbols.empty_message().as_deref(),
-        Some("No changed AST symbols in this file.")
+        Some("No symbols in this file.")
     );
-    assert!(rt.find("ast-symbols-empty").is_some());
+    assert!(rt.find("outline-empty").is_some());
 }
 
 #[test]
@@ -9480,12 +9492,12 @@ fn a_long_symbol_list_builds_only_the_rows_near_the_viewport() {
             .filter(|e| {
                 e.key
                     .as_deref()
-                    .is_some_and(|k| k.starts_with("src-ast-sym-"))
+                    .is_some_and(|k| k.starts_with("outline-row-"))
             })
             .count()
     };
-    assert!(rt.find("src-ast-sym-0").is_some());
-    assert!(rt.find("src-ast-sym-399").is_none());
+    assert!(rt.find("outline-row-0").is_some());
+    assert!(rt.find("outline-row-399").is_none());
     let at_top = built(&rt);
     assert!(at_top > 0 && at_top < 200, "{at_top} of 400 rows built");
 
@@ -9498,8 +9510,8 @@ fn a_long_symbol_list_builds_only_the_rows_near_the_viewport() {
         rt.frame(1.0 / 60.0);
     }
     assert_eq!(rt.state.symbols.cursor(), 399);
-    assert!(rt.find("src-ast-sym-399").is_some());
-    assert!(rt.find("src-ast-sym-0").is_none());
+    assert!(rt.find("outline-row-399").is_some());
+    assert!(rt.find("outline-row-0").is_none());
     let at_end = built(&rt);
     assert!(at_end > 0 && at_end < 200, "{at_end} of 400 rows built");
 }
@@ -9971,6 +9983,8 @@ fn gg_goes_to_the_top_and_another_file_starts_at_its_top() {
     // of the pane that has it.
     scroll_main_to(&mut rt, 900.0);
     assert_eq!(offset(&rt), 900.0);
+    window_key(&mut rt, Key::Tab, plain());
+    assert!(rt.state.outline_has_keyboard());
     window_key(&mut rt, Key::Tab, plain());
     assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
     assert_eq!(offset(&rt), 900.0, "moving the focus scrolls nothing");
@@ -14379,6 +14393,7 @@ fn ringed_panes(rt: &Runtime<AppState>) -> Vec<String> {
         MAIN_PANE_EMPTY_KEY,
         crate::focus_ui::OVERVIEW_PANE_KEY,
         SIDE_PANEL_KEY,
+        crate::symbols_ui::OUTLINE_KEY,
     ];
     let elements = rt.elements();
     elements
@@ -14389,6 +14404,11 @@ fn ringed_panes(rt: &Runtime<AppState>) -> Vec<String> {
                 && e.border_color == Some(ring)
         })
         .filter_map(|ring| elements[ring.parent?].key.clone())
+        // The files are the part of the left pane above the Outline.
+        .map(|key| match key == crate::symbols_ui::FILES_PART_KEY {
+            true => NAV_PANE_KEY.to_string(),
+            false => key,
+        })
         .filter(|key| panes.contains(&key.as_str()))
         .collect()
 }
@@ -14477,6 +14497,8 @@ fn main_offset(rt: &Runtime<AppState>) -> f32 {
 
 #[test]
 fn tab_cycles_the_keyboard_through_the_panes_that_show() {
+    use crate::symbols_ui::OUTLINE_KEY;
+
     let fx = create_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
     state.inspector_open = true;
@@ -14494,45 +14516,33 @@ fn tab_cycles_the_keyboard_through_the_panes_that_show() {
     assert_eq!(accessible(&rt, MAIN_PANE_KEY).1, "Diff");
     assert_eq!(accessible(&rt, SIDE_PANEL_KEY).1, "Side panel");
 
-    // `Tab`: navigator, main pane, side panel and round again. Rune's focus goes along, so
+    // `Tab`: navigator, Outline, main pane, side panel and round again. Rune's focus goes along, so
     // the pane is what assistive technology hears as focused.
     let offset = main_offset(&rt);
     let steps = [
+        (plain(), FocusPane::Files, OUTLINE_KEY),
         (plain(), FocusPane::Diff, MAIN_PANE_KEY),
         (plain(), FocusPane::Inspector, SIDE_PANEL_KEY),
         (plain(), FocusPane::Files, NAV_PANE_KEY),
         (shift(), FocusPane::Inspector, SIDE_PANEL_KEY),
         (shift(), FocusPane::Diff, MAIN_PANE_KEY),
+        (shift(), FocusPane::Files, OUTLINE_KEY),
         (shift(), FocusPane::Files, NAV_PANE_KEY),
     ];
     for (mods, pane, key) in steps {
         press(&mut rt, Key::Tab, mods);
         assert_eq!(rt.state.focused_pane(), pane);
         assert_eq!(ringed_panes(&rt), [key], "the ring is around {pane:?} only");
-        assert_eq!(rune_focus(&rt).as_deref(), Some(key));
+        // In the Outline the list is the control that takes the keyboard.
+        let control = match key {
+            OUTLINE_KEY => crate::symbols_ui::SYMBOL_LIST_KEY,
+            _ => key,
+        };
+        assert_eq!(rt.state.outline_has_keyboard(), key == OUTLINE_KEY);
+        assert_eq!(rune_focus(&rt).as_deref(), Some(control));
         assert_eq!(main_offset(&rt), offset, "moving the focus scrolls nothing");
         assert_eq!(rt.state.selected_path.as_deref(), Some(PRICING));
     }
-
-    // On the AST Symbols tab the list is the control that takes the keyboard.
-    rt.update(|s, _| {
-        s.show_tab(crate::frame_ui::WindowTab::Code, None);
-        s.show_inspector_tab(crate::InspectorTab::AstSymbols);
-        s.focus = FocusPane::Files;
-    });
-    rest(&mut rt);
-    press(&mut rt, Key::Tab, shift());
-    assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
-    assert_eq!(
-        rune_focus(&rt).as_deref(),
-        Some(crate::symbols_ui::SYMBOL_LIST_KEY)
-    );
-    assert_eq!(ringed_panes(&rt), [SIDE_PANEL_KEY]);
-    // And `Tab` leaves it for the next pane, like any other.
-    press(&mut rt, Key::Tab, plain());
-    assert_eq!(rt.state.focused_pane(), FocusPane::Files);
-    press(&mut rt, Key::Tab, shift());
-    assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
 
     rt.update(|s, _| {
         s.show_tab(crate::frame_ui::WindowTab::Changes, None);
@@ -14552,8 +14562,9 @@ fn tab_cycles_the_keyboard_through_the_panes_that_show() {
     assert!(rt.state.inspector_open);
     assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
 
-    // A hidden pane is skipped, both ways.
+    // A hidden pane is skipped, both ways, and so is an Outline that was put away.
     text_key(&mut rt, "i");
+    rt.update(|s, _| s.toggle_outline());
     press(&mut rt, Key::Tab, plain());
     assert_eq!(rt.state.focused_pane(), FocusPane::Files);
     press(&mut rt, Key::Tab, plain());
@@ -14659,6 +14670,16 @@ fn the_keys_that_move_go_to_the_pane_that_has_the_keyboard() {
     assert_eq!(focused_path(&rt.state), Some(LONG));
     let cursor = cursor_line(&rt);
     assert_eq!(cursor, Some((DiffSide::New, 100)));
+
+    // In the Outline below the files they go over its symbols: neither the selection nor the
+    // cursor line moves.
+    press(&mut rt, Key::Tab, plain());
+    assert!(rt.state.outline_has_keyboard());
+    for text in ["j", "k", "G"] {
+        text_key(&mut rt, text);
+        assert_eq!(selected(&rt), LONG);
+        assert_eq!(cursor_line(&rt), cursor);
+    }
 
     // In the main pane the same keys move the cursor line, and the selection stays.
     press(&mut rt, Key::Tab, plain());
@@ -15400,8 +15421,6 @@ fn n_p_and_the_keys_that_move_are_text_in_a_field() {
     let fx = create_symbols_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
     state.show_tab(crate::frame_ui::WindowTab::Code, None);
-    state.inspector_open = true;
-    state.inspector_tab = crate::InspectorTab::AstSymbols;
     state.open_repo_file("src/shapes.rs", true);
     let mut rt = window_runtime(state);
     rt.poll = Some(crate::poll_state);
@@ -15413,7 +15432,7 @@ fn n_p_and_the_keys_that_move_are_text_in_a_field() {
         assert_eq!(rt.state.selected_path, selected);
     };
 
-    // The filter field of the AST Symbols tab.
+    // The search field of the Outline.
     rt.update(|_, tx| tx.focus(crate::symbols_ui::SYMBOL_FILTER_INPUT_KEY, false));
     rt.frame(1.0 / 60.0);
     assert!(rt.state.symbol_filter.focused);
@@ -15468,11 +15487,13 @@ fn n_p_and_the_keys_that_move_are_text_in_a_field() {
 
     // With the dialogs closed the keys are the window's again.
     press(&mut rt, Key::Tab, plain());
+    assert!(rt.state.outline_has_keyboard());
+    press(&mut rt, Key::Tab, plain());
     assert_ne!(rt.state.focused_pane(), pane);
 }
 
 #[test]
-fn the_side_panel_takes_the_keys_of_its_tab() {
+fn the_outline_takes_the_keys_of_the_left_pane() {
     let fx = create_symbols_fixture();
     let mut rt = symbols_runtime(&fx, "src/shapes.rs", true);
     rt.on_key = Some(handle_key);
@@ -15480,12 +15501,11 @@ fn the_side_panel_takes_the_keys_of_its_tab() {
     rest(&mut rt);
     let cursor = cursor_line(&rt);
 
-    // The side panel has the keyboard and Rune has focused nothing in it, as after a dialog
-    // closed: the keys still reach the list of the AST Symbols tab.
-    rt.update(|s, tx| {
-        s.focus = FocusPane::Inspector;
-        tx.blur();
-    });
+    // The Outline has the keyboard and Rune has focused nothing in it, as after a dialog
+    // closed: the keys still reach its list.
+    rt.update(|s, _| s.go_to_outline());
+    rest(&mut rt);
+    rt.update(|_, tx| tx.blur());
     rt.frame(1.0 / 60.0);
     assert_eq!(rune_focus(&rt), None);
     assert_eq!(rt.state.symbols.cursor(), 0);
@@ -15514,9 +15534,9 @@ fn the_side_panel_takes_the_keys_of_its_tab() {
 
     // With the list itself focused its own keys are the same ones.
     press(&mut rt, Key::Tab, plain());
-    press(&mut rt, Key::Tab, plain());
-    press(&mut rt, Key::Tab, plain());
-    assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
+    assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
+    press(&mut rt, Key::Tab, shift());
+    assert_eq!(rt.state.focused_pane(), FocusPane::Files);
     assert_eq!(
         rune_focus(&rt).as_deref(),
         Some(crate::symbols_ui::SYMBOL_LIST_KEY)
@@ -15524,17 +15544,19 @@ fn the_side_panel_takes_the_keys_of_its_tab() {
     let before = rt.state.symbols.cursor();
     text_key(&mut rt, "j");
     assert_eq!(rt.state.symbols.cursor(), before + 1);
-    // `/` there is the filter field, and `h` hands the keyboard back to the main pane.
+    // `/` there is the search field, and `l` hands the keyboard to the main pane.
     text_key(&mut rt, "/");
     assert!(rt.state.symbol_filter.focused);
     assert!(!rt.state.palette_open);
     press(&mut rt, Key::Escape, plain());
-    text_key(&mut rt, "h");
+    text_key(&mut rt, "l");
     assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
 }
 
 #[test]
 fn focus_and_keys_on_a_review_without_changes() {
+    use crate::symbols_ui::OUTLINE_KEY;
+
     let fx = create_fixture();
     let out = Command::new("git")
         .args(["checkout", "main"])
@@ -15553,10 +15575,11 @@ fn focus_and_keys_on_a_review_without_changes() {
     assert!(rt.find(MAIN_PANE_EMPTY_KEY).is_some());
     assert_eq!(accessible(&rt, MAIN_PANE_EMPTY_KEY).1, "Diff");
 
-    // The focus goes round the three panes, and every key that moves or acts on a row does
-    // nothing where there is no row.
+    // The focus goes round the panes and the Outline, and every key that moves or acts on a
+    // row does nothing where there is no row.
     for (pane, key) in [
         (FocusPane::Files, NAV_PANE_KEY),
+        (FocusPane::Files, OUTLINE_KEY),
         (FocusPane::Diff, MAIN_PANE_EMPTY_KEY),
         (FocusPane::Inspector, SIDE_PANEL_KEY),
     ] {
@@ -15570,7 +15593,10 @@ fn focus_and_keys_on_a_review_without_changes() {
             if !matches!(text, "h" | "l") {
                 assert_eq!(rt.state.focused_pane(), before, "{text} in {pane:?}");
             }
-            rt.update(|s, tx| s.focus_pane(pane, tx));
+            rt.update(|s, tx| match key {
+                OUTLINE_KEY => s.go_to_outline(),
+                _ => s.focus_pane(pane, tx),
+            });
             rt.frame(1.0 / 60.0);
         }
         for key in [Key::Enter, Key::PageDown, Key::PageUp, Key::Home, Key::End] {
@@ -15594,18 +15620,37 @@ fn focus_and_keys_on_a_review_without_changes() {
 
 #[test]
 fn the_focus_ring_is_drawn_over_the_whole_pane_above_what_it_holds() {
+    use crate::symbols_ui::{FILES_PART_KEY, OUTLINE_KEY};
+
     let fx = create_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
     state.inspector_open = true;
     let mut rt = runtime(state, true);
-    for (pane, key) in [
-        (FocusPane::Files, NAV_PANE_KEY),
-        (FocusPane::Diff, MAIN_PANE_KEY),
-        (FocusPane::Inspector, SIDE_PANEL_KEY),
+    // The files and the Outline each have a part of the left pane, and the files all of it
+    // once the Outline was put away.
+    for (pane, key, outline) in [
+        (FocusPane::Files, FILES_PART_KEY, true),
+        (FocusPane::Files, OUTLINE_KEY, true),
+        (FocusPane::Diff, MAIN_PANE_KEY, true),
+        (FocusPane::Inspector, SIDE_PANEL_KEY, true),
+        (FocusPane::Files, NAV_PANE_KEY, false),
     ] {
-        rt.update(|s, _| s.focus = pane);
+        rt.update(|s, _| {
+            if !outline {
+                s.hide_outline();
+            } else if key == OUTLINE_KEY {
+                s.go_to_outline();
+            } else {
+                s.leave_outline();
+            }
+            s.focus = pane;
+        });
         rest(&mut rt);
-        assert_eq!(ringed_panes(&rt), [key]);
+        let ringed = match key {
+            FILES_PART_KEY => NAV_PANE_KEY,
+            key => key,
+        };
+        assert_eq!(ringed_panes(&rt), [ringed]);
         let elements = rt.elements();
         let pane_at = elements
             .iter()
@@ -15695,6 +15740,8 @@ fn the_cursor_scenes_show_the_focus_ring_and_the_cursor_row() {
 
 #[test]
 fn focus_and_keys_before_the_change_list_has_arrived() {
+    use crate::symbols_ui::OUTLINE_KEY;
+
     let fx = create_fixture();
     let mut rt = window_runtime(starting_state(&fx));
     // No answer is taken yet: the window stays as its first frame has it.
@@ -15709,6 +15756,7 @@ fn focus_and_keys_before_the_change_list_has_arrived() {
     // nothing where there is no row yet.
     for (pane, key) in [
         (FocusPane::Files, NAV_PANE_KEY),
+        (FocusPane::Files, OUTLINE_KEY),
         (FocusPane::Diff, MAIN_PANE_EMPTY_KEY),
     ] {
         assert_eq!(rt.state.focused_pane(), pane);
@@ -15733,6 +15781,7 @@ fn focus_and_keys_before_the_change_list_has_arrived() {
 
     // The list and its first file arrive while the main pane has the keyboard: it keeps it,
     // on the pane that shows the file now, and the keys have rows to act on.
+    press(&mut rt, Key::Tab, plain());
     press(&mut rt, Key::Tab, plain());
     assert_eq!(rune_focus(&rt).as_deref(), Some(MAIN_PANE_EMPTY_KEY));
     rt.poll = Some(crate::poll_state);
@@ -16213,7 +16262,7 @@ fn a_change_of_focus_and_a_cursor_move_leave_the_startup_notice_in_the_status_ba
     rest(&mut rt);
     assert!(rt.state.is_listing_changes());
     assert!(shows_notice(&rt));
-    for _ in 0..2 {
+    for _ in 0..3 {
         press(&mut rt, Key::Tab, plain());
         for text in ["j", "k", "G", "n", "p"] {
             text_key(&mut rt, text);
@@ -16239,6 +16288,9 @@ fn a_change_of_focus_and_a_cursor_move_leave_the_startup_notice_in_the_status_ba
     // line moved by keys and by a click.
     text_key(&mut rt, "k");
     assert!(rt.state.nav_cursor.is_some());
+    assert!(shows_notice(&rt), "{:?}", rt.state.status_message);
+    press(&mut rt, Key::Tab, plain());
+    assert!(rt.state.outline_has_keyboard());
     assert!(shows_notice(&rt), "{:?}", rt.state.status_message);
     press(&mut rt, Key::Tab, plain());
     assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
@@ -18886,12 +18938,10 @@ fn side_panel_tab_keys_are_typed_while_a_text_field_has_the_keyboard() {
     window_key(&mut rt, Key::Escape, plain());
     assert!(!rt.state.composer_open);
 
-    // The filter field of the AST Symbols tab.
-    rt.update(|s, _| {
-        s.show_tab(crate::frame_ui::WindowTab::Code, None);
-        s.show_inspector_tab(crate::InspectorTab::AstSymbols);
-    });
+    // The search field of the Outline.
+    rt.update(|s, _| s.show_tab(crate::frame_ui::WindowTab::Code, None));
     rt.frame(1.0 / 60.0);
+    let tab = rt.state.inspector_tab;
     rt.update(|_, tx| tx.focus(crate::symbols_ui::SYMBOL_FILTER_INPUT_KEY, false));
     rt.frame(1.0 / 60.0);
     assert!(rt.state.symbol_filter.focused);
@@ -18899,7 +18949,7 @@ fn side_panel_tab_keys_are_typed_while_a_text_field_has_the_keyboard() {
         window_key(&mut rt, Key::Text(key.into()), plain());
     }
     assert_eq!(rt.state.symbol_filter.text, "2gt4");
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
+    assert_eq!(rt.state.inspector_tab, tab);
     assert!(rt.state.symbol_filter.focused);
 }
 
@@ -20121,9 +20171,9 @@ fn backslash_and_gv_cross_between_changes_and_code_and_keep_each_ones_panel() {
     settle(&mut rt);
     assert_eq!(rt.state.view(), WorkspaceView::Repo);
     assert_eq!(rt.state.nav_scope, crate::NavScope::AllFiles);
-    assert_eq!(rt.state.inspector_tab, InspectorTab::AstSymbols);
+    assert_eq!(rt.state.inspector_tab, InspectorTab::FileInfo);
 
-    rt.update(|s, _| s.inspector_tab = InspectorTab::FileInfo);
+    rt.update(|s, _| s.inspector_tab = InspectorTab::Assistant);
     press(&mut rt, Key::Text("g".into()), plain());
     press(&mut rt, Key::Text("v".into()), plain());
     settle(&mut rt);
@@ -20133,7 +20183,7 @@ fn backslash_and_gv_cross_between_changes_and_code_and_keep_each_ones_panel() {
 
     press(&mut rt, Key::Text("\\".into()), plain());
     settle(&mut rt);
-    assert_eq!(rt.state.inspector_tab, InspectorTab::FileInfo);
+    assert_eq!(rt.state.inspector_tab, InspectorTab::Assistant);
 }
 
 #[test]
@@ -20577,7 +20627,8 @@ fn repo_file_info_shows_the_dossier_of_the_file_in_the_pane() {
     assert_eq!(rt.state.inspector_tab, InspectorTab::FileInfo);
     let dossier = rt.state.file_dossier.dossier.as_ref().expect("the dossier");
     assert_eq!(dossier.path, "src/pricing.rs");
-    assert!(rt.find("tab-file-info").is_some());
+    assert!(crate::code_ui::shows_file_page(&rt.state));
+    assert!(rt.find(crate::code_ui::FILE_FACTS_SCROLL_KEY).is_some());
     assert!(rt.state.file_info.iter().any(|row| row.commit.is_some()));
 }
 
@@ -22491,7 +22542,7 @@ fn the_sidebar_filters_the_repository_tree_and_the_palette_does_the_rest() {
         rt.state.repo_files_shown(),
         ["tests/pricing_test.rs"].map(str::to_string)
     );
-    assert_eq!(rt.state.tree_filter_summary(), Some("1 of 2 files"));
+    assert_eq!(rt.state.list_count(crate::NavScope::AllFiles), (1, 2));
 
     // The chips' commands are in the palette too, so the filters work without the mouse.
     rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::ClearFileFilters));
@@ -22877,12 +22928,17 @@ fn a_tree_filter_applies_to_the_files_at_a_ref_and_not_to_the_ones_left_behind()
     state.request_browse(glintdiff_core::refs::BrowseRef::new("main", "main"));
     drain_all_answers(&mut state);
     assert!(state.is_read_only_browse());
-    // What the field says is applied to the files that are listed now.
-    assert_eq!(state.tree_filter_path.text, "only");
+    // They are an item of their own, with a field of its own that nothing is typed into yet.
+    assert_eq!(state.tree_filter_path.text, "");
+    assert_eq!(state.repo_files_shown(), state.repo_files.as_slice());
+    // What it says is applied to the files that are listed now.
+    state.tree_filter_path = rune::TextEdit::new("only");
+    state.sync_tree_filter_path();
     assert_eq!(state.repo_files_shown(), ["src/refonly.rs"]);
 
     state.leave_files_at_commit();
     drain_all_answers(&mut state);
+    assert_eq!(state.tree_filter_path.text, "only");
     assert_eq!(state.repo_files_shown(), ["src/treeonly.rs"]);
 }
 
@@ -25244,12 +25300,12 @@ fn a_long_change_scrolls_on_its_card_and_leaves_the_buttons_in_place() {
     );
     window_key(&mut rt, Key::PageUp, plain());
     assert!(rt.state.code_assistant.waiting_permission().is_some());
+    // Rejecting waits for as long as the card is on screen, however fast this runs.
     rt.update(|s, _| {
-        let long_ago = std::time::Instant::now() - PERMISSION_ARMING;
-        let shown = PermissionArming::shown_since(1, long_ago);
-        s.permission_arming.set(shown);
-        // What `n` goes by.
-        s.permission_on_screen.set(shown);
+        s.permission_on_screen.set(PermissionArming::shown_since(
+            1,
+            std::time::Instant::now() - PERMISSION_ARMING,
+        ));
     });
     window_key(&mut rt, Key::Text("n".into()), plain());
     assert!(rt.state.code_assistant.waiting_permission().is_none());
@@ -26169,6 +26225,13 @@ fn dialog_cases(elsewhere: &std::path::Path) -> Vec<DialogCase> {
             card: crate::changes_ui::SCOPE_MENU_KEY,
             open: Box::new(AppState::toggle_scope_menu),
             is_open: |s| s.changes.scope.is_some(),
+            closes_outside: true,
+        },
+        DialogCase {
+            name: "order",
+            card: crate::list_header::ORDER_MENU_KEY,
+            open: Box::new(AppState::toggle_order_menu),
+            is_open: |s| s.list_ui.order_menu.is_some(),
             closes_outside: true,
         },
         DialogCase {
@@ -28608,6 +28671,7 @@ fn overview_rail_stays_bounded_on_twenty_thousand_line_diff() {
             flagged_hunks: 0,
             question_hunks: 0,
         },
+        symbols: Vec::new(),
         changed_symbols: Vec::new(),
         file_status: DerivedStatus::Unreviewed,
         shown_reviewed: false,

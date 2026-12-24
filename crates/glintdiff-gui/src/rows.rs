@@ -28,12 +28,12 @@ use glintdiff_core::providers::PrReviewThread;
 use glintdiff_core::review_threads::{PlacedThread, ThreadPlace};
 use glintdiff_core::search::SearchMatch;
 use glintdiff_core::store::{AnchorKind, CommentProposal, DerivedStatus, DiffSide, ReviewComment};
-use glintdiff_core::workspace_view::{TreeBadge, WorkspaceView};
+use glintdiff_core::workspace_view::{TreeBadge, TreeFilters, WorkspaceView};
 use glintdiff_core::{FocusedFileView, ReviewedFileEntry};
 
 use crate::changes_ui::NextFile;
 use crate::overview_ui::OverviewPage;
-use crate::review_bar::{BarPlace, ReviewBar};
+use crate::review_bar::{BarOrder, ReviewBar};
 use crate::{
     AppState, DiffLayoutMode, NavFilter, NavScope, NavViewMode, PaletteEntry, PaletteGroup,
 };
@@ -814,9 +814,6 @@ pub enum NavRow {
         entry: Option<usize>,
         badge: Option<TreeBadge>,
     },
-    /// A changed symbol of the file in the pane, under that file. `item` indexes
-    /// `ChangesUi::symbols`.
-    Symbol { item: usize },
 }
 
 /// What the navigator's rows are made from.
@@ -827,6 +824,9 @@ pub struct NavInputs<'a> {
     pub scope: NavScope,
     pub mode: NavViewMode,
     pub filter: NavFilter,
+    /// What is typed into the filter field ([`TreeFilters::needle`]): the changed files whose
+    /// path has it in it show.
+    pub needle: &'a str,
     pub collapsed_buckets: &'a HashSet<TriageBucket>,
     pub collapsed_dirs: &'a HashSet<String>,
     /// Whether the order by size of change can be shown: every row has line counts, or will
@@ -835,14 +835,12 @@ pub struct NavInputs<'a> {
     pub counts_settled: bool,
 }
 
-/// The rows of the file navigator, in the order they are shown: those of the list, which are
-/// kept while the file in the pane changes, and the symbols that come and go with that file.
+/// The rows of the file navigator, in the order they are shown.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct NavRows {
-    listed: Rc<Vec<NavRow>>,
-    /// The symbols, and the row of the list they are before.
-    symbols: Vec<NavRow>,
-    symbols_at: usize,
+    rows: Vec<NavRow>,
+    /// How many files the filters let through, those of closed groups and folders too.
+    files: usize,
 }
 
 impl NavFilter {
@@ -857,28 +855,9 @@ impl NavFilter {
 }
 
 impl NavRows {
-    /// The rows of the list, without the symbols of the file in the pane.
     pub fn build(inputs: &NavInputs<'_>) -> Self {
-        Self {
-            listed: Rc::new(Self::build_listed(inputs)),
-            ..Self::default()
-        }
-    }
-
-    /// These rows with `count` symbols under the file `path`. The rows of the list are shared.
-    pub fn with_symbols(&self, path: &str, count: usize, entries: &[ReviewedFileEntry]) -> Self {
-        let listed = Self {
-            listed: Rc::clone(&self.listed),
-            ..Self::default()
-        };
-        match listed.row_of_file(path, entries) {
-            Some(at) if count > 0 => Self {
-                symbols: (0..count).map(|item| NavRow::Symbol { item }).collect(),
-                symbols_at: at + 1,
-                ..listed
-            },
-            _ => listed,
-        }
+        let (rows, files) = Self::build_rows(inputs);
+        Self { rows, files }
     }
 
     /// The row of the file `path`.
@@ -886,11 +865,24 @@ impl NavRows {
         (0..self.len()).find(|&row| self.file_path(row, entries) == Some(path))
     }
 
-    fn build_listed(inputs: &NavInputs<'_>) -> Vec<NavRow> {
+    /// How many files the filters let through.
+    pub fn files(&self) -> usize {
+        self.files
+    }
+
+    /// The first file of the list.
+    pub fn first_file(&self, entries: &[ReviewedFileEntry]) -> Option<usize> {
+        (0..self.len()).find(|&row| self.file_path(row, entries).is_some())
+    }
+
+    fn build_rows(inputs: &NavInputs<'_>) -> (Vec<NavRow>, usize) {
         let entries = inputs.entries;
         // The changed files the filter lets through, as indexes into `entries`.
         let mut shown: Vec<usize> = (0..entries.len())
-            .filter(|&i| inputs.filter.admits(&entries[i]))
+            .filter(|&i| {
+                inputs.filter.admits(&entries[i])
+                    && TreeFilters::is_in_path(&entries[i].stat.path, inputs.needle)
+            })
             .collect();
         let path = |i: usize| entries[i].stat.path.as_str();
 
@@ -904,8 +896,10 @@ impl NavRows {
             let (paths, badges_owned) = match inputs.scope {
                 NavScope::AllFiles if inputs.view == WorkspaceView::Repo => {
                     // Deleted and renamed-away paths stay in the tree so their badges show.
-                    let tree =
+                    let mut tree =
                         glintdiff_core::workspace_view::RepoTree::build(inputs.repo_files, entries);
+                    tree.paths
+                        .retain(|path| TreeFilters::is_in_path(path, inputs.needle));
                     (tree.paths, Some(tree.badges))
                 }
                 NavScope::AllFiles => (inputs.repo_files.to_vec(), None),
@@ -938,10 +932,11 @@ impl NavRows {
                 NavRow::Tree { row, entry, badge }
             })
             .collect();
-            return rows;
+            return (rows, paths.len());
         }
 
-        let mut rows = Vec::with_capacity(shown.len() + TriageBucket::ALL.len());
+        let files = shown.len();
+        let mut rows = Vec::with_capacity(files + TriageBucket::ALL.len());
         match inputs.mode {
             NavViewMode::TriageGroups => {
                 for bucket in TriageBucket::ALL {
@@ -964,7 +959,7 @@ impl NavRows {
                         rows.extend(group.into_iter().map(|entry| NavRow::Entry { entry }));
                     }
                 }
-                return rows;
+                return (rows, files);
             }
             NavViewMode::FlatChurn => {
                 let churn = |i: usize| {
@@ -991,7 +986,7 @@ impl NavRows {
             NavViewMode::DirectoryTree => unreachable!("the tree is built above"),
         }
         rows.extend(shown.into_iter().map(|entry| NavRow::Entry { entry }));
-        rows
+        (rows, files)
     }
 
     /// Whether `other` has the rows this has, counted, in any order.
@@ -1005,63 +1000,19 @@ impl NavRows {
     }
 
     pub fn len(&self) -> usize {
-        self.listed.len() + self.symbols.len()
+        self.rows.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.rows.is_empty()
     }
 
     pub fn get(&self, row: usize) -> Option<&NavRow> {
-        match row.checked_sub(self.symbols_at) {
-            None => self.listed.get(row),
-            Some(below) => self
-                .symbols
-                .get(below)
-                .or_else(|| self.listed.get(row - self.symbols.len())),
-        }
+        self.rows.get(row)
     }
 
     pub fn rows(&self) -> impl Iterator<Item = &NavRow> {
-        (0..self.len()).filter_map(|row| self.get(row))
-    }
-
-    fn symbol_rows(&self) -> Range<usize> {
-        self.symbols_at..self.symbols_at + self.symbols.len()
-    }
-
-    /// Which of the rows that are no symbols `row` is; a symbol counts as its file. Symbols come
-    /// and go with the file in the pane, so this is what a place in the list is kept as.
-    pub fn place_of(&self, row: usize) -> usize {
-        let symbols = self.symbol_rows();
-        if row < symbols.start || symbols.is_empty() {
-            row
-        } else if row < symbols.end {
-            symbols.start - 1
-        } else {
-            row - symbols.len()
-        }
-    }
-
-    /// The row of `place` ([`Self::place_of`]), or the last one when the list is shorter now.
-    pub fn row_of_place(&self, place: usize) -> Option<usize> {
-        if place >= self.listed.len() {
-            return self.len().checked_sub(1);
-        }
-        let below = place >= self.symbols_at;
-        Some(place + if below { self.symbols.len() } else { 0 })
-    }
-
-    /// The row `delta` rows from `at` that is not a symbol: symbols are stepped over, unless
-    /// the step starts on one. With a `delta` of 0, `at` or the file it is a symbol of.
-    pub fn step_over_symbols(&self, at: usize, delta: isize) -> usize {
-        if delta != 0 && self.symbol_rows().contains(&at) {
-            let last = self.len().saturating_sub(1);
-            return at.saturating_add_signed(delta).min(last);
-        }
-        let last = self.listed.len().saturating_sub(1);
-        let place = self.place_of(at).saturating_add_signed(delta).min(last);
-        self.row_of_place(place).unwrap_or(at)
+        self.rows.iter()
     }
 
     /// The changed file a row stands for, as an index into `AppState::entries`.
@@ -1101,7 +1052,6 @@ impl NavRows {
                 FlatTreeRow::Dir { dir_path, .. } => format!("tree-dir-{dir_path}"),
                 FlatTreeRow::File { path, .. } => format!("tree-file-{path}"),
             },
-            Some(NavRow::Symbol { item }) => format!("nav-symbol-{item}"),
             None => String::new(),
         }
     }
@@ -1386,11 +1336,9 @@ pub struct RowCache {
     builds: Cell<u64>,
     diff: Slot<(u64, DiffLayoutMode, bool), DiffRows>,
     source: Slot<u64, SourceLines>,
-    /// The navigator's rows without the symbols of the file in the pane.
-    nav_listed: Slot<NavKey, NavRows>,
-    nav: Slot<(u64, Option<u64>), NavRows>,
+    nav: Slot<NavKey, NavRows>,
     next_file: Slot<NextKey, Option<NextFile>>,
-    bar_order: Slot<BarOrderKey, Vec<BarPlace>>,
+    bar_order: Slot<BarOrderKey, BarOrder>,
     bar: Slot<BarKey, ReviewBar>,
     overview: Slot<OverviewKey, OverviewPage>,
     palette: Slot<PaletteKey, PaletteRows>,
@@ -1653,10 +1601,9 @@ impl AppState {
         self.source_lines_versioned().0
     }
 
-    /// The rows of the navigator's list, without the symbols of the file in the pane: another
-    /// file in the pane leaves them as they are.
-    pub(crate) fn nav_listed_versioned(&self) -> (Rc<NavRows>, u64) {
-        let mut buckets: Vec<TriageBucket> = self.collapsed_buckets.iter().copied().collect();
+    /// The rows of the file navigator, with the number that changes when they do.
+    pub fn nav_rows_versioned(&self) -> (Rc<NavRows>, u64) {
+        let mut buckets: Vec<TriageBucket> = self.closed_buckets().iter().copied().collect();
         buckets.sort_unstable();
         let key = (
             self.rows.nav_rev,
@@ -1665,49 +1612,28 @@ impl AppState {
             self.nav_mode,
             self.nav_filter,
             buckets,
-            self.collapsed_dirs.len(),
+            self.closed_dirs().len(),
         );
-        self.rows.nav_listed.get(
+        self.rows.nav.get(
             key,
             &self.rows.builds,
             || {
-                // The tree shows the files Repo View's filters leave; Review View's All Files
-                // list is the whole repository.
-                let repo_files = if self.view() == WorkspaceView::Repo {
-                    self.repo_files_shown.as_slice()
-                } else {
-                    self.repo_files.as_slice()
-                };
                 NavRows::build(&NavInputs {
                     entries: &self.entries,
-                    repo_files,
+                    repo_files: &self.repo_files_shown,
                     view: self.view(),
                     scope: self.nav_scope,
                     mode: self.nav_mode,
                     filter: self.nav_filter,
-                    collapsed_buckets: &self.collapsed_buckets,
-                    collapsed_dirs: &self.collapsed_dirs,
+                    needle: &self.tree_filters.needle(),
+                    collapsed_buckets: self.closed_buckets(),
+                    collapsed_dirs: self.closed_dirs(),
                     counts_settled: self.counts_settled(),
                 })
             },
             // The same rows, in whatever order: values a sort order is made from may be
             // updated in place, and the rows then stay where they are until
             // `nav_rows_changed` is called.
-            NavRows::same_rows_in_any_order,
-        )
-    }
-
-    /// The rows of the file navigator, with the number that changes when they do.
-    pub fn nav_rows_versioned(&self) -> (Rc<NavRows>, u64) {
-        let (listed, version) = self.nav_listed_versioned();
-        let symbols = self.file_symbols();
-        self.rows.nav.get(
-            (version, symbols.map(|symbols| symbols.revision())),
-            &self.rows.builds,
-            || match symbols.and_then(|symbols| Some((symbols.path()?, symbols.items().len()))) {
-                Some((path, count)) => listed.with_symbols(path, count, &self.entries),
-                None => listed.with_symbols("", 0, &self.entries),
-            },
             NavRows::same_rows_in_any_order,
         )
     }
@@ -1732,10 +1658,10 @@ impl AppState {
             &self.rows.builds,
             || ReviewBar::order(self),
             |held, fresh| {
-                let sorted = |order: &[BarPlace]| {
-                    let mut order = order.to_vec();
-                    order.sort_unstable();
-                    order
+                let sorted = |order: &BarOrder| {
+                    let mut places = order.places.clone();
+                    places.sort_unstable();
+                    (places, order.groups.clone())
                 };
                 sorted(held) == sorted(fresh)
             },
@@ -1780,7 +1706,7 @@ impl AppState {
     fn next_file_key(&self) -> NextKey {
         (
             self.rows.nav_rev,
-            self.nav_listed_versioned().1,
+            self.nav_rows_versioned().1,
             self.selected_path.clone(),
             self.frame.list_place_key(),
         )
@@ -1902,6 +1828,7 @@ mod tests {
             hunk_statuses: vec![DerivedStatus::Unreviewed; diff.hunks.len()],
             diff,
             hunk_progress: Default::default(),
+            symbols: Vec::new(),
             changed_symbols: Vec::new(),
             file_status: DerivedStatus::Unreviewed,
             shown_reviewed: false,
@@ -2596,6 +2523,7 @@ mod tests {
         scope: NavScope,
         mode: NavViewMode,
         filter: NavFilter,
+        needle: String,
         collapsed_buckets: HashSet<TriageBucket>,
         collapsed_dirs: HashSet<String>,
         counts_settled: bool,
@@ -2609,6 +2537,7 @@ mod tests {
                 scope: NavScope::Changed,
                 mode,
                 filter: NavFilter::All,
+                needle: String::new(),
                 collapsed_buckets: HashSet::new(),
                 collapsed_dirs: HashSet::new(),
                 counts_settled: true,
@@ -2623,6 +2552,7 @@ mod tests {
                 scope: self.scope,
                 mode: self.mode,
                 filter: self.filter,
+                needle: &self.needle,
                 collapsed_buckets: &self.collapsed_buckets,
                 collapsed_dirs: &self.collapsed_dirs,
                 counts_settled: self.counts_settled,
