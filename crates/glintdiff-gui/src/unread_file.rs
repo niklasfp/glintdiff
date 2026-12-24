@@ -5,10 +5,12 @@
 //! before leaves the pane for good, so that nothing (a mark, a copy, the Outline) is about a file
 //! that is not on screen; where the reader was in it is kept for when they go back.
 
+use glintdiff_core::ReviewedFileEntry;
 use rune::{Cursor, El, Tx, col, row, text};
 use rune_kit::Kit;
 
 use crate::places::MainPlace;
+use crate::submodule_ui::NO_EDITOR_FOR_SUBMODULE;
 use crate::theme::GuiTheme;
 use crate::{AppState, MainViewMode};
 
@@ -107,8 +109,13 @@ impl AppState {
         let Some(path) = self.unread_file().map(|unread| unread.asked.path.clone()) else {
             return false;
         };
+        let is_submodule = |entry: &ReviewedFileEntry| {
+            entry.stat.path == path && (entry.stat.is_submodule() || entry.stat.is_submodule_now())
+        };
         if self.editor_may_help() {
             self.launch_editor(1);
+        } else if self.entries.iter().any(is_submodule) {
+            self.status_message = Some(NO_EDITOR_FOR_SUBMODULE.to_string());
         } else {
             self.status_message = Some(format!("There is no file {path} on disk."));
         }
