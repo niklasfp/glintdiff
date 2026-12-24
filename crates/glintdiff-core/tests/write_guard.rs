@@ -17,6 +17,7 @@ use glintdiff_core::providers::{
     build_publish_request_from_comments,
 };
 use glintdiff_core::pull_request::PullRequestKey;
+use glintdiff_core::refs::list_refs;
 
 const APP: &str = "https://github.com/acme/app/pull/7";
 const ELSE: &str = "https://github.com/someone/else/pull/7";
@@ -416,8 +417,8 @@ fn a_review_confirmed_while_a_sync_is_on_its_way_is_not_sent_somewhere_else() {
 
     let dir = repo("https://github.com/someone/else.git");
     store(&open(&dir), APP);
-    let (url, reviews) = host_of_someone_else();
-    let config = config_for(url, None);
+    let host = ReviewHost::start(ELSE, "feat");
+    let config = config_for(host.url.clone(), None);
     let worker: WorkerHandle<Front> = WorkerHandle::spawn(
         dir.path().to_path_buf(),
         None,
@@ -443,19 +444,134 @@ fn a_review_confirmed_while_a_sync_is_on_its_way_is_not_sent_somewhere_else() {
     };
     assert_eq!(synced.as_deref(), Some(ELSE), "the branch has that one now");
     assert!(why.contains("github.com/acme/app"), "{why}");
-    assert_eq!(*reviews.lock().unwrap(), 0);
+    assert_eq!(host.reviews(), 0);
 }
 
-/// An MCP server for the pull requests of someone/else, which has a #7 of a branch `feat`, and
-/// how many reviews were made there.
-fn host_of_someone_else() -> (String, std::sync::Arc<std::sync::Mutex<usize>>) {
+/// `repo` with a second remote, `alice`, whose branch `fix` is one commit ahead of `main` and
+/// was fetched, and with the tag `v1.4` on that commit.
+fn repo_with_a_fork() -> tempfile::TempDir {
+    let dir = repo("https://github.com/acme/app.git");
+    let fork = "https://github.com/alice/app.git";
+    git(dir.path(), &["remote", "add", "alice", fork]);
+    git(
+        dir.path(),
+        &["update-ref", "refs/remotes/alice/fix", "feat"],
+    );
+    git(dir.path(), &["tag", "v1.4", "feat"]);
+    dir
+}
+
+/// The comparison of the ref `full_name`, as both apps ask for it from their list of refs.
+fn compare(dir: &tempfile::TempDir, full_name: &str) -> ReviewWorkspace {
+    let refs = list_refs(&open(dir).git, 0).unwrap();
+    let mut listed = refs.rows.iter();
+    let entry = listed.find(|entry| entry.full_name == full_name).unwrap();
+    let target = entry.compare_target("main").unwrap();
+    ReviewWorkspace::open(dir.path(), None, target).unwrap()
+}
+
+/// `alice/fix` is what a branch of a fork is shown as, and the name of a branch of `origin`
+/// too, whose pull request is somebody else's. No pull request is looked for, and one that was
+/// stored for the comparison by an earlier version is not shown and gets nothing.
+#[test]
+fn a_compared_remote_branch_or_tag_has_no_pull_request() {
+    use glintdiff_core::thread_actions::{ThreadAction, ThreadOutcome};
+
+    let dir = repo_with_a_fork();
+    for (full_name, shown, own_name) in [
+        (
+            "refs/remotes/alice/fix",
+            "the remote branch `alice/fix`",
+            "alice/fix",
+        ),
+        ("refs/tags/v1.4", "the tag `v1.4`", "tag v1.4"),
+    ] {
+        let ws = compare(&dir, full_name);
+        let host = ReviewHost::start(APP, own_name);
+        let config = config_for(host.url.clone(), None);
+        for stored in [false, true] {
+            if stored {
+                store(&ws, APP);
+            }
+            let report = ws.sync_external_context(&config).unwrap();
+            assert_eq!(report.context.pull_request, None, "{full_name}");
+            assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+            assert!(report.warnings[0].contains(shown), "{:?}", report.warnings);
+            let context = ws.load_cached_external_context().unwrap();
+            assert_eq!(context.pull_request, None, "{full_name}");
+
+            let sent = ws.publish_review_to_pr(&config, &confirmed(APP));
+            match sent {
+                Err(CoreError::NotAsConfirmed(why)) => {
+                    assert!(why.starts_with("Nothing was sent"), "{why}");
+                    assert!(why.contains(shown), "{why}");
+                }
+                other => panic!("{full_name}: {other:?}"),
+            }
+            match ws.act_on_pr_thread(&config, "thread", &ThreadAction::Resolve) {
+                ThreadOutcome::Failed(why) => assert!(why.contains(shown), "{why}"),
+                other => panic!("{full_name}: {other:?}"),
+            }
+        }
+        assert_eq!(host.asked(), 0, "{full_name}: the host was asked");
+        assert_eq!(host.reviews(), 0);
+    }
+}
+
+/// A compared branch of this machine is asked for by its own name, whatever the review is
+/// called, and a review of it is sent to its pull request.
+#[test]
+fn a_compared_local_branch_is_asked_for_by_its_name() {
+    let dir = repo_with_a_fork();
+    git(dir.path(), &["branch", "alice/fix", "feat"]);
+    git(dir.path(), &["checkout", "-q", "main"]);
+    for branch in ["feat", "alice/fix"] {
+        let ws = compare(&dir, &format!("refs/heads/{branch}"));
+        let host = ReviewHost::start(APP, branch);
+        let config = config_for(host.url.clone(), None);
+        let report = ws.sync_external_context(&config).unwrap();
+        assert_eq!(report.warnings, Vec::<String>::new());
+        let found = report.context.pull_request.map(|pr| pr.url);
+        assert_eq!(found.as_deref(), Some(APP), "{branch}");
+        ws.publish_review_to_pr(&config, &confirmed(APP)).unwrap();
+        assert_eq!(host.reviews(), 1);
+    }
+}
+
+/// An MCP server for the pull requests of one repository.
+struct ReviewHost {
+    url: String,
+    /// The requests it got, and how many of them made a review.
+    counts: std::sync::Arc<std::sync::Mutex<(usize, usize)>>,
+}
+
+impl ReviewHost {
+    fn asked(&self) -> usize {
+        self.counts.lock().unwrap().0
+    }
+
+    fn reviews(&self) -> usize {
+        self.counts.lock().unwrap().1
+    }
+
+    /// One that has a #7 of its own branch `branch` at the address `pull_request`.
+    fn start(pull_request: &'static str, branch: &str) -> Self {
+        let (url, counts) = review_host(pull_request, branch.to_string());
+        Self { url, counts }
+    }
+}
+
+fn review_host(
+    pull_request: &'static str,
+    branch: String,
+) -> (String, std::sync::Arc<std::sync::Mutex<(usize, usize)>>) {
     use serde_json::{Value, json};
     use std::io::{Read, Write};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-    let reviews = std::sync::Arc::new(std::sync::Mutex::new(0));
-    let made = reviews.clone();
+    let counts = std::sync::Arc::new(std::sync::Mutex::new((0, 0)));
+    let counted = counts.clone();
     std::thread::spawn(move || {
         while let Ok((mut stream, _)) = listener.accept() {
             let mut raw = Vec::new();
@@ -471,6 +587,7 @@ fn host_of_someone_else() -> (String, std::sync::Arc<std::sync::Mutex<usize>>) {
                     Err(_) => {}
                 }
             };
+            counted.lock().unwrap().0 += 1;
             let text = |text: String| json!({"content": [{"type": "text", "text": text}]});
             let result = match body["method"].as_str().unwrap_or("") {
                 "initialize" => json!({"protocolVersion": "2025-03-26"}),
@@ -478,16 +595,20 @@ fn host_of_someone_else() -> (String, std::sync::Arc<std::sync::Mutex<usize>>) {
                     {"name": "list_pull_requests"}, {"name": "pull_request_read"},
                     {"name": "create_pull_request_review"}]}),
                 _ => match body["params"]["name"].as_str().unwrap_or("") {
-                    "list_pull_requests" => text(
-                        json!([{
+                    "list_pull_requests" => {
+                        let asked = body["params"]["arguments"]["head"].as_str().unwrap_or("");
+                        let own = asked
+                            .split_once(':')
+                            .is_some_and(|(_, name)| name == branch);
+                        let all = json!([{
                             "number": 7, "title": "Of someone else", "state": "open",
-                            "merged": false, "html_url": ELSE,
-                            "base": {"ref": "main"}, "head": {"ref": "feat", "sha": "abc"}
-                        }])
-                        .to_string(),
-                    ),
+                            "merged": false, "html_url": pull_request,
+                            "base": {"ref": "main"}, "head": {"ref": branch, "sha": "abc"}
+                        }]);
+                        text(if own { all.to_string() } else { "[]".into() })
+                    }
                     "create_pull_request_review" => {
-                        *made.lock().unwrap() += 1;
+                        counted.lock().unwrap().1 += 1;
                         text("{}".into())
                     }
                     _ => text("[]".into()),
@@ -505,5 +626,5 @@ fn host_of_someone_else() -> (String, std::sync::Arc<std::sync::Mutex<usize>>) {
             );
         }
     });
-    (url, reviews)
+    (url, counts)
 }

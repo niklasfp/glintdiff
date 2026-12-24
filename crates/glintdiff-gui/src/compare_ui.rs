@@ -601,6 +601,9 @@ pub fn render_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 
     let bar = row()
         .key(COMPARE_BAR_KEY)
+        // The note of the comments is there at once, also when it takes the tools to a line of
+        // their own, and does not push its way in.
+        .instant_changes()
         .w_full()
         .min_h(BAR_MIN_HEIGHT)
         .px(12.0)
@@ -669,11 +672,9 @@ pub fn render_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             ),
         ),
     )
-    // One row of their own, so that a narrow pane wraps them together. The note
-    // of the comments is there at once, and does not push its way in.
+    // One row of their own, so that a narrow pane wraps them together.
     .child(
         row()
-            .instant_changes()
             .gap(8.0)
             .center_y()
             .children(crate::preview::picture_tools(s, theme, kit)),

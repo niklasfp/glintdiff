@@ -102,6 +102,8 @@ fn first_file(s: &AppState, oid: &str) -> Option<String> {
 fn two_items() -> (Fixture, Runtime<AppState>, [Reading; 3], String) {
     let (fx, linked) = open_work_fixture();
     let mut rt = polled_window(with_an_assistant(fx.config.clone()));
+    // The scroll positions are compared to the last bit, in panes as wide as beside icons.
+    rt.update(|s, _| s.set_strip_for_scene(false));
     settle(&mut rt);
     rt.update(|s, _| s.open_worktree_repository(linked));
     settle(&mut rt);
@@ -1122,6 +1124,8 @@ fn items() -> (Fixture, Runtime<AppState>, Vec<Expected>) {
 fn three_items() -> (Fixture, Runtime<AppState>, Vec<Expected>) {
     let (fx, linked) = open_work_fixture();
     let mut rt = polled_window(with_an_assistant(fx.config.clone()));
+    // The scroll positions are compared to the last bit, in panes as wide as beside icons.
+    rt.update(|s, _| s.set_strip_for_scene(false));
     settle(&mut rt);
     rt.update(|s, _| s.open_worktree_repository(linked));
     settle(&mut rt);

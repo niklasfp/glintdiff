@@ -918,6 +918,8 @@ fn the_number_of_a_pull_request_is_whole_in_a_narrow_title_bar() {
             let pull_request = external.pull_request.as_mut().expect("a pull request");
             pull_request.title = "Fix the race between two token refreshes of one login".into();
             s.set_external(external);
+            // The title bar names the repository while the strip does not.
+            s.set_strip_for_scene(false);
         });
         // With the window's own buttons beside it, as on macOS.
         rt.set_titlebar_inset(78.0);

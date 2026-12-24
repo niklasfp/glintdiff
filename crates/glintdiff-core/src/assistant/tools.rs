@@ -14,7 +14,7 @@ use crate::comment_labels::{
 };
 use crate::diff::{DiffHunk, DiffLineKind, DiffOptions, FileDiff};
 use crate::git::{DiffTarget, FileChangeStat, SubmoduleChange};
-use crate::pull_request::review_branch;
+use crate::pull_request::{review_branch, without_pull_request};
 use crate::review_scope::scope_note;
 use crate::store::{AnchorKind, AuthorKind, CommentState, DerivedStatus, DiffSide, NewComment};
 use crate::{FocusedFileView, ReviewWorkspace, ReviewedFileEntry};
@@ -804,11 +804,14 @@ impl<'a> ReviewTools<'a> {
             .ws
             .load_cached_external_context()
             .map_err(|e| e.to_string())?;
-        let note = if external.pull_request.is_none() && external.issues.is_empty() {
-            Some("Nothing is cached yet. The reviewer can sync PR and issue data from the app.")
-        } else {
-            None
-        };
+        let no_pull_request = without_pull_request(&self.ws.context, &self.ws.target);
+        let note = no_pull_request.or_else(|| {
+            let nothing = external.pull_request.is_none() && external.issues.is_empty();
+            nothing.then(|| {
+                "Nothing is cached yet. The reviewer can sync PR and issue data from the app."
+                    .to_string()
+            })
+        });
         let discussion_note = external
             .pull_request
             .as_ref()

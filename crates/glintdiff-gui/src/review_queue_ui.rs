@@ -59,7 +59,9 @@ use rune_kit::{Kit, TextInput};
 
 use crate::AppState;
 use crate::filter_ui::{FilterField, FilterHelp};
-use crate::home_ui::{HomePlace, home_row_key};
+use crate::frame_ui::SPLITTER_WIDTH;
+use crate::home_ui::{HomePlace, PLACES_WIDTH, home_row_key};
+use crate::pane_line::PaneLine;
 use crate::theme::GuiTheme;
 
 /// Rune key of the filter line's text field.
@@ -1637,6 +1639,25 @@ pub(crate) fn row_height(theme: &GuiTheme) -> f32 {
     theme.fonts.ui.line_height + theme.fonts.small.line_height + 2.0 * 6.0 + 2.0
 }
 
+/// The space before and after what a row says, and between its facts.
+const ROW_INSET: f32 = 12.0;
+const FACTS_GAP: f32 = 10.0;
+
+/// How wide a row of the queue is on Home; without end before the first frame.
+pub(crate) fn home_rows_width(s: &AppState) -> f32 {
+    let places = if s.home.places_shown() {
+        PLACES_WIDTH
+    } else {
+        0.0
+    };
+    let details = if s.home.narrow() {
+        0.0
+    } else {
+        SPLITTER_WIDTH + s.pane_line_width(PaneLine::HomeDetails)
+    };
+    s.home.page_width() - places - details
+}
+
 /// One pull request. First its title with its repository and number, and when it changed; then
 /// who wrote it, its size, checks and threads, and what this machine knows about it. Why the
 /// reviewer is on it is in the details.
@@ -1698,45 +1719,23 @@ pub(crate) fn queue_row(
                 .color(theme.muted),
         );
 
-    let mut facts = row()
-        .w_full()
-        .h(theme.fonts.small.line_height)
-        .gap(10.0)
-        .center_y()
-        .child(
-            text(clipped_line(&item.author.login, 40))
-                .font(small)
-                .color(theme.muted),
-        );
-    let mut fact = |words: String, color: rune::Color| {
-        if !words.is_empty() {
-            let line = text(words).font(small).color(color);
-            facts = std::mem::replace(&mut facts, el()).child(line);
-        }
-    };
-    if item.is_draft {
-        fact("draft".to_string(), theme.muted);
-    }
-    fact(size_text(item.size.as_ref()), theme.muted);
+    let author = clipped_line(&item.author.login, 40);
+    let draft = if item.is_draft { "draft" } else { "" };
     let badge = ci_badge(&item.ci);
-    if !badge.is_empty() {
-        fact(
-            format!("{badge} {}", ci_text(&item.ci)),
-            match badge {
-                "✓" => theme.good,
-                "✗" => theme.crit,
-                "?" => theme.muted,
-                _ => theme.warn,
-            },
-        );
-    }
-    fact(
-        match item.threads {
-            Known::Unknown => "threads not known yet".to_string(),
-            Known::Known(_) => threads_text(&item.threads),
-        },
-        theme.muted,
-    );
+    let checks = match badge {
+        "" => String::new(),
+        badge => format!("{badge} {}", ci_text(&item.ci)),
+    };
+    let checks_color = match badge {
+        "✓" => theme.good,
+        "✗" => theme.crit,
+        "?" => theme.muted,
+        _ => theme.warn,
+    };
+    let threads = match item.threads {
+        Known::Unknown => "threads not known yet".to_string(),
+        Known::Known(_) => threads_text(&item.threads),
+    };
     // What the clone knows and how long the row is snoozed; a pull request that moved on
     // since it was opened here says so first, in the accent colour.
     let known = second_line(
@@ -1747,21 +1746,58 @@ pub(crate) fn queue_row(
     )
     .map(|line| one_line(&line))
     .unwrap_or_default();
-    let known = match known.strip_prefix(CHANGED_SINCE_OPENED) {
-        Some(rest) => {
-            fact(CHANGED_SINCE_OPENED.to_string(), theme.accent);
-            rest.trim_start_matches([' ', '·']).to_string()
-        }
-        None => known,
+    let (changed, known) = match known.strip_prefix(CHANGED_SINCE_OPENED) {
+        Some(rest) => (CHANGED_SINCE_OPENED, rest.trim_start_matches([' ', '·'])),
+        None => ("", known.as_str()),
     };
-    facts = facts.child(
-        text(known)
-            .truncate()
-            .grow(1.0)
-            .min_w(0.0)
-            .font(small)
-            .color(theme.ink_secondary),
-    );
+    let size = size_text(item.size.as_ref());
+    // Half a number reads as another one: what has no room whole is left out, and the details
+    // have it. The first of these stay the longest.
+    let taken = |words: &str| match words {
+        "" => 0.0,
+        words => rune::text::advance(words, small).ceil() + FACTS_GAP,
+    };
+    let mut left = home_rows_width(s) - 2.0 * ROW_INSET + FACTS_GAP - taken(&author) - taken(draft);
+    let mut full = false;
+    let mut whole = |words, may_end_early| {
+        let mut shown: &str = words;
+        // What this machine knows is several facts, the most telling one first.
+        while !full && may_end_early && taken(shown) > left {
+            shown = shown.rsplit_once(" · ").map_or("", |(start, _)| start);
+        }
+        left -= taken(shown);
+        full |= left < 0.0;
+        let shown = if full { "" } else { shown };
+        full |= shown != words;
+        shown
+    };
+    let checks = whole(&checks, false);
+    let threads = whole(&threads, false);
+    let changed = whole(changed, false);
+    let known = whole(known, true);
+    let size = whole(&size, false);
+    let fact = |words: &str, color: rune::Color| {
+        (!words.is_empty()).then(|| text(words.to_string()).font(small).color(color))
+    };
+    let facts = row()
+        .w_full()
+        .h(theme.fonts.small.line_height)
+        .gap(FACTS_GAP)
+        .center_y()
+        .child(
+            text(author)
+                .truncate()
+                .shrink()
+                .min_w(0.0)
+                .font(small)
+                .color(theme.muted),
+        )
+        .children(fact(draft, theme.muted))
+        .children(fact(size, theme.muted))
+        .children(fact(checks, checks_color))
+        .children(fact(threads, theme.muted))
+        .children(fact(changed, theme.accent))
+        .children(fact(known, theme.ink_secondary));
 
     let opens = key.clone();
     let left = key.clone();
@@ -1773,7 +1809,7 @@ pub(crate) fn queue_row(
         .checked(on)
         .w_full()
         .h(height)
-        .px(12.0)
+        .px(ROW_INSET)
         .py(6.0)
         .gap(2.0)
         .fill(if on { theme.selected_bg } else { theme.bg })

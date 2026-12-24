@@ -36,7 +36,7 @@ use crate::open_items::HistoryPlace;
 use crate::panel_toggle::{SidePanel, toggle_button};
 use crate::places::MainPlace;
 use crate::rows::NavRows;
-use crate::strip_ui::{OpenKind, SETTINGS_ICON, STRIP_WIDTH};
+use crate::strip_ui::{OpenKind, SETTINGS_ICON};
 use crate::theme::GuiTheme;
 use crate::{
     AppState, InspectorTab, MIN_INSPECTOR_WIDTH, MIN_NAV_WIDTH, MainViewMode, NavScope,
@@ -318,8 +318,9 @@ pub struct Panes {
 }
 
 /// Which panes fit beside the main pane in a page `room` points wide. When both are wanted and
-/// do not fit, the file list folds away, or the side panel while the list was asked for
-/// (`list_first`). The one that shows gives way until the main pane has its room.
+/// do not fit, the file list gets narrower, down to its least width. Where that is not enough
+/// it folds away, or the side panel while the list was asked for (`list_first`). The one that
+/// shows gives way until the main pane has its room.
 pub(crate) fn fit_panes(
     room: f32,
     list: Option<f32>,
@@ -329,6 +330,18 @@ pub(crate) fn fit_panes(
     let taken = |width: Option<f32>| width.map_or(0.0, |w| w + SPLITTER_WIDTH);
     if room - taken(list) - taken(panel) >= MIN_MAIN_WIDTH {
         return Panes { list, panel };
+    }
+    if let (Some(wanted), Some(_)) = (list, panel) {
+        let left = room - taken(panel) - SPLITTER_WIDTH - MIN_MAIN_WIDTH;
+        let least = MIN_NAV_WIDTH.min(wanted);
+        // The line of the panel stops where the list has its least width, give or take what
+        // rounding does: the list must not fold away there.
+        if left > least - 0.5 {
+            return Panes {
+                list: Some(left.max(least)),
+                panel,
+            };
+        }
     }
     let narrowed = |width: f32, least: f32| {
         width
@@ -986,7 +999,7 @@ impl AppState {
     pub fn panes(&self) -> Panes {
         let width = self.frame.window_width.get();
         let room = if width > 0.0 {
-            width - STRIP_WIDTH
+            width - self.strip_width()
         } else {
             f32::INFINITY
         };
@@ -1003,11 +1016,15 @@ impl AppState {
         )
     }
 
-    /// Whether the main pane is too narrow for the path of its file beside the header's
-    /// buttons: the path then has a line of its own, and the buttons as many as they need.
-    pub(crate) fn main_pane_is_narrow(&self, theme: &GuiTheme) -> bool {
-        self.main_pane_width()
-            .is_some_and(|width| width < 50.0 * theme.fonts.small.size)
+    /// Whether the page's bar has too little room for its controls between the switch of the
+    /// sides and the buttons at its end: they then go below both.
+    fn controls_go_below_switch(&self, theme: &GuiTheme) -> bool {
+        /// The switch and the buttons, at the usual size of the interface font.
+        const ENDS: f32 = 440.0;
+        const LEAST: f32 = 180.0;
+        let window = self.frame.window_width.get();
+        let room = window - self.strip_width();
+        window > 0.0 && room < ENDS * theme.fonts.interface_scale + LEAST
     }
 
     /// How wide the main pane is beside the list and the panel; `None` before the first frame,
@@ -1016,7 +1033,8 @@ impl AppState {
         let window = self.frame.window_width.get();
         let beside = self.panes();
         let taken = |pane: Option<f32>| pane.map_or(0.0, |w| w + SPLITTER_WIDTH);
-        (window > 0.0).then(|| window - STRIP_WIDTH - taken(beside.list) - taken(beside.panel))
+        let strip = self.strip_width();
+        (window > 0.0).then(|| window - strip - taken(beside.list) - taken(beside.panel))
     }
 
     /// The width of the list on the left, as it shows or would show.
@@ -1490,14 +1508,17 @@ fn name_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             "Home".to_string()
         }
         Some(title) => {
-            let mut spoken = title.spoken();
-            name = name
-                .child(
-                    icon(title.kind.icon(), side)
-                        .color(theme.muted)
-                        .a11y_hidden(),
-                )
-                .child(quiet(title.repository));
+            let (mut spoken, shown) = (title.spoken(), title.shown());
+            // The strip says both beside its names, a hand's breadth away.
+            if !s.strip_expanded() {
+                name = name
+                    .child(
+                        icon(title.kind.icon(), side)
+                            .color(theme.muted)
+                            .a11y_hidden(),
+                    )
+                    .child(quiet(title.repository));
+            }
             if let OpenKind::PullRequest(number) = title.kind {
                 // Never cut: half a number names nothing. The words beside it give way.
                 name = name.child(
@@ -1507,7 +1528,7 @@ fn name_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                         .color(theme.muted),
                 );
             }
-            name = name.child(strong(title.name));
+            name = name.child(strong(shown));
             // A pull request and the files at a commit are not checked out here: which worktree
             // is open says nothing about them, and the name needs the room.
             let here = !matches!(title.kind, OpenKind::PullRequest(_) | OpenKind::Files);
@@ -1731,24 +1752,36 @@ pub(crate) fn page_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         WindowTab::Changes => crate::changes_ui::page_controls(controls, s, theme, kit),
         WindowTab::Code | WindowTab::History => facts_bar(controls, s, theme, kit),
     };
-    let mut bar = row()
+    let switch = crate::code_sides::top_in_bar(s, theme, kit);
+    let below = switch.is_some() && s.controls_go_below_switch(theme);
+    let line = row()
+        .key("page-bar-line")
+        .w_full()
+        .gap(8.0)
+        .items_start()
+        .children(switch);
+    let (line, controls) = if below {
+        let space = el().key("page-bar-space").grow(1.0).min_w(0.0);
+        (line.child(space), Some(controls.w_full()))
+    } else {
+        (line.child(controls), None)
+    };
+    let line = match s.tab() {
+        WindowTab::Changes => line.child(crate::changes_ui::panel_buttons(s, theme, kit)),
+        WindowTab::Code => line.child(toggle_button(SidePanel::Inspector, s, theme)),
+        WindowTab::History => line.children(crate::commits_ui::message_button(s, theme, kit)),
+        WindowTab::Overview => line,
+    };
+    col()
         .key(PAGE_BAR_KEY)
         .w_full()
         .px(8.0)
         .py(crate::code_sides::SWITCH_TOP)
-        .gap(8.0)
-        .items_start()
+        .gap(6.0)
         .fill(theme.panel)
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle);
-    bar = bar
-        .children(crate::code_sides::top_in_bar(s, theme, kit))
-        .child(controls);
-    match s.tab() {
-        WindowTab::Changes => bar.child(crate::changes_ui::panel_buttons(s, theme, kit)),
-        WindowTab::Code => bar.child(toggle_button(SidePanel::Inspector, s, theme)),
-        WindowTab::History => bar.children(crate::commits_ui::message_button(s, theme, kit)),
-        WindowTab::Overview => bar,
-    }
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
+        .child(line)
+        .children(controls)
 }
 
 /// A button of a page's bar.
@@ -1888,7 +1921,7 @@ mod frame_tests {
         // A wide window has room for everything.
         assert_eq!(fit_panes(1264.0, list, panel, false), Panes { list, panel });
         // 760 points without the strip: the panel stays, the list folds away.
-        let narrow = 760.0 - STRIP_WIDTH;
+        let narrow = 760.0 - crate::strip_ui::STRIP_WIDTH;
         assert_eq!(
             fit_panes(narrow, list, panel, false),
             Panes { list: None, panel }
@@ -1903,6 +1936,24 @@ mod frame_tests {
             fit_panes(narrow, list, None, false),
             Panes { list, panel: None }
         );
+    }
+
+    #[test]
+    fn a_list_gets_narrower_before_it_folds_away() {
+        let (wide, panel) = (Some(380.0), Some(310.0));
+        let beside = 310.0 + 2.0 * SPLITTER_WIDTH + MIN_MAIN_WIDTH;
+        for first in [false, true] {
+            let list = |room: f32| fit_panes(room, wide, panel, first).list;
+            assert_eq!(list(beside + 380.0), wide);
+            assert_eq!(list(beside + 379.0), Some(379.0));
+            assert_eq!(list(beside + MIN_NAV_WIDTH), Some(MIN_NAV_WIDTH));
+        }
+        // Below its least width one of the two goes, and the other has the room.
+        let narrow = beside + MIN_NAV_WIDTH - 1.0;
+        let without = Panes { list: None, panel };
+        assert_eq!(fit_panes(narrow, wide, panel, false), without);
+        let asked = fit_panes(narrow, wide, panel, true);
+        assert_eq!((asked.list, asked.panel), (wide, None));
     }
 
     #[test]

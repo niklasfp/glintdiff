@@ -27,6 +27,7 @@ use rune_kit::{Kit, TextInput};
 
 use crate::changes_ui::bucket_title;
 use crate::description_ui::render_comment_body;
+use crate::file_head::FileHead;
 use crate::focus_ui::{
     MAIN_PANE_EMPTY_KEY, MAIN_PANE_KEY, NAV_SCROLL_KEY, NavHeading, SIDE_PANEL_KEY,
     SIDE_PANEL_SCROLL_KEY, pane_region, track_side_panel_scroll,
@@ -213,6 +214,7 @@ pub fn render_app(
     mount_composer(s, theme, kit, &mut overlays);
     crate::changes_ui::mount_scope_menu(s, theme, kit, &mut overlays);
     crate::list_header::mount_order_menu(s, theme, kit, &mut overlays);
+    crate::file_head::mount_menu(s, theme, kit, &mut overlays);
     crate::thread_actions_ui::mount_thread_dialog(s, theme, kit, &mut overlays);
     crate::switcher_ui::mount(s, theme, kit, &mut overlays);
     crate::review_queue_ui::mount_snooze_question(s, theme, kit, &mut overlays);
@@ -765,26 +767,14 @@ fn loading_label(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
     )
 }
 
-/// Where a file header has the path, and beside it the file that is being loaded: what the
-/// buttons leave of the line, or a line of its own. It is never narrower than the name of the
-/// file, so the buttons that do not fit beside that go on the next line. `taken` is what stands
-/// beside all of these lines.
-fn path_column(
-    path: &str,
-    narrow: bool,
-    taken: f32,
-    s: &AppState,
-    theme: &GuiTheme,
-    kit: &Kit,
-) -> El {
-    let name = path.rsplit('/').next().unwrap_or(path).chars().count();
-    let line = s.main_pane_width().map_or(f32::INFINITY, |pane| {
-        (pane - FILE_HEADER_INSET - taken).max(0.0)
-    });
-    let room = file_name_width(name, theme).min(line);
-    let column = row()
+/// Where a file header has the path, and beside it the file that is being loaded. It takes what
+/// the others leave of the line and is never narrower than `room`, the name of the file.
+pub(crate) fn path_column(path: &str, room: f32, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    row()
         .key(FILE_PATH_COLUMN_KEY)
         .min_w(room)
+        .w(room)
+        .grow(1.0)
         .gap(8.0)
         .center_y()
         .clip_rounded(0.0)
@@ -793,31 +783,7 @@ fn path_column(
         } else {
             file_path(path, room, theme, kit)
         })
-        .children(loading_label(s, theme, kit));
-    if narrow {
-        // As high as a button, for the one at the end of its line.
-        return column.w_full().min_h(theme.fonts.small.line_height + 8.0);
-    }
-    column.w(room).grow(1.0)
-}
-
-/// What a file header takes from the width of its pane at both sides, rounded up.
-const FILE_HEADER_INSET: f32 = 32.0;
-
-/// The space at both sides of the words of the button that marks a file.
-const MARK_BUTTON_INSET: f32 = 10.0;
-
-/// What the button that marks a file takes of the header's width, with the gap before it. Never
-/// less than it is: the words are counted at the width of a wide letter.
-fn mark_button_width(words: &str, theme: &GuiTheme) -> f32 {
-    words.chars().count() as f32 * 0.65 * theme.fonts.small.size + 2.0 * MARK_BUTTON_INSET + 8.0
-}
-
-/// How wide a file name of `chars` characters is in a file header, with the ellipsis of the
-/// folders before it.
-fn file_name_width(chars: usize, theme: &GuiTheme) -> f32 {
-    let char_width = MONO_ADVANCE * theme.fonts.mono.size + theme.fonts.code_letter_spacing;
-    (chars + 2) as f32 * char_width
+        .children(loading_label(s, theme, kit))
 }
 
 /// The key of the path above the main pane.
@@ -879,7 +845,6 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
     };
 
     let read = focused.change().is_read();
-    let narrow = s.main_pane_is_narrow(theme);
     // A submodule pointer has no file behind it: the header offers nothing that needs one.
     let has_file = !focused.stat.is_submodule();
     let mark = if focused.shown_reviewed {
@@ -890,161 +855,27 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
     } else {
         "Mark Reviewed"
     };
-    // The path and what is less important than the mark, in as many lines as they need.
-    let beside_mark =
-        row()
-            .instant_changes()
-            .grow(1.0)
-            .min_w(0.0)
-            .flex_wrap()
-            .gap(8.0)
-            .center_y()
-            .child(path_column(
-                &focused.stat.path,
-                narrow,
-                if of_commit {
-                    0.0
-                } else {
-                    mark_button_width(mark, theme)
-                },
-                s,
-                theme,
-                kit,
-            ))
-            .child(
-                text(if !has_file {
-                    "Submodule".to_string()
-                } else if of_commit {
-                    format!("+{} -{}", focused.diff.additions, focused.diff.deletions)
-                } else {
-                    format!(
-                        "+{} -{} · {}/{} hunks",
-                        focused.diff.additions,
-                        focused.diff.deletions,
-                        focused.hunk_progress.reviewed_hunks,
-                        focused.hunk_progress.total_hunks
-                    )
-                })
-                .font(theme.small(kit))
-                .color(theme.muted),
-            )
-            .children((!of_commit).then(|| {
-                row()
-                    .key("btn-file-comment")
-                    .px(8.0)
-                    .py(4.0)
-                    .radius(5.0)
-                    .fill(theme.bar)
-                    .border(1.0, theme.border_subtle)
-                    .on_press(|st: &mut AppState, tx: &mut Tx| {
-                        st.open_composer(None, None);
-                        tx.focus_when_shown(COMPOSER_INPUT_KEY, false);
-                    })
-                    .child(text("+ Comment").font(theme.small(kit)).color(theme.ink))
-            }))
-            .children(has_file.then(|| {
-                row()
-                    .key("btn-view-source")
-                    .px(8.0)
-                    .py(4.0)
-                    .radius(5.0)
-                    .fill(theme.bar)
-                    .border(1.0, theme.border_subtle)
-                    .cursor(Cursor::Pointer)
-                    .on_press(|st: &mut AppState| st.toggle_diff_source_mode())
-                    .child(text("Source").font(theme.small(kit)).color(theme.ink))
-            }))
-            .children(crate::preview::toggle_button(s, theme, kit))
-            .children(has_file.then(|| {
-                row()
-                    .key("btn-full-ctx")
-                    .px(8.0)
-                    .py(4.0)
-                    .radius(5.0)
-                    .fill(if s.diff_opts.expand_all_context {
-                        theme.selected_bg
-                    } else {
-                        theme.bar
-                    })
-                    .border(1.0, theme.border_subtle)
-                    .on_press(|st: &mut AppState| st.toggle_full_context())
-                    .child(text("Full File").font(theme.small(kit)).color(theme.ink))
-            }))
-            .child(
-                row()
-                    .key("btn-jump-back")
-                    .px(6.0)
-                    .py(4.0)
-                    .radius(5.0)
-                    .fill(theme.bar)
-                    .border(1.0, theme.border_subtle)
-                    .on_press(|st: &mut AppState, tx: &mut Tx| st.jump_back(Some(tx)))
-                    .child(text("←").font(theme.small(kit)).color(
-                        if s.jump_history.can_go_back() {
-                            theme.ink
-                        } else {
-                            theme.muted
-                        },
-                    )),
-            )
-            .child(
-                row()
-                    .key("btn-jump-forward")
-                    .px(6.0)
-                    .py(4.0)
-                    .radius(5.0)
-                    .fill(theme.bar)
-                    .border(1.0, theme.border_subtle)
-                    .on_press(|st: &mut AppState, tx: &mut Tx| st.jump_forward(Some(tx)))
-                    .child(text("→").font(theme.small(kit)).color(
-                        if s.jump_history.can_go_forward() {
-                            theme.ink
-                        } else {
-                            theme.muted
-                        },
-                    )),
-            )
-            // No Editor button in a pull request review (the file on disk is another version)
-            // or at a path that is a submodule now (what is on disk there is its directory).
-            .children(
-                (!of_commit && !s.shows_submodule_path() && s.config.target.is_checked_out()).then(
-                    || {
-                        row()
-                            .key("btn-open-editor")
-                            .px(8.0)
-                            .py(4.0)
-                            .radius(5.0)
-                            .fill(theme.bar)
-                            .border(1.0, theme.border_subtle)
-                            .on_press(|st: &mut AppState| {
-                                let ln = st.active_diff_cursor.map(|(_, l, _)| l).unwrap_or(1);
-                                st.open_in_editor(ln);
-                            })
-                            .child(text("Editor").font(theme.small(kit)).color(theme.ink))
-                    },
-                ),
-            );
-    let mark_button = row()
-        .key("btn-mark-reviewed")
-        .px(MARK_BUTTON_INSET)
-        .py(4.0)
-        .radius(5.0)
-        .fill(if read { theme.good } else { theme.accent })
-        .on_press(|st: &mut AppState| st.toggle_focused_file_reviewed())
-        .child(text(mark).font(theme.small(kit)).color(theme.on_accent));
-    let file_header = row()
-        .key("diff-file-header")
-        // Another height lands at once here and in the code below, which would slide otherwise.
-        .instant_changes()
-        .w_full()
-        .px(12.0)
-        .py(8.0)
-        .gap(8.0)
-        .fill(theme.panel)
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
-        .child(beside_mark)
-        // At the end of the first line, however many the others take.
-        .children((!of_commit).then(|| col().child(mark_button)));
+    let counts = if !has_file {
+        "Submodule".to_string()
+    } else if of_commit {
+        format!("+{} -{}", focused.diff.additions, focused.diff.deletions)
+    } else {
+        format!(
+            "+{} -{} · {}/{} hunks",
+            focused.diff.additions,
+            focused.diff.deletions,
+            focused.hunk_progress.reviewed_hunks,
+            focused.hunk_progress.total_hunks
+        )
+    };
+    let head = FileHead {
+        key: "diff-file-header",
+        path: &focused.stat.path,
+        badge: None,
+        counts: Some(counts),
+        acts: crate::file_head::acts_of_diff(s, has_file, of_commit),
+        mark: (!of_commit).then_some((mark, read)),
+    };
 
     let mut content = main_content("diff-content", 6.0);
 
@@ -1149,7 +980,7 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
         .fill(theme.bg)
         .children(crate::commits_ui::commit_head(s, theme, kit))
         .children(crate::code_ui::review_line(s, theme, kit))
-        .child(wrap_when_enlarged(file_header, theme));
+        .child(crate::file_head::render(head, s, theme, kit));
     if !s.preview.active
         && let Some(notice) = syntax_cap_notice_el(s, theme, kit)
     {
@@ -1343,92 +1174,18 @@ fn render_source_pane(
     let (lines, lines_version) = s.source_lines_versioned();
     let line_count = lines.len();
 
-    let narrow = s.main_pane_is_narrow(theme);
     let on_code = s.view() == WorkspaceView::Repo;
-    let mut header = row()
-        .key("source-file-header")
-        // Another height lands at once here and in the code below, which would slide otherwise.
-        .instant_changes()
-        .w_full()
-        .px(12.0)
-        .py(8.0)
-        .gap(8.0)
-        .center_y()
-        .fill(theme.panel)
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+    let head = FileHead {
+        key: "source-file-header",
+        path: &sv.path,
         // Code shows nothing but the text of files; in Changes this one is not the diff.
-        .children((!on_code).then(|| {
-            row()
-                .px(6.0)
-                .py(2.0)
-                .radius(4.0)
-                .fill(theme.selected_bg)
-                .border(1.0, theme.accent)
-                .child(
-                    text("SOURCE")
-                        .font(theme.mono_small(kit))
-                        .color(theme.accent),
-                )
-        }))
-        .child(path_column(&sv.path, narrow, 0.0, s, theme, kit));
-    if gone.is_none() {
-        header = header.child(
-            text(format!("{line_count} lines · {} B", sv.blob.size))
-                .font(theme.small(kit))
-                .color(theme.muted),
-        );
-    }
-
-    if is_changed && s.source_rev.is_none() {
-        header = header.child(
-            row()
-                .key("btn-view-diff")
-                .px(8.0)
-                .py(4.0)
-                .radius(5.0)
-                .fill(theme.selected_bg)
-                .border(1.0, theme.accent)
-                .cursor(Cursor::Pointer)
-                .on_press(|st: &mut AppState| st.toggle_diff_source_mode())
-                .child(text("Diff").font(theme.small(kit)).color(theme.accent)),
-        );
-    }
-    if s.view() == WorkspaceView::Repo && gone.is_none() {
-        header = header.child(crate::code_ui::header_toggle(
-            "btn-source-blame",
-            "Blame",
-            s.blame.shown,
-            if s.blame.shown {
-                "Hide the blame gutter (B)"
-            } else {
-                "Show who last changed each line (B)"
-            },
-            |st: &mut AppState| st.toggle_blame(),
-            theme,
-            kit,
-        ));
-    }
-    if on_code {
-        // Also on a file that is gone from here: its commits still have it.
-        header = header.child(crate::file_time::history_button(s, theme, kit));
-    }
-    header = header.flex_wrap();
-    header = header.children(crate::preview::toggle_button(s, theme, kit));
-
-    if s.config.target.is_checked_out() && gone.is_none() && !s.reads_old_version() {
-        header = header.child(
-            row()
-                .key("btn-source-editor")
-                .px(8.0)
-                .py(4.0)
-                .radius(5.0)
-                .fill(theme.bar)
-                .border(1.0, theme.border_subtle)
-                .cursor(Cursor::Pointer)
-                .on_press(|st: &mut AppState| st.open_in_editor(1))
-                .child(text("Editor").font(theme.small(kit)).color(theme.ink)),
-        );
-    }
+        badge: (!on_code).then_some("SOURCE"),
+        counts: gone
+            .is_none()
+            .then(|| format!("{line_count} lines · {} B", sv.blob.size)),
+        acts: crate::file_head::acts_of_source(s, is_changed, gone.is_some()),
+        mark: None,
+    };
 
     let mut content = main_content("source-content", 0.0);
 
@@ -1529,7 +1286,7 @@ fn render_source_pane(
         .h_full()
         .fill(theme.bg)
         .children(crate::code_ui::review_line(s, theme, kit))
-        .child(wrap_when_enlarged(header, theme))
+        .child(crate::file_head::render(head, s, theme, kit))
         .children(crate::file_time::render_strip(s, theme, kit));
     if !s.preview.active
         && let Some(notice) = syntax_cap_notice_el(s, theme, kit)
@@ -1662,6 +1419,20 @@ pub(crate) fn code_columns(
     let small_char = MONO_ADVANCE * fonts.mono_small.size + fonts.code_letter_spacing;
     let text = width / sides - gutter.0 - gutter.1 * small_char - gutter.2 * code_char;
     (text / code_char.max(1.0)).floor().max(8.0) as usize
+}
+
+/// How wide a pane is in which each of the `sides` has room for `columns` characters: the
+/// other way round of [`code_columns`].
+pub(crate) fn code_width(
+    columns: usize,
+    fonts: &ResolvedFonts,
+    gutter: (f32, f32, f32),
+    sides: f32,
+) -> f32 {
+    let code_char = MONO_ADVANCE * fonts.mono.size + fonts.code_letter_spacing;
+    let small_char = MONO_ADVANCE * fonts.mono_small.size + fonts.code_letter_spacing;
+    let text = columns as f32 * code_char.max(1.0);
+    ((text + gutter.0 + gutter.1 * small_char + gutter.2 * code_char) * sides).ceil()
 }
 
 /// The height a row of code is taken to have until it has been laid out, measured and
@@ -3007,6 +2778,7 @@ pub(crate) fn render_inline_comment_card(
                 .child(
                     row()
                         .gap(6.0)
+                        .flex_wrap()
                         .child(
                             text(format!(
                                 "↳ {} ({})",

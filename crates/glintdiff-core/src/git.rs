@@ -731,6 +731,19 @@ fn primary_remote_url(repo: &gix::Repository) -> Option<String> {
     })
 }
 
+/// What a branch or tag given by its full name is shown as: `feat/x`, `origin/feat/x` or
+/// `tag v1.4`, which says what it is because a branch can have the same name, and which no
+/// branch is called. `None` for any other revision.
+fn shown_ref_name(full: &str) -> Option<String> {
+    let branch = ["refs/heads/", "refs/remotes/"]
+        .iter()
+        .find_map(|kind| full.strip_prefix(kind));
+    match branch {
+        Some(branch) => Some(branch.to_string()),
+        None => Some(format!("tag {}", full.strip_prefix("refs/tags/")?)),
+    }
+}
+
 /// The branch `HEAD` is on, or the name its review goes by when it is on none.
 fn head_branch_name(repo: &gix::Repository, head_id: Option<gix::ObjectId>) -> String {
     match repo.head_name() {
@@ -1012,11 +1025,11 @@ impl GitRepository {
         let head_id = resolve_commit_oid(&repo, head)?;
         // The branch a comparison compares, when its head is one: the review's name may be a
         // name of its own. A detached head keeps the glance's `HEAD@abcdef12` label.
-        let head_branch = if repo
-            .find_reference(format!("refs/heads/{head}").as_str())
-            .is_ok()
-        {
+        let is_ref = |name: &str| repo.find_reference(name).is_ok();
+        let head_branch = if is_ref(&format!("refs/heads/{head}")) {
             Some(head.to_string())
+        } else if let Some(name) = shown_ref_name(head).filter(|_| is_ref(head)) {
+            Some(name)
         } else if gix::ObjectId::from_hex(head.as_bytes()).is_ok() {
             Some(format!("HEAD@{}", &head[..8.min(head.len())]))
         } else {

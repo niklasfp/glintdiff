@@ -40,7 +40,7 @@ use crate::pane_line::PaneLine;
 use crate::repositories_ui::render_repositories;
 use crate::review_queue_ui::{
     QUEUE_EDIT_VIEWS_KEY, QUEUE_FILTER_ERROR_KEY, QUEUE_FILTER_KEY, QUEUE_SAVE_VIEW_KEY,
-    queue_button, queue_row, row_height, save_view_card,
+    home_rows_width, queue_button, queue_row, row_height, save_view_card,
 };
 use crate::theme::GuiTheme;
 use crate::{AppState, OPEN_PR_INPUT_KEY, PALETTE_INPUT_KEY};
@@ -1217,6 +1217,7 @@ fn render_list(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                     text(says)
                         .key(home_note_key(index))
                         .wrap()
+                        .w_full()
                         .font(theme.small(kit))
                         .color(theme.ink),
                 ),
@@ -1245,7 +1246,13 @@ fn render_list(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             },
         )
         // A row says how far a review has come that is open.
-        .virtual_rows_version((ui.revision, selected, s.open_items_stamp()));
+        // It says what it has room for.
+        .virtual_rows_version((
+            ui.revision,
+            selected,
+            s.open_items_stamp(),
+            home_rows_width(s).to_bits(),
+        ));
     list.child(
         kit.scroll_bar(
             col()

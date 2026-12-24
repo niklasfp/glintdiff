@@ -972,7 +972,7 @@ pub(crate) fn render_settings(
     let scale = theme.fonts.interface_scale.clamp(1.0, 1.35);
     let sections_width = (200.0 * scale).round();
     let window = s.frame.window_width.get();
-    let page = if window > 0.0 { window } else { 1320.0 } - crate::strip_ui::STRIP_WIDTH;
+    let page = if window > 0.0 { window } else { 1320.0 } - s.strip_width();
     let width = (page - sections_width - 2.0 * PAGE_PADDING).clamp(280.0, ROWS_MAX_WIDTH * scale);
 
     let config = s.shown_config();

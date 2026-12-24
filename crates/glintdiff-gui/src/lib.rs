@@ -25,6 +25,7 @@ pub mod crash_ui;
 pub mod definition_picker;
 pub mod description_ui;
 pub mod dialog_ui;
+pub mod file_head;
 pub mod file_time;
 pub mod filter_ui;
 pub mod finish_ui;
@@ -475,6 +476,8 @@ pub enum PaletteAction {
     CrossOver,
     /// Hide or show the file list.
     ToggleFileList,
+    /// The strip of open work with its names, or its icons alone.
+    ToggleStrip,
     ResetPaneSizes,
     GoToOutline,
     ToggleOutline,
@@ -843,6 +846,10 @@ pub struct AppState {
     /// The text field the search of the Outline is typed into.
     pub symbol_filter: TextEdit,
     pub outline: symbols_ui::OutlineUi,
+    /// How the strip of open work is.
+    pub strip: strip_ui::StripUi,
+    /// The menu of what has no room above the file in the pane.
+    pub file_head: file_head::FileHeadUi,
 
     /// The pane that has the keyboard. Read it through [`AppState::focused_pane`]: a hidden
     /// pane cannot have it.
@@ -1305,6 +1312,8 @@ impl AppState {
             symbols: SymbolList::default(),
             symbol_filter: TextEdit::default(),
             outline: symbols_ui::OutlineUi::default(),
+            strip: strip_ui::StripUi::default(),
+            file_head: file_head::FileHeadUi::default(),
             focus: FocusPane::default(),
             nav_cursor: None,
             file_info_cursor: 0,
@@ -2853,6 +2862,13 @@ impl AppState {
         self.open_composer_on(anchor, Some(h_idx));
     }
 
+    /// Whether [`Self::open_composer`] without a line and a hunk is about a line of the diff, the
+    /// first one its first hunk shows, and not about the file.
+    pub(crate) fn composes_on_first_hunk(&self) -> bool {
+        let hunks = self.focused.as_ref().map_or(0, |f| f.diff.hunks.len());
+        !self.preview.active && self.main_view_mode == MainViewMode::Diff && hunks > 0
+    }
+
     /// Opens the comment composer on exactly what is given: a line of one side of the file in
     /// the pane and the hunk it is in, either of which there may be none of. Without both the
     /// comment is on the file (on the branch, when no file is selected).
@@ -3670,6 +3686,11 @@ impl AppState {
                 ("Go to Outline", Some("gs"), PaletteAction::GoToOutline),
                 ("Show or Hide Outline", None, PaletteAction::ToggleOutline),
                 (
+                    "Expand or Collapse the Strip",
+                    Some(strip_ui::STRIP_SHORTCUT),
+                    PaletteAction::ToggleStrip,
+                ),
+                (
                     "Outline: Changed or All Symbols",
                     Some("a"),
                     PaletteAction::ChangedOrAllSymbols,
@@ -4043,6 +4064,7 @@ impl AppState {
                 | PaletteAction::ResetPaneSizes
                 | PaletteAction::GoToOutline
                 | PaletteAction::ToggleOutline
+                | PaletteAction::ToggleStrip
                 | PaletteAction::ChangedOrAllSymbols
         );
         if !stays_on_page {
@@ -4092,6 +4114,7 @@ impl AppState {
             PaletteAction::ResetPaneSizes => self.reset_pane_lines(),
             PaletteAction::GoToOutline => self.go_to_outline(),
             PaletteAction::ToggleOutline => self.toggle_outline(),
+            PaletteAction::ToggleStrip => self.toggle_strip(),
             PaletteAction::ChangedOrAllSymbols => {
                 self.switch_changed_symbols();
             }
@@ -4221,7 +4244,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let kit = theme.kit();
     s.frame.window_width.set(cx.window_width());
     s.outline.window_height.set(cx.window_height());
-    s.home.set_width(cx.window_width() - strip_ui::STRIP_WIDTH);
+    s.fit_strip(&theme.fonts);
+    s.no_file_head_yet();
+    s.home.set_width(cx.window_width() - s.strip_width());
     let mut insets = cx.chrome_insets();
     insets.leading = insets.leading.max(cx.titlebar_inset());
     views::render_app(s, &theme, &kit, insets, system_dark, system_reduced_motion)
@@ -4328,9 +4353,14 @@ pub fn composer_key(s: &mut AppState, e: &KeyEvent) -> bool {
         Key::Tab if s.composer_body.preedit().is_none() => {
             s.composer_label.cycle(&s.comment_labels);
         }
-        // `Ctrl-B` (or `⌘B`) makes the comment block, or stop blocking.
-        Key::Command('b' | 'B') => s.composer_label.toggle_blocking(&s.comment_labels),
-        Key::Text(ref t) if (e.mods.ctrl || e.mods.cmd) && t.eq_ignore_ascii_case("b") => {
+        // `Ctrl-B` (or `⌘B`) makes the comment block, or stop blocking. With `⇧` it is the key of
+        // the strip, which does nothing behind the composer.
+        Key::Command('b' | 'B') if !e.mods.shift => {
+            s.composer_label.toggle_blocking(&s.comment_labels)
+        }
+        Key::Text(ref t)
+            if (e.mods.ctrl || e.mods.cmd) && !e.mods.shift && t.eq_ignore_ascii_case("b") =>
+        {
             s.composer_label.toggle_blocking(&s.comment_labels);
         }
         _ => return false,
@@ -4478,6 +4508,13 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
+    // `⇧⌘B` / `Ctrl+Shift+B`: the names in the strip, which is there on every page.
+    if chord_char == Some('b') && e.mods.shift && !e.mods.alt && !s.dialog_open() {
+        s.pending_g = false;
+        s.toggle_strip();
+        return true;
+    }
+
     // `⌘B` / `Ctrl+B`: the file list. Home has its own list on the left, and
     // a text field its own meaning for the key.
     if chord_char == Some('b') && !s.dialog_open() && !s.covers_review() {
@@ -4547,6 +4584,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return palette_key(s, e, tx);
     }
 
+    if s.file_head.menu.is_some() {
+        s.pending_g = false;
+        file_head::menu_key(s, e, tx);
+        return true;
+    }
     if s.queue.menu.is_some() && s.shows_home() && !s.settings.open {
         s.pending_g = false;
         return filter_ui::menu_key(s, e, tx);
@@ -5966,6 +6008,8 @@ kanban\n\
 
 /// The scene of the strip with several items.
 pub const OPEN_ITEMS_SCENE: &str = "open-items";
+/// The scene of the strip with the names of the items.
+pub const STRIP_EXPANDED_SCENE: &str = "strip-expanded";
 /// The scene of the switcher over what is open, the worktrees and the branches.
 pub const SWITCHER_SCENE: &str = "switcher";
 
@@ -6290,6 +6334,10 @@ pub const SCENES: &[SceneDef] = &[
         changes_ui::half_reviewed_scene(s);
         s.inspector_open = true;
         s.point_at_end_of_bar();
+    }),
+    ("file-more", |s| {
+        changes_ui::changes_scene(s, false);
+        file_head::menu_scene(s);
     }),
     ("changes-filter", |s| {
         // A part of the open file's name, so that something is found in any repository.
@@ -7359,10 +7407,17 @@ pub const SCENES: &[SceneDef] = &[
     ("definitions", definitions_scene),
     (ACTIVITY_SCENE, |s| activity_scene(s, false)),
     (ACTIVITY_STATIC_SCENE, |s| activity_scene(s, true)),
-    // The strip with open work of every kind, and the switcher over it.
+    // The strip with open work of every kind, as icons, and the switcher over it.
     (OPEN_ITEMS_SCENE, |s| {
         s.diff_layout = DiffLayoutMode::SideBySide;
         s.sample_items_for_scene();
+        s.set_strip_for_scene(false);
+    }),
+    // The same with its names, also where the window is narrow.
+    (STRIP_EXPANDED_SCENE, |s| {
+        s.diff_layout = DiffLayoutMode::SideBySide;
+        s.sample_items_for_scene();
+        s.set_strip_for_scene(true);
     }),
     (SWITCHER_SCENE, |s| {
         s.sample_items_for_scene();
@@ -8527,6 +8582,7 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.preview.apply_pending_scroll(tx);
     changed |= s.apply_pending_scroll(tx);
     changed |= s.follow_reader_in_outline(tx);
+    s.follow_file_menu();
     s.keep_window_layout();
     changed |= s.apply_home_scroll(tx);
     changed |= s.focus_filter_menu(tx);

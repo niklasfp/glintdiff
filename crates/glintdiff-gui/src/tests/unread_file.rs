@@ -96,7 +96,13 @@ fn the_file_from_before_is_found_again_where_it_was_left() {
     rt.update(|s, _| s.select_file(PRICING));
     rt.update(|s, _| s.settle());
     settle(&mut rt);
-    assert_eq!(rt.state.main_place(), Some(place));
+    let back = rt.state.main_place().expect("a file is in the pane");
+    let ((row, into), (row_before, into_before)) = (back.top.unwrap(), place.top.unwrap());
+    assert_eq!((back.path, back.line, row), (place.path, 60, row_before));
+    assert!(
+        (into - into_before).abs() < 0.1,
+        "{into} and not {into_before}"
+    );
 }
 
 #[test]

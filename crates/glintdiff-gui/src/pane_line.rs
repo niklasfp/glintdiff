@@ -20,6 +20,9 @@ use crate::{
     MIN_INSPECTOR_WIDTH, MIN_NAV_WIDTH,
 };
 
+/// How far the pointer goes before a press on a line is a drag: a hand is never quite still.
+const DRAG_STARTS: f32 = 2.0;
+
 /// How far a key moves a line.
 const KEY_STEP: f32 = 24.0;
 /// The line as it is drawn, at rest and while it is pointed at or dragged.
@@ -62,6 +65,10 @@ pub struct PaneLines {
     pub(crate) lit: Option<PaneLine>,
     /// One is being dragged: its pane has no size to keep yet.
     pub(crate) held: bool,
+    /// What the reader had given the pane of the held line before it was pressed.
+    before: Option<f32>,
+    /// The held line was moved, and not only pressed.
+    moved: bool,
     /// How wide the details on Home are, once the reader has said so.
     home_details: Option<f32>,
 }
@@ -131,9 +138,10 @@ impl AppState {
     }
 
     /// The least and the most the pane beside `line` can have, so that what is on the other
-    /// side of it keeps its room: past that a pane would fold away under the pointer.
+    /// side of it keeps its room: past that a pane would fold away under the pointer. The list
+    /// gives way to the pane on the right, down to its least width, as it does when that opens.
     fn pane_line_range(&self, line: PaneLine) -> (f32, f32) {
-        let (least, most) = match line {
+        let (least, widest) = match line {
             PaneLine::List => (MIN_NAV_WIDTH, MAX_NAV_WIDTH),
             PaneLine::Panel => (MIN_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH),
             PaneLine::Commit => (MIN_COMMIT_WIDTH, MAX_COMMIT_WIDTH),
@@ -143,32 +151,53 @@ impl AppState {
         let spare = self
             .main_pane_width()
             .map_or(f32::INFINITY, |width| width - MIN_MAIN_WIDTH);
-        let most = most.min(self.pane_line_width(line) + spare).max(least);
+        let spare = match line {
+            PaneLine::Panel | PaneLine::Commit => {
+                let list = self.panes().list;
+                spare + list.map_or(0.0, |width| (width - MIN_NAV_WIDTH).max(0.0))
+            }
+            _ => spare,
+        };
+        let most = self.pane_line_width(line) + spare.max(0.0);
+        let most = most.min(widest).max(least);
         (least, most)
     }
 
-    /// Gives the pane beside `line` the width it can have that is nearest to `width`.
+    /// Gives the pane beside `line` the width it can have that is nearest to `width`. When that
+    /// is the width it shows, nothing is stored: a narrow window can have taken some of what the
+    /// reader gave it, and that is there again in a wider one.
     pub fn set_pane_line(&mut self, line: PaneLine, width: f32) {
         let (least, most) = self.pane_line_range(line);
         let width = width.clamp(least, most);
+        if width != self.pane_line_width(line) {
+            self.store_pane_line(line, Some(width));
+        }
+    }
+
+    /// What the reader gave the pane beside `line`; `None` where it is as it starts.
+    fn stored_pane_line(&self, line: PaneLine) -> Option<f32> {
         match line {
-            PaneLine::List => self.nav_width = width,
-            PaneLine::Panel => self.inspector_width = width,
-            PaneLine::Commit => self.frame.commit_width = Some(width),
-            PaneLine::HomeDetails => self.pane_lines.home_details = Some(width),
-            PaneLine::Outline => self.set_outline_height(Some(width)),
+            PaneLine::List => Some(self.nav_width),
+            PaneLine::Panel => Some(self.inspector_width),
+            PaneLine::Commit => self.frame.commit_width,
+            PaneLine::HomeDetails => self.pane_lines.home_details,
+            PaneLine::Outline => self.outline.height,
+        }
+    }
+
+    fn store_pane_line(&mut self, line: PaneLine, width: Option<f32>) {
+        match line {
+            PaneLine::List => self.nav_width = width.unwrap_or(DEFAULT_NAV_WIDTH),
+            PaneLine::Panel => self.inspector_width = width.unwrap_or(DEFAULT_INSPECTOR_WIDTH),
+            PaneLine::Commit => self.frame.commit_width = width,
+            PaneLine::HomeDetails => self.pane_lines.home_details = width,
+            PaneLine::Outline => self.set_outline_height(width),
         }
     }
 
     /// A double press: the width the pane starts with.
     pub fn reset_pane_line(&mut self, line: PaneLine) {
-        match line {
-            PaneLine::List => self.nav_width = DEFAULT_NAV_WIDTH,
-            PaneLine::Panel => self.inspector_width = DEFAULT_INSPECTOR_WIDTH,
-            PaneLine::Commit => self.frame.commit_width = None,
-            PaneLine::HomeDetails => self.pane_lines.home_details = None,
-            PaneLine::Outline => self.set_outline_height(None),
-        }
+        self.store_pane_line(line, None);
     }
 
     /// The palette's "Reset Pane Sizes".
@@ -303,11 +332,20 @@ pub(crate) fn render(s: &AppState, line: PaneLine, theme: &GuiTheme) -> El {
             tx.instant();
             st.pane_lines.held = !matches!(d.phase, Phase::Up) && !d.cancelled();
             match d.phase {
-                Phase::Down => d.data = st.pane_line_width(line),
-                Phase::Move | Phase::Up if d.cancelled() => st.set_pane_line(line, d.data),
+                Phase::Down => {
+                    d.data = st.pane_line_width(line);
+                    st.pane_lines.before = st.stored_pane_line(line);
+                    st.pane_lines.moved = false;
+                }
+                Phase::Move | Phase::Up if d.cancelled() => {
+                    st.store_pane_line(line, st.pane_lines.before);
+                }
                 Phase::Move | Phase::Up => {
                     let by = if across { d.dy } else { d.dx };
-                    st.set_pane_line(line, d.data + line.direction() * by);
+                    st.pane_lines.moved |= by.abs() >= DRAG_STARTS;
+                    if st.pane_lines.moved {
+                        st.set_pane_line(line, d.data + line.direction() * by);
+                    }
                 }
             }
         })

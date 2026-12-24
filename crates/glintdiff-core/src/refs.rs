@@ -527,6 +527,29 @@ pub fn ref_comparison_name(entry: &RefEntry) -> String {
     format!("{} (ref {})", entry.short_name, entry.full_name)
 }
 
+/// What tells the review `name` from another of its repository that compares, or shows the files
+/// of, something of the same name: `worktree wt-2`, `branch`, `remote branch`, `tag` or
+/// `commit abcdef12`. `None` for a name that says nothing beyond that.
+pub fn told_apart_by(name: &str) -> Option<String> {
+    let (rest, added) = name.strip_suffix(')')?.rsplit_once(" (")?;
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some(reference) = added.strip_prefix("ref ") {
+        let kinds = [
+            ("refs/heads/", "branch"),
+            ("refs/remotes/", "remote branch"),
+            ("refs/tags/", "tag"),
+        ];
+        let kind = kinds.iter().find(|(of, _)| reference.starts_with(of));
+        return kind.map(|(_, kind)| kind.to_string());
+    }
+    match added.strip_prefix("files at ") {
+        Some(commit) => Some(format!("commit {commit}")),
+        None => added.starts_with("worktree ").then(|| added.to_string()),
+    }
+}
+
 /// One branch or tag whose ahead/behind a frontend asks the worker for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AheadBehindTip {
@@ -3077,5 +3100,20 @@ mod tests {
         remote.short_name = "origin/x".to_string();
         remote.full_name = "refs/remotes/origin/x".to_string();
         assert_ne!(ref_comparison_name(&local), ref_comparison_name(&remote));
+
+        // Which is also what is said of them when both are open.
+        let told = |name: &str| told_apart_by(name).unwrap_or_default();
+        assert_eq!(told(&ref_comparison_name(&local)), "branch");
+        assert_eq!(told(&ref_comparison_name(&remote)), "remote branch");
+        assert_eq!(told("v1 (ref refs/tags/v1)"), "tag");
+        assert_eq!(told("feat/x (worktree wt-2)"), "worktree wt-2");
+        let files = BrowseRef::new("0123456789abcdef", "main").review_target();
+        let crate::git::DiffTarget::Range { name, .. } = files else {
+            panic!("the files at a commit are a range: {files:?}");
+        };
+        assert_eq!(told(&name.unwrap()), "commit 01234567");
+        for name in ["feat/x", "PR #7 (origin)", "feat/x (ref HEAD)"] {
+            assert_eq!(told_apart_by(name), None, "{name}");
+        }
     }
 }
