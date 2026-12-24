@@ -2930,8 +2930,10 @@ fn a_row_shows_what_has_room_whole_and_the_checks_and_threads_longest() {
         let words: Vec<(String, [f32; 4])> = rt
             .elements()
             .into_iter()
+            // What Home covers comes before its rows.
+            .skip_while(|e| e.key.as_deref() != Some(key.as_str()))
             .filter(|e| !e.exiting && e.rect[0] >= left && e.rect[0] < left + wide)
-            // The second line; what Home covers has text at other heights.
+            // The second line.
             .filter(|e| e.rect[1] > top + 0.5 * high - 4.0 && e.rect[1] < top + 0.5 * high + 4.0)
             .filter_map(|e| Some((e.text?, e.rect)))
             .collect();

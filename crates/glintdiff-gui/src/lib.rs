@@ -3604,7 +3604,7 @@ impl AppState {
                     PaletteAction::ToggleLayout,
                 ),
                 (
-                    "Toggle Ignore Whitespace",
+                    "Toggle Hide Whitespace",
                     Some("w"),
                     PaletteAction::ToggleWhitespace,
                 ),

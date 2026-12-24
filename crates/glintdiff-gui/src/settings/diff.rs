@@ -29,9 +29,9 @@ pub(super) fn groups<'a>(_: &Cx<'a>) -> Vec<Group<'a>> {
                 switch_row(
                     SettingId::IgnoreWhitespace,
                     "settings-diff-ws",
-                    "Ignore whitespace",
+                    "Hide whitespace",
                     "A line that only moved in or out is no change.",
-                    "diff navigation default whitespace indentation -w",
+                    "diff navigation default whitespace ignore indentation -w",
                     |c| c.diff.ignore_whitespace,
                     |c, on| c.diff.ignore_whitespace = on,
                 ),

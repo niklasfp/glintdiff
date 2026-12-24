@@ -230,3 +230,26 @@ fn check_bar(rt: &Rt, case: &str) {
         "{case}: one of them is alone"
     );
 }
+
+/// The button says what it does and is lit while it does it, wherever a diff is drawn.
+#[test]
+fn hide_whitespace_says_what_it_does_and_is_lit_while_it_does() {
+    let fx = create_fixture();
+    let mut rt = window_of(&fx, 1320.0, Default::default());
+    for hides in [false, true, false] {
+        assert_eq!(rt.state.diff_opts.ignore_whitespace, hides);
+        let (role, name, states) = accessible(&rt, "btn-ws");
+        assert_eq!(
+            (role.as_str(), name.as_str()),
+            ("button", "Hide whitespace")
+        );
+        let lit = states.iter().any(|state| state == "checked");
+        assert_eq!(lit, hides, "{states:?}");
+        assert_eq!(
+            help_of_key(&rt, "btn-ws").as_deref(),
+            Some("Hide changes that are only whitespace (w)")
+        );
+        click(&mut rt, "btn-ws");
+        settle(&mut rt);
+    }
+}

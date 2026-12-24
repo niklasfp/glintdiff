@@ -500,6 +500,9 @@ impl AppState {
 
 // ----- The bar of the page ----------------------------------------------------------------
 
+/// How wide [`layout_buttons`] are at the usual size of the interface font.
+const LAYOUT: f32 = 220.0;
+
 /// How the bar of Changed lies in the room it has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BarLines {
@@ -516,7 +519,6 @@ impl AppState {
     pub(crate) fn bar_lines(&self, theme: &GuiTheme) -> BarLines {
         const SWITCH: f32 = 300.0;
         const BUTTONS: f32 = 135.0;
-        const LAYOUT: f32 = 156.0;
         const LETTER: f32 = 6.0;
         let Some(room) = self.main_pane_width().map(|width| width - 16.0) else {
             return BarLines::One;
@@ -554,16 +556,26 @@ pub(crate) fn layout_at_end(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 
 /// How a diff is drawn, wherever one is: the choice is one for all of them.
 pub(crate) fn layout_buttons(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    let whitespace =
-        crate::frame_ui::bar_button("btn-ws", "-w", s.diff_opts.ignore_whitespace, theme, kit)
-            .help("Ignore changes of whitespace (w)")
-            .on_press(|st: &mut AppState| st.toggle_whitespace());
-    row()
+    let hides = s.diff_opts.ignore_whitespace;
+    let one_line = s
+        .main_pane_width()
+        .is_none_or(|width| width - 16.0 >= LAYOUT * theme.fonts.interface_scale);
+    let whitespace = crate::frame_ui::bar_button("btn-ws", "Hide whitespace", hides, theme, kit)
+        .checked(hides)
+        .help("Hide changes that are only whitespace (w)")
+        .on_press(|st: &mut AppState| st.toggle_whitespace());
+    let buttons = row()
         .key("layout-buttons")
         .gap(8.0)
         .center_y()
         .child(layout_switch(s, theme, kit))
-        .child(whitespace)
+        .child(whitespace);
+    // Below each other only where the largest text leaves a whole line too little room.
+    if one_line {
+        buttons
+    } else {
+        buttons.flex_wrap().justify_end()
+    }
 }
 
 /// The switch between the layouts, as high as the buttons beside it. Split is off while the pane

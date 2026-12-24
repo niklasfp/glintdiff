@@ -3529,7 +3529,12 @@ fn narrow_window_cuts_nothing_off(expanded: bool) {
                     control.visible,
                     control.rect
                 );
-                assert!(x >= 0.0 && x + w <= 760.0 && y >= 0.0);
+                assert!(
+                    x >= 0.0 && x + w <= 760.0 && y >= 0.0,
+                    "{width}, {tab:?}: {:?} is outside: {:?}",
+                    control.key,
+                    control.visible
+                );
                 // The window's own buttons are over the first line of the title bar.
                 let first_line = y < insets.height.max(40.0);
                 assert!(

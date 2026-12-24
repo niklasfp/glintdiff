@@ -1022,7 +1022,7 @@ impl AppState {
     fn controls_go_below_switch(&self, theme: &GuiTheme) -> bool {
         /// The switch and the buttons, at the usual size of the interface font.
         const ENDS: f32 = 440.0;
-        const LEAST: f32 = 180.0;
+        const LEAST: f32 = 220.0;
         let window = self.frame.window_width.get();
         let room = window - self.strip_width();
         window > 0.0 && room < ENDS * theme.fonts.interface_scale + LEAST
