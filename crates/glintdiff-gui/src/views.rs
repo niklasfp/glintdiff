@@ -16,7 +16,7 @@ use glintdiff_core::diff::{DiffLine, DiffLineKind};
 use glintdiff_core::focus::FocusPane;
 use glintdiff_core::font_settings::ResolvedFonts;
 use glintdiff_core::git::{DiffTarget, FlatTreeRow};
-use glintdiff_core::preview::{format_byte_size, not_loaded_note, sizes_text};
+use glintdiff_core::preview::{format_byte_size, in_place_of_counts, not_loaded_note, sizes_text};
 use glintdiff_core::store::{CommentState, DerivedStatus, DiffSide, ReviewComment};
 use rune::{
     ChromeInsets, Color, Cursor, El, GrowthSpec, KeyEvent, PointerEvent, ScrollSpec, Spring, Tx,
@@ -857,6 +857,10 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
     };
     let counts = if !has_file {
         "Submodule".to_string()
+    } else if let Some(said) =
+        in_place_of_counts(&focused.stat).filter(|_| focused.diff.hunks.is_empty())
+    {
+        said
     } else if of_commit {
         format!("+{} -{}", focused.diff.additions, focused.diff.deletions)
     } else {
@@ -1162,6 +1166,20 @@ fn gone_file_sentence(s: &AppState, sv: &glintdiff_core::SourceFileView) -> Opti
     gone.then(|| format!("{path} is no longer there.{}", change.unwrap_or_default()))
 }
 
+/// How much there is of a file that is read: its lines, or what it is, and its size.
+fn source_counts(sv: &glintdiff_core::SourceFileView, lines: usize) -> String {
+    use glintdiff_core::preview::{PreviewKind, classify};
+
+    let size = format_byte_size(sv.blob.size);
+    match classify(&sv.path, None) {
+        Some(PreviewKind::Image(_)) => format!("Image · {size}"),
+        _ if sv.blob.is_binary => format!("Binary · {size}"),
+        _ if sv.blob.truncated => size,
+        _ if lines == 1 => format!("1 line · {size}"),
+        _ => format!("{lines} lines · {size}"),
+    }
+}
+
 fn render_source_pane(
     s: &AppState,
     sv: &glintdiff_core::SourceFileView,
@@ -1180,9 +1198,7 @@ fn render_source_pane(
         path: &sv.path,
         // Code shows nothing but the text of files; in Changes this one is not the diff.
         badge: (!on_code).then_some("SOURCE"),
-        counts: gone
-            .is_none()
-            .then(|| format!("{line_count} lines · {} B", sv.blob.size)),
+        counts: gone.is_none().then(|| source_counts(sv, line_count)),
         acts: crate::file_head::acts_of_source(s, is_changed, gone.is_some()),
         mark: None,
     };

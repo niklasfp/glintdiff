@@ -328,3 +328,33 @@ fn the_only_button_of_a_file_that_is_gone_stays_beside_its_path() {
         assert!(button[0] + button[2] <= left + wide, "{width} wide");
     }
 }
+
+/// Lines are not counted in a picture or a very large file: the head says what it is, in the
+/// words of the list.
+#[test]
+fn a_file_without_counted_lines_has_what_it_is_in_the_place_of_the_counts() {
+    use crate::file_head::COUNTS_KEY;
+
+    let fx = create_compare_fixture();
+    let mut rt = window_of(&fx);
+    rt.update(|s, _| s.select_file(SHOT));
+    settle(&mut rt);
+    assert_eq!(text_of_key(&rt, COUNTS_KEY), "Image");
+    // The text of a file has its size in the words the list has it in.
+    rt.update(|s, tx| s.show_tab(WindowTab::Code, Some(tx)));
+    rt.update(|s, _| s.open_repo_file(SHOT, true));
+    settle(&mut rt);
+    let said = text_of_key(&rt, COUNTS_KEY);
+    assert!(
+        said.starts_with("Image · ") && said.ends_with(" B"),
+        "{said}"
+    );
+
+    let (_, scene) = (crate::SCENES.iter())
+        .find(|(name, _)| *name == "large-file")
+        .expect("the scene");
+    rt.update(|s, tx| s.show_tab(WindowTab::Changes, Some(tx)));
+    rt.update(|s, _| scene(s));
+    settle(&mut rt);
+    assert_eq!(text_of_key(&rt, COUNTS_KEY), "3.0 MiB");
+}

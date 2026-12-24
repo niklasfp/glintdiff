@@ -367,6 +367,11 @@ impl QueueUi {
         &self.shown
     }
 
+    #[cfg(test)]
+    pub(crate) fn rows_mut(&mut self) -> &mut [ShownRow] {
+        &mut self.shown
+    }
+
     /// The views Home lists.
     pub fn views(&self) -> &[(QueueView, ViewQuery)] {
         &self.views
@@ -1642,6 +1647,8 @@ pub(crate) fn row_height(theme: &GuiTheme) -> f32 {
 /// The space before and after what a row says, and between its facts.
 const ROW_INSET: f32 = 12.0;
 const FACTS_GAP: f32 = 10.0;
+/// What a long name of an author keeps beside the facts, in letters as wide as they are high.
+const AUTHOR_LEAST: f32 = 9.0;
 
 /// How wide a row of the queue is on Home; without end before the first frame.
 pub(crate) fn home_rows_width(s: &AppState) -> f32 {
@@ -1757,7 +1764,9 @@ pub(crate) fn queue_row(
         "" => 0.0,
         words => rune::text::advance(words, small).ceil() + FACTS_GAP,
     };
-    let mut left = home_rows_width(s) - 2.0 * ROW_INSET + FACTS_GAP - taken(&author) - taken(draft);
+    // A long name of the author is shortened before a fact is left out.
+    let name = taken(&author).min(AUTHOR_LEAST * theme.fonts.small.size);
+    let mut left = home_rows_width(s) - 2.0 * ROW_INSET + FACTS_GAP - name - taken(draft);
     let mut full = false;
     let mut whole = |words, may_end_early| {
         let mut shown: &str = words;

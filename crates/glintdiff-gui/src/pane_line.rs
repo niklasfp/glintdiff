@@ -69,6 +69,9 @@ pub struct PaneLines {
     before: Option<f32>,
     /// The held line was moved, and not only pressed.
     moved: bool,
+    /// The pane on the right had this width without the list beside it, before it was narrowed
+    /// until the list came out: it can have it back.
+    without_list: Option<(PaneLine, f32)>,
     /// How wide the details on Home are, once the reader has said so.
     home_details: Option<f32>,
 }
@@ -159,6 +162,8 @@ impl AppState {
             _ => spare,
         };
         let most = self.pane_line_width(line) + spare.max(0.0);
+        let had = self.pane_lines.without_list.filter(|(of, _)| *of == line);
+        let most = had.map_or(most, |(_, width)| most.max(width));
         let most = most.min(widest).max(least);
         (least, most)
     }
@@ -167,10 +172,23 @@ impl AppState {
     /// is the width it shows, nothing is stored: a narrow window can have taken some of what the
     /// reader gave it, and that is there again in a wider one.
     pub fn set_pane_line(&mut self, line: PaneLine, width: f32) {
-        let (least, most) = self.pane_line_range(line);
-        let width = width.clamp(least, most);
-        if width != self.pane_line_width(line) {
-            self.store_pane_line(line, Some(width));
+        let beside_list = matches!(line, PaneLine::Panel | PaneLine::Commit);
+        // A pane that is back at the width at which the list went away has more room again.
+        for _ in 0..2 {
+            let (least, most) = self.pane_line_range(line);
+            let to = width.clamp(least, most);
+            let (before, had_list) = (self.pane_line_width(line), self.list_shown());
+            if to == before {
+                return;
+            }
+            self.store_pane_line(line, Some(to));
+            match (had_list, self.list_shown()) {
+                (false, true) if beside_list => {
+                    self.pane_lines.without_list = Some((line, before));
+                }
+                (true, false) if beside_list => self.pane_lines.without_list = None,
+                _ => return,
+            }
         }
     }
 

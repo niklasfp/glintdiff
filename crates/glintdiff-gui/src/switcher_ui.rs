@@ -654,7 +654,7 @@ pub(crate) fn mount(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
     } else {
         let input = TextInput::new(&s.open_pr.input)
             .label("Find what to open")
-            .placeholder("Find, or type 412, owner/repo#412 or a pull request's address")
+            .placeholder("Find, or type 412, owner/repo#412 or a link")
             .width(None)
             .on_edit(|st: &mut AppState| &mut st.open_pr.input)
             .on_change(|st: &mut AppState, tx: &mut Tx| {

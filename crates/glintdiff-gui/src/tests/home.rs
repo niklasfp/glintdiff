@@ -2964,3 +2964,35 @@ fn a_row_shows_what_has_room_whole_and_the_checks_and_threads_longest() {
     assert!(seen.iter().any(|(_, shown)| shown[2] && !shown[3]));
     assert!(seen.iter().any(|(_, shown)| shown[3] && !shown[4]));
 }
+
+/// A long name of the author gives way before a fact does.
+#[test]
+fn a_long_author_name_is_shortened_before_a_fact_is_left_out() {
+    let (_, scene) = crate::SCENES
+        .iter()
+        .find(|(name, _)| *name == crate::HOME_LOCAL_SCENE)
+        .unwrap();
+    let mut state = AppState::from_config(create_fixture().config, false);
+    scene(&mut state);
+    let login = "a-very-long-name-of-an-automated-account";
+    state.queue.rows_mut()[0].row.item.author.login = login.to_string();
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+    let key = crate::home_ui::home_row_key(&rt.state.queue.rows()[0].row.item.key);
+    let [left, top, wide, high] = element_rect(&rt, &key);
+    let words: Vec<(String, [f32; 4])> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.rect[0] >= left && e.rect[0] < left + wide)
+        .filter(|e| e.rect[1] > top && e.rect[1] < top + high)
+        .filter_map(|e| Some((e.text?, e.rect)))
+        .collect();
+    let of = |part: &str| words.iter().find(|(text, _)| text.contains(part));
+    let (_, author) = of("a-very").expect("the author");
+    assert!(author[2] > 60.0 && author[2] < 200.0, "{author:?}");
+    for fact in ["unresolved", "changed since you opened it"] {
+        let (_, rect) = of(fact).unwrap_or_else(|| panic!("{fact}: {words:?}"));
+        assert!(rect[0] >= author[0] + author[2]);
+        assert!(rect[0] + rect[2] <= left + wide - 11.0);
+    }
+}

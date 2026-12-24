@@ -329,3 +329,55 @@ fn the_details_on_home_are_resized_and_stay_so() {
     settle(&mut rt);
     assert!(rt.find(line.key()).is_none());
 }
+
+/// A message that was narrowed until the list came out beside it gets its width back, by the
+/// line and by the keys, and the list goes away again as it was.
+#[test]
+fn a_message_narrowed_until_the_list_appears_gets_its_width_back() {
+    use crate::commits_ui::COMMIT_WIDTH;
+
+    let fx = create_fixture();
+    let mut rt = commits::window_of(&fx, 950.0);
+    rt.update(|s, _| {
+        s.set_strip_for_scene(false);
+        s.toggle_commit_message();
+    });
+    settle(&mut rt);
+    let line = PaneLine::Commit;
+    let shown = |rt: &Runtime<AppState>| {
+        // The pointer is not on a whole point.
+        (
+            rt.state.list_shown(),
+            rt.state.pane_line_width(line).round(),
+        )
+    };
+    assert_eq!(shown(&rt), (false, COMMIT_WIDTH));
+
+    // In one drag, there and back.
+    let (x, y) = rt.find(line.key()).expect("the line");
+    drag_line(&mut rt, line, 60.0);
+    assert!(rt.state.list_shown());
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    let_go(&mut rt, line);
+    assert_eq!(shown(&rt), (false, COMMIT_WIDTH));
+
+    // In two.
+    drag_line(&mut rt, line, 60.0);
+    let_go(&mut rt, line);
+    assert!(rt.state.list_shown());
+    drag_line(&mut rt, line, -60.0);
+    let_go(&mut rt, line);
+    assert_eq!(shown(&rt), (false, COMMIT_WIDTH));
+
+    // And with the keys.
+    rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
+    for (key, list) in [(Key::Right, true), (Key::Left, false)] {
+        for _ in 0..2 {
+            window_key(&mut rt, key.clone(), alt());
+        }
+        settle(&mut rt);
+        assert_eq!(rt.state.list_shown(), list, "{key:?}");
+    }
+    assert_eq!(shown(&rt), (false, COMMIT_WIDTH));
+}
