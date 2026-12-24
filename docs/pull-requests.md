@@ -3,12 +3,12 @@
 `glintdiff --pr 123` (or a pull request URL, in either app, or `#` inside them) looks the pull request up, fetches its head into `refs/glintdiff/` and reviews it against its base branch, straight from Git. Your working tree, index, `HEAD` and branches are not touched, so it works on a dirty tree and for pull requests from forks. Title, description, checks and review threads show as for a checked-out pull request branch, and publishing a review goes to that pull request.
 
 - [Reviewing a pull request](#reviewing-a-pull-request)
-- [The description in the `PR & Jira` tab](#the-description-in-the-pr--jira-tab)
+- [The description of a pull request](#the-description-of-a-pull-request)
 - [What the Review Queue asks GitHub for](#what-the-review-queue-asks-github-for)
 
-| Terminal: unified diff with the `PR & Jira` tab | Desktop: the same content, light theme |
+| Terminal: unified diff with the `PR & Jira` tab | Desktop: a pull request on Overview, light theme |
 | --- | --- |
-| ![GlintDiff terminal UI with a unified diff and the pull request in the side panel](../assets/screenshots/tui-pr.png) | ![GlintDiff desktop app in the light theme with the pull request, its description, checks and threads in the side panel](../assets/screenshots/gui-pr-light.png) |
+| ![GlintDiff terminal UI with a unified diff and the pull request in the side panel](../assets/screenshots/tui-pr.png) | ![GlintDiff desktop app in the light theme with the Overview of a pull request: its files, description, threads and checks](../assets/screenshots/gui-pr-light.png) |
 
 ## Reviewing a pull request
 
@@ -97,7 +97,7 @@ A GitHub Enterprise host may be written with a port in one address and without i
 
 A review thread from GitHub can be replied to, resolved or reopened from either app ([Review threads from GitHub](features.md#review-threads-from-github)). Each goes to the pull request only after a confirmation that says what it does, and is sent as you, with the login the sync uses. A reply goes through the REST API when the thread was read without a login and through GraphQL otherwise; resolving and reopening use GraphQL's `resolveReviewThread` and `unresolveReviewThread` only, so they need a GitHub login (`gh` or `GITHUB_TOKEN`): they are refused for a thread read over REST without one, and they are not sent through the GitHub MCP server. The thread is checked against what the last sync read before anything is sent, so a thread resolved since it was shown is not resolved again. After GitHub has taken it, the pull request is read again.
 
-## The description in the `PR & Jira` tab
+## The description of a pull request
 
 The `PR & Jira` tab (**Overview** in the desktop app) shows the description of the review's pull request as the Markdown it is written in: headings, lists, task lists (read-only), tables, quotes, alerts such as `> [!NOTE]` as callouts, rules and highlighted code blocks, in both apps and by the same rules as a previewed file ([what Markdown is rendered](features.md#what-markdown-is-rendered)), for a checked-out pull request branch and for one opened with `--pr`. Issue and pull request references in it are links like everywhere else, next to its own Markdown links and written-out URLs. The description is text from the host and is treated as such: HTML is never interpreted (template comments are hidden, `<details>` and `<summary>` leave their text, a `<kbd>` key is shown as inline code, other tags are dropped), an image is never fetched and shows as `[image: alt text]` linking to its address, and only `http(s)` links stay links, so a relative path, `file:` or `javascript:` link is plain text and nothing in a description can name a file on your machine. A description over 256 KiB is shown as plain text with a note. A table too wide for the panel wraps its cells, and long code lines wrap.
 

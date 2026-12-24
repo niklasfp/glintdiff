@@ -241,7 +241,7 @@ line_height = 1.42         # multiplier of size, 1.0..=2.5 (rendered as whole pi
 letter_spacing = 0.0       # points, -1.0..=3.0
 bold_weight = 650          # emphasised code such as Markdown headings, 400..=900
 
-[ui.fonts.interface]       # labels, file navigator, comments
+[ui.fonts.interface]       # labels, the lists of files, comments
 family = ""                # empty = Inter; otherwise a family name or list
 size = 12.5                # points, 9.0..=24.0
 line_height = 1.36         # multiplier of size, 1.0..=2.0
@@ -251,7 +251,7 @@ letter_spacing = 0.0       # points, -1.0..=3.0
 [ui.animations]
 mode = "auto"              # "auto" follows the system's reduce-motion setting, "on", "off"
 speed_scale = 1.0          # 0.0 instant, 0.5 fast, 1.0 normal, 1.5 relaxed, 2.0 slow
-panel_transitions = true   # file navigator and side panel open/close
+panel_transitions = true   # the list on the left and the side panel open/close
 modal_transitions = true   # command palette, theme picker, comment composer
 smooth_scroll = true       # wheel glide and jump-to-line
 landing_highlight = true   # flash on the line a jump lands on

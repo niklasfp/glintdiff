@@ -223,7 +223,6 @@ title bar take the keyboard from assistive technology, and `Enter` or `Space` pr
 
 ### Moving, reviewing and reading
 
-
 - `Tab` / `Shift-Tab` give the keyboard to the next / previous pane that shows, and a click in
   a pane gives it to that pane. The pane that has the keyboard is drawn with a ring. Moving
   the focus scrolls nothing. Inside a dialog `Tab` moves between its controls and stays in the
