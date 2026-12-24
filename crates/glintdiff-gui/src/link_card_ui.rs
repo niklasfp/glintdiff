@@ -25,6 +25,7 @@ use rune::{Align, El, PointerEvent, Side, Tx, col, el, row, text};
 use rune_kit::Kit;
 
 use crate::AppState;
+use crate::filter_ui::FilterField;
 use crate::theme::GuiTheme;
 
 /// The key of the card.
@@ -211,7 +212,8 @@ impl AppState {
     }
 
     /// Whether the row under the pointer is still the row it was and may have a card: nothing
-    /// lies over the list, and its details are not beside it.
+    /// lies over the list, what can be typed into its filter line neither, and its details are
+    /// not beside it.
     fn row_card_may_show(&self) -> bool {
         let Some(row) = &self.link_card.row else {
             return false;
@@ -219,6 +221,7 @@ impl AppState {
         self.shows_home_queue()
             && !self.settings.open
             && !self.dialog_open()
+            && self.filter_list(FilterField::Line).is_none()
             && !self.home.shows_detail()
             && (self.home.narrow() || self.home.cursor != row.index)
             && self

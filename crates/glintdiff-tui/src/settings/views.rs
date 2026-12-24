@@ -323,6 +323,8 @@ impl SettingsOverlayState {
             .notice
             .as_ref()
             .map_or_else(|| QUERY_HINT.to_string(), |notice| notice.text.clone());
+        // What is typed is judged as it stands now.
+        self.query_help.close();
         self.editing = Some(
             if self
                 .views
@@ -346,7 +348,21 @@ impl SettingsOverlayState {
 
 /// What the query prompt says under what is typed: the hint while it is empty, else what the
 /// query does or what is wrong with it. The second value says whether it is a problem.
-pub(super) fn query_prompt_hint(st: &SettingsOverlayState, buffer: &str) -> (String, bool) {
+pub(super) fn query_prompt_hint(
+    st: &SettingsOverlayState,
+    edit: &SettingsTextEdit,
+) -> (String, bool) {
+    let buffer = edit.buffer.as_str();
+    // `Enter` refused this very text.
+    if edit.hint != QUERY_HINT && st.views.draft.query == buffer {
+        return (
+            match st.query_help.sentence(true) {
+                Some(sentence) => format!("The query cannot be used: {sentence}"),
+                None => edit.hint.clone(),
+            },
+            true,
+        );
+    }
     if buffer.trim().is_empty() {
         return (format!("{QUERY_HINT} · {TYPING_HINT}"), false);
     }

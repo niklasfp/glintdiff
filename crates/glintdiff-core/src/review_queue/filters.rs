@@ -389,11 +389,11 @@ pub static KINDS: [Kind; 20] = [
     Kind {
         name: "in",
         title: "In your queue",
-        says: "Your review is asked for, or you reviewed it",
+        says: IN_QUEUE,
         takes: Takes::Words(&[word(
             "queue",
             "In your queue",
-            "Your review is asked for, or you reviewed it",
+            IN_QUEUE,
             &[],
             Filter::InQueue,
         )]),
@@ -406,6 +406,9 @@ pub static KINDS: [Kind; 20] = [
     },
 ];
 
+/// Every row there is answers yes to it: it is for the query of a view, which has to say what to
+/// list.
+const IN_QUEUE: &str = "Only for a view: all you are asked to review or reviewed";
 /// What a plain word finds.
 pub const PLAIN_WORD: &str = "Any other word finds titles, repositories, authors and numbers";
 /// How a filter is turned around.
@@ -650,7 +653,8 @@ pub struct Chip {
 }
 
 /// A text as its terms. A term that cannot be read has no chip, and is dropped by whatever
-/// writes the text again.
+/// writes the text again, but for one with a quote that is not closed: what is after the quote
+/// was hardly meant to be in it.
 #[derive(Clone, Debug)]
 pub struct Written<'a> {
     text: &'a str,
@@ -704,7 +708,15 @@ impl<'a> Written<'a> {
 
     /// The text without the term at `index`.
     pub fn without(&self, index: usize) -> String {
-        self.join(|at, _, _| at != index)
+        self.with_open_quote(self.join(|at, _, _| at != index))
+    }
+
+    fn with_open_quote(&self, text: String) -> String {
+        match self.open_quote() {
+            Some(open) if text.is_empty() => open.to_string(),
+            Some(open) => format!("{text} {open}"),
+            None => text,
+        }
     }
 
     fn join(&self, keep: impl Fn(usize, &Part, &PartOf) -> bool) -> String {
@@ -714,6 +726,36 @@ impl<'a> Written<'a> {
             .map(|(_, part, _)| &self.text[part.span.clone()])
             .collect();
         kept.join(" ")
+    }
+
+    /// The text with `name:` at its end, for a value to be typed there, and where the caret is
+    /// then.
+    pub fn with_name(&self, name: &str) -> (String, usize) {
+        let text = self.text.trim_end();
+        let (before, open) = match self.open_quote() {
+            Some(open) => (text[..text.len() - open.len()].trim_end(), Some(open)),
+            None => (text, None),
+        };
+        let mut written = before.to_string();
+        if !written.is_empty() {
+            written.push(' ');
+        }
+        written.push_str(name);
+        written.push(':');
+        let caret = written.len();
+        if let Some(open) = open {
+            written.push(' ');
+            written.push_str(open);
+        }
+        (written, caret)
+    }
+
+    /// The last term where a quote in it is not closed. It runs to the end of the text, over
+    /// terms that were not meant to be in it, so whatever writes the text again keeps it, and
+    /// keeps it last.
+    fn open_quote(&self) -> Option<&'a str> {
+        let last = &self.text[self.parts.last()?.span.clone()];
+        has_open_quote(last).then(|| last.trim_end())
     }
 
     fn has(&self, filter: &Filter) -> bool {
@@ -727,27 +769,40 @@ impl<'a> Written<'a> {
         self.join(|_, part, read| {
             part.negated
                 || !(is_same(read, filter)
-                    || has_one_value(filter)
-                        && matches!(read, PartOf::Filter(other)
-                            if std::mem::discriminant(other) == std::mem::discriminant(filter)))
+                    || matches!(read, PartOf::Filter(other) if is_same_fact(other, filter)))
         })
     }
 
-    /// The text after `term` was picked: taken out when it is set, else added, in place of
-    /// another value of a fact a pull request has one of.
+    /// More than one value of a fact a pull request has one of is set, the fact `filter` is
+    /// about.
+    fn has_rivals(&self, filter: &Filter) -> bool {
+        let mut values = self.readable().filter_map(|(_, part, read)| match read {
+            PartOf::Filter(other) if !part.negated && is_same_fact(other, filter) => Some(other),
+            _ => None,
+        });
+        let first = values.next();
+        first.is_some_and(|first| values.any(|other| !is_same_filter(other, first)))
+    }
+
+    /// The text after `term` was picked: taken out when it is what is set, else added, in place
+    /// of every other value of a fact a pull request has one of.
     pub fn toggled(&self, term: &str) -> String {
         let Some(filter) = one_filter(term) else {
             return self.text.to_string();
         };
         let rest = self.without_rivals(&filter);
-        if self.has(&filter) {
+        self.with_open_quote(if self.has(&filter) && !self.has_rivals(&filter) {
             rest
         } else if rest.is_empty() {
             term.to_string()
         } else {
             format!("{rest} {term}")
-        }
+        })
     }
+}
+
+fn has_open_quote(text: &str) -> bool {
+    text.matches('"').count() % 2 == 1
 }
 
 fn one_filter(term: &str) -> Option<Filter> {
@@ -758,15 +813,23 @@ fn one_filter(term: &str) -> Option<Filter> {
 }
 
 fn is_same(read: &PartOf, filter: &Filter) -> bool {
-    match (read, filter) {
-        (PartOf::Filter(Filter::Repo(a)), Filter::Repo(b))
-        | (PartOf::Filter(Filter::Label(a)), Filter::Label(b))
-        | (PartOf::Filter(Filter::Author(UserRef::Login(a))), Filter::Author(UserRef::Login(b))) => {
+    matches!(read, PartOf::Filter(read) if is_same_filter(read, filter))
+}
+
+fn is_same_filter(a: &Filter, b: &Filter) -> bool {
+    match (a, b) {
+        (Filter::Repo(a), Filter::Repo(b))
+        | (Filter::Label(a), Filter::Label(b))
+        | (Filter::Author(UserRef::Login(a)), Filter::Author(UserRef::Login(b))) => {
             a.eq_ignore_ascii_case(b)
         }
-        (PartOf::Filter(read), filter) => read == filter,
-        (PartOf::Order(..), _) => false,
+        (a, b) => a == b,
     }
+}
+
+/// Whether `other` is a value of the fact `filter` is about, one a pull request has one of.
+fn is_same_fact(other: &Filter, filter: &Filter) -> bool {
+    has_one_value(filter) && std::mem::discriminant(other) == std::mem::discriminant(filter)
 }
 
 /// Whether a pull request has one value of this fact, so that two of them find nothing.
@@ -958,10 +1021,10 @@ pub fn complete(text: &str, caret: usize, listed: &Listed) -> Suggestions {
         // Right before a term: whatever was written there would run into it.
         return Suggestions::default();
     };
-    let whole = &text[part.span.clone()];
     let negated = usize::from(typed.starts_with('-'));
+    let range = part.span.start + negated..end_of_typed(text, part, caret);
+    let whole = &text[range.clone()];
     let typed = &typed[negated..];
-    let range = part.span.start + negated..part.span.end;
     if typed.starts_with('"') {
         return Suggestions::default();
     }
@@ -983,13 +1046,37 @@ pub fn complete(text: &str, caret: usize, listed: &Listed) -> Suggestions {
         },
     };
     // What is there already is no suggestion.
-    items.retain(|item| !item.insert.eq_ignore_ascii_case(&whole[negated..]));
+    items.retain(|item| !item.insert.eq_ignore_ascii_case(whole));
     Suggestions {
         range,
         items,
         everything: false,
         corrects,
     }
+}
+
+/// Where the term that is typed at `caret`, in `part` as the text is read, really ends. What
+/// follows an open quote is read as part of the value, and so is a filter right after the
+/// caret: neither is what is being typed.
+fn end_of_typed(text: &str, part: &Part, caret: usize) -> usize {
+    let after = &text[caret..part.span.end];
+    if !has_open_quote(&text[part.span.start..caret]) {
+        let next = after.strip_prefix('-').unwrap_or(after);
+        let is_filter = next
+            .split_once(':')
+            .is_some_and(|(name, _)| kind(name).is_some());
+        return if is_filter { caret } else { part.span.end };
+    }
+    // The next quote closes this one where a value can end, and not where another one starts.
+    let closes = after.find('"').filter(|&at| {
+        let starts = |c: char| c.is_whitespace() || c == ':' || c == '-';
+        let ends = after[at + 1..]
+            .chars()
+            .next()
+            .or(text[part.span.end..].chars().next());
+        !after[..at].ends_with(starts) && ends.is_none_or(char::is_whitespace)
+    });
+    closes.map_or(caret, |at| caret + at + 1)
 }
 
 fn describe(term: &str) -> String {
@@ -1061,7 +1148,8 @@ impl Suggestions {
     }
 
     /// `text` with the suggestion at `index` written in, and where the caret is then. A whole
-    /// term at the end gets a space, so that the next one can be typed.
+    /// term at the end gets a space, so that the next one can be typed, and whatever follows
+    /// stays apart from it.
     pub fn accept(&self, text: &str, index: usize) -> Option<(String, usize)> {
         let insert = &self.items.get(index)?.insert;
         let (before, after) = (text.get(..self.range.start)?, text.get(self.range.end..)?);
@@ -1070,6 +1158,9 @@ impl Suggestions {
             written.push(' ');
         }
         let caret = written.len();
+        if after.starts_with(|c: char| !c.is_whitespace()) {
+            written.push(' ');
+        }
         written.push_str(after);
         Some((written, caret))
     }
@@ -1136,11 +1227,15 @@ pub fn mistake(text: &str, listed: &Listed) -> Option<Mistake> {
 /// The sentence `message` about the part `marked` of `text`, with what would be right there.
 pub fn explained(text: &str, message: String, marked: Range<usize>, listed: &Listed) -> Mistake {
     // A text that can be read and still not be used, a view that says not what to list, has no
-    // place that is wrong.
-    let instead = text
-        .get(marked.clone())
-        .filter(|_| ViewQuery::parse(text).is_err())
-        .and_then(|bad| instead_of(bad, listed));
+    // place that is wrong. Else it is the whole term, also where only a quote in it is open.
+    let wrong = parse_terms(text)
+        .into_iter()
+        .find(|part| part.read.is_err())
+        .map(|part| part.span);
+    let instead = wrong
+        .clone()
+        .and_then(|wrong| instead_of(&text[wrong], listed));
+    let marked = wrong.unwrap_or(marked);
     Mistake {
         says: message,
         start: marked.start,
@@ -1149,18 +1244,21 @@ pub fn explained(text: &str, message: String, marked: Range<usize>, listed: &Lis
     }
 }
 
-/// Whether the mistake in `text` is only that a term is not typed to its end: the caret is at its
-/// end, its name is a filter's, and nothing stands after the colon yet or something fits what
-/// does. It is not said yet.
+/// Whether the mistake in `text` is only that a term is not typed to its end: the caret is in a
+/// quote that is still open, or at its end, its name is a filter's, and nothing stands after the
+/// colon yet or something fits what does. It is not said yet.
 pub fn is_being_typed(
     mistake: &Mistake,
     text: &str,
     caret: usize,
     suggestions: &Suggestions,
 ) -> bool {
-    caret == mistake.end
+    let in_quote =
+        caret <= mistake.end && text.get(mistake.start..caret).is_some_and(has_open_quote);
+    (in_quote || caret == mistake.end)
         && !suggestions.corrects
-        && (!suggestions.is_empty()
+        && (in_quote
+            || !suggestions.is_empty()
             || text
                 .get(..caret)
                 .is_some_and(|typed| typed.ends_with([':', '-'])))
@@ -1179,11 +1277,16 @@ fn instead_of(bad: &str, listed: &Listed) -> Option<String> {
         Some(body) => ("-", body),
         None => ("", bad),
     };
-    if body.matches('"').count() % 2 == 1 {
+    if has_open_quote(body) {
         return Some(format!("{bad}\"")).filter(|closed| reads(closed));
     }
     let (name, value) = body.split_once(':')?;
     let value = value.trim_matches('"');
+    let (name, value) = match (name.to_lowercase().as_str(), value.to_lowercase().as_str()) {
+        ("draft", "true" | "yes") => ("is", "draft"),
+        ("draft", "false" | "no") => ("is", "ready"),
+        _ => (name, value),
+    };
     let Some(kind) = kind(name).or_else(|| kind_like(name)) else {
         return Some(format!("{sign}\"{body}\"")).filter(|quoted| reads(quoted));
     };
@@ -1447,12 +1550,20 @@ pub struct Group {
     pub choices: Vec<Choice>,
     /// How many more values the queue holds that are not among `choices`.
     pub more: usize,
+    /// More than one of what a pull request has one of is set by hand. No choice is picked then:
+    /// none of them is what the text means, and picking one settles it.
+    pub clash: bool,
 }
 
 impl Group {
-    /// What picking several of them means, where that can be done.
+    /// What picking several of them means, where that can be done, or that several are set where
+    /// it cannot.
     pub fn note(&self) -> Option<&'static str> {
-        (!self.one_of).then_some("all you pick")
+        match (self.one_of, self.clash) {
+            (false, _) => Some("all you pick"),
+            (true, true) => Some("more than one is set"),
+            (true, false) => None,
+        }
     }
 }
 
@@ -1465,14 +1576,18 @@ pub struct Menu {
     /// The rows of the view without it.
     pub all: usize,
     filtered: bool,
+    /// The filter shows snoozed rows, which are not among `all`.
+    brings_in: bool,
 }
 
 impl Menu {
-    /// `2 of 4 pull requests`, or `4 pull requests` while nothing is filtered.
+    /// `2 of 4 pull requests`, or `4 pull requests` while nothing is filtered or the ones that
+    /// are left are not of the view's.
     pub fn result(&self) -> String {
-        match self.filtered {
-            true => format!("{} of {}", self.left.rows, pull_requests(self.all)),
-            false => pull_requests(self.all),
+        match (self.filtered, self.brings_in) {
+            (true, false) => format!("{} of {}", self.left.rows, pull_requests(self.all)),
+            (true, true) => pull_requests(self.left.rows),
+            (false, _) => pull_requests(self.all),
         }
     }
 }
@@ -1571,15 +1686,21 @@ pub fn menu(queue: &ReviewQueue, view: &ViewQuery, text: &str) -> Menu {
                     }
                 }
             }
+            let filters: Vec<Filter> = choices
+                .iter()
+                .filter_map(|choice| one_filter(&choice.term))
+                .collect();
+            let clash = filters.iter().any(|filter| written.has_rivals(filter));
+            for choice in choices.iter_mut().filter(|_| clash) {
+                choice.picked = false;
+            }
             Group {
                 title,
                 name,
-                one_of: choices
-                    .iter()
-                    .filter_map(|choice| one_filter(&choice.term))
-                    .all(|filter| has_one_value(&filter)),
+                one_of: filters.iter().all(has_one_value),
                 choices,
                 more,
+                clash,
             }
         })
         .collect();
@@ -1609,8 +1730,9 @@ pub fn menu(queue: &ReviewQueue, view: &ViewQuery, text: &str) -> Menu {
         }
     }
     let set = written.join(|_, _, read| matches!(read, PartOf::Filter(_)));
-    let left = match (ViewQuery::parse(""), ViewQuery::parse(&set)) {
-        (Ok(nothing), Ok(set)) => queue.leaves(view, &nothing, &[&set]).pop(),
+    let query = ViewQuery::parse(&set).ok();
+    let left = match (ViewQuery::parse(""), &query) {
+        (Ok(nothing), Some(set)) => queue.leaves(view, &nothing, &[set]).pop(),
         _ => None,
     };
     Menu {
@@ -1618,6 +1740,7 @@ pub fn menu(queue: &ReviewQueue, view: &ViewQuery, text: &str) -> Menu {
         left: left.unwrap_or_default(),
         all: rows.len(),
         filtered: !set.is_empty(),
+        brings_in: !view.shows_snoozed() && query.is_some_and(|set| set.shows_snoozed()),
     }
 }
 
@@ -1803,6 +1926,83 @@ mod tests {
         }
     }
 
+    /// A quote that is not closed takes everything after it with it as the text is read, and
+    /// none of that is what is being typed.
+    #[test]
+    fn a_suggestion_in_an_open_quote_keeps_what_is_written_after_the_caret() {
+        // `|` is the caret.
+        let accepted = |marked: &str| {
+            let caret = marked.find('|').unwrap();
+            let text = marked.replace('|', "");
+            let (text, caret) = complete(&text, caret, &listed()).accept(&text, 0).unwrap();
+            format!("{}|{}", &text[..caret], &text[caret..])
+        };
+        for (typed, expected) in [
+            (
+                "label:\"nee|ci:failing refresh",
+                "label:\"needs review\"| ci:failing refresh",
+            ),
+            (
+                "label:\"nee| ci:failing refresh",
+                "label:\"needs review\"| ci:failing refresh",
+            ),
+            (
+                "-label:\"nee|ci:failing refresh",
+                "-label:\"needs review\"| ci:failing refresh",
+            ),
+            (
+                "fix label:\"nee| repo:acme/app",
+                "fix label:\"needs review\"| repo:acme/app",
+            ),
+            // The next quote is the start of another term, not the end of this one.
+            (
+                "label:\"nee|-label:\"a b\" x",
+                "label:\"needs review\"| -label:\"a b\" x",
+            ),
+            (
+                "label:\"nee| \"refresh race\"",
+                "label:\"needs review\"| \"refresh race\"",
+            ),
+            // One that is closed is one value, wherever the caret is in it.
+            (
+                "label:\"nee|ds work\" ci:failing",
+                "label:\"needs review\"| ci:failing",
+            ),
+            ("label:\"nee|\" fix", "label:\"needs review\"| fix"),
+            // A filter that was typed right before another one.
+            ("ci:f|repo:acme/app", "ci:failing| repo:acme/app"),
+            ("ci:f|ail", "ci:failing |"),
+        ] {
+            assert_eq!(accepted(typed), expected, "{typed}");
+        }
+    }
+
+    #[test]
+    fn picking_and_taking_out_keep_what_an_open_quote_runs_over() {
+        let text = "is:draft label:\"nee ci:failing refresh";
+        let written = Written::read(text);
+        let picked = written.toggled("repo:acme/app");
+        assert_eq!(
+            picked,
+            "is:draft repo:acme/app label:\"nee ci:failing refresh"
+        );
+        // What was picked is in force, and can be taken out again.
+        assert_eq!(Written::read(&picked).chips().len(), 2);
+        assert_eq!(Written::read(&picked).toggled("repo:acme/app"), text);
+        assert_eq!(written.without(0), "label:\"nee ci:failing refresh");
+        assert_eq!(
+            written.with_name("repo"),
+            (
+                "is:draft repo: label:\"nee ci:failing refresh".to_string(),
+                "is:draft repo:".len()
+            )
+        );
+        assert_eq!(
+            Written::read("ci:what fix ").with_name("repo"),
+            ("ci:what fix repo:".to_string(), 17)
+        );
+    }
+
     #[test]
     fn a_mistake_says_what_would_be_right() {
         for (typed, expected) in [
@@ -1823,6 +2023,9 @@ mod tests {
             ("sort:update-ascending", "sort:updated-asc"),
             ("-sort:size", "sort:size"),
             ("label:\"needs review", "label:\"needs review\""),
+            ("fix -label:\"needs review", "fix -label:\"needs review\""),
+            ("draft:true", "is:draft"),
+            ("draft:false", "is:ready"),
             ("milestone:v2", "\"milestone:v2\""),
             ("x ci:failed y", "x ci:failing y"),
         ] {
@@ -1848,6 +2051,15 @@ mod tests {
             sentence("milestone:v2"),
             "\"milestone:\" is not a filter GlintDiff knows. To look for these words, write \
              \"milestone:v2\"."
+        );
+        // The sentence says what the button writes.
+        assert_eq!(
+            sentence("fix label:\"xyz"),
+            "A quoted value is not closed. Did you mean label:\"xyz\"?"
+        );
+        assert_eq!(
+            sentence("\"refresh race"),
+            "A quoted value is not closed. To look for these words, write \"refresh race\"."
         );
         assert_eq!(mistake("ci:failing fix", &listed()), None);
     }
@@ -1875,6 +2087,14 @@ mod tests {
         );
         assert!(!being_typed("ci:xyz"));
         assert!(!being_typed("ci:fail fix"));
+        for open in ["\"", "\"refresh ra", "-\"refresh ", "label:\"xyz", "ci:\"x"] {
+            assert!(being_typed(open), "{open}: the quote is still open");
+        }
+        assert!(!being_typed("milestone:\"q4"), "no such filter");
+        // The caret has left it.
+        let text = "ci:failing \"refresh";
+        let wrong = mistake(text, &listed()).unwrap();
+        assert!(!is_being_typed(&wrong, text, 10, &Suggestions::default()));
     }
 
     #[test]
@@ -1938,7 +2158,13 @@ mod tests {
         assert_eq!(pick("-ci:failing", "ci:passing"), "-ci:failing ci:passing");
         // What cannot be read makes way: the menu shows the filters that can.
         assert_eq!(pick("ci:", "ci:failing"), "ci:failing");
-        assert_eq!(pick("label:\"a", "ci:failing"), "ci:failing");
+        assert_eq!(pick("ci:failed fix", "ci:failing"), "fix ci:failing");
+        // Two that no pull request has at once: picking settles on one, and does not take out.
+        assert_eq!(
+            pick("ci:failing ci:passing fix", "ci:failing"),
+            "fix ci:failing"
+        );
+        assert_eq!(pick("ci:failing CI:failing", "ci:failing"), "");
     }
 
     #[test]
@@ -2020,6 +2246,56 @@ mod tests {
         assert_eq!(result("repo:acme/app"), "2 of 4 pull requests");
         assert_eq!(result("author:maria"), "1 of 4 pull requests");
         assert_eq!(result("refresh ci:"), "1 of 4 pull requests");
+    }
+
+    /// Snoozed rows are not among the ones the view shows, so they are no part of them.
+    #[test]
+    fn the_result_of_a_filter_for_snoozed_rows_is_not_a_part_of_the_view() {
+        let queue = sample_queue(SampleQueue::LocalFirst);
+        let view = ViewQuery::parse("review-requested:@me").unwrap();
+        let of = |text: &str| menu(&queue, &view, text);
+        let snoozed = ViewQuery::parse("is:snoozed").unwrap();
+        let count = queue.count(&view, Some(&snoozed)).unwrap();
+        assert!(count > 0);
+        assert_eq!(of("is:snoozed").result(), pull_requests(count));
+        let all = queue.count(&view, None).unwrap();
+        assert_eq!(
+            of("-is:snoozed").result(),
+            format!("{all} of {}", pull_requests(all))
+        );
+        // A view of snoozed rows has them all.
+        assert_eq!(
+            menu(&queue, &snoozed, "is:snoozed").result(),
+            format!("{count} of {}", pull_requests(count))
+        );
+    }
+
+    #[test]
+    fn two_values_no_pull_request_has_at_once_are_not_shown_as_two_picks() {
+        let queue = sample_queue(SampleQueue::Rows);
+        let view = ViewQuery::parse("review-requested:@me").unwrap();
+        for (text, name, clashes) in [
+            ("ci:failing ci:passing", "ci", true),
+            ("repo:acme/app repo:acme/nowhere", "repo", true),
+            ("ci:failing ci:failing", "ci", false),
+            ("ci:failing -ci:passing", "ci", false),
+            ("label:bug label:security", "label", false),
+        ] {
+            let Menu { groups, .. } = menu(&queue, &view, text);
+            let group = groups.iter().find(|group| group.name == name).unwrap();
+            assert_eq!(group.clash, clashes, "{text}");
+            let picked = group.choices.iter().filter(|choice| choice.picked).count();
+            assert_eq!(picked == 0, clashes, "{text}");
+            if clashes {
+                assert_eq!(group.note(), Some("more than one is set"));
+                // Each number is what is left once that one is picked.
+                let first = &group.choices[0];
+                let after = Written::read(text).toggled(&first.term);
+                assert_eq!(after, first.term);
+                let after = ViewQuery::parse(&after).unwrap();
+                assert_eq!(Some(first.leaves.rows), queue.count(&view, Some(&after)));
+            }
+        }
     }
 
     #[test]

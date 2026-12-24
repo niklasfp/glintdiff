@@ -207,6 +207,52 @@ fn what_two_picks_in_one_group_mean_is_seen_before_and_after() {
     assert_eq!(page.says(FILTER_RESULT_KEY), "1 of 4 pull requests");
 }
 
+/// Typed by hand, two states of the checks leave no row: neither is shown as what is picked,
+/// and a press on one settles it.
+#[test]
+fn two_values_typed_into_one_group_are_not_two_picks() {
+    let mut page = page();
+    page.rt
+        .update(|s, _| s.set_review_queue_filter("ci:passing ci:pending"));
+    settle(&mut page.rt);
+    page.click(FILTER_BUTTON_KEY);
+    let menu = page.rt.state.queue.menu.clone().unwrap();
+    let checks = &menu.groups[0];
+    assert!(checks.clash && checks.choices.iter().all(|choice| !choice.picked));
+    let elements = page.rt.elements();
+    let group = elements.iter().find(|e| {
+        e.role == "radiogroup" && e.label.as_deref() == Some("Checks, more than one is set")
+    });
+    assert!(group.is_some());
+    page.click(&filter_choice_key("ci:passing"));
+    assert_eq!(page.text(), "ci:passing");
+    assert_eq!(page.chips(), ["Checks passing"]);
+}
+
+/// From a review: Home, with the menu and the keyboard in it.
+#[test]
+fn the_palette_opens_the_menu_of_filters() {
+    let mut page = page();
+    let entries = page.rt.state.filtered_palette_entries();
+    let entry = entries
+        .iter()
+        .find(|entry| entry.label == "Filter Pull Requests…")
+        .unwrap();
+    assert_eq!(entry.hint.as_deref(), Some("F on Home"));
+    let action = entry.action.clone();
+    page.key(Key::Command('k'));
+    page.rt.update(|s, _| s.execute_palette_action(action));
+    settle(&mut page.rt);
+    assert!(page.shows(FILTER_MENU_KEY));
+    assert_eq!(page.has_keyboard(), Some(filter_choice_key("ci:failing")));
+
+    // There is nothing to filter while the queue is off.
+    page.rt
+        .update(|s, _| s.app_config.review_queue.enabled = false);
+    let entries = page.rt.state.filtered_palette_entries();
+    assert!(!entries.iter().any(|e| e.label == "Filter Pull Requests…"));
+}
+
 #[test]
 fn a_repository_that_is_not_among_the_picks_is_typed_from_there() {
     let mut page = page();
@@ -336,6 +382,24 @@ fn a_press_on_a_line_of_the_list_writes_it_and_typing_goes_on() {
     window_key(&mut page.rt, Key::Command('z'), command());
     settle(&mut page.rt);
     assert_eq!(page.text(), "threads:");
+}
+
+/// What is written after the caret stays, although an open quote runs over it as the text is
+/// read.
+#[test]
+fn a_label_typed_before_other_filters_leaves_them_as_they_are() {
+    let mut page = page();
+    page.letter("f");
+    type_keys(&mut page.rt, "ci:failing refresh");
+    settle(&mut page.rt);
+    page.rt.update(|s, _| s.queue.filter.set_selection(0, 0));
+    type_keys(&mut page.rt, "label:\"nee");
+    settle(&mut page.rt);
+    assert_eq!(page.text(), "label:\"neeci:failing refresh");
+    assert!(!page.shows(QUEUE_FILTER_ERROR_KEY), "it is being typed");
+    assert_eq!(page.offers(), ["label:\"needs review\""]);
+    page.key(Key::Tab);
+    assert_eq!(page.text(), "label:\"needs review\" ci:failing refresh");
 }
 
 #[test]

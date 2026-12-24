@@ -458,6 +458,8 @@ pub enum PaletteAction {
     ShowReviewQueue,
     /// Ask the hosts for the Review Queue again.
     RefreshReviewQueue,
+    /// Show Home with the menu of filters open (`F` there).
+    FilterReviewQueue,
     /// Open the next pull request of the Review Queue (`N`).
     NextInReviewQueue,
     /// Go to Definition (`gd`) from the cursor line.
@@ -3903,6 +3905,11 @@ impl AppState {
                 PaletteAction::RefreshReviewQueue,
             ));
             file.push((
+                "Filter Pull Requests…".to_string(),
+                Some("F on Home".to_string()),
+                PaletteAction::FilterReviewQueue,
+            ));
+            file.push((
                 "Next in Review Queue".to_string(),
                 Some("N".to_string()),
                 PaletteAction::NextInReviewQueue,
@@ -4015,6 +4022,7 @@ impl AppState {
                 | PaletteAction::ShowHome
                 | PaletteAction::ShowReviewQueue
                 | PaletteAction::RefreshReviewQueue
+                | PaletteAction::FilterReviewQueue
                 | PaletteAction::ResetPaneSizes
                 | PaletteAction::GoToOutline
                 | PaletteAction::ToggleOutline
@@ -4112,6 +4120,7 @@ impl AppState {
             }
             PaletteAction::ShowReviewQueue => self.show_review_queue(),
             PaletteAction::RefreshReviewQueue => self.refresh_review_queue_on_home(),
+            PaletteAction::FilterReviewQueue => self.show_filter_menu_on_home(),
             PaletteAction::NextInReviewQueue => self.next_in_review_queue(),
             PaletteAction::GoToDefinition => {
                 if self.acts_on_drawn_rows() {

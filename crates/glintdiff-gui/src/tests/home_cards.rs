@@ -7,6 +7,7 @@ use rune::Key;
 
 use super::home::{home_with_long_rows, take_calls};
 use super::*;
+use crate::filter_ui::FILTER_LIST_KEY;
 use crate::home_ui::{HOME_ROWS_KEY, home_row_key};
 use crate::link_card_ui::LINK_CARD_KEY;
 
@@ -156,6 +157,67 @@ fn escape_a_key_and_scrolling_take_the_card_of_a_row_down_until_the_pointer_leav
     page.rt.wheel(x + 40.0, rows[1] + rows[3] / 2.0, -300.0);
     frames(&mut page.rt);
     page.rest();
+    assert_eq!(page.card(), None);
+}
+
+/// The rows change under a pointer that does not move: the card was about the row that is gone
+/// from there, and is gone with the frame that draws the others.
+#[test]
+fn rows_that_are_put_in_another_order_take_the_card_down() {
+    let mut page = Page::new();
+    page.point_at(5, 40.0);
+    page.rest();
+    let label = page.label(5);
+    assert_eq!(page.card(), Some(label.clone()));
+    let oldest_first = |s: &mut AppState, _: &mut rune::Tx| {
+        s.queue.shown.reverse();
+        s.queue.revision += 1;
+    };
+    page.rt.update(oldest_first);
+    assert_ne!(page.label(5), label);
+    page.rt.frame(1.0 / 60.0);
+    assert_eq!(page.card(), None);
+}
+
+/// A dialog that opens by itself, with no key and no press that takes the card down.
+#[test]
+fn a_dialog_that_opens_over_the_rows_takes_the_card_down() {
+    let mut page = Page::new();
+    page.point_at(5, 40.0);
+    page.rest();
+    assert!(page.card().is_some());
+    page.rt.update(|s, _| s.open_about_modal());
+    page.rt.frame(1.0 / 60.0);
+    assert_eq!(page.card(), None);
+    page.rest();
+    assert_eq!(page.card(), None);
+}
+
+#[test]
+fn no_card_lies_over_the_list_of_what_can_be_typed() {
+    let mut page = Page::new();
+    window_key(&mut page.rt, Key::Text("f".into()), plain());
+    frames(&mut page.rt);
+    let list = rect_of_key(&page.rt, FILTER_LIST_KEY);
+    // A row the list does not cover, though the card over it would lie on the list.
+    let index = (1..20)
+        .find(|&index| page.row(index)[1] > list[1] + list[3])
+        .unwrap();
+    page.point_at(index, 40.0);
+    page.rest();
+    assert!(page.rt.find(FILTER_LIST_KEY).is_some());
+    assert_eq!(page.card(), None);
+
+    // Nor does one stay when the list opens.
+    window_key(&mut page.rt, Key::Escape, plain());
+    frames(&mut page.rt);
+    assert!(page.rt.find(FILTER_LIST_KEY).is_none());
+    page.point_at(index + 1, 40.0);
+    page.rest();
+    assert!(page.card().is_some());
+    page.rt.update(|s, _| s.queue.help.typed());
+    page.rt.frame(1.0 / 60.0);
+    assert!(page.rt.find(FILTER_LIST_KEY).is_some());
     assert_eq!(page.card(), None);
 }
 

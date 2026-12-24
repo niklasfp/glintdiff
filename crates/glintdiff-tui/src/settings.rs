@@ -729,6 +729,37 @@ fn state_color(t: &TuiTheme, state: SettingState) -> ratatui::style::Color {
     }
 }
 
+/// The line that is typed into in the footer, and what is said under it.
+fn prompt_lines(
+    settings: &SettingsOverlayState,
+    edit: &SettingsTextEdit,
+    t: &TuiTheme,
+) -> (Line<'static>, Line<'static>) {
+    let mut typed = vec![Span::styled(
+        format!(" {}: ", edit.label),
+        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+    )];
+    // A view's query says as it is typed what it does, or what is wrong with it.
+    let (hint, problem) = if edit.target == SettingsEditTarget::QueueViewQuery {
+        typed.extend(views::query_prompt_spans(settings, &edit.buffer, t));
+        typed.push(Span::styled("▏", Style::default().fg(t.ink)));
+        views::query_prompt_hint(settings, edit)
+    } else {
+        typed.push(Span::styled(
+            format!("{}▏", edit.buffer),
+            Style::default().fg(t.ink).add_modifier(Modifier::BOLD),
+        ));
+        (edit.hint.clone(), false)
+    };
+    (
+        Line::from(typed),
+        Line::styled(
+            format!(" {hint}  [Enter: apply · Esc: cancel]"),
+            Style::default().fg(if problem { t.crit } else { t.muted }),
+        ),
+    )
+}
+
 /// Renders the interactive Settings modal overlay in $O(\text{viewport})$ time.
 pub fn render_settings_overlay(
     model: &AppModel,
@@ -776,6 +807,10 @@ pub fn render_settings_overlay(
                 format!(" {}", autolink_settings::REMOVE_WARNING),
             ]
         });
+    let prompt = settings
+        .editing
+        .as_ref()
+        .map(|edit| prompt_lines(settings, edit, t));
     let footer_height = match &remove_question {
         Some(lines) => {
             let width = usize::from(inner.width.max(1));
@@ -786,8 +821,16 @@ pub fn render_settings_overlay(
             // One more for the rule above; the section body keeps at least four rows.
             (rows + 1).min(usize::from(inner.height.saturating_sub(6)).max(3)) as u16
         }
-        None if settings.editing.is_some() => 3,
-        None => 2,
+        None => match &prompt {
+            // The hint is wrapped, so that neither a correction nor the keys are cut off.
+            Some((_, hint)) => {
+                let rows = Paragraph::new(hint.clone())
+                    .wrap(Wrap { trim: false })
+                    .line_count(inner.width);
+                (rows.max(1) + 2).min(usize::from(inner.height.saturating_sub(6)).max(3)) as u16
+            }
+            None => 2,
+        },
     };
 
     let show_search_bar = settings.searching || !settings.search_query.is_empty();
@@ -993,36 +1036,24 @@ pub fn render_settings_overlay(
                 .wrap(Wrap { trim: false }),
             v_chunks[2],
         );
-    } else if let Some(ref edit) = settings.editing {
-        let mut typed = vec![Span::styled(
-            format!(" {}: ", edit.label),
-            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-        )];
-        // A view's query says as it is typed what it does, or what is wrong with it.
-        let (hint, problem) = if edit.target == SettingsEditTarget::QueueViewQuery {
-            typed.extend(views::query_prompt_spans(settings, &edit.buffer, t));
-            typed.push(Span::styled("▏", Style::default().fg(t.ink)));
-            views::query_prompt_hint(settings, &edit.buffer)
-        } else {
-            typed.push(Span::styled(
-                format!("{}▏", edit.buffer),
-                Style::default().fg(t.ink).add_modifier(Modifier::BOLD),
-            ));
-            (edit.hint.clone(), false)
-        };
-        let lines = vec![
-            Line::styled(
-                "─".repeat(v_chunks[2].width as usize),
-                Style::default().fg(t.border),
-            ),
-            Line::from(typed),
-            Line::styled(
-                format!(" {hint}  [Enter: apply · Esc: cancel]"),
-                Style::default().fg(if problem { t.crit } else { t.muted }),
-            ),
-        ];
-        frame.render_widget(Paragraph::new(lines).style(t.surface_style()), v_chunks[2]);
-        if edit.target == SettingsEditTarget::QueueViewQuery {
+    } else if let Some((typed, hint)) = prompt {
+        let rule = Line::styled(
+            "─".repeat(v_chunks[2].width as usize),
+            Style::default().fg(t.border),
+        );
+        let [typed_area, hint_area] =
+            Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(v_chunks[2]);
+        frame.render_widget(
+            Paragraph::new(vec![rule, typed]).style(t.surface_style()),
+            typed_area,
+        );
+        frame.render_widget(
+            Paragraph::new(hint)
+                .style(t.surface_style())
+                .wrap(Wrap { trim: false }),
+            hint_area,
+        );
+        if settings.types_view_query() {
             // Over the section, right above the line it is about.
             let room = Rect {
                 x: v_chunks[1].x + 1,

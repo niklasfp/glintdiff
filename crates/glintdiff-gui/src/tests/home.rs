@@ -477,7 +477,7 @@ fn leaving_home_stops_the_run_on_its_way() {
 }
 
 #[test]
-fn a_filter_that_does_not_parse_says_why_and_keeps_the_rows() {
+fn a_filter_with_a_term_that_cannot_be_read_says_why_and_shows_the_rows_of_the_rest() {
     let mut state = AppState::from_config(create_fixture().config, false);
     state.no_repository_scene();
     let now = state.clock.now();
@@ -500,11 +500,13 @@ fn a_filter_that_does_not_parse_says_why_and_keeps_the_rows() {
     state.set_review_queue_filter("infra frobnicate:yes");
     let error = state.queue.mistake.clone().expect("a parse error").says;
     assert!(error.contains("frobnicate"), "{error}");
-    // The rows keep the last filter that parsed.
+    // The rows are the ones of the terms that can be read.
     assert_eq!(numbers(&state), [2]);
     let rt = runtime(state, true);
     assert_eq!(text_of_key(&rt, QUEUE_FILTER_ERROR_KEY), error);
     let mut state = rt.state;
+    state.set_review_queue_filter("frobnicate:yes token");
+    assert_eq!(numbers(&state), [1]);
 
     state.set_review_queue_filter("");
     assert_eq!(numbers(&state).len(), 2);

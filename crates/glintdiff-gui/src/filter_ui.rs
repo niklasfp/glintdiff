@@ -285,6 +285,13 @@ impl AppState {
             .map(|choice| filter_choice_key(&choice.term));
     }
 
+    /// The palette's "Filter Pull Requests…": Home at the view it was left on, with the menu.
+    pub fn show_filter_menu_on_home(&mut self) {
+        self.show_review_queue();
+        self.queue.menu = None;
+        self.toggle_filter_menu();
+    }
+
     /// Works the open menu out again: the rows, the view or the filter changed.
     pub(crate) fn work_out_filter_menu(&mut self) {
         let ui = &mut self.queue;
@@ -335,12 +342,8 @@ impl AppState {
     /// Leaves the menu to type a value of the filter `name`, with the list of all there are.
     fn type_filter(&mut self, name: &str) {
         self.queue.menu = None;
-        let text = self.queue.filter.text.trim_end();
-        let text = match text {
-            "" => format!("{name}:"),
-            before => format!("{before} {name}:"),
-        };
-        self.write_filter(FilterField::Line, &text, text.len());
+        let (text, caret) = Written::read(&self.queue.filter.text).with_name(name);
+        self.write_filter(FilterField::Line, &text, caret);
         self.pending_focus = Some(QUEUE_FILTER_KEY);
     }
 }
@@ -798,8 +801,8 @@ fn choice_el(group: &Group, choice: &Choice, theme: &GuiTheme, kit: &Kit) -> El 
         .help(match choice.leaves.why_not_known() {
             Some(why) => why,
             None if choice.picked => format!("{}: press to take it out", choice.term),
-            None if group.one_of && group.choices.iter().any(|other| other.picked) => {
-                format!("{}: takes the place of what is picked", choice.term)
+            None if group.clash || group.one_of && group.choices.iter().any(|c| c.picked) => {
+                format!("{}: takes the place of what is set", choice.term)
             }
             None => choice.term.clone(),
         })

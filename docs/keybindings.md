@@ -319,7 +319,7 @@ title bar take the keyboard from assistive technology, and `Enter` or `Space` pr
   browser; `f` or `/` goes to the filter line, where `Enter` gives the keyboard back to the rows;
   `r` refreshes; `z` asks how long to snooze (`c` until it changes, `t` until tomorrow, `Tab` /
   `←` / `→` and `Enter`, `Esc` cancels) and `u` brings back; `S` saves the filter as a view. `F`
-  opens the menu of filters, where the arrows, `j` / `k` and `Tab` move, `Enter` / `Space` pick or
+  (or **Filter Pull Requests…** in the command palette) opens the menu of filters, where the arrows, `j` / `k` and `Tab` move, `Enter` / `Space` pick or
   take out, `c` clears the filter and `Esc` or `F` closes. While the list under the filter line
   shows (the query of a view in Settings has the same one), `↓` / `↑` choose, `Enter` takes what
   is chosen, `Tab` that or the first, and `Esc` closes the list alone; `↓` opens it again. In a

@@ -797,7 +797,12 @@ impl QueuePanel {
                 text.pop();
                 self.set_filter(text);
             }
-            QueueMsg::FilterDone => self.filter_editing = false,
+            QueueMsg::FilterDone => {
+                self.filter_editing = false;
+                // Nothing is being typed any more: the rows are those of what the line says.
+                self.filter_query = Written::read(&self.filter).query();
+                self.clamp_cursor();
+            }
             QueueMsg::FilterClear => {
                 self.filter_editing = false;
                 self.set_filter(String::new());
@@ -2375,6 +2380,31 @@ mod tests {
         press(&mut panel, KeyCode::Char('?'));
         assert_eq!(panel.filter, "draft ");
         assert!(panel.filter_help.is_open());
+    }
+
+    /// The rows wait while a term is typed. Once the line is left they are those of the filter
+    /// it says, as far as that can be read.
+    #[test]
+    fn enter_on_a_term_that_is_not_done_shows_the_rows_of_the_rest() {
+        for (typed, backspaces, rows) in [
+            ("ci:fail", 0, 4),
+            ("repo:acme", 0, 4),
+            ("is:dra", 0, 4),
+            ("repo:acme/app threads:un", 0, 2),
+            ("ci:failing", 3, 4),
+            ("repo:acme/app \"refresh", 0, 2),
+        ] {
+            let mut panel = panel(SampleQueue::Rows);
+            press(&mut panel, KeyCode::Char('f'));
+            type_in(&mut panel, typed);
+            for _ in 0..backspaces {
+                press(&mut panel, KeyCode::Backspace);
+            }
+            press(&mut panel, KeyCode::Enter);
+            assert!(!panel.filter_editing, "{typed}");
+            assert_eq!(panel.rows().len(), rows, "{typed}");
+            assert!(panel.filter_error.is_some(), "{typed}");
+        }
     }
 
     #[test]
