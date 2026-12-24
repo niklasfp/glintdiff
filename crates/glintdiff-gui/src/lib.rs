@@ -6976,6 +6976,8 @@ pub const SCENES: &[SceneDef] = &[
                 s.toggle_preview();
             }
             s.preview.wait_for_images();
+            // What opening the file said is no part of the picture.
+            s.status_message = None;
         }
     }),
     ("preview-failed", |s| {

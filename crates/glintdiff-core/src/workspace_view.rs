@@ -755,26 +755,36 @@ pub fn file_info_rows(
             },
         ),
         FileInfoRow::new("Size", format!("{} bytes", source.blob.size)),
-        FileInfoRow::new("Lines", source.blob.text.lines().count().to_string()),
     ];
-    match entry {
+    // Of a file whose text was not read, nothing in it was counted.
+    let was_read = !source.blob.is_binary && !source.blob.truncated;
+    if was_read {
+        let lines = source.blob.text.lines().count();
+        rows.push(FileInfoRow::new("Lines", lines.to_string()));
+    }
+    let change = match entry {
         Some(entry) => {
-            rows.push(FileInfoRow::new(
-                "Change",
-                format!(
-                    "{} · {}, {}",
-                    TreeBadge::of(entry).label(),
+            let badge = TreeBadge::of(entry).label();
+            match crate::preview::in_place_of_counts(entry) {
+                Some(said) => format!("{badge} · {said}"),
+                None if !entry.has_counts() => badge.to_string(),
+                None => format!(
+                    "{badge} · {}, {}",
                     count_noun(entry.additions, "addition"),
                     count_noun(entry.deletions, "deletion")
                 ),
-            ));
+            }
         }
-        None => rows.push(FileInfoRow::new("Change", "not part of this review")),
+        None => "not part of this review".to_string(),
+    };
+    rows.push(FileInfoRow::new("Change", change));
+    if was_read {
+        let symbols = source.symbols.len();
+        rows.push(FileInfoRow::new(
+            "Symbols",
+            format!("{symbols} in this file"),
+        ));
     }
-    rows.push(FileInfoRow::new(
-        "Symbols",
-        format!("{} in this file", source.symbols.len()),
-    ));
     rows
 }
 
@@ -786,6 +796,80 @@ mod tests {
     use crate::diff::{DiffOptions, compute_file_diff};
     use crate::git::{FileChangeKind, FileChangeStat};
     use crate::store::{AnchorKind, CardFold};
+
+    /// What `file_info_rows` says under `label` for a file read as `blob`.
+    fn fact(
+        blob: crate::git::SourceFileBlob,
+        stat: &FileChangeStat,
+        label: &str,
+    ) -> Option<String> {
+        let source = crate::SourceFileView {
+            path: blob.path.clone(),
+            blob: std::sync::Arc::new(blob),
+            symbols: Vec::new(),
+            comments: Vec::new(),
+            preview: None,
+            change: None,
+        };
+        let rows = file_info_rows(&source, Some(stat));
+        let row = rows.into_iter().find(|row| row.label == label);
+        row.map(|row| row.value)
+    }
+
+    #[test]
+    fn the_facts_of_a_file_whose_lines_were_not_counted_count_none() {
+        let blob = |is_binary, truncated| crate::git::SourceFileBlob {
+            path: "src/big.rs".into(),
+            bytes: None,
+            text: String::new(),
+            is_binary,
+            truncated,
+            size: 3 << 20,
+            from_disk: true,
+        };
+        let stat = |is_binary, truncated| FileChangeStat {
+            path: "src/big.rs".into(),
+            is_binary,
+            truncated,
+            old_size: 5,
+            new_size: 3 << 20,
+            net_diff_hash: "hash".into(),
+            ..Default::default()
+        };
+        for (is_binary, truncated, change) in
+            [(false, true, "M · 3.0 MiB"), (true, false, "M · Binary")]
+        {
+            let said = |label| {
+                fact(
+                    blob(is_binary, truncated),
+                    &stat(is_binary, truncated),
+                    label,
+                )
+            };
+            assert_eq!(said("Change").as_deref(), Some(change));
+            assert_eq!(said("Lines"), None);
+            assert_eq!(said("Symbols"), None);
+            assert!(said("Size").is_some());
+        }
+        // A file that was read keeps its numbers, also where they are none.
+        let said = |label| fact(blob(false, false), &stat(false, false), label);
+        assert_eq!(
+            said("Change").as_deref(),
+            Some("M · 0 additions, 0 deletions")
+        );
+        assert_eq!(said("Lines").as_deref(), Some("0"));
+        assert_eq!(said("Symbols").as_deref(), Some("0 in this file"));
+        // Counts that are on their way are not none.
+        let waiting = FileChangeStat {
+            stats_pending: true,
+            net_diff_hash: String::new(),
+            ..stat(false, false)
+        };
+        assert_eq!(
+            fact(blob(false, false), &waiting, "Change").as_deref(),
+            Some("M")
+        );
+    }
 
     fn comment(path: &str, side: DiffSide, line: u32, state: CommentState) -> ReviewComment {
         ReviewComment {

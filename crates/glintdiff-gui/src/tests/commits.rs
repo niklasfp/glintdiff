@@ -955,3 +955,24 @@ fn a_commit_past_the_cut_of_the_review_is_not_called_foreign() {
     // One that is in neither can still be one that was not read.
     assert!(!head_of(&mut rt, login).contains("this review"));
 }
+
+/// A file of a commit says how it changed as the same file does in Changed.
+#[test]
+fn a_submodule_among_the_files_of_a_commit_shows_its_commits_and_no_counts() {
+    let fx = create_submodule_fixture();
+    let mut rt = window(&fx);
+    let head = super::files_at_commit::rev(&fx, "HEAD");
+    rt.update(move |s, _| s.show_commit(head, None));
+    settle(&mut rt);
+    let drawn = drawn_text(&rt);
+    let said: Vec<&str> = drawn.lines().collect();
+    // A row is its badge, its name, its folder and what changed.
+    let of = |name: &str| {
+        let at = said.windows(2).position(|two| two == ["S", name]);
+        said[at.expect(name) + 3]
+    };
+    let (old, new) = (&POINTER_1[..7], &POINTER_2[..7]);
+    assert_eq!(of("dep"), format!("{old}..{new}"));
+    assert_eq!(of("new"), format!("+{new}"));
+    assert_eq!(of("gone"), format!("-{old}"));
+}
