@@ -821,6 +821,9 @@ impl AppState {
         self.diff_opts.expanded_gaps.clear();
         self.diff_opts.expand_all_context = false;
         self.returning_to = None;
+        // The line of a symbol that was pressed is of what the pane showed until now, which can
+        // be a file of the same path in another commit.
+        self.clear_pending_jump();
         self.list_file_of_commit(path);
         self.load_commit_file(path, &oid);
     }

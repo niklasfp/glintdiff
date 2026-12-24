@@ -198,6 +198,36 @@ fn a_symbol_of_a_file_that_is_being_left_moves_nothing() {
     assert_eq!(state.tab(), WindowTab::History);
 }
 
+/// A symbol that was pressed while another commit was on its way is of the commit that was left,
+/// also when the other one opens with a file of the same path.
+#[test]
+fn a_symbol_of_a_commit_that_is_being_left_moves_nothing_in_the_next_one() {
+    let fx = long_file_fixture();
+    let opened = |press_symbol: bool| {
+        let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
+        drain_all_answers(&mut state);
+        state.show_tab(WindowTab::History, None);
+        drain_all_answers(&mut state);
+        assert_eq!(state.commit_file_shown(), Some(LONG));
+        state.show_changed_symbols(false);
+        let own = &state.history.own.as_ref().unwrap().entries;
+        let added = own.iter().find(|e| e.subject == "Add the long file");
+        let added = added.unwrap().oid.clone();
+        state.open_commit(added, None);
+        if press_symbol {
+            // Its line is between the hunks: the diff is asked for once more to show it.
+            let items = state.symbols.items();
+            let item = items.iter().position(|item| item.name == "LINE_40");
+            state.activate_symbol(item.unwrap(), None);
+        }
+        drain_all_answers(&mut state);
+        assert_eq!(open_commit(&state), "Add the long file");
+        assert_eq!(state.commit_file_shown(), Some(LONG));
+        state.cursor_line()
+    };
+    assert_eq!(opened(true), opened(false));
+}
+
 #[test]
 fn a_file_of_a_commit_has_its_name_before_its_folder_as_in_every_list() {
     let fx = long_file_fixture();
