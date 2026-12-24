@@ -3,9 +3,10 @@
 //!
 //! It takes one line where there is room and never more than two. The path, the counts,
 //! **+ Comment** and **Mark Reviewed** are always there. Of the other buttons those that do not
-//! fit are in the menu of **⋯**, by the same names and with their keys: the editor goes first,
-//! then the arrows, and the switch between the diff and the text of the file last. The widths are
-//! measured, so nothing wraps by itself and no button ends up alone on a line.
+//! fit are in the menu of **⋯**, by the same names and with their keys: the editor goes first and the
+//! switch between the diff and the text of the file last. The widths are measured, so nothing
+//! wraps by itself and no button ends up alone on a line. Back and forward are no action on the
+//! file and stand in the title bar (`frame_ui`).
 
 use std::cell::RefCell;
 
@@ -46,8 +47,6 @@ pub enum FileAct {
     History,
     Preview,
     FullFile,
-    Back,
-    Forward,
     /// `$EDITOR` at the line of the cursor in the diff.
     Editor,
     /// `$EDITOR` at the start of a file that is read.
@@ -76,8 +75,6 @@ impl FileAct {
             Self::History => "btn-source-history",
             Self::Preview => "btn-toggle-preview",
             Self::FullFile => "btn-full-ctx",
-            Self::Back => "btn-jump-back",
-            Self::Forward => "btn-jump-forward",
             Self::Editor => "btn-open-editor",
             Self::SourceEditor => "btn-source-editor",
         }
@@ -92,8 +89,6 @@ impl FileAct {
     fn words(self) -> &'static str {
         match self {
             Self::Comment => "+ Comment",
-            Self::Back => "←",
-            Self::Forward => "→",
             _ => self.name(),
         }
     }
@@ -108,8 +103,6 @@ impl FileAct {
             Self::History => "History",
             Self::Preview => "Preview",
             Self::FullFile => "Full File",
-            Self::Back => "Back",
-            Self::Forward => "Forward",
             Self::Editor | Self::SourceEditor => "Editor",
         }
     }
@@ -124,8 +117,6 @@ impl FileAct {
             Self::History => "H",
             Self::Preview => "M",
             Self::FullFile => "F",
-            Self::Back => "Ctrl+O",
-            Self::Forward => "Ctrl+I",
             Self::Editor | Self::SourceEditor => "e",
         }
     }
@@ -142,23 +133,19 @@ impl FileAct {
             Self::History => "The file through time (H)",
             Self::Preview => "The file as it is meant to look (M)",
             Self::FullFile => "The lines between the changes too (F)",
-            Self::Back => "Where you were before (Ctrl+O)",
-            Self::Forward => "Forward again (Ctrl+I)",
             Self::Editor | Self::SourceEditor => "Open the file in your editor (e)",
         }
     }
 
-    /// When it goes into the menu: the lowest goes first. `None` for what stays in sight. The
-    /// arrows go together.
+    /// When it goes into the menu: the lowest goes first. `None` for what stays in sight.
     fn goes(self) -> Option<u8> {
         match self {
             Self::Comment => None,
-            Self::Editor | Self::SourceEditor => Some(1),
-            Self::Back | Self::Forward => Some(LAST_BEFORE_SECOND_LINE),
-            Self::FullFile => Some(3),
-            Self::Preview => Some(4),
-            Self::Blame => Some(5),
-            Self::History => Some(6),
+            Self::Editor | Self::SourceEditor => Some(LAST_BEFORE_SECOND_LINE),
+            Self::FullFile => Some(2),
+            Self::Preview => Some(3),
+            Self::Blame => Some(4),
+            Self::History => Some(5),
             Self::Source | Self::Diff => Some(LAST_TO_GO),
         }
     }
@@ -176,8 +163,6 @@ impl FileAct {
                 when(!shows, Look::Muted)
             }
             Self::FullFile => when(s.diff_opts.expand_all_context, Look::On),
-            Self::Back => when(!s.jump_history.can_go_back(), Look::Muted),
-            Self::Forward => when(!s.jump_history.can_go_forward(), Look::Muted),
         }
     }
 
@@ -200,8 +185,6 @@ impl FileAct {
             Self::History => s.toggle_file_time(),
             Self::Preview => s.toggle_preview(),
             Self::FullFile => s.toggle_full_context(),
-            Self::Back => s.jump_back(Some(tx)),
-            Self::Forward => s.jump_forward(Some(tx)),
             Self::Editor => {
                 let line = s.active_diff_cursor.map_or(1, |(_, line, _)| line);
                 s.open_in_editor(line);
@@ -212,8 +195,8 @@ impl FileAct {
 }
 
 /// What goes into the menu before the head takes a second line.
-const LAST_BEFORE_SECOND_LINE: u8 = 2;
-const LAST_TO_GO: u8 = 7;
+const LAST_BEFORE_SECOND_LINE: u8 = 1;
+const LAST_TO_GO: u8 = 6;
 
 /// What a head is made of.
 pub(crate) struct FileHead<'a> {
@@ -257,7 +240,7 @@ impl Widths {
     }
 
     fn fit(&self, room: f32) -> Fit {
-        // One line is worth the editor and the arrows, and no more than that.
+        // One line is worth the editor, and no more than that.
         let one = (0..=LAST_BEFORE_SECOND_LINE)
             .find(|&hidden| self.first_line + self.below(hidden) <= room);
         if let Some(hidden) = one {
@@ -592,8 +575,6 @@ pub(crate) fn acts_of_diff(s: &AppState, has_file: bool, of_commit: bool) -> Vec
         (has_file, FileAct::Source),
         (s.preview_subject().is_some(), FileAct::Preview),
         (has_file, FileAct::FullFile),
-        (true, FileAct::Back),
-        (true, FileAct::Forward),
         (on_disk, FileAct::Editor),
     ]
     .into_iter()
@@ -641,8 +622,6 @@ mod tests {
                 FileAct::Comment,
                 FileAct::Source,
                 FileAct::FullFile,
-                FileAct::Back,
-                FileAct::Forward,
                 FileAct::Editor,
             ]
             .map(|act| (act.goes(), 50.0))
@@ -651,22 +630,19 @@ mod tests {
     }
 
     #[test]
-    fn the_editor_and_the_arrows_go_before_the_head_takes_a_second_line() {
+    fn the_editor_goes_before_the_head_takes_a_second_line() {
         let fit = |room: f32| {
             let fit = widths().fit(room);
             (fit.two_lines, fit.hidden)
         };
-        assert_eq!(fit(600.0), (false, 0));
-        assert_eq!(fit(599.0), (false, 1));
-        assert_eq!(fit(580.0), (false, 1));
-        assert_eq!(fit(579.0), (false, 2));
-        assert_eq!(fit(480.0), (false, 2));
+        assert_eq!(fit(500.0), (false, 0));
+        assert_eq!(fit(499.0), (false, 1));
+        assert_eq!(fit(480.0), (false, 1));
         // Below that everything is in sight again, in two lines.
         assert_eq!(fit(479.0), (true, 0));
-        assert_eq!(fit(392.0), (true, 0));
-        assert_eq!(fit(391.0), (true, 1));
-        assert_eq!(fit(371.0), (true, 2));
-        assert_eq!(fit(271.0), (true, 3));
+        assert_eq!(fit(292.0), (true, 0));
+        assert_eq!(fit(291.0), (true, 1));
+        assert_eq!(fit(271.0), (true, 2));
         // The switch to the text of the file is the last to go.
         assert_eq!(fit(221.0), (true, LAST_TO_GO));
         assert_eq!(fit(0.0), (true, LAST_TO_GO));

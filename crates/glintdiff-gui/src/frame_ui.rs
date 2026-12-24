@@ -1424,6 +1424,20 @@ static SEARCH_ICON: Icon = Icon {
     ),
 };
 
+/// An arrow to the left: where the reader was before.
+static BACK_ICON: Icon = Icon {
+    name: "glintdiff-back",
+    view: 15.0,
+    body: r#"<path d="M12.5 7.5H2.8M6.8 3.5 2.8 7.5 6.8 11.5" stroke="currentColor" stroke-width="1.1" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// And one to the right.
+static FORWARD_ICON: Icon = Icon {
+    name: "glintdiff-forward",
+    view: 15.0,
+    body: r#"<path d="M2.5 7.5H12.2M8.2 3.5 12.2 7.5 8.2 11.5" stroke="currentColor" stroke-width="1.1" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 /// The shortcut `key` with the platform's modifier, as a tooltip says it.
 pub(crate) fn shortcut(key: &str) -> String {
     if cfg!(target_os = "macos") {
@@ -1472,8 +1486,13 @@ pub(crate) fn render_title_bar(
         (width > 0.0).then(|| el().key(key).w(width).h(1.0).window_drag())
     };
     let tabs = (s.workspace.is_some() && !s.covers_review()).then(|| tabs(s, theme, kit));
+    let (name, name_width) = name_button(s, theme, kit);
     let window = s.frame.window_width.get();
-    let one_line = window <= 0.0 || title_bar_width(s, theme, kit) + leading + trailing <= window;
+    let needed = title_bar_width(s, theme, kit) + leading + trailing;
+    let one_line = window <= 0.0 || needed <= window;
+    // They go before the name is cut; on a line below it they are not in its way.
+    let whole = needed - NAME_MIN_WIDTH + name_width.max(NAME_MIN_WIDTH);
+    let arrows = !one_line || window <= 0.0 || whole + arrows_width(theme) <= window;
     let slot = |key: &'static str, child: El| col().key(key).pb(6.0).child(child);
 
     let mut line = row()
@@ -1486,11 +1505,20 @@ pub(crate) fn render_title_bar(
         .window_drag()
         .children(inset("titlebar-leading-inset", leading))
         .child(
-            slot("titlebar-name-slot", name_button(s, theme, kit))
+            slot("titlebar-name-slot", name)
                 .min_w(NAME_MIN_WIDTH)
                 .shrink()
                 .window_drag(),
         );
+    let tabs = tabs.map(|tabs| {
+        let arrows = arrows.then(|| slot("titlebar-arrows-slot", back_and_forward(s, theme)));
+        row()
+            .key("titlebar-tabs-slot")
+            .gap(TITLE_BAR_GAP)
+            .items_end()
+            .children(arrows)
+            .child(tabs)
+    });
     let mut below = None;
     match tabs {
         Some(tabs) if one_line => line = line.child(tabs),
@@ -1551,10 +1579,85 @@ fn title_bar_width(s: &AppState, theme: &GuiTheme, kit: &Kit) -> f32 {
     2.0 * TITLE_BAR_PADDING + NAME_MIN_WIDTH + tabs + palette + action + gaps
 }
 
-/// The name of what is open, or of the page over it. A press opens the switcher.
-fn name_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+/// Back and forward through the places the reader was at, as a browser has them: their keys, the
+/// icons, names and tooltips.
+pub const BACK_KEY: &str = "btn-jump-back";
+pub const FORWARD_KEY: &str = "btn-jump-forward";
+const ARROW_PADDING: f32 = 5.0;
+
+fn arrow_side(theme: &GuiTheme) -> f32 {
+    theme.fonts.small.line_height
+}
+
+/// The width of both with the gap to the tabs.
+fn arrows_width(theme: &GuiTheme) -> f32 {
+    2.0 * (arrow_side(theme) + 2.0 * ARROW_PADDING) + TITLE_BAR_GAP
+}
+
+/// They are there also while there is nowhere to go, and then dimmed: nothing moves.
+fn back_and_forward(s: &AppState, theme: &GuiTheme) -> El {
+    let arrow = |key, name, help, picture, goes: bool| {
+        let button = row()
+            .key(key)
+            .role("button")
+            .focusable(true)
+            .keyboard_focus_only()
+            .press_on_return()
+            .label(name)
+            .help(help)
+            .padding(ARROW_PADDING)
+            .radius(6.0)
+            .fill(theme.bar)
+            .child(
+                icon(picture, arrow_side(theme))
+                    .color(if goes {
+                        theme.ink_secondary
+                    } else {
+                        theme.muted.alpha(0.45)
+                    })
+                    .a11y_hidden(),
+            );
+        if goes {
+            button.hover(theme.hover).cursor(Cursor::Pointer)
+        } else {
+            // A press says that there is nowhere to go.
+            button.aria_disabled(true).aria_disabled_pressable(true)
+        }
+    };
+    let history = &s.jump_history;
+    row()
+        .key("titlebar-arrows")
+        .child(
+            arrow(
+                BACK_KEY,
+                "Back",
+                "Where you were before (Ctrl+O)",
+                &BACK_ICON,
+                history.can_go_back(),
+            )
+            .on_press(|st: &mut AppState, tx: &mut Tx| st.jump_back(Some(tx))),
+        )
+        .child(
+            arrow(
+                FORWARD_KEY,
+                "Forward",
+                "Forward again (Ctrl+I)",
+                &FORWARD_ICON,
+                history.can_go_forward(),
+            )
+            .on_press(|st: &mut AppState, tx: &mut Tx| st.jump_forward(Some(tx))),
+        )
+}
+
+/// The name of what is open, or of the page over it, and how wide it is when nothing of it is
+/// cut. A press opens the switcher.
+fn name_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> (El, f32) {
+    const INSET: f32 = 8.0;
+    const GAP: f32 = 6.0;
     let side = theme.fonts.small.line_height;
-    let mut name = row().gap(6.0).center_y().min_w(0.0).shrink();
+    let advance = |words: &str, font| rune::text::advance(words, font).ceil();
+    let mut width = 2.0 * INSET + GAP + advance("▾", theme.small(kit));
+    let mut name = row().gap(GAP).center_y().min_w(0.0).shrink();
     let strong = |label: String| {
         text(label)
             .truncate()
@@ -1571,16 +1674,19 @@ fn name_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     };
     let spoken = match s.open_title() {
         _ if s.settings.open => {
+            width += side + GAP + advance("Settings", theme.ui_semibold(kit));
             name = name
                 .child(icon(&SETTINGS_ICON, side).color(theme.muted).a11y_hidden())
                 .child(strong("Settings".to_string()));
             "Settings".to_string()
         }
         _ if s.home.open => {
+            width += advance("Home", theme.ui_semibold(kit));
             name = name.child(strong("Home".to_string()));
             "Home".to_string()
         }
         None => {
+            width += advance("Home", theme.ui_semibold(kit));
             name = name.child(strong("Home".to_string()));
             "Home".to_string()
         }
@@ -1588,6 +1694,7 @@ fn name_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             let (mut spoken, shown) = (title.spoken(), title.shown());
             // The strip says both beside its names, a hand's breadth away.
             if !s.strip_expanded() {
+                width += side + GAP + advance(&title.repository, theme.ui(kit)) + GAP;
                 name = name
                     .child(
                         icon(title.kind.icon(), side)
@@ -1598,19 +1705,23 @@ fn name_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             }
             if let OpenKind::PullRequest(number) = title.kind {
                 // Never cut: half a number names nothing. The words beside it give way.
+                let number = format!("#{number}");
+                width += advance(&number, theme.ui(kit)) + GAP;
                 name = name.child(
-                    text(format!("#{number}"))
+                    text(number)
                         .key("titlebar-number")
                         .font(theme.ui(kit))
                         .color(theme.muted),
                 );
             }
+            width += advance(&shown, theme.ui_semibold(kit));
             name = name.child(strong(shown));
             // A pull request and the files at a commit are not checked out here: which worktree
             // is open says nothing about them, and the name needs the room.
             let here = !matches!(title.kind, OpenKind::PullRequest(_) | OpenKind::Files);
             if let Some(badge) = s.worktree_badge().filter(|_| here) {
                 spoken = format!("{spoken}, {badge}");
+                width += GAP + advance(&badge, theme.small(kit));
                 name = name.child(
                     text(badge)
                         .key("toolbar-worktree-badge")
@@ -1623,7 +1734,7 @@ fn name_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             spoken
         }
     };
-    row()
+    let button = row()
         .key(NAME_BUTTON_KEY)
         .role("button")
         .focusable(true)
@@ -1632,9 +1743,9 @@ fn name_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .label(format!("{spoken}: switch to something else"))
         .help(format!("Switch to something else ({})", shortcut("L")))
         .min_w(0.0)
-        .px(8.0)
+        .px(INSET)
         .py(4.0)
-        .gap(6.0)
+        .gap(GAP)
         .center_y()
         .radius(6.0)
         .fill(if s.open_pr.open {
@@ -1651,7 +1762,8 @@ fn name_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 .font(theme.small(kit))
                 .color(theme.muted)
                 .a11y_hidden(),
-        )
+        );
+    (button, width)
 }
 
 /// The two tabs. The one that shows is joined to the page below it. Code opens the side it was

@@ -134,8 +134,6 @@ const DIFF_ACTS: &[FileAct] = &[
     FileAct::Comment,
     FileAct::Source,
     FileAct::FullFile,
-    FileAct::Back,
-    FileAct::Forward,
     FileAct::Editor,
 ];
 const SOURCE_ACTS: &[FileAct] = &[

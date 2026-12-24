@@ -18,6 +18,7 @@ mod agent;
 mod all_files;
 mod assistant;
 mod assistant_panel;
+mod back_and_forward;
 mod changes;
 mod code;
 mod code_now;

@@ -13,16 +13,9 @@ const OF_DIFF: &[FileAct] = &[
     FileAct::Comment,
     FileAct::Source,
     FileAct::FullFile,
-    FileAct::Back,
-    FileAct::Forward,
     FileAct::Editor,
 ];
-const OF_COMMIT: &[FileAct] = &[
-    FileAct::Source,
-    FileAct::FullFile,
-    FileAct::Back,
-    FileAct::Forward,
-];
+const OF_COMMIT: &[FileAct] = &[FileAct::Source, FileAct::FullFile];
 const OF_SOURCE: &[FileAct] = &[
     FileAct::Diff,
     FileAct::Blame,
@@ -30,7 +23,7 @@ const OF_SOURCE: &[FileAct] = &[
     FileAct::SourceEditor,
 ];
 
-/// A window with the comments beside the diff, where the editor and the arrows have no room.
+/// A window with the comments beside the diff, where the editor has no room.
 fn narrow(fx: &Fixture) -> Runtime<AppState> {
     let mut rt = window_of(fx);
     resize(&mut rt, 760.0);
@@ -127,8 +120,6 @@ fn the_menu_says_the_names_and_keys_of_what_has_no_room() {
         assert_eq!(role, "list-box-option");
         let key = match act {
             FileAct::Editor => "e",
-            FileAct::Back => "Ctrl+O",
-            FileAct::Forward => "Ctrl+I",
             FileAct::FullFile => "F",
             other => panic!("{other:?} has room here"),
         };
@@ -263,7 +254,7 @@ fn a_menu_whose_buttons_have_room_again_is_closed() {
     open(&mut rt);
     press(&mut rt, Key::End, plain());
     assert_eq!(rt.state.file_head.menu, Some(FileAct::Editor));
-    resize(&mut rt, 800.0);
+    resize(&mut rt, 764.0);
     assert_eq!(rt.state.file_head.menu, Some(FileAct::Editor));
     resize(&mut rt, 1700.0);
     assert_eq!(rt.state.file_head_hidden(), []);
