@@ -775,6 +775,12 @@ fn only_what_is_not_committed_is_one_press_away() {
         text_of_key(&rt, "overview-uncommitted-count"),
         "1 file uncommitted"
     );
+    // Only the side that has lines is written, as in the table above it.
+    let row = rt.elements().into_iter();
+    let row = row.filter(|e| e.path.contains("overview-uncommitted-0"));
+    let words: Vec<_> = row.filter_map(|e| e.text).collect();
+    assert!(words.contains(&"+1".to_string()), "{words:?}");
+    assert!(!words.iter().any(|word| word.ends_with('0')), "{words:?}");
     click(&mut rt, "overview-only-uncommitted");
     settle(&mut rt);
     let shown: Vec<_> = rt.state.entries.iter().map(|e| &e.stat.path).collect();

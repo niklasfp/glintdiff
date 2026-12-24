@@ -3,6 +3,7 @@
 //!
 //! Strictly read-only: never mutates user files, index, refs, or commits.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
@@ -767,7 +768,7 @@ pub struct GitRepository {
 impl GitRepository {
     /// Discovers the enclosing Git repository starting at `path`.
     pub fn discover(path: &Path) -> Result<Self> {
-        let local = gix::discover(path).map_err(|e| {
+        let local = gix::discover(without_parent_parts(path)).map_err(|e| {
             CoreError::Git(format!(
                 "failed to discover git repo at {}: {e}",
                 path.display()
@@ -3628,6 +3629,21 @@ pub(crate) fn read_workdir_bounded(
     Ok(Some((buf, size, false)))
 }
 
+/// `path` without `..`, which would stay in every path that is made from it and shown: the
+/// folder of `--repo ../..` is the one it leads to. Any other path is taken as it is written.
+fn without_parent_parts(path: &Path) -> Cow<'_, Path> {
+    let is_up = |part| part == std::path::Component::ParentDir;
+    if !path.components().any(is_up) {
+        return Cow::Borrowed(path);
+    }
+    // Windows takes `..` out by the text alone, and its canonical paths are not ones to show.
+    let plain = match cfg!(windows) {
+        true => std::path::absolute(path),
+        false => path.canonicalize(),
+    };
+    plain.map_or(Cow::Borrowed(path), Cow::Owned)
+}
+
 /// How much of a file decides whether it is binary.
 const BINARY_SNIFF_BYTES: usize = 8192;
 
@@ -4696,6 +4712,33 @@ mod tests {
             .list_repo_files(&ctx, &DiffTarget::BranchAndWorkingTree)
             .unwrap();
         assert_eq!(files, [".gitmodules", "lib.rs", "notes.txt"]);
+    }
+
+    #[test]
+    fn a_folder_named_by_way_of_its_parent_is_opened_under_its_plain_path() {
+        let dir = tempfile::tempdir().unwrap();
+        run_git(dir.path(), &["init", "-b", "main"]);
+        std::fs::create_dir_all(dir.path().join("crates/app")).unwrap();
+        let up = GitRepository::discover(&dir.path().join("crates/app/../..")).unwrap();
+        let plain = GitRepository::discover(&dir.path().canonicalize().unwrap()).unwrap();
+        for (up, plain) in [
+            (up.workdir(), plain.workdir()),
+            (up.git_dir(), plain.git_dir()),
+            (up.git_common_dir(), plain.git_common_dir()),
+        ] {
+            assert!(
+                !up.components()
+                    .any(|part| part == std::path::Component::ParentDir),
+                "{}",
+                up.display()
+            );
+            assert_eq!(up.canonicalize().unwrap(), plain.canonicalize().unwrap());
+        }
+        // The crate's own folder is in this repository.
+        let relative = GitRepository::discover(Path::new("..")).unwrap();
+        assert!(relative.workdir().is_absolute());
+        let up = |part| part == std::path::Component::ParentDir;
+        assert!(!relative.workdir().components().any(up));
     }
 
     #[test]

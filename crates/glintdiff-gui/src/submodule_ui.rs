@@ -7,6 +7,7 @@
 //! same.
 
 use glintdiff_core::git::{FileChangeStat, SubmoduleBodyLine};
+use glintdiff_core::overview::files::line_counts;
 use glintdiff_core::preview::in_place_of_counts;
 use rune::{El, col, row, text};
 use rune_kit::Kit;
@@ -64,6 +65,26 @@ impl AppState {
 /// commit ids of a submodule pointer (`abc1234..def5678`), or both for a file that shares
 /// its path with one.
 pub fn change_labels(stat: &FileChangeStat, theme: &GuiTheme, kit: &Kit) -> Vec<El> {
+    let counts = (
+        format!("+{}", stat.additions),
+        format!("-{}", stat.deletions),
+    );
+    labels_with(stat, counts, theme, kit)
+}
+
+/// [`change_labels`] as the Overview has them: written as in its table of files, where a side
+/// without a line is left out.
+pub(crate) fn overview_labels(stat: &FileChangeStat, theme: &GuiTheme, kit: &Kit) -> Vec<El> {
+    let counts = line_counts(stat.additions as u64, stat.deletions as u64);
+    labels_with(stat, counts, theme, kit)
+}
+
+fn labels_with(
+    stat: &FileChangeStat,
+    (added, deleted): (String, String),
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> Vec<El> {
     let mut labels = Vec::new();
     if !stat.has_counts() {
         // The line counts are on their way: one mark where they will be.
@@ -72,16 +93,12 @@ pub fn change_labels(stat: &FileChangeStat, theme: &GuiTheme, kit: &Kit) -> Vec<
     if let Some(said) = in_place_of_counts(stat) {
         labels.push(text(said).font(theme.small(kit)).color(theme.muted));
     } else if !stat.is_submodule() {
-        labels.push(
-            text(format!("+{}", stat.additions))
-                .font(theme.mono_small(kit))
-                .color(theme.add_sign),
-        );
-        labels.push(
-            text(format!("-{}", stat.deletions))
-                .font(theme.mono_small(kit))
-                .color(theme.del_sign),
-        );
+        let sides = [(added, theme.add_sign), (deleted, theme.del_sign)];
+        let sides = sides.into_iter().filter(|(lines, _)| !lines.is_empty());
+        labels.extend(sides.map(|(lines, color)| {
+            let lines = text(lines).font(theme.mono_small(kit));
+            lines.color(color)
+        }));
     }
     if let Some(pointer) = &stat.submodule {
         labels.push(

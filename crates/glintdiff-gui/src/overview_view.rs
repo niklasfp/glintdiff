@@ -1014,7 +1014,7 @@ fn uncommitted(s: &AppState, look: &Look) -> Option<El> {
                         .grow(1.0)
                         .min_w(0.0),
                 )
-                .children(crate::submodule_ui::change_labels(stat, theme, &look.kit))
+                .children(crate::submodule_ui::overview_labels(stat, theme, &look.kit))
                 .on_press(move |st: &mut AppState, tx: &mut Tx| st.review_file(&path, tx)),
         );
     }
