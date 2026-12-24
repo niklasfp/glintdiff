@@ -72,6 +72,9 @@ pub(crate) struct OpenedRepository {
 pub(crate) enum OpenFor {
     #[default]
     Nothing,
+    /// What is checked out there, for a path that was typed: its item when it has one, also
+    /// when another review of the repository is on screen.
+    CheckedOut,
     /// A pull request of it, which is fetched once the repository is open.
     PullRequest(PullRequestRef),
     /// An item of the strip: the review it was.
@@ -347,6 +350,13 @@ impl AppState {
         self.start_probe(folder.into(), OpenFor::Nothing, false);
     }
 
+    /// Opens what is checked out in the repository `folder` is, or lies in: a path typed in the
+    /// switcher, which leads to the same place whether it was looked up there before or not.
+    pub(crate) fn open_typed_folder(&mut self, folder: PathBuf) {
+        self.ask(None);
+        self.start_probe(folder, OpenFor::CheckedOut, false);
+    }
+
     /// Opens a repository from the recent list: the folder itself must still be the working
     /// tree of its repository (never walking up into a parent repository).
     pub(crate) fn open_recent_repository(&mut self, folder: PathBuf) {
@@ -503,6 +513,27 @@ impl AppState {
             );
             return;
         }
+        let outcome = match outcome {
+            ProbeOutcome::AlreadyOpen {
+                root,
+                open_for: OpenFor::CheckedOut,
+            } => ProbeOutcome::AlreadyOpen {
+                root,
+                open_for: self
+                    .checked_out_here()
+                    .map_or(OpenFor::Nothing, OpenFor::Item),
+            },
+            ProbeOutcome::Ready {
+                root,
+                open_for: OpenFor::CheckedOut,
+            } => ProbeOutcome::Ready {
+                open_for: self
+                    .checked_out_at(&root)
+                    .map_or(OpenFor::Nothing, OpenFor::Item),
+                root,
+            },
+            outcome => outcome,
+        };
         match outcome {
             ProbeOutcome::Error(why) => self.say_failed(why),
             ProbeOutcome::AlreadyOpen { root, open_for } => match open_for {
@@ -510,7 +541,7 @@ impl AppState {
                 OpenFor::Item(item) => {
                     self.request_target_switch_with(item.target, AfterReload::Switched);
                 }
-                OpenFor::Nothing => {
+                OpenFor::Nothing | OpenFor::CheckedOut => {
                     let already = format!("{} is already open.", repository_name(&root));
                     // The repository asked for is the one open behind Home: the press is a way
                     // back to that review, not a switch.
@@ -724,7 +755,7 @@ impl AppState {
                 // `--base` and `--mode` were given for the repository of the start: only the
                 // item of that start has them.
                 let (pull_request, item) = match open_for {
-                    OpenFor::Nothing => (None, None),
+                    OpenFor::Nothing | OpenFor::CheckedOut => (None, None),
                     OpenFor::PullRequest(reference) => (Some(reference), None),
                     OpenFor::Item(item) => (None, Some(item)),
                 };

@@ -504,9 +504,13 @@ impl AppState {
             SwitcherRow::Fetched(name) => self.open_fetched(name),
             SwitcherRow::Branch(name) => self.compare_branch(name),
             SwitcherRow::Tag(_) => self.browse_switcher_row(row),
-            SwitcherRow::Repository(folder) | SwitcherRow::Folder(folder) => {
+            SwitcherRow::Repository(folder) => {
                 self.close_open_pull_request();
                 self.open_worktree_from_home(folder);
+            }
+            SwitcherRow::Folder(folder) => {
+                self.close_open_pull_request();
+                self.open_typed_folder(folder.clone());
             }
             SwitcherRow::OpenFolder => self.choose_folder_from_switcher(),
         }
@@ -667,7 +671,7 @@ pub fn switcher_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 // Pasted and confirmed at once: it is looked at as it is opened.
                 (Some(folder), _) if s.switcher.picked.is_none() => {
                     s.close_open_pull_request();
-                    s.open_repository(folder);
+                    s.open_typed_folder(folder);
                 }
                 (_, Some(row)) => s.open_switcher_row(&row),
                 // Nothing in the list is what was typed: why it is no pull request either.

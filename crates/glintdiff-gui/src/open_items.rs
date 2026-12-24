@@ -748,6 +748,29 @@ impl AppState {
 
     // ----- Going to an item ---------------------------------------------------------------
 
+    /// What is checked out in the working tree the review on screen is read from, as its item
+    /// was left: `None` when that is what shows.
+    pub(crate) fn checked_out_here(&self) -> Option<ItemTarget> {
+        let active = self.open_items.get(self.open_items.active?)?;
+        if active.target.is_checked_out() && !self.is_switching_review() {
+            return None;
+        }
+        let there = self.checked_out_at(&active.tree);
+        Some(there.unwrap_or_else(|| ItemTarget {
+            target: DiffTarget::default(),
+            cli_base: None,
+        }))
+    }
+
+    /// The same of the working tree at `path`: `None` when it has no item.
+    pub(crate) fn checked_out_at(&self, path: &Path) -> Option<ItemTarget> {
+        let item = self.open_items.get(self.open_items.of_worktree(path)?)?;
+        Some(ItemTarget {
+            target: item.target.clone(),
+            cli_base: item.cli_base.clone(),
+        })
+    }
+
     /// Shows the item `id`: back from Home when it is the one open, else its review in place of
     /// the one on screen. Asks first when text would be lost.
     pub fn switch_to_item(&mut self, id: u64) {

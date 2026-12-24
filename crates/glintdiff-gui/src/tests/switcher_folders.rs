@@ -368,3 +368,101 @@ fn another_repository_from_the_switcher_asks_before_text_is_lost() {
     assert_eq!(rt.state.assistant_input.text, "what does this");
     assert_eq!(open_repository_path(&rt.state), Some(canonical(&app)));
 }
+
+/// `Enter` leads to the same place whether the pasted path was looked up by then or not.
+#[test]
+fn a_path_of_the_repository_on_screen_leads_to_what_is_checked_out_there() {
+    use crate::strip_ui::OpenKind;
+    use glintdiff_core::git::DiffTarget;
+    let repos = Repos::new();
+    let app = repos.make("app");
+    let mut paths = vec![app.clone(), app.join("src")];
+    #[cfg(unix)]
+    {
+        let link = repos.folder.path().join("link");
+        std::os::unix::fs::symlink(&app, &link).unwrap();
+        paths.push(link);
+    }
+    let kind = |rt: &Runtime<AppState>| {
+        let id = rt.state.open_items.active().expect("an item");
+        rt.state.open_items.get(id).unwrap().title.kind
+    };
+    for path in paths {
+        for looked_up in [false, true] {
+            let case = format!("{} {looked_up}", path.display());
+            let mut rt = repos.window(&app);
+            rt.update(|s, _| s.request_target_switch(DiffTarget::UncommittedOnly));
+            settle(&mut rt);
+            open(&mut rt);
+            rt.update(|s, _| s.compare_branch("refs/heads/main"));
+            settle(&mut rt);
+            assert_eq!(kind(&rt), OpenKind::Comparison, "{case}");
+
+            open(&mut rt);
+            let poll = rt.poll.take();
+            rt.state.open_pr.input = rune::TextEdit::new(path.display().to_string());
+            if looked_up {
+                rt.poll = poll;
+                settle(&mut rt);
+            }
+            assert_eq!(rt.state.typed_folder_not_looked_at().is_none(), looked_up);
+            press(&mut rt, Key::Enter, plain());
+            rt.poll = poll;
+            settle(&mut rt);
+            assert_ne!(kind(&rt), OpenKind::Comparison, "{case}");
+            assert_eq!(rt.state.open_items.items().len(), 2, "{case}");
+            let shown = &rt.state.workspace.as_ref().unwrap().target;
+            assert_eq!(
+                *shown,
+                DiffTarget::UncommittedOnly,
+                "{case}: as it was left"
+            );
+        }
+    }
+}
+
+/// The same for a repository whose item is in the strip and not on screen.
+#[test]
+fn a_path_of_another_open_item_leads_to_that_item_as_it_was_left() {
+    use glintdiff_core::git::DiffTarget;
+    let repos = Repos::new();
+    let (app, platform) = (repos.make("app"), repos.make("platform"));
+    for looked_up in [false, true] {
+        let mut rt = repos.window(&app);
+        rt.update(|s, _| s.request_target_switch(DiffTarget::UncommittedOnly));
+        settle(&mut rt);
+        rt.update(|s, _| s.open_repository(platform.clone()));
+        settle(&mut rt);
+        assert_eq!(open_repository_path(&rt.state), Some(canonical(&platform)));
+
+        open(&mut rt);
+        let poll = rt.poll.take();
+        rt.state.open_pr.input = rune::TextEdit::new(app.display().to_string());
+        if looked_up {
+            rt.poll = poll;
+            settle(&mut rt);
+        }
+        press(&mut rt, Key::Enter, plain());
+        rt.poll = poll;
+        settle(&mut rt);
+        assert_eq!(open_repository_path(&rt.state), Some(canonical(&app)));
+        assert_eq!(rt.state.open_items.items().len(), 2);
+        let shown = &rt.state.workspace.as_ref().unwrap().target;
+        assert_eq!(*shown, DiffTarget::UncommittedOnly, "{looked_up}");
+    }
+}
+
+/// Windows signs in at the machine a path names: typing one asks nobody.
+#[cfg(windows)]
+#[test]
+fn a_path_on_another_machine_is_not_looked_up_while_it_is_typed() {
+    let repos = Repos::new();
+    let mut rt = repos.window(&repos.make("app"));
+    open(&mut rt);
+    let path = r"\\host.invalid\share\app";
+    type_path(&mut rt, path);
+    let said = SwitcherRow::Note("That is on another machine. Press Enter to look there.".into());
+    assert_eq!(group(&rt.state, FOLDER_HEADING), [said]);
+    let asked = rt.state.typed_folder_not_looked_at();
+    assert_eq!(asked, Some(std::path::PathBuf::from(path)), "not looked at");
+}
