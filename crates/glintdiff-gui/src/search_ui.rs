@@ -751,7 +751,6 @@ fn search_header(s: &AppState, search: &SearchView, theme: &GuiTheme, kit: &Kit)
         .label("End the search")
         .help("End the search and show the files (Esc)")
         .px(6.0)
-        .py(3.0)
         .radius(5.0)
         .cursor(Cursor::Pointer)
         .hover(theme.hover)
@@ -779,7 +778,7 @@ fn search_header(s: &AppState, search: &SearchView, theme: &GuiTheme, kit: &Kit)
                 .on_key_preview(field_key)
                 .child(input);
             let line = row().w_full().gap(4.0).center_y();
-            parts.push(line.child(field).child(close));
+            parts.push(line.child(field).child(GuiTheme::beside_field(close, kit)));
             let chip = |key: &'static str, label, spoken: &'static str, on: bool, regex: bool| {
                 row()
                     .key(key)

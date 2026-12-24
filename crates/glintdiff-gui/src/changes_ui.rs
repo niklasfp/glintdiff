@@ -159,7 +159,7 @@ impl AppState {
                 true
             }
             Err(e) => {
-                self.status_message = Some(format!("Not marked: {e}"));
+                self.say_failed(format!("Not marked: {e}"));
                 false
             }
         }
@@ -517,7 +517,11 @@ pub(crate) fn layout_buttons(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 }
 
 /// How far the review has come, in few words: the bar shows the rest.
+/// Nothing where there is no file, and while the changes are being listed.
 fn progress(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    if s.summary.total_files == 0 {
+        return row().key("toolbar-progress");
+    }
     let mut line = row().key("toolbar-progress").gap(6.0).center_y().child(
         text(format!(
             "{}/{} reviewed",
@@ -768,6 +772,7 @@ pub(crate) fn mount_scope_menu(s: &AppState, theme: &GuiTheme, kit: &Kit, overla
         .padding(6.0)
         .fill(theme.bg)
         .border(1.0, theme.border)
+        .shadow(4.0, 16.0, theme.scrim)
         .child(
             kit.scroll_bar(
                 col()
@@ -794,7 +799,6 @@ pub(crate) fn mount_scope_menu(s: &AppState, theme: &GuiTheme, kit: &Kit, overla
         Some([x, y, _, height]) => [x, y + height + 4.0],
         None => [STRIP_WIDTH + 8.0, 110.0],
     };
-    overlays.push(crate::dialog_ui::scrim("scope-scrim", theme));
     overlays.push(
         col()
             .key("scope-layer")

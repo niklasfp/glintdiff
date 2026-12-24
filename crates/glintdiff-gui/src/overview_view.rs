@@ -13,7 +13,6 @@ use glintdiff_core::focus::FocusPane;
 use glintdiff_core::git::FileChangeStat;
 use glintdiff_core::link_preview::card_line;
 use glintdiff_core::overview::{self, SubjectKind, Tone, count};
-use glintdiff_core::preview::PreviewKind;
 use glintdiff_core::providers::{
     DiscussionEntry, IssueRow, PrReviewThread, PullRequestInfo, ReviewState,
 };
@@ -857,14 +856,8 @@ fn change_size(stat: &FileChangeStat) -> String {
     if !stat.has_counts() {
         return "…".to_string();
     }
-    if stat.is_binary {
-        return match glintdiff_core::preview::classify(&stat.path, None) {
-            Some(PreviewKind::Image(_)) => "Image",
-            _ => "Binary",
-        }
-        .to_string();
-    }
-    format!("+{} −{}", stat.additions, stat.deletions)
+    glintdiff_core::preview::in_place_of_counts(stat)
+        .unwrap_or_else(|| format!("+{} −{}", stat.additions, stat.deletions))
 }
 
 fn file_card(s: &AppState, at: usize, width: f32, look: &Look) -> El {

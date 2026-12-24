@@ -22,6 +22,7 @@ pub mod commits_ui;
 pub mod compare_ui;
 pub mod copy_ui;
 pub mod crash_ui;
+pub mod definition_picker;
 pub mod description_ui;
 pub mod dialog_ui;
 pub mod file_time;
@@ -916,6 +917,9 @@ pub struct AppState {
     /// while it runs.
     pub code_agent: Option<glintdiff_core::assistant::code_mode::CodeAgent>,
     pub status_message: Option<String>,
+    /// The last thing that went wrong, as the status bar said it: while the bar still says it,
+    /// it is drawn as an error and not as a hint ([`Self::say_failed`]).
+    failed_status: Option<String>,
 
     pub palette_open: bool,
     pub palette_query: TextEdit,
@@ -1334,6 +1338,7 @@ impl AppState {
             look_after_load: None,
             code_agent: None,
             status_message: initial_status,
+            failed_status: None,
             palette_open: false,
             palette_query: TextEdit::default(),
             palette_index: 0,
@@ -2071,6 +2076,18 @@ impl AppState {
         self.jump_to_review_from_repo(tx);
     }
 
+    /// Says in the status bar that something went wrong.
+    pub(crate) fn say_failed(&mut self, what: impl Into<String>) {
+        let what = what.into();
+        self.failed_status = Some(what.clone());
+        self.status_message = Some(what);
+    }
+
+    /// Whether what the status bar says is that something went wrong.
+    pub(crate) fn status_is_failure(&self) -> bool {
+        self.status_message.is_some() && self.status_message == self.failed_status
+    }
+
     /// Shows `tab` in the side panel and opens the panel when it is hidden (`gt`, `gT`). The
     /// keyboard stays with the pane that has it. The pull request is no tab of the panel: it is
     /// the Overview.
@@ -2351,7 +2368,7 @@ impl AppState {
                     IssuePin::Auto => "Primary issue is deduced again.".to_string(),
                 });
             }
-            Err(e) => self.status_message = Some(format!("Could not save the issue: {e}")),
+            Err(e) => self.say_failed(format!("Could not save the issue: {e}")),
         }
     }
 
@@ -3140,7 +3157,7 @@ impl AppState {
                 self.status_message = Some(format!("Opened {rel}:{line} in {cmd}"));
             }
             Err(e) => {
-                self.status_message = Some(format!("Failed to launch {cmd}: {e}"));
+                self.say_failed(format!("Failed to launch {cmd}: {e}"));
             }
         }
     }
@@ -3212,7 +3229,7 @@ impl AppState {
                 self.status_message = Some(format!("Opened {rel_path}:{line} in {cmd}"));
             }
             Err(e) => {
-                self.status_message = Some(format!("Failed to launch {cmd}: {e}"));
+                self.say_failed(format!("Failed to launch {cmd}: {e}"));
             }
         }
     }
@@ -3349,20 +3366,6 @@ impl AppState {
             return;
         };
         self.trigger_code_nav(line, col, side, peek_only, tx);
-    }
-
-    /// Confirms the currently highlighted item in the disambiguation picker.
-    pub fn confirm_def_picker(&mut self, tx: Option<&mut Tx>) {
-        let Some(picker) = self.def_picker.take() else {
-            return;
-        };
-        if let Some(chosen) = picker.matches.get(picker.selected).cloned() {
-            if picker.peek_only {
-                self.open_peek_snippet(&chosen);
-            } else {
-                self.navigate_to_target(chosen.path, chosen.line, chosen.side, true, tx);
-            }
-        }
     }
 
     /// Goes to a position of the jump history.
@@ -3512,6 +3515,10 @@ impl AppState {
                         hint: Some(if !e.stat.has_counts() {
                             // The line counts have not arrived yet.
                             format!("{} …", e.stat.kind.badge())
+                        } else if let Some(said) =
+                            glintdiff_core::preview::in_place_of_counts(&e.stat)
+                        {
+                            format!("{} {said}", e.stat.kind.badge())
                         } else {
                             format!(
                                 "{} +{} -{}",
@@ -4548,64 +4555,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.def_picker.is_some() {
         s.pending_g = false;
-        return match &e.key {
-            Key::Escape => {
-                s.def_picker = None;
-                true
-            }
-            Key::Down => {
-                if let Some(picker) = &mut s.def_picker
-                    && picker.selected + 1 < picker.matches.len()
-                {
-                    picker.selected += 1;
-                }
-                true
-            }
-            Key::Up => {
-                if let Some(picker) = &mut s.def_picker {
-                    picker.selected = picker.selected.saturating_sub(1);
-                }
-                true
-            }
-            Key::Enter => {
-                s.confirm_def_picker(Some(tx));
-                true
-            }
-            Key::Text(t) if !cmd => match t.as_str() {
-                "j" => {
-                    if let Some(picker) = &mut s.def_picker
-                        && picker.selected + 1 < picker.matches.len()
-                    {
-                        picker.selected += 1;
-                    }
-                    true
-                }
-                "k" => {
-                    if let Some(picker) = &mut s.def_picker {
-                        picker.selected = picker.selected.saturating_sub(1);
-                    }
-                    true
-                }
-                "e" => {
-                    if let Some(chosen) = s
-                        .def_picker
-                        .as_ref()
-                        .and_then(|p| p.matches.get(p.selected))
-                        .cloned()
-                    {
-                        s.def_picker = None;
-                        s.open_path_in_editor(&chosen.path, chosen.line);
-                    }
-                    true
-                }
-                "q" => {
-                    s.def_picker = None;
-                    true
-                }
-                _ => false,
-            },
-            _ => false,
-        };
+        return definition_picker::def_picker_key(s, e, cmd, tx);
     }
 
     if s.peek_snippet.is_some() {
@@ -5546,22 +5496,8 @@ fn show_pr_tab(s: &mut AppState) {
     s.def_picker = None;
 }
 
-/// Loads a synthetic changed-image pair into the main pane for deterministic raster-format
-/// scenes (`preview-avif`, `preview-jxl`, `preview-exr`) without relying on committed image
-/// changes in the repository under inspection.
-fn sample_raster_scene(
-    s: &mut AppState,
-    path: &str,
-    old_bytes: Vec<u8>,
-    new_bytes: Vec<u8>,
-    mode: compare_ui::CompareMode,
-) {
-    use glintdiff_core::FocusedFileView;
-    use glintdiff_core::diff::FileDiff;
-    use glintdiff_core::git::{FileBlobs, FileChangeKind, FileChangeStat};
-    use glintdiff_core::preview::{DiffPreview, inspect_blob};
-    use glintdiff_core::store::FileHunkProgress;
-
+/// A review with nothing over it and no side panel, for a scene about the main pane.
+fn main_pane_scene(s: &mut AppState) {
     s.palette_open = false;
     s.composer_open = false;
     s.publish_open = false;
@@ -5570,16 +5506,25 @@ fn sample_raster_scene(
     s.peek_snippet = None;
     s.def_picker = None;
     s.inspector_open = false;
+    s.main_view_mode = MainViewMode::Diff;
+}
+
+/// A changed file that the repository under inspection does not have, for a scene that has to
+/// show something in every review: a file without lines, whose two sides are the bytes given.
+fn sample_file(
+    path: &str,
+    old_bytes: Vec<u8>,
+    new_bytes: Vec<u8>,
+    preview: glintdiff_core::preview::DiffPreview,
+) -> glintdiff_core::FocusedFileView {
+    use glintdiff_core::FocusedFileView;
+    use glintdiff_core::diff::FileDiff;
+    use glintdiff_core::git::{FileBlobs, FileChangeKind, FileChangeStat};
+    use glintdiff_core::store::FileHunkProgress;
 
     let old_size = old_bytes.len() as u64;
     let new_size = new_bytes.len() as u64;
-    let preview = DiffPreview {
-        old: inspect_blob(path, Some(&old_bytes), old_size, false),
-        new: inspect_blob(path, Some(&new_bytes), new_size, false),
-    };
-    s.main_view_mode = MainViewMode::Diff;
-    s.selected_path = Some(path.to_string());
-    s.focused = Some(FocusedFileView {
+    FocusedFileView {
         stat: FileChangeStat {
             path: path.to_string(),
             old_path: None,
@@ -5633,7 +5578,29 @@ fn sample_raster_scene(
         shown_reviewed: false,
         comments: Vec::new(),
         preview,
-    });
+    }
+}
+
+/// Loads a synthetic changed-image pair into the main pane for deterministic raster-format
+/// scenes (`preview-avif`, `preview-jxl`, `preview-exr`) without relying on committed image
+/// changes in the repository under inspection.
+fn sample_raster_scene(
+    s: &mut AppState,
+    path: &str,
+    old_bytes: Vec<u8>,
+    new_bytes: Vec<u8>,
+    mode: compare_ui::CompareMode,
+) {
+    use glintdiff_core::preview::{DiffPreview, inspect_blob};
+
+    main_pane_scene(s);
+    let inspect = |bytes: &[u8]| inspect_blob(path, Some(bytes), bytes.len() as u64, false);
+    let preview = DiffPreview {
+        old: inspect(&old_bytes),
+        new: inspect(&new_bytes),
+    };
+    s.selected_path = Some(path.to_string());
+    s.focused = Some(sample_file(path, old_bytes, new_bytes, preview));
     s.main_file_changed();
     s.sync_preview_after_load(false);
     if !s.preview.active {
@@ -5643,19 +5610,121 @@ fn sample_raster_scene(
     s.preview.wait_for_images();
 }
 
+/// The first changed submodule pointer of the review, or one of its own in a review without.
+fn submodule_scene(s: &mut AppState) {
+    use glintdiff_core::git::{FileChangeKind, SubmoduleChange};
+
+    main_pane_scene(s);
+    let pointer = s
+        .entries
+        .iter()
+        .find(|e| e.stat.is_submodule())
+        .or_else(|| s.entries.iter().find(|e| e.stat.submodule.is_some()))
+        .map(|e| e.stat.path.clone());
+    if let Some(path) = pointer {
+        return s.select_file(&path);
+    }
+    let mut file = sample_file("vendor/parser", Vec::new(), Vec::new(), Default::default());
+    file.stat.kind = FileChangeKind::Submodule;
+    file.stat.is_binary = false;
+    file.diff.is_binary = false;
+    file.stat.submodule = Some(SubmoduleChange {
+        old_commit: Some("4f1c0d9a7b3e52861f0c9d4ab7e6358210fedc93".to_string()),
+        new_commit: Some("b82e6a5d10c94f37e8a2b6d5c3f1904e7a8d6b21".to_string()),
+    });
+    show_sample_file(s, file);
+}
+
+/// A changed file too large to be loaded by itself.
+fn large_file_scene(s: &mut AppState) {
+    main_pane_scene(s);
+    let mut file = sample_file(
+        "data/prices.sql",
+        Vec::new(),
+        Vec::new(),
+        Default::default(),
+    );
+    file.stat.is_binary = false;
+    file.diff.is_binary = false;
+    file.stat.truncated = true;
+    file.diff.truncated = true;
+    (file.stat.old_size, file.stat.new_size) = (2_936_013, 3_145_728);
+    let blobs = std::sync::Arc::make_mut(&mut file.blobs);
+    blobs.is_binary = false;
+    blobs.truncated = true;
+    (blobs.old_size, blobs.new_size) = (2_936_013, 3_145_728);
+    show_sample_file(s, file);
+}
+
+fn show_sample_file(s: &mut AppState, file: glintdiff_core::FocusedFileView) {
+    s.selected_path = Some(file.stat.path.clone());
+    s.focused = Some(file);
+    s.main_file_changed();
+    s.sync_preview_after_load(false);
+    s.sync_symbol_list();
+}
+
+/// The definitions of one name, in files of the review and one that it does not change.
+fn definitions_scene(s: &mut AppState) {
+    use glintdiff_core::ast::SymbolKind;
+    use glintdiff_core::nav::{DefinitionMatch, MatchOrigin};
+
+    main_pane_scene(s);
+    let changed = s.entries.iter().map(|e| (e.stat.path.clone(), true));
+    let places = changed
+        .take(2)
+        .chain([("tests/support/orders.rs".to_string(), false)]);
+    let of = ["Cart", "Order", "FakeOrder"];
+    let matches = places
+        .zip(of)
+        .enumerate()
+        .map(|(i, ((path, is_changed_file), of))| {
+            let line = 18 + 45 * i as u32;
+            DefinitionMatch {
+                path,
+                line,
+                end_line: line + 9,
+                name: "total".to_string(),
+                kind: SymbolKind::Method,
+                container: Some(of.to_string()),
+                signature: Some("pub fn total(&self) -> Money".to_string()),
+                doc_comment: None,
+                origin: match is_changed_file {
+                    true => MatchOrigin::ChangedFile,
+                    false => MatchOrigin::RepoFile,
+                },
+                is_changed_file,
+                side: DiffSide::New,
+                score: 1,
+            }
+        });
+    s.def_picker = Some(DefinitionPickerState {
+        query_name: "total".to_string(),
+        matches: matches.collect(),
+        selected: 0,
+        peek_only: false,
+    });
+}
+
+/// The next file could not be read: the pane keeps the one before it.
+fn unreadable_file_scene(s: &mut AppState) {
+    main_pane_scene(s);
+    let shown = s.shown_path().map(str::to_string);
+    let mut paths = s.ordered_visible_paths().into_iter();
+    if let Some(next) = paths.find(|path| Some(path) != shown.as_ref()) {
+        s.hold_pending_load(&next);
+        s.fail_pending_load("Permission denied (os error 13)");
+    }
+}
+
 /// A changed image with an old and a new picture, compared in `mode`: the one with the most
 /// bytes, where a comparison has most to show, or with `sizes_differ` the first whose two
-/// pictures have different pixel sizes. Without such a file the scene shows what the review
-/// has.
+/// pictures have different pixel sizes. Without such a file the scene shows two pictures of its
+/// own.
 fn compare_scene(s: &mut AppState, mode: compare_ui::CompareMode, sizes_differ: bool) {
-    s.palette_open = false;
-    s.composer_open = false;
-    s.publish_open = false;
-    s.theme_picker_open = false;
-    s.about_open = false;
-    s.peek_snippet = None;
-    s.def_picker = None;
-    s.inspector_open = false;
+    use glintdiff_core::preview::sample;
+
+    main_pane_scene(s);
     let is_picture =
         |p: &str| glintdiff_core::preview::classify(p, None).is_some_and(|k| k.is_picture());
     let mut candidates: Vec<(u64, String)> = s
@@ -5681,11 +5750,16 @@ fn compare_scene(s: &mut AppState, mode: compare_ui::CompareMode, sizes_differ: 
         });
         let differ = sizes.is_some_and(|(old, new)| old.is_some() && new.is_some() && old != new);
         if s.comparison_showing() && (!sizes_differ || differ) {
-            break;
+            s.set_compare_mode(mode);
+            s.preview.wait_for_images();
+            return;
         }
     }
-    s.set_compare_mode(mode);
-    s.preview.wait_for_images();
+    let (old, new) = match sizes_differ {
+        true => sample::exr_pair_of_two_sizes(),
+        false => sample::exr_pair(),
+    };
+    sample_raster_scene(s, "assets/lighting.exr", old, new, mode);
 }
 
 /// Opens a changed binary file that has comments: one with stored comments when there is
@@ -7269,26 +7343,9 @@ pub const SCENES: &[SceneDef] = &[
         // file has comments.
         commented_binary_scene(s, true);
     }),
-    ("submodule", |s| {
-        // The first row with a submodule pointer change, in a review that has one: a scratch
-        // repository with a staged pointer (`git update-index --add --cacheinfo
-        // 160000,<commit>,<path>`) is enough, no submodule needs cloning.
-        s.palette_open = false;
-        s.composer_open = false;
-        s.publish_open = false;
-        s.theme_picker_open = false;
-        s.about_open = false;
-        s.inspector_open = false;
-        let pointer = s
-            .entries
-            .iter()
-            .find(|e| e.stat.is_submodule())
-            .or_else(|| s.entries.iter().find(|e| e.stat.submodule.is_some()))
-            .map(|e| e.stat.path.clone());
-        if let Some(path) = pointer {
-            s.select_file(&path);
-        }
-    }),
+    ("submodule", submodule_scene),
+    ("large-file", large_file_scene),
+    ("definitions", definitions_scene),
     (ACTIVITY_SCENE, |s| activity_scene(s, false)),
     (ACTIVITY_STATIC_SCENE, |s| activity_scene(s, true)),
     // The strip with open work of every kind, and the switcher over it.
@@ -7607,6 +7664,22 @@ pub const SCENES: &[SceneDef] = &[
         s.code_assistant = AssistantChat::default();
         s.status_message = None;
     }),
+    // A file that changed on disk, by nobody the app knows of.
+    ("changed-on-disk", |s| {
+        main_pane_scene(s);
+        s.leave_code_mode();
+        if let Some(path) = s.shown_path().map(str::to_string) {
+            let by = glintdiff_core::shown_file::ChangedBy::Unknown;
+            s.reading.note_change(&path, by);
+        }
+        s.dirty_banner = true;
+    }),
+    // Something went wrong: a reload that failed, and a file that could not be read.
+    ("reload-failed", |s| {
+        main_pane_scene(s);
+        s.say_failed("Reload failed: could not find the base branch main".to_string());
+    }),
+    ("file-not-read", unreadable_file_scene),
     // Quit-confirmation modals over the review workspace: normal quit and update restart.
     (QUIT_CONFIRM_SCENE, |s| {
         quit_confirm_scene(s, rune::QuitReason::User);

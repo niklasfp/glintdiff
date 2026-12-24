@@ -364,6 +364,7 @@ impl AppState {
         self.background.changes = ChangeList::Awaited;
         self.nav_rows_changed();
         self.main_file_changed();
+        self.sync_symbol_list();
     }
 
     /// For the `stats-pending` scene: the change list as it arrives, before the line counts
@@ -409,6 +410,10 @@ impl AppState {
     pub fn no_changes_text(&self) -> &'static str {
         if self.is_listing_changes() {
             "Listing changes..."
+        } else if self.background.changes == ChangeList::Failed {
+            "The changes could not be listed."
+        } else if self.entries.is_empty() {
+            "No changed files."
         } else {
             "No changed files match filter."
         }
@@ -520,6 +525,15 @@ impl AppState {
             line: None,
             unchanged: false,
         });
+    }
+
+    /// The load that is on its way ends with `message` and no file, for the scenes.
+    pub(crate) fn fail_pending_load(&mut self, message: &str) {
+        let seq = self.background.file_seq;
+        if let Some(load) = &mut self.background.load {
+            load.seq = Some(seq);
+            self.apply_worker_error(seq, WorkerTask::File, message.to_string());
+        }
     }
 
     /// The commit whose version of the file the pane shows: of its source, or the one whose
@@ -2526,7 +2540,7 @@ impl AppState {
                     Some(pending) => self.reload_failed(pending, &message),
                     None => {
                         self.first_list_failed();
-                        self.status_message = Some(format!("Load error: {message}"));
+                        self.say_failed(format!("Load error: {message}"));
                     }
                 }
             }
@@ -2544,7 +2558,7 @@ impl AppState {
                     let here = || MainPlace::in_commit(load.path.clone(), rev.to_string());
                     self.returning_to = Some(place.unwrap_or_else(here));
                 }
-                self.status_message = Some(format!("Failed to load {}: {message}", load.path));
+                self.say_failed(format!("Failed to load {}: {message}", load.path));
                 // The pane is in Diff view with what was loaded before: the list follows it.
                 self.main_view_mode = MainViewMode::Diff;
                 self.sync_symbol_list();
@@ -2557,7 +2571,7 @@ impl AppState {
                 self.background.jump = None;
                 self.returning_to = None;
                 self.version_not_read();
-                self.status_message = Some(format!("Failed to read {}: {message}", load.path));
+                self.say_failed(format!("Failed to read {}: {message}", load.path));
                 self.resume_syntax_if_interrupted();
             }
             WorkerTask::RepoFiles => {
@@ -2567,12 +2581,12 @@ impl AppState {
                     return;
                 }
                 self.clear_repo_files_request();
-                self.status_message = Some(format!("Repo file list error: {message}"));
+                self.say_failed(format!("Repo file list error: {message}"));
             }
             WorkerTask::Sync => {
                 self.background.syncing = false;
                 self.sync_failed(&message);
-                self.status_message = Some(format!("External sync failed: {message}"));
+                self.say_failed(format!("External sync failed: {message}"));
             }
             WorkerTask::Publish => {
                 self.background.publishing = false;
@@ -2580,12 +2594,12 @@ impl AppState {
             }
             WorkerTask::Definition => {
                 if seq == self.background.nav_seq {
-                    self.status_message = Some(format!("Navigation error: {message}"));
+                    self.say_failed(format!("Navigation error: {message}"));
                 }
             }
             WorkerTask::Peek => {
                 if seq == self.background.nav_seq {
-                    self.status_message = Some(format!("Peek failed: {message}"));
+                    self.say_failed(format!("Peek failed: {message}"));
                 }
             }
             WorkerTask::CommitLog => {
@@ -2891,7 +2905,7 @@ impl AppState {
             // back to: what was held back is asked for as it is.
             self.first_list_failed();
             self.ask_for_held_file();
-            self.status_message = Some(status);
+            self.say_failed(status);
             if self.background.repo_files_requested {
                 self.clear_repo_files_request();
                 self.ensure_repo_files_loaded();
@@ -2899,7 +2913,7 @@ impl AppState {
             return;
         }
         self.request_reload(AfterReload::Restore);
-        self.status_message = Some(status);
+        self.say_failed(status);
     }
 
     /// The review on screen stays the one it is: `target`. The pane goes on with the text it

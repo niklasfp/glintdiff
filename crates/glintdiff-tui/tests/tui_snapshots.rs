@@ -25081,7 +25081,10 @@ mod the_file_an_agent_changes {
         let effects = update(&mut model, call_finished());
         apply_effects_sync(effects, &mut model, &mut ws);
         let screen = render_to_string(&mut model, 156, 36);
-        assert!(screen.contains("Changes detected"), "{screen}");
+        assert!(
+            screen.contains("calc.rs changed on disk. You are still reading the text from before."),
+            "{screen}"
+        );
         assert!(!screen.contains("opencode"), "{screen}");
 
         // Nor is another file's change this one's.

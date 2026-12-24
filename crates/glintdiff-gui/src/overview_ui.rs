@@ -590,7 +590,7 @@ impl AppState {
                 self.config.cli_base = None;
                 self.request_reload(AfterReload::Switched);
             }
-            Err(e) => self.status_message = Some(format!("Could not save the base: {e}")),
+            Err(e) => self.say_failed(format!("Could not save the base: {e}")),
         }
     }
 

@@ -2020,21 +2020,61 @@ fn body_font(theme: &GuiTheme, kit: &Kit) -> TextStyle {
     }
 }
 
+/// What there is to do with a picture besides comparing it: its comments, and its own size.
+pub(crate) fn picture_tools(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Vec<El> {
+    let mut tools = Vec::new();
+    // The preview shows the picture only, so the bar says that the file has comments and opens
+    // them beside it.
+    if s.main_view_mode == MainViewMode::Diff
+        && let Some(note) = s.focused.as_ref().and_then(|f| f.comments_note())
+    {
+        tools.push(
+            row()
+                .role("button")
+                .help("Show the comments beside the picture")
+                .px(8.0)
+                .py(3.0)
+                .radius(5.0)
+                .fill(theme.comment_bg)
+                .border(1.0, theme.border_subtle)
+                .cursor(Cursor::Pointer)
+                .on_press(|st: &mut AppState, tx: &mut Tx| st.show_comments_of_file(tx))
+                .child(
+                    text(note)
+                        .key(COMMENTS_NOTE_KEY)
+                        .font(theme.small(kit))
+                        .color(theme.ink),
+                ),
+        );
+    }
+    // Every stage has buttons of its own to zoom in and out and to fit its picture again.
+    tools.push(
+        row()
+            .key("btn-zoom-actual")
+            .role("button")
+            .help("Show the picture at its own size (*)")
+            .px(8.0)
+            .py(3.0)
+            .radius(5.0)
+            .fill(theme.bar)
+            .border(1.0, theme.border_subtle)
+            .cursor(Cursor::Pointer)
+            .on_press(|st: &mut AppState, tx: &mut Tx| st.zoom_preview(ZoomStep::ActualSize, tx))
+            .child(text("100%").font(theme.small(kit)).color(theme.ink)),
+    );
+    tools
+}
+
 fn render_pictures(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     // Facts of each side come from the file's header, so they show before it is decoded.
-    let (old_info, new_info, change) = match s.main_view_mode {
-        MainViewMode::Source => (
-            None,
-            s.source_view.as_ref().and_then(|sv| sv.preview.as_ref()),
-            None,
-        ),
+    let (old_info, new_info) = match s.main_view_mode {
+        MainViewMode::Source => {
+            let shown = s.source_view.as_ref();
+            (None, shown.and_then(|sv| sv.preview.as_ref()))
+        }
         MainViewMode::Diff => match &s.focused {
-            Some(f) => (
-                f.preview.old.as_ref(),
-                f.preview.new.as_ref(),
-                f.preview.describe_change(),
-            ),
-            None => (None, None, None),
+            Some(f) => (f.preview.old.as_ref(), f.preview.new.as_ref()),
+            None => (None, None),
         },
     };
     let both = old_info.is_some() && new_info.is_some();
@@ -2053,80 +2093,47 @@ fn render_pictures(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .min_h(0.0)
         .fill(theme.bg);
 
-    let mut bar = row()
-        .key("preview-image-bar")
-        .w_full()
-        .px(12.0)
-        .py(6.0)
-        .gap(8.0)
-        .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle);
-    bar = bar.child(
-        col().grow(1.0).min_w(0.0).child(
-            text(match &change {
-                Some(change) => format!("Change: {change}"),
-                None => new_info
-                    .or(old_info)
-                    .map(BlobPreview::describe)
-                    .unwrap_or_default(),
-            })
-            .key("preview-image-facts")
-            .truncate()
-            .font(theme.small(kit))
-            .color(theme.ink_secondary),
-        ),
-    );
-    // The preview shows the picture only. The comments of the file are under the placeholder
-    // the toggle leads to, so the bar says that there are some and takes the reader there.
-    if s.main_view_mode == MainViewMode::Diff
-        && let Some(note) = s.focused.as_ref().and_then(|f| f.comments_note())
-    {
-        bar = bar.child(
-            row()
-                .px(8.0)
-                .py(3.0)
-                .radius(5.0)
-                .fill(theme.comment_bg)
-                .border(1.0, theme.border_subtle)
-                .cursor(Cursor::Pointer)
-                .on_press(|st: &mut AppState| st.toggle_preview())
-                .child(
-                    text(format!("{note} · M to read"))
-                        .key(COMMENTS_NOTE_KEY)
-                        .font(theme.small(kit))
-                        .color(theme.ink),
-                ),
-        );
-    }
-    for (key, caption, step) in [
-        ("btn-zoom-out", "−", ZoomStep::Out),
-        ("btn-zoom-in", "+", ZoomStep::In),
-        ("btn-zoom-fit", "Fit", ZoomStep::Fit),
-        ("btn-zoom-actual", "100%", ZoomStep::ActualSize),
-    ] {
-        bar = bar.child(
-            row()
-                .key(key)
-                .px(8.0)
-                .py(3.0)
-                .radius(5.0)
-                .fill(theme.bar)
-                .border(1.0, theme.border_subtle)
-                .cursor(Cursor::Pointer)
-                .on_press(move |st: &mut AppState, tx: &mut Tx| st.zoom_preview(step, tx))
-                .child(text(caption).font(theme.small(kit)).color(theme.ink)),
-        );
-    }
-    body = body.child(bar);
-
-    // A changed image with two pictures to compare has a mode switch under it. Every mode
-    // but 2-up puts both pictures on one stage, under one line that names them.
+    // A changed image with two pictures to compare has a mode switch under it, with what else
+    // there is to do. Every mode but 2-up puts both pictures on one stage, under one line that
+    // names them.
     let comparing = s.comparison_showing();
     if let (true, Some(old), Some(new)) = (s.comparison_is_stacked(), old_info, new_info) {
         return body
             .child(compare_ui::render_captions(old, new, theme, kit))
             .child(compare_ui::render_stage(s, theme, kit))
             .child(compare_ui::render_bar(s, theme, kit));
+    }
+    if !comparing {
+        let facts = old_info.or(new_info).filter(|_| !both).map(|info| {
+            let (key, facts) = match (s.main_view_mode, new_info) {
+                (MainViewMode::Source, _) => ("preview-image-facts", info.describe()),
+                (_, Some(_)) => (
+                    "preview-caption-new",
+                    format!("{} · {}", label(DiffSide::New), info.describe()),
+                ),
+                (_, None) => (
+                    "preview-caption-old",
+                    format!("{} · {}", label(DiffSide::Old), info.describe()),
+                ),
+            };
+            text(facts)
+                .key(key)
+                .truncate()
+                .font(theme.small(kit))
+                .color(theme.ink)
+        });
+        body = body.child(
+            row()
+                .key("preview-image-bar")
+                .w_full()
+                .px(12.0)
+                .py(6.0)
+                .gap(8.0)
+                .center_y()
+                .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
+                .child(col().grow(1.0).min_w(0.0).children(facts))
+                .children(picture_tools(s, theme, kit)),
+        );
     }
 
     let mut stages = row().key("preview-stages").w_full().grow(1.0).min_h(0.0);
@@ -2146,7 +2153,7 @@ fn render_pictures(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         stages = stages.child(render_stage(
             s,
             side,
-            label(side),
+            if both { label(side) } else { "" },
             info,
             picture,
             theme,

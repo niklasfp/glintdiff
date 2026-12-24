@@ -7,6 +7,7 @@
 //! same.
 
 use glintdiff_core::git::{FileChangeStat, SubmoduleBodyLine};
+use glintdiff_core::preview::in_place_of_counts;
 use rune::{El, col, row, text};
 use rune_kit::Kit;
 
@@ -58,7 +59,8 @@ impl AppState {
     }
 }
 
-/// What changed in a navigator row, after its name: the line counts of a file, the short
+/// What changed in a navigator row, after its name: the line counts of a file, or what it is
+/// where its lines are not counted (`Image`, `Binary`, the size of a very large one), the short
 /// commit ids of a submodule pointer (`abc1234..def5678`), or both for a file that shares
 /// its path with one.
 pub fn change_labels(stat: &FileChangeStat, theme: &GuiTheme, kit: &Kit) -> Vec<El> {
@@ -67,7 +69,9 @@ pub fn change_labels(stat: &FileChangeStat, theme: &GuiTheme, kit: &Kit) -> Vec<
         // The line counts are on their way: one mark where they will be.
         return vec![text("…").font(theme.mono_small(kit)).color(theme.muted)];
     }
-    if !stat.is_submodule() {
+    if let Some(said) = in_place_of_counts(stat) {
+        labels.push(text(said).font(theme.small(kit)).color(theme.muted));
+    } else if !stat.is_submodule() {
         labels.push(
             text(format!("+{}", stat.additions))
                 .font(theme.mono_small(kit))
@@ -90,7 +94,8 @@ pub fn change_labels(stat: &FileChangeStat, theme: &GuiTheme, kit: &Kit) -> Vec<
 }
 
 /// The card at the top of the diff pane for the submodule pointer change of a row: what
-/// happened, the path and both commit ids in full. `None` for a row without one.
+/// happened and both commit ids in full. The path stands above the pane already. `None` for a
+/// row without one.
 pub fn pointer_card(stat: &FileChangeStat, theme: &GuiTheme, kit: &Kit) -> Option<El> {
     let lines = stat.submodule_body();
     if lines.is_empty() {
@@ -105,7 +110,11 @@ pub fn pointer_card(stat: &FileChangeStat, theme: &GuiTheme, kit: &Kit) -> Optio
         .radius(6.0)
         .fill(theme.panel)
         .border(1.0, theme.border_subtle);
-    for line in lines {
+    let is_path = |line: &SubmoduleBodyLine| match line {
+        SubmoduleBodyLine::Detail { value, .. } => *value == stat.path,
+        _ => false,
+    };
+    for line in lines.into_iter().filter(|line| !is_path(line)) {
         card = card.child(match line {
             SubmoduleBodyLine::Headline(headline) => text(headline)
                 .wrap()

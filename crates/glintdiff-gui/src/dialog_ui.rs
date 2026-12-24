@@ -1,6 +1,8 @@
 //! The dialogs of the desktop app as Rune modals.
 //!
-//! Every dialog is a scrim over the window and a card on a layer above it. The card is the
+//! A dialog is a card on a layer above the window. What asks a question, or stands in the
+//! middle of the window and takes the keyboard, has a scrim under it; a menu or a list to pick
+//! from has none, so that what is behind it can still be read. The card is the
 //! modal: while it is mounted Rune keeps `Tab` inside it, makes everything behind it inert (no
 //! click, wheel, key or key preview reaches the window behind) and hides that from assistive
 //! technology, and it hands the keyboard back to what had it when the card goes away. The scrim

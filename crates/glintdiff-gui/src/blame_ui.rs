@@ -106,7 +106,7 @@ impl AppState {
         // A state that waits for its answers already has them: its status is the one the
         // answer set.
         if let Some(error) = &self.blame.error {
-            self.status_message = Some(error.clone());
+            self.say_failed(error.clone());
         } else if self.blame.loading {
             self.status_message = Some("Reading the blame…".to_string());
         }
@@ -371,7 +371,7 @@ impl AppState {
             Err(message) => {
                 self.blame.file = None;
                 self.blame.error = Some(message.clone());
-                self.status_message = Some(message);
+                self.say_failed(message);
                 // The thread's answer ended it: the next request starts a new one.
                 self.blame.run = None;
             }

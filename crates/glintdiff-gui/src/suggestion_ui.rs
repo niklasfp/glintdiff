@@ -189,7 +189,7 @@ impl AppState {
             return;
         };
         if let Err(e) = ws.store.accept_edited_proposal(id, edit) {
-            self.status_message = Some(format!("Could not add the suggestion: {e}"));
+            self.say_failed(format!("Could not add the suggestion: {e}"));
             return;
         }
         self.composer_open = false;

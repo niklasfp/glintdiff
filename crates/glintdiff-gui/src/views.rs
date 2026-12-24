@@ -16,6 +16,7 @@ use glintdiff_core::diff::{DiffLine, DiffLineKind};
 use glintdiff_core::focus::FocusPane;
 use glintdiff_core::font_settings::ResolvedFonts;
 use glintdiff_core::git::{DiffTarget, FlatTreeRow};
+use glintdiff_core::preview::{format_byte_size, not_loaded_note, sizes_text};
 use glintdiff_core::store::{CommentState, DerivedStatus, DiffSide, ReviewComment};
 use rune::{
     ChromeInsets, Color, Cursor, El, GrowthSpec, KeyEvent, PointerEvent, ScrollSpec, Spring, Tx,
@@ -217,7 +218,7 @@ pub fn render_app(
     crate::review_queue_ui::mount_snooze_question(s, theme, kit, &mut overlays);
     crate::filter_ui::mount_menu(s, theme, kit, &mut overlays);
     crate::code_mode_ui::mount_trust_dialog(s, theme, kit, &mut overlays);
-    mount_def_picker(s, theme, kit, &mut overlays);
+    crate::definition_picker::mount_def_picker(s, theme, kit, &mut overlays);
     mount_peek_modal(s, theme, kit, &mut overlays);
     mount_theme_picker(s, theme, kit, system_dark, &mut overlays);
     crate::settings::mount_reset_question(s, theme, kit, &mut overlays);
@@ -853,7 +854,10 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
         }
         let hint = match s.pending_load() {
             Some(load) => format!("Loading {}...", load.path),
-            None => "Select a changed file from the navigator to inspect its diff.".to_string(),
+            None if !s.entries.is_empty() => "Choose a file from the list.".to_string(),
+            // The list says why it is empty, while there is one.
+            None if s.list_shown() => String::new(),
+            None => s.no_changes_text().to_string(),
         };
         let pane = col()
             .key(MAIN_PANE_EMPTY_KEY)
@@ -1043,8 +1047,8 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
     } else if focused.diff.is_binary {
         content = content.child(
             text(format!(
-                "Binary file ({} -> {} bytes)",
-                focused.blobs.old_size, focused.blobs.new_size
+                "Binary file ({})",
+                sizes_text(focused.blobs.old_size, focused.blobs.new_size)
             ))
             .font(theme.ui(kit))
             .color(theme.muted),
@@ -1057,12 +1061,12 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
                 .gap(10.0)
                 .center_y()
                 .child(
-                    text(format!(
-                        "Large file not loaded (> 2 MiB: {} / {} bytes).",
-                        focused.blobs.old_size, focused.blobs.new_size
+                    text(not_loaded_note(
+                        focused.blobs.old_size,
+                        focused.blobs.new_size,
                     ))
                     .font(theme.ui(kit))
-                    .color(theme.warn),
+                    .color(theme.ink),
                 )
                 .child(
                     row()
@@ -1429,7 +1433,7 @@ fn render_source_pane(
         );
     } else if sv.blob.is_binary {
         content = content.child(
-            text(format!("Binary file ({} bytes)", sv.blob.size))
+            text(format!("Binary file ({})", format_byte_size(sv.blob.size)))
                 .font(theme.ui(kit))
                 .color(theme.muted),
         );
@@ -1441,12 +1445,9 @@ fn render_source_pane(
                 .gap(10.0)
                 .center_y()
                 .child(
-                    text(format!(
-                        "Large file not loaded (> 2 MiB: {} bytes).",
-                        sv.blob.size
-                    ))
-                    .font(theme.ui(kit))
-                    .color(theme.warn),
+                    text(not_loaded_note(sv.blob.size, sv.blob.size))
+                        .font(theme.ui(kit))
+                        .color(theme.ink),
                 )
                 .child(
                     row()
@@ -3262,6 +3263,10 @@ fn render_inspector(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 }
 
 fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    let color = match s.status_is_failure() {
+        true => theme.crit,
+        false => theme.muted,
+    };
     let on_page = s.status_message.is_none().then(|| {
         if s.settings.open {
             Some("Esc back · ↑/↓ section · Tab setting · / search · ⌘K palette".to_string())
@@ -3321,7 +3326,7 @@ fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                         .truncate()
                         .min_w(0.0)
                         .font(theme.small(kit))
-                        .color(theme.muted),
+                        .color(color),
                 ),
                 None => bar,
             }
@@ -3331,7 +3336,7 @@ fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 .truncate()
                 .min_w(0.0)
                 .font(theme.small(kit))
-                .color(theme.muted),
+                .color(color),
         ),
     };
     // A single commit can be all a review was opened for (`--mode commit --commit <REV>`), so it
@@ -3847,150 +3852,12 @@ static TAG_NEUTRAL: rune::Icon = crate::markdown_ui::outline_icon!(
     "glintdiff-tag-neutral",
     r#"<path d="M2.25 2.25H8.25L13.75 7.75L7.75 13.75L2.25 8.25Z"/><circle cx="5.25" cy="5.25" r="0.75" fill="currentColor"/>"#
 );
-
-fn mount_def_picker(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El>) {
-    let Some(ref picker) = s.def_picker else {
-        return;
-    };
-
-    let scrim = crate::dialog_ui::scrim("def-picker-scrim", theme);
-
-    let mut list = col().w_full().gap(3.0);
-    for (idx, m) in picker.matches.iter().take(12).enumerate() {
-        let active = idx == picker.selected;
-        let m_clone = m.clone();
-        let peek_only = picker.peek_only;
-        let badge = if m.is_changed_file { "diff" } else { "repo" };
-
-        let mut row_el = row()
-            .key(format!("def-match-{idx}"))
-            .w_full()
-            .px(10.0)
-            .py(6.0)
-            .gap(8.0)
-            .center_y()
-            .radius(5.0)
-            .fill(if active {
-                theme.selected_bg
-            } else {
-                theme.panel
-            })
-            .border(
-                1.0,
-                if active {
-                    theme.accent
-                } else {
-                    theme.border_subtle
-                },
-            )
-            .on_press(move |st: &mut AppState, tx: &mut Tx| {
-                st.def_picker = None;
-                if peek_only || !m_clone.is_changed_file {
-                    st.open_peek_snippet(&m_clone);
-                } else {
-                    st.navigate_to_target(
-                        m_clone.path.clone(),
-                        m_clone.line,
-                        m_clone.side,
-                        true,
-                        Some(tx),
-                    );
-                }
-            })
-            .child(
-                text(m.kind.short_label())
-                    .font(theme.mono_small(kit))
-                    .color(theme.accent),
-            )
-            .child(
-                text(m.qualified_name())
-                    .font(theme.ui_semibold(kit))
-                    .color(theme.ink),
-            )
-            .child(
-                text(format!("{}:{}", m.path, m.line))
-                    .font(theme.mono_small(kit))
-                    .color(theme.ink_secondary),
-            )
-            .child(el().grow(1.0))
-            .child(text(badge).font(theme.mono_small(kit)).color(theme.muted));
-        if let Some(sig) = &m.signature {
-            let short = if sig.chars().count() > 40 {
-                format!("{}…", sig.chars().take(39).collect::<String>())
-            } else {
-                sig.clone()
-            };
-            row_el = row_el.child(text(short).font(theme.mono_small(kit)).color(theme.muted));
-        }
-        list = list.child(row_el);
-    }
-
-    let dialog = col()
-        .key("def-picker-dialog")
-        .role("dialog")
-        .label("Choose symbol definition")
-        .w(680.0)
-        .radius(9.0)
-        .padding(14.0)
-        .gap(10.0)
-        .fill(theme.bg)
-        .border(1.0, theme.border)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(
-                    text(format!(
-                        "Definitions for `{}` ({})",
-                        picker.query_name,
-                        picker.matches.len()
-                    ))
-                    .font(theme.ui_semibold(kit))
-                    .color(theme.ink),
-                )
-                .child(el().grow(1.0))
-                .child(
-                    text("Enter: open  ·  e: $EDITOR  ·  Esc: close")
-                        .font(theme.small(kit))
-                        .color(theme.muted),
-                ),
-        )
-        .child(
-            kit.scroll_bar(
-                col()
-                    .key("def-picker-scroll")
-                    .w_full()
-                    .max_h(340.0)
-                    .scroll(ScrollSpec::default())
-                    .child(list),
-            ),
-        );
-
-    let layer = col()
-        .key("def-picker-layer")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .pt(84.0)
-        .items_center()
-        .child(crate::dialog_ui::modal(
-            dialog,
-            "def-picker-dialog",
-            |st: &mut AppState| st.def_picker = None,
-        ));
-
-    overlays.push(scrim);
-    overlays.push(layer);
-}
-
 fn mount_peek_modal(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El>) {
     let Some(ref snippet) = s.peek_snippet else {
         return;
     };
     let syn = syntax_theme(theme, kit);
     let sym = &snippet.symbol;
-
-    let scrim = crate::dialog_ui::scrim("peek-scrim", theme);
 
     let mut code_col = col()
         .w_full()
@@ -4112,6 +3979,7 @@ fn mount_peek_modal(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
         .gap(8.0)
         .fill(theme.bg)
         .border(1.0, theme.border)
+        .shadow(4.0, 16.0, theme.scrim)
         .child(
             row()
                 .w_full()
@@ -4175,7 +4043,6 @@ fn mount_peek_modal(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Ve
             |st: &mut AppState| st.peek_snippet = None,
         ));
 
-    overlays.push(scrim);
     overlays.push(layer);
 }
 
@@ -4192,8 +4059,6 @@ fn mount_theme_picker(
 
     let entries = s.theme_picker_entries(system_dark);
     let selected = s.theme_picker_index.min(entries.len().saturating_sub(1));
-
-    let scrim = crate::dialog_ui::scrim("theme-picker-scrim", theme);
 
     let mut list = col().w_full().padding(8.0).gap(4.0);
     let mut last_group: Option<ThemePickerGroup> = None;
@@ -4311,6 +4176,7 @@ fn mount_theme_picker(
         .radius(9.0)
         .fill(theme.bg)
         .border(1.0, theme.border)
+        .shadow(4.0, 16.0, theme.scrim)
         .clip_rounded(9.0)
         .child(
             row()
@@ -4357,7 +4223,6 @@ fn mount_theme_picker(
             AppState::cancel_theme_picker,
         ));
 
-    overlays.push(scrim);
     overlays.push(layer);
 }
 

@@ -18,9 +18,10 @@ use std::rc::Rc;
 use glintdiff_core::comment_fold;
 use glintdiff_core::comment_location::{self, Anchor, AnchorState};
 use glintdiff_core::providers::PrReviewThread;
-use glintdiff_core::review_threads::{self, CommentItem, CommentKey, ShownThread};
+use glintdiff_core::review_threads::{self, CommentFilter, CommentItem, CommentKey, ShownThread};
 use glintdiff_core::store::{CommentState, ReviewComment};
 use glintdiff_core::thread_actions::ThreadAction;
+use glintdiff_core::workspace_view::InspectorTab;
 use rune::{Cursor, El, Tx, col, el, row, text};
 use rune_kit::Kit;
 
@@ -128,6 +129,25 @@ impl AppState {
         tx.scroll_into_view_in(SIDE_PANEL_SCROLL_KEY, shown);
         self.comment_cursor = Some(key);
         true
+    }
+
+    /// Shows the comments of the file in the pane in the side panel, from the first of them on,
+    /// and leaves the pane as it is: a picture has no lines to show them under.
+    pub(crate) fn show_comments_of_file(&mut self, tx: &mut Tx) {
+        let Some(id) = self.focused.as_ref().and_then(|f| f.comments.first()) else {
+            return;
+        };
+        let key = CommentKey::Local(id.id);
+        self.show_panel(InspectorTab::Comments);
+        let is_listed = |s: &Self| {
+            let mut entries = s.comment_entries().into_iter();
+            entries.any(|e| e.key(&s.all_comments).as_ref() == Some(&key))
+        };
+        if !is_listed(self) {
+            self.comment_filter = CommentFilter::All;
+        }
+        tx.scroll_into_view_in(SIDE_PANEL_SCROLL_KEY, entry_card_key(&key));
+        self.comment_cursor = Some(key);
     }
 
     /// Goes to comment `id` of the review: the diff of its file with the cursor on its line
@@ -285,7 +305,7 @@ impl AppState {
                 // A comment that is not stored (gone meanwhile, or one of a scene) folds on
                 // screen only.
                 Ok(()) | Err(glintdiff_core::error::CoreError::NotFound(_)) => {}
-                Err(e) => self.status_message = Some(format!("Could not store the fold: {e}")),
+                Err(e) => self.say_failed(format!("Could not store the fold: {e}")),
             }
         }
     }

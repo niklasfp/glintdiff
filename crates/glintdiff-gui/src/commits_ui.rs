@@ -938,6 +938,9 @@ fn file_row(file: &FileChangeStat, theme: &GuiTheme, kit: &Kit) -> El {
     if file.stats_pending {
         return row;
     }
+    if let Some(said) = glintdiff_core::preview::in_place_of_counts(file) {
+        return row.child(text(said).font(theme.small(kit)).color(theme.muted));
+    }
     row.child(count(format!("+{}", file.additions), theme.good))
         .child(count(format!("-{}", file.deletions), theme.crit))
 }

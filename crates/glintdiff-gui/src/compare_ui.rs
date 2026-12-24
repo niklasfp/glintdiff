@@ -55,6 +55,10 @@ const DIVIDER_KNOB: [f32; 2] = [10.0, 30.0];
 /// Least height of the bar, so that it is the same in every mode.
 const BAR_MIN_HEIGHT: f32 = 44.0;
 
+/// How much of the sentence about the mode stays on the line of the modes; what is after it goes
+/// on the next line rather than leave less.
+const DETAIL_MIN_WIDTH: f32 = 200.0;
+
 /// How the two pictures of a changed image are compared.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CompareMode {
@@ -595,7 +599,7 @@ pub fn render_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         })
         .build(kit);
 
-    let mut bar = row()
+    let bar = row()
         .key(COMPARE_BAR_KEY)
         .w_full()
         .min_h(BAR_MIN_HEIGHT)
@@ -603,9 +607,18 @@ pub fn render_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .py(6.0)
         .gap(12.0)
         .center_y()
+        .flex_wrap()
         .border_sides([1.0, 0.0, 0.0, 0.0], theme.border_subtle)
         .child(row().key(COMPARE_MODES_KEY).child(switch));
 
+    // Beside each other in what the modes and the tools leave, so that a slider that comes or
+    // goes moves neither of them.
+    let mut about = row()
+        .w(0.0)
+        .grow(1.0)
+        .min_w(DETAIL_MIN_WIDTH)
+        .gap(12.0)
+        .center_y();
     let (detail, color) = match mode {
         CompareMode::TwoUp => (
             "Old and new side by side · I for the next mode".to_string(),
@@ -620,7 +633,7 @@ pub fn render_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         ),
         CompareMode::OnionSkin => {
             let opacity = compare.onion;
-            bar = bar.child(
+            about = about.child(
                 Slider::new(COMPARE_OPACITY_KEY, opacity)
                     .range(0.0..=1.0)
                     .width(160.0)
@@ -646,13 +659,24 @@ pub fn render_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         },
     };
     bar.child(
-        col().grow(1.0).min_w(0.0).child(
-            text(detail)
-                .key(COMPARE_DETAIL_KEY)
-                .truncate()
-                .font(theme.small(kit))
-                .color(color),
+        about.child(
+            col().w(0.0).grow(1.0).min_w(0.0).child(
+                text(detail)
+                    .key(COMPARE_DETAIL_KEY)
+                    .truncate()
+                    .font(theme.small(kit))
+                    .color(color),
+            ),
         ),
+    )
+    // One row of their own, so that a narrow pane wraps them together. The note
+    // of the comments is there at once, and does not push its way in.
+    .child(
+        row()
+            .instant_changes()
+            .gap(8.0)
+            .center_y()
+            .children(crate::preview::picture_tools(s, theme, kit)),
     )
 }
 

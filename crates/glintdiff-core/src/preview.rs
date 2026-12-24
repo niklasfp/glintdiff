@@ -920,6 +920,39 @@ pub fn format_byte_size(bytes: u64) -> String {
     }
 }
 
+/// The size of a file before and after a change, `12.3 KiB → 20.1 KiB`, or the one size there is:
+/// the file was added, was deleted or is as large as before.
+pub fn sizes_text(old: u64, new: u64) -> String {
+    match (old, new) {
+        (0, size) | (size, 0) => format_byte_size(size),
+        (old, new) if old == new => format_byte_size(new),
+        (old, new) => format!("{} → {}", format_byte_size(old), format_byte_size(new)),
+    }
+}
+
+/// Said in place of the text of a file that is over [`crate::MAX_FILE_BYTES`] and was not
+/// loaded for that.
+pub fn not_loaded_note(old: u64, new: u64) -> String {
+    let sizes = sizes_text(old, new);
+    format!("This file is large ({sizes}), so its text was not loaded.")
+}
+
+/// What a row says where the counts of its lines would be, for a file whose lines were not
+/// counted: what it is, or how large. `None` for a file that has counts, and for one whose
+/// counts are on their way.
+pub fn in_place_of_counts(stat: &crate::git::FileChangeStat) -> Option<String> {
+    if stat.is_submodule() || !stat.has_counts() || !(stat.is_binary || stat.truncated) {
+        return None;
+    }
+    let is_picture = matches!(classify(&stat.path, None), Some(PreviewKind::Image(_)));
+    Some(match stat.new_size {
+        _ if is_picture => "Image".to_string(),
+        _ if stat.is_binary => "Binary".to_string(),
+        0 => format_byte_size(stat.old_size),
+        size => format_byte_size(size),
+    })
+}
+
 /// The signed difference between two byte counts: `+7.8 KiB`, `-812 B`, `±0 B`.
 pub fn format_byte_delta(old: u64, new: u64) -> String {
     match new.cmp(&old) {
@@ -932,6 +965,29 @@ pub fn format_byte_delta(old: u64, new: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_without_counted_lines_says_what_it_is() {
+        use crate::git::FileChangeStat;
+        let said = |path: &str, is_binary, truncated, sizes: (u64, u64)| {
+            in_place_of_counts(&FileChangeStat {
+                path: path.into(),
+                is_binary,
+                truncated,
+                old_size: sizes.0,
+                new_size: sizes.1,
+                net_diff_hash: "hash".into(),
+                ..Default::default()
+            })
+        };
+        assert_eq!(said("a.png", true, false, (5, 9)).unwrap(), "Image");
+        assert_eq!(said("a.png", false, true, (5, 9 << 20)).unwrap(), "Image");
+        assert_eq!(said("a.bin", true, false, (5, 9)).unwrap(), "Binary");
+        assert_eq!(said("a.rs", false, true, (5, 3 << 20)).unwrap(), "3.0 MiB");
+        assert_eq!(said("a.rs", false, true, (4 << 20, 0)).unwrap(), "4.0 MiB");
+        assert_eq!(said("a.rs", false, false, (5, 9)), None);
+        assert_eq!(said("a.svg", false, false, (5, 9)), None);
+    }
 
     /// A solid-colour RGBA image encoded as PNG.
     fn png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
@@ -1272,6 +1328,14 @@ mod tests {
         assert_eq!(format_byte_size(0), "0 B");
         assert_eq!(format_byte_size(1023), "1023 B");
         assert_eq!(format_byte_size(1024), "1.0 KiB");
+        assert_eq!(sizes_text(1024, 2048), "1.0 KiB → 2.0 KiB");
+        assert_eq!(sizes_text(1024, 1024), "1.0 KiB");
+        assert_eq!(sizes_text(0, 1024), "1.0 KiB");
+        assert_eq!(sizes_text(1024, 0), "1.0 KiB");
+        assert_eq!(
+            not_loaded_note(0, 3 << 20),
+            "This file is large (3.0 MiB), so its text was not loaded."
+        );
         assert_eq!(format_byte_size(5 * 1024 * 1024), "5.0 MiB");
         assert_eq!(format_byte_delta(10, 10), "±0 B");
         assert_eq!(format_byte_delta(2048, 1024), "-1.0 KiB");

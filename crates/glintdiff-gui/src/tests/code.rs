@@ -993,3 +993,77 @@ fn a_line_found_for_changes_late_does_not_take_the_reader_there() {
     assert_eq!(rt.state.tab(), WindowTab::Changes);
     is_on(&rt, 246, "in Changes");
 }
+
+/// A window with `count` definitions of one name to choose from.
+fn definitions(fx: &Fixture, count: u32) -> Runtime<AppState> {
+    use glintdiff_core::nav::{DefinitionMatch, MatchOrigin};
+
+    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
+    settle(&mut rt);
+    rt.update(|s, _| {
+        let found = |line| DefinitionMatch {
+            path: "src/pricing_test.rs".to_string(),
+            line,
+            end_line: line,
+            name: "open".to_string(),
+            kind: glintdiff_core::ast::SymbolKind::Function,
+            container: None,
+            signature: Some(format!("pub fn open(at: u{line})")),
+            doc_comment: None,
+            origin: MatchOrigin::ChangedFile,
+            is_changed_file: false,
+            side: DiffSide::New,
+            score: 1,
+        };
+        s.def_picker = Some(crate::DefinitionPickerState {
+            query_name: "open".to_string(),
+            matches: (1..=count).map(found).collect(),
+            selected: 0,
+            peek_only: false,
+        });
+    });
+    settle(&mut rt);
+    rt
+}
+
+#[test]
+fn every_definition_can_be_reached_with_the_keys_and_shows() {
+    use crate::definition_picker::{DEF_PICKER_KEY, DEF_PICKER_SCROLL_KEY, match_key};
+
+    let fx = create_fixture();
+    let mut rt = definitions(&fx, 30);
+    assert_eq!(accessible(&rt, DEF_PICKER_KEY).1, "30 definitions of open");
+    for (key, at) in [
+        (Key::Down, 1),
+        (Key::End, 29),
+        (Key::Up, 28),
+        (Key::Home, 0),
+    ] {
+        press(&mut rt, key, plain());
+        settle(&mut rt);
+        assert_eq!(rt.state.def_picker.as_ref().unwrap().selected, at);
+        let [_, top, _, height] = rect_of_key(&rt, DEF_PICKER_SCROLL_KEY);
+        let [_, y, _, h] = rect_of_key(&rt, &match_key(at));
+        assert!(
+            y >= top - 0.5 && y + h <= top + height + 0.5,
+            "{at}: {y} {h} in {top} {height}"
+        );
+    }
+}
+
+#[test]
+fn a_press_on_a_definition_does_what_enter_does() {
+    use crate::definition_picker::match_key;
+
+    let fx = create_fixture();
+    let place = |s: &AppState| (s.tab(), s.shown_path().map(str::to_string));
+    let mut by_key = definitions(&fx, 2);
+    press(&mut by_key, Key::Enter, plain());
+    settle(&mut by_key);
+    let mut by_press = definitions(&fx, 2);
+    click(&mut by_press, &match_key(0));
+    settle(&mut by_press);
+    assert!(by_press.state.def_picker.is_none());
+    assert!(by_press.state.peek_snippet.is_none());
+    assert_eq!(place(&by_press.state), place(&by_key.state));
+}

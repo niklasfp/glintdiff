@@ -500,7 +500,7 @@ impl AppState {
             return;
         }
         match outcome {
-            ProbeOutcome::Error(why) => self.status_message = Some(why),
+            ProbeOutcome::Error(why) => self.say_failed(why),
             ProbeOutcome::AlreadyOpen { root, open_for } => match open_for {
                 OpenFor::PullRequest(reference) => self.fetch_pull_request_here(reference),
                 OpenFor::Item(item) => {
@@ -1043,7 +1043,7 @@ impl AppState {
             // Cancelled: nothing was asked for.
             Ok(None) => {}
             Err(e) => {
-                self.status_message = Some(format!(
+                self.say_failed(format!(
                     "The folder picker could not be shown ({e}). Drop the repository's \
                      folder on the window instead."
                 ));

@@ -792,7 +792,7 @@ impl AppState {
         if self.background.waits() && self.queue.io.is_none() {
             let before = self.queue.queue.snoozes().clone();
             if let Err(err) = self.queue.queue.save_snoozes(&file, now) {
-                self.status_message = Some(format!(
+                self.say_failed(format!(
                     "Could not keep the snoozed pull requests for the next start: {err}"
                 ));
             }
@@ -877,14 +877,14 @@ impl AppState {
         if let Some(file) = snapshot_file
             && let Err(e) = ReviewQueue::delete(&file)
         {
-            self.status_message = Some(format!(
+            self.say_failed(format!(
                 "The Review Queue's saved list could not be deleted: {e}"
             ));
         }
         if let Some(file) = snooze_file
             && let Err(e) = Snoozes::delete(&file)
         {
-            self.status_message = Some(format!(
+            self.say_failed(format!(
                 "The Review Queue's snoozes could not be deleted: {e}"
             ));
         }
@@ -963,7 +963,7 @@ impl AppState {
                         }
                         Err(err) => {
                             self.queue.queue.restore_snooze_changes(changes);
-                            self.status_message = Some(format!(
+                            self.say_failed(format!(
                                 "Could not keep the snoozed pull requests for the next start: {err}"
                             ));
                             changed = true;
@@ -972,7 +972,7 @@ impl AppState {
                 }
                 QueueFileOutcome::Deleted { error } => {
                     if let Some(error) = error {
-                        self.status_message = Some(error);
+                        self.say_failed(error);
                         changed = true;
                     }
                 }

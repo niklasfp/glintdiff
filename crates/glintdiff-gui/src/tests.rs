@@ -3761,7 +3761,8 @@ fn submodule_pointers_are_rows_with_a_body_and_no_file_behind_them() {
     assert!(screen.contains("D\ntool\n+0\n-2\n+1111111"), "{screen}");
     assert!(screen.contains("M\nlib.rs\nsrc\n+1\n-1"), "{screen}");
 
-    // The body of a pointer row: what happened, the path and both commit ids in full.
+    // The body of a pointer row: what happened and both commit ids in full. The path is in the
+    // head of the pane.
     click(&mut rt, "file-row-vendor/dep");
     rt.frame(1.0 / 60.0);
     rt.update(|s, _| assert!(s.shows_submodule_pointer()));
@@ -3774,6 +3775,7 @@ fn submodule_pointers_are_rows_with_a_body_and_no_file_behind_them() {
     assert!(screen.contains(&format!("Was\n{POINTER_1}")), "{screen}");
     assert!(screen.contains(&format!("Now\n{POINTER_2}")), "{screen}");
     assert!(screen.contains("Only the pointer is shown."), "{screen}");
+    assert!(!screen.contains("Submodule\nvendor/dep"), "{screen}");
     assert!(rt.find("hunk-hdr-0").is_none());
     // Nothing in the header needs a file: no Source, Full File, Preview or Editor.
     for absent in ["btn-view-source", "btn-full-ctx", "btn-open-editor"] {
@@ -4639,22 +4641,8 @@ fn a_changed_image_shows_old_and_new_side_by_side_and_zooms() {
     rt.frame(1.0 / 60.0);
     rt.frame(2.0 / 60.0);
 
-    assert_eq!(
-        text_of_key(&rt, "preview-image-facts"),
-        format!(
-            "Change: 4×2 → 2000×1500 · {} → {} ({})",
-            glintdiff_core::preview::format_byte_size(
-                png_bytes(4, 2, [255, 0, 0, 255]).len() as u64
-            ),
-            glintdiff_core::preview::format_byte_size(
-                png_bytes(2000, 1500, [0, 0, 255, 128]).len() as u64
-            ),
-            glintdiff_core::preview::format_byte_delta(
-                png_bytes(4, 2, [255, 0, 0, 255]).len() as u64,
-                png_bytes(2000, 1500, [0, 0, 255, 128]).len() as u64
-            ),
-        )
-    );
+    // Each picture has its facts over it, and nothing says them twice.
+    assert!(rt.find("preview-image-facts").is_none());
     assert!(text_of_key(&rt, "preview-caption-old").starts_with("Old · PNG image · 4×2 · "));
     assert!(text_of_key(&rt, "preview-caption-new").starts_with("New · PNG image · 2000×1500 · "));
     for key in [
@@ -4662,9 +4650,6 @@ fn a_changed_image_shows_old_and_new_side_by_side_and_zooms() {
         "preview-side-new",
         "preview-image-old",
         "preview-image-new",
-        "btn-zoom-in",
-        "btn-zoom-out",
-        "btn-zoom-fit",
         "btn-zoom-actual",
     ] {
         assert!(rt.find(key).is_some(), "missing {key}");
@@ -4867,13 +4852,24 @@ fn an_image_over_the_load_limit_previews_without_loading_it_by_hand() {
         screen.contains("image is 17.0 MiB; previews are limited to 16.0 MiB"),
         "{screen}"
     );
-    assert!(!screen.contains("Large file"), "{screen}");
+    assert!(!screen.contains("file is large"), "{screen}");
     assert!(rt.find("btn-load-anyway").is_none());
+
+    // In place of zero counts the list says what the file is, or how large.
+    rt.update(|s, _| {
+        s.collapsed_buckets.clear();
+        s.nav_rows_changed();
+    });
+    frames(&mut rt);
+    let screen = drawn_text(&rt);
+    for row in ["big.png\nassets\nImage", "big.txt\n3.0 MiB"] {
+        assert!(screen.contains(row), "{row}: {screen}");
+    }
 
     // Text over the load limit keeps its notice and "Load anyway".
     rt.update(|s, _| s.select_file("big.txt"));
     rt.frame(4.0 / 60.0);
-    assert!(drawn_text(&rt).contains("Large file not loaded (> 2 MiB: "));
+    assert!(drawn_text(&rt).contains("This file is large ("));
     assert!(rt.find("btn-load-anyway").is_some());
 
     // An image over the load limit that a Markdown file links to is drawn too.
@@ -5572,6 +5568,23 @@ fn click(rt: &mut Runtime<AppState>, key: &str) {
         .unwrap_or_else(|| panic!("nothing to click at {key:?}"));
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
+}
+
+/// Presses the button of the picture stage `stage` that is called `name`.
+fn press_on_stage(rt: &mut Runtime<AppState>, stage: &str, name: &str) {
+    let of_stage = format!("{stage}/");
+    let mut elements = rt.elements().into_iter();
+    let [x, y, w, h] = elements
+        .find(|e| {
+            !e.exiting
+                && e.path.contains(&of_stage)
+                && e.path.contains("preview-controls/")
+                && e.label.as_deref() == Some(name)
+        })
+        .unwrap_or_else(|| panic!("no {name} on {stage}"))
+        .rect;
+    rt.pointer_down(x + w / 2.0, y + h / 2.0);
+    rt.pointer_up(x + w / 2.0, y + h / 2.0);
 }
 
 #[test]
@@ -10601,7 +10614,7 @@ fn a_truncated_file_shows_its_comments_under_the_notice_until_it_is_loaded_whole
     let card = |id: i64| format!("inline-comment-{id}");
 
     // Both are listed under the notice, whatever they are anchored to.
-    let notice = rect_of_text_starting(&rt, "Large file not loaded");
+    let notice = rect_of_text_starting(&rt, "This file is large (");
     let (file_top, file_height) = span_of_key(&rt, &card(on_file)).expect("the file comment");
     let (line_top, _) = span_of_key(&rt, &card(on_line)).expect("the comment on line 1");
     assert!(file_top >= notice[1] + notice[3], "under the notice");
@@ -11308,10 +11321,7 @@ fn an_image_preview_says_that_the_file_has_comments() {
     });
     settle_frames(&mut rt);
     assert!(rt.state.preview.active);
-    assert_eq!(
-        note(&rt).as_deref(),
-        Some("1 comment on this file · M to read")
-    );
+    assert_eq!(note(&rt).as_deref(), Some("1 comment on this file"));
     let first = rt.state.all_comments[0].id;
     assert_eq!(rt.state.all_comments[0].anchor_kind, AnchorKind::File);
     assert!(
@@ -11328,26 +11338,37 @@ fn an_image_preview_says_that_the_file_has_comments() {
     });
     settle_frames(&mut rt);
     assert!(rt.state.preview.active);
-    assert_eq!(
-        note(&rt).as_deref(),
-        Some("1 comment on this file · M to read")
-    );
+    assert_eq!(note(&rt).as_deref(), Some("1 comment on this file"));
     rt.update(|s, _| s.resolve_comment(first));
     settle_frames(&mut rt);
     assert_eq!(
         note(&rt).as_deref(),
-        Some("1 comment on this file, 1 resolved · M to read")
+        Some("1 comment on this file, 1 resolved")
     );
     let second = store_file_comment(&rt.state, IMAGE, "And the old one was red.");
     rt.update(|s, _| s.reload_repo());
     settle_frames(&mut rt);
     assert_eq!(
         note(&rt).as_deref(),
-        Some("2 comments on this file, 1 resolved · M to read")
+        Some("2 comments on this file, 1 resolved")
     );
 
-    // Pressing the note does what `M` does: the placeholder, with the comments under it.
+    // Pressing the note opens the comments beside the picture, which stays.
+    assert!(!rt.state.shows_panel_tab(InspectorTab::Comments));
     click_then_frame(&mut rt, COMMENTS_NOTE_KEY);
+    settle_frames(&mut rt);
+    assert!(rt.state.preview.active);
+    assert!(rt.state.shows_panel_tab(InspectorTab::Comments));
+    let on_file = rt.state.focused.as_ref().unwrap().comments[0].id;
+    assert_eq!(rt.state.comment_cursor, Some(CommentKey::Local(on_file)));
+    for id in [first, second] {
+        let card = crate::comments_ui::comment_card_key(id);
+        assert!(rt.find(&card).is_some(), "{card}");
+    }
+
+    // `M` leads to the placeholder, with the comments under it.
+    rt.update(|s, _| s.inspector_open = false);
+    window_key(&mut rt, Key::Text("M".into()), shift());
     settle_frames(&mut rt);
     assert!(!rt.state.preview.active);
     assert_eq!(note(&rt), None);
@@ -11575,8 +11596,9 @@ fn the_mode_is_remembered_and_only_a_changed_image_has_it() {
         assert!(rt.find(key).is_some(), "missing {key}");
     }
     assert!(rt.find("compare-frame").is_none());
+    let caption = |side: &str| text_of_key(&rt, &format!("preview-caption-{side}"));
     assert!(
-        text_of_key(&rt, "preview-image-facts").starts_with("Change: 8×6 → 12×4 · "),
+        caption("old").contains(" · 8×6 · ") && caption("new").contains(" · 12×4 · "),
         "the size change is said above the pictures"
     );
 
@@ -11792,7 +11814,7 @@ fn the_stacked_modes_share_one_zoom_and_the_stage_keeps_its_place() {
     let stage_top = rect(&rt, "preview-stage-old")[1];
     assert_eq!(
         text_of_key(&rt, COMMENTS_NOTE_KEY),
-        "1 comment on this file · M to read"
+        "1 comment on this file"
     );
 
     // Every other mode: the note about the comments is where it was, so is the bar, and the
@@ -11823,10 +11845,10 @@ fn the_stacked_modes_share_one_zoom_and_the_stage_keeps_its_place() {
         settle_comparison(&mut rt);
         assert!(zoomed(&rt), "{:?}", compare_mode(&rt));
     }
-    // Fit and the button of the bar act on it too.
+    // Fit and the button on the stage act on it too.
     window_key(&mut rt, Key::Text("0".into()), plain());
     assert!(!zoomed(&rt));
-    click(&mut rt, "btn-zoom-in");
+    press_on_stage(&mut rt, "compare-stage", "Zoom in");
     settle_frames(&mut rt);
     assert!(zoomed(&rt));
     rt.update(|s, tx| s.zoom_preview(ZoomStep::Fit, tx));
@@ -11947,8 +11969,8 @@ fn a_picture_is_fitted_stepped_shown_at_its_own_size_and_panned_about_the_middle
         shows(&mut rt, 0.25, [0.0; 2], "as small as it goes");
         click(&mut rt, "btn-zoom-actual");
         shows(&mut rt, own_size, [0.0; 2], "100% from the bar");
-        click(&mut rt, "btn-zoom-fit");
-        shows(&mut rt, 1.0, [0.0; 2], "fit from the bar");
+        press_on_stage(&mut rt, stage_key, "Fit");
+        shows(&mut rt, 1.0, [0.0; 2], "fit from the stage");
 
         // Another width of the pane fits the picture to it.
         rt.update(|s, _| s.nav_open = false);
@@ -12337,7 +12359,7 @@ fn the_scenes_show_a_binary_file_with_comments_and_change_no_other_file() {
     assert!(rt.state.preview.active);
     assert_eq!(
         text_of_key(&rt, COMMENTS_NOTE_KEY),
-        "2 comments on this file · M to read"
+        "2 comments on this file"
     );
     assert!(rt.state.all_comments.is_empty());
 
@@ -14094,6 +14116,9 @@ fn the_window_draws_before_the_change_list_and_stats_fill_in_place() {
     let texts = frame_texts(&rt);
     assert!(texts.iter().any(|t| t == "Listing changes..."), "{texts:?}");
     assert!(!texts.iter().any(|t| t.contains("pricing")));
+    // Nothing is counted yet and there is no file to choose.
+    assert!(!texts.iter().any(|t| t.ends_with(" reviewed")), "{texts:?}");
+    assert!(!texts.iter().any(|t| t.contains("a file")), "{texts:?}");
 
     // The list arrives: every row, with a mark where its line counts will be. Its first
     // file and the stats are asked for.
@@ -19606,6 +19631,8 @@ fn a_new_step_of_the_fetch_wakes_the_window_and_shows_in_the_prompt() {
 
 #[test]
 fn the_overview_says_a_sync_is_on_its_way_instead_of_asking_for_one() {
+    use crate::activity_ui::STATUS_ACTIVITY_KEY;
+
     let fx = create_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
     state.inspector_open = true;
@@ -19614,10 +19641,41 @@ fn the_overview_says_a_sync_is_on_its_way_instead_of_asking_for_one() {
     assert_eq!(activity_label(&rt, "pr-sync-activity"), None);
     rt.update(|s, _| s.mark_external_work_for_scene(true, false));
     rt.frame(1.0 / 60.0);
-    assert_eq!(
-        activity_label(&rt, "pr-sync-activity").as_deref(),
-        Some("Syncing the pull request and its issues…")
-    );
+    let syncing = Some("Syncing the pull request and its issues…");
+    assert_eq!(activity_label(&rt, "pr-sync-activity").as_deref(), syncing);
+
+    // Once: the status bar says it where the page does not.
+    assert_eq!(activity_label(&rt, STATUS_ACTIVITY_KEY), None);
+    rt.update(|s, _| s.show_tab(crate::frame_ui::WindowTab::Changes, None));
+    frames(&mut rt);
+    assert_eq!(activity_label(&rt, STATUS_ACTIVITY_KEY).as_deref(), syncing);
+}
+
+#[test]
+fn what_went_wrong_does_not_look_like_a_hint() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = runtime(state, true);
+    let theme = crate::GuiTheme::from_core(&rt.state.resolved_theme(true));
+    let bar = |rt: &Runtime<AppState>, says: &str| {
+        let mut elements = rt.elements().into_iter();
+        elements
+            .find(|e| e.path.contains("status-bar/") && e.text.as_deref() == Some(says))
+            .unwrap_or_else(|| panic!("the status bar does not say {says}"))
+            .text_color
+    };
+    rt.update(|s, _| {
+        s.hold_pending_load("src/pricing.rs");
+        s.fail_pending_load("Permission denied");
+    });
+    settle(&mut rt);
+    let failed = "Failed to load src/pricing.rs: Permission denied";
+    assert_eq!(bar(&rt, failed), Some(theme.crit));
+
+    // What is said next is no failure, also when it is said in the same place.
+    rt.update(|s, _| s.status_message = Some("Copied.".to_string()));
+    settle(&mut rt);
+    assert_eq!(bar(&rt, "Copied."), Some(theme.muted));
 }
 
 #[test]
@@ -24468,7 +24526,10 @@ fn a_file_the_agent_puts_back_stays_on_screen_and_an_earlier_change_is_not_its_d
     rt.update(|s, _| s.look_at_shown_file(s.agent_at_work()));
     frames(&mut rt);
     let drawn = drawn_text(&rt);
-    assert!(drawn.contains("Changes detected"), "{drawn}");
+    assert!(
+        drawn.contains("pricing.rs changed on disk. You are still reading the text from before."),
+        "{drawn}"
+    );
     assert!(!drawn.contains("while opencode was working"), "{drawn}");
     // An edit of its own names it after all.
     agent_edits_pricing(&mut rt, &fx, "// mine\n// and more\n");
@@ -24517,7 +24578,8 @@ fn a_look_at_the_file_that_waits_for_a_load_is_taken_when_the_load_has_ended() {
             state.apply_worker_resp(answer);
             state.settle();
             assert!(state.dirty_banner, "{what}");
-            assert_eq!(state.changed_file_notice().is_some(), names_agent, "{what}");
+            let notice = state.changed_file_notice().expect("it says what changed");
+            assert_eq!(notice.contains("opencode"), names_agent, "{what}: {notice}");
             assert!(state.look_after_load.is_none(), "{what}");
         }
     }
@@ -29118,6 +29180,16 @@ fn two_far_apart_hunks_stay_colored_under_tight_budget_without_restart_loop() {
 fn for_each_scene(
     fx: &Fixture,
     dark: bool,
+    look: impl FnMut(&'static str, &mut Runtime<AppState>),
+) {
+    for_each_scene_in(fx, dark, false, look);
+}
+
+/// The same with or without the system's reduced motion, from before a scene is set up.
+fn for_each_scene_in(
+    fx: &Fixture,
+    dark: bool,
+    reduced_motion: bool,
     mut look: impl FnMut(&'static str, &mut Runtime<AppState>),
 ) {
     // Workspace scenes can share one runtime (reset by each scene setup).
@@ -29125,6 +29197,7 @@ fn for_each_scene(
     assert!(state.startup_error.is_none(), "{:?}", state.startup_error);
     let (nav, inspector) = (state.nav_open, state.inspector_open);
     let mut rt = runtime(state, dark);
+    rt.set_system_reduced_motion(reduced_motion);
     for &(scene_name, setup) in workspace_scenes() {
         rt.update(|s, _| {
             // A scene that hides a pane hides it for itself.
@@ -29150,11 +29223,105 @@ fn for_each_scene(
         };
         let state = AppState::from_config(fx.config.clone(), false);
         let mut rt = Runtime::new(state, view, size, Env::new(dark, 2.0));
+        rt.set_system_reduced_motion(reduced_motion);
         rt.frame(0.0);
         rt.update(|s, _| setup(s));
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
         look(scene_name, &mut rt);
+    }
+}
+
+/// Where everything on screen is drawn.
+fn drawn_places(rt: &Runtime<AppState>) -> std::collections::BTreeMap<String, [f32; 4]> {
+    let elements = rt.elements().into_iter().filter(|e| !e.exiting);
+    let keyed = elements.filter_map(|e| Some((e.path, e.key?)));
+    keyed
+        .filter_map(|(path, key)| Some((path, rt.presented(&key)?.0)))
+        .collect()
+}
+
+/// What is drawn in another place after some time in which nothing was done.
+fn moved_since(
+    before: &std::collections::BTreeMap<String, [f32; 4]>,
+    rt: &Runtime<AppState>,
+) -> Option<String> {
+    let mut after = drawn_places(rt).into_iter();
+    after.find_map(|(path, to)| {
+        let from = before.get(&path)?;
+        let far = from
+            .iter()
+            .zip(to)
+            .any(|(from, to)| (from - to).abs() > 0.5);
+        far.then(|| format!("{path}: {from:?} to {to:?}"))
+    })
+}
+
+#[test]
+fn with_reduced_motion_nothing_moves_on_any_scene() {
+    let fx = create_fixture();
+    let mut moving = Vec::new();
+    for_each_scene_in(&fx, true, true, |scene, rt| {
+        // What comes up fades in and what was there fades out, each in its place. After that a
+        // scene stands still.
+        for _ in 0..5 {
+            rt.frame(0.2);
+        }
+        let before = drawn_places(rt);
+        for _ in 0..3 {
+            rt.frame(0.2);
+        }
+        let moved = moved_since(&before, rt);
+        if rt.animating() || moved.is_some() {
+            moving.push(format!("{scene}: {moved:?}"));
+        }
+    });
+    assert!(moving.is_empty(), "{}", moving.join("\n"));
+}
+
+#[test]
+fn with_reduced_motion_what_is_opened_is_there_at_once() {
+    let fx = create_fixture();
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+    rt.set_system_reduced_motion(true);
+    frames(&mut rt);
+    type Step = (&'static str, fn(&mut AppState));
+    let steps: [Step; 10] = [
+        ("the side panel", |s| s.toggle_side_panel()),
+        ("the list", |s| s.toggle_file_list()),
+        ("the Outline", |s| s.toggle_outline()),
+        ("the Overview", |s| {
+            s.show_tab(crate::frame_ui::WindowTab::Overview, None)
+        }),
+        ("the Code tab", |s| {
+            s.show_tab(crate::frame_ui::WindowTab::Changes, None)
+        }),
+        ("the palette", |s| s.palette_open = true),
+        ("a question", |s| {
+            s.palette_open = false;
+            s.open_about_modal();
+        }),
+        ("Settings", |s| {
+            s.close_about_modal();
+            s.open_settings();
+        }),
+        ("Home", |s| {
+            s.close_settings();
+            s.toggle_home();
+        }),
+        ("the review", |s| s.toggle_home()),
+    ];
+    for (what, step) in steps {
+        rt.update(|s, _| step(s));
+        // One frame that lays it out, and one that knows what was measured.
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let before = drawn_places(&rt);
+        for _ in 0..3 {
+            rt.frame(0.2);
+        }
+        assert_eq!(moved_since(&before, &rt), None, "{what} moved");
+        assert!(!rt.animating(), "{what} is still moving");
     }
 }
 

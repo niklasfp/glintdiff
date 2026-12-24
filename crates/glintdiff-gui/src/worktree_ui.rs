@@ -155,7 +155,7 @@ impl AppState {
             .spawn()
         {
             Ok(_) => self.status_message = Some(format!("Opened {} in {cmd}.", path.display())),
-            Err(e) => self.status_message = Some(format!("Failed to launch {cmd}: {e}")),
+            Err(e) => self.say_failed(format!("Failed to launch {cmd}: {e}")),
         }
     }
 

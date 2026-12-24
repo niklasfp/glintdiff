@@ -13,6 +13,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
 
+use glintdiff_core::preview::in_place_of_counts;
 use glintdiff_core::store::DerivedStatus;
 use rune::{
     Align, Color, Cursor, Drag, El, Key, KeyEvent, LiveRegion, LiveRev, Phase, PointerEvent, Shape,
@@ -578,7 +579,9 @@ impl AppState {
         let entry = self.entries.get(file.entry)?;
         let stat = &entry.stat;
         let mut facts = Vec::new();
-        if !stat.stats_pending && !stat.is_binary {
+        if let Some(said) = in_place_of_counts(stat) {
+            facts.push(said);
+        } else if !stat.stats_pending {
             facts.push(format!("+{} −{}", stat.additions, stat.deletions));
         }
         let hunks = self

@@ -507,7 +507,7 @@ impl AppState {
     /// switch had the last word in the status bar.
     pub(crate) fn say_review_not_sent(&mut self) {
         if let Some(failure) = self.changes.finish.failure.take() {
-            self.status_message = Some(failure);
+            self.say_failed(failure);
         }
     }
 

@@ -204,7 +204,7 @@ fn report_on_github(st: &mut AppState, tx: &mut Tx) {
     if let Some(url) = st.crash_issue_url()
         && let Err(e) = tx.open_url(&url)
     {
-        st.status_message = Some(format!("Could not open the browser: {e}"));
+        st.say_failed(format!("Could not open the browser: {e}"));
     }
 }
 
