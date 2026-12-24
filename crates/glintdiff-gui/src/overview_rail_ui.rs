@@ -525,8 +525,8 @@ impl AppState {
         let line_count = lines.len();
         let weighted = columns > 0;
         // Only overlay the review's diff, comments, and PR threads when Source view shows the
-        // review's head revision — never when peeled back to an older commit or browsing a ref.
-        let matches_review_head = self.source_rev.is_none() && !self.is_read_only_browse();
+        // review's head revision — never when peeled back to an older commit.
+        let matches_review_head = self.source_rev.is_none();
         let focused_match = if matches_review_head {
             self.focused.as_ref().filter(|f| f.stat.path == source.path)
         } else {

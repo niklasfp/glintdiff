@@ -1,5 +1,5 @@
 //! Outline: the symbols of the file in the main pane, as a section below the list of files on
-//! the left, on every tab that shows a file. The tree, the search in it and the cursor are
+//! the left, on every side of the Code tab. The tree, the search in it and the cursor are
 //! `glintdiff_core::symbol_list::SymbolList`; this module feeds it, sizes the section and draws
 //! it.
 //!
@@ -32,6 +32,7 @@ use rune::{
 };
 use rune_kit::{Kit, TextInput};
 
+use crate::code_sides::CODE_SIDES;
 use crate::focus_ui::{Move, NAV_PANE_KEY, pane_region, pane_ring};
 use crate::frame_ui::WindowTab;
 use crate::pane_line::PaneLine;
@@ -82,8 +83,8 @@ pub struct OutlineUi {
     hidden: bool,
     /// How high the reader made it.
     height: Option<f32>,
-    /// It has the keyboard of the left pane, by view: each tab keeps its own.
-    keyboard: [bool; 2],
+    /// It has the keyboard of the left pane, by side of the Code tab: each keeps its own.
+    keyboard: [bool; CODE_SIDES.len()],
     /// How high the left pane is, once it was laid out, and the window.
     room: Cell<Option<f32>>,
     pub(crate) window_height: Cell<f32>,
@@ -135,22 +136,28 @@ struct Followed {
     row: Option<usize>,
 }
 
+/// What the reader has looked for in the Outline of a file, and where its cursor is.
+#[derive(Debug)]
+pub(crate) struct OutlineSearch {
+    path: String,
+    query: String,
+    changed_only: bool,
+    cursor: usize,
+}
+
 impl OutlineUi {
     /// The section of the next review in the window: as it was, for another file.
     pub(crate) fn for_another_review(&mut self) -> Self {
         Self {
-            keyboard: [false; 2],
+            keyboard: Default::default(),
             followed: None,
             ..std::mem::take(self)
         }
     }
 }
 
-fn view_index(view: WorkspaceView) -> usize {
-    match view {
-        WorkspaceView::Review => 0,
-        WorkspaceView::Repo => 1,
-    }
+fn side_index(side: WindowTab) -> usize {
+    CODE_SIDES.iter().position(|&s| s == side).unwrap_or(0)
 }
 
 impl AppState {
@@ -183,6 +190,31 @@ impl AppState {
         if self.symbol_filter.text != self.symbols.query() {
             self.symbol_filter = TextEdit::new(self.symbols.query());
         }
+    }
+
+    /// The Outline as it is of the file in the pane, before that file is put aside.
+    pub(crate) fn outline_search(&self) -> Option<OutlineSearch> {
+        Some(OutlineSearch {
+            path: self.symbols.path()?.to_string(),
+            query: self.symbols.query().to_string(),
+            changed_only: self.symbols.changed_only(),
+            cursor: self.symbols.cursor(),
+        })
+    }
+
+    /// The file is back in the pane, and its Outline as the reader left it.
+    pub(crate) fn restore_outline_search(&mut self, search: OutlineSearch) {
+        if self.symbols.path() == Some(search.path.as_str()) {
+            self.symbols.set_changed_only(search.changed_only);
+            self.set_symbol_filter(&search.query);
+            self.symbols.set_cursor(search.cursor);
+        }
+    }
+
+    /// The next file in the pane is not the one the list has followed, also when it is another
+    /// version of the same one.
+    pub(crate) fn outline_follows_afresh(&mut self) {
+        self.outline.followed = None;
     }
 
     // ----- The section --------------------------------------------------------------------
@@ -227,13 +259,18 @@ impl AppState {
 
     /// Whether the keys of the left pane go to the Outline and not to the files above it.
     pub fn outline_has_keyboard(&self) -> bool {
-        self.outline.keyboard[view_index(self.view())]
+        self.outline.keyboard[side_index(self.code_side())]
             && self.focused_pane() == FocusPane::Files
             && self.outline_shown()
     }
 
+    /// Whether the keys of the left pane go to the list above the Outline.
+    pub(crate) fn list_has_keyboard(&self) -> bool {
+        self.focused_pane() == FocusPane::Files && !self.outline_has_keyboard()
+    }
+
     fn set_outline_keyboard(&mut self, has: bool) {
-        self.outline.keyboard[view_index(self.view())] = has;
+        self.outline.keyboard[side_index(self.code_side())] = has;
     }
 
     /// The files get the keys of the left pane.
@@ -241,7 +278,7 @@ impl AppState {
         self.set_outline_keyboard(false);
     }
 
-    /// Whether the Outline belongs to what is on screen: its tab and its list show and it is
+    /// Whether the Outline belongs to what is on screen: a side of the Code tab and its list show and it is
     /// not put away. A window can be too low to draw it all the same.
     pub fn outline_is_on(&self) -> bool {
         !self.outline.hidden && self.tab_shows_file() && self.list_shown()
@@ -260,7 +297,7 @@ impl AppState {
     pub fn hide_outline(&mut self) {
         let had_keyboard = self.outline_has_keyboard();
         self.outline.hidden = true;
-        self.outline.keyboard = [false; 2];
+        self.outline.keyboard = Default::default();
         self.outline.followed = None;
         self.sync_symbol_list();
         if had_keyboard {
@@ -268,13 +305,11 @@ impl AppState {
         }
     }
 
-    /// Brings the Outline on screen, on a tab that shows a file. Returns whether the window has
+    /// Brings the Outline on screen, from the Overview on the side Changed. Returns whether the window has
     /// room for it, and says so when it has not.
     fn show_outline(&mut self) -> bool {
-        match self.tab() {
-            WindowTab::Overview => self.show_tab(WindowTab::Changes, None),
-            WindowTab::History => self.show_tab(WindowTab::Code, None),
-            WindowTab::Changes | WindowTab::Code => {}
+        if self.tab() == WindowTab::Overview {
+            self.show_tab(WindowTab::Changes, None);
         }
         if !self.list_shown() {
             self.toggle_file_list();
@@ -444,8 +479,12 @@ impl AppState {
             return;
         };
         self.symbols.select_item(item);
+        if self.reads_commit() {
+            self.go_to_line_in_commit(path, side, line, tx);
+            return;
+        }
         if side == DiffSide::Old && self.view() == WorkspaceView::Repo {
-            // Code shows the file as it is: what was removed from it is in the changes.
+            // All files shows the file as it is: what was removed from it is in the changes.
             if let Some(here) = self.current_jump_location() {
                 self.jump_history.push(here);
             }
@@ -577,7 +616,7 @@ fn filter_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 // ----- The pane ---------------------------------------------------------------------------
 
-/// The left pane of a tab that shows a file: `header` and `list`, whichever list it is, and the
+/// The pane of the list on the left, below the switch of the sides: `header` and `list`, whichever list it is, and the
 /// Outline below them.
 pub(crate) fn pane_with_outline(
     s: &AppState,
@@ -596,15 +635,15 @@ pub(crate) fn pane_with_outline(
         .child(kit.scroll_bar(list));
     // Where there is no Outline, the pane as a whole has the ring.
     let in_parts = s.outline_shown();
-    if in_parts && s.focused_pane() == FocusPane::Files && !s.outline_has_keyboard() {
+    if in_parts && s.list_has_keyboard() {
         files = files.child(pane_ring(theme));
     }
     let height = s.outline_height();
     let pane = col()
         .key(NAV_PANE_KEY)
-        .w(s.list_width())
-        .h_full()
-        .fill(theme.panel)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
         .on_layout_tx(|st: &mut AppState, rect, tx: &mut Tx| {
             let before = st.outline_height();
             st.outline.room.set(Some(rect[3]));

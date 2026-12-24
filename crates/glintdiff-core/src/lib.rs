@@ -483,6 +483,8 @@ fn resolve_review(
             } else {
                 None
             };
+            // The files at a commit are compared with nothing, whatever the app was started with.
+            let cli_base = cli_base.filter(|_| !refs::BrowseRef::is_target(target));
             git.resolve_range_context(cli_base, base, head, &name, base_name.as_deref())
                 .map_err(|e| match (&e, &key) {
                     (CoreError::InvalidRef(rev), Some(key)) if rev == head => {
@@ -1472,22 +1474,43 @@ impl ReviewWorkspace {
         let (hunk_statuses, hunk_progress) =
             derive_hunk_statuses(file_saved, file_status, &saved_hunks, &hunk_keys);
 
-        let (symbols, changed_symbols) = if blobs.is_binary || blobs.truncated {
-            (Vec::new(), Vec::new())
-        } else {
-            let symbols = extract_symbols(&stat.path, &blobs.new_text);
-            let changed = Self::changed_symbols_in(
-                &stat.path,
-                &file_diff,
-                &blobs.old_text,
-                &blobs.new_text,
-                &symbols,
-            );
-            (symbols, changed)
-        };
-
+        let (symbols, changed_symbols) = Self::symbols_of(&stat, &blobs, &file_diff);
         let comments = self.comments_of_part(&stat.path)?;
+        let preview = Self::preview_of(&stat, &blobs);
 
+        let view = FocusedFileView {
+            preview,
+            stat,
+            blobs,
+            diff: file_diff,
+            hunk_statuses,
+            hunk_progress,
+            symbols,
+            changed_symbols,
+            file_status,
+            shown_reviewed,
+            comments,
+        };
+        Ok((view, behind))
+    }
+
+    /// The outline of the new version of a changed file, and what `diff` changed in it.
+    fn symbols_of(
+        stat: &FileChangeStat,
+        blobs: &FileBlobs,
+        diff: &FileDiff,
+    ) -> (Vec<AstSymbol>, Vec<ChangedSymbol>) {
+        if blobs.is_binary || blobs.truncated {
+            return (Vec::new(), Vec::new());
+        }
+        let symbols = extract_symbols(&stat.path, &blobs.new_text);
+        let (old, new) = (&blobs.old_text, &blobs.new_text);
+        let changed = Self::changed_symbols_in(&stat.path, diff, old, new, &symbols);
+        (symbols, changed)
+    }
+
+    /// What the two sides of a changed file can be previewed as.
+    fn preview_of(stat: &FileChangeStat, blobs: &FileBlobs) -> DiffPreview {
         // A side exists when its blob does: an added file has no old side to preview. A blob
         // over its read cap has a size but no bytes, and still names what it is. Only such a
         // side counts as cut off: bytes that were read are whole, also past the load limit.
@@ -1510,21 +1533,7 @@ impl ReviewWorkspace {
         if preview.new.is_none() && exists(blobs.new_bytes.as_deref(), blobs.new_size) {
             preview.old = None;
         }
-
-        let view = FocusedFileView {
-            preview,
-            stat,
-            blobs,
-            diff: file_diff,
-            hunk_statuses,
-            hunk_progress,
-            symbols,
-            changed_symbols,
-            file_status,
-            shown_reviewed,
-            comments,
-        };
-        Ok((view, behind))
+        preview
     }
 
     /// What `diff` changed among `symbols`, those of the new text, and what it removed.

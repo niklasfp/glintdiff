@@ -525,16 +525,16 @@ impl AppState {
 
     /// Opens the commit `oid` in the list of the review's commits, with its message and its
     /// files.
-    pub(crate) fn show_commit(&mut self, oid: String, tx: &mut Tx) {
+    pub(crate) fn show_commit_of_review(&mut self, oid: String) {
         if self.acts_on_drawn_repository() {
-            self.show_commits_of_review(Some(oid), tx);
+            self.show_commits_of_review(Some(oid));
         }
     }
 
     /// Shows the review's commits.
-    pub(crate) fn show_commits(&mut self, tx: &mut Tx) {
+    pub(crate) fn show_commits(&mut self) {
         if self.acts_on_drawn_repository() {
-            self.show_commits_of_review(None, tx);
+            self.show_commits_of_review(None);
         }
     }
 

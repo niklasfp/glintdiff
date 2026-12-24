@@ -130,7 +130,7 @@ fn the_keys_of_the_field_lead_into_the_list_and_out_of_the_filter() {
     press(&mut rt, Key::Escape, plain());
     assert!(!field_has_focus(&rt, TREE_FILTER_INPUT_KEY));
     assert_eq!(rt.state.focus, FocusPane::Files);
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     assert_eq!(rt.state.tab(), WindowTab::Code, "the list has the keyboard");
     text_key(&mut rt, "2");
 
@@ -285,12 +285,15 @@ fn a_filter_without_a_match_says_so_and_offers_to_go() {
 fn all_files_have_the_same_field_and_the_filters_of_code() {
     let fx = create_rows_fixture(6);
     let mut rt = window_of(&fx);
+    let (changed, all_files) = (WindowTab::Changes.key(), WindowTab::Code.key());
     let field = element_rect(&rt, TREE_FILTER_INPUT_KEY);
     assert!(!is_drawn(&rt, "chip-language"));
-    click(&mut rt, "scope-all");
+    click(&mut rt, all_files);
     settle(&mut rt);
-    assert_eq!(rt.state.tab(), WindowTab::Changes);
-    assert_eq!(element_rect(&rt, TREE_FILTER_INPUT_KEY), field);
+    assert_eq!(rt.state.tab(), WindowTab::Code);
+    // Below the choice between the files and a search, and else the same.
+    let [x, _, w, h] = element_rect(&rt, TREE_FILTER_INPUT_KEY);
+    assert_eq!([x, w, h], [field[0], field[2], field[3]]);
     assert!(is_drawn(&rt, "chip-language") && is_drawn(&rt, "chip-generated"));
     assert!(!is_drawn(&rt, ORDER_BUTTON_KEY));
     let all = rt.state.repo_files.len();
@@ -299,14 +302,19 @@ fn all_files_have_the_same_field_and_the_filters_of_code() {
     filter_by(&mut rt, "file_0002");
     assert_eq!(listed(&rt.state), ["gen/file_0002.txt"]);
     assert_eq!(count_shown(&rt), format!("1 of {all}"));
-    assert_eq!(rt.state.tab(), WindowTab::Changes, "gF stays here");
+    assert_eq!(rt.state.tab(), WindowTab::Code, "gF stays here");
     // The same text filters the other list.
-    click(&mut rt, "scope-changed");
+    click(&mut rt, changed);
     settle(&mut rt);
     assert_eq!(listed(&rt.state), ["gen/file_0002.txt"]);
+    text_key(&mut rt, "g");
+    text_key(&mut rt, "F");
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::Changes, "gF stays here");
+    assert!(field_has_focus(&rt, TREE_FILTER_INPUT_KEY));
 
     rt.update(|s, _| s.clear_list_search());
-    click(&mut rt, "scope-all");
+    click(&mut rt, all_files);
     settle(&mut rt);
     click(&mut rt, "chip-language");
     settle(&mut rt);
@@ -314,7 +322,7 @@ fn all_files_have_the_same_field_and_the_filters_of_code() {
     assert!(language.is_some());
     assert!(listed(&rt.state).len() < all);
     // A language is of all files only.
-    click(&mut rt, "scope-changed");
+    click(&mut rt, changed);
     settle(&mut rt);
     assert_eq!(listed(&rt.state).len(), rt.state.entries.len());
 }

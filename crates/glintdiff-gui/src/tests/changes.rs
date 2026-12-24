@@ -1,4 +1,4 @@
-//! The Changes tab: the bar of every file, the next file, the part of the review that is
+//! The side Changed: the bar of every file, the next file, the part of the review that is
 //! shown, and Finish review and Hand off beside the diff.
 
 use std::io::{Read, Write};

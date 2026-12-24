@@ -43,7 +43,8 @@ impl AppState {
         let (Some(focused), threads) = (&self.focused, self.pr_threads()) else {
             return Vec::new();
         };
-        if threads.is_empty() {
+        // A thread is on a line of the review, not of what one commit changed.
+        if threads.is_empty() || self.focused_rev.is_some() {
             return Vec::new();
         }
         review_threads::placed_in_file(

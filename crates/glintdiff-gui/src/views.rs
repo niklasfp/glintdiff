@@ -76,9 +76,7 @@ pub fn render_app(
     if let Some(notice) = crate::crash_ui::render_crash_notice(s, theme, kit) {
         page = page.child(notice);
     }
-    if s.view() == WorkspaceView::Repo
-        && s.is_read_only_browse()
-        && !s.covers_review()
+    if !s.covers_review()
         && let Some(banner) = render_browse_banner(s, theme, kit)
     {
         page = page.child(banner);
@@ -103,15 +101,26 @@ pub fn render_app(
         // The workspace stays mounted under Home: unmounting it would drop the scroll position
         // of every pane, and Home is only a look away from the review.
         let mut panes = row().key("workspace-body").w_full().grow(1.0).min_h(0.0);
-        let shown = s.panes();
-        if shown.list.is_some() {
-            panes = panes
-                .child(render_navigator(s, theme, kit))
+        // The list is as high as the page: nothing that comes and goes above the main pane, and
+        // no other height of the bar there, moves it.
+        let mut page_row = row().key("tab-page").w_full().grow(1.0).min_h(0.0);
+        if s.frame.drawn_tab.replace(Some(s.tab())) != Some(s.tab()) {
+            page_row = page_row.instant_changes();
+        }
+        if s.panes().list.is_some() {
+            let list = match s.tab() {
+                WindowTab::History => crate::commits_ui::render_list(s, theme, kit),
+                _ => render_navigator(s, theme, kit),
+            };
+            page_row = page_row
+                .child(crate::code_sides::list_column(s, list, theme, kit))
                 .child(crate::pane_line::render(s, PaneLine::List, theme));
         }
         panes = match s.tab() {
             WindowTab::Overview => panes.child(crate::overview_view::render(s, theme, kit)),
-            WindowTab::History => panes.children(crate::history_page::render_page(s, theme, kit)),
+            WindowTab::History => panes
+                .child(render_diff_pane(s, theme, kit, &syn))
+                .children(crate::commits_ui::render_message(s, theme, kit)),
             _ => panes.child(render_diff_pane(s, theme, kit, &syn)),
         };
         if s.panel_shown() {
@@ -123,10 +132,10 @@ pub fn render_app(
                 });
         }
         let mut body = col()
-            .key("tab-page")
-            .w_full()
+            .key("page-column")
             .grow(1.0)
-            .min_h(0.0)
+            .min_w(0.0)
+            .h_full()
             .children(
                 (s.tab() != WindowTab::Overview).then(|| crate::frame_ui::page_bar(s, theme, kit)),
             );
@@ -137,6 +146,7 @@ pub fn render_app(
         body = body
             .children(crate::changes_ui::scope_note(s, theme, kit))
             .child(panes);
+        let mut body = page_row.child(body);
         if s.covers_review() {
             // Nothing in the covered review can be clicked, scrolled or focused, and assistive
             // technology does not read it.
@@ -282,7 +292,8 @@ pub(crate) fn wrap_when_enlarged(controls: El, theme: &GuiTheme) -> El {
     }
 }
 
-/// The banner of Browse-at-Ref: what is read, that it is read-only, and the one step back.
+/// The banner over the files at a commit: what is read, that it is read-only, and the one step
+/// back.
 fn render_browse_banner(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
     let browse = s.browse_ref()?;
     Some(
@@ -301,21 +312,7 @@ fn render_browse_banner(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El>
                     .color(theme.info),
             )
             .child(el().grow(1.0))
-            .child(
-                row()
-                    .key("browse-ref-return")
-                    .px(8.0)
-                    .py(3.0)
-                    .radius(4.0)
-                    .fill(theme.selected_bg)
-                    .cursor(Cursor::Pointer)
-                    .on_press(|st: &mut AppState| st.return_to_working_tree())
-                    .child(
-                        text("Return to working tree")
-                            .font(theme.small(kit))
-                            .color(theme.accent),
-                    ),
-            ),
+            .child(crate::commits_ui::back_to_review(theme, kit)),
     )
 }
 
@@ -350,40 +347,13 @@ fn render_dirty_banner(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 }
 
 fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    if s.branches_shown() {
-        return crate::branches_ui::render_navigator(s, theme, kit);
-    }
     if s.search_list_shown() {
         return crate::search_ui::render_search_list(s, theme, kit);
     }
-    let scope_pill = |id: &'static str, sc: NavScope| {
-        let active = s.nav_scope == sc;
-        row()
-            .key(id)
-            .px(7.0)
-            .py(2.0)
-            .radius(4.0)
-            .cursor(Cursor::Pointer)
-            .fill(if active { theme.selected_bg } else { theme.bar })
-            .border(
-                1.0,
-                if active {
-                    theme.accent
-                } else {
-                    theme.border_subtle
-                },
-            )
-            .on_press(move |st: &mut AppState| st.set_nav_scope(sc))
-            .child(text(sc.label()).font(theme.small(kit)).color(if active {
-                theme.accent
-            } else {
-                theme.muted
-            }))
-    };
-
     let header = col()
         .w_full()
-        .padding(8.0)
+        .px(8.0)
+        .py(8.0)
         .gap(6.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
         .children(
@@ -391,13 +361,10 @@ fn render_navigator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 .then(|| crate::changes_ui::scope_button(s, theme, kit))
                 .flatten(),
         )
-        .child(if s.view() == WorkspaceView::Review {
-            wrap_when_enlarged(row().w_full().gap(4.0).center_y(), theme)
-                .child(scope_pill("scope-changed", NavScope::Changed))
-                .child(scope_pill("scope-all", NavScope::AllFiles))
-        } else {
-            crate::search_ui::list_segments(s, theme, kit)
-        })
+        .children(
+            (s.view() == WorkspaceView::Repo)
+                .then(|| crate::search_ui::list_segments(s, theme, kit)),
+        )
         .child(crate::list_header::render(s, s.nav_scope, theme, kit));
 
     let list = col().w_full().padding(6.0).gap(2.0);
@@ -512,7 +479,7 @@ fn nav_row_el(s: &AppState, rows: &NavRows, index: usize, theme: &GuiTheme, kit:
 /// Marks the heading or folder the navigator's cursor rests on, while the navigator has the
 /// keyboard. (On a file the cursor is the selection, which the file's row shows.)
 fn nav_cursor_mark(row: El, s: &AppState, heading: &NavHeading, theme: &GuiTheme) -> El {
-    if s.focused_pane() == FocusPane::Files && s.nav_cursor_is_on(heading) {
+    if s.list_has_keyboard() && s.nav_cursor_is_on(heading) {
         row.fill(theme.selected_bg).border(1.0, theme.border_focus)
     } else {
         row
@@ -665,7 +632,7 @@ const ROW_FOLDER_KEY: &str = "folder";
 
 /// A path as the row of a list has it: the name first, whole while the row has room for it, and
 /// the folder after it in what is left, where its first parts give way.
-fn name_and_folder(path: &str, theme: &GuiTheme, kit: &Kit) -> El {
+pub(crate) fn name_and_folder(path: &str, theme: &GuiTheme, kit: &Kit) -> El {
     let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
     let line = row()
         .key(ROW_PATH_KEY)
@@ -700,7 +667,7 @@ fn name_and_folder(path: &str, theme: &GuiTheme, kit: &Kit) -> El {
 }
 
 /// The part of [`name_and_folder`] that is cut first.
-fn cut_part(path: &str) -> String {
+pub(crate) fn cut_part(path: &str) -> String {
     let part = match path.contains('/') {
         true => ROW_FOLDER_KEY,
         false => ROW_NAME_KEY,
@@ -871,9 +838,9 @@ fn file_path(path: &str, room: f32, theme: &GuiTheme, kit: &Kit) -> El {
 }
 
 fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme) -> El {
-    if s.view() == WorkspaceView::Repo && s.history.inspector.is_some() {
-        return crate::history_page::render_commit(s, FocusPane::Diff, theme, kit);
-    }
+    // What one commit changed is read, not reviewed: the head over it says so, and nothing that
+    // writes to the review is offered.
+    let of_commit = s.reads_commit();
     if s.main_view_mode == MainViewMode::Source
         && let Some(ref sv) = s.source_view
     {
@@ -881,6 +848,9 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
     }
 
     let Some(focused) = &s.focused else {
+        if of_commit {
+            return crate::commits_ui::render_empty_pane(s, theme, kit);
+        }
         let hint = match s.pending_load() {
             Some(load) => format!("Loading {}...", load.path),
             None => "Select a changed file from the navigator to inspect its diff.".to_string(),
@@ -919,13 +889,21 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
             .child(path_column(
                 &focused.stat.path,
                 narrow,
-                mark_button_width(mark, theme),
+                if of_commit {
+                    0.0
+                } else {
+                    mark_button_width(mark, theme)
+                },
                 s,
                 theme,
                 kit,
             ))
             .child(
-                text(if has_file {
+                text(if !has_file {
+                    "Submodule".to_string()
+                } else if of_commit {
+                    format!("+{} -{}", focused.diff.additions, focused.diff.deletions)
+                } else {
                     format!(
                         "+{} -{} · {}/{} hunks",
                         focused.diff.additions,
@@ -933,13 +911,11 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
                         focused.hunk_progress.reviewed_hunks,
                         focused.hunk_progress.total_hunks
                     )
-                } else {
-                    "Submodule".to_string()
                 })
                 .font(theme.small(kit))
                 .color(theme.muted),
             )
-            .child(
+            .children((!of_commit).then(|| {
                 row()
                     .key("btn-file-comment")
                     .px(8.0)
@@ -951,8 +927,8 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
                         st.open_composer(None, None);
                         tx.focus_when_shown(COMPOSER_INPUT_KEY, false);
                     })
-                    .child(text("+ Comment").font(theme.small(kit)).color(theme.ink)),
-            )
+                    .child(text("+ Comment").font(theme.small(kit)).color(theme.ink))
+            }))
             .children(has_file.then(|| {
                 row()
                     .key("btn-view-source")
@@ -1018,20 +994,22 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
             // No Editor button in a pull request review (the file on disk is another version)
             // or at a path that is a submodule now (what is on disk there is its directory).
             .children(
-                (!s.shows_submodule_path() && s.config.target.is_checked_out()).then(|| {
-                    row()
-                        .key("btn-open-editor")
-                        .px(8.0)
-                        .py(4.0)
-                        .radius(5.0)
-                        .fill(theme.bar)
-                        .border(1.0, theme.border_subtle)
-                        .on_press(|st: &mut AppState| {
-                            let ln = st.active_diff_cursor.map(|(_, l, _)| l).unwrap_or(1);
-                            st.open_in_editor(ln);
-                        })
-                        .child(text("Editor").font(theme.small(kit)).color(theme.ink))
-                }),
+                (!of_commit && !s.shows_submodule_path() && s.config.target.is_checked_out()).then(
+                    || {
+                        row()
+                            .key("btn-open-editor")
+                            .px(8.0)
+                            .py(4.0)
+                            .radius(5.0)
+                            .fill(theme.bar)
+                            .border(1.0, theme.border_subtle)
+                            .on_press(|st: &mut AppState| {
+                                let ln = st.active_diff_cursor.map(|(_, l, _)| l).unwrap_or(1);
+                                st.open_in_editor(ln);
+                            })
+                            .child(text("Editor").font(theme.small(kit)).color(theme.ink))
+                    },
+                ),
             );
     let mark_button = row()
         .key("btn-mark-reviewed")
@@ -1053,7 +1031,7 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
         .child(beside_mark)
         // At the end of the first line, however many the others take.
-        .child(col().child(mark_button));
+        .children((!of_commit).then(|| col().child(mark_button)));
 
     let mut content = main_content("diff-content", 6.0);
 
@@ -1139,7 +1117,7 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
             ));
         }
         // What the assistant suggests for the file comes last.
-        for draft in s.suggestions() {
+        for draft in s.suggestions_in_diff().iter() {
             if crate::suggestion_ui::is_on(draft, &focused.stat.path) {
                 content = content.child(crate::suggestion_ui::render_in_diff(s, draft, theme, kit));
             }
@@ -1156,6 +1134,8 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
         .min_w(0.0)
         .h_full()
         .fill(theme.bg)
+        .children(crate::commits_ui::commit_head(s, theme, kit))
+        .children(crate::code_ui::review_line(s, theme, kit))
         .child(wrap_when_enlarged(file_header, theme));
     if !s.preview.active
         && let Some(notice) = syntax_cap_notice_el(s, theme, kit)
@@ -1196,7 +1176,7 @@ fn render_diff_pane(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme
     // A pane without the rows of a diff has no last row to go on from.
     let no_rows = s.preview.active || focused.has_no_lines();
     let pane = pane.children(
-        no_rows
+        (no_rows && s.tab() == WindowTab::Changes)
             .then(|| crate::changes_ui::next_file_footer(s, theme, kit))
             .flatten(),
     );
@@ -1323,11 +1303,11 @@ fn path_spans(path: &str, theme: &GuiTheme) -> Vec<rune::Span> {
 fn gone_file_sentence(s: &AppState, sv: &glintdiff_core::SourceFileView) -> Option<String> {
     let path = &sv.path;
     let nothing_read = sv.blob.bytes.is_none() && !sv.blob.truncated && !sv.blob.is_binary;
-    let of_review = s.source_rev.is_none() && !s.is_read_only_browse();
+    let of_review = s.source_rev.is_none();
     let change = s.entries.iter().filter(|_| of_review).find_map(|e| {
         let deleted = e.stat.kind == glintdiff_core::git::FileChangeKind::Deleted;
         if e.stat.path == *path && deleted {
-            Some(" It is deleted here: Changes (2) shows what was in it.".to_string())
+            Some(" It is deleted here: Changed (2) shows what was in it.".to_string())
         } else if let glintdiff_core::git::FileChangeKind::Renamed { from, .. } = &e.stat.kind {
             (from == path).then(|| format!(" It is {} now.", e.stat.path))
         } else {
@@ -1386,7 +1366,7 @@ fn render_source_pane(
         );
     }
 
-    if is_changed && s.view() == WorkspaceView::Review {
+    if is_changed && s.source_rev.is_none() {
         header = header.child(
             row()
                 .key("btn-view-diff")
@@ -1417,9 +1397,7 @@ fn render_source_pane(
     }
     if on_code {
         // Also on a file that is gone from here: its commits still have it.
-        header = header
-            .child(crate::file_time::history_button(s, theme, kit))
-            .children(crate::code_ui::see_in_changes_button(s, theme, kit));
+        header = header.child(crate::file_time::history_button(s, theme, kit));
     }
     header = header.flex_wrap();
     header = header.children(crate::preview::toggle_button(s, theme, kit));
@@ -1540,6 +1518,7 @@ fn render_source_pane(
         .min_w(0.0)
         .h_full()
         .fill(theme.bg)
+        .children(crate::code_ui::review_line(s, theme, kit))
         .child(wrap_when_enlarged(header, theme))
         .children(crate::file_time::render_strip(s, theme, kit));
     if !s.preview.active
@@ -1890,7 +1869,7 @@ fn diff_row_el(s: &AppState, rows: &DiffRows, index: usize, look: &RowLook) -> E
                 .get(hunk)
                 .copied()
                 .unwrap_or(DerivedStatus::Unreviewed);
-            render_hunk_header(hunk, header, status, stamp, theme, kit)
+            render_hunk_header(hunk, header, status, stamp, s.reads_commit(), theme, kit)
         }
         DiffRow::NextFile => crate::changes_ui::next_file_row_el(s, stamp, theme, kit),
         DiffRow::Line { hunk, line } => {
@@ -2102,9 +2081,9 @@ fn source_row_el(s: &AppState, lines: &SourceLines, index: usize, look: &RowLook
         } else if mark.is_marked() {
             cell.cursor(Cursor::Pointer)
                 .help(if mark.comments > 0 {
-                    "Open this line in Changes (it has comments)"
+                    "Show this line in the review (it has comments)"
                 } else {
-                    "Open this line in Changes"
+                    "Show this line in the review"
                 })
                 .on_press(move |st: &mut AppState| {
                     if st.main_rows_are(stamp) {
@@ -2329,9 +2308,18 @@ fn render_hunk_header(
     header: &str,
     status: DerivedStatus,
     stamp: u64,
+    of_commit: bool,
     theme: &GuiTheme,
     kit: &Kit,
 ) -> El {
+    // A hunk of one commit is read: it has no mark and takes no note.
+    let name = if of_commit {
+        text(format!("Hunk {}", hunk_index + 1))
+            .font(theme.small(kit))
+            .color(theme.ink_secondary)
+    } else {
+        hunk_checkbox(hunk_index, status, stamp, theme, kit)
+    };
     row()
         .key(format!("hunk-hdr-{hunk_index}"))
         .w_full()
@@ -2341,7 +2329,7 @@ fn render_hunk_header(
         .center_y()
         .fill(theme.hunk_bg)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
-        .child(hunk_checkbox(hunk_index, status, stamp, theme, kit))
+        .child(name)
         .child(
             text(if status == DerivedStatus::Stale {
                 format!("changed after you reviewed it · {header}")
@@ -2358,7 +2346,7 @@ fn render_hunk_header(
             }),
         )
         .child(el().grow(1.0))
-        .child(
+        .children((!of_commit).then(|| {
             row()
                 .key(format!("hunk-comment-{hunk_index}"))
                 .px(6.0)
@@ -2375,8 +2363,8 @@ fn render_hunk_header(
                     text("Note")
                         .font(theme.small(kit))
                         .color(theme.ink_secondary),
-                ),
-        )
+                )
+        }))
 }
 
 /// The box of a hunk: checked while the hunk is reviewed as it is now.
@@ -3140,20 +3128,17 @@ pub(crate) fn render_file_info_body(s: &AppState, theme: &GuiTheme, kit: &Kit) -
                     })
             } else {
                 match &info.commit {
-                    Some(oid) => {
-                        let oid = oid.clone();
-                        crate::links_ui::linked_text(s, &info.value, theme)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .truncate()
-                            .font(theme.small(kit))
-                            .color(theme.ink)
-                            .cursor(Cursor::Pointer)
-                            .on_press(move |st: &mut AppState| {
-                                st.file_info_cursor = index;
-                                st.open_commit(oid.clone());
-                            })
-                    }
+                    Some(_) => crate::links_ui::linked_text(s, &info.value, theme)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(theme.small(kit))
+                        .color(theme.ink)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |st: &mut AppState| {
+                            st.file_info_cursor = index;
+                            st.dossier_activate();
+                        }),
                     None => text(info.value.clone())
                         .grow(1.0)
                         .min_w(0.0)
@@ -3286,22 +3271,31 @@ fn render_status_bar(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     });
     let on_page = on_page.flatten();
     let msg = s.status_message.as_deref().or(on_page.as_deref());
+    let hints = msg.is_none();
     let msg = msg.unwrap_or(
         match s.tab() {
             WindowTab::Overview => crate::overview_view::status_hints(s),
             WindowTab::Changes => {
-                "1-4 tabs · j/k move · n/p hunk · ] next file · v review file · x review hunk · c comment · i comments · m what is shown · \\ this line in Code · ⌘L switch to · ⌘K palette"
+                "1-4 views · j/k move · n/p hunk · ] next file · v review file · x review hunk · c comment · i comments · m what is shown · \\ this line in All files · ⌘L switch to · ⌘K palette"
             }
             WindowTab::Code => {
-                "1-4 tabs · j/k move · Enter open · gd/K definition · \\ this line in Changes · B blame · H file history · g/ search · gr uses · A assistant · ⌘L switch to · ⌘K palette"
+                "1-4 views · j/k move · Enter open · gd/K definition · Esc back to the review · \\ this line in the review · B blame · H file history · g/ search · gr uses · A assistant · ⌘L switch to · ⌘K palette"
             }
             WindowTab::History => {
-                "1-4 tabs · j/k move · Enter view changes · b browse here · gc branches/commits · f filter · a all branches · ⌘L switch to · ⌘K palette"
+                "1-4 views · j/k move · Enter open · ] next file · i message · b browse files here · f filter · Esc back to the review · ⌘L switch to · ⌘K palette"
             }
         },
     );
+    // The files at a commit have two of the sides, and no review to go over to.
+    let msg = match msg.strip_prefix("1-4 views") {
+        Some(rest) if hints && s.is_read_only_browse() => {
+            let rest = rest.replace(" · \\ this line in the review", "");
+            Cow::from(format!("3/4 views{rest}"))
+        }
+        _ => Cow::from(msg),
+    };
     let msg: Cow<'_, str> = if cfg!(target_os = "macos") || s.status_message.is_some() {
-        msg.into()
+        msg
     } else {
         msg.replace('⌘', "Ctrl+").into()
     };

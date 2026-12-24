@@ -9,9 +9,10 @@
 //! only has to be known to [`AppState::something_is_on_its_way`].
 
 use crate::AppState;
+use crate::open_items::FilesAsked;
 
 /// What was asked for last, and what the reader has done since.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct OnItsWay {
     /// The item that was asked for, when it is one of the strip.
     pub(crate) item: Option<u64>,
@@ -20,6 +21,8 @@ pub(crate) struct OnItsWay {
     /// The item that is only on the way to a pull request of its repository: nobody asked for
     /// the branch that is checked out there.
     pub(crate) passes: Option<u64>,
+    /// What the files at a commit were asked for with, when it is those.
+    pub(crate) files: Option<FilesAsked>,
     /// Home was opened since: it stays when what was asked for comes.
     pub(crate) covered: bool,
     /// Settings was opened since: it stays too, also when the Home it is over gives way.
@@ -60,12 +63,12 @@ impl AppState {
 
     /// Whether Home was opened after what is on its way was asked for.
     pub(crate) fn covered_since_asked(&self) -> bool {
-        self.on_its_way.is_some_and(|asked| asked.covered)
+        self.on_its_way.as_ref().is_some_and(|asked| asked.covered)
     }
 
     /// Whether Settings was opened after what is on its way was asked for.
     pub(crate) fn settings_since_asked(&self) -> bool {
-        self.on_its_way.is_some_and(|asked| asked.settings)
+        self.on_its_way.as_ref().is_some_and(|asked| asked.settings)
     }
 
     /// What was asked for is what shows: Settings and Home give way to it, each unless it was
@@ -82,7 +85,10 @@ impl AppState {
     /// Whether the repository on its way waits for a dialog that was opened after it was asked
     /// for: it would take the dialog away, and what is typed there would run as commands.
     pub(crate) fn repository_waits_for_dialog(&self) -> bool {
-        let opened_since = self.on_its_way.is_some_and(|asked| !asked.in_dialog);
+        let opened_since = self
+            .on_its_way
+            .as_ref()
+            .is_some_and(|asked| !asked.in_dialog);
         self.is_opening_repository() && self.question_open() && opened_since
     }
 
@@ -96,8 +102,9 @@ impl AppState {
     }
 
     /// What was asked for last, when that is `item` and it is still on its way.
-    pub(crate) fn asked_for_item(&self, item: u64) -> Option<OnItsWay> {
+    pub(crate) fn asked_for_item(&self, item: u64) -> Option<&OnItsWay> {
         self.on_its_way
+            .as_ref()
             .filter(|asked| asked.item == Some(item) && self.something_is_on_its_way())
     }
 

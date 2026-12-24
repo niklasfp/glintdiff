@@ -1,4 +1,4 @@
-//! The bar along the top of the Changes tab: every file of the review in the order of the
+//! The bar along the top of the side Changed: every file of the review in the order of the
 //! list, each as wide as its change is large.
 //!
 //! [`ReviewBar`] is what the bar shows, made once per change of the list, the review or the
@@ -720,7 +720,7 @@ fn draw_bands(
     shape
 }
 
-/// The bar, for the bar of the Changes page.
+/// The bar, for the bar of the side Changed.
 pub(crate) fn render(s: &AppState, theme: &GuiTheme) -> El {
     let (bar, version) = s.review_bar_versioned();
     let ui = &s.changes.bar;

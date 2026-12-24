@@ -1,6 +1,6 @@
 //! The line between two panes that is dragged to resize them: one drawing and one set of
-//! gestures for the panes of a review, the Outline below the files, a commit beside the
-//! commits, and Home.
+//! gestures for the panes of a review, the Outline below the lists, the message of a commit
+//! beside its diff, and Home.
 //!
 //! The line has a strip of its own in the layout, wider than what is drawn of it, so the
 //! pointer finds it and it never lies over a scroll bar beside it. It is drawn in the accent
@@ -11,8 +11,8 @@
 use glintdiff_core::focus::FocusPane;
 use rune::{Cursor, Drag, El, Key, KeyEvent, Orientation, Phase, Tx, col, el};
 
+use crate::commits_ui::{COMMIT_WIDTH, MAX_COMMIT_WIDTH, MIN_COMMIT_WIDTH};
 use crate::frame_ui::{MIN_MAIN_WIDTH, SPLITTER_WIDTH, WindowTab};
-use crate::history_page::{COMMIT_WIDTH, LIST_BESIDE_COMMIT, MAX_COMMIT_WIDTH, MIN_COMMIT_WIDTH};
 use crate::home_ui::HomePlace;
 use crate::theme::GuiTheme;
 use crate::{
@@ -47,11 +47,11 @@ pub enum PaneLine {
     List,
     /// Left of the side panel, or of the form in its place.
     Panel,
-    /// Left of the commit beside the commits.
+    /// Left of the message of a commit, beside its diff.
     Commit,
     /// Left of the details on Home.
     HomeDetails,
-    /// Between the files and the Outline. It lies across the pane and changes a height.
+    /// Between the list and the Outline. It lies across the pane and changes a height.
     Outline,
 }
 
@@ -89,7 +89,7 @@ impl PaneLine {
         match self {
             Self::List => "Width of the list",
             Self::Panel => "Width of the side panel",
-            Self::Commit => "Width of the commit",
+            Self::Commit => "Width of the message",
             Self::HomeDetails => "Width of the details",
             Self::Outline => "Height of the outline",
         }
@@ -140,13 +140,9 @@ impl AppState {
             PaneLine::HomeDetails => return self.home.details_range(),
             PaneLine::Outline => return self.outline_range().unwrap_or_default(),
         };
-        let beside = match self.tab() {
-            WindowTab::History => LIST_BESIDE_COMMIT,
-            _ => MIN_MAIN_WIDTH,
-        };
         let spare = self
             .main_pane_width()
-            .map_or(f32::INFINITY, |width| width - beside);
+            .map_or(f32::INFINITY, |width| width - MIN_MAIN_WIDTH);
         let most = most.min(self.pane_line_width(line) + spare).max(least);
         (least, most)
     }

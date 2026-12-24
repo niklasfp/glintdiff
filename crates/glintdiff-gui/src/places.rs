@@ -38,7 +38,7 @@ pub struct MainPlace {
     pub(crate) top: Option<(String, f64)>,
     /// How far down the rendered preview was, as a fraction, while it showed.
     pub(crate) preview: Option<f32>,
-    /// The commit whose version of the source was in the pane.
+    /// The commit whose version of the source was in the pane, or whose change of the file.
     pub(crate) rev: Option<String>,
     /// The source of a file on Changes that shows because the review does not change the file,
     /// and not because the reader asked for the source: once it is a change, its diff shows.
@@ -62,6 +62,15 @@ impl MainPlace {
             unchanged: false,
             expanded_gaps: BTreeMap::new(),
             expand_all_context: false,
+        }
+    }
+
+    /// The change of `path` in the commit `rev`, from wherever a file that is opened starts.
+    pub(crate) fn in_commit(path: String, rev: String) -> Self {
+        Self {
+            view: MainViewMode::Diff,
+            rev: Some(rev),
+            ..Self::in_source(path, 0)
         }
     }
 
@@ -203,7 +212,7 @@ impl AppState {
                 anchor.filter(|_| seen == Some(self.main_rows_stamp()))
             }),
             preview: self.preview.active.then(|| self.preview.preview_fraction()),
-            rev: self.source_rev.clone(),
+            rev: self.pane_rev().map(str::to_string),
             unchanged: self.main_view_mode == MainViewMode::Source
                 && self.view() == WorkspaceView::Review
                 && self.source_rev.is_none()
@@ -223,7 +232,7 @@ impl AppState {
             && self.shown_path() == Some(place.path.as_str())
             && self.main_view_mode == place.view
             && self.pane_holds(place.view)
-            && self.source_rev == place.rev
+            && self.pane_rev() == place.rev.as_deref()
             && self.pending_load().is_none()
             && !self.is_reloading()
     }
@@ -235,7 +244,11 @@ impl AppState {
     /// no diff to return to, unless its text from before is still being read.
     pub(crate) fn open_place(&mut self, place: MainPlace) -> bool {
         let changed = self.is_change(&place.path) || self.still_read_change(&place.path).is_some();
-        if place.view == MainViewMode::Diff && (!changed || self.view() != WorkspaceView::Review) {
+        let shows_diff = match place.rev {
+            Some(_) => self.reads_commit(),
+            None => changed && !self.reads_commit(),
+        };
+        if place.view == MainViewMode::Diff && !shows_diff {
             return false;
         }
         if place.unchanged && changed {
@@ -267,7 +280,8 @@ impl AppState {
             return true;
         }
         match (place.view, &place.rev) {
-            (MainViewMode::Diff, _) => self.select_file(&place.path),
+            (MainViewMode::Diff, Some(rev)) => self.load_commit_file(&place.path, rev),
+            (MainViewMode::Diff, None) => self.select_file(&place.path),
             (MainViewMode::Source, Some(rev)) => {
                 self.open_repo_file_at_rev(&place.path, rev, place.line);
             }

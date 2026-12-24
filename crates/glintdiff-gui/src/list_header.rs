@@ -1,6 +1,7 @@
 //! The header of the lists of files, the changed ones and all of the repository: the field that
 //! filters them by name, what of them is shown, and the order the changed ones are in. Every
-//! function takes which list is shown, so whatever chooses between the lists goes above it.
+//! function takes which list is shown, so whatever chooses between the lists goes above it. The
+//! commits have a header of their own (`commits_ui.rs`).
 
 use std::collections::HashSet;
 
@@ -12,6 +13,7 @@ use rune::{
 };
 use rune_kit::{Kit, TextInput};
 
+use crate::frame_ui::WindowTab;
 use crate::theme::GuiTheme;
 use crate::views::wrap_when_enlarged;
 use crate::{
@@ -137,8 +139,8 @@ impl AppState {
         }
     }
 
-    /// The keyboard goes to the filter of the list on screen (`gF`): on Changes and in Code
-    /// that of their list, elsewhere that of Code.
+    /// The keyboard goes to the filter of the list on screen (`gF`), and from the Overview to
+    /// that of all files.
     pub fn focus_tree_filter(&mut self) {
         if !self.tab_shows_file() {
             self.switch_workspace_view(WorkspaceView::Repo, None);
@@ -146,11 +148,14 @@ impl AppState {
         if !self.list_shown() {
             self.toggle_file_list();
         }
-        if self.view() == WorkspaceView::Repo {
+        if self.tab() == WindowTab::Code {
             self.show_code_list(crate::search_ui::CodeList::Files);
         }
         self.focus = FocusPane::Files;
-        self.pending_focus = Some(TREE_FILTER_INPUT_KEY);
+        self.pending_focus = Some(match self.reads_commit() {
+            true => crate::history_ui::COMMIT_FILTER_KEY,
+            false => TREE_FILTER_INPUT_KEY,
+        });
     }
 
     // ----- The order ----------------------------------------------------------------------

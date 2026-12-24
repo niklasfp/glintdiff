@@ -15,14 +15,16 @@ use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use tempfile::TempDir;
 
 mod agent;
+mod all_files;
 mod assistant;
 mod assistant_panel;
 mod changes;
 mod code;
 mod code_now;
+mod commits;
+mod files_at_commit;
 mod finish_rules;
 mod frame;
-mod history;
 mod home;
 mod home_cards;
 mod home_filter;
@@ -32,6 +34,8 @@ mod lists;
 mod narrow_panes;
 mod open_items;
 mod outline;
+mod outline_keyboard;
+mod outline_on_commits;
 mod overview;
 mod pane_line;
 mod permission_card;
@@ -45,6 +49,7 @@ mod settings_unsaved;
 mod shared_file;
 mod suggestions;
 mod switcher;
+mod switcher_refs;
 
 use crate::compare_ui::CompareMode;
 use crate::{
@@ -490,7 +495,7 @@ fn pr_and_jira_inspector_and_publish_confirmation_modal() {
     assert!(rt.find("issue-0-doc-0").is_some());
     assert!(drawn_text(&rt).contains("Clamp pct to 0..=100"));
 
-    // `P` opens Finish review beside the diff, on the Changes tab, and `Esc` puts it away.
+    // `P` opens Finish review beside the diff, on the side Changed, and `Esc` puts it away.
     let press = |rt: &mut Runtime<AppState>, key: Key| {
         let ev = KeyEvent {
             key,
@@ -687,6 +692,31 @@ fn code_nav_repo(repo: &Path) -> GuiConfig {
     }
 }
 
+/// The definition in the unchanged `src/utils.rs` opened on All files, and `Ctrl-o` leads back
+/// to the file of the review it was asked from.
+fn is_at_the_unchanged_definition_and_back(rt: &mut Runtime<AppState>, from: &str) {
+    settle(rt);
+    assert!(rt.state.peek_snippet.is_none());
+    assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::Code);
+    assert_eq!(rt.state.shown_path(), Some("src/utils.rs"));
+    assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Source);
+    let at = rt.state.highlighted_line.as_ref();
+    assert_eq!(
+        at.map(|(p, l, _)| (p.as_str(), *l)),
+        Some(("src/utils.rs", 2))
+    );
+    let back = KeyEvent {
+        key: Key::Text("o".into()),
+        mods: ctrl(),
+    };
+    rt.update(|s, tx| {
+        handle_key(s, &back, tx);
+    });
+    settle(rt);
+    assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::Changes);
+    assert_eq!(rt.state.shown_path(), Some(from));
+}
+
 #[test]
 fn interactive_code_navigation_cmd_click_gd_peek_picker_and_history() {
     let dir = tempfile::tempdir().unwrap();
@@ -733,7 +763,7 @@ fn interactive_code_navigation_cmd_click_gd_peek_picker_and_history() {
     assert_eq!(rt.state.selected_path.as_deref(), Some("src/app.rs"));
 
     // 3. `⌘+Click` (simulated via `set_nav_modifier_held(true)` + `Link` press on `format_total` at line 7)
-    //    resolves unchanged repo file `src/utils.rs:2` -> opens read-only peek modal!
+    //    resolves unchanged repo file `src/utils.rs:2` -> opens it on All files, and back.
     rt.update(|s, _| s.set_nav_modifier_held(true));
     rt.frame(1.0 / 60.0);
     let fmt_id = rt
@@ -748,13 +778,7 @@ fn interactive_code_navigation_cmd_click_gd_peek_picker_and_history() {
     rt.pointer_down(lx, ly);
     rt.pointer_up(lx, ly);
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.peek_snippet.is_some());
-    assert!(rt.find("peek-definition-dialog").is_some());
-    assert_eq!(rt.state.peek_snippet.as_ref().unwrap().path, "src/utils.rs");
-
-    // Close peek with Esc.
-    press(&mut rt, Key::Escape, Mods::default());
-    assert!(rt.state.peek_snippet.is_none());
+    is_at_the_unchanged_definition_and_back(&mut rt, "src/app.rs");
 
     // 4. `K` on line 6 (`let _ = a.ping();`) opens disambiguation picker modal with A::ping & B::ping!
     rt.state.nav_modifier_held = false;
@@ -971,7 +995,7 @@ fn assert_code_menu_offers_navigation(rt: &mut Runtime<AppState>) {
 }
 
 #[test]
-fn cmd_click_in_the_source_view_jumps_to_a_changed_file_and_peeks_into_an_unchanged_one() {
+fn cmd_click_in_the_source_view_jumps_to_a_changed_file_and_to_an_unchanged_one() {
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::from_config(code_nav_repo(dir.path()), false);
     let mut rt = window_runtime_with_modifiers(state);
@@ -1010,20 +1034,14 @@ fn cmd_click_in_the_source_view_jumps_to_a_changed_file_and_peeks_into_an_unchan
     );
     assert!(rt.state.peek_snippet.is_none());
 
-    // `format_total` on line 7 is defined in `src/utils.rs`, which it does not: a peek.
+    // `format_total` on line 7 is defined in `src/utils.rs`, which it does not: All files.
     hold_modifiers(&mut rt, Mods::default());
     open_source_with_o(&mut rt, "src/app.rs");
     hold_modifiers(&mut rt, primary);
     click_source_identifier(&mut rt, 7, "format_total");
-    assert_eq!(
-        rt.state.peek_snippet.as_ref().map(|p| p.path.as_str()),
-        Some("src/utils.rs")
-    );
-    assert!(rt.find("peek-definition-dialog").is_some());
-    assert_eq!(rt.state.selected_path.as_deref(), Some("src/app.rs"));
+    is_at_the_unchanged_definition_and_back(&mut rt, "src/app.rs");
 
     // Letting go of the modifier takes the links away again.
-    window_key(&mut rt, Key::Escape, plain());
     hold_modifiers(&mut rt, Mods::default());
     assert!(!rt.state.nav_modifier_held);
     assert!(rt.find(&format!("n:7:{}", 4)).is_none());
@@ -1084,18 +1102,11 @@ fn the_code_menu_navigates_and_peeks_in_the_split_diff() {
     settle(&mut rt);
 
     // The old side of the removed line 4: `format_total` is defined in the unchanged
-    // `src/utils.rs`, so navigating to it peeks.
+    // `src/utils.rs`, so navigating to it opens that on All files.
     secondary_click_diff_identifier(&mut rt, DiffSide::Old, 4, "format_total");
     assert_code_menu_offers_navigation(&mut rt);
     rt.resolve_popup(Some("go-to-definition")).unwrap();
-    settle(&mut rt);
-    assert_eq!(
-        rt.state.peek_snippet.as_ref().map(|p| p.path.as_str()),
-        Some("src/utils.rs")
-    );
-    assert_eq!(rt.state.selected_path.as_deref(), Some("src/app.rs"));
-    window_key(&mut rt, Key::Escape, plain());
-    settle(&mut rt);
+    is_at_the_unchanged_definition_and_back(&mut rt, "src/app.rs");
 
     // A selection still copies from the same menu, as before.
     let rect = code_rect(&rt, DiffLayoutMode::SideBySide, DiffSide::New, 5);
@@ -1128,7 +1139,7 @@ fn the_code_menu_resolves_the_identifier_under_the_pointer() {
     settle(&mut rt);
 
     // On `format_total(v)`, the right click on `v` goes to the binding on line 5 of the same
-    // file; `format_total` is defined in the unchanged `src/utils.rs` and would peek instead.
+    // file; `format_total` is defined in the unchanged `src/utils.rs` and would open that instead.
     secondary_click_diff_identifier(&mut rt, DiffSide::New, 7, "v");
     assert_code_menu_offers_navigation(&mut rt);
     rt.resolve_popup(Some("go-to-definition")).unwrap();
@@ -1191,19 +1202,11 @@ fn the_code_menu_navigates_and_peeks_in_the_unified_diff() {
     settle(&mut rt);
 
     // The removed line 4, on the old side: `format_total` is defined in the unchanged
-    // `src/utils.rs`, so navigating to it peeks.
+    // `src/utils.rs`, so navigating to it opens that on All files.
     secondary_click_diff_identifier(&mut rt, DiffSide::Old, 4, "format_total");
     assert_code_menu_offers_navigation(&mut rt);
     rt.resolve_popup(Some("go-to-definition")).unwrap();
-    settle(&mut rt);
-    assert_eq!(
-        rt.state.peek_snippet.as_ref().map(|p| p.path.as_str()),
-        Some("src/utils.rs")
-    );
-    assert!(rt.state.peek_snippet.is_some());
-    assert_eq!(rt.state.selected_path.as_deref(), Some("src/app.rs"));
-    window_key(&mut rt, Key::Escape, plain());
-    settle(&mut rt);
+    is_at_the_unchanged_definition_and_back(&mut rt, "src/app.rs");
 
     // The blank line 3 has no identifier: both items are there, and disabled.
     secondary_click_code(&mut rt, DiffLayoutMode::Unified, DiffSide::New, 3);
@@ -1221,7 +1224,7 @@ fn the_code_menu_navigates_and_peeks_in_the_unified_diff() {
 }
 
 #[test]
-fn the_code_menu_navigates_from_the_source_view_and_refuses_another_file() {
+fn the_code_menu_navigates_from_the_source_view_and_in_a_file_the_review_leaves_alone() {
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::from_config(code_nav_repo(dir.path()), false);
     let mut rt = window_runtime_with_modifiers(state);
@@ -1255,8 +1258,7 @@ fn the_code_menu_navigates_from_the_source_view_and_refuses_another_file() {
     window_key(&mut rt, Key::Escape, plain());
     settle(&mut rt);
 
-    // A file the review does not change has no definitions to look up: the two items are
-    // there, so the menu still says code navigation exists, and both are disabled.
+    // A file the review does not change is read on All files, and has its definitions there.
     rt.update(|s, _| s.open_repo_file("src/utils.rs", true));
     settle(&mut rt);
     assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Source);
@@ -1265,20 +1267,7 @@ fn the_code_menu_navigates_from_the_source_view_and_refuses_another_file() {
         Some("src/utils.rs")
     );
     secondary_click_source(&mut rt, 2);
-    let menu = rt.popup_menu().expect("the code's menu");
-    assert!(
-        menu.find("go-to-definition")
-            .is_some_and(|item| !item.is_enabled())
-    );
-    assert!(
-        menu.find("peek-definition")
-            .is_some_and(|item| !item.is_enabled())
-    );
-    assert!(menu.find("copy-code").is_some());
-    assert!(rt.resolve_popup(Some("go-to-definition")).is_err());
-    rt.resolve_popup(None).unwrap();
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.selected_path.as_deref(), Some("src/utils.rs"));
+    assert_code_menu_offers_navigation(&mut rt);
 }
 
 #[test]
@@ -1718,18 +1707,12 @@ fn cmd_click_in_the_diff_navigates_on_both_sides_and_layouts() {
     );
 
     // Split, old side: `format_total` on the removed line 4 is defined in the unchanged
-    // `src/utils.rs`, so it opens the peek.
+    // `src/utils.rs`, which opens on All files.
     rt.update(|s, _| s.select_file("src/app.rs"));
     settle(&mut rt);
     hold_modifiers(&mut rt, primary);
     click_diff_identifier(&mut rt, DiffSide::Old, 4, "format_total");
-    assert_eq!(
-        rt.state.peek_snippet.as_ref().map(|p| p.path.as_str()),
-        Some("src/utils.rs")
-    );
-    assert_eq!(rt.state.selected_path.as_deref(), Some("src/app.rs"));
-    window_key(&mut rt, Key::Escape, plain());
-    settle(&mut rt);
+    is_at_the_unchanged_definition_and_back(&mut rt, "src/app.rs");
 
     // Unified, new side.
     rt.update(|s, _| s.diff_layout = DiffLayoutMode::Unified);
@@ -1743,11 +1726,7 @@ fn cmd_click_in_the_diff_navigates_on_both_sides_and_layouts() {
     settle(&mut rt);
     hold_modifiers(&mut rt, primary);
     click_diff_identifier(&mut rt, DiffSide::Old, 4, "format_total");
-    assert_eq!(
-        rt.state.peek_snippet.as_ref().map(|p| p.path.as_str()),
-        Some("src/utils.rs")
-    );
-    assert!(rt.state.peek_snippet.is_some());
+    is_at_the_unchanged_definition_and_back(&mut rt, "src/app.rs");
 }
 
 #[test]
@@ -2004,29 +1983,24 @@ fn views_that_scroll_have_a_scroll_bar() {
             (1320.0, 240.0),
         ),
         (
-            crate::history_ui::COMMITS_SCROLL_KEY,
-            scene("history"),
-            (1320.0, 260.0),
-        ),
-        (
             crate::focus_ui::NAV_SCROLL_KEY,
             scene("repo-view"),
             (1320.0, 260.0),
         ),
         (
             crate::focus_ui::NAV_SCROLL_KEY,
-            scene("history"),
+            scene("commits"),
             (1320.0, 260.0),
         ),
         (
             crate::focus_ui::NAV_SCROLL_KEY,
-            scene("history-branches"),
+            scene("commits-message"),
             (1320.0, 260.0),
         ),
         (
             crate::history_ui::COMMIT_SCROLL_KEY,
-            scene("history"),
-            (1320.0, 260.0),
+            scene("commits-message"),
+            (1320.0, 200.0),
         ),
         (
             crate::focus_ui::SIDE_PANEL_SCROLL_KEY,
@@ -3228,18 +3202,18 @@ fn the_icons_of_the_page_bar_show_and_hide_both_side_panels() {
     assert!(state.nav_open && !state.inspector_open);
     let mut rt = runtime(state, true);
 
-    // One icon at each end of the page's bar, with the page's controls between them.
+    // The list has its icon at its start, over it, and the side panel at the end of the bar.
     let [nav_x, _, nav_w, _] = rect_of_key(&rt, nav);
     let [side_x, _, side_w, _] = rect_of_key(&rt, side);
     let bar = rect_of_key(&rt, crate::frame_ui::PAGE_BAR_KEY);
-    let other = "repo-review-chip";
-    let [x, _, w, _] = rect_of_key(&rt, other);
-    assert!(nav_x + nav_w <= x, "{other} starts left of the list's icon");
+    let list = rect_of_key(&rt, crate::focus_ui::NAV_PANE_KEY);
+    assert!(nav_x + nav_w <= bar[0], "the list's icon is over the list");
+    let from_edge = nav_x - list[0];
     assert!(
-        x + w <= side_x,
-        "{other} ends right of the side panel's icon"
+        (0.0..20.0).contains(&from_edge),
+        "the list's icon is at its left end"
     );
-    assert!(nav_x - bar[0] < 20.0, "the list's icon is at the left end");
+    assert!(side_x >= bar[0], "the side panel's icon is in the bar");
     assert!(
         bar[0] + bar[2] - (side_x + side_w) < 20.0,
         "the side panel's icon is at the right end"
@@ -3528,7 +3502,7 @@ fn a_narrow_window_cuts_nothing_of_its_frame_off() {
                 "btn-settings",
             ]
             .into_iter()
-            .chain(WindowTab::ALL.map(WindowTab::key))
+            .chain([WindowTab::Overview.key(), crate::frame_ui::CODE_TAB_KEY])
             {
                 assert!(
                     controls.iter().any(|e| e.key.as_deref() == Some(needed)),
@@ -3578,13 +3552,16 @@ fn side_panel_icons_follow_the_font_size_and_the_theme() {
     for config in [glintdiff_core::config::AppConfig::default(), large] {
         let mut state = font_app(&fx, config);
         state.show_tab(crate::frame_ui::WindowTab::Code, None);
-        let rt = runtime(state, true);
+        let mut rt = runtime(state, true);
         let height = rect_of_key(&rt, side)[3];
-        assert_eq!(height, rect_of_key(&rt, "repo-review-chip")[3]);
         assert_eq!(
             rect_of_key(&rt, SidePanel::Navigator.toggle_key())[3],
             height
         );
+        // The bar of Changed has the text buttons.
+        rt.update(|s, tx| s.show_tab(crate::frame_ui::WindowTab::Changes, Some(tx)));
+        settle(&mut rt);
+        assert_eq!(height, rect_of_key(&rt, "btn-layout")[3]);
         heights.push(height);
     }
     assert!(heights[1] > heights[0], "{heights:?}");
@@ -3623,13 +3600,13 @@ fn repo_browsing_collapsible_tree_and_source_view_in_the_desktop_app() {
     let state = AppState::from_config(fx.config.clone(), false);
     let mut rt = runtime(state, true);
 
-    // 1. Switch to All Files scope (`a`) and verify collapsible tree rows render.
-    let a_key = KeyEvent {
-        key: Key::Text("a".into()),
+    // 1. Go to All files (`4`) and verify collapsible tree rows render.
+    let four = KeyEvent {
+        key: Key::Text("4".into()),
         mods: Mods::default(),
     };
     rt.update(|s, tx| {
-        handle_key(s, &a_key, tx);
+        handle_key(s, &four, tx);
     });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.nav_scope, crate::NavScope::AllFiles);
@@ -6270,7 +6247,7 @@ fn another_repository_replaces_the_review_and_keeps_nothing_of_the_one_before() 
     state.nav_width = 333.0;
     state.diff_layout = DiffLayoutMode::Unified;
     state.collapsed_dirs.insert("src".into());
-    state.set_nav_scope(crate::NavScope::AllFiles);
+    state.show_tab(crate::frame_ui::WindowTab::Code, None);
     state.open_palette();
     let mut rt = polled_window(state);
     let stamp = rt.state.main_rows_stamp();
@@ -9048,8 +9025,8 @@ fn create_symbols_fixture() -> Fixture {
     }
 }
 
-/// A runtime showing `path` with all its symbols in the Outline: its source on the Code tab when
-/// `source`, else its diff on the Changes tab.
+/// A runtime showing `path` with all its symbols in the Outline: its source on All files when
+/// `source`, else its diff on the side Changed.
 fn symbols_runtime(fx: &Fixture, path: &str, source: bool) -> Runtime<AppState> {
     let mut state = AppState::from_config(fx.config.clone(), false);
     assert!(state.startup_error.is_none(), "{:?}", state.startup_error);
@@ -13347,7 +13324,7 @@ fn show_all_files_lists_in_the_background() {
     let fx = create_fixture();
     let mut rt = runtime(background_state(&fx), true);
 
-    rt.update(|s, _| s.set_nav_scope(crate::NavScope::AllFiles));
+    rt.update(|s, _| s.show_tab(crate::frame_ui::WindowTab::Code, None));
     rt.frame(1.0 / 60.0);
     assert!(rt.state.is_listing_repo_files());
     assert!(rt.state.repo_files.is_empty());
@@ -13511,7 +13488,10 @@ fn a_file_the_review_does_not_change_takes_no_new_comment() {
     );
 
     // The changed file takes one in its Source view and in its diff.
-    rt.update(|s, _| s.open_repo_file(PRICING_TEST, true));
+    rt.update(|s, _| {
+        s.show_tab(crate::frame_ui::WindowTab::Changes, None);
+        s.open_repo_file(PRICING_TEST, true);
+    });
     rt.frame(1.0 / 60.0);
     window_key(&mut rt, Key::Text("c".into()), plain());
     assert!(rt.state.composer_open);
@@ -16118,10 +16098,10 @@ fn the_editor_opens_at_a_line_of_the_file_on_disk() {
     assert_eq!(rt.state.cursor_line_on_disk(), Some(line));
 }
 
-/// `gd` and `K` in the Source view of a file the review does not change looked the cursor
-/// line up in the diff of another file.
+/// `gd` and `K` in the text of a file the review does not change are about that file, and not
+/// about the diff that was in the pane before it.
 #[test]
-fn go_to_definition_is_refused_in_a_file_the_review_does_not_change() {
+fn go_to_definition_in_a_file_the_review_does_not_change_reads_that_file() {
     let fx = create_preview_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
     state.select_file(PRICING);
@@ -16149,7 +16129,7 @@ fn go_to_definition_is_refused_in_a_file_the_review_does_not_change() {
         rest(&mut rt);
         assert_eq!(
             rt.state.status_message.as_deref(),
-            Some("Go to definition starts from a file this review changes."),
+            Some("No navigable identifier on this line"),
             "peek: {peek}"
         );
         assert!(rt.state.peek_snippet.is_none(), "peek: {peek}");
@@ -18806,8 +18786,8 @@ fn digit_keys_pick_a_tab_of_the_window_and_the_side_panel_stays_as_it_was() {
     rt.frame(1.0 / 60.0);
     for (digit, tab) in [
         ("1", WindowTab::Overview),
-        ("3", WindowTab::Code),
-        ("4", WindowTab::History),
+        ("4", WindowTab::Code),
+        ("3", WindowTab::History),
         ("2", WindowTab::Changes),
     ] {
         window_key(&mut rt, Key::Text(digit.into()), plain());
@@ -20210,80 +20190,41 @@ fn backslash_and_gv_cross_between_changes_and_code_and_keep_each_ones_panel() {
 }
 
 #[test]
-fn repo_commits_lists_the_log_filters_it_and_opens_a_commit_in_review() {
+fn gc_lists_the_commits_and_the_filter_narrows_them() {
     let fx = create_fixture();
     let state = AppState::from_config(fx.config.clone(), false);
     let mut rt = window_runtime(state);
 
-    // `gc` shows the commits of the review's head.
+    // `gc` shows the commits of the review's head, and the newest one is open.
     press(&mut rt, Key::Text("g".into()), plain());
     press(&mut rt, Key::Text("c".into()), plain());
     settle(&mut rt);
-    assert_eq!(rt.state.view(), WorkspaceView::Repo);
     assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::History);
     assert!(!rt.state.history.log.is_empty());
-
-    // The newest commit shows beside them.
     assert!(rt.state.history.inspector.is_some());
+    assert_eq!(rt.state.config.target, DiffTarget::BranchAndWorkingTree);
 
-    // `Enter` reviews the commit.
-    press(&mut rt, Key::Enter, plain());
-    settle(&mut rt);
-    assert_eq!(rt.state.view(), WorkspaceView::Review);
-    assert!(matches!(
-        rt.state.config.target,
-        glintdiff_core::git::DiffTarget::SingleCommit { .. }
-    ));
-
-    // The commit is still open in History. `Enter` on a file row opens that file's diff in
-    // Review View.
-    press(&mut rt, Key::Text("g".into()), plain());
-    press(&mut rt, Key::Text("c".into()), plain());
-    settle(&mut rt);
-    let at = rt
-        .state
-        .history
-        .inspector
-        .as_ref()
-        .and_then(|inspector| {
-            inspector
-                .rows
-                .iter()
-                .position(|row| matches!(row, crate::history_ui::InspectorRow::File(0)))
-        })
-        .expect("a file row");
-    rt.update(|s, _| {
-        if let Some(inspector) = s.history.inspector.as_mut() {
-            inspector.cursor = at;
-        }
-    });
-    press(&mut rt, Key::Right, plain());
-    press(&mut rt, Key::Enter, plain());
-    settle(&mut rt);
-    assert_eq!(rt.state.view(), WorkspaceView::Review);
-    assert_eq!(rt.state.selected_path.as_deref(), Some("src/pricing.rs"));
-    assert_eq!(rt.state.main_view_mode, MainViewMode::Diff);
-
-    // The filter narrows the log by message. `Esc` goes back to it from the open commit.
-    press(&mut rt, Key::Text("g".into()), plain());
-    press(&mut rt, Key::Text("c".into()), plain());
-    settle(&mut rt);
-    press(&mut rt, Key::Escape, plain());
-    settle(&mut rt);
-    assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
+    // The filter narrows the log by message.
     press(&mut rt, Key::Text("f".into()), plain());
     settle(&mut rt);
     assert!(field_has_focus(&rt, crate::history_ui::COMMIT_FILTER_KEY));
     text_key(&mut rt, "clamp");
     press(&mut rt, Key::Enter, plain());
     settle(&mut rt);
-    assert_eq!(rt.state.history.len(), 1);
-    assert!(
-        rt.state
-            .history
-            .entry(0)
-            .is_some_and(|entry| entry.subject.contains("clamp"))
-    );
+    let own = rt.state.history.own.iter().flat_map(|own| &own.entries);
+    let listed: Vec<&str> = own
+        .chain(&rt.state.history.log.entries)
+        .map(|entry| entry.subject.as_str())
+        .collect();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(listed[0].contains("clamp"));
+
+    // `gc` again is the way to every file.
+    assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::History);
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("c".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::Code);
 }
 
 #[test]
@@ -20297,143 +20238,51 @@ fn a_reload_keeps_the_commit_pages_and_the_cursor_in_the_window() {
     let own = |s: &AppState| s.history.own.as_ref().expect("its own commits").len();
     assert_eq!(own(&rt.state), 200, "a page, and not all of them");
 
-    // The end of the list is where more of them are: going there reads the next page.
+    // The row that stands for more of them is above the heading, which is the last row:
+    // having it on screen reads the next page, and the cursor goes up from the heading to the
+    // last of them.
     press(&mut rt, Key::Text("G".into()), plain());
     settle(&mut rt);
-    press(&mut rt, Key::Text("G".into()), plain());
-    settle(&mut rt);
-    let whole = rt.state.history.len();
     assert_eq!(own(&rt.state), 219);
-    assert_eq!(whole, 220, "with the one it builds on");
+    press(&mut rt, Key::Text("k".into()), plain());
+    settle(&mut rt);
+    let oid = rt.state.history.own.as_ref().unwrap().entries[218]
+        .oid
+        .clone();
+    let cursor = crate::commits_ui::ListCursor::Commit(oid);
+    assert_eq!(rt.state.history.cursor, cursor);
 
     // Deep in the list, `r` keeps every page and the row the reader is on.
-    press(&mut rt, Key::Text("G".into()), plain());
-    settle(&mut rt);
-    let oid = rt
-        .state
-        .history
-        .entry(rt.state.history.cursor)
-        .map(|entry| entry.oid.clone())
-        .expect("a row under the cursor");
     press(&mut rt, Key::Text("r".into()), plain());
     settle(&mut rt);
-    assert_eq!(rt.state.history.len(), whole);
-    assert_eq!(
-        rt.state
-            .history
-            .entry(rt.state.history.cursor)
-            .map(|entry| entry.oid.clone()),
-        Some(oid)
-    );
+    assert_eq!(own(&rt.state), 219);
+    assert_eq!(rt.state.history.cursor, cursor);
 }
 
 #[test]
 fn a_file_history_error_clears_its_own_loading() {
-    use glintdiff_core::history::FileHistory;
     use glintdiff_core::worker::WorkerTask;
 
     let fx = create_fixture();
-    let mut state = AppState::from_config(fx.config.clone(), false);
-    state.history.file = Some(FileHistory::new("src/pricing.rs"));
-    state.history.file.as_mut().unwrap().loading = true;
-    state.history.file_seq = 7;
+    let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    state.show_tab(crate::frame_ui::WindowTab::Code, None);
+    drain_answers(&mut state);
+    state.open_repo_file("src/pricing.rs", true);
+    drain_answers(&mut state);
+    state.open_file_time();
+    let seq = state.history.file_asked;
+    let loading = |s: &AppState| s.code.time.as_ref().unwrap().history.loading;
+    assert!(loading(&state));
     state.history.log.loading = true;
-    state.apply_worker_error(7, WorkerTask::FileHistory, "no".into());
-    assert!(!state.history.file.as_ref().unwrap().loading);
-    assert!(
-        state
-            .status_message
-            .as_deref()
-            .unwrap_or_default()
-            .contains("File history"),
-        "{:?}",
-        state.status_message
-    );
+
+    // An answer for another question is dropped.
+    state.apply_worker_error(seq + 1, WorkerTask::FileHistory, "late".into());
+    assert!(loading(&state));
+    state.apply_worker_error(seq, WorkerTask::FileHistory, "no".into());
+    assert!(!loading(&state));
+    assert_eq!(state.status_message.as_deref(), Some("File history: no"));
     // A file history's failure does not touch the log's page.
     assert!(state.history.log.loading);
-
-    // An answer for another sequence is dropped.
-    state.history.file.as_mut().unwrap().loading = true;
-    state.history.file_seq = 9;
-    state.apply_worker_error(7, WorkerTask::FileHistory, "late".into());
-    assert!(state.history.file.as_ref().unwrap().loading);
-}
-
-#[test]
-fn the_end_of_a_files_commits_reads_the_next_page_of_them() {
-    let fx = long_history_fixture(220);
-    let state = AppState::from_config(fx.config.clone(), false);
-    let mut rt = window_runtime(state);
-    press(&mut rt, Key::Text("g".into()), plain());
-    press(&mut rt, Key::Text("c".into()), plain());
-    settle(&mut rt);
-    let listed = rt.state.history.own.as_ref().unwrap().len();
-    assert_eq!(listed, 200);
-
-    // `H` lists the file's history: 220 commits touch it, 50 a page.
-    press(&mut rt, Key::Text("H".into()), plain());
-    settle(&mut rt);
-    let file = rt.state.history.file.as_ref().expect("the file's history");
-    assert_eq!(file.len(), 50);
-    assert!(file.can_load_more());
-
-    // Its last row in view reads on: the file's history gains a page, the log keeps its own.
-    rt.update(|_, tx| {
-        tx.scroll_into_view_in(
-            crate::history_ui::COMMITS_SCROLL_KEY,
-            "commit-more".to_string(),
-        );
-    });
-    settle(&mut rt);
-    let file = rt.state.history.file.as_ref().expect("the file's history");
-    assert_eq!(file.len(), 100);
-    assert_eq!(rt.state.history.own.as_ref().unwrap().len(), listed);
-}
-
-#[test]
-fn opening_another_file_from_the_inspector_loads_it_in_the_window() {
-    let fx = create_fixture();
-    let state = AppState::from_config(fx.config.clone(), false);
-    let mut rt = window_runtime(state);
-    settle(&mut rt);
-    assert_eq!(rt.state.selected_path.as_deref(), Some("src/pricing.rs"));
-
-    // The commit changes `tests/pricing_test.rs` too: its row opens that file.
-    press(&mut rt, Key::Text("g".into()), plain());
-    press(&mut rt, Key::Text("c".into()), plain());
-    settle(&mut rt);
-    let at = rt
-        .state
-        .history
-        .inspector
-        .as_ref()
-        .and_then(|inspector| {
-            inspector.rows.iter().position(|row| match row {
-                crate::history_ui::InspectorRow::File(index) => {
-                    inspector.detail.files[*index].path == "tests/pricing_test.rs"
-                }
-                _ => false,
-            })
-        })
-        .expect("the test file's row");
-    rt.update(|s, _| {
-        if let Some(inspector) = s.history.inspector.as_mut() {
-            inspector.cursor = at;
-        }
-    });
-    press(&mut rt, Key::Right, plain());
-    press(&mut rt, Key::Enter, plain());
-    settle(&mut rt);
-
-    assert_eq!(
-        rt.state.selected_path.as_deref(),
-        Some("tests/pricing_test.rs")
-    );
-    assert_eq!(
-        rt.state.focused.as_ref().map(|f| f.stat.path.as_str()),
-        Some("tests/pricing_test.rs"),
-        "the file that loaded is the one the row named"
-    );
 }
 
 #[test]
@@ -20446,48 +20295,38 @@ fn a_late_commit_detail_does_not_take_the_place_of_another_one_in_the_window() {
     settle(&mut rt);
     let detail = rt.state.history.inspector.as_ref().unwrap().detail.clone();
     let seq = rt.state.history.inspector_seq;
-    // The commit follows the cursor.
-    press(&mut rt, Key::Text("j".into()), plain());
+    let parent = detail.parents[0].clone();
+    rt.update(|s, _| s.press_commit(&parent));
     settle(&mut rt);
-    let shown = |s: &AppState| s.history.inspector.as_ref().unwrap().detail.oid.clone();
-    let second = shown(&rt.state);
-    assert_ne!(second, detail.oid);
-    assert_eq!(rt.state.history.selected_oid(), Some(second.as_str()));
+    assert_eq!(rt.state.history.open_oid(), Some(parent.as_str()));
     rt.update(|s, _| {
         s.apply_history_resp(crate::worker::WorkerResp::CommitDetailLoaded {
             seq,
             detail: Box::new(detail),
         });
     });
-    assert_eq!(shown(&rt.state), second);
+    assert_eq!(rt.state.history.open_oid(), Some(parent.as_str()));
 }
 
 #[test]
-fn the_file_history_has_its_own_sequence_in_the_window() {
+fn an_empty_page_of_commits_ends_the_loading() {
     let fx = create_fixture();
     let state = AppState::from_config(fx.config.clone(), false);
     let mut rt = window_runtime(state);
     press(&mut rt, Key::Text("g".into()), plain());
     press(&mut rt, Key::Text("c".into()), plain());
     settle(&mut rt);
-    // A log answer and a file answer both carry their own sequence number.
-    let page = glintdiff_core::history::CommitLogPage::default();
     rt.update(|s, _| {
-        let seq = s.history.log_seq;
+        s.history.log.loading = true;
         s.apply_history_resp(crate::worker::WorkerResp::CommitLogLoaded {
-            seq,
+            seq: s.history.log_seq,
             append: false,
             query: Box::new(s.history.log.query.clone()),
-            page: Box::new(page),
+            page: Box::default(),
         });
     });
     assert!(!rt.state.history.log.loading);
-    rt.update(|s, _| {
-        s.show_file_history();
-    });
-    settle(&mut rt);
-    assert!(rt.state.history.file_seq > 0);
-    assert!(rt.state.history.file.is_some());
+    assert!(rt.state.history.log.is_empty());
 }
 
 #[test]
@@ -20521,11 +20360,14 @@ fn commit_rows_and_pills_fit_the_default_navigator() {
                 kind: ReferenceKind::GitHub,
             }),
         }];
-        s.history.version += 1;
-        s.history.cursor = 0;
+        s.history.own = None;
+        s.history.rows_changed();
     });
     settle(&mut rt);
-    let nav = rt.presented(MAIN_PANE_KEY).expect("the commits").0;
+    let nav = rt
+        .presented(crate::focus_ui::NAV_SCROLL_KEY)
+        .expect("the commits")
+        .0;
     let inside = |key: &str| {
         let rect = rt
             .presented(key)
@@ -20533,13 +20375,8 @@ fn commit_rows_and_pills_fit_the_default_navigator() {
             .0;
         rect[0] >= nav[0] - 0.5 && rect[0] + rect[2] <= nav[0] + nav[2] + 0.5
     };
-    for key in [
-        "hist-merges",
-        "hist-file",
-        "hist-scope",
-        &format!("commit-pr-{oid}"),
-    ] {
-        assert!(inside(key), "{key} lies inside the pane of the commits");
+    for key in ["hist-merges", &format!("commit-pr-{oid}")] {
+        assert!(inside(key), "{key} lies inside the list of the commits");
     }
 }
 
@@ -20571,14 +20408,11 @@ fn the_end_of_the_commits_in_view_reads_the_next_page_in_the_window() {
             ..HistoryCursor::default()
         });
         s.history.log.truncated = false;
-        s.history.cursor = s.history.len() - 1;
-        s.history.version += 1;
+        s.history.own = None;
+        s.history.rows_changed();
     });
     rt.update(|_, tx| {
-        tx.scroll_into_view_in(
-            crate::history_ui::COMMITS_SCROLL_KEY,
-            "commit-more".to_string(),
-        );
+        tx.scroll_into_view_in(crate::focus_ui::NAV_SCROLL_KEY, "commit-more".to_string());
     });
     settle(&mut rt);
     // The page was asked for and answered: no cursor is left after the last page.
@@ -20649,7 +20483,7 @@ fn the_file_info_history_action_opens_the_file_history_in_the_window() {
 }
 
 #[test]
-fn repo_file_info_opens_a_recent_commit_and_the_inspector_owns_the_keys() {
+fn a_recent_commit_of_a_file_opens_on_commits_and_the_jump_leads_back() {
     let fx = create_fixture();
     let state = AppState::from_config(fx.config.clone(), false);
     let mut rt = window_runtime(state);
@@ -20676,66 +20510,22 @@ fn repo_file_info_opens_a_recent_commit_and_the_inspector_owns_the_keys() {
     }
     assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
 
-    // Enter on the recent commit opens it in the inspector, which has the keyboard.
+    // `Enter` on the recent commit reads what it changed in the file, on Commits.
+    let commit = rt.state.file_info[row].commit.clone().unwrap();
     press(&mut rt, Key::Enter, plain());
     settle(&mut rt);
-    assert!(rt.state.history.inspector.is_some());
+    assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::History);
+    let open = rt.state.history.open_oid().expect("the commit").to_string();
+    assert!(open.starts_with(&commit), "{open} is not {commit}");
+    assert_eq!(rt.state.commit_file_shown(), Some("src/pricing.rs"));
     assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
-    // `j` moves the inspector, `gg` goes to its action row, Enter reviews the commit.
-    press(&mut rt, Key::Text("j".into()), plain());
-    press(&mut rt, Key::Text("g".into()), plain());
-    press(&mut rt, Key::Text("g".into()), plain());
-    settle(&mut rt);
-    press(&mut rt, Key::Enter, plain());
-    settle(&mut rt);
-    assert_eq!(rt.state.view(), WorkspaceView::Review);
-    assert!(matches!(
-        rt.state.config.target,
-        glintdiff_core::git::DiffTarget::SingleCommit { .. }
-    ));
+    assert_eq!(rt.state.config.target, DiffTarget::BranchAndWorkingTree);
 
-    // `Esc` closes a commit that is over a file of Code.
-    press(&mut rt, Key::Text("3".into()), plain());
+    // `Ctrl-o` is the way back to the file it was read from.
+    window_key(&mut rt, Key::Text("o".into()), ctrl());
     settle(&mut rt);
-    rt.update(|s, _| s.dossier_activate());
-    settle(&mut rt);
-    assert!(rt.state.history.inspector.is_some());
-    press(&mut rt, Key::Escape, plain());
-    settle(&mut rt);
-    assert!(rt.state.history.inspector.is_none());
-    assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
-}
-
-#[test]
-fn the_keys_of_the_commits_filter_them_and_f_goes_to_the_list_with_the_keyboard() {
-    let fx = create_fixture();
-    let state = AppState::from_config(fx.config.clone(), false);
-    let mut rt = window_runtime(state);
-    press(&mut rt, Key::Text("g".into()), plain());
-    press(&mut rt, Key::Text("c".into()), plain());
-    settle(&mut rt);
-    press(&mut rt, Key::Text("a".into()), plain());
-    settle(&mut rt);
-    assert_eq!(
-        rt.state.history.log.query.scope,
-        glintdiff_core::history::CommitScope::AllBranches
-    );
-    press(&mut rt, Key::Text("m".into()), plain());
-    settle(&mut rt);
-    assert!(rt.state.history.log.query.hide_merges);
-    // Each of the two lists has a filter of its own.
-    press(&mut rt, Key::Text("f".into()), plain());
-    settle(&mut rt);
-    assert!(field_has_focus(&rt, crate::history_ui::COMMIT_FILTER_KEY));
-    press(&mut rt, Key::Escape, plain());
-    settle(&mut rt);
-    assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
-    press(&mut rt, Key::Left, plain());
-    settle(&mut rt);
-    assert_eq!(rt.state.focused_pane(), FocusPane::Files);
-    press(&mut rt, Key::Text("f".into()), plain());
-    settle(&mut rt);
-    assert!(field_has_focus(&rt, crate::branches_ui::BRANCH_FILTER_KEY));
+    assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::Code);
+    assert_eq!(rt.state.shown_path(), Some("src/pricing.rs"));
 }
 
 #[test]
@@ -20765,17 +20555,18 @@ fn repo_commits_scrolls_the_cursor_into_view_with_g() {
         s.history.log.loading = false;
         s.history.log.next = None;
         s.history.log.truncated = false;
-        s.history.cursor = 0;
-        s.history.version += 1;
+        s.history.rows_changed();
     });
     settle(&mut rt);
     press(&mut rt, Key::Text("G".into()), plain());
     for _ in 0..10 {
         rt.frame(1.0 / 60.0);
     }
-    assert_eq!(rt.state.history.cursor, 200);
+    let last = crate::commits_ui::ListCursor::Commit(format!("{:040x}", 200));
+    assert_eq!(rt.state.history.cursor, last);
+    let at = rt.state.history.list().position(&last).unwrap();
     assert!(
-        rt.state.history.list_in_view.contains(&200),
+        rt.state.history.list_in_view.contains(&at),
         "{:?}",
         rt.state.history.list_in_view
     );
@@ -20820,7 +20611,8 @@ fn the_commit_filter_applies_on_escape_in_the_window() {
     press(&mut rt, Key::Escape, plain());
     settle(&mut rt);
     assert_eq!(rt.state.history.log.query.text, "clamp");
-    assert_eq!(rt.state.history.len(), 1);
+    let own = rt.state.history.own.iter().flat_map(|own| &own.entries);
+    assert_eq!(own.chain(&rt.state.history.log.entries).count(), 1);
 }
 
 #[test]
@@ -21015,63 +20807,58 @@ fn gp_blames_the_parents_version_and_ctrl_o_comes_back() {
 }
 
 #[test]
-fn enter_does_not_replace_an_open_commit_inspector() {
+fn the_commit_of_a_blamed_line_opens_on_commits_and_leads_back() {
+    use crate::frame_ui::WindowTab;
+
     let fx = create_fixture();
-    let mut rt = repo_source_rt(&fx);
-    press(&mut rt, Key::Text("B".into()), plain());
-    settle(&mut rt);
-    press(&mut rt, Key::Text("g".into()), plain());
-    press(&mut rt, Key::Text("b".into()), plain());
-    settle(&mut rt);
-    let opened = rt
-        .state
-        .history
-        .inspector
-        .as_ref()
-        .map(|inspector| inspector.detail.oid.clone())
-        .expect("gb opens the inspector");
+    for keys in [&["g", "b"][..], &["Enter"]] {
+        let mut rt = repo_source_rt(&fx);
+        press(&mut rt, Key::Text("B".into()), plain());
+        settle(&mut rt);
+        rt.update(|s, _| {
+            s.focus = FocusPane::Diff;
+            s.active_diff_cursor = Some((DiffSide::New, 1, None));
+        });
+        let blamed = rt.state.shown_path().map(str::to_string);
+        let line = rt.state.blame.file.as_ref().and_then(|file| file.at(1));
+        let line = line
+            .and_then(|line| line.commit.as_ref())
+            .expect("a commit");
+        let oid = line.oid.clone();
+        let key = |rt: &mut Runtime<AppState>, key: &str| match key {
+            "Enter" => press(rt, Key::Enter, plain()),
+            text => press(rt, Key::Text(text.into()), plain()),
+        };
+        for step in keys {
+            key(&mut rt, step);
+        }
+        settle(&mut rt);
+        // What that commit changed in the file, and the review stays the one it was.
+        assert_eq!(rt.state.tab(), WindowTab::History, "{keys:?}");
+        assert_eq!(rt.state.history.open_oid(), Some(oid.as_str()), "{keys:?}");
+        assert_eq!(rt.state.focused_rev.as_ref(), Some(&oid), "{keys:?}");
+        assert_eq!(
+            rt.state.shown_path().map(str::to_string),
+            blamed,
+            "{keys:?}"
+        );
+        assert_eq!(rt.state.config.target, DiffTarget::BranchAndWorkingTree);
+        // `Enter` in its diff opens no other commit.
+        press(&mut rt, Key::Enter, plain());
+        settle(&mut rt);
+        assert_eq!(rt.state.history.open_oid(), Some(oid.as_str()), "{keys:?}");
 
-    // The line under it is another commit's: `Enter` is for the one that is open.
-    rt.update(|s, _| {
-        s.focus = FocusPane::Diff;
-        s.active_diff_cursor = Some((DiffSide::New, 1, None));
-    });
-    press(&mut rt, Key::Enter, plain());
-    settle(&mut rt);
-    assert_eq!(
-        rt.state.config.target,
-        DiffTarget::SingleCommit { rev: opened },
-        "the changes of the commit it was opened on"
-    );
-}
-
-#[test]
-fn gb_opens_an_inspector_that_keeps_the_keyboard_and_esc_closes_it() {
-    let fx = create_fixture();
-    let mut rt = repo_source_rt(&fx);
-    press(&mut rt, Key::Text("B".into()), plain());
-    settle(&mut rt);
-    press(&mut rt, Key::Text("g".into()), plain());
-    press(&mut rt, Key::Text("b".into()), plain());
-    settle(&mut rt);
-    let opened = rt
-        .state
-        .history
-        .inspector
-        .as_ref()
-        .map(|inspector| inspector.detail.oid.clone())
-        .expect("gb opens the inspector");
-
-    // `j` is the commit's: neither its line nor the one of the file under it opens another.
-    press(&mut rt, Key::Text("j".into()), plain());
-    let inspector = rt.state.history.inspector.as_ref().expect("the commit");
-    assert_eq!(inspector.detail.oid, opened);
-    assert_eq!(inspector.cursor, 1);
-    press(&mut rt, Key::Escape, plain());
-    assert!(
-        rt.state.history.inspector.is_none(),
-        "Esc closes the inspector"
-    );
+        // All files has the file with the blame as it was left.
+        text_key(&mut rt, "4");
+        settle(&mut rt);
+        assert_eq!(
+            rt.state.shown_path().map(str::to_string),
+            blamed,
+            "{keys:?}"
+        );
+        assert_eq!(rt.state.main_view_mode, MainViewMode::Source, "{keys:?}");
+        assert!(rt.state.blame.shown, "{keys:?}");
+    }
 }
 
 #[test]
@@ -21631,7 +21418,7 @@ fn the_view_switch_is_in_the_palette_and_opens_in_repo_view_from_the_config() {
 
     let entries = state.filtered_palette_entries();
     assert!(entries.iter().any(|entry| {
-        entry.label == "Show This Line in Changes"
+        entry.label == "Show This Line in the Review"
             && matches!(entry.action, crate::PaletteAction::CrossOver)
     }));
 }
@@ -21679,15 +21466,26 @@ fn repo_view_refuses_comments_and_gd_reads_an_unchanged_source() {
     settle(&mut rt);
     assert_eq!(rt.state.selected_path.as_deref(), Some("a.rs"));
 
-    // `c` opens no composer in Repo View, changed or unchanged.
-    window_key(&mut rt, Key::Text("c".into()), plain());
-    assert!(!rt.state.composer_open);
-    assert_eq!(
-        rt.state.status_message.as_deref(),
-        Some(&*crate::frame_ui::tab_words(
-            glintdiff_core::workspace_view::REPO_VIEW_COMMENT_REFUSAL
-        ))
-    );
+    // `c` opens no composer on a text of All files, changed or unchanged, and says where a
+    // comment can be written, or that none can.
+    for (path, said) in [
+        (
+            "b.rs",
+            crate::frame_ui::tab_words(glintdiff_core::workspace_view::REPO_VIEW_COMMENT_REFUSAL)
+                .to_string(),
+        ),
+        (
+            "a.rs",
+            "a.rs is not changed in this review. Comments can only be added to changed files."
+                .to_string(),
+        ),
+    ] {
+        rt.update(|s, _| s.open_repo_file(path, true));
+        settle(&mut rt);
+        window_key(&mut rt, Key::Text("c".into()), plain());
+        assert!(!rt.state.composer_open);
+        assert_eq!(rt.state.status_message, Some(said));
+    }
 
     // `gd` on the unchanged source goes to its definition there.
     rt.update(|s, _| s.active_diff_cursor = Some((DiffSide::New, 2, Some(26))));
@@ -21812,14 +21610,14 @@ fn a_line_outside_the_diff_shows_in_changes_with_the_context_around_it() {
 }
 
 #[test]
-fn all_files_asks_again_when_a_is_pressed_during_a_reload() {
+fn all_files_asks_again_when_it_is_opened_during_a_reload() {
     let fx = create_fixture();
     let state = AppState::from_config(fx.config.clone(), false);
     let mut rt = window_runtime(state);
     settle(&mut rt);
 
     window_key(&mut rt, Key::Text("r".into()), plain());
-    window_key(&mut rt, Key::Text("a".into()), plain());
+    window_key(&mut rt, Key::Text("4".into()), plain());
     rt.update(|s, _| s.settle());
     settle(&mut rt);
     assert_eq!(rt.state.nav_scope, crate::NavScope::AllFiles);
@@ -21976,33 +21774,41 @@ fn drain_answers(state: &mut AppState) {
     }
 }
 
+/// The same with the answers to what those ask for.
+fn drain_all_answers(state: &mut AppState) {
+    while state.outstanding_requests() > 0 {
+        drain_answers(state);
+    }
+}
+
+/// The review that shows the files at `main`.
+fn files_of_main() -> DiffTarget {
+    glintdiff_core::refs::BrowseRef::new("main", "main").review_target()
+}
+
 #[test]
 fn gui_browsing_before_the_first_listing_arrived_keeps_the_refs_tree() {
     let fx = ref_and_tree_paths_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
     state.switch_workspace_view(WorkspaceView::Repo, None);
-    state.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main")));
+    state.request_browse(glintdiff_core::refs::BrowseRef::new("main", "main"));
     // The working tree's listing arrives first, for a tree that is no longer shown.
-    drain_answers(&mut state);
+    drain_all_answers(&mut state);
     assert!(state.repo_files_loaded);
     assert!(state.repo_files.contains(&"src/refonly.rs".to_string()));
     assert!(!state.repo_files.contains(&"src/treeonly.rs".to_string()));
-    assert_eq!(
-        state.repo_files_target,
-        Some(DiffTarget::SingleCommit {
-            rev: "main".to_string()
-        })
-    );
+    assert_eq!(state.repo_files_target, Some(files_of_main()));
 }
 
 #[test]
-fn gui_browse_then_escape_at_once_ends_on_the_working_trees_listing() {
+fn gui_browse_then_back_at_once_ends_on_the_working_trees_listing() {
     let fx = ref_and_tree_paths_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
     state.switch_workspace_view(WorkspaceView::Repo, None);
-    state.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main")));
-    state.return_to_working_tree();
-    drain_answers(&mut state);
+    state.request_browse(glintdiff_core::refs::BrowseRef::new("main", "main"));
+    state.leave_files_at_commit();
+    drain_all_answers(&mut state);
+    assert!(state.browse_ref().is_none());
     assert!(state.repo_files.contains(&"src/treeonly.rs".to_string()));
     assert!(!state.repo_files.contains(&"src/refonly.rs".to_string()));
     assert_eq!(
@@ -22016,21 +21822,20 @@ fn gui_browse_review_reload_and_back_keeps_the_refs_tree() {
     let fx = ref_and_tree_paths_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
     state.switch_workspace_view(WorkspaceView::Repo, None);
-    state.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main")));
-    // Leaves before the listing arrived, reloads the review, comes back.
-    state.switch_workspace_view(WorkspaceView::Review, None);
+    state.request_browse(glintdiff_core::refs::BrowseRef::new("main", "main"));
+    drain_all_answers(&mut state);
+    let [first, files] = [0, 1].map(|at| state.open_items.items()[at].id);
+    // Leaves, reloads the review, comes back before that is there.
+    state.switch_to_item(first);
+    drain_all_answers(&mut state);
+    assert!(state.browse_ref().is_none());
     state.reload_repo();
-    drain_answers(&mut state);
-    state.switch_workspace_view(WorkspaceView::Repo, None);
-    drain_answers(&mut state);
+    state.switch_to_item(files);
+    drain_all_answers(&mut state);
+    assert_eq!(state.tab(), crate::frame_ui::WindowTab::Code);
     assert!(state.repo_files.contains(&"src/refonly.rs".to_string()));
     assert!(!state.repo_files.contains(&"src/treeonly.rs".to_string()));
-    assert_eq!(
-        state.repo_files_target,
-        Some(DiffTarget::SingleCommit {
-            rev: "main".to_string()
-        })
-    );
+    assert_eq!(state.repo_files_target, Some(files_of_main()));
 }
 
 #[test]
@@ -22038,59 +21843,54 @@ fn gui_browse_review_compare_and_back_keeps_the_refs_tree() {
     let fx = ref_and_tree_paths_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
     state.switch_workspace_view(WorkspaceView::Repo, None);
-    state.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main")));
-    state.switch_workspace_view(WorkspaceView::Review, None);
+    state.request_browse(glintdiff_core::refs::BrowseRef::new("main", "main"));
+    drain_all_answers(&mut state);
+    let [first, files] = [0, 1].map(|at| state.open_items.items()[at].id);
+    state.switch_to_item(first);
+    drain_all_answers(&mut state);
     state.request_branches();
-    drain_answers(&mut state);
-    select_branch(&mut state, "feat");
-    state.branch_compare();
-    drain_answers(&mut state);
+    drain_all_answers(&mut state);
+    compare_listed(&mut state, "feat");
+    drain_all_answers(&mut state);
     assert_eq!(state.views.active(), WorkspaceView::Review);
+    assert_eq!(state.open_items.items().len(), 3);
     assert!(
         state.browse_ref().is_none(),
         "the comparison browses nothing"
     );
-    // Back in the review the ref was browsed from, its Code still shows that ref.
-    let first = state.open_items.items()[0].id;
-    state.switch_to_item(first);
-    drain_answers(&mut state);
-    state.switch_workspace_view(WorkspaceView::Repo, None);
-    drain_answers(&mut state);
+    // The files at the ref are still open beside both.
+    state.switch_to_item(files);
+    drain_all_answers(&mut state);
     assert!(state.repo_files.contains(&"src/refonly.rs".to_string()));
     assert!(!state.repo_files.contains(&"src/treeonly.rs".to_string()));
-    assert_eq!(
-        state.repo_files_target,
-        Some(DiffTarget::SingleCommit {
-            rev: "main".to_string()
-        })
-    );
+    assert_eq!(state.repo_files_target, Some(files_of_main()));
 }
 
 #[test]
-fn gui_all_files_in_review_asks_for_the_reviews_listing_again() {
+fn the_palette_over_the_review_lists_the_reviews_files_and_not_the_browsed_ones() {
     let fx = ref_and_tree_paths_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
     state.switch_workspace_view(WorkspaceView::Repo, None);
-    state.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main")));
-    drain_answers(&mut state);
-    state.switch_workspace_view(WorkspaceView::Review, None);
-    state.set_nav_scope(crate::NavScope::AllFiles);
-    drain_answers(&mut state);
+    state.request_browse(glintdiff_core::refs::BrowseRef::new("main", "main"));
+    drain_all_answers(&mut state);
+    let [first, files] = [0, 1].map(|at| state.open_items.items()[at].id);
+    state.switch_to_item(first);
+    drain_all_answers(&mut state);
+    state.open_palette();
+    drain_all_answers(&mut state);
     assert!(state.repo_files.contains(&"src/treeonly.rs".to_string()));
     assert_eq!(
         state.repo_files_target,
         Some(DiffTarget::BranchAndWorkingTree)
     );
-    // Back in Repo View the ref is remembered and its own listing is asked for again.
-    state.switch_workspace_view(WorkspaceView::Repo, None);
-    drain_answers(&mut state);
+    // Over the files at the ref the palette has theirs.
+    state.palette_open = false;
+    state.switch_to_item(files);
+    drain_all_answers(&mut state);
+    state.open_palette();
+    drain_all_answers(&mut state);
     assert!(state.repo_files.contains(&"src/refonly.rs".to_string()));
-    assert_eq!(
-        state.repo_files_target,
-        Some(DiffTarget::SingleCommit {
-            rev: "main".to_string()
-        })
-    );
+    assert_eq!(state.repo_files_target, Some(files_of_main()));
 }
 
 #[test]
@@ -22101,7 +21901,8 @@ fn gui_a_search_reads_the_browsed_ref_and_not_the_working_tree() {
     settle(&mut rt);
     rt.update(|s, _| s.switch_workspace_view(WorkspaceView::Repo, None));
     settle(&mut rt);
-    rt.update(|s, _| s.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main"))));
+    rt.update(|s, _| s.request_browse(glintdiff_core::refs::BrowseRef::new("main", "main")));
+    settle(&mut rt);
 
     // The list names the ref whose files it reads.
     rt.update(|s, _| s.open_repo_search());
@@ -22137,7 +21938,8 @@ fn gui_a_search_reads_the_browsed_ref_and_not_the_working_tree() {
 
     // Back on the working tree it is the other way round.
     rt.update(|s, _| s.close_search());
-    rt.update(|s, _| s.set_browse_ref(None));
+    rt.update(|s, _| s.leave_files_at_commit());
+    settle(&mut rt);
     search_for(&mut rt, "treeonly");
     assert!(
         rt.state
@@ -22160,25 +21962,19 @@ fn gui_a_search_reads_the_browsed_ref_and_not_the_working_tree() {
 }
 
 #[test]
-fn gui_a_search_result_found_in_review_view_clears_a_remembered_browse() {
+fn a_match_of_the_review_opens_its_own_file_while_files_at_a_ref_are_open_too() {
     let fx = ref_and_tree_words_fixture();
     let state = AppState::from_config(fx.config.clone(), false);
     let mut rt = window_runtime(state);
     settle(&mut rt);
 
-    // The ref is browsed, then the review is shown again: Repo View remembers it.
-    rt.update(|s, _| s.switch_workspace_view(WorkspaceView::Repo, None));
+    // The files at the ref are opened, then the review is shown again.
+    rt.update(|s, _| s.request_browse(glintdiff_core::refs::BrowseRef::new("main", "main")));
     settle(&mut rt);
-    rt.update(|s, _| s.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main"))));
-    rt.update(|s, _| s.switch_workspace_view(WorkspaceView::Review, None));
+    rt.update(|s, _| s.leave_files_at_commit());
     settle(&mut rt);
-    assert!(
-        rt.state
-            .views
-            .memory_of(WorkspaceView::Repo)
-            .browse_ref
-            .is_some()
-    );
+    assert_eq!(rt.state.view(), WorkspaceView::Review);
+    assert_eq!(rt.state.open_items.items().len(), 2);
 
     // A match of the review's own working tree opens the file that was searched.
     search_for(&mut rt, "treeonly");
@@ -22186,14 +21982,7 @@ fn gui_a_search_result_found_in_review_view_clears_a_remembered_browse() {
     rt.update(|s, tx| s.show_search_match(Some(tx)));
     settle(&mut rt);
     assert_eq!(rt.state.view(), WorkspaceView::Repo);
-    assert!(
-        rt.state
-            .views
-            .memory_of(WorkspaceView::Repo)
-            .browse_ref
-            .is_none(),
-        "the remembered ref is cleared"
-    );
+    assert!(rt.state.browse_ref().is_none(), "the review is on screen");
     assert_eq!(rt.state.shown_path(), Some("src/calc.rs"));
     let text = rt
         .state
@@ -22441,7 +22230,7 @@ fn cmd_click_works_after_a_jump_while_the_modifier_is_held() {
 }
 
 #[test]
-fn an_unchanged_file_of_code_shows_as_its_source_in_changes_and_goes_back() {
+fn an_unchanged_file_of_all_files_leads_back_to_the_review_as_it_was_left() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
     let git = |args: &[&str]| {
@@ -22481,28 +22270,21 @@ fn an_unchanged_file_of_code_shows_as_its_source_in_changes_and_goes_back() {
     settle(&mut rt);
     assert_eq!(rt.state.selected_path.as_deref(), Some("a.rs"));
 
-    window_key(&mut rt, Key::Text("\\".into()), plain());
-    settle(&mut rt);
-    assert_eq!(rt.state.view(), WorkspaceView::Review);
-    assert_eq!(rt.state.selected_path.as_deref(), Some("a.rs"));
-    assert_eq!(rt.state.main_view_mode, MainViewMode::Source);
-
-    window_key(&mut rt, Key::Text("\\".into()), plain());
-    settle(&mut rt);
-    assert_eq!(rt.state.view(), WorkspaceView::Repo);
-    assert_eq!(rt.state.selected_path.as_deref(), Some("a.rs"));
-
-    window_key(&mut rt, Key::Text("\\".into()), plain());
-    settle(&mut rt);
-    assert_eq!(rt.state.view(), WorkspaceView::Review);
-    // The tab itself comes back with the file it showed last, as it showed it.
-    for tab in ["4", "2"] {
-        window_key(&mut rt, Key::Text(tab.into()), plain());
+    // Changed has the file the review was left at, and never one it does not change. All files
+    // keeps its own.
+    for _ in 0..2 {
+        window_key(&mut rt, Key::Text("\\".into()), plain());
         settle(&mut rt);
+        assert_eq!(rt.state.view(), WorkspaceView::Review);
+        assert_eq!(rt.state.shown_path(), Some("new.rs"));
+        assert_eq!(rt.state.main_view_mode, MainViewMode::Diff);
+
+        window_key(&mut rt, Key::Text("4".into()), plain());
+        settle(&mut rt);
+        assert_eq!(rt.state.view(), WorkspaceView::Repo);
+        assert_eq!(rt.state.shown_path(), Some("a.rs"));
+        assert_eq!(rt.state.main_view_mode, MainViewMode::Source);
     }
-    assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::Changes);
-    assert_eq!(rt.state.shown_path(), Some("a.rs"));
-    assert_eq!(rt.state.main_view_mode, MainViewMode::Source);
 }
 
 #[test]
@@ -23049,7 +22831,7 @@ fn a_search_jump_inside_repo_view_comes_back_with_ctrl_o_and_goes_on_with_ctrl_i
 }
 
 // ---------------------------------------------------------------------------------------------
-// Branches: the sections, the filter, Browse-at-Ref and the comparison it hands to Review View.
+// The files at a ref: opening them, what they refuse and the ways back to the review.
 // ---------------------------------------------------------------------------------------------
 
 fn branches_state() -> (Fixture, AppState) {
@@ -23057,79 +22839,68 @@ fn branches_state() -> (Fixture, AppState) {
     let mut state = background_state(&fx);
     state.switch_workspace_view(WorkspaceView::Repo, None);
     state.worktrees = glintdiff_core::refs::sample_worktrees();
-    state.branches = crate::branches_ui::sample_ui();
-    state.history.sub_view = glintdiff_core::history::HistorySubView::Branches;
-    state.branch_rows_changed();
+    state.branches = sample_branches(&state);
     state.focus = FocusPane::Files;
     (fx, state)
 }
 
-fn select_branch(state: &mut AppState, short: &str) {
-    let rows = state.branch_rows();
-    let position = (0..rows.len())
-        .find(|index| {
-            matches!(
-                rows.get(*index),
-                Some(crate::rows::BranchRow::Ref(at))
-                    if state
-                        .branches
-                        .refs
-                        .rows
-                        .get(*at)
-                        .is_some_and(|entry| entry.short_name == short)
-            )
-        })
-        .expect("the ref is listed");
-    state.branches.cursor = position;
+/// The sample's branches and tags, at the commit that is checked out: the ones they name are
+/// not in the repository, whose files are read.
+fn sample_branches(state: &AppState) -> crate::branches_ui::BranchUi {
+    let head = head_of(state);
+    let mut branches = crate::branches_ui::sample_ui();
+    for row in &mut branches.refs.rows {
+        row.tip_oid = Some(head.clone());
+    }
+    branches
+}
+
+/// The commit that is checked out.
+fn head_of(state: &AppState) -> String {
+    let context = &state.workspace.as_ref().unwrap().context;
+    context.head_oid.clone().expect("a commit")
+}
+
+/// The full name of the listed ref with this short one.
+fn listed_ref(state: &AppState, short: &str) -> String {
+    let mut rows = state.branches.refs.rows.iter();
+    let entry = rows.find(|entry| entry.short_name == short);
+    entry.expect("the ref is listed").full_name.clone()
+}
+
+/// Reads the files of the listed ref with this short name.
+fn browse_branch(state: &mut AppState, short: &str) {
+    let row = crate::switcher_ui::SwitcherRow::Branch(listed_ref(state, short));
+    state.browse_switcher_row(&row);
+    drain_all_answers(state);
+}
+
+/// Compares the listed ref with this short name with the base of the review.
+fn compare_listed(state: &mut AppState, short: &str) {
+    state.compare_branch(&listed_ref(state, short));
 }
 
 #[test]
-fn the_branches_navigator_lists_worktrees_local_remote_and_tags() {
-    let (_fx, state) = branches_state();
-    let mut rt = window_runtime(state);
-    settle(&mut rt);
-    let text = drawn_text(&rt);
-    let sections = [
-        "Worktrees",
-        "Pull requests fetched here",
-        "Branches",
-        "On origin",
-        "Tags",
-    ];
-    for section in sections {
-        assert!(text.contains(section), "{section} is missing:\n{text}");
-    }
-    for name in [
-        "feat/repo-view",
-        "Renew sessions before they expire",
-        "v1.0.0",
-    ] {
-        assert!(text.contains(name), "{name} is missing:\n{text}");
-    }
-}
-
-#[test]
-fn b_browses_a_ref_and_escape_returns_to_the_working_tree() {
+fn the_files_at_a_ref_open_and_escape_returns_to_the_review() {
     let (_fx, mut state) = branches_state();
-    select_branch(&mut state, "feat/repo-view");
-    let mut rt = window_runtime(state);
-    settle(&mut rt);
-    window_key(&mut rt, Key::Text("b".into()), plain());
+    browse_branch(&mut state, "feat/repo-view");
+    let mut rt = polled_window(state);
     settle(&mut rt);
     let browse = rt.state.browse_ref().expect("browsing").clone();
     assert_eq!(browse.label, "feat/repo-view");
     assert_eq!(
         rt.state.repo_target(),
-        DiffTarget::SingleCommit {
-            rev: "4d81f0c2a4b6d8e0f13579bdf02468ace13579bd".to_string()
-        }
+        glintdiff_core::refs::BrowseRef::new(browse.rev.clone(), "feat/repo-view").review_target()
     );
     let text = drawn_text(&rt);
     assert!(
         text.contains("Browsing feat/repo-view · read-only"),
         "{text}"
     );
-    assert!(rt.find("browse-ref-return").is_some(), "the return button");
+    assert!(
+        rt.find(crate::commits_ui::BACK_TO_REVIEW_KEY).is_some(),
+        "the way back"
+    );
     // The editor opens the working tree's file only: browsing another ref refuses it.
     rt.update(|state, _| state.open_in_editor(1));
     assert_eq!(
@@ -23147,122 +22918,40 @@ fn b_browses_a_ref_and_escape_returns_to_the_working_tree() {
 }
 
 #[test]
-fn a_tree_filter_applies_to_the_browsed_listing_not_to_the_one_left_behind() {
-    use glintdiff_core::workspace_view::RepoFileInfo;
+fn a_tree_filter_applies_to_the_files_at_a_ref_and_not_to_the_ones_left_behind() {
+    let fx = ref_and_tree_paths_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    drain_all_answers(&mut state);
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    drain_all_answers(&mut state);
+    state.tree_filter_path = rune::TextEdit::new("only");
+    state.sync_tree_filter_path();
+    assert_eq!(state.repo_files_shown(), ["src/treeonly.rs"]);
 
-    let (_fx, mut state) = branches_state();
-    // The working tree's listing is classified and filtered before a ref is browsed.
-    state.repo_files = vec!["src/lib.rs".to_string(), "docs/readme.md".to_string()];
-    state.repo_file_info = vec![RepoFileInfo {
-        path: "src/lib.rs".to_string(),
-        language: Some("Rust"),
-        generated: false,
-        vendored: false,
-    }];
-    state.tree_filters.path = "src".to_string();
-    state.refresh_repo_files_shown();
-    assert_eq!(state.repo_files_shown(), ["src/lib.rs"]);
-
-    select_branch(&mut state, "feat/repo-view");
-    state.branch_browse();
+    state.request_browse(glintdiff_core::refs::BrowseRef::new("main", "main"));
+    drain_all_answers(&mut state);
     assert!(state.is_read_only_browse());
-    // Nothing of the tree the reader left is still shown or filtered: the answer for the
-    // browsed commit is what the filters apply to.
-    assert!(state.repo_file_info.is_empty());
-    assert!(state.repo_files.is_empty());
-    assert!(state.repo_files_shown().is_empty());
+    // They are an item of their own, with a field of its own that nothing is typed into yet.
+    assert_eq!(state.tree_filter_path.text, "");
+    assert_eq!(state.repo_files_shown(), state.repo_files.as_slice());
+    // What it says is applied to the files that are listed now.
+    state.tree_filter_path = rune::TextEdit::new("only");
+    state.sync_tree_filter_path();
+    assert_eq!(state.repo_files_shown(), ["src/refonly.rs"]);
 
-    // The browsed listing arrives: the same filter keeps only what the ref has.
-    state.repo_file_info = vec![
-        RepoFileInfo {
-            path: "src/main.rs".to_string(),
-            language: Some("Rust"),
-            generated: false,
-            vendored: false,
-        },
-        RepoFileInfo {
-            path: "README.md".to_string(),
-            language: Some("Markdown"),
-            generated: false,
-            vendored: false,
-        },
-    ];
-    state.repo_files = state
-        .repo_file_info
-        .iter()
-        .map(|info| info.path.clone())
-        .collect();
-    state.refresh_repo_files_shown();
-    assert_eq!(state.repo_files_shown(), ["src/main.rs"]);
-
-    // Returning to the working tree lists it again, with no stale browsed file.
-    state.return_to_working_tree();
-    assert!(state.repo_file_info.is_empty());
-    assert!(state.repo_files.is_empty());
+    state.leave_files_at_commit();
+    drain_all_answers(&mut state);
+    assert_eq!(state.tree_filter_path.text, "only");
+    assert_eq!(state.repo_files_shown(), ["src/treeonly.rs"]);
 }
 
 #[test]
-fn the_branch_keys_are_plain_and_leave_the_command_chords_alone() {
+fn a_ref_is_compared_with_the_base_of_the_review() {
     let (_fx, mut state) = branches_state();
-    select_branch(&mut state, "feat/repo-view");
-    let mut rt = window_runtime(state);
-    settle(&mut rt);
-    let branch = rt.state.branches.cursor;
-
-    // `⌘F` finds in the file; the Branches filter does not take it.
-    window_key(
-        &mut rt,
-        Key::Text("f".to_string()),
-        Mods {
-            cmd: true,
-            ..Mods::default()
-        },
-    );
-    settle(&mut rt);
-    // The key reached find in file, which has no file on this tab; the Branches filter never
-    // saw it.
-    assert!(
-        rt.state
-            .status_message
-            .as_deref()
-            .is_some_and(|message| message.contains("History shows no file")),
-        "{:?}",
-        rt.state.status_message
-    );
-    assert!(
-        rt.state.branches.filter.text.is_empty(),
-        "the filter took no key"
-    );
-    assert_eq!(rt.state.branches.cursor, branch);
-    rt.update(|state, _| state.status_message = None);
-
-    // `⌘C` copies; it does not compare the ref.
-    let target = rt.state.config.target.clone();
-    window_key(
-        &mut rt,
-        Key::Text("c".to_string()),
-        Mods {
-            cmd: true,
-            ..Mods::default()
-        },
-    );
-    settle(&mut rt);
-    assert_eq!(rt.state.config.target, target);
-    assert_eq!(rt.state.views.active(), WorkspaceView::Repo);
-
-    // Plain `c` is the ref's comparison, as the Branches navigator documents.
-    window_key(&mut rt, Key::Text("c".to_string()), plain());
-    assert!(matches!(rt.state.config.target, DiffTarget::Range { .. }));
-}
-
-#[test]
-fn c_asks_for_the_comparison_of_the_selected_ref() {
-    let (_fx, mut state) = branches_state();
-    select_branch(&mut state, "feat/repo-view");
     let base = state.review_base();
-    state.branch_compare();
+    compare_listed(&mut state, "feat/repo-view");
     // The branch is still being resolved: what is on screen stays until it is.
-    assert_eq!(state.tab(), crate::frame_ui::WindowTab::History);
+    assert_eq!(state.tab(), crate::frame_ui::WindowTab::Code);
     assert_eq!(
         state.config.target,
         DiffTarget::Range {
@@ -23275,85 +22964,23 @@ fn c_asks_for_the_comparison_of_the_selected_ref() {
 }
 
 #[test]
-fn v_shows_the_selected_branchs_commits() {
+fn the_palette_leads_from_the_files_at_a_ref_back_to_the_review() {
     let (_fx, mut state) = branches_state();
-    select_branch(&mut state, "feat/repo-view");
-    state.branch_view_commits();
-    let head = "refs/heads/feat/repo-view".to_string();
-    assert_eq!(
-        state.history.of,
-        crate::history_ui::HistoryOf::Ref(head.clone())
-    );
-    assert_eq!(state.focused_pane(), FocusPane::Diff);
-    let base = state
-        .workspace
-        .as_ref()
-        .unwrap()
-        .context
-        .base_oid
-        .clone()
-        .unwrap();
-    assert_eq!(
-        state.history.log.query.scope,
-        glintdiff_core::history::CommitScope::Shared { head, base }
-    );
-}
-
-#[test]
-fn the_branch_filter_is_typed_in_its_field_and_narrows_the_sections() {
-    let (_fx, state) = branches_state();
-    let mut rt = window_runtime(state);
-    settle(&mut rt);
-    rt.update(|s, tx| s.focus_branch_filter(tx));
-    settle(&mut rt);
-    for ch in "repo".chars() {
-        window_key(&mut rt, Key::Text(ch.to_string()), plain());
-    }
-    window_key(&mut rt, Key::Enter, plain());
-    settle(&mut rt);
-    assert_eq!(rt.state.branches.filter_applied, "repo");
-    let rows = rt.state.branch_rows();
-    let refs: Vec<String> = (0..rows.len())
-        .filter_map(|index| match rows.get(index) {
-            Some(crate::rows::BranchRow::Ref(at)) => rt
-                .state
-                .branches
-                .refs
-                .rows
-                .get(*at)
-                .map(|entry| entry.short_name.clone()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(refs, ["feat/repo-view", "origin/feat/repo-view"]);
-    assert!(
-        !(0..rows.len())
-            .any(|index| matches!(rows.get(index), Some(crate::rows::BranchRow::Worktree(_))))
-    );
-}
-
-#[test]
-fn the_branches_palette_returns_to_the_working_tree_only_while_browsing() {
-    let (_fx, mut state) = branches_state();
-    state.execute_palette_action(crate::PaletteAction::ReturnToWorkingTree);
-    assert_eq!(
-        state.status_message.as_deref(),
-        Some("The working tree is already shown.")
-    );
-
-    select_branch(&mut state, "feat/repo-view");
-    state.branch_browse();
+    browse_branch(&mut state, "feat/repo-view");
     assert!(state.browse_ref().is_some());
-    state.execute_palette_action(crate::PaletteAction::ReturnToWorkingTree);
+    state.execute_palette_action(crate::PaletteAction::BackToReview);
+    drain_all_answers(&mut state);
     assert!(state.browse_ref().is_none());
 }
 
 #[test]
-fn gui_counts_fill_the_refs_in_view_not_the_same_positions_in_the_list() {
+fn gui_counts_without_a_base_stop_asking() {
     let (_fx, mut state) = branches_state();
-    // The list positions 8..11 are local branches, whose `refs.rows` positions are not the
-    // same at all (worktrees and section headings come first).
-    state.branches.list_in_view = 8..11;
+    // The switcher asks for the branches again as it opens: the ones listed now are the sample's.
+    state.open_switcher();
+    let version = state.branches.version + 1;
+    state.branches = crate::branches_ui::sample_ui();
+    state.branches.version = version;
     for row in &mut state.branches.refs.rows {
         if row.is_branch() {
             row.ahead = None;
@@ -23361,38 +22988,7 @@ fn gui_counts_fill_the_refs_in_view_not_the_same_positions_in_the_list() {
         }
     }
     state.background.set_wait(false);
-    state.request_branch_counts();
-    let rows = state.branch_rows();
-    let expected: Vec<String> = (8..11)
-        .filter_map(|index| match rows.get(index) {
-            Some(crate::rows::BranchRow::Ref(at)) => state
-                .branches
-                .refs
-                .rows
-                .get(*at)
-                .map(|entry| entry.key().to_string()),
-            _ => None,
-        })
-        .collect();
-    let asked: Vec<String> = state.branches.pending_keys.clone();
-    assert!(!asked.is_empty());
-    assert_eq!(
-        &asked[..expected.len().min(asked.len())],
-        &expected[..expected.len().min(asked.len())],
-        "the batch follows the rows in the list, not `refs.rows` positions: {asked:?}"
-    );
-}
-
-#[test]
-fn gui_counts_without_a_base_stop_asking_and_say_n_a() {
-    let (_fx, mut state) = branches_state();
-    for row in &mut state.branches.refs.rows {
-        if row.is_branch() {
-            row.ahead = None;
-            row.counts_unavailable = false;
-        }
-    }
-    state.background.set_wait(false);
+    state.switcher.in_view = 0..state.switcher_rows().len();
     state.request_branch_counts();
     let seq = state.branches.counts_seq;
     assert!(!state.branches.pending_keys.is_empty());
@@ -23412,16 +23008,12 @@ fn gui_counts_without_a_base_stop_asking_and_say_n_a() {
         state.branches.pending_keys.is_empty(),
         "nothing is asked for after no base was named"
     );
-    let mut rt = window_runtime(state);
-    settle(&mut rt);
-    assert!(drawn_text(&rt).contains("n/a"));
 }
 
 #[test]
 fn writes_are_refused_while_browsing_a_ref_in_the_gui() {
     let (_fx, mut state) = branches_state();
-    select_branch(&mut state, "feat/repo-view");
-    state.branch_browse();
+    browse_branch(&mut state, "feat/repo-view");
     assert!(state.is_read_only_browse());
 
     state.toggle_focused_file_reviewed();
@@ -23457,8 +23049,7 @@ fn writes_are_refused_while_browsing_a_ref_in_the_gui() {
 fn a_repository_switch_forgets_the_browsed_ref() {
     let fx = create_fixture();
     let (_fx2, mut state) = branches_state();
-    select_branch(&mut state, "feat/repo-view");
-    state.branch_browse();
+    browse_branch(&mut state, "feat/repo-view");
     assert!(state.browse_ref().is_some());
 
     let next = state.successor(fx.config.clone());
@@ -23466,21 +23057,14 @@ fn a_repository_switch_forgets_the_browsed_ref() {
         next.browse_ref().is_none(),
         "the repository left behind is not browsed"
     );
-    assert!(
-        next.views
-            .memory_of(WorkspaceView::Repo)
-            .browse_ref
-            .is_none()
-    );
 }
 
 #[test]
 fn comparing_a_ref_asks_before_it_gives_up_a_draft() {
     let (_fx, mut state) = branches_state();
-    select_branch(&mut state, "feat/repo-view");
     state.composer_body = rune::TextEdit::new("still writing");
     state.composer_open = true;
-    state.branch_compare();
+    compare_listed(&mut state, "feat/repo-view");
     assert!(state.switch_awaits_answer(), "the question is asked");
     assert_eq!(
         state.views.active(),
@@ -23493,61 +23077,18 @@ fn comparing_a_ref_asks_before_it_gives_up_a_draft() {
 }
 
 #[test]
-fn a_gui_branch_press_acts_on_the_ref_it_was_built_for() {
-    let (_fx, mut state) = branches_state();
-    // The ref sits at another list position after the filter changes the sections.
-    state.branches.filter_applied = "repo".to_string();
-    state.branch_rows_changed();
-    let of = crate::history_ui::HistoryOf::Ref("refs/heads/feat/repo-view".to_string());
-    state.branch_row_pressed(of.clone());
-    assert_eq!(state.history.of, of, "its commits are listed");
-    state.branch_browse();
-    let browse = state.browse_ref().expect("the row under the cursor");
-    assert_eq!(browse.label, "feat/repo-view");
-}
-
-#[test]
-fn a_worktree_enter_while_browsing_forgets_the_ref() {
+fn another_worktree_opened_while_browsing_forgets_the_ref() {
     let fx = create_worktree_fixture();
     let linked = std::fs::canonicalize(fx._dir.path().join("linked")).unwrap();
     let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
     settle(&mut rt);
     rt.update(|s, _| {
-        s.switch_workspace_view(WorkspaceView::Repo, None);
-        s.history.sub_view = glintdiff_core::history::HistorySubView::Branches;
-        let head = s
-            .workspace
-            .as_ref()
-            .and_then(|ws| ws.context.head_oid.clone())
-            .unwrap_or_default();
-        s.views.memory_mut().browse_ref = Some(glintdiff_core::refs::BrowseRef::new(head, "main"));
-        s.branch_rows_changed();
+        s.request_browse(glintdiff_core::refs::BrowseRef::new(head_of(s), "main"));
     });
     settle(&mut rt);
     assert!(rt.state.browse_ref().is_some());
-    let row = rt
-        .state
-        .branch_rows()
-        .rows()
-        .iter()
-        .enumerate()
-        .find_map(|(position, row)| match row {
-            crate::rows::BranchRow::Worktree(index)
-                if rt
-                    .state
-                    .worktrees
-                    .get(*index)
-                    .is_some_and(|w| w.is_switchable()) =>
-            {
-                Some(position)
-            }
-            _ => None,
-        })
-        .expect("the linked worktree row");
-    rt.update(|s, _| {
-        s.branches.cursor = row;
-        s.branch_open();
-    });
+    let other = linked.clone();
+    rt.update(|s, _| s.open_worktree_repository(other));
     settle(&mut rt);
     let workdir = rt
         .state
@@ -23558,15 +23099,14 @@ fn a_worktree_enter_while_browsing_forgets_the_ref() {
     assert_eq!(std::fs::canonicalize(&workdir).unwrap(), linked);
     assert!(
         rt.state.browse_ref().is_none(),
-        "the worktree switch forgot the browsed ref"
+        "the other worktree is not the files at the ref"
     );
 }
 
 #[test]
 fn gui_drafts_and_folds_are_refused_while_browsing() {
     let (_fx, mut state) = branches_state();
-    select_branch(&mut state, "feat/repo-view");
-    state.branch_browse();
+    browse_branch(&mut state, "feat/repo-view");
     assert!(state.is_read_only_browse());
 
     state.accept_proposal(1);
@@ -23591,7 +23131,7 @@ fn gui_drafts_and_folds_are_refused_while_browsing() {
     );
 }
 
-/// A state in Repo View's Commits list with a commit inspector open and the navigator focused.
+/// A state on Commits with the message of the newest commit beside its diff.
 fn commits_inspector_state() -> (Fixture, AppState) {
     let fx = create_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
@@ -23606,117 +23146,66 @@ fn commits_inspector_state() -> (Fixture, AppState) {
                 .and_then(|oid| ws.commit_detail(oid, &state.external.links).ok())
         })
         .expect("a commit");
-    state.history.sub_view = glintdiff_core::history::HistorySubView::Commits;
+    state.history.open();
     state.history.inspector = Some(crate::history_ui::CommitInspector::new(detail));
-    state.inspector_open = true;
+    state.history.message_open = true;
     state.focus = FocusPane::Diff;
     (fx, state)
 }
 
 #[test]
-fn gui_inspector_open_keeps_the_commits_lists_keys() {
+fn the_keys_of_the_commits_work_from_every_pane_of_the_side() {
     let (_fx, state) = commits_inspector_state();
     let mut rt = window_runtime(state);
     settle(&mut rt);
-
-    let scope = rt.state.history.log.query.scope.clone();
-    window_key(&mut rt, Key::Text("a".into()), plain());
-    settle(&mut rt);
-    assert_ne!(
-        rt.state.history.log.query.scope, scope,
-        "a cycles the scope"
-    );
-
-    let merges = rt.state.history.log.query.hide_merges;
-    window_key(&mut rt, Key::Text("m".into()), plain());
-    settle(&mut rt);
-    assert_ne!(
-        rt.state.history.log.query.hide_merges, merges,
-        "m toggles merges"
-    );
-
-    let filter = rt.state.history.filter.text.clone();
-    window_key(&mut rt, Key::Text("f".into()), plain());
-    settle(&mut rt);
-    window_key(&mut rt, Key::Text("x".into()), plain());
-    settle(&mut rt);
-    assert_eq!(
-        rt.state.history.filter.text,
-        format!("{filter}x"),
-        "f puts the keyboard in the filter"
-    );
-    assert!(
-        rt.state.history.inspector.is_some(),
-        "the inspector stayed open"
-    );
+    for pane in [FocusPane::Files, FocusPane::Diff, FocusPane::Inspector] {
+        rt.update(|s, tx| s.focus_pane(pane, tx));
+        settle(&mut rt);
+        let merges = rt.state.history.log.query.hide_merges;
+        window_key(&mut rt, Key::Text("m".into()), plain());
+        settle(&mut rt);
+        assert_ne!(
+            rt.state.history.log.query.hide_merges, merges,
+            "m, {pane:?}"
+        );
+        window_key(&mut rt, Key::Text("f".into()), plain());
+        settle(&mut rt);
+        assert!(
+            field_has_focus(&rt, crate::history_ui::COMMIT_FILTER_KEY),
+            "f, {pane:?}"
+        );
+        window_key(&mut rt, Key::Escape, plain());
+        settle(&mut rt);
+        assert_eq!(
+            rt.state.tab(),
+            crate::frame_ui::WindowTab::History,
+            "`Esc` leaves the field first"
+        );
+        assert!(rt.state.history.inspector.is_some(), "the commit is open");
+    }
 }
 
 #[test]
-fn gui_esc_leaves_the_inspector_alone_from_the_side_panel_and_a_typed_filter() {
-    // The commit that was opened from Code shows over the source, beside the side panel.
-    let (_fx, mut state) = commits_inspector_state();
-    state.history.sub_view = glintdiff_core::history::HistorySubView::Files;
-    state.inspector_open = true;
-    state.views.memory_mut().browse_ref = Some(glintdiff_core::refs::BrowseRef::new(
-        state
-            .workspace
-            .as_ref()
-            .and_then(|ws| ws.context.head_oid.clone())
-            .expect("a head"),
+fn escape_in_the_side_panel_does_not_leave_the_browsed_ref() {
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.request_browse(glintdiff_core::refs::BrowseRef::new(
+        head_of(&state),
         "main",
     ));
-    state.focus = FocusPane::Inspector;
+    state.inspector_open = true;
     let mut rt = window_runtime(state);
+    settle(&mut rt);
+    rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
     settle(&mut rt);
     window_key(&mut rt, Key::Escape, plain());
     settle(&mut rt);
-    assert!(
-        rt.state.history.inspector.is_some(),
-        "the side panel's Esc is its tab's, not the inspector's"
-    );
-    assert!(rt.state.is_read_only_browse(), "and the browse stays");
-
-    // A Branches filter being typed takes Esc before the inspector does.
-    let mut state = commits_inspector_state().1;
-    state.history.sub_view = glintdiff_core::history::HistorySubView::Branches;
-    state.branches = crate::branches_ui::sample_ui();
-    state.branch_rows_changed();
-    state.focus = FocusPane::Files;
-    let mut rt = window_runtime(state);
-    settle(&mut rt);
-    rt.update(|s, tx| s.focus_branch_filter(tx));
-    settle(&mut rt);
-    for ch in "feat".chars() {
-        window_key(&mut rt, Key::Text(ch.to_string()), plain());
-    }
+    assert!(rt.state.is_read_only_browse());
+    rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
     window_key(&mut rt, Key::Escape, plain());
     settle(&mut rt);
-    assert_eq!(rt.state.branches.filter_applied, "feat");
-    assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::History);
-    assert_eq!(rt.state.focused_pane(), FocusPane::Files);
-}
-
-#[test]
-fn gui_forget_browse_ref_keeps_the_listing_when_nothing_is_remembered() {
-    let fx = ref_and_tree_paths_fixture();
-    let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
-    drain_answers(&mut state);
-    state.switch_workspace_view(WorkspaceView::Repo, None);
-    drain_answers(&mut state);
-    state.open_repo_file("src/calc.rs", true);
-    drain_answers(&mut state);
-    assert!(state.repo_files_loaded);
-    assert!(state.source_view.is_some());
-
-    state.forget_browse_ref();
-    assert!(
-        state.repo_files_loaded,
-        "no ref was remembered, so the review's listing is kept"
-    );
-    assert!(
-        state.source_view.is_some(),
-        "and so is the file in the pane"
-    );
+    assert!(!rt.state.is_read_only_browse());
 }
 
 #[test]
@@ -23734,18 +23223,16 @@ fn gui_a_failed_restore_asks_for_the_listing_again() {
     fx.config.cli_base = Some("base".into());
     let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
     drain_answers(&mut state);
-    state.switch_workspace_view(WorkspaceView::Repo, None);
-    drain_answers(&mut state);
 
     // The base the review was opened with is deleted, so neither the reload nor its restore
     // resolves. (The repository itself stays: the open review holds files in it, which
     // Windows does not let anything delete.)
     git(&["branch", "-D", "base"]);
 
-    // A reload starts, and a ref is browsed while it is on its way: the ref's listing is
-    // wanted, not sent, and the target it is of is remembered.
+    // A reload starts, and All files is shown for the first time while it is on its way: its
+    // listing is wanted, not sent, and the target it is of is remembered.
     state.reload_repo();
-    state.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main")));
+    state.switch_workspace_view(WorkspaceView::Repo, None);
     assert!(state.repo_files_requested());
 
     assert!(state.apply_next_answer(), "the reload's failure");
@@ -23783,104 +23270,77 @@ fn gui_a_failed_restore_asks_for_the_listing_again() {
 }
 
 #[test]
-fn gui_browsing_drops_the_file_load_on_its_way() {
+fn the_file_on_its_way_is_the_one_that_opens_at_the_ref() {
     let fx = ref_and_tree_paths_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
     state.switch_workspace_view(WorkspaceView::Repo, None);
+    drain_all_answers(&mut state);
     state.open_repo_file("src/calc.rs", true);
     assert!(state.pending_load().is_some(), "the file is on its way");
 
-    state.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main")));
-    assert!(state.pending_load().is_none(), "the load is dropped");
-    assert_eq!(
-        state.pending_repo_handoff,
-        Some(("src/calc.rs".to_string(), 1)),
-        "the file that was being read is the one opened in the ref"
-    );
+    state.request_browse(glintdiff_core::refs::BrowseRef::new("main", "main"));
+    drain_all_answers(&mut state);
+    assert_eq!(state.shown_path(), Some("src/calc.rs"));
+    let shown = state.source_view.as_ref().expect("its text");
+    assert_eq!(shown.blob.text, "pub fn base() {}\n");
+    assert!(state.browse_ref().is_some());
 }
 
 #[test]
-fn gui_escape_closes_the_commit_inspector_from_the_navigator_too() {
-    let fx = ref_and_tree_paths_fixture();
-    let mut state = AppState::from_config(fx.config.clone(), false);
-    state.switch_workspace_view(WorkspaceView::Repo, None);
-    let detail = state
-        .workspace
-        .as_ref()
-        .and_then(|ws| {
-            ws.context
-                .head_oid
-                .as_deref()
-                .and_then(|oid| ws.commit_detail(oid, &state.external.links).ok())
-        })
-        .expect("a commit");
-    let oid = detail.oid.clone();
-    state.history.inspector = Some(crate::history_ui::CommitInspector::new(detail));
-    state.views.memory_mut().browse_ref = Some(glintdiff_core::refs::BrowseRef::new(oid, "main"));
-    // The navigator has the keyboard, not the pane the inspector was read in.
-    state.focus = FocusPane::Files;
-
-    let mut rt = window_runtime(state);
-    settle(&mut rt);
-    window_key(&mut rt, Key::Escape, plain());
-    settle(&mut rt);
-    assert!(
-        rt.state.history.inspector.is_none(),
-        "Esc closes the inspector from the navigator too"
-    );
-    assert!(rt.state.is_read_only_browse(), "the browse stays");
-}
-
-#[test]
-fn gui_ai_tab_says_it_reads_the_review_not_the_browsed_ref() {
+fn the_assistant_beside_the_files_at_a_ref_reads_those_files() {
     let (_fx, mut state) = branches_state();
-    select_branch(&mut state, "feat/repo-view");
-    state.branch_browse();
+    browse_branch(&mut state, "feat/repo-view");
     state.inspector_open = true;
     state.inspector_tab = InspectorTab::Assistant;
     let mut rt = window_runtime(state);
     settle(&mut rt);
+    let drawn = drawn_text(&rt);
     assert!(
-        drawn_text(&rt).contains(glintdiff_core::refs::BROWSE_AI_NOTE),
-        "the AI tab says what the assistant read"
+        !drawn.contains(glintdiff_core::refs::BROWSE_AI_NOTE),
+        "{drawn}"
     );
+    // A question is about these files, not about the review they were opened from.
+    let ws = rt.state.workspace.as_ref().unwrap();
+    let launch = rt.state.turn_launch(
+        ws,
+        glintdiff_core::assistant::ChatMessage::user_text("Why?"),
+    );
+    assert_eq!(launch.target, rt.state.config.target);
+    assert!(rt.state.browse_ref().is_some());
 }
 
 #[test]
-fn gui_escape_closes_the_commit_inspector_before_leaving_the_browsed_ref() {
-    let fx = create_fixture();
-    let mut state = background_state(&fx);
-    state.switch_workspace_view(WorkspaceView::Repo, None);
-    let detail = state
-        .workspace
-        .as_ref()
-        .and_then(|ws| {
-            ws.context
-                .head_oid
-                .as_deref()
-                .and_then(|oid| ws.commit_detail(oid, &state.external.links).ok())
-        })
-        .expect("a commit");
-    let oid = detail.oid.clone();
-    state.history.inspector = Some(crate::history_ui::CommitInspector::new(detail));
-    state.views.memory_mut().browse_ref = Some(glintdiff_core::refs::BrowseRef::new(oid, "main"));
-    state.focus = FocusPane::Diff;
+fn escape_on_a_commit_of_the_files_at_a_ref_leads_to_the_review() {
+    use crate::frame_ui::WindowTab;
 
-    let mut rt = window_runtime(state);
-    settle(&mut rt);
-    window_key(&mut rt, Key::Escape, plain());
-    settle(&mut rt);
-    assert!(
-        rt.state.history.inspector.is_none(),
-        "the inspector closes first"
-    );
-    assert!(rt.state.is_read_only_browse(), "the browse stays");
-    window_key(&mut rt, Key::Escape, plain());
-    settle(&mut rt);
-    assert!(
-        !rt.state.is_read_only_browse(),
-        "the second Esc leaves the ref"
-    );
+    let fx = create_fixture();
+    // From the list of the commits and from the diff of the open one.
+    for pane in [FocusPane::Files, FocusPane::Diff] {
+        let mut state = AppState::from_config(fx.config.clone(), false);
+        state.request_browse(glintdiff_core::refs::BrowseRef::new(
+            head_of(&state),
+            "main",
+        ));
+        let mut rt = polled_window(state);
+        settle(&mut rt);
+        assert!(rt.state.is_read_only_browse(), "{pane:?}");
+        rt.update(|s, _| s.show_commit("HEAD".to_string(), None));
+        settle(&mut rt);
+        rt.update(move |s, tx| s.focus_pane(pane, tx));
+        assert!(rt.state.reads_commit(), "{pane:?}");
+
+        window_key(&mut rt, Key::Escape, plain());
+        settle(&mut rt);
+        assert_eq!(rt.state.tab(), WindowTab::Changes, "{pane:?}");
+        assert!(!rt.state.reads_commit(), "{pane:?}");
+        assert!(!rt.state.is_read_only_browse(), "{pane:?}");
+
+        // The files stay open, with the commit that was read there.
+        window_key(&mut rt, Key::Text("2".into()), command());
+        settle(&mut rt);
+        assert!(rt.state.is_read_only_browse(), "{pane:?}");
+        assert!(rt.state.reads_commit(), "{pane:?}");
+    }
 }
 
 /// A window on the fixture in Repo View with Code Mode allowed and opencode as the agent, and
@@ -24432,13 +23892,15 @@ fn the_agent_goes_on_through_views_settings_and_other_changes_of_its_worktree() 
         assert_eq!(rt.state.config.target, target);
         goes_on(&rt, &target.label());
     }
-    // A commit of the list, and what the agent changed.
-    rt.update(|s, _| s.open_commit_in_review_at("HEAD".to_string(), None));
+    // A commit that is read, and what the agent changed.
+    rt.update(|s, _| s.show_commit("HEAD".to_string(), None));
     frames(&mut rt);
-    goes_on(&rt, "a commit's review");
+    assert!(rt.state.reads_commit());
+    goes_on(&rt, "a commit's diff");
     rt.update(|s, _| s.review_code_changes(None));
     frames(&mut rt);
-    assert_eq!(rt.state.config.target, DiffTarget::BranchAndWorkingTree);
+    assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::Changes);
+    assert_eq!(rt.state.config.target, DiffTarget::UncommittedOnly);
     goes_on(&rt, "Review changes");
 
     // Stop ends the turn; Code Mode stays on for the next question.
@@ -24453,27 +23915,13 @@ fn what_leaves_the_worktree_stops_the_agent_that_works_there() {
     use glintdiff_core::refs::BrowseRef;
 
     type Leave = fn(&mut AppState);
-    let cases: [(&str, Leave); 7] = [
+    let cases: [(&str, Leave); 5] = [
         ("switching to Ask", |s| s.toggle_assistant_mode()),
         ("Home", |s| s.toggle_home()),
         ("browsing a commit", |s| {
-            s.switch_workspace_view(WorkspaceView::Repo, None);
-            s.set_browse_ref(Some(BrowseRef::new("0".repeat(40), "v1.0.0")));
-        }),
-        ("Repo View with a ref it remembers", |s| {
-            let view = s.view();
-            s.views.set_active(WorkspaceView::Repo);
-            s.views.memory_mut().browse_ref = Some(BrowseRef::new("0".repeat(40), "v1.0.0"));
-            s.views.set_active(view);
-            assert!(s.code_mode());
-            s.switch_workspace_view(WorkspaceView::Repo, None);
-        }),
-        ("a jump there", |s| {
-            let view = s.view();
-            s.views.set_active(WorkspaceView::Repo);
-            s.views.memory_mut().browse_ref = Some(BrowseRef::new("0".repeat(40), "v1.0.0"));
-            s.views.set_active(view);
-            s.restore_workspace_view(WorkspaceView::Repo);
+            s.request_browse(BrowseRef::new(head_of(s), "v1.0.0"));
+            assert!(s.switch_awaits_answer(), "the running agent is named first");
+            s.confirm_switch();
         }),
         ("a comparison or a pull request", |s| {
             s.set_target(DiffTarget::Range {
@@ -24704,7 +24152,7 @@ fn a_file_opened_as_source_after_it_changed_is_reviewed_as_it_was_read() {
         std::fs::write(&file, "// new\n").unwrap();
         rt.update(|s, _| {
             s.dirty_banner = true;
-            s.open_repo_file(PRICING, false);
+            s.open_repo_file(PRICING, true);
         });
         frames(&mut rt);
         assert_eq!(rt.state.source_view.as_ref().unwrap().blob.text, "// new\n");
@@ -26379,8 +25827,8 @@ fn ga_switches_the_assistants_mode_also_from_the_commits_list() {
     let mut state = code_mode_state(&fx, home.path());
     state.switch_workspace_view(WorkspaceView::Repo, None);
     state.inspector_tab = InspectorTab::Assistant;
-    state.toggle_history_subview();
-    assert!(state.history_is_commits());
+    state.toggle_commits();
+    assert!(state.reads_commit());
     let mut rt = polled_window(state);
     rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
     frames(&mut rt);
@@ -26388,7 +25836,7 @@ fn ga_switches_the_assistants_mode_also_from_the_commits_list() {
     window_key(&mut rt, Key::Text("a".into()), plain());
     // The first use in a worktree asks whether to trust it; the list's scope is as it was.
     assert!(rt.find(CODE_TRUST_KEY).is_some());
-    assert!(rt.state.history_is_commits());
+    assert!(rt.state.reads_commit());
     assert!(!rt.state.pending_g);
 }
 
@@ -26432,19 +25880,16 @@ fn switching_to_or_comparing_another_worktree_leaves_code_mode() {
     }
 }
 
-/// Code Mode on in Repo View with the `Branches` list, the sample refs, and the agent's
-/// request 1 waiting in the `AI` tab.
-fn code_mode_over_branches(fx: &Fixture, home: &std::path::Path) -> AppState {
+/// Code Mode on, the sample refs read, and the agent's request 1 waiting in the `AI` tab of All
+/// files.
+fn code_mode_with_refs(fx: &Fixture, home: &std::path::Path) -> AppState {
     use glintdiff_core::assistant::RunnerUpdate;
 
     let mut state = code_mode_state(fx, home);
     state.switch_workspace_view(WorkspaceView::Repo, None);
     state.worktrees = glintdiff_core::refs::sample_worktrees();
-    state.branches = crate::branches_ui::sample_ui();
+    state.branches = sample_branches(&state);
     state.enter_code_mode();
-    // The agent goes on beside the source, and the reader looks at the branches meanwhile.
-    state.history.sub_view = glintdiff_core::history::HistorySubView::Branches;
-    state.branch_rows_changed();
     state.focus = FocusPane::Files;
     state.code_assistant.begin_turn("Return an error instead.");
     state.apply_code_update(RunnerUpdate::Event(edit_request(1, true)));
@@ -26452,7 +25897,7 @@ fn code_mode_over_branches(fx: &Fixture, home: &std::path::Path) -> AppState {
     state
 }
 
-/// Whether request 1 of [`code_mode_over_branches`] still waits for the reviewer.
+/// Whether request 1 of [`code_mode_with_refs`] still waits for the reviewer.
 fn request_waits(s: &AppState) -> bool {
     s.code_assistant.waiting_permission().map(|p| p.id) == Some(1)
 }
@@ -26469,15 +25914,14 @@ fn browsing_a_ref_leaves_code_mode_and_refuses_it_until_the_working_tree_is_back
     for name in ["feat/repo-view", "origin/feat/repo-view", "v1.0.0"] {
         let fx = create_fixture();
         let home = tempfile::tempdir().unwrap();
-        let mut state = code_mode_over_branches(&fx, home.path());
-        select_branch(&mut state, name);
+        let state = code_mode_with_refs(&fx, home.path());
         let mut rt = polled_window(state);
         rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
         frames(&mut rt);
         assert!(rt.state.code_mode() && request_waits(&rt.state), "{name}");
         // Called by itself, with no frame after it: the mode is left before anything shows.
         rt.update(|s, _| {
-            s.branch_browse();
+            browse_branch(s, name);
             assert!(!s.code_mode());
         });
         frames(&mut rt);
@@ -26499,9 +25943,9 @@ fn browsing_a_ref_leaves_code_mode_and_refuses_it_until_the_working_tree_is_back
             s.assistant_mode = glintdiff_core::assistant::code_mode::AssistantMode::ReviewReadOnly;
         });
 
-        // Review View and back: the ref is remembered, and refuses it again.
-        for _ in 0..2 {
-            window_key(&mut rt, Key::Text("\\".into()), plain());
+        // The review and back: it is refused there again.
+        for item in ["1", "2"] {
+            window_key(&mut rt, Key::Text(item.into()), command());
             frames(&mut rt);
         }
         assert!(rt.state.is_read_only_browse(), "{name}");
@@ -26527,16 +25971,19 @@ fn browsing_a_ref_leaves_code_mode_and_refuses_it_until_the_working_tree_is_back
 }
 
 #[test]
-fn code_mode_does_not_stay_on_over_a_ref_whatever_browses_it() {
+fn code_mode_does_not_stay_on_over_the_files_at_a_ref_whatever_turned_it_on() {
     let fx = create_fixture();
     let home = tempfile::tempdir().unwrap();
-    let mut rt = polled_window(code_mode_over_branches(&fx, home.path()));
+    let mut rt = polled_window(code_mode_with_refs(&fx, home.path()));
     frames(&mut rt);
     assert!(rt.state.code_mode());
-    rt.state.views.memory_mut().browse_ref = Some(glintdiff_core::refs::BrowseRef::new(
-        "0".repeat(40),
-        "v1.0.0",
-    ));
+    rt.update(|s, _| {
+        browse_branch(s, "v1.0.0");
+        s.confirm_switch();
+    });
+    frames(&mut rt);
+    assert!(rt.state.is_read_only_browse());
+    rt.state.assistant_mode = glintdiff_core::assistant::code_mode::AssistantMode::Code;
     frames(&mut rt);
     assert!(!rt.state.code_mode());
 }
@@ -26545,13 +25992,12 @@ fn code_mode_does_not_stay_on_over_a_ref_whatever_browses_it() {
 fn comparing_a_ref_leaves_code_mode() {
     let fx = create_fixture();
     let home = tempfile::tempdir().unwrap();
-    let mut state = code_mode_over_branches(&fx, home.path());
-    select_branch(&mut state, "feat/repo-view");
+    let state = code_mode_with_refs(&fx, home.path());
     let mut rt = polled_window(state);
     rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
     frames(&mut rt);
     rt.update(|s, _| {
-        s.branch_compare();
+        compare_listed(s, "feat/repo-view");
         assert!(!s.code_mode());
     });
     frames(&mut rt);
@@ -26566,8 +26012,10 @@ fn a_look_at_the_disk_that_ends_over_home_or_a_ref_starts_no_code_mode() {
     type Leave = fn(&mut AppState);
     let leaving: [(&str, Leave); 2] = [
         ("Home", |s| s.toggle_home()),
-        ("a browsed ref", |s| {
-            s.set_browse_ref(Some(BrowseRef::new("1f2e3d4c", "v1.0.0")));
+        ("the files at a ref", |s| {
+            s.request_browse(BrowseRef::new(head_of(s), "v1.0.0"));
+            drain_answers(s);
+            assert!(s.is_read_only_browse());
         }),
     ];
     for (what, leave) in leaving {
@@ -26616,7 +26064,7 @@ fn going_home_and_opening_a_pull_request_leave_code_mode() {
     let fx = create_fixture();
     // Home covers every tab.
     let home = tempfile::tempdir().unwrap();
-    let mut rt = polled_window(code_mode_over_branches(&fx, home.path()));
+    let mut rt = polled_window(code_mode_with_refs(&fx, home.path()));
     frames(&mut rt);
     rt.update(|s, _| {
         s.toggle_home();
@@ -26629,7 +26077,7 @@ fn going_home_and_opening_a_pull_request_leave_code_mode() {
 
     // A dialog only covers it: the card's keys count from when it is seen again.
     let home = tempfile::tempdir().unwrap();
-    let mut state = code_mode_over_branches(&fx, home.path());
+    let mut state = code_mode_with_refs(&fx, home.path());
     state.app_config.review_queue.enabled = true;
     // The card is beside the source.
     state.show_tab(crate::frame_ui::WindowTab::Code, None);
@@ -26665,90 +26113,70 @@ fn going_home_and_opening_a_pull_request_leave_code_mode() {
 }
 
 #[test]
-fn code_modes_keys_work_next_to_the_branches_list_and_the_commit_inspector() {
+fn a_waiting_request_is_answered_from_its_panel_only_and_a_commit_can_be_read_meanwhile() {
     use crate::code_mode_ui::PERMISSION_CARD_KEY;
     use glintdiff_core::assistant::code_mode::{PERMISSION_ARMING, PermissionArming};
 
     let fx = create_fixture();
     let home = tempfile::tempdir().unwrap();
-    let mut state = code_mode_over_branches(&fx, home.path());
-    select_branch(&mut state, "feat/repo-view");
-    let detail = state
-        .workspace
-        .as_ref()
-        .and_then(|ws| {
-            let oid = ws.context.head_oid.as_deref()?;
-            ws.commit_detail(oid, &state.external.links).ok()
-        })
-        .expect("a commit");
-    let commit = crate::history_ui::CommitInspector::new(detail);
-    state.history.inspector = Some(commit);
-    let mut rt = polled_window(state);
+    let mut rt = polled_window(code_mode_with_refs(&fx, home.path()));
     frames(&mut rt);
-    rt.update(|s, _| {
-        s.permission_arming.set(PermissionArming::shown_since(
-            1,
-            std::time::Instant::now() - PERMISSION_ARMING,
-        ));
-    });
-
-    // In the list and in the main pane the card's keys answer nothing, nor does a filter's text.
-    for pane in [FocusPane::Files, FocusPane::Diff] {
-        rt.update(|s, tx| s.focus_pane(pane, tx));
-        rt.frame(1.0 / 60.0);
+    let armed = |rt: &mut Runtime<AppState>| {
+        let since = std::time::Instant::now() - PERMISSION_ARMING;
+        rt.update(|s, _| {
+            let arming = PermissionArming::shown_since(1, since);
+            s.permission_arming.set(arming);
+            s.permission_on_screen.set(arming);
+        });
+    };
+    let answer_keys = |rt: &mut Runtime<AppState>| {
         for key in ["y", "n"] {
-            window_key(&mut rt, Key::Text(key.into()), plain());
+            window_key(rt, Key::Text(key.into()), plain());
         }
-        window_key(&mut rt, Key::Text("Y".into()), shift());
-        assert!(request_waits(&rt.state), "{pane:?}");
+        window_key(rt, Key::Text("Y".into()), shift());
+    };
+    // In the list and in the main pane the card's keys answer nothing, nor does a filter's text.
+    for tab in [
+        crate::frame_ui::WindowTab::Code,
+        crate::frame_ui::WindowTab::History,
+    ] {
+        rt.update(|s, tx| s.show_tab(tab, Some(tx)));
+        settle(&mut rt);
+        for pane in [FocusPane::Files, FocusPane::Diff] {
+            rt.update(|s, tx| s.focus_pane(pane, tx));
+            rt.frame(1.0 / 60.0);
+            armed(&mut rt);
+            answer_keys(&mut rt);
+            assert!(request_waits(&rt.state), "{tab:?}, {pane:?}");
+        }
     }
-    rt.update(|s, tx| {
-        s.focus_pane(FocusPane::Files, tx);
-        s.focus_branch_filter(tx);
-    });
+    assert!(rt.find(PERMISSION_CARD_KEY).is_none(), "Commits has none");
+    window_key(&mut rt, Key::Text("f".into()), plain());
     frames(&mut rt);
     for key in ["g", "a", "n"] {
         window_key(&mut rt, Key::Text(key.into()), plain());
     }
+    assert_eq!(rt.state.history.filter.text, "gan");
+    window_key(&mut rt, Key::Escape, plain());
     assert!(rt.state.code_mode() && request_waits(&rt.state));
-    window_key(&mut rt, Key::Escape, plain());
-    assert_eq!(rt.state.branches.filter_applied, "gan");
-    assert!(rt.state.history.inspector.is_some());
 
-    // In Code a commit shows over the source, beside the card in the side panel.
-    rt.update(|s, tx| s.show_tab(crate::frame_ui::WindowTab::Code, Some(tx)));
-    rt.update(|s, _| {
-        let commit = s.frame.take_history_commit();
-        assert!(commit.is_some(), "History keeps its commit");
-        s.history.inspector = commit;
-    });
-    frames(&mut rt);
+    // `gy` leads to the card, and from its panel the keys answer it.
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    window_key(&mut rt, Key::Text("y".into()), plain());
+    settle(&mut rt);
     assert!(rt.find(PERMISSION_CARD_KEY).is_some());
-
-    // From the side panel `Esc` is neither the inspector's nor the list's, and `y` answers.
     rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
     frames(&mut rt);
-    window_key(&mut rt, Key::Escape, plain());
-    assert!(rt.state.history.inspector.is_some());
-    assert!(rt.state.code_mode());
-    rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
-    rt.update(|s, _| {
-        let arming =
-            PermissionArming::shown_since(1, std::time::Instant::now() - PERMISSION_ARMING);
-        s.permission_arming.set(arming);
-        s.permission_on_screen.set(arming);
-    });
+    armed(&mut rt);
     rt.frame(1.0 / 60.0);
     window_key(&mut rt, Key::Text("n".into()), plain());
     frames(&mut rt);
     assert!(!request_waits(&rt.state));
     assert!(rt.find(PERMISSION_CARD_KEY).is_none());
 
-    // From the main pane `Esc` closes the commit, and `ga` in the list leaves Code Mode.
-    rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
-    window_key(&mut rt, Key::Escape, plain());
-    assert!(rt.state.history.inspector.is_none());
-    rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+    // `ga` leaves Code Mode, also from the commits.
+    rt.update(|s, tx| s.show_tab(crate::frame_ui::WindowTab::History, Some(tx)));
+    settle(&mut rt);
     window_key(&mut rt, Key::Text("g".into()), plain());
     window_key(&mut rt, Key::Text("a".into()), plain());
     assert!(!rt.state.code_mode());

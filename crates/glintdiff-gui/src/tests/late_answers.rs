@@ -68,19 +68,38 @@ fn commit(s: &AppState) -> Option<String> {
     s.history.inspector.as_ref().map(|c| c.detail.oid.clone())
 }
 
-/// Opens the commit in `row` of History's list with the keyboard.
-fn open_commit_row(rt: &mut Runtime<AppState>, row: usize) -> String {
-    rt.update(|s, _| {
-        s.history.cursor = row;
-        s.history_activate();
-    });
-    deliver(rt);
-    commit(&rt.state).expect("a commit is open")
+/// The commits that are listed, the newest one first.
+fn listed_commits(s: &AppState) -> Vec<String> {
+    let own = s.history.own.iter().flat_map(|own| &own.entries);
+    let listed = own.chain(&s.history.log.entries);
+    listed.map(|entry| entry.oid.clone()).collect()
 }
 
-/// A window on two working trees. The first one has Changes and Code at different places and a
-/// commit open in History, and every answer from here on is held back.
-fn two_items() -> (Fixture, Runtime<AppState>, [Reading; 2], String) {
+/// Opens the commit that is `row`th in the list, with the diff of its first file.
+fn open_commit_row(rt: &mut Runtime<AppState>, row: usize) -> String {
+    let oid = listed_commits(&rt.state)[row].clone();
+    let open = oid.clone();
+    rt.update(|s, _| s.open_commit(open, None));
+    deliver(rt);
+    assert_eq!(commit(&rt.state).as_ref(), Some(&oid));
+    oid
+}
+
+/// The cursor of the list is on this commit.
+fn on_commit(oid: &str) -> crate::commits_ui::ListCursor {
+    crate::commits_ui::ListCursor::Commit(oid.to_string())
+}
+
+/// The first file `oid` changes.
+fn first_file(s: &AppState, oid: &str) -> Option<String> {
+    let ws = s.workspace.as_ref()?;
+    let detail = ws.commit_detail(oid, &s.external.links).expect("a commit");
+    detail.files.first().map(|file| file.path.clone())
+}
+
+/// A window on two working trees. The first one has Changed, All files and Commits at different
+/// places, the last one in the diff of a commit, and every answer from here on is held back.
+fn two_items() -> (Fixture, Runtime<AppState>, [Reading; 3], String) {
     let (fx, linked) = open_work_fixture();
     let mut rt = polled_window(with_an_assistant(fx.config.clone()));
     settle(&mut rt);
@@ -90,17 +109,23 @@ fn two_items() -> (Fixture, Runtime<AppState>, [Reading; 2], String) {
     settle(&mut rt);
     read_at(&mut rt, DIFF_SCROLL_KEY, 220);
     let changes = reading(&rt);
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     settle(&mut rt);
     rt.update(|s, _| s.open_repo_file(PRICING, true));
     settle(&mut rt);
     read_at(&mut rt, SOURCE_SCROLL_KEY, 90);
     let code = reading(&rt);
-    text_key(&mut rt, "4");
+    text_key(&mut rt, "3");
     settle(&mut rt);
     let commit = open_commit_row(&mut rt, 1);
+    rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
+    for _ in 0..3 {
+        text_key(&mut rt, "j");
+    }
+    settle(&mut rt);
+    let read = reading(&rt);
     rt.update(|s, _| s.hold_answers());
-    (fx, rt, [changes, code], commit)
+    (fx, rt, [changes, code, read], commit)
 }
 
 fn go_there_and_back(rt: &mut Runtime<AppState>) {
@@ -111,7 +136,7 @@ fn go_there_and_back(rt: &mut Runtime<AppState>) {
 }
 
 /// The item on screen has every place of the first one.
-fn has_every_place(rt: &mut Runtime<AppState>, places: &[Reading; 2], open: &str, when: &str) {
+fn has_every_place(rt: &mut Runtime<AppState>, places: &[Reading; 3], open: &str, when: &str) {
     let first = rt.state.tab();
     let mut order = vec![first];
     order.extend(WindowTab::ALL.into_iter().filter(|tab| *tab != first));
@@ -130,8 +155,10 @@ fn has_every_place(rt: &mut Runtime<AppState>, places: &[Reading; 2], open: &str
                 assert_eq!(reading(rt), places[1], "Code {when}");
             }
             WindowTab::History => {
+                assert_eq!(rt.state.main_view_mode, MainViewMode::Diff, "{when}");
                 assert_eq!(commit(&rt.state).as_deref(), Some(open), "{when}");
-                assert_eq!(rt.state.history.cursor, 1, "{when}");
+                assert_eq!(rt.state.history.cursor, on_commit(open), "{when}");
+                assert_eq!(reading(rt), places[2], "Commits {when}");
             }
         }
         keyboard_is_in_its_pane(rt, &format!("on {tab:?} {when}"));
@@ -207,7 +234,7 @@ fn an_item_of_another_working_tree_comes_back_with_the_keyboard_in_its_pane() {
             assert_eq!(rt.state.focused_pane(), pane, "{when}");
             keyboard_is_in_its_pane(&rt, &when);
             // So the next key is a key of the window, not text.
-            let next = if tab == WindowTab::Changes { "3" } else { "2" };
+            let next = if tab == WindowTab::Changes { "4" } else { "2" };
             text_key(&mut rt, next);
             deliver(&mut rt);
             assert_eq!(rt.state.tab().digit(), next, "{when}");
@@ -237,7 +264,7 @@ fn a_dialog_opened_while_an_item_opens_keeps_the_keyboard() {
 #[test]
 fn history_goes_on_with_the_commit_that_was_opened_last() {
     let (_fx, mut rt, _, first) = two_items();
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     deliver(&mut rt);
     go_there_and_back(&mut rt);
     deliver(&mut rt);
@@ -249,9 +276,9 @@ fn history_goes_on_with_the_commit_that_was_opened_last() {
     assert_eq!(commit(&rt.state).as_deref(), Some(first.as_str()));
     let second = open_commit_row(&mut rt, 0);
     assert_ne!(second, first);
-    text_key(&mut rt, "3");
-    deliver(&mut rt);
     text_key(&mut rt, "4");
+    deliver(&mut rt);
+    text_key(&mut rt, "3");
     deliver(&mut rt);
     assert_eq!(commit(&rt.state).as_deref(), Some(second.as_str()));
     go_there_and_back(&mut rt);
@@ -272,21 +299,6 @@ fn history_left_before_its_list_is_there_keeps_its_row() {
 }
 
 #[test]
-fn the_commit_whose_changes_are_shown_stays_open_in_history() {
-    let (_fx, mut rt, _, open) = two_items();
-    rt.update(|s, _| s.commit_open_in_review());
-    deliver(&mut rt);
-    assert_eq!(rt.state.tab(), WindowTab::Changes);
-    assert_eq!(
-        rt.state.config.target,
-        DiffTarget::SingleCommit { rev: open.clone() }
-    );
-    text_key(&mut rt, "4");
-    deliver(&mut rt);
-    assert_eq!(commit(&rt.state).as_deref(), Some(open.as_str()));
-}
-
-#[test]
 fn home_opened_while_something_else_is_on_its_way_stays() {
     let fx = create_fixture();
     let key = long_pull_request(&fx);
@@ -296,13 +308,12 @@ fn home_opened_while_something_else_is_on_its_way_stays() {
     let target = key.target();
     rt.update(move |s, _| s.request_target_switch(target));
     settle(&mut rt);
-    text_key(&mut rt, "4");
-    settle(&mut rt);
-    let open = open_commit_row(&mut rt, 0);
     rt.update(|s, _| s.hold_answers());
 
-    // The commit is another review than the pull request.
-    rt.update(|s, _| s.commit_open_in_review());
+    // One commit is a part of the work that is checked out: another review.
+    let one = DiffTarget::SingleCommit { rev: "HEAD".into() };
+    let asked = one.clone();
+    rt.update(|s, _| s.request_target_switch(asked));
     text_key(&mut rt, "Q");
     assert!(rt.state.home.open);
     let keyboard = focused_key(&rt);
@@ -311,10 +322,7 @@ fn home_opened_while_something_else_is_on_its_way_stays() {
     assert_eq!(focused_key(&rt), keyboard);
     press(&mut rt, Key::Escape, plain());
     settle(&mut rt);
-    assert_eq!(
-        rt.state.config.target,
-        DiffTarget::SingleCommit { rev: open }
-    );
+    assert_eq!(rt.state.config.target, one);
     assert_eq!(rt.state.tab(), WindowTab::Changes);
     keyboard_is_in_its_pane(&rt, "after Home");
 }
@@ -365,7 +373,7 @@ fn a_row_opened_from_home_shows_its_overview_when_it_is_there_and_not_before() {
     let mut rt = super::home::home_with_a_fetched_row(&fx);
     text_key(&mut rt, "Q");
     settle(&mut rt);
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     settle(&mut rt);
     text_key(&mut rt, "Q");
     settle(&mut rt);
@@ -453,9 +461,9 @@ fn open_match(rt: &mut Runtime<AppState>, path: &'static str, line: u32) {
 #[test]
 fn a_file_opened_before_the_changes_are_listed_is_the_place_of_its_own_tab() {
     let (_fx, mut rt, places, _) = two_items();
-    for (at, on_the_way) in [&[][..], &["1"], &["4"], &["1", "4"]].iter().enumerate() {
+    for (at, on_the_way) in [&[][..], &["1"], &["3"], &["1", "3"]].iter().enumerate() {
         let when = format!("by way of {on_the_way:?}");
-        text_key(&mut rt, "3");
+        text_key(&mut rt, "4");
         deliver(&mut rt);
         go_there_and_back(&mut rt);
         open_only(&mut rt);
@@ -468,7 +476,7 @@ fn a_file_opened_before_the_changes_are_listed_is_the_place_of_its_own_tab() {
         deliver(&mut rt);
         assert_eq!(rt.state.main_view_mode, MainViewMode::Diff, "{when}");
         assert_eq!(reading(&rt), places[0], "{when}");
-        text_key(&mut rt, "3");
+        text_key(&mut rt, "4");
         deliver(&mut rt);
         let code = reading(&rt);
         assert_eq!(code.0, PRICING_TEST, "{when}");
@@ -482,7 +490,7 @@ fn a_file_opened_before_the_changes_are_listed_is_the_place_of_its_own_tab() {
 #[test]
 fn a_file_opened_before_the_changes_are_listed_shows_what_changed_in_it() {
     let (_fx, mut rt, ..) = two_items();
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     deliver(&mut rt);
     go_there_and_back(&mut rt);
     open_only(&mut rt);
@@ -507,7 +515,7 @@ fn a_reload_before_the_changes_are_listed_leaves_every_tab_working() {
         has_every_place(&mut rt, &places, &open, &when);
     }
     // With a file on its way as well.
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     deliver(&mut rt);
     go_there_and_back(&mut rt);
     open_only(&mut rt);
@@ -518,10 +526,10 @@ fn a_reload_before_the_changes_are_listed_leaves_every_tab_working() {
     text_key(&mut rt, "2");
     deliver(&mut rt);
     assert_eq!(reading(&rt), places[0]);
-    text_key(&mut rt, "4");
+    text_key(&mut rt, "3");
     deliver(&mut rt);
     assert_eq!(commit(&rt.state).as_deref(), Some(open.as_str()));
-    assert!(!rt.state.history.is_empty());
+    assert!(!rt.state.history.list().is_empty());
 }
 
 #[test]
@@ -542,12 +550,12 @@ fn changes_that_cannot_be_listed_keep_every_place() {
         assert!(rt.state.entries.is_empty(), "{when}");
         // Code does not need the list. History does not either, but this damage keeps it from
         // reading the commit.
-        text_key(&mut rt, "3");
-        deliver(&mut rt);
-        assert_eq!(reading(&rt), places[1], "{when}");
         text_key(&mut rt, "4");
         deliver(&mut rt);
-        assert!(!rt.state.history.is_empty(), "{when}");
+        assert_eq!(reading(&rt), places[1], "{when}");
+        text_key(&mut rt, "3");
+        deliver(&mut rt);
+        assert!(!rt.state.history.list().is_empty(), "{when}");
         text_key(&mut rt, "2");
         deliver(&mut rt);
         assert!(rt.state.shown_path().is_none(), "{when}");
@@ -559,23 +567,39 @@ fn changes_that_cannot_be_listed_keep_every_place() {
 }
 
 #[test]
+fn a_commit_that_could_not_be_read_is_back_where_it_was_after_a_reload() {
+    let (fx, mut rt, places, open) = two_items();
+    let index = fx.config.repo_path.join(".git/index");
+    let whole = std::fs::read(&index).unwrap();
+    item_key(&mut rt, "2");
+    deliver(&mut rt);
+    std::fs::write(&index, b"no index").unwrap();
+    item_key(&mut rt, "1");
+    deliver(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::History);
+    assert!(rt.state.history.inspector.is_none());
+    std::fs::write(&index, &whole).unwrap();
+    text_key(&mut rt, "r");
+    deliver(&mut rt);
+    has_every_place(&mut rt, &places, &open, "after `r` on Commits");
+}
+
+#[test]
 fn a_commit_that_arrives_leaves_the_keyboard_in_the_filter() {
     use crate::history_ui::COMMIT_FILTER_KEY;
     let (_fx, mut rt, _, _) = two_items();
-    rt.update(|s, _| {
-        s.history.cursor = 0;
-        s.history_activate();
-    });
+    let newest = listed_commits(&rt.state)[0].clone();
+    rt.update(|s, _| s.press_commit(&newest));
     type_into(&mut rt, COMMIT_FILTER_KEY);
     text_key(&mut rt, "a");
     text_key(&mut rt, "b");
     press(&mut rt, Key::Left, plain());
     deliver(&mut rt);
     assert!(field_has_focus(&rt, COMMIT_FILTER_KEY));
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     assert_eq!(rt.state.tab(), WindowTab::History);
-    assert_eq!(rt.state.history.filter.text, "a3b", "the caret stays too");
-    assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
+    assert_eq!(rt.state.history.filter.text, "a4b", "the caret stays too");
+    assert_eq!(rt.state.focused_pane(), FocusPane::Files);
 }
 
 #[test]
@@ -594,9 +618,9 @@ fn a_review_that_arrives_leaves_the_keyboard_in_the_question_box() {
     deliver(&mut rt);
     assert_eq!(active(&rt.state).id, items[0].id);
     assert!(field_has_focus(&rt, crate::ASSISTANT_INPUT_KEY));
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     assert_eq!(rt.state.tab(), WindowTab::Changes);
-    assert_eq!(rt.state.assistant_input.text, "a3");
+    assert_eq!(rt.state.assistant_input.text, "a4");
 }
 
 #[test]
@@ -605,7 +629,7 @@ fn a_repository_that_arrives_leaves_the_keyboard_in_the_field_it_shows_too() {
     for number in ["2", "1"] {
         item_key(&mut rt, number);
         deliver(&mut rt);
-        text_key(&mut rt, "3");
+        text_key(&mut rt, "4");
         deliver(&mut rt);
     }
     item_key(&mut rt, "2");
@@ -753,42 +777,49 @@ fn home_opened_while_the_repository_of_a_pull_request_opens_stays() {
 #[test]
 fn the_history_of_a_file_asked_for_before_the_changes_are_listed_shows() {
     let (_fx, mut rt, places, _) = two_items();
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     deliver(&mut rt);
     go_there_and_back(&mut rt);
     open_only(&mut rt);
     open_match(&mut rt, PRICING_TEST, 3);
-    rt.update(|s, _| s.show_file_history());
-    rest(&mut rt);
-    assert_eq!(rt.state.tab(), WindowTab::History);
+    text_key(&mut rt, "H");
+    assert!(rt.state.file_time_open());
     deliver(&mut rt);
-    let history = rt.state.history.file.as_ref().expect("the file's history");
-    assert_eq!(history.path, PRICING_TEST);
-    let newest = history.entries.first().map(|entry| entry.oid.clone());
-    assert!(newest.is_some());
-    assert_eq!(commit(&rt.state), newest, "the commit under the cursor");
+    let time = rt.state.code.time.as_ref().expect("the file's history");
+    assert_eq!(time.history.path, PRICING_TEST);
+    assert!(!time.history.is_empty());
+    assert_eq!(rt.state.shown_path(), Some(PRICING_TEST));
     text_key(&mut rt, "2");
     deliver(&mut rt);
     assert_eq!(reading(&rt), places[0]);
 }
 
 #[test]
-fn the_history_of_the_file_of_changes_shows_before_the_changes_are_listed() {
-    let (_fx, mut rt, places, _) = two_items();
-    text_key(&mut rt, "2");
-    deliver(&mut rt);
-    let path = rt.state.main_place().expect("a file").path;
-    go_there_and_back(&mut rt);
-    open_only(&mut rt);
-    assert_eq!(rt.state.tab(), WindowTab::Changes);
-    rt.update(|s, _| s.show_file_history());
-    rest(&mut rt);
-    assert_eq!(rt.state.tab(), WindowTab::History);
-    let history = rt.state.history.file.as_ref().expect("the file's history");
-    assert_eq!(history.path, path);
-    text_key(&mut rt, "2");
-    deliver(&mut rt);
-    assert_eq!(reading(&rt), places[0]);
+fn a_commit_asked_for_before_the_changes_are_listed_shows() {
+    for tab in WindowTab::ALL {
+        let (_fx, mut rt, places, open) = two_items();
+        text_key(&mut rt, tab.digit());
+        deliver(&mut rt);
+        let newest = listed_commits(&rt.state)[0].clone();
+        assert_ne!(newest, open);
+        go_there_and_back(&mut rt);
+        open_only(&mut rt);
+        // As a link of the Overview or a line of the blame does.
+        let (rev, file) = (newest.clone(), PRICING.to_string());
+        rt.update(|s, _| s.show_commit(rev, Some(file)));
+        rest(&mut rt);
+        assert_eq!(rt.state.tab(), WindowTab::History, "{tab:?}");
+        deliver(&mut rt);
+        assert_eq!(rt.state.tab(), WindowTab::History, "{tab:?}");
+        assert_eq!(commit(&rt.state), Some(newest), "{tab:?}");
+        assert_eq!(rt.state.shown_path(), Some(PRICING), "{tab:?}");
+        assert_eq!(pane::fault_in_pane(&rt.state), None, "{tab:?}");
+        for (key, place) in [("2", &places[0]), ("4", &places[1])] {
+            text_key(&mut rt, key);
+            deliver(&mut rt);
+            assert_eq!(reading(&rt), *place, "{tab:?}");
+        }
+    }
 }
 
 // ----- Random sequences ----------------------------------------------------------------------
@@ -832,21 +863,21 @@ fn the_file_list_stays_at_its_row_however_often_the_tabs_are_visited() {
     scroll(&mut rt, -2600.0);
     let changes = list_top(&rt);
     assert!(changes.contains("notes/n0"), "{changes}");
-    // The Outline below the list has symbols in the tabs that show it.
+    // The Outline below the list has symbols on every side that has a file.
     assert!(rt.state.symbols.rows().len() > 5);
-    visit(&mut rt, "3");
+    visit(&mut rt, "4");
     scroll(&mut rt, -1900.0);
     let code = list_top(&rt);
     assert_ne!(changes, code);
 
-    for keys in [["3", "2"], ["1", "2"], ["4", "2"], ["3", "2"]] {
+    for keys in [["4", "2"], ["1", "2"], ["3", "2"], ["4", "2"]] {
         for key in keys {
             visit(&mut rt, key);
         }
         assert_eq!(list_top(&rt), changes, "after {keys:?}");
     }
-    visit(&mut rt, "3");
-    for keys in [["1", "3"], ["4", "3"], ["2", "3"], ["4", "3"]] {
+    visit(&mut rt, "4");
+    for keys in [["1", "4"], ["3", "4"], ["2", "4"], ["3", "4"]] {
         for key in keys {
             visit(&mut rt, key);
         }
@@ -857,7 +888,7 @@ fn the_file_list_stays_at_its_row_however_often_the_tabs_are_visited() {
 #[test]
 fn a_reload_in_history_keeps_the_open_commit_and_the_keyboard() {
     let (_fx, mut rt, _, _) = two_items();
-    text_key(&mut rt, "4");
+    text_key(&mut rt, "3");
     deliver(&mut rt);
     let open = open_commit_row(&mut rt, 1);
     let pane = rt.state.focused_pane();
@@ -889,6 +920,7 @@ struct Spot {
     top: Option<(String, f64)>,
     /// The commit whose version of the file it is.
     rev: Option<String>,
+    view: Option<MainViewMode>,
 }
 
 impl Spot {
@@ -899,6 +931,7 @@ impl Spot {
             line: Some(place.line).filter(|line| *line > 0),
             top: place.top,
             rev: place.rev,
+            view: Some(place.view),
         }
     }
 
@@ -909,6 +942,7 @@ impl Spot {
             line: None,
             top: None,
             rev,
+            view: None,
         }
     }
 
@@ -919,6 +953,7 @@ impl Spot {
         };
         self.path == now.path
             && self.rev == now.rev
+            && (self.view.is_none() || self.view == now.view)
             && (self.line.is_none() || self.line == now.line)
             && self
                 .top
@@ -944,23 +979,23 @@ fn row_shows(key: &str) -> String {
     unified.or(split).unwrap_or_else(|| key.to_string())
 }
 
-/// What an item has to come back with: the file, line and scroll position of Changes and of
-/// Code, and in History the commit that is open and the file the commits are of.
+/// What an item has to come back with: the file, line and scroll position of each side, and the
+/// commit that is open on Commits.
 #[derive(Clone, Debug)]
 struct Kept {
     changes: Option<Spot>,
     code: Option<Spot>,
-    /// The commit that is open in History; `None` while it is not known which one follows.
+    /// The commit that is open on Commits; `None` while it is not known which one follows.
     commit: Option<String>,
-    history_of: Option<String>,
-    /// Whose commits History lists.
-    listed: crate::history_ui::HistoryOf,
+    /// Where in which of its files; `None` while the commit is on its way, whose first file
+    /// shows with it.
+    commits: Option<Option<Spot>>,
+    /// The row of the list the cursor is on; `None` while it is not known.
+    cursor: Option<crate::commits_ui::ListCursor>,
     /// The commits of the file are above it in Code.
     time: bool,
     /// What the search in Code's list is for, and whether it is the side that shows.
     search: Option<(String, bool)>,
-    /// The commit that is browsed.
-    browse: Option<String>,
 }
 
 impl Kept {
@@ -972,23 +1007,23 @@ impl Kept {
         spot(&self.changes, &now.changes)
             && spot(&self.code, &now.code)
             && (self.commit.is_none() || self.commit == now.commit)
-            && self.listed == now.listed
-            && self.history_of == now.history_of
+            && (self.commits.as_ref().zip(now.commits.as_ref()))
+                .is_none_or(|(want, now)| spot(want, now))
+            && (self.cursor.is_none() || self.cursor == now.cursor)
             && self.time == now.time
             && self.search == now.search
-            && self.browse == now.browse
     }
 }
 
 /// The same of the review on screen, wherever it is kept at the moment. Only reads.
 fn kept(s: &AppState) -> Kept {
-    let (changes, code, history) = s.places_now();
+    let (changes, code, commits, history) = s.places_now();
     Kept {
         changes: changes.map(Spot::of),
         code: code.map(Spot::of),
         commit: history.commit.map(|commit| commit.oid),
-        history_of: history.file,
-        listed: history.of,
+        commits: Some(commits.map(Spot::of)),
+        cursor: Some(history.cursor),
         time: s.code.time.is_some() || s.code.time_again.is_some(),
         search: s
             .search
@@ -998,12 +1033,6 @@ fn kept(s: &AppState) -> Kept {
                 let shows = s.code.list == crate::search_ui::CodeList::Search;
                 (query.text.clone(), shows)
             }),
-        browse: s
-            .views
-            .memory_of(WorkspaceView::Repo)
-            .browse_ref
-            .as_ref()
-            .map(|browse| browse.rev.clone()),
     }
 }
 
@@ -1020,6 +1049,15 @@ struct Expected {
 }
 
 impl Expected {
+    /// The commit `oid` was asked for: it comes with its first file.
+    fn opens_commit(&mut self, oid: &str) {
+        self.kept.cursor = Some(on_commit(oid));
+        if self.kept.commit.as_deref() != Some(oid) || self.kept.commits.is_none() {
+            self.kept.commits = None;
+        }
+        self.kept.commit = Some(oid.to_string());
+    }
+
     /// `path` comes into the pane of Code as the item has it.
     fn code_shows(&mut self, spot: Spot) {
         let before = self.kept.code.as_ref().map(|code| code.path.clone());
@@ -1038,6 +1076,46 @@ fn scroll_on(rt: &mut Runtime<AppState>, by: f32) {
     let [x, y] = rect_center(element_rect(rt, pane));
     rt.wheel(x, y, by);
     settle(rt);
+}
+
+/// Where the files at a commit are among the [`items`] that are played on.
+const FILES: usize = 3;
+
+/// [`three_items`], and the files at the first commit, which have no tab of a review.
+fn items() -> (Fixture, Runtime<AppState>, Vec<Expected>) {
+    let (fx, mut rt, mut expected) = three_items();
+    let first = Command::new("git")
+        .args(["rev-list", "--max-parents=0", "HEAD"])
+        .current_dir(&fx.config.repo_path)
+        .output()
+        .unwrap();
+    let first = String::from_utf8(first.stdout).unwrap().trim().to_string();
+    let browse = glintdiff_core::refs::BrowseRef::of_commit(&first);
+    // Opened from the first item, which is the one it leads back to.
+    item_key(&mut rt, "1");
+    deliver(&mut rt);
+    rt.update(move |s, _| s.request_browse(browse));
+    deliver(&mut rt);
+    rt.update(|s, _| s.open_repo_file(PRICING, true));
+    deliver(&mut rt);
+    assert!(rt.state.is_read_only_browse());
+    text_key(&mut rt, "3");
+    deliver(&mut rt);
+    open_commit_row(&mut rt, 0);
+    deliver(&mut rt);
+    text_key(&mut rt, "4");
+    deliver(&mut rt);
+    scroll_on(&mut rt, -30.0);
+    expected.push(Expected {
+        id: active(&rt.state).id,
+        tab: WindowTab::Code,
+        kept: kept(&rt.state),
+        now: None,
+        part: None,
+        part_arrives: false,
+    });
+    assert_eq!(rt.state.open_items.items().len(), 4);
+    (fx, rt, expected)
 }
 
 /// A window on two working trees and a comparison, each with a place in every tab.
@@ -1065,7 +1143,7 @@ fn three_items() -> (Fixture, Runtime<AppState>, Vec<Expected>) {
         });
         settle(&mut rt);
         scroll_on(&mut rt, -40.0);
-        text_key(&mut rt, "3");
+        text_key(&mut rt, "4");
         settle(&mut rt);
         rt.update(|s, _| s.open_repo_file(if at == 3 { PRICING_TEST } else { PRICING }, true));
         settle(&mut rt);
@@ -1075,12 +1153,16 @@ fn three_items() -> (Fixture, Runtime<AppState>, Vec<Expected>) {
         });
         settle(&mut rt);
         scroll_on(&mut rt, -30.0);
-        text_key(&mut rt, "4");
+        text_key(&mut rt, "3");
         settle(&mut rt);
         open_commit_row(&mut rt, at % 2);
+        rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
+        text_key(&mut rt, "j");
+        settle(&mut rt);
         let kept = kept(&rt.state);
         let known = |spot: &Option<Spot>| spot.as_ref().is_some_and(|s| s.top.is_some());
         assert!(known(&kept.changes) && known(&kept.code) && kept.commit.is_some());
+        assert!(kept.commits.as_ref().is_some_and(known));
         expected.push(Expected {
             id: active(&rt.state).id,
             tab: WindowTab::History,
@@ -1105,18 +1187,28 @@ const CODE_STEPS: [&str; 12] = [
     "time",
     "<",
     "<",
-    "<",
+    "o",
     ">",
     "search",
     "search",
     "match",
     "match",
     "end search",
-    "browse",
+    "back",
 ];
-const HISTORY_STEPS: [&str; 12] = [
-    "commit j", "commit j", "commit j", "commit j", "commit j", "commit k", "commit k", "ref j",
-    "ref j", "ref j", "ref k", "H",
+const COMMITS_STEPS: [&str; 12] = [
+    "commit j",
+    "commit j",
+    "commit j",
+    "commit j",
+    "commit k",
+    "commit k",
+    "commit Enter",
+    "commit Enter",
+    "commit move",
+    "commit move",
+    "message",
+    "back",
 ];
 
 /// A window that is played on, and what it has to show after every single step.
@@ -1181,7 +1273,7 @@ impl Play {
             "Settings, {last}"
         );
         assert_eq!(at_home(&self.rt.state), self.at_home, "{last}");
-        assert_eq!(self.rt.state.open_items.items().len(), 3, "{last}");
+        assert_eq!(self.rt.state.open_items.items().len(), 4, "{last}");
         let tab = self.rt.state.tab();
         let settled = !self.waits() && self.rt.state.shown_file_is_current();
         let resolved = self.rt.state.workspace.as_ref().unwrap().target.clone();
@@ -1211,19 +1303,32 @@ impl Play {
             item.id,
             item.kept
         );
-        if tab == WindowTab::History && item.kept.commit.is_none() {
-            item.kept.commit.clone_from(&now.commit);
+        if settled && tab == WindowTab::History && item.kept.commits.is_none() {
+            // The commit is there: so is the first of its files.
+            item.kept.commits.clone_from(&now.commits);
+            let oid = now.commit.clone().expect("a commit is open");
+            let shows = now.commits.clone().flatten();
+            let first = first_file(&self.rt.state, &oid);
+            assert_eq!(
+                shows.map(|spot| (spot.path, spot.rev)),
+                first.map(|path| (path, Some(oid))),
+                "{last}"
+            );
         }
+        let item = self.item();
         if settled {
             // What a file that was just opened starts at is known now.
+            let mut unknown = None;
+            let of_commit = item.kept.commits.as_mut().unwrap_or(&mut unknown);
             for (on, want, now) in [
                 (WindowTab::Changes, &mut item.kept.changes, now.changes),
                 (WindowTab::Code, &mut item.kept.code, now.code),
+                (WindowTab::History, of_commit, now.commits.flatten()),
             ] {
                 if on == tab
                     && want
                         .as_ref()
-                        .is_some_and(|w| w.top.is_none() || w.line.is_none())
+                        .is_some_and(|w| w.top.is_none() || w.line.is_none() || w.view.is_none())
                 {
                     *want = now;
                 }
@@ -1261,13 +1366,24 @@ impl Play {
         deliver(&mut self.rt);
         let last = self.last();
         let s = &self.rt.state;
+        if s.repository_waits_for_dialog() {
+            return;
+        }
         assert_eq!(active(s).id, self.items[self.wanted].id, "{last}");
         match s.tab() {
             WindowTab::Changes => assert_eq!(s.main_view_mode, MainViewMode::Diff, "{last}"),
-            WindowTab::Code => assert_eq!(s.main_view_mode, MainViewMode::Source, "{last}"),
-            WindowTab::Overview | WindowTab::History => return,
+            WindowTab::History => assert_eq!(s.main_view_mode, MainViewMode::Diff, "{last}"),
+            WindowTab::Code => {}
+            WindowTab::Overview => return,
         }
-        assert!(s.shown_path().is_some(), "{last}");
+        assert!(
+            s.shown_path().is_some(),
+            "{:?} shows no file, commit {:?} (on its way: {}), selected {:?}, {last}",
+            s.tab(),
+            s.history.open_oid(),
+            s.history.opening.is_some(),
+            s.selected_path,
+        );
         assert!(s.shown_file_is_current(), "{last}");
         assert_eq!(pane::fault_in_pane(s), None, "{last}");
     }
@@ -1339,8 +1455,11 @@ impl Play {
                 scroll_on(&mut self.rt, -(dice.roll(60) as f32));
             }
             WindowTab::History => {
-                let rows = self.rt.state.history.len().clamp(1, 2) as u64;
-                open_commit_row(&mut self.rt, dice.roll(rows) as usize);
+                let commits = listed_commits(&self.rt.state).len().min(2) as u64;
+                if commits == 0 {
+                    return;
+                }
+                open_commit_row(&mut self.rt, dice.roll(commits) as usize);
             }
         }
         let now = kept(&self.rt.state);
@@ -1349,15 +1468,12 @@ impl Play {
 
     /// Opens a file, whatever is on its way.
     fn open_file(&mut self, dice: &mut Dice) {
-        let line = dice.roll(4) as u32 + 1;
+        // The first commit has a short text.
+        let line = dice.roll(if self.on_files() { 3 } else { 4 }) as u32 + 1;
         match self.rt.state.tab() {
             WindowTab::Code => {
-                // The commits that are browsed do not have the test.
-                let count = if self.item().kept.browse.is_some() {
-                    1
-                } else {
-                    2
-                };
+                // Nor does it have the test.
+                let count = if self.on_files() { 1 } else { 2 };
                 let path = [PRICING, PRICING_TEST][dice.roll(count) as usize];
                 self.rt.update(move |s, tx| {
                     s.navigate_to_line_now(path.into(), line, None, true, Some(tx));
@@ -1384,24 +1500,44 @@ impl Play {
         }
     }
 
-    /// The commits of the file in the pane.
-    fn file_history(&mut self) {
-        let of_overview = self.rt.state.main_place().map(|place| place.path);
-        let item = self.item();
-        let shown = match item.tab {
-            WindowTab::Changes => item.kept.changes.as_ref().map(|spot| spot.path.clone()),
-            WindowTab::Code => item.kept.code.as_ref().map(|spot| spot.path.clone()),
-            WindowTab::Overview | WindowTab::History => of_overview,
+    /// The newest commit of the review, as a link to it shows it from wherever the reader is.
+    fn show_newest(&mut self) {
+        let context = self.rt.state.workspace.as_ref().map(|ws| &ws.context);
+        let head = context.and_then(|context| context.head_oid.clone());
+        let Some(oid) = head.filter(|_| self.rt.state.has_worker()) else {
+            return;
         };
-        self.rt.update(|s, _| s.show_file_history());
+        let rev = oid.clone();
+        self.rt.update(|s, _| s.show_commit(rev, None));
         rest(&mut self.rt);
-        if let Some(path) = shown {
-            let item = self.item();
-            // The newest one of the file is not known yet.
-            item.kept.commit = None;
-            item.tab = WindowTab::History;
-            item.kept.history_of = Some(path);
+        let item = self.item();
+        item.tab = WindowTab::History;
+        item.opens_commit(&oid);
+        // Also of a commit that was open it is the first file that shows.
+        item.kept.commits = None;
+    }
+
+    /// `o` on Code: a changed file as its diff, or its text again.
+    fn other_view(&mut self) {
+        let waits = self.waits();
+        let s = &self.rt.state;
+        let Some(place) = s.main_place().filter(|_| !waits) else {
+            return;
+        };
+        let changed = s.is_change(&place.path) && place.rev.is_none();
+        if !changed || s.is_read_only_browse() || !s.shown_file_is_current() {
+            return;
         }
+        text_key(&mut self.rt, "o");
+        let view = match place.view {
+            MainViewMode::Diff => MainViewMode::Source,
+            MainViewMode::Source => MainViewMode::Diff,
+        };
+        let spot = Spot::somewhere(&place.path, None);
+        self.item().code_shows(Spot {
+            view: Some(view),
+            ..spot
+        });
     }
 
     /// `H` on Code: the commits of the file above it, or away again with the older version.
@@ -1411,6 +1547,15 @@ impl Play {
         let item = self.item();
         if !item.kept.time {
             item.kept.time = shown;
+            if let Some(code) = &mut item.kept.code
+                && code.view == Some(MainViewMode::Diff)
+            {
+                // The commits are above the text of the file, which takes the place of its diff.
+                *code = Spot {
+                    view: Some(MainViewMode::Source),
+                    ..Spot::somewhere(&code.path, None)
+                };
+            }
             return;
         }
         item.kept.time = false;
@@ -1461,33 +1606,65 @@ impl Play {
         }
     }
 
-    /// `j` or `k` in the commits of History: the commit beside them follows.
+    /// `j` or `k` in the list of Commits: a file shows as the cursor gets to it, a commit waits
+    /// for `Enter`.
     fn commit_step(&mut self, down: bool) {
-        self.rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
-        let before = self.rt.state.history.selected_oid().map(str::to_string);
+        self.rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+        let open = self.rt.state.history.open_oid().map(str::to_string);
         text_key(&mut self.rt, if down { "j" } else { "k" });
-        let now = self.rt.state.history.selected_oid().map(str::to_string);
-        if now != before && now.is_some() {
-            // The one the cursor is on, or for now one it came past.
-            self.item().kept.commit = None;
+        let cursor = self.rt.state.history.cursor.clone();
+        let item = self.item();
+        if item.kept.cursor.as_ref() == Some(&cursor) {
+            return;
+        }
+        if let crate::commits_ui::ListCursor::File(path) = &cursor {
+            let shown = item.kept.commits.clone().flatten();
+            let rev = open.expect("a file is listed under its commit");
+            // The commit that is on its way comes with its own file later.
+            let opening = item.kept.commit.as_ref() != Some(&rev);
+            if !opening && !shown.is_some_and(|spot| spot.path == *path) {
+                item.kept.commits = Some(Some(Spot::somewhere(path, Some(rev))));
+            }
+        }
+        item.kept.cursor = Some(cursor);
+    }
+
+    /// `Enter` on a commit of the list opens it, or folds its files away when it is open.
+    fn commit_enter(&mut self) {
+        self.rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+        rest(&mut self.rt);
+        let crate::commits_ui::ListCursor::Commit(oid) = self.rt.state.history.cursor.clone()
+        else {
+            return;
+        };
+        let history = &self.rt.state.history;
+        let opens = history.open_oid() != Some(oid.as_str()) || history.opening.is_some();
+        let list = history.list();
+        let listed = list.position(&history.cursor).is_some();
+        press(&mut self.rt, Key::Enter, plain());
+        if !listed {
+            // Its row is still to come: the key puts the cursor on one that is there.
+            let cursor = self.rt.state.history.cursor.clone();
+            self.item().kept.cursor = Some(cursor);
+        } else if opens {
+            self.item().opens_commit(&oid);
+            self.item().kept.commits = None;
         }
     }
 
-    /// `j` in the branches of History lists the commits of the next one.
-    fn ref_step(&mut self, down: bool) {
-        self.rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
-        let before = self.rt.state.branches.cursor;
-        text_key(&mut self.rt, if down { "j" } else { "k" });
-        let s = &self.rt.state;
-        if s.branches.cursor == before {
+    /// Another line of the diff of the commit.
+    fn commit_move(&mut self, dice: &mut Dice) {
+        let opening = self.rt.state.history.opening.is_some();
+        if self.waits() || opening || !self.rt.state.shown_file_is_current() {
             return;
         }
-        let row = s.branch_selected().expect("a row");
-        let of = s.history_of_row(&row).expect("a row with commits");
-        let kept = &mut self.item().kept;
-        kept.listed = of;
-        kept.history_of = None;
-        kept.commit = None;
+        self.rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
+        for _ in 0..=dice.roll(6) {
+            text_key(&mut self.rt, if dice.roll(3) == 0 { "k" } else { "j" });
+        }
+        settle(&mut self.rt);
+        let now = kept(&self.rt.state);
+        self.item().kept.commits = now.commits;
     }
 
     /// Searches the repository from the keyboard, and gives the list the keyboard.
@@ -1542,27 +1719,30 @@ impl Play {
 
     /// Browses the repository at the commit whose version of the file shows, or goes back to
     /// the work itself.
-    fn browse(&mut self) {
-        let item = self.item();
-        let (rev, path) = match &item.kept.code {
-            Some(code) if item.kept.browse.is_none() => (code.rev.clone(), code.path.clone()),
-            Some(code) => (None, code.path.clone()),
-            None => return,
-        };
-        if rev.is_none() && item.kept.browse.is_none() {
+    /// `Esc` on Code: from a commit to the changes, and from the files at one to the item they
+    /// were opened from. From All files it is a step back to the changes as well, unless
+    /// something of Code is open that it closes first.
+    fn back_to_review(&mut self) {
+        let s = &self.rt.state;
+        let code = s.tab() == WindowTab::Code;
+        let closes = s.code.time.is_some() || s.search_list_shown();
+        if code && closes {
             return;
         }
-        item.kept.time = false;
-        item.now = None;
-        item.kept.code = Some(Spot::somewhere(&path, None));
-        item.kept.browse.clone_from(&rev);
-        if rev.is_some() {
-            text_key(&mut self.rt, "g");
-            text_key(&mut self.rt, "O");
+        let files = self.on_files();
+        self.rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
+        press(&mut self.rt, Key::Escape, plain());
+        if files {
+            self.wanted = 0;
+            self.reload_of = 0;
         } else {
-            self.rt.update(|s, _| s.return_to_working_tree());
-            rest(&mut self.rt);
+            self.item().tab = WindowTab::Changes;
         }
+    }
+
+    /// The files at a commit are on screen: nothing there is under review.
+    fn on_files(&self) -> bool {
+        active(&self.rt.state).id == self.items[FILES].id
     }
 
     /// Types into a field of the tab while an answer arrives. What is typed is text, also in the
@@ -1574,6 +1754,8 @@ impl Play {
             WindowTab::Code if dice.roll(2) == 0 && !self.rt.state.search_list_shown() => {
                 crate::TREE_FILTER_INPUT_KEY
             }
+            // A question that is not sent keeps a repository from coming: see `call_off`.
+            _ if self.rt.state.is_opening_repository() => return,
             WindowTab::Changes | WindowTab::Code => {
                 self.rt
                     .update(|s, _| s.show_inspector_tab(InspectorTab::Assistant));
@@ -1592,7 +1774,7 @@ impl Play {
             let last = self.last();
             assert!(field_has_focus(&self.rt, field), "{field}, {last}");
             let tab = self.rt.state.tab();
-            text_key(&mut self.rt, "3");
+            text_key(&mut self.rt, "4");
             assert_eq!(
                 self.rt.state.tab(),
                 tab,
@@ -1614,7 +1796,7 @@ impl Play {
     fn call_off(&mut self, dice: &mut Dice) {
         self.rt
             .update(|s, _| s.assistant_input = rune::TextEdit::new("Why?".to_string()));
-        let at = (self.wanted + 1 + dice.roll(2) as usize) % 3;
+        let at = (self.wanted + 1 + dice.roll(3) as usize) % 4;
         self.item_key(at);
         if !self.home && !self.rt.state.dialog_open() && dice.roll(2) == 0 {
             self.go_home();
@@ -1633,7 +1815,7 @@ impl Play {
         let dialog = self.rt.state.dialog_open();
         let (home, waits) = (self.home || self.settings, self.waits());
         let on_code = !home && self.rt.state.tab() == WindowTab::Code;
-        let on_history = !home && self.rt.state.tab() == WindowTab::History;
+        let on_commits = !home && self.rt.state.tab() == WindowTab::History;
         let step = match dice.roll(46) {
             0..=7 => "answer",
             8 => "all",
@@ -1642,7 +1824,7 @@ impl Play {
             9..=13 if !home => WindowTab::ALL[dice.roll(4) as usize].digit(),
             9..=11 => ["j", "k", "]", "["][dice.roll(4) as usize],
             12..=13 => "⌘b",
-            14..=16 => ["⌘1", "⌘2", "⌘3"][dice.roll(3) as usize],
+            14..=16 => ["⌘1", "⌘2", "⌘3", "⌘4"][dice.roll(4) as usize],
             17 if home => "Esc",
             17 => "Q",
             18 if !home => "Tab",
@@ -1650,12 +1832,12 @@ impl Play {
             20 => "⌘,",
             21..=22 if !home => "r",
             23..=24 if !home => "open",
-            25 if !home => "H",
+            25 if !home => "newest",
             26..=28 if !home => "type",
             29 => "gone",
             30 if !waits => "call off",
             at @ 34..=45 if on_code => CODE_STEPS[at as usize - 34],
-            at @ 34..=45 if on_history => HISTORY_STEPS[at as usize - 34],
+            at @ 34..=45 if on_commits => COMMITS_STEPS[at as usize - 34],
             34..=45 if !home => ["3", "4"][dice.roll(2) as usize],
             31.. if !home && !waits => "move",
             _ => "⌘l",
@@ -1690,16 +1872,19 @@ impl Play {
             "Tab" => press(&mut self.rt, Key::Tab, plain()),
             "r" => text_key(&mut self.rt, "r"),
             "open" => self.open_file(dice),
-            "H" => self.file_history(),
+            "newest" => self.show_newest(),
             "type" => self.type_text(dice),
             "commit j" | "commit k" => self.commit_step(step == "commit j"),
-            "ref j" | "ref k" => self.ref_step(step == "ref j"),
+            "commit Enter" => self.commit_enter(),
+            "commit move" => self.commit_move(dice),
+            "message" => text_key(&mut self.rt, "i"),
+            "back" => self.back_to_review(),
             "time" => self.time(),
+            "o" => self.other_view(),
             "<" | ">" => self.version(step == "<"),
             "search" => self.search(dice),
             "match" => self.next_match(),
             "end search" => self.close_search(),
-            "browse" => self.browse(),
             "gone" => {
                 self.rt
                     .update(|s, _| s.open_recent(Path::new("/nowhere/at/all")));
@@ -1708,9 +1893,12 @@ impl Play {
             }
             "call off" => self.call_off(dice),
             "move" => self.read_on(dice),
-            digit @ ("1" | "2" | "3" | "4") => {
+            digit @ ("1" | "2" | "4" | "3") => {
+                let tab = WindowTab::from_digit(digit).unwrap();
                 text_key(&mut self.rt, digit);
-                self.item().tab = WindowTab::from_digit(digit).unwrap();
+                if !(self.on_files() && tab.is_of_review()) {
+                    self.item().tab = tab;
+                }
             }
             chord => {
                 let key = chord.trim_start_matches('⌘');
@@ -1730,15 +1918,15 @@ fn play(seed: u64, count: usize) {
 
 /// With `parts`, another part of the review is chosen now and then.
 fn play_on(seed: u64, count: usize, parts: bool) {
-    let (_fx, rt, items) = three_items();
+    let (_fx, rt, items) = items();
     let mut dice = Dice(seed);
     let mut play = Play {
         at_home: at_home(&rt.state),
         rt,
         items,
         steps: Vec::new(),
-        wanted: 2,
-        reload_of: 2,
+        wanted: FILES,
+        reload_of: FILES,
         home: false,
         home_until_open: false,
         settings: false,
@@ -1773,8 +1961,8 @@ fn more_random_keys_and_late_answers_lose_no_place() {
 }
 
 #[test]
-fn the_history_of_a_file_on_its_way_loses_no_place() {
-    // `H` while the file it is for is still on its way into the pane.
+fn a_file_on_its_way_loses_no_place() {
+    // A commit is asked for while a file is still on its way into the pane.
     play(900_010, 90);
 }
 

@@ -34,7 +34,6 @@ use glintdiff_core::assistant::runner::AssistantRunners;
 use glintdiff_core::git::{DiffTarget, GitRepository};
 use glintdiff_core::pull_request::PullRequestRef;
 use glintdiff_core::recent::{RecentRepositories, repository_name};
-use glintdiff_core::refs::BrowseRef;
 use glintdiff_core::thread_actions::REPLY_DRAFT;
 use glintdiff_core::watch::DirtyWatcher;
 use glintdiff_core::worker::WorkerNotify;
@@ -111,8 +110,6 @@ pub(crate) enum Switch {
         target: DiffTarget,
         then: AfterReload,
     },
-    /// Reads the files of another commit in Code, with nothing checked out.
-    Browse(BrowseRef),
     /// Closes the repository: the window shows Home.
     Close,
 }
@@ -132,7 +129,6 @@ impl PendingSwitch {
         match self.switch {
             Switch::Open { .. } | Switch::Apply(_) => "Open another repository?",
             Switch::Target { .. } => "Show another review?",
-            Switch::Browse(_) => "Browse another commit?",
             Switch::Close => "Close the repository?",
         }
     }
@@ -142,7 +138,6 @@ impl PendingSwitch {
         match self.switch {
             Switch::Open { .. } | Switch::Apply(_) => "Discard and open",
             Switch::Target { .. } => "Discard and show",
-            Switch::Browse(_) => "Discard and browse",
             Switch::Close => "Discard and close",
         }
     }
@@ -715,26 +710,6 @@ impl AppState {
         }
     }
 
-    /// Shows the repository as `browse` has it, asking first when text or an answer would be
-    /// lost: what is written belongs to the work itself, and the assistant's question too.
-    pub(crate) fn request_browse(&mut self, browse: BrowseRef) {
-        if self.repository.confirm.is_some() || self.quit_awaits_answer() {
-            return;
-        }
-        let drafts = self.unsaved_drafts();
-        if drafts.is_empty() {
-            self.switch_now(Switch::Browse(browse), false);
-            return;
-        }
-        self.palette_open = false;
-        self.repository.confirm = Some(PendingSwitch {
-            switch: Switch::Browse(browse),
-            drafts,
-            discard_selected: false,
-        });
-        self.pending_focus = Some(SWITCH_DIALOG_KEY);
-    }
-
     // ----- The switch ---------------------------------------------------------------------
 
     /// The drafts the question was about go with what they were written in.
@@ -788,14 +763,6 @@ impl AppState {
             Switch::Target { target, then } => {
                 self.give_up_drafts();
                 self.switch_target(target, then);
-            }
-            Switch::Browse(browse) => {
-                if confirmed {
-                    self.give_up_drafts();
-                }
-                let label = browse.label.clone();
-                self.set_browse_ref(Some(browse));
-                self.status_message = Some(format!("Browsing {label} · read-only."));
             }
             Switch::Open { path, open_for } => {
                 // `--base` and `--mode` were given for the repository of the start: only the

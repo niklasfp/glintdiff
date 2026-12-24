@@ -1,4 +1,4 @@
-//! One file through time, on the Code tab: `H` puts a row of the file's commits above its text,
+//! One file through time, on All files: `H` puts a row of the file's commits above its text,
 //! the oldest on the left and the version of now at the right end. Choosing one shows the file
 //! as that commit has it, with the lines it changed marked.
 //!
@@ -13,11 +13,10 @@
 //! so that the cursor is put there once. A reader who has not moved since gets back exactly to
 //! where they were in the version of now, however much the versions between differ.
 //!
-//! A file at an older commit is read-only, like a browsed ref: `AppState::reads_old_version` is
+//! A file at an older commit is read-only, like the files at a commit: `AppState::reads_old_version` is
 //! what every write asks.
 
 use glintdiff_core::file_versions::{FileVersion, LineIn};
-use glintdiff_core::focus::FocusPane;
 use glintdiff_core::git::{DiffTarget, FileChangeKind};
 use glintdiff_core::history::{FileHistory, FileHistoryEntry, FileHistoryPage};
 use glintdiff_core::refs::BrowseRef;
@@ -77,11 +76,6 @@ pub(crate) struct NowPlace {
 }
 
 impl NowPlace {
-    /// The path of the file in the version of now.
-    pub(crate) fn path(&self) -> String {
-        self.place.path.clone()
-    }
-
     /// What is kept of it for an item that is not on screen: no text of a file.
     pub(crate) fn without_text(self) -> Self {
         Self {
@@ -138,8 +132,12 @@ enum LineFor {
     /// The same line in Changes (`\`).
     Changes { path: String },
     /// The file opens there once the files of the other tree are listed. `from` is the text the
-    /// line is counted in until then.
-    Tree { path: String, from: Box<LineIn> },
+    /// line is counted in until then, `other_name` what the file can be called there instead.
+    Tree {
+        path: String,
+        other_name: Option<String>,
+        from: Box<LineIn>,
+    },
     /// Which line of the file on disk the one is that the version of now at `path` was left on.
     Now { path: String },
 }
@@ -201,6 +199,8 @@ pub(crate) struct TreePlace {
     line: u32,
     /// The text the line is counted in, when it is another one than the tree has.
     text: Option<LineIn>,
+    /// The name the file has on the other side of the review, when the review renames it.
+    other_name: Option<String>,
 }
 
 /// A question about a line that has not been answered.
@@ -227,7 +227,7 @@ impl AppState {
         }
     }
 
-    /// Whether one file is read as an older commit has it: like a browsed ref it is read-only.
+    /// Whether one file is read as an older commit has it: like the files at a commit it is read-only.
     pub fn reads_old_version(&self) -> bool {
         self.version_shown().is_some()
     }
@@ -249,19 +249,9 @@ impl AppState {
         Some(self.path_in_review(shown))
     }
 
-    /// The path the file in the pane has in the tree Code shows, whose commits and facts are
-    /// read by it: the review's, or the commit's that is browsed, where a file the review
-    /// renames still has its name from before.
-    pub(crate) fn path_in_shown_tree(&self) -> Option<String> {
-        if self.is_read_only_browse() && self.source_rev.is_none() {
-            return self.shown_path().map(str::to_string);
-        }
-        self.path_now()
-    }
-
     /// The path the review has for the file `path` of an older tree: its new name when the
     /// review renames it.
-    fn path_in_review(&self, path: &str) -> String {
+    pub(crate) fn path_in_review(&self, path: &str) -> String {
         let renamed = |from: &str| {
             let renamed = self.entries.iter();
             let mut renamed = renamed.filter(|e| e.stat.old_path.as_deref() == Some(from));
@@ -272,14 +262,14 @@ impl AppState {
         renamed.unwrap_or_else(|| path.to_string())
     }
 
-    /// The path the older tree that is listed has for the file `path` of the review: the one
-    /// from before when the review renames it and that is the one it has.
-    fn path_in_older_tree(&self, path: &str) -> String {
-        let is_listed = |path: &String| self.repo_files.binary_search(path).is_ok();
-        let entry = self.entries.iter().find(|entry| entry.stat.path == path);
-        let before = entry.and_then(|entry| entry.stat.old_path.clone());
-        let before = before.filter(|before| is_listed(before) && !is_listed(&path.to_string()));
-        before.unwrap_or_else(|| path.to_string())
+    /// The other of the two names a file has that the review renames.
+    fn other_name_in_review(&self, path: &str) -> Option<String> {
+        let renamed = |entry: &&glintdiff_core::ReviewedFileEntry| entry.stat.path == path;
+        let before = self.entries.iter().find(renamed);
+        match before.and_then(|entry| entry.stat.old_path.clone()) {
+            Some(before) => Some(before),
+            None => Some(self.path_in_review(path)).filter(|now| now != path),
+        }
     }
 
     /// Where the reader is in Code: in the version in the pane or in what is on its way there.
@@ -316,9 +306,6 @@ impl AppState {
     /// The line of the version of now the reader is on, when it is known without comparing
     /// versions: they are in that version, or have not moved since they left it.
     pub(crate) fn line_now(&self) -> Option<u32> {
-        if self.is_read_only_browse() {
-            return None;
-        }
         let here = self.line_in_pane()?;
         if here.rev.is_none() {
             return Some(here.line);
@@ -343,8 +330,7 @@ impl AppState {
             self.repo_files_truncated && self.repo_files.last().is_some_and(|last| last < path)
         };
         let is_there = |path: &String| {
-            self.is_read_only_browse()
-                || self.repo_files.is_empty()
+            self.repo_files.is_empty()
                 || past_the_cut(path)
                 // In the order of the listing, which is sorted.
                 || self.repo_files.binary_search(path).is_ok()
@@ -367,7 +353,7 @@ impl AppState {
     pub(crate) fn commit_of_code(&self) -> Option<BrowseRef> {
         use glintdiff_core::{git::DiffTarget, review_scope::ResolvedPart};
         if let Some(browse) = self.browse_ref() {
-            return Some(browse.clone());
+            return Some(browse);
         }
         let ws = self.workspace.as_ref()?;
         match (&ws.target, &ws.context.part) {
@@ -487,10 +473,7 @@ impl AppState {
     /// Code shows any more: the file of this one opens on the line that is the same. Where
     /// that cannot be told the reader is told so.
     pub(crate) fn open_line_of_tree(&mut self, path: &str, line: u32, tree: DiffTarget) {
-        let here = match self.commit_of_code() {
-            Some(_) => self.path_in_older_tree(path),
-            None => self.path_in_review(path),
-        };
+        let here = self.path_in_review(path);
         self.returning_to = None;
         self.clear_pending_jump();
         self.code.found = None;
@@ -557,7 +540,10 @@ impl AppState {
     }
 
     fn text_in_pane(&self) -> Option<ShownFile> {
-        self.source_view.as_ref().and_then(ShownFile::of_source)
+        match self.main_view_mode {
+            MainViewMode::Source => ShownFile::of_source(self.source_view.as_ref()?),
+            MainViewMode::Diff => ShownFile::of_diff(self.focused.as_ref()?),
+        }
     }
 
     /// `place` is where the reader was in the version of now, and the file is about to be read
@@ -609,6 +595,10 @@ impl AppState {
         self.code.line_seq += 1;
         let seq = self.code.line_seq;
         let slot = what.slot();
+        let other_name = match &what {
+            LineFor::Tree { other_name, .. } => other_name.clone(),
+            _ => None,
+        };
         self.code.asked.retain(|asked| asked.what.slot() != slot);
         self.code.asked.push(LineAsked {
             seq,
@@ -628,13 +618,14 @@ impl AppState {
             from: Box::new(from),
             line,
             to: Box::new(to),
+            other_name,
             allow_large,
         });
     }
 
-    /// The worker said which line it is. An answer to a question that was replaced, or whose
+    /// The worker said which line it is, in the file of the name `found_as`. An answer to a question that was replaced, or whose
     /// reason is gone, changes nothing.
-    pub(crate) fn line_found(&mut self, seq: u64, line: Option<u32>) {
+    pub(crate) fn line_found(&mut self, seq: u64, found_as: String, line: Option<u32>) {
         let Some(at) = self.code.asked.iter().position(|asked| asked.seq == seq) else {
             return;
         };
@@ -662,6 +653,7 @@ impl AppState {
             LineFor::Tree { path, .. } => {
                 if let Some((waiting, at)) = &mut self.pending_repo_handoff {
                     if *waiting == path && *at == asked.otherwise {
+                        *waiting = found_as;
                         *at = line;
                     }
                 } else if let Some(place) = &mut self.frame.code_place
@@ -670,6 +662,7 @@ impl AppState {
                     && place.line == asked.otherwise
                 {
                     // Another tab was chosen before the files were listed.
+                    place.path = found_as;
                     place.goes_to_line(line);
                 }
             }
@@ -707,38 +700,13 @@ impl AppState {
         self.forget_line_asked();
     }
 
-    /// A commit is about to take the place of the file on Code.
-    pub(crate) fn remember_under_commit(&mut self) {
-        if self.tab() == WindowTab::Code && self.history.inspector.is_none() {
-            self.code.under_commit = self.main_place();
-        }
-    }
-
-    /// Closes the commit that was opened from a file of Code.
-    pub(crate) fn close_commit_over_file(&mut self) {
-        self.history.close_commit();
-        self.keyboard_to(FocusPane::Diff);
-        self.return_under_commit();
-        self.status_message = Some("Back to the file.".to_string());
-    }
-
-    /// The commit over the file is closed: the file is where it was read.
-    pub(crate) fn return_under_commit(&mut self) {
-        if let Some(place) = self.code.under_commit.take()
-            && self.shown_path() == Some(place.path.as_str())
-            && self.source_rev == place.rev
-        {
-            self.open_place(place);
-        }
-    }
-
     /// `\` from Code: which file Changes shows, and the line of it when that is known. A line
     /// of another version has to be worked out ([`Self::ask_line_for_changes`]). `None` without
     /// a file.
     pub(crate) fn place_for_changes(&mut self) -> Option<(String, Option<u32>)> {
         let Some(here) = self.here() else {
             let (path, line) = self.pending_repo_handoff.as_ref()?;
-            let known = !self.is_read_only_browse() && self.line_for_listing().is_none();
+            let known = self.line_for_listing().is_none();
             return Some((self.path_in_review(path), known.then_some(*line)));
         };
         let now = self.code.now.as_ref();
@@ -748,7 +716,7 @@ impl AppState {
         // text it had then.
         let of_text_left = self.source_rev.is_some()
             && now.is_some_and(|now| now.line_left() == here && now.text.is_some());
-        let known = here.rev.is_none() && !self.is_read_only_browse() && !of_text_left;
+        let known = here.rev.is_none() && !of_text_left;
         Some((path, known.then_some(here.line)))
     }
 
@@ -771,11 +739,29 @@ impl AppState {
             return;
         };
         // A reader who has not moved is on the line they left the version of now on.
-        let now = self.code.now.as_ref().filter(|now| {
-            !self.is_read_only_browse() && now.stayed && now.landed.as_ref() == Some(&here)
-        });
+        let now = self.code.now.as_ref();
+        let now = now.filter(|now| now.stayed && now.landed.as_ref() == Some(&here));
         let from = now.map_or(here, NowPlace::line_left);
         self.ask_for_line(from, to, what);
+    }
+
+    /// `\` from the diff of a commit: asks which line of the review's file `now` the line `line`
+    /// of `path` is, as the commit `rev` has it.
+    pub(crate) fn ask_line_of_commit_for_changes(
+        &mut self,
+        path: String,
+        rev: String,
+        line: u32,
+        now: String,
+    ) {
+        let version = |path, rev| FileVersion {
+            path,
+            rev,
+            target: self.config.target.clone(),
+        };
+        let from = LineIn::Version(version(path, Some(rev)));
+        let to = version(now.clone(), None);
+        self.send_line_question(from, line, to, LineFor::Changes { path: now });
     }
 
     /// Whether the line of `place`, which Code comes back to, is one of the tree from before
@@ -797,62 +783,74 @@ impl AppState {
         })
     }
 
-    /// Code is about to show another tree: which file opens there, the line it is on now and
-    /// the text that line is counted in. `rev` is the commit that will be browsed, `None` for
-    /// the item's own tree.
-    pub(crate) fn place_in_tree(&self, rev: Option<&str>) -> Option<TreePlace> {
+    /// The files at the commit `rev` are about to be opened: which of them shows, the line it is
+    /// on now and the text that line is counted in.
+    pub(crate) fn place_in_tree(&self, rev: &str) -> Option<TreePlace> {
+        if self.reads_commit() && self.history.open_oid() == Some(rev) {
+            // The diff of that very commit: its line is the line.
+            return Some(TreePlace {
+                path: self.commit_file_shown()?.to_string(),
+                line: self.cursor_line_on_disk().unwrap_or(1),
+                text: None,
+                other_name: None,
+            });
+        }
+        let target = self.repo_target();
+        // Read once another review is open, which has another newest commit.
+        let head = self
+            .review_head()
+            .filter(|_| !target.includes_working_tree());
         let version = |path: &str, rev: &Option<String>| {
             LineIn::Version(FileVersion {
                 path: path.to_string(),
-                rev: rev.clone(),
-                target: self.repo_target(),
+                rev: rev.clone().or_else(|| head.clone()),
+                target: target.clone(),
             })
         };
-        let (path, line, at, text) = match self.line_in_pane() {
-            Some(here) if self.tab() == WindowTab::Code => {
+        // Beside the list of commits the pane is not on screen.
+        let in_pane = self
+            .line_in_pane()
+            .or_else(|| self.line_in_diff_of_review())
+            .filter(|_| self.tab() != WindowTab::History);
+        let (path, line, at, text) = match (in_pane, &self.frame.code_place) {
+            (Some(here), _) => {
                 let shown = self.text_in_pane();
                 let text = shown.map_or_else(|| version(&here.path, &here.rev), LineIn::Shown);
                 (here.path, here.line, here.rev, Some(text))
             }
-            _ => match &self.frame.code_place {
-                Some(place) if place.line > 0 => (
-                    place.path.clone(),
-                    place.line,
-                    place.rev.clone(),
-                    Some(version(&place.path, &place.rev)),
-                ),
-                _ => (self.selected_path.clone()?, 1, None, None),
-            },
+            (None, Some(place)) if place.line > 0 => (
+                place.path.clone(),
+                place.line,
+                place.rev.clone(),
+                Some(version(&place.path, &place.rev)),
+            ),
+            _ => {
+                let path = self.selected_path.clone()?;
+                let text = version(&path, &None);
+                (path, 1, None, Some(text))
+            }
         };
         // The very commit whose version it is: the line is the line.
-        let same = rev.is_some() && rev == at.as_deref();
-        let path = match (&self.code.now, rev) {
-            (Some(now), None) if at.is_some() => now.place.path.clone(),
-            (_, None) => self.path_in_review(&path),
-            _ => path,
-        };
+        let same = Some(rev) == at.as_deref();
         Some(TreePlace {
+            other_name: self.other_name_in_review(&path),
             path,
             line,
             text: text.filter(|_| !same),
         })
     }
 
-    /// `\` from Changes while Code is at another commit, which has the line elsewhere: the file
-    /// opens there on the same line, once the files of that commit are listed.
-    pub(crate) fn open_line_of_changes(&mut self, path: &str, line: u32) {
-        let of_review = self.config.target.clone();
-        if self.repo_files_loaded && self.repo_files_target.as_ref() == Some(&self.repo_target()) {
-            self.open_line_of_tree(path, line, of_review);
-            return;
+    /// Where the cursor is in the file of the review whose diff the pane shows.
+    fn line_in_diff_of_review(&self) -> Option<VersionLine> {
+        let of_review = self.main_view_mode == MainViewMode::Diff && self.focused_rev.is_none();
+        if !of_review || !self.shows_selected_file() {
+            return None;
         }
-        self.open_in_tree(Some(TreePlace {
-            path: path.to_string(),
-            line,
-            text: Some(LineIn::Version(version_in(path, of_review))),
-        }));
-        // After the question: the file opens when they are listed.
-        self.ensure_repo_files_loaded();
+        Some(VersionLine {
+            path: self.shown_path()?.to_string(),
+            rev: None,
+            line: self.cursor_line_on_disk()?,
+        })
     }
 
     /// The file of the tree Code shows from here on opens at `place`: at the line there that
@@ -876,6 +874,7 @@ impl AppState {
         // Answered before the listing the file waits for.
         let what = LineFor::Tree {
             path: place.path,
+            other_name: place.other_name,
             from: Box::new(text.clone()),
         };
         self.send_line_question(text, place.line, to, what);
@@ -1023,17 +1022,28 @@ impl AppState {
             return false;
         }
         let path = self.code.time_again.take();
-        if path == self.path_in_shown_tree() {
+        if path == self.path_now() {
             self.open_file_time();
         }
         true
     }
 
-    /// `H` on Code and the **History** button.
+    /// `H` on All files and the **History** button.
     pub fn toggle_file_time(&mut self) {
         let waits = self.code.time_again.take().is_some();
         if self.file_time_open() || waits {
             self.close_file_time();
+        } else if self.tab() == WindowTab::Code
+            && self.main_view_mode == MainViewMode::Diff
+            && let Some(path) = self.selected_path.clone()
+        {
+            // They are above the text of the file: it takes the place of its diff first.
+            self.open_repo_file(&path, true);
+            if self.pending_load().is_some() {
+                self.code.time_again = Some(path);
+            } else if self.main_view_mode == MainViewMode::Source {
+                self.open_file_time();
+            }
         } else {
             self.open_file_time();
         }
@@ -1045,7 +1055,7 @@ impl AppState {
         // Of an older version the file as it is called now, and of one that is still on its way
         // into the pane the path it was asked for with.
         let path = if self.source_rev.is_some() {
-            self.path_in_shown_tree().or(place)
+            self.path_now().or(place)
         } else {
             place
         };
@@ -1104,11 +1114,10 @@ impl AppState {
     pub(crate) fn refresh_file_time(&mut self) {
         let head = self.review_head();
         let rev = self.commit_of_code().map(|commit| commit.rev);
-        let moves = self.browse_ref().is_none();
         let Some(time) = &mut self.code.time else {
             return;
         };
-        if time.rev != rev || moves && time.head != head {
+        if time.rev != rev || time.head != head {
             time.rev = rev;
             let path = time.path.clone();
             self.ask_for_file_time(path, false);
@@ -1278,7 +1287,7 @@ impl AppState {
     /// Opens the commit whose version shows (`go`).
     pub fn open_commit_of_version(&mut self) {
         match self.version_shown().map(str::to_string) {
-            Some(oid) => self.open_commit(oid),
+            Some(oid) => self.show_commit(oid, self.shown_path().map(str::to_string)),
             None => self.say_no_version(),
         }
     }
@@ -1286,7 +1295,7 @@ impl AppState {
     /// Browses the whole repository at the commit whose version shows (`gO`).
     pub fn browse_at_version(&mut self) {
         match self.version_as_ref() {
-            Some(browse) => self.request_browse(browse),
+            Some(browse) => self.browse_version(browse),
             None => self.say_no_version(),
         }
     }

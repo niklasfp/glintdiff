@@ -274,8 +274,8 @@ fn a_press_and_enter_go_to_a_symbol_and_a_removed_one_shows_in_changes() {
     settle(&mut rt);
     assert_eq!(rt.state.cursor_line(), Some((DiffSide::New, 6)));
 
-    // The same section on Code, where the file has no line for what was removed.
-    text_key(&mut rt, "3");
+    // The same section on All files, where the file has no line for what was removed.
+    text_key(&mut rt, "4");
     settle(&mut rt);
     rt.update(|s, _| s.open_repo_file(CART, true));
     settle(&mut rt);
@@ -504,8 +504,12 @@ fn the_outline_can_be_put_away_and_nothing_of_it_is_left() {
         Some("Show outline (gs)")
     );
 
-    // It is one choice for Changes and Code and for every file, and stays with a reload.
+    // It is one choice for every side and every file, and stays with a reload.
     text_key(&mut rt, "3");
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::History);
+    gone(&rt);
+    text_key(&mut rt, "4");
     settle(&mut rt);
     assert_eq!(rt.state.tab(), WindowTab::Code);
     gone(&rt);
@@ -558,11 +562,15 @@ fn the_outline_can_be_put_away_and_nothing_of_it_is_left() {
     settle(&mut rt);
     assert!(is_drawn(&rt, SYMBOL_LIST_KEY));
 
-    // A tab without a file has no icon for it.
-    for tab in ["1", "4"] {
-        text_key(&mut rt, tab);
+    // The Overview has no file and no icon for it. The sides of Code have both.
+    text_key(&mut rt, "1");
+    settle(&mut rt);
+    assert!(rt.find(toggle).is_none());
+    for side in ["3", "4"] {
+        text_key(&mut rt, side);
         settle(&mut rt);
-        assert!(rt.find(toggle).is_none(), "tab {tab}");
+        assert_eq!(accessible(&rt, toggle).2, ["checked"], "side {side}");
+        assert!(is_drawn(&rt, SYMBOL_LIST_KEY), "side {side}");
     }
 }
 

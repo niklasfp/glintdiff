@@ -220,7 +220,9 @@ impl AppState {
 
     /// Opens Finish review beside the diff, as it was left. The name is older than the form.
     pub fn open_publish_modal(&mut self) {
-        if self.browsing_is_read_only() {
+        // A commit that is read does not refuse it, as it does a mark or a comment: the form is
+        // of the whole review, and opens beside its changes.
+        if self.refuses_older_files() {
             return;
         }
         if self.is_publishing() {
@@ -249,7 +251,7 @@ impl AppState {
 
     /// Opens Hand off beside the diff.
     pub fn open_hand_off(&mut self) {
-        if self.workspace.is_none() {
+        if self.workspace.is_none() || self.refuses_review_of_files() {
             return;
         }
         if self.is_reloading() {

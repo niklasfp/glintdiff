@@ -179,3 +179,66 @@ fn a_file_over_the_load_limit_is_not_read_to_find_a_line() {
     assert!(ws.line_in_version(&old, 5, &now, false).is_err());
     assert_eq!(ws.line_in_version(&old, 5, &now, true).unwrap(), 6);
 }
+
+/// The lines of the diff of `view` that were removed and added.
+fn changed_lines(view: &glintdiff_core::FocusedFileView) -> Vec<String> {
+    use glintdiff_core::diff::DiffLineKind;
+    let lines = view.diff.hunks.iter().flat_map(|hunk| &hunk.lines);
+    lines
+        .filter_map(|line| match line.kind {
+            DiffLineKind::Added => Some(format!("+{}", line.content.trim_end())),
+            DiffLineKind::Deleted => Some(format!("-{}", line.content.trim_end())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_commit_shows_what_it_changed_in_a_file_and_nothing_of_the_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let [first, second, third] = repo(dir.path());
+    let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
+    let options = glintdiff_core::diff::DiffOptions::default();
+    // The review has a mark and a comment on the same file.
+    let (entries, _) = ws.load_file_entries().unwrap();
+    let entry = entries.iter().find(|entry| entry.stat.path == "new.txt");
+    let of_review = ws
+        .load_focused_file(&entry.expect("changed").stat, &options, false)
+        .unwrap();
+    ws.mark_shown_file(
+        &of_review.change(),
+        glintdiff_core::store::ReviewStatus::Reviewed,
+    )
+    .unwrap();
+    let load = |rev: &str, path: &str| ws.load_commit_file(rev, path, None, &options, false);
+
+    // The rename is followed, and what only the working tree has is not there.
+    let view = load(&third, "new.txt").unwrap();
+    assert_eq!(view.stat.old_path.as_deref(), Some("old.txt"));
+    assert_eq!(changed_lines(&view), ["-four", "+FOUR"]);
+    assert_eq!((view.stat.additions, view.stat.deletions), (1, 1));
+    assert_eq!(
+        view.file_status,
+        glintdiff_core::store::DerivedStatus::Unreviewed
+    );
+    assert_eq!(view.hunk_progress.reviewed_hunks, 0);
+    assert_eq!(view.hunk_statuses.len(), view.diff.hunks.len());
+
+    let view = load(&second, "old.txt").unwrap();
+    assert_eq!(changed_lines(&view), ["+top", "+second"]);
+    // The first commit has nothing before it.
+    assert_eq!(changed_lines(&load(&first, "old.txt").unwrap()).len(), 8);
+
+    // The row of the commit's list gives the same diff.
+    let links = glintdiff_core::references::LinkResolver::default();
+    let detail = ws.commit_detail(&third, &links).unwrap();
+    let row = detail.files.iter().find(|row| row.path == "new.txt");
+    let view = ws
+        .load_commit_file(&third, "new.txt", row, &options, false)
+        .unwrap();
+    assert_eq!(changed_lines(&view), ["-four", "+FOUR"]);
+
+    // A file the commit left alone has no diff to show.
+    let refused = load(&third, "other.txt").unwrap_err().to_string();
+    assert!(refused.contains("does not change `other.txt`"), "{refused}");
+}

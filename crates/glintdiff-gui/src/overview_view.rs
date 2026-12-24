@@ -1222,7 +1222,7 @@ fn commits(s: &AppState, look: &Look) -> Option<El> {
                 .radius(4.0)
                 .hover(theme.hover)
                 .cursor(Cursor::Pointer)
-                .on_press(move |st: &mut AppState, tx: &mut Tx| st.show_commit(oid.clone(), tx))
+                .on_press(move |st: &mut AppState| st.show_commit_of_review(oid.clone()))
                 .child(
                     look.small(commit.summary.clone(), theme.ink)
                         .truncate()
@@ -1240,7 +1240,7 @@ fn commits(s: &AppState, look: &Look) -> Option<El> {
                 &overview::all_commits_label(ctx),
                 Weight::Quiet,
             )
-            .on_press(|st: &mut AppState, tx: &mut Tx| st.show_commits(tx)),
+            .on_press(|st: &mut AppState| st.show_commits()),
         )
     });
     Some(list.child(rows).children(all))

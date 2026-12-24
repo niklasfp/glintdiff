@@ -100,7 +100,7 @@ fn a_long_path_loses_its_first_folders_and_never_the_name_of_its_file() {
     std::fs::create_dir_all(fx.config.repo_path.join(folder)).unwrap();
     std::fs::write(fx.config.repo_path.join(&path), "pub fn round() {}\n").unwrap();
     let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
-    for tab in ["2", "3"] {
+    for tab in ["2", "4"] {
         text_key(&mut rt, tab);
         let file = path.clone();
         rt.update(move |s, _| {
@@ -132,7 +132,7 @@ fn a_file_header_has_room_for_the_name_of_the_file_at_every_width() {
             .mono
             .size;
     for width in (760..1500).step_by(60) {
-        for (list, panel, tab) in [(true, true, "2"), (true, false, "2"), (true, true, "3")] {
+        for (list, panel, tab) in [(true, true, "2"), (true, false, "2"), (true, true, "4")] {
             let mut state = AppState::from_config(fx.config.clone(), false);
             state.select_file(PRICING);
             state.nav_open = list;
@@ -197,7 +197,7 @@ fn a_name_longer_than_its_line_is_drawn_whole() {
 #[test]
 fn the_code_does_not_slide_when_the_file_header_takes_another_line() {
     let fx = create_fixture();
-    for (tab, scroll) in [("2", DIFF_SCROLL_KEY), ("3", SOURCE_SCROLL_KEY)] {
+    for (tab, scroll) in [("2", DIFF_SCROLL_KEY), ("4", SOURCE_SCROLL_KEY)] {
         let mut state = AppState::from_config(fx.config.clone(), false);
         state.select_file(PRICING);
         let mut rt = Runtime::new(state, view, (900.0, 820.0), Env::new(true, 2.0));

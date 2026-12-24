@@ -377,7 +377,7 @@ fn go_to_definition_title() -> String {
 /// Whether definitions are looked up from the file in the pane: any source file in Repo View,
 /// in Review View a file the review changes.
 fn has_definitions(s: &AppState) -> bool {
-    let shown = if s.view() == crate::WorkspaceView::Repo {
+    let shown = if s.reads_text_of_files() {
         s.source_view.as_ref().map(|view| view.path.as_str())
     } else {
         s.focused.as_ref().map(|f| f.stat.path.as_str())
@@ -387,7 +387,8 @@ fn has_definitions(s: &AppState) -> bool {
 
 /// Whether a new comment can be written on a line of the file in the pane.
 fn takes_comments(s: &AppState) -> bool {
-    s.view() == crate::WorkspaceView::Review
+    !s.reads_text_of_files()
+        && !s.reads_commit()
         && s.new_comment_refusal(s.selected_path.as_deref()).is_none()
 }
 

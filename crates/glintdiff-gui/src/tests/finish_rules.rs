@@ -2,6 +2,7 @@
 //! words and the comments of Finish review belong.
 
 use glintdiff_core::providers::ReviewVerdict;
+use glintdiff_core::refs::BrowseRef;
 use glintdiff_core::store::{DerivedStatus, ReviewStatus};
 use glintdiff_core::worker::WorkerResp;
 
@@ -502,6 +503,94 @@ fn a_form_that_was_put_away_is_still_for_its_own_pull_request() {
     let goes = text_of_key(&rt, "finish-host");
     assert!(goes.contains("PR #55 of someone/else"), "{goes}");
     assert!(!send_is_off(&rt));
+}
+
+/// The other two sides of Code and the diff of a commit hide the form and leave it open. It is
+/// for its own pull request when Changed is back, by whichever way, also when another one was
+/// read while a commit was on screen.
+#[test]
+fn a_form_under_the_other_sides_of_code_is_still_for_its_own_pull_request() {
+    type Step = fn(&mut Runtime<AppState>);
+    let ways: [(&str, Step, Step); 5] = [
+        ("Commits", |rt| text_key(rt, "3"), |rt| text_key(rt, "2")),
+        (
+            "a commit, and Esc",
+            |rt| {
+                text_key(rt, "3");
+                settle(rt);
+                press(rt, Key::Enter, plain());
+                settle(rt);
+                assert!(rt.state.history.inspector.is_some(), "a commit is open");
+            },
+            |rt| press(rt, Key::Escape, plain()),
+        ),
+        ("All files", |rt| text_key(rt, "4"), |rt| text_key(rt, "2")),
+        ("P", |rt| text_key(rt, "3"), |rt| text_key(rt, "P")),
+        (
+            "the button in the title bar",
+            |rt| text_key(rt, "3"),
+            |rt| click(rt, crate::frame_ui::PRIMARY_ACTION_KEY),
+        ),
+    ];
+    for (way, there, back) in ways {
+        let fx = create_fixture();
+        let host = Host::start();
+        let mut rt = finish_window(&fx, Some(&host));
+        text_key(&mut rt, "P");
+        press(&mut rt, Key::Text("First.".into()), plain());
+        // The keys of the sides are letters of the summary while it has the keyboard.
+        rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
+        settle(&mut rt);
+        there(&mut rt);
+        settle(&mut rt);
+        assert_ne!(rt.state.tab(), crate::frame_ui::WindowTab::Changes, "{way}");
+        assert!(rt.find(SEND_KEY).is_none(), "{way}");
+        let (_, other) = number_is_of_another_repository(&rt, &fx);
+        synced(&mut rt, &other);
+
+        back(&mut rt);
+        settle(&mut rt);
+        assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::Changes, "{way}");
+        assert_waits_for_the_reader(&rt);
+        press_send(&mut rt);
+        assert_nothing_went_out(&rt, &host);
+    }
+}
+
+/// A review that was still being sent when the files at a commit were opened, and was refused
+/// there, has its words back in its form after the way back, for its own pull request.
+#[test]
+fn the_files_at_a_commit_leave_the_words_to_their_pull_request() {
+    let fx = create_fixture();
+    let host = Host::start();
+    let mut rt = finish_window(&fx, Some(&host));
+    text_key(&mut rt, "P");
+    press(&mut rt, Key::Text("First.".into()), plain());
+    number_is_of_another_repository(&rt, &fx);
+    rt.update(|s, _| s.hold_answers());
+    click(&mut rt, SEND_KEY);
+    settle(&mut rt);
+    assert!(rt.state.is_publishing());
+    let files = BrowseRef::new(super::files_at_commit::rev(&fx, "main"), "main");
+    rt.update(move |s, _| {
+        s.request_browse(files);
+        s.confirm_switch();
+    });
+    all_answers(&mut rt);
+    assert!(rt.state.is_read_only_browse());
+    text_key(&mut rt, "P");
+    settle(&mut rt);
+    assert!(!rt.state.publish_open, "there is nothing to finish here");
+
+    press(&mut rt, Key::Escape, plain());
+    settle(&mut rt);
+    assert!(!rt.state.switch_awaits_answer(), "nothing is lost");
+    all_answers(&mut rt);
+    assert!(!rt.state.is_read_only_browse());
+    text_key(&mut rt, "P");
+    assert_waits_for_the_reader(&rt);
+    press_send(&mut rt);
+    assert_nothing_went_out(&rt, &host);
 }
 
 /// The one button that takes the other pull request sends nothing itself, also not when it is

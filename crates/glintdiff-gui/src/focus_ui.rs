@@ -25,7 +25,7 @@ use rune::{El, Key, KeyEvent, ScrollPos, Tx};
 use crate::assistant_panel_ui::conversation_key;
 use crate::frame_ui::WindowTab;
 use crate::rows::{NavRow, NavRows};
-use crate::symbols_ui::SYMBOL_LIST_KEY;
+use crate::symbols_ui::{OUTLINE_KEY, SYMBOL_LIST_KEY};
 use crate::theme::GuiTheme;
 use crate::{AppState, InspectorTab, MainViewMode};
 
@@ -182,9 +182,14 @@ pub fn pane_region(
         // The ring below is drawn from the state, also while Rune has nothing focused.
         .no_focus_ring()
         .on_key(crate::handle_key)
-        .on_focus_within_change(move |st: &mut AppState, within, _tx: &mut Tx| {
+        .on_focus_within_change(move |st: &mut AppState, within, tx: &mut Tx| {
             if within {
                 st.focus = pane;
+                // Whatever had the keys of the left pane when it was left, a press or a field
+                // that brings the keyboard back says which part of it has them now.
+                if pane == FocusPane::Files && !tx.focus_within(OUTLINE_KEY) {
+                    st.leave_outline();
+                }
             }
         });
     // The list on the left and the Outline below it each have a ring of their own.
@@ -261,13 +266,11 @@ impl AppState {
             FocusPane::Files => NAV_PANE_KEY,
             FocusPane::Diff => match self.tab() {
                 WindowTab::Overview => OVERVIEW_PANE_KEY,
-                WindowTab::Changes | WindowTab::Code if self.main_pane_is_empty() => {
-                    MAIN_PANE_EMPTY_KEY
-                }
+                _ if self.main_pane_is_empty() => MAIN_PANE_EMPTY_KEY,
                 _ => MAIN_PANE_KEY,
             },
             FocusPane::Inspector if self.tab() == WindowTab::History => {
-                crate::history_page::COMMIT_PANE_KEY
+                crate::commits_ui::COMMIT_PANE_KEY
             }
             FocusPane::Inspector => SIDE_PANEL_KEY,
         }
@@ -356,23 +359,18 @@ impl AppState {
         // A cursor is where it was put at once: a mark that fades in behind a held key would
         // trail the cursor it marks.
         tx.instant();
-        if self.branches_shown() && self.focused_pane() == FocusPane::Files {
-            self.branch_move(step, tx);
-            return true;
+        // The Outline is below every list, and has the keys of its pane while it has the keyboard.
+        if self.outline_has_keyboard() {
+            return self.move_in_symbol_list(step, tx);
         }
-        // The commits of History, and an open commit there or over a file of Code.
-        if self.history_move(step, tx) {
+        // The commits, and the message of the open one. Its diff has the keys of every diff.
+        if self.move_on_commits(step, tx) {
             return true;
         }
         match self.focused_pane() {
-            FocusPane::Files if self.outline_has_keyboard() => {
-                return self.move_in_symbol_list(step, tx);
-            }
             FocusPane::Files if self.search_list_shown() => self.move_in_search(step, tx),
             FocusPane::Files => self.move_in_navigator(step, tx),
             FocusPane::Diff => self.move_in_main_pane(step, tx),
-            // Beside the commits, with no commit in it yet.
-            FocusPane::Inspector if self.tab() == WindowTab::History => return false,
             FocusPane::Inspector => return self.move_in_side_panel(step, tx),
         }
         true
@@ -592,9 +590,7 @@ impl AppState {
                 let pos = self.frame.overview_scroll.get();
                 return scroll_viewport(tx, OVERVIEW_SCROLL_KEY, pos, step);
             }
-            // `history_move` has its keys.
-            WindowTab::History => return,
-            WindowTab::Changes | WindowTab::Code => {}
+            WindowTab::Changes | WindowTab::History | WindowTab::Code => {}
         }
         match step {
             // In a CSV/TSV table preview, Left and Right scroll the table sideways before pane
@@ -612,15 +608,14 @@ impl AppState {
                 return;
             }
             Move::Left if self.list_shown() => return self.focus_pane(FocusPane::Files, tx),
-            Move::Right if self.panel_shown() => {
+            Move::Right if self.panes().panel.is_some() => {
                 return self.focus_pane(FocusPane::Inspector, tx);
             }
             // A line has no action of its own, except with the blame gutter showing: Enter
             // opens the commit that last changed the cursor line.
             Move::Activate
-                if self.view() == crate::WorkspaceView::Repo
+                if self.tab() == WindowTab::Code
                     && self.main_view_mode == crate::MainViewMode::Source
-                    && self.history.inspector.is_none()
                     && self.blame.shown
                     && self
                         .blame
@@ -804,6 +799,9 @@ impl AppState {
 
     /// `x`: marks the hunk under the cursor Reviewed, or Unreviewed again.
     pub fn toggle_cursor_hunk_reviewed(&mut self, tx: &mut Tx) {
+        if self.refuses_on_commit() {
+            return;
+        }
         if self.browsing_is_read_only() {
             return;
         }
@@ -814,6 +812,9 @@ impl AppState {
 
     /// `X`: flags the hunk under the cursor.
     pub fn flag_cursor_hunk(&mut self, tx: &mut Tx) {
+        if self.refuses_on_commit() {
+            return;
+        }
         if self.browsing_is_read_only() {
             return;
         }
@@ -864,7 +865,7 @@ impl AppState {
     /// composer names. Where there is no line to see (a rendered preview, a file without
     /// lines) the comment is on the file.
     pub fn open_composer_at_cursor(&mut self, tx: &mut Tx) {
-        // Repo View writes no comments at all, changed file or not, and says so before the
+        // All files writes no comments at all, changed file or not, and says so before the
         // cursor moves.
         if self.refuses_comment_in_repo_view() {
             return;

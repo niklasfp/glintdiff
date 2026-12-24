@@ -184,8 +184,8 @@ fn what_is_opened_after_a_part_was_asked_for_stays() {
         text_key(&mut rt, "a");
         deliver(&mut rt);
         assert!(field_has_focus(&rt, crate::ASSISTANT_INPUT_KEY), "{label}");
-        text_key(&mut rt, "3");
-        assert_eq!(rt.state.assistant_input.text, "a3", "{label}");
+        text_key(&mut rt, "4");
+        assert_eq!(rt.state.assistant_input.text, "a4", "{label}");
         shows_part(&rt, label, &part, "while a question is typed");
         rt.update(|s, tx| {
             s.assistant_input.clear();
@@ -255,14 +255,14 @@ fn the_field_of_finish_review_keeps_the_keyboard_while_a_part_arrives() {
     while answer(&mut rt) {
         assert!(field_has_focus(&rt, field));
     }
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     press(&mut rt, Key::Text("k".into()), command());
     assert!(rt.state.palette_open);
     press(&mut rt, Key::Escape, plain());
     settle(&mut rt);
     assert!(field_has_focus(&rt, field), "after the palette");
     text_key(&mut rt, "1");
-    assert_eq!(rt.state.publish_summary.text, "a31");
+    assert_eq!(rt.state.publish_summary.text, "a41");
     assert_eq!(rt.state.tab(), WindowTab::Changes);
 }
 
@@ -282,7 +282,7 @@ fn a_place_in_two_columns_comes_back_in_one_and_the_other_way() {
         DiffLayoutMode::SideBySide => key.clone(),
     };
     let by_tab = |rt: &mut Runtime<AppState>, open: bool| {
-        text_key(rt, "3");
+        text_key(rt, "4");
         deliver(rt);
         rt.update(move |s, _| s.inspector_open = open);
         rest(rt);
@@ -327,8 +327,9 @@ impl Play {
         let at = self.items.iter().position(|item| item.id == id).unwrap();
         // The second item has nothing that is committed.
         let labels = ["All changes", COMMIT, "Committed"];
-        let labels = [&labels[..], &[], &labels[..2]][at];
-        let free = !self.home && !s.dialog_open() && s.tab() == WindowTab::Changes;
+        let labels = [&labels[..], &[], &labels[..2], &[]][at];
+        let covered = self.home || self.settings;
+        let free = !covered && !s.dialog_open() && s.tab() == WindowTab::Changes;
         if !free || labels.is_empty() {
             return;
         }

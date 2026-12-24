@@ -6,13 +6,14 @@ use std::path::Component;
 use glintdiff_core::git::{DiffTarget, RepoContext};
 use glintdiff_core::overview::host_line;
 use glintdiff_core::pull_request::{PullRequestKey, review_title};
+use glintdiff_core::refs::BrowseRef;
 use rune::{
     Cursor, El, Icon, PointerPress, PopupItem, PopupMenu, ScrollSpec, Tx, col, el, icon, row, text,
 };
 use rune_kit::Kit;
 
 use crate::AppState;
-use crate::frame_ui::{BRANCH_ICON, COMPARE_ICON, PULL_REQUEST_ICON, shortcut};
+use crate::frame_ui::{BRANCH_ICON, COMPARE_ICON, FILES_ICON, PULL_REQUEST_ICON, shortcut};
 use crate::open_items::{ItemStatus, OpenItem};
 use crate::theme::GuiTheme;
 
@@ -32,6 +33,8 @@ pub enum OpenKind {
     Worktree,
     /// A branch, tag or commit compared with a base, without a checkout.
     Comparison,
+    /// The files at a commit, a branch or a tag, to read and with nothing to review.
+    Files,
 }
 
 impl OpenKind {
@@ -39,6 +42,7 @@ impl OpenKind {
         match PullRequestKey::from_review_name(&context.branch_name) {
             Some(key) if !target.is_checked_out() => Self::PullRequest(key.number()),
             _ if target.is_checked_out() => Self::Worktree,
+            _ if BrowseRef::is_target(target) => Self::Files,
             _ => Self::Comparison,
         }
     }
@@ -48,6 +52,7 @@ impl OpenKind {
             Self::PullRequest(_) => &PULL_REQUEST_ICON,
             Self::Worktree => &BRANCH_ICON,
             Self::Comparison => &COMPARE_ICON,
+            Self::Files => &FILES_ICON,
         }
     }
 }
@@ -69,6 +74,7 @@ impl OpenTitle {
             OpenKind::PullRequest(number) => {
                 format!("{} #{number}, {}", self.repository, self.name)
             }
+            OpenKind::Files => format!("{}, the files at {}", self.repository, self.name),
             _ => format!("{}, {}", self.repository, self.name),
         }
     }
@@ -99,9 +105,10 @@ impl AppState {
     /// What the review on screen is called. `None` while nothing is open.
     pub fn open_title(&self) -> Option<OpenTitle> {
         let ws = self.workspace.as_ref()?;
-        let kind = OpenKind::of(&self.config.target, &ws.context);
+        let kind = OpenKind::of(&ws.target, &ws.context);
         let pr = self.external.pull_request.as_ref();
         let name = match (kind, pr) {
+            (OpenKind::Files, _) => self.browse_ref()?.label,
             (OpenKind::PullRequest(_), Some(pr)) if !pr.title.trim().is_empty() => {
                 host_line(&pr.title)
             }
@@ -298,7 +305,7 @@ fn item_tile(
                 .truncate()
                 .a11y_hidden(),
         ),
-        OpenKind::Worktree | OpenKind::Comparison => None,
+        OpenKind::Worktree | OpenKind::Comparison | OpenKind::Files => None,
     };
     let (glyph, padding, gap) = match number {
         Some(_) => (16.0, 6.0, 3.0),
@@ -327,7 +334,11 @@ fn item_tile(
                 .a11y_hidden(),
         )
         .children(number)
-        .child(progress_bar(status, theme))
+        // There is no review of files that are only read, so nothing to be far with.
+        .child(match item.title.kind {
+            OpenKind::Files => el().h(3.0),
+            _ => progress_bar(status, theme),
+        })
         .on_press(move |st: &mut AppState| st.switch_to_item(id))
         .on_middle_press(move |st: &mut AppState| st.close_item(id))
         .on_secondary_press(move |st: &mut AppState, at: PointerPress, tx: &mut Tx| {

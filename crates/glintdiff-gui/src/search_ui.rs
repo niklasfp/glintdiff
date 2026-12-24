@@ -1,4 +1,4 @@
-//! The search of the repository and the uses of a symbol, in the list of the Code tab.
+//! The search of the repository and the uses of a symbol, in the list of All files.
 //!
 //! The list on the left of Code has two sides, `[Files | Search]` ([`CodeList`]). A search
 //! (`g/`) and the uses of the symbol under the cursor (`gr`) fill the second one and stay there
@@ -168,8 +168,7 @@ impl AppState {
     }
 
     /// Code comes on screen with the search in its list. From Changes, where the reader was is
-    /// recorded first, so that `Ctrl-o` goes back there, and a ref Code remembers is left: the
-    /// search is of the review the reader is in.
+    /// recorded first, so that `Ctrl-o` goes back there.
     fn show_search_list(&mut self, follow: bool, mut tx: Option<&mut Tx>) {
         self.palette_open = false;
         if self.view() == WorkspaceView::Review {
@@ -179,7 +178,6 @@ impl AppState {
                 self.jump_history.push(current);
                 self.code.search.place_recorded = true;
             }
-            self.leave_remembered_ref();
             if follow {
                 self.cross_over(tx.as_deref_mut());
             }
@@ -725,7 +723,8 @@ pub(crate) fn list_segments(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 pub(crate) fn render_search_list(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let mut header = col()
         .w_full()
-        .padding(8.0)
+        .px(8.0)
+        .py(8.0)
         .gap(6.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border_subtle)
         .child(list_segments(s, theme, kit));
@@ -858,9 +857,7 @@ fn search_header(s: &AppState, search: &SearchView, theme: &GuiTheme, kit: &Kit)
             ));
         }
     }
-    if s.is_read_only_browse()
-        && let Some(scope) = glintdiff_core::refs::browse_search_note(s.browse_ref())
-    {
+    if let Some(scope) = glintdiff_core::refs::browse_search_note(s.browse_ref().as_ref()) {
         parts.push(note("repo-search-scope", scope, theme.warn, theme, kit));
     }
     let status = if s.search_was_asked() {
@@ -1003,7 +1000,7 @@ fn match_row_el(
         underline: Some(theme.accent),
         ..Span::new(start, end).color(theme.accent).bold()
     });
-    let has_keyboard = s.focused_pane() == FocusPane::Files;
+    let has_keyboard = s.list_has_keyboard();
     let mut row = row()
         .w_full()
         .pl(14.0)

@@ -271,7 +271,7 @@ fn changes_shows_the_line_that_was_read_in_an_older_version() {
     }
     go_to(&mut rt, 243);
     shows(&rt, 5);
-    click(&mut rt, "btn-see-in-changes");
+    text_key(&mut rt, "\\");
     settle(&mut rt);
     assert_eq!(rt.state.tab(), WindowTab::Changes);
     assert_eq!(rt.state.shown_path(), Some(PARSER));
@@ -291,11 +291,11 @@ fn a_tab_key_brings_the_older_version_back_at_its_line() {
     go_to(&mut rt, 245);
     let older = reading(&rt);
     let rev = rt.state.source_rev.clone();
-    for tab in ["2", "1", "4", "2"] {
+    for tab in ["2", "1", "3", "2"] {
         text_key(&mut rt, tab);
         settle(&mut rt);
     }
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     settle(&mut rt);
     assert_eq!(reading(&rt), older);
     assert_eq!(rt.state.source_rev, rev);
@@ -406,9 +406,12 @@ fn a_version_leads_to_its_commit_and_to_the_whole_repository_at_it() {
     settle(&mut rt);
     let open = rt.state.history.inspector.as_ref().expect("the commit");
     assert_eq!(open.detail.oid, oid);
-    press(&mut rt, Key::Escape, plain());
+    assert_eq!(rt.state.tab(), WindowTab::History);
+    let file = rt.state.commit_file_shown();
+    assert_eq!(file, Some(SCANNER), "what it changed in the file");
+    press(&mut rt, Key::Text("o".into()), ctrl());
     settle(&mut rt);
-    assert!(rt.state.history.inspector.is_none());
+    assert_eq!(rt.state.tab(), WindowTab::Code);
     assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
     shows(&rt, 2);
     is_on(&rt, 250, "back from the commit");
@@ -424,10 +427,15 @@ fn a_version_leads_to_its_commit_and_to_the_whole_repository_at_it() {
     is_on(&rt, 250, "browsing");
     assert!(!rt.state.repo_files.contains(&PARSER.to_string()));
 
-    // One step back is the work itself, on the same line under the new name.
+    // One step back is the review as it was left: at that version of the file, on the same line.
     press(&mut rt, Key::Escape, plain());
     settle(&mut rt);
     assert!(rt.state.browse_ref().is_none());
+    shows(&rt, 2);
+    is_on(&rt, 250, "back in the review");
+    // And the work itself has the line under the new name.
+    text_key(&mut rt, "H");
+    settle(&mut rt);
     assert_eq!(rt.state.shown_path(), Some(PARSER));
     is_on(&rt, 250, "back at the working tree");
 }
@@ -610,7 +618,7 @@ fn long_history_fixture() -> Fixture {
 fn a_long_history_is_read_in_pages_by_pointer_and_by_key() {
     let fx = long_history_fixture();
     let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     rt.update(|s, _| s.open_repo_file("src/version.rs", true));
     settle(&mut rt);
     text_key(&mut rt, "H");
@@ -719,7 +727,7 @@ fn the_uses_of_a_symbol_stay_in_the_list_while_the_reader_goes_through_them() {
     assert_eq!(reading(&rt), changes);
 
     // The list is still there, and `Esc` in it brings the files back.
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     settle(&mut rt);
     assert!(rt.state.search_list_shown());
     rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
@@ -938,7 +946,7 @@ fn a_version_that_arrives_after_the_reader_left_code_moves_nothing() {
         assert_eq!(rt.state.main_view_mode, MainViewMode::Diff, "{later}");
         assert_eq!(rt.state.shown_path(), Some(PARSER), "{later}");
         is_on(&rt, 250, "Changes is where it was");
-        text_key(&mut rt, "3");
+        text_key(&mut rt, "4");
         deliver(&mut rt);
         shows(&rt, 2);
         is_on(
@@ -973,11 +981,11 @@ fn a_line_found_for_changes_late_does_not_take_the_reader_there() {
     rt.update(|s, _| s.hold_answers());
     // The line is asked for, and then the reader goes to History.
     text_key(&mut rt, "\\");
-    text_key(&mut rt, "4");
+    text_key(&mut rt, "3");
     deliver(&mut rt);
     assert_eq!(rt.state.tab(), WindowTab::History);
     // Asked for and waited for, it is Changes at that line.
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     deliver(&mut rt);
     is_on(&rt, 246, "in Code");
     text_key(&mut rt, "\\");

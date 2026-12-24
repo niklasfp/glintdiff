@@ -101,7 +101,7 @@ fn an_item_comes_back_at_its_tab_file_line_and_scroll_position() {
     assert_eq!(names(&rt.state), ["feat/safe-discount", "feat/linked"]);
     assert_eq!(active(&rt.state).title.kind, OpenKind::Worktree);
     assert_eq!(rt.state.tab(), WindowTab::Changes);
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     settle(&mut rt);
     read_at(&mut rt, SOURCE_SCROLL_KEY, 310);
     let second = reading(&rt);
@@ -188,29 +188,40 @@ fn labelled(rt: &Runtime<AppState>, key: &str) -> String {
 }
 
 #[test]
-fn history_comes_back_with_its_commit_and_the_row_of_the_list() {
+fn commits_come_back_with_the_commit_its_file_and_the_row_of_the_list() {
     let (fx, linked) = open_work_fixture();
     let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
     settle(&mut rt);
-    text_key(&mut rt, "4");
+    text_key(&mut rt, "3");
     settle(&mut rt);
-    text_key(&mut rt, "j");
+    let first = rt.state.history.log.entries.last().expect("a commit");
+    let first = first.oid.clone();
+    rt.update(|s, _| s.press_commit(&first));
     settle(&mut rt);
-    let commit = |s: &AppState| s.history.inspector.as_ref().map(|c| c.detail.oid.clone());
-    let opened = commit(&rt.state);
-    assert!(opened.is_some());
-    assert_eq!(rt.state.history.cursor, 1);
+    let at = |s: &AppState| {
+        let file = s.commit_file_shown().map(str::to_string);
+        let place = s
+            .main_place()
+            .map(|place| (place.path, place.line, place.top));
+        let oid = s.history.open_oid().map(str::to_string);
+        (oid, file, place, s.history.cursor.clone())
+    };
+    let left = at(&rt.state);
+    assert_eq!(left.0.as_deref(), Some(first.as_str()));
+    assert!(left.1.is_some() && left.2.is_some());
 
     rt.update(|s, _| s.open_worktree_repository(linked));
     settle(&mut rt);
-    assert!(rt.state.history.is_empty(), "the other history is let go");
+    assert!(
+        rt.state.history.list().is_empty(),
+        "the other history is let go"
+    );
     press(&mut rt, Key::Text("1".into()), command());
     settle(&mut rt);
     assert_eq!(rt.state.tab(), WindowTab::History);
-    assert_eq!(rt.state.history.cursor, 1);
-    assert_eq!(commit(&rt.state), opened);
+    assert_eq!(at(&rt.state), left);
 
-    // Left again from another tab, History still has its place.
+    // Left again from another side, Commits still has its place.
     text_key(&mut rt, "2");
     settle(&mut rt);
     press(&mut rt, Key::Text("2".into()), command());
@@ -218,10 +229,9 @@ fn history_comes_back_with_its_commit_and_the_row_of_the_list() {
     press(&mut rt, Key::Text("1".into()), command());
     settle(&mut rt);
     assert_eq!(rt.state.tab(), WindowTab::Changes);
-    text_key(&mut rt, "4");
+    text_key(&mut rt, "3");
     settle(&mut rt);
-    assert_eq!(rt.state.history.cursor, 1);
-    assert_eq!(commit(&rt.state), opened);
+    assert_eq!(at(&rt.state), left);
 }
 
 #[test]
@@ -535,7 +545,7 @@ pub(super) fn reading_two_files(fx: &Fixture, tab: WindowTab) -> (Runtime<AppSta
     settle(&mut rt);
     read_at(&mut rt, DIFF_SCROLL_KEY, 220);
     let changes = reading(&rt);
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     settle(&mut rt);
     rt.update(|s, _| s.open_repo_file(PRICING_TEST, true));
     settle(&mut rt);
@@ -551,8 +561,8 @@ pub(super) fn reading_two_files(fx: &Fixture, tab: WindowTab) -> (Runtime<AppSta
 pub(super) fn is_back(rt: &mut Runtime<AppState>, tab: WindowTab, places: &[Reading; 2]) {
     assert_eq!(rt.state.tab(), tab);
     let order = match tab {
-        WindowTab::Code => [("3", 1), ("2", 0)],
-        _ => [("2", 0), ("3", 1)],
+        WindowTab::Code => [("4", 1), ("2", 0)],
+        _ => [("2", 0), ("4", 1)],
     };
     for (digit, at) in order {
         text_key(rt, digit);
@@ -607,7 +617,7 @@ fn a_comparison_that_is_not_found_moves_nothing() {
 }
 
 #[test]
-fn a_commit_opened_from_a_comparison_asks_and_leaves_it_where_it_was() {
+fn a_commit_of_a_comparison_is_read_beside_it_and_loses_no_text() {
     let (fx, _linked) = open_work_fixture();
     let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
     settle(&mut rt);
@@ -620,51 +630,18 @@ fn a_commit_opened_from_a_comparison_asks_and_leaves_it_where_it_was() {
         .expect("the linked worktree");
     rt.update(move |s, _| s.compare_worktree(&key));
     settle(&mut rt);
-    text_key(&mut rt, "4");
-    settle(&mut rt);
-    let oid = rt
-        .state
-        .history
-        .inspector
-        .as_ref()
-        .expect("a commit")
-        .detail
-        .oid
-        .clone();
+    let target = rt.state.config.target.clone();
+    let items = rt.state.open_items.items().len();
     rt.update(|s, _| s.assistant_input = rune::TextEdit::new("not yet sent"));
 
-    // The commit is a part of the checked-out work, which is another review.
-    rt.update(|s, _| s.commit_open_in_review());
+    text_key(&mut rt, "3");
     settle(&mut rt);
-    assert!(rt.state.switch_awaits_answer());
-    assert_eq!(rt.state.tab(), WindowTab::History);
-    press(&mut rt, Key::Escape, plain());
-    settle(&mut rt);
+    assert!(rt.state.history.open_oid().is_some());
+    assert!(rt.state.commit_file_shown().is_some(), "its diff shows");
+    assert!(!rt.state.switch_awaits_answer(), "there is nothing to ask");
+    assert_eq!(rt.state.config.target, target);
+    assert_eq!(rt.state.open_items.items().len(), items);
     assert_eq!(rt.state.assistant_input.text, "not yet sent");
-    assert_eq!(rt.state.tab(), WindowTab::History);
-
-    rt.update(|s, _| s.open_commit_in_review_at(oid.clone(), Some(PRICING.into())));
-    settle(&mut rt);
-    rt.update(|s, _| s.confirm_switch());
-    settle(&mut rt);
-    assert_eq!(
-        rt.state.config.target,
-        DiffTarget::SingleCommit { rev: oid.clone() }
-    );
-    assert_eq!(rt.state.tab(), WindowTab::Changes);
-    assert_eq!(rt.state.shown_path(), Some(PRICING));
-
-    // The comparison still has its commit open.
-    press(&mut rt, Key::Text("2".into()), command());
-    settle(&mut rt);
-    assert_eq!(rt.state.tab(), WindowTab::History);
-    let opened = rt
-        .state
-        .history
-        .inspector
-        .as_ref()
-        .map(|c| c.detail.oid.clone());
-    assert_eq!(opened, Some(oid));
 }
 
 #[test]
@@ -811,7 +788,7 @@ fn the_overview_and_an_open_commit_come_back_where_they_were_scrolled() {
     settle(&mut rt);
     press(&mut rt, Key::Text("2".into()), command());
     settle(&mut rt);
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     settle(&mut rt);
     for digit in ["1", "2"] {
         press(&mut rt, Key::Text(digit.into()), command());
@@ -819,7 +796,7 @@ fn the_overview_and_an_open_commit_come_back_where_they_were_scrolled() {
     }
     press(&mut rt, Key::Text("1".into()), command());
     settle(&mut rt);
-    text_key(&mut rt, "4");
+    text_key(&mut rt, "3");
     settle(&mut rt);
     assert_eq!(commit_reading(&rt), commit);
     press(&mut rt, Key::Text("2".into()), command());

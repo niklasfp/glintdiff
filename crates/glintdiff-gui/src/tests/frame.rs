@@ -135,17 +135,24 @@ fn backslash_from_a_deleted_line_goes_to_what_took_its_place_and_back() {
 }
 
 #[test]
-fn backslash_keeps_the_line_of_a_file_the_review_does_not_change() {
+fn backslash_from_a_file_the_review_does_not_change_goes_back_to_the_review() {
     let fx = crossing_fixture();
-    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
-    text_key(&mut rt, "3");
+    let mut rt = changes_at(&fx, PRICING, DiffSide::New, 197);
+    let review = reading(&rt);
+    text_key(&mut rt, "4");
     settle(&mut rt);
     rt.update(|s, tx| s.navigate_to_target(QUIET.into(), 250, DiffSide::New, true, Some(tx)));
     settle(&mut rt);
     let before = reading(&rt);
-    cross(&mut rt, WindowTab::Changes, QUIET, 250);
-    assert_eq!(rt.state.main_view_mode, MainViewMode::Source);
-    cross(&mut rt, WindowTab::Code, QUIET, 250);
+    // The review has nothing to show of it: it shows what it was left at, and says so.
+    text_key(&mut rt, "\\");
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::Changes);
+    assert_eq!(reading(&rt), review);
+    let said = rt.state.status_message.clone().unwrap_or_default();
+    assert!(said.contains("not part of this review"), "{said}");
+    text_key(&mut rt, "4");
+    settle(&mut rt);
     assert_eq!(reading(&rt), before);
 }
 
@@ -166,7 +173,7 @@ fn each_tab_keeps_its_own_file_line_and_scroll_position() {
     let fx = crossing_fixture();
     let mut rt = changes_at(&fx, PRICING, DiffSide::New, 197);
     let changes = reading(&rt);
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     settle(&mut rt);
     rt.update(|s, tx| s.navigate_to_target(QUIET.into(), 300, DiffSide::New, true, Some(tx)));
     settle(&mut rt);
@@ -174,8 +181,8 @@ fn each_tab_keeps_its_own_file_line_and_scroll_position() {
     rt.wheel(x, y, -41.0);
     settle(&mut rt);
     let code = reading(&rt);
-    for others in [["1", "4"], ["4", "1"]] {
-        for (digit, place) in [("2", &changes), ("3", &code)] {
+    for others in [["1", "3"], ["3", "1"]] {
+        for (digit, place) in [("2", &changes), ("4", &code)] {
             for other in others {
                 text_key(&mut rt, other);
                 settle(&mut rt);
@@ -262,7 +269,6 @@ fn a_narrow_window_wraps_the_message_of_a_commit() {
         "a long line of words ".repeat(8)
     );
     state.history.inspector = Some(crate::history_ui::CommitInspector::new(detail));
-    state.history.alone = true;
     let mut rt = Runtime::new(state, view, (760.0, 700.0), Env::new(true, 2.0));
     rt.on_key = Some(handle_key);
     rt.frame(0.0);
@@ -312,18 +318,32 @@ fn the_tabs_and_the_strip_have_names_roles_and_a_press_from_the_keyboard() {
     }
 
     // Each takes the keyboard, and Enter presses it.
-    for tab in [WindowTab::Code, WindowTab::Overview, WindowTab::Changes] {
-        rt.update(move |_, tx| tx.focus_when_shown(tab.key(), true));
+    let code = crate::frame_ui::CODE_TAB_KEY;
+    for (key, tab) in [
+        (WindowTab::History.key(), WindowTab::History),
+        (WindowTab::Code.key(), WindowTab::Code),
+        (WindowTab::Overview.key(), WindowTab::Overview),
+        // The tab opens the side it was left on.
+        (code, WindowTab::Code),
+        (WindowTab::Changes.key(), WindowTab::Changes),
+        (WindowTab::Overview.key(), WindowTab::Overview),
+        (code, WindowTab::Changes),
+    ] {
+        rt.update(move |_, tx| tx.focus_when_shown(key, true));
         frames(&mut rt);
-        assert_eq!(
-            focused_element_path(&rt),
-            element_path(&rt, tab.key()),
-            "{tab:?}"
-        );
+        assert_eq!(focused_element_path(&rt), element_path(&rt, key), "{key}");
         window_key(&mut rt, Key::Enter, plain());
         settle(&mut rt);
-        assert_eq!(rt.state.tab(), tab);
+        assert_eq!(rt.state.tab(), tab, "{key}");
     }
+    // The arrows go through the sides.
+    rt.update(|_, tx| tx.focus_when_shown(WindowTab::Changes.key(), true));
+    frames(&mut rt);
+    window_key(&mut rt, Key::Right, plain());
+    assert_eq!(
+        focused_element_path(&rt),
+        element_path(&rt, WindowTab::History.key())
+    );
     rt.update(|_, tx| tx.focus_when_shown("btn-home", true));
     frames(&mut rt);
     window_key(&mut rt, Key::Enter, plain());
@@ -369,24 +389,18 @@ pub(super) fn commit_reading(rt: &Runtime<AppState>) -> (usize, f32) {
     (cursor, element_rect(rt, &key)[1])
 }
 
-/// Opens the newest commit in History and reads down to its row 80, scrolled a little past.
+/// Reads the message of the newest commit down to its row 80, scrolled a little past.
 pub(super) fn read_long_commit(rt: &mut Runtime<AppState>) -> (usize, f32) {
-    text_key(rt, "4");
+    text_key(rt, "3");
     settle(rt);
-    rt.update(|s, _| {
-        s.history.cursor = 0;
-        s.history_activate();
-    });
-    settle(rt);
-    text_key(rt, "l");
+    text_key(rt, "i");
+    rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
     for _ in 0..80 {
-        rt.update(|s, tx| {
-            s.history_move(crate::focus_ui::Move::Down, tx);
-        });
-        rt.frame(1.0 / 60.0);
+        text_key(rt, "j");
     }
     settle(rt);
-    let [x, y] = rect_center(element_rect(rt, crate::history_page::COMMIT_PANE_KEY));
+    let pane = element_rect(rt, crate::history_ui::COMMIT_SCROLL_KEY);
+    let [x, y] = rect_center(pane);
     rt.wheel(x, y, -37.0);
     settle(rt);
     let reading = commit_reading(rt);
@@ -415,8 +429,8 @@ fn the_overview_and_an_open_commit_keep_their_scroll_position() {
     settle(&mut rt);
     let overview = overview_offset(&rt);
     assert!(overview > 800.0, "{overview}");
-    for others in ["2", "3", "Q"] {
-        for (digit, tab) in [("1", WindowTab::Overview), ("4", WindowTab::History)] {
+    for others in ["2", "4", "Q"] {
+        for (digit, tab) in [("1", WindowTab::Overview), ("3", WindowTab::History)] {
             text_key(&mut rt, digit);
             settle(&mut rt);
             // Home covers the tab, and `Esc` goes back to it.
@@ -436,10 +450,9 @@ fn the_overview_and_an_open_commit_keep_their_scroll_position() {
         }
     }
     // Another commit starts at its top.
-    rt.update(|s, _| {
-        s.history.cursor = 1;
-        s.history_activate();
-    });
+    let parent = rt.state.history.inspector.as_ref().unwrap();
+    let parent = parent.detail.parents[0].clone();
+    rt.update(|s, _| s.press_commit(&parent));
     settle(&mut rt);
     assert!(rt.find("commit-line-0").is_some());
     assert_eq!(rt.state.history.inspector.as_ref().unwrap().cursor, 0);
@@ -457,19 +470,19 @@ fn each_tab_keeps_the_pane_that_had_the_keyboard() {
     };
     rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
     settle(&mut rt);
-    for digit in ["1", "4", "3"] {
+    for digit in ["1", "3", "4"] {
         show(&mut rt, digit);
         assert_eq!(show(&mut rt, "2"), FocusPane::Files, "after {digit}");
     }
-    show(&mut rt, "3");
+    show(&mut rt, "4");
     rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
     settle(&mut rt);
     assert_eq!(show(&mut rt, "2"), FocusPane::Files);
-    assert_eq!(show(&mut rt, "3"), FocusPane::Diff);
+    assert_eq!(show(&mut rt, "4"), FocusPane::Diff);
     assert_eq!(
-        show(&mut rt, "4"),
-        FocusPane::Diff,
-        "History starts at the commits"
+        show(&mut rt, "3"),
+        FocusPane::Files,
+        "Commits starts at the list"
     );
 }
 
@@ -479,7 +492,7 @@ fn a_field_left_with_its_tab_does_not_take_the_keyboard_from_another_one() {
     let mut rt = polled_window(with_an_assistant(fx.config.clone()));
     settle(&mut rt);
     // Code is left in its file list, with the assistant beside it.
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     rt.update(|s, tx| {
         s.show_inspector_tab(InspectorTab::Assistant);
         s.focus_pane(FocusPane::Files, tx);
@@ -491,18 +504,18 @@ fn a_field_left_with_its_tab_does_not_take_the_keyboard_from_another_one() {
         tx.focus_when_shown(crate::ASSISTANT_INPUT_KEY, false);
     });
     settle(&mut rt);
-    text_key(&mut rt, "3");
-    assert_eq!(rt.state.assistant_input.text, "3");
+    text_key(&mut rt, "4");
+    assert_eq!(rt.state.assistant_input.text, "4");
     // The pointer goes to a tab without a side panel, and the question box is gone.
     rt.update(|s, tx| s.show_tab(WindowTab::History, Some(tx)));
     settle(&mut rt);
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     settle(&mut rt);
     assert!(rt.find(crate::ASSISTANT_INPUT_KEY).is_some());
     assert_eq!(rt.state.focused_pane(), FocusPane::Files);
     text_key(&mut rt, "1");
     assert_eq!(rt.state.tab(), WindowTab::Overview);
-    assert_eq!(rt.state.assistant_input.text, "3");
+    assert_eq!(rt.state.assistant_input.text, "4");
 }
 
 /// A window on the changed file `path` of a branch that changes `src/a.rs` to `src/e.rs`.
@@ -583,22 +596,24 @@ fn the_next_file_is_the_one_after_the_one_on_screen() {
     let said = |rt: &Runtime<AppState>| rt.state.status_message.clone().unwrap_or_default();
     assert_eq!(said(&rt), "That was the last file of the list.");
 
-    // Overview goes on with the changes, and History has no file to go on from.
+    // Overview goes on with the changes, and Commits with the files of the open commit.
     text_key(&mut rt, "1");
     settle(&mut rt);
     text_key(&mut rt, "]");
     settle(&mut rt);
     assert_eq!(rt.state.tab(), WindowTab::Changes);
-    text_key(&mut rt, "4");
+    text_key(&mut rt, "3");
     settle(&mut rt);
     text_key(&mut rt, "]");
     settle(&mut rt);
     assert_eq!(rt.state.tab(), WindowTab::History);
-    assert!(
-        said(&rt).starts_with("History shows no file"),
-        "{}",
-        said(&rt)
-    );
+    let files = &rt.state.history.inspector.as_ref().unwrap().detail.files;
+    let second = files.get(1).map(|file| file.path.clone());
+    assert!(second.is_some());
+    assert_eq!(rt.state.shown_path().map(str::to_string), second);
+    text_key(&mut rt, "]");
+    settle(&mut rt);
+    assert_eq!(said(&rt), "This is the last file of the commit.");
 }
 
 #[test]
@@ -609,7 +624,7 @@ fn a_file_of_code_that_is_gone_says_so() {
     std::fs::write(&on_disk, "one\ntwo\n").unwrap();
     std::fs::write(fx.config.repo_path.join("src/empty.txt"), "").unwrap();
     let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     settle(&mut rt);
     rt.update(move |s, _| s.open_repo_file(note, true));
     settle(&mut rt);
@@ -619,7 +634,7 @@ fn a_file_of_code_that_is_gone_says_so() {
     std::fs::remove_file(&on_disk).unwrap();
     rt.update(|s, _| s.reload_repo());
     settle(&mut rt);
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     settle(&mut rt);
     assert_eq!(rt.state.shown_path(), Some(note));
     let said = accessible(&rt, crate::views::GONE_FILE_KEY).1;
@@ -641,7 +656,7 @@ fn a_file_of_code_that_is_gone_says_so() {
     std::fs::remove_file(fx.config.repo_path.join(QUIET)).unwrap();
     rt.update(|s, _| s.reload_repo());
     settle(&mut rt);
-    text_key(&mut rt, "3");
+    text_key(&mut rt, "4");
     settle(&mut rt);
     let said = accessible(&rt, crate::views::GONE_FILE_KEY).1;
     assert!(said.contains(QUIET) && said.contains("no longer"), "{said}");

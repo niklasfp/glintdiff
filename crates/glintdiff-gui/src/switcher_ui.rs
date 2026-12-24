@@ -1,9 +1,11 @@
 //! The switcher: one list of everything the window can show, under the name in the title bar.
 //! `⌘L`, `gw`, **+** in the strip and the name itself open it.
 //!
-//! It lists what is open, pull requests of the Review Queue, the worktrees of the repository and
-//! its branches. What is typed filters the list; a number, `owner/repo#123` or a URL is a pull
-//! request that can be opened, and the dialog then shows the steps of fetching it.
+//! It lists what is open, pull requests of the Review Queue, and of the repository its worktrees,
+//! the pull requests fetched into it, its branches and its tags. What is typed filters the list; a
+//! number, `owner/repo#123` or a URL is a pull request that can be opened, and the dialog then
+//! shows the steps of fetching it. What a row offers besides opening it is one list, [`Offer`],
+//! which its keys, its menu, its button and the footer all go by.
 //!
 //! Two modules do what a row asks for: `pull_request_ui` has the text field and everything
 //! about fetching a pull request (the dialog is open while [`OpenPullRequestUi::open`] is), and
@@ -15,10 +17,13 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::ops::Range;
 use std::rc::Rc;
 
-use glintdiff_core::pull_request::PullRequestRef;
-use glintdiff_core::refs::{RefEntry, RefKind};
+use glintdiff_core::pull_request::{FetchedPullRequest, PullRequestKey, PullRequestRef};
+use glintdiff_core::refs::{
+    self, AHEAD_BEHIND_BATCH, AheadBehind, AheadBehindTip, BrowseRef, RefEntry, RefKind,
+};
 use glintdiff_core::review_queue::QueueItemKey;
 use rune::{
     Cursor, El, Key, KeyEvent, PointerPress, PopupItem, PopupMenu, ScrollSpec, TextEdit, Tx, col,
@@ -26,7 +31,8 @@ use rune::{
 };
 use rune_kit::{Kit, TextInput};
 
-use crate::frame_ui::{BRANCH_ICON, PULL_REQUEST_ICON};
+use crate::frame_ui::{BRANCH_ICON, PULL_REQUEST_ICON, TAG_ICON};
+use crate::links_ui::linked_text;
 use crate::open_items::OpenItem;
 use crate::pull_request_ui::{
     OPEN_PR_CHOOSE_FOLDER_KEY, OPEN_PR_INPUT_KEY, number_repositories, open_pull_request_key,
@@ -63,14 +69,78 @@ pub enum SwitcherRow {
     PullRequest(usize, QueueItemKey),
     /// A worktree of the repository, by its key.
     Worktree(String),
+    /// A pull request that was fetched into the repository, by the name of its head ref.
+    Fetched(String),
     /// A branch, by its full name.
     Branch(String),
+    /// A tag, by its full name.
+    Tag(String),
+}
+
+/// What can be done with a row of the switcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Offer {
+    /// Shows it as a piece of open work.
+    Open,
+    /// Compares its branch or commit with the base of the review on screen.
+    Compare,
+    /// Reads the files of the repository as they are there.
+    Files,
+    CopyPath,
+    CopyName,
+    Editor,
+}
+
+impl Offer {
+    /// Its item in the menu of a row.
+    const fn menu(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Open => ("open", "Open"),
+            Self::Compare => ("compare", "Compare with Base"),
+            Self::Files => ("files", "Browse Files Here"),
+            Self::CopyPath => ("copy-path", "Copy Path"),
+            Self::CopyName => ("copy-name", "Copy Name"),
+            Self::Editor => ("editor", "Open in Editor"),
+        }
+    }
+
+    /// Whether it shows nothing here: it copies, or opens another app.
+    const fn leaves(self) -> bool {
+        matches!(self, Self::CopyPath | Self::CopyName | Self::Editor)
+    }
+
+    /// What the footer calls it, after its key.
+    const fn hint(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Compare => "compare",
+            Self::Files => "its files",
+            Self::CopyPath => "copy path",
+            Self::CopyName => "copy name",
+            Self::Editor => "editor",
+        }
+    }
 }
 
 impl SwitcherRow {
     /// Whether the row can be chosen.
     pub fn opens(&self) -> bool {
         !matches!(self, Self::Heading(_) | Self::Note(_))
+    }
+
+    /// What can be done with it: first what `Enter` and a press do, then what `⌘Enter` and the
+    /// button at its end do, and then the rest.
+    pub fn offers(&self) -> &'static [Offer] {
+        use Offer::*;
+        match self {
+            Self::Heading(_) | Self::Note(_) => &[],
+            Self::Typed(_) | Self::Item(_) | Self::PullRequest(..) => &[Open],
+            Self::Worktree(_) => &[Open, Compare, Files, CopyPath, Editor],
+            Self::Fetched(_) => &[Open, Files],
+            Self::Branch(_) => &[Compare, Files, CopyName],
+            // A tag is a place in the history more often than work to look over.
+            Self::Tag(_) => &[Files, Compare, CopyName],
+        }
     }
 
     /// The element of the row.
@@ -82,7 +152,9 @@ impl SwitcherRow {
             Self::Item(id) => switcher_item_key(*id),
             Self::PullRequest(index, _) => crate::review_queue_ui::queue_suggestion_key(*index),
             Self::Worktree(key) => worktree_row_key(key),
+            Self::Fetched(name) => format!("switcher-fetched-{name}"),
             Self::Branch(name) => format!("switcher-branch-{name}"),
+            Self::Tag(name) => format!("switcher-tag-{name}"),
         }
     }
 }
@@ -106,6 +178,7 @@ struct Stamp {
     suggestions: u64,
     worktrees: (u64, bool),
     branches: (u64, bool),
+    counts_failed: bool,
 }
 
 /// The switcher's cursor and its rows.
@@ -116,6 +189,8 @@ pub struct SwitcherUi {
     rows: RefCell<Option<(Stamp, Rc<Vec<SwitcherRow>>)>>,
     /// Counts the lists that were made, so the drawn one is built again with each.
     made: Cell<u64>,
+    /// The rows on screen: their branches are counted.
+    pub(crate) in_view: Range<usize>,
 }
 
 impl AppState {
@@ -149,6 +224,7 @@ impl AppState {
             suggestions: self.queue.suggestions_version(),
             worktrees: (self.worktrees_seq, self.worktrees_loading),
             branches: (self.branches.version, self.branches.loading),
+            counts_failed: self.branches.counts_error.is_some(),
         };
         let mut kept = self.switcher.rows.borrow_mut();
         if let Some((of, rows)) = kept.as_ref()
@@ -160,6 +236,50 @@ impl AppState {
         self.switcher.made.set(self.switcher.made.get() + 1);
         *kept = Some((stamp, rows.clone()));
         rows
+    }
+
+    /// The branches and fetched pull requests in the list whose distance from the default branch
+    /// is not counted yet, of the rows on screen: what is out of sight is counted once it is
+    /// scrolled there, so a long list does not hold up the files the same worker loads.
+    pub(crate) fn switcher_tips(&self) -> Vec<AheadBehindTip> {
+        let rows = self.switcher_rows();
+        let refs = &self.branches.refs;
+        let pending = |row: &SwitcherRow| match row {
+            SwitcherRow::Branch(name) => refs.find(name).and_then(uncounted),
+            SwitcherRow::Worktree(key) => {
+                let worktree = self.worktrees.iter().find(|w| w.key() == *key)?;
+                let name = branch_ref(worktree.head_branch.as_deref()?);
+                refs.find(&name).and_then(uncounted)
+            }
+            SwitcherRow::Fetched(name) => {
+                let request = self.fetched_request(name)?;
+                let wanted = request.ahead.is_none() && !request.counts_unavailable;
+                wanted.then(|| AheadBehindTip {
+                    key: name.clone(),
+                    oid: request.head_oid.clone(),
+                })
+            }
+            _ => None,
+        };
+        let shown = &self.switcher.in_view;
+        let shown = rows.iter().take(shown.end).skip(shown.start);
+        let mut tips: Vec<AheadBehindTip> = Vec::new();
+        for tip in shown.filter_map(pending) {
+            // A worktree and the branch it has checked out are counted once.
+            if tips.iter().all(|other| other.key != tip.key) {
+                tips.push(tip);
+            }
+            if tips.len() == AHEAD_BEHIND_BATCH {
+                break;
+            }
+        }
+        tips
+    }
+
+    /// The fetched pull request whose head ref is `name`.
+    fn fetched_request(&self, name: &str) -> Option<&FetchedPullRequest> {
+        let mut requests = self.branches.refs.pull_requests.iter();
+        requests.find(|request| request.key.head_ref() == name)
     }
 
     fn make_switcher_rows(&self, typed: &str) -> Vec<SwitcherRow> {
@@ -214,36 +334,63 @@ impl AppState {
         }
         group("WORKTREES", worktrees);
 
-        // A branch that is checked out in a worktree is that worktree's row, and tags are
-        // listed with the branches of History.
+        let refs = &self.branches.refs;
+        let requests = refs.pull_requests.iter().filter(|request| {
+            has(&request.title)
+                || has(&format!("#{}", request.key.number()))
+                || request.base_branch.as_deref().is_some_and(has)
+        });
+        group(
+            "PULL REQUESTS FETCHED HERE",
+            requests
+                .map(|request| SwitcherRow::Fetched(request.key.head_ref()))
+                .collect(),
+        );
+
+        // A branch that is checked out in a worktree is that worktree's row, which says of it
+        // what a branch's own row would.
         let checked_out: HashSet<&str> = self
             .worktrees
             .iter()
             .filter_map(|w| w.head_branch.as_deref())
             .collect();
-        let listed = |entry: &RefEntry| match entry.kind {
-            RefKind::LocalBranch => {
-                !entry.is_head && !checked_out.contains(entry.short_name.as_str())
-            }
-            RefKind::RemoteBranch => true,
-            RefKind::Tag => false,
+        let of = |kind: RefKind| {
+            refs.of_kind(kind)
+                .filter(|entry| has(&entry.short_name) || has(&entry.tip_subject))
         };
-        let mut branches: Vec<SwitcherRow> = self
-            .branches
-            .refs
-            .rows
-            .iter()
-            .filter(|entry| listed(entry) && has(&entry.short_name))
+        let mut branches: Vec<SwitcherRow> = of(RefKind::LocalBranch)
+            .filter(|entry| !entry.is_head && !checked_out.contains(entry.short_name.as_str()))
             .map(|entry| SwitcherRow::Branch(entry.full_name.clone()))
             .collect();
-        if self.branches.loading && self.branches.refs.rows.is_empty() {
+        if let Some(error) = &self.branches.error {
+            branches.push(SwitcherRow::Note(error.clone()));
+        } else if self.branches.loading && refs.rows.is_empty() {
             branches.push(SwitcherRow::Note("Reading the branches…".to_string()));
-        } else if self.branches.refs.truncated {
-            branches.push(SwitcherRow::Note(
-                "There are more branches than are listed here.".to_string(),
+        }
+        let counted = !branches.is_empty();
+        if let Some(error) = self.branches.counts_error.as_ref().filter(|_| counted) {
+            branches.push(SwitcherRow::Note(format!(
+                "How far they are ahead and behind could not be counted: {error}"
+            )));
+        }
+        group("BRANCHES", branches);
+        group(
+            "BRANCHES OF REMOTES",
+            of(RefKind::RemoteBranch)
+                .map(|entry| SwitcherRow::Branch(entry.full_name.clone()))
+                .collect(),
+        );
+        group(
+            "TAGS",
+            of(RefKind::Tag)
+                .map(|entry| SwitcherRow::Tag(entry.full_name.clone()))
+                .collect(),
+        );
+        if refs.truncated {
+            rows.push(SwitcherRow::Note(
+                "There are more branches and tags than are listed here.".to_string(),
             ));
         }
-        group("BRANCHES, COMPARED WITH THE BASE", branches);
         rows
     }
 
@@ -302,7 +449,70 @@ impl AppState {
                 self.open_review_queue_row_from(key, RowOrigin::Prompt);
             }
             SwitcherRow::Worktree(key) => self.switch_to_worktree(key),
+            SwitcherRow::Fetched(name) => self.open_fetched(name),
             SwitcherRow::Branch(name) => self.compare_branch(name),
+            SwitcherRow::Tag(_) => self.browse_switcher_row(row),
+        }
+    }
+
+    /// Does what was picked in the menu of `row`, or asked for with a key or its button.
+    pub(crate) fn take_offer(&mut self, row: &SwitcherRow, offer: Offer, tx: &mut Tx) {
+        if self.open_pull_request_is_busy() {
+            return;
+        }
+        match (offer, row) {
+            (Offer::Compare, SwitcherRow::Worktree(key)) => self.compare_worktree(key),
+            (Offer::Compare, SwitcherRow::Branch(name) | SwitcherRow::Tag(name)) => {
+                self.compare_branch(name);
+            }
+            (Offer::CopyPath, SwitcherRow::Worktree(key)) => self.copy_worktree_path(key, tx),
+            (Offer::Editor, SwitcherRow::Worktree(key)) => self.open_worktree_in_editor(key),
+            (Offer::CopyName, SwitcherRow::Branch(name) | SwitcherRow::Tag(name)) => {
+                if let Some(entry) = self.branches.refs.find(name) {
+                    let name = entry.short_name.clone();
+                    self.status_message = Some(format!("Copied {name}."));
+                    tx.copy(name);
+                }
+            }
+            (Offer::Files, row) => self.browse_switcher_row(row),
+            (_, row) => self.open_switcher_row(row),
+        }
+    }
+
+    /// Shows the review of a pull request that is here already, as it was fetched: its host is
+    /// not asked for anything first.
+    fn open_fetched(&mut self, name: &str) {
+        let Some(key) = PullRequestKey::from_head_ref(name) else {
+            return;
+        };
+        self.close_open_pull_request();
+        let notice = format!("Pull request #{}, as it was fetched.", key.number());
+        self.compare_in_review(key.target(), notice);
+    }
+
+    /// Reads the files of the repository as they are at the commit of `row`, asking first when
+    /// text would be lost. Nothing is checked out.
+    pub(crate) fn browse_switcher_row(&mut self, row: &SwitcherRow) {
+        let browse = match row {
+            SwitcherRow::Branch(name) | SwitcherRow::Tag(name) => {
+                self.branches.refs.find(name).and_then(BrowseRef::of_entry)
+            }
+            SwitcherRow::Fetched(name) => self.fetched_request(name).map(|request| {
+                let label = format!("#{}", request.key.number());
+                BrowseRef::new(request.head_oid.clone(), label)
+            }),
+            SwitcherRow::Worktree(key) => {
+                let worktree = self.worktrees.iter().find(|w| w.key() == *key);
+                worktree.and_then(|w| Some(BrowseRef::new(w.head_oid.clone()?, w.head_label())))
+            }
+            _ => return,
+        };
+        match browse {
+            Some(browse) => {
+                self.close_open_pull_request();
+                self.request_browse(browse);
+            }
+            None => self.refuse_in_switcher("It has no commit yet, so there are no files.".into()),
         }
     }
 
@@ -313,17 +523,11 @@ impl AppState {
         self.pending_focus = Some(OPEN_PR_INPUT_KEY);
     }
 
-    /// Compares the branch `name` with the base of the review on screen: a review of its own,
-    /// read from Git, with nothing checked out.
-    fn compare_branch(&mut self, name: &str) {
+    /// Compares the branch or tag `name` with the base of the review on screen: a review of its
+    /// own, read from Git, with nothing checked out.
+    pub(crate) fn compare_branch(&mut self, name: &str) {
         let base = self.review_base();
-        let Some(entry) = self
-            .branches
-            .refs
-            .rows
-            .iter()
-            .find(|entry| entry.full_name == name)
-        else {
+        let Some(entry) = self.branches.refs.find(name) else {
             return;
         };
         let (short, target) = (entry.short_name.clone(), entry.compare_target(&base));
@@ -339,10 +543,21 @@ impl AppState {
     }
 }
 
+/// The full name of the local branch `name`.
+fn branch_ref(name: &str) -> String {
+    format!("refs/heads/{name}")
+}
+
+/// What has to be counted for a branch, unless it was or cannot be.
+fn uncounted(entry: &RefEntry) -> Option<AheadBehindTip> {
+    let wanted = entry.ahead.is_none() && !entry.counts_unavailable;
+    wanted.then(|| AheadBehindTip::of(entry)).flatten()
+}
+
 /// The keys of the open switcher. The card installs it as its key preview too, so they work
 /// from the text field: `↑` / `↓` choose a row, `Enter` opens it and `Esc` closes the switcher
-/// or stops what it is busy with. On a worktree `⌘Enter` compares its branch, `⇧⌘C` copies its
-/// path and `⌘E` opens it in the editor.
+/// or stops what it is busy with. `⌘Enter`, `⌘B`, `⇧⌘C` and `⌘E` are for the rows that offer
+/// something for them ([`SwitcherRow::offers`]); elsewhere they are what they always are.
 pub fn switcher_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     // While an input method composes, the keys that walk its candidates are its own.
     if s.open_pr.input.preedit().is_some() {
@@ -361,22 +576,20 @@ pub fn switcher_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if !s.open_pull_request_is_busy()
-        && let Some(SwitcherRow::Worktree(key)) = s.switcher_choice()
+        && let Some(row) = s.switcher_choice()
     {
-        match (&e.key, letter.as_str()) {
-            (Key::Enter, _) if command => {
-                s.compare_worktree(&key);
-                return true;
-            }
-            (_, "c") if e.mods.shift => {
-                s.copy_worktree_path(&key, tx);
-                return true;
-            }
-            (_, "e") if !e.mods.shift => {
-                s.open_worktree_in_editor(&key);
-                return true;
-            }
-            _ => {}
+        let offers = row.offers();
+        let copy = |offer: &&Offer| matches!(offer, Offer::CopyPath | Offer::CopyName);
+        let offer = match (&e.key, letter.as_str()) {
+            (Key::Enter, _) if command => offers.get(1),
+            (_, "c") if e.mods.shift => offers.iter().find(copy),
+            (_, "e") if !e.mods.shift => offers.iter().find(|offer| **offer == Offer::Editor),
+            (_, "b") if !e.mods.shift => offers.iter().find(|offer| **offer == Offer::Files),
+            _ => None,
+        };
+        if let Some(offer) = offer {
+            s.take_offer(&row, *offer, tx);
+            return true;
         }
     }
     // Without a repository a number needs one: the arrows choose it.
@@ -588,8 +801,22 @@ fn rows(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
                 None => el(),
             },
         )
-        .virtual_rows_version((s.switcher.made.get(), at, status))
-        .no_scroll_anchor();
+        .virtual_rows_version((
+            s.switcher.made.get(),
+            at,
+            status,
+            // Counts are put into the rows that are there.
+            (s.branches.counts_seq, s.branches.counts_in_flight),
+        ))
+        .no_scroll_anchor()
+        .on_visible_rows(|st: &mut AppState, in_view| {
+            st.switcher.in_view = in_view;
+            let before = st.branches.counts_seq;
+            st.request_branch_counts();
+            // Nothing the view draws depends on the range, but the counts can be here at once
+            // where each answer is waited for.
+            st.branches.counts_seq != before && !st.branches.counts_in_flight
+        });
     Some(
         kit.scroll_bar(
             col()
@@ -624,8 +851,8 @@ fn row_el(s: &AppState, of: &SwitcherRow, chosen: bool, theme: &GuiTheme, kit: &
         }
         SwitcherRow::Typed(reference) => two_lines(
             &PULL_REQUEST_ICON,
-            format!("Open pull request {reference}"),
-            TYPED_DETAIL.to_string(),
+            text(format!("Open pull request {reference}")),
+            text(TYPED_DETAIL),
             None,
             theme,
             kit,
@@ -643,46 +870,50 @@ fn row_el(s: &AppState, of: &SwitcherRow, chosen: bool, theme: &GuiTheme, kit: &
                     None => name,
                 };
                 let label = format!("Open {title}, {detail}");
-                two_lines(&PULL_REQUEST_ICON, title, detail, None, theme, kit).label(label)
+                two_lines(
+                    &PULL_REQUEST_ICON,
+                    text(title),
+                    text(detail),
+                    None,
+                    theme,
+                    kit,
+                )
+                .label(label)
             }
             None => return el(),
         },
         SwitcherRow::Worktree(key) => match s.worktrees.iter().find(|w| w.key() == *key) {
             Some(worktree) => {
-                let compare = {
-                    let key = key.clone();
-                    end_button(format!("switcher-compare-{key}"), "Compare", theme, kit)
-                        .label(format!("Compare {} with the base", worktree.name))
-                        .help("Compares its branch with the base. Nothing is checked out.")
-                        .on_press(move |st: &mut AppState| st.compare_worktree(&key))
+                let branch = worktree.head_branch.as_deref();
+                let entry = branch.and_then(|name| s.branches.refs.find(&branch_ref(name)));
+                let count = entry.and_then(|entry| branch_count(s, entry));
+                let age = entry.and_then(|entry| branch_age(s, entry));
+                let end = if worktree.is_current {
+                    None
+                } else {
+                    second_button(of, &worktree.name, theme, kit)
                 };
-                let end = if worktree.is_current { el() } else { compare };
-                let key = key.clone();
-                worktree_row(s, worktree, end, theme, kit).on_secondary_press(
-                    move |_: &mut AppState, at: PointerPress, tx: &mut Tx| {
-                        worktree_menu(key.clone(), at, tx);
-                    },
-                )
+                let end = row_end(count, end, theme, kit);
+                worktree_row(s, worktree, age, end, theme, kit)
             }
             None => return el(),
         },
-        SwitcherRow::Branch(name) => {
-            let entry = s.branches.refs.rows.iter().find(|r| r.full_name == *name);
-            let Some(entry) = entry else { return el() };
-            let stale = if entry.stale { "stale · " } else { "" };
-            two_lines(
-                &BRANCH_ICON,
-                entry.short_name.clone(),
-                format!("{stale}{}", entry.tip_subject),
-                None,
-                theme,
-                kit,
-            )
-            .label(format!(
-                "Compare {} with the base, {stale}{}",
-                entry.short_name, entry.tip_subject
-            ))
-        }
+        SwitcherRow::Fetched(name) => match s.fetched_request(name) {
+            Some(request) => fetched_row(s, of, request, theme, kit),
+            None => return el(),
+        },
+        SwitcherRow::Branch(name) | SwitcherRow::Tag(name) => match s.branches.refs.find(name) {
+            Some(entry) => ref_row(s, of, entry, theme, kit),
+            None => return el(),
+        },
+    };
+    let card = if of.offers().len() > 1 {
+        let of = of.clone();
+        card.on_secondary_press(move |_: &mut AppState, at: PointerPress, tx: &mut Tx| {
+            row_menu(of.clone(), at, tx);
+        })
+    } else {
+        card
     };
     let pressed = of.clone();
     let mut card = card
@@ -707,8 +938,8 @@ fn row_el(s: &AppState, of: &SwitcherRow, chosen: bool, theme: &GuiTheme, kit: &
 /// A row of an icon, a name with what it is on the line below, and what can be done to it.
 fn two_lines(
     glyph: &'static rune::Icon,
-    name: String,
-    detail: String,
+    name: El,
+    detail: El,
     end: Option<El>,
     theme: &GuiTheme,
     kit: &Kit,
@@ -722,13 +953,8 @@ fn two_lines(
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(text(name).truncate().font(theme.ui(kit)).color(theme.ink))
-                .child(
-                    text(detail)
-                        .truncate()
-                        .font(theme.small(kit))
-                        .color(theme.muted),
-                ),
+                .child(name.truncate().font(theme.ui(kit)).color(theme.ink))
+                .child(detail.truncate().font(theme.small(kit)).color(theme.muted)),
         )
         .children(end)
 }
@@ -745,25 +971,192 @@ fn end_button(key: String, words: &'static str, theme: &GuiTheme, kit: &Kit) -> 
         .child(text(words).font(theme.small(kit)).color(theme.muted))
 }
 
-/// What a right click on a worktree offers, for a reader without the keys of the footer.
-fn worktree_menu(key: String, at: PointerPress, tx: &mut Tx) {
-    let menu = PopupMenu::new()
-        .item(PopupItem::new("open", "Open"))
-        .item(PopupItem::new("compare", "Compare with Base"))
-        .separator()
-        .item(PopupItem::new("copy", "Copy Path"))
-        .item(PopupItem::new("editor", "Open in Editor"));
-    tx.popup_menu(
-        menu,
-        at,
-        move |st: &mut AppState, picked, tx| match picked {
-            Some("open") => st.switch_to_worktree(&key),
-            Some("compare") => st.compare_worktree(&key),
-            Some("copy") => st.copy_worktree_path(&key, tx),
-            Some("editor") => st.open_worktree_in_editor(&key),
-            _ => {}
-        },
+/// The right end of a row: how far its branch is from the default branch, and its button.
+fn row_end(count: Option<Count>, button: Option<El>, theme: &GuiTheme, kit: &Kit) -> El {
+    row()
+        .gap(6.0)
+        .center_y()
+        .children(count.map(|count| {
+            text(count.short)
+                .font(theme.mono_small(kit))
+                .color(theme.muted)
+        }))
+        .children(button)
+}
+
+/// The button for the second thing a row offers, the one of `⌘Enter`. `name` is what the row is
+/// called.
+fn second_button(of: &SwitcherRow, name: &str, theme: &GuiTheme, kit: &Kit) -> Option<El> {
+    let (key, words, label, help) = match of.offers().get(1)? {
+        Offer::Compare => (
+            format!("switcher-compare-{}", of.key()),
+            "Compare",
+            format!("Compare {name} with the base"),
+            "Compares it with the base. Nothing is checked out.",
+        ),
+        _ => (
+            format!("switcher-files-{}", of.key()),
+            "Files",
+            format!("Browse the files of {name}"),
+            "The files of the repository as they are there, read-only. Nothing is checked out.",
+        ),
+    };
+    let of = of.clone();
+    Some(
+        end_button(key, words, theme, kit)
+            .label(label)
+            .help(help)
+            .on_press(move |st: &mut AppState, tx: &mut Tx| {
+                if let Some(offer) = of.offers().get(1) {
+                    st.take_offer(&of, *offer, tx);
+                }
+            }),
+    )
+}
+
+/// How far a branch is from the default branch: as a row draws it, and as it is read out.
+struct Count {
+    short: String,
+    spoken: String,
+}
+
+impl Count {
+    /// `None` while it is not known whether there will be one.
+    fn of(count: Option<AheadBehind>, unavailable: bool, base: Option<&str>) -> Self {
+        let (short, spoken) = match count {
+            Some(count) => {
+                let base = base.unwrap_or("the default branch");
+                (
+                    count.label_compact(),
+                    format!("{}, compared with {base}", count.label()),
+                )
+            }
+            None if unavailable => (
+                "n/a".to_string(),
+                "ahead and behind are not known".to_string(),
+            ),
+            None => ("…".to_string(), "ahead and behind are being counted".into()),
+        };
+        Self { short, spoken }
+    }
+}
+
+/// The count of a branch that has a commit.
+fn branch_count(s: &AppState, entry: &RefEntry) -> Option<Count> {
+    let counted = entry.is_branch() && entry.tip_oid.is_some();
+    let base = s.branches.base.as_deref();
+    counted.then(|| Count::of(entry.ahead, entry.counts_unavailable, base))
+}
+
+/// How old the last commit of a branch or tag is, and that nobody has gone on with a branch for
+/// long. A tag is meant to stay where it is.
+fn branch_age(s: &AppState, entry: &RefEntry) -> Option<String> {
+    let age = entry.age_label(s.branches.now)?;
+    Some(if entry.stale && entry.is_branch() {
+        format!("{age} · stale")
+    } else {
+        age
+    })
+}
+
+/// A branch or a tag: how old it is, what it points at, and how far it is from the default
+/// branch.
+fn ref_row(s: &AppState, of: &SwitcherRow, entry: &RefEntry, theme: &GuiTheme, kit: &Kit) -> El {
+    let mut detail: Vec<String> = branch_age(s, entry).into_iter().collect();
+    detail.extend(entry.target_label().map(|target| format!("→ {target}")));
+    let subject = entry.annotation.as_deref().unwrap_or(&entry.tip_subject);
+    if !subject.is_empty() {
+        detail.push(subject.to_string());
+    }
+    detail.extend(entry.tagger.clone());
+    let detail = detail.join(" · ");
+    let count = branch_count(s, entry);
+    let does = match of {
+        SwitcherRow::Tag(_) => format!("Browse the files of {}", entry.short_name),
+        _ => format!("Compare {} with the base", entry.short_name),
+    };
+    let mut label = format!("{does}, {detail}");
+    if let Some(count) = &count {
+        label = format!("{label}, {}", count.spoken);
+    }
+    let button = second_button(of, &entry.short_name, theme, kit);
+    let glyph = match of {
+        SwitcherRow::Tag(_) => &TAG_ICON,
+        _ => &BRANCH_ICON,
+    };
+    two_lines(
+        glyph,
+        linked_text(s, &entry.short_name, theme),
+        linked_text(s, &detail, theme),
+        Some(row_end(count, button, theme, kit)),
+        theme,
+        kit,
+    )
+    .label(label)
+}
+
+/// A pull request that is here already: its number, where it goes and how old it is.
+fn fetched_row(
+    s: &AppState,
+    of: &SwitcherRow,
+    request: &FetchedPullRequest,
+    theme: &GuiTheme,
+    kit: &Kit,
+) -> El {
+    let number = format!("#{}", request.key.number());
+    let mut detail = vec![number.clone()];
+    // The number alone says which one it is while there is one remote.
+    let mut all = s.branches.refs.pull_requests.iter();
+    if all.any(|other| other.key.remote() != request.key.remote()) {
+        detail.push(request.key.remote().to_string());
+    }
+    detail.extend(
+        request
+            .base_branch
+            .as_ref()
+            .map(|base| format!("into {base}")),
     );
+    let age = request.tip_time.map(|time| s.branches.now - time);
+    detail.extend(age.map(|age| refs::age_text(age.max(0))));
+    let detail = detail.join(" · ");
+    let base = s.branches.base.as_deref();
+    let count = Count::of(request.ahead, request.counts_unavailable, base);
+    let label = format!(
+        "Open {}, {detail}, as it was fetched, {}",
+        request.title, count.spoken
+    );
+    let button = second_button(of, &number, theme, kit);
+    two_lines(
+        &PULL_REQUEST_ICON,
+        linked_text(s, &request.title, theme),
+        text(detail),
+        Some(row_end(Some(count), button, theme, kit)),
+        theme,
+        kit,
+    )
+    .label(label)
+}
+
+/// What a right click on a row offers, for a reader without the keys of the footer.
+fn row_menu(of: SwitcherRow, at: PointerPress, tx: &mut Tx) {
+    let mut menu = PopupMenu::new();
+    for (index, offer) in of.offers().iter().enumerate() {
+        let (id, words) = offer.menu();
+        // What shows something else comes first, what copies or leaves the app after it.
+        if index > 0 && offer.leaves() && !of.offers()[index - 1].leaves() {
+            menu = menu.separator();
+        }
+        menu = menu.item(PopupItem::new(id, words));
+    }
+    tx.popup_menu(menu, at, move |st: &mut AppState, picked, tx| {
+        let offer = of
+            .offers()
+            .iter()
+            .find(|offer| picked == Some(offer.menu().0));
+        if let Some(offer) = offer {
+            st.take_offer(&of, *offer, tx);
+        }
+    });
 }
 
 /// The row of an item of the strip: what it is, how far it has come, and **Close**.
@@ -774,6 +1167,7 @@ fn item_row(s: &AppState, item: &OpenItem, theme: &GuiTheme, kit: &Kit) -> El {
         OpenKind::PullRequest(number) => format!("{} #{number}", title.repository),
         OpenKind::Worktree => format!("{}, checked out", title.repository),
         OpenKind::Comparison => format!("{}, comparison", title.repository),
+        OpenKind::Files => format!("{}, files to read", title.repository),
     }];
     let status = s.item_status(item);
     detail.extend(status.files_done().text());
@@ -799,8 +1193,8 @@ fn item_row(s: &AppState, item: &OpenItem, theme: &GuiTheme, kit: &Kit) -> El {
     let label = format!("Switch to {}, {detail}", title.name);
     two_lines(
         title.kind.icon(),
-        title.name.clone(),
-        detail,
+        text(title.name.clone()),
+        text(detail),
         Some(close),
         theme,
         kit,
@@ -808,18 +1202,41 @@ fn item_row(s: &AppState, item: &OpenItem, theme: &GuiTheme, kit: &Kit) -> El {
     .label(label)
 }
 
+/// The keys for what a row offers, in one line.
+fn offers_hint(offers: &[Offer]) -> String {
+    let (command, files, copy, editor) = if cfg!(target_os = "macos") {
+        ("⌘Enter", "⌘B", "⇧⌘C", "⌘E")
+    } else {
+        ("Ctrl+Enter", "Ctrl+B", "Ctrl+Shift+C", "Ctrl+E")
+    };
+    let mut hints = Vec::new();
+    if offers.len() < 2 {
+        hints.push("↑ ↓ choose".to_string());
+    }
+    for (index, offer) in offers.iter().enumerate() {
+        let key = match (index, offer) {
+            (0, _) => "Enter",
+            (1, _) => command,
+            (_, Offer::Files) => files,
+            (_, Offer::CopyPath | Offer::CopyName) => copy,
+            (_, Offer::Editor) => editor,
+            // What a row opens and compares is always one of its first two.
+            (_, Offer::Open | Offer::Compare) => continue,
+        };
+        hints.push(format!("{key} {}", offer.hint()));
+    }
+    hints.join(" · ")
+}
+
 /// What the keys do, and the buttons of what the switcher is busy with.
 fn footer(s: &AppState, busy: bool, theme: &GuiTheme, kit: &Kit) -> El {
     let hint = if busy {
         String::new()
-    } else if matches!(s.switcher_choice(), Some(SwitcherRow::Worktree(_))) {
-        if cfg!(target_os = "macos") {
-            "Enter open · ⌘Enter compare · ⇧⌘C copy path · ⌘E editor".to_string()
-        } else {
-            "Enter open · Ctrl+Enter compare · Ctrl+Shift+C copy path · Ctrl+E editor".to_string()
-        }
     } else {
-        "↑ ↓ choose · Enter open".to_string()
+        s.switcher_choice().map_or_else(
+            || "↑ ↓ choose · Enter open".to_string(),
+            |row| offers_hint(row.offers()),
+        )
     };
     let button = |key: &'static str, words: &'static str| {
         row()
@@ -839,7 +1256,7 @@ fn footer(s: &AppState, busy: bool, theme: &GuiTheme, kit: &Kit) -> El {
         text(hint)
             .grow(1.0)
             .min_w(0.0)
-            .truncate()
+            .wrap()
             .font(theme.small(kit))
             .color(theme.muted),
     );

@@ -39,6 +39,7 @@ impl AppState {
     /// them, as a comment there is not: the line of that number is another one here.
     pub(crate) fn suggestions_in_diff(&self) -> Vec<CommentProposal> {
         let drafts = self.suggestions().iter();
+        let drafts = drafts.filter(|_| self.focused_rev.is_none());
         drafts.filter(|d| self.shows_line_of(d)).cloned().collect()
     }
 

@@ -1118,7 +1118,7 @@ fn a_version_of_a_file_and_the_line_in_it_are_answered_in_order() {
         .collect();
     assert_eq!(changed, [3, 4, 5, 6]);
 
-    let find = |seq: u64, path: &str| WorkerReq::FindLine {
+    let find = |seq: u64, path: &str, other_name: Option<&str>| WorkerReq::FindLine {
         seq,
         from: Box::new(LineIn::Shown(ShownFile::of_source(&source).expect("text"))),
         line: 1,
@@ -1127,22 +1127,25 @@ fn a_version_of_a_file_and_the_line_in_it_are_answered_in_order() {
             rev: None,
             target: target.clone(),
         }),
+        other_name: other_name.map(str::to_string),
         allow_large: false,
     };
-    worker.send(find(2, "lib.rs"));
-    worker.send(find(3, "gone.rs"));
+    worker.send(find(2, "lib.rs", Some("gone.rs")));
+    worker.send(find(3, "gone.rs", None));
+    // Only the other name of the file is there, or neither is.
+    worker.send(find(5, "gone.rs", Some("lib.rs")));
+    worker.send(find(6, "gone.rs", Some("gone-too.rs")));
     worker.send(version(4, "gone.rs"));
-    assert!(matches!(
-        next(&worker),
-        Resp::LineFound {
-            seq: 2,
-            line: Some(1 | 2)
-        }
-    ));
-    assert!(matches!(
-        next(&worker),
-        Resp::LineFound { seq: 3, line: None }
-    ));
+    let found = || match next(&worker) {
+        Resp::LineFound { seq, path, line } => (seq, path, line),
+        _ => panic!("no line was answered"),
+    };
+    let (seq, path, line) = found();
+    assert_eq!((seq, path.as_str()), (2, "lib.rs"));
+    assert!(matches!(line, Some(1 | 2)), "{line:?}");
+    assert_eq!(found(), (3, "gone.rs".to_string(), None));
+    assert_eq!(found(), (5, "lib.rs".to_string(), line));
+    assert_eq!(found(), (6, "gone.rs".to_string(), None));
     assert!(matches!(
         next(&worker),
         Resp::Error {
@@ -1150,5 +1153,54 @@ fn a_version_of_a_file_and_the_line_in_it_are_answered_in_order() {
             task: WorkerTask::Source,
             ..
         }
+    ));
+}
+
+#[test]
+fn the_diff_of_a_file_in_a_commit_leaves_the_review_as_it_is() {
+    let dir = repo();
+    std::fs::write(dir.path().join("lib.rs"), "// top\npub fn one() {}\n").unwrap();
+    let worker = spawn(dir.path());
+    let ask = |seq: u64, path: &str| WorkerReq::LoadCommitFile {
+        seq,
+        path: path.to_string(),
+        rev: "HEAD".to_string(),
+        row: None,
+        diff_opts: DiffOptions::default(),
+        allow_large: false,
+    };
+    worker.send(ask(1, "lib.rs"));
+    let Resp::FileLoaded {
+        seq: 1,
+        focused,
+        new_syntax: 7,
+        behind: false,
+        ..
+    } = next(&worker)
+    else {
+        panic!("the diff of the commit");
+    };
+    // The commit added the lines after the third one; the line on top is not in it.
+    assert_eq!((focused.stat.additions, focused.stat.deletions), (4, 0));
+    assert!(!focused.blobs.new_text.contains("// top"));
+
+    worker.send(ask(2, "gone.rs"));
+    assert!(matches!(
+        next(&worker),
+        Resp::Error {
+            seq: 2,
+            task: WorkerTask::File,
+            ..
+        }
+    ));
+
+    // What is asked next is of the review again.
+    worker.send(WorkerReq::ListRepoFiles {
+        seq: 3,
+        target: DiffTarget::BranchAndWorkingTree,
+    });
+    assert!(matches!(
+        next(&worker),
+        Resp::RepoFilesLoaded { seq: 3, .. }
     ));
 }

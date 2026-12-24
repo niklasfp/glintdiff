@@ -1331,11 +1331,56 @@ impl BrowseRef {
         }
     }
 
+    /// The files at this commit as a piece of work of their own, for a frontend that keeps
+    /// them beside the review: a review that ends where it begins, so it has every file of the
+    /// repository and no change. Read from the object database only, under a name no other
+    /// review has.
+    pub fn review_target(&self) -> crate::git::DiffTarget {
+        crate::git::DiffTarget::Range {
+            base: self.rev.clone(),
+            head: self.rev.clone(),
+            name: Some(format!(
+                "{}{BROWSE_REVIEW}{})",
+                self.label,
+                short_oid(&self.rev)
+            )),
+            part: crate::review_scope::RangePart::All,
+        }
+    }
+
+    /// The ref whose files `target` shows, when it is a [`Self::review_target`].
+    pub fn of_target(target: &crate::git::DiffTarget) -> Option<Self> {
+        let (rev, label) = Self::parts_of(target)?;
+        Some(Self::new(rev, label))
+    }
+
+    /// Whether `target` is a [`Self::review_target`].
+    pub fn is_target(target: &crate::git::DiffTarget) -> bool {
+        Self::parts_of(target).is_some()
+    }
+
+    fn parts_of(target: &crate::git::DiffTarget) -> Option<(&str, &str)> {
+        let crate::git::DiffTarget::Range {
+            base,
+            head,
+            name: Some(name),
+            ..
+        } = target
+        else {
+            return None;
+        };
+        let label = name.rfind(BROWSE_REVIEW).filter(|_| base == head)?;
+        Some((head, &name[..label]))
+    }
+
     /// `Browsing <ref> · read-only`, the banner both frontends show.
     pub fn banner(&self) -> String {
         format!("Browsing {} · read-only", self.label)
     }
 }
+
+/// What stands between the label and the commit in the name of [`BrowseRef::review_target`].
+const BROWSE_REVIEW: &str = " (files at ";
 
 /// What the banner says after the ref: one step back to the working tree.
 pub const BROWSE_RETURN_HINT: &str = "Esc returns to the working tree";
@@ -2960,6 +3005,49 @@ mod tests {
         );
         assert!(is_read_only_browse(Some(&browse)));
         assert!(!is_read_only_browse(None));
+    }
+
+    #[test]
+    fn the_files_at_a_ref_are_a_review_that_ends_where_it_begins() {
+        let (root, _other) = scratch_repo();
+        let repo_dir = root.path().join("repo");
+        run_git(&repo_dir, &["checkout", "-b", "feat/other"]);
+        commit_file(&repo_dir, "other.txt", "1\n", "add a file");
+        let tip = git_out(&repo_dir, &["rev-parse", "HEAD"]);
+        commit_file(&repo_dir, "later.txt", "1\n", "add a later file");
+
+        let browse = BrowseRef::new(tip.clone(), "feat/other (old)");
+        let target = browse.review_target();
+        assert_eq!(BrowseRef::of_target(&target), Some(browse));
+        assert!(!target.is_checked_out());
+        assert!(!target.includes_working_tree());
+        // The same commit under another name is another piece of work.
+        assert!(!target.same_review(&BrowseRef::of_commit(&tip).review_target()));
+
+        // Also when the app was started with a base to compare with.
+        for base in [None, Some("main")] {
+            let ws = crate::ReviewWorkspace::open(&repo_dir, base, target.clone()).unwrap();
+            assert!(ws.context.commits.is_empty());
+            assert_eq!(ws.context.head_oid.as_deref(), Some(tip.as_str()));
+            assert_eq!(ws.context.merge_base_oid, ws.context.head_oid);
+            assert!(
+                ws.git
+                    .list_changes(&ws.context, &target, None)
+                    .unwrap()
+                    .is_empty()
+            );
+            let files = ws.list_repo_files_bounded().unwrap().paths;
+            assert!(files.iter().any(|path| path == "other.txt"));
+            assert!(!files.iter().any(|path| path == "later.txt"));
+        }
+
+        // A comparison whose two ends are one commit is no such piece of work, nor is any
+        // other review.
+        let entry = &sample_refs().rows[1];
+        let compared = entry.compare_target(entry.compare_rev()).unwrap();
+        for other in [compared, crate::git::DiffTarget::default()] {
+            assert_eq!(BrowseRef::of_target(&other), None);
+        }
     }
 
     #[test]

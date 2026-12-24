@@ -1,4 +1,4 @@
-//! The Changes tab: what part of the review its list holds, which file is next, and what its
+//! The side Changed: what part of the review its list holds, which file is next, and what its
 //! panel on the right shows.
 //!
 //! The parts of a review and what each says come from `glintdiff_core::review_scope`. The bar
@@ -47,7 +47,7 @@ const MAX_SCOPE_COMMITS: usize = 500;
 const SCOPE_MENU_WIDTH: f32 = 380.0;
 const SCOPE_MENU_HEIGHT: f32 = 420.0;
 
-/// What the Changes tab knows beyond the review.
+/// What the side Changed knows beyond the review.
 #[derive(Default)]
 pub struct ChangesUi {
     /// The list of parts is open, with its cursor on this one.
@@ -328,12 +328,12 @@ impl AppState {
 
     /// `m`: the list of parts of the review, or away with it.
     pub fn toggle_scope_menu(&mut self) {
-        if self.changes.scope.take().is_some() {
+        if self.changes.scope.take().is_some() || self.refuses_review_of_files() {
             return;
         }
         if self.tab() != WindowTab::Changes {
             self.status_message =
-                Some("What is shown of the changes is chosen on the Changes tab (2).".to_string());
+                Some("What is shown of the changes is chosen on Changed (2).".to_string());
             return;
         }
         let shown = self.scopes().iter().position(|s| self.is_scope_shown(s));
@@ -492,22 +492,28 @@ impl AppState {
 
 // ----- The bar of the page ----------------------------------------------------------------
 
-/// The controls of the page's bar: every file of the review, how the diff is drawn, and the
-/// panel on the right.
+/// The controls of the page's bar: every file of the review, and how the diff is drawn.
 pub(crate) fn page_controls(controls: El, s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     controls
         .child(crate::review_bar::render(s, theme))
         .child(progress(s, theme, kit))
-        .child(
-            crate::frame_ui::bar_button("btn-layout", s.shown_layout().label(), false, theme, kit)
-                .help("Split or unified (s)")
-                .on_press(|st: &mut AppState| st.toggle_layout()),
-        )
-        .child(
-            crate::frame_ui::bar_button("btn-ws", "-w", s.diff_opts.ignore_whitespace, theme, kit)
-                .help("Ignore changes of whitespace (w)")
-                .on_press(|st: &mut AppState| st.toggle_whitespace()),
-        )
+        .child(layout_buttons(s, theme, kit))
+}
+
+/// How a diff is drawn, wherever one is: the choice is one for all of them.
+pub(crate) fn layout_buttons(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
+    use crate::frame_ui::bar_button;
+    let layout = bar_button("btn-layout", s.shown_layout().label(), false, theme, kit)
+        .help("Split or unified (s)")
+        .on_press(|st: &mut AppState| st.toggle_layout());
+    let whitespace = bar_button("btn-ws", "-w", s.diff_opts.ignore_whitespace, theme, kit)
+        .help("Ignore changes of whitespace (w)")
+        .on_press(|st: &mut AppState| st.toggle_whitespace());
+    row()
+        .key("layout-buttons")
+        .gap(8.0)
+        .child(layout)
+        .child(whitespace)
 }
 
 /// How far the review has come, in few words: the bar shows the rest.
@@ -989,7 +995,7 @@ pub(crate) fn next_file_footer(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Opt
     )
 }
 
-/// The Changes tab as its scenes start: the list has the keyboard and nothing is over it, with
+/// The side Changed as its scenes start: the list has the keyboard and nothing is over it, with
 /// comments of every kind on the open file and, when `pull_request` says so, a pull request.
 pub(crate) fn changes_scene(s: &mut AppState, pull_request: bool) {
     s.clock = glintdiff_core::comment_time::sample_clock();

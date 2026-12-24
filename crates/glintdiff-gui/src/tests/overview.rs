@@ -12,6 +12,7 @@ use super::frame::overview_offset;
 use super::open_items::{Reading, reading};
 use super::*;
 use crate::ASSISTANT_INPUT_KEY;
+use crate::commits_ui::ListCursor;
 use crate::focus_ui::{OVERVIEW_PANE_KEY, OVERVIEW_SCROLL_KEY};
 use crate::frame_ui::WindowTab;
 use crate::overview_ui::{MapLine, More, Said, SampleHost, map_lines, overview_scene};
@@ -912,6 +913,12 @@ fn the_number_of_a_pull_request_is_whole_in_a_narrow_title_bar() {
     // The widths of the repository, the number and the title, and where the name ends.
     let name_at = |width: f32| {
         let (_fx, mut rt) = page_at(width, SamplePage::PullRequest, SampleHost::Answered);
+        rt.update(|s, _| {
+            let mut external = s.external.clone();
+            let pull_request = external.pull_request.as_mut().expect("a pull request");
+            pull_request.title = "Fix the race between two token refreshes of one login".into();
+            s.set_external(external);
+        });
         // With the window's own buttons beside it, as on macOS.
         rt.set_titlebar_inset(78.0);
         settle(&mut rt);
@@ -1128,6 +1135,9 @@ fn a_reload_and_settings_leave_the_page_and_the_changes_where_they_were() {
 
 // ----- Between the page and the commits ---------------------------------------------------
 
+/// How the commits are left, and what that is called.
+type Leave = (&'static str, fn(&mut AppState));
+
 /// Presses the commit with `subject` on the page and says which one it is.
 fn press_commit(rt: &mut Runtime<AppState>, subject: &str) -> String {
     let commits = &rt.state.workspace.as_ref().unwrap().context.commits;
@@ -1138,45 +1148,40 @@ fn press_commit(rt: &mut Runtime<AppState>, subject: &str) -> String {
     commit.oid
 }
 
-/// The commit `oid` is open, and the cursor of the review's commits is on it.
+/// The commit `oid` is open among the review's own commits, with the diff of one of its files.
 fn is_open_in_the_reviews_list(rt: &Runtime<AppState>, oid: &str, when: &str) {
-    use crate::history_ui::HistoryOf;
-    use crate::rows::BranchRow;
-
     let history = &rt.state.history;
     assert_eq!(rt.state.tab(), WindowTab::History, "{when}");
-    assert_eq!(history.of, HistoryOf::Item, "{when}");
     assert!(!history.all_branches, "{when}");
-    let open = history.inspector.as_ref().map(|c| c.detail.oid.as_str());
-    assert_eq!(open, Some(oid), "{when}");
-    assert_eq!(history.selected_oid(), Some(oid), "{when}");
-    let row = rt.state.branch_selected();
-    assert!(matches!(row, Some(BranchRow::Item)), "{when}: {row:?}");
+    assert_eq!(history.open_oid(), Some(oid), "{when}");
+    let own = history.own.as_ref().expect("the review's own commits");
+    assert!(own.entries.iter().any(|entry| entry.oid == oid), "{when}");
+    assert!(rt.state.commit_file_shown().is_some(), "{when}");
+    let row = format!("commit-{oid}");
+    assert!(
+        row_is_visible(rt, crate::focus_ui::NAV_SCROLL_KEY, &row),
+        "{when}"
+    );
 }
 
 #[test]
-fn a_commit_opens_in_the_list_of_the_review_whatever_history_showed() {
-    use super::history::history_fixture;
-    use crate::history_ui::{COMMITS_SCROLL_KEY, HistoryOf};
+fn a_commit_opens_in_the_list_of_the_review_however_that_was_narrowed() {
+    use super::commits::history_fixture;
 
     let fx = history_fixture(3, 4);
     let mut rt = overview_of(&fx);
+    let review = rt.state.config.target.clone();
     let oid = press_commit(&mut rt, "Own 2");
     is_open_in_the_reviews_list(&rt, &oid, "the first time");
-    let row = rt.state.history_row_key(rt.state.history.cursor);
-    assert!(row_is_visible(&rt, COMMITS_SCROLL_KEY, &row));
 
-    // Another branch was chosen there, every branch, or a word that this commit has not.
-    type Leave = (&'static str, fn(&mut AppState));
+    // A word that this commit has not, and what it builds on unfolded.
     let left: [Leave; 3] = [
-        ("another branch", |s| {
-            s.branch_row_pressed(HistoryOf::Ref("refs/heads/fix/login".into()));
-        }),
-        ("every branch", |s| s.history_cycle_scope()),
         ("a filter", |s| {
-            s.history.filter = rune::TextEdit::new("Base".to_string());
+            s.history.filter = rune::TextEdit::new("Own 1".to_string());
             s.apply_commit_filter();
         }),
+        ("no merges", |s| s.toggle_merges()),
+        ("the earlier commits", |s| s.toggle_before()),
     ];
     for (when, leave) in left {
         rt.update(move |s, _| leave(s));
@@ -1186,7 +1191,7 @@ fn a_commit_opens_in_the_list_of_the_review_whatever_history_showed() {
         let oid = press_commit(&mut rt, "Own 3");
         is_open_in_the_reviews_list(&rt, &oid, when);
         assert_eq!(rt.state.history.filter.text, "", "{when}");
-        assert_eq!(rt.state.history.len(), 7, "{when}");
+        assert_eq!(rt.state.history.own.as_ref().unwrap().len(), 4, "{when}");
     }
 
     // A commit that was made after the list was read.
@@ -1200,19 +1205,28 @@ fn a_commit_opens_in_the_list_of_the_review_whatever_history_showed() {
     let oid = press_commit(&mut rt, "Own 5");
     is_open_in_the_reviews_list(&rt, &oid, "one made since");
 
-    // The whole list starts at its top.
+    // The whole list starts at its top, with the keyboard.
+    press_commit_from_page(&mut rt, "Own 2");
     rt.update(|s, tx| {
         s.show_tab(WindowTab::Overview, Some(tx));
-        s.show_commits(tx);
+        s.show_commits();
     });
     settle(&mut rt);
     is_open_in_the_reviews_list(&rt, &oid, "the list");
-    assert_eq!(rt.state.history.cursor, 0);
+    assert_eq!(rt.state.history.cursor, ListCursor::Commit(oid));
+    assert_eq!(rt.state.focused_pane(), FocusPane::Files);
+    assert_eq!(rt.state.config.target, review, "the review stays open");
+}
+
+fn press_commit_from_page(rt: &mut Runtime<AppState>, subject: &str) -> String {
+    text_key(rt, "1");
+    settle(rt);
+    press_commit(rt, subject)
 }
 
 #[test]
-fn a_commit_that_is_left_before_it_is_read_is_there_when_history_shows_again() {
-    let fx = super::history::history_fixture(3, 4);
+fn a_commit_that_is_left_before_it_is_read_is_there_when_the_commits_show_again() {
+    let fx = super::commits::history_fixture(3, 4);
     let mut rt = overview_of(&fx);
     let commits = &rt.state.workspace.as_ref().unwrap().context.commits;
     let commit = commits.iter().find(|commit| commit.summary == "Own 2");
@@ -1223,14 +1237,14 @@ fn a_commit_that_is_left_before_it_is_read_is_there_when_history_shows_again() {
     text_key(&mut rt, "1");
     super::code::deliver(&mut rt);
     assert_eq!(rt.state.tab(), WindowTab::Overview, "nobody is sent back");
-    text_key(&mut rt, "4");
+    text_key(&mut rt, "3");
     super::code::deliver(&mut rt);
     is_open_in_the_reviews_list(&rt, &commit.oid, "the second time");
 }
 
 #[test]
 fn a_commit_shows_in_a_narrow_window_too_and_leads_back() {
-    let fx = super::history::history_fixture(3, 4);
+    let fx = super::commits::history_fixture(3, 4);
     let state = AppState::from_config(fx.config.clone(), false);
     let mut rt = Runtime::new(state, view, (760.0, 700.0), Env::new(true, 2.0));
     rt.on_key = Some(handle_key);
@@ -1240,15 +1254,12 @@ fn a_commit_shows_in_a_narrow_window_too_and_leads_back() {
     let offset = overview_offset(&rt);
     let oid = press_commit(&mut rt, "Own 2");
     is_open_in_the_reviews_list(&rt, &oid, "narrow");
-    assert!(!rt.state.commit_is_beside());
-    assert!(rt.state.commit_shows(), "it takes the place of the list");
-    assert!(shows(&rt, crate::history_page::COMMIT_BACK_KEY));
+    assert!(shows(&rt, crate::commits_ui::BACK_TO_REVIEW_KEY));
 
-    // One step back is the list, on that commit; the page is as it was.
+    // One step back is the review, and the page is as it was.
     press(&mut rt, Key::Escape, plain());
     settle(&mut rt);
-    assert!(!rt.state.commit_shows());
-    assert_eq!(rt.state.history.selected_oid(), Some(&*oid));
+    assert_eq!(rt.state.tab(), WindowTab::Changes);
     text_key(&mut rt, "1");
     settle(&mut rt);
     assert_eq!(rt.state.tab(), WindowTab::Overview);
@@ -1287,20 +1298,23 @@ fn a_comment_and_a_file_open_as_they_are_now_beside_an_older_version_in_code() {
     let comment = format!("overview-comment-{}", rt.state.all_comments[0].id);
     for browsed in [false, true] {
         for link in [comment.as_str(), "overview-continue"] {
-            let when = format!("{link}, browsed: {browsed}");
-            text_key(&mut rt, "3");
+            let when = format!("{link}, with the files at the commit open: {browsed}");
+            text_key(&mut rt, "4");
             settle(&mut rt);
-            if !rt.state.is_read_only_browse() && !rt.state.file_time_open() {
+            if !rt.state.file_time_open() {
                 text_key(&mut rt, "H");
                 settle(&mut rt);
             }
-            while !rt.state.is_read_only_browse() && !rt.state.reads_old_version() {
+            while !rt.state.reads_old_version() {
                 text_key(&mut rt, "<");
                 settle(&mut rt);
             }
-            if browsed && !rt.state.is_read_only_browse() {
+            if browsed {
                 text_key(&mut rt, "g");
                 text_key(&mut rt, "O");
+                settle(&mut rt);
+                assert!(rt.state.is_read_only_browse(), "{when}");
+                press(&mut rt, Key::Escape, plain());
                 settle(&mut rt);
             }
             text_key(&mut rt, "1");
@@ -1317,40 +1331,31 @@ fn a_comment_and_a_file_open_as_they_are_now_beside_an_older_version_in_code() {
             }
 
             // Code still has the version the reader left there.
-            text_key(&mut rt, "3");
+            text_key(&mut rt, "4");
             settle(&mut rt);
-            let older = rt.state.reads_old_version() || rt.state.is_read_only_browse();
-            assert!(older, "{when}");
+            assert!(rt.state.reads_old_version(), "{when}");
             is_on(&rt, 250, &format!("back in Code, {when}"));
         }
     }
 }
 
 #[test]
-fn what_was_chosen_in_history_does_not_go_without_a_word() {
-    use crate::history_ui::HistoryOf;
-
-    let fx = super::history::history_fixture(3, 4);
+fn a_filter_of_the_commits_does_not_go_without_a_word() {
+    let fx = super::commits::history_fixture(3, 4);
     let mut rt = overview_of(&fx);
-    let gone = "These are the commits of this review: ";
-    type Leave = (Option<&'static str>, fn(&mut AppState));
-    let filter: fn(&mut AppState) = |s| {
-        s.history.filter = rune::TextEdit::new("Base".to_string());
-        s.apply_commit_filter();
-    };
-    let left: [Leave; 5] = [
+    let gone = "These are the commits of this review: the filter was taken out.";
+    type Leave = fn(&mut AppState);
+    let left: [(Option<&str>, Leave); 4] = [
         (None, |_| {}),
-        (Some("the filter was taken out."), filter),
-        (Some("the ones chosen before were left."), |s| {
-            s.branch_row_pressed(HistoryOf::Ref("refs/heads/fix/login".into()));
+        (Some(gone), |s| {
+            s.history.filter = rune::TextEdit::new("Base".to_string());
+            s.apply_commit_filter();
         }),
-        (Some("the ones chosen before were left."), |s| {
-            s.history_cycle_scope()
-        }),
-        (None, |s| s.history.move_cursor(2)),
+        (Some(gone), |s| s.toggle_merges()),
+        (None, |s| s.toggle_before()),
     ];
     for (at, (said, leave)) in left.into_iter().enumerate() {
-        text_key(&mut rt, "4");
+        text_key(&mut rt, "3");
         settle(&mut rt);
         rt.update(move |s, _| leave(s));
         settle(&mut rt);
@@ -1358,8 +1363,7 @@ fn what_was_chosen_in_history_does_not_go_without_a_word() {
         settle(&mut rt);
         rt.update(|s, _| s.status_message = None);
         press_commit(&mut rt, "Own 2");
-        let said = said.map(|said| format!("{gone}{said}"));
-        assert_eq!(rt.state.status_message, said, "{at}");
+        assert_eq!(rt.state.status_message.as_deref(), said, "{at}");
     }
 }
 

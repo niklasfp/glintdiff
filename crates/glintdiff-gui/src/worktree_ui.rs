@@ -76,6 +76,10 @@ impl AppState {
                 "{name} is gone or its registration points nowhere: Git would prune it, so it \
                  cannot be opened."
             ))
+        } else if worktree.is_missing {
+            Some(format!(
+                "The folder of {name} is not there, so it cannot be opened."
+            ))
         } else if worktree.path.is_none() {
             Some(format!("{name} has no working tree to open."))
         } else {
@@ -168,7 +172,7 @@ impl AppState {
         self.worktrees_loading = false;
         self.worktrees = worktrees;
         self.worktrees_error = error;
-        self.branch_rows_changed();
+        self.branches.version += 1;
     }
 }
 
@@ -184,7 +188,7 @@ impl AppState {
     }
 }
 
-/// The statuses of one worktree: current, locked and prunable.
+/// The statuses of one worktree: current, locked, missing and prunable.
 pub(crate) fn worktree_details(worktree: &WorktreeInfo) -> Vec<String> {
     let mut details = Vec::new();
     if worktree.is_current {
@@ -201,6 +205,9 @@ pub(crate) fn worktree_details(worktree: &WorktreeInfo) -> Vec<String> {
             None => "locked".to_string(),
         });
     }
+    if worktree.is_missing {
+        details.push("missing".to_string());
+    }
     if worktree.is_prunable {
         details.push("prunable".to_string());
     }
@@ -208,15 +215,23 @@ pub(crate) fn worktree_details(worktree: &WorktreeInfo) -> Vec<String> {
 }
 
 /// What the switcher shows of a worktree: its name, branch, statuses and issue keys, and its
-/// branch's review on the line below. `end` is what can be pressed at its right end.
+/// branch's review on the line below, after the `age` of its last commit. `end` is what stands at
+/// its right end.
 pub(crate) fn worktree_row(
     s: &AppState,
     worktree: &WorktreeInfo,
+    age: Option<String>,
     end: El,
     theme: &GuiTheme,
     kit: &Kit,
 ) -> El {
-    let (details, glance) = (worktree_details(worktree), s.worktree_review_line(worktree));
+    let details = worktree_details(worktree);
+    let review = s.worktree_review_line(worktree);
+    let below = [
+        age,
+        Some(review.unwrap_or_else(|| "no review yet".to_string())),
+    ];
+    let below: Vec<String> = below.into_iter().flatten().collect();
     // Real column widths let the layout keep the issue keys their room first: the name and
     // branch truncate with an ellipsis, and what is left of the line goes to the status and
     // then to the keys at the right end.
@@ -261,7 +276,7 @@ pub(crate) fn worktree_row(
         );
     }
     let lines = col().grow(1.0).min_w(0.0).gap(2.0).child(line).child(
-        text(glance.unwrap_or_else(|| "no review yet".to_string()))
+        text(below.join(" · "))
             .key(format!("worktree-glance-{}", worktree.key()))
             .truncate()
             .font(theme.small(kit))

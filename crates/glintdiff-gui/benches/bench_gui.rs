@@ -25,6 +25,7 @@ use glintdiff_bench::scenario::{
 use glintdiff_core::config::AppConfig;
 use glintdiff_core::focus::FocusPane;
 use glintdiff_core::git::FlatTreeRow;
+use glintdiff_core::refs::BrowseRef;
 use glintdiff_core::store::{AnchorKind, CardFold, CommentState, DiffSide, ReviewComment};
 use glintdiff_core::theme::ThemeRegistry;
 use glintdiff_gui::frame_ui::WindowTab;
@@ -450,30 +451,31 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
     gui.text_key(&mut rec, "file_time_close", "H");
     gui.settle(&mut rec);
 
-    // History: the commits, their filters, the next page, a commit and the ones after it.
+    // Commits: the list, its filters, the next page, a commit with its files and their diffs.
     gui.text_key(&mut rec, "open_commits_g", "g");
     gui.text_key(&mut rec, "open_commits_c", "c");
     gui.frames(&mut rec, "commits_list", 10);
-    gui.text_key(&mut rec, "commit_cycle_scope", "a");
     gui.text_key(&mut rec, "commit_toggle_merges", "m");
-    gui.act(&mut rec, "commit_load_more", |s, _| {
-        if s.history.log.can_load_more() {
-            s.history.cursor = s.history.len().saturating_sub(1);
-            s.history_activate();
-        }
-    });
+    gui.settle(&mut rec);
+    gui.text_key(&mut rec, "commit_last_row", "G");
+    gui.text_key(&mut rec, "commit_load_more", "k");
+    gui.settle(&mut rec);
     repeat(20, || {
         gui.text_key(&mut rec, "commit_step", "k");
         true
     });
     gui.settle(&mut rec);
-    gui.act(&mut rec, "open_commit", |s, _| {
-        if !s.history.is_empty() {
-            s.history.cursor = 0;
-            s.history_activate();
-        }
+    gui.key(&mut rec, "open_commit", Key::Enter, Mods::default());
+    gui.settle(&mut rec);
+    repeat(5, || {
+        gui.text_key(&mut rec, "commit_file_step", "j");
+        gui.settle(&mut rec);
+        true
     });
-    gui.frames(&mut rec, "commit_inspector", 10);
+    gui.frames(&mut rec, "commit_diff", 10);
+    gui.text_key(&mut rec, "commit_message", "i");
+    gui.frames(&mut rec, "commit_message_drawn", 10);
+    gui.text_key(&mut rec, "commit_message", "i");
     // Repository search, textual references, in-file find and the tree filters. The lists are
     // answered with a fixed result set, so the step measures the list and its rows;
     // `glintdiff-bench --bench search` measures the scanner itself.
@@ -553,38 +555,16 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
     });
     gui.frames(&mut rec, "tree_filtered_drawn", 40);
 
-    // The branches beside the commits: the list, its filter, going through it, Browse-at-Ref.
-    // `gc` shows History, and once more gives the branches the keyboard.
-    gui.text_key(&mut rec, "open_branches_g", "g");
-    gui.text_key(&mut rec, "open_branches_c", "c");
-    gui.text_key(&mut rec, "branches_keyboard_g", "g");
-    gui.text_key(&mut rec, "branches_keyboard_c", "c");
-    gui.frames(&mut rec, "branches_list", 10);
+    // The switcher with the branches, and the files at one of them, an item of their own.
+    gui.text_key(&mut rec, "open_switcher_g", "g");
+    gui.text_key(&mut rec, "open_switcher_w", "w");
     gui.settle(&mut rec);
-    gui.text_key(&mut rec, "branch_filter_f", "f");
-    gui.text_key(&mut rec, "branch_filter_type", "main");
-    gui.key(&mut rec, "branch_filter_done", Key::Enter, Mods::default());
-    gui.key(
-        &mut rec,
-        "branch_move",
-        Key::Text("j".into()),
-        Mods::default(),
-    );
-    gui.settle(&mut rec);
-    if !gui.rt.state.branches_shown() {
-        return Err("the branches are not shown: gc did not reach History".to_string());
-    }
-    let rows = gui.rt.state.branch_rows();
-    let index = (0..rows.len())
-        .find(|index| {
-            matches!(
-                rows.get(*index),
-                Some(glintdiff_gui::rows::BranchRow::Ref(_))
-            )
-        })
-        .ok_or_else(|| "the list of History has no ref row to browse".to_string())?;
-    gui.rt.state.branches.cursor = index;
-    gui.text_key(&mut rec, "branch_browse", "b");
+    gui.frames(&mut rec, "switcher_drawn", 10);
+    gui.key(&mut rec, "close_switcher", Key::Escape, Mods::default());
+    let refs = &gui.rt.state.branches.refs.rows;
+    let files = refs.first().and_then(BrowseRef::of_entry);
+    let files = files.ok_or_else(|| "the switcher has no ref to browse".to_string())?;
+    gui.act(&mut rec, "branch_browse", |s, _| s.request_browse(files));
     gui.frames(&mut rec, "browse_ref_source", 10);
     gui.key(&mut rec, "branch_return", Key::Escape, Mods::default());
     gui.text_key(&mut rec, "switch_to_review_view", "\\");

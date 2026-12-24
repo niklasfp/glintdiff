@@ -334,6 +334,9 @@ pub fn code_mode_refusal(facts: &CodeModeFacts<'_>) -> Option<CodeModeRefusal> {
     if !facts.allow_code_mode {
         return Some(CodeModeRefusal::NotAllowed);
     }
+    if BrowseRef::is_target(facts.target) {
+        return Some(CodeModeRefusal::BrowsingRevision);
+    }
     if !facts.target.is_checked_out() {
         return Some(CodeModeRefusal::Snapshot);
     }

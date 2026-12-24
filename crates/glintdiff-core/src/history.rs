@@ -1132,16 +1132,8 @@ fn detail_of(
         repo.head_id().ok().map(|head| head.detach()),
     );
 
-    // The commit's files are those of its first parent: what `git show` lists. A parent the
-    // clone does not hold (a shallow boundary) is no parent, so the walk does not fail.
-    let first_parent = parents.first().cloned().filter(|parent| {
-        parent
-            .parse::<gix::ObjectId>()
-            .ok()
-            .is_some_and(|parent| repo.find_commit(parent).is_ok())
-    });
     let mut file_context = context.clone();
-    file_context.merge_base_oid = first_parent;
+    file_context.merge_base_oid = first_parent_of(&repo, &commit).map(|id| id.to_string());
     file_context.head_oid = Some(id.to_string());
     // The part of the review that is shown says nothing about this commit.
     file_context.part = crate::review_scope::ResolvedPart::All;
@@ -1687,8 +1679,26 @@ pub(crate) fn in_first_parent(
     Some((parent.to_string(), was))
 }
 
+/// The commit the files of `commit` are compared with, as `git show` does: its first parent. One
+/// the clone does not hold (a shallow boundary) is no parent, so the comparison does not fail.
+fn first_parent_of(repo: &gix::Repository, commit: &gix::Commit<'_>) -> Option<gix::ObjectId> {
+    let parent = commit.parent_ids().next()?.detach();
+    repo.find_commit(parent).is_ok().then_some(parent)
+}
+
+/// The commit `rev` against its first parent, as a context whose committed changes are the ones
+/// of that commit alone.
+pub(crate) fn context_of_commit(git: &GitRepository, rev: &str) -> Result<RepoContext> {
+    let repo = git.handle();
+    let id = resolve_commit(&repo, rev).ok_or_else(|| CoreError::InvalidRef(rev.to_string()))?;
+    let commit = repo
+        .find_commit(id)
+        .map_err(|e| CoreError::Git(format!("find commit {rev}: {e}")))?;
+    Ok(context_of(git, first_parent_of(&repo, &commit), Some(id)))
+}
+
 /// The change row of `path` in `context`, when the commit changes it.
-fn change_of(
+pub(crate) fn change_of(
     git: &GitRepository,
     context: RepoContext,
     path: &str,
