@@ -2,10 +2,11 @@
 //! and **Open a Folder…**, which shows the system's folder picker.
 //!
 //! All three end in what opens a repository anywhere else (`repository_ui`, and
-//! [`AppState::open_worktree_from_home`] for one with an item in the strip already), so the
+//! [`AppState::open_worktree_from_home`] for one of the list), and a typed path always in
+//! [`AppState::open_typed_folder`], looked up by then or not, so the
 //! question about unsaved text and what is said of a folder that cannot be opened are the same.
 //! Whether a typed path leads to a repository is looked up on a thread: a path can be on a
-//! drive that takes its time.
+//! drive that takes its time. One on another machine is not looked up before `Enter`.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -101,6 +102,19 @@ fn typed_path(typed: &str, home: Option<&Path>) -> Option<PathBuf> {
     (path.is_absolute() && path.parent().is_some()).then_some(path)
 }
 
+/// Whether `path` names another machine: looking at it asks that machine, and Windows signs in
+/// there by itself. Only Windows has such paths (`\\host\share`).
+fn is_on_another_machine(path: &str, windows: bool) -> bool {
+    let separator = |c: char| c == '\\' || c == '/';
+    let mut chars = path.chars();
+    windows && chars.next().is_some_and(separator) && chars.next().is_some_and(separator)
+}
+
+/// Whether nothing looks at `path` before the reader presses `Enter`.
+fn waits_for_enter(path: &Path) -> bool {
+    is_on_another_machine(&path.to_string_lossy(), cfg!(windows))
+}
+
 impl AppState {
     /// The folder whose path is typed in the switcher.
     pub(crate) fn typed_folder(&self) -> Option<PathBuf> {
@@ -143,6 +157,7 @@ impl AppState {
         }
         if self.switcher.folder.asking.is_none()
             && let Some(path) = self.typed_folder_not_looked_at()
+            && !waits_for_enter(&path)
         {
             let (tx, rx) = mpsc::channel();
             let (of, waker) = (path.clone(), self.repository.waker());
@@ -169,6 +184,11 @@ impl AppState {
     /// under the reader who types on.
     pub(crate) fn typed_folder_row(&self) -> Option<SwitcherRow> {
         let path = self.typed_folder()?;
+        if waits_for_enter(&path) {
+            return Some(SwitcherRow::Note(
+                "That is on another machine. Press Enter to look there.".into(),
+            ));
+        }
         let found = self.switcher.folder.found.as_ref();
         Some(match found {
             Some((of, Found::Repository { root, .. })) if *of == path => {
@@ -249,10 +269,26 @@ fn same_text(a: &Path, b: &Path) -> bool {
     a.components().eq(b.components())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_path_on_another_machine_is_known_by_its_start() {
+        for (path, windows, there) in [
+            (r"\\host\share\app", true, true),
+            ("//host/share/app", true, true),
+            (r"\\?\UNC\host\share\app", true, true),
+            (r"C:\src\app", true, false),
+            (r"\src\app", true, false),
+            ("//src/app", false, false),
+            ("/src/app", false, false),
+        ] {
+            assert_eq!(is_on_another_machine(path, windows), there, "{path}");
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_path_is_absolute_or_from_the_home_folder() {
         let home = Path::new("/home/ada");
