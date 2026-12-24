@@ -276,6 +276,24 @@ impl AppState {
         }
     }
 
+    /// Has the list show the file at `path`: its group and its folders are opened, and a filter
+    /// that leaves it out goes, which the status bar says.
+    pub(crate) fn bring_into_list(&mut self, path: &str) {
+        let Some(entry) = self.entries.iter().find(|entry| entry.stat.path == path) else {
+            return;
+        };
+        let bucket = entry.effective_bucket;
+        if self.closed_buckets().contains(&bucket) {
+            self.toggle_bucket(bucket);
+        }
+        self.expand_parents_of(path);
+        self.nav_rows_changed();
+        if self.nav_rows().row_of_file(path, &self.entries).is_none() {
+            self.show_every_changed_file();
+            self.status_message = Some("The list shows every changed file again.".to_string());
+        }
+    }
+
     /// The list shows every changed file: no filter and no closed group.
     fn show_every_changed_file(&mut self) {
         self.nav_filter = NavFilter::All;

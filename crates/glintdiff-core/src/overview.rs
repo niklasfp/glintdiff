@@ -13,6 +13,7 @@
 //! Text a host sent (names of people and checks) is made one plain line here
 //! ([`card_line`]), and an address is kept only when it is `http(s)`.
 
+pub mod files;
 #[doc(hidden)]
 pub mod sample;
 

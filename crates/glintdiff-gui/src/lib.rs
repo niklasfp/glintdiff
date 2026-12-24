@@ -44,6 +44,7 @@ pub mod markdown_ui;
 pub mod mermaid_ui;
 pub mod on_its_way;
 pub mod open_items;
+mod overview_files;
 pub mod overview_rail_ui;
 pub mod overview_ui;
 mod overview_view;
@@ -6097,6 +6098,9 @@ pub const SCENES: &[SceneDef] = &[
     }),
     ("overview-comparison", |s| {
         overview_scene(s, SamplePage::Comparison, SampleHost::NotAsked);
+    }),
+    ("overview-many-files", |s| {
+        overview_scene(s, SamplePage::ManyFiles, SampleHost::Answered);
     }),
     ("overview-long", |s| {
         overview_scene(s, SamplePage::Long, SampleHost::Answered);

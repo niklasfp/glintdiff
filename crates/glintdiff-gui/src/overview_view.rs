@@ -1,6 +1,6 @@
 //! The Overview as it is drawn: the head (what this is, how far the review is, what comes
-//! next), the files as a map, and below them the text, the conversation and the facts in as
-//! many columns as the window has room for. What it shows and does is in `overview_ui`.
+//! next), the files (`overview_files`), and below them the text, the conversation and the facts
+//! in as many columns as the window has room for. What it shows and does is in `overview_ui`.
 //!
 //! Every list that can be long (threads, comments, the conversation) builds the rows in view
 //! only; the page is the one thing that scrolls.
@@ -10,8 +10,8 @@ use std::rc::Rc;
 
 use glintdiff_core::comment_labels::display_name;
 use glintdiff_core::focus::FocusPane;
-use glintdiff_core::git::FileChangeStat;
 use glintdiff_core::link_preview::card_line;
+use glintdiff_core::overview::files::{added_text, deleted_text};
 use glintdiff_core::overview::{self, SubjectKind, Tone, count};
 use glintdiff_core::providers::{
     DiscussionEntry, IssueRow, PrReviewThread, PullRequestInfo, ReviewState,
@@ -20,8 +20,8 @@ use glintdiff_core::pull_request::{PullRequestKey, review_title};
 use glintdiff_core::references::{IssuePin, is_http_url};
 use glintdiff_core::review_queue::detail::CheckOutcome;
 use glintdiff_core::review_scope;
-use glintdiff_core::store::{CommentState, DerivedStatus, ReviewComment};
-use glintdiff_core::{ReviewedFileEntry, comment_location, review_threads};
+use glintdiff_core::store::{CommentState, ReviewComment};
+use glintdiff_core::{comment_location, review_threads};
 use rune::{
     Color, Cursor, El, Icon, Key, Mods, ScrollSpec, TextStyle, Tx, col, el, icon, row, text,
 };
@@ -35,7 +35,7 @@ use crate::focus_ui::{OVERVIEW_PANE_KEY, OVERVIEW_SCROLL_KEY, pane_region};
 use crate::frame_ui::{BRANCH_ICON, COMPARE_ICON, PULL_REQUEST_ICON};
 use crate::links_ui::{link_label, linked_text, quiet_link};
 use crate::markdown_ui::outline_icon;
-use crate::overview_ui::{IssueLine, MapGroup, More, Narrower, OverviewPage, Said, map_lines};
+use crate::overview_ui::{IssueLine, More, Narrower, OverviewPage, Said};
 use crate::theme::GuiTheme;
 
 /// The page is this wide before its facts stand beside its text.
@@ -89,9 +89,9 @@ static SPARK: Icon = outline_icon!(
 
 /// What every part of the page is drawn with. The rows of its lists keep a copy.
 #[derive(Clone)]
-struct Look {
-    theme: GuiTheme,
-    kit: Kit,
+pub(crate) struct Look {
+    pub(crate) theme: GuiTheme,
+    pub(crate) kit: Kit,
     syn: SyntaxTheme,
 }
 
@@ -133,24 +133,24 @@ impl Look {
         }
     }
 
-    fn small_semibold(&self) -> TextStyle {
+    pub(crate) fn small_semibold(&self) -> TextStyle {
         TextStyle {
             weight: 600.0,
             ..self.theme.small(&self.kit)
         }
     }
 
-    fn small(&self, words: impl Into<String>, color: Color) -> El {
+    pub(crate) fn small(&self, words: impl Into<String>, color: Color) -> El {
         text(words.into())
             .font(self.theme.small(&self.kit))
             .color(color)
     }
 
-    fn muted(&self, words: impl Into<String>) -> El {
+    pub(crate) fn muted(&self, words: impl Into<String>) -> El {
         self.small(words, self.theme.muted)
     }
 
-    fn mono_small(&self, words: impl Into<String>, color: Color) -> El {
+    pub(crate) fn mono_small(&self, words: impl Into<String>, color: Color) -> El {
         text(words.into())
             .font(self.theme.mono_small(&self.kit))
             .color(color)
@@ -352,7 +352,7 @@ fn page(s: &AppState, width: f32, look: &Look) -> El {
         .child(head(s, kind, &page, look))
         .children(notices(s, look))
         .child(resume(s, kind, &page, inner, look))
-        .children(map(s, &page, inner, look))
+        .children(crate::overview_files::table(s, &page, inner, look))
         .children(questions(s, kind, look))
         .child(body(s, kind, &page, inner, look))
 }
@@ -569,12 +569,13 @@ fn facts_line(s: &AppState, kind: SubjectKind, page: &OverviewPage, look: &Look)
         .and_then(|pr| Some((pr.facts().additions?.into(), pr.facts().deletions?.into())));
     // The part that is shown can be smaller than what the host counts.
     if let Some((more, less)) = host.or(page.size) {
+        let (more, less) = (added_text(more), deleted_text(less));
         line = line.child(
             row()
                 .key("overview-size")
                 .gap(6.0)
-                .child(look.mono_small(format!("+{more}"), theme.add_sign))
-                .child(look.mono_small(format!("−{less}"), theme.del_sign)),
+                .child(look.mono_small(more, theme.add_sign))
+                .child(look.mono_small(less, theme.del_sign)),
         );
     }
     let uncommitted = s.overview_facts().map_or(0, |f| f.uncommitted_total);
@@ -779,176 +780,6 @@ fn resume(s: &AppState, kind: SubjectKind, page: &OverviewPage, width: f32, look
         .child(buttons)
 }
 
-// ----- The files as a map -----------------------------------------------------------------
-
-/// The key of the card of the file at `path`.
-pub fn map_card_key(path: &str) -> String {
-    format!("overview-file-{path}")
-}
-
-fn map(s: &AppState, page: &OverviewPage, width: f32, look: &Look) -> Option<El> {
-    if page.groups.is_empty() {
-        return None;
-    }
-    let sizes: Vec<usize> = page
-        .groups
-        .iter()
-        .map(|group| group.files.len() + usize::from(group.left_out > 0))
-        .collect();
-    let mut lines = col().key("overview-map").w_full().gap(12.0);
-    // The cards get wider with the text in them.
-    let scale = look.theme.text_width(1.0);
-    for (at, line) in map_lines(&sizes, width / scale).into_iter().enumerate() {
-        let mut drawn = row()
-            .key(format!("overview-map-line-{at}"))
-            .w_full()
-            .gap(line.group_gap * scale)
-            .items_end();
-        for piece in line.pieces {
-            let group = &page.groups[piece.group];
-            let mut part = col().gap(6.0);
-            if piece.cards.start == 0 {
-                part = part.child(group_title(group, look));
-            }
-            let mut cards = row().gap(line.card_gap * scale);
-            for card in piece.cards {
-                cards = cards.child(match group.files.get(card) {
-                    Some(&at) => file_card(s, at, line.card * scale, look),
-                    None => rest_card(group, line.card * scale, look),
-                });
-            }
-            drawn = drawn.child(part.child(cards));
-        }
-        lines = lines.child(drawn);
-    }
-    Some(lines)
-}
-
-fn group_title(group: &MapGroup, look: &Look) -> El {
-    let again = group.bucket == glintdiff_core::classify::TriageBucket::StaleOrFlagged;
-    let name = text(crate::changes_ui::bucket_title(group.bucket))
-        .font(look.small_semibold())
-        .color(if again {
-            look.theme.warn
-        } else {
-            look.theme.muted
-        });
-    row()
-        .gap(6.0)
-        .center_y()
-        .child(look.theme.group_mark(group.bucket))
-        .child(name)
-}
-
-/// How a file stands, in a few words, with the colour of its card.
-fn file_state(entry: &ReviewedFileEntry, theme: &GuiTheme) -> (String, Option<Color>) {
-    match entry.status {
-        _ if entry.shown_reviewed => ("Reviewed as shown".to_string(), Some(theme.good)),
-        DerivedStatus::Reviewed => ("Reviewed".to_string(), Some(theme.good)),
-        DerivedStatus::Stale => ("Changed since".to_string(), Some(theme.warn)),
-        DerivedStatus::Flagged => ("Flagged".to_string(), Some(theme.warn)),
-        DerivedStatus::Question => ("Question".to_string(), Some(theme.warn)),
-        _ if entry.marked_hunks > 0 => (
-            format!("{} reviewed", count(entry.marked_hunks, "hunk", "hunks")),
-            None,
-        ),
-        _ => (change_size(&entry.stat), None),
-    }
-}
-
-fn change_size(stat: &FileChangeStat) -> String {
-    if stat.is_submodule() {
-        return "Submodule".to_string();
-    }
-    if !stat.has_counts() {
-        return "…".to_string();
-    }
-    glintdiff_core::preview::in_place_of_counts(stat)
-        .unwrap_or_else(|| format!("+{} −{}", stat.additions, stat.deletions))
-}
-
-fn file_card(s: &AppState, at: usize, width: f32, look: &Look) -> El {
-    let theme = &look.theme;
-    let Some(entry) = s.entries.get(at) else {
-        return el().w(width);
-    };
-    let path = entry.stat.path.clone();
-    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-    let (state, color) = file_state(entry, theme);
-    let comments = entry.open_comments + entry.addressed_comments;
-    let mut spoken = format!("{path}, {state}");
-    if comments > 0 {
-        spoken.push_str(&format!(", {}", count(comments, "comment", "comments")));
-    }
-    let mut below = row().w_full().gap(6.0).center_y().child(
-        look.small(state, theme.ink_secondary)
-            .truncate()
-            .grow(1.0)
-            .min_w(0.0),
-    );
-    if comments > 0 {
-        below = below.child(el().w(7.0).h(7.0).radius(3.5).fill(theme.overview_comment));
-    }
-    let open = path.clone();
-    let card = col()
-        .key(map_card_key(&path))
-        .role("button")
-        .label(spoken)
-        .help(crate::tooltips::wrappable(&path))
-        .focusable(true)
-        .keyboard_focus_only()
-        .press_on_return()
-        .w(width)
-        .px(10.0)
-        .py(8.0)
-        .gap(1.0)
-        .radius(6.0)
-        .cursor(Cursor::Pointer)
-        .hover_border(theme.accent)
-        .on_press(move |st: &mut AppState, tx: &mut Tx| st.review_file(&open, tx))
-        .child(
-            text(name)
-                .truncate()
-                .min_w(0.0)
-                .w_full()
-                .font(look.small_semibold())
-                .color(theme.ink),
-        )
-        .child(below);
-    match color {
-        Some(color) => card.fill(color.alpha(0.13)).border(1.0, color.alpha(0.5)),
-        None => card.fill(theme.panel).border(1.0, theme.border),
-    }
-}
-
-/// The card for the files of a group that have none of their own.
-fn rest_card(group: &MapGroup, width: f32, look: &Look) -> El {
-    let theme = &look.theme;
-    let files = format!("{} more", group.left_out);
-    let state = format!("{} reviewed", group.left_out_reviewed);
-    col()
-        .key(format!("overview-rest-{:?}", group.bucket))
-        .role("button")
-        .label(format!(
-            "{files} in {}, {state}. Show all files",
-            crate::changes_ui::bucket_title(group.bucket)
-        ))
-        .focusable(true)
-        .keyboard_focus_only()
-        .press_on_return()
-        .w(width)
-        .px(10.0)
-        .py(8.0)
-        .gap(1.0)
-        .radius(6.0)
-        .border(1.0, theme.border_subtle)
-        .hover_border(theme.accent)
-        .cursor(Cursor::Pointer)
-        .on_press(|st: &mut AppState, tx: &mut Tx| st.show_changes(tx))
-        .child(text(files).font(look.small_semibold()).color(theme.accent))
-        .child(look.muted(state))
-}
-
 // ----- Questions for the assistant --------------------------------------------------------
 
 fn questions(s: &AppState, kind: SubjectKind, look: &Look) -> Option<El> {
@@ -992,7 +823,7 @@ fn questions(s: &AppState, kind: SubjectKind, look: &Look) -> Option<El> {
     )
 }
 
-// ----- Below the map ----------------------------------------------------------------------
+// ----- Below the files --------------------------------------------------------------------
 
 fn columns() -> El {
     row().w_full().gap(COLUMN_GAP).items_start().pt(10.0)

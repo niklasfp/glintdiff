@@ -80,7 +80,7 @@ impl DifferenceStats {
 }
 
 /// `1234567` as `1,234,567`.
-fn group_digits(n: u64) -> String {
+pub(crate) fn group_digits(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, c) in digits.chars().enumerate() {

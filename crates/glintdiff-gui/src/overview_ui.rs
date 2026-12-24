@@ -9,11 +9,11 @@
 //! and holds places in the lists of the state, never copies of what a host sent.
 
 use std::collections::HashMap;
-use std::ops::Range;
 
 use glintdiff_core::classify::TriageBucket;
 use glintdiff_core::config::AssistantBackend;
 use glintdiff_core::git::DiffTarget;
+use glintdiff_core::overview::files::FileTable;
 use glintdiff_core::overview::sample::SamplePage;
 use glintdiff_core::overview::{
     self, BaseChange, CheckRow, HostState, NextReason, OverviewFacts, ProgressText, ReviewerRow,
@@ -44,6 +44,8 @@ pub(crate) enum More {
     CommitReferences,
     Checks,
     Description,
+    /// All folders, or all files, of a group.
+    Files(TriageBucket),
 }
 
 /// What the Overview keeps.
@@ -96,17 +98,6 @@ impl OverviewUi {
     }
 }
 
-/// The files of one group on the page.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MapGroup {
-    pub bucket: TriageBucket,
-    /// Indexes into `AppState::entries`.
-    pub files: Vec<usize>,
-    /// Files of the group that have no card, and how many of those are reviewed.
-    pub left_out: usize,
-    pub left_out_reviewed: usize,
-}
-
 /// One entry of the conversation, as its place in the pull request's lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Said {
@@ -130,7 +121,7 @@ pub struct IssueLine {
 pub struct OverviewPage {
     /// The file the review goes on with.
     pub next: Option<(usize, NextReason)>,
-    pub groups: Vec<MapGroup>,
+    pub files: FileTable,
     /// Lines added and removed by the files that are listed; `None` while they are counted.
     pub size: Option<(u64, u64)>,
     pub author: Option<String>,
@@ -150,12 +141,6 @@ pub struct OverviewPage {
     pub commit_references: Vec<IssueLine>,
 }
 
-/// The most files that get a card. A review of more shows the first of each group and counts
-/// the rest.
-const MAP_CARDS: usize = 60;
-/// The least a group shows of its files when not all have a card.
-const MAP_CARDS_PER_GROUP: usize = 6;
-
 impl OverviewPage {
     pub(crate) fn build(s: &AppState) -> Self {
         let bar = s.review_bar_versioned().0;
@@ -165,7 +150,7 @@ impl OverviewPage {
 
         let mut page = Self {
             next,
-            groups: map_groups(s, &order),
+            files: FileTable::of(&s.entries, &order),
             size: listed().all(|entry| !entry.stat.stats_pending).then(|| {
                 listed().fold((0, 0), |(more, less), entry| {
                     (
@@ -209,133 +194,6 @@ impl OverviewPage {
         }
         page
     }
-}
-
-/// The groups of the file list with the files in its order.
-fn map_groups(s: &AppState, order: &[usize]) -> Vec<MapGroup> {
-    let mut groups: Vec<MapGroup> = Vec::new();
-    for bucket in &TriageBucket::ALL {
-        let files: Vec<usize> = order
-            .iter()
-            .copied()
-            .filter(|&at| {
-                s.entries
-                    .get(at)
-                    .is_some_and(|e| e.effective_bucket == *bucket)
-            })
-            .collect();
-        if !files.is_empty() {
-            groups.push(MapGroup {
-                bucket: *bucket,
-                files,
-                left_out: 0,
-                left_out_reviewed: 0,
-            });
-        }
-    }
-    if order.len() > MAP_CARDS {
-        let each = (MAP_CARDS / groups.len().max(1)).max(MAP_CARDS_PER_GROUP);
-        for group in &mut groups {
-            // One file more would not need the card that counts the rest.
-            if group.files.len() > each + 1 {
-                let rest = group.files.split_off(each);
-                group.left_out = rest.len();
-                group.left_out_reviewed = rest
-                    .iter()
-                    .filter(|&&at| s.entries.get(at).is_some_and(|e| e.is_read()))
-                    .count();
-            }
-        }
-    }
-    groups
-}
-
-/// The narrowest a file's card gets where all of them share one line, where there are more
-/// lines, and the widest one grows to.
-const CARD_MIN: f32 = 120.0;
-const GRID_CARD_MIN: f32 = 146.0;
-const CARD_MAX: f32 = 440.0;
-const CARD_GAP: f32 = 6.0;
-const GROUP_GAP: f32 = 16.0;
-/// Between two cards of a grid, whether or not they are of one group: so the cards of one line
-/// stand below those of another.
-const GRID_GAP: f32 = 10.0;
-
-/// Some cards of one group side by side.
-#[derive(Clone, Debug, PartialEq)]
-pub struct MapPiece {
-    pub group: usize,
-    pub cards: Range<usize>,
-}
-
-/// A line of the map, whose cards are all `card` wide.
-#[derive(Clone, Debug, PartialEq)]
-pub struct MapLine {
-    pub pieces: Vec<MapPiece>,
-    pub card: f32,
-    pub card_gap: f32,
-    pub group_gap: f32,
-}
-
-/// Places groups of `sizes` cards in lines `width` wide. When everything fits on one line, the
-/// cards share its width. Otherwise they stand in a grid: a group stays whole on the line it
-/// fits on, and one that needs more than a line has lines of its own.
-pub fn map_lines(sizes: &[usize], width: f32) -> Vec<MapLine> {
-    let cards: usize = sizes.iter().sum();
-    let groups = sizes.iter().filter(|&&n| n > 0).count();
-    if cards == 0 {
-        return Vec::new();
-    }
-    let filled = || {
-        sizes
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|(_, size)| *size > 0)
-    };
-    let gaps = (cards - groups) as f32 * CARD_GAP + (groups - 1) as f32 * GROUP_GAP;
-    let shared = (width - gaps) / cards as f32;
-    if shared >= CARD_MIN {
-        return vec![MapLine {
-            pieces: filled()
-                .map(|(group, size)| MapPiece {
-                    group,
-                    cards: 0..size,
-                })
-                .collect(),
-            card: shared.min(CARD_MAX),
-            card_gap: CARD_GAP,
-            group_gap: GROUP_GAP,
-        }];
-    }
-    let columns = (((width + GRID_GAP) / (GRID_CARD_MIN + GRID_GAP)) as usize).max(1);
-    let line = |pieces| MapLine {
-        pieces,
-        card: ((width - (columns - 1) as f32 * GRID_GAP) / columns as f32).max(1.0),
-        card_gap: GRID_GAP,
-        group_gap: GRID_GAP,
-    };
-    let mut lines: Vec<MapLine> = Vec::new();
-    let mut free = 0;
-    for (group, size) in filled() {
-        if let Some(last) = lines.last_mut().filter(|_| size <= free) {
-            last.pieces.push(MapPiece {
-                group,
-                cards: 0..size,
-            });
-            free -= size;
-            continue;
-        }
-        for from in (0..size).step_by(columns) {
-            let to = (from + columns).min(size);
-            lines.push(line(vec![MapPiece {
-                group,
-                cards: from..to,
-            }]));
-            free = columns - (to - from);
-        }
-    }
-    lines
 }
 
 /// The button beside the one that goes on: a smaller part of the review.
@@ -516,6 +374,17 @@ impl AppState {
         }
         self.show_changes(tx);
         self.open_changed_file(path, tx);
+        self.list_comes_at(path);
+    }
+
+    /// Opens the changes of the file at `path` for the group or folder it is the first of, with
+    /// the list open at it.
+    pub(crate) fn review_group(&mut self, path: &str, tx: &mut Tx) {
+        if self.acts_on_drawn_repository() {
+            self.show_changes(tx);
+            self.bring_into_list(path);
+            self.review_file(path, tx);
+        }
     }
 
     /// Shows the changed files.

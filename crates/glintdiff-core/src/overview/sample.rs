@@ -32,6 +32,8 @@ pub enum SamplePage {
     /// The same branch while the base lags behind the branch it follows.
     BehindUpstream,
     Comparison,
+    /// The branch with more files than are named one by one, some of them reviewed.
+    ManyFiles,
     /// The pull request with a very long description and a thousand comments.
     Long,
 }
@@ -89,6 +91,14 @@ pub fn review(page: SamplePage) -> SampleReview {
             review
         }
         SamplePage::Comparison => comparison(),
+        SamplePage::ManyFiles => {
+            let entries = many_files();
+            SampleReview {
+                summary: summary_of(&entries),
+                entries,
+                ..branch()
+            }
+        }
         SamplePage::Long => long(),
     }
 }
@@ -206,6 +216,63 @@ fn branch_files() -> Vec<ReviewedFileEntry> {
             Unreviewed,
         ),
     ]
+}
+
+fn many_files() -> Vec<ReviewedFileEntry> {
+    use DerivedStatus::{Reviewed, Stale, Unreviewed};
+    use FileChangeKind::Modified;
+    use TriageBucket::{ConfigAndBuild, Docs, GeneratedOrBinary, Source, Tests};
+    // A folder, how many files of it changed, how many of those are reviewed, and about how
+    // much each did.
+    let folders = [
+        ("crates/gateway/src", 14, 5, 120, Source),
+        ("crates/gateway/src/auth", 11, 2, 64, Source),
+        ("crates/gateway/src/limits", 9, 0, 41, Source),
+        ("crates/client/src", 8, 8, 30, Source),
+        ("crates/client/src/retry", 5, 0, 22, Source),
+        ("crates/client/src/codec", 4, 0, 18, Source),
+        ("crates/gateway/src/metrics", 3, 1, 9, Source),
+        ("crates/gateway/tests", 12, 0, 74, Tests),
+        ("crates/client/tests", 6, 1, 25, Tests),
+        ("crates/gateway", 1, 0, 3, ConfigAndBuild),
+        ("crates/client", 1, 1, 2, ConfigAndBuild),
+        ("docs", 4, 0, 14, Docs),
+        ("docs/images", 3, 0, 0, GeneratedOrBinary),
+    ];
+    let mut entries = vec![
+        entry(
+            "crates/gateway/src/auth/refresh.rs",
+            Modified,
+            (48, 6),
+            Source,
+            Stale,
+        ),
+        entry(
+            "crates/client/src/session.rs",
+            Modified,
+            (12, 30),
+            Source,
+            Stale,
+        ),
+    ];
+    for (folder, files, reviewed, lines, bucket) in folders {
+        for n in 0..files {
+            let ending = match bucket {
+                ConfigAndBuild => "toml",
+                Docs => "md",
+                GeneratedOrBinary => "png",
+                _ => "rs",
+            };
+            let status = if n < reviewed { Reviewed } else { Unreviewed };
+            let path = format!("{folder}/part_{:02}.{ending}", n + 1);
+            let counts = (lines + 3 * n, (lines / 4) * (n % 3));
+            let counts = if lines == 0 { (0, 0) } else { counts };
+            let mut file = entry(&path, Modified, counts, bucket, status);
+            file.stat.is_binary = lines == 0;
+            entries.push(file);
+        }
+    }
+    entries
 }
 
 fn commit(seed: i64, summary: &str, hours: i64) -> CommitSummary {

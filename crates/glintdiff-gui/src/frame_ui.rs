@@ -274,7 +274,18 @@ pub struct FrameUi {
     commit_ask_again: u8,
     /// The cursor's row of the list of commits is brought into view when that is on screen.
     commit_list_again: bool,
+    /// The file whose row is brought into view when the list of changed files is on screen,
+    /// and at which moment that is due ([`AppState::bring_list_to_file`]).
+    list_comes_at: Option<(String, ListComes)>,
     list_place: Option<ListPlace>,
+}
+
+/// When the list of changed files is brought to the file that was opened.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListComes {
+    Now,
+    WithFile,
+    Last,
 }
 
 impl FrameUi {
@@ -579,7 +590,44 @@ impl AppState {
             tx.scroll_into_view_in(NAV_SCROLL_KEY, row);
             moved = true;
         }
+        if tab == Some(WindowTab::Changes) && self.list_shown() {
+            moved |= self.bring_list_to_file(tx);
+        }
         moved
+    }
+
+    /// Brings the row of the file that was opened from another tab into view: when the list
+    /// comes on screen, and again when the file does and in the frame after it, because the
+    /// symbols of the file take room from the list once both have been laid out.
+    fn bring_list_to_file(&mut self, tx: &mut Tx) -> bool {
+        let Some((path, stage)) = self.frame.list_comes_at.take() else {
+            return false;
+        };
+        if self.selected_path.as_deref() != Some(path.as_str()) {
+            return false;
+        }
+        let shown = self.shown_path() == Some(path.as_str());
+        let next = match stage {
+            ListComes::Now if !shown => Some(ListComes::WithFile),
+            ListComes::WithFile if !shown => {
+                self.frame.list_comes_at = Some((path, stage));
+                return false;
+            }
+            ListComes::Now | ListComes::WithFile => Some(ListComes::Last),
+            ListComes::Last => None,
+        };
+        let rows = self.nav_rows();
+        let row = rows.row_of_file(&path, &self.entries);
+        if let Some(row) = row {
+            tx.scroll_into_view_in(NAV_SCROLL_KEY, rows.key(row, &self.entries));
+            self.frame.list_comes_at = next.map(|next| (path, next));
+        }
+        row.is_some()
+    }
+
+    /// The list of changed files comes on screen with the row of `path` in view.
+    pub(crate) fn list_comes_at(&mut self, path: &str) {
+        self.frame.list_comes_at = Some((path.to_string(), ListComes::Now));
     }
 
     /// The part of [`Self::keep_tab_scroll`] for the commit in the pane.

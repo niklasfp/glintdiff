@@ -1,6 +1,7 @@
 //! The Overview: what it says about each kind of review, what it does when the host does not
 //! answer, which file it goes on with, and that nothing on it is cut off or built in vain.
 
+use glintdiff_core::classify::TriageBucket;
 use glintdiff_core::config::AssistantBackend;
 use glintdiff_core::overview;
 use glintdiff_core::overview::sample::SamplePage;
@@ -15,8 +16,8 @@ use crate::ASSISTANT_INPUT_KEY;
 use crate::commits_ui::ListCursor;
 use crate::focus_ui::{OVERVIEW_PANE_KEY, OVERVIEW_SCROLL_KEY};
 use crate::frame_ui::WindowTab;
-use crate::overview_ui::{MapLine, More, Said, SampleHost, map_lines, overview_scene};
-use crate::overview_view::map_card_key;
+use crate::overview_files::{file_key, folder_key, group_key, more_key};
+use crate::overview_ui::{More, Said, SampleHost, overview_scene};
 
 /// A window of `width` on a canned review.
 fn page_at(width: f32, page: SamplePage, host: SampleHost) -> (Fixture, Runtime<AppState>) {
@@ -121,7 +122,7 @@ fn the_top_of_the_page_says_in_words_which_of_the_three_it_is() {
     assert_eq!(text_of_key(&rt, "overview-kind-words"), "Comparison");
     assert_eq!(text_of_key(&rt, "overview-name"), "feature/batch-writes");
     assert!(said(&rt).contains("compared with release/2.4"));
-    for key in ["overview-commits", "overview-map", "overview-base"] {
+    for key in ["overview-commits", "overview-files", "overview-base"] {
         assert!(shows(&rt, key), "a comparison shows {key}");
     }
     assert!(!shows(&rt, "overview-folder"), "nothing is checked out");
@@ -134,7 +135,7 @@ fn a_pull_request_that_was_not_read_says_so_and_offers_to_read_it() {
     assert_eq!(text_of_key(&rt, "overview-name"), "Pull request #412");
     assert!(said(&rt).contains("have not been read from GitHub yet"));
     // What the repository knows is there all the same.
-    assert!(shows(&rt, "overview-map") && shows(&rt, "overview-commits"));
+    assert!(shows(&rt, "overview-files") && shows(&rt, "overview-commits"));
     assert!(!shows(&rt, "overview-merge"), "nothing is claimed");
 
     let label = activity_label(&rt, "btn-sync-external");
@@ -247,10 +248,10 @@ fn enter_goes_on_with_what_changed_then_with_what_was_started_then_with_the_next
     assert!(said(&rt).contains("1 file has changed since you reviewed it."));
     enter_opens(&mut rt, "src/a.rs");
 
-    // The map says the same, and a press on a card opens its file.
+    // A press on the row of a file opens it.
     text_key(&mut rt, "1");
     settle(&mut rt);
-    click(&mut rt, &map_card_key("src/c.rs"));
+    click(&mut rt, &file_key("src/c.rs"));
     settle(&mut rt);
     assert_eq!(rt.state.shown_path(), Some("src/c.rs"));
 }
@@ -310,7 +311,7 @@ fn a_very_long_description_and_a_thousand_comments_build_only_what_shows() {
 #[test]
 fn the_page_fills_a_wide_window_and_stacks_in_a_narrow_one() {
     let parts = [
-        "overview-map",
+        "overview-files",
         "overview-description",
         "overview-threads",
         "overview-conversation",
@@ -369,77 +370,274 @@ fn no_button_of_the_page_is_cut_off_in_a_narrow_window() {
     }
 }
 
-fn pieces(lines: &[MapLine]) -> Vec<Vec<(usize, usize, usize)>> {
-    lines
-        .iter()
-        .map(|line| {
-            let pieces = line.pieces.iter();
-            pieces
-                .map(|p| (p.group, p.cards.start, p.cards.end))
-                .collect()
-        })
-        .collect()
+const SOURCE: TriageBucket = TriageBucket::Source;
+
+fn row_label(rt: &Runtime<AppState>, key: &str) -> String {
+    let name = element(rt, key).accessible_name;
+    name.unwrap_or_else(|| panic!("{key} has no name"))
+}
+
+fn element(rt: &Runtime<AppState>, key: &str) -> rune::ElementInfo {
+    let shown = |e: &rune::ElementInfo| !e.exiting && e.key.as_deref() == Some(key);
+    let found = rt.elements().into_iter().find(shown);
+    found.unwrap_or_else(|| panic!("{key} is not on the page"))
+}
+
+/// The width of the bar of the row `key` and of the part of it that is reviewed.
+fn bar_of(rt: &Runtime<AppState>, key: &str) -> (f32, f32) {
+    let [_, y, _, h] = element_rect(rt, key);
+    let of_row = |part: &str| {
+        let elements = rt.elements();
+        let found = elements.iter().find(|e| {
+            let middle = e.rect[1] + e.rect[3] / 2.0;
+            !e.exiting && e.key.as_deref() == Some(part) && middle > y && middle < y + h
+        });
+        found.unwrap_or_else(|| panic!("{key} has no {part}")).rect[2]
+    };
+    (of_row("bar"), of_row("done"))
 }
 
 #[test]
-fn the_map_shares_one_line_or_stands_in_a_grid() {
-    // Room for all of them: one line as wide as the page.
-    let lines = map_lines(&[1, 3, 1], 1000.0);
-    assert_eq!(pieces(&lines), [vec![(0, 0, 1), (1, 0, 3), (2, 0, 1)]]);
-    let line = &lines[0];
-    let wide = 5.0 * line.card + 2.0 * line.card_gap + 2.0 * line.group_gap;
-    assert!((wide - 1000.0).abs() < 0.1, "{wide}");
-
-    // A single file does not fill the window.
-    assert!(map_lines(&[1], 2000.0)[0].card < 500.0);
-
-    // Too many: four columns, a group whole where it fits, a long one over lines of its own.
-    let lines = map_lines(&[1, 3, 2, 6, 1], 640.0);
-    assert_eq!(
-        pieces(&lines),
-        [
-            vec![(0, 0, 1), (1, 0, 3)],
-            vec![(2, 0, 2)],
-            vec![(3, 0, 4)],
-            vec![(3, 4, 6), (4, 0, 1)],
-        ]
-    );
-    for line in &lines {
-        let cards: usize = line.pieces.iter().map(|p| p.cards.len()).sum();
-        let wide = cards as f32 * (line.card + line.card_gap) - line.card_gap;
-        assert!(wide <= 640.1, "{wide}");
+fn a_small_review_names_every_file_with_its_lines_and_how_it_stands() {
+    // At 900 one below the other, so that each row is the only one at its height.
+    let (_fx, mut rt) = page_at(900.0, SamplePage::PullRequest, SampleHost::Answered);
+    for (path, said) in [
+        (
+            "src/auth/refresh.rs",
+            "Look again, src/auth/refresh.rs, 48 lines added, 0 removed, Changed since",
+        ),
+        (
+            "src/auth/client.rs",
+            "src/auth/client.rs, 10 lines added, 4 removed",
+        ),
+        (
+            "src/auth/mod.rs",
+            "src/auth/mod.rs, 2 lines added, 1 removed, Reviewed",
+        ),
+        (
+            "src/auth/session.rs",
+            "src/auth/session.rs, 6 lines added, 5 removed, 1 hunk done, 1 comment",
+        ),
+        (
+            "Cargo.toml",
+            "Config & Build, Cargo.toml, 1 line added, 0 removed, Reviewed",
+        ),
+        (
+            "docs/refresh-latency.png",
+            "docs/refresh-latency.png, Image",
+        ),
+    ] {
+        assert_eq!(row_label(&rt, &file_key(path)), said);
     }
-    assert!(map_lines(&[], 640.0).is_empty());
-    assert_eq!(map_lines(&[2], 90.0).len(), 2, "one below the other");
+    assert_eq!(
+        row_label(&rt, &group_key(SOURCE)),
+        "Source, 3 files, 18 lines added, 10 removed, 1 reviewed"
+    );
+    // A group of one file has no row of its own, and nothing is folded away.
+    for group in [TriageBucket::StaleOrFlagged, TriageBucket::Tests] {
+        assert!(!shows(&rt, &group_key(group)));
+    }
+    assert!(!shows(&rt, &more_key(SOURCE)));
+
+    let (source, done) = bar_of(&rt, &group_key(SOURCE));
+    let (first, _) = bar_of(&rt, &file_key("src/auth/refresh.rs"));
+    assert!(
+        (source / first - 28.0 / 48.0).abs() < 0.01,
+        "{source} of {first}"
+    );
+    assert!(
+        (done / source - 3.0 / 28.0).abs() < 0.01,
+        "{done} of {source}"
+    );
+    let (all, done) = bar_of(&rt, &file_key("src/auth/mod.rs"));
+    assert_eq!(all, done);
+    // One file has a comment, and one mark says so.
+    let marks = rt.elements().into_iter();
+    let marks = marks.filter(|e| !e.exiting && e.key.as_deref() == Some("comments"));
+    assert_eq!(marks.count(), 1);
+
+    rt.update(|s, _| s.close_home());
+    settle(&mut rt);
+    tab_to(&mut rt, &file_key("src/auth/client.rs"));
+    press(&mut rt, Key::Enter, plain());
+    assert_eq!(rt.state.tab(), WindowTab::Changes);
 }
 
 #[test]
-fn a_review_of_many_files_shows_the_first_of_each_group_and_counts_the_rest() {
-    let (_fx, mut rt) = page_of(SamplePage::Branch, SampleHost::Answered);
+fn a_large_review_shows_folders_and_opens_the_rest_of_them_in_place() {
+    let (_fx, mut rt) = page_of(SamplePage::ManyFiles, SampleHost::Answered);
+    let gateway = folder_key(SOURCE, "crates/gateway/src");
+    let last = folder_key(SOURCE, "crates/gateway/src/metrics");
+    assert_eq!(
+        row_label(&rt, &gateway),
+        "crates/gateway/src, 14 files, 1,953 lines added, 390 removed, 5 reviewed"
+    );
+    assert!(!shows(&rt, &file_key("crates/gateway/src/part_01.rs")));
+    // What is to be looked at again is by name all the same.
+    assert!(shows(&rt, &file_key("crates/client/src/session.rs")));
+    assert!(shows(&rt, &group_key(TriageBucket::Docs)));
+    assert!(!shows(&rt, &folder_key(TriageBucket::Docs, "docs")));
+
+    let more = more_key(SOURCE);
+    assert!(!shows(&rt, &last));
+    assert!(row_label(&rt, &more).starts_with("3 more folders of Source, 12 files, "));
+    tab_to(&mut rt, &more);
+    press(&mut rt, Key::Enter, plain());
+    settle(&mut rt);
+    assert!(shows(&rt, &last));
+    assert_eq!(rt.state.tab(), WindowTab::Overview);
+    assert_eq!(row_label(&rt, &more), "Show fewer folders of Source");
+    click(&mut rt, &more);
+    settle(&mut rt);
+    assert!(!shows(&rt, &last));
+}
+
+#[test]
+fn a_table_of_a_thousand_folders_builds_the_rows_in_view() {
+    let (_fx, mut rt) = page_of(SamplePage::ManyFiles, SampleHost::Answered);
     rt.update(|s, _| {
-        let sample = s.entries[0].clone();
-        for n in 0..500 {
+        let sample = s.entries[2].clone();
+        s.entries.extend((0..1000).map(|n| {
             let mut entry = sample.clone();
-            entry.stat.path = format!("src/many/{n:03}.rs");
-            if n >= 490 {
-                entry.status = DerivedStatus::Reviewed;
-            }
-            s.entries.push(entry);
+            entry.stat.path = format!("crates/many/{n:04}/lib.rs");
+            entry
+        }));
+        s.nav_rows_changed();
+    });
+    settle(&mut rt);
+    let folded = rt.elements().len();
+    click(&mut rt, &more_key(SOURCE));
+    settle(&mut rt);
+    let open = rt.elements().len();
+    // A thousand rows would be ten thousand elements.
+    assert!(open < folded + 1500, "{open} elements, {folded} before");
+    let last = folder_key(SOURCE, "crates/many/0999");
+    assert!(!shows(&rt, &last));
+    let key = last.clone();
+    rt.update(move |_, tx| tx.scroll_into_view(format!("row-{key}")));
+    settle(&mut rt);
+    assert!(shows(&rt, &last));
+}
+
+/// A review of 14 changed files: 13 in two folders of the source, and one lockfile.
+fn two_folders() -> Fixture {
+    let fx = create_fixture();
+    let repo = &fx.config.repo_path;
+    git_in(repo, &["checkout", "main"]);
+    git_in(repo, &["checkout", "-b", "feat/folders"]);
+    for (folder, files) in [("src/big", 7), ("src/small", 6)] {
+        std::fs::create_dir_all(repo.join(folder)).unwrap();
+        for n in 0..files {
+            let lines = if folder == "src/big" { 30 } else { 10 };
+            let text: String = (0..lines)
+                .map(|l| format!("pub fn f{l}() {{}}\n"))
+                .collect();
+            std::fs::write(repo.join(format!("{folder}/f{n}.rs")), text).unwrap();
+        }
+    }
+    let lock: String = (0..40).map(|n| format!("[[package]] # {n}\n")).collect();
+    std::fs::write(repo.join("Cargo.lock"), lock).unwrap();
+    git_in(repo, &["add", "."]);
+    git_in(repo, &["commit", "-m", "Add two folders"]);
+    Fixture {
+        config: GuiConfig {
+            cli_base: Some("main".into()),
+            ..fx.config.clone()
+        },
+        ..fx
+    }
+}
+
+/// The row of the file at `path` in the list of changed files is on screen.
+fn is_in_sight(rt: &Runtime<AppState>, path: &str) -> bool {
+    rt.elements().iter().any(|e| {
+        !e.exiting && e.visible[3] > 0.0 && e.key.as_deref() == Some(&format!("file-row-{path}"))
+    })
+}
+
+#[test]
+fn a_press_on_a_group_or_folder_opens_its_first_file_left_with_the_list_at_it() {
+    let fx = two_folders();
+    let mut rt = window_of(&fx);
+    rt.update(|s, _| s.select_file("src/small/f0.rs"));
+    settle(&mut rt);
+    rt.update(|s, _| assert!(s.mark_shown_file(ReviewStatus::Reviewed)));
+    settle(&mut rt);
+    let overview = |rt: &mut Runtime<AppState>| {
+        text_key(rt, "1");
+        settle(rt);
+    };
+
+    overview(&mut rt);
+    click(&mut rt, &folder_key(SOURCE, "src/small"));
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), WindowTab::Changes);
+    assert_eq!(rt.state.shown_path(), Some("src/small/f1.rs"));
+    assert!(is_in_sight(&rt, "src/small/f1.rs"));
+
+    overview(&mut rt);
+    click(&mut rt, &group_key(SOURCE));
+    settle(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some("src/big/f0.rs"));
+
+    // The list closes this group by default. It opens for the press.
+    let generated = TriageBucket::GeneratedOrBinary;
+    assert!(rt.state.collapsed_buckets.contains(&generated));
+    overview(&mut rt);
+    click(&mut rt, &group_key(generated));
+    settle(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some("Cargo.lock"));
+    assert!(is_in_sight(&rt, "Cargo.lock"));
+    assert_eq!(rt.state.status_message, None);
+
+    // A filter that hides the file goes, and not without a word.
+    rt.update(|s, _| {
+        s.tree_filter_path.text = "small".to_string();
+        s.sync_tree_filter_path();
+    });
+    overview(&mut rt);
+    click(&mut rt, &folder_key(SOURCE, "src/small"));
+    settle(&mut rt);
+    assert!(rt.state.list_is_searched(), "what it shows needs no change");
+    overview(&mut rt);
+    click(&mut rt, &folder_key(SOURCE, "src/big"));
+    settle(&mut rt);
+    assert_eq!(rt.state.shown_path(), Some("src/big/f0.rs"));
+    assert!(is_in_sight(&rt, "src/big/f0.rs"));
+    assert!(!rt.state.list_is_searched());
+    let said = rt.state.status_message.clone().unwrap_or_default();
+    assert_eq!(said, "The list shows every changed file again.");
+}
+
+#[test]
+fn lines_that_are_still_counted_show_as_such_and_have_no_bar() {
+    let (_fx, mut rt) = page_of(SamplePage::ManyFiles, SampleHost::Answered);
+    rt.update(|s, _| {
+        for entry in &mut s.entries {
+            entry.stat.stats_pending = true;
+            entry.stat.net_diff_hash.clear();
         }
         s.nav_rows_changed();
     });
     settle(&mut rt);
-    let page = rt.state.overview_page();
-    let cards: usize = page.groups.iter().map(|g| g.files.len()).sum();
-    assert!(cards <= 60, "{cards}");
-    let listed: usize = page.groups.iter().map(|g| g.files.len() + g.left_out).sum();
-    assert_eq!(listed, 503);
-    assert_eq!(page.groups[0].left_out_reviewed, 10);
-    rt.update(|_, tx| tx.scroll_into_view("overview-rest-Source"));
-    settle(&mut rt);
-    click(&mut rt, "overview-rest-Source");
-    settle(&mut rt);
-    assert_eq!(rt.state.tab(), WindowTab::Changes);
+    let label = row_label(&rt, &group_key(SOURCE));
+    assert!(
+        label.contains("54 files, lines still being counted"),
+        "{label}"
+    );
+    let has_bar = |e: &rune::ElementInfo| !e.exiting && e.key.as_deref() == Some("bar");
+    assert!(!rt.elements().iter().any(has_bar));
+}
+
+#[test]
+fn a_review_of_nine_files_is_no_higher_than_nine_cards_were() {
+    // What the cards of these files took at these widths.
+    for (width, most) in [(1320.0, 160.0), (760.0, 230.0)] {
+        let (_fx, rt) = page_at(width, SamplePage::PullRequest, SampleHost::Answered);
+        let [_, _, _, height] = element_rect(&rt, "overview-files");
+        assert!(height <= most, "{width}: {height}");
+        assert!(rt.overflow_warnings().is_empty());
+    }
 }
 
 #[test]
@@ -709,7 +907,7 @@ fn a_button_with_the_keyboard_gets_enter_and_space_and_the_review_goes_on_only_w
         // A file that is not the next one.
         let mut rt = overview_of(&fx);
         assert_eq!(rt.state.overview_page().next.map(|(at, _)| at), Some(0));
-        tab_to(&mut rt, &map_card_key("src/c.rs"));
+        tab_to(&mut rt, &file_key("src/c.rs"));
         press(&mut rt, key.clone(), plain());
         settle(&mut rt);
         assert_eq!(rt.state.shown_path(), Some("src/c.rs"), "{key:?}");
@@ -1384,7 +1582,7 @@ fn a_file_that_is_gone_after_the_reload_it_was_pressed_in_is_said_to_be() {
         }
         rt.update(|s, _| s.hold_answers());
         text_key(&mut rt, "r");
-        click_shown(&mut rt, &map_card_key("src/c.rs"));
+        click_shown(&mut rt, &file_key("src/c.rs"));
         assert!(rt.state.is_reloading());
         let mut any = true;
         while any {
