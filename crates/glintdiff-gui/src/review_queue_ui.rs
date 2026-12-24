@@ -1037,6 +1037,7 @@ impl AppState {
         if text == self.queue.filter_text {
             return;
         }
+        self.quiet_row_card();
         self.queue.filter_text = text.clone();
         if text.trim().is_empty() {
             self.queue.filter_query = None;
@@ -1744,6 +1745,7 @@ pub(crate) fn queue_row(
     );
 
     let opens = key.clone();
+    let left = key.clone();
     col()
         .key(home_row_key(&key))
         .role("button")
@@ -1761,7 +1763,14 @@ pub(crate) fn queue_row(
         // Only chooses it, also in a narrow window, where the details take the rows' place by
         // `→` or the Details button: were they to take it on the first press, the second of a
         // double click would land on them.
+        .on_pointer_move_local(move |st: &mut AppState, at, tx| st.rest_on_home_row(index, at, tx))
+        .on_hover_change(move |st: &mut AppState, inside, _| {
+            if !inside {
+                st.leave_home_row(&left);
+            }
+        })
         .on_press(move |st: &mut AppState| {
+            st.quiet_row_card();
             if let Some(at) = st.queue.shown.iter().position(|r| r.row.item.key == key) {
                 st.select_home_row(at);
             }

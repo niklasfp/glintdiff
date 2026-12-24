@@ -206,7 +206,7 @@ fn numbers(state: &AppState) -> Vec<u64> {
         .collect()
 }
 
-fn take_calls(calls: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+pub(super) fn take_calls(calls: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
     std::mem::take(&mut *calls.lock().unwrap())
 }
 
@@ -2194,6 +2194,9 @@ fn a_link_to_a_pull_request_the_page_read_shows_its_details_at_once() {
         .position(|r| r.row.item.key.number == 412)
         .unwrap();
     rt.update(|s, _| s.select_home_row(rich));
+    frames(&mut rt);
+    let other = usize::from(rich == 0);
+    rt.update(|s, _| s.select_home_row(other));
     frames(&mut rt);
     rt.update(|s, tx| {
         s.hover_link(Some("https://github.com/acme/app/pull/412"), None, tx);

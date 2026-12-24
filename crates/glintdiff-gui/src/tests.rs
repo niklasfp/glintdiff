@@ -24,6 +24,7 @@ mod finish_rules;
 mod frame;
 mod history;
 mod home;
+mod home_cards;
 mod home_views;
 mod late_answers;
 mod lists;

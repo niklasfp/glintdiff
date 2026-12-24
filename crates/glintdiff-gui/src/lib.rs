@@ -4336,6 +4336,7 @@ pub fn handle_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if e.key == Key::Escape && s.dismiss_link_card() {
         return true;
     }
+    s.quiet_row_card();
     // A pane that was hidden since the last key no longer has the keyboard.
     s.settle_focus();
     let held = s.pane_focus_held();
@@ -5266,6 +5267,8 @@ pub const HOME_SCENE: &str = "home";
 pub const HOME_LOADING_SCENE: &str = "home-details-loading";
 /// Home with a pull request chosen that has no clone here.
 pub const HOME_UNCLONED_SCENE: &str = "home-uncloned";
+/// Home with the pointer resting on a row, whose card shows.
+pub const HOME_ROW_CARD_SCENE: &str = "home-row-card";
 /// Home with the places folded away by hand.
 pub const HOME_FOLDED_SCENE: &str = "home-folded";
 /// Home in a narrow window. Rendered as wide as it is laid out for (`--size 760x820`).
@@ -6688,6 +6691,10 @@ pub const SCENES: &[SceneDef] = &[
     (HOME_SCENE, home_rows_scene),
     (HOME_LOADING_SCENE, |s| {
         home_scene(s, review_queue_ui::QueueScene::Rows, 0, true)
+    }),
+    (HOME_ROW_CARD_SCENE, |s| {
+        home_rows_scene(s);
+        s.home_row_card_scene(2, [430.0, 215.0, 1.0, 46.0]);
     }),
     (HOME_FOLDED_SCENE, |s| {
         home_rows_scene(s);

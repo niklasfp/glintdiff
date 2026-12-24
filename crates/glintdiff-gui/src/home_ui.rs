@@ -1231,6 +1231,11 @@ fn render_list(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
+                .on_scroll_offset_state(|st: &mut AppState, at, tx| {
+                    if !st.home_rows_scrolled(at.offset[1]) {
+                        tx.live_only();
+                    }
+                })
                 .child(rows),
         ),
     )

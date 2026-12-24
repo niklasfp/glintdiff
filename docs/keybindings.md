@@ -279,8 +279,8 @@ title bar take the keyboard from assistive technology, and `Enter` or `Space` pr
   announcements, `Home` / `End` jump to the top or bottom of the file, and `Esc` returns keyboard
   focus to the main pane). Pressing a tick or bar on the rail jumps without moving keyboard focus
   away from the main pane, and dragging moves the viewport continuously.
-- `Esc` takes down the preview card the pointer opened over an issue or pull request link
-  before it does anything else.
+- `Esc` takes down the preview card the pointer opened over an issue or pull request link, or
+  over a row of Home, before it does anything else.
 - `Esc` in Code takes back one thing at a time: an open commit, the search that has the keyboard,
   the commits above the file with the older version, then the commit or branch that is browsed.
   In History it goes from the commit to the list, and from the commits of a file to all of them.

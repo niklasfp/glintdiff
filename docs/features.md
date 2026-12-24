@@ -356,7 +356,12 @@ and CI of a pull request when known, the labels, when it was last updated, the s
 description, and the address. In the desktop app every link does this: the bar above
 the files, Overview, the pull request description, comments, replies and threads from GitHub. The
 card sits under the link (above it near the bottom of the window) and goes when the pointer
-leaves the link, when it scrolls away, while a button is held to select text, and on `Esc`. In
+leaves the link, when it scrolls away, while a button is held to select text, and on `Esc`.
+On Home a row of the list shows the card of its pull request too, once the pointer has rested on
+it: it is made from what the list and the details already know, so going over the rows asks no
+host. The pull request whose details show beside the list has no card, neither its row nor a link
+to it, since the details say all of it. A press goes through to the row, and any key, a press or
+scrolling takes the card down until the pointer leaves the row. In
 the terminal it shows for the link under the mouse while GlintDiff has the mouse, and `K` in the
 `PR & Jira` tab shows the card of the pull request or issue under the cursor; `Esc` or any other
 key takes it down.
