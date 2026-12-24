@@ -2932,6 +2932,29 @@ fn sniff_binary(path: &Path) -> bool {
     is_binary_bytes(&read_head(path))
 }
 
+/// Whether the attributes of `path` name no filter driver (`filter=lfs`), a program that
+/// converting the file would start. `status` starts one too, but not for a file whose size is
+/// another than the index has, so it may be that nothing has started it for this file.
+fn has_no_filter_driver(repo: &gix::Repository, path: &str) -> bool {
+    use gix::worktree::stack::state::attributes::Source;
+
+    let Ok(index) = repo.index_or_empty() else {
+        return false;
+    };
+    let Ok(mut stack) = repo.attributes_only(&index, Source::WorktreeThenIdMapping) else {
+        return false;
+    };
+    let mut found = stack.selected_attribute_matches(["filter"]);
+    let Ok(platform) = stack.at_path(Path::new(path), None) else {
+        return false;
+    };
+    platform.matching_attributes(&mut found);
+    let names_driver = |state| matches!(state, gix::attrs::StateRef::Value(_));
+    !found
+        .iter_selected()
+        .any(|attribute| names_driver(attribute.assignment.state))
+}
+
 fn has_crlf(bytes: &[u8]) -> bool {
     bytes.windows(2).any(|pair| pair == b"\r\n")
 }
@@ -2939,7 +2962,8 @@ fn has_crlf(bytes: &[u8]) -> bool {
 /// Whether the file at `path`, `size` bytes long, is the base's blob but for the `\r\n` its
 /// lines end with, and Git takes those out when it stores the file, as Git for Windows does
 /// unless it is told otherwise. To Git such a file is not changed. The file is read whole only
-/// when its size allows for it, and Git's configuration only when the content is the base's.
+/// when its size allows for it, and Git's configuration only when the content is the base's. No
+/// program is started for it: a file with a filter driver stays listed.
 fn is_base_with_crlf(
     repo: &gix::Repository,
     path: &Path,
@@ -2963,6 +2987,9 @@ fn is_base_with_crlf(
         }
     }
     if stored.len() as u64 != base_size || blob_id_of(repo, &stored)? != base {
+        return Ok(false);
+    }
+    if !has_no_filter_driver(repo, &candidate.path) {
         return Ok(false);
     }
     // A configuration Git itself would refuse says nothing about the file: it stays listed.

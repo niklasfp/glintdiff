@@ -1204,6 +1204,36 @@ fn a_file_put_back_to_the_base_with_the_line_endings_of_windows_is_no_change() {
     assert_eq!(paths(target), all);
 }
 
+/// What a filter driver would make of a file is not asked: listing changes starts no program of
+/// the repository's configuration because of the line endings. The file stays listed.
+#[test]
+fn a_filter_driver_is_not_started_to_look_at_line_endings() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "core.autocrlf", "true"]);
+    write(repo, "a.rs", "one\ntwo\nthree\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "base"]);
+    git(repo, &["checkout", "-b", "feat"]);
+    write(repo, "a.rs", "one\n2\nthree\n");
+    git(repo, &["commit", "-am", "change"]);
+
+    let trace = repo.join(".git/driver-ran");
+    let to = trace.to_str().unwrap().replace('\\', "/");
+    let driver = format!("echo ran >> '{to}'; cat");
+    git(repo, &["config", "filter.probe.clean", &driver]);
+    write(repo, ".git/info/attributes", "*.rs filter=probe\n");
+    write(repo, "a.rs", "one\r\ntwo\r\nthree\r\n");
+    // It leaves a trace when it runs, as it does for Git.
+    git(repo, &["hash-object", "--path=a.rs", "a.rs"]);
+    std::fs::remove_file(&trace).expect("the driver runs");
+
+    let rows = listed_rows(repo, DiffTarget::BranchAndWorkingTree);
+    assert!(!trace.exists(), "listing the changes ran the driver");
+    row(&rows, "a.rs");
+}
+
 /// A directory that became a file leaves the files it held without a place on disk. Looking
 /// for them is no error: they are deleted, and the file that took the directory's name is
 /// added.
