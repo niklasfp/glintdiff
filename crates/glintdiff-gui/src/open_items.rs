@@ -513,6 +513,8 @@ impl AppState {
             item.title = title;
             item.review.clone_from(&context.branch_name);
             item.target = target;
+            // Another base can have been chosen since.
+            item.cli_base.clone_from(&self.config.cli_base);
             if renamed {
                 self.items_changed();
             }

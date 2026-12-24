@@ -1007,6 +1007,31 @@ fn a_base_that_does_not_resolve_leaves_the_one_from_the_command_line() {
     assert_ne!(text_of_key(&rt, "overview-base"), "origin/main");
 }
 
+/// A base chosen on the page belongs to its item: it is there again after other work, also
+/// where the command line named another.
+#[test]
+fn a_chosen_base_is_there_again_after_a_comparison() {
+    let mut fx = behind_fixture();
+    fx.config.cli_base = Some("main".into());
+    let mut rt = overview_of(&fx);
+    let own = rt.state.open_items.active().expect("an item");
+    click(&mut rt, "overview-compare-upstream");
+    settle(&mut rt);
+    assert_eq!(text_of_key(&rt, "overview-base"), "origin/main");
+    // The branches are listed for the switcher.
+    press(&mut rt, Key::Text("l".into()), command());
+    settle(&mut rt);
+    rt.update(|s, _| s.compare_branch("refs/heads/main"));
+    settle(&mut rt);
+    assert_ne!(rt.state.open_items.active(), Some(own));
+
+    rt.update(move |s, _| s.switch_to_item(own));
+    settle(&mut rt);
+    assert_eq!(rt.state.open_items.active(), Some(own));
+    assert_eq!(rt.state.tab(), WindowTab::Overview);
+    assert_eq!(text_of_key(&rt, "overview-base"), "origin/main");
+}
+
 #[test]
 fn a_fetched_pull_request_takes_the_note_of_a_failure_away() {
     let (_fx, mut rt) = page_of(SamplePage::PullRequest, SampleHost::Offline);
