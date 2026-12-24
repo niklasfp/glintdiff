@@ -286,8 +286,8 @@ that are kept. An entry that is used once a day is among the first to go, so col
 likely; the longer nightly limit below is what makes them pass. A run started by hand without
 the nightly switch still restores the plain key, whose Windows and macOS entries nothing
 refreshes any more: after a week such a run is cold on Windows and macOS, and so is the first one
-of a branch. Its desktop job may take 45 minutes: building takes about 17 of them on a cold
-Windows and the tests about 15 more, and a job stopped by its limit saves no cache for the next
+of a branch. Its desktop job may take 60 minutes: building takes about 23 of them on a cold
+Windows and the tests up to 22 more, and a job stopped by its limit saves no cache for the next
 run.
 
 A pull request and a push allow the desktop job 25 minutes, and every run but a nightly allows

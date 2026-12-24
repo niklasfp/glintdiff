@@ -329,9 +329,9 @@ jobs:
     # limit; the larger one also covers a fully cold Windows night (44 minutes measured on a cold
     # one, with the release build itself 22 of them).
     # A run started by hand is often the first of its branch, with no Windows or macOS cache to
-    # restore: a cold Windows build takes about 17 minutes there and the tests about 15 more. A job
-    # stopped by its limit saves no cache, so with 25 the next run would be as cold.
-    timeout-minutes: ${{ (github.event_name == 'schedule' || inputs.nightly) && 75 || github.event_name == 'workflow_dispatch' && 45 || 25 }}
+    # restore: a cold Windows build takes about 23 minutes there and the tests up to 22 more. A job
+    # stopped by its limit saves no cache, so with too little the next run would be as cold.
+    timeout-minutes: ${{ (github.event_name == 'schedule' || inputs.nightly) && 75 || github.event_name == 'workflow_dispatch' && 60 || 25 }}
     strategy:
       fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
