@@ -22,6 +22,7 @@ use rune_kit::Kit;
 
 use crate::finish_ui::{FinishUi, SideForm};
 use crate::frame_ui::WindowTab;
+use crate::list_header::menu_arrow;
 use crate::review_bar::BarUi;
 use crate::rows::NavRows;
 use crate::split_room::{PutAway, SPLIT_KEY, SplitNote, SplitRoom};
@@ -808,12 +809,7 @@ pub(crate) fn scope_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<
                     .font(theme.small(kit))
                     .color(theme.ink),
             )
-            .child(
-                text("▾")
-                    .font(theme.small(kit))
-                    .color(theme.muted)
-                    .a11y_hidden(),
-            ),
+            .child(menu_arrow(theme)),
     )
 }
 

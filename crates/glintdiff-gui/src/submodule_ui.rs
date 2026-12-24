@@ -18,6 +18,9 @@ use crate::{AppState, MainViewMode};
 /// Key of the card that states a submodule pointer change in the diff pane.
 pub const POINTER_CARD_KEY: &str = "submodule-pointer";
 
+/// Why a submodule does not open in the editor.
+pub(crate) const NO_EDITOR_FOR_SUBMODULE: &str = "A submodule has no file to open in an editor.";
+
 impl AppState {
     /// Whether the main pane shows a submodule pointer: a row with no file behind it, so
     /// there is no source to switch to, no full file to expand and nothing to open in an
@@ -54,7 +57,7 @@ impl AppState {
     pub(crate) fn refuse_editor_at_submodule(&mut self) -> bool {
         let refuse = self.shows_submodule_path();
         if refuse {
-            self.status_message = Some("A submodule has no file to open in an editor.".to_string());
+            self.status_message = Some(NO_EDITOR_FOR_SUBMODULE.to_string());
         }
         refuse
     }

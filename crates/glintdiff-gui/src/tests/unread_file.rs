@@ -268,3 +268,29 @@ fn the_other_side_shows_the_file_of_a_commit_that_could_not_be_read() {
     assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::Changes);
     assert_eq!(rt.state.shown_path(), Some(files[1].as_str()));
 }
+
+#[test]
+fn e_says_why_the_editor_does_not_open_what_could_not_be_read() {
+    // The file of a commit can be on disk as well, in another version.
+    let (_fx, mut rt, _files) = unread_file_of_a_commit(0);
+    with_an_editor(&mut rt);
+    text_key(&mut rt, "e");
+    let said = rt.state.status_message.clone();
+    assert_eq!(
+        said.as_deref(),
+        Some(glintdiff_core::refs::VERSION_EDITOR_REFUSAL)
+    );
+
+    // A submodule, one that took the place of a file, and one that was removed.
+    for path in ["vendor/dep", "tool", "vendor/gone"] {
+        let fx = create_submodule_fixture();
+        let mut rt = window(&fx);
+        with_an_editor(&mut rt);
+        rt.update(move |s, _| s.select_file(path));
+        fail(&mut rt, WorkerTask::File);
+        assert!(rt.find(EDITOR_KEY).is_none(), "{path}");
+        text_key(&mut rt, "e");
+        let said = rt.state.status_message.clone().unwrap_or_default();
+        assert_eq!(said, crate::submodule_ui::NO_EDITOR_FOR_SUBMODULE, "{path}");
+    }
+}

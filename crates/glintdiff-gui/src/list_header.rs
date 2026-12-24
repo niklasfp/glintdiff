@@ -39,6 +39,25 @@ static ORDER_ICON: Icon = Icon {
     body: r#"<path d="M4.5 3V12M4.5 12L2.5 10M4.5 12L6.5 10M8.5 4H13M8.5 7.5H12M8.5 11H11" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+static MENU_ARROW: Icon = Icon {
+    name: "glintdiff-menu-arrow",
+    view: 10.0,
+    body: r#"<path d="M2 2.7H8L5 9Z" fill="currentColor"/>"#,
+};
+
+/// The arrow of a button that opens a menu. It is drawn and not written: the fonts of some
+/// systems have a much wider one, which takes the room of the words beside it.
+pub(crate) fn menu_arrow(theme: &GuiTheme) -> El {
+    icon(&MENU_ARROW, menu_arrow_side(theme))
+        .color(theme.muted)
+        .a11y_hidden()
+}
+
+/// How wide [`menu_arrow`] is.
+pub(crate) fn menu_arrow_side(theme: &GuiTheme) -> f32 {
+    theme.fonts.small.size / 2.0
+}
+
 /// What the lists of files hold beyond their rows.
 #[derive(Default)]
 pub struct ListUi {
@@ -378,8 +397,9 @@ fn changed_line(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 pub(crate) fn order_button(s: &AppState, beside: f32, theme: &GuiTheme, kit: &Kit) -> El {
     let label = format!("Order: {}", s.list_order().label());
     let width = |words: &str| rune::text::measure(words, &[], theme.small(kit), None).0;
+    let words = width(&label) + ORDER_GAP + menu_arrow_side(theme);
     // The border and the gap before the button too.
-    let named = width(&label) + width("▾") + ORDER_GAP + 2.0 * ORDER_INSET + 2.0 + CHIP_GAP;
+    let named = words + 2.0 * ORDER_INSET + 2.0 + CHIP_GAP;
     let room = s.list_width() - 2.0 * INSET - 2.0;
     let button = row()
         .key(ORDER_BUTTON_KEY)
@@ -412,12 +432,7 @@ pub(crate) fn order_button(s: &AppState, beside: f32, theme: &GuiTheme, kit: &Ki
                 .font(theme.small(kit))
                 .color(theme.ink_secondary),
         )
-        .child(
-            text("▾")
-                .font(theme.small(kit))
-                .color(theme.muted)
-                .a11y_hidden(),
-        )
+        .child(menu_arrow(theme))
 }
 
 /// Which files of the repository are shown.

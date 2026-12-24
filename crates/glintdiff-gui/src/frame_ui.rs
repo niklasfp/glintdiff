@@ -33,6 +33,7 @@ use crate::focus_ui::{
 };
 use crate::history_ui::{COMMIT_INSPECTOR_KEY, COMMIT_SCROLL_KEY, CommitFile, CommitInspector};
 use crate::links_ui::link_label;
+use crate::list_header::{menu_arrow, menu_arrow_side};
 use crate::open_items::HistoryPlace;
 use crate::panel_toggle::{SidePanel, toggle_button};
 use crate::places::MainPlace;
@@ -1656,7 +1657,7 @@ fn name_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> (El, f32) {
     const GAP: f32 = 6.0;
     let side = theme.fonts.small.line_height;
     let advance = |words: &str, font| rune::text::advance(words, font).ceil();
-    let mut width = 2.0 * INSET + GAP + advance("▾", theme.small(kit));
+    let mut width = 2.0 * INSET + GAP + menu_arrow_side(theme).ceil();
     let mut name = row().gap(GAP).center_y().min_w(0.0).shrink();
     let strong = |label: String| {
         text(label)
@@ -1757,12 +1758,7 @@ fn name_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> (El, f32) {
         .cursor(Cursor::Pointer)
         .on_press(|st: &mut AppState| st.toggle_switcher(SwitcherFrom::Name))
         .child(name)
-        .child(
-            text("▾")
-                .font(theme.small(kit))
-                .color(theme.muted)
-                .a11y_hidden(),
-        );
+        .child(menu_arrow(theme));
     (button, width)
 }
 

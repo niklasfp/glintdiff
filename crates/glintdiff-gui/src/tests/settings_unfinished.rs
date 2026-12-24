@@ -9,8 +9,7 @@ use crate::quit_ui::{QUIT_DIALOG_KEY, QUIT_DISCARD_KEY};
 use crate::settings::SettingsSection;
 use glintdiff_core::assistant_setup::{AssistantField, short_choices};
 use glintdiff_core::config::{
-    ACP_AGENT_PRESETS, AppConfig, AssistantBackend, AtlassianBackend, GitHubBackend,
-    McpServerConfig,
+    ACP_AGENT_PRESETS, AssistantBackend, AtlassianBackend, GitHubBackend, McpServerConfig,
 };
 use glintdiff_core::config_paths::ConfigPaths;
 use glintdiff_core::provider_setup::ConnectionMethod;
@@ -376,6 +375,7 @@ fn a_byte_order_mark_in_front_of_the_views_is_no_problem() {
 #[cfg(unix)]
 #[test]
 fn settings_that_could_not_be_moved_are_read_where_they_were_at_the_next_start() {
+    use glintdiff_core::config::AppConfig;
     use std::os::unix::fs::PermissionsExt;
 
     let old_text = "[diff]\ncontext_lines = 7\n";

@@ -312,7 +312,13 @@ fn a_rows_button_and_its_menu_do_what_its_keys_do() {
                 "compare" => assert!(compared(&rt.state).is_some(), "{row:?}"),
                 "files" => assert!(rt.state.is_read_only_browse(), "{row:?}"),
                 "open" => assert_eq!(rt.state.open_items.items().len(), 2, "{row:?}"),
-                "copy-path" => assert!(copied.unwrap().ends_with("/linked")),
+                "copy-path" => {
+                    let copied = copied.expect("the path is copied");
+                    assert!(
+                        std::path::Path::new(&copied).ends_with("linked"),
+                        "{copied}"
+                    );
+                }
                 _ => assert_eq!(
                     copied,
                     rt.state

@@ -2874,7 +2874,8 @@ impl Candidate {
 struct DiskProbe {
     /// Size and "over the load cap" of the file there, if there is one.
     file: Option<(u64, bool)>,
-    /// The file has the content of the base's blob: no net change (edited, then reverted).
+    /// The file has the content of the base's blob, as it is or as Git would store it (see
+    /// [`is_base_with_crlf`]): no net change (edited, then reverted).
     same_as_base: bool,
     /// The file starts like a binary one (see [`sniff_binary`]). A row has this before its
     /// stats, so that it is in the triage group of binary files from the start.
@@ -2883,7 +2884,8 @@ struct DiskProbe {
 
 /// Looks at a candidate's path on disk. The file is read whole only when it has the size of
 /// the base's blob, which is the only way it can have its content; of any other file at most
-/// the first `BINARY_SNIFF_BYTES` are read, to see whether it is binary.
+/// the first `BINARY_SNIFF_BYTES` are read, to see whether it is binary, unless those say that
+/// it could be the base's with other line endings.
 fn probe_candidate(
     repo: &gix::Repository,
     workdir: &Path,
@@ -2893,7 +2895,7 @@ fn probe_candidate(
     let file = disk_file(&disk_path)?;
     // What the whole read below says about the file being binary, when there is one.
     let mut read_binary = None;
-    let same_as_base = match (candidate.base_file(), file) {
+    let mut same_as_base = match (candidate.base_file(), file) {
         // A file over the load cap is not compared and stays listed.
         (Some(base), Some((size, false))) if blob_size(repo, base)? == size => {
             match read_workdir_bounded(&disk_path, TEXT_READ_CAP)? {
@@ -2907,9 +2909,17 @@ fn probe_candidate(
         _ => false,
     };
     let binary = match file {
-        Some((size, false)) if size > 0 && !same_as_base => {
-            read_binary.unwrap_or_else(|| sniff_binary(&disk_path))
-        }
+        Some((size, false)) if size > 0 && !same_as_base => match read_binary {
+            Some(binary) => binary,
+            None => {
+                let head = read_head(&disk_path);
+                let binary = is_binary_bytes(&head);
+                if !binary && has_crlf(&head) {
+                    same_as_base = is_base_with_crlf(repo, &disk_path, candidate, size)?;
+                }
+                binary
+            }
+        },
         _ => false,
     };
     Ok(DiskProbe {
@@ -2919,29 +2929,101 @@ fn probe_candidate(
     })
 }
 
-/// Whether the file at `path` starts like a binary one: the test [`is_binary_bytes`] makes,
-/// on the bytes it looks at. Reads at most `BINARY_SNIFF_BYTES` (8 KiB), and only of what
-/// `lstat` says is a regular file: not a symbolic link (whose content is its target), a
-/// directory, a pipe or a device. Like every read of the working tree here it looks first and
-/// opens second, so a path that is swapped in between is opened as what it has become. A file
-/// that cannot be read is not binary here; reading it for its stats reports why.
-fn sniff_binary(path: &Path) -> bool {
+/// The first `BINARY_SNIFF_BYTES` (8 KiB) of the file at `path`, for the test
+/// [`is_binary_bytes`] makes on them. Reads only what `lstat` says is a regular file: not a
+/// symbolic link (whose content is its target), a directory, a pipe or a device. Like every
+/// read of the working tree here it looks first and opens second, so a path that is swapped in
+/// between is opened as what it has become. Empty for a file that cannot be read; reading it
+/// for its stats reports why.
+fn read_head(path: &Path) -> Vec<u8> {
     let is_regular = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file());
-    if !is_regular {
-        return false;
+    let mut head = Vec::with_capacity(BINARY_SNIFF_BYTES);
+    let read = is_regular
+        && File::open(path).is_ok_and(|file| {
+            file.take(BINARY_SNIFF_BYTES as u64)
+                .read_to_end(&mut head)
+                .is_ok()
+        });
+    if !read {
+        head.clear();
     }
-    let Ok(file) = File::open(path) else {
+    head
+}
+
+/// Whether the file at `path` starts like a binary one. A file that cannot be read is not.
+fn sniff_binary(path: &Path) -> bool {
+    is_binary_bytes(&read_head(path))
+}
+
+/// Whether the attributes of `path` name no filter driver (`filter=lfs`), a program that
+/// converting the file would start. `status` starts one too, but not for a file whose size is
+/// another than the index has, so it may be that nothing has started it for this file.
+fn has_no_filter_driver(repo: &gix::Repository, path: &str) -> bool {
+    use gix::worktree::stack::state::attributes::Source;
+
+    let Ok(index) = repo.index_or_empty() else {
         return false;
     };
-    let mut head = Vec::with_capacity(BINARY_SNIFF_BYTES);
-    if file
-        .take(BINARY_SNIFF_BYTES as u64)
-        .read_to_end(&mut head)
-        .is_err()
-    {
+    let Ok(mut stack) = repo.attributes_only(&index, Source::WorktreeThenIdMapping) else {
         return false;
+    };
+    let mut found = stack.selected_attribute_matches(["filter"]);
+    let Ok(platform) = stack.at_path(Path::new(path), None) else {
+        return false;
+    };
+    platform.matching_attributes(&mut found);
+    let names_driver = |state| matches!(state, gix::attrs::StateRef::Value(_));
+    !found
+        .iter_selected()
+        .any(|attribute| names_driver(attribute.assignment.state))
+}
+
+fn has_crlf(bytes: &[u8]) -> bool {
+    bytes.windows(2).any(|pair| pair == b"\r\n")
+}
+
+/// Whether the file at `path`, `size` bytes long, is the base's blob but for the `\r\n` its
+/// lines end with, and Git takes those out when it stores the file, as Git for Windows does
+/// unless it is told otherwise. To Git such a file is not changed. The file is read whole only
+/// when its size allows for it, and Git's configuration only when the content is the base's. No
+/// program is started for it: a file with a filter driver stays listed.
+fn is_base_with_crlf(
+    repo: &gix::Repository,
+    path: &Path,
+    candidate: &Candidate,
+    size: u64,
+) -> Result<bool> {
+    let Some(base) = candidate.base_file() else {
+        return Ok(false);
+    };
+    let base_size = blob_size(repo, base)?;
+    if size <= base_size || size > base_size * 2 {
+        return Ok(false);
     }
-    is_binary_bytes(&head)
+    let Some((bytes, _, false)) = read_workdir_bounded(path, TEXT_READ_CAP)? else {
+        return Ok(false);
+    };
+    let mut stored = Vec::with_capacity(bytes.len());
+    for (at, &byte) in bytes.iter().enumerate() {
+        if byte != b'\r' || bytes.get(at + 1) != Some(&b'\n') {
+            stored.push(byte);
+        }
+    }
+    if stored.len() as u64 != base_size || blob_id_of(repo, &stored)? != base {
+        return Ok(false);
+    }
+    if !has_no_filter_driver(repo, &candidate.path) {
+        return Ok(false);
+    }
+    // A configuration Git itself would refuse says nothing about the file: it stays listed.
+    let Ok((mut pipeline, index)) = repo.filter_pipeline(None) else {
+        return Ok(false);
+    };
+    let mut as_git = Vec::with_capacity(stored.len());
+    let converted = pipeline
+        .convert_to_git(&bytes[..], Path::new(&candidate.path), &index)
+        .is_ok_and(|mut outcome| outcome.read_to_end(&mut as_git).is_ok());
+    Ok(converted && as_git == stored)
 }
 
 fn blob_size(repo: &gix::Repository, oid: gix::ObjectId) -> Result<u64> {

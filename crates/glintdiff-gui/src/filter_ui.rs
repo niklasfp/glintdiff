@@ -21,6 +21,7 @@ use rune::{
 use rune_kit::{Kit, TextInput};
 
 use crate::home_ui::HOME_KEY;
+use crate::list_header::{menu_arrow, menu_arrow_side};
 use crate::review_queue_ui::{QUEUE_FILTER_KEY, queue_button};
 use crate::settings::views::VIEW_QUERY_INPUT_KEY;
 use crate::theme::GuiTheme;
@@ -467,7 +468,7 @@ pub(crate) fn filter_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
     let ink = if set { theme.accent } else { theme.ink };
     // A whole number of points, so that the field beside it starts at the same place always.
     let words = |words: &str| rune::text::measure(words, &[], theme.small(kit), None).0;
-    let width = (words("Filter") + words("▾") + 27.0).ceil();
+    let width = (words("Filter") + menu_arrow_side(theme) + 27.0).ceil();
     let button = row()
         .key(FILTER_BUTTON_KEY)
         .role("button")
@@ -489,12 +490,7 @@ pub(crate) fn filter_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
         .cursor(Cursor::Pointer)
         .on_press(|st: &mut AppState| st.toggle_filter_menu())
         .child(text("Filter").font(theme.small(kit)).color(ink))
-        .child(
-            text("▾")
-                .font(theme.small(kit))
-                .color(theme.muted)
-                .a11y_hidden(),
-        );
+        .child(menu_arrow(theme));
     GuiTheme::beside_field(button, kit)
 }
 
