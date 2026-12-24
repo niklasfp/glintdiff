@@ -104,6 +104,17 @@ fn a_wide_pane_has_one_line_with_every_button_in_it() {
 }
 
 #[test]
+fn the_scene_of_the_menu_shows_it() {
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    scene_named("file-more")(&mut state);
+    let mut rt = polled_window(state);
+    settle(&mut rt);
+    assert!(rt.find(MORE_MENU_KEY).is_some());
+    assert!(rt.find(&FileAct::Editor.row_key()).is_some());
+}
+
+#[test]
 fn the_menu_says_the_names_and_keys_of_what_has_no_room() {
     let fx = create_fixture();
     let mut rt = narrow(&fx);

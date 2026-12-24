@@ -26526,8 +26526,7 @@ fn window_with_dialog(fx: &Fixture, case: &DialogCase) -> (Runtime<AppState>, St
         s.focus_pane(FocusPane::Files, tx);
     });
     if case.name == "file-more" {
-        // The comments take the room of some buttons, which are in the menu then.
-        rt.update(|s, _| s.inspector_open = true);
+        rt.update(|s, _| s.leave_file_no_room());
     }
     frames(&mut rt);
     rt.update(|s, _| (case.open)(s));
@@ -29251,8 +29250,10 @@ fn for_each_scene_in(
     rt.set_system_reduced_motion(reduced_motion);
     for &(scene_name, setup) in workspace_scenes() {
         rt.update(|s, _| {
-            // A scene that hides a pane hides it for itself.
+            // A scene that hides a pane, or makes it wide, does it for itself.
             (s.nav_open, s.inspector_open) = (nav, inspector);
+            s.nav_width = crate::DEFAULT_NAV_WIDTH;
+            s.inspector_width = crate::DEFAULT_INSPECTOR_WIDTH;
             setup(s);
         });
         rt.frame(1.0 / 60.0);

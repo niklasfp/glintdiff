@@ -308,6 +308,14 @@ impl AppState {
         }
     }
 
+    /// The list and the comments, both dragged wide, take the room of some buttons, for a scene
+    /// and the tests.
+    pub(crate) fn leave_file_no_room(&mut self) {
+        self.inspector_open = true;
+        self.inspector_width = crate::MAX_INSPECTOR_WIDTH;
+        self.nav_width = crate::MAX_NAV_WIDTH;
+    }
+
     fn choose_from_file_menu(&mut self, act: FileAct, tx: &mut Tx) {
         self.file_head.menu = None;
         act.run(self, tx);
@@ -599,11 +607,10 @@ pub(crate) fn acts_of_source(s: &AppState, changed: bool, gone: bool) -> Vec<Fil
     .collect()
 }
 
-/// A scene with the menu open. The comments beside the file take the room of some buttons.
+/// A scene with the menu open.
 pub(crate) fn menu_scene(s: &mut AppState) {
     s.main_view_mode = MainViewMode::Diff;
-    s.inspector_open = true;
-    // The pane is wide enough for one line then, which has no room for every button.
+    s.leave_file_no_room();
     s.set_strip_for_scene(false);
     s.file_head.menu = Some(FileAct::Editor);
     s.file_head.menu_of = s.file_of_menu();
