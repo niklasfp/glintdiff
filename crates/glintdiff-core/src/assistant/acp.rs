@@ -1198,9 +1198,9 @@ fn note_paths(
 fn from_worktree(workdir: &Path, paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = Vec::new();
     for path in paths {
-        let path = path.strip_prefix(workdir).unwrap_or(path);
-        if !files.iter().any(|known| known == path) {
-            files.push(path.to_path_buf());
+        let path = crate::paths::from_tree(workdir, path);
+        if !files.contains(&path) {
+            files.push(path);
         }
     }
     files

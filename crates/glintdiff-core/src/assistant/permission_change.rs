@@ -27,7 +27,7 @@ use super::patch_text::{self, Action, Chunk, Fit, Misfit};
 use super::permission_request::named_paths;
 use crate::MAX_FILE_BYTES;
 use crate::diff::{DiffLine, DiffLineKind, DiffOptions, FileDiff, compute_file_diff};
-use crate::paths::shown_in_tree;
+use crate::paths::{from_tree, shown_in_tree};
 use crate::store::is_bidi_control;
 
 /// What a card says above the change.
@@ -298,7 +298,7 @@ pub(crate) fn proposed_change(
 
 /// `path` as the card names it: from the working tree where it lies in it, on one line.
 fn shown_path(workdir: &Path, path: &Path) -> String {
-    one_line(&shown_in_tree(path.strip_prefix(workdir).unwrap_or(path)))
+    one_line(&shown_in_tree(&from_tree(workdir, path)))
 }
 
 /// One change of a file: what it replaces and with what.

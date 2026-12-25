@@ -43,6 +43,12 @@ pub(crate) fn shown_in_tree(path: &Path) -> String {
     }
 }
 
+/// `path` from the working tree `tree`, where it lies in it, and else as it is.
+pub(crate) fn from_tree(tree: &Path, path: &Path) -> PathBuf {
+    let written = plain(path.to_path_buf());
+    written.strip_prefix(tree).unwrap_or(path).to_path_buf()
+}
+
 /// Whether Windows can take `path` for another file than its text says: a part of it has a
 /// `:`, which names a stream of the file before it, or is a name Windows changes or takes for a
 /// device. The `:` of the drive it starts at does not count. Tells from the text alone, on
@@ -154,6 +160,22 @@ mod tests {
         let file = resolved(&folder).unwrap().join("glintdiff.db");
         crate::store::ReviewStore::open(&file).unwrap();
         assert!(folder.join("glintdiff.db").is_file());
+    }
+
+    #[test]
+    fn a_path_is_told_from_the_tree_in_either_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = resolved(dir.path()).unwrap();
+        let file: PathBuf = ["src", "a.txt"].iter().collect();
+        for given in [
+            file.clone(),
+            tree.join(&file),
+            dir.path().canonicalize().unwrap().join(&file),
+        ] {
+            assert_eq!(from_tree(&tree, &given), file, "{given:?}");
+        }
+        let elsewhere = tree.with_file_name("elsewhere").join(&file);
+        assert_eq!(from_tree(&tree, &elsewhere), elsewhere);
     }
 
     #[test]
