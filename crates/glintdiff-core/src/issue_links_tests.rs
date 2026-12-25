@@ -274,7 +274,17 @@ fn switched_off_a_sync_asks_for_no_patterns_and_the_ones_read_before_do_not_coun
         HostSide::Off
     );
 
+    // Settings that could not be read may have it switched off: the same, and it says why.
     config.issue_links.from_host = true;
+    config.issue_links.unread = true;
+    assert_eq!(ws.sync_host_patterns(&config, APP).unwrap(), None);
+    assert_eq!(leads_to(&ws, &config.issue_links), None);
+    let host = ws.issue_links(&config.issue_links, None).unwrap().host;
+    let said = host.status(&Clock::System);
+    assert!(said.contains("settings could not be read"), "{said}");
+    assert!(!said.contains("switched off"), "{said}");
+
+    config.issue_links.unread = false;
     assert_eq!(ws.sync_host_patterns(&config, APP).unwrap(), None);
     let HostSide::Read(read) = ws.issue_links(&on, None).unwrap().host else {
         panic!("asked and not kept");

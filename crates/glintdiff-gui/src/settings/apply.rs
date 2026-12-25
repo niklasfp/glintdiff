@@ -762,8 +762,9 @@ impl AppState {
                 before,
                 after,
             });
-            // The button that was pressed is gone with its row.
+            // The button that was pressed is gone with its row, which can be far below.
             self.pending_focus = Some(super::page::UNDO_KEY);
+            self.settings.scroll_to = Some(super::page::UNDO_KEY.to_string());
         }
     }
 

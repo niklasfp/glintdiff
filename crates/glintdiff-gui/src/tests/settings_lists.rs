@@ -3,12 +3,12 @@
 
 use super::settings::{SettingsFile, retype, search, show, start, window_at};
 use super::*;
-use crate::settings::SettingsSection;
 use crate::settings::labels::LABEL_NAME_INPUT_KEY;
 use crate::settings::patterns::PATTERN_PREFIX_INPUT_KEY;
 use crate::settings::views::{
     HOME_VIEW_SELECT_KEY, VIEW_NAME_INPUT_KEY, VIEW_QUERY_CHECK_KEY, VIEW_QUERY_INPUT_KEY,
 };
+use crate::settings::{SETTINGS_CONTENT_KEY, SettingsSection};
 use glintdiff_core::autolinks::Autolink;
 use glintdiff_core::comment_label_settings::LabelRowId;
 use glintdiff_core::comment_labels::LabelIcon;
@@ -672,6 +672,69 @@ fn a_label_is_added_moved_and_removed_and_the_composer_offers_it_at_once() {
         .map(|l| text_of_key(&rt, &format!("{}-label", crate::views::composer_tag_key(l))))
         .collect();
     assert_eq!(names, ["Comment", "Security", "Praise"]);
+}
+
+#[test]
+fn undo_is_brought_into_view_when_a_row_far_down_is_removed() {
+    let fx = create_fixture();
+    let mut text = String::new();
+    for at in 0..60 {
+        text.push_str(&format!(
+            "[[issue_links.patterns]]\nkey_prefix = \"A{at}-\"\n\
+             url_template = \"https://x.example.com/<num>\"\n\n"
+        ));
+    }
+    for at in [0, 30, 59] {
+        let file = SettingsFile::new(&text);
+        let mut rt = patterns_window(&fx, &file);
+        rt.update(|_, tx| tx.scroll_into_view(format!("row-settings-pattern-all-{at}")));
+        settle(&mut rt);
+        click_shown(&mut rt, &format!("settings-pattern-all-{at}-remove"));
+        assert_eq!(file.config().issue_links.patterns.len(), 59);
+        assert_eq!(focused_element(&rt).as_deref(), Some("settings-undo"));
+        let [_, top, _, height] = rect_of_key(&rt, SETTINGS_CONTENT_KEY);
+        let [_, y, _, h] = rect_of_key(&rt, "settings-undo");
+        assert!(
+            y >= top && y + h <= top + height,
+            "{at}: {y} in {top}+{height}"
+        );
+    }
+}
+
+#[test]
+fn a_host_is_not_asked_while_the_settings_cannot_be_read_and_that_is_no_change() {
+    let fx = create_fixture();
+    let damaged = "[issue_links\nfrom_host = false\n";
+    let file = SettingsFile::new(damaged);
+    let mut rt = patterns_window(&fx, &file);
+    let host_says = |rt: &Runtime<AppState>| {
+        let config = &rt.state.app_config.issue_links;
+        rt.state
+            .patterns_ui
+            .form
+            .host_status(config, &rt.state.clock)
+    };
+    let not_read = "The host is not asked for its patterns, and none counts, because the \
+                    settings could not be read.";
+    let drawn = drawn_text(&rt);
+    assert!(!drawn.contains("changed from the default"), "{drawn}");
+    assert!(!drawn.contains("Reset these"), "{drawn}");
+    assert!(rt.find(crate::settings::FILE_PROBLEM_KEY).is_some());
+    assert_eq!(host_says(&rt), not_read);
+
+    // A change of something else reads nothing.
+    assert!(
+        rt.state
+            .change_setting(SettingId::ContextLines, |c| c.diff.context_lines = 9)
+    );
+    settle(&mut rt);
+    assert_eq!(host_says(&rt), not_read);
+
+    // Once the file is read, it is the switch that counts.
+    std::fs::write(&file.path, damaged.replace("links", "links]")).unwrap();
+    click_shown(&mut rt, "settings-file-retry");
+    assert!(host_says(&rt).contains("switched off"));
+    assert!(drawn_text(&rt).contains("1 changed from the default"));
 }
 
 #[test]

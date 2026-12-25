@@ -890,7 +890,10 @@ impl ChangeTracker {
                 *providers = ProviderSetups::from_config(draft);
             }
             Section::Assistant => draft.assistant = AssistantConfig::default(),
-            Section::Patterns => draft.issue_links = self.default.issue_links.clone(),
+            Section::Patterns => {
+                self.reset_to_default(draft, providers, SettingId::IssueLinkPatterns);
+                self.reset_to_default(draft, providers, SettingId::IssueLinksFromHost);
+            }
         }
     }
 
@@ -906,7 +909,10 @@ impl ChangeTracker {
         // Keys of earlier versions no row shows: what the user wrote stays in the file.
         let home_suggestions = draft.review_queue.home_suggestions.take();
         let home_filter = draft.review_queue.home_filter.take();
+        // Settings that could not be read are not read now either.
+        let unread = draft.issue_links.unread;
         *draft = self.default.clone();
+        draft.issue_links.unread = unread;
         draft.review_queue.home_suggestions = home_suggestions;
         draft.review_queue.home_filter = home_filter;
         if let Some(animations) = animations {
@@ -2390,6 +2396,20 @@ mod tests {
         assert_eq!(draft.issue_links.patterns, saved.issue_links.patterns);
         tracker.reset_section(&mut draft, &mut providers, Section::Patterns);
         assert!(draft.issue_links.is_default());
+    }
+
+    #[test]
+    fn settings_that_could_not_be_read_count_as_no_change_and_no_reset_reads_them() {
+        let mut saved = AppConfig::default();
+        saved.issue_links.unread = true;
+        let (tracker, mut draft, mut providers) = opened_on(&saved);
+        let changes = tracker.changes(&draft, &providers);
+        assert_eq!(changes.counts(Section::Patterns), Counts::default());
+        assert_eq!(changes.total(), Counts::default());
+        tracker.reset_section(&mut draft, &mut providers, Section::Patterns);
+        assert!(draft.issue_links.unread);
+        tracker.reset_all(&mut draft, &mut providers);
+        assert!(draft.issue_links.unread);
     }
 
     #[test]

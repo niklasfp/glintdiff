@@ -45,7 +45,7 @@ use crate::references::{
 use crate::review_queue::detail::{DetailCache, PreparedDetail};
 use crate::review_queue::{CiRollup, DiffSize, Known, QueueItem, QueueItemKey, ReviewQueue};
 use crate::store::ReviewStore;
-use crate::visible_text::is_hidden;
+use crate::visible_text::is_left_out_of_titles;
 
 /// How long the pointer rests on a link before its details are fetched.
 pub const DWELL: Duration = Duration::from_millis(300);
@@ -748,7 +748,7 @@ pub fn card_line(text: &str, max_chars: usize) -> String {
     let mut out: Vec<char> = Vec::new();
     let mut pending_space = false;
     for ch in text.chars() {
-        if ch.is_whitespace() || ch.is_control() || is_hidden(ch) {
+        if ch.is_whitespace() || ch.is_control() || is_left_out_of_titles(ch) {
             pending_space = !out.is_empty();
             continue;
         }
@@ -1739,6 +1739,17 @@ mod tests {
             "a evil x y"
         );
         assert_eq!(card_line("abcdefghij", 5), "abcd…");
+        // Selectors that say how a character is drawn, and the tags a flag is made of.
+        let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+        for whole in [
+            "辻\u{E0100}さん",
+            "葛\u{FE00}城",
+            "ᠭ\u{180B}ᠠ",
+            "❤\u{FE0F}",
+            england,
+        ] {
+            assert_eq!(card_line(whole, 40), whole);
+        }
         assert_eq!(card_line("\u{1b}[31mred", 40), "[31mred");
     }
 

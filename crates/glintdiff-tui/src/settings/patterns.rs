@@ -9,7 +9,7 @@
 use glintdiff_core::autolink_settings::{
     ABOUT, ADD_LABEL, ALL_ABOUT, ALL_EMPTY, ALL_HEADING, APPLIES_AT_ONCE, EMPTY, FROM_HOST_HINT,
     FROM_HOST_LABEL, NO_REPOSITORY, NoticeKind, ORDER, Outcome, PatternChange, PatternField,
-    PatternForm, PatternId, PatternRow, PatternScope,
+    PatternForm, PatternId, PatternRow, PatternScope, SETTINGS_UNREAD,
 };
 use glintdiff_core::comment_time::Clock;
 use glintdiff_core::issue_links::{IssueLinksConfig, PatternSource};
@@ -289,6 +289,11 @@ impl SettingsOverlayState {
     }
 }
 
+/// Draws a row the cursor can rest on: its place among them, the setting whose change marker it
+/// has, its label, value and hint. The section works its rows out once and hands each over, so
+/// nothing here asks for the setting by its place.
+type DrawRow<'d, 'a> = &'d dyn Fn(usize, Option<SettingId>, &str, String, &str) -> Line<'a>;
+
 /// What the section is drawn from.
 pub(super) struct Shown<'s> {
     pub form: &'s PatternForm,
@@ -304,12 +309,12 @@ pub(super) struct Shown<'s> {
 
 /// Appends the section body: the patterns for all repositories with the switch for those of the
 /// host, then the repository's own and its host's, each with what the last action on it did,
-/// and what a pattern is.
+/// and what a pattern is. Answers with the line each row the cursor can rest on is on.
 pub(super) fn push_lines<'a>(
     lines: &mut Vec<Line<'a>>,
     shown: &Shown<'_>,
-    field_row: &dyn Fn(usize, &str, String, &str) -> Line<'a>,
-) {
+    draw: DrawRow<'_, 'a>,
+) -> Vec<usize> {
     let Shown {
         form,
         all,
@@ -325,10 +330,11 @@ pub(super) fn push_lines<'a>(
         .add_modifier(Modifier::BOLD);
     let rows = form.rows(all);
     let of = |source| rows.iter().filter(move |row| row.id.source == source);
-    let mut at = 0;
-    let mut next = || {
-        at += 1;
-        at - 1
+    let mut drawn = Vec::with_capacity(rows.len() + 3);
+    // The place of the row that is about to be drawn on this line.
+    let mut next = |line: usize| {
+        drawn.push(line);
+        drawn.len() - 1
     };
 
     let changed = Style::default().fg(super::state_color(theme, *change));
@@ -339,51 +345,59 @@ pub(super) fn push_lines<'a>(
     ]));
     lines.push(Line::styled(format!("   {ALL_ABOUT}"), muted));
     for row in of(PatternSource::AllRepositories) {
-        push_pattern(lines, row, (next(), *cursor), theme, field_row);
+        let at = next(lines.len());
+        push_pattern(lines, row, (at, *cursor), theme, draw);
     }
     lines.push(if all.patterns.is_empty() {
         Line::styled(format!("   {ALL_EMPTY}"), muted)
     } else {
         Line::styled(format!("     {KEYS}"), muted)
     });
-    lines.push(add_row(
-        form,
-        PatternScope::AllRepositories,
-        next(),
-        field_row,
-    ));
+    let at = next(lines.len());
+    lines.push(add_row(form, PatternScope::AllRepositories, at, draw));
     let unsaved = change.is_unsaved();
     push_notice(lines, form, PatternScope::AllRepositories, unsaved, theme);
-    lines.push(field_row(
-        next(),
+    lines.push(draw(
+        next(lines.len()),
+        Some(SettingId::IssueLinksFromHost),
         FROM_HOST_LABEL,
         super::bool_badge(all.from_host),
         "",
     ));
-    lines.push(Line::styled(format!("     {FROM_HOST_HINT}"), muted));
+    lines.push(if all.unread {
+        Line::styled(
+            format!("     ! {SETTINGS_UNREAD}"),
+            Style::default().fg(theme.warn),
+        )
+    } else {
+        Line::styled(format!("     {FROM_HOST_HINT}"), muted)
+    });
     lines.push(Line::raw(""));
 
     let Some(repository) = &form.repository else {
         lines.push(Line::styled(format!("   {NO_REPOSITORY}"), muted));
-        return;
+        return drawn;
     };
     lines.push(Line::styled(format!("   {repository}"), heading));
     lines.push(Line::styled(format!("   {APPLIES_AT_ONCE}"), muted));
     let mut none = true;
     for row in of(PatternSource::Repository) {
         none = false;
-        push_pattern(lines, row, (next(), *cursor), theme, field_row);
+        let at = next(lines.len());
+        push_pattern(lines, row, (at, *cursor), theme, draw);
     }
     lines.push(if none {
         Line::styled(format!("   {EMPTY}"), muted)
     } else {
         Line::styled(format!("     {KEYS} (asks first)"), muted)
     });
-    lines.push(add_row(form, PatternScope::Repository, next(), field_row));
+    let at = next(lines.len());
+    lines.push(add_row(form, PatternScope::Repository, at, draw));
     push_notice(lines, form, PatternScope::Repository, false, theme);
     lines.push(Line::raw(""));
     for row in of(PatternSource::Host) {
-        push_pattern(lines, row, (next(), *cursor), theme, field_row);
+        let at = next(lines.len());
+        push_pattern(lines, row, (at, *cursor), theme, draw);
     }
     lines.push(Line::styled(
         format!("   {}", form.host_status(all, clock)),
@@ -394,6 +408,7 @@ pub(super) fn push_lines<'a>(
     for sentence in ABOUT.into_iter().chain([ORDER]) {
         lines.push(Line::styled(format!("   {sentence}"), muted));
     }
+    drawn
 }
 
 /// One pattern: its prefix, its template and the kind of its references, with the host it comes
@@ -404,15 +419,16 @@ fn push_pattern<'a>(
     row: &PatternRow,
     (index, cursor): (usize, usize),
     theme: &TuiTheme,
-    field_row: &dyn Fn(usize, &str, String, &str) -> Line<'a>,
+    draw: DrawRow<'_, 'a>,
 ) {
     let kind = row.reference_label();
     let hint = match &row.from_host {
         Some(host) => format!("{kind} · from {host}"),
         None => kind.to_string(),
     };
-    lines.push(field_row(
+    lines.push(draw(
         index,
+        None,
         &row.shown_prefix(),
         row.shown_template(),
         &hint,
@@ -441,7 +457,7 @@ fn add_row<'a>(
     form: &PatternForm,
     scope: PatternScope,
     index: usize,
-    field_row: &dyn Fn(usize, &str, String, &str) -> Line<'a>,
+    draw: DrawRow<'_, 'a>,
 ) -> Line<'a> {
     let draft = &form.draft;
     let hint = if draft.is_blank() || draft.editing.is_some() || draft.scope != scope {
@@ -449,7 +465,7 @@ fn add_row<'a>(
     } else {
         format!("continues with {} → {}", draft.prefix, draft.template)
     };
-    field_row(index, ADD_LABEL, "[Enter]".to_string(), &hint)
+    draw(index, None, ADD_LABEL, "[Enter]".to_string(), &hint)
 }
 
 /// What the last action on the patterns of this scope did. While they are `unsaved` it has

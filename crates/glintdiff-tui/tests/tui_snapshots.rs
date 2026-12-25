@@ -10407,6 +10407,94 @@ fn the_issue_links_section_says_which_pattern_is_not_used_and_what_the_host_has(
     assert!(!screen.contains(why), "{screen}");
 }
 
+/// Settings at the issue links, with `count` patterns of the host.
+fn many_host_patterns(model: &mut AppModel, ws: &mut ReviewWorkspace, count: usize) {
+    use glintdiff_core::autolink_settings::PatternForm;
+    use glintdiff_core::autolinks::Autolink;
+    use glintdiff_core::issue_links::{HostPatterns, HostSide};
+
+    open_patterns_section(model, ws);
+    let links = (0..count).map(|at| Autolink {
+        key_prefix: format!("A{at}-"),
+        url_template: "https://forge.example.com/<num>".into(),
+        is_alphanumeric: false,
+    });
+    let host = HostSide::Read(HostPatterns {
+        host_name: "Forge".into(),
+        repository: "acme/widgets".into(),
+        links: links.collect(),
+        read_at: Some(model.clock.now()),
+        ..HostPatterns::default()
+    });
+    if let Overlay::Settings(settings) = &mut model.overlay {
+        let mut form = PatternForm::default();
+        form.set_repository("acme/widgets".into(), Vec::new(), host);
+        settings.patterns = form;
+    }
+}
+
+#[test]
+fn a_thousand_issue_links_are_worked_out_once_for_a_frame() {
+    let (_dir, mut ws) = issue_repo();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    many_host_patterns(&mut model, &mut ws, 1000);
+    let started = std::time::Instant::now();
+    let screen = issue_links_screen(&mut model);
+    assert!(screen.contains("A0-"), "{screen}");
+    let drawn = started.elapsed();
+    if let Overlay::Settings(settings) = &mut model.overlay {
+        settings.search_query = "a999-".into();
+    }
+    let screen = issue_links_screen(&mut model);
+    assert!(screen.contains("A999-"), "{screen}");
+    let searched = started.elapsed() - drawn;
+    // Worked out again for each row, either takes several seconds; once, a fraction of one.
+    let limit = std::time::Duration::from_secs(2);
+    assert!(drawn < limit && searched < limit, "{drawn:?} {searched:?}");
+}
+
+#[test]
+fn a_click_on_an_issue_link_selects_it_also_below_the_example() {
+    let (_dir, mut ws) = issue_repo();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    many_host_patterns(&mut model, &mut ws, 6);
+    let on = |model: &AppModel| match settings_state(model).pattern_cursor() {
+        Some(glintdiff_tui::settings::PatternCursor::Pattern(id)) => id.prefix,
+        other => panic!("{other:?}"),
+    };
+    for prefix in ["A1-", "A4-", "A5-", "A0-"] {
+        let screen = render_to_string(&mut model, 156, 42);
+        let row = cell_of(&screen, prefix, Some("from Forge"));
+        let _ = click(&mut model, row);
+        assert_eq!(on(&model), prefix);
+        // The line with the example is no row.
+        let screen = render_to_string(&mut model, 156, 42);
+        let example = cell_of(&screen, &format!("{prefix}123 →"), None);
+        let _ = click(&mut model, example);
+        assert_eq!(on(&model), prefix);
+    }
+}
+
+#[test]
+fn settings_that_could_not_be_read_are_said_at_the_issue_links_and_are_no_change() {
+    let (_dir, mut ws) = issue_repo();
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("config.toml");
+    std::fs::write(&file, "[issue_links\n").unwrap();
+    let (config, problem) = ConfigPaths::for_file(&file).load_or_defaults();
+    assert!(problem.is_some());
+    let mut model = AppModel::from_workspace(&ws, config, None).unwrap();
+    open_patterns_section(&mut model, &mut ws);
+    let screen = issue_links_screen(&mut model);
+    assert!(screen.contains("The settings could not be read. This may be switched off there"));
+    assert!(screen.contains("because the settings could not be read."));
+    for wrong in ["are switched off", "Modified", "Unsaved", "●", "✱"] {
+        assert!(!screen.contains(wrong), "{wrong}: {screen}");
+    }
+    let settings = settings_state(&model);
+    assert_eq!(settings.changes().total().changed(), 0);
+}
+
 #[test]
 fn opening_a_repository_or_the_issue_links_asks_no_host() {
     let (_dir, mut ws) = issue_repo();

@@ -693,15 +693,21 @@ impl SettingsOverlayState {
 /// change-marker column.
 const CURSOR_MARK: char = '▸';
 
-/// Whether `line` is the field row under the cursor.
 /// The field of the active section drawn on line `line` of its body, if that line is one.
 /// Found by drawing the section with the cursor on each field in turn: the lines are made by
-/// many forms, and this is the one way that never disagrees with them. Only a click asks.
+/// many forms, and this is the one way that never disagrees with them. Only a click asks. The
+/// issue links can be a thousand and move with the cursor, so they say themselves where each
+/// is drawn.
 pub(crate) fn field_at_line(
     model: &AppModel,
     settings: &SettingsOverlayState,
     line: usize,
 ) -> Option<usize> {
+    if settings.section == SettingsSection::Patterns {
+        let shown = shown_patterns(model, settings, &settings.changes());
+        let drawn = patterns::push_lines(&mut Vec::new(), &shown, &|_, _, _, _, _| Line::default());
+        return drawn.iter().position(|drawn| *drawn == line);
+    }
     let mut probe = settings.clone();
     (0..settings.field_count()).find(|&field| {
         probe.field_index = field;
@@ -713,6 +719,25 @@ pub(crate) fn field_at_line(
     })
 }
 
+/// What the issue links section is drawn from.
+fn shown_patterns<'s>(
+    model: &'s AppModel,
+    settings: &'s SettingsOverlayState,
+    changes: &SettingsChanges<'_>,
+) -> patterns::Shown<'s> {
+    let change = changes.state(SettingId::IssueLinkPatterns);
+    patterns::Shown {
+        form: &settings.patterns,
+        all: &settings.draft.issue_links,
+        cursor: settings.field_index,
+        change,
+        change_hint: settings.tracker.hint(SettingId::IssueLinkPatterns, change),
+        clock: model.clock,
+        theme: &model.tui_theme,
+    }
+}
+
+/// Whether `line` is the field row under the cursor.
 fn is_cursor_line(line: &Line<'_>) -> bool {
     line.spans
         .get(1)
@@ -1262,48 +1287,49 @@ fn build_section_lines<'a>(
     let mut lines = Vec::new();
 
     // A row is: change marker, cursor mark, label, value, then its hint.
+    let row_of =
+        |idx: usize, id: Option<SettingId>, label: &str, value: String, hint: &str| -> Line<'a> {
+            let selected = idx == settings.field_index;
+            let state = id.map_or(SettingState::Default, |id| changes.state(id));
+            let cursor = if selected { CURSOR_MARK } else { ' ' };
+            let label_style = if selected {
+                t.cursor_style().add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(t.ink)
+            };
+            let val_style = if selected {
+                t.cursor_style().fg(t.accent_secondary)
+            } else {
+                Style::default().fg(t.accent)
+            };
+            let hint_style = Style::default().fg(t.muted);
+            let mut spans = vec![
+                Span::styled(
+                    state.marker(),
+                    Style::default()
+                        .fg(state_color(t, state))
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("{cursor} {label:<30}"), label_style),
+                Span::styled(format!(" {value} "), val_style),
+            ];
+            // A changed row says what changed instead of repeating its usage hint, which keeps
+            // it on one line.
+            if let Some(note) = id.and_then(|id| settings.tracker.switch_note(&settings.draft, id))
+            {
+                spans.push(Span::styled(format!("  {note}"), hint_style));
+            } else if let Some(id) = id.filter(|_| !state.is_default()) {
+                spans.push(Span::styled(
+                    format!("  {}", settings.tracker.hint(id, state)),
+                    Style::default().fg(state_color(t, state)),
+                ));
+            } else if !hint.is_empty() {
+                spans.push(Span::styled(format!("  {hint}"), hint_style));
+            }
+            Line::from(spans)
+        };
     let field_row = |idx: usize, label: &str, value: String, hint: &str| -> Line<'a> {
-        let selected = idx == settings.field_index;
-        // The patterns for all repositories have their marker on the heading of their list.
-        let id = settings
-            .setting_at(idx)
-            .filter(|id| *id != SettingId::IssueLinkPatterns);
-        let state = id.map_or(SettingState::Default, |id| changes.state(id));
-        let cursor = if selected { CURSOR_MARK } else { ' ' };
-        let label_style = if selected {
-            t.cursor_style().add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(t.ink)
-        };
-        let val_style = if selected {
-            t.cursor_style().fg(t.accent_secondary)
-        } else {
-            Style::default().fg(t.accent)
-        };
-        let hint_style = Style::default().fg(t.muted);
-        let mut spans = vec![
-            Span::styled(
-                state.marker(),
-                Style::default()
-                    .fg(state_color(t, state))
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!("{cursor} {label:<30}"), label_style),
-            Span::styled(format!(" {value} "), val_style),
-        ];
-        // A changed row says what changed instead of repeating its usage hint, which keeps
-        // it on one line.
-        if let Some(note) = id.and_then(|id| settings.tracker.switch_note(&settings.draft, id)) {
-            spans.push(Span::styled(format!("  {note}"), hint_style));
-        } else if let Some(id) = id.filter(|_| !state.is_default()) {
-            spans.push(Span::styled(
-                format!("  {}", settings.tracker.hint(id, state)),
-                Style::default().fg(state_color(t, state)),
-            ));
-        } else if !hint.is_empty() {
-            spans.push(Span::styled(format!("  {hint}"), hint_style));
-        }
-        Line::from(spans)
+        row_of(idx, settings.setting_at(idx), label, value, hint)
     };
 
     // Config table entries without an editor here: shown so their counts have a row.
@@ -1594,17 +1620,8 @@ fn build_section_lines<'a>(
             &field_row,
         ),
         SettingsSection::Patterns => {
-            let change = changes.state(SettingId::IssueLinkPatterns);
-            let shown = patterns::Shown {
-                form: &settings.patterns,
-                all: &draft.issue_links,
-                cursor: settings.field_index,
-                change,
-                change_hint: settings.tracker.hint(SettingId::IssueLinkPatterns, change),
-                clock: model.clock,
-                theme: t,
-            };
-            patterns::push_lines(&mut lines, &shown, &field_row);
+            let shown = shown_patterns(model, settings, changes);
+            patterns::push_lines(&mut lines, &shown, &row_of);
         }
         SettingsSection::Assistant => {
             let cfg = &draft.assistant;

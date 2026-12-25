@@ -2000,8 +2000,8 @@ impl ReviewWorkspace {
         config: &IssueLinksConfig,
         configured_host: Option<&str>,
     ) -> Result<HostSide> {
-        if !config.from_host {
-            return Ok(HostSide::Off);
+        if let Some(why) = config.host_left_out() {
+            return Ok(why);
         }
         let Some(remote_url) = self.review_remote_url() else {
             return Ok(HostSide::NoHost);
@@ -2341,7 +2341,7 @@ impl ReviewWorkspace {
     /// not be read; what was read before stays then. A host that does not show them to this
     /// account is no failure: only the settings page says so.
     fn sync_host_patterns(&self, config: &AppConfig, remote_url: &str) -> Result<Option<String>> {
-        if !config.issue_links.from_host {
+        if config.issue_links.host_left_out().is_some() {
             return Ok(None);
         }
         let is_github = self.remote_is_github(config)?;
@@ -2391,7 +2391,7 @@ impl ReviewWorkspace {
         remote_url: &str,
         why: &str,
     ) -> Result<()> {
-        if !config.issue_links.from_host {
+        if config.issue_links.host_left_out().is_some() {
             return Ok(());
         }
         let is_github = self.remote_is_github(config)?;

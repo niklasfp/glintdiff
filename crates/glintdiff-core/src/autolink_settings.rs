@@ -58,6 +58,10 @@ pub const FROM_HOST_HINT: &str =
 /// The same as sentences, for a frontend with room for them.
 pub const FROM_HOST_ABOUT: &str = "A sync also reads the link patterns set up for the \
      repository on its host. Opening a repository or this page asks no host.";
+/// Said at the switch while the settings could not be read, for a frontend that does not say so
+/// on every page.
+pub const SETTINGS_UNREAD: &str =
+    "The settings could not be read. This may be switched off there, so no host is asked.";
 /// What the patterns of the repository are.
 pub const REPOSITORY_ABOUT: &str =
     "These make links in this repository only. A change here is stored at once.";
@@ -591,11 +595,8 @@ impl PatternForm {
     /// What there is to say about the patterns of the host: when they were read, or why there
     /// are none.
     pub fn host_status(&self, all: &IssueLinksConfig, clock: &Clock) -> String {
-        if all.from_host {
-            self.host.status(clock)
-        } else {
-            HostSide::Off.status(clock)
-        }
+        let left_out = all.host_left_out();
+        left_out.as_ref().unwrap_or(&self.host).status(clock)
     }
 
     fn own_pattern(&self, prefix: &str) -> Option<&Autolink> {

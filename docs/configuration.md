@@ -549,11 +549,11 @@ To move a pattern from one repository to all of them, or back, add it there and 
 
 While `from_host` is on, a sync (`S`, `glintdiff sync`) also reads the patterns the repository has on its host. The next sync brings them up to date, and one that is gone there is gone here. Nothing else asks for them: not a start, not opening a repository, and not Settings.
 
-- GitHub shows autolink references to repository admins only. Without admin access a sync goes on as usual and says nothing about it; Settings says why there are no patterns: no login, a token that lacks the permission or is not authorised for the organisation's single sign-on, no admin access, or a repository that was not found. If you had access before, the ones read last stay, with when they were read. A sync that could not reach GitHub leaves them too.
+- GitHub shows autolink references to repository admins only. Without admin access a sync goes on as usual and says nothing about it; Settings says why there are no patterns: no login, a token that lacks the permission or is not authorised for the organisation's single sign-on, no admin access or a login that is not allowed to use it, or a repository that was not found. If you had access before, the ones read last stay, with when they were read. A sync that could not reach GitHub leaves them too.
 - With `[github] backend = "mcp"` there are none, because the MCP server does not give them.
 - They are kept by host and repository, so a remote that leads to another repository does not get those of the one before.
 - At most 1000 are kept, and Settings says when the list was cut.
-- With the switch off nothing is asked, and what was read before does not count. Nothing is asked either while `config.toml` cannot be read, since the switch may be off there; the command line says so on stderr.
+- With the switch off nothing is asked, and what was read before does not count. Nothing is asked either while `config.toml` cannot be read, since the switch may be off there. Settings says so and counts it as no change; the command line says it on stderr.
 
 Patterns you copied from GitHub into a repository before, or copy with `glintdiff autolink import --github`, are your own patterns of that repository: a sync does not change them, and they count before the host's.
 

@@ -75,6 +75,22 @@ pub(crate) fn is_hidden(ch: char) -> bool {
     is_bidi_control(ch) || is_unseen(ch)
 }
 
+/// Whether a title somebody wrote is shown without `ch`: it changes the reading direction, or is
+/// a joiner, a word joiner or a soft hyphen, which never show. What picks the form of the
+/// character before it (a variation selector, the tags of a flag) stays: names and flags are
+/// written with them. Not for what is approved or followed: that asks [`is_hidden`].
+pub(crate) fn is_left_out_of_titles(ch: char) -> bool {
+    is_bidi_control(ch)
+        || matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200D}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{FEFF}'
+        )
+}
+
 /// Unicode bidirectional override, embedding and isolate characters that could reorder
 /// untrusted text in a single-line summary.
 pub(crate) fn is_bidi_control(c: char) -> bool {

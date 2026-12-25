@@ -897,8 +897,14 @@ pub fn collect_references(
                 continue;
             }
             r.url = r.url.filter(|u| is_http_url(u));
-            if let Some(existing) = out.iter_mut().find(|e| e.key == r.key) {
+            if let Some(existing) = out.iter_mut().find(|e| is_same_issue(e, &r)) {
                 existing.named |= named;
+                // A pattern knows how the key is written and where it leads; a guess does not.
+                if existing.kind == ReferenceKind::Heuristic && r.kind == ReferenceKind::Pattern {
+                    existing.kind = r.kind;
+                    existing.key = r.key;
+                    existing.url = r.url.take().or(existing.url.take());
+                }
                 if !existing.sources.contains(&source) {
                     existing.sources.push(source);
                 }
@@ -938,6 +944,14 @@ pub fn collect_references(
         add(ReferenceSource::CommitBody, resolver.find_in_text(body));
     }
     out
+}
+
+/// Whether `listed` is the issue `found` names. Keys are written in either case (`PROJ-12`,
+/// `proj-12`); only the ids of a pattern can tell two issues apart by it.
+fn is_same_issue(listed: &IssueReference, found: &Reference) -> bool {
+    let both_of_patterns =
+        listed.kind == ReferenceKind::Pattern && found.kind == ReferenceKind::Pattern;
+    listed.key == found.key || !both_of_patterns && listed.key.eq_ignore_ascii_case(&found.key)
 }
 
 /// Whether the commit subject `subject` is headed by the issue tracker key `m`: `PROJ-1: …`,
@@ -1627,6 +1641,48 @@ mod tests {
                 ReferenceKind::Pattern
             );
         }
+    }
+
+    #[test]
+    fn a_key_written_in_another_case_is_the_same_issue() {
+        let mut config = IssueLinksConfig::default();
+        let pattern = link("proj-", "https://jira.example.com/browse/<num>", false);
+        config.import(&[pattern], false).unwrap();
+        let links = IssueLinks {
+            all: config,
+            ..IssueLinks::default()
+        };
+        let r = LinkResolver::of(&links, Some(github()));
+        let listed = |branch: &str, commits: &[(&str, &str)]| {
+            let found = collect_references(&r, branch, None, None, commits, None).into_iter();
+            let found = found.map(|f| (f.key, f.url, f.kind, f.sources));
+            found.collect::<Vec<_>>()
+        };
+        let both = vec![ReferenceSource::Branch, ReferenceSource::CommitSubject];
+        let url = Some("https://jira.example.com/browse/12".to_string());
+        let one = ("proj-12".to_string(), url.clone(), ReferenceKind::Pattern);
+        assert_eq!(
+            listed("feature/PROJ-12-links", &[("PROJ-12: add links", "")]),
+            [(one.0.clone(), one.1.clone(), one.2, both)]
+        );
+        // The guess came first: the pattern still says what the key is and where it leads.
+        assert_eq!(
+            listed("main", &[("PROJ-12: add links", "Refs proj-12")]),
+            [(
+                one.0,
+                one.1,
+                one.2,
+                vec![ReferenceSource::CommitSubject, ReferenceSource::CommitBody]
+            )]
+        );
+        let other = listed("main", &[("See Acme/Lib#3", "and acme/lib#3")]);
+        assert_eq!(other.len(), 1, "{other:?}");
+
+        // What a pattern takes letters for can tell one issue from another by their case.
+        let r = LinkResolver::new(vec![link("TK-", "https://t.example.com/<num>", true)], None);
+        let commits = [("TK-aB1", "TK-Ab1")];
+        let found = collect_references(&r, "main", None, None, &commits, None);
+        assert_eq!(found.len(), 2, "{found:?}");
     }
 
     /// Patterns are found through an index; this compares it with trying each of them.

@@ -39,6 +39,12 @@ pub struct IssueLinksConfig {
     /// loading.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub patterns: Vec<toml::Value>,
+    /// Set where the settings could not be read and these are the defaults in their place
+    /// ([`ConfigPaths::load_or_defaults`](crate::config_paths::ConfigPaths::load_or_defaults)):
+    /// no host is asked, because that may be switched off there. It is no setting and never
+    /// written.
+    #[serde(skip)]
+    pub unread: bool,
 }
 
 impl Default for IssueLinksConfig {
@@ -46,6 +52,7 @@ impl Default for IssueLinksConfig {
         Self {
             from_host: true,
             patterns: Vec::new(),
+            unread: false,
         }
     }
 }
@@ -56,7 +63,16 @@ const ALPHANUMERIC_KEY: &str = "is_alphanumeric";
 
 impl IssueLinksConfig {
     pub fn is_default(&self) -> bool {
-        *self == Self::default()
+        self.from_host && self.patterns.is_empty()
+    }
+
+    /// Why the host is not asked for its patterns and none of them counts; `None` when it is.
+    pub fn host_left_out(&self) -> Option<HostSide> {
+        if !self.from_host {
+            Some(HostSide::Off)
+        } else {
+            self.unread.then_some(HostSide::SettingsUnread)
+        }
     }
 
     /// Every entry as a pattern, in the order of the file, with the reason one cannot be used.
@@ -324,6 +340,8 @@ impl NotRead {
 pub enum HostSide {
     /// The setting is off.
     Off,
+    /// The settings could not be read, and it may be off there.
+    SettingsUnread,
     /// The repository has no remote, so there is no host.
     #[default]
     NoHost,
@@ -359,6 +377,11 @@ impl HostSide {
             Self::Off => {
                 return "Patterns from the repository's host are switched off: a sync does not \
                         ask for them, and none counts."
+                    .to_string();
+            }
+            Self::SettingsUnread => {
+                return "The host is not asked for its patterns, and none counts, because the \
+                        settings could not be read."
                     .to_string();
             }
             Self::NoHost => {
@@ -488,10 +511,9 @@ impl IssueLinks {
     /// with whether it counts.
     pub fn listed(&self) -> Vec<ListedPattern> {
         let with_problem = |link: &Autolink| (link.clone(), autolinks::problem(link));
-        let host: &[Autolink] = if self.all.from_host {
-            self.host.links()
-        } else {
-            &[]
+        let host: &[Autolink] = match self.all.host_left_out() {
+            None => self.host.links(),
+            Some(_) => &[],
         };
         let sources = [
             (

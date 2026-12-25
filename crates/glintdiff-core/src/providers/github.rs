@@ -819,7 +819,8 @@ pub(crate) enum NoAutolinks {
     SingleSignOn,
     /// The token lacks the permission, whoever it belongs to.
     TokenPermission,
-    /// GitHub says that it takes admin rights.
+    /// GitHub says that it takes admin rights. It says so to an admin too when the token in use
+    /// lacks the scope for it.
     NotAdmin,
     /// Refused for another reason, which is GitHub's own.
     Refused(String),
@@ -869,16 +870,16 @@ impl NoAutolinks {
                  {repository}: it needs read access to the repository's administration"
             ),
             Self::NotAdmin => format!(
-                "GitHub shows its autolink references only to someone with admin access to \
-                 {repository}, and this account has none"
+                "GitHub did not show its autolink references: that takes admin access to \
+                 {repository} and a login that is allowed to use it"
             ),
             Self::Refused(message) => format!(
                 "GitHub refused to show the autolink references of {repository}: {}",
                 message.trim_end_matches('.')
             ),
             Self::NotFound => format!(
-                "GitHub shows no autolink references of {repository}: it was not found, or this \
-                 account has no admin access to it"
+                "GitHub shows no autolink references of {repository}: it was not found, or the \
+                 login in use has no admin access to it"
             ),
         }
     }
@@ -3281,15 +3282,17 @@ mod tests {
         };
         let says = |why: &str, words: &str| {
             assert!(why.contains(words) && why.contains("acme/app"), "{why}");
-            // Only where GitHub says so is it the account.
-            let account = why.contains("this account has none");
-            assert_eq!(account, words == "this account has none", "{why}");
+            // GitHub says the same to an admin whose login lacks a scope.
+            assert!(!why.contains("this account"), "{why}");
         };
         says(
             &why(),
-            "it was not found, or this account has no admin access to it.",
+            "it was not found, or the login in use has no admin access to it.",
         );
-        says(&why(), "this account has none");
+        says(
+            &why(),
+            "takes admin access to acme/app and a login that is allowed to use it",
+        );
         says(&why(), "single sign-on");
         says(&why(), "single sign-on");
         says(&why(), "token in use is not allowed");
