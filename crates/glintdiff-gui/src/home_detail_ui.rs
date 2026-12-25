@@ -14,7 +14,7 @@
 
 use glintdiff_core::issues::StateCategory;
 use glintdiff_core::review_queue::detail::{
-    CheckOutcome, DetailCache, DetailFetch, DetailRequest, DetailStatus, DetailView,
+    CheckOutcome, DetailCache, DetailFetch, DetailStatus, DetailView,
 };
 use glintdiff_core::review_queue::text::{clipped_line, local_line, one_line};
 use rune::{Cursor, El, ScrollSpec, Tx, col, row, text};
@@ -98,11 +98,8 @@ impl AppState {
         let fetch = pane
             .fetch
             .get_or_insert_with(|| DetailFetch::start(move || providers(&config), waker));
-        pane.details.mark_loading(row);
-        fetch.request(DetailRequest {
-            key: row.item.key.clone(),
-            node_id: row.item.node_id.clone(),
-        });
+        pane.details.use_issue_links(&self.app_config.issue_links);
+        fetch.request(pane.details.request(row));
         if !waits {
             return;
         }
@@ -176,10 +173,13 @@ impl AppState {
 
     fn rebuild_queue_detail(&mut self) {
         let now = self.clock.now();
-        let detail = self.home_selected().map(|shown| {
-            DetailView::build(&shown.row, &self.home.pane.details, &shown.viewer, now)
-        });
+        let shown = self
+            .home_selected()
+            .map(|shown| (shown.row.clone(), shown.viewer.clone()));
         let pane = &mut self.home.pane;
+        pane.details.use_issue_links(&self.app_config.issue_links);
+        let detail =
+            shown.map(|(row, viewer)| DetailView::build(&row, &mut pane.details, &viewer, now));
         let old_key = pane.detail.as_ref().map(|d| &d.key);
         if detail.as_ref().map(|d| &d.key) != old_key {
             self.home.scroll.detail_top = true;

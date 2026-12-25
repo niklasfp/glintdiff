@@ -11,11 +11,16 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
+use crate::visible_text::{is_hidden, one_line};
 
 /// Placeholder in a URL template that stands for the reference.
 pub const NUM: &str = "<num>";
 pub const MAX_PREFIX_CHARS: usize = 32;
 pub const MAX_TEMPLATE_BYTES: usize = 500;
+
+/// What a prefix and a template must not contain besides whitespace: a link would not show
+/// where it leads.
+const HIDDEN: &str = "invisible characters or ones that change the reading direction";
 
 fn default_alphanumeric() -> bool {
     true
@@ -41,7 +46,7 @@ impl Autolink {
 
 /// Why `link` cannot be stored or used; `None` when it is valid.
 pub fn invalid_reason(link: &Autolink) -> Option<String> {
-    problem(link).map(|p| format!("autolink '{}': {p}", link.key_prefix))
+    problem(link).map(|p| format!("autolink '{}': {p}", one_line(&link.key_prefix)))
 }
 
 /// [`invalid_reason`] without the pattern's name in front, for a form that shows the message
@@ -72,6 +77,9 @@ pub(crate) fn prefix_problem(prefix: &str) -> Option<String> {
     if prefix.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Some("the key prefix must not contain whitespace".to_string());
     }
+    if prefix.chars().any(is_hidden) {
+        return Some(format!("the key prefix must not contain {HIDDEN}"));
+    }
     if prefix.contains(NUM) {
         return Some(format!("the key prefix must not contain {NUM}"));
     }
@@ -89,6 +97,9 @@ pub(crate) fn template_problem(template: &str) -> Option<String> {
         .any(|c| c.is_control() || c.is_whitespace())
     {
         return Some("the URL template must not contain whitespace or control characters".into());
+    }
+    if template.chars().any(is_hidden) {
+        return Some(format!("the URL template must not contain {HIDDEN}"));
     }
     let lower = template.to_ascii_lowercase();
     let rest = if lower.starts_with("https://") {
@@ -230,6 +241,12 @@ mod tests {
             (link("A", "https:///<num>", true), false),
             (link("A", "https://h_x.example/<num>", true), false),
             (link("A", &long_template, true), false),
+            (link("PRÓJ-", "https://h.example/é/<num>", true), true),
+            (link("A\u{202e}B-", "https://h.example/<num>", true), false),
+            (link("A\u{200b}", "https://h.example/<num>", true), false),
+            (link("A\u{2800}", "https://h.example/<num>", true), false),
+            (link("A", "https://h.example/\u{2066}<num>", true), false),
+            (link("A", "https://h.example/\u{feff}<num>", true), false),
         ];
         for (l, ok) in cases {
             assert_eq!(is_valid(&l), ok, "{l:?}: {:?}", invalid_reason(&l));
@@ -241,6 +258,10 @@ mod tests {
         let msg = invalid_reason(&link("A", "ftp://x/<num>", true)).unwrap();
         assert!(msg.contains("'A'") && msg.contains("http"), "{msg}");
         assert!(check(&link("A", "ftp://x/<num>", true)).is_err());
+        // What cannot be seen in it is written out.
+        let msg = invalid_reason(&link("A\u{202e}B", "https://h.example/<num>", true)).unwrap();
+        assert!(msg.contains("'A<U+202E>B'"), "{msg}");
+        assert!(msg.contains("invisible characters"), "{msg}");
     }
 
     #[test]

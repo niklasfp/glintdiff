@@ -24,7 +24,9 @@ use crate::autolinks::{self, Autolink, ImportStats, Replaced, Upsert};
 use crate::comment_labels::SystemLabel;
 use crate::error::{CoreError, Result};
 use crate::git::{FileStats, STATS_VERSION, StatsKey};
-use crate::issue_links::{HostPatterns, HostedRepository, LinkPatterns, MAX_HOST_PATTERNS};
+use crate::issue_links::{
+    HostPatterns, HostedRepository, LinkPatterns, MAX_HOST_PATTERNS, NotRead,
+};
 use crate::issues::{IssueId, IssueKind, IssueState, StateCategory, TrackerKind};
 use crate::providers::{IssueInfo, PullRequestInfo};
 use crate::range_marks::{SideMark, Sides, WrittenWith};
@@ -973,6 +975,9 @@ impl ReviewStore {
                 left_out INTEGER NOT NULL DEFAULT 0,
                 read_at TEXT,
                 not_shown TEXT,
+                cut INTEGER NOT NULL DEFAULT 0,
+                not_read TEXT,
+                not_read_at TEXT,
                 PRIMARY KEY (host, repository)
             );
 
@@ -1023,6 +1028,7 @@ impl ReviewStore {
         add_discussion_column(&conn)?;
         add_issue_pin_columns(&conn)?;
         add_merge_base_column(&conn)?;
+        add_host_read_columns(&conn)?;
         copy_issue_cache(&conn)?;
         add_assistant_code_messages(&conn)?;
 
@@ -2610,20 +2616,25 @@ impl ReviewStore {
         let read = self
             .conn
             .query_row(
-                "SELECT host_name, shown_as, left_out, read_at, not_shown
+                "SELECT host_name, shown_as, left_out, read_at, not_shown, cut, not_read,
+                        not_read_at
                  FROM host_autolink_reads WHERE host = ?1 AND repository = ?2",
                 params![of.host, of.path],
                 |r| {
-                    let read_at: Option<String> = r.get(3)?;
+                    let time = |at: Option<String>| {
+                        let at = DateTime::parse_from_rfc3339(&at?).ok()?;
+                        Some(at.with_timezone(&Utc))
+                    };
+                    let not_read = Option::zip(r.get(6)?, time(r.get(7)?));
                     Ok(HostPatterns {
                         host_name: r.get(0)?,
                         repository: r.get(1)?,
                         links: Vec::new(),
                         left_out: usize::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
-                        read_at: read_at
-                            .and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
-                            .map(|at| at.with_timezone(&Utc)),
+                        read_at: time(r.get(3)?),
                         not_shown: r.get(4)?,
+                        cut: r.get::<_, i64>(5)? != 0,
+                        not_read: not_read.map(|(why, at)| NotRead { why, at }),
                     })
                 },
             )
@@ -2664,7 +2675,8 @@ impl ReviewStore {
             "INSERT INTO host_autolink_reads(host, repository, host_name, shown_as)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(host, repository) DO UPDATE SET
-                host_name = excluded.host_name, shown_as = excluded.shown_as",
+                host_name = excluded.host_name, shown_as = excluded.shown_as,
+                not_read = NULL, not_read_at = NULL",
             params![of.host, of.path, host_name, shown_as],
         )?;
         match said {
@@ -2675,17 +2687,22 @@ impl ReviewStore {
                     params![of.host, of.path, why],
                 )?;
             }
-            LinkPatterns::Read(links) => {
+            LinkPatterns::Read { links, cut } => {
                 tx.execute(
                     "DELETE FROM host_autolinks WHERE host = ?1 AND repository = ?2",
                     params![of.host, of.path],
                 )?;
-                let mut stored = 0;
+                let (mut stored, mut unusable, mut cut) = (0, 0, *cut);
                 for link in links {
-                    if stored == MAX_HOST_PATTERNS || !autolinks::is_valid(link) {
+                    if !autolinks::is_valid(link) {
+                        unusable += 1;
                         continue;
                     }
-                    stored += tx.execute(
+                    if stored == MAX_HOST_PATTERNS {
+                        cut = true;
+                        break;
+                    }
+                    let added = tx.execute(
                         "INSERT OR IGNORE INTO host_autolinks
                             (host, repository, key_prefix, url_template, is_alphanumeric)
                          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -2697,21 +2714,53 @@ impl ReviewStore {
                             i64::from(link.is_alphanumeric)
                         ],
                     )?;
+                    stored += added;
+                    // Another one with this prefix is there already.
+                    unusable += 1 - added;
                 }
                 tx.execute(
                     "UPDATE host_autolink_reads
-                     SET not_shown = NULL, left_out = ?3, read_at = ?4
+                     SET not_shown = NULL, left_out = ?3, read_at = ?4, cut = ?5
                      WHERE host = ?1 AND repository = ?2",
                     params![
                         of.host,
                         of.path,
-                        i64::try_from(links.len() - stored).unwrap_or(i64::MAX),
-                        now.to_rfc3339()
+                        i64::try_from(unusable).unwrap_or(i64::MAX),
+                        now.to_rfc3339(),
+                        i64::from(cut)
                     ],
                 )?;
             }
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Notes that a sync did not come to read the link patterns of the repository `of`, and
+    /// why. What was read before stays.
+    pub fn note_host_patterns_not_read(
+        &self,
+        of: &HostedRepository,
+        host_name: &str,
+        shown_as: &str,
+        not_read: &NotRead,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO host_autolink_reads
+                (host, repository, host_name, shown_as, not_read, not_read_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(host, repository) DO UPDATE SET
+                host_name = excluded.host_name, shown_as = excluded.shown_as,
+                not_read = excluded.not_read, not_read_at = excluded.not_read_at",
+            params![
+                of.host,
+                of.path,
+                host_name,
+                shown_as,
+                not_read.why,
+                not_read.at.to_rfc3339()
+            ],
+        )?;
         Ok(())
     }
 
@@ -3040,6 +3089,33 @@ fn add_merge_base_column(conn: &Connection) -> Result<()> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     if !has_column(&tx)? {
         tx.execute_batch("ALTER TABLE reviewed_heads ADD COLUMN merge_base_oid TEXT;")?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Gives `host_autolink_reads` the columns that say how the last read of a host ended when it
+/// does not have them yet.
+fn add_host_read_columns(conn: &Connection) -> Result<()> {
+    let has_columns = |conn: &Connection| -> Result<bool> {
+        Ok(conn
+            .prepare(
+                "SELECT 1 FROM pragma_table_info('host_autolink_reads')
+                 WHERE name = 'not_read_at'",
+            )?
+            .exists([])?)
+    };
+    if has_columns(conn)? {
+        return Ok(());
+    }
+    // Immediate, and checked again inside, for the reason `add_label_columns` gives.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if !has_columns(&tx)? {
+        tx.execute_batch(
+            "ALTER TABLE host_autolink_reads ADD COLUMN cut INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE host_autolink_reads ADD COLUMN not_read TEXT;
+             ALTER TABLE host_autolink_reads ADD COLUMN not_read_at TEXT;",
+        )?;
     }
     tx.commit()?;
     Ok(())
@@ -3624,7 +3700,7 @@ impl ReviewGlance {
             let mut title: String = title
                 .chars()
                 .map(|c| {
-                    if c.is_control() || is_bidi_control(c) {
+                    if c.is_control() || crate::visible_text::is_bidi_control(c) {
                         ' '
                     } else {
                         c
@@ -3775,19 +3851,6 @@ fn open_for_glance(db_path: &Path) -> Option<Connection> {
     .ok()?;
     conn.busy_timeout(GLANCE_WAIT).ok()?;
     Some(conn)
-}
-
-/// Unicode bidirectional override, embedding and isolate characters that could reorder
-/// untrusted text in a single-line summary.
-pub(crate) fn is_bidi_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-    )
 }
 
 /// `path` as an SQLite `file:` URI that opens it read-only. `None` for a path that is not
@@ -4868,6 +4931,59 @@ mod tests {
         }
     }
 
+    fn whole(links: Vec<Autolink>) -> LinkPatterns {
+        LinkPatterns::Read { links, cut: false }
+    }
+
+    #[test]
+    fn patterns_past_the_most_that_are_kept_are_cut_and_not_called_unusable() {
+        use crate::autolinks::link;
+        let store = ReviewStore::open_in_memory().unwrap();
+        let now = DateTime::from_timestamp(1_790_000_000, 0).unwrap();
+        let good = |n: usize| link(&format!("A{n}-"), "https://a.example.com/<num>", true);
+        let says = |links: Vec<Autolink>| {
+            store
+                .store_host_patterns(&acme(), "GitHub", "acme/app", &whole(links), now)
+                .unwrap();
+            let read = store.host_patterns(&acme()).unwrap().unwrap();
+            (read.links.len(), read.left_out, read.cut)
+        };
+        let bad = link("X-", "javascript:alert(<num>)", true);
+        let mut links = vec![bad.clone()];
+        links.extend((0..MAX_HOST_PATTERNS).map(good));
+        assert_eq!(says(links.clone()), (MAX_HOST_PATTERNS, 1, false));
+        links.push(good(MAX_HOST_PATTERNS));
+        assert_eq!(says(links), (MAX_HOST_PATTERNS, 1, true));
+        assert_eq!(says(vec![good(1)]), (1, 0, false));
+    }
+
+    #[test]
+    fn a_table_of_reads_without_the_newest_columns_gets_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("glintdiff.db");
+        let now = DateTime::from_timestamp(1_790_000_000, 0).unwrap();
+        {
+            let store = ReviewStore::open(&path).unwrap();
+            store
+                .store_host_patterns(&acme(), "GitHub", "acme/app", &whole(Vec::new()), now)
+                .unwrap();
+            for column in ["cut", "not_read", "not_read_at"] {
+                store
+                    .conn
+                    .execute_batch(&format!(
+                        "ALTER TABLE host_autolink_reads DROP COLUMN {column}"
+                    ))
+                    .unwrap();
+            }
+        }
+        let store = ReviewStore::open(&path).unwrap();
+        let read = store.host_patterns(&acme()).unwrap().unwrap();
+        assert_eq!(
+            (read.read_at, read.cut, read.not_read),
+            (Some(now), false, None)
+        );
+    }
+
     #[test]
     fn a_read_of_the_host_takes_the_place_of_the_one_before() {
         use crate::autolinks::link;
@@ -4879,13 +4995,7 @@ mod tests {
         let now = DateTime::from_timestamp(1_790_000_000, 0).unwrap();
         let says = |links: &[Autolink]| {
             store
-                .store_host_patterns(
-                    &acme(),
-                    "GitHub",
-                    "acme/app",
-                    &LinkPatterns::Read(links.to_vec()),
-                    now,
-                )
+                .store_host_patterns(&acme(), "GitHub", "acme/app", &whole(links.to_vec()), now)
                 .unwrap();
             store.host_patterns(&acme()).unwrap().unwrap()
         };
@@ -4928,7 +5038,7 @@ mod tests {
         let store = ReviewStore::open_in_memory().unwrap();
         let a = link("A-", "https://a.example.com/<num>", true);
         let now = DateTime::from_timestamp(1_790_000_000, 0).unwrap();
-        let said = LinkPatterns::Read(vec![a.clone()]);
+        let said = whole(vec![a.clone()]);
         store
             .store_host_patterns(&acme(), "GitHub", "acme/app", &said, now)
             .unwrap();

@@ -13,9 +13,9 @@ use glintdiff_core::autolink_settings::{
 };
 use glintdiff_core::comment_time::Clock;
 use glintdiff_core::issue_links::{IssueLinksConfig, PatternSource};
-use glintdiff_core::settings_changes::SettingId;
+use glintdiff_core::settings_changes::{SettingId, SettingState};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 
 use super::{SettingsEditTarget, SettingsOverlayState, SettingsSection, SettingsTextEdit};
 use crate::theme::TuiTheme;
@@ -82,8 +82,8 @@ pub(super) fn row_count(form: &PatternForm, all: &IssueLinksConfig) -> usize {
     cursors(form, all).len()
 }
 
-/// The setting with its change marker on this row: the list of patterns is one, and has it on
-/// Add, after the patterns.
+/// The setting of this row: the list of patterns for all repositories is one, of its Add row.
+/// Its change marker is on the heading of the list.
 pub(super) fn setting_at(
     form: &PatternForm,
     all: &IssueLinksConfig,
@@ -293,6 +293,11 @@ impl SettingsOverlayState {
 pub(super) struct Shown<'s> {
     pub form: &'s PatternForm,
     pub all: &'s IssueLinksConfig,
+    /// The row the cursor is on.
+    pub cursor: usize,
+    /// Where the patterns for all repositories stand against what is saved, and in words.
+    pub change: SettingState,
+    pub change_hint: String,
     pub clock: Clock,
     pub theme: &'s TuiTheme,
 }
@@ -308,6 +313,9 @@ pub(super) fn push_lines<'a>(
     let Shown {
         form,
         all,
+        cursor,
+        change,
+        change_hint,
         clock,
         theme,
     } = shown;
@@ -323,10 +331,15 @@ pub(super) fn push_lines<'a>(
         at - 1
     };
 
-    lines.push(Line::styled(format!("   {ALL_HEADING}"), heading));
+    let changed = Style::default().fg(super::state_color(theme, *change));
+    lines.push(Line::from(vec![
+        Span::styled(change.marker(), changed.add_modifier(Modifier::BOLD)),
+        Span::styled(format!("  {ALL_HEADING}"), heading),
+        Span::styled(format!("   {change_hint}"), changed),
+    ]));
     lines.push(Line::styled(format!("   {ALL_ABOUT}"), muted));
     for row in of(PatternSource::AllRepositories) {
-        push_pattern(lines, row, next(), theme, field_row);
+        push_pattern(lines, row, (next(), *cursor), theme, field_row);
     }
     lines.push(if all.patterns.is_empty() {
         Line::styled(format!("   {ALL_EMPTY}"), muted)
@@ -339,7 +352,8 @@ pub(super) fn push_lines<'a>(
         next(),
         field_row,
     ));
-    push_notice(lines, form, PatternScope::AllRepositories, theme);
+    let unsaved = change.is_unsaved();
+    push_notice(lines, form, PatternScope::AllRepositories, unsaved, theme);
     lines.push(field_row(
         next(),
         FROM_HOST_LABEL,
@@ -358,7 +372,7 @@ pub(super) fn push_lines<'a>(
     let mut none = true;
     for row in of(PatternSource::Repository) {
         none = false;
-        push_pattern(lines, row, next(), theme, field_row);
+        push_pattern(lines, row, (next(), *cursor), theme, field_row);
     }
     lines.push(if none {
         Line::styled(format!("   {EMPTY}"), muted)
@@ -366,10 +380,10 @@ pub(super) fn push_lines<'a>(
         Line::styled(format!("     {KEYS} (asks first)"), muted)
     });
     lines.push(add_row(form, PatternScope::Repository, next(), field_row));
-    push_notice(lines, form, PatternScope::Repository, theme);
+    push_notice(lines, form, PatternScope::Repository, false, theme);
     lines.push(Line::raw(""));
     for row in of(PatternSource::Host) {
-        push_pattern(lines, row, next(), theme, field_row);
+        push_pattern(lines, row, (next(), *cursor), theme, field_row);
     }
     lines.push(Line::styled(
         format!("   {}", form.host_status(all, clock)),
@@ -383,11 +397,12 @@ pub(super) fn push_lines<'a>(
 }
 
 /// One pattern: its prefix, its template and the kind of its references, with the host it comes
-/// from, and below it why it makes no links here.
+/// from, and below it why it makes no links here, or for the one under the cursor what it makes
+/// of a reference.
 fn push_pattern<'a>(
     lines: &mut Vec<Line<'a>>,
     row: &PatternRow,
-    index: usize,
+    (index, cursor): (usize, usize),
     theme: &TuiTheme,
     field_row: &dyn Fn(usize, &str, String, &str) -> Line<'a>,
 ) {
@@ -412,6 +427,13 @@ fn push_pattern<'a>(
             format!("     {mark}{why}"),
             Style::default().fg(color),
         ));
+    } else if index == cursor
+        && let Some((reference, url)) = row.example()
+    {
+        lines.push(Line::styled(
+            format!("     {reference} → {url}"),
+            Style::default().fg(theme.ink_secondary),
+        ));
     }
 }
 
@@ -430,23 +452,26 @@ fn add_row<'a>(
     field_row(index, ADD_LABEL, "[Enter]".to_string(), &hint)
 }
 
-/// What the last action on the patterns of this scope did.
+/// What the last action on the patterns of this scope did. While they are `unsaved` it has
+/// only changed the draft, and says so.
 fn push_notice(
     lines: &mut Vec<Line<'_>>,
     form: &PatternForm,
     scope: PatternScope,
+    unsaved: bool,
     theme: &TuiTheme,
 ) {
     let Some(notice) = form.notice_of(scope) else {
         return;
     };
-    let (mark, color) = match notice.kind {
-        NoticeKind::Changed => ("✓ ", theme.good),
-        NoticeKind::Unchanged => ("", theme.ink),
-        NoticeKind::Failed => ("! ", theme.crit),
+    let (mark, color, then) = match notice.kind {
+        NoticeKind::Changed if unsaved => ("", theme.ink, " Not saved yet: s saves it."),
+        NoticeKind::Changed => ("✓ ", theme.good, ""),
+        NoticeKind::Unchanged => ("", theme.ink, ""),
+        NoticeKind::Failed => ("! ", theme.crit, ""),
     };
     lines.push(Line::styled(
-        format!("   {mark}{}", notice.text),
+        format!("   {mark}{}{then}", notice.text),
         Style::default().fg(color),
     ));
 }

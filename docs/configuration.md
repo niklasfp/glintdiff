@@ -531,15 +531,17 @@ url_template = "https://jira.example.com/browse/PROJ-<num>"  # http(s), with <nu
 is_alphanumeric = false    # the reference may have letters; true when left out, as in GitHub's API
 ```
 
-Every pattern is checked when it is stored and again when it is read, wherever it comes from. One that cannot be used makes no link and does not stand in the way of another; an entry of the file that cannot be used stays as written, and stops neither a start nor another change.
+A key such as `PROJ-1234` is recognised without a pattern too, only without a link. That guess ends once you make a pattern for the repository, because yours then say which prefixes are real there; the patterns of its host and the ones for all repositories leave it on.
+
+Every pattern is checked when it is stored and again when it is read, wherever it comes from. Neither the prefix nor the template may hold an invisible character or one that changes the reading direction. One that cannot be used makes no link and does not stand in the way of another; an entry of the file that cannot be used stays as written, and stops neither a start nor another change.
 
 ### Issue links in Settings
 
-**Settings → Issue links** in both apps lists the patterns by where they apply, each with an example of what it makes. One that is not used says why: another pattern with its prefix counts, or it cannot be used.
+**Settings → Issue links** in both apps lists the patterns by where they apply, with an example of what each makes: below every pattern in the desktop app, below the one under the cursor in the terminal app. One that is not used says why: another pattern with its prefix counts, or it cannot be used.
 
-- **All repositories.** Add, edit and remove your patterns for every repository, also with no repository open. They are settings like any other: they apply at once in the desktop app, where **Undo** brings a removed one back, and with **Save** in the terminal app.
+- **All repositories.** Add, edit and remove your patterns for every repository, also with no repository open. They are settings like any other: they apply at once in the desktop app, where **Undo** brings a removed one back, and with **Save** in the terminal app, which says of a change that it is not saved yet.
 - **The open repository**, by its name. Your patterns for it are not in `config.toml`, so a change is stored at once in both apps and has no change marker. **Save**, **Cancel** and the resets leave them alone. Removing one asks first, because the pattern belongs to the repository and every worktree of it, and leaves the removed pattern in the form, so adding it again undoes the removal. With no repository open, the desktop app offers to open one.
-- **From the host**, marked with its name. These cannot be edited here. The list says when they were read, or why there are none.
+- **From the host**, marked with its name. These cannot be edited here. The list says when they were read or why there are none, and when the last sync could not read them.
 
 To move a pattern from one repository to all of them, or back, add it there and remove it here. The list is read again when Settings or the section opens and after each change, so a change made elsewhere (`glintdiff autolink add` in a terminal) shows up. In the desktop app a pattern you were typing is still in its card when you leave Settings and come back.
 
@@ -547,10 +549,11 @@ To move a pattern from one repository to all of them, or back, add it there and 
 
 While `from_host` is on, a sync (`S`, `glintdiff sync`) also reads the patterns the repository has on its host. The next sync brings them up to date, and one that is gone there is gone here. Nothing else asks for them: not a start, not opening a repository, and not Settings.
 
-- GitHub shows autolink references to repository admins only. Without admin access a sync goes on as usual and says nothing about it; Settings says why there are no patterns. If you had access before, the ones read last stay, with when they were read.
+- GitHub shows autolink references to repository admins only. Without admin access a sync goes on as usual and says nothing about it; Settings says why there are no patterns: no login, a token that lacks the permission or is not authorised for the organisation's single sign-on, no admin access, or a repository that was not found. If you had access before, the ones read last stay, with when they were read. A sync that could not reach GitHub leaves them too.
 - With `[github] backend = "mcp"` there are none, because the MCP server does not give them.
 - They are kept by host and repository, so a remote that leads to another repository does not get those of the one before.
-- With the switch off nothing is asked, and what was read before does not count.
+- At most 1000 are kept, and Settings says when the list was cut.
+- With the switch off nothing is asked, and what was read before does not count. Nothing is asked either while `config.toml` cannot be read, since the switch may be off there; the command line says so on stderr.
 
 Patterns you copied from GitHub into a repository before, or copy with `glintdiff autolink import --github`, are your own patterns of that repository: a sync does not change them, and they count before the host's.
 

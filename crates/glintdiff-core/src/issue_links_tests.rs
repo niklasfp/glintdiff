@@ -7,10 +7,13 @@ use std::process::Command;
 use std::sync::Mutex;
 
 use crate::autolinks::{Autolink, link};
+use crate::comment_time::Clock;
 use crate::config::{AppConfig, GitHubBackend};
 use crate::error::{CoreError, Result};
 use crate::git::DiffTarget;
-use crate::issue_links::{HostSide, HostedRepository, IssueLinksConfig, LinkPatterns, Standing};
+use crate::issue_links::{
+    HostPatterns, HostSide, HostedRepository, IssueLinksConfig, LinkPatterns, Standing,
+};
 use crate::providers::{LinkPatternProvider, ProviderError, ProviderErrorKind};
 use crate::{ReviewStore, ReviewWorkspace};
 
@@ -91,7 +94,7 @@ impl LinkPatternProvider for HostAnswers {
 }
 
 fn reads(links: Vec<Autolink>) -> Result<LinkPatterns> {
-    Ok(LinkPatterns::Read(links))
+    Ok(LinkPatterns::Read { links, cut: false })
 }
 
 #[test]
@@ -182,10 +185,12 @@ fn a_sync_brings_the_patterns_of_the_host_up_to_date() {
         Some("Forge keeps them to itself.")
     );
 
-    // A host that does not answer is one.
+    // A host that does not answer is one, which the page says too.
     let warning = sync().unwrap();
     assert!(warning.contains("acme/app on Forge"), "{warning}");
     assert_eq!(leads_to(&ws, &config).as_deref(), from_host);
+    let why = |read: HostPatterns| read.not_read.map(|not_read| not_read.why);
+    assert!(why(read()).unwrap().contains("Forge did not answer."));
 
     // One that is gone there is gone here.
     assert_eq!(sync(), None);
@@ -193,7 +198,59 @@ fn a_sync_brings_the_patterns_of_the_host_up_to_date() {
         leads_to(&ws, &config).as_deref(),
         Some("https://all.example/12")
     );
-    assert_eq!(read().not_shown, None);
+    assert_eq!((read().not_shown, read().not_read), (None, None));
+}
+
+#[test]
+fn a_host_that_never_answered_was_asked_all_the_same() {
+    let (repo, clock) = (repository(APP), Clock::System);
+    let ws = open(&repo);
+    let on = IssueLinksConfig::default();
+    let status = || ws.issue_links(&on, None).unwrap().host.status(&clock);
+    assert!(status().contains("has not been asked yet"));
+    let host = HostAnswers::new([Err(CoreError::Provider("no route to host".into()))]);
+    assert!(ws.read_host_patterns(APP, &host).unwrap().is_some());
+    assert!(status().contains("could not read the patterns acme/app has on Forge"));
+    assert!(status().contains("no route to host"), "{}", status());
+}
+
+#[test]
+fn a_sync_that_fails_at_the_pull_request_says_that_it_did_not_ask_for_the_patterns() {
+    let (repo, clock) = (repository(APP), Clock::System);
+    let ws = open(&repo);
+    // A server that is not there: the request fails without the network.
+    let mut config = AppConfig::default();
+    config.github.backend = GitHubBackend::Mcp;
+    config.issue_links.from_host = false;
+    let report = ws.sync_external_context(&config).unwrap();
+    assert!(!report.warnings.is_empty());
+    let host = || {
+        ws.issue_links(&IssueLinksConfig::default(), None)
+            .unwrap()
+            .host
+    };
+    assert_eq!(host(), HostSide::NotAsked, "switched off, nothing was due");
+
+    config.issue_links.from_host = true;
+    ws.sync_external_context(&config).unwrap();
+    let status = host().status(&clock);
+    assert!(status.contains("acme/app has on GitHub"), "{status}");
+    assert!(
+        status.contains("asked for the pull request first"),
+        "{status}"
+    );
+
+    // The patterns read before stay and count.
+    let read = HostAnswers::new([reads(vec![link("PROJ-", &at("host"), false)])]);
+    ws.read_host_patterns(APP, &read).unwrap();
+    assert!(!host().status(&clock).contains("could not read"));
+    ws.sync_external_context(&config).unwrap();
+    let status = host().status(&clock);
+    assert!(
+        status.contains("The ones here were read just now."),
+        "{status}"
+    );
+    assert!(leads_to(&ws, &config.issue_links).is_some());
 }
 
 #[test]

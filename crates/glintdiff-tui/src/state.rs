@@ -1750,7 +1750,7 @@ impl AppModel {
             .or_else(|| label_warnings.into_iter().next())
             .or_else(|| review_queue_startup_warnings(&config).into_iter().next());
 
-        let config_review_queue = config.review_queue.clone();
+        let queue = QueuePanel::new(Default::default(), &config);
         let animate = Spin::animates(&config.ui.animations);
         let mut model = Self {
             inspector_open: config.ui.inspector_open,
@@ -1903,7 +1903,7 @@ impl AppModel {
             terminal_dark,
             links: LinkState::default(),
             hits: crate::mouse::HitMap::default(),
-            queue: QueuePanel::new(Default::default(), &config_review_queue),
+            queue,
             link_card: Default::default(),
             worktrees: Vec::new(),
             worktrees_loading: false,
@@ -5043,7 +5043,7 @@ fn settings_saved(model: &mut AppModel, saved: AppConfig, message: String) -> Ve
         // Turned off: the runs stop and the listings go; saving deleted the snapshot.
         effects.push(Effect::StopQueueRuns);
         let clock = model.queue.clock;
-        model.queue = QueuePanel::new(Default::default(), &model.config.review_queue);
+        model.queue = QueuePanel::new(Default::default(), &model.config);
         model.queue.clock = clock;
     } else {
         if github_changed {
@@ -5051,7 +5051,7 @@ fn settings_saved(model: &mut AppModel, saved: AppConfig, message: String) -> Ve
             // Another sign-in can answer what could not be read.
             model.queue.details.forget_failures();
         }
-        model.queue.configure(&model.config.review_queue);
+        model.queue.configure(&model.config);
         // A view that went took its listing along: the snapshot follows.
         if std::mem::take(&mut model.queue.snapshot_dirty) {
             effects.push(Effect::SaveQueueSnapshot);
@@ -5293,7 +5293,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         Msg::QueueTurnedOn(Ok(saved)) => {
             model.status_message = Some(saved);
             model.config.review_queue.enabled = true;
-            model.queue.configure(&model.config.review_queue);
+            model.queue.configure(&model.config);
             if model.overlay == Overlay::ReviewQueue {
                 let shown = model.queue.shown(&model.config.review_queue);
                 for effect in shown {

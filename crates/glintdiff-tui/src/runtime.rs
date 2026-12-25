@@ -342,7 +342,7 @@ pub fn run_tui(
     initial_view: glintdiff_core::workspace_view::WorkspaceView,
 ) -> Result<()> {
     let paths = ConfigPaths::resolve();
-    let config = paths.load().unwrap_or_default();
+    let (config, _) = paths.load_or_defaults();
     // Said once per start: the first review opens with it, a review switched to does not.
     let moved_notice = paths.moved_notice();
     let theme_switch = cli_theme.clone().filter(|spec| !spec.trim().is_empty());
@@ -370,10 +370,7 @@ pub fn run_tui(
         .and_then(|dir| CrashNotice::new(glintdiff_core::crash::unread_reports(dir, CRASH_APP)));
 
     // The listings the queue kept from the last start, when it is on.
-    ui.model.queue = QueuePanel::new(
-        load_snapshot(&ui.model.config, &paths),
-        &ui.model.config.review_queue,
-    );
+    ui.model.queue = QueuePanel::new(load_snapshot(&ui.model.config, &paths), &ui.model.config);
 
     ui.check_for_updates_at_start();
 
@@ -474,7 +471,7 @@ fn session_loop(
 /// normal session. `q` or `Esc` leaves, and the app ends with status 0.
 pub fn run_queue(cli_theme: Option<String>) -> Result<()> {
     let paths = ConfigPaths::resolve();
-    let config = paths.load().unwrap_or_default();
+    let (config, _) = paths.load_or_defaults();
     let moved_notice = paths.moved_notice();
     let theme_switch = cli_theme.clone().filter(|spec| !spec.trim().is_empty());
     let theme_spec = cli_theme
@@ -487,7 +484,7 @@ pub fn run_queue(cli_theme: Option<String>) -> Result<()> {
         config.ui.theme_overrides.as_ref(),
     );
     let theme = TuiTheme::from_core(&resolution.theme, ColorSupport::detect());
-    let panel = QueuePanel::new(load_snapshot(&config, &paths), &config.review_queue);
+    let panel = QueuePanel::new(load_snapshot(&config, &paths), &config);
     let mut picker = QueuePicker::new(panel, config, theme);
     let crash = paths
         .crash_dir()

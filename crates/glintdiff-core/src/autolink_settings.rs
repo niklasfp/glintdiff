@@ -20,13 +20,13 @@
 //! host.
 
 use crate::ReviewWorkspace;
-use crate::assistant::permission_change::one_line;
 use crate::autolinks::{self, Autolink, Replaced, Upsert};
 use crate::comment_time::Clock;
 use crate::config::AppConfig;
 use crate::error::{CoreError, Result};
 use crate::issue_links::{HostSide, IssueLinks, IssueLinksConfig, PatternSource, Standing};
 use crate::store::ReviewStore;
+use crate::visible_text::one_line;
 
 /// Name of the section in a sidebar or heading.
 pub const SECTION_LABEL: &str = "Issue links";
@@ -355,7 +355,7 @@ impl PatternChange {
                 let (outcome, replaced) = match renamed {
                     Some(old) => {
                         let (outcome, replaced) = store.rename_autolink(old, link)?;
-                        (outcome, Some((old.key_prefix.as_str(), replaced)))
+                        (outcome, Some((one_line(&old.key_prefix), replaced)))
                     }
                     None => (store.upsert_autolink(link)?, None),
                 };
@@ -367,7 +367,7 @@ impl PatternChange {
                         format!("Pattern {} is already stored like this.", link.key_prefix)
                     }
                 };
-                let message = match replaced {
+                let message = match &replaced {
                     None => stored,
                     Some((old, Replaced::Removed)) if outcome == Upsert::Added => {
                         format!("Changed pattern {old} to {shown}.")
@@ -381,7 +381,7 @@ impl PatternChange {
                     ),
                 };
                 let changed = outcome != Upsert::Unchanged
-                    || matches!(replaced, Some((_, Replaced::Removed)));
+                    || matches!(&replaced, Some((_, Replaced::Removed)));
                 Ok(Applied::new(message, changed))
             }
             Self::SetReference {
@@ -412,7 +412,10 @@ impl PatternChange {
                     changed: true,
                     removed: Some(link),
                 },
-                None => Applied::new(format!("Pattern {prefix} was already removed."), false),
+                None => Applied::new(
+                    format!("Pattern {} was already removed.", one_line(prefix)),
+                    false,
+                ),
             }),
         }
     }
@@ -571,12 +574,18 @@ impl PatternForm {
         rows
     }
 
-    fn links(&self, all: &IssueLinksConfig) -> IssueLinks {
+    /// The patterns [`Self::rows`] lists.
+    pub fn links(&self, all: &IssueLinksConfig) -> IssueLinks {
         IssueLinks {
             repository: self.own.clone(),
             host: self.host.clone(),
             all: all.clone(),
         }
+    }
+
+    /// Whether [`Self::links`] still gives `links`, for a frontend that keeps the rows.
+    pub fn still_has(&self, links: &IssueLinks, all: &IssueLinksConfig) -> bool {
+        self.own == links.repository && self.host == links.host && *all == links.all
     }
 
     /// What there is to say about the patterns of the host: when they were read, or why there
@@ -1048,7 +1057,10 @@ pub mod sample {
         HostSide::Read(HostPatterns {
             host_name: "GitHub".into(),
             repository: REPOSITORY.into(),
-            not_shown: Some(crate::providers::github::not_shown(REPOSITORY)),
+            not_shown: Some(format!(
+                "{}.",
+                crate::providers::github::NoAutolinks::NotAdmin.reason(REPOSITORY)
+            )),
             ..HostPatterns::default()
         })
     }
@@ -1774,6 +1786,13 @@ mod tests {
         assert_eq!(
             rows[2].why_not.as_deref(),
             Some("Not used here: GitHub has a pattern with this prefix for this repository.")
+        );
+        assert_eq!(
+            rows[1].why_not.as_deref(),
+            Some(
+                "Ignored: the key prefix must not contain invisible characters or ones that \
+                 change the reading direction."
+            )
         );
         let id = rows[0].id.clone();
         assert!(!form.begin_edit(&all, &id));

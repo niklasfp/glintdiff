@@ -2241,3 +2241,183 @@ fn a_compared_remote_branch_has_no_pull_request_on_the_command_line_and_over_mcp
     assert!(answer["note"].as_str().unwrap().contains(why), "{answer}");
     assert!(host.accept().is_err(), "the host was asked");
 }
+
+/// Asks `glintdiff mcp` one question after another; `between` runs before each but the first.
+fn ask_mcp(repo: &Path, config: &Path, between: &[&dyn Fn()]) -> (Vec<String>, String) {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    let home = tempfile::tempdir().unwrap();
+    let mut server = Command::new(env!("CARGO_BIN_EXE_glintdiff"))
+        .args(["--repo", repo.to_str().unwrap(), "mcp"])
+        .env("HOME", home.path())
+        .env("GLINTDIFF_CONFIG", config)
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = server.stdin.take().unwrap();
+    let mut stdout = BufReader::new(server.stdout.take().unwrap());
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_pr_and_issue_context","arguments":{}}}"#;
+    let mut answers = Vec::new();
+    for at in 0..=between.len() {
+        if at > 0 {
+            between[at - 1]();
+        }
+        writeln!(stdin, "{call}").unwrap();
+        let mut answer = String::new();
+        stdout.read_line(&mut answer).unwrap();
+        answers.push(answer);
+    }
+    drop(stdin);
+    let mut stderr = String::new();
+    server
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    server.wait().unwrap();
+    (answers, stderr)
+}
+
+#[test]
+fn a_pattern_for_all_repositories_leaves_the_keys_of_other_trackers_recognised() {
+    let settings = tempfile::tempdir().unwrap();
+    let file = settings.path().join("config.toml");
+    let run = |dir: &Path, args: &[&str]| run_with_config(dir, &file, args);
+    let dir = issue_branch();
+    let repo = dir.path();
+    git(repo, &["checkout", "-b", "fix/PROJ-1234-login"]);
+    let (_, before, _) = run(repo, &["issue"]);
+    assert!(before.contains("PROJ-1234"), "{before}");
+
+    let ticket = "https://t.example.com/<num>";
+    run(
+        repo,
+        &["autolink", "add", "TICKET-", ticket, "--all-repositories"],
+    );
+    let (_, after, _) = run(repo, &["issue"]);
+    assert_eq!(after, before, "an unrelated pattern changes nothing here");
+
+    // One made for this repository says which prefixes are real here.
+    run(repo, &["autolink", "add", "TICKET-", ticket]);
+    let (_, own, _) = run(repo, &["issue"]);
+    assert!(!own.contains("PROJ-1234"), "{own}");
+}
+
+#[test]
+fn commands_say_on_stderr_that_the_settings_could_not_be_read() {
+    let settings = tempfile::tempdir().unwrap();
+    let file = settings.path().join("config.toml");
+    std::fs::write(&file, "[issue_links]\nfrom_host = false\n[[[\n").unwrap();
+    let dir = issue_branch();
+    let repo = dir.path();
+    // Without a remote the sync has nobody to ask.
+    git(repo, &["remote", "remove", "origin"]);
+    let said = "settings could not be read";
+    for args in [
+        &["sync"][..],
+        &["sync", "--json"],
+        &["issue"],
+        &["issue", "show", "--json"],
+        &["summary"],
+        &["summary", "--json"],
+        &["export", "--format", "json"],
+    ] {
+        let (ok, out, err) = run_with_config(repo, &file, args);
+        assert!(ok, "{args:?}: {err}");
+        assert_eq!(err.matches(said).count(), 1, "{args:?}: {err}");
+        assert!(!out.contains(said), "{args:?}: {out}");
+        if args.contains(&"--json") || args.contains(&"json") {
+            serde_json::from_str::<serde_json::Value>(&out).expect("stdout is JSON");
+        }
+    }
+    let (answers, err) = ask_mcp(repo, &file, &[&|| {}]);
+    assert!(answers.iter().all(|a| a.contains("UTF-8")), "{answers:?}");
+    assert_eq!(err.matches(said).count(), 1, "{err}");
+}
+
+#[test]
+fn the_mcp_server_reads_the_patterns_for_all_repositories_at_each_call() {
+    let settings = tempfile::tempdir().unwrap();
+    let file = settings.path().join("config.toml");
+    let dir = issue_branch();
+    let link = "https://jira.example.com/browse/PROJ-1234";
+    let add = || {
+        let args = [
+            "autolink",
+            "add",
+            "PROJ-",
+            PROJ_TEMPLATE,
+            "--all-repositories",
+        ];
+        assert!(run_with_config(dir.path(), &file, &args).0);
+    };
+    // A file that is being edited and does not parse leaves what was read last in use.
+    let breaks = || std::fs::write(&file, "[[[").unwrap();
+    let (answers, err) = ask_mcp(dir.path(), &file, &[&add, &breaks]);
+    assert!(!answers[0].contains(link), "{}", answers[0]);
+    assert!(answers[1].contains(link), "{}", answers[1]);
+    assert!(answers[2].contains(link), "{}", answers[2]);
+    assert_eq!(
+        err.matches("settings could not be read").count(),
+        1,
+        "{err}"
+    );
+}
+
+#[test]
+fn a_list_as_json_imports_as_the_same_patterns() {
+    let settings = tempfile::tempdir().unwrap();
+    let file = settings.path().join("config.toml");
+    let run = |dir: &Path, args: &[&str]| run_with_config(dir, &file, args);
+    let (first, second) = (issue_branch(), issue_branch());
+    let own = "https://own.example.com/<num>";
+    run(first.path(), &["autolink", "add", "PROJ-", own]);
+    for prefix in ["PROJ-", "TICKET-"] {
+        let args = [
+            "autolink",
+            "add",
+            prefix,
+            PROJ_TEMPLATE,
+            "--all-repositories",
+        ];
+        run(first.path(), &args);
+    }
+    let saved = settings.path().join("list.json");
+    let list = |dir: &Path, args: &[&str]| {
+        let (ok, out, err) = run(dir, &[&["autolink", "list", "--json"], args].concat());
+        assert!(ok, "{err}");
+        serde_json::from_str::<serde_json::Value>(&out).unwrap()
+    };
+    let import = |dir: &Path, args: &[&str]| {
+        let file = saved.to_str().unwrap();
+        let (ok, out, err) = run(dir, &[&["autolink", "import", file], args].concat());
+        assert!(ok, "{err}");
+        out
+    };
+
+    let listed = list(first.path(), &[]);
+    assert_eq!(listed.as_array().unwrap().len(), 3);
+    std::fs::write(&saved, listed.to_string()).unwrap();
+    let out = import(second.path(), &["--replace"]);
+    assert!(out.contains("Imported 1 autolinks"), "{out}");
+    assert!(
+        out.contains("Left out 2 patterns that are not of the repository"),
+        "{out}"
+    );
+    assert_eq!(list(second.path(), &[]), listed);
+
+    // The list of the patterns for all repositories goes back there.
+    let everywhere = list(second.path(), &["--all-repositories"]);
+    std::fs::write(&saved, everywhere.to_string()).unwrap();
+    run(
+        first.path(),
+        &["autolink", "remove", "TICKET-", "--all-repositories"],
+    );
+    import(first.path(), &["--all-repositories"]);
+    assert_eq!(list(first.path(), &["--all-repositories"]), everywhere);
+}

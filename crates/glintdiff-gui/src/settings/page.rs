@@ -50,11 +50,17 @@ const ENTRY_KEYWORDS: &str = "config file entries custom theme overrides mcp ser
 /// Words a changed row is also found by.
 const CHANGED_KEYWORDS: &str = "modified changed";
 
+/// The theme and the fonts, which is all a button or a note needs. The rows of a long list,
+/// which are built once they are in view, have only this.
+pub(crate) struct Look<'a> {
+    pub theme: &'a GuiTheme,
+    pub kit: &'a Kit,
+}
+
 /// What the rows are drawn from.
 pub(crate) struct Cx<'a> {
     pub s: &'a AppState,
-    pub theme: &'a GuiTheme,
-    pub kit: &'a Kit,
+    look: Look<'a>,
     pub system_dark: bool,
     pub system_reduced_motion: bool,
     /// The width of the rows.
@@ -64,6 +70,14 @@ pub(crate) struct Cx<'a> {
     defaults: &'a ChangeTracker,
     /// Lists that are open over the page.
     pub layer: RefCell<Vec<El>>,
+}
+
+impl<'a> std::ops::Deref for Cx<'a> {
+    type Target = Look<'a>;
+
+    fn deref(&self) -> &Look<'a> {
+        &self.look
+    }
 }
 
 /// How a line below a row reads.
@@ -476,7 +490,7 @@ impl Line {
 }
 
 /// A sentence below a row. A problem has a mark, so its colour is not the only sign.
-pub(crate) fn note_el(key: &str, note: &str, tone: Tone, cx: &Cx<'_>) -> El {
+pub(crate) fn note_el(key: &str, note: &str, tone: Tone, cx: &Look<'_>) -> El {
     let (mark, color) = match tone {
         Tone::Quiet => ("", cx.theme.ink_secondary),
         Tone::Good => ("✓ ", cx.theme.good),
@@ -585,7 +599,7 @@ fn reset_button(key: &str, title: &str, of: &RowRef, cx: &Cx<'_>) -> El {
 pub(crate) fn button<M>(
     key: &str,
     label: &str,
-    cx: &Cx<'_>,
+    cx: &Look<'_>,
     on_press: impl rune::IntoPressHandler<M>,
 ) -> El {
     row()
@@ -956,11 +970,16 @@ pub(crate) fn entries(key: &str, rows: Vec<El>, cx: &Cx<'_>) -> El {
     let mut list = col().key(key.to_string()).w_full().min_w(0.0);
     for (at, line) in rows.into_iter().enumerate() {
         if at > 0 {
-            list = list.child(el().w_full().h(1.0).fill(cx.theme.border_subtle));
+            list = list.child(hairline(cx));
         }
         list = list.child(line);
     }
     list
+}
+
+/// The line between two entries of a list.
+pub(crate) fn hairline(look: &Look<'_>) -> El {
+    el().w_full().h(1.0).fill(look.theme.border_subtle)
 }
 
 // ----- The page ------------------------------------------------------------------------------
@@ -986,8 +1005,7 @@ pub(crate) fn render_settings(
     let cx = Cx {
         config: &config,
         s,
-        theme,
-        kit,
+        look: Look { theme, kit },
         system_dark,
         system_reduced_motion,
         width,
@@ -1560,8 +1578,7 @@ pub(crate) fn unsaved_names(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Vec<St
     let cx = Cx {
         config: &config,
         s,
-        theme,
-        kit,
+        look: Look { theme, kit },
         system_dark: false,
         system_reduced_motion: false,
         width: 0.0,
@@ -1601,8 +1618,7 @@ pub(crate) fn mount_reset_question(
     let cx = Cx {
         config: &config,
         s,
-        theme,
-        kit,
+        look: Look { theme, kit },
         system_dark: false,
         system_reduced_motion: false,
         width: 0.0,
@@ -1733,7 +1749,7 @@ pub(crate) fn icon_button<M>(
     key: String,
     label: String,
     glyph: &'static Icon,
-    cx: &Cx<'_>,
+    cx: &Look<'_>,
     on_press: impl rune::IntoPressHandler<M>,
 ) -> El {
     row()

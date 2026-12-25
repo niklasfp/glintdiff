@@ -2056,7 +2056,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 _ => SampleQueue::Rows,
             };
             model.config.review_queue.enabled = scene != "queue-off";
-            let mut panel = QueuePanel::new(sample_queue(state), &model.config.review_queue);
+            let mut panel = QueuePanel::new(sample_queue(state), &model.config);
             panel.clock = sample_clock();
             // The details of the rows as their host would have answered, or still on their
             // way: never a request.

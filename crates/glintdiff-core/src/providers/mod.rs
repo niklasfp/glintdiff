@@ -1640,6 +1640,22 @@ pub fn hosted_repository(remote_url: &str) -> Option<HostedRepository> {
     })
 }
 
+/// The host of `remote_url` and the repository there as [`LinkPatternProvider`] names them, or
+/// `None` when GlintDiff reads no patterns from there. Asks nobody and needs no login.
+pub fn link_pattern_host(
+    remote_url: &str,
+    config: &AppConfig,
+    is_github: bool,
+) -> Option<(&'static str, String)> {
+    let is_offered =
+        is_github || github_repo_for_remote(remote_url, config.github.host.as_deref()).is_some();
+    let of = hosted_repository(remote_url).filter(|_| is_offered)?;
+    let shown_as = github_repo_asked(remote_url, config).map_or(of.path, |repo| {
+        RepositoryAddress::asked(&repo, remote_url).short_name()
+    });
+    Some(("GitHub", shown_as))
+}
+
 /// The provider that reads the link patterns the repository of `remote_url` has on its host, or
 /// `Ok(None)` when GlintDiff reads none from there. Credentials go to GitHub only:
 /// `is_github` says that the remote's host has answered as GitHub before, which its name alone

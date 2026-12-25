@@ -44,7 +44,8 @@ use crate::references::{
 };
 use crate::review_queue::detail::{DetailCache, PreparedDetail};
 use crate::review_queue::{CiRollup, DiffSize, Known, QueueItem, QueueItemKey, ReviewQueue};
-use crate::store::{ReviewStore, is_bidi_control};
+use crate::store::ReviewStore;
+use crate::visible_text::is_hidden;
 
 /// How long the pointer rests on a link before its details are fetched.
 pub const DWELL: Duration = Duration::from_millis(300);
@@ -747,7 +748,7 @@ pub fn card_line(text: &str, max_chars: usize) -> String {
     let mut out: Vec<char> = Vec::new();
     let mut pending_space = false;
     for ch in text.chars() {
-        if ch.is_whitespace() || ch.is_control() || is_bidi_control(ch) || is_invisible(ch) {
+        if ch.is_whitespace() || ch.is_control() || is_hidden(ch) {
             pending_space = !out.is_empty();
             continue;
         }
@@ -768,14 +769,6 @@ pub fn card_line(text: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out.into_iter().collect()
-}
-
-/// Zero-width and other invisible format characters that could hide text in a line.
-fn is_invisible(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{200B}'..='\u{200D}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}' | '\u{00AD}' | '\u{180E}'
-    )
 }
 
 /// The start of a Markdown description as plain text on one line, at most `max_chars`

@@ -841,6 +841,7 @@ impl AppState {
         }
         if before.issue_links != now.issue_links {
             self.use_issue_links();
+            self.sync_queue_detail();
         }
         if before.updates != now.updates {
             self.updates.sync_config(&now);

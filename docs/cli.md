@@ -45,7 +45,7 @@ glintdiff export --format markdown --output review.md
 glintdiff autolink add PROJ- 'https://jira.example.com/browse/PROJ-<num>'
 glintdiff autolink add T- 'https://tickets.example.com/<num>' --alphanumeric
 glintdiff autolink import --github           # copy the GitHub repository's autolink references
-glintdiff autolink import autolinks.json     # or a saved `gh api repos/OWNER/REPO/autolinks`
+glintdiff autolink import autolinks.json     # or a saved `gh api repos/OWNER/REPO/autolinks` or `autolink list --json`
 glintdiff autolink list                      # every pattern, where it comes from and whether it counts
 glintdiff autolink remove T-
 

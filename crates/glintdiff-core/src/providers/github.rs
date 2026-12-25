@@ -36,6 +36,7 @@ use crate::providers::{
 };
 use crate::references::{clip_at_word, github_issue_number};
 use crate::review_queue::DiffSize;
+use crate::review_queue::text::clipped_line;
 use crate::store::DiffSide;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -808,12 +809,79 @@ pub(crate) struct GitHubLinkPatterns {
     pub(crate) shown_as: String,
 }
 
-/// Why GitHub gives this account no autolink references of `repository`.
-pub(crate) fn not_shown(repository: &str) -> String {
-    format!(
-        "GitHub shows its autolink references only to someone with admin access to {repository}, \
-         and this account has none."
-    )
+/// Why GitHub shows no autolink references of a repository to the login in use. Each is an
+/// answer and no failure; [`Self::reason`] says no more than GitHub did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NoAutolinks {
+    /// There is no login to ask with.
+    NoLogin,
+    /// An organization's single sign-on, which the login is not authorized for.
+    SingleSignOn,
+    /// The token lacks the permission, whoever it belongs to.
+    TokenPermission,
+    /// GitHub says that it takes admin rights.
+    NotAdmin,
+    /// Refused for another reason, which is GitHub's own.
+    Refused(String),
+    /// GitHub says the same of a repository that is not there and of one without access.
+    NotFound,
+}
+
+/// The most characters of GitHub's own message that are shown.
+const MAX_REFUSAL_CHARS: usize = 200;
+
+impl NoAutolinks {
+    /// What a 403 or 404 for the autolink references means.
+    fn of(status: u16, headers: &HeaderMap, body: &str) -> Self {
+        let message = clipped_line(&github_error_message(body), MAX_REFUSAL_CHARS);
+        let says = |words: &str| message.to_ascii_lowercase().contains(words);
+        let sso = headers
+            .get("x-github-sso")
+            .and_then(|sso| sso.to_str().ok());
+        if sso.is_some_and(|sso| sso.starts_with("required")) || says("saml enforcement") {
+            Self::SingleSignOn
+        } else if status == 404 {
+            Self::NotFound
+        } else if says("resource not accessible by") {
+            Self::TokenPermission
+        } else if says("admin rights") {
+            Self::NotAdmin
+        } else {
+            Self::Refused(message)
+        }
+    }
+
+    /// The reason in words, for the autolink references of `repository`: a sentence without its
+    /// full stop.
+    pub(crate) fn reason(&self, repository: &str) -> String {
+        match self {
+            Self::NoLogin => format!(
+                "GitHub shows its autolink references only to someone with admin access to \
+                 {repository}, and there is no login to ask with: run `gh auth login` or set \
+                 GITHUB_TOKEN"
+            ),
+            Self::SingleSignOn => format!(
+                "The organization of {repository} uses single sign-on, and the GitHub login in \
+                 use is not authorized for it, so GitHub does not show its autolink references"
+            ),
+            Self::TokenPermission => format!(
+                "The GitHub token in use is not allowed to read the autolink references of \
+                 {repository}: it needs read access to the repository's administration"
+            ),
+            Self::NotAdmin => format!(
+                "GitHub shows its autolink references only to someone with admin access to \
+                 {repository}, and this account has none"
+            ),
+            Self::Refused(message) => format!(
+                "GitHub refused to show the autolink references of {repository}: {}",
+                message.trim_end_matches('.')
+            ),
+            Self::NotFound => format!(
+                "GitHub shows no autolink references of {repository}: it was not found, or this \
+                 account has no admin access to it"
+            ),
+        }
+    }
 }
 
 impl LinkPatternProvider for GitHubLinkPatterns {
@@ -826,14 +894,14 @@ impl LinkPatternProvider for GitHubLinkPatterns {
     }
 
     fn fetch_link_patterns(&self) -> Result<LinkPatterns> {
-        // Nobody is an admin without a login, so there is nothing to ask.
-        let links = match self.provider.http.token {
+        let read = match self.provider.http.token {
             Some(_) => self.provider.autolinks()?,
-            None => None,
+            // Nobody is an admin without a login, so there is nothing to ask.
+            None => Err(NoAutolinks::NoLogin),
         };
-        Ok(match links {
-            Some(links) => LinkPatterns::Read(links),
-            None => LinkPatterns::NotShown(not_shown(&self.shown_as)),
+        Ok(match read {
+            Ok((links, cut)) => LinkPatterns::Read { links, cut },
+            Err(why) => LinkPatterns::NotShown(format!("{}.", why.reason(&self.shown_as))),
         })
     }
 }
@@ -919,12 +987,13 @@ impl GitHubRestProvider {
     /// Reads the repository's autolink references (its "Autolink references" setting). GitHub
     /// only shows them to someone with admin access to the repository.
     pub fn fetch_autolinks(&self) -> Result<Vec<Autolink>> {
-        if let Some(links) = self.autolinks()? {
-            return Ok(links);
-        }
+        let why = match self.autolinks()? {
+            Ok((links, _)) => return Ok(links),
+            Err(why) => why,
+        };
         let slug = format!("{}/{}", self.repo.owner, self.repo.repo);
         Err(CoreError::AutolinkImport {
-            reason: format!("reading autolinks needs admin access to {slug} on GitHub"),
+            reason: why.reason(&slug),
             cli_hint: format!(
                 "ask an admin to run `gh api repos/{slug}/autolinks > autolinks.json` and \
                  import that file with `glintdiff autolink import autolinks.json`, or add \
@@ -933,14 +1002,16 @@ impl GitHubRestProvider {
         })
     }
 
-    /// The repository's autolink references; `None` when GitHub does not show them to this
-    /// account. A list in pages is read by their numbers, never by an address the answer
-    /// gives: the login goes to the configured host alone.
-    fn autolinks(&self) -> Result<Option<Vec<Autolink>>> {
+    /// The repository's autolink references, and whether there are more than are read; or why
+    /// GitHub does not show them. A list in pages is read by their numbers, never by an address
+    /// the answer gives: the login goes to the configured host alone.
+    fn autolinks(&self) -> Result<std::result::Result<(Vec<Autolink>, bool), NoAutolinks>> {
         let slug = format!("{}/{}", self.repo.owner, self.repo.repo);
         let first = format!("{}/repos/{slug}/autolinks?per_page=100", self.api_base_url);
         let mut links = Vec::new();
-        for page in 1.. {
+        let mut page = 0;
+        loop {
+            page += 1;
             let url = match page {
                 1 => first.clone(),
                 _ => format!("{first}&page={page}"),
@@ -954,8 +1025,11 @@ impl GitHubRestProvider {
                         .and_then(|link| link.to_str().ok())
                         .is_some_and(|link| link.contains("rel=\"next\""));
                 links.extend(read);
-                if !more || links.len() >= MAX_HOST_PATTERNS {
-                    break;
+                let full = links.len() >= MAX_HOST_PATTERNS;
+                if !more || full {
+                    let cut = more || links.len() > MAX_HOST_PATTERNS;
+                    links.truncate(MAX_HOST_PATTERNS);
+                    return Ok(Ok((links, cut)));
                 }
                 continue;
             }
@@ -968,12 +1042,11 @@ impl GitHubRestProvider {
                 return Err(self.http.rate_limit_error(retry_at, now));
             }
             if matches!(status, 403 | 404) {
-                return Ok(None);
+                return Ok(Err(NoAutolinks::of(status, &headers, &text)));
             }
             let message = failure_message(kind, "GET", &url, status, &text);
             return Err(self.http.failure(kind, retry_at, message));
         }
-        Ok(Some(links))
     }
 
     /// Reads issue or pull request `number` of the repository. GitHub answers for both under
@@ -3129,7 +3202,10 @@ mod tests {
         let fail = || provider.fetch_autolinks().unwrap_err().to_string();
         for _ in 0..2 {
             let admin = fail();
-            assert!(admin.contains("admin access to acme/app"), "{admin}");
+            assert!(
+                admin.contains("admin access") && admin.contains("acme/app"),
+                "{admin}"
+            );
             assert!(admin.contains("glintdiff autolink import"), "{admin}");
         }
         assert!(fail().contains("gh auth login"));
@@ -3166,7 +3242,7 @@ mod tests {
         let read = link_patterns_at(&base_url, Some("test-token"))
             .fetch_link_patterns()
             .unwrap();
-        let LinkPatterns::Read(links) = read else {
+        let LinkPatterns::Read { links, cut: false } = read else {
             panic!("{read:?}");
         };
         let prefixes: Vec<_> = links.iter().map(|l| l.key_prefix.as_str()).collect();
@@ -3181,30 +3257,89 @@ mod tests {
     }
 
     #[test]
-    fn no_admin_access_is_an_answer_and_other_refusals_are_failures() {
-        let (base_url, server) = serve(vec![
-            (404, r#"{"message":"Not Found"}"#.to_string()),
-            (
+    fn each_reason_for_no_link_patterns_is_said_and_none_is_a_failure() {
+        let body = |message: &str| json!({ "message": message }).to_string();
+        let sso = "Resource protected by organization SAML enforcement. You must grant your \
+                   Personal Access token access to this organization.";
+        let url = "required; url=https://github.com/orgs/acme/sso?authorization_request=A1";
+        let (base_url, server) = serve_canned(vec![
+            Canned::new(404, body("Not Found")),
+            Canned::new(403, body("Must have admin rights to Repository.")),
+            Canned::with_headers(403, &[("X-GitHub-SSO", url)], body("Forbidden")),
+            Canned::new(403, body(sso)),
+            Canned::new(
                 403,
-                r#"{"message":"Must have admin rights to Repository."}"#.to_string(),
+                body("Resource not accessible by personal access token"),
             ),
-            (500, "boom".to_string()),
+            Canned::new(403, body("Repository\naccess \u{202e}blocked.")),
+            Canned::new(500, "boom"),
         ]);
         let patterns = link_patterns_at(&base_url, Some("test-token"));
-        for _ in 0..2 {
-            let read = patterns.fetch_link_patterns().unwrap();
-            assert!(
-                matches!(&read, LinkPatterns::NotShown(why) if why.contains("admin access to acme/app")),
-                "{read:?}"
-            );
-        }
+        let why = || match patterns.fetch_link_patterns().unwrap() {
+            LinkPatterns::NotShown(why) => why,
+            read => panic!("{read:?}"),
+        };
+        let says = |why: &str, words: &str| {
+            assert!(why.contains(words) && why.contains("acme/app"), "{why}");
+            // Only where GitHub says so is it the account.
+            let account = why.contains("this account has none");
+            assert_eq!(account, words == "this account has none", "{why}");
+        };
+        says(
+            &why(),
+            "it was not found, or this account has no admin access to it.",
+        );
+        says(&why(), "this account has none");
+        says(&why(), "single sign-on");
+        says(&why(), "single sign-on");
+        says(&why(), "token in use is not allowed");
+        says(&why(), "refused to show the autolink references");
         assert!(patterns.fetch_link_patterns().is_err());
         server.join().unwrap();
+
         // Without a login nothing is asked: the server above is gone.
-        assert!(matches!(
-            link_patterns_at(&base_url, None).fetch_link_patterns(),
-            Ok(LinkPatterns::NotShown(_))
-        ));
+        let read = link_patterns_at(&base_url, None).fetch_link_patterns();
+        let Ok(LinkPatterns::NotShown(why)) = read else {
+            panic!("{read:?}");
+        };
+        says(&why, "there is no login to ask with: run `gh auth login`");
+    }
+
+    #[test]
+    fn a_message_of_github_s_is_one_line_of_bounded_length() {
+        let long = format!("Repository\naccess \u{202e}blocked {}", "x".repeat(900));
+        let body = json!({ "message": long }).to_string();
+        let why = NoAutolinks::of(403, &HeaderMap::new(), &body).reason("acme/app");
+        assert!(why.contains(": Repository access blocked x"), "{why}");
+        assert!(why.chars().count() < 300, "{why}");
+    }
+
+    #[test]
+    fn a_list_longer_than_is_kept_is_cut_and_says_so() {
+        let page = |from: usize| {
+            let row = |n: usize| {
+                json!({
+                    "key_prefix": format!("A{n}-"),
+                    "url_template": "https://x.example/<num>",
+                    "is_alphanumeric": false,
+                })
+            };
+            Value::Array((from..from + 600).map(row).collect()).to_string()
+        };
+        let next = [(
+            "Link",
+            "<https://api.example/autolinks?page=2>; rel=\"next\"",
+        )];
+        let (base_url, server) = serve_canned(vec![
+            Canned::with_headers(200, &next, page(0)),
+            Canned::new(200, page(600)),
+        ]);
+        let read = link_patterns_at(&base_url, Some("test-token")).fetch_link_patterns();
+        let Ok(LinkPatterns::Read { links, cut: true }) = read else {
+            panic!("{read:?}");
+        };
+        assert_eq!(links.len(), MAX_HOST_PATTERNS);
+        server.join().unwrap();
     }
 
     #[test]

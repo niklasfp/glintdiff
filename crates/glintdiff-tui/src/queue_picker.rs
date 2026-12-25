@@ -127,7 +127,7 @@ impl QueuePicker {
             PickerMsg::TurnedOn(Ok(_)) => {
                 self.panel.notice = None;
                 self.config.review_queue.enabled = true;
-                self.panel.configure(&self.config.review_queue);
+                self.panel.configure(&self.config);
                 self.shown()
             }
             PickerMsg::ViewSaved(form, outcome) => {

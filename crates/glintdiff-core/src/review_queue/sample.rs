@@ -15,6 +15,7 @@ use crate::issues::IssueLink;
 use crate::issues::state::{github_issue_state, github_pull_state};
 use crate::providers::ReviewState;
 use crate::providers::error::{ProviderError, ProviderErrorKind};
+use crate::references::LinkResolver;
 use crate::review_queue::detail::{
     CheckLine, CheckOutcome, DetailAnswer, DetailCache, DetailOutcome, LatestReview,
     PreparedDetail, PullRequestDetail,
@@ -543,7 +544,8 @@ pub fn sample_details<'a>(
     for row in rows {
         cache.mark_loading(row);
         if !loading {
-            let prepared = PreparedDetail::prepare(sample_detail(&row.item));
+            let prepared =
+                PreparedDetail::prepare(sample_detail(&row.item), &LinkResolver::default());
             cache.apply(
                 DetailAnswer {
                     key: row.item.key.clone(),
@@ -686,8 +688,8 @@ mod tests {
             .map(|row| row.row.clone())
             .collect();
         let now = sample_clock().now();
-        let read = sample_details(&rows, false);
-        let token = DetailView::build(&rows[0], &read, SAMPLE_LOGIN, now);
+        let mut read = sample_details(&rows, false);
+        let token = DetailView::build(&rows[0], &mut read, SAMPLE_LOGIN, now);
         assert_eq!(token.status, DetailStatus::Loaded);
         assert_eq!(token.branches, "main ← maria/pr-412");
         assert_eq!(token.checks, "3 checks passing");
@@ -700,8 +702,8 @@ mod tests {
         assert_eq!(keys, ["#381", "PROJ-1234"]);
         assert!(rows.iter().all(|row| !read.wants(row, now)));
 
-        let loading = sample_details(&rows[..1], true);
-        let token = DetailView::build(&rows[0], &loading, SAMPLE_LOGIN, now);
+        let mut loading = sample_details(&rows[..1], true);
+        let token = DetailView::build(&rows[0], &mut loading, SAMPLE_LOGIN, now);
         assert_eq!(token.status, DetailStatus::Loading);
     }
 }

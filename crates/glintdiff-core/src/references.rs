@@ -9,10 +9,12 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::autolinks::{self, Autolink};
+use crate::issue_links::{IssueLinks, PatternSource};
 use crate::providers::github::GitHubRepoRef;
 
 /// Most references reported for one review. A branch that mentions more is still reviewed; the
@@ -242,16 +244,117 @@ pub struct TextLink {
 
 /// Recognises references and gives them their links.
 ///
-/// Built from the stored autolink patterns that pass validation and the repository's GitHub
-/// remote, if it has one. Cheap to clone; carried next to the review context so both frontends
-/// link text the same way.
+/// Built from the issue link patterns that pass validation and the repository's GitHub remote,
+/// if it has one. Cheap to clone; carried next to the review context so both frontends link
+/// text the same way.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LinkResolver {
-    /// Valid patterns, longest prefix first so `PROJ-X-` wins over `PROJ-`.
-    autolinks: Vec<Autolink>,
+    patterns: Arc<Patterns>,
+    /// Whether the repository has patterns of its own, which say which prefixes are real. With
+    /// none, a `PROJ-123` shaped key counts as a reference.
+    has_own_patterns: bool,
     github: Option<GitHubRepoRef>,
     /// Links of keys that were fetched before (a `PROJ-123` key has no pattern to build one).
     known_urls: HashMap<String, String>,
+}
+
+/// The patterns of a resolver, found by how a text goes on instead of one after the other: a
+/// repository can have hundreds, and every word of a text is looked at.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Patterns {
+    /// Valid patterns, longest prefix first so `PROJ-X-` wins over `PROJ-`.
+    links: Vec<Autolink>,
+    /// Where a prefix is in `links`, by the prefix with its case folded.
+    by_prefix: StartIndex,
+    /// The same by what a template has before its placeholder, for those with one placeholder.
+    by_template: StartIndex,
+}
+
+impl Patterns {
+    fn new(links: Vec<Autolink>) -> Self {
+        let mut links: Vec<Autolink> = links.into_iter().filter(autolinks::is_valid).collect();
+        links.sort_by(|a, b| {
+            b.key_prefix
+                .len()
+                .cmp(&a.key_prefix.len())
+                .then_with(|| a.key_prefix.cmp(&b.key_prefix))
+        });
+        let prefixes = links.iter().map(|link| folded(&link.key_prefix).collect());
+        let templates = links.iter().map(|link| {
+            let (before, _) = template_parts(&link.url_template)?;
+            Some(before.chars().collect())
+        });
+        Self {
+            by_prefix: StartIndex::new(prefixes.map(Some)),
+            by_template: StartIndex::new(templates),
+            links,
+        }
+    }
+
+    /// The patterns whose prefix `rest` starts with, ignoring case, in the order they count.
+    fn at(&self, rest: &str) -> impl Iterator<Item = &Autolink> {
+        let found = self.by_prefix.starts_of(folded(rest));
+        found.into_iter().map(|at| &self.links[at])
+    }
+
+    /// The patterns whose template can have produced `url`, in the order they count.
+    fn of_url(&self, url: &str) -> impl Iterator<Item = &Autolink> {
+        let found = self.by_template.starts_of(url.chars());
+        found.into_iter().map(|at| &self.links[at])
+    }
+}
+
+/// `text` with the case taken out of it, a character at a time.
+fn folded(text: &str) -> impl Iterator<Item = char> {
+    text.chars().flat_map(char::to_lowercase)
+}
+
+/// Finds which of a set of texts another text starts with, in a time that hardly grows with
+/// the set.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct StartIndex {
+    /// Each text with its place in the set, in the order of the texts.
+    sorted: Vec<(Vec<char>, usize)>,
+}
+
+impl StartIndex {
+    /// `texts` in the order of the set; one that is `None` is never found.
+    fn new(texts: impl Iterator<Item = Option<Vec<char>>>) -> Self {
+        let mut sorted: Vec<(Vec<char>, usize)> = texts
+            .enumerate()
+            .filter_map(|(at, text)| Some((text?, at)))
+            .collect();
+        sorted.sort();
+        Self { sorted }
+    }
+
+    /// The places of the texts that `text` starts with, lowest first. Reads no more of `text`
+    /// than the longest of them has.
+    fn starts_of(&self, text: impl Iterator<Item = char>) -> Vec<usize> {
+        let mut found = Vec::new();
+        // The texts that agree with `text` as far as it was read. Those that end there are the
+        // first of them.
+        let mut left = &self.sorted[..];
+        for (depth, c) in text.enumerate() {
+            let has = |entry: Option<&(Vec<char>, usize)>| {
+                entry.is_some_and(|(start, _)| start.get(depth) == Some(&c))
+            };
+            if !(has(left.first()) && has(left.last())) {
+                let from = left.partition_point(|(start, _)| start.get(depth) < Some(&c));
+                let to = left.partition_point(|(start, _)| start.get(depth) <= Some(&c));
+                left = &left[from..to];
+            }
+            if left.is_empty() {
+                break;
+            }
+            let ending = left
+                .iter()
+                .take_while(|(start, _)| start.len() == depth + 1);
+            found.extend(ending.map(|(_, at)| *at));
+        }
+        found.sort_unstable();
+        found
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -271,20 +374,41 @@ enum Hit {
 }
 
 impl LinkResolver {
-    /// `autolinks` are the stored rows; those that fail validation are dropped here.
+    /// The resolver of a repository whose own patterns are `autolinks`; those that fail
+    /// validation are dropped here.
     pub fn new(autolinks: Vec<Autolink>, github: Option<GitHubRepoRef>) -> Self {
-        let mut autolinks: Vec<Autolink> =
-            autolinks.into_iter().filter(autolinks::is_valid).collect();
-        autolinks.sort_by(|a, b| {
-            b.key_prefix
-                .len()
-                .cmp(&a.key_prefix.len())
-                .then_with(|| a.key_prefix.cmp(&b.key_prefix))
-        });
+        let patterns = Patterns::new(autolinks);
         Self {
-            autolinks,
+            has_own_patterns: !patterns.links.is_empty(),
+            patterns: Arc::new(patterns),
             github,
             known_urls: HashMap::new(),
+        }
+    }
+
+    /// The resolver of a repository with the patterns that count in it. The ones of its host
+    /// and the ones for all repositories say nothing about which other prefixes are real here,
+    /// so only patterns of its own end the guess at `PROJ-123`.
+    pub fn of(links: &IssueLinks, github: Option<GitHubRepoRef>) -> Self {
+        let mut has_own_patterns = false;
+        let patterns = links.counting().into_iter().map(|pattern| {
+            has_own_patterns |= pattern.source == PatternSource::Repository;
+            pattern.link
+        });
+        Self {
+            patterns: Arc::new(Patterns::new(patterns.collect())),
+            has_own_patterns,
+            github,
+            known_urls: HashMap::new(),
+        }
+    }
+
+    /// The same patterns for the repository `github`.
+    pub fn in_repository(&self, github: Option<GitHubRepoRef>) -> Self {
+        Self {
+            github,
+            known_urls: HashMap::new(),
+            ..self.clone()
         }
     }
 
@@ -295,18 +419,13 @@ impl LinkResolver {
         }
     }
 
-    /// Whether any pattern is stored. With none, `PROJ-123` shaped keys count as references.
-    pub fn has_patterns(&self) -> bool {
-        !self.autolinks.is_empty()
-    }
-
     pub fn patterns(&self) -> &[Autolink] {
-        &self.autolinks
+        &self.patterns.links
     }
 
-    /// The stored pattern a key was matched by.
+    /// The pattern a key was matched by.
     pub fn pattern_for_key(&self, key: &str) -> Option<&Autolink> {
-        self.autolinks
+        self.patterns()
             .iter()
             .find(|link| key.starts_with(link.key_prefix.as_str()))
     }
@@ -532,9 +651,13 @@ impl LinkResolver {
             .map(hit)
     }
 
-    /// A stored pattern's prefix followed by a reference.
+    /// A pattern's prefix followed by a reference.
     fn pattern_at(&self, rest: &str, prev: Option<char>, mode: Mode) -> Option<(usize, Reference)> {
-        for link in &self.autolinks {
+        // No prefix starts inside a word.
+        if prev.is_some_and(char::is_alphanumeric) {
+            return None;
+        }
+        for link in self.patterns.at(rest) {
             let first = link.key_prefix.chars().next()?;
             if !boundary_before(prev, first) {
                 continue;
@@ -650,9 +773,10 @@ impl LinkResolver {
         }
     }
 
-    /// A `PROJ-123` shaped key, while no pattern says which prefixes are real.
+    /// A `PROJ-123` shaped key, while the repository has no patterns of its own, which would
+    /// say which prefixes are real.
     fn heuristic_at(&self, rest: &str, prev: Option<char>) -> Option<(usize, Reference)> {
-        if self.has_patterns() || prev.is_some_and(|c| c.is_ascii_alphanumeric()) {
+        if self.has_own_patterns || prev.is_some_and(|c| c.is_ascii_alphanumeric()) {
             return None;
         }
         let len = jira_shaped_len(rest.as_bytes())?;
@@ -670,7 +794,7 @@ impl LinkResolver {
     /// A full URL that is an issue link: one a pattern's template produces, or an issue or
     /// pull request of a GitHub repository on the remote's host.
     fn reference_for_url(&self, url: &str) -> Option<Reference> {
-        for link in &self.autolinks {
+        for link in self.patterns.of_url(url) {
             if let Some(reference) = template_reference(&link.url_template, url)
                 && reference_part(reference, link.is_alphanumeric, Mode::Text) == Some(reference)
             {
@@ -1138,13 +1262,16 @@ fn url_at(rest: &str, prev: Option<char>) -> Option<&str> {
     (url.len() > scheme.len()).then_some(url)
 }
 
+/// What a template has before and after its placeholder; `None` when it has several.
+fn template_parts(template: &str) -> Option<(&str, &str)> {
+    let (before, after) = template.split_once(autolinks::NUM)?;
+    (!after.contains(autolinks::NUM)).then_some((before, after))
+}
+
 /// The reference `url` carries when it is what `template` produces. Only templates with one
 /// placeholder are matched.
 fn template_reference<'a>(template: &str, url: &'a str) -> Option<&'a str> {
-    let (before, after) = template.split_once(autolinks::NUM)?;
-    if after.contains(autolinks::NUM) {
-        return None;
-    }
+    let (before, after) = template_parts(template)?;
     url.strip_prefix(before)?.strip_suffix(after)
 }
 
@@ -1246,8 +1373,11 @@ fn markdown_protected_ranges(line: &str) -> Vec<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
+    use std::slice;
+
     use super::*;
     use crate::autolinks::link;
+    use crate::issue_links::{HostPatterns, HostSide, IssueLinksConfig};
 
     fn github() -> GitHubRepoRef {
         GitHubRepoRef {
@@ -1439,6 +1569,134 @@ mod tests {
         assert_eq!(keys(&r.find_in_text("A1-2 B2B-3")), ["A1-2", "B2B-3"]);
         for text in ["AB-123456789", "A-1", "ABCDEFGHIJK-1", "xAB-1", "AB-1x"] {
             assert!(r.find_in_text(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn only_patterns_of_the_repository_end_the_guess() {
+        let unrelated = link("TICKET-", "https://t.example.com/<num>", false);
+        let read = |link: &Autolink| {
+            HostSide::Read(HostPatterns {
+                links: vec![link.clone()],
+                ..HostPatterns::default()
+            })
+        };
+        let of = |own: &[Autolink], host: HostSide, all: &[Autolink]| {
+            let mut config = IssueLinksConfig::default();
+            config.import(all, false).unwrap();
+            let links = IssueLinks {
+                repository: own.to_vec(),
+                host,
+                all: config,
+            };
+            LinkResolver::of(&links, None)
+        };
+        let found = |r: &LinkResolver| {
+            let found = r.find_in_text("PROJ-12 and TICKET-3").into_iter();
+            let found = found.map(|m| (m.reference.key, m.reference.url));
+            found.collect::<Vec<_>>()
+        };
+        let ticket = (
+            "TICKET-3".to_string(),
+            Some("https://t.example.com/3".into()),
+        );
+        let guessed = [("PROJ-12".to_string(), None), ticket.clone()];
+        let own = slice::from_ref(&unrelated);
+        assert_eq!(found(&of(&[], read(&unrelated), &[])), guessed);
+        assert_eq!(found(&of(&[], HostSide::NoHost, own)), guessed);
+        assert_eq!(
+            found(&of(own, HostSide::NoHost, &[])),
+            slice::from_ref(&ticket)
+        );
+        // One of its own that cannot be used says nothing.
+        let broken = link("NO-", "ftp://t.example.com/<num>", false);
+        assert_eq!(found(&of(&[broken], HostSide::NoHost, own)), guessed);
+
+        // Where a pattern matches there is no guess, whatever source it has.
+        let linked = [(
+            "PROJ-12".to_string(),
+            Some("https://jira.example.com/browse/PROJ-12".into()),
+        )];
+        for r in [
+            of(&[], read(&proj_pattern()), &[]),
+            of(&[], HostSide::NoHost, &[proj_pattern()]),
+        ] {
+            assert_eq!(found(&r)[..1], linked);
+            assert_eq!(
+                r.find_in_branch("feature/PROJ-12-links")[0].reference.kind,
+                ReferenceKind::Pattern
+            );
+        }
+    }
+
+    /// Patterns are found through an index; this compares it with trying each of them.
+    #[test]
+    fn a_pattern_is_found_as_if_each_was_tried_in_turn() {
+        let prefixes = [
+            "PROJ-",
+            "PROJ-X-",
+            "PROJ-X",
+            "proj-",
+            "P",
+            "#",
+            "GH-",
+            "É-",
+            "éa-",
+            "İ-",
+            "ß",
+            "ſ-",
+            "S-",
+            "K-",
+            "\u{212a}-",
+            "A",
+            "AB",
+            "ABC-",
+            "日本-",
+            "日-",
+            "7-",
+            "$",
+        ];
+        let template = |at: usize| match at % 4 {
+            0 => format!("https://t.example.com/{at}/<num>"),
+            1 => "https://t.example.com/<num>/x".to_string(),
+            2 => format!("https://t.example.com/<num>?p={at}"),
+            _ => format!("https://t.example.com/{at}/<num>/<num>"),
+        };
+        let links: Vec<Autolink> = prefixes
+            .iter()
+            .enumerate()
+            .map(|(at, prefix)| link(prefix, &template(at), at % 2 == 0))
+            .collect();
+        let r = LinkResolver::new(links, None);
+        let mut texts: Vec<String> = Vec::new();
+        for prefix in prefixes {
+            for text in [
+                prefix.to_string(),
+                prefix.to_lowercase(),
+                prefix.to_uppercase(),
+            ] {
+                texts.extend(["12", "x1", "-1", ""].map(|rest| format!("{text}{rest}")));
+            }
+        }
+        for text in &texts {
+            for mode in [Mode::Text, Mode::Branch] {
+                let slow = r.patterns().iter().find_map(|link| {
+                    let len = prefix_len_at(text, &link.key_prefix, mode)?;
+                    let part = reference_part(&text[len..], link.is_alphanumeric, mode)?;
+                    Some((len + part.len(), format!("{}{part}", link.key_prefix)))
+                });
+                let fast = r.pattern_at(text, None, mode).map(|(len, r)| (len, r.key));
+                assert_eq!(fast, slow, "{text:?}");
+            }
+        }
+        for at in 0..prefixes.len() {
+            let url = template(at).replace(autolinks::NUM, "12");
+            let slow = r.patterns().iter().find_map(|link| {
+                let part = template_reference(&link.url_template, &url)?;
+                (reference_part(part, link.is_alphanumeric, Mode::Text) == Some(part))
+                    .then(|| format!("{}{part}", link.key_prefix))
+            });
+            assert_eq!(r.reference_for_url(&url).map(|r| r.key), slow, "{url}");
         }
     }
 

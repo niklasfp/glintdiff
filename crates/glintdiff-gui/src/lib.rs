@@ -1062,7 +1062,7 @@ impl AppState {
     /// Initializes desktop state with the settings and custom themes found at `paths`, which
     /// are also what Settings shows as its file and where Save writes.
     pub fn from_config_at(config: GuiConfig, paths: &ConfigPaths, enable_watcher: bool) -> Self {
-        let app_config = paths.load().unwrap_or_default();
+        let (app_config, _) = paths.load_or_defaults();
         let theme_registry = ThemeRegistry::load_from_dirs(&app_config, &paths.theme_dirs());
         let mut state =
             Self::from_config_with_app_config(config, app_config, theme_registry, enable_watcher);
@@ -1115,7 +1115,7 @@ impl AppState {
         paths: &ConfigPaths,
         enable_watcher: bool,
     ) -> Self {
-        let app_config = paths.load().unwrap_or_default();
+        let (app_config, _) = paths.load_or_defaults();
         let theme_registry = ThemeRegistry::load_from_dirs(&app_config, &paths.theme_dirs());
         let mut state = Self::from_config_with_app_config_in_background(
             config,

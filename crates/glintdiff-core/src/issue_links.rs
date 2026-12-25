@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::autolinks::{self, Autolink};
 use crate::comment_time::Clock;
+use crate::review_queue::text::clipped_line;
 
 /// `[issue_links]`: the patterns for all repositories, and whether a sync reads the ones the
 /// repository's host has.
@@ -217,7 +218,7 @@ fn entry_of(link: &Autolink, entry: Option<&toml::Value>) -> toml::Value {
 }
 
 /// Where a pattern comes from, in the order they count.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PatternSource {
     /// Made by the reviewer for one repository.
@@ -226,6 +227,33 @@ pub enum PatternSource {
     Host,
     /// Made by the reviewer for all repositories.
     AllRepositories,
+}
+
+/// The patterns of a JSON list that belong to `source`, and how many others it holds. A list of
+/// `glintdiff autolink list --json` has the patterns of every source and says of each where it
+/// is from (`source`); taken as a whole, the host's and the ones for all repositories would
+/// become the repository's own. A pattern that does not say it, as GitHub's do not, is taken.
+pub fn parse_list(text: &str, source: PatternSource) -> crate::Result<(Vec<Autolink>, usize)> {
+    #[derive(Deserialize)]
+    struct Origin {
+        #[serde(default)]
+        source: serde_json::Value,
+    }
+    let links = autolinks::parse_github_json(text)?;
+    let origins: Vec<Origin> = serde_json::from_str(text)
+        .map_err(|e| crate::CoreError::Provider(format!("not a JSON array of autolinks: {e}")))?;
+    let of_source = |origin: &Origin| {
+        PatternSource::deserialize(&origin.source).map_or(true, |stated| stated == source)
+    };
+    let all = links.len();
+    let links: Vec<Autolink> = links
+        .into_iter()
+        .zip(&origins)
+        .filter(|(_, origin)| of_source(origin))
+        .map(|(link, _)| link)
+        .collect();
+    let others = all - links.len();
+    Ok((links, others))
 }
 
 /// The most patterns of one host that are kept: more than any host lets a repository have.
@@ -242,8 +270,8 @@ pub struct HostedRepository {
 /// What the host said about the link patterns of a repository.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkPatterns {
-    /// All it has, unchecked.
-    Read(Vec<Autolink>),
+    /// What it has, unchecked. `cut` says that there are more than were read.
+    Read { links: Vec<Autolink>, cut: bool },
     /// It does not show them to this account, or not this way: the reason, as a sentence. This
     /// is an answer and no failure.
     NotShown(String),
@@ -262,8 +290,33 @@ pub struct HostPatterns {
     pub left_out: usize,
     /// When `links` was read; `None` when the host never showed them.
     pub read_at: Option<DateTime<Utc>>,
-    /// Why the host did not show them the last time it was asked, as a sentence.
+    /// Whether the host has more than are kept ([`MAX_HOST_PATTERNS`]).
+    pub cut: bool,
+    /// Why the host did not show them the last time it answered, as a sentence.
     pub not_shown: Option<String>,
+    /// Why the last sync got no answer from the host; `None` once one did.
+    pub not_read: Option<NotRead>,
+}
+
+/// A sync that did not come to read the link patterns of the host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotRead {
+    /// What stood in the way, as a sentence.
+    pub why: String,
+    pub at: DateTime<Utc>,
+}
+
+impl NotRead {
+    /// `why` is an error's message, which can hold a host's own words: it is made one line of a
+    /// bounded length.
+    pub fn new(why: &str, at: DateTime<Utc>) -> Self {
+        const MAX_WHY_CHARS: usize = 300;
+        let mut why = clipped_line(why, MAX_WHY_CHARS);
+        if !why.ends_with(['.', '!', '?', '…']) {
+            why.push('.');
+        }
+        Self { why, at }
+    }
 }
 
 /// Where the patterns of the host stand.
@@ -328,8 +381,21 @@ impl HostSide {
             links,
             left_out,
             read_at,
+            cut,
             not_shown,
+            not_read,
         } = read;
+        if let Some(NotRead { why, at }) = not_read {
+            let mut said = format!(
+                "The last sync, {}, could not read the patterns {repository} has on \
+                 {host_name}: {why}",
+                clock.ago(*at)
+            );
+            if let Some(at) = read_at.filter(|_| !links.is_empty()) {
+                said.push_str(&format!(" The ones here were read {}.", clock.ago(at)));
+            }
+            return said;
+        }
         let mut said = match (not_shown, read_at) {
             (Some(why), Some(at)) if !links.is_empty() => {
                 format!("{why} The ones here were read {}.", clock.ago(*at))
@@ -345,6 +411,12 @@ impl HostSide {
             ),
             (None, None) => format!("{host_name} has not said which patterns {repository} has."),
         };
+        if *cut {
+            said.push_str(&format!(
+                " It has more than GlintDiff keeps: the list was cut to {}.",
+                links.len()
+            ));
+        }
         match left_out {
             0 => {}
             1 => said.push_str(" 1 more cannot be used and was left out."),
@@ -455,12 +527,10 @@ impl IssueLinks {
     }
 
     /// The patterns that make links.
-    pub fn counting(&self) -> Vec<Autolink> {
-        self.listed()
-            .into_iter()
-            .filter(ListedPattern::counts)
-            .map(|pattern| pattern.link)
-            .collect()
+    pub fn counting(&self) -> Vec<ListedPattern> {
+        let mut listed = self.listed();
+        listed.retain(ListedPattern::counts);
+        listed
     }
 }
 
@@ -503,6 +573,11 @@ mod tests {
             .collect()
     }
 
+    fn counting(links: &IssueLinks) -> Vec<Autolink> {
+        let counting = links.counting().into_iter();
+        counting.map(|pattern| pattern.link).collect()
+    }
+
     #[test]
     fn one_prefix_counts_for_the_repository_then_the_host_then_all_repositories() {
         let own = link("PROJ-", &at("own"), false);
@@ -513,7 +588,7 @@ mod tests {
             host: read(std::slice::from_ref(&host)),
             all: all(std::slice::from_ref(&everywhere)),
         };
-        assert_eq!(links.counting(), [own]);
+        assert_eq!(counting(&links), [own]);
         assert_eq!(
             standings(&links),
             [
@@ -527,13 +602,13 @@ mod tests {
             ]
         );
         links.repository.clear();
-        assert_eq!(links.counting(), [host]);
+        assert_eq!(counting(&links), [host]);
         assert_eq!(
             links.listed()[1].why_not("GitHub").as_deref(),
             Some("Not used here: GitHub has a pattern with this prefix for this repository.")
         );
         links.host = read(&[]);
-        assert_eq!(links.counting(), [everywhere]);
+        assert_eq!(counting(&links), [everywhere]);
     }
 
     #[test]
@@ -543,7 +618,7 @@ mod tests {
             host: read(&[link("HOST-", &at("host"), false)]),
             all: all(&[link("ALL-", &at("all"), false)]),
         };
-        let prefixes: Vec<_> = links.counting().into_iter().map(|l| l.key_prefix).collect();
+        let prefixes: Vec<_> = counting(&links).into_iter().map(|l| l.key_prefix).collect();
         assert_eq!(prefixes, ["OWN-", "HOST-", "ALL-"]);
     }
 
@@ -554,7 +629,7 @@ mod tests {
             host: read(&[link("PROJ-", "javascript:alert(<num>)", false)]),
             all: all(&[link("PROJ-", &at("all"), false)]),
         };
-        assert_eq!(links.counting(), [link("PROJ-", &at("all"), false)]);
+        assert_eq!(counting(&links), [link("PROJ-", &at("all"), false)]);
         let listed = links.listed();
         assert!(matches!(listed[0].standing, Standing::Invalid(_)));
         assert!(matches!(listed[1].standing, Standing::Invalid(_)));
@@ -568,7 +643,7 @@ mod tests {
             all: all(&[link("A-", &at("one"), false), link("a-", &at("two"), false)]),
             ..IssueLinks::default()
         };
-        assert_eq!(links.counting(), [link("A-", &at("one"), false)]);
+        assert_eq!(counting(&links), [link("A-", &at("one"), false)]);
         assert_eq!(
             links.listed()[1].why_not("").as_deref(),
             Some("Not used: another one above it has the same prefix.")
@@ -583,7 +658,7 @@ mod tests {
             ..IssueLinks::default()
         };
         links.all.from_host = false;
-        assert_eq!(links.counting(), [link("PROJ-", &at("all"), false)]);
+        assert_eq!(counting(&links), [link("PROJ-", &at("all"), false)]);
         assert_eq!(links.listed().len(), 1);
     }
 
@@ -615,7 +690,7 @@ mod tests {
             all: config,
             ..IssueLinks::default()
         };
-        assert_eq!(links.counting().len(), 1);
+        assert_eq!(counting(&links).len(), 1);
     }
 
     #[test]
@@ -682,6 +757,26 @@ mod tests {
         patterns.links.clear();
         patterns.left_out = 0;
         assert!(says(&patterns).starts_with("GitHub has no link patterns for acme/app."));
+
+        // Not all of them were read, which says nothing against the ones that were not.
+        patterns.links = vec![link("A-", &at("a"), false)];
+        patterns.cut = true;
+        assert!(says(&patterns).ends_with("the list was cut to 1."));
+        assert!(!says(&patterns).contains("cannot be used"));
+
+        // The last sync got no answer: that is said first, and what was read before is there.
+        patterns.not_read = Some(NotRead {
+            why: "GitHub did not answer.".into(),
+            at: Utc::now() - chrono::Duration::hours(3),
+        });
+        assert_eq!(
+            says(&patterns),
+            "The last sync, 3 hours ago, could not read the patterns acme/app has on GitHub: \
+             GitHub did not answer. The ones here were read 2 days ago."
+        );
+        patterns.links.clear();
+        patterns.read_at = None;
+        assert!(says(&patterns).ends_with("GitHub did not answer."));
         for side in [
             HostSide::Off,
             HostSide::NoHost,

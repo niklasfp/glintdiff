@@ -424,6 +424,20 @@ impl ConfigPaths {
         }
     }
 
+    /// [`Self::load`] for whatever goes on without the settings when they cannot be read, with
+    /// the reason: the defaults, except that nobody is asked for anything the reader may have
+    /// switched off.
+    pub fn load_or_defaults(&self) -> (AppConfig, Option<crate::CoreError>) {
+        match self.load() {
+            Ok(config) => (config, None),
+            Err(e) => {
+                let mut config = AppConfig::default();
+                config.issue_links.from_host = false;
+                (config, Some(e))
+            }
+        }
+    }
+
     /// Makes the settings file say what `config` says and leaves the rest of it as it is
     /// ([`crate::config_write`]). An app that changes some settings writes only those, with
     /// [`Self::write`]. The old macOS file is never written; when it was the one being read,
@@ -894,6 +908,9 @@ mod tests {
         let paths = ConfigPaths::from_env(&env(Platform::MacOs, home.path()));
         assert_eq!(paths.old_file_in_use(), None);
         assert!(paths.load().is_err());
+        // Whoever goes on without them asks no host for link patterns.
+        let (config, problem) = paths.load_or_defaults();
+        assert!(problem.is_some() && !config.issue_links.from_host);
     }
 
     #[cfg(unix)]

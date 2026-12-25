@@ -12,7 +12,6 @@
 
 use std::sync::atomic::AtomicBool;
 
-use glintdiff_core::assistant::ToolSettings;
 use glintdiff_core::cli_args::ReviewSelection;
 use glintdiff_core::config::{AppConfig, Renderer};
 use glintdiff_core::config_paths::ConfigPaths;
@@ -97,7 +96,7 @@ fn parse_args() -> Args {
             if mcp && let Some(notice) = paths.moved_notice() {
                 eprintln!("note: {notice}");
             }
-            let app_cfg = paths.load().unwrap_or_default();
+            let (app_cfg, _) = paths.load_or_defaults();
             eprintln!("Fetching pull request {reference}...");
             match open_pull_request(
                 &cfg.repo_path,
@@ -180,19 +179,12 @@ fn main() {
         // Headless: serve the review tools over stdio and never open a window.
         let stdin = std::io::stdin();
         let stdout = std::io::stdout();
-        let config = ConfigPaths::resolve().load().unwrap_or_default();
-        let (labels, warnings) = config.comments.label_set();
-        for warning in warnings {
-            eprintln!("warning: {warning}");
-        }
+        let settings = glintdiff_mcp::SavedSettings::new(ConfigPaths::resolve());
         if let Err(e) = glintdiff_mcp::run_stdio_server(
             &cfg.repo_path,
             cfg.cli_base.as_deref(),
             &cfg.target,
-            &ToolSettings {
-                labels,
-                links: config.issue_links,
-            },
+            &|| settings.read(),
             std::io::BufReader::new(stdin.lock()),
             stdout.lock(),
         ) {

@@ -9882,7 +9882,7 @@ fn settings_patterns_section_lists_adds_edits_and_removes_patterns() {
     );
     let body = settings_body_lines(&screen);
     assert_eq!(
-        body[..13],
+        body[..14],
         [
             "   All repositories",
             "   These make links in every repository you open.",
@@ -9894,6 +9894,7 @@ fn settings_patterns_section_lists_adds_edits_and_removes_patterns() {
             "   acme/widgets",
             "   These make links in this repository only. They are stored at once: Save, Cancel and the resets leave them alone.",
             " ▸ PROJ-                          https://jira.example.com/browse/PROJ-<num>   Numeric",
+            "     PROJ-123 → https://jira.example.com/browse/PROJ-123",
             "     Enter: edit · ←/→: numeric or alphanumeric · d: remove (asks first)",
             "   Add pattern                    [Enter]   key prefix, then URL template",
             "",
@@ -10169,7 +10170,7 @@ fn settings_patterns_section_lists_adds_edits_and_removes_patterns() {
     // as it was, alphanumeric included.
     let body = settings_body_lines(&screen);
     assert_eq!(
-        body[11],
+        body[12],
         "   Add pattern                    [Enter]   continues with PROJ- → https://tracker.example.com/browse/PROJ-<num>"
     );
     assert_eq!(settings_state(&model).field_index, 2, "cursor on SRE-");
@@ -10253,7 +10254,11 @@ fn issue_links_for_all_repositories_are_part_of_the_draft() {
     assert!(stored_patterns(&ws).is_empty());
     let screen = render_to_string(&mut model, 170, 44);
     assert!(
-        screen.contains("✓ Added pattern PROJ- → https://tracker.example.com/browse/PROJ-<num>")
+        screen.contains("   Added pattern PROJ- → https://tracker.example.com/browse/PROJ-<num>")
+            && screen.contains("(numeric). Not saved yet: s saves it.")
+            && screen.contains("✱  All repositories   Unsaved · was no patterns")
+            && screen.contains("   Add pattern                    [Enter]   key prefix, then")
+            && !screen.contains("✓ Added")
             && screen.contains("┌ Settings [1 unsaved]")
             && screen.contains(" Links ✱1 "),
         "{screen}"
@@ -10339,12 +10344,27 @@ fn the_issue_links_section_says_which_pattern_is_not_used_and_what_the_host_has(
     };
     show(&mut model, HostSide::Read(read));
     let screen = issue_links_screen(&mut model);
+    assert!(
+        !screen.contains("PROJ-123 →"),
+        "one that is not used has the reason in its place: {screen}"
+    );
     let own = "Not used here: this repository has a pattern of its own with this prefix.";
     assert_eq!(screen.matches(own).count(), 2, "{screen}");
     assert!(
         screen.contains("Not used here: Forge has a pattern with this prefix for this repository.")
             && screen.contains("https://forge.example.com/<num>   Numeric · from Forge")
             && screen.contains("Read from acme/widgets on Forge"),
+        "{screen}"
+    );
+
+    // Only the one under the cursor says what it makes of a reference.
+    for _ in 0..2 {
+        let _ = update(&mut model, Msg::MoveDown);
+    }
+    let screen = issue_links_screen(&mut model);
+    assert_eq!(screen.matches("-123 → ").count(), 1, "{screen}");
+    assert!(
+        screen.contains("     OPS-123 → https://all.example.com/123"),
         "{screen}"
     );
 
@@ -16816,7 +16836,7 @@ mod review_queue {
         let dir = setup_repo();
         let ws = ReviewWorkspace::open(dir.path(), None, DiffTarget::BranchAndWorkingTree).unwrap();
         let mut model = AppModel::from_workspace(&ws, config, None).unwrap();
-        model.queue = QueuePanel::new(queue, &model.config.review_queue);
+        model.queue = QueuePanel::new(queue, &model.config);
         model.queue.clock = sample_clock();
         // The tests of the details show them; the others read none.
         model.queue.detail_hidden = true;
@@ -17786,7 +17806,7 @@ mod review_queue {
 
     fn picker(state: SampleQueue) -> QueuePicker {
         let config = queue_on();
-        let mut panel = QueuePanel::new(sample_queue(state), &config.review_queue);
+        let mut panel = QueuePanel::new(sample_queue(state), &config);
         panel.clock = sample_clock();
         panel.detail_hidden = true;
         let theme = glintdiff_tui::theme::TuiTheme::from_core(
@@ -17908,7 +17928,7 @@ mod review_queue {
     #[test]
     fn the_picker_turns_the_queue_on_only_when_the_settings_file_allows_it() {
         let config = AppConfig::default();
-        let mut panel = QueuePanel::new(ReviewQueue::default(), &config.review_queue);
+        let mut panel = QueuePanel::new(ReviewQueue::default(), &config);
         panel.clock = sample_clock();
         let theme = glintdiff_tui::theme::TuiTheme::from_core(
             &glintdiff_core::theme::Theme::dark(),
@@ -18658,7 +18678,7 @@ query = "is:snoozed"
         let mut views = glintdiff_core::review_queue::builtin_views();
         views.swap(0, 1);
         model.config.review_queue.views = views.clone();
-        model.queue.configure(&model.config.review_queue);
+        model.queue.configure(&model.config);
         assert_eq!(model.queue.views[1].0.name, "Needs review");
         assert_eq!(model.queue.opened_view_name(), Some("Needs review"));
 
@@ -18676,14 +18696,14 @@ query = "is:snoozed"
         // Delete the view before "Needs review": "Needs review" shifts back to index 0 and still resolves.
         views.remove(0);
         model.config.review_queue.views = views.clone();
-        model.queue.configure(&model.config.review_queue);
+        model.queue.configure(&model.config);
         assert_eq!(model.queue.views[0].0.name, "Needs review");
         assert_eq!(model.queue.opened_view_name(), Some("Needs review"));
 
         // Delete "Needs review" itself: never redirects to whichever unrelated view now occupies index 0.
         views.remove(0);
         model.config.review_queue.views = views;
-        model.queue.configure(&model.config.review_queue);
+        model.queue.configure(&model.config);
         assert_eq!(model.queue.opened_view_name(), None);
         let effects = update(&mut model, Msg::NextInReviewQueue);
         assert!(effects.is_empty());
@@ -18988,6 +19008,41 @@ query = "is:snoozed"
     }
 
     #[test]
+    fn the_details_have_the_links_for_all_repositories_once_they_are_saved() {
+        let (_dir, mut model) = model_with_details(false);
+        let _ = open(&mut model);
+        let tracker = |model: &AppModel| {
+            let detail = model.queue.detail.as_ref().expect("the details");
+            let mut issues = detail.linked_issues.iter();
+            let issue = issues.find(|issue| issue.display_key == "PROJ-1234");
+            issue.expect("the key in the description").url.clone()
+        };
+        assert_eq!(tracker(&model), None);
+
+        let mut saved = model.config.clone();
+        let link = glintdiff_core::autolinks::Autolink {
+            key_prefix: "PROJ-".into(),
+            url_template: "https://jira.example.com/browse/PROJ-<num>".into(),
+            is_alphanumeric: false,
+        };
+        saved.issue_links.store(&link).unwrap();
+        let _ = queue(&mut model, QueueMsg::Close);
+        let _ = update(
+            &mut model,
+            Msg::ConfigSaved(Box::new(saved), Ok("Saved.".into())),
+        );
+        assert!(
+            read_details(&open(&mut model)).is_empty(),
+            "no host is asked"
+        );
+        let url = "https://jira.example.com/browse/PROJ-1234";
+        assert_eq!(tracker(&model).as_deref(), Some(url));
+        let _ = queue(&mut model, QueueMsg::SwitchFocus);
+        let screen = render_to_string(&mut model, 160, 60);
+        assert!(screen.contains("PROJ-1234"), "{screen}");
+    }
+
+    #[test]
     fn closing_the_overlay_stops_the_reading_and_an_answer_still_lands_in_the_cache() {
         use glintdiff_core::review_queue::detail::{DetailAnswer, DetailOutcome, PreparedDetail};
         let (_dir, mut model) = model_with(queue_on(), sample_queue(SampleQueue::Rows));
@@ -19007,7 +19062,10 @@ query = "is:snoozed"
             &mut model,
             QueueMsg::Detail(Box::new(DetailAnswer {
                 key: first.clone(),
-                outcome: DetailOutcome::Read(Ok(Box::new(PreparedDetail::prepare(detail)))),
+                outcome: DetailOutcome::Read(Ok(Box::new(PreparedDetail::prepare(
+                    detail,
+                    &Default::default(),
+                )))),
             })),
         );
         assert!(effects.is_empty(), "{effects:?}");
@@ -19602,10 +19660,7 @@ mod activity_indicators {
     fn the_review_queue_counts_the_rows_it_enriches_in_the_footer_and_its_header() {
         let (_dir, mut model) = model();
         model.config.review_queue.enabled = true;
-        model.queue = QueuePanel::new(
-            sample_queue(SampleQueue::Enriching),
-            &model.config.review_queue,
-        );
+        model.queue = QueuePanel::new(sample_queue(SampleQueue::Enriching), &model.config);
         model.queue.clock = sample_clock();
         // The details read nothing here: only the run's activity is counted.
         model.queue.detail_hidden = true;

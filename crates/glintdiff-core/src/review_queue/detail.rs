@@ -7,8 +7,8 @@
 //!   `Unknown`, never "none".
 //! - [`PreparedDetail`] is that answer made ready to show, once, on the fetch thread: the
 //!   description through [`Description::prepare`], the linked issues through the
-//!   [`LinkResolver`] of the pull request's repository, and every text from the host made one
-//!   plain line.
+//!   [`LinkResolver`] of the pull request's repository with the issue link patterns for all
+//!   repositories, and every text from the host made one plain line.
 //! - [`DetailCache`] keeps them in memory, per pull request, with the request on its way and a
 //!   failure, and says when a row must be asked about: nothing was read, or it was read
 //!   before the row last changed, and no request is on its way and no failure is waiting for
@@ -39,6 +39,7 @@ use super::text;
 use super::{CiRollup, Known, QueueItemKey, QueueRow, ReviewDecision, Reviewer};
 use crate::description::Description;
 use crate::error::{CoreError, Result as CoreResult};
+use crate::issue_links::{IssueLinks, IssueLinksConfig};
 use crate::issues::{IssueLink, IssueState, TrackerDescriptor, TrackerKind};
 use crate::link_preview::HostHold;
 use crate::providers::ReviewState;
@@ -139,13 +140,16 @@ pub struct PreparedDetail {
     pub linked_issues: Vec<LinkedIssue>,
     /// The checks with their names made one plain line.
     pub check_lines: Vec<CheckLine>,
+    /// The patterns the links were made from.
+    links: LinkResolver,
 }
 
 impl PreparedDetail {
-    /// Prepares `detail`. It parses the description, so it is done once per answer, off the
-    /// UI thread.
-    pub fn prepare(detail: PullRequestDetail) -> Self {
-        let resolver = repository_resolver(&detail.key);
+    /// Prepares `detail`, its links made from the patterns of `links`. It parses the
+    /// description, so it is done once per answer, off the UI thread, and once more for the
+    /// details that are looked at after the patterns changed.
+    pub fn prepare(detail: PullRequestDetail, links: &LinkResolver) -> Self {
+        let resolver = repository_resolver(links, &detail.key);
         let description = Description::prepare(&detail.body, &resolver);
         let mut linked_issues = closing_issues(&detail);
         add_references(
@@ -171,6 +175,7 @@ impl PreparedDetail {
             description,
             linked_issues,
             check_lines,
+            links: links.clone(),
         }
     }
 }
@@ -216,9 +221,49 @@ pub struct DetailCache {
     /// Hosts found out of reach here that the link cards are to hear about
     /// ([`Self::take_holds`]).
     shared: Vec<HostHold>,
+    /// The issue link patterns for all repositories, which the links of the details are made
+    /// from, and the settings they are of.
+    links: LinkResolver,
+    links_of: IssueLinksConfig,
 }
 
 impl DetailCache {
+    /// Takes the issue link patterns for all repositories from `config`, for what is read from
+    /// now on and for what was read before, the next time it is looked at. No host is asked.
+    pub fn use_issue_links(&mut self, config: &IssueLinksConfig) {
+        if self.links_of == *config {
+            return;
+        }
+        self.links_of = config.clone();
+        let all = IssueLinks {
+            all: config.clone(),
+            ..IssueLinks::default()
+        };
+        self.links = LinkResolver::of(&all, None);
+    }
+
+    /// The request for the details of `row`, which are on their way from now on.
+    pub fn request(&mut self, row: &QueueRow) -> DetailRequest {
+        self.mark_loading(row);
+        DetailRequest {
+            key: row.item.key.clone(),
+            node_id: row.item.node_id.clone(),
+            links: self.links.clone(),
+        }
+    }
+
+    /// Makes the links of the details of `key` again when they are of patterns that have
+    /// changed since.
+    fn follow_links(&mut self, key: &QueueItemKey) {
+        if let Some(entry) = self.entries.get_mut(key)
+            && let Some(prepared) = &entry.detail
+            && prepared.links != self.links
+        {
+            let again = PreparedDetail::prepare(prepared.detail.clone(), &self.links);
+            entry.detail = Some(Arc::new(again));
+        }
+    }
+
     pub fn get(&self, key: &QueueItemKey) -> Option<&DetailEntry> {
         self.entries.get(key)
     }
@@ -445,6 +490,8 @@ pub struct DetailRequest {
     pub key: QueueItemKey,
     /// The host's opaque id of the pull request.
     pub node_id: String,
+    /// The patterns its links are made from.
+    pub links: LinkResolver,
 }
 
 /// What became of one [`DetailRequest`].
@@ -463,7 +510,7 @@ pub struct DetailAnswer {
 }
 
 enum Message {
-    Read(DetailRequest),
+    Read(Box<DetailRequest>),
     /// Build the providers again before the next request.
     Reset,
 }
@@ -532,7 +579,7 @@ impl DetailFetch {
                     let mut read: Vec<DetailRequest> = Vec::new();
                     for message in std::iter::once(first).chain(inbox.try_iter()) {
                         match message {
-                            Message::Read(request) => read.push(request),
+                            Message::Read(request) => read.push(*request),
                             Message::Reset => {
                                 reset = true;
                                 generation += 1;
@@ -621,7 +668,12 @@ impl DetailFetch {
             .borrow_mut()
             .entry(request.key.clone())
             .or_default() += 1;
-        if !self.is_alive() || self.requests.send(Message::Read(request)).is_err() {
+        if !self.is_alive()
+            || self
+                .requests
+                .send(Message::Read(Box::new(request)))
+                .is_err()
+        {
             // `poll` answers it.
             if let Some(notify) = &self.notify {
                 notify();
@@ -754,7 +806,7 @@ fn fetch_from(
     };
     provider
         .detail(&request.key, &request.node_id)
-        .map(|detail| Box::new(PreparedDetail::prepare(detail)))
+        .map(|detail| Box::new(PreparedDetail::prepare(detail, &request.links)))
         .map_err(|error| provider_error(&error, host))
 }
 
@@ -836,9 +888,16 @@ pub struct DetailView {
 
 impl DetailView {
     /// The view of `row` with what `cache` holds for it at `now`; `viewer` is the account's
-    /// login. Cheap: the expensive part was prepared when the answer arrived.
-    pub fn build(row: &QueueRow, cache: &DetailCache, viewer: &str, now: DateTime<Utc>) -> Self {
+    /// login. Cheap: the expensive part was prepared when the answer arrived, and is done here
+    /// only once after the issue link patterns changed.
+    pub fn build(
+        row: &QueueRow,
+        cache: &mut DetailCache,
+        viewer: &str,
+        now: DateTime<Utc>,
+    ) -> Self {
         let item = &row.item;
+        cache.follow_links(&item.key);
         let entry = cache.get(&item.key);
         let prepared = entry.and_then(|entry| entry.detail.as_deref());
         let failure = entry
@@ -881,7 +940,7 @@ impl DetailView {
                 let mut out = Vec::new();
                 add_references(
                     &mut out,
-                    &repository_resolver(&item.key),
+                    &repository_resolver(&cache.links, &item.key),
                     &item.key,
                     "",
                     &item.title,
@@ -973,9 +1032,10 @@ fn unknown_notes(detail: &PullRequestDetail) -> Vec<&'static str> {
     notes
 }
 
-/// The resolver of the pull request's own repository: `#123` links to it. No autolink
-/// patterns: they belong to a clone's review database, and none is read here.
-fn repository_resolver(key: &QueueItemKey) -> LinkResolver {
+/// The resolver of the pull request's own repository: `#123` links to it, and the patterns of
+/// `links`, the ones for all repositories, count. The ones of a repository and of its host are
+/// in the review database of a clone, and none is read here.
+fn repository_resolver(links: &LinkResolver, key: &QueueItemKey) -> LinkResolver {
     let (owner, repo) = key
         .repo_path
         .split_once('/')
@@ -985,7 +1045,7 @@ fn repository_resolver(key: &QueueItemKey) -> LinkResolver {
         owner: owner.to_string(),
         repo: repo.to_string(),
     });
-    LinkResolver::new(Vec::new(), github)
+    links.in_repository(github)
 }
 
 /// The tag of the tracker the queue's pull requests are on. The queue reads GitHub only.
@@ -1038,8 +1098,8 @@ fn add_references(
         {
             continue;
         }
-        // A `#123` reference is the repository's own; a key such as `PROJ-1234` belongs to a
-        // tracker that cannot be told without the clone's patterns.
+        // A `#123` reference is the repository's own. Which tracker a key such as `PROJ-1234`
+        // is of, a pattern does not say.
         let badge = if reference.key.contains('#') {
             badge.clone()
         } else {
@@ -1196,7 +1256,10 @@ mod tests {
     fn loaded(row: &QueueRow) -> DetailAnswer {
         DetailAnswer {
             key: row.item.key.clone(),
-            outcome: DetailOutcome::Read(Ok(Box::new(PreparedDetail::prepare(detail_of(row))))),
+            outcome: DetailOutcome::Read(Ok(Box::new(PreparedDetail::prepare(
+                detail_of(row),
+                &LinkResolver::default(),
+            )))),
         }
     }
 
@@ -1293,7 +1356,7 @@ mod tests {
             },
             now(),
         );
-        let sentence = DetailView::build(&a, &cache, "acme-reviewer", now())
+        let sentence = DetailView::build(&a, &mut cache, "acme-reviewer", now())
             .status_sentence()
             .unwrap();
         assert!(sentence.ends_with("What the queue already knows is shown."));
@@ -1339,7 +1402,7 @@ mod tests {
         assert!(!cache.wants(&a, now()));
         assert!(cache.wants(&other, now()), "another host");
         assert_eq!(
-            DetailView::build(&a, &cache, "acme-reviewer", now()).status,
+            DetailView::build(&a, &mut cache, "acme-reviewer", now()).status,
             DetailStatus::Unavailable("github.com could not be reached: offline?".to_string())
         );
         assert!(cache.wants(&a, now() + DETAIL_RETRY_AFTER));
@@ -1396,7 +1459,7 @@ mod tests {
         assert!(!cache.wants(&b, now()), "another row of the same host");
         assert!(cache.wants(&other, now()), "another host");
         assert!(cache.host_hold("GitHub.com", now()).is_some());
-        let view = DetailView::build(&b, &cache, "acme-reviewer", now());
+        let view = DetailView::build(&b, &mut cache, "acme-reviewer", now());
         assert_eq!(
             view.status,
             DetailStatus::Unavailable("GitHub could not be reached.".to_string())
@@ -1609,6 +1672,7 @@ mod tests {
         DetailRequest {
             key: r.item.key,
             node_id: r.item.node_id,
+            links: LinkResolver::default(),
         }
     }
 
@@ -1918,7 +1982,7 @@ mod tests {
         let r = requested_row();
         let mut cache = DetailCache::default();
         cache.apply(loaded(&r), now());
-        let view = DetailView::build(&r, &cache, "acme-reviewer", now());
+        let view = DetailView::build(&r, &mut cache, "acme-reviewer", now());
         assert_eq!(view.status, DetailStatus::Loaded);
         assert_eq!(view.status_sentence(), None);
         assert_eq!(view.title, "PROJ-1234 Fix the login");
@@ -1987,11 +2051,14 @@ mod tests {
         cache.apply(
             DetailAnswer {
                 key: r.item.key.clone(),
-                outcome: DetailOutcome::Read(Ok(Box::new(PreparedDetail::prepare(detail)))),
+                outcome: DetailOutcome::Read(Ok(Box::new(PreparedDetail::prepare(
+                    detail,
+                    &LinkResolver::default(),
+                )))),
             },
             now(),
         );
-        let view = DetailView::build(&r, &cache, "acme-reviewer", now());
+        let view = DetailView::build(&r, &mut cache, "acme-reviewer", now());
         assert_eq!(
             view.notes,
             [
@@ -2003,9 +2070,67 @@ mod tests {
         let mut r = r;
         r.item.url = "javascript:alert(1)".to_string();
         r.item.author.login = "maria\u{202e}".to_string();
-        let view = DetailView::build(&r, &cache, "acme-reviewer", now());
+        let view = DetailView::build(&r, &mut cache, "acme-reviewer", now());
         assert_eq!(view.url, "");
         assert_eq!(view.author, "maria");
+    }
+
+    fn for_all_repositories(prefix: &str, template: &str) -> IssueLinksConfig {
+        let link = crate::autolinks::Autolink {
+            key_prefix: prefix.to_string(),
+            url_template: template.to_string(),
+            is_alphanumeric: true,
+        };
+        let mut config = IssueLinksConfig::default();
+        config.store(&link).unwrap();
+        config
+    }
+
+    #[test]
+    fn the_patterns_for_all_repositories_make_links_in_the_details() {
+        let r = requested_row();
+        let tracker = |view: &DetailView| {
+            view.linked_issues
+                .iter()
+                .find(|issue| issue.display_key == "PROJ-1234")
+                .map(|issue| issue.url.clone())
+        };
+        let link = |host: &str| Some(Some(format!("https://{host}/PROJ-1234")));
+        let mut cache = DetailCache::default();
+        cache.use_issue_links(&for_all_repositories(
+            "PROJ-",
+            "https://one.example/PROJ-<num>",
+        ));
+        let build = |cache: &mut DetailCache| DetailView::build(&r, cache, "acme-reviewer", now());
+        assert_eq!(tracker(&build(&mut cache)), link("one.example"), "of a row");
+
+        // The request takes them along to the thread that prepares the answer.
+        let request = cache.request(&r);
+        let answer = |links: &LinkResolver| DetailAnswer {
+            key: r.item.key.clone(),
+            outcome: DetailOutcome::Read(Ok(Box::new(PreparedDetail::prepare(
+                detail_of(&r),
+                links,
+            )))),
+        };
+        cache.apply(answer(&request.links), now());
+        let view = build(&mut cache);
+        assert_eq!(tracker(&view), link("one.example"));
+        assert_eq!(view.linked_issues[0].display_key, "#38");
+
+        // Changed since, also while an answer made from the old ones was on its way.
+        cache.use_issue_links(&for_all_repositories(
+            "PROJ-",
+            "https://two.example/PROJ-<num>",
+        ));
+        assert_eq!(tracker(&build(&mut cache)), link("two.example"));
+        cache.apply(answer(&request.links), now());
+        assert_eq!(tracker(&build(&mut cache)), link("two.example"));
+        assert!(!cache.wants(&r, now()), "no host is asked for that");
+
+        // One for another tracker leaves the key what it was: known, without a link.
+        cache.use_issue_links(&for_all_repositories("TICKET-", "https://t.example/<num>"));
+        assert_eq!(tracker(&build(&mut cache)), Some(None));
     }
 
     #[test]
@@ -2026,7 +2151,7 @@ mod tests {
                 state: None,
             },
         ]);
-        let prepared = PreparedDetail::prepare(detail);
+        let prepared = PreparedDetail::prepare(detail, &LinkResolver::default());
         let first = &prepared.linked_issues[0];
         assert_eq!(first.display_key, "#5");
         assert_eq!(first.url, None);
@@ -2043,9 +2168,9 @@ mod tests {
     fn the_view_while_the_details_are_on_their_way() {
         let r = requested_row();
         let mut cache = DetailCache::default();
-        let empty = DetailView::build(&r, &cache, "acme-reviewer", now());
+        let empty = DetailView::build(&r, &mut cache, "acme-reviewer", now());
         cache.mark_loading(&r);
-        let loading = DetailView::build(&r, &cache, "acme-reviewer", now());
+        let loading = DetailView::build(&r, &mut cache, "acme-reviewer", now());
         for view in [empty, loading] {
             assert_eq!(view.status, DetailStatus::Loading);
             assert!(view.status_sentence().is_some());
@@ -2065,16 +2190,16 @@ mod tests {
         cache.apply(loaded(&r), now());
         r.item.updated_at += Duration::minutes(3);
         assert_eq!(
-            DetailView::build(&r, &cache, "acme-reviewer", now()).status,
+            DetailView::build(&r, &mut cache, "acme-reviewer", now()).status,
             DetailStatus::Loaded,
             "not asked yet"
         );
         cache.mark_loading(&r);
-        let view = DetailView::build(&r, &cache, "acme-reviewer", now());
+        let view = DetailView::build(&r, &mut cache, "acme-reviewer", now());
         assert_eq!(view.status, DetailStatus::Refreshing);
         assert!(view.status_sentence().is_some());
         cache.apply(failed(&r, ProviderErrorKind::Other, None), now());
-        let view = DetailView::build(&r, &cache, "acme-reviewer", now());
+        let view = DetailView::build(&r, &mut cache, "acme-reviewer", now());
         assert_eq!(
             view.status_sentence().as_deref(),
             Some(
@@ -2093,7 +2218,7 @@ mod tests {
         let r = requested_row();
         let mut cache = DetailCache::default();
         cache.apply(failed(&r, ProviderErrorKind::NotFound, None), now());
-        let view = DetailView::build(&r, &cache, "acme-reviewer", now());
+        let view = DetailView::build(&r, &mut cache, "acme-reviewer", now());
         assert_eq!(
             view.status_sentence().as_deref(),
             Some("GitHub could not be reached. What the queue already knows is shown.")

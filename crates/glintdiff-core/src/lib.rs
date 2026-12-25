@@ -77,6 +77,7 @@ pub mod theme;
 pub mod thread_actions;
 pub mod trusted_worktrees;
 pub mod updates;
+pub mod visible_text;
 pub mod watch;
 pub mod whole_files;
 pub mod window_layout;
@@ -98,7 +99,7 @@ use crate::git::{
     BeforePart, DiffTarget, FileBlobs, FileChangeStat, GitRepository, RepoContext, SourceFileBlob,
     is_submodule_snapshot, submodule_snapshot,
 };
-use crate::issue_links::{HostSide, IssueLinks, IssueLinksConfig};
+use crate::issue_links::{HostSide, IssueLinks, IssueLinksConfig, NotRead};
 use crate::nav::{
     DefinitionMatch, NavSource, PeekSnippet, RepoSymbolCache, SymbolNavigator, SymbolQuery,
     TreeSitterNavigator,
@@ -2018,7 +2019,7 @@ impl ReviewWorkspace {
     }
 
     /// The resolver that recognises and links issue references in this repository: the
-    /// patterns that count here ([`IssueLinks::counting`]), plus the GitHub remote. Reads no
+    /// patterns that count here ([`IssueLinks::listed`]), plus the GitHub remote. Reads no
     /// network.
     pub fn link_resolver(
         &self,
@@ -2026,8 +2027,8 @@ impl ReviewWorkspace {
         pr: Option<&PullRequestInfo>,
         configured_host: Option<&str>,
     ) -> Result<LinkResolver> {
-        Ok(LinkResolver::new(
-            self.issue_links(config, configured_host)?.counting(),
+        Ok(LinkResolver::of(
+            &self.issue_links(config, configured_host)?,
             self.github_repo(pr, configured_host),
         ))
     }
@@ -2236,8 +2237,16 @@ impl ReviewWorkspace {
 
         // 2. Read the link patterns of the host, which the references are found with.
         let unread_patterns = match (&remote_url, &host) {
+            (None, _) => None,
             // A host that has just failed to answer is not asked again.
-            (None, _) | (_, HostState::Failed(_)) => None,
+            (Some(remote_url), HostState::Failed(failure)) => {
+                let why = format!(
+                    "it asked for the pull request first, and that failed. {}",
+                    failure.message
+                );
+                self.host_patterns_not_asked_for(config, remote_url, &why)?;
+                None
+            }
             (Some(remote_url), _) => self.sync_host_patterns(config, remote_url)?,
         };
 
@@ -2335,14 +2344,14 @@ impl ReviewWorkspace {
         if !config.issue_links.from_host {
             return Ok(None);
         }
-        let pull_request = self.stored_pull_request()?;
-        let is_github = self
-            .github_repo(pull_request.as_ref(), config.github.host.as_deref())
-            .is_some();
+        let is_github = self.remote_is_github(config)?;
         match providers::build_link_pattern_provider(remote_url, config, is_github) {
             Ok(Some(provider)) => self.read_host_patterns(remote_url, provider.as_ref()),
             Ok(None) => Ok(None),
-            Err(e) => Ok(Some(format!("Link patterns: {e}"))),
+            Err(e) => {
+                self.host_patterns_not_asked_for(config, remote_url, &e.to_string())?;
+                Ok(Some(format!("Link patterns: {e}")))
+            }
         }
     }
 
@@ -2354,23 +2363,56 @@ impl ReviewWorkspace {
         let Some(of) = providers::hosted_repository(remote_url) else {
             return Ok(None);
         };
+        let (host_name, repository) = (provider.host_name(), provider.repository());
+        let now = chrono::Utc::now();
         match provider.fetch_link_patterns() {
             Ok(said) => {
-                self.store.store_host_patterns(
-                    &of,
-                    provider.host_name(),
-                    &provider.repository(),
-                    &said,
-                    chrono::Utc::now(),
-                )?;
+                self.store
+                    .store_host_patterns(&of, host_name, &repository, &said, now)?;
                 Ok(None)
             }
-            Err(e) => Ok(Some(format!(
-                "Link patterns of {} on {}: {e}",
-                provider.repository(),
-                provider.host_name()
-            ))),
+            Err(e) => {
+                let not_read = NotRead::new(&e.to_string(), now);
+                self.store
+                    .note_host_patterns_not_read(&of, host_name, &repository, &not_read)?;
+                Ok(Some(format!(
+                    "Link patterns of {repository} on {host_name}: {e}"
+                )))
+            }
         }
+    }
+
+    /// Notes for the settings page that this sync did not come to ask for the patterns of the
+    /// host, and why. The ones read before stay. Nothing is noted for a host that is not asked
+    /// anyway.
+    fn host_patterns_not_asked_for(
+        &self,
+        config: &AppConfig,
+        remote_url: &str,
+        why: &str,
+    ) -> Result<()> {
+        if !config.issue_links.from_host {
+            return Ok(());
+        }
+        let is_github = self.remote_is_github(config)?;
+        let (Some(of), Some((host_name, repository))) = (
+            providers::hosted_repository(remote_url),
+            providers::link_pattern_host(remote_url, config, is_github),
+        ) else {
+            return Ok(());
+        };
+        let not_read = NotRead::new(why, chrono::Utc::now());
+        self.store
+            .note_host_patterns_not_read(&of, host_name, &repository, &not_read)
+    }
+
+    /// Whether the remote is on GitHub, which its name alone may not say.
+    fn remote_is_github(&self, config: &AppConfig) -> Result<bool> {
+        let pull_request = self.stored_pull_request()?;
+        let configured_host = config.github.host.as_deref();
+        Ok(self
+            .github_repo(pull_request.as_ref(), configured_host)
+            .is_some())
     }
 
     /// Asks the host for the pull request of the branch and stores it. A provider can list open

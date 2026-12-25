@@ -12,14 +12,19 @@ use glintdiff_core::autolink_settings::{
     NoticeKind, ORDER, Outcome, PatternChange, PatternField, PatternForm, PatternId, PatternRow,
     PatternScope, REFERENCE_KINDS, REMOVED_AT_ONCE, REPOSITORY_ABOUT, SEARCH_TERMS,
 };
-use glintdiff_core::issue_links::{IssueLinksConfig, PatternSource};
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::ops::Range;
+use std::rc::Rc;
+
+use glintdiff_core::issue_links::{IssueLinks, IssueLinksConfig, PatternSource};
 use glintdiff_core::settings_changes::SettingId;
-use rune::{El, TextEdit, col, row, text};
+use rune::{El, TextEdit, col, el, row, text};
 use rune_kit::TextInput;
 
 use super::page::{
-    Cx, EDIT, Group, Line, REMOVE, Row, Tone, about, button, card, card_actions, card_field,
-    choice, entries, icon_button, list_notice, note_el, switch_row,
+    Cx, EDIT, Group, Line, Look, REMOVE, Row, Tone, about, button, card, card_actions, card_field,
+    choice, hairline, icon_button, list_notice, note_el, switch_row,
 };
 use super::text_edit_from;
 use crate::AppState;
@@ -31,6 +36,10 @@ pub const PATTERN_PREFIX_INPUT_KEY: &str = "settings-pattern-prefix-input";
 pub const PATTERN_TEMPLATE_INPUT_KEY: &str = "settings-pattern-template-input";
 /// Key of the button that offers a repository while none is open.
 const OPEN_REPOSITORY_KEY: &str = "settings-links-open-repository";
+
+/// Room above and below a pattern in its list, and between its lines.
+const ROW_PADDING: f32 = 10.0;
+const LINE_GAP: f32 = 2.0;
 
 /// What the two rows of the reviewer's own patterns are called.
 const FOR_ALL: &str = "Patterns for all repositories";
@@ -58,9 +67,78 @@ pub struct PatternsUi {
     /// The pattern whose removal waits for its second click: one of the repository, which is
     /// removed at once. A removal from the settings can be undone instead.
     pub confirm_remove: Option<PatternId>,
+    listed: RefCell<Option<Rc<Listed>>>,
+}
+
+/// The rows of the page, made once and kept until a pattern changes: there can be a thousand,
+/// and the page is drawn in every frame.
+struct Listed {
+    /// The patterns they were made from.
+    of: IssueLinks,
+    all: Listing,
+    repository: Listing,
+    host: Listing,
+}
+
+/// The patterns of one source.
+#[derive(Clone)]
+struct Listing {
+    rows: Rc<Vec<PatternRow>>,
+    /// What they are found by.
+    words: Rc<str>,
+}
+
+impl Listing {
+    fn of(rows: &[PatternRow], source: PatternSource) -> Self {
+        let rows: Vec<PatternRow> = rows
+            .iter()
+            .filter(|row| row.id.source == source)
+            .cloned()
+            .collect();
+        let mut words = String::new();
+        for row in &rows {
+            for word in [
+                row.shown_prefix(),
+                row.shown_template(),
+                row.reference_label().to_string(),
+            ] {
+                words.push(' ');
+                words.push_str(&word);
+            }
+        }
+        Self {
+            rows: Rc::new(rows),
+            words: words.into(),
+        }
+    }
+
+    /// What the row called `title` that lists them is found by.
+    fn words(&self, title: &str) -> String {
+        format!("{SEARCH_TERMS} add new edit {title}{}", self.words)
+    }
 }
 
 impl PatternsUi {
+    /// The patterns there are now, as rows.
+    fn listed(&self, all: &IssueLinksConfig) -> Rc<Listed> {
+        let mut kept = self.listed.borrow_mut();
+        if let Some(listed) = kept
+            .as_ref()
+            .filter(|kept| self.form.still_has(&kept.of, all))
+        {
+            return listed.clone();
+        }
+        let rows = self.form.rows(all);
+        let listed = Rc::new(Listed {
+            of: self.form.links(all),
+            all: Listing::of(&rows, PatternSource::AllRepositories),
+            repository: Listing::of(&rows, PatternSource::Repository),
+            host: Listing::of(&rows, PatternSource::Host),
+        });
+        *kept = Some(listed.clone());
+        listed
+    }
+
     /// Shows the draft in the two text inputs, after it changed from outside them.
     fn sync_inputs(&mut self) {
         self.prefix = text_edit_from(Some(&self.form.draft.prefix));
@@ -239,38 +317,28 @@ impl AppState {
     }
 }
 
-/// What the patterns of the row called `title` are found by.
-fn words(title: &str, patterns: &[PatternRow]) -> String {
-    let mut words = format!("{SEARCH_TERMS} add new edit {title}");
-    for pattern in patterns {
-        for word in [
-            pattern.shown_prefix(),
-            pattern.shown_template(),
-            pattern.reference_label().to_string(),
-        ] {
-            words.push(' ');
-            words.push_str(&word);
-        }
-    }
-    words
-}
-
 pub(super) fn groups<'a>(cx: &Cx<'a>) -> Vec<Group<'a>> {
     let form = &cx.s.patterns_ui.form;
     let config = &cx.config().issue_links;
-    let of = |source| form.rows_of(config, source);
-    let all = of(PatternSource::AllRepositories);
+    let listed = cx.s.patterns_ui.listed(config);
+    let all = listed.all.clone();
     let everywhere = vec![
         Row::note(|cx| about("settings-links-about", &ABOUT.join(" "), cx)),
         Row::setting(
             SettingId::IssueLinkPatterns,
             FOR_ALL,
-            words(FOR_ALL, &all),
+            all.words(FOR_ALL),
             move |cx| {
                 let line = Line::new("settings-links-all", FOR_ALL)
                     .about(ALL_ABOUT)
                     .of(SettingId::IssueLinkPatterns);
-                own_patterns(line, PatternScope::AllRepositories, ALL_EMPTY, &all, cx)
+                own_patterns(
+                    line,
+                    PatternScope::AllRepositories,
+                    ALL_EMPTY,
+                    &all.rows,
+                    cx,
+                )
             },
         ),
         switch_row(
@@ -291,17 +359,17 @@ pub(super) fn groups<'a>(cx: &Cx<'a>) -> Vec<Group<'a>> {
         ));
         return groups;
     };
-    let own = of(PatternSource::Repository);
-    let host = of(PatternSource::Host);
+    let own = listed.repository.clone();
+    let host = listed.host.clone();
     groups.push(Group::new(
         repository.clone(),
         vec![
-            Row::extra(words(FOR_ONE, &own), move |cx| {
+            Row::extra(own.words(FOR_ONE), move |cx| {
                 let line = Line::new("settings-links-repository", FOR_ONE).about(REPOSITORY_ABOUT);
-                own_patterns(line, PatternScope::Repository, EMPTY, &own, cx)
+                own_patterns(line, PatternScope::Repository, EMPTY, &own.rows, cx)
             }),
-            Row::extra(words(&form.host_heading(), &host), move |cx| {
-                host_patterns(&host, cx)
+            Row::extra(host.words(&form.host_heading()), move |cx| {
+                host_patterns(&host.rows, cx)
             }),
             Row::note(|cx| about("settings-links-order", ORDER, cx)),
         ],
@@ -328,24 +396,11 @@ fn own_patterns(
     line: Line,
     scope: PatternScope,
     empty: &str,
-    patterns: &[PatternRow],
+    patterns: &Rc<Vec<PatternRow>>,
     cx: &Cx<'_>,
 ) -> El {
     let ui = &cx.s.patterns_ui;
     let open = ui.card && ui.form.draft.scope == scope;
-    let mut lines: Vec<El> = Vec::new();
-    let mut placed = false;
-    for pattern in patterns {
-        if open && ui.form.is_editing(&pattern.id) {
-            placed = true;
-            lines.push(pattern_card(cx));
-        } else {
-            lines.push(pattern_row(pattern, cx));
-        }
-    }
-    if open && !placed {
-        lines.push(pattern_card(cx));
-    }
     let mut line = line.control(
         button(add_key(scope), ADD_LABEL, cx, move |st: &mut AppState| {
             st.add_pattern(scope)
@@ -356,11 +411,77 @@ fn own_patterns(
     if let Some(notice) = notice(scope, open, cx) {
         line = line.under(notice);
     }
-    if lines.is_empty() {
+    if patterns.is_empty() && !open {
         return line.note("empty", empty, Tone::Quiet).draw(cx);
     }
     let key = format!("settings-links-{}-patterns", scope.key());
-    line.under(entries(&key, lines, cx)).draw(cx)
+    if !open {
+        return line
+            .under(pattern_rows(&key, patterns, 0..patterns.len(), cx))
+            .draw(cx);
+    }
+    // The card is in place of the pattern it edits, else below the last one. It is no row of
+    // the list, so what is typed in it stays when it is scrolled out of view.
+    let count = patterns.len();
+    let edited = patterns.iter().position(|row| ui.form.is_editing(&row.id));
+    let at = edited.unwrap_or(count);
+    let below = edited.map_or(count, |at| at + 1);
+    let mut list = col().key(key.clone()).w_full().min_w(0.0);
+    if at > 0 {
+        list = list
+            .child(pattern_rows(&format!("{key}-above"), patterns, 0..at, cx))
+            .child(hairline(cx));
+    }
+    list = list.child(pattern_card(cx));
+    if below < count {
+        list = list.child(pattern_rows(
+            &format!("{key}-below"),
+            patterns,
+            below..count,
+            cx,
+        ));
+    }
+    line.under(list).draw(cx)
+}
+
+/// The patterns of `shown`, a list whose rows are built when they are in view.
+fn pattern_rows(key: &str, patterns: &Rc<Vec<PatternRow>>, shown: Range<usize>, cx: &Cx<'_>) -> El {
+    let (theme, kit) = (cx.theme.clone(), cx.kit.clone());
+    let small = theme.small(&kit).line_px();
+    let height = theme.ui_semibold(&kit).line_px()
+        + theme.mono_small(&kit).line_px()
+        + small
+        + 2.0 * (ROW_PADDING + LINE_GAP);
+    let (rows, of_keys) = (patterns.clone(), patterns.clone());
+    let from = shown.start;
+    col()
+        .key(key.to_string())
+        .w_full()
+        .min_w(0.0)
+        .growth(crate::views::rows_land_at_once())
+        .virtual_rows(
+            shown.len(),
+            height,
+            move |_: &AppState, at| match of_keys.get(from + at) {
+                Some(row) => Cow::Owned(format!("row-{}", row_key(&row.id))),
+                None => Cow::Borrowed("row-gone"),
+            },
+            move |s: &AppState, at| {
+                let Some(row) = rows.get(from + at) else {
+                    return el();
+                };
+                let look = Look {
+                    theme: &theme,
+                    kit: &kit,
+                };
+                // The list gives the outermost element a key of its own.
+                col()
+                    .w_full()
+                    .min_w(0.0)
+                    .children((from + at > 0).then(|| hairline(&look)))
+                    .child(pattern_row(row, s, &look))
+            },
+        )
 }
 
 /// What the last action on the patterns of `scope` did, with **Undo** where that is offered.
@@ -384,13 +505,13 @@ fn notice(scope: PatternScope, open: bool, cx: &Cx<'_>) -> Option<El> {
 
 /// The patterns the host has, which are changed there, and when they were read or why there
 /// are none.
-fn host_patterns(patterns: &[PatternRow], cx: &Cx<'_>) -> El {
+fn host_patterns(patterns: &Rc<Vec<PatternRow>>, cx: &Cx<'_>) -> El {
     let form = &cx.s.patterns_ui.form;
     let status = form.host_status(&cx.config().issue_links, &cx.s.clock);
     let mut line = Line::new("settings-links-host", form.host_heading()).about(status);
     if !patterns.is_empty() {
-        let lines = patterns.iter().map(|pattern| pattern_row(pattern, cx));
-        line = line.under(entries("settings-links-host-patterns", lines.collect(), cx));
+        let key = "settings-links-host-patterns";
+        line = line.under(pattern_rows(key, patterns, 0..patterns.len(), cx));
     }
     line.draw(cx)
 }
@@ -407,9 +528,9 @@ fn row_key(id: &PatternId) -> String {
 
 /// One pattern: its prefix and template, and what it makes of a reference, or why it makes no
 /// link. A removal that was asked for has its question below.
-fn pattern_row(pattern: &PatternRow, cx: &Cx<'_>) -> El {
+fn pattern_row(pattern: &PatternRow, s: &AppState, cx: &Look<'_>) -> El {
     let (theme, kit) = (cx.theme, cx.kit);
-    let ui = &cx.s.patterns_ui;
+    let ui = &s.patterns_ui;
     let key = row_key(&pattern.id);
     let prefix = pattern.shown_prefix();
     let unused = pattern.why_not.is_some();
@@ -437,7 +558,7 @@ fn pattern_row(pattern: &PatternRow, cx: &Cx<'_>) -> El {
     let words = col()
         .grow(1.0)
         .min_w(0.0)
-        .gap(2.0)
+        .gap(LINE_GAP)
         .child(
             row()
                 .w_full()
@@ -470,7 +591,7 @@ fn pattern_row(pattern: &PatternRow, cx: &Cx<'_>) -> El {
     let mut line = row()
         .key(key.clone())
         .w_full()
-        .py(10.0)
+        .py(ROW_PADDING)
         .gap(10.0)
         .center_y()
         .child(words);

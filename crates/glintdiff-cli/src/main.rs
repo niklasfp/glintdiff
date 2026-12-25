@@ -19,12 +19,11 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 
 use glintdiff_core::ReviewWorkspace;
-use glintdiff_core::assistant::permission_change::one_line;
 use glintdiff_core::assistant::{
     AssistantEvent, PromptContext, QuickAction, ToolSettings, mcp_server_command,
     run_configured_turn,
 };
-use glintdiff_core::autolinks::{self, Autolink, Upsert};
+use glintdiff_core::autolinks::{Autolink, Upsert};
 use glintdiff_core::cli_args::{self, QueueSelection, ReviewArgs, ReviewSelection};
 use glintdiff_core::comment_time::Clock;
 use glintdiff_core::config::{AppConfig, UpdateChannel};
@@ -32,7 +31,7 @@ use glintdiff_core::config_paths::ConfigPaths;
 use glintdiff_core::crash;
 use glintdiff_core::export::{ExportFormat, ExportOptions, ExportProgress, render_export};
 use glintdiff_core::git::DiffTarget;
-use glintdiff_core::issue_links::{IssueLinks, IssueLinksConfig, PatternSource};
+use glintdiff_core::issue_links::{self, IssueLinks, IssueLinksConfig, PatternSource};
 use glintdiff_core::providers::ExternalReviewContext;
 use glintdiff_core::pull_request::{
     open_pull_request, review_branch, review_phrase, review_title, without_pull_request,
@@ -43,6 +42,7 @@ use glintdiff_core::updates::{
     self, APP_NAME, ARTIFACT_NAME, ManifestBuildInput, UpdateCheckOutcome, UpdateCheckRequest,
     UpdateProduct, UpdateStatus,
 };
+use glintdiff_core::visible_text::one_line;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -354,12 +354,16 @@ fn issue_lines(external: &ExternalReviewContext) -> Vec<String> {
 /// Reads the user's settings for a subcommand. When they still come from where macOS kept them
 /// before, that is said on stderr, once per run, so stdout stays what the subcommand prints.
 fn load_config() -> glintdiff_core::error::Result<AppConfig> {
+    note_moved_settings();
+    ConfigPaths::resolve().load()
+}
+
+/// The note of [`load_config`], for a subcommand that goes on when the settings cannot be read.
+fn note_moved_settings() {
     static SAID: std::sync::Once = std::sync::Once::new();
-    let paths = ConfigPaths::resolve();
-    if let Some(notice) = paths.moved_notice() {
+    if let Some(notice) = ConfigPaths::resolve().moved_notice() {
         SAID.call_once(|| eprintln!("note: {notice}"));
     }
-    paths.load()
 }
 
 /// The comment labels of `config`, saying on stderr why an entry of `[comments] labels` was
@@ -379,18 +383,19 @@ fn load_config_for_tui() -> glintdiff_core::error::Result<AppConfig> {
     ConfigPaths::resolve().load()
 }
 
-/// What the review tools take from `config`.
-fn tool_settings(config: &AppConfig) -> ToolSettings {
-    ToolSettings {
-        labels: comment_labels(config),
-        links: config.issue_links.clone(),
-    }
-}
-
-/// The settings, or the defaults while they cannot be read: for a command that works without
-/// them and has nothing to say about them.
+/// The settings, or the defaults while they cannot be read, which is said on stderr: for a
+/// command that works without them.
 fn saved_config() -> AppConfig {
-    ConfigPaths::resolve().load().unwrap_or_default()
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let (config, problem) = ConfigPaths::resolve().load_or_defaults();
+    if let Some(problem) = problem {
+        SAID.call_once(|| {
+            eprintln!(
+                "warning: the settings could not be read, so the defaults are used: {problem}"
+            );
+        });
+    }
+    config
 }
 
 /// Changes the patterns for all repositories in the settings file as it is now. `change` says
@@ -491,19 +496,25 @@ fn run_autolink(repo_path: &Path, command: AutolinkCommands) -> Result<()> {
             replace,
             all_repositories,
         } => {
-            let (links, source) = match (file, github) {
+            let place = if all_repositories {
+                PatternSource::AllRepositories
+            } else {
+                PatternSource::Repository
+            };
+            let ((links, others), source) = match (file, github) {
                 (Some(path), false) => {
                     let text = std::fs::read_to_string(&path)
                         .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
                     (
-                        autolinks::parse_github_json(&text)?,
+                        issue_links::parse_list(&text, place)?,
                         path.display().to_string(),
                     )
                 }
                 (None, true) => {
-                    let config = load_config().unwrap_or_default();
+                    note_moved_settings();
+                    let config = saved_config();
                     let (repo, links) = open()?.fetch_github_autolinks(&config)?;
-                    (links, format!("GitHub {}/{}", repo.owner, repo.repo))
+                    ((links, 0), format!("GitHub {}/{}", repo.owner, repo.repo))
                 }
                 _ => bail!("give either a FILE or --github"),
             };
@@ -521,6 +532,21 @@ fn run_autolink(repo_path: &Path, command: AutolinkCommands) -> Result<()> {
                 stats.unchanged,
                 stats.removed
             );
+            if others > 0 {
+                println!(
+                    "Left out {others} {} not {}",
+                    if others == 1 {
+                        "pattern that is"
+                    } else {
+                        "patterns that are"
+                    },
+                    if all_repositories {
+                        "for all repositories"
+                    } else {
+                        "of the repository"
+                    }
+                );
+            }
         }
     }
     Ok(())
@@ -709,7 +735,10 @@ fn run_assistant(
     let mcp_command = mcp_server_command(&exe, &ws.context.workdir, cli_base, &target, "mcp");
     let cancel = AtomicBool::new(false);
     let mut stdout = io::stdout();
-    let settings = tool_settings(&config);
+    let settings = ToolSettings {
+        labels: comment_labels(&config),
+        links: config.issue_links.clone(),
+    };
     let result = run_configured_turn(
         &config.assistant,
         &settings,
@@ -1158,7 +1187,8 @@ fn main() -> Result<()> {
             }
         }
         Some(Commands::Sync { json }) => {
-            let config = load_config().unwrap_or_default();
+            note_moved_settings();
+            let config = saved_config();
             let ws = ReviewWorkspace::open(&repo_path, base.as_deref(), target)?;
             let report = ws.sync_external_context(&config)?;
             if json {
@@ -1267,12 +1297,12 @@ fn main() -> Result<()> {
         Some(Commands::Mcp) => {
             let stdin = io::stdin();
             let stdout = io::stdout();
-            let settings = tool_settings(&saved_config());
+            let settings = glintdiff_mcp::SavedSettings::new(ConfigPaths::resolve());
             glintdiff_mcp::run_stdio_server(
                 &repo_path,
                 base.as_deref(),
                 &target,
-                &settings,
+                &|| settings.read(),
                 BufReader::new(stdin.lock()),
                 stdout.lock(),
             )?;

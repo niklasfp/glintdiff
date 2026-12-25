@@ -443,6 +443,7 @@ fn the_page_lists_what_the_host_has_and_which_pattern_is_not_used() {
     assert!(rt.state.activities().is_empty());
 
     // What a sync does when it is through, for a host by another name.
+    let whole = |links| LinkPatterns::Read { links, cut: false };
     let synced = |rt: &mut Runtime<AppState>, said: LinkPatterns| {
         rt.update(|s, _| {
             let ws = s.workspace.as_ref().unwrap();
@@ -462,7 +463,7 @@ fn the_page_lists_what_the_host_has_and_which_pattern_is_not_used() {
         });
         settle(rt);
     };
-    let read = LinkPatterns::Read(vec![link("PROJ-", "forge"), link("DOC-", "forge")]);
+    let read = whole(vec![link("PROJ-", "forge"), link("DOC-", "forge")]);
     synced(&mut rt, read);
     assert_eq!(text_of_key(&rt, "settings-links-host-title"), "From Forge");
     assert!(
@@ -493,7 +494,7 @@ fn the_page_lists_what_the_host_has_and_which_pattern_is_not_used() {
     assert_eq!(links(&rt), 1);
 
     // Gone on the host, gone here.
-    synced(&mut rt, LinkPatterns::Read(vec![link("PROJ-", "forge")]));
+    synced(&mut rt, whole(vec![link("PROJ-", "forge")]));
     assert_eq!(text_of_key(&rt, "settings-pattern-host-0-prefix"), "PROJ-");
     assert!(rt.find("settings-pattern-host-1").is_none());
     assert_eq!(links(&rt), 0);
@@ -900,4 +901,49 @@ fn the_view_home_opens_on_is_chosen_and_follows_its_view() {
     });
     let at = rt.state.queue.view_index();
     assert_eq!(rt.state.queue.views()[at].0.name, "Snoozed");
+}
+
+#[test]
+fn a_thousand_patterns_of_the_host_build_only_the_rows_in_view() {
+    use glintdiff_core::issue_links::{HostPatterns, HostSide};
+
+    let fx = create_issue_fixture();
+    let mut rt = patterns_window(&fx, &SettingsFile::missing());
+    let key = |at: usize| format!("settings-pattern-host-{at}");
+    let show = |rt: &mut Runtime<AppState>, prefix: &str| {
+        let links = (0..1000).map(|at| link(&format!("{prefix}{at}-"), "forge"));
+        let host = HostSide::Read(HostPatterns {
+            host_name: "Forge".into(),
+            repository: "acme/widgets".into(),
+            links: links.collect(),
+            read_at: Some(chrono::Utc::now()),
+            ..HostPatterns::default()
+        });
+        rt.update(|s, _| {
+            let form = &mut s.patterns_ui.form;
+            form.set_repository("acme/widgets".into(), Vec::new(), host);
+        });
+        settle(rt);
+    };
+    show(&mut rt, "A");
+    let built =
+        |rt: &Runtime<AppState>| (0..1000).filter(|at| rt.find(&key(*at)).is_some()).count();
+    assert!((1..60).contains(&built(&rt)), "{}", built(&rt));
+    assert_eq!(text_of_key(&rt, "settings-pattern-host-0-prefix"), "A0-");
+
+    // The last one is there once it is scrolled to.
+    rt.update(|_, tx| tx.scroll_into_view("row-settings-pattern-host-999"));
+    settle(&mut rt);
+    assert_eq!(
+        text_of_key(&rt, "settings-pattern-host-999-prefix"),
+        "A999-"
+    );
+    assert!(built(&rt) < 60, "{}", built(&rt));
+
+    // Others from the next sync take their place.
+    show(&mut rt, "B");
+    assert_eq!(
+        text_of_key(&rt, "settings-pattern-host-999-prefix"),
+        "B999-"
+    );
 }

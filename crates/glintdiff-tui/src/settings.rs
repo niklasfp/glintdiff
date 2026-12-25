@@ -1264,9 +1264,11 @@ fn build_section_lines<'a>(
     // A row is: change marker, cursor mark, label, value, then its hint.
     let field_row = |idx: usize, label: &str, value: String, hint: &str| -> Line<'a> {
         let selected = idx == settings.field_index;
-        let state = settings
+        // The patterns for all repositories have their marker on the heading of their list.
+        let id = settings
             .setting_at(idx)
-            .map_or(SettingState::Default, |id| changes.state(id));
+            .filter(|id| *id != SettingId::IssueLinkPatterns);
+        let state = id.map_or(SettingState::Default, |id| changes.state(id));
         let cursor = if selected { CURSOR_MARK } else { ' ' };
         let label_style = if selected {
             t.cursor_style().add_modifier(Modifier::BOLD)
@@ -1291,7 +1293,6 @@ fn build_section_lines<'a>(
         ];
         // A changed row says what changed instead of repeating its usage hint, which keeps
         // it on one line.
-        let id = settings.setting_at(idx);
         if let Some(note) = id.and_then(|id| settings.tracker.switch_note(&settings.draft, id)) {
             spans.push(Span::styled(format!("  {note}"), hint_style));
         } else if let Some(id) = id.filter(|_| !state.is_default()) {
@@ -1593,9 +1594,13 @@ fn build_section_lines<'a>(
             &field_row,
         ),
         SettingsSection::Patterns => {
+            let change = changes.state(SettingId::IssueLinkPatterns);
             let shown = patterns::Shown {
                 form: &settings.patterns,
                 all: &draft.issue_links,
+                cursor: settings.field_index,
+                change,
+                change_hint: settings.tracker.hint(SettingId::IssueLinkPatterns, change),
                 clock: model.clock,
                 theme: t,
             };

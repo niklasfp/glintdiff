@@ -6,6 +6,7 @@
 //! `Resolved` (comment resolution is strictly human-owned).
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
@@ -13,20 +14,78 @@ use serde_json::{Value, json};
 
 use glintdiff_core::ReviewWorkspace;
 use glintdiff_core::assistant::{ReviewTools, ToolSettings};
+use glintdiff_core::config_paths::ConfigPaths;
 use glintdiff_core::git::DiffTarget;
 
 /// Author recorded on replies and proposals when a tool call does not name one.
 const DEFAULT_AGENT_NAME: &str = "coding-agent";
 
+/// The settings file, read again for each request. What there is to say about it goes to
+/// stderr, once and not for every request.
+pub struct SavedSettings {
+    paths: ConfigPaths,
+    last: RefCell<LastRead>,
+}
+
+#[derive(Default)]
+struct LastRead {
+    /// The settings read last; `None` until a read went well.
+    settings: Option<ToolSettings>,
+    /// What was said on stderr about the last read.
+    said: Vec<String>,
+}
+
+impl SavedSettings {
+    pub fn new(paths: ConfigPaths) -> Self {
+        Self {
+            paths,
+            last: RefCell::default(),
+        }
+    }
+
+    /// The settings as the file has them now. While it cannot be read they stay as they were,
+    /// or are the defaults when it never could.
+    pub fn read(&self) -> ToolSettings {
+        let mut last = self.last.borrow_mut();
+        let (config, problem) = self.paths.load_or_defaults();
+        let (labels, mut notes) = config.comments.label_set();
+        let mut settings = ToolSettings {
+            labels,
+            links: config.issue_links,
+        };
+        match problem {
+            None => last.settings = Some(settings.clone()),
+            Some(problem) => {
+                let used = match &last.settings {
+                    Some(before) => {
+                        settings = before.clone();
+                        "the ones read before stay in use"
+                    }
+                    None => "the defaults are used",
+                };
+                notes = vec![format!(
+                    "the settings could not be read, so {used}: {problem}"
+                )];
+            }
+        }
+        for note in notes.iter().filter(|note| !last.said.contains(note)) {
+            eprintln!("warning: {note}");
+        }
+        last.said = notes;
+        settings
+    }
+}
+
 /// Runs a synchronous newline-delimited JSON-RPC 2.0 MCP server over `reader` / `writer`,
 /// serving the review tool registry shared with the in-app assistant for `target`.
-/// `settings` are the reviewer's comment labels, which the comment tools list and default to,
-/// and issue links.
+/// `settings` gives the reviewer's comment labels, which the comment tools list and default to,
+/// and issue links. It is asked for each request, because a server runs as long as its agent
+/// does and the reviewer can change them meanwhile ([`SavedSettings`]).
 pub fn run_stdio_server<R: BufRead, W: Write>(
     repo_path: &Path,
     cli_base: Option<&str>,
     target: &DiffTarget,
-    settings: &ToolSettings,
+    settings: &dyn Fn() -> ToolSettings,
     reader: R,
     mut writer: W,
 ) -> io::Result<()> {
@@ -60,7 +119,13 @@ pub fn run_stdio_server<R: BufRead, W: Write>(
         };
 
         let response = handle_request(
-            repo_path, cli_base, target, settings, req_id, method, &params,
+            repo_path,
+            cli_base,
+            target,
+            &settings(),
+            req_id,
+            method,
+            &params,
         );
         writeln!(writer, "{response}")?;
         writer.flush()?;
@@ -247,7 +312,7 @@ mod tests {
             dir.path(),
             None,
             &DiffTarget::BranchAndWorkingTree,
-            &ToolSettings {
+            &|| ToolSettings {
                 labels: LabelSet::with_custom([glintdiff_core::comment_labels::CustomLabel {
                     name: "praise".into(),
                     icon: glintdiff_core::comment_labels::LabelIcon::Star,

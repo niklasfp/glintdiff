@@ -8,7 +8,8 @@ use crate::review_queue::{
     CiRollup, DiffSize, Known, QueueItem, QueueItemKey, QueueRow, Reviewer, Snooze, SnoozeEnd,
     SnoozeUntil, ThreadCount, changed_since_opened, viewer_involvement,
 };
-use crate::store::{FilesDone, is_bidi_control};
+use crate::store::FilesDone;
+use crate::visible_text::is_bidi_control;
 
 /// A single line of text from a host: whitespace runs become one space, and control and
 /// bidirectional characters become whitespace separators. The text is never interpreted.
