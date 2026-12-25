@@ -38,6 +38,7 @@ use glintdiff_core::comment_time::Clock;
 use glintdiff_core::config::ReviewQueueConfig;
 use glintdiff_core::pull_request::PullRequestKey;
 use glintdiff_core::review_queue::detail::{DetailAnswer, DetailCache, DetailRequest, DetailView};
+use glintdiff_core::review_queue::filters::{Listed, Written};
 use glintdiff_core::review_queue::query::{Source, ViewQuery};
 use glintdiff_core::review_queue::run::{LocalRequest, QueueEvent, QueueRequest};
 use glintdiff_core::review_queue::text::{
@@ -53,6 +54,7 @@ use glintdiff_core::review_queue::{
 };
 
 use crate::activity_view::Spin;
+use crate::filter_help::{FilterHelp, TYPING_HINT};
 use crate::links::LinkState;
 use crate::mouse::{Action, Hit, HitMap};
 use crate::queue_detail_view::DetailPane;
@@ -83,6 +85,18 @@ pub enum QueueMsg {
     FilterDone,
     /// `Esc` in the filter field: the filter is cleared.
     FilterClear,
+    /// `?`: every filter there is, in a list under the filter field.
+    FilterList,
+    /// `Esc` while that list or the completions show: they close, and nothing else.
+    FilterListClose,
+    /// `↓` / `↑` in the list.
+    FilterListStep {
+        down: bool,
+    },
+    /// `Tab` in the filter field: completes what is typed, or puts right what is wrong.
+    FilterComplete,
+    /// `Enter` on a chosen line of the list, or a click on the line at that index.
+    FilterTake(Option<usize>),
     /// `r`: fetch the selected view now, however fresh it is.
     Refresh,
     /// `Enter`: open the row under the cursor, or turn the queue on while it is off.
@@ -215,10 +229,13 @@ pub struct QueuePanel {
     pub view: usize,
     /// The ad hoc filter as typed.
     pub filter: String,
-    /// The filter as parsed, when it parses and is not empty.
+    /// What of the filter can be read, which is what the rows go by; the one before while the
+    /// last term is still being typed.
     filter_query: Option<ViewQuery>,
-    /// Why the filter does not parse.
+    /// Why the filter does not parse, and what would be right.
     pub filter_error: Option<String>,
+    /// What can be typed next, and which of it is chosen.
+    filter_help: FilterHelp,
     /// The filter field has the keyboard.
     pub filter_editing: bool,
     /// The row under the cursor, an index into the rows of the view.
@@ -285,6 +302,7 @@ impl QueuePanel {
             filter: String::new(),
             filter_query: None,
             filter_error: None,
+            filter_help: FilterHelp::default(),
             filter_editing: false,
             cursor: 0,
             scroll: Cell::new(0),
@@ -385,26 +403,28 @@ impl QueuePanel {
         }
         self.view = view;
         self.cursor = 0;
+        self.follow_filter();
         self.refresh(config, false).into_iter().collect()
     }
 
     fn set_filter(&mut self, text: String) {
         self.filter = text;
-        let trimmed = self.filter.trim();
-        if trimmed.is_empty() {
-            self.filter_query = None;
-            self.filter_error = None;
-        } else {
-            match ViewQuery::parse(trimmed) {
-                Ok(query) => {
-                    self.filter_query = Some(query);
-                    self.filter_error = None;
-                }
-                // The last filter that parsed keeps the rows narrowed while one is typed.
-                Err(error) => self.filter_error = Some(error.message),
-            }
+        self.follow_filter();
+        // While the last term is typed the rows stay as they are; one that is wrong is left out.
+        if !self.filter_help.is_unfinished() {
+            self.filter_query = Written::read(&self.filter).query();
         }
+        self.filter_error = self.filter_help.sentence(false);
         self.cursor = 0;
+    }
+
+    /// Works out what can be typed next: the text, the view or the rows changed.
+    fn follow_filter(&mut self) {
+        let listed = match self.view_query() {
+            Some(view) => Listed::of(self.queue.rows(view, None).into_iter().map(|row| row.row)),
+            None => Listed::default(),
+        };
+        self.filter_help.follow(&self.filter, &listed);
     }
 
     /// Ends the snoozes that are over now; when any did, the snoozes are saved.
@@ -741,6 +761,31 @@ impl QueuePanel {
             QueueMsg::FilterFocus => {
                 self.filter_editing = true;
                 self.detail_focus = false;
+                self.follow_filter();
+            }
+            QueueMsg::FilterList => {
+                self.filter_editing = true;
+                self.detail_focus = false;
+                // After what is typed already, where the next filter can start.
+                if self.filter.ends_with(|ch: char| !ch.is_whitespace()) {
+                    let text = format!("{} ", self.filter);
+                    self.set_filter(text);
+                } else {
+                    self.follow_filter();
+                }
+                self.filter_help.ask();
+            }
+            QueueMsg::FilterListClose => self.filter_help.close(),
+            QueueMsg::FilterListStep { down } => self.filter_help.step(down),
+            QueueMsg::FilterComplete => {
+                if let Some(text) = self.filter_help.complete() {
+                    self.set_filter(text);
+                }
+            }
+            QueueMsg::FilterTake(at) => {
+                if let Some(text) = self.filter_help.take(at) {
+                    self.set_filter(text);
+                }
             }
             QueueMsg::FilterChar(ch) => {
                 let mut text = std::mem::take(&mut self.filter);
@@ -752,7 +797,12 @@ impl QueuePanel {
                 text.pop();
                 self.set_filter(text);
             }
-            QueueMsg::FilterDone => self.filter_editing = false,
+            QueueMsg::FilterDone => {
+                self.filter_editing = false;
+                // Nothing is being typed any more: the rows are those of what the line says.
+                self.filter_query = Written::read(&self.filter).query();
+                self.clamp_cursor();
+            }
             QueueMsg::FilterClear => {
                 self.filter_editing = false;
                 self.set_filter(String::new());
@@ -938,6 +988,9 @@ impl QueuePanel {
             self.cursor = at;
         }
         self.clamp_cursor();
+        if self.filter_editing {
+            self.follow_filter();
+        }
         self.snapshot_dirty |= changed;
         // Only a network run's end changes what the snapshot keeps.
         if finished && changed {
@@ -1041,6 +1094,26 @@ pub fn map_key(key: KeyEvent, panel: &QueuePanel, enabled: bool) -> Option<Queue
             _ => None,
         };
     }
+    // The list under the filter field takes the keys that move, and Esc closes it alone.
+    if panel.filter_editing && panel.filter_help.is_open() {
+        let down = match key.code {
+            KeyCode::Down => Some(true),
+            KeyCode::Up => Some(false),
+            KeyCode::Char('n') if ctrl => Some(true),
+            KeyCode::Char('p') if ctrl => Some(false),
+            _ => None,
+        };
+        if let Some(down) = down {
+            return Some(QueueMsg::FilterListStep { down });
+        }
+        match key.code {
+            KeyCode::Esc => return Some(QueueMsg::FilterListClose),
+            KeyCode::Enter if panel.filter_help.has_chosen() => {
+                return Some(QueueMsg::FilterTake(None));
+            }
+            _ => {}
+        }
+    }
     if ctrl {
         return match key.code {
             KeyCode::Char('d') => Some(QueueMsg::PageDown),
@@ -1066,6 +1139,8 @@ pub fn map_key(key: KeyEvent, panel: &QueuePanel, enabled: bool) -> Option<Queue
             KeyCode::Backspace => Some(QueueMsg::FilterBackspace),
             KeyCode::Down => Some(QueueMsg::MoveDown),
             KeyCode::Up => Some(QueueMsg::MoveUp),
+            KeyCode::Tab => Some(QueueMsg::FilterComplete),
+            KeyCode::Char('?') if panel.filter_help.asks_here() => Some(QueueMsg::FilterList),
             KeyCode::Char(ch) => Some(QueueMsg::FilterChar(ch)),
             _ => None,
         };
@@ -1085,6 +1160,7 @@ pub fn map_key(key: KeyEvent, panel: &QueuePanel, enabled: bool) -> Option<Queue
         KeyCode::Char(']') | KeyCode::Tab => Some(QueueMsg::NextView),
         KeyCode::Char('[') | KeyCode::BackTab => Some(QueueMsg::PrevView),
         KeyCode::Char('f') | KeyCode::Char('/') => Some(QueueMsg::FilterFocus),
+        KeyCode::Char('?') => Some(QueueMsg::FilterList),
         KeyCode::Char('r') => Some(QueueMsg::Refresh),
         KeyCode::Char('S') => Some(QueueMsg::SaveViewStart),
         KeyCode::Char('E') => Some(QueueMsg::EditViews),
@@ -1108,6 +1184,9 @@ pub fn wheel(hits: &[Hit], down: bool) -> Vec<QueueMsg> {
             -WHEEL_ROWS
         })];
     }
+    if hits.contains(&Hit::FilterList) {
+        return vec![QueueMsg::FilterListStep { down }];
+    }
     let step = if down {
         QueueMsg::MoveDown
     } else {
@@ -1122,6 +1201,7 @@ pub fn click(hits: &[Hit]) -> Option<QueueMsg> {
         Hit::DialogItem(row) => Some(QueueMsg::ClickRow(*row)),
         Hit::QueueView(view) => Some(QueueMsg::SelectView(*view)),
         Hit::QueueFilter => Some(QueueMsg::FilterFocus),
+        Hit::FilterSuggestion(at) => Some(QueueMsg::FilterTake(Some(*at))),
         Hit::Action(Action::Cancel) => Some(QueueMsg::Close),
         Hit::Action(Action::Confirm) => Some(QueueMsg::Activate),
         Hit::Action(Action::QueueRefresh) => Some(QueueMsg::Refresh),
@@ -1258,6 +1338,16 @@ pub fn render(
     let mut lines: Vec<Line<'static>> = Vec::new();
     lines.push(view_tabs(panel, t, hits, inner));
     lines.push(filter_line(panel, t, hits, inner));
+    if let Some(sentence) = panel.filter_help.sentence(panel.filter_editing) {
+        for chunk in wrap_words(&sentence, usize::from(inner.width).saturating_sub(12)) {
+            lines.push(Line::styled(
+                format!("{FILTER_INDENT}{chunk}"),
+                Style::default().fg(t.crit),
+            ));
+        }
+    }
+    // Under the filter line, or under what is wrong with it.
+    let below_filter = u16::try_from(lines.len()).unwrap_or(u16::MAX);
     lines.push(Line::styled(
         "─".repeat(usize::from(inner.width)),
         Style::default().fg(t.border),
@@ -1394,6 +1484,16 @@ pub fn render(
         footer_y,
         &row_keys(panel, selected, kind, usize::from(inner.width)),
     );
+    if panel.filter_editing && below_filter < body.height {
+        let indent = u16::try_from(FILTER_INDENT.len()).unwrap_or_default();
+        let room = Rect {
+            x: body.x + indent.min(body.width),
+            y: body.y + below_filter,
+            width: body.width.saturating_sub(indent + 1),
+            height: body.height - below_filter,
+        };
+        panel.filter_help.render(t, Some(hits), frame, room, false);
+    }
     if let Some(pending) = &panel.confirm {
         render_confirm(pending, t, frame, area);
     }
@@ -1434,6 +1534,7 @@ fn render_detail(
 fn row_second_line(panel: &QueuePanel, row: &VisibleRow<'_>) -> Option<String> {
     second_line(
         row.row,
+        None,
         panel.queue.snooze_of(&row.row.item.key),
         &panel.clock,
     )
@@ -1616,6 +1717,9 @@ fn view_tabs(panel: &QueuePanel, t: &TuiTheme, hits: &HitMap, inner: Rect) -> Li
     Line::from(spans)
 }
 
+/// As wide as the word before the filter.
+const FILTER_INDENT: &str = "         ";
+
 fn filter_line(panel: &QueuePanel, t: &TuiTheme, hits: &HitMap, inner: Rect) -> Line<'static> {
     hits.add(
         Rect {
@@ -1635,23 +1739,20 @@ fn filter_line(panel: &QueuePanel, t: &TuiTheme, hits: &HitMap, inner: Rect) -> 
     )];
     if panel.filter.is_empty() && !panel.filter_editing {
         spans.push(Span::styled(
-            "f or / filters by text and qualifiers, such as ci:failing or repo:acme/app",
+            "f or / filters by text and qualifiers, such as ci:failing or repo:acme/app · ? lists them",
             Style::default().fg(t.muted),
         ));
     } else {
-        spans.push(Span::styled(
-            one_line(&panel.filter),
-            Style::default().fg(t.ink).add_modifier(Modifier::BOLD),
-        ));
+        spans.extend(panel.filter_help.spans(panel.filter_editing, t));
         if panel.filter_editing {
             spans.push(Span::styled("▏", Style::default().fg(t.accent)));
+            if panel.filter.is_empty() {
+                spans.push(Span::styled(
+                    format!(" {TYPING_HINT}"),
+                    Style::default().fg(t.muted),
+                ));
+            }
         }
-    }
-    if let Some(error) = &panel.filter_error {
-        spans.push(Span::styled(
-            format!("  ✗ {}", one_line(error)),
-            Style::default().fg(t.crit),
-        ));
     }
     Line::from(spans)
 }
@@ -1869,7 +1970,8 @@ fn row_keys(
     };
     if panel.filter_editing {
         return vec![
-            (" Enter: keep the filter", None),
+            (" ? filters · Tab completes · ", None),
+            ("Enter: keep the filter", None),
             (" · ", None),
             ("Esc: clear it", None),
             (" ", None),
@@ -2221,6 +2323,157 @@ mod tests {
         panel.handle(QueueMsg::FilterClear, &enabled());
         assert_eq!(panel.rows().len(), 4);
         assert!(panel.filter_error.is_none());
+    }
+
+    /// Types into `panel` as the terminal does: each key through the key map.
+    fn press(panel: &mut QueuePanel, code: KeyCode) {
+        let key = KeyEvent::new(code, KeyModifiers::NONE);
+        if let Some(msg) = map_key(key, panel, true) {
+            let effects = panel.handle(msg, &enabled());
+            assert!(effects.is_empty(), "{code:?} asked for {effects:?}");
+        }
+    }
+
+    fn type_in(panel: &mut QueuePanel, text: &str) {
+        for ch in text.chars() {
+            press(panel, KeyCode::Char(ch));
+        }
+    }
+
+    #[test]
+    fn a_question_mark_lists_every_filter_and_tab_completes_without_asking_a_host() {
+        let mut panel = panel(SampleQueue::Rows);
+        // From the rows, too.
+        press(&mut panel, KeyCode::Char('?'));
+        assert!(panel.filter_editing && panel.filter_help.is_open());
+        press(&mut panel, KeyCode::Tab);
+        assert_eq!(panel.filter, "ci:");
+        assert!(panel.filter_help.said(true).is_none(), "it is being typed");
+        press(&mut panel, KeyCode::Char('f'));
+        press(&mut panel, KeyCode::Tab);
+        assert_eq!(panel.filter, "ci:failing ");
+        assert!(!panel.filter_help.is_open());
+
+        // The arrows choose while the list shows and Enter takes what is chosen.
+        type_in(&mut panel, "repo:");
+        let cursor = panel.cursor;
+        press(&mut panel, KeyCode::Down);
+        press(&mut panel, KeyCode::Down);
+        press(&mut panel, KeyCode::Up);
+        assert_eq!(panel.cursor, cursor, "the rows stay");
+        press(&mut panel, KeyCode::Enter);
+        assert_eq!(panel.filter, "ci:failing repo:acme/app ");
+        assert!(panel.filter_editing);
+        let shown: Vec<_> = panel
+            .rows()
+            .iter()
+            .map(|row| row.row.item.key.number)
+            .collect();
+        assert_eq!(shown, [398]);
+
+        // With the list closed they move the rows again, and Enter keeps the filter.
+        press(&mut panel, KeyCode::Enter);
+        assert!(!panel.filter_editing);
+        assert_eq!(panel.filter, "ci:failing repo:acme/app ");
+        // After a filter that is not typed to its end the list is for the next one.
+        panel.set_filter("draft".to_string());
+        press(&mut panel, KeyCode::Char('?'));
+        assert_eq!(panel.filter, "draft ");
+        assert!(panel.filter_help.is_open());
+    }
+
+    /// The rows wait while a term is typed. Once the line is left they are those of the filter
+    /// it says, as far as that can be read.
+    #[test]
+    fn enter_on_a_term_that_is_not_done_shows_the_rows_of_the_rest() {
+        for (typed, backspaces, rows) in [
+            ("ci:fail", 0, 4),
+            ("repo:acme", 0, 4),
+            ("is:dra", 0, 4),
+            ("repo:acme/app threads:un", 0, 2),
+            ("ci:failing", 3, 4),
+            ("repo:acme/app \"refresh", 0, 2),
+        ] {
+            let mut panel = panel(SampleQueue::Rows);
+            press(&mut panel, KeyCode::Char('f'));
+            type_in(&mut panel, typed);
+            for _ in 0..backspaces {
+                press(&mut panel, KeyCode::Backspace);
+            }
+            press(&mut panel, KeyCode::Enter);
+            assert!(!panel.filter_editing, "{typed}");
+            assert_eq!(panel.rows().len(), rows, "{typed}");
+            assert!(panel.filter_error.is_some(), "{typed}");
+        }
+    }
+
+    #[test]
+    fn a_question_mark_can_still_be_typed() {
+        let mut panel = panel(SampleQueue::Rows);
+        press(&mut panel, KeyCode::Char('f'));
+        assert!(!panel.filter_help.is_open(), "the empty line shows a hint");
+        type_in(&mut panel, "why?");
+        assert_eq!(panel.filter, "why?");
+        press(&mut panel, KeyCode::Char(' '));
+        type_in(&mut panel, "??");
+        assert_eq!(panel.filter, "why? ?");
+    }
+
+    #[test]
+    fn escape_closes_the_list_before_it_clears_the_filter() {
+        let mut panel = panel(SampleQueue::Rows);
+        press(&mut panel, KeyCode::Char('f'));
+        type_in(&mut panel, "ci:f");
+        assert!(panel.filter_help.is_open());
+        press(&mut panel, KeyCode::Esc);
+        assert!(!panel.filter_help.is_open());
+        assert_eq!(panel.filter, "ci:f");
+        // What is typed is judged as it stands now, and Tab completes it all the same.
+        assert!(panel.filter_help.said(true).is_some());
+        press(&mut panel, KeyCode::Esc);
+        assert!(panel.filter.is_empty() && !panel.filter_editing);
+    }
+
+    #[test]
+    fn tab_puts_a_mistake_right() {
+        let mut panel = panel(SampleQueue::Rows);
+        press(&mut panel, KeyCode::Char('f'));
+        type_in(&mut panel, "repo:acme/app ci:failed ");
+        assert_eq!(
+            panel.filter_help.sentence(true).as_deref(),
+            Some(
+                "\"failed\" is not something ci: knows. It knows passing, failing, pending and \
+                 none. Did you mean ci:failing? Tab writes it."
+            )
+        );
+        // The rows are the ones of what can be read.
+        assert_eq!(panel.rows().len(), 2);
+        press(&mut panel, KeyCode::Tab);
+        assert_eq!(panel.filter, "repo:acme/app ci:failing ");
+        assert_eq!(panel.rows().len(), 1);
+        assert!(panel.filter_error.is_none());
+    }
+
+    #[test]
+    fn a_click_on_a_line_of_the_list_takes_it_and_the_wheel_moves_through_it() {
+        let list = [Hit::Dialog, Hit::DialogItem(2), Hit::FilterList];
+        assert!(click(&list).is_none(), "nothing under the list is pressed");
+        assert!(matches!(
+            click(&[
+                Hit::DialogItem(2),
+                Hit::FilterList,
+                Hit::FilterSuggestion(1)
+            ]),
+            Some(QueueMsg::FilterTake(Some(1)))
+        ));
+        assert!(matches!(
+            wheel(&list, true)[..],
+            [QueueMsg::FilterListStep { down: true }]
+        ));
+        let mut panel = panel(SampleQueue::Rows);
+        press(&mut panel, KeyCode::Char('?'));
+        panel.handle(QueueMsg::FilterTake(Some(1)), &enabled());
+        assert_eq!(panel.filter, "threads:");
     }
 
     #[test]

@@ -5,13 +5,19 @@
 //! Secrets are never stored in SQLite; write operations (`publish_review`, `reply_to_thread`,
 //! `set_thread_resolved`) are only executed after explicit human confirmation.
 
+mod address;
 pub mod atlassian;
 pub mod error;
+pub mod facts;
 pub mod github;
 pub mod github_queue;
 
+pub use address::RepositoryAddress;
+pub(crate) use address::host_of_ssh_only;
 pub use error::{ProviderError, ProviderErrorKind};
+pub use facts::{ChecksRead, MergeState, PrFacts, ReviewerVerdict};
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -19,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::autolinks::Autolink;
 use crate::comment_labels::LabelSet;
+use crate::comment_location::location_label;
 use crate::config::{AppConfig, AtlassianBackend, GitHubBackend};
 use crate::error::{CoreError, Result};
 use crate::providers::atlassian::{AtlassianMcpProvider, JiraRestProvider};
@@ -60,12 +67,15 @@ impl ReviewVerdict {
 }
 
 /// Normalized CI check status attached to a pull request.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CiCheck {
     pub name: String,
     pub status: String,
     pub conclusion: Option<String>,
     pub details_url: Option<String>,
+    /// How long it ran, when the host says when it started and ended.
+    #[serde(default)]
+    pub seconds: Option<u32>,
 }
 
 impl CiCheck {
@@ -391,19 +401,49 @@ pub struct PrDiscussion {
     /// discussion is not this one.
     #[serde(default)]
     pub fetched_at: Option<String>,
+    /// What the host says of the pull request as a whole.
+    #[serde(default)]
+    pub facts: PrFacts,
+    /// The threads were read in a way that does not say which of them are resolved (GitHub's
+    /// REST API): all of them count as open.
+    #[serde(default)]
+    pub resolved_unknown: bool,
 }
 
 impl PrDiscussion {
     /// The sentences said with the discussion: what a cap left out and what could not be
     /// read.
-    pub fn notes(&self) -> Vec<String> {
+    pub fn discussion_notes(&self) -> Vec<String> {
         self.cut
             .sentence()
             .into_iter()
             .chain(self.unread.sentence(self.kept_earlier))
             .collect()
     }
+
+    /// [`Self::discussion_notes`] and what is to be known of the checks and the threads, for a
+    /// place that says all of it at once.
+    pub fn notes(&self) -> Vec<String> {
+        let mut notes = self.discussion_notes();
+        if self.facts.checks_kept_from.is_some() {
+            notes.push(
+                "Could not read the checks from GitHub this time; showing what an earlier sync \
+                 read. Sync again to retry."
+                    .to_string(),
+            );
+        } else if self.facts.checks_read == ChecksRead::Cut {
+            notes.push("Not all checks were read; the rest are on the pull request's page.".into());
+        }
+        if self.resolved_unknown {
+            notes.push(RESOLVED_UNKNOWN.to_string());
+        }
+        notes
+    }
 }
+
+/// Said with threads of which it is not known whether they are resolved.
+pub const RESOLVED_UNKNOWN: &str = "Not known which threads are resolved: GitHub says that only \
+                                    to a sync with a login.";
 
 /// Normalized Pull Request metadata cached in `pr_cache`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -425,17 +465,51 @@ pub struct PullRequestInfo {
 }
 
 impl PullRequestInfo {
-    /// Takes the parts of the discussion this fetch could not read from `cached`, what an
-    /// earlier fetch of the same pull request read, so a failed request never replaces what
-    /// was read before with nothing.
+    /// The host as a reader knows it: the product's name where the provider has one, else the
+    /// host of the pull request's address.
+    pub fn host_name(&self) -> String {
+        if self.provider.starts_with("github") {
+            return "GitHub".to_string();
+        }
+        let host = self.url.split_once("://").map_or("", |(_, rest)| rest);
+        match host.split(['/', '?', '#']).next() {
+            Some(host) if !host.is_empty() => host.rsplit('@').next().unwrap_or(host).to_string(),
+            _ => self.provider.clone(),
+        }
+    }
+
+    /// Whether this is a pull request of the same repository as `other`, by their addresses.
+    /// `false` when an address does not say.
+    pub fn is_of_repository_of(&self, other: &PullRequestInfo) -> bool {
+        match (RepositoryAddress::of(self), RepositoryAddress::of(other)) {
+            (Some(own), Some(other)) => own.is_same(&other),
+            _ => false,
+        }
+    }
+
+    /// What the host says of the pull request as a whole.
+    pub fn facts(&self) -> &PrFacts {
+        &self.discussion.facts
+    }
+
+    /// Whether a part of it could not be read, so that [`Self::keep_unread_from`] has
+    /// something to do.
+    pub fn has_unread_parts(&self) -> bool {
+        self.discussion.unread.any() || self.facts().checks_read == ChecksRead::Unknown
+    }
+
+    /// Takes the parts this fetch could not read from `cached`, what an earlier fetch of the
+    /// same pull request read, so a failed request never replaces what was read before with
+    /// nothing. Checks are kept only while the head is the commit they are of.
     pub fn keep_unread_from(&mut self, cached: Option<&PullRequestInfo>) {
+        let Some(cached) = cached.filter(|c| c.number == self.number && c.url == self.url) else {
+            return;
+        };
+        self.keep_checks_from(cached);
         let unread = self.discussion.unread.clone();
         if !unread.any() {
             return;
         }
-        let Some(cached) = cached.filter(|c| c.number == self.number && c.url == self.url) else {
-            return;
-        };
         let mut kept = false;
         let mut kept_cut = false;
         if unread.threads && !cached.threads.is_empty() {
@@ -444,8 +518,12 @@ impl PullRequestInfo {
             self.discussion.cut.long_threads = cached.discussion.cut.long_threads;
             self.discussion.cut.mcp_threads = cached.discussion.cut.mcp_threads;
             self.discussion.cut.review_comments = cached.discussion.cut.review_comments;
+            self.discussion.resolved_unknown = cached.discussion.resolved_unknown;
             kept_cut |= cached.discussion.cut.threads || cached.discussion.cut.review_comments;
             kept = true;
+        }
+        if unread.reviews && self.discussion.facts.verdicts.is_none() {
+            self.discussion.facts.verdicts = cached.discussion.facts.verdicts.clone();
         }
         if unread.reviews && !cached.discussion.reviews.is_empty() {
             self.discussion.reviews = cached.discussion.reviews.clone();
@@ -464,6 +542,24 @@ impl PullRequestInfo {
             self.discussion.cut.anonymous = true;
         }
         self.discussion.kept_earlier = kept;
+    }
+
+    fn keep_checks_from(&mut self, cached: &PullRequestInfo) {
+        let (now, then) = (self.facts(), cached.facts());
+        if now.checks_read != ChecksRead::Unknown
+            || now.head_sha.is_none()
+            || now.head_sha != then.head_sha
+        {
+            return;
+        }
+        // One of the two requests for them may have been answered.
+        let read = |check: &CiCheck| self.checks.iter().any(|c| c.name == check.name);
+        let kept: Vec<CiCheck> = cached.checks.iter().filter(|c| !read(c)).cloned().collect();
+        if !kept.is_empty() {
+            let from = then.checks_kept_from.unwrap_or(cached.fetched_at);
+            self.checks.extend(kept);
+            self.discussion.facts.checks_kept_from = Some(from);
+        }
     }
 
     /// The review summaries and conversation comments, oldest first.
@@ -524,6 +620,12 @@ pub struct PublishReviewRequest {
     /// against edits. Never sent.
     #[serde(skip)]
     pub published: Vec<PublishedComment>,
+    /// The repository of the pull request the reviewer read when they confirmed the review
+    /// ([`RepositoryAddress::of`]). What is stored can be another pull request of that number
+    /// by the time it is sent, and a review that does not say this is not sent. Never sent
+    /// itself, nor written down.
+    #[serde(skip)]
+    pub repository: Option<RepositoryAddress>,
 }
 
 /// Normalized Pull Request provider boundary (GitHub REST / `gh` CLI / GitHub MCP).
@@ -571,7 +673,8 @@ pub struct ExternalReviewContext {
     /// highest-priority source first, each with its link and where it was found.
     #[serde(default)]
     pub references: Vec<IssueReference>,
-    /// The issue the review belongs to: the reviewer's pin, or the first reference.
+    /// The issue the review belongs to: the reviewer's pin, or the first reference that names
+    /// it ([`IssueReference::can_be_primary`]).
     #[serde(default)]
     pub primary_issue: Option<PrimaryIssue>,
     /// The reviewer's own choice of primary issue for this session.
@@ -595,6 +698,9 @@ pub struct IssueRow<'a> {
     pub primary: bool,
     /// The primary issue, chosen by the reviewer.
     pub pinned: bool,
+    /// Found in commit messages and nowhere else: other work it stands on or mentions more
+    /// often than what the review is about.
+    pub in_commits: bool,
     /// Title, state and description, once sync fetched them.
     pub details: Option<&'a IssueInfo>,
 }
@@ -675,6 +781,7 @@ impl ExternalReviewContext {
                 origin: primary.origin_label(),
                 primary: true,
                 pinned: primary.pinned,
+                in_commits: false,
                 details: self.issue(&primary.key),
             });
         }
@@ -684,6 +791,7 @@ impl ExternalReviewContext {
             origin: r.sources_label(),
             primary: false,
             pinned: false,
+            in_commits: r.only_in_commits(),
             details: self.issue(&r.key),
         }));
         rows
@@ -961,6 +1069,7 @@ fn sample_context(description: &str) -> ExternalReviewContext {
             status: "completed".into(),
             conclusion: Some("success".into()),
             details_url: None,
+            ..Default::default()
         }],
         threads: Vec::new(),
         fetched_at: now,
@@ -1020,6 +1129,12 @@ fn sample_context(description: &str) -> ExternalReviewContext {
 pub struct SyncReport {
     pub context: ExternalReviewContext,
     pub warnings: Vec<String>,
+    /// How asking for the pull request ended.
+    #[serde(skip)]
+    pub host: crate::overview::HostState,
+    /// The issues whose details could not be read, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<crate::overview::SyncFailure>,
 }
 
 /// Whether a publish sends `comment`: it is `Open` and has not gone out in an earlier review.
@@ -1117,18 +1232,251 @@ fn blocking_comments(n: usize) -> String {
     }
 }
 
+/// Whether `comment` is on a line of a file the pull request does not change, so that it is
+/// written into the summary.
+pub fn goes_outside(comment: &ReviewComment, not_in_pr: &BTreeSet<String>) -> bool {
+    matches!(comment.anchor_kind, AnchorKind::Line | AnchorKind::Range)
+        && comment.start_line.is_some_and(|line| line > 0)
+        && comment
+            .path
+            .as_ref()
+            .is_some_and(|path| not_in_pr.contains(path))
+}
+
+/// What both apps say before a review is sent when comments of it are not in the diff of the
+/// pull request ([`goes_outside`]); `None` when all are.
+pub fn outside_sentence(
+    comments: &[ReviewComment],
+    not_in_pr: &BTreeSet<String>,
+) -> Option<String> {
+    let places: Vec<String> = comments
+        .iter()
+        .filter(|c| publish_sends(c) && goes_outside(c, not_in_pr))
+        .map(location_label)
+        .collect();
+    let (first, more) = places.split_first()?;
+    Some(match more.len() {
+        0 => format!(
+            "The pull request does not change the file of {first}: that comment goes into the \
+             summary, with its place."
+        ),
+        n => format!(
+            "The pull request does not change the files of {first} and {n} more: those comments \
+             go into the summary, with their places."
+        ),
+    })
+}
+
+/// Why a review that was confirmed is not sent: `now`, what would go out, is not `shown`, what
+/// the reviewer read when they confirmed it. A comment can have been written, edited or
+/// resolved in between, by another window or program. `None` when it is the same. Both are
+/// built with the same words and verdict, those of the dialog.
+pub fn changed_since_shown(
+    shown: &PublishReviewRequest,
+    now: &PublishReviewRequest,
+) -> Option<String> {
+    if shown.repository != now.repository {
+        return Some(other_pull_request(
+            shown.pr_number,
+            shown.repository.as_ref(),
+            now.repository.as_ref(),
+        ));
+    }
+    (shown != now).then(|| comments_changed(shown.published.len(), now.published.len()))
+}
+
+/// Why `request` is not sent when `stored`, the comments of its review as they are at this
+/// moment, are not the ones it carries: one was written, edited, resolved, deleted or sent
+/// since, by any program. `None` when they are the same.
+pub fn changed_since_confirmed(
+    request: &PublishReviewRequest,
+    stored: &[ReviewComment],
+) -> Option<String> {
+    let now: Vec<PublishedComment> = stored
+        .iter()
+        .filter(|c| publish_sends(c))
+        .map(PublishedComment::from)
+        .collect();
+    (now != request.published).then(|| comments_changed(request.published.len(), now.len()))
+}
+
+/// Why `request` is not sent from the review whose pull request is `own`, by its number, and
+/// `stored`, as it was read last: it was confirmed for another one, or for one that is not
+/// known. `None` when it is the same.
+pub fn not_of_this_review(
+    request: &PublishReviewRequest,
+    own: Option<u64>,
+    stored: Option<&PullRequestInfo>,
+) -> Option<String> {
+    let asked = request.pr_number;
+    match own {
+        Some(own) if own == asked => {}
+        Some(own) => {
+            return Some(format!(
+                "Nothing was sent: this is the review of PR #{own} now, not of PR #{asked}."
+            ));
+        }
+        None => {
+            return Some(format!(
+                "Nothing was sent: no pull request is known for this review, so it cannot be \
+                 told that PR #{asked} is its own. Sync with GitHub, then send."
+            ));
+        }
+    }
+    let stored = stored.filter(|pr| pr.number == asked);
+    let (confirmed, now) = (
+        request.repository.as_ref(),
+        stored.and_then(RepositoryAddress::of),
+    );
+    let same = confirmed
+        .zip(now.as_ref())
+        .is_some_and(|(confirmed, now)| confirmed.is_same(now));
+    (!same).then(|| other_pull_request(asked, confirmed, now.as_ref()))
+}
+
+/// Why the dialog or form of a review of PR `number` in `repository` does not stay open, when
+/// `now`, the pull request of the review on screen, is another one. `None` when it is the same.
+pub fn belongs_to_another(
+    number: u64,
+    repository: Option<&RepositoryAddress>,
+    now: Option<&PullRequestInfo>,
+) -> Option<String> {
+    let same_number = now.is_some_and(|pr| pr.number == number);
+    let address = now.and_then(RepositoryAddress::of);
+    match (repository, &address) {
+        (Some(own), Some(now)) if same_number => {
+            (!own.is_same(now)).then(|| format!("this review belongs to PR #{number} of {now} now"))
+        }
+        (None, None) if same_number => None,
+        _ => Some("this review belongs to another pull request now".to_string()),
+    }
+}
+
+/// The sentence for a review of PR `number` that was confirmed for `confirmed`, where the
+/// pull request of its review is of `now`.
+fn other_pull_request(
+    number: u64,
+    confirmed: Option<&RepositoryAddress>,
+    now: Option<&RepositoryAddress>,
+) -> String {
+    match (confirmed, now) {
+        (Some(confirmed), Some(now)) => format!(
+            "Nothing was sent: the review was confirmed for PR #{number} of {confirmed}, and it \
+             belongs to PR #{number} of {now} now. Look once more, then send."
+        ),
+        _ => format!(
+            "Nothing was sent: it is not known which repository PR #{number} is of. Sync with \
+             GitHub, then send."
+        ),
+    }
+}
+
+/// Why nothing is written to pull request `number` in `sent_to`, the repository the requests
+/// go to: `stored`, the pull request as it was read, is not of that repository, or does not say
+/// which one it is of. `None` when it is. A number alone says nothing: a remote can lead to
+/// another repository by now, whose pull request of that number is somebody else's.
+/// `ssh_host` is the host of `sent_to` when only an SSH remote says it: that can be a name of
+/// the user's SSH configuration.
+pub(crate) fn not_where_it_was_read(
+    number: u64,
+    stored: Option<&PullRequestInfo>,
+    sent_to: &RepositoryAddress,
+    ssh_host: Option<&str>,
+) -> Option<String> {
+    let read_from = stored
+        .filter(|pr| pr.number == number)
+        .and_then(RepositoryAddress::of);
+    let Some(read_from) = read_from else {
+        return Some(other_pull_request(number, None, None));
+    };
+    if read_from.is_same(sent_to) {
+        return None;
+    }
+    let host = read_from.host();
+    if let Some(ssh_host) = ssh_host.filter(|ssh| !ssh.eq_ignore_ascii_case(host)) {
+        // Another address would take the remote away from the key that name stands for.
+        return Some(format!(
+            "Nothing was sent: PR #{number} was read from {read_from}, and the Git remote leads \
+             to {sent_to}. If {ssh_host} is a name for {host} in your SSH configuration, leave \
+             the remote as it is and set `[github] host = \"{host}\"`; if the repository was \
+             moved to {sent_to}, sync. Then send."
+        ));
+    }
+    Some(format!(
+        "Nothing was sent: PR #{number} was read from {read_from}, and the Git remote leads to \
+         {sent_to}. If the repository was renamed to {read_from}, give the remote that address \
+         (git remote set-url); if it was renamed to {sent_to}, sync. Then send."
+    ))
+}
+
+/// What there is to say when `remote`, through which pull request `number` was fetched, has no
+/// address in the repository any more.
+pub(crate) fn remote_is_gone(number: u64, remote: &str) -> String {
+    format!(
+        "PR #{number} was fetched through the Git remote {remote}, which this repository does \
+         not have now. Restore it (git remote rename, or git remote add), or open the pull \
+         request again."
+    )
+}
+
+/// Why what a sync read of a pull request that was fetched for review is not kept: `read` is
+/// of another repository than `stored`, the one under review, and not at the commit under
+/// review (`same_head`), which a pull request keeps when its repository is renamed.
+pub(crate) fn not_the_fetched_one(
+    stored: Option<&PullRequestInfo>,
+    read: &PullRequestInfo,
+    same_head: bool,
+) -> Option<String> {
+    let stored = stored.filter(|stored| !same_head && !read.is_of_repository_of(stored))?;
+    let named = |pr: &PullRequestInfo| {
+        RepositoryAddress::of(pr).map_or_else(
+            || "a repository its address does not name".to_string(),
+            |address| address.to_string(),
+        )
+    };
+    Some(format!(
+        "The Git remote leads to {} now, and PR #{} there is not the one under review, which is \
+         of {}. Nothing was changed. Check the address of the remote, then open the pull \
+         request again.",
+        named(read),
+        read.number,
+        named(stored)
+    ))
+}
+
+/// What the question about unsaved text calls the words of a review that is on its way, and of
+/// one that did not get there.
+pub const REVIEW_ON_ITS_WAY: &str = "The summary of the review that is still being sent";
+pub const REVIEW_NOT_SENT: &str = "The summary of a review that was not sent";
+
+fn comments_changed(before: usize, now: usize) -> String {
+    let counts = if before == now {
+        String::new()
+    } else {
+        format!(" ({now} to send now, {before} before)")
+    };
+    format!("Nothing was sent: the comments have changed{counts}. Look once more, then send.")
+}
+
 /// Builds a [`PublishReviewRequest`] from the local comments a publish sends
 /// ([`publish_sends`]: open, and not sent by an earlier review), converting line/range
 /// comments into inline PR comments and rolling file/branch comments into the review summary.
 /// Each body is written with its label in front (`nit: trailing space`), with a
 /// `(blocking)` or `(non-blocking)` decoration where the comment differs from its label's
-/// default in `labels`.
+/// default in `labels`. It is sent only once it says which pull request it was confirmed for
+/// ([`PublishReviewRequest::confirmed_for`]).
+///
+/// A host takes a review whole or not at all, and refuses it for one comment on a file the pull
+/// request does not change. A line comment on one of the paths in `not_in_pr`
+/// ([`ReviewProgressSummary::commented_outside`](crate::ReviewProgressSummary)) is therefore
+/// one of the notes too, with the place it is about.
 pub fn build_publish_request_from_comments(
     pr_number: u64,
     verdict: ReviewVerdict,
     summary_body: &str,
     local_comments: &[ReviewComment],
     labels: &LabelSet,
+    not_in_pr: &BTreeSet<String>,
 ) -> PublishReviewRequest {
     let mut inline = Vec::new();
     let mut general_notes = Vec::new();
@@ -1140,6 +1488,10 @@ pub fn build_publish_request_from_comments(
         }
         published.push(PublishedComment::from(c));
         let tagged_body = labels.written(&c.label, c.blocking, &c.body);
+        if goes_outside(c, not_in_pr) {
+            general_notes.push(format!("- `{}`: {tagged_body}", location_label(c)));
+            continue;
+        }
         match (c.anchor_kind, c.path.as_deref(), c.start_line) {
             (AnchorKind::Line | AnchorKind::Range, Some(path), Some(line)) if line > 0 => {
                 inline.push(DraftPrComment {
@@ -1174,7 +1526,27 @@ pub fn build_publish_request_from_comments(
         comments: inline,
         commit_id: None,
         published,
+        repository: None,
     }
+}
+
+impl PublishReviewRequest {
+    /// The review as it is confirmed for `pull_request`, the one the reviewer reads.
+    pub fn confirmed_for(mut self, pull_request: &PullRequestInfo) -> Self {
+        self.repository = RepositoryAddress::of(pull_request);
+        self
+    }
+}
+
+/// The repository a provider for `remote_url` sends its requests to: the one the URL names, at
+/// `[github] host` when that is set.
+pub(crate) fn github_repo_asked(remote_url: &str, config: &AppConfig) -> Result<GitHubRepoRef> {
+    let repo = parse_github_remote(remote_url).ok_or_else(|| {
+        CoreError::Config(format!(
+            "cannot parse GitHub owner/repo from Git remote '{remote_url}'"
+        ))
+    })?;
+    Ok(repo.at_configured_host(&config.github))
 }
 
 /// Constructs the configured GitHub [`PullRequestProvider`] for a repository remote URL.
@@ -1185,11 +1557,7 @@ pub fn build_github_provider(
     config: &AppConfig,
     repository: &Path,
 ) -> Result<Box<dyn PullRequestProvider>> {
-    let repo = parse_github_remote(remote_url).ok_or_else(|| {
-        CoreError::Config(format!(
-            "cannot parse GitHub owner/repo from Git remote '{remote_url}'"
-        ))
-    })?;
+    let repo = github_repo_asked(remote_url, config)?;
 
     match config.github.backend {
         GitHubBackend::GhCliOrRest => Ok(Box::new(GitHubRestProvider::from_config(
@@ -1306,6 +1674,28 @@ pub fn build_atlassian_provider(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pull_request_names_its_host_by_product_or_by_address() {
+        let of = |provider: &str, url: &str| {
+            PullRequestInfo {
+                provider: provider.into(),
+                url: url.into(),
+                ..PullRequestInfo::default()
+            }
+            .host_name()
+        };
+        for provider in ["github", "github-mcp"] {
+            assert_eq!(of(provider, "https://git.example.com/a/b/pull/7"), "GitHub");
+        }
+        let url = "https://code.example.com/a/b/-/merge_requests/7";
+        assert_eq!(of("other", url), "code.example.com");
+        assert_eq!(
+            of("other", "https://me@code.example.com?x"),
+            "code.example.com"
+        );
+        assert_eq!(of("other", ""), "other");
+    }
+
     #[test]
     fn what_a_cap_cut_off_is_said_in_one_sentence() {
         assert_eq!(DiscussionCut::default().sentence(), None);
@@ -1606,6 +1996,7 @@ mod tests {
             "Overall looking good.",
             &comments,
             &LabelSet::system(),
+            &BTreeSet::new(),
         );
         assert_eq!(req.pr_number, 42);
         // Every open comment it carries, inline or among the notes, is locked once published.
@@ -1662,8 +2053,14 @@ mod tests {
             line_comment(4, "security", false, CommentState::Open),
             line_comment(5, "typed-in", false, CommentState::Open),
         ];
-        let req =
-            build_publish_request_from_comments(1, ReviewVerdict::Comment, "", &comments, &labels);
+        let req = build_publish_request_from_comments(
+            1,
+            ReviewVerdict::Comment,
+            "",
+            &comments,
+            &labels,
+            &BTreeSet::new(),
+        );
         let bodies: Vec<_> = req.comments.iter().map(|c| c.body.as_str()).collect();
         assert_eq!(
             bodies,
@@ -1734,6 +2131,7 @@ mod tests {
             "",
             &comments,
             &LabelSet::default(),
+            &BTreeSet::new(),
         );
         assert_eq!(
             req.published.iter().map(|c| c.id).collect::<Vec<_>>(),
@@ -1751,6 +2149,7 @@ mod tests {
             "Looks good.",
             &comments[..1],
             &LabelSet::default(),
+            &BTreeSet::new(),
         );
         assert!(req.comments.is_empty() && req.published.is_empty());
         assert_eq!(req.summary_body, "Looks good.");
@@ -1769,6 +2168,7 @@ mod tests {
             "",
             &[edited],
             &LabelSet::default(),
+            &BTreeSet::new(),
         );
         assert_eq!(req.comments.len(), 1);
         assert_eq!(req.comments[0].body, "nit: reworded");

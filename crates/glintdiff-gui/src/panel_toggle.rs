@@ -1,6 +1,5 @@
-//! The two side panel toggles at the ends of the title bar: the file navigator on the left
-//! (`b`) and the side panel with the `Comments`, `AST Symbols`, `PR & Jira` and `AI` tabs on
-//! the right (`i`).
+//! The toggles at the ends of a page's bar: the file list on the left (`b`), the Outline below
+//! it, and the side panel with the comments, file info and assistant on the right (`i`).
 //!
 //! Each is an icon of a window with the pane it controls marked: a line where the pane begins
 //! while the panel is hidden, the pane filled in while it is shown. The icons are vector
@@ -12,12 +11,14 @@ use rune::{El, Icon, icon, row};
 use crate::AppState;
 use crate::theme::GuiTheme;
 
-/// One of the two panels beside the diff.
+/// One of the panels beside the diff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidePanel {
-    /// The file navigator, on the left.
+    /// The list on the left: files or commits.
     Navigator,
-    /// The panel with the `Comments`, `AST Symbols`, `PR & Jira` and `AI` tabs, on the right.
+    /// The symbols of the file, below the navigator.
+    Outline,
+    /// The side panel, on the right.
     Inspector,
 }
 
@@ -46,6 +47,14 @@ static NAVIGATOR_SHOWN: Icon = window_icon!(
     "glintdiff-navigator-shown",
     r#"<path d="M4 2.5H5.5V12.5H4A2.5 2.5 0 0 1 1.5 10V5A2.5 2.5 0 0 1 4 2.5Z" fill="currentColor"/>"#
 );
+static OUTLINE_HIDDEN: Icon = window_icon!(
+    "glintdiff-outline-hidden",
+    r#"<path d="M5.5 2.5V12.5M1.5 7.5H5.5" stroke="currentColor" stroke-width="1" fill="none"/>"#
+);
+static OUTLINE_SHOWN: Icon = window_icon!(
+    "glintdiff-outline-shown",
+    r#"<path d="M5.5 2.5V12.5" stroke="currentColor" stroke-width="1"/><path d="M1.5 7H6V12.5H4A2.5 2.5 0 0 1 1.5 10Z" fill="currentColor"/>"#
+);
 static INSPECTOR_HIDDEN: Icon = window_icon!(
     "glintdiff-side-panel-hidden",
     r#"<path d="M9.5 2.5V12.5" stroke="currentColor" stroke-width="1"/>"#
@@ -56,10 +65,11 @@ static INSPECTOR_SHOWN: Icon = window_icon!(
 );
 
 impl SidePanel {
-    /// Element key of the panel's toggle in the title bar.
+    /// Element key of the panel's toggle in the page's bar.
     pub const fn toggle_key(self) -> &'static str {
         match self {
             Self::Navigator => "btn-nav-panel",
+            Self::Outline => "btn-outline",
             Self::Inspector => "btn-side-panel",
         }
     }
@@ -67,15 +77,17 @@ impl SidePanel {
     /// What the panel is called: the toggle's accessible name.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Navigator => "File navigator",
+            Self::Navigator => "List",
+            Self::Outline => "Outline",
             Self::Inspector => "Side panel",
         }
     }
 
-    /// The key that toggles the panel.
+    /// The key that toggles the panel, or goes to it.
     pub const fn shortcut(self) -> &'static str {
         match self {
             Self::Navigator => "b",
+            Self::Outline => "gs",
             Self::Inspector => "i",
         }
     }
@@ -83,24 +95,27 @@ impl SidePanel {
     /// The toggle's tooltip: what a press does to the panel, and the key that does the same.
     pub fn tooltip(self, open: bool) -> String {
         let verb = if open { "Hide" } else { "Show" };
-        format!(
-            "{verb} {} ({})",
-            self.name().to_lowercase(),
-            self.shortcut()
-        )
+        let name = self.name().to_lowercase();
+        if self == Self::Outline && open {
+            // Its key goes to it and does not put it away.
+            return format!("{verb} {name}");
+        }
+        format!("{verb} {name} ({})", self.shortcut())
     }
 
     pub fn is_open(self, s: &AppState) -> bool {
         match self {
-            Self::Navigator => s.nav_open,
-            Self::Inspector => s.inspector_open,
+            Self::Navigator => s.list_shown(),
+            Self::Outline => s.outline_is_on(),
+            Self::Inspector => s.panel_shown(),
         }
     }
 
     pub fn toggle(self, s: &mut AppState) {
         match self {
-            Self::Navigator => s.nav_open = !s.nav_open,
-            Self::Inspector => s.inspector_open = !s.inspector_open,
+            Self::Navigator => s.toggle_file_list(),
+            Self::Outline => s.toggle_outline(),
+            Self::Inspector => s.toggle_side_panel(),
         }
     }
 
@@ -108,16 +123,19 @@ impl SidePanel {
         match (self, open) {
             (Self::Navigator, false) => &NAVIGATOR_HIDDEN,
             (Self::Navigator, true) => &NAVIGATOR_SHOWN,
+            (Self::Outline, false) => &OUTLINE_HIDDEN,
+            (Self::Outline, true) => &OUTLINE_SHOWN,
             (Self::Inspector, false) => &INSPECTOR_HIDDEN,
             (Self::Inspector, true) => &INSPECTOR_SHOWN,
         }
     }
 }
 
-/// The title bar button that shows and hides `panel`. It is the same size whether the panel is
+/// The button that shows and hides `panel`. It is the same size whether the panel is
 /// open or not, so it never moves under the pointer.
 pub fn toggle_button(panel: SidePanel, s: &AppState, theme: &GuiTheme) -> El {
-    // On the start page neither panel is shown and there is nothing to hide or show, so the
+    let on_commits = s.tab() == crate::frame_ui::WindowTab::History;
+    // On Home no panel is shown and there is nothing to hide or show, so the
     // toggle keeps its place but is drawn as the closed, unavailable control it is.
     let disabled = s.covers_review();
     let open = !disabled && panel.is_open(s);
@@ -127,7 +145,10 @@ pub fn toggle_button(panel: SidePanel, s: &AppState, theme: &GuiTheme) -> El {
     let button = row()
         .key(panel.toggle_key())
         .role("button")
-        .label(panel.name())
+        .label(match (panel, on_commits) {
+            (SidePanel::Navigator, true) => "Commits",
+            _ => panel.name(),
+        })
         .checked(open)
         .px(6.0)
         .py(4.0)
@@ -157,8 +178,14 @@ pub fn toggle_button(panel: SidePanel, s: &AppState, theme: &GuiTheme) -> El {
     if disabled {
         button
     } else {
+        let verb = if open { "Hide" } else { "Show" };
         button
-            .help(panel.tooltip(open))
+            .help(match (panel, on_commits) {
+                (SidePanel::Navigator, true) => {
+                    format!("{verb} commits ({})", crate::frame_ui::shortcut("B"))
+                }
+                _ => panel.tooltip(open),
+            })
             .on_press(move |st: &mut AppState| panel.toggle(st))
     }
 }

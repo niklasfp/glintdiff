@@ -7,6 +7,7 @@ use std::path::Path;
 use glintdiff_core::ReviewWorkspace;
 use glintdiff_core::diff::DiffOptions;
 use glintdiff_core::git::{DiffTarget, FileChangeStat};
+use glintdiff_core::review_scope::RangePart;
 use glintdiff_core::shown_file::{ShownChange, ShownFile};
 use glintdiff_core::store::{DerivedStatus, ReviewStatus};
 
@@ -164,6 +165,13 @@ fn a_file_is_reviewed_exactly_when_the_version_shown_is_the_one_listed() {
             base: "main".to_string(),
             head: "feat".to_string(),
             name: None,
+            part: RangePart::All,
+        },
+        DiffTarget::Range {
+            base: "main".to_string(),
+            head: "feat".to_string(),
+            name: None,
+            part: RangePart::SinceReview,
         },
     ];
     let steps: [(&str, &[Option<&str>]); 5] = [
@@ -221,9 +229,16 @@ fn run(
     put(repo, Some(BASE), true);
     git(repo, &["checkout", "--quiet", "-b", "feat"]);
     let mut target = target.clone();
-    let since = target == DiffTarget::SinceLastReview;
+    let since_head = matches!(
+        target,
+        DiffTarget::Range {
+            part: RangePart::SinceReview,
+            ..
+        }
+    );
+    let since = since_head || target == DiffTarget::SinceLastReview;
     if since {
-        put(repo, Some(EARLIER), false);
+        put(repo, Some(EARLIER), since_head);
         let ws = ReviewWorkspace::open(repo, Some("main"), target.clone()).unwrap();
         let (rows, _) = ws.load_file_entries().unwrap();
         for (_, _, path) in CASES {
@@ -232,6 +247,8 @@ fn run(
             ws.mark_shown_file(&pane.change(), ReviewStatus::Reviewed)
                 .unwrap();
         }
+        // The list says that every file of this head is reviewed.
+        ws.load_file_entries().unwrap();
     }
     put(repo, start, target != DiffTarget::UncommittedOnly);
     if let DiffTarget::SingleCommit { rev } = &mut target
@@ -312,8 +329,10 @@ fn run(
         let Some(pane) = pane else { continue };
         let mut fail = |why: String| failures.push(format!("{what}, {view:?} {loaded:?}: {why}"));
         let snapshot = ws.store.load_file_snapshot(ws.session.id, path).unwrap();
-        // A deletion has no content to keep; an earlier review's stays.
-        if pane.text.is_some() && snapshot != pane.text {
+        // A deletion has no content to keep; an earlier review's stays. Nor has a file that all
+        // changes leave as it was: only what the part shows of it is marked.
+        let only_in_part = since_head && pane.change().stat.whole.is_none();
+        if pane.text.is_some() && snapshot != pane.text && !only_in_part {
             fail(format!(
                 "kept {:?}, shown {:?}",
                 snapshot.as_deref().map(String::from_utf8_lossy),

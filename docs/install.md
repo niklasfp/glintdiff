@@ -69,7 +69,7 @@ glintdiff-gui --uninstall-linux
 
 Right-click → Open no longer gets past the warning on macOS 15 and later. A `glintdiff` binary unpacked from an archive that a browser downloaded is held back the same way: `xattr -dr com.apple.quarantine glintdiff`.
 
-Started from Finder or the Dock, the app opens on its start page where you can choose a repository (**Open Repository…**, `⌘O`, or drop a folder onto the window), open a pull request by URL (`#`), or pick a recent repository. The **File** menu carries the same actions plus **Close Repository** to return to the start page. You can also name a repository when starting from a terminal:
+Started from Finder or the Dock, the app opens on Home, where you can choose a repository (**Open Repository…**, `⌘O`, or drop a folder onto the window), open a pull request by URL (`#`), or pick a recent repository. The **File** menu carries the same actions plus **Close Repository** to return to Home. You can also name a repository when starting from a terminal:
 
 ```bash
 # Review the repository you are in (the path must be absolute)
@@ -128,7 +128,7 @@ install -Dm644 assets/glintdiff-icon.svg ~/.local/share/icons/hicolor/scalable/a
 install -Dm644 assets/glintdiff-icon-256.png ~/.local/share/icons/hicolor/256x256/apps/glintdiff-gui.png
 ```
 
-Use `/usr/local/share` in place of `~/.local/share` to install for every user. Log out and back in if the icon does not appear at once, or if the application menu cannot start GlintDiff: the entry runs `glintdiff-gui` from the desktop session's `PATH`, which may not yet include a `~/.local/bin` that was just created, and does not include `~/.cargo/bin` on every distribution. To avoid depending on `PATH`, put the full path in the entry's `Exec=` line. Started from the application menu, GlintDiff opens on its start page where you can open a repository or a pull request (or pass `--repo` from a terminal).
+Use `/usr/local/share` in place of `~/.local/share` to install for every user. Log out and back in if the icon does not appear at once, or if the application menu cannot start GlintDiff: the entry runs `glintdiff-gui` from the desktop session's `PATH`, which may not yet include a `~/.local/bin` that was just created, and does not include `~/.cargo/bin` on every distribution. To avoid depending on `PATH`, put the full path in the entry's `Exec=` line. Started from the application menu, GlintDiff opens on Home, where you can open a repository or a pull request (or pass `--repo` from a terminal).
 
 ## AVIF images in the desktop app
 

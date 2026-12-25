@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::ast::SyntaxTokenKind;
+use crate::classify::TriageBucket;
 use crate::comment_labels::SystemLabel;
 use crate::config::AppConfig;
 use crate::config_paths::ConfigPaths;
@@ -330,6 +331,54 @@ impl Default for BlamePalette {
     }
 }
 
+/// The colours of the groups the changed files are sorted into, for what is not reviewed yet:
+/// the parts of the bar over the files and the mark beside a group's name.
+///
+/// They are calm, and none is the colour of a state (reviewed, look again) or of a comment's
+/// mark. Every preset sets its own; a standalone custom theme takes the ones of the preset it
+/// starts from, moved towards its ink until they show on its surfaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GroupPalette {
+    pub source: Rgb,
+    pub tests: Rgb,
+    pub config: Rgb,
+    pub docs: Rgb,
+    /// Generated files, lockfiles and binaries: the greyest of them.
+    pub generated: Rgb,
+}
+
+impl GroupPalette {
+    /// These colours with at least 3:1 on every surface of `chrome` a group is shown on.
+    fn readable_in(self, chrome: &ChromePalette) -> Self {
+        let on_all = |color: Rgb| {
+            [chrome.bar, chrome.panel, chrome.bg]
+                .into_iter()
+                .fold(color, |color, on| readable_on(color, on, chrome.ink, 3.0))
+        };
+        Self {
+            source: on_all(self.source),
+            tests: on_all(self.tests),
+            config: on_all(self.config),
+            docs: on_all(self.docs),
+            generated: on_all(self.generated),
+        }
+    }
+}
+
+impl Default for GroupPalette {
+    /// The dark theme's, for a theme table that sets only some of them.
+    fn default() -> Self {
+        Self {
+            source: Rgb::from_hex(0x6c80bb),
+            tests: Rgb::from_hex(0x2d7f94),
+            config: Rgb::from_hex(0x986045),
+            docs: Rgb::from_hex(0x7f6675),
+            generated: Rgb::from_hex(0x868686),
+        }
+    }
+}
+
 /// Review status badge colors (`Unreviewed`, `Reviewed`, `Stale`, `Flagged`, `Question`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusPalette {
@@ -408,6 +457,7 @@ pub struct Theme {
     pub chrome: ChromePalette,
     pub diff: DiffPalette,
     pub blame: BlamePalette,
+    pub groups: GroupPalette,
     pub status: StatusPalette,
     pub tags: TagPalette,
     pub syntax: SyntaxPalette,
@@ -483,6 +533,19 @@ impl Theme {
         }
     }
 
+    /// The colour of a group of changed files. The files to look at again have the colour of
+    /// that state.
+    pub const fn group_color(&self, group: TriageBucket) -> Rgb {
+        match group {
+            TriageBucket::StaleOrFlagged => self.chrome.warn,
+            TriageBucket::Source => self.groups.source,
+            TriageBucket::Tests => self.groups.tests,
+            TriageBucket::ConfigAndBuild => self.groups.config,
+            TriageBucket::Docs => self.groups.docs,
+            TriageBucket::GeneratedOrBinary => self.groups.generated,
+        }
+    }
+
     /// The colour of a blame age bar.
     pub const fn blame_color(&self, age: crate::blame::BlameAge) -> Rgb {
         match age {
@@ -550,6 +613,13 @@ impl Theme {
             appearance: ThemeAppearance::Dark,
             chrome,
             blame: BlamePalette::from_chrome(&chrome),
+            groups: GroupPalette {
+                source: Rgb::from_hex(0x6c80bb),
+                tests: Rgb::from_hex(0x2d7f94),
+                config: Rgb::from_hex(0x986045),
+                docs: Rgb::from_hex(0x7f6675),
+                generated: Rgb::from_hex(0x868686),
+            },
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0x193124),
                 add_emph_bg: Rgb::from_hex(0x285a3a),
@@ -666,6 +736,13 @@ impl Theme {
             appearance: ThemeAppearance::Light,
             chrome,
             blame: BlamePalette::from_chrome(&chrome),
+            groups: GroupPalette {
+                source: Rgb::from_hex(0x4d6fb1),
+                tests: Rgb::from_hex(0x0091af),
+                config: Rgb::from_hex(0x69433b),
+                docs: Rgb::from_hex(0x94618d),
+                generated: Rgb::from_hex(0x7d858d),
+            },
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0xe6ffec),
                 add_emph_bg: Rgb::from_hex(0xabf2bc),
@@ -746,6 +823,13 @@ impl Theme {
             appearance: ThemeAppearance::Dark,
             chrome,
             blame: BlamePalette::from_chrome(&chrome),
+            groups: GroupPalette {
+                source: Rgb::from_hex(0x6282b4),
+                tests: Rgb::from_hex(0x19a8bb),
+                config: Rgb::from_hex(0xaf6e4b),
+                docs: Rgb::from_hex(0x97748b),
+                generated: Rgb::from_hex(0x979797),
+            },
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0x0c381c),
                 add_emph_bg: Rgb::from_hex(0x1c6b36),
@@ -826,6 +910,13 @@ impl Theme {
             appearance: ThemeAppearance::Light,
             chrome,
             blame: BlamePalette::from_chrome(&chrome),
+            groups: GroupPalette {
+                source: Rgb::from_hex(0x214e87),
+                tests: Rgb::from_hex(0x2d6b7f),
+                config: Rgb::from_hex(0x4f271d),
+                docs: Rgb::from_hex(0x653c69),
+                generated: Rgb::from_hex(0x38424b),
+            },
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0xdafbe1),
                 add_emph_bg: Rgb::from_hex(0x82e596),
@@ -907,6 +998,13 @@ impl Theme {
             appearance: ThemeAppearance::Dark,
             chrome,
             blame: BlamePalette::from_chrome(&chrome),
+            groups: GroupPalette {
+                source: Rgb::from_hex(0x7c74b4),
+                tests: Rgb::from_hex(0x578c8f),
+                config: Rgb::from_hex(0x9e735c),
+                docs: Rgb::from_hex(0x95538f),
+                generated: Rgb::from_hex(0x6a6a6a),
+            },
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0x122a40),
                 add_emph_bg: Rgb::from_hex(0x1e4d78),
@@ -987,6 +1085,13 @@ impl Theme {
             appearance: ThemeAppearance::Light,
             chrome,
             blame: BlamePalette::from_chrome(&chrome),
+            groups: GroupPalette {
+                source: Rgb::from_hex(0x59467a),
+                tests: Rgb::from_hex(0x387e6f),
+                config: Rgb::from_hex(0x6b4533),
+                docs: Rgb::from_hex(0xa0798d),
+                generated: Rgb::from_hex(0x5b6165),
+            },
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0xe1f1ff),
                 add_emph_bg: Rgb::from_hex(0xa8d5ff),
@@ -1067,6 +1172,13 @@ impl Theme {
             appearance: ThemeAppearance::Dark,
             chrome,
             blame: BlamePalette::from_chrome(&chrome),
+            groups: GroupPalette {
+                source: Rgb::from_hex(0x5c84bd),
+                tests: Rgb::from_hex(0x427575),
+                config: Rgb::from_hex(0x896552),
+                docs: Rgb::from_hex(0xa36196),
+                generated: Rgb::from_hex(0x868686),
+            },
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0x23352f),
                 add_emph_bg: Rgb::from_hex(0x335546),
@@ -1147,6 +1259,13 @@ impl Theme {
             appearance: ThemeAppearance::Light,
             chrome,
             blame: BlamePalette::from_chrome(&chrome),
+            groups: GroupPalette {
+                source: Rgb::from_hex(0x5b77c2),
+                tests: Rgb::from_hex(0x15859f),
+                config: Rgb::from_hex(0x886351),
+                docs: Rgb::from_hex(0x925e88),
+                generated: Rgb::from_hex(0x7b7b7b),
+            },
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0xdff1df),
                 add_emph_bg: Rgb::from_hex(0xb2dfaf),
@@ -1227,6 +1346,13 @@ impl Theme {
             appearance: ThemeAppearance::Dark,
             chrome,
             blame: BlamePalette::from_chrome(&chrome),
+            groups: GroupPalette {
+                source: Rgb::from_hex(0x6385bd),
+                tests: Rgb::from_hex(0x0e7686),
+                config: Rgb::from_hex(0xae6f4e),
+                docs: Rgb::from_hex(0x915a6b),
+                generated: Rgb::from_hex(0x7f7f7f),
+            },
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0x20303b),
                 add_emph_bg: Rgb::from_hex(0x2f534c),
@@ -1307,6 +1433,13 @@ impl Theme {
             appearance: ThemeAppearance::Dark,
             chrome,
             blame: BlamePalette::from_chrome(&chrome),
+            groups: GroupPalette {
+                source: Rgb::from_hex(0x5e88bf),
+                tests: Rgb::from_hex(0x63a09f),
+                config: Rgb::from_hex(0xcf8a44),
+                docs: Rgb::from_hex(0xa966ac),
+                generated: Rgb::from_hex(0x748289),
+            },
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0x303f39),
                 add_emph_bg: Rgb::from_hex(0x45604d),
@@ -1387,6 +1520,13 @@ impl Theme {
             appearance: ThemeAppearance::Dark,
             chrome,
             blame: BlamePalette::from_chrome(&chrome),
+            groups: GroupPalette {
+                source: Rgb::from_hex(0x5677b0),
+                tests: Rgb::from_hex(0x149db1),
+                config: Rgb::from_hex(0xa16458),
+                docs: Rgb::from_hex(0x9e5f92),
+                generated: Rgb::from_hex(0x848484),
+            },
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0x2c3624),
                 add_emph_bg: Rgb::from_hex(0x4b5c2d),
@@ -1467,6 +1607,13 @@ impl Theme {
             appearance: ThemeAppearance::Dark,
             chrome,
             blame: BlamePalette::from_chrome(&chrome),
+            groups: GroupPalette {
+                source: Rgb::from_hex(0x6c88c2),
+                tests: Rgb::from_hex(0x6a9d9b),
+                config: Rgb::from_hex(0xb08777),
+                docs: Rgb::from_hex(0xa1719e),
+                generated: Rgb::from_hex(0x797979),
+            },
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0x213c2e),
                 add_emph_bg: Rgb::from_hex(0x2e6645),
@@ -1547,6 +1694,13 @@ impl Theme {
             appearance: ThemeAppearance::Dark,
             chrome,
             blame: BlamePalette::from_chrome(&chrome),
+            groups: GroupPalette {
+                source: Rgb::from_hex(0x6c98e2),
+                tests: Rgb::from_hex(0x278a95),
+                config: Rgb::from_hex(0xab6e62),
+                docs: Rgb::from_hex(0xaf6dae),
+                generated: Rgb::from_hex(0x7c7c7c),
+            },
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0x0c3c31),
                 add_emph_bg: Rgb::from_hex(0x1f5f3a),
@@ -1627,6 +1781,13 @@ impl Theme {
             appearance: ThemeAppearance::Light,
             chrome,
             blame: BlamePalette::from_chrome(&chrome),
+            groups: GroupPalette {
+                source: Rgb::from_hex(0x28498d),
+                tests: Rgb::from_hex(0x005047),
+                config: Rgb::from_hex(0x804515),
+                docs: Rgb::from_hex(0x6d376e),
+                generated: Rgb::from_hex(0x363740),
+            },
             diff: DiffPalette {
                 add_bg: Rgb::from_hex(0xe9f0d2),
                 add_emph_bg: Rgb::from_hex(0xc8dc9a),
@@ -1692,6 +1853,7 @@ impl Theme {
         ov.chrome.apply_to(&mut out.chrome);
         ov.diff.apply_to(&mut out.diff);
         ov.blame.apply_to(&mut out.blame);
+        ov.groups.apply_to(&mut out.groups);
         ov.status.apply_to(&mut out.status);
         ov.tags.apply_to(&mut out.tags);
         ov.syntax.apply_to(&mut out.syntax);
@@ -1713,6 +1875,7 @@ pub struct ThemeOverride {
     pub chrome: ChromePaletteOverride,
     pub diff: DiffPaletteOverride,
     pub blame: BlamePaletteOverride,
+    pub groups: GroupPaletteOverride,
     pub status: StatusPaletteOverride,
     pub tags: TagPaletteOverride,
     pub syntax: SyntaxPaletteOverride,
@@ -1727,6 +1890,7 @@ impl ThemeOverride {
             && self.chrome == ChromePaletteOverride::default()
             && self.diff == DiffPaletteOverride::default()
             && self.blame == BlamePaletteOverride::default()
+            && self.groups == GroupPaletteOverride::default()
             && self.status == StatusPaletteOverride::default()
             && self.tags == TagPaletteOverride::default()
             && self.syntax == SyntaxPaletteOverride::default()
@@ -1908,6 +2072,37 @@ impl BlamePaletteOverride {
         }
         if let Some(v) = self.uncommitted {
             dst.uncommitted = v;
+        }
+    }
+}
+
+/// Partial override of the colours of the groups (`[groups]` in a theme).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GroupPaletteOverride {
+    pub source: Option<Rgb>,
+    pub tests: Option<Rgb>,
+    pub config: Option<Rgb>,
+    pub docs: Option<Rgb>,
+    pub generated: Option<Rgb>,
+}
+
+impl GroupPaletteOverride {
+    fn apply_to(&self, dst: &mut GroupPalette) {
+        if let Some(v) = self.source {
+            dst.source = v;
+        }
+        if let Some(v) = self.tests {
+            dst.tests = v;
+        }
+        if let Some(v) = self.config {
+            dst.config = v;
+        }
+        if let Some(v) = self.docs {
+            dst.docs = v;
+        }
+        if let Some(v) = self.generated {
+            dst.generated = v;
         }
     }
 }
@@ -2237,6 +2432,8 @@ impl ThemeRegistry {
             let mut blame = BlamePalette::from_chrome(&theme.chrome);
             ov.blame.apply_to(&mut blame);
             theme.blame = blame;
+            theme.groups = theme.groups.readable_in(&theme.chrome);
+            ov.groups.apply_to(&mut theme.groups);
         }
         theme.id = id.to_string();
         if ov.label.as_deref().is_none_or(|l| l.trim().is_empty()) {
@@ -2904,6 +3101,154 @@ comment_border = "#654321"
         reg.register_override("mine-light", &ov);
         let theme = &reg.resolve("mine-light", true, None).theme;
         assert_eq!(theme.diff.comment_border, Rgb::from_hex(0x654321));
+    }
+
+    /// A colour as the eye tells it from another (Oklab), as it is and as somebody sees it
+    /// who does not see green or red (Machado and others, 2009).
+    fn as_seen(color: Rgb) -> [[f32; 3]; 3] {
+        type Matrix = [[f32; 3]; 3];
+        const NO_GREEN: Matrix = [
+            [0.367322, 0.860646, -0.227968],
+            [0.280085, 0.672501, 0.047413],
+            [-0.011820, 0.042940, 0.968881],
+        ];
+        const NO_RED: Matrix = [
+            [0.152286, 1.052583, -0.204868],
+            [0.114503, 0.786281, 0.099216],
+            [-0.003882, -0.048116, 1.051998],
+        ];
+        const TO_LMS: Matrix = [
+            [0.412_221_46, 0.536_332_55, 0.051_445_995],
+            [0.211_903_5, 0.680_699_5, 0.107_396_96],
+            [0.088_302_46, 0.281_718_85, 0.629_978_7],
+        ];
+        const TO_LAB: Matrix = [
+            [0.210_454_26, 0.793_617_8, -0.004_072_047],
+            [1.977_998_5, -2.428_592_2, 0.450_593_7],
+            [0.025_904_037, 0.782_771_77, -0.808_675_77],
+        ];
+        let times = |m: &Matrix, v: [f32; 3]| {
+            m.map(|row| row.iter().zip(v).map(|(a, b)| a * b).sum::<f32>())
+        };
+        let linear = [color.r, color.g, color.b].map(|channel| {
+            let c = f32::from(channel) / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        let lab = |rgb: [f32; 3]| times(&TO_LAB, times(&TO_LMS, rgb).map(|v| v.max(0.0).cbrt()));
+        let without = |m| lab(times(m, linear).map(|v| v.clamp(0.0, 1.0)));
+        [lab(linear), without(&NO_GREEN), without(&NO_RED)]
+    }
+
+    /// How far apart two colours are: seen as they are, and at worst with a colour blindness.
+    fn apart(a: Rgb, b: Rgb) -> (f32, f32) {
+        let (a, b) = (as_seen(a), as_seen(b));
+        let far = |i: usize| {
+            let square = |(x, y): (f32, f32)| (x - y) * (x - y);
+            a[i].into_iter().zip(b[i]).map(square).sum::<f32>().sqrt()
+        };
+        (far(0), far(1).min(far(2)))
+    }
+
+    #[test]
+    fn every_builtin_group_colour_shows_and_is_told_from_the_others_and_the_states() {
+        let groups = &TriageBucket::ALL[1..];
+        for &id in BUILTIN_THEME_IDS {
+            let theme = Theme::builtin(id).unwrap_or_else(|| panic!("no built-in theme {id}"));
+            let chrome = &theme.chrome;
+            for (at, &group) in groups.iter().enumerate() {
+                let color = theme.group_color(group);
+                let name = format!("{id}: {} {}", group.label(), color.to_hex_string());
+                for (on, surface) in [
+                    ("bar", chrome.bar),
+                    ("panel", chrome.panel),
+                    ("background", chrome.bg),
+                ] {
+                    let ratio = color.contrast_ratio(surface);
+                    assert!(ratio >= 3.0, "{name} has {ratio:.2}:1 on the {on}");
+                }
+                // Any two can be neighbours: a review need not have files of every group.
+                for &other in &groups[at + 1..] {
+                    let (seen, blind) = apart(color, theme.group_color(other));
+                    let other = other.label();
+                    assert!(seen >= 0.07, "{name} is like {other}: {seen:.3}");
+                    assert!(
+                        blind >= 0.03,
+                        "{name} is like {other}: {blind:.3} colourblind"
+                    );
+                }
+                // What says that something was done, the marks of comments and of the open file.
+                for (what, state, least, least_blind) in [
+                    ("reviewed", chrome.good, 0.12, 0.08),
+                    ("look again", chrome.warn, 0.12, 0.08),
+                    ("an error", chrome.crit, 0.10, 0.0),
+                    ("a comment", chrome.accent_secondary, 0.10, 0.0),
+                    ("the open file", chrome.ink, 0.11, 0.08),
+                ] {
+                    let (seen, blind) = apart(color, state);
+                    assert!(seen >= least, "{name} is like {what}: {seen:.3}");
+                    assert!(
+                        blind >= least_blind,
+                        "{name} is like {what}: {blind:.3} colourblind"
+                    );
+                }
+            }
+            // Generated files matter least, so theirs is the greyest.
+            let strength = |group: TriageBucket| {
+                let [_, a, b] = as_seen(theme.group_color(group))[0];
+                a.hypot(b)
+            };
+            let generated = strength(TriageBucket::GeneratedOrBinary);
+            assert!(
+                groups[..4].iter().all(|&group| strength(group) > generated),
+                "{id}"
+            );
+            assert_eq!(theme.group_color(TriageBucket::StaleOrFlagged), chrome.warn);
+        }
+    }
+
+    #[test]
+    fn a_theme_of_its_own_sets_its_group_colours_or_gets_ones_that_show() {
+        let mut reg = ThemeRegistry::builtin();
+        // Grey surfaces, on which the dark theme's own colours would be lost.
+        let ov: ThemeOverride = toml::from_str(
+            r##"
+[chrome]
+bg = "#4a4f58"
+panel = "#454a53"
+bar = "#40454d"
+ink = "#ffffff"
+[groups]
+docs = "#123456"
+"##,
+        )
+        .unwrap();
+        assert!(!ov.is_empty());
+        reg.register_override("mine", &ov);
+        let theme = &reg.resolve("mine", true, None).theme;
+        assert_eq!(theme.groups.docs, Rgb::from_hex(0x123456));
+        assert!(Theme::dark().groups.source.contrast_ratio(theme.chrome.bg) < 3.0);
+        for color in [
+            theme.groups.source,
+            theme.groups.tests,
+            theme.groups.config,
+            theme.groups.generated,
+        ] {
+            for on in [theme.chrome.bg, theme.chrome.panel, theme.chrome.bar] {
+                assert!(color.contrast_ratio(on) >= 3.0, "{}", color.to_hex_string());
+            }
+        }
+
+        // One that extends another inherits what it does not set.
+        let ov: ThemeOverride =
+            toml::from_str("extends = \"light\"\n[groups]\ntests = \"#654321\"").unwrap();
+        reg.register_override("mine-light", &ov);
+        let theme = &reg.resolve("mine-light", true, None).theme;
+        assert_eq!(theme.groups.tests, Rgb::from_hex(0x654321));
+        assert_eq!(theme.groups.source, Theme::light().groups.source);
     }
 
     #[test]

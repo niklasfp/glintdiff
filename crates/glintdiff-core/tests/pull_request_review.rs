@@ -77,7 +77,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = glintdiff_core::paths::resolved(dir.path()).unwrap();
         let hosted = root.join("hosted.git");
         let author = root.join("author");
         let clone = root.join("clone");
@@ -736,11 +736,52 @@ fn publishing_from_a_pull_request_review_targets_that_pull_request_and_the_commi
         "",
         &[],
         &glintdiff_core::comment_labels::LabelSet::system(),
-    );
+        &Default::default(),
+    )
+    .confirmed_for(&pr);
     assert_eq!(request.commit_id, None);
     let sent = ws.pinned_publish_request(&request);
     assert_eq!(sent.pr_number, 1);
     assert_eq!(sent.commit_id.as_deref(), Some(fx.oid("pr1")));
+
+    // It is sent to no other pull request.
+    let mut other = request.clone();
+    other.pr_number = 2;
+    let refused = ws.publish_review_to_pr(&Default::default(), &other);
+    let Err(glintdiff_core::error::CoreError::NotAsConfirmed(why)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(why.contains("this is the review of PR #1 now"), "{why}");
+
+    // Nor to #1 of another repository, once the remote it was fetched from leads there. That
+    // `origin` is the right one by then does not help: it is not where the review is sent.
+    for (remote, url) in [
+        ("origin", "https://github.com/acme/app.git"),
+        ("upstream", "https://github.com/someone/else.git"),
+    ] {
+        git(&fx.clone, &["remote", "set-url", remote, url]);
+    }
+    let moved = ReviewWorkspace::open(&fx.clone, None, ws.target.clone()).unwrap();
+    // No GitHub login is looked for and no host is asked: the MCP server it names is not there.
+    let mut nowhere = glintdiff_core::config::AppConfig::default();
+    nowhere.github.backend = glintdiff_core::config::GitHubBackend::Mcp;
+    let refused = moved.publish_review_to_pr(&nowhere, &request);
+    let Err(glintdiff_core::error::CoreError::NotAsConfirmed(why)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(
+        why.contains("github.com/acme/app") && why.contains("github.com/someone/else"),
+        "{why}"
+    );
+    git(
+        &fx.clone,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://example.invalid/me/fork.git",
+        ],
+    );
 
     // A branch review leaves the commit to the host: its local head need not be pushed.
     let branch = ReviewWorkspace::open(&fx.clone, None, DiffTarget::BranchAndWorkingTree).unwrap();
@@ -972,6 +1013,7 @@ fn queue_row(head: &str, opened: Option<String>) -> glintdiff_core::review_queue
         local: Known::Known(LocalFacts {
             clone: Some(PathBuf::from("/repos/app")),
             remote: Some("origin".to_string()),
+            repository: None,
             reviewed_files: 0,
             flagged_files: 0,
             open_comments: 0,

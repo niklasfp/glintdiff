@@ -13,6 +13,7 @@ use crate::config::AssistantConfig;
 use crate::git::DiffTarget;
 use crate::pull_request::PullRequestKey;
 use crate::refs::BrowseRef;
+use crate::review_scope::RangePart;
 use crate::store::ReviewStore;
 
 use super::code_mode::{
@@ -73,18 +74,25 @@ pub fn mcp_server_command(
         repo_path.display().to_string(),
     ];
     let explicit_base = cli_base.map(str::trim).filter(|b| !b.is_empty());
+    // The files at a commit are compared with nothing, whatever the app was started with.
+    let explicit_base = explicit_base.filter(|_| !BrowseRef::is_target(target));
     let mode = match target {
         DiffTarget::BranchAndWorkingTree => "branch",
         DiffTarget::CommittedOnly => "committed",
         DiffTarget::UncommittedOnly => "uncommitted",
         DiffTarget::SingleCommit { .. } => "commit",
         DiffTarget::SinceLastReview => "since-last-review",
-        // A range has no mode: it is named by its head and, when it has one of its own, its
+        // A range is named by its head and, when it has one of its own, its
         // review name. For a pull request this is the ref it was fetched into, and the parser
         // derives its base from that ref: no `--base` is emitted, so a display name is never
         // turned into a hard base. Another range gets the base the app resolved (a ref it
         // landed on, or the base commit).
-        DiffTarget::Range { base, head, name } => {
+        DiffTarget::Range {
+            base,
+            head,
+            name,
+            part,
+        } => {
             if PullRequestKey::from_head_ref(head).is_none() {
                 if let Some(base) = explicit_base {
                     cmd.extend(["--base".to_string(), base.to_string()]);
@@ -95,6 +103,15 @@ pub fn mcp_server_command(
             cmd.extend(["--head".to_string(), head.clone()]);
             if let Some(name) = name {
                 cmd.extend(["--review-name".to_string(), name.clone()]);
+            }
+            match part {
+                RangePart::All => {}
+                RangePart::SinceReview => {
+                    cmd.extend(["--mode".to_string(), "since-last-review".to_string()]);
+                }
+                RangePart::Commit { rev } => {
+                    cmd.extend(["--mode", "commit", "--commit", rev].map(str::to_string));
+                }
             }
             cmd.push(mcp_arg.to_string());
             return cmd;
@@ -138,9 +155,30 @@ struct ActiveTurn {
 pub struct HeldAssistantTurn {
     _tx: mpsc::Sender<ThreadMessage>,
     cancel: Arc<AtomicBool>,
+    broker: PermissionBroker,
+}
+
+/// A permission request of a [`HeldAssistantTurn`] that waits for the reviewer.
+#[doc(hidden)]
+pub struct HeldPermissionRequest {
+    pub id: u64,
+    answer: tokio::sync::oneshot::Receiver<PermissionDecision>,
+}
+
+impl HeldPermissionRequest {
+    /// What it was answered with; `None` while it waits.
+    pub fn answer(&mut self) -> Option<PermissionDecision> {
+        self.answer.try_recv().ok()
+    }
 }
 
 impl HeldAssistantTurn {
+    /// The agent asks for something and waits.
+    pub fn ask_permission(&self) -> HeldPermissionRequest {
+        let (id, answer) = self.broker.register().expect("the turn is not stopped yet");
+        HeldPermissionRequest { id, answer }
+    }
+
     /// Whether [`AssistantRunner::cancel`] (or dropping the runner) cancelled this held turn.
     pub fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
@@ -232,7 +270,11 @@ impl AssistantRunner {
             rx,
             cancel: Arc::clone(&cancel),
         });
-        HeldAssistantTurn { _tx: tx, cancel }
+        HeldAssistantTurn {
+            _tx: tx,
+            cancel,
+            broker: self.broker.clone(),
+        }
     }
 
     /// Starts answering `launch.user_message` in the background. A Code Mode runner takes
@@ -386,6 +428,11 @@ impl AssistantRunner {
         self.allowlist.clear();
     }
 
+    /// Whether the reviewer allowed edits until they leave the worktree.
+    pub fn edits_allowed(&self) -> bool {
+        self.allowlist.is_given()
+    }
+
     /// Forgets the conversation, including the persisted copy. Ignored while a turn runs.
     pub fn clear(&mut self, store: &ReviewStore, session_id: i64) -> bool {
         if self.is_busy() {
@@ -436,8 +483,7 @@ fn run_code_mode_turn(
     if let Some(refusal) = code_mode_refusal(&facts) {
         return Err(AssistantError::Config(refusal.sentence().to_string()));
     }
-    let workdir = workdir
-        .canonicalize()
+    let workdir = crate::paths::resolved(&workdir)
         .map_err(|e| AssistantError::Config(format!("Code Mode cannot start here: {e}.")))?;
     let before = WorkingTreeSnapshot::capture(&ws.git).ok();
     let turn = CodeTurn {
@@ -614,6 +660,13 @@ pub fn launch_refusal(
 mod tests {
     use super::*;
 
+    /// An absolute path, which on Windows has a drive.
+    const REPO: &str = if cfg!(windows) {
+        r"C:\work\repo"
+    } else {
+        "/work/repo"
+    };
+
     #[test]
     fn stop_and_quitting_cancel_the_code_turn_and_its_waiting_request() {
         for quit in [false, true] {
@@ -639,10 +692,35 @@ mod tests {
     }
 
     #[test]
+    fn mcp_server_command_opens_the_files_at_a_commit_and_no_comparison() {
+        let target = BrowseRef::new("abc123", "v1.0.0").review_target();
+        let DiffTarget::Range { name, .. } = &target else {
+            panic!("{target:?}");
+        };
+        let cmd = mcp_server_command(
+            Path::new("/opt/glintdiff"),
+            Path::new(REPO),
+            Some("origin/main"),
+            &target,
+            "mcp",
+        );
+        let name = name.as_deref().unwrap();
+        let of_review = [
+            "--base",
+            "abc123",
+            "--head",
+            "abc123",
+            "--review-name",
+            name,
+        ];
+        assert_eq!(cmd[3..9], of_review);
+    }
+
+    #[test]
     fn mcp_server_command_uses_the_shared_binary_flags() {
         let cmd = mcp_server_command(
             Path::new("/opt/glintdiff"),
-            Path::new("/work/repo"),
+            Path::new(REPO),
             Some("origin/main"),
             &DiffTarget::SingleCommit {
                 rev: "abc123".into(),
@@ -654,7 +732,7 @@ mod tests {
             vec![
                 "/opt/glintdiff",
                 "--repo",
-                "/work/repo",
+                REPO,
                 "--base",
                 "origin/main",
                 "--mode",
@@ -691,11 +769,12 @@ mod tests {
             base: "main".into(),
             head: "feat/linked".into(),
             name: Some("feat/linked (worktree linked)".into()),
+            part: crate::review_scope::RangePart::All,
         };
         assert_eq!(
             mcp_server_command(
                 Path::new("/opt/glintdiff"),
-                Path::new("/work/repo"),
+                Path::new(REPO),
                 None,
                 &range,
                 "mcp",
@@ -703,7 +782,7 @@ mod tests {
             vec![
                 "/opt/glintdiff",
                 "--repo",
-                "/work/repo",
+                REPO,
                 "--base",
                 "main",
                 "--head",
@@ -719,11 +798,12 @@ mod tests {
             base: "main".into(),
             head: "refs/glintdiff/pr/origin/7/head".into(),
             name: None,
+            part: crate::review_scope::RangePart::All,
         };
         assert_eq!(
             mcp_server_command(
                 Path::new("/opt/glintdiff"),
-                Path::new("/work/repo"),
+                Path::new(REPO),
                 Some("a-display-base"),
                 &pr,
                 "mcp",
@@ -731,7 +811,7 @@ mod tests {
             vec![
                 "/opt/glintdiff",
                 "--repo",
-                "/work/repo",
+                REPO,
                 "--head",
                 "refs/glintdiff/pr/origin/7/head",
                 "mcp"
@@ -847,6 +927,7 @@ mod tests {
             base: "main".into(),
             head: "feat/x".into(),
             name: None,
+            part: crate::review_scope::RangePart::All,
         };
         assert!(
             refused(&mut runners, range, config.clone(), repo.clone())
@@ -933,6 +1014,7 @@ mod tests {
         assert_eq!(runners.busy_mode(), None);
     }
 
+    #[cfg(unix)]
     fn git(dir: &Path, args: &[&str]) {
         let out = std::process::Command::new("git")
             .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
@@ -950,6 +1032,7 @@ mod tests {
 
     /// A repository with one commit, a state directory for the trust file, and a stand-in
     /// opencode outside both that writes `made.txt` once an edit is allowed.
+    #[cfg(unix)]
     fn code_mode_repo() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path().canonicalize().unwrap();

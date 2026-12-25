@@ -36,6 +36,23 @@ pub enum ShownFile {
     Source(Arc<SourceFileBlob>),
 }
 
+/// Two are equal when they are the same reading of the file: texts are not compared.
+impl PartialEq for ShownFile {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Source(one), Self::Source(other)) => Arc::ptr_eq(one, other),
+            (
+                Self::Diff { stat, blobs },
+                Self::Diff {
+                    stat: of,
+                    blobs: other,
+                },
+            ) => stat == of && Arc::ptr_eq(blobs, other),
+            _ => false,
+        }
+    }
+}
+
 impl ShownFile {
     /// `None` when the pane shows no content of the file (it was too large to read), so
     /// there is nothing to keep.
@@ -96,6 +113,16 @@ pub struct ShownChange<'a> {
     pub content: Option<&'a [u8]>,
     /// The review state of this version, which need not be the one of the file by now.
     pub status: DerivedStatus,
+    /// What is shown is marked, but there is more of the file that is not reviewed
+    /// ([`ReviewedFileEntry::shown_reviewed`](crate::ReviewedFileEntry)).
+    pub shown_reviewed: bool,
+}
+
+impl ShownChange<'_> {
+    /// Whether what is shown is marked: the next press of the key that marks takes it back.
+    pub fn is_read(&self) -> bool {
+        self.shown_reviewed || self.status == DerivedStatus::Reviewed
+    }
 }
 
 /// What a frontend says when the file at `path` is on screen without a change to mark:
@@ -237,13 +264,13 @@ impl Reading {
         self.behind.as_ref().is_some_and(|b| b.path == path)
     }
 
-    /// What the banner says when the file on screen, `path`, changed while an agent was at
-    /// work: that the agent changed it only when it did.
+    /// What the banner says when the file on screen, `path`, changed: that an agent changed it
+    /// only when it did.
     pub fn notice(&self, path: &str) -> Option<String> {
         let behind = self.behind.as_ref().filter(|b| b.path == path)?;
         let file = file_name(path);
         let changed = match behind.by {
-            ChangedBy::Unknown => return None,
+            ChangedBy::Unknown => format!("{file} changed on disk."),
             ChangedBy::Agent(agent) => format!("{agent} changed {file}."),
             ChangedBy::WhileAtWork(UNNAMED_AGENT) => {
                 format!("{file} changed while the agent was working.")
@@ -375,11 +402,15 @@ mod tests {
         reading.note_change("a.rs", ChangedBy::Unknown);
         reading.note_change("a.rs", ChangedBy::WhileAtWork("Codex"));
         assert!(reading.is_behind("a.rs"));
-        assert_eq!(reading.notice("a.rs"), None);
+        assert_eq!(
+            reading.notice("a.rs").as_deref(),
+            Some("a.rs changed on disk. You are still reading the text from before.")
+        );
         // Its own edit of the file is its doing all the same, and another file is another
         // matter.
         reading.note_change("a.rs", ChangedBy::Agent("Codex"));
-        assert!(reading.notice("a.rs").is_some());
+        let said = reading.notice("a.rs").unwrap();
+        assert!(said.starts_with("Codex changed a.rs."), "{said}");
         reading.note_change("b.rs", ChangedBy::WhileAtWork("Codex"));
         assert!(reading.notice("b.rs").is_some());
     }

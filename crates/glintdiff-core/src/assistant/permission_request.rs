@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use super::code_mode::PermissionKind;
 use super::permission_change::{EditText, one_line, visible_text};
+use crate::paths::{from_tree, shown_in_tree};
 
 /// Every key an agent's input names a file under. All that reads a path from an input goes by
 /// this list, so a path that is approved is one that is shown.
@@ -277,15 +278,7 @@ pub(super) fn listed(workdir: &Path, request: &Request<'_>) -> (Vec<Detail>, Req
     if matches!(kind, PermissionKind::Execute | PermissionKind::Fetch) {
         let shown: BTreeSet<String> = in_folder
             .iter()
-            .map(|path| {
-                one_line(
-                    &path
-                        .strip_prefix(workdir)
-                        .unwrap_or(path)
-                        .display()
-                        .to_string(),
-                )
-            })
+            .map(|path| one_line(&shown_in_tree(&from_tree(workdir, path))))
             .collect();
         for path in shown.iter().take(MAX_LISTED_VALUES) {
             card.note(format!("The agent also names {path}."));
@@ -415,11 +408,11 @@ fn folder_note(root: &Path, folder: &str, resolved: &Result<PathBuf, PathBuf>) -
         Ok(inside) if inside.as_os_str().is_empty() => return None,
         Ok(inside) => format!(
             "Runs in the folder {}.",
-            folder_name(&inside.display().to_string())
+            folder_name(&shown_in_tree(inside))
         ),
         Err(_) => format!(
             "Runs outside the worktree, in {}.",
-            one_line(&full.display().to_string())
+            one_line(&crate::paths::plain(full.clone()).display().to_string())
         ),
     })
 }

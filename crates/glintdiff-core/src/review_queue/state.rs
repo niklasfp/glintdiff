@@ -33,6 +33,7 @@ use crate::activity::{Activity, ActivityKind};
 use crate::comment_time::Clock;
 use crate::error::Result;
 use crate::providers::error::{ProviderError, ProviderErrorKind};
+use crate::review_queue::filters::Leaves;
 use crate::review_queue::query::{HostSearch, SortKey, Source, Tri, ViewQuery};
 use crate::review_queue::run::{LocalRequest, QueueEvent, QueueRequest, QueueStep};
 use crate::review_queue::snooze::{Snooze, SnoozeChanges, SnoozeUntil, Snoozes, same_pull_request};
@@ -281,6 +282,15 @@ pub struct ReviewQueue {
     /// Snoozed pull requests a listing fetched here stopped listing: their snoozes are dropped
     /// when the snoozes are next kept, if no listing holds them by then.
     unlisted: Vec<QueueItemKey>,
+}
+
+/// The answer of two queries a row has to belong to both of.
+fn both(a: Tri, b: Tri) -> Tri {
+    match (a, b) {
+        (Tri::No, _) | (_, Tri::No) => Tri::No,
+        (Tri::Yes, Tri::Yes) => Tri::Yes,
+        _ => Tri::Unknown,
+    }
 }
 
 impl ReviewQueue {
@@ -674,6 +684,7 @@ impl ReviewQueue {
                         row.local = Known::Known(LocalFacts {
                             clone: None,
                             remote: None,
+                            repository: None,
                             reviewed_files: 0,
                             flagged_files: 0,
                             open_comments: 0,
@@ -750,12 +761,77 @@ impl ReviewQueue {
         self.visible(view, filter).map(|rows| rows.len())
     }
 
+    /// How many rows [`Self::rows`] would give for `view` with both `filter` and one of
+    /// `added`, for each of them, in one pass over the rows the queue holds. No host is asked.
+    pub fn leaves(
+        &self,
+        view: &ViewQuery,
+        filter: &ViewQuery,
+        added: &[&ViewQuery],
+    ) -> Vec<Leaves> {
+        let mut leaves = vec![Leaves::default(); added.len()];
+        let shows_snoozed = view.shows_snoozed() || filter.shows_snoozed();
+        self.each_listed(view, |row, viewer, snoozed| {
+            let before = both(
+                view.matches_with(row, viewer, snoozed),
+                filter.matches_with(row, viewer, snoozed),
+            );
+            if before == Tri::No {
+                return;
+            }
+            for (added, leaves) in added.iter().zip(&mut leaves) {
+                if snoozed && !shows_snoozed && !added.shows_snoozed() {
+                    continue;
+                }
+                match both(before, added.matches_with(row, viewer, snoozed)) {
+                    Tri::No => {}
+                    Tri::Yes => leaves.rows += 1,
+                    Tri::Unknown => {
+                        leaves.rows += 1;
+                        leaves.unknown += 1;
+                        for query in [view, filter, added] {
+                            leaves.why.join(query.not_known(row, viewer, snoozed));
+                        }
+                    }
+                }
+            }
+        });
+        leaves
+    }
+
     /// The rows of `view` and `filter`, unsorted; `None` while no account has the listing.
     /// A snoozed row is left out unless the view or the filter asks for snoozed rows.
     fn visible(&self, view: &ViewQuery, filter: Option<&ViewQuery>) -> Option<Vec<VisibleRow<'_>>> {
-        let source = SourceKey::of(view)?;
         let shows_snoozed = view.shows_snoozed() || filter.is_some_and(ViewQuery::shows_snoozed);
         let mut rows = Vec::new();
+        let any = self.each_listed(view, |row, viewer, snoozed| {
+            if snoozed && !shows_snoozed {
+                return;
+            }
+            let answer = both(
+                view.matches_with(row, viewer, snoozed),
+                filter.map_or(Tri::Yes, |filter| filter.matches_with(row, viewer, snoozed)),
+            );
+            if answer != Tri::No {
+                rows.push(VisibleRow {
+                    row,
+                    uncertain: answer == Tri::Unknown,
+                });
+            }
+        });
+        any.then_some(rows)
+    }
+
+    /// Hands every row of the listings `view` reads to `each`, with the login of its account
+    /// and whether it is snoozed; `false` while no account has the listing.
+    fn each_listed<'a>(
+        &'a self,
+        view: &ViewQuery,
+        mut each: impl FnMut(&'a QueueRow, &str, bool),
+    ) -> bool {
+        let Some(source) = SourceKey::of(view) else {
+            return false;
+        };
         let mut any = false;
         for account in &self.accounts {
             let listed: Vec<&QueueRow> = match &source {
@@ -839,34 +915,10 @@ impl ReviewQueue {
                         holds_updated(snooze, updated_at)
                     })
                 };
-                if snoozed && !shows_snoozed {
-                    continue;
-                }
-                let answer = match (view.matches_with(row, viewer, snoozed), filter) {
-                    (Tri::No, _) => Tri::No,
-                    (answer, None) => answer,
-                    (answer, Some(filter)) => {
-                        match (answer, filter.matches_with(row, viewer, snoozed)) {
-                            (_, Tri::No) => Tri::No,
-                            (Tri::Yes, Tri::Yes) => Tri::Yes,
-                            _ => Tri::Unknown,
-                        }
-                    }
-                };
-                match answer {
-                    Tri::No => {}
-                    Tri::Yes => rows.push(VisibleRow {
-                        row,
-                        uncertain: false,
-                    }),
-                    Tri::Unknown => rows.push(VisibleRow {
-                        row,
-                        uncertain: true,
-                    }),
-                }
+                each(row, viewer, snoozed);
             }
         }
-        any.then_some(rows)
+        any
     }
 
     /// The row after `current` in `view` under `filter`, in the order [`Self::rows`] gives,
@@ -1299,7 +1351,7 @@ mod tests {
     fn listed(host: &str, search: Option<&str>, items: Vec<QueueItem>) -> QueueEvent {
         QueueEvent::Listed {
             host: host.to_string(),
-            login: "niklas".to_string(),
+            login: "acme-reviewer".to_string(),
             search: search.map(str::to_string),
             items,
             truncated: false,
@@ -1687,6 +1739,7 @@ mod tests {
         let facts = LocalFacts {
             clone: None,
             remote: None,
+            repository: None,
             reviewed_files: 0,
             flagged_files: 0,
             open_comments: 0,
@@ -1925,7 +1978,7 @@ mod tests {
             request.seq,
             QueueEvent::Listed {
                 host: "github.com".to_string(),
-                login: "niklas".to_string(),
+                login: "acme-reviewer".to_string(),
                 search: None,
                 items: vec![requested("github.com", "acme/app", 1)],
                 truncated: true,
@@ -2127,6 +2180,7 @@ mod tests {
         let facts = LocalFacts {
             clone: None,
             remote: None,
+            repository: None,
             reviewed_files: 0,
             flagged_files: 0,
             open_comments: 1,
@@ -2196,7 +2250,7 @@ mod tests {
         .into_iter()
         .map(|(repo, number, additions)| {
             let mut item = item("github.com", repo, number);
-            item.author.login = "niklas".to_string();
+            item.author.login = "acme-reviewer".to_string();
             item.size = Some(DiffSize {
                 additions,
                 deletions: 0,
@@ -2322,6 +2376,7 @@ mod tests {
         let facts = LocalFacts {
             clone: None,
             remote: None,
+            repository: None,
             reviewed_files: 2,
             flagged_files: 0,
             open_comments: 0,
@@ -2380,6 +2435,7 @@ mod tests {
         LocalFacts {
             clone: clone.map(std::path::PathBuf::from),
             remote: clone.map(|_| "origin".to_string()),
+            repository: None,
             reviewed_files: 0,
             flagged_files: 0,
             open_comments: 0,
@@ -2556,7 +2612,7 @@ mod tests {
         let mut queue = filled(vec![requested("github.com", "acme/app", 1)]);
         let request = queue.refresh_request(&mine, at(0), FRESH, false).unwrap();
         let mut own = item("github.com", "acme/lib", 7);
-        own.author.login = "niklas".to_string();
+        own.author.login = "acme-reviewer".to_string();
         queue.apply(
             request.seq,
             listed(
@@ -2757,7 +2813,7 @@ mod tests {
         let older = requested("github.com", "acme/app", 1);
         let mut newer = older.clone();
         newer.updated_at += TimeDelta::minutes(5);
-        newer.author.login = "niklas".to_string();
+        newer.author.login = "acme-reviewer".to_string();
 
         // Snoozed while the involvement listing has the older time and the search the newer:
         // the snooze takes the newer, so neither view shows it.
@@ -2844,7 +2900,7 @@ mod tests {
             request.seq,
             QueueEvent::Listed {
                 host: "github.com".to_string(),
-                login: "niklas".to_string(),
+                login: "acme-reviewer".to_string(),
                 search: None,
                 items: vec![requested("github.com", "acme/app", 1)],
                 truncated: true,
@@ -2865,7 +2921,7 @@ mod tests {
             request.seq,
             QueueEvent::Listed {
                 host: "github.com".to_string(),
-                login: "niklas".to_string(),
+                login: "acme-reviewer".to_string(),
                 search: None,
                 items: Vec::new(),
                 truncated: false,
@@ -2883,7 +2939,7 @@ mod tests {
         let involvement = view("review-requested:@me");
         let mine = view("author:@me");
         let mut pr = requested("github.com", "acme/app", 1);
-        pr.author.login = "niklas".to_string();
+        pr.author.login = "acme-reviewer".to_string();
         let mut queue = filled(vec![pr.clone()]);
 
         // Enrich involvement with threads + ci + local facts.
@@ -2916,6 +2972,7 @@ mod tests {
                     LocalFacts {
                         clone: Some(std::path::PathBuf::from("/repos/app")),
                         remote: Some("origin".to_string()),
+                        repository: None,
                         reviewed_files: 1,
                         flagged_files: 0,
                         open_comments: 0,

@@ -44,7 +44,9 @@
 //! the pull requests snoozed in it ([`ConfigPaths::review_queue_snooze_file`], read and
 //! written by [`crate::review_queue::Snoozes`]). And `code_mode_trust.json`, the worktrees trusted for the
 //! assistant's Code Mode ([`ConfigPaths::code_mode_trust_file`], read and written by
-//! [`crate::code_mode_trust`]). `GLINTDIFF_CONFIG` does not move it.
+//! [`crate::code_mode_trust`]). And `window.json`, how the desktop app's window was left
+//! ([`ConfigPaths::window_layout_file`], read and written by [`crate::window_layout`]).
+//! `GLINTDIFF_CONFIG` does not move it.
 //!
 //! [`ConfigPaths::resolve`] reads the process environment and does not touch the file system;
 //! what depends on which files exist is asked when it is needed, because a save, or another
@@ -55,7 +57,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::config::{AppConfig, CONFIG_PATH_ENV};
-use crate::error::{CoreError, Result};
+use crate::error::Result;
 
 /// The directory GlintDiff's files are in, inside the per-user configuration directory.
 const APP_DIR: &str = "glintdiff";
@@ -80,6 +82,9 @@ const REVIEW_QUEUE_SNOOZE_FILE: &str = "review_queue_snoozed.json";
 
 /// The file the worktrees trusted for Code Mode are kept in, in the state directory.
 const CODE_MODE_TRUST_FILE: &str = "code_mode_trust.json";
+
+/// The file in the state directory that keeps how the desktop app's window was left.
+const WINDOW_LAYOUT_FILE: &str = "window.json";
 
 /// The file that persists update verification state (monotonic sequence high-water mark), in
 /// the state directory.
@@ -179,6 +184,7 @@ pub struct ConfigPaths {
     review_queue_file: Option<PathBuf>,
     review_queue_snooze_file: Option<PathBuf>,
     code_mode_trust_file: Option<PathBuf>,
+    window_layout_file: Option<PathBuf>,
     updates_state_file: Option<PathBuf>,
     updates_dir: Option<PathBuf>,
 }
@@ -235,6 +241,8 @@ impl ConfigPaths {
                 .map(|base| base.join(APP_DIR).join(REVIEW_QUEUE_SNOOZE_FILE)),
             code_mode_trust_file: state_base_dir(env)
                 .map(|base| base.join(APP_DIR).join(CODE_MODE_TRUST_FILE)),
+            window_layout_file: state_base_dir(env)
+                .map(|base| base.join(APP_DIR).join(WINDOW_LAYOUT_FILE)),
             updates_state_file: state_base_dir(env)
                 .map(|base| base.join(APP_DIR).join(UPDATES_STATE_FILE)),
             updates_dir: state_base_dir(env).map(|base| base.join(APP_DIR).join(UPDATES_DIR)),
@@ -277,8 +285,8 @@ impl ConfigPaths {
         self.crash_dir.as_deref()
     }
 
-    /// The file the Review Queue keeps its last listings in, in the state directory, so a
-    /// start page can show them before anything is fetched ([`crate::review_queue::ReviewQueue`]).
+    /// The file the Review Queue keeps its last listings in, in the state directory, so
+    /// Home can show them before anything is fetched ([`crate::review_queue::ReviewQueue`]).
     /// `None` exactly when [`Self::recent_file`] is: then no listing is kept.
     pub fn review_queue_file(&self) -> Option<&Path> {
         self.review_queue_file.as_deref()
@@ -298,6 +306,13 @@ impl ConfigPaths {
     /// [`Self::recent_file`] is: then no worktree is trusted and Code Mode is not offered.
     pub fn code_mode_trust_file(&self) -> Option<&Path> {
         self.code_mode_trust_file.as_deref()
+    }
+
+    /// The file that keeps how the desktop app's window was left, in the state directory next
+    /// to [`Self::recent_file`] ([`crate::window_layout::WindowLayout`]). `None` exactly when
+    /// [`Self::recent_file`] is: then every start is as the first.
+    pub fn window_layout_file(&self) -> Option<&Path> {
+        self.window_layout_file.as_deref()
     }
 
     /// The file that persists update verification state (monotonic release sequence high-water
@@ -354,8 +369,8 @@ impl ConfigPaths {
         let old = self.old_file_in_use()?;
         let new = self.file()?;
         Some(format!(
-            "Settings now live in {}; they are read from {} until you save in Settings (the \
-             old file is kept).",
+            "Settings now live in {}; they are read from {} until you change a setting \
+             (the old file is kept).",
             self.display(new),
             self.display(old),
         ))
@@ -409,30 +424,12 @@ impl ConfigPaths {
         }
     }
 
-    /// Validates `config` and writes it to [`Self::file`]: to a temporary file next to it that
-    /// is then renamed, so a save that fails leaves no settings file behind, whole or in part
-    /// (at most the directory it made for it, which changes nothing), and the file that was
-    /// read before is still the one in effect. The old macOS file is never written; when
-    /// it was the one being read, the result says so.
+    /// Makes the settings file say what `config` says and leaves the rest of it as it is
+    /// ([`crate::config_write`]). An app that changes some settings writes only those, with
+    /// [`Self::write`]. The old macOS file is never written; when it was the one being read,
+    /// the result says so.
     pub fn save(&self, config: &AppConfig) -> Result<SavedConfig> {
-        let path = self
-            .file()
-            .ok_or_else(|| CoreError::Config(NO_FILE.to_string()))?;
-        // Asked before the write: afterwards the new file is there and the old one is not in
-        // use any more.
-        let left_in_place = self.old_file_in_use().map(|old| self.display(old));
-        config.save_to(path).map_err(|err| match err {
-            // The system's message alone does not say which file it is about.
-            CoreError::Io(io) => {
-                CoreError::Config(format!("cannot write {}: {io}", self.display(path)))
-            }
-            other => other,
-        })?;
-        Ok(SavedConfig {
-            path: path.to_path_buf(),
-            shown: self.display(path),
-            left_in_place,
-        })
+        Ok(self.write_all(config)?.saved)
     }
 }
 
@@ -448,7 +445,7 @@ pub fn startup_status(own: Option<String>, moved_notice: Option<String>) -> Opti
 }
 
 /// Why a save has nowhere to go when there is no configuration file path, and the way out.
-const NO_FILE: &str =
+pub(crate) const NO_FILE: &str =
     "no configuration folder to keep config.toml in (set GLINTDIFF_CONFIG to a file path)";
 
 /// The per-user configuration directory `glintdiff/` goes into.
@@ -494,6 +491,19 @@ pub struct SavedConfig {
 }
 
 impl SavedConfig {
+    pub(crate) fn new(path: PathBuf, shown: String, left_in_place: Option<String>) -> Self {
+        Self {
+            path,
+            shown,
+            left_in_place,
+        }
+    }
+
+    /// Whether this save is the one that moved the settings out of the old macOS file.
+    pub fn moved(&self) -> bool {
+        self.left_in_place.is_some()
+    }
+
     /// The status line for the save. The save that moves the settings out of the old macOS
     /// file names both files, once: the next save finds the new file and says only where it
     /// wrote.
@@ -809,8 +819,8 @@ mod tests {
             paths.moved_notice().as_deref(),
             Some(
                 "Settings now live in ~/.config/glintdiff/config.toml; they are read from \
-                 ~/Library/Application Support/glintdiff/config.toml until you save in \
-                 Settings (the old file is kept)."
+                 ~/Library/Application Support/glintdiff/config.toml until you change \
+                 a setting (the old file is kept)."
             )
         );
         // The file a save goes to is the new one from the start.
@@ -1147,6 +1157,10 @@ mod tests {
                     "/home/ada/.local/state/glintdiff/code_mode_trust.json"
                 ))
             );
+            assert_eq!(
+                paths.window_layout_file(),
+                Some(Path::new("/home/ada/.local/state/glintdiff/window.json"))
+            );
             // `XDG_STATE_HOME` moves it when it is an absolute path, and only then.
             let paths = ConfigPaths::from_env(&PathEnv {
                 xdg_state_home: Some("/var/state/ada".into()),
@@ -1214,6 +1228,7 @@ mod tests {
         assert_eq!(homeless.review_queue_file(), None);
         assert_eq!(homeless.review_queue_snooze_file(), None);
         assert_eq!(homeless.code_mode_trust_file(), None);
+        assert_eq!(homeless.window_layout_file(), None);
         assert_eq!(ConfigPaths::default().code_mode_trust_file(), None);
         assert_eq!(
             ConfigPaths::for_file("custom.toml").code_mode_trust_file(),

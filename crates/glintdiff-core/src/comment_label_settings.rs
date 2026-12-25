@@ -254,13 +254,15 @@ pub struct LabelNotice {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LabelForm {
     pub draft: LabelDraft,
+    /// The draft as it was put into the form, before the reviewer changed it.
+    opened: LabelDraft,
     pub notice: Option<LabelNotice>,
 }
 
 impl LabelForm {
     /// Starts a new, empty label.
     pub fn begin_add(&mut self) {
-        self.draft = LabelDraft::default();
+        self.open_draft(LabelDraft::default());
     }
 
     /// Loads a configured label into the draft for editing. A system label and a skipped
@@ -270,19 +272,39 @@ impl LabelForm {
             Ok(row) => row,
             Err(reason) => return self.fail(reason),
         };
-        self.draft = LabelDraft {
+        self.open_draft(LabelDraft {
             name: row.name.clone(),
             icon: row.icon,
             blocking: row.blocking,
             editing: Some(row.name),
-        };
+        });
         self.notice = None;
         true
     }
 
     /// Drops what was typed. The labels do not change.
     pub fn clear_draft(&mut self) {
-        self.draft = LabelDraft::default();
+        self.open_draft(LabelDraft::default());
+    }
+
+    fn open_draft(&mut self, draft: LabelDraft) {
+        self.opened = draft.clone();
+        self.draft = draft;
+    }
+
+    /// Whether the draft holds something that would be lost with the form: a label that is
+    /// being added, or one opened for editing that was changed or is not stored any more.
+    pub fn draft_is_unsaved(&self) -> bool {
+        let shown = |draft: &LabelDraft| {
+            let draft = draft.clone();
+            (
+                draft.name,
+                draft.icon,
+                draft.blocking,
+                draft.editing.is_some(),
+            )
+        };
+        !self.draft.is_blank() && shown(&self.draft) != shown(&self.opened)
     }
 
     /// Heading of the draft: adding, or which label is edited.
@@ -380,6 +402,7 @@ impl LabelForm {
         // An open edit of the same label shows, and later writes, what the row now says.
         if self.draft.editing.as_deref() == Some(row.name.as_str()) {
             self.draft.icon = icon;
+            self.opened.icon = icon;
         }
         self.done(format!(
             "Label {} now has the icon {}.",
@@ -410,6 +433,7 @@ impl LabelForm {
         }
         if self.draft.editing.as_deref() == Some(row.name.as_str()) {
             self.draft.blocking = blocking;
+            self.opened.blocking = blocking;
         }
         self.done(format!("Label {} {}.", row.name, blocking_label(blocking)))
     }
@@ -735,6 +759,37 @@ mod tests {
             ("idea", LabelIcon::Lightbulb)
         );
         assert_eq!(labels.len(), 3);
+    }
+
+    #[test]
+    fn a_label_opened_for_editing_is_unsaved_only_once_it_is_changed() {
+        let mut form = LabelForm::default();
+        let mut labels = two_labels();
+        assert!(!form.draft_is_unsaved());
+        let id = LabelRowId::Entry(1);
+        assert!(form.begin_edit(&labels, id));
+        assert!(!form.draft_is_unsaved());
+        // Its row's own icon and blocking buttons change the entry, not the draft.
+        assert!(form.set_icon(&mut labels, id, LabelIcon::Bookmark));
+        assert!(form.set_blocking(&mut labels, id, false));
+        assert!(!form.draft_is_unsaved());
+
+        form.draft.name = "safety".to_string();
+        assert!(form.draft_is_unsaved());
+        form.draft.name = "security".to_string();
+        assert!(!form.draft_is_unsaved());
+        form.draft.blocking = true;
+        assert!(form.draft_is_unsaved());
+
+        // With its entry gone the form holds the only copy.
+        assert!(form.begin_edit(&labels, id));
+        assert!(form.remove(&mut labels, id));
+        assert!(form.draft_is_unsaved());
+        form.clear_draft();
+        assert!(!form.draft_is_unsaved());
+        form.begin_add();
+        form.draft.name = "praise".to_string();
+        assert!(form.draft_is_unsaved());
     }
 
     #[test]

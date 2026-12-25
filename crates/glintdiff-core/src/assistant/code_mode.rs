@@ -32,6 +32,7 @@ use tokio::sync::oneshot;
 use crate::config::{AssistantBackend, AssistantConfig};
 use crate::git::{DiffTarget, GitRepository};
 use crate::link_preview::card_line;
+use crate::paths::is_ambiguous_on_windows;
 use crate::refs::{BrowseRef, is_read_only_browse};
 use crate::shown_file::file_name;
 
@@ -333,6 +334,9 @@ pub struct CodeModeFacts<'a> {
 pub fn code_mode_refusal(facts: &CodeModeFacts<'_>) -> Option<CodeModeRefusal> {
     if !facts.allow_code_mode {
         return Some(CodeModeRefusal::NotAllowed);
+    }
+    if BrowseRef::is_target(facts.target) {
+        return Some(CodeModeRefusal::BrowsingRevision);
     }
     if !facts.target.is_checked_out() {
         return Some(CodeModeRefusal::Snapshot);
@@ -752,6 +756,13 @@ pub struct PermissionPrompt {
 }
 
 impl PermissionPrompt {
+    /// The prompt with the sentence that it stands in for one the reviewer had allowed.
+    pub fn renewed(mut self) -> Self {
+        self.more
+            .insert(0, Detail::Note(CARD_RENEWED_MESSAGE.to_string()));
+        self
+    }
+
     /// What the card lists under its heading: the title, unless it says what the call acts on
     /// and nothing else, GlintDiff's sentences about the request, what the call acts on, and
     /// every other value the agent sent. A command or an address comes before the sentences, so
@@ -774,7 +785,9 @@ impl PermissionPrompt {
             PermissionKind::Execute | PermissionKind::Fetch => self
                 .more
                 .iter()
-                .take_while(|detail| detail.text() == OUTSIDE_WORKTREE)
+                .take_while(|detail| {
+                    [OUTSIDE_WORKTREE, CARD_RENEWED_MESSAGE].contains(&detail.text())
+                })
                 .count(),
             _ => self
                 .more
@@ -806,6 +819,11 @@ impl PermissionPrompt {
                 && VERBS.contains(&before.trim().to_lowercase().as_str())
     }
 }
+
+/// What the card and the status line say when an allowed request is asked about again, because
+/// what it is about had changed since its card was made.
+pub const CARD_RENEWED_MESSAGE: &str = "The worktree changed while this request waited, so \
+     nothing was allowed. This is the request as it is now: answer it again.";
 
 /// What a sentence that starts with the agent calls one whose name is not known.
 pub const UNNAMED_AGENT: &str = "The agent";
@@ -958,9 +976,10 @@ impl PermissionBroker {
     }
 }
 
-/// How long the card of a request shows before a key answers it: a key typed for something
-/// else just as the card appears never answers the agent. Pressing its buttons is not held
-/// back.
+/// How long the card of a request shows before it can be allowed: a key typed for something
+/// else just as the card appears, or the second press of a double click on the card before it,
+/// never allows what nobody has read. Every key of the card waits for it, and so does a press
+/// on a button that allows; a press on **Reject** answers at once.
 pub const PERMISSION_ARMING: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// When the card of the request that waits became visible, for [`PERMISSION_ARMING`]. One per
@@ -993,10 +1012,47 @@ impl PermissionArming {
         self.shown = None;
     }
 
-    /// Whether a key answers the card of the request `id` at `now`.
+    /// How long the card of the request `id`, which shows, still has to; `None` when it does
+    /// not show.
+    pub fn remaining(&self, id: u64, now: std::time::Instant) -> Option<std::time::Duration> {
+        let (_, at) = self.shown.filter(|(shown, _)| *shown == id)?;
+        Some(PERMISSION_ARMING.saturating_sub(now.saturating_duration_since(at)))
+    }
+
+    /// Whether the card of the request `id` can be allowed, and answers its keys, at `now`.
     pub fn armed(&self, id: u64, now: std::time::Instant) -> bool {
         matches!(self.shown, Some((shown, at)) if shown == id
             && now.saturating_duration_since(at) >= PERMISSION_ARMING)
+    }
+}
+
+/// The time a card counts by: the system's, or one that a test moves by hand.
+#[derive(Clone, Debug, Default)]
+pub struct CardClock {
+    by_hand: Option<std::rc::Rc<std::cell::Cell<std::time::Instant>>>,
+}
+
+impl CardClock {
+    /// A clock that stands still until it is moved, also by a clone of it.
+    pub fn by_hand() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            by_hand: Some(std::rc::Rc::new(std::cell::Cell::new(now))),
+        }
+    }
+
+    pub fn now(&self) -> std::time::Instant {
+        match &self.by_hand {
+            Some(at) => at.get(),
+            None => std::time::Instant::now(),
+        }
+    }
+
+    /// Moves a clock made with [`Self::by_hand`]; the system's goes on by itself.
+    pub fn advance(&self, by: std::time::Duration) {
+        if let Some(at) = &self.by_hand {
+            at.set(at.get() + by);
+        }
     }
 }
 
@@ -1005,9 +1061,18 @@ impl PermissionArming {
 /// the last key of a card answers nothing, so holding `y` does not answer the next request too.
 pub const HELD_KEY_GAP: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// What the status line says when a key comes before the card is armed.
+/// What the status line says when a key or a press comes before the card is armed.
 pub const TOO_SOON_MESSAGE: &str =
-    "The agent's request has just appeared. Read it, then press the key again to answer.";
+    "The agent's request has just appeared. Read it, then press again to answer.";
+
+/// What the status line says after a press on the card of a request that another one took the
+/// place of.
+pub const ANOTHER_REQUEST_MESSAGE: &str =
+    "That request no longer waits for an answer. Nothing was done with the one shown now.";
+
+/// What assistive technology is told of a button that does not allow yet.
+pub const NOT_READY_YET: &str = "Not ready yet: it can be pressed once the request has been in \
+     view for a moment.";
 
 /// The reviewer's "Allow edits until you leave this worktree": in memory only, for one working
 /// tree, until Code Mode is left or another worktree is opened.
@@ -1057,6 +1122,13 @@ impl SessionAllowlist {
             allowed.generation += 1;
             allowed.workdir = None;
         }
+    }
+
+    /// Whether edits are allowed anywhere, for what a panel says the agent may do.
+    pub fn is_given(&self) -> bool {
+        self.allowed
+            .lock()
+            .is_ok_and(|allowed| allowed.workdir.is_some())
     }
 
     /// Whether edits inside `workdir` are allowed. Another working tree's allowance is none.
@@ -1214,10 +1286,17 @@ const HOOKS_REASON: &str = "Git runs the hooks in it (core.hooksPath) on the nex
 /// The reason a file with more than one hard link is never covered.
 const LINKED_REASON: &str = "the file has other names, which an edit of it changes too";
 
+/// The reason a path with such a name is never covered.
+const AMBIGUOUS_REASON: &str = "Windows can take a name in it for that of another file";
+
 /// Why the session allowance does not cover an edit of `path` inside the working tree
 /// `workdir`, or `None` when it may. The rule, in this order:
 ///
 /// - a path that is not inside the working tree ([`edit_paths_inside`]),
+/// - on Windows, a path with a part that has a `:` in it, ends with a dot or a space or is the
+///   name of a device, as it is written or as it resolves: Windows writes `mise.toml` for
+///   `mise.toml.` and `mise.toml::$DATA`, which the names below would not find. Elsewhere
+///   these are names like any other,
 /// - a path with any part whose name starts with a dot (`.husky/`, `.vscode/tasks.json`,
 ///   `.envrc`, `.mcp.json`),
 /// - the directory `core.hooksPath` names inside the working tree and anything below it,
@@ -1240,6 +1319,10 @@ fn kept_from_session_in(root: &Path, hooks: Option<&Path>, path: &Path) -> Optio
     let Some(inside) = part_inside(root, path) else {
         return Some("it is not inside the working tree");
     };
+    let ambiguous = |path: &Path| is_ambiguous_on_windows(&path.to_string_lossy());
+    if cfg!(windows) && (ambiguous(path) || ambiguous(&inside)) {
+        return Some(AMBIGUOUS_REASON);
+    }
     if inside
         .components()
         .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
@@ -1263,11 +1346,29 @@ fn kept_from_session_in(root: &Path, hooks: Option<&Path>, path: &Path) -> Optio
     None
 }
 
-/// Whether the name of a part of a path is `kept`, without regard to case, where a `*` in
-/// `kept` stands for any text of at least one character.
+/// `name` in a form that two names share when a file system can take them for one. macOS
+/// ignores more than the case of A to Z: `ſ` is an `s` there, the Kelvin sign a `k`, `ﬁ` the two
+/// letters and `ß` two `s`, `Ä` is `ä`, and an accent may stand apart from its letter. It joins
+/// a few names that no file system does (`ı` and `i`), which are asked about once too often.
+///
+/// The names of the environment files and of `.git` need none of it: none of their letters has
+/// another form than its capital.
+fn folded(name: &str) -> String {
+    let apart = gix::utils::str::decompose(name.into());
+    // By way of the capitals, which is where the special letters become ordinary ones.
+    apart
+        .chars()
+        .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Whether the name of a part of a path is `kept`, without regard to case ([`folded`]), where
+/// a `*` in `kept` stands for any text of at least one character.
 fn name_matches(name: &str, kept: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    let kept = kept.to_ascii_lowercase();
+    let name = folded(name);
+    let kept = folded(kept);
     match kept.split_once('*') {
         None => name == kept,
         Some((head, tail)) => {
@@ -1276,14 +1377,19 @@ fn name_matches(name: &str, kept: &str) -> bool {
     }
 }
 
-/// Whether `path` is `prefix` or lies below it, each part compared without regard to case.
+/// Whether `path` is `prefix` or lies below it, each part compared without regard to case
+/// ([`folded`]).
 fn starts_with_ignoring_case(path: &Path, prefix: &Path) -> bool {
     let mut parts = path.components();
     prefix.components().all(|want| {
         parts
             .next()
-            .is_some_and(|part| part.as_os_str().eq_ignore_ascii_case(want.as_os_str()))
+            .is_some_and(|part| same_name(part.as_os_str(), want.as_os_str()))
     })
+}
+
+fn same_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    folded(&a.to_string_lossy()) == folded(&b.to_string_lossy())
 }
 
 #[cfg(unix)]
@@ -1377,6 +1483,7 @@ pub fn reads_need_asking(workdir: &Path, paths: &[PathBuf]) -> bool {
 /// ignored.
 fn reads_unasked(workdir: &Path, paths: &[PathBuf]) -> Option<bool> {
     let root = workdir.canonicalize().ok()?;
+    let given = crate::paths::plain(root.clone());
     let mut forms: Vec<(PathBuf, bool)> = Vec::new();
     let mut seen: Vec<&PathBuf> = Vec::new();
     for path in paths {
@@ -1389,7 +1496,11 @@ fn reads_unasked(workdir: &Path, paths: &[PathBuf]) -> Option<bool> {
             .ok()?
             .is_dir();
         let written: PathBuf = match path.is_absolute() {
-            true => path.strip_prefix(&root).ok()?,
+            // An agent writes it from the working tree as it was given that.
+            true => path
+                .strip_prefix(&root)
+                .or_else(|_| path.strip_prefix(&given))
+                .ok()?,
             false => path,
         }
         .components()
@@ -1963,6 +2074,7 @@ mod tests {
             base: "main".into(),
             head: "refs/glintdiff/pr/origin/7/head".into(),
             name: Some("PR #7 (origin)".into()),
+            part: crate::review_scope::RangePart::All,
         };
         let tag = BrowseRef::new("1f2e3d4c", "v1.0");
         let head = BrowseRef::new("HEAD", "main");
@@ -2248,13 +2360,13 @@ mod tests {
     fn the_session_allowlist_is_for_one_working_tree_and_clears() {
         let allowlist = SessionAllowlist::default();
         let here = Path::new("/work/repo");
-        assert!(!allowlist.allows(here));
+        assert!(!allowlist.allows(here) && !allowlist.is_given());
         allowlist.allow(here);
-        assert!(allowlist.allows(here));
+        assert!(allowlist.allows(here) && allowlist.is_given());
         assert!(!allowlist.allows(Path::new("/work/other")));
         let shared = allowlist.clone();
         shared.clear();
-        assert!(!allowlist.allows(here));
+        assert!(!allowlist.allows(here) && !allowlist.is_given());
         // A turn from before that sets nothing and is allowed nothing; the next one starts anew.
         allowlist.allow(here);
         let next = shared.for_turn();
@@ -2373,6 +2485,33 @@ mod tests {
             kept_from_session(&repo, Path::new(".mcp.json")),
             Some(DOT_REASON)
         );
+        // The same names to a file system that ignores case as macOS does.
+        for spelled in [
+            "mi\u{17f}e.toml",
+            "mi\u{17f}e.dev.toml",
+            "tools/Mi\u{17f}E/config.toml",
+            "opencode.j\u{17f}on",
+            "AGENT\u{17f}.md",
+            "lefthoo\u{212a}.yml",
+        ] {
+            assert!(!covers(&[spelled]), "{spelled}");
+        }
+        // Other spellings of such a name on Windows, and the names of other files elsewhere.
+        for spelled in [
+            "mise.toml::$DATA",
+            "lefthook.yml::$DATA",
+            "mise.toml.",
+            "AGENTS.md ",
+            "mise./config.toml",
+            "src/lib.rs:stream",
+        ] {
+            assert_eq!(covers(&[spelled]), !cfg!(windows), "{spelled:?}");
+            let whole = crate::paths::resolved(&repo).unwrap().join(spelled);
+            let whole = whole.to_str().unwrap();
+            assert_eq!(covers(&[whole]), !cfg!(windows), "{whole:?}");
+        }
+        let whole = crate::paths::resolved(&repo).unwrap().join("src/lib.rs");
+        assert!(covers(&[whole.to_str().unwrap()]), "{whole:?}");
         // Each name has its reason.
         for kept in KEPT_FROM_SESSION {
             assert!(!kept.reason.is_empty(), "{}", kept.name);
@@ -2410,7 +2549,9 @@ mod tests {
         assert!(!covers(&["githooks/pre-commit"]));
         assert!(!covers(&["githooks"]));
         assert!(!covers(&["GitHooks/pre-commit"]));
-        let absolute = repo.canonicalize().unwrap().join("githooks/post-merge");
+        let absolute = crate::paths::resolved(&repo)
+            .unwrap()
+            .join("githooks/post-merge");
         assert!(!covers(&[absolute.to_str().unwrap()]));
         assert_eq!(
             kept_from_session(&repo, Path::new("githooks/pre-push")),
@@ -2419,6 +2560,23 @@ mod tests {
         std::fs::create_dir_all(repo.join("githooks")).unwrap();
         assert!(!covers(&["GITHOOKS/pre-commit"]));
         assert!(covers(&["src/githooks.rs"]));
+
+        // Any name can be the one of that directory.
+        let text = std::fs::read_to_string(&config).unwrap();
+        let text = text.replace("= githooks", "= Prüfung/off-kißhooks");
+        std::fs::write(&config, text).unwrap();
+        for hook in [
+            "Prüfung/off-kißhooks/pre-commit",
+            "PRÜFUNG/OFF-KISSHOOKS/pre-commit",
+            "pru\u{308}fung/o\u{fb00}-\u{212a}i\u{17f}\u{17f}hook\u{17f}/pre-commit",
+        ] {
+            assert_eq!(
+                kept_from_session(&repo, Path::new(hook)),
+                Some(HOOKS_REASON),
+                "{hook}"
+            );
+        }
+        assert!(covers(&["Prufung/off-kisshooks/pre-commit"]));
     }
 
     #[cfg(unix)]
@@ -2468,7 +2626,7 @@ mod tests {
     /// A repository, canonical, with files that are tracked, ignored in each way Git has, and
     /// named like environment files.
     fn repo_with_private_files(dir: &Path) -> PathBuf {
-        let dir = dir.canonicalize().unwrap();
+        let dir = crate::paths::resolved(dir).unwrap();
         let repo = dir.join("repo");
         std::fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q"]);
@@ -2615,7 +2773,7 @@ mod tests {
         for precompose in ["true", "false"] {
             for (rule, on_disk) in [(composed, decomposed), (decomposed, composed)] {
                 let scratch = tempfile::tempdir().unwrap();
-                let repo = scratch.path().canonicalize().unwrap().join("repo");
+                let repo = crate::paths::resolved(scratch.path()).unwrap().join("repo");
                 std::fs::create_dir(&repo).unwrap();
                 git(&repo, &["init", "-q"]);
                 git(&repo, &["config", "core.precomposeUnicode", precompose]);
@@ -2644,7 +2802,7 @@ mod tests {
 
         // A form that is tracked does not excuse another that is ignored.
         let scratch = tempfile::tempdir().unwrap();
-        let repo = scratch.path().canonicalize().unwrap().join("repo");
+        let repo = crate::paths::resolved(scratch.path()).unwrap().join("repo");
         std::fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q"]);
         write(&repo, ".gitignore", &format!("{decomposed}\n"));
@@ -2785,7 +2943,9 @@ mod tests {
         let repo = repo_with_private_files(scratch.path());
         git(&repo, &["rm", "-q", "-f", "--cached", "sub"]);
         git(&repo, &["commit", "-q", "-m", "First"]);
-        let linked = scratch.path().canonicalize().unwrap().join("linked");
+        let linked = crate::paths::resolved(scratch.path())
+            .unwrap()
+            .join("linked");
         git(&repo, &["worktree", "add", "-q", linked.to_str().unwrap()]);
         for path in ["excluded.txt", "everywhere.txt", "ignored.txt", "notes.txt"] {
             write(&linked, path, "text\n");
@@ -2940,7 +3100,7 @@ mod tests {
         let repo = scratch.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         gix::init(&repo).unwrap();
-        let repo = repo.canonicalize().unwrap();
+        let repo = crate::paths::resolved(&repo).unwrap();
         let trust_file = scratch.path().join("state/code_mode_trust.json");
         let mut disk = CodeModeDisk::default();
         assert_eq!(disk.facts(&repo), None);

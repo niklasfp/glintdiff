@@ -8,7 +8,7 @@ use crate::review_queue::{
     CiRollup, DiffSize, Known, QueueItem, QueueItemKey, QueueRow, Reviewer, Snooze, SnoozeEnd,
     SnoozeUntil, ThreadCount, changed_since_opened, viewer_involvement,
 };
-use crate::store::is_bidi_control;
+use crate::store::{FilesDone, is_bidi_control};
 
 /// A single line of text from a host: whitespace runs become one space, and control and
 /// bidirectional characters become whitespace separators. The text is never interpreted.
@@ -130,9 +130,10 @@ pub const HELD_VIEW_REFRESH_NOTE: &str =
     "This view lists snoozed pull requests from the other views and asks no host.";
 
 /// What the local checkout and review store add: `not cloned`,
-/// `changed since you opened it · 3 of 31 files reviewed · 2 local drafts`, or nothing when
-/// there is nothing to say.
-pub fn local_line(row: &QueueRow) -> Option<String> {
+/// `changed since you opened it · 3 of 31 files marked reviewed · 2 local drafts`, or nothing
+/// when there is nothing to say. `open` is how far the review has come where the app has it
+/// open, said in place of the stored marks so that every place says the same.
+pub fn local_line(row: &QueueRow, open: Option<FilesDone>) -> Option<String> {
     let Known::Known(local) = &row.local else {
         return None;
     };
@@ -144,23 +145,23 @@ pub fn local_line(row: &QueueRow) -> Option<String> {
     if changed_since_opened(row) == Some(true) {
         parts.push(CHANGED_SINCE_OPENED.to_string());
     }
-    let reviewed = local.reviewed_files;
-    if reviewed > 0 {
-        let total = row.item.size.map(|size| u64::from(size.changed_files));
-        let text = match total {
-            Some(total) if total > 0 && reviewed <= total => {
-                format!("{reviewed} of {total} {} reviewed", files_word(total))
-            }
-            _ => format!("{reviewed} {} reviewed", files_word(reviewed)),
-        };
-        parts.push(text);
-    } else if local.flagged_files > 0 {
+    let marked = FilesDone::Marked {
+        marked: local.reviewed_files,
+        total: row.item.size.map(|size| u64::from(size.changed_files)),
+    };
+    let done = open.filter(|open| open.text().is_some()).unwrap_or(marked);
+    parts.extend(done.text());
+    let none_done = matches!(
+        done,
+        FilesDone::Reviewed { reviewed: 0, .. } | FilesDone::Marked { marked: 0, .. }
+    );
+    if none_done && local.flagged_files > 0 {
         parts.push(format!(
             "{} {} flagged",
             local.flagged_files,
             files_word(local.flagged_files)
         ));
-    } else if local.open_comments > 0 {
+    } else if none_done && local.open_comments > 0 {
         let comments = if local.open_comments == 1 {
             "comment"
         } else {
@@ -195,8 +196,13 @@ pub fn snooze_text(snooze: &Snooze, clock: &Clock) -> String {
 
 /// The second line of a row as both apps show it: [`local_line`], then how long the row is
 /// snoozed when it is. `None` when there is nothing to say.
-pub fn second_line(row: &QueueRow, snooze: Option<&Snooze>, clock: &Clock) -> Option<String> {
-    let parts: Vec<String> = local_line(row)
+pub fn second_line(
+    row: &QueueRow,
+    open: Option<FilesDone>,
+    snooze: Option<&Snooze>,
+    clock: &Clock,
+) -> Option<String> {
+    let parts: Vec<String> = local_line(row, open)
         .into_iter()
         .chain(snooze.map(|snooze| snooze_text(snooze, clock)))
         .collect();
@@ -314,6 +320,7 @@ mod tests {
         LocalFacts {
             clone: Some(std::path::PathBuf::from("/repos/app")),
             remote: Some("origin".to_string()),
+            repository: Some(std::path::PathBuf::from("/repos/app/.git")),
             reviewed_files: 3,
             flagged_files: 0,
             open_comments: 0,
@@ -366,17 +373,20 @@ mod tests {
     #[test]
     fn why_text_names_only_the_viewers_own_request() {
         let mut item = item(None);
-        assert_eq!(why_text(&item, "niklas"), "");
+        assert_eq!(why_text(&item, "acme-reviewer"), "");
 
         // A team request on a row that is not requested of the viewer is not theirs.
         item.requested = vec![RequestedReviewer {
             who: Reviewer::Team("acme/platform".to_string()),
             code_owner: true,
         }];
-        assert_eq!(why_text(&item, "niklas"), "");
+        assert_eq!(why_text(&item, "acme-reviewer"), "");
 
         item.involvement.review_requested = true;
-        assert_eq!(why_text(&item, "niklas"), "team: platform · code owner");
+        assert_eq!(
+            why_text(&item, "acme-reviewer"),
+            "team: platform · code owner"
+        );
 
         // Another person's code-owner request is not the viewer's either.
         item.requested = vec![RequestedReviewer {
@@ -384,75 +394,113 @@ mod tests {
             code_owner: true,
         }];
         item.involvement.review_requested = false;
-        assert_eq!(why_text(&item, "niklas"), "");
+        assert_eq!(why_text(&item, "acme-reviewer"), "");
 
         item.requested = vec![RequestedReviewer {
-            who: Reviewer::User("niklas".to_string()),
+            who: Reviewer::User("acme-reviewer".to_string()),
             code_owner: false,
         }];
         item.involvement.review_requested = true;
-        assert_eq!(why_text(&item, "niklas"), "you");
+        assert_eq!(why_text(&item, "acme-reviewer"), "you");
 
         item.requested[0].code_owner = true;
-        assert_eq!(why_text(&item, "niklas"), "you · code owner");
+        assert_eq!(why_text(&item, "acme-reviewer"), "you · code owner");
 
         // A capped reviewer list can hide which team, but not that it was one.
         item.requested.clear();
         item.involvement.review_requested = true;
-        assert_eq!(why_text(&item, "niklas"), "team");
+        assert_eq!(why_text(&item, "acme-reviewer"), "team");
     }
 
     #[test]
     fn local_line_says_what_is_known_locally() {
         let mut local = facts();
         assert_eq!(
-            local_line(&row(Known::Known(local.clone()))).as_deref(),
-            Some("3 of 31 files reviewed · 2 local drafts")
+            local_line(&row(Known::Known(local.clone())), None).as_deref(),
+            Some("3 of 31 files marked reviewed · 2 local drafts")
         );
 
         local.reviewed_files = 1;
         local.unpublished_comments = 1;
         assert_eq!(
-            local_line(&row(Known::Known(local.clone()))).as_deref(),
-            Some("1 of 31 files reviewed · 1 local draft")
+            local_line(&row(Known::Known(local.clone())), None).as_deref(),
+            Some("1 of 31 files marked reviewed · 1 local draft")
         );
 
         local.reviewed_files = 40;
         assert_eq!(
-            local_line(&row(Known::Known(local.clone()))).as_deref(),
-            Some("40 files reviewed · 1 local draft")
+            local_line(&row(Known::Known(local.clone())), None).as_deref(),
+            Some("40 files marked reviewed · 1 local draft")
         );
 
         local.reviewed_files = 1;
         local.unpublished_comments = 0;
         let mut no_size = row(Known::Known(local.clone()));
         no_size.item.size = None;
-        assert_eq!(local_line(&no_size).as_deref(), Some("1 file reviewed"));
+        assert_eq!(
+            local_line(&no_size, None).as_deref(),
+            Some("1 file marked reviewed")
+        );
 
         local.reviewed_files = 0;
         local.flagged_files = 1;
         local.open_comments = 0;
         assert_eq!(
-            local_line(&row(Known::Known(local.clone()))).as_deref(),
+            local_line(&row(Known::Known(local.clone())), None).as_deref(),
             Some("1 file flagged")
         );
 
         local.flagged_files = 0;
         local.open_comments = 1;
         assert_eq!(
-            local_line(&row(Known::Known(local.clone()))).as_deref(),
+            local_line(&row(Known::Known(local.clone())), None).as_deref(),
             Some("1 open comment")
         );
 
         local.open_comments = 0;
-        assert_eq!(local_line(&row(Known::Known(local.clone()))), None);
+        assert_eq!(local_line(&row(Known::Known(local.clone())), None), None);
 
         local.clone = None;
         assert_eq!(
-            local_line(&row(Known::Known(local))).as_deref(),
+            local_line(&row(Known::Known(local)), None).as_deref(),
             Some("not cloned")
         );
-        assert_eq!(local_line(&row(Known::Unknown)), None);
+        assert_eq!(local_line(&row(Known::Unknown), None), None);
+    }
+
+    #[test]
+    fn an_open_review_is_said_to_be_reviewed_and_a_stored_one_to_be_marked() {
+        let reviewed = |reviewed, total| Some(FilesDone::Reviewed { reviewed, total });
+        let known = row(Known::Known(facts()));
+        // Two of its three marks are of files that changed since, and the host counts others.
+        assert_eq!(
+            local_line(&known, reviewed(1, 30)).as_deref(),
+            Some("1 of 30 files reviewed · 2 local drafts")
+        );
+        // None is done, and what else is stored still counts.
+        let mut flagged = facts();
+        flagged.flagged_files = 1;
+        flagged.unpublished_comments = 0;
+        assert_eq!(
+            local_line(&row(Known::Known(flagged)), reviewed(0, 1)).as_deref(),
+            Some("0 of 1 file reviewed · 1 file flagged")
+        );
+        // Not listed yet: only the marks are known.
+        assert_eq!(local_line(&known, reviewed(0, 0)), local_line(&known, None));
+
+        let glance = crate::store::ReviewGlance {
+            reviewed_files: 3,
+            open_comments: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            glance.line_with(reviewed(1, 30)).as_deref(),
+            Some("1 of 30 files reviewed · 1 open comment")
+        );
+        assert_eq!(
+            glance.line().as_deref(),
+            Some("3 files marked reviewed · 1 open comment")
+        );
     }
 
     #[test]
@@ -470,20 +518,20 @@ mod tests {
         let mut local = facts();
         local.last_opened_head = Some("0000000".to_string());
         assert_eq!(
-            local_line(&row(Known::Known(local.clone()))).as_deref(),
-            Some("changed since you opened it · 3 of 31 files reviewed · 2 local drafts")
+            local_line(&row(Known::Known(local.clone())), None).as_deref(),
+            Some("changed since you opened it · 3 of 31 files marked reviewed · 2 local drafts")
         );
         local.reviewed_files = 0;
         local.unpublished_comments = 0;
         assert_eq!(
-            local_line(&row(Known::Known(local.clone()))).as_deref(),
+            local_line(&row(Known::Known(local.clone())), None).as_deref(),
             Some("changed since you opened it")
         );
         // Opened at the head the host lists, or never opened here: nothing to say.
         local.last_opened_head = Some("abc123".to_string());
-        assert_eq!(local_line(&row(Known::Known(local.clone()))), None);
+        assert_eq!(local_line(&row(Known::Known(local.clone())), None), None);
         local.last_opened_head = None;
-        assert_eq!(local_line(&row(Known::Known(local))), None);
+        assert_eq!(local_line(&row(Known::Known(local)), None), None);
     }
 
     #[test]
@@ -516,14 +564,14 @@ mod tests {
         let mut local = facts();
         local.unpublished_comments = 0;
         assert_eq!(
-            second_line(&row(Known::Known(local)), Some(&tomorrow), &clock).as_deref(),
-            Some("3 of 31 files reviewed · snoozed until tomorrow")
+            second_line(&row(Known::Known(local)), None, Some(&tomorrow), &clock).as_deref(),
+            Some("3 of 31 files marked reviewed · snoozed until tomorrow")
         );
         assert_eq!(
-            second_line(&row(Known::Unknown), Some(&until_changed), &clock).as_deref(),
+            second_line(&row(Known::Unknown), None, Some(&until_changed), &clock).as_deref(),
             Some("snoozed until it changes")
         );
-        assert_eq!(second_line(&row(Known::Unknown), None, &clock), None);
+        assert_eq!(second_line(&row(Known::Unknown), None, None, &clock), None);
 
         assert_eq!(
             snoozed_sentence(&key, SnoozeUntil::Tomorrow),

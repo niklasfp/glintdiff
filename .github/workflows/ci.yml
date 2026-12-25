@@ -15,7 +15,7 @@ name: CI
 # - A nightly (scheduled, or started by hand with `nightly`) also keeps what it built: one
 #   release archive per platform its jobs cover, held as a workflow artifact for two days.
 #   A pull request and a push build no release binary and upload nothing.
-# The root workspace has no Windows job on any trigger.
+#   The root workspace is checked on Windows too, but builds no archive there.
 # Every pull request starts the workflow, so the branch ruleset's required `CI` check always
 # exists: a docs-only pull request runs only `changes` and that gate, and the workspace jobs it
 # does not need are skipped. A push that changes only docs, Markdown, the license, static image
@@ -216,13 +216,16 @@ jobs:
     # root-workspace job has no nightly entry of its own, so it is cold whenever the shared entry
     # does not already hold a release build, and the 20 that bound a regular run leave no room
     # for it after a cold test build as well.
-    timeout-minutes: ${{ (github.event_name == 'schedule' || inputs.nightly) && 35 || 20 }}
+    # A run started by hand is often the first of its branch, with no Windows or macOS cache to
+    # restore, and Windows takes the longest of the three to build and to run the tests, most of
+    # which start `git` or write files.
+    timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 45 || 20 }}
     strategy:
       fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
-        # Pull requests and pushes run Linux only (1x minute multiplier); macOS (10x) runs in
-        # the nightly and in a run started by hand.
-        os: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && fromJSON('["ubuntu-latest", "macos-latest"]') || fromJSON('["ubuntu-latest"]') }}
+        # Pull requests and pushes run Linux only (1x minute multiplier); Windows (2x) and macOS
+        # (10x) run in the nightly and in a run started by hand.
+        os: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && fromJSON('["ubuntu-latest", "windows-latest", "macos-latest"]') || fromJSON('["ubuntu-latest"]') }}
 
     steps:
       - name: Checkout repository
@@ -255,11 +258,12 @@ jobs:
         run: cargo test --locked --workspace
 
       # The nightly keeps what this job built, laid out and named like a release archive. A pull
-      # request and a push build no release binary and upload nothing. The version is read at
+      # request and a push build no release binary and upload nothing, and neither does Windows,
+      # where this job only checks: a release builds that archive. The version is read at
       # compile time (`glintdiff_core::APP_VERSION`, `APP_GIT_SHA`), so the archive name, the
       # binary's `--version` and this run's commit are the same commit.
       - name: Resolve the nightly version
-        if: github.event_name == 'schedule' || inputs.nightly
+        if: runner.os != 'Windows' && (github.event_name == 'schedule' || inputs.nightly)
         shell: bash
         run: |
           VERSION="$(grep -E '^version\s*=' Cargo.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
@@ -275,11 +279,11 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Build the nightly glintdiff
-        if: github.event_name == 'schedule' || inputs.nightly
+        if: runner.os != 'Windows' && (github.event_name == 'schedule' || inputs.nightly)
         run: cargo build --release --locked -p glintdiff-cli
 
       - name: Package the nightly glintdiff
-        if: github.event_name == 'schedule' || inputs.nightly
+        if: runner.os != 'Windows' && (github.event_name == 'schedule' || inputs.nightly)
         shell: bash
         run: |
           STAGE="glintdiff-${GLINTDIFF_VERSION}-${NIGHTLY_TARGET}"
@@ -297,7 +301,7 @@ jobs:
           rm -rf "dist/${STAGE}"
 
       - name: Checksums for the nightly archive
-        if: github.event_name == 'schedule' || inputs.nightly
+        if: runner.os != 'Windows' && (github.event_name == 'schedule' || inputs.nightly)
         shell: bash
         run: |
           cd dist
@@ -310,7 +314,7 @@ jobs:
           fi
 
       - name: Upload the nightly archive
-        if: github.event_name == 'schedule' || inputs.nightly
+        if: runner.os != 'Windows' && (github.event_name == 'schedule' || inputs.nightly)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glintdiff-nightly-${{ matrix.os }}
@@ -325,10 +329,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     # Only a nightly builds the release archive, and the first night after a manifest or lockfile
     # change has no such build in its cache: the cold release build takes minutes the 25 that
-    # bound a regular run do not have. A warm night stays far inside the smaller limit; the
-    # larger one also covers a fully cold Windows night (44 minutes measured on a cold one, with
-    # the release build itself 22 of them).
-    timeout-minutes: ${{ (github.event_name == 'schedule' || inputs.nightly) && 75 || 25 }}
+    # bound a pull request and a push do not have. A warm night stays far inside the smaller
+    # limit; the larger one also covers a fully cold Windows night (44 minutes measured on a cold
+    # one, with the release build itself 22 of them).
+    # A run started by hand is often the first of its branch, with no Windows or macOS cache to
+    # restore: a cold Windows build takes about 23 minutes there and the tests up to 22 more. A job
+    # stopped by its limit saves no cache, so with too little the next run would be as cold.
+    timeout-minutes: ${{ (github.event_name == 'schedule' || inputs.nightly) && 75 || github.event_name == 'workflow_dispatch' && 60 || 25 }}
     strategy:
       fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:

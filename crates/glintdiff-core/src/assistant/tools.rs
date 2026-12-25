@@ -14,7 +14,8 @@ use crate::comment_labels::{
 };
 use crate::diff::{DiffHunk, DiffLineKind, DiffOptions, FileDiff};
 use crate::git::{DiffTarget, FileChangeStat, SubmoduleChange};
-use crate::pull_request::review_branch;
+use crate::pull_request::{review_branch, without_pull_request};
+use crate::review_scope::scope_note;
 use crate::store::{AnchorKind, AuthorKind, CommentState, DerivedStatus, DiffSide, NewComment};
 use crate::{FocusedFileView, ReviewWorkspace, ReviewedFileEntry};
 
@@ -353,6 +354,8 @@ impl<'a> ReviewTools<'a> {
             "branch": review_branch(&ws.context, external.pull_request.as_ref()),
             "base_ref": ws.context.base_ref,
             "target": ws.target.label(),
+            // Which part of the review the files are, when they are not all of it.
+            "shown": scope_note(&ws.target, &ws.context, &summary),
             "total_files": summary.total_files,
             "reviewed_files": summary.reviewed_files,
             "stale_files": summary.stale_files,
@@ -694,6 +697,18 @@ impl<'a> ReviewTools<'a> {
             (None, _) => None,
         };
 
+        // Nor does a line that is not the one of that number in the review: the draft would
+        // be published somewhere else.
+        if start_line.is_some()
+            && let Some(refusal) = self.ws.context.part.new_line_comment_refusal(
+                side,
+                self.ws.context.head_oid.as_deref(),
+                self.changed_stat(&path).ok(),
+            )
+        {
+            return Err(refusal.to_string());
+        }
+
         // Anchor the draft to its hunk when the line is part of the diff, so it follows the
         // code if lines shift and shows the line it refers to.
         let view = self.focused(&path, 3)?;
@@ -789,11 +804,14 @@ impl<'a> ReviewTools<'a> {
             .ws
             .load_cached_external_context()
             .map_err(|e| e.to_string())?;
-        let note = if external.pull_request.is_none() && external.issues.is_empty() {
-            Some("Nothing is cached yet. The reviewer can sync PR and issue data from the app.")
-        } else {
-            None
-        };
+        let no_pull_request = without_pull_request(&self.ws.context, &self.ws.target);
+        let note = no_pull_request.or_else(|| {
+            let nothing = external.pull_request.is_none() && external.issues.is_empty();
+            nothing.then(|| {
+                "Nothing is cached yet. The reviewer can sync PR and issue data from the app."
+                    .to_string()
+            })
+        });
         let discussion_note = external
             .pull_request
             .as_ref()
@@ -860,7 +878,8 @@ const MAX_DESCRIPTION_CHARS: usize = 6_000;
 /// A pull request as the review summary gives it: what it is and how much discussion it has,
 /// not the discussion itself (`get_pr_and_issue_context` has that).
 fn compact_pull_request(pr: &crate::providers::PullRequestInfo) -> Value {
-    let unresolved = pr.threads.iter().filter(|t| !t.is_resolved).count();
+    let known = !pr.discussion.resolved_unknown;
+    let unresolved = known.then(|| pr.threads.iter().filter(|t| !t.is_resolved).count());
     let outdated = pr.threads.iter().filter(|t| t.is_outdated).count();
     json!({
         "number": pr.number,
@@ -901,6 +920,7 @@ fn bounded_pull_request(pr: &crate::providers::PullRequestInfo, keep: usize) -> 
         Some(value)
     };
     let mut threads = Vec::new();
+    let known = !pr.discussion.resolved_unknown;
     for t in &pr.threads {
         let shown = t.comments.len().min(MAX_THREAD_COMMENTS_SHOWN);
         let value = json!({
@@ -909,7 +929,7 @@ fn bounded_pull_request(pr: &crate::providers::PullRequestInfo, keep: usize) -> 
             "line": t.line,
             "original_line": t.original_line,
             "side": t.side,
-            "is_resolved": t.is_resolved,
+            "is_resolved": known.then_some(t.is_resolved),
             "is_outdated": t.is_outdated,
             "comments": t.comments[..shown].iter().map(comment).collect::<Vec<_>>(),
             "more_comments": t
@@ -1698,6 +1718,18 @@ mod tests {
                 .unwrap()
                 .contains("Nothing is cached")
         );
+    }
+
+    #[test]
+    fn threads_nobody_said_are_resolved_or_not_are_not_called_unresolved() {
+        let mut pr = crate::providers::sample_discussion_context()
+            .pull_request
+            .unwrap();
+        assert!(compact_pull_request(&pr)["unresolved_threads"].is_u64());
+        pr.discussion.resolved_unknown = true;
+        let compact = compact_pull_request(&pr);
+        assert!(compact["unresolved_threads"].is_null());
+        assert!(compact["discussion_note"].is_string());
     }
 
     #[test]

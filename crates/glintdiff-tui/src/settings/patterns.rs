@@ -7,8 +7,8 @@
 //! worker thread.
 
 use glintdiff_core::autolink_settings::{
-    ABOUT, ADD_LABEL, EMPTY, IMPORT_HINT, IMPORT_LABEL, IMPORTING, PatternChange, PatternField,
-    PatternForm, STORAGE_NOTE,
+    ABOUT, ADD_LABEL, APPLIES_AT_ONCE, EMPTY, IMPORT_HINT, IMPORTING, NoticeKind, PatternChange,
+    PatternField, PatternForm,
 };
 use ratatui::style::Style;
 use ratatui::text::Line;
@@ -16,8 +16,8 @@ use ratatui::text::Line;
 use super::{SettingsEditTarget, SettingsOverlayState, SettingsSection, SettingsTextEdit};
 use crate::theme::TuiTheme;
 
-/// What the cursor rests on in the section: a stored pattern, or one of the two actions that
-/// follow them.
+/// What the cursor rests on in the section: a stored pattern, or one of the actions that
+/// follow them. There is no import where the repository is not on GitHub.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PatternCursor {
     /// The stored pattern at this index of the form's rows.
@@ -35,9 +35,9 @@ pub enum PatternRequest {
     Import,
 }
 
-/// Rows the cursor can rest on: every stored pattern, then Add and Import.
+/// Rows the cursor can rest on: every stored pattern, then Add and, on GitHub, Import.
 pub(super) fn row_count(form: &PatternForm) -> usize {
-    form.rows().len() + 2
+    form.rows().len() + 1 + usize::from(form.scope.github.is_some())
 }
 
 fn cursor_at(form: &PatternForm, index: usize) -> Option<PatternCursor> {
@@ -45,7 +45,7 @@ fn cursor_at(form: &PatternForm, index: usize) -> Option<PatternCursor> {
     match index {
         i if i < patterns => Some(PatternCursor::Pattern(i)),
         i if i == patterns => Some(PatternCursor::Add),
-        i if i == patterns + 1 => Some(PatternCursor::Import),
+        i if i == patterns + 1 && form.scope.github.is_some() => Some(PatternCursor::Import),
         _ => None,
     }
 }
@@ -207,7 +207,7 @@ impl SettingsOverlayState {
     }
 }
 
-/// Appends the section body: where patterns are stored, the stored patterns, the two actions,
+/// Appends the section body: which repository it is about, the stored patterns, the actions,
 /// what the last action did, and what a pattern is.
 pub(super) fn push_lines<'a>(
     lines: &mut Vec<Line<'a>>,
@@ -216,9 +216,8 @@ pub(super) fn push_lines<'a>(
     field_row: &dyn Fn(usize, &str, String, &str) -> Line<'a>,
 ) {
     let muted = Style::default().fg(theme.muted);
-    for sentence in STORAGE_NOTE {
-        lines.push(Line::styled(format!("   {sentence}"), muted));
-    }
+    lines.push(Line::raw(format!("   {}", form.scope.note())));
+    lines.push(Line::styled(format!("   {APPLIES_AT_ONCE}"), muted));
     lines.push(Line::raw(""));
 
     let patterns = form.rows().len();
@@ -258,23 +257,25 @@ pub(super) fn push_lines<'a>(
         "[Enter]".to_string(),
         &add_hint,
     ));
-    let import_value = if form.importing { IMPORTING } else { "[Enter]" };
-    lines.push(field_row(
-        patterns + 1,
-        IMPORT_LABEL,
-        import_value.to_string(),
-        IMPORT_HINT,
-    ));
+    if let Some(label) = form.scope.import_label() {
+        let value = if form.importing { IMPORTING } else { "[Enter]" };
+        lines.push(field_row(
+            patterns + 1,
+            &label,
+            value.to_string(),
+            IMPORT_HINT,
+        ));
+    }
 
     if let Some(notice) = &form.notice {
         lines.push(Line::raw(""));
-        let (mark, color) = if notice.is_error {
-            ('!', theme.crit)
-        } else {
-            ('✓', theme.good)
+        let (mark, color) = match notice.kind {
+            NoticeKind::Changed => ("✓ ", theme.good),
+            NoticeKind::Unchanged => ("", theme.ink),
+            NoticeKind::Failed => ("! ", theme.crit),
         };
         lines.push(Line::styled(
-            format!("   {mark} {}", notice.text),
+            format!("   {mark}{}", notice.text),
             Style::default().fg(color),
         ));
     }

@@ -204,11 +204,11 @@ fn report_on_github(st: &mut AppState, tx: &mut Tx) {
     if let Some(url) = st.crash_issue_url()
         && let Err(e) = tx.open_url(&url)
     {
-        st.status_message = Some(format!("Could not open the browser: {e}"));
+        st.say_failed(format!("Could not open the browser: {e}"));
     }
 }
 
-/// The notice under the title bar, on the start page and over a review alike.
+/// The notice under the title bar, on Home and over a review alike.
 pub fn render_crash_notice(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
     let message = s.crash.notice.as_ref()?.sentence();
     Some(

@@ -28,6 +28,7 @@ use clap::{Args, CommandFactory, Parser, ValueEnum};
 
 use crate::git::DiffTarget;
 use crate::pull_request::{PullRequestKey, PullRequestRef};
+use crate::review_scope::RangePart;
 use crate::theme::BUILTIN_THEME_IDS;
 use crate::workspace_view::WorkspaceView;
 
@@ -142,6 +143,12 @@ impl ReviewSelection {
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
     }
+
+    /// The part of the pull request `--pr` names that is asked for with `--mode`: for the
+    /// target the app has fetched ([`DiffTarget::with_part`]).
+    pub fn range_part(&self) -> RangePart {
+        self.target.range_part()
+    }
 }
 
 /// A combination of shared switches that makes no sense together.
@@ -173,8 +180,8 @@ impl ReviewArgs {
                 "'--review-name <NAME>' requires '--head <REV>'",
             ));
         }
-        // A pull request or a named head is reviewed from the object database, as a whole:
-        // the modes that need the working tree or pick one commit do not apply to it.
+        // A pull request or a named head is reviewed from the object database: the mode that
+        // is about the working tree does not apply to it. The others show a part of it.
         let ref_only = match (&self.pr, &self.head) {
             (Some(_), Some(_)) => {
                 return Err(SwitchConflict::new(
@@ -185,45 +192,14 @@ impl ReviewArgs {
             (None, Some(_)) => Some("'--head <REV>'"),
             (None, None) => None,
         };
-        if let Some(switch) = ref_only {
-            let conflict = if self.commit.is_some() || self.mode == DiffMode::Commit {
-                Some("'--commit <REV>' or '--mode commit': it is reviewed as a whole")
-            } else if self.mode == DiffMode::Uncommitted {
-                Some("'--mode uncommitted': it is reviewed without the working tree")
-            } else if self.mode == DiffMode::SinceLastReview {
-                Some(
-                    "'--mode since-last-review': that mode compares with files in the working \
-                     tree, which are not used here",
-                )
-            } else {
-                None
-            };
-            if let Some(conflict) = conflict {
-                return Err(SwitchConflict(format!(
-                    "{switch} cannot be used with {conflict}"
-                )));
-            }
+        if let Some(switch) = ref_only
+            && self.mode == DiffMode::Uncommitted
+        {
+            return Err(SwitchConflict(format!(
+                "{switch} cannot be used with '--mode uncommitted': it is reviewed without the \
+                 working tree"
+            )));
         }
-        if let Some(head) = &self.head {
-            // A pull request head brings its fetched base along; any other head is compared
-            // with `--base` or the usual base cascade.
-            let base = PullRequestKey::from_head_ref(head)
-                .map(|pr| pr.base_ref())
-                .unwrap_or_default();
-            return Ok(ReviewSelection {
-                repo: self.repo.clone(),
-                base: self.base.clone(),
-                target: DiffTarget::Range {
-                    base,
-                    head: head.clone(),
-                    name: self.review_name.clone(),
-                },
-                pr: None,
-                theme: self.theme.clone(),
-                view: self.view.unwrap_or_default().into(),
-            });
-        }
-
         let target = match (self.mode, &self.commit) {
             (DiffMode::Commit, Some(rev)) => DiffTarget::SingleCommit { rev: rev.clone() },
             (DiffMode::Commit, None) => {
@@ -241,6 +217,27 @@ impl ReviewArgs {
             (DiffMode::Uncommitted, None) => DiffTarget::UncommittedOnly,
             (DiffMode::SinceLastReview, None) => DiffTarget::SinceLastReview,
         };
+        if let Some(head) = &self.head {
+            // A pull request head brings its fetched base along; any other head is compared
+            // with `--base` or the usual base cascade.
+            let base = PullRequestKey::from_head_ref(head)
+                .map(|pr| pr.base_ref())
+                .unwrap_or_default();
+            return Ok(ReviewSelection {
+                repo: self.repo.clone(),
+                base: self.base.clone(),
+                target: DiffTarget::Range {
+                    base,
+                    head: head.clone(),
+                    name: self.review_name.clone(),
+                    part: target.range_part(),
+                },
+                pr: None,
+                theme: self.theme.clone(),
+                view: self.view.unwrap_or_default().into(),
+            });
+        }
+
         Ok(ReviewSelection {
             repo: self.repo.clone(),
             base: self.base.clone(),
@@ -350,7 +347,9 @@ pub mod conformance {
 
     use clap::{Arg, Args, Command};
 
-    use super::{DiffTarget, PullRequestRef, QueueSelection, ReviewArgs, ReviewSelection};
+    use super::{
+        DiffTarget, PullRequestRef, QueueSelection, RangePart, ReviewArgs, ReviewSelection,
+    };
     use crate::workspace_view::WorkspaceView;
 
     /// One command line (without the program name) and its required outcome: the selection, or
@@ -503,6 +502,7 @@ pub mod conformance {
                     base: "refs/glintdiff/pr/origin/7/base".into(),
                     head: "refs/glintdiff/pr/origin/7/head".into(),
                     name: None,
+                    part: crate::review_scope::RangePart::All,
                 }),
             ),
             accept(
@@ -520,6 +520,7 @@ pub mod conformance {
                         base: String::new(),
                         head: "feature".into(),
                         name: Some("feature (worktree PROJ-9-old)".into()),
+                        part: crate::review_scope::RangePart::All,
                     })
                 },
             ),
@@ -535,6 +536,7 @@ pub mod conformance {
                         base: String::new(),
                         head: "feature".into(),
                         name: None,
+                        part: crate::review_scope::RangePart::All,
                     })
                 },
             ),
@@ -550,25 +552,53 @@ pub mod conformance {
                 &["--pr", "1", "--pr", "2"],
                 "error: the argument '--pr <PR>' cannot be used multiple times",
             ),
-            reject(
-                &["--pr", "123", "--mode", "commit", "--commit", "HEAD~1"],
-                "error: '--pr <PR>' cannot be used with '--commit <REV>' or '--mode commit': it is reviewed as a whole",
+            // A part of a pull request: one commit, or what is new since the last review.
+            accept(
+                &["--pr", "123", "--mode", "commit", "--commit", "abc1234"],
+                selects_pr(
+                    "#123",
+                    DiffTarget::SingleCommit {
+                        rev: "abc1234".into(),
+                    },
+                ),
             ),
             reject(
-                &["--pr", "123", "--commit", "HEAD~1"],
-                "error: '--pr <PR>' cannot be used with '--commit <REV>' or '--mode commit': it is reviewed as a whole",
+                &["--pr", "123", "--commit", "abc1234"],
+                "error: '--commit <REV>' requires '--mode commit'",
             ),
             reject(
                 &["--pr", "123", "--mode", "commit"],
-                "error: '--pr <PR>' cannot be used with '--commit <REV>' or '--mode commit': it is reviewed as a whole",
+                "error: '--mode commit' requires '--commit <REV>'",
             ),
             reject(
                 &["--pr", "123", "--mode", "uncommitted"],
                 "error: '--pr <PR>' cannot be used with '--mode uncommitted': it is reviewed without the working tree",
             ),
-            reject(
+            accept(
                 &["--mode=since-last-review", "--pr=123"],
-                "error: '--pr <PR>' cannot be used with '--mode since-last-review': that mode compares with files in the working tree, which are not used here",
+                selects_pr("#123", DiffTarget::SinceLastReview),
+            ),
+            accept(
+                &["--head", "feature", "--mode", "since-last-review"],
+                selects(DiffTarget::Range {
+                    base: String::new(),
+                    head: "feature".into(),
+                    name: None,
+                    part: RangePart::SinceReview,
+                }),
+            ),
+            accept(
+                &[
+                    "--head", "feature", "--mode", "commit", "--commit", "abc1234",
+                ],
+                selects(DiffTarget::Range {
+                    base: String::new(),
+                    head: "feature".into(),
+                    name: None,
+                    part: RangePart::Commit {
+                        rev: "abc1234".into(),
+                    },
+                }),
             ),
             reject(
                 &["--head", "feature", "--mode", "uncommitted"],
@@ -892,6 +922,12 @@ mod tests {
 
     #[test]
     fn every_mode_has_a_command_line_that_selects_it() {
+        // An absolute path, which on Windows has a drive.
+        let repo = Path::new(if cfg!(windows) {
+            r"C:\work\repo"
+        } else {
+            "/work/repo"
+        });
         for mode in DiffMode::value_variants() {
             let name = mode.to_possible_value().unwrap().get_name().to_string();
             let mut args = vec!["--mode", name.as_str()];
@@ -903,7 +939,7 @@ mod tests {
             // must select the same review when that binary parses it.
             let command = mcp_server_command(
                 Path::new("glintdiff"),
-                Path::new("/work/repo"),
+                repo,
                 Some("origin/main"),
                 &selection.target,
                 "--mcp",
@@ -914,7 +950,7 @@ mod tests {
                 .collect();
             let reparsed = parse(&shared).unwrap_or_else(|err| panic!("{name}: {err}"));
             assert_eq!(reparsed.target, selection.target, "--mode {name}");
-            assert_eq!(reparsed.repo.as_deref(), Some(Path::new("/work/repo")));
+            assert_eq!(reparsed.repo.as_deref(), Some(repo));
             assert_eq!(reparsed.base.as_deref(), Some("origin/main"));
         }
     }

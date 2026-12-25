@@ -20,6 +20,7 @@ use crate::autolinks::{self, Autolink, ImportStats, Replaced, Upsert};
 use crate::config::AppConfig;
 use crate::error::{CoreError, Result};
 use crate::providers::github::GitHubRepoRef;
+use crate::providers::github_repo_for_remote;
 use crate::store::ReviewStore;
 
 /// Name of the section in a sidebar or heading.
@@ -35,20 +36,16 @@ pub const ABOUT: [&str; 2] = [
     "References are found in the branch name, commit messages and the pull request, and name \
      the issue a review belongs to.",
 ];
-/// Where patterns are stored and how that differs from every other section, as two sentences.
-pub const STORAGE_NOTE: [&str; 2] = [
-    "Patterns belong to this repository, not to config.toml.",
-    "A change here applies at once: Save, Cancel and the reset actions do not touch patterns.",
-];
+/// How a change here differs from one in every other section, for a frontend that saves those.
+pub const APPLIES_AT_ONCE: &str =
+    "A change here applies at once: Save, Cancel and the reset actions do not touch patterns.";
 /// Shown in place of the rows when nothing is stored.
 pub const EMPTY: &str = "No patterns are stored for this repository yet.";
 /// Label of the action that starts a new pattern.
 pub const ADD_LABEL: &str = "Add pattern";
-/// Label of the import action.
-pub const IMPORT_LABEL: &str = "Import from GitHub";
-/// What the import action does.
+/// What the import action does, and what GitHub calls what it reads.
 pub const IMPORT_HINT: &str =
-    "copies the autolink references of this repository on GitHub; needs admin access there";
+    "copies its autolink references, the patterns set up there; needs admin access";
 /// Shown while the import runs.
 pub const IMPORTING: &str = "Importing patterns from GitHub…";
 /// What the reset actions say when asked to reset this section.
@@ -56,11 +53,59 @@ pub const RESET_NOTE: &str =
     "Issue tracker patterns are not reset from here; remove them one at a time.";
 /// Said where a removal is asked for, because it is the one change here that loses something.
 pub const REMOVE_WARNING: &str = "A removal is stored at once and Cancel does not bring it back.";
+/// The same for a frontend whose settings all apply at once.
+pub const REMOVED_AT_ONCE: &str = "It is removed at once.";
 /// What a revert action says in this section.
 pub const REVERT_NOTE: &str =
     "Issue tracker patterns have no saved value to go back to: a change here is stored at once.";
 /// What cancelling Settings says when patterns were changed while it was open.
 pub const CANCEL_NOTE: &str = "Issue tracker patterns changed here were already stored and stay.";
+
+/// The repository the patterns are of, and where an import reads from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PatternScope {
+    /// `acme/app` when its remote is on GitHub, else the name of its folder.
+    pub repository: String,
+    /// The repository on GitHub an import reads from. `None` where there is none.
+    pub github: Option<String>,
+}
+
+impl PatternScope {
+    /// The scope of the repository under review. Reads its Git configuration and no network;
+    /// never called while a frame is drawn.
+    pub fn of(workspace: &ReviewWorkspace, config: &AppConfig) -> Self {
+        let remote = workspace.autolink_import_remote().ok();
+        Self::new(
+            remote.as_deref(),
+            workspace.context.repository_name(),
+            config.github.host.as_deref(),
+        )
+    }
+
+    fn new(remote: Option<&str>, folder: String, github_host: Option<&str>) -> Self {
+        let github = remote
+            .and_then(|remote| github_repo_for_remote(remote, github_host))
+            .map(|repo| format!("{}/{}", repo.owner, repo.repo));
+        Self {
+            repository: github.clone().unwrap_or(folder),
+            github,
+        }
+    }
+
+    /// Says at the top of the section which repository it is about.
+    pub fn note(&self) -> String {
+        format!(
+            "Only for {}: other repositories have patterns of their own.",
+            self.repository
+        )
+    }
+
+    /// Label of the import action, which says from where. `None` where there is none to offer.
+    pub fn import_label(&self) -> Option<String> {
+        let from = self.github.as_ref()?;
+        Some(format!("Import from {from} on GitHub"))
+    }
+}
 
 /// The reference a pattern's example is shown with.
 const EXAMPLE_REFERENCE: &str = "123";
@@ -342,26 +387,42 @@ fn describe(link: &Autolink) -> String {
     )
 }
 
+/// How the last action ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeKind {
+    /// The stored patterns are different now.
+    Changed,
+    /// Nothing went wrong and nothing changed, which is no success to announce.
+    Unchanged,
+    Failed,
+}
+
 /// What the last action did, shown in the section.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PatternNotice {
     pub text: String,
-    pub is_error: bool,
+    pub kind: NoticeKind,
 }
 
 impl PatternNotice {
-    fn done(text: String) -> Self {
-        Self {
-            text,
-            is_error: false,
-        }
+    fn done(text: String, changed: bool) -> Self {
+        let kind = if changed {
+            NoticeKind::Changed
+        } else {
+            NoticeKind::Unchanged
+        };
+        Self { text, kind }
     }
 
     fn failed(text: String) -> Self {
         Self {
             text,
-            is_error: true,
+            kind: NoticeKind::Failed,
         }
+    }
+
+    pub fn is_error(&self) -> bool {
+        self.kind == NoticeKind::Failed
     }
 }
 
@@ -369,7 +430,11 @@ impl PatternNotice {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PatternForm {
     rows: Vec<PatternRow>,
+    /// The repository the rows are of.
+    pub scope: PatternScope,
     pub draft: PatternDraft,
+    /// The draft as it was put into the form, before the reviewer changed it.
+    opened: PatternDraft,
     /// What the last change or import did, or why it was refused.
     pub notice: Option<PatternNotice>,
     /// Whether an import from GitHub is running.
@@ -425,7 +490,7 @@ impl PatternForm {
 
     /// Starts a new, empty pattern.
     pub fn begin_add(&mut self) {
-        self.draft = PatternDraft::default();
+        self.open_draft(PatternDraft::default());
     }
 
     /// Loads a stored pattern into the draft for editing; false when there is none.
@@ -433,18 +498,38 @@ impl PatternForm {
         let Some(row) = self.row(prefix) else {
             return false;
         };
-        self.draft = PatternDraft {
+        self.open_draft(PatternDraft {
             prefix: row.link.key_prefix.clone(),
             template: row.link.url_template.clone(),
             alphanumeric: row.link.is_alphanumeric,
             editing: Some(row.link.key_prefix.clone()),
-        };
+        });
         true
     }
 
     /// Drops what was typed. Nothing stored changes.
     pub fn clear_draft(&mut self) {
-        self.draft = PatternDraft::default();
+        self.open_draft(PatternDraft::default());
+    }
+
+    fn open_draft(&mut self, draft: PatternDraft) {
+        self.opened = draft.clone();
+        self.draft = draft;
+    }
+
+    /// Whether the draft holds something that would be lost with the form: a pattern that is
+    /// being added, or one opened for editing that was changed or is not stored any more.
+    pub fn draft_is_unsaved(&self) -> bool {
+        let shown = |draft: &PatternDraft| {
+            let draft = draft.clone();
+            (
+                draft.prefix,
+                draft.template,
+                draft.alphanumeric,
+                draft.editing.is_some(),
+            )
+        };
+        !self.draft.is_blank() && shown(&self.draft) != shown(&self.opened)
     }
 
     /// Heading of the draft: adding, or which pattern is edited.
@@ -481,6 +566,12 @@ impl PatternForm {
             return None;
         }
         autolinks::problem(&self.draft.link()).map(sentence)
+    }
+
+    /// What the draft makes of a reference, as a stored pattern's row shows it; `None` while it
+    /// cannot be stored.
+    pub fn draft_example(&self) -> Option<(String, String)> {
+        PatternRow::new(self.draft.link()).example()
     }
 
     /// Says when storing the draft would replace another stored pattern: the one whose prefix
@@ -584,7 +675,7 @@ impl PatternForm {
                         message.push_str(" Add it again to undo.");
                     }
                 }
-                self.notice = Some(PatternNotice::done(message));
+                self.notice = Some(PatternNotice::done(message, applied.changed));
                 applied.changed
             }
             Err(e) => {
@@ -618,7 +709,10 @@ impl PatternForm {
     pub fn finish_import(&mut self, outcome: std::result::Result<ImportReport, String>) -> bool {
         self.importing = false;
         let (notice, changed) = match outcome {
-            Ok(report) => (PatternNotice::done(report.message), report.changed),
+            Ok(report) => (
+                PatternNotice::done(report.message, report.changed),
+                report.changed,
+            ),
             Err(message) => (PatternNotice::failed(message), false),
         };
         self.notice = Some(notice);
@@ -775,7 +869,28 @@ mod tests {
 
     fn notice(form: &PatternForm) -> (&str, bool) {
         let notice = form.notice.as_ref().expect("a notice");
-        (notice.text.as_str(), notice.is_error)
+        (notice.text.as_str(), notice.is_error())
+    }
+
+    #[test]
+    fn a_pattern_opened_for_editing_is_unsaved_only_once_it_is_changed() {
+        let stored = link("PROJ-", JIRA, false);
+        let mut form = PatternForm::new(vec![stored.clone()]);
+        assert!(!form.draft_is_unsaved());
+        assert!(form.begin_edit("PROJ-"));
+        assert!(!form.draft_is_unsaved());
+        form.set_rows(vec![stored]);
+        assert!(!form.draft_is_unsaved());
+        form.draft.alphanumeric = true;
+        assert!(form.draft_is_unsaved());
+        form.draft.alphanumeric = false;
+        // Removed elsewhere meanwhile: the form holds the only copy.
+        form.set_rows(Vec::new());
+        assert!(form.draft_is_unsaved());
+        form.clear_draft();
+        assert!(!form.draft_is_unsaved());
+        form.draft.prefix = "OPS-".to_string();
+        assert!(form.draft_is_unsaved());
     }
 
     #[test]
@@ -1285,6 +1400,38 @@ mod tests {
     }
 
     #[test]
+    fn the_scope_names_the_repository_and_where_an_import_reads_from() {
+        let scope = |remote: Option<&str>, host: Option<&str>| {
+            PatternScope::new(remote, "app".into(), host)
+        };
+        let on_github = scope(Some("git@github.com:acme/app.git"), None);
+        assert_eq!(
+            on_github.note(),
+            "Only for acme/app: other repositories have patterns of their own."
+        );
+        assert_eq!(
+            on_github.import_label().as_deref(),
+            Some("Import from acme/app on GitHub")
+        );
+        // No remote, or one elsewhere: the folder's name, and nothing to import from.
+        let elsewhere = "https://git.example.com/acme/tools/app.git";
+        for remote in [None, Some(elsewhere)] {
+            let scope = scope(remote, None);
+            assert_eq!(
+                scope.note(),
+                "Only for app: other repositories have patterns of their own."
+            );
+            assert_eq!(scope.import_label(), None);
+        }
+        // The reviewer said that this host is a GitHub.
+        let own = scope(
+            Some("https://git.example.com/acme/app.git"),
+            Some("git.example.com"),
+        );
+        assert_eq!(own.github.as_deref(), Some("acme/app"));
+    }
+
+    #[test]
     fn an_import_is_marked_running_once_and_reports_what_it_did() {
         let store = store_with(&[link("OLD-", "https://old.example.com/<num>", true)]);
         let mut form = PatternForm::load(&store).unwrap();
@@ -1325,6 +1472,7 @@ mod tests {
         assert!(form.finish_import(outcome));
         form.reload(&store);
         assert!(!form.importing && !notice(&form).1 && form.changed);
+        assert_eq!(form.notice.as_ref().unwrap().kind, NoticeKind::Changed);
         assert_eq!(form.rows().len(), 2);
 
         // An import that finds everything stored already, or nothing at all, changed nothing:
@@ -1341,6 +1489,8 @@ mod tests {
         );
         assert!(!form.finish_import(outcome));
         assert!(!form.changed && !form.importing && !notice(&form).1);
+        // Which is said without calling it a success.
+        assert_eq!(form.notice.as_ref().unwrap().kind, NoticeKind::Unchanged);
         assert_eq!(
             store_imported(&store, Ok((repo.clone(), Vec::new()))),
             report(

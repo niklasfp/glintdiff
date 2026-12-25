@@ -930,7 +930,7 @@ impl DetailView {
                 Known::Unknown => "not known yet".to_string(),
                 known => text::threads_text(known),
             },
-            local: text::local_line(row),
+            local: text::local_line(row, None),
             description: prepared.map_or(Description::Empty, |p| p.description.clone()),
             linked_issues,
             notes: detail.map_or_else(Vec::new, unknown_notes),
@@ -1089,7 +1089,7 @@ fn reviewer_lines(row: &QueueRow, detail: Option<&PullRequestDetail>) -> Vec<Rev
 }
 
 /// The CI rollup of a row, as words.
-fn ci_text(ci: &Known<CiRollup>) -> String {
+pub fn ci_text(ci: &Known<CiRollup>) -> String {
     match ci {
         Known::Unknown => "checks not known yet".to_string(),
         Known::Known(CiRollup::Passing) => "checks passing".to_string(),
@@ -1293,7 +1293,7 @@ mod tests {
             },
             now(),
         );
-        let sentence = DetailView::build(&a, &cache, "niklas", now())
+        let sentence = DetailView::build(&a, &cache, "acme-reviewer", now())
             .status_sentence()
             .unwrap();
         assert!(sentence.ends_with("What the queue already knows is shown."));
@@ -1339,7 +1339,7 @@ mod tests {
         assert!(!cache.wants(&a, now()));
         assert!(cache.wants(&other, now()), "another host");
         assert_eq!(
-            DetailView::build(&a, &cache, "niklas", now()).status,
+            DetailView::build(&a, &cache, "acme-reviewer", now()).status,
             DetailStatus::Unavailable("github.com could not be reached: offline?".to_string())
         );
         assert!(cache.wants(&a, now() + DETAIL_RETRY_AFTER));
@@ -1396,7 +1396,7 @@ mod tests {
         assert!(!cache.wants(&b, now()), "another row of the same host");
         assert!(cache.wants(&other, now()), "another host");
         assert!(cache.host_hold("GitHub.com", now()).is_some());
-        let view = DetailView::build(&b, &cache, "niklas", now());
+        let view = DetailView::build(&b, &cache, "acme-reviewer", now());
         assert_eq!(
             view.status,
             DetailStatus::Unavailable("GitHub could not be reached.".to_string())
@@ -1560,7 +1560,7 @@ mod tests {
             "github.com"
         }
         fn viewer(&self) -> Result<String> {
-            Ok("niklas".to_string())
+            Ok("acme-reviewer".to_string())
         }
         fn list(&self, _: &QueueSearch, _: usize) -> Result<QueueListing> {
             unreachable!("details never list")
@@ -1800,7 +1800,7 @@ mod tests {
                 "github.com"
             }
             fn viewer(&self) -> Result<String> {
-                Ok("niklas".to_string())
+                Ok("acme-reviewer".to_string())
             }
             fn list(&self, _: &QueueSearch, _: usize) -> Result<QueueListing> {
                 unreachable!()
@@ -1901,7 +1901,7 @@ mod tests {
                 code_owner: false,
             },
             RequestedReviewer {
-                who: Reviewer::User("niklas".to_string()),
+                who: Reviewer::User("acme-reviewer".to_string()),
                 code_owner: true,
             },
             RequestedReviewer {
@@ -1918,7 +1918,7 @@ mod tests {
         let r = requested_row();
         let mut cache = DetailCache::default();
         cache.apply(loaded(&r), now());
-        let view = DetailView::build(&r, &cache, "niklas", now());
+        let view = DetailView::build(&r, &cache, "acme-reviewer", now());
         assert_eq!(view.status, DetailStatus::Loaded);
         assert_eq!(view.status_sentence(), None);
         assert_eq!(view.title, "PROJ-1234 Fix the login");
@@ -1939,7 +1939,7 @@ mod tests {
             view.reviewers,
             [
                 ("maria", "approved · re-requested"),
-                ("niklas", "requested · code owner"),
+                ("acme-reviewer", "requested · code owner"),
                 ("team: acme/core", "requested"),
             ]
             .map(|(name, status)| ReviewerLine {
@@ -1991,7 +1991,7 @@ mod tests {
             },
             now(),
         );
-        let view = DetailView::build(&r, &cache, "niklas", now());
+        let view = DetailView::build(&r, &cache, "acme-reviewer", now());
         assert_eq!(
             view.notes,
             [
@@ -2003,7 +2003,7 @@ mod tests {
         let mut r = r;
         r.item.url = "javascript:alert(1)".to_string();
         r.item.author.login = "maria\u{202e}".to_string();
-        let view = DetailView::build(&r, &cache, "niklas", now());
+        let view = DetailView::build(&r, &cache, "acme-reviewer", now());
         assert_eq!(view.url, "");
         assert_eq!(view.author, "maria");
     }
@@ -2043,9 +2043,9 @@ mod tests {
     fn the_view_while_the_details_are_on_their_way() {
         let r = requested_row();
         let mut cache = DetailCache::default();
-        let empty = DetailView::build(&r, &cache, "niklas", now());
+        let empty = DetailView::build(&r, &cache, "acme-reviewer", now());
         cache.mark_loading(&r);
-        let loading = DetailView::build(&r, &cache, "niklas", now());
+        let loading = DetailView::build(&r, &cache, "acme-reviewer", now());
         for view in [empty, loading] {
             assert_eq!(view.status, DetailStatus::Loading);
             assert!(view.status_sentence().is_some());
@@ -2065,16 +2065,16 @@ mod tests {
         cache.apply(loaded(&r), now());
         r.item.updated_at += Duration::minutes(3);
         assert_eq!(
-            DetailView::build(&r, &cache, "niklas", now()).status,
+            DetailView::build(&r, &cache, "acme-reviewer", now()).status,
             DetailStatus::Loaded,
             "not asked yet"
         );
         cache.mark_loading(&r);
-        let view = DetailView::build(&r, &cache, "niklas", now());
+        let view = DetailView::build(&r, &cache, "acme-reviewer", now());
         assert_eq!(view.status, DetailStatus::Refreshing);
         assert!(view.status_sentence().is_some());
         cache.apply(failed(&r, ProviderErrorKind::Other, None), now());
-        let view = DetailView::build(&r, &cache, "niklas", now());
+        let view = DetailView::build(&r, &cache, "acme-reviewer", now());
         assert_eq!(
             view.status_sentence().as_deref(),
             Some(
@@ -2093,7 +2093,7 @@ mod tests {
         let r = requested_row();
         let mut cache = DetailCache::default();
         cache.apply(failed(&r, ProviderErrorKind::NotFound, None), now());
-        let view = DetailView::build(&r, &cache, "niklas", now());
+        let view = DetailView::build(&r, &cache, "acme-reviewer", now());
         assert_eq!(
             view.status_sentence().as_deref(),
             Some("GitHub could not be reached. What the queue already knows is shown.")

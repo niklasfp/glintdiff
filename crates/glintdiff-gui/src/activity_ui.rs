@@ -9,28 +9,26 @@
 //! on its way, so an indicator is gone in the frame its answer, failure or cancellation is
 //! applied.
 
-use glintdiff_core::activity::{self, Activity};
+use glintdiff_core::activity::{self, Activity, ActivityKind};
 use rune::{El, el, row, text};
 use rune_kit::{Kit, Loader, ProgressCircle};
 
 use crate::AppState;
+use crate::frame_ui::WindowTab;
 use crate::theme::GuiTheme;
 
 /// Rune key of the indicator in the status bar.
 pub const STATUS_ACTIVITY_KEY: &str = "status-activity";
 
-/// Rune key of the indicator in the Review Queue's heading on Home.
-pub const QUEUE_ACTIVITY_KEY: &str = "start-queue-activity";
+/// Rune key of the indicator of the Review Queue's run above the rows on Home.
+pub const QUEUE_ACTIVITY_KEY: &str = "home-queue-activity";
 
 /// Rune key of the indicator in the "Open pull request" prompt.
 pub const OPEN_PR_ACTIVITY_KEY: &str = "open-pr-activity";
 
-/// Rune key of the indicator above the rows of the Review Queue page.
-pub const QUEUE_PAGE_ACTIVITY_KEY: &str = "queue-page-activity";
-
 impl AppState {
     /// The external work on its way, the one that started first first: the Review Queue's
-    /// run, the details its page reads, a pull request being opened, a sync, a publish, a
+    /// run, the details Home reads, a pull request being opened, a sync, a publish, a
     /// thread action and an import of issue tracker patterns.
     pub fn activities(&self) -> Vec<Activity> {
         let mut out = Vec::new();
@@ -117,7 +115,11 @@ pub fn indicator(
 /// The status bar's indicator: the first activity and how many more there are. `None` when
 /// nothing is on its way.
 pub fn status_indicator(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> {
-    let activities = s.activities();
+    let mut activities = s.activities();
+    // The head of the Overview says it itself.
+    if s.tab() == WindowTab::Overview && !s.covers_review() {
+        activities.retain(|activity| activity.kind != ActivityKind::SyncContext);
+    }
     let first = activities.first()?;
     Some(indicator(
         STATUS_ACTIVITY_KEY,

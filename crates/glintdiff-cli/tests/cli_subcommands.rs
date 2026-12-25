@@ -135,6 +135,7 @@ fn stdio_mcp_client_drives_glintdiff_mcp_server_and_summary_surfaces_cached_pr_a
                     status: "completed".into(),
                     conclusion: Some("success".into()),
                     details_url: None,
+                    ..Default::default()
                 }],
                 threads: Vec::new(),
                 fetched_at: Utc::now(),
@@ -383,7 +384,7 @@ fn two_commit_branch() -> tempfile::TempDir {
 fn moved_settings_are_named_on_stderr_by_the_commands_that_read_them_and_nowhere_else() {
     const NOTE: &str = "note: Settings now live in ~/.config/glintdiff/config.toml; they are \
                         read from ~/Library/Application Support/glintdiff/config.toml until \
-                        you save in Settings (the old file is kept).";
+                        you change a setting (the old file is kept).";
     let dir = two_commit_branch();
     let home = tempfile::tempdir().unwrap();
     let old_dir = home.path().join("Library/Application Support/glintdiff");
@@ -590,15 +591,8 @@ fn pr_conflicts_and_bad_references_are_usage_errors() {
              the working tree",
         ),
         (
-            vec![
-                "--repo", repo, "summary", "--pr", "5", "--mode", "commit", "--commit", "HEAD",
-            ],
-            "error: '--pr <PR>' cannot be used with '--commit <REV>' or '--mode commit': it is \
-             reviewed as a whole",
-        ),
-        (
-            vec!["--repo", repo, "--pr", "5", "--mode", "since-last-review"],
-            "error: '--pr <PR>' cannot be used with '--mode since-last-review'",
+            vec!["--repo", repo, "summary", "--pr", "5", "--mode", "commit"],
+            "error: '--mode commit' requires '--commit <REV>'",
         ),
     ] {
         let out = Command::new(bin).args(&args).output().unwrap();
@@ -1291,10 +1285,13 @@ fn summary_and_export_link_the_deduced_issue_and_name_its_source() {
     let dir = issue_branch();
     let repo = dir.path();
 
-    // No configuration: the GitHub number in the commit body resolves from the remote.
+    // No configuration: the GitHub number in the commit body resolves from the remote, and is
+    // the issue because the message says so. What only looks like a key never is.
     let (_, out, _) = run(repo, &["issue"]);
     assert!(
-        out.contains("#37  https://github.com/acme/widgets/issues/37  (commit message)"),
+        out.contains(
+            "Issue: #37  https://github.com/acme/widgets/issues/37  (from the commit message)"
+        ),
         "{out}"
     );
     assert!(out.contains("UTF-8"), "{out}");
@@ -1708,6 +1705,7 @@ fn the_agents_command_reopens_a_comparisons_own_session_and_base() {
         base: "main".into(),
         head: "feat/linked".into(),
         name: Some("feat/linked (worktree linked)".into()),
+        part: glintdiff_core::review_scope::RangePart::All,
     };
     let original = ReviewWorkspace::open(dir.path(), None, target.clone()).unwrap();
     let bin = env!("CARGO_BIN_EXE_glintdiff");
@@ -1790,6 +1788,7 @@ fn a_comparison_made_from_a_pull_request_keeps_the_base_commit_the_app_resolved(
             base: "refs/glintdiff/pr/origin/7/base".into(),
             head: "refs/glintdiff/pr/origin/7/head".into(),
             name: None,
+            part: glintdiff_core::review_scope::RangePart::All,
         },
     )
     .unwrap();
@@ -1811,6 +1810,7 @@ fn a_comparison_made_from_a_pull_request_keeps_the_base_commit_the_app_resolved(
         is_locked: false,
         lock_reason: None,
         is_prunable: false,
+        is_missing: false,
         glance: None,
         issue_keys: Vec::new(),
     };
@@ -1993,4 +1993,104 @@ fn update_check_keys_reports_whether_the_build_embeds_the_expected_keys() {
 
     let malformed = ask("not-a-key");
     assert!(!malformed.status.success());
+}
+
+/// `alice/fix` is a branch of a fork here, and at the host of `origin` it can be a branch with
+/// somebody else's pull request: the command line and the MCP server ask for none, and leave
+/// out one an earlier version stored.
+#[test]
+fn a_compared_remote_branch_has_no_pull_request_on_the_command_line_and_over_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "init"]);
+    let origin = "https://github.com/acme/app.git";
+    git(repo, &["remote", "add", "origin", origin]);
+    git(repo, &["checkout", "-b", "work"]);
+    std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+    git(repo, &["commit", "-am", "fix"]);
+    git(repo, &["update-ref", "refs/remotes/alice/fix", "work"]);
+    git(repo, &["checkout", "main"]);
+
+    let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    host.set_nonblocking(true).unwrap();
+    let config = repo.join("glintdiff.toml");
+    let server = format!("http://{}/mcp", host.local_addr().unwrap());
+    let text = format!(
+        "[github]\nbackend = \"mcp\"\nmcp_server = \"github\"\n\n\
+         [mcp_servers.github]\ntransport = \"streamable_http\"\nurl = \"{server}\"\n"
+    );
+    std::fs::write(&config, text).unwrap();
+
+    let name = "alice/fix (ref refs/remotes/alice/fix)";
+    let target = DiffTarget::Range {
+        base: "main".into(),
+        head: "refs/remotes/alice/fix".into(),
+        name: Some(name.into()),
+        part: glintdiff_core::review_scope::RangePart::All,
+    };
+    let ws = ReviewWorkspace::open(repo, None, target).unwrap();
+    let somebody_elses = PullRequestInfo {
+        provider: "github".into(),
+        number: 7,
+        url: "https://github.com/acme/app/pull/7".into(),
+        title: "Of somebody else".into(),
+        ..Default::default()
+    };
+    ws.store
+        .upsert_pr_cache(ws.session.id, &somebody_elses)
+        .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_glintdiff");
+    let review = [
+        "--repo",
+        repo.to_str().unwrap(),
+        "--base",
+        "main",
+        "--head",
+        "refs/remotes/alice/fix",
+        "--review-name",
+        name,
+    ];
+    let run = |args: &[&str]| {
+        let out = Command::new(bin)
+            .args(review)
+            .args(args)
+            .env("GLINTDIFF_CONFIG", &config)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{stderr}");
+        (String::from_utf8_lossy(&out.stdout).into_owned(), stderr)
+    };
+    let (said, warned) = run(&["sync"]);
+    assert!(
+        said.contains("PR: not looked up for branch `alice/fix`"),
+        "{said}"
+    );
+    let why = "this review is of the remote branch `alice/fix`";
+    assert!(warned.contains(why), "{warned}");
+    for args in [&["summary", "--json"][..], &["export", "--format", "json"]] {
+        let (said, _) = run(args);
+        assert!(!said.contains("Of somebody else"), "{args:?}: {said}");
+    }
+
+    let mut args: Vec<String> = review.iter().map(ToString::to_string).collect();
+    args.push("mcp".into());
+    let server = McpServerConfig::Stdio {
+        command: bin.to_string(),
+        args,
+        env: BTreeMap::new(),
+    };
+    let mut client = McpClient::connect(&server, repo).unwrap();
+    let answer = client
+        .call_tool("get_pr_and_issue_context", serde_json::json!({}))
+        .unwrap()
+        .parse_json_value()
+        .unwrap();
+    assert_eq!(answer["pull_request"], serde_json::Value::Null, "{answer}");
+    assert!(answer["note"].as_str().unwrap().contains(why), "{answer}");
+    assert!(host.accept().is_err(), "the host was asked");
 }

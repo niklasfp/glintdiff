@@ -25,7 +25,9 @@
 //! A view that `config.toml` holds and that does not parse is a row with its problem: it can
 //! be edited, moved and removed, and the tabs leave it out until it is corrected.
 
+use crate::config::AppConfig;
 use crate::config_paths::ConfigPaths;
+use crate::config_write::reason;
 use crate::review_queue::query::{Source, ViewQuery};
 use crate::review_queue::text::clipped_line;
 use crate::review_queue::{QueueView, builtin_views};
@@ -63,9 +65,8 @@ pub const RESTORE_BUILTINS: &str = "Restore built-in views";
 pub const SAVE_AS_VIEW: &str = "Save as view";
 /// Label of the queue's action that shows the views in Settings.
 pub const EDIT_VIEWS: &str = "Edit views";
-/// What Save as view says while the filter line is empty or cannot be read.
-pub const SAVE_FILTER_FIRST: &str = "Type a filter that can be read first: Save as view keeps \
-     the view with the filter as a view of its own.";
+/// What the key of Save as view says while the filter line is empty or cannot be read.
+pub const SAVE_FILTER_FIRST: &str = "Type a filter first.";
 /// What the name field says a name may be.
 pub const NAME_HINT: &str = "one line, not used by another view · e.g. Security";
 /// What the query field says a query may hold.
@@ -265,50 +266,18 @@ pub fn rows(views: &[QueueView]) -> Vec<ViewRow> {
         .collect()
 }
 
-// ----- Home's Suggested reviews -----------------------------------------------------------
+// ----- The view Home opens on ------------------------------------------------------------
 
-/// Heading of the rows that set Home's Suggested reviews.
-pub const HOME_HEADING: &str = "Suggested reviews on Home";
-/// Words a settings search finds those rows by.
-pub const HOME_SEARCH_TERMS: &str = "home suggested reviews suggestions start page review \
-     queue view filter desktop";
-/// Title and description of the switch that shows or hides them.
-pub const HOME_SHOW_TITLE: &str = "Show Suggested reviews";
-pub const HOME_SHOW_HINT: &str =
-    "The first rows of one view on the desktop app's Home; the whole queue is on its page";
-/// Title and description of the choice of their view.
-pub const HOME_VIEW_TITLE: &str = "From the view";
-pub const HOME_VIEW_HINT: &str = "The view their rows come from; the first view unless one is \
-     chosen";
-/// Title and description of their filter.
-pub const HOME_FILTER_TITLE: &str = "Filter";
-pub const HOME_FILTER_HINT: &str =
-    "Written like a query, applied to the view's rows; empty shows them all";
-/// What the filter field says while it is empty.
-pub const HOME_FILTER_EMPTY: &str = "No filter: Suggested reviews show the view's first rows.";
-/// What the filter field says while what it holds can be read.
-pub const HOME_FILTER_READ: &str =
-    "Applied to the view's rows in memory: it asks the host nothing of its own.";
+/// Heading of the row that sets the view Home opens on.
+pub const HOME_HEADING: &str = "Home";
+/// Words a settings search finds that row by.
+pub const HOME_SEARCH_TERMS: &str = "home start page opens review queue view desktop";
+/// Title and description of the choice of that view.
+pub const HOME_VIEW_TITLE: &str = "Opens on the view";
+pub const HOME_VIEW_HINT: &str =
+    "The view the desktop app's Home shows first; the first view unless one is chosen";
 
-/// Reads Home's filter as Home does: only [`ViewQuery::parse`], since a filter needs no
-/// source of its own. `None` while it is empty, else the sentence and, when it cannot be
-/// read, its problem.
-pub fn check_home_filter(text: &str) -> Option<Result<(), QueryProblem>> {
-    if text.trim().is_empty() {
-        return None;
-    }
-    Some(
-        ViewQuery::parse(text)
-            .map(|_| ())
-            .map_err(|error| QueryProblem {
-                message: format!("Left out, it cannot be read: {}", error.message),
-                start: error.start,
-                end: error.end,
-            }),
-    )
-}
-
-/// The views Home's Suggested reviews can come from: the names of the views the queue
+/// The views Home can open on: the names of the views the queue
 /// uses for `views`, the configured views, as Home picks from them
 /// ([`crate::config::ReviewQueueConfig::usable_views`]: the built-ins while none is
 /// configured or none of them can be used), each once.
@@ -434,23 +403,25 @@ pub struct ViewNotice {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ViewForm {
     pub draft: ViewDraft,
+    /// The draft as it was put into the form, before the reviewer changed it.
+    opened: ViewDraft,
     pub notice: Option<ViewNotice>,
 }
 
 impl ViewForm {
     /// Starts a new, empty view.
     pub fn begin_add(&mut self) {
-        self.draft = ViewDraft::default();
+        self.open_draft(ViewDraft::default());
     }
 
     /// Starts a new view from the chosen view's query and the filter line: only its name is
     /// left to type.
     pub fn begin_save_filter(&mut self, view_query: &str, filter: &str) {
-        self.draft = ViewDraft {
+        self.open_draft(ViewDraft {
             name: String::new(),
             query: combined_query(view_query, filter),
             editing: None,
-        };
+        });
         self.notice = None;
     }
 
@@ -459,18 +430,33 @@ impl ViewForm {
         let Some(row) = rows(views).into_iter().nth(index) else {
             return self.fail("That view is not there any more.".to_string());
         };
-        self.draft = ViewDraft {
+        self.open_draft(ViewDraft {
             name: row.name.clone(),
             query: row.query,
             editing: Some((index, row.name)),
-        };
+        });
         self.notice = None;
         true
     }
 
     /// Drops what was typed. The views do not change.
     pub fn clear_draft(&mut self) {
-        self.draft = ViewDraft::default();
+        self.open_draft(ViewDraft::default());
+    }
+
+    fn open_draft(&mut self, draft: ViewDraft) {
+        self.opened = draft.clone();
+        self.draft = draft;
+    }
+
+    /// Whether the draft holds something that would be lost with the form: a view that is
+    /// being added, or one opened for editing that was changed or is not stored any more.
+    pub fn draft_is_unsaved(&self) -> bool {
+        let shown = |draft: &ViewDraft| {
+            let draft = draft.clone();
+            (draft.name, draft.query, draft.editing.is_some())
+        };
+        !self.draft.is_blank() && shown(&self.draft) != shown(&self.opened)
     }
 
     /// Heading of the draft: adding, or which view is edited.
@@ -577,7 +563,7 @@ impl ViewForm {
         // The view being edited is gone, and with the last one the rows are the built-ins:
         // the draft goes with them, as it does when the built-ins are restored.
         match self.draft.editing.take() {
-            Some((at, _)) if at == index || views.is_empty() => self.draft = ViewDraft::default(),
+            Some((at, _)) if at == index || views.is_empty() => self.clear_draft(),
             Some((at, name)) if at > index => self.draft.editing = Some((at - 1, name)),
             other => self.draft.editing = other,
         }
@@ -683,10 +669,12 @@ fn name_problem(views: &[QueueView], name: &str, editing: Option<usize>) -> Opti
 }
 
 /// A change of the views that was saved to `config.toml`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SavedViews {
     /// The configured views as they were saved: empty for the built-in views.
     pub views: Vec<QueueView>,
+    /// The settings as the file has them now.
+    pub config: Box<AppConfig>,
     /// The status line: what the form did and where it was saved.
     pub message: String,
 }
@@ -703,37 +691,29 @@ pub fn save_views(
     form: &mut ViewForm,
     change: impl FnOnce(&mut ViewForm, &mut Vec<QueueView>) -> bool,
 ) -> Result<Option<SavedViews>, String> {
-    let mut config = paths.load().map_err(|e| {
-        let file = paths
-            .read_file()
-            .map(|file| paths.display(file))
-            .unwrap_or_else(|| "The settings file".to_string());
-        format!(
-            "The views were not saved: {file} cannot be read, and saving would overwrite it. \
-             Correct the file, then try again. ({e})"
-        )
-    })?;
-    if !change(form, &mut config.review_queue.views) {
+    let written = paths
+        .update(|config| change(form, &mut config.review_queue.views))
+        .map_err(|e| format!("The views were not saved: {}.", reason(&e)))?;
+    let Some(written) = written else {
         return Ok(None);
-    }
-    let saved = paths
-        .save(&config)
-        .map_err(|e| format!("The views were not saved: the settings could not be saved. ({e})"))?;
+    };
     let done = form
         .notice
         .as_ref()
         .map(|notice| notice.text.clone())
         .unwrap_or_default();
     Ok(Some(SavedViews {
-        views: config.review_queue.views,
-        message: format!("{done} {}", saved.message()).trim().to_string(),
+        message: format!("{done} {}", written.saved.message())
+            .trim()
+            .to_string(),
+        views: written.config.review_queue.views.clone(),
+        config: Box::new(written.config),
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AppConfig;
     use crate::config_paths::{PathEnv, Platform};
     use crate::review_queue::sample::{SAMPLE_LOGIN, SampleQueue, sample_queue};
 
@@ -785,19 +765,6 @@ mod tests {
         let broken = vec![view("Broken", "milestone:done")];
         assert_eq!(home_view_choices(&broken), builtin_names());
         assert_eq!(home_view_label("", &broken), "First view (Needs review)");
-    }
-
-    #[test]
-    fn home_filter_is_read_as_a_filter_that_needs_no_source() {
-        assert_eq!(check_home_filter("  "), None);
-        assert_eq!(check_home_filter("repo:acme/app"), Some(Ok(())));
-        assert_eq!(check_home_filter("threads:unresolved"), Some(Ok(())));
-        let problem = check_home_filter("milestone:done").unwrap().unwrap_err();
-        assert!(
-            problem.message.starts_with("Left out, it cannot be read: "),
-            "{problem:?}"
-        );
-        assert_eq!(problem.split("milestone:done").1, "milestone:done");
     }
 
     #[test]
@@ -1050,8 +1017,8 @@ mod tests {
         refused(
             "B",
             "is:open",
-            "The query cannot be used: \"open\" is not a value for is:. The values are draft, \
-             ready, bot and snoozed.",
+            "The query cannot be used: \"open\" is not something is: knows. It knows draft, ready, \
+             bot and snoozed.",
         );
         assert_eq!(list, views);
     }
@@ -1090,6 +1057,29 @@ mod tests {
 
     fn rows_ok(views: &[QueueView], index: usize) -> bool {
         rows(views)[index].is_usable()
+    }
+
+    #[test]
+    fn a_view_opened_for_editing_is_unsaved_only_once_it_is_changed() {
+        let mut views = vec![view("A", "author:@me"), view("B", "author:@me label:x")];
+        let mut form = ViewForm::default();
+        assert!(!form.draft_is_unsaved());
+        assert!(form.begin_edit(&views, 1));
+        assert!(!form.draft_is_unsaved());
+        // Its place in the list is not part of what was typed.
+        assert!(form.move_by(&mut views, 1, -1));
+        assert!(form.move_by(&mut views, 0, 1));
+        assert!(form.remove(&mut views, 0));
+        assert_eq!(form.draft.editing, Some((0, "B".to_string())));
+        assert!(!form.draft_is_unsaved());
+
+        form.draft.query.push('y');
+        assert!(form.draft_is_unsaved());
+        form.clear_draft();
+        assert!(!form.draft_is_unsaved());
+        form.begin_add();
+        form.draft.name = "C".to_string();
+        assert!(form.draft_is_unsaved());
     }
 
     #[test]

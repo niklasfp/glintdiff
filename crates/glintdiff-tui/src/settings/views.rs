@@ -6,19 +6,18 @@
 //! writes it and Cancel drops it. A view is added or edited in two prompts, its name and then
 //! its query; the query prompt says as it is typed what the query does or what is wrong with
 //! it, with the term it is about marked. Before the views, two rows turn the queue on or off
-//! and set how old a listing may get. After them, three rows set Home's Suggested reviews in
-//! the desktop app: shown or not, the view they come from, and their filter.
+//! and set how old a listing may get. After them, one row sets the view the desktop app's Home
+//! opens on.
 
 use glintdiff_core::config::{
     MAX_REVIEW_QUEUE_REFRESH_MINUTES, MIN_REVIEW_QUEUE_REFRESH_MINUTES, ReviewQueueConfig,
 };
 use glintdiff_core::review_queue::QueueView;
+use glintdiff_core::review_queue::filters::Listed;
 use glintdiff_core::review_queue::view_settings::{
-    ABOUT, ADD_VIEW, BUILTIN_NOTE, HEADING, HOME_FILTER_EMPTY, HOME_FILTER_HINT, HOME_FILTER_READ,
-    HOME_FILTER_TITLE, HOME_HEADING, HOME_SHOW_HINT, HOME_SHOW_TITLE, HOME_VIEW_HINT,
-    HOME_VIEW_TITLE, NAME_HINT, QUERY_HINT, QueryCheck, RESTORE_BUILTINS, ViewForm, ViewRow,
-    check_home_filter, check_query, follow_home_view, home_view_label, rows, step_home_view,
-    uses_builtins,
+    ABOUT, ADD_VIEW, BUILTIN_NOTE, HEADING, HOME_HEADING, HOME_VIEW_HINT, HOME_VIEW_TITLE,
+    NAME_HINT, QUERY_HINT, QueryCheck, RESTORE_BUILTINS, ViewForm, ViewRow, check_query,
+    follow_home_view, home_view_label, rows, step_home_view, uses_builtins,
 };
 use glintdiff_core::settings_changes::SettingId;
 use ratatui::style::{Modifier, Style};
@@ -27,10 +26,12 @@ use ratatui::text::{Line, Span};
 use super::{
     CURSOR_MARK, SettingsEditTarget, SettingsOverlayState, SettingsSection, SettingsTextEdit,
 };
+use crate::filter_help::{FilterHelp, TYPING_HINT};
+use crate::state::Msg;
 use crate::theme::TuiTheme;
 
 /// What the cursor rests on in the section: the queue's switch or refresh age, a view, one of
-/// the two actions after the views, or a row of Home's Suggested reviews.
+/// the two actions after the views, or the view Home opens on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewCursor {
     /// Whether the Review Queue is on.
@@ -40,24 +41,18 @@ pub enum ViewCursor {
     Row(usize),
     Add,
     Restore,
-    /// Whether Home shows Suggested reviews.
-    HomeSuggestions,
-    /// The view they come from.
+    /// The view the desktop app's Home opens on.
     HomeView,
-    /// Their filter.
-    HomeFilter,
 }
 
 impl ViewCursor {
-    /// The setting of a row that is one value: the queue's switch and refresh age, and each
-    /// row of Home's Suggested reviews. `None` on a view, Add and Restore.
+    /// The setting of a row that is one value: the queue's switch and refresh age, and
+    /// the view Home opens on. `None` on a view, Add and Restore.
     pub fn row_setting(self) -> Option<SettingId> {
         match self {
             Self::QueueEnabled => Some(SettingId::ReviewQueueEnabled),
             Self::QueueRefresh => Some(SettingId::ReviewQueueRefresh),
-            Self::HomeSuggestions => Some(SettingId::ReviewQueueHomeSuggestions),
             Self::HomeView => Some(SettingId::ReviewQueueHomeView),
-            Self::HomeFilter => Some(SettingId::ReviewQueueHomeFilter),
             _ => None,
         }
     }
@@ -79,13 +74,13 @@ const QUEUE_REFRESH_HINT: &str =
 pub(super) const QUEUE_ROWS: usize = 2;
 
 /// Rows the cursor can rest on: the switch and the refresh age, every view, then Add and
-/// Restore, then the three rows of Home's Suggested reviews.
+/// Restore, then the view Home opens on.
 pub(super) fn row_count(queue: &ReviewQueueConfig) -> usize {
-    QUEUE_ROWS + rows(&queue.views).len() + 5
+    QUEUE_ROWS + rows(&queue.views).len() + 3
 }
 
 /// The setting shown at `index` of the section: the switch, the refresh age, the views as one
-/// setting on the Add row, and each row of Home's Suggested reviews.
+/// setting on the Add row, and the view Home opens on.
 pub(super) fn setting_at(queue: &ReviewQueueConfig, index: usize) -> Option<SettingId> {
     match index {
         0 => return Some(SettingId::ReviewQueueEnabled),
@@ -95,9 +90,7 @@ pub(super) fn setting_at(queue: &ReviewQueueConfig, index: usize) -> Option<Sett
     let count = QUEUE_ROWS + rows(&queue.views).len();
     match index.checked_sub(count)? {
         0 => Some(SettingId::ReviewQueueViews),
-        2 => Some(SettingId::ReviewQueueHomeSuggestions),
-        3 => Some(SettingId::ReviewQueueHomeView),
-        4 => Some(SettingId::ReviewQueueHomeFilter),
+        2 => Some(SettingId::ReviewQueueHomeView),
         _ => None,
     }
 }
@@ -115,9 +108,7 @@ impl SettingsOverlayState {
             index if index < count => Some(ViewCursor::Row(index - QUEUE_ROWS)),
             index if index == count => Some(ViewCursor::Add),
             index if index == count + 1 => Some(ViewCursor::Restore),
-            index if index == count + 2 => Some(ViewCursor::HomeSuggestions),
-            index if index == count + 3 => Some(ViewCursor::HomeView),
-            index if index == count + 4 => Some(ViewCursor::HomeFilter),
+            index if index == count + 2 => Some(ViewCursor::HomeView),
             _ => None,
         }
     }
@@ -156,28 +147,16 @@ impl SettingsOverlayState {
                 self.field_index = QUEUE_ROWS + rows(&self.draft.review_queue.views).len() + 1;
                 restored
             }
-            Some(
-                ViewCursor::QueueEnabled
-                | ViewCursor::QueueRefresh
-                | ViewCursor::HomeSuggestions
-                | ViewCursor::HomeView,
-            ) => self.step_queue_row(1),
-            Some(ViewCursor::HomeFilter) => {
-                self.editing = Some(SettingsTextEdit {
-                    label: format!("{HOME_HEADING} · {HOME_FILTER_TITLE}"),
-                    hint: HOME_FILTER_HINT.to_string(),
-                    buffer: self.draft.review_queue.home_filter.clone(),
-                    target: SettingsEditTarget::HomeFilter,
-                });
-                false
+            Some(ViewCursor::QueueEnabled | ViewCursor::QueueRefresh | ViewCursor::HomeView) => {
+                self.step_queue_row(1)
             }
             None => false,
         }
     }
 
     /// `←` / `→` (and `Enter`) on a row that steps: the queue on or off, its refresh age a
-    /// minute shorter or longer, Home's Suggested reviews shown or hidden, the view before or
-    /// after. Returns whether the draft changed.
+    /// minute shorter or longer, the view Home opens on the one before or after. Returns
+    /// whether the draft changed.
     pub fn step_queue_row(&mut self, delta: i32) -> bool {
         let cursor = self.view_cursor();
         let queue = &mut self.draft.review_queue;
@@ -195,10 +174,6 @@ impl SettingsOverlayState {
                 ) as u32;
                 queue.refresh_after_minutes != before
             }
-            Some(ViewCursor::HomeSuggestions) => {
-                queue.home_suggestions = !queue.home_suggestions;
-                true
-            }
             Some(ViewCursor::HomeView) => {
                 let next = step_home_view(&queue.home_view, &queue.views, delta >= 0);
                 let changed = next != queue.home_view;
@@ -209,13 +184,7 @@ impl SettingsOverlayState {
         }
     }
 
-    /// `Enter` in the filter prompt of Suggested reviews: written as typed but trimmed, since
-    /// one that cannot be read is left out by Home and said under its row.
-    pub(super) fn commit_home_filter(&mut self, value: String) {
-        self.draft.review_queue.home_filter = value.trim().to_string();
-    }
-
-    /// The views of the draft changed from `before`: the view Suggested reviews come from
+    /// The views of the draft changed from `before`: the view Home opens on
     /// follows a rename and is let go of with its view.
     fn views_changed_from(&mut self, before: &[QueueView]) {
         let queue = &mut self.draft.review_queue;
@@ -263,6 +232,53 @@ impl SettingsOverlayState {
         }
     }
 
+    /// The query of the view being added or edited is what is typed.
+    pub(crate) fn types_view_query(&self) -> bool {
+        self.editing
+            .as_ref()
+            .is_some_and(|edit| edit.target == SettingsEditTarget::QueueViewQuery)
+    }
+
+    /// A key in the query prompt that its list of what can be typed takes: `?` lists every
+    /// filter, `Tab` completes, the arrows and `Enter` choose and take, and `Esc` closes the
+    /// list alone. Returns whether it was one.
+    pub(crate) fn query_help_key(&mut self, msg: &Msg) -> bool {
+        if !self.types_view_query() {
+            return false;
+        }
+        let help = &mut self.query_help;
+        let written = match msg {
+            Msg::OverlayTab => help.complete(),
+            Msg::OverlayConfirm if help.has_chosen() => help.take(None),
+            Msg::OverlayCancel if help.is_open() => {
+                help.close();
+                None
+            }
+            Msg::MoveDown | Msg::MoveUp if help.is_open() => {
+                help.step(matches!(msg, Msg::MoveDown));
+                None
+            }
+            Msg::OverlayChar('?') if help.asks_here() => {
+                help.ask();
+                None
+            }
+            _ => return false,
+        };
+        if let (Some(text), Some(edit)) = (written, &mut self.editing) {
+            edit.buffer = text;
+        }
+        true
+    }
+
+    /// The query may have changed: works out what can be typed next, for a queue that holds
+    /// `listed`, or that no query is typed any more.
+    pub(crate) fn follow_view_query(&mut self, listed: Option<&Listed>) {
+        match (&self.editing, listed) {
+            (Some(edit), Some(listed)) => self.query_help.follow(&edit.buffer, listed),
+            _ => self.query_help = FilterHelp::default(),
+        }
+    }
+
     /// The prompt of the query of the view being added or edited.
     fn view_query_prompt(&self) -> SettingsTextEdit {
         SettingsTextEdit {
@@ -307,6 +323,8 @@ impl SettingsOverlayState {
             .notice
             .as_ref()
             .map_or_else(|| QUERY_HINT.to_string(), |notice| notice.text.clone());
+        // What is typed is judged as it stands now.
+        self.query_help.close();
         self.editing = Some(
             if self
                 .views
@@ -330,19 +348,45 @@ impl SettingsOverlayState {
 
 /// What the query prompt says under what is typed: the hint while it is empty, else what the
 /// query does or what is wrong with it. The second value says whether it is a problem.
-pub(super) fn query_prompt_hint(buffer: &str) -> (String, bool) {
+pub(super) fn query_prompt_hint(
+    st: &SettingsOverlayState,
+    edit: &SettingsTextEdit,
+) -> (String, bool) {
+    let buffer = edit.buffer.as_str();
+    // `Enter` refused this very text.
+    if edit.hint != QUERY_HINT && st.views.draft.query == buffer {
+        return (
+            match st.query_help.sentence(true) {
+                Some(sentence) => format!("The query cannot be used: {sentence}"),
+                None => edit.hint.clone(),
+            },
+            true,
+        );
+    }
     if buffer.trim().is_empty() {
-        return (QUERY_HINT.to_string(), false);
+        return (format!("{QUERY_HINT} · {TYPING_HINT}"), false);
+    }
+    if st.query_help.is_unfinished() {
+        return (TYPING_HINT.to_string(), false);
+    }
+    if let Some(sentence) = st.query_help.sentence(true) {
+        return (sentence, true);
     }
     let check = check_query(buffer);
     (check.sentence().to_string(), check.problem().is_some())
 }
 
 /// The query being typed, with the term a problem is about marked.
-pub(super) fn query_prompt_spans<'a>(buffer: &str, theme: &TuiTheme) -> Vec<Span<'a>> {
+pub(super) fn query_prompt_spans<'a>(
+    st: &SettingsOverlayState,
+    buffer: &str,
+    theme: &TuiTheme,
+) -> Vec<Span<'a>> {
     let typed = Style::default().fg(theme.ink).add_modifier(Modifier::BOLD);
     match check_query(buffer) {
-        QueryCheck::Problem(problem) if !buffer.trim().is_empty() => {
+        QueryCheck::Problem(problem)
+            if !buffer.trim().is_empty() && !st.query_help.is_unfinished() =>
+        {
             let (before, marked, after) = problem.split(buffer);
             vec![
                 Span::styled(before.to_string(), typed),
@@ -358,7 +402,7 @@ pub(super) fn query_prompt_spans<'a>(buffer: &str, theme: &TuiTheme) -> Vec<Span
 }
 
 /// Appends the section body: the queue's switch and refresh age, the views with what each is,
-/// the keys, Add, Restore, Home's Suggested reviews, what the last action did, and what a view
+/// the keys, Add, Restore, the view Home opens on, what the last action did, and what a view
 /// is.
 pub(super) fn push_lines<'a>(
     lines: &mut Vec<Line<'a>>,
@@ -440,44 +484,14 @@ pub(super) fn push_lines<'a>(
         },
     ));
 
-    // Home's Suggested reviews, in the desktop app.
+    // The view the desktop app's Home opens on.
     lines.push(Line::raw(""));
     lines.push(Line::styled(format!("   {HOME_HEADING}"), heading));
     lines.push(field_row(
         first + rows.len() + 2,
-        HOME_SHOW_TITLE,
-        if queue.home_suggestions {
-            "[✓] On".to_string()
-        } else {
-            "[ ] Off".to_string()
-        },
-        HOME_SHOW_HINT,
-    ));
-    lines.push(field_row(
-        first + rows.len() + 3,
         HOME_VIEW_TITLE,
         format!("‹ {} ›", home_view_label(&queue.home_view, &queue.views)),
         HOME_VIEW_HINT,
-    ));
-    let filter = queue.home_filter.trim();
-    lines.push(field_row(
-        first + rows.len() + 4,
-        HOME_FILTER_TITLE,
-        if filter.is_empty() {
-            "none".to_string()
-        } else {
-            filter.to_string()
-        },
-        HOME_FILTER_HINT,
-    ));
-    let (check, color) = match check_home_filter(filter) {
-        None => (HOME_FILTER_EMPTY.to_string(), theme.muted),
-        Some(Ok(())) => (HOME_FILTER_READ.to_string(), theme.muted),
-        Some(Err(problem)) => (problem.message, theme.crit),
-    };
-    lines.push(Line::styled(
-        format!("     {check}"),
-        Style::default().fg(color),
     ));
 
     if let Some(notice) = &form.notice {

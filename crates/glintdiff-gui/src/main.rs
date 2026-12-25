@@ -7,7 +7,7 @@
 //!
 //! Headless snapshot examples (only in a build with `--features tooling`):
 //!   glintdiff-gui --repo . --snap diff.png --scene diff --theme dark --size 1320x820 --scale 2
-//!   glintdiff-gui --repo . --snap inspector.png --scene inspector --theme light --size 1320x820 --scale 2
+//!   glintdiff-gui --repo . --snap overview.png --scene overview --theme light --size 1320x820 --scale 2
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::AtomicBool;
@@ -52,6 +52,7 @@ fn parse_args() -> Args {
 
     let repo_given = selection.repo.is_some();
     let repo_path = selection.repo_path();
+    let part = selection.range_part();
     // Naming every field makes a switch added to the shared definition a compile error here
     // until this app uses it.
     let ReviewSelection {
@@ -105,7 +106,7 @@ fn parse_args() -> Args {
             ) {
                 Ok(opened) => {
                     eprintln!("{}", opened.summary());
-                    cfg.target = opened.target;
+                    cfg.target = opened.target.with_part(part);
                 }
                 Err(e) => {
                     eprintln!("glintdiff-gui: {e}");
@@ -268,6 +269,7 @@ fn main() {
         // native menu bar.
         if !headless {
             state = state
+                .with_window_layout()
                 .with_recent_repositories()
                 .with_review_queue()
                 .with_crash_check()
@@ -282,10 +284,13 @@ fn main() {
     // Ask before quitting or closing the last window when unsaved drafts or active assistant
     // work would be lost; never block OS logout/shutdown (`QuitReason::SessionEnd`).
     .on_quit_request_with_reason(quit_ui::on_quit_request)
-    // Quitting normally: cancel any active assistant task and clear the reports of panics that
-    // were caught in this run, unless the user was shown one (a preview that failed).
+    // Quitting normally: cancel any active assistant task, finish the writes of the settings and
+    // clear the reports of panics that were caught in this run, unless the user was shown one (a
+    // preview that failed).
     .on_quit(|s: &mut AppState, _| {
         s.assistant_runners.cancel();
+        s.finish_settings_writes();
+        s.finish_window_layout();
         s.quitting_updater();
         crash::discard_reports_of_this_run();
     })

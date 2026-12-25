@@ -101,9 +101,40 @@ pub struct IssueReference {
     pub kind: ReferenceKind,
     /// Where it was found, highest priority first.
     pub sources: Vec<ReferenceSource>,
+    /// Whoever wrote it said that the change belongs to it: a word such as `Fixes` or `Refs`
+    /// stands before it somewhere, or it is an issue tracker's key that a commit's subject
+    /// starts with or has as its scope.
+    #[serde(default)]
+    pub named: bool,
 }
 
 impl IssueReference {
+    /// Whether this reference can be the issue of the review without the reviewer saying so.
+    ///
+    /// The branch name and the pull request are about the review as a whole. A commit message
+    /// is not: the number a host puts at the end of a squash merge (`Title (#177)`) is the
+    /// pull request that was merged, and a key mentioned in passing can be anything. There
+    /// only what ties the change to the issue counts ([`Self::named`]).
+    pub fn can_be_primary(&self) -> bool {
+        self.named
+            || self.sources.iter().any(|source| match source {
+                ReferenceSource::Branch
+                | ReferenceSource::PrTitle
+                | ReferenceSource::PrDescription => true,
+                ReferenceSource::CommitSubject | ReferenceSource::CommitBody => false,
+            })
+    }
+
+    /// Whether it was found in commit messages only.
+    pub fn only_in_commits(&self) -> bool {
+        self.sources.iter().all(|source| {
+            matches!(
+                source,
+                ReferenceSource::CommitSubject | ReferenceSource::CommitBody
+            )
+        })
+    }
+
     /// "branch name, commit subject".
     pub fn sources_label(&self) -> String {
         self.sources
@@ -118,7 +149,8 @@ impl IssueReference {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", content = "key", rename_all = "snake_case")]
 pub enum IssuePin {
-    /// No choice made: the primary issue is the highest-priority reference.
+    /// No choice made: the primary issue is the highest-priority reference that can be one
+    /// ([`IssueReference::can_be_primary`]).
     #[default]
     Auto,
     /// This key is the primary issue, whatever was found.
@@ -153,7 +185,8 @@ impl PrimaryIssue {
 }
 
 /// The primary issue of a review: the pinned key, nothing when cleared, otherwise the first
-/// (highest-priority) reference.
+/// (highest-priority) reference that can be one. A review without such a reference has no
+/// primary issue; none is guessed.
 pub fn primary_issue(
     references: &[IssueReference],
     pin: &IssuePin,
@@ -177,12 +210,15 @@ pub fn primary_issue(
                 sources,
             })
         }
-        IssuePin::Auto => references.first().map(|r| PrimaryIssue {
-            key: r.key.clone(),
-            url: r.url.clone(),
-            pinned: false,
-            sources: r.sources.clone(),
-        }),
+        IssuePin::Auto => references
+            .iter()
+            .find(|r| r.can_be_primary())
+            .map(|r| PrimaryIssue {
+                key: r.key.clone(),
+                url: r.url.clone(),
+                pinned: false,
+                sources: r.sources.clone(),
+            }),
     }
 }
 
@@ -721,10 +757,12 @@ pub fn collect_references(
 ) -> Vec<IssueReference> {
     let own_pr_key = own_pr.map(|n| format!("#{n}"));
     let mut out: Vec<IssueReference> = Vec::new();
+    // `keyword` is widened here to whatever ties the change to a reference.
     let mut add = |source: ReferenceSource, mut matches: Vec<ReferenceMatch>| {
-        // A reference after `Fixes` or `Refs` says more than one mentioned in passing.
+        // Such a reference says more than one mentioned in passing.
         matches.sort_by_key(|m| !m.keyword);
         for m in matches {
+            let named = m.keyword;
             let mut r = m.reference;
             if r.kind == ReferenceKind::GitHub && Some(&r.key) == own_pr_key.as_ref() {
                 continue;
@@ -736,6 +774,7 @@ pub fn collect_references(
             }
             r.url = r.url.filter(|u| is_http_url(u));
             if let Some(existing) = out.iter_mut().find(|e| e.key == r.key) {
+                existing.named |= named;
                 if !existing.sources.contains(&source) {
                     existing.sources.push(source);
                 }
@@ -748,6 +787,7 @@ pub fn collect_references(
                     url: r.url,
                     kind: r.kind,
                     sources: vec![source],
+                    named,
                 });
             }
         }
@@ -764,15 +804,50 @@ pub fn collect_references(
         );
     }
     for (subject, _) in commits {
-        add(
-            ReferenceSource::CommitSubject,
-            resolver.find_in_text(subject),
-        );
+        let mut found = resolver.find_in_text(subject);
+        for m in &mut found {
+            m.keyword |= heads_subject(subject, m);
+        }
+        add(ReferenceSource::CommitSubject, found);
     }
     for (_, body) in commits {
         add(ReferenceSource::CommitBody, resolver.find_in_text(body));
     }
     out
+}
+
+/// Whether the commit subject `subject` is headed by the issue tracker key `m`: `PROJ-1: …`,
+/// `PROJ-1 …`, `[PROJ-1] …` or `feat(PROJ-1): …`. A GitHub number never is: hosts write
+/// those into subjects themselves. A key that no pattern vouches for (`UTF-8`) is one only with
+/// the punctuation.
+fn heads_subject(subject: &str, m: &ReferenceMatch) -> bool {
+    if m.is_url || m.reference.kind == ReferenceKind::GitHub {
+        return false;
+    }
+    let (before, after) = (&subject[..m.range.start], &subject[m.range.end..]);
+    match before.trim_start() {
+        "" => {
+            after.starts_with(':')
+                || (m.reference.kind == ReferenceKind::Pattern
+                    && (after.is_empty() || after.starts_with(char::is_whitespace)))
+        }
+        "[" => after.starts_with(']'),
+        "(" => after.starts_with(')'),
+        before => {
+            // `type(scope): …`, `type(scope)!: …`
+            let Some((kind, scope)) = before.split_once('(') else {
+                return false;
+            };
+            let Some((rest, title)) = after.split_once(')') else {
+                return false;
+            };
+            !kind.is_empty()
+                && kind.chars().all(|c| c.is_alphanumeric() || c == '-')
+                && !scope.contains(')')
+                && !rest.contains('(')
+                && title.strip_prefix('!').unwrap_or(title).starts_with(':')
+        }
+    }
 }
 
 /// The issue number of a `#37` key of the repository's own GitHub remote.
@@ -1516,6 +1591,78 @@ mod tests {
 
         assert_eq!(primary_issue(&refs, &IssuePin::Cleared, &r), None);
         assert_eq!(primary_issue(&[], &IssuePin::Auto, &r), None);
+    }
+
+    #[test]
+    fn a_commit_message_names_the_issue_only_with_a_word() {
+        let r = resolver();
+        let primary = |commits: &[(&str, &str)]| {
+            let refs = collect_references(&r, "tidy-up", None, None, commits, None);
+            (
+                refs.len(),
+                primary_issue(&refs, &IssuePin::Auto, &r).map(|p| p.key),
+            )
+        };
+        // The pull request a squash merge or a merge came from is not an issue.
+        assert_eq!(primary(&[("feat: new pane (#177)", "")]), (1, None));
+        assert_eq!(
+            primary(&[("Merge pull request #177 from acme/pane", "")]),
+            (1, None)
+        );
+        // Neither is a key somebody mentions.
+        assert_eq!(primary(&[("like PROJ-9 did", "See #37")]), (2, None));
+        // A word that says so makes it one, also when others were mentioned before it.
+        assert_eq!(
+            primary(&[("feat: new pane (#177)", "Fixes #12")]),
+            (2, Some("#12".to_string()))
+        );
+        // An issue tracker's key at the head of a subject, or as its scope, is one.
+        for subject in [
+            "PROJ-9: harden auth",
+            "PROJ-9 harden auth",
+            "[PROJ-9] harden auth",
+            "feat(PROJ-9): harden auth",
+            "feat(auth/PROJ-9)!: harden auth",
+        ] {
+            let found = primary(&[(subject, "")]);
+            assert_eq!(found, (1, Some("PROJ-9".to_string())), "{subject}");
+        }
+        for subject in [
+            "revert(auth): undo (PROJ-9): again",
+            "harden auth (PROJ-9)",
+            "as (PROJ-9) said: harden auth",
+            "#37: harden auth",
+            "[#37] harden auth",
+            "feat(#37): harden auth",
+        ] {
+            assert_eq!(primary(&[(subject, "")]), (1, None), "{subject}");
+        }
+        // Without a pattern the punctuation has to say it: `UTF-8` is no key.
+        let guess = LinkResolver::new(Vec::new(), None);
+        for (subject, named) in [("UTF-8 names", false), ("PROJ-9: names", true)] {
+            let refs = collect_references(&guess, "tidy", None, None, &[(subject, "")], None);
+            assert_eq!(refs[0].can_be_primary(), named, "{subject}");
+        }
+        // The same key mentioned first and named later is one reference that is named.
+        assert_eq!(
+            primary(&[("PROJ-9 again", ""), ("done", "Refs: PROJ-9")]),
+            (1, Some("PROJ-9".to_string()))
+        );
+        // A pull request that mentions an issue is enough.
+        let refs = collect_references(
+            &r,
+            "tidy-up",
+            Some("New pane for PROJ-4"),
+            None,
+            &[("x", "Fixes #12")],
+            None,
+        );
+        assert_eq!(
+            primary_issue(&refs, &IssuePin::Auto, &r).map(|p| p.key),
+            Some("PROJ-4".to_string())
+        );
+        assert!(!refs[0].only_in_commits());
+        assert!(refs[1].only_in_commits());
     }
 
     #[test]

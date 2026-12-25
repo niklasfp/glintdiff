@@ -27,11 +27,14 @@ use glintdiff_core::cli_args::{self, QueueSelection, ReviewArgs, ReviewSelection
 use glintdiff_core::config::{AppConfig, UpdateChannel};
 use glintdiff_core::config_paths::ConfigPaths;
 use glintdiff_core::crash;
-use glintdiff_core::export::{ExportFormat, ExportOptions, render_export};
+use glintdiff_core::export::{ExportFormat, ExportOptions, ExportProgress, render_export};
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::providers::ExternalReviewContext;
-use glintdiff_core::pull_request::{open_pull_request, review_branch, review_phrase, review_title};
+use glintdiff_core::pull_request::{
+    open_pull_request, review_branch, review_phrase, review_title, without_pull_request,
+};
 use glintdiff_core::references::IssuePin;
+use glintdiff_core::review_scope::scope_note;
 use glintdiff_core::updates::{
     self, APP_NAME, ARTIFACT_NAME, ManifestBuildInput, UpdateCheckOutcome, UpdateCheckRequest,
     UpdateProduct, UpdateStatus,
@@ -578,7 +581,7 @@ fn run_assistant(
 enum Launch {
     Queue(QueueSelection),
     Update {
-        command: Option<UpdateCommands>,
+        command: Option<Box<UpdateCommands>>,
         channel: Option<CliUpdateChannel>,
         json: bool,
     },
@@ -610,7 +613,7 @@ where
             ));
         }
         return Ok(Launch::Update {
-            command,
+            command: command.map(Box::new),
             channel,
             json,
         });
@@ -833,7 +836,7 @@ fn main() -> Result<()> {
             command,
             channel,
             json,
-        } => return run_update(command, channel, json),
+        } => return run_update(command.map(|command| *command), channel, json),
         Launch::Review(cli, selection) => (*cli, *selection),
     };
     // Only the terminal UI keeps crash reports: a subcommand's panic is said on stderr, where a
@@ -849,6 +852,7 @@ fn main() -> Result<()> {
         crash::note_repository_path(&selection.repo_path());
     }
     let repo_path = selection.repo_path();
+    let part = selection.range_part();
     // Naming every field makes a switch added to the shared definition a compile error here
     // until this app uses it.
     let ReviewSelection {
@@ -886,7 +890,7 @@ fn main() -> Result<()> {
                 open_pull_request(&repo_path, &reference, &config, &AtomicBool::new(false))?;
             eprintln!("{}", opened.summary());
             startup_notice = Some(opened.summary());
-            opened.target
+            opened.target.with_part(part)
         }
         None => target,
     };
@@ -907,6 +911,8 @@ fn main() -> Result<()> {
                     "branch": review_branch(&ws.context, external.pull_request.as_ref()),
                     "base_ref": ws.context.base_ref,
                     "target": ws.target.label(),
+                    // Which part of the review the files are, when they are not all of it.
+                    "shown": scope_note(&ws.target, &ws.context, &summary),
                     "total_files": summary.total_files,
                     "reviewed_files": summary.reviewed_files,
                     "stale_files": summary.stale_files,
@@ -947,6 +953,10 @@ fn main() -> Result<()> {
                 for line in issue_lines(&external) {
                     println!("{line}");
                 }
+                let note = scope_note(&ws.target, &ws.context, &summary);
+                if let Some(note) = note.filter(|_| !ws.target.is_checked_out()) {
+                    println!("{note}");
+                }
                 println!(
                     "Progress: {}/{} reviewed · {} stale · {} flagged · {} open / {} addressed notes (+{} -{})",
                     summary.reviewed_files,
@@ -969,7 +979,7 @@ fn main() -> Result<()> {
                     };
                     println!(
                         "  [{}] {} {:<30} {:<40} {}",
-                        entry.status.badge(),
+                        entry.badge(),
                         entry.stat.kind.badge(),
                         entry.effective_bucket.label(),
                         entry.stat.path,
@@ -1004,6 +1014,10 @@ fn main() -> Result<()> {
                             println!("  {note}");
                         }
                     }
+                    // Why it was not looked for is among the warnings.
+                    None if without_pull_request(&ws.context, &ws.target).is_some() => {
+                        println!("  PR: not looked up for {}", review_phrase(&ws.context));
+                    }
                     None => println!("  PR: none found for {}", review_phrase(&ws.context)),
                 }
                 let lines = issue_lines(&report.context);
@@ -1024,7 +1038,7 @@ fn main() -> Result<()> {
             output,
         }) => {
             let ws = ReviewWorkspace::open(&repo_path, base.as_deref(), target)?;
-            let (entries, _) = ws.load_file_entries()?;
+            let (entries, summary) = ws.load_file_entries()?;
             let comments = ws.store.list_comments(ws.session.id, None)?;
             let external = ws.load_cached_external_context().unwrap_or_default();
             let file_pairs: Vec<_> = entries.iter().map(|e| (&e.stat, e.status)).collect();
@@ -1037,6 +1051,12 @@ fn main() -> Result<()> {
                 include_resolved,
                 include_file_summary: true,
                 labels: comment_labels(&ConfigPaths::resolve().load().unwrap_or_default()),
+                progress: Some(ExportProgress::of(
+                    &ws.target,
+                    &ws.context,
+                    &summary,
+                    &entries,
+                )),
                 ..ExportOptions::default()
             };
             let rendered = render_export(&ws.context, &file_pairs, &comments, &external, &opts)?;

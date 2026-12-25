@@ -25,6 +25,7 @@ use glintdiff_core::settings_changes::{
 };
 use glintdiff_core::trusted_worktrees::{self, TrustedList};
 
+use crate::filter_help::FilterHelp;
 use crate::state::AppModel;
 use crate::theme::TuiTheme;
 use crate::view::{border_track, render_scrollbar};
@@ -193,8 +194,6 @@ pub enum SettingsEditTarget {
     QueueViewName,
     /// The query of the Review Queue view being added or edited.
     QueueViewQuery,
-    /// The filter of Home's Suggested reviews (`[review_queue] home_filter`).
-    HomeFilter,
 }
 
 /// Active inline text editor prompt inside the Settings modal.
@@ -234,10 +233,15 @@ pub struct SettingsOverlayState {
     /// The Review Queue view being added or edited, and what the last action did. The views
     /// themselves are `draft.review_queue.views`.
     pub views: ViewForm,
+    /// What can be typed next into the query of that view, and which of it is chosen.
+    pub(crate) query_help: FilterHelp,
     /// The worktrees trusted for Code Mode, as last read. Not part of `draft`: "Stop
     /// trusting" is written at once.
     pub trusted: TrustedList,
     pub validation_errors: Vec<ValidationIssue>,
+    /// Whether the draft is being written: until the answer is there it is not edited, so what
+    /// is saved is what is shown.
+    pub saving: bool,
     /// Whether saving would write anything, as counted by `tracker`.
     pub dirty: bool,
     /// Defaults, the saved config and the draft as opened: the fixed sides every row is
@@ -258,11 +262,11 @@ impl SettingsOverlayState {
         // differs from the saved config start out as session overrides. `[ui.animations]` and
         // `[ui] renderer` are the desktop app's and have no rows here, so the tracker ignores
         // and preserves them.
-        let tracker = Arc::new(ChangeTracker::with_scope(
-            &model.config,
-            &draft,
-            Scope::Terminal,
-        ));
+        let from_switch = model.command_line_theme.as_ref() == Some(&model.theme_spec);
+        let tracker = Arc::new(
+            ChangeTracker::with_scope(&model.config, &draft, Scope::Terminal)
+                .given_on_command_line(from_switch.then_some(SettingId::Theme)),
+        );
         let mut st = Self {
             tracker,
             section: SettingsSection::General,
@@ -281,8 +285,10 @@ impl SettingsOverlayState {
             confirm_remove: None,
             labels: LabelForm::default(),
             views: ViewForm::default(),
+            query_help: FilterHelp::default(),
             trusted: model.trusted.list().clone(),
             validation_errors: Vec::new(),
+            saving: false,
             dirty: false,
         };
         // An import started before Settings was last closed may still be running.
@@ -388,7 +394,7 @@ impl SettingsOverlayState {
                 .then_some(SettingId::CommentLabels),
             SettingsSection::Editor => (index == 0).then_some(SettingId::EditorCommand),
             // The list is one setting: its change marker is on the Add row, after the views;
-            // the rows of Home's Suggested reviews are a setting each.
+            // the switch, the refresh age and the view Home opens on are a setting each.
             SettingsSection::QueueViews => views::setting_at(&self.draft.review_queue, index),
             SettingsSection::Providers => self
                 .providers
@@ -640,7 +646,6 @@ impl SettingsOverlayState {
             SettingsEditTarget::CommentLabel => self.commit_label_edit(edit, trimmed),
             SettingsEditTarget::QueueViewName => self.commit_view_name(edit, trimmed),
             SettingsEditTarget::QueueViewQuery => self.commit_view_query(edit, trimmed),
-            SettingsEditTarget::HomeFilter => self.commit_home_filter(trimmed),
             SettingsEditTarget::Provider { kind, field } => {
                 let setup = self.providers.get_mut(kind);
                 setup.set_value(field, &trimmed);
@@ -724,6 +729,37 @@ fn state_color(t: &TuiTheme, state: SettingState) -> ratatui::style::Color {
     }
 }
 
+/// The line that is typed into in the footer, and what is said under it.
+fn prompt_lines(
+    settings: &SettingsOverlayState,
+    edit: &SettingsTextEdit,
+    t: &TuiTheme,
+) -> (Line<'static>, Line<'static>) {
+    let mut typed = vec![Span::styled(
+        format!(" {}: ", edit.label),
+        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+    )];
+    // A view's query says as it is typed what it does, or what is wrong with it.
+    let (hint, problem) = if edit.target == SettingsEditTarget::QueueViewQuery {
+        typed.extend(views::query_prompt_spans(settings, &edit.buffer, t));
+        typed.push(Span::styled("▏", Style::default().fg(t.ink)));
+        views::query_prompt_hint(settings, edit)
+    } else {
+        typed.push(Span::styled(
+            format!("{}▏", edit.buffer),
+            Style::default().fg(t.ink).add_modifier(Modifier::BOLD),
+        ));
+        (edit.hint.clone(), false)
+    };
+    (
+        Line::from(typed),
+        Line::styled(
+            format!(" {hint}  [Enter: apply · Esc: cancel]"),
+            Style::default().fg(if problem { t.crit } else { t.muted }),
+        ),
+    )
+}
+
 /// Renders the interactive Settings modal overlay in $O(\text{viewport})$ time.
 pub fn render_settings_overlay(
     model: &AppModel,
@@ -771,6 +807,10 @@ pub fn render_settings_overlay(
                 format!(" {}", autolink_settings::REMOVE_WARNING),
             ]
         });
+    let prompt = settings
+        .editing
+        .as_ref()
+        .map(|edit| prompt_lines(settings, edit, t));
     let footer_height = match &remove_question {
         Some(lines) => {
             let width = usize::from(inner.width.max(1));
@@ -781,8 +821,16 @@ pub fn render_settings_overlay(
             // One more for the rule above; the section body keeps at least four rows.
             (rows + 1).min(usize::from(inner.height.saturating_sub(6)).max(3)) as u16
         }
-        None if settings.editing.is_some() => 3,
-        None => 2,
+        None => match &prompt {
+            // The hint is wrapped, so that neither a correction nor the keys are cut off.
+            Some((_, hint)) => {
+                let rows = Paragraph::new(hint.clone())
+                    .wrap(Wrap { trim: false })
+                    .line_count(inner.width);
+                (rows.max(1) + 2).min(usize::from(inner.height.saturating_sub(6)).max(3)) as u16
+            }
+            None => 2,
+        },
     };
 
     let show_search_bar = settings.searching || !settings.search_query.is_empty();
@@ -988,35 +1036,33 @@ pub fn render_settings_overlay(
                 .wrap(Wrap { trim: false }),
             v_chunks[2],
         );
-    } else if let Some(ref edit) = settings.editing {
-        let mut typed = vec![Span::styled(
-            format!(" {}: ", edit.label),
-            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-        )];
-        // A view's query says as it is typed what it does, or what is wrong with it.
-        let (hint, problem) = if edit.target == SettingsEditTarget::QueueViewQuery {
-            typed.extend(views::query_prompt_spans(&edit.buffer, t));
-            typed.push(Span::styled("▏", Style::default().fg(t.ink)));
-            views::query_prompt_hint(&edit.buffer)
-        } else {
-            typed.push(Span::styled(
-                format!("{}▏", edit.buffer),
-                Style::default().fg(t.ink).add_modifier(Modifier::BOLD),
-            ));
-            (edit.hint.clone(), false)
-        };
-        let lines = vec![
-            Line::styled(
-                "─".repeat(v_chunks[2].width as usize),
-                Style::default().fg(t.border),
-            ),
-            Line::from(typed),
-            Line::styled(
-                format!(" {hint}  [Enter: apply · Esc: cancel]"),
-                Style::default().fg(if problem { t.crit } else { t.muted }),
-            ),
-        ];
-        frame.render_widget(Paragraph::new(lines).style(t.surface_style()), v_chunks[2]);
+    } else if let Some((typed, hint)) = prompt {
+        let rule = Line::styled(
+            "─".repeat(v_chunks[2].width as usize),
+            Style::default().fg(t.border),
+        );
+        // Where there is no room for both, what is typed shows and the hint does not.
+        let [typed_area, hint_area] =
+            Layout::vertical([Constraint::Length(2), Constraint::Fill(1)]).areas(v_chunks[2]);
+        frame.render_widget(
+            Paragraph::new(vec![rule, typed]).style(t.surface_style()),
+            typed_area,
+        );
+        frame.render_widget(
+            Paragraph::new(hint)
+                .style(t.surface_style())
+                .wrap(Wrap { trim: false }),
+            hint_area,
+        );
+        if settings.types_view_query() {
+            // Over the section, right above the line it is about.
+            let room = Rect {
+                x: v_chunks[1].x + 1,
+                width: v_chunks[1].width.saturating_sub(2),
+                ..v_chunks[1]
+            };
+            settings.query_help.render(t, None, frame, room, true);
+        }
     } else {
         let status_line = if let Some(first_err) = settings
             .validation_errors
@@ -1229,7 +1275,10 @@ fn build_section_lines<'a>(
         ];
         // A changed row says what changed instead of repeating its usage hint, which keeps
         // it on one line.
-        if let Some(id) = settings.setting_at(idx).filter(|_| !state.is_default()) {
+        let id = settings.setting_at(idx);
+        if let Some(note) = id.and_then(|id| settings.tracker.switch_note(&settings.draft, id)) {
+            spans.push(Span::styled(format!("  {note}"), hint_style));
+        } else if let Some(id) = id.filter(|_| !state.is_default()) {
             spans.push(Span::styled(
                 format!("  {}", settings.tracker.hint(id, state)),
                 Style::default().fg(state_color(t, state)),
@@ -1302,7 +1351,7 @@ fn build_section_lines<'a>(
                 WORKSPACE_ROW,
                 "Remember recent repositories",
                 bool_badge(draft.ui.remember_recent_repositories),
-                "start page, Open Recent, Review Queue clones",
+                "Home, Open Recent, Review Queue clones",
             ));
             lines.push(field_row(
                 WORKSPACE_ROW + 1,
@@ -1486,6 +1535,14 @@ fn build_section_lines<'a>(
                     };
                     lines.push(field_row(idx, info.label, value, &hint));
                     idx += 1;
+                    if field == SetupField::McpServer
+                        && let Some(said) = setup.login_removed_by(raw)
+                    {
+                        lines.push(Line::styled(
+                            format!("     ! {said}"),
+                            Style::default().fg(t.warn),
+                        ));
+                    }
                 }
                 lines.push(Line::styled(
                     format!("     {}", setup.help()),

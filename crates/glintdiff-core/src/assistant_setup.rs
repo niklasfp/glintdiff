@@ -199,6 +199,10 @@ impl AssistantField {
     }
 }
 
+/// What the status line says when an agent was stopped because Settings names another one now
+/// ([`crate::config::AssistantConfig::agent`]).
+pub const AGENT_CHANGED_MESSAGE: &str = "Stopped the agent: the assistant was changed in Settings.";
+
 /// Words a settings search finds the "Allow Code Mode" row by, next to what it says.
 pub const CODE_MODE_SEARCH_TERMS: &str = "allow code mode agent edit files run commands";
 
@@ -499,6 +503,53 @@ pub fn help(cfg: &AssistantConfig) -> &'static str {
     }
 }
 
+/// Whether an agent was chosen and nothing says how to start it: `config.toml` refuses that.
+/// An app that applies each choice at once keeps it in its form until there is a command.
+pub fn agent_is_open(cfg: &AssistantConfig) -> bool {
+    cfg.backend == AssistantBackend::Acp && cfg.acp.command.trim().is_empty()
+}
+
+/// `cfg` as the form shows it while an agent is being chosen that has no command yet.
+pub fn with_open_agent(cfg: &AssistantConfig) -> AssistantConfig {
+    let mut shown = cfg.clone();
+    shown.backend = AssistantBackend::Acp;
+    shown.acp.command.clear();
+    shown
+}
+
+/// The program a command starts, for a sentence that names it: a command line can hold a key,
+/// before the program and behind it.
+pub fn program_name(command: &str) -> String {
+    let is_variable = |word: &String| {
+        word.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    };
+    let words = crate::provider_setup::split_command_line(command);
+    let mut words = words.into_iter().skip_while(is_variable);
+    let program = words.next().unwrap_or_default();
+    let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
+    name.to_string()
+}
+
+/// What the form says while [`agent_is_open`]: what is missing, and what answers until then.
+pub fn open_agent_note(in_use: &AssistantConfig) -> String {
+    let until = match in_use.backend {
+        AssistantBackend::Off => "The assistant stays off until then.".to_string(),
+        AssistantBackend::Acp if agent_is_open(in_use) => {
+            "The assistant cannot answer until then.".to_string()
+        }
+        AssistantBackend::Acp => {
+            format!(
+                "“{}” stays in use until then.",
+                program_name(&in_use.acp.command)
+            )
+        }
+        backend => format!("{} stays in use until then.", backend.short_label()),
+    };
+    format!("Pick an agent or enter the command that starts it. {until}")
+}
+
 /// What is still missing before the selected backend can work, if anything.
 pub fn problem(cfg: &AssistantConfig) -> Option<&'static str> {
     match cfg.backend {
@@ -522,6 +573,22 @@ pub fn problem(cfg: &AssistantConfig) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+
+/// [`problem`] for a view that asks in every frame: it never looks into the keychain, so a key
+/// that is kept there counts as set.
+pub fn problem_at_a_glance(cfg: &AssistantConfig) -> Option<&'static str> {
+    let key = match cfg.backend {
+        AssistantBackend::Anthropic => cfg.anthropic.api_key_env.as_deref(),
+        AssistantBackend::OpenAi => cfg.openai.api_key_env.as_deref(),
+        _ => None,
+    };
+    let in_keychain = key.is_some_and(|key| key.trim_start().starts_with("keychain:"));
+    let model_missing = cfg.backend == AssistantBackend::OpenAi && cfg.openai.model.trim() == "";
+    if in_keychain && !model_missing {
+        return None;
+    }
+    problem(cfg)
 }
 
 /// Resolution status of a secret reference field, falling back to the backend's default
@@ -549,6 +616,44 @@ pub fn secret_status(cfg: &AssistantConfig, field: AssistantField) -> SecretStat
 mod tests {
     use super::*;
     use AssistantField as F;
+
+    #[test]
+    fn a_glance_at_the_setup_takes_a_key_in_the_keychain_for_set() {
+        let mut cfg = AssistantConfig {
+            backend: AssistantBackend::OpenAi,
+            ..AssistantConfig::default()
+        };
+        cfg.openai.model = String::new();
+        cfg.openai.api_key_env = Some("keychain:glintdiff-test-no-such-entry".to_string());
+        assert_eq!(problem_at_a_glance(&cfg), problem(&cfg));
+        assert!(problem_at_a_glance(&cfg).is_some(), "the model is missing");
+        cfg.openai.model = "a-model".to_string();
+        assert_eq!(problem_at_a_glance(&cfg), None);
+        cfg.openai.api_key_env = Some("GLINTDIFF_TEST_NO_SUCH_KEY".to_string());
+        assert_eq!(problem_at_a_glance(&cfg), problem(&cfg));
+        assert_eq!(problem_at_a_glance(&AssistantConfig::default()), None);
+    }
+
+    #[test]
+    fn a_command_is_named_by_its_program_alone() {
+        for command in [
+            "my-agent --api-key secret",
+            "/opt/tools/my-agent --acp",
+            "API_KEY=secret OTHER='a b' my-agent",
+            "'/opt/my tools/my-agent' secret",
+            "C:/tools/my-agent",
+        ] {
+            assert_eq!(program_name(command), "my-agent", "{command}");
+        }
+        assert_eq!(program_name(" "), "");
+        let mut in_use = AssistantConfig {
+            backend: AssistantBackend::Acp,
+            ..AssistantConfig::default()
+        };
+        in_use.acp.command = "my-agent --api-key secret".to_string();
+        let note = open_agent_note(&in_use);
+        assert!(note.contains("“my-agent” stays in use"), "{note}");
+    }
 
     #[test]
     fn visible_rows_follow_the_selected_backend() {
@@ -686,6 +791,31 @@ mod tests {
         cfg.backend = AssistantBackend::Anthropic;
         cfg.backend = AssistantBackend::OpenAi;
         assert_eq!(cfg.openai.model, "llama3.3");
+    }
+
+    #[test]
+    fn an_agent_without_a_command_is_open_and_says_who_answers_until_then() {
+        let mut cfg = AssistantConfig::default();
+        assert!(!agent_is_open(&cfg));
+        for (backend, in_use) in [
+            (AssistantBackend::Off, "The assistant stays off until then."),
+            (
+                AssistantBackend::ClaudeCode,
+                "Claude Code stays in use until then.",
+            ),
+            (AssistantBackend::OpenAi, "OpenAI stays in use until then."),
+        ] {
+            cfg.backend = backend;
+            let shown = with_open_agent(&cfg);
+            assert!(agent_is_open(&shown));
+            assert_eq!(shown.claude_code, cfg.claude_code);
+            assert!(open_agent_note(&cfg).ends_with(in_use));
+        }
+        cfg.backend = AssistantBackend::Acp;
+        assert!(open_agent_note(&cfg).ends_with("The assistant cannot answer until then."));
+        cfg.acp.command = "my-agent --acp".to_string();
+        assert!(!agent_is_open(&cfg));
+        assert!(open_agent_note(&cfg).ends_with("“my-agent” stays in use until then."));
     }
 
     #[test]

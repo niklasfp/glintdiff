@@ -2484,30 +2484,35 @@ pub mod sample {
     /// Builds a pair of 128×96 linear-float RGBA OpenEXR images: an HDR gradient checkerboard
     /// and a revised version with an amber center panel (56×48 px at 36,24).
     pub fn exr_pair() -> (Vec<u8>, Vec<u8>) {
-        let build = |with_badge: bool| -> Vec<u8> {
-            let (w, h) = (128u32, 96u32);
-            let mut img = image::Rgba32FImage::new(w, h);
-            for y in 0..h {
-                for x in 0..w {
-                    let px = if with_badge && (36..92).contains(&x) && (24..72).contains(&y) {
-                        // Linear HDR values slightly above 1.0 exercise clamping + sRGB encoding.
-                        image::Rgba([1.2, 0.45, 0.08, 1.0])
-                    } else if ((x / 16) + (y / 16)).is_multiple_of(2) {
-                        let t = x as f32 / w as f32;
-                        image::Rgba([0.06 + t * 0.25, 0.22 + t * 0.35, 0.65, 1.0])
-                    } else {
-                        image::Rgba([0.04, 0.08, 0.18, 1.0])
-                    };
-                    img.put_pixel(x, y, px);
-                }
+        (exr(128, 96, false), exr(128, 96, true))
+    }
+
+    /// The same two pictures with other sizes, the new one larger than the old one.
+    pub fn exr_pair_of_two_sizes() -> (Vec<u8>, Vec<u8>) {
+        (exr(320, 240, false), exr(480, 288, true))
+    }
+
+    fn exr(w: u32, h: u32, with_badge: bool) -> Vec<u8> {
+        let mut img = image::Rgba32FImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let px = if with_badge && (36..92).contains(&x) && (24..72).contains(&y) {
+                    // Linear HDR values slightly above 1.0 exercise clamping + sRGB encoding.
+                    image::Rgba([1.2, 0.45, 0.08, 1.0])
+                } else if ((x / 16) + (y / 16)).is_multiple_of(2) {
+                    let t = x as f32 / w as f32;
+                    image::Rgba([0.06 + t * 0.25, 0.22 + t * 0.35, 0.65, 1.0])
+                } else {
+                    image::Rgba([0.04, 0.08, 0.18, 1.0])
+                };
+                img.put_pixel(x, y, px);
             }
-            let mut out = Cursor::new(Vec::new());
-            image::DynamicImage::ImageRgba32F(img)
-                .write_to(&mut out, image::ImageFormat::OpenExr)
-                .expect("encode sample OpenEXR");
-            out.into_inner()
-        };
-        (build(false), build(true))
+        }
+        let mut out = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba32F(img)
+            .write_to(&mut out, image::ImageFormat::OpenExr)
+            .expect("encode sample OpenEXR");
+        out.into_inner()
     }
 }
 

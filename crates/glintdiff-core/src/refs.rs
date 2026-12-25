@@ -54,6 +54,9 @@ pub struct WorktreeInfo {
     pub lock_reason: Option<String>,
     /// Its directory is gone or its registration points nowhere: Git would prune it.
     pub is_prunable: bool,
+    /// Its directory is not on disk. Also said of a locked worktree, which Git would not prune:
+    /// one on a drive that is not mounted, for example.
+    pub is_missing: bool,
     /// What the shared review database already holds about the branch. `None` when there is
     /// no database, no review of the branch, or it cannot be read right now.
     pub glance: Option<ReviewGlance>,
@@ -142,7 +145,23 @@ pub fn comparison_target(base: &str, worktree: &WorktreeInfo) -> Option<crate::g
         base: base.to_string(),
         head,
         name: Some(comparison_name(worktree)),
+        part: crate::review_scope::RangePart::All,
     })
+}
+
+/// The folders of the main and every linked worktree, from their registration alone.
+pub(crate) fn worktree_folders(git: &GitRepository) -> crate::Result<Vec<PathBuf>> {
+    let repo = git.local_repo();
+    let main = repo.main_repo().ok();
+    let mut folders: Vec<PathBuf> = main
+        .iter()
+        .filter_map(|main| main.workdir().map(absolute))
+        .collect();
+    let linked = repo
+        .worktrees()
+        .map_err(|e| crate::error::CoreError::Git(format!("list worktrees: {e}")))?;
+    folders.extend(linked.iter().filter_map(|proxy| proxy.base().ok()));
+    Ok(folders)
 }
 
 /// The main worktree first, then every linked worktree by its private Git directory.
@@ -187,6 +206,7 @@ pub fn list_worktrees(
         let is_locked = proxy.is_locked();
         let lock_reason = proxy.lock_reason().map(|r| r.to_string());
         let is_prunable = proxy.is_prunable();
+        let is_missing = is_missing(path.as_deref());
         let name = path
             .as_deref()
             .and_then(Path::file_name)
@@ -216,6 +236,7 @@ pub fn list_worktrees(
                 is_locked,
                 lock_reason,
                 is_prunable,
+                is_missing,
                 glance: None,
                 issue_keys: Vec::new(),
             },
@@ -224,6 +245,11 @@ pub fn list_worktrees(
     }
 
     Ok(rows)
+}
+
+/// Whether the working tree at `path` is not on disk. A bare repository has none to miss.
+fn is_missing(path: Option<&Path>) -> bool {
+    path.is_some_and(|path| !path.is_dir())
 }
 
 /// One row, from an opened repository (the main one or a linked one that could be opened).
@@ -260,6 +286,7 @@ fn row(
         None => (false, None, false),
     };
     WorktreeInfo {
+        is_missing: is_missing(path.as_deref()),
         id,
         name,
         path,
@@ -288,10 +315,10 @@ fn row_name(repo: &gix::Repository, path: Option<&Path>, id: &str) -> String {
         .unwrap_or_else(|| id.to_string())
 }
 
-/// The path as it is on disk, canonical where that is possible: two rows of the same directory
-/// compare equal however the symlinks above it are written.
+/// The path as it is on disk, its links resolved as far as there is something left of it: two
+/// rows of the same directory compare equal however the symlinks above it are written.
 fn absolute(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    crate::code_mode_trust::listed_key(path)
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -488,6 +515,7 @@ impl RefEntry {
             base: base.to_string(),
             head: self.compare_rev().to_string(),
             name: Some(ref_comparison_name(self)),
+            part: crate::review_scope::RangePart::All,
         })
     }
 }
@@ -497,6 +525,29 @@ impl RefEntry {
 /// never shares the session the branch's checked-out review uses.
 pub fn ref_comparison_name(entry: &RefEntry) -> String {
     format!("{} (ref {})", entry.short_name, entry.full_name)
+}
+
+/// What tells the review `name` from another of its repository that compares, or shows the files
+/// of, something of the same name: `worktree wt-2`, `branch`, `remote branch`, `tag` or
+/// `commit abcdef12`. `None` for a name that says nothing beyond that.
+pub fn told_apart_by(name: &str) -> Option<String> {
+    let (rest, added) = name.strip_suffix(')')?.rsplit_once(" (")?;
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some(reference) = added.strip_prefix("ref ") {
+        let kinds = [
+            ("refs/heads/", "branch"),
+            ("refs/remotes/", "remote branch"),
+            ("refs/tags/", "tag"),
+        ];
+        let kind = kinds.iter().find(|(of, _)| reference.starts_with(of));
+        return kind.map(|(_, kind)| kind.to_string());
+    }
+    match added.strip_prefix("files at ") {
+        Some(commit) => Some(format!("commit {commit}")),
+        None => added.starts_with("worktree ").then(|| added.to_string()),
+    }
 }
 
 /// One branch or tag whose ahead/behind a frontend asks the worker for.
@@ -528,6 +579,10 @@ pub struct RefList {
     pub rows: Vec<RefEntry>,
     /// More refs exist than [`MAX_REF_ROWS`] holds.
     pub truncated: bool,
+    /// The pull requests fetched into this repository. Their refs under `refs/glintdiff/` are
+    /// never rows of the branches. [`list_refs`] leaves this empty: the worker fills it from
+    /// [`crate::pull_request::fetched_pull_requests`].
+    pub pull_requests: Vec<crate::pull_request::FetchedPullRequest>,
 }
 
 impl RefList {
@@ -556,6 +611,11 @@ impl RefList {
                 row.ahead = Some(*count);
                 row.counts_unavailable = false;
             }
+            let mut requests = self.pull_requests.iter_mut();
+            if let Some(request) = requests.find(|request| request.key.head_ref() == *key) {
+                request.ahead = Some(*count);
+                request.counts_unavailable = false;
+            }
         }
     }
 
@@ -568,6 +628,11 @@ impl RefList {
                 row.counts_unavailable = true;
             }
         }
+        for request in &mut self.pull_requests {
+            if keys.contains(&request.key.head_ref()) {
+                request.counts_unavailable = true;
+            }
+        }
     }
 
     /// Marks every branch that still waits for a count as unavailable: there is no default
@@ -577,6 +642,9 @@ impl RefList {
             if row.is_branch() && row.tip_oid.is_some() && row.ahead.is_none() {
                 row.counts_unavailable = true;
             }
+        }
+        for request in &mut self.pull_requests {
+            request.counts_unavailable |= request.ahead.is_none();
         }
     }
 
@@ -657,7 +725,11 @@ pub fn list_refs_capped(git: &GitRepository, now: i64, max_rows: usize) -> crate
         rows.extend(section);
     }
 
-    Ok(RefList { rows, truncated })
+    Ok(RefList {
+        rows,
+        truncated,
+        ..RefList::default()
+    })
 }
 
 /// One row from a direct ref. A symbolic ref (other than `HEAD` in a remote, which the caller
@@ -735,7 +807,7 @@ fn is_remote_head(name: &str) -> bool {
 }
 
 /// The first non-empty line of a message, trimmed and capped.
-fn first_line(message: &str) -> String {
+pub(crate) fn first_line(message: &str) -> String {
     message
         .lines()
         .map(str::trim)
@@ -801,20 +873,11 @@ pub fn ahead_behind_with_budget(
         .resolve_commit(base)
         .and_then(|oid| oid.parse::<gix::ObjectId>().ok())
         .ok_or_else(|| crate::error::CoreError::InvalidRef(base.to_string()))?;
-    let cache = repo.commit_graph_if_enabled().ok().flatten();
-    // A shallow repository's boundary has parents it does not have, so nothing about the
-    // distance to them can be ordered by generation; a graph that cannot place a commit
-    // leaves it to the sort key as well.
-    let shallow: std::collections::HashSet<gix::ObjectId> = repo
-        .shallow_commits()
-        .ok()
-        .flatten()
-        .map(|commits| commits.iter().copied().collect())
-        .unwrap_or_default();
-    let use_generations = shallow.is_empty()
-        && cache
-            .as_ref()
-            .is_some_and(|graph| graph.generation_numbers_available());
+    let WalkSetup {
+        cache,
+        shallow,
+        use_generations,
+    } = WalkSetup::of(&repo);
 
     let mut counts = Vec::with_capacity(tips.len());
     let mut pops = 0;
@@ -840,6 +903,98 @@ pub fn ahead_behind_with_budget(
         counts.push((tip.key.clone(), count));
     }
     Ok((counts, pops))
+}
+
+/// What a two-colour walk needs to know of its repository.
+struct WalkSetup {
+    cache: Option<gix::commitgraph::Graph>,
+    /// Commits whose parents are not in this repository.
+    shallow: std::collections::HashSet<gix::ObjectId>,
+    use_generations: bool,
+}
+
+impl WalkSetup {
+    fn of(repo: &gix::Repository) -> Self {
+        let cache = repo.commit_graph_if_enabled().ok().flatten();
+        // A shallow repository's boundary has parents it does not have, so nothing about the
+        // distance to them can be ordered by generation; a graph that cannot place a commit
+        // leaves it to the sort key as well.
+        let shallow: std::collections::HashSet<gix::ObjectId> = repo
+            .shallow_commits()
+            .ok()
+            .flatten()
+            .map(|commits| commits.iter().copied().collect())
+            .unwrap_or_default();
+        let use_generations = shallow.is_empty()
+            && cache
+                .as_ref()
+                .is_some_and(|graph| graph.generation_numbers_available());
+        Self {
+            cache,
+            shallow,
+            use_generations,
+        }
+    }
+}
+
+/// The commits reachable from `tip` and not from `base`, in the order Git lists them (newest
+/// first by commit time, and never a parent before its child, also not when both were made in
+/// the same second), and whether the walk stopped at `budget` before it knew them all. It is
+/// the walk that counts ahead and behind, but against every merge base of the two and not
+/// against `base` itself: what a commit shares with either is the same, and the commits `base`
+/// got since cost nothing, however many they are. So it scales with what `tip` adds, and a
+/// commit is told from a shared one exactly as it is counted there.
+pub(crate) fn commits_added(
+    repo: &gix::Repository,
+    tip: gix::ObjectId,
+    base: gix::ObjectId,
+    budget: usize,
+) -> (Vec<gix::ObjectId>, bool) {
+    if tip == base {
+        return (Vec::new(), false);
+    }
+    let shared: Vec<gix::ObjectId> = match repo.merge_bases_many(tip, &[base]) {
+        Ok(bases) => bases.iter().map(|id| id.detach()).collect(),
+        // Not known, as where a parent is missing: `base` itself tells them apart as well.
+        Err(_) => vec![base],
+    };
+    let setup = WalkSetup::of(repo);
+    let (walk, _, cut) = two_colour_walk(
+        repo,
+        setup.cache.as_ref(),
+        setup.use_generations,
+        &setup.shallow,
+        tip,
+        &shared,
+        budget,
+    );
+    let mut left: std::collections::HashMap<gix::ObjectId, i64> = walk
+        .counted
+        .iter()
+        .filter(|(_, (_, colour))| *colour == LEFT)
+        .map(|((key, _), (id, _))| (*id, key.time))
+        .collect();
+    let mut added = Vec::with_capacity(left.len());
+    // A commit is queued by the child that was listed: of two at the same time the one that
+    // was queued first comes first.
+    let mut queue = std::collections::BinaryHeap::new();
+    let mut queued = 0u64;
+    let mut queue_commit = |queue: &mut std::collections::BinaryHeap<_>, id: gix::ObjectId| {
+        if let Some(time) = left.remove(&id) {
+            queued += 1;
+            queue.push((time, std::cmp::Reverse(queued), id));
+        }
+    };
+    queue_commit(&mut queue, tip);
+    while let Some((_, _, id)) = queue.pop() {
+        added.push(id);
+        if let Ok(commit) = repo.find_commit(id) {
+            for parent in commit.parent_ids() {
+                queue_commit(&mut queue, parent.detach());
+            }
+        }
+    }
+    (added, cut)
 }
 
 /// The colours a commit carries: reachable from the tip (`LEFT`), the base (`RIGHT`), or both.
@@ -1099,13 +1254,46 @@ fn two_colour_count(
     cap: u32,
     budget: usize,
 ) -> (AheadBehind, usize) {
+    let (walk, pops, budget_hit) =
+        two_colour_walk(repo, cache, use_generations, shallow, tip, &[base], budget);
+    let cap = cap as usize;
+    let mut count = AheadBehind {
+        ahead: walk.ahead.min(cap) as u32,
+        behind: walk.behind.min(cap) as u32,
+        ahead_capped: walk.ahead >= cap,
+        behind_capped: walk.behind >= cap,
+        ahead_unknown: false,
+        behind_unknown: false,
+    };
+    if budget_hit {
+        // The walk stopped before it knew: a side that reached the cap is still `999+`, any
+        // other side is `n/a`.
+        count.ahead_unknown = !count.ahead_capped;
+        count.behind_unknown = !count.behind_capped;
+    }
+    (count, pops)
+}
+
+/// Walks until the colours of what is counted are known, or `budget` commits were read: the
+/// walk, how many it read and whether the budget ended it.
+fn two_colour_walk<'a, 'cache>(
+    repo: &'a gix::Repository,
+    cache: Option<&'cache gix::commitgraph::Graph>,
+    use_generations: bool,
+    shallow: &'a std::collections::HashSet<gix::ObjectId>,
+    tip: gix::ObjectId,
+    bases: &[gix::ObjectId],
+    budget: usize,
+) -> (TwoColour<'a, 'cache>, usize, bool) {
     let mut walk = TwoColour::new(
         repo.revision_graph::<gix::revwalk::graph::Commit<Paint>>(cache),
         use_generations,
         shallow,
     );
     walk.queue(tip, LEFT);
-    walk.queue(base, RIGHT);
+    for base in bases {
+        walk.queue(*base, RIGHT);
+    }
 
     let mut pops = 0usize;
     let mut budget_hit = false;
@@ -1124,23 +1312,7 @@ fn two_colour_count(
         pops += 1;
         walk.pop(order, id);
     }
-
-    let cap = cap as usize;
-    let mut count = AheadBehind {
-        ahead: walk.ahead.min(cap) as u32,
-        behind: walk.behind.min(cap) as u32,
-        ahead_capped: walk.ahead >= cap,
-        behind_capped: walk.behind >= cap,
-        ahead_unknown: false,
-        behind_unknown: false,
-    };
-    if budget_hit {
-        // The walk stopped before it knew: a side that reached the cap is still `999+`, any
-        // other side is `n/a`.
-        count.ahead_unknown = !count.ahead_capped;
-        count.behind_unknown = !count.behind_capped;
-    }
-    (count, pops)
+    (walk, pops, budget_hit)
 }
 
 /// A ref the repository is browsed at, in Repo View: a branch, tag or commit read from the
@@ -1182,11 +1354,56 @@ impl BrowseRef {
         }
     }
 
+    /// The files at this commit as a piece of work of their own, for a frontend that keeps
+    /// them beside the review: a review that ends where it begins, so it has every file of the
+    /// repository and no change. Read from the object database only, under a name no other
+    /// review has.
+    pub fn review_target(&self) -> crate::git::DiffTarget {
+        crate::git::DiffTarget::Range {
+            base: self.rev.clone(),
+            head: self.rev.clone(),
+            name: Some(format!(
+                "{}{BROWSE_REVIEW}{})",
+                self.label,
+                short_oid(&self.rev)
+            )),
+            part: crate::review_scope::RangePart::All,
+        }
+    }
+
+    /// The ref whose files `target` shows, when it is a [`Self::review_target`].
+    pub fn of_target(target: &crate::git::DiffTarget) -> Option<Self> {
+        let (rev, label) = Self::parts_of(target)?;
+        Some(Self::new(rev, label))
+    }
+
+    /// Whether `target` is a [`Self::review_target`].
+    pub fn is_target(target: &crate::git::DiffTarget) -> bool {
+        Self::parts_of(target).is_some()
+    }
+
+    fn parts_of(target: &crate::git::DiffTarget) -> Option<(&str, &str)> {
+        let crate::git::DiffTarget::Range {
+            base,
+            head,
+            name: Some(name),
+            ..
+        } = target
+        else {
+            return None;
+        };
+        let label = name.rfind(BROWSE_REVIEW).filter(|_| base == head)?;
+        Some((head, &name[..label]))
+    }
+
     /// `Browsing <ref> · read-only`, the banner both frontends show.
     pub fn banner(&self) -> String {
         format!("Browsing {} · read-only", self.label)
     }
 }
+
+/// What stands between the label and the commit in the name of [`BrowseRef::review_target`].
+const BROWSE_REVIEW: &str = " (files at ";
 
 /// What the banner says after the ref: one step back to the working tree.
 pub const BROWSE_RETURN_HINT: &str = "Esc returns to the working tree";
@@ -1194,6 +1411,10 @@ pub const BROWSE_RETURN_HINT: &str = "Esc returns to the working tree";
 /// The AI tab says this while Repo View browses a ref: the assistant reads the review, not the
 /// browsed commit.
 pub const BROWSE_AI_NOTE: &str = "The assistant reads the review, not the browsed ref.";
+
+/// The same while one file is read as an older commit has it.
+pub const VERSION_AI_NOTE: &str =
+    "The assistant reads the file as the review has it, not the older version shown here.";
 
 /// What a search dialog says while Repo View browses a ref: whose files its matches come
 /// from, so a match is never taken for the working tree's.
@@ -1214,6 +1435,39 @@ pub const BROWSE_EDITOR_REFUSAL: &str = "Browsing another ref is read-only, so t
 /// The refusal of any change to the review (a comment, a mark, a draft) while browsing a ref.
 pub const BROWSE_WRITE_REFUSAL: &str =
     "Browsing another ref is read-only; return to the working tree to change the review.";
+
+/// The refusals of `e`, and of any change to the review, while one file is read as a commit has
+/// it. The text in the pane is then not the file of the working tree or of the review, just as
+/// while the whole repository is browsed at that commit.
+pub const VERSION_EDITOR_REFUSAL: &str = "The file is shown as it was at an older commit, which is read-only. Go back to the current version to edit it.";
+pub const VERSION_WRITE_REFUSAL: &str = "The file is shown as it was at an older commit, which is read-only. Go back to the current version to comment on it or mark it.";
+
+/// The fetched pull requests of [`sample_refs`].
+#[doc(hidden)]
+pub fn sample_pull_requests() -> Vec<crate::pull_request::FetchedPullRequest> {
+    let of = |number, title: &str, oid: char, days: i64, ahead| {
+        let key = crate::pull_request::PullRequestKey::new("origin", number).ok()?;
+        Some(crate::pull_request::FetchedPullRequest {
+            key,
+            head_oid: oid.to_string().repeat(40),
+            title: title.to_string(),
+            base_branch: Some("main".to_string()),
+            tip_time: Some(SAMPLE_NOW - days * DAY_SECS),
+            ahead: Some(AheadBehind {
+                ahead,
+                ..AheadBehind::default()
+            }),
+            counts_unavailable: false,
+        })
+    };
+    [
+        of(142, "Renew sessions before they expire", 'a', 1, 4),
+        of(137, "Read the settings once per request", 'b', 6, 2),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
 
 /// Rows for the headless scenes and snapshots of both frontends, as a repository with local
 /// branches, remote branches and both kinds of tag would list them.
@@ -1372,6 +1626,7 @@ pub fn sample_refs() -> RefList {
     RefList {
         rows,
         truncated: false,
+        pull_requests: sample_pull_requests(),
     }
 }
 
@@ -1401,6 +1656,7 @@ pub fn sample_worktrees() -> Vec<WorktreeInfo> {
             is_locked: false,
             lock_reason: None,
             is_prunable: false,
+            is_missing: false,
             glance: None,
             issue_keys: Vec::new(),
         },
@@ -1415,6 +1671,7 @@ pub fn sample_worktrees() -> Vec<WorktreeInfo> {
             is_locked: false,
             lock_reason: None,
             is_prunable: false,
+            is_missing: false,
             glance: Some(glance(12, 2)),
             issue_keys: Vec::new(),
         },
@@ -1429,6 +1686,7 @@ pub fn sample_worktrees() -> Vec<WorktreeInfo> {
             is_locked: false,
             lock_reason: None,
             is_prunable: false,
+            is_missing: false,
             glance: Some(glance(3, 1)),
             issue_keys: vec!["PROJ-1234".to_string()],
         },
@@ -1443,6 +1701,7 @@ pub fn sample_worktrees() -> Vec<WorktreeInfo> {
             is_locked: true,
             lock_reason: Some("external disk".to_string()),
             is_prunable: false,
+            is_missing: false,
             glance: None,
             issue_keys: Vec::new(),
         },
@@ -1457,6 +1716,7 @@ pub fn sample_worktrees() -> Vec<WorktreeInfo> {
             is_locked: false,
             lock_reason: None,
             is_prunable: true,
+            is_missing: true,
             glance: None,
             issue_keys: Vec::new(),
         },
@@ -1555,6 +1815,11 @@ mod tests {
         let rows = list(&repo_dir);
         assert_eq!(rows.len(), 2);
         assert!(rows[0].is_main && rows[0].is_current);
+        // Shown, copied and opened: as one writes a path, not the `\\?\C:\…` of Windows.
+        for row in &rows {
+            let path = row.path.as_ref().unwrap().display().to_string();
+            assert!(!path.contains('?'), "{path}");
+        }
         let linked_row = rows.iter().find(|r| !r.is_main).unwrap();
         assert_eq!(linked_row.head_branch.as_deref(), Some("feat/linked"));
         assert!(!linked_row.is_current);
@@ -1596,6 +1861,47 @@ mod tests {
         assert!(locked.is_locked);
         assert_eq!(locked.lock_reason.as_deref(), Some("external disk"));
         assert!(!locked.is_prunable);
+        assert!(!locked.is_missing);
+
+        // Git keeps it when its folder is gone, and it is still said to be gone.
+        std::fs::remove_dir_all(&linked).unwrap();
+        let rows = list(&repo_dir);
+        let locked = rows.iter().find(|r| !r.is_main).unwrap();
+        assert!(!locked.is_prunable);
+        assert!(locked.is_missing);
+        assert!(!rows.iter().find(|r| r.is_main).unwrap().is_missing);
+    }
+
+    /// Git wrote where the worktree is before a folder above it moved behind a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_keeps_its_path_in_the_list_when_its_folder_is_gone() {
+        let (root, other) = scratch_repo();
+        let repo_dir = root.path().join("repo");
+        let (trees, disk) = (other.path().join("trees"), other.path().join("disk"));
+        std::fs::create_dir(&trees).unwrap();
+        let linked = trees.join("linked");
+        run_git(
+            &repo_dir,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/linked",
+                linked.to_str().unwrap(),
+            ],
+        );
+        std::fs::rename(&trees, &disk).unwrap();
+        std::os::unix::fs::symlink(&disk, &trees).unwrap();
+        let listed = || {
+            let rows = list(&repo_dir);
+            let row = rows.into_iter().find(|r| !r.is_main).unwrap();
+            (row.path.unwrap(), row.is_missing)
+        };
+        let there = disk.canonicalize().unwrap().join("linked");
+        assert_eq!(listed(), (there.clone(), false));
+        std::fs::remove_dir_all(disk.join("linked")).unwrap();
+        assert_eq!(listed(), (there, true));
     }
 
     #[test]
@@ -1633,6 +1939,7 @@ mod tests {
             is_locked: false,
             lock_reason: None,
             is_prunable: false,
+            is_missing: false,
             glance: None,
             issue_keys: Vec::new(),
         };
@@ -1657,6 +1964,7 @@ mod tests {
                 base: "main".to_string(),
                 head: "feat/review-queue".to_string(),
                 name: Some("feat/review-queue (worktree review-queue)".to_string()),
+                part: crate::review_scope::RangePart::All,
             }
         );
         // Detached names its commit the way the glance looks it up.
@@ -1689,6 +1997,7 @@ mod tests {
             base: "main".to_string(),
             head: "PROJ-9-old".to_string(),
             name: Some("PROJ-9-old (worktree PROJ-8-old)".to_string()),
+            part: crate::review_scope::RangePart::All,
         };
         let ws = ReviewWorkspace::open(&repo_dir, None, target).unwrap();
         assert_eq!(
@@ -1710,6 +2019,7 @@ mod tests {
             base: "main".to_string(),
             head: "PROJ-9-old".to_string(),
             name: Some("PROJ-9-old (worktree wt-2)".to_string()),
+            part: crate::review_scope::RangePart::All,
         };
         {
             let ws = ReviewWorkspace::open(&repo_dir, None, target.clone()).unwrap();
@@ -2758,6 +3068,49 @@ mod tests {
     }
 
     #[test]
+    fn the_files_at_a_ref_are_a_review_that_ends_where_it_begins() {
+        let (root, _other) = scratch_repo();
+        let repo_dir = root.path().join("repo");
+        run_git(&repo_dir, &["checkout", "-b", "feat/other"]);
+        commit_file(&repo_dir, "other.txt", "1\n", "add a file");
+        let tip = git_out(&repo_dir, &["rev-parse", "HEAD"]);
+        commit_file(&repo_dir, "later.txt", "1\n", "add a later file");
+
+        let browse = BrowseRef::new(tip.clone(), "feat/other (old)");
+        let target = browse.review_target();
+        assert_eq!(BrowseRef::of_target(&target), Some(browse));
+        assert!(!target.is_checked_out());
+        assert!(!target.includes_working_tree());
+        // The same commit under another name is another piece of work.
+        assert!(!target.same_review(&BrowseRef::of_commit(&tip).review_target()));
+
+        // Also when the app was started with a base to compare with.
+        for base in [None, Some("main")] {
+            let ws = crate::ReviewWorkspace::open(&repo_dir, base, target.clone()).unwrap();
+            assert!(ws.context.commits.is_empty());
+            assert_eq!(ws.context.head_oid.as_deref(), Some(tip.as_str()));
+            assert_eq!(ws.context.merge_base_oid, ws.context.head_oid);
+            assert!(
+                ws.git
+                    .list_changes(&ws.context, &target, None)
+                    .unwrap()
+                    .is_empty()
+            );
+            let files = ws.list_repo_files_bounded().unwrap().paths;
+            assert!(files.iter().any(|path| path == "other.txt"));
+            assert!(!files.iter().any(|path| path == "later.txt"));
+        }
+
+        // A comparison whose two ends are one commit is no such piece of work, nor is any
+        // other review.
+        let entry = &sample_refs().rows[1];
+        let compared = entry.compare_target(entry.compare_rev()).unwrap();
+        for other in [compared, crate::git::DiffTarget::default()] {
+            assert_eq!(BrowseRef::of_target(&other), None);
+        }
+    }
+
+    #[test]
     fn a_ref_comparison_has_a_name_of_its_own() {
         let entry = &sample_refs().rows[1];
         let target = entry.compare_target("main").unwrap();
@@ -2767,6 +3120,7 @@ mod tests {
                 base: "main".to_string(),
                 head: "refs/heads/feat/repo-view".to_string(),
                 name: Some("feat/repo-view (ref refs/heads/feat/repo-view)".to_string()),
+                part: crate::review_scope::RangePart::All,
             }
         );
         assert_eq!(
@@ -2783,5 +3137,20 @@ mod tests {
         remote.short_name = "origin/x".to_string();
         remote.full_name = "refs/remotes/origin/x".to_string();
         assert_ne!(ref_comparison_name(&local), ref_comparison_name(&remote));
+
+        // Which is also what is said of them when both are open.
+        let told = |name: &str| told_apart_by(name).unwrap_or_default();
+        assert_eq!(told(&ref_comparison_name(&local)), "branch");
+        assert_eq!(told(&ref_comparison_name(&remote)), "remote branch");
+        assert_eq!(told("v1 (ref refs/tags/v1)"), "tag");
+        assert_eq!(told("feat/x (worktree wt-2)"), "worktree wt-2");
+        let files = BrowseRef::new("0123456789abcdef", "main").review_target();
+        let crate::git::DiffTarget::Range { name, .. } = files else {
+            panic!("the files at a commit are a range: {files:?}");
+        };
+        assert_eq!(told(&name.unwrap()), "commit 01234567");
+        for name in ["feat/x", "PR #7 (origin)", "feat/x (ref HEAD)"] {
+            assert_eq!(told_apart_by(name), None, "{name}");
+        }
     }
 }

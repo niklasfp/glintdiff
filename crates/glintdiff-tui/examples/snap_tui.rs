@@ -77,6 +77,7 @@ const SCENES: &[&str] = &[
     "comment-edit",
     "comment-collapsed",
     "assistant",
+    "assistant-answer",
     "assistant-ask",
     "assistant-settings",
     "assistant-acp",
@@ -87,7 +88,7 @@ const SCENES: &[&str] = &[
     "settings-patterns",
     "settings-comment-labels",
     "settings-queue-views",
-    "settings-home-suggestions",
+    "settings-home-view",
     "settings-code-mode",
     "settings-code-mode-refused",
     "fonts",
@@ -126,6 +127,9 @@ const SCENES: &[&str] = &[
     "queue-confirm",
     "queue-picker",
     "queue-save-view",
+    "queue-filters",
+    "queue-filter-typing",
+    "queue-filter-mistake",
     "queue-local-first",
     "queue-snooze",
     "queue-snoozed",
@@ -153,6 +157,7 @@ const SCENES: &[&str] = &[
     "repo-permission-read",
     "repo-permission-command",
     "repo-permission-tool",
+    "repo-permission-not-ready",
     "code-mode-request-away",
     "code-mode-file-changed",
     "repo-code-mode-trust",
@@ -341,6 +346,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_default(),
             head,
             name: None,
+            part: glintdiff_core::review_scope::RangePart::All,
         },
         None => DiffTarget::BranchAndWorkingTree,
     };
@@ -738,7 +744,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         | "repo-permission-no-text"
         | "repo-permission-read"
         | "repo-permission-command"
-        | "repo-permission-tool" => {
+        | "repo-permission-tool"
+        | "repo-permission-not-ready" => {
             // Code Mode in Repo View's AI tab with a canned turn: nothing is started, no
             // trust is recorded, and no agent is asked.
             use glintdiff_core::assistant::code_mode::{PermissionKind, PermissionPrompt};
@@ -826,6 +833,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             for event in events {
                 let _ = update(&mut model, Msg::CodeEvent(event));
+            }
+            // The card has shown for long enough to be allowed.
+            if scene != "repo-permission-not-ready" {
+                use glintdiff_core::assistant::code_mode::{PERMISSION_ARMING, PermissionArming};
+                let since = model.card_clock.now() - PERMISSION_ARMING;
+                model.permission_arming = PermissionArming::shown_since(1, since);
             }
             if scene == "repo-code-mode" {
                 let _ = update(
@@ -1327,6 +1340,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             model.assistant.finish(None);
         }
+        "assistant-answer" => {
+            // An answer with one of each kind of Markdown a model writes.
+            use glintdiff_core::assistant::{AssistantEvent, answer};
+            model.config.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
+            model.inspector_open = true;
+            model.inspector_tab = InspectorTab::Assistant;
+            let path = model.focused_path.clone().unwrap_or_default();
+            model.assistant.begin_turn("Is this change safe?");
+            let event = AssistantEvent::TextDelta(answer::sample(&path));
+            let _ = update(&mut model, Msg::AssistantEvent(event));
+            let _ = update(&mut model, Msg::AssistantFinished(Ok(Default::default())));
+        }
         "assistant-ask" => {
             // The question box with a quick action selected.
             model.config.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
@@ -1458,7 +1483,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Settings → Issue Tracker Patterns. The rows are set here instead of being read
             // from the repository, so the scene shows the same patterns anywhere and never
             // writes to the review database.
-            use glintdiff_core::autolink_settings::{PatternForm, PatternNotice};
+            use glintdiff_core::autolink_settings::{
+                NoticeKind, PatternForm, PatternNotice, PatternScope,
+            };
             use glintdiff_core::autolinks::Autolink;
             let pattern = |prefix: &str, template: &str, alphanumeric| Autolink {
                 key_prefix: prefix.to_string(),
@@ -1474,11 +1501,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     pattern("DOC-", "ftp://docs.example.com/<num>", true),
                     pattern("TICKET-", "https://tickets.example.com/t/<num>", true),
                 ]);
+                settings.patterns.scope = PatternScope {
+                    repository: "acme/widgets".to_string(),
+                    github: Some("acme/widgets".to_string()),
+                };
                 settings.patterns.notice = Some(PatternNotice {
                     text: "Imported 2 patterns from acme/widgets on GitHub: 1 added, 1 updated, \
                            0 unchanged."
                         .to_string(),
-                    is_error: false,
+                    kind: NoticeKind::Changed,
                 });
             }
         }
@@ -1532,9 +1563,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = update(&mut model, Msg::OverlayChar(ch));
             }
         }
-        "settings-home-suggestions" => {
-            // Settings → Review Queue, at the rows of Home's Suggested reviews: from
-            // Re-review, under a filter that reads, the cursor on the filter.
+        "settings-home-view" => {
+            // Settings → Review Queue, at the view Home opens on, changed to Re-review.
             let _ = update(&mut model, Msg::OpenSettings);
             while !matches!(
                 &model.overlay,
@@ -1543,19 +1573,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ) {
                 let _ = update(&mut model, Msg::OverlayTab);
             }
-            // The queue's switch and refresh age, six built-in views, Add and Restore, then the
-            // switch of Suggested reviews.
-            for _ in 0..11 {
+            // The queue's switch and refresh age, six built-in views, Add and Restore, then
+            // the view.
+            for _ in 0..10 {
                 let _ = update(&mut model, Msg::MoveDown);
             }
             let _ = update(&mut model, Msg::MoveRight);
             let _ = update(&mut model, Msg::MoveRight);
-            let _ = update(&mut model, Msg::MoveDown);
-            let _ = update(&mut model, Msg::OverlayConfirm);
-            for ch in "-is:draft ci:passing".chars() {
-                let _ = update(&mut model, Msg::OverlayChar(ch));
-            }
-            let _ = update(&mut model, Msg::OverlayConfirm);
         }
         "fonts" => {
             let _ = update(&mut model, Msg::OpenSettings);
@@ -1831,6 +1855,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     net_diff_hash: String::new(),
                     submodule: None,
                     stats_pending: false,
+                    whole: None,
+                    before_part: Default::default(),
+                    old_mode: 0,
+                    new_mode: 0,
+                    clean_merges: Vec::new(),
                 },
                 blobs: FileBlobs {
                     old_bytes: Some(old_bytes),
@@ -1857,8 +1886,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 hunk_statuses: Vec::new(),
                 hunk_progress: FileHunkProgress::default(),
+                symbols: Vec::new(),
                 changed_symbols: Vec::new(),
                 file_status: DerivedStatus::Unreviewed,
+                shown_reviewed: false,
                 comments: Vec::new(),
                 preview,
             };
@@ -2011,6 +2042,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         | "queue-confirm"
         | "queue-picker"
         | "queue-save-view"
+        | "queue-filters"
+        | "queue-filter-typing"
+        | "queue-filter-mistake"
         | "queue-local-first"
         | "queue-snooze"
         | "queue-snoozed"
@@ -2060,6 +2094,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = update(&mut model, Msg::Queue(QueueMsg::SaveViewStart));
                     for ch in "Passing CI".chars() {
                         let _ = update(&mut model, Msg::Queue(QueueMsg::SaveViewChar(ch)));
+                    }
+                }
+                // `?`: every filter there is. Then a value that is typed, and one that is none.
+                "queue-filters" => {
+                    let _ = update(&mut model, Msg::Queue(QueueMsg::FilterList));
+                }
+                "queue-filter-typing" | "queue-filter-mistake" => {
+                    let _ = update(&mut model, Msg::Queue(QueueMsg::FilterFocus));
+                    let text = match scene.as_str() {
+                        "queue-filter-typing" => "ci:failing repo:",
+                        _ => "repo:acme/app ci:failed ",
+                    };
+                    for ch in text.chars() {
+                        let _ = update(&mut model, Msg::Queue(QueueMsg::FilterChar(ch)));
                     }
                 }
                 // A pull request of a repository with no clone here.

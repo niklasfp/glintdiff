@@ -7,7 +7,7 @@
 //! - Compressed `last_reviewed_snapshot` blobs (via pure-Rust `flate2` + `zlib-rs`) for
 //!   `Since Last Review Pass` interdiffs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -26,9 +26,11 @@ use crate::error::{CoreError, Result};
 use crate::git::{FileStats, STATS_VERSION, StatsKey};
 use crate::issues::{IssueId, IssueKind, IssueState, StateCategory, TrackerKind};
 use crate::providers::{IssueInfo, PullRequestInfo};
+use crate::range_marks::{SideMark, Sides, WrittenWith};
 use crate::references::IssuePin;
+use crate::review_scope::ReviewedHead;
 
-const SCHEMA_VERSION: &str = "6";
+const SCHEMA_VERSION: &str = "7";
 
 /// How long a statement waits for another process that holds the database's write lock.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -142,6 +144,15 @@ pub struct FileReviewRecord {
     pub reviewed_at: DateTime<Utc>,
 }
 
+/// What [`ReviewStore::set_range_mark`] writes into a file's record.
+#[derive(Clone, Copy, Debug)]
+pub struct RecordWrite<'a> {
+    pub status: ReviewStatus,
+    pub net_diff_hash: &'a str,
+    pub blob_oid: Option<&'a str>,
+    pub snapshot: Option<&'a [u8]>,
+}
+
 /// Stored per-hunk review record from `hunk_reviews`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HunkReviewRecord {
@@ -186,7 +197,7 @@ impl AnchorKind {
 }
 
 /// Diff side for line/range anchored comments.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum DiffSide {
     Old,
@@ -435,6 +446,32 @@ pub fn sample_edit_comments(path: &str) -> Vec<ReviewComment> {
     published.github_comment_id =
         Some("https://github.com/acme/platform/pull/7#pullrequestreview-1".into());
     comments
+}
+
+/// A canned suggestion of the assistant's for line `line` of `path`, for the scenes. Nothing is
+/// stored, and its id is negative, like [`sample_file_comments`].
+#[doc(hidden)]
+pub fn sample_suggestion(path: &str, line: u32) -> CommentProposal {
+    CommentProposal {
+        id: -1,
+        session_id: 0,
+        path: Some(path.to_string()),
+        anchor_kind: AnchorKind::Line,
+        side: DiffSide::New,
+        start_line: Some(line),
+        end_line: Some(line),
+        hunk_hash: None,
+        label: SystemLabel::Question.as_str().to_string(),
+        blocking: false,
+        body: "Should a value over the limit be an error here? The caller cannot tell that \
+               `min` was applied."
+            .to_string(),
+        snippet: None,
+        author_name: "assistant".to_string(),
+        state: ProposalState::Pending,
+        comment_id: None,
+        created_at: crate::comment_time::sample_written_at(),
+    }
 }
 
 /// Canned comments on `path` whose bodies are Markdown, for scenes and tests of how a body is
@@ -924,6 +961,23 @@ impl ReviewStore {
                 issue_key TEXT
             );
 
+            CREATE TABLE IF NOT EXISTS reviewed_heads (
+                session_id INTEGER NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+                head_oid TEXT NOT NULL,
+                merge_base_oid TEXT,
+                started_at INTEGER NOT NULL,
+                finished_at INTEGER,
+                published INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (session_id, head_oid)
+            );
+
+            CREATE TABLE IF NOT EXISTS range_marks (
+                session_id INTEGER NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+                path TEXT NOT NULL,
+                mark_json TEXT NOT NULL,
+                PRIMARY KEY (session_id, path)
+            );
+
             CREATE TABLE IF NOT EXISTS diff_stat_cache (
                 version INTEGER NOT NULL,
                 path TEXT NOT NULL,
@@ -947,6 +1001,7 @@ impl ReviewStore {
         add_fold_columns(&conn)?;
         add_discussion_column(&conn)?;
         add_issue_pin_columns(&conn)?;
+        add_merge_base_column(&conn)?;
         copy_issue_cache(&conn)?;
         add_assistant_code_messages(&conn)?;
 
@@ -1188,6 +1243,178 @@ impl ReviewStore {
         .map_err(Into::into)
     }
 
+    /// Records that files of the session's review were marked reviewed at `head_oid`, which was
+    /// compared with `merge_base_oid`.
+    pub fn note_head_started(
+        &self,
+        session_id: i64,
+        head_oid: &str,
+        merge_base_oid: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO reviewed_heads (session_id, head_oid, merge_base_oid, started_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(session_id, head_oid) DO NOTHING",
+            params![
+                session_id,
+                head_oid,
+                merge_base_oid,
+                Utc::now().timestamp_millis()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Records that the session's review of `head_oid` is finished: every file was marked at
+    /// it or, with `published`, its review went out. A head finished before keeps its time
+    /// until its review is published.
+    pub fn note_head_finished(
+        &self,
+        session_id: i64,
+        head_oid: &str,
+        merge_base_oid: Option<&str>,
+        published: bool,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO reviewed_heads
+                (session_id, head_oid, merge_base_oid, started_at, finished_at, published)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5)
+             ON CONFLICT(session_id, head_oid) DO UPDATE SET
+                merge_base_oid = COALESCE(excluded.merge_base_oid, reviewed_heads.merge_base_oid),
+                finished_at = CASE
+                    WHEN excluded.published OR reviewed_heads.finished_at IS NULL
+                    THEN excluded.finished_at ELSE reviewed_heads.finished_at END,
+                published = reviewed_heads.published OR excluded.published",
+            params![
+                session_id,
+                head_oid,
+                merge_base_oid,
+                Utc::now().timestamp_millis(),
+                published
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The review of `head_oid` goes on: a mark that finished it was taken back. A published
+    /// review stays one.
+    pub fn note_head_unfinished(&self, session_id: i64, head_oid: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE reviewed_heads SET finished_at = NULL
+             WHERE session_id = ?1 AND head_oid = ?2 AND NOT published",
+            params![session_id, head_oid],
+        )?;
+        Ok(())
+    }
+
+    /// The heads the session's review was done at ([`crate::review_scope::since_which_head`]).
+    pub fn reviewed_heads(&self, session_id: i64) -> Result<Vec<ReviewedHead>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT head_oid, merge_base_oid, started_at, finished_at, published
+             FROM reviewed_heads WHERE session_id = ?1 ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok(ReviewedHead {
+                oid: row.get(0)?,
+                merge_base: row.get(1)?,
+                started_at: row.get(2)?,
+                finished_at: row.get(3)?,
+                published: row.get(4)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
+    }
+
+    /// What is stored beside the records of a range's files, by path
+    /// ([`crate::range_marks`]). A row that cannot be read counts as none. Whether one still
+    /// belongs to its file's record is for the caller to check ([`SideMark::belongs_to`]).
+    pub fn list_side_marks(&self, session_id: i64) -> Result<HashMap<String, SideMark>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path, mark_json FROM range_marks WHERE session_id = ?1")?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok((row.get::<_, String>(0)?, side_mark_from_row(row, 1)?))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (path, mark) = row?;
+            out.extend(mark.map(|mark| (path, mark)));
+        }
+        Ok(out)
+    }
+
+    /// The row of [`Self::list_side_marks`] for one file.
+    pub fn side_mark(&self, session_id: i64, path: &str) -> Result<Option<SideMark>> {
+        let mark = self
+            .conn
+            .prepare_cached(
+                "SELECT mark_json FROM range_marks WHERE session_id = ?1 AND path = ?2",
+            )?
+            .query_row(params![session_id, path], |row| side_mark_from_row(row, 0))
+            .optional()?;
+        Ok(mark.flatten())
+    }
+
+    /// Runs `change` in one transaction: all it writes is stored or nothing, and nobody else
+    /// writes between what it reads and what it writes.
+    ///
+    /// The write lock is taken first, waiting out `busy_timeout`. A transaction that starts
+    /// with a read fails at once when another process writes meanwhile.
+    pub(crate) fn write<T>(&self, change: impl FnOnce() -> Result<T>) -> Result<T> {
+        if !self.conn.is_autocommit() {
+            // Part of a change that is being written.
+            return change();
+        }
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let done = change()?;
+        tx.commit()?;
+        Ok(done)
+    }
+
+    /// Stores a mark of a file in a review of a range: its record, when there is one to write,
+    /// and what is kept beside it, both or neither.
+    pub fn set_range_mark(
+        &self,
+        session_id: i64,
+        path: &str,
+        record: Option<&RecordWrite<'_>>,
+        side: &SideMark,
+    ) -> Result<()> {
+        self.write(|| {
+            if let Some(record) = record {
+                self.set_file_review(
+                    session_id,
+                    path,
+                    record.status,
+                    record.net_diff_hash,
+                    record.blob_oid,
+                    record.snapshot,
+                )?;
+            }
+            if side.is_empty() {
+                self.conn.execute(
+                    "DELETE FROM range_marks WHERE session_id = ?1 AND path = ?2",
+                    params![session_id, path],
+                )?;
+                return Ok(());
+            }
+            let written_with = self.file_review(session_id, path)?;
+            let side = SideMark {
+                written_with: written_with.as_ref().map(WrittenWith::of),
+                ..side.clone()
+            };
+            self.conn.execute(
+                "INSERT INTO range_marks (session_id, path, mark_json) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(session_id, path) DO UPDATE SET mark_json = excluded.mark_json",
+                params![session_id, path, serde_json::to_string(&side)?],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Saves or clears a per-branch base ref override.
     pub fn set_base_ref_override(&self, session_id: i64, base_ref: Option<&str>) -> Result<()> {
         let now = Utc::now().to_rfc3339();
@@ -1239,28 +1466,28 @@ impl ReviewStore {
 
     /// Loads all `file_reviews` records for a session, keyed by path.
     pub fn list_file_reviews(&self, session_id: i64) -> Result<HashMap<String, FileReviewRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT session_id, path, status, net_diff_hash, last_reviewed_blob_oid,
-                    last_reviewed_snapshot IS NOT NULL, reviewed_at
-             FROM file_reviews WHERE session_id = ?1",
-        )?;
-        let rows = stmt.query_map(params![session_id], |row| {
-            Ok(FileReviewRecord {
-                session_id: row.get(0)?,
-                path: row.get(1)?,
-                status: ReviewStatus::parse(&row.get::<_, String>(2)?),
-                net_diff_hash: row.get(3)?,
-                last_reviewed_blob_oid: row.get(4)?,
-                has_snapshot: row.get::<_, i64>(5)? != 0,
-                reviewed_at: parse_ts(&row.get::<_, String>(6)?),
-            })
-        })?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {FILE_REVIEW_COLUMNS} FROM file_reviews WHERE session_id = ?1"
+        ))?;
+        let rows = stmt.query_map(params![session_id], file_review_from_row)?;
         let mut map = HashMap::new();
         for row in rows {
             let rec = row?;
             map.insert(rec.path.clone(), rec);
         }
         Ok(map)
+    }
+
+    /// The `file_reviews` record of one file.
+    pub fn file_review(&self, session_id: i64, path: &str) -> Result<Option<FileReviewRecord>> {
+        self.conn
+            .prepare_cached(&format!(
+                "SELECT {FILE_REVIEW_COLUMNS} FROM file_reviews
+                 WHERE session_id = ?1 AND path = ?2"
+            ))?
+            .query_row(params![session_id, path], file_review_from_row)
+            .optional()
+            .map_err(Into::into)
     }
 
     /// Loads and decompresses the last-reviewed blob snapshot for `path`, if stored.
@@ -1309,19 +1536,75 @@ impl ReviewStore {
         status: ReviewStatus,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let tx = self.conn.unchecked_transaction()?;
-        for hash in hunk_hashes {
-            tx.execute(
-                "INSERT INTO hunk_reviews (session_id, path, hunk_hash, status, reviewed_at)
+        self.write(|| {
+            for hash in hunk_hashes {
+                self.conn.execute(
+                    "INSERT INTO hunk_reviews (session_id, path, hunk_hash, status, reviewed_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(session_id, path, hunk_hash) DO UPDATE SET
                     status = excluded.status,
                     reviewed_at = excluded.reviewed_at",
-                params![session_id, path, hash, status.as_str(), now],
-            )?;
-        }
-        tx.commit()?;
+                    params![session_id, path, hash, status.as_str(), now],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Takes the marks of every hunk of `path` with one of these hashes back, wherever in the
+    /// file the edit was made: the hash does not say where, and a second one of the same edit
+    /// is numbered (`<hash>#2`).
+    pub fn reopen_hunks(&self, session_id: i64, path: &str, hashes: &[&str]) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.write(|| {
+            for hash in hashes {
+                let hash = hash.split('#').next().unwrap_or_default();
+                self.conn.execute(
+                    "UPDATE hunk_reviews SET status = ?4, reviewed_at = ?5
+                     WHERE session_id = ?1 AND path = ?2
+                       AND (hunk_hash = ?3 OR substr(hunk_hash, 1, length(?3) + 1) = ?3 || '#')",
+                    params![
+                        session_id,
+                        path,
+                        hash,
+                        ReviewStatus::Unreviewed.as_str(),
+                        now
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Forgets the hunks of `path` marked in a part of a range, but for those marked where
+    /// exactly `keep` was shown ([`Sides::hunk_key`]).
+    pub fn forget_part_hunks(
+        &self,
+        session_id: i64,
+        path: &str,
+        keep: Option<&Sides>,
+    ) -> Result<()> {
+        let keep = keep.map(|sides| sides.hunk_key(""));
+        // No hash of a hunk has a dot in it.
+        self.conn.execute(
+            "DELETE FROM hunk_reviews
+             WHERE session_id = ?1 AND path = ?2 AND instr(hunk_hash, '..') > 0
+               AND (?3 IS NULL OR substr(hunk_hash, 1, length(?3)) <> ?3)",
+            params![session_id, path, keep],
+        )?;
         Ok(())
+    }
+
+    /// The files with a hunk that is or was marked reviewed, in whatever version of the file.
+    pub fn paths_with_marked_hunks(&self, session_id: i64) -> Result<HashSet<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT path FROM hunk_reviews WHERE session_id = ?1 AND status = ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![session_id, ReviewStatus::Reviewed.as_str()],
+            |row| row.get(0),
+        )?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
     }
 
     /// Loads hunk review statuses for a single file, keyed by `hunk_hash`.
@@ -1769,7 +2052,25 @@ impl ReviewStore {
     /// Promotes a pending proposal to a local review comment (**human-only**). The comment stays
     /// local; publishing to a PR host is a separate, explicitly confirmed step.
     pub fn accept_comment_proposal(&self, proposal_id: i64) -> Result<ReviewComment> {
-        let proposal = self
+        self.accept_proposal(proposal_id, None)
+    }
+
+    /// Promotes a pending proposal with the text and label the reviewer gave it
+    /// (**human-only**). The comment and the decision are stored together or not at all.
+    pub fn accept_edited_proposal(
+        &self,
+        proposal_id: i64,
+        edit: &CommentEdit,
+    ) -> Result<ReviewComment> {
+        self.accept_proposal(proposal_id, Some(edit))
+    }
+
+    fn accept_proposal(
+        &self,
+        proposal_id: i64,
+        edit: Option<&CommentEdit>,
+    ) -> Result<ReviewComment> {
+        let mut proposal = self
             .conn
             .query_row(
                 "SELECT id, session_id, path, anchor_kind, side, start_line, end_line, hunk_hash,
@@ -1786,6 +2087,12 @@ impl ReviewStore {
                 "comment proposal #{proposal_id} was already {}",
                 proposal.state.as_str()
             )));
+        }
+
+        if let Some(edit) = edit {
+            proposal.label = edit.label.clone();
+            proposal.blocking = edit.blocking;
+            proposal.body = edit.body.clone();
         }
 
         let tx = self.conn.unchecked_transaction()?;
@@ -1938,7 +2245,7 @@ impl ReviewStore {
         pr: &PullRequestInfo,
     ) -> Result<PullRequestInfo> {
         let mut pr = pr.clone();
-        if pr.discussion.unread.any() {
+        if pr.has_unread_parts() {
             let cached = self.get_pr_cache(session_id).ok().flatten();
             pr.keep_unread_from(cached.as_ref());
         }
@@ -2026,7 +2333,7 @@ impl ReviewStore {
         else {
             return Ok(None);
         };
-        Ok(Some(PullRequestInfo {
+        let mut pr = PullRequestInfo {
             provider,
             number: pr_number.max(0) as u64,
             url,
@@ -2046,7 +2353,12 @@ impl ReviewStore {
                 .and_then(|json| serde_json::from_str::<crate::providers::PrDiscussion>(&json).ok())
                 .filter(|d| d.fetched_at.as_deref() == Some(fetched_at.as_str()))
                 .unwrap_or_default(),
-        }))
+        };
+        // An older version did not store how the threads were read. Read over REST they carry
+        // the number of a comment.
+        pr.discussion.resolved_unknown |=
+            pr.provider == "github" && pr.threads.iter().any(|t| t.id.parse::<u64>().is_ok());
+        Ok(Some(pr))
     }
 
     /// Caches the details of an issue. They are written to `issues` under the issue's id,
@@ -2556,6 +2868,29 @@ fn add_discussion_column(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Gives `reviewed_heads` its `merge_base_oid` column when it does not have it yet. A head
+/// recorded before has none, and what it was compared with is worked out from the base there
+/// is now.
+fn add_merge_base_column(conn: &Connection) -> Result<()> {
+    let has_column = |conn: &Connection| -> Result<bool> {
+        Ok(conn
+            .prepare(
+                "SELECT 1 FROM pragma_table_info('reviewed_heads') WHERE name = 'merge_base_oid'",
+            )?
+            .exists([])?)
+    };
+    if has_column(conn)? {
+        return Ok(());
+    }
+    // Immediate, and checked again inside, for the reason `add_label_columns` gives.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if !has_column(&tx)? {
+        tx.execute_batch("ALTER TABLE reviewed_heads ADD COLUMN merge_base_oid TEXT;")?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// The columns of `issues` [`issue_from_row`] reads, in its order.
 const ISSUE_COLUMNS: &str = "tracker, host, scope, issue_key, display_key, url, title, \
     state_category, state_name, kind, description_md, acceptance_criteria_md, details_json, \
@@ -2878,13 +3213,41 @@ pub fn derive_file_status(
     }
 }
 
+/// The columns [`file_review_from_row`] reads, in its order.
+const FILE_REVIEW_COLUMNS: &str = "session_id, path, status, net_diff_hash, \
+    last_reviewed_blob_oid, last_reviewed_snapshot IS NOT NULL, reviewed_at";
+
+/// The JSON in `column` as a [`SideMark`]; `None` for anything else that is in the cell.
+fn side_mark_from_row(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<Option<SideMark>> {
+    let json = row.get_ref(column)?.as_str().ok();
+    Ok(json.and_then(|json| serde_json::from_str(json).ok()))
+}
+
+fn file_review_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileReviewRecord> {
+    Ok(FileReviewRecord {
+        session_id: row.get(0)?,
+        path: row.get(1)?,
+        status: ReviewStatus::parse(&row.get::<_, String>(2)?),
+        net_diff_hash: row.get(3)?,
+        last_reviewed_blob_oid: row.get(4)?,
+        has_snapshot: row.get::<_, i64>(5)? != 0,
+        reviewed_at: parse_ts(&row.get::<_, String>(6)?),
+    })
+}
+
 /// Derives each hunk's effective status using its content-based `hunk_hash` and the parent file's
 /// saved review record.
 ///
 /// When the file was previously marked `Reviewed` and has since changed, unchanged hunks remain
-/// `Reviewed` while newly added or edited hunks flip to `Stale`.
+/// `Reviewed` while newly added or edited hunks flip to `Stale`. In a file that is `Reviewed` as
+/// it is (`file_status`) a hunk without a mark of its own is reviewed: the mark was made while
+/// the change was cut into other hunks (another part of the review, other whitespace).
 pub fn derive_hunk_statuses(
     file_saved: Option<&FileReviewRecord>,
+    file_status: DerivedStatus,
     saved_hunks: &HashMap<String, ReviewStatus>,
     current_hunk_hashes: &[String],
 ) -> (Vec<DerivedStatus>, FileHunkProgress) {
@@ -2911,7 +3274,10 @@ pub fn derive_hunk_statuses(
             }
             Some(ReviewStatus::Unreviewed) => DerivedStatus::Unreviewed,
             None => {
-                if file_was_reviewed {
+                if file_status == DerivedStatus::Reviewed {
+                    progress.reviewed_hunks += 1;
+                    DerivedStatus::Reviewed
+                } else if file_was_reviewed {
                     progress.stale_hunks += 1;
                     DerivedStatus::Stale
                 } else {
@@ -3004,6 +3370,44 @@ fn diff_stat_from_row(
     })
 }
 
+/// How many files of a review are done, as far as the place that says it can know, and the one
+/// place that puts it into words. A list that shows a line about a review without opening it
+/// knows only what was stored, so it says `marked`; `reviewed` is said only of a review whose
+/// changes were compared with its marks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilesDone {
+    /// Counted in the opened review: a file that changed since it was marked is not among them.
+    Reviewed { reviewed: u64, total: u64 },
+    /// Stored `Reviewed` marks. A file that changed since still counts, and so does one that is
+    /// no longer among the changes. `total` is how many files the host says it has.
+    Marked { marked: u64, total: Option<u64> },
+}
+
+impl FilesDone {
+    /// `3 of 31 files reviewed`, `3 of 31 files marked reviewed` or `3 files marked reviewed`;
+    /// `None` when no file is marked, or the review has none.
+    pub fn text(self) -> Option<String> {
+        let files = |n: u64| if n == 1 { "file" } else { "files" };
+        match self {
+            Self::Reviewed { total: 0, .. } | Self::Marked { marked: 0, .. } => None,
+            Self::Reviewed { reviewed, total } => {
+                Some(format!("{reviewed} of {total} {} reviewed", files(total)))
+            }
+            // More marks than files: some are of files that are gone, so no part is claimed.
+            Self::Marked {
+                marked,
+                total: Some(total),
+            } if marked <= total => Some(format!(
+                "{marked} of {total} {} marked reviewed",
+                files(total)
+            )),
+            Self::Marked { marked, .. } => {
+                Some(format!("{marked} {} marked reviewed", files(marked)))
+            }
+        }
+    }
+}
+
 /// What a review database holds about the review of one branch, for a list of repositories
 /// that shows a line about each without opening any: counts of what was stored, and the cached
 /// pull request. Nothing here says how much of the branch is reviewed: that needs its change
@@ -3045,6 +3449,16 @@ impl ReviewGlance {
     /// The glance as one line, such as `3 files marked reviewed · 2 open comments · PR #12
     /// Title`; `None` when there is nothing to say.
     pub fn line(&self) -> Option<String> {
+        self.line_with(None)
+    }
+
+    /// [`Self::line`] for a review that is open in the app: `open` is how far it has come
+    /// there, said in place of the stored marks so that every place says the same.
+    pub fn line_with(&self, open: Option<FilesDone>) -> Option<String> {
+        let marked = FilesDone::Marked {
+            marked: self.reviewed_files,
+            total: None,
+        };
         let count = |n: u64, one: &str, many: &str| match n {
             0 => None,
             1 => Some(format!("1 {one}")),
@@ -3077,11 +3491,7 @@ impl ReviewGlance {
             }
         });
         let parts: Vec<String> = [
-            count(
-                self.reviewed_files,
-                "file marked reviewed",
-                "files marked reviewed",
-            ),
+            open.and_then(FilesDone::text).or_else(|| marked.text()),
             count(self.flagged_files, "flagged", "flagged"),
             count(self.open_comments, "open comment", "open comments"),
             pull_request,
@@ -3601,9 +4011,13 @@ mod tests {
                 ..Default::default()
             });
         fetched.discussion.cut.threads = true;
+        // What the host says of the pull request as a whole is kept with it.
+        fetched.discussion.facts.author = Some("carol".into());
+        fetched.discussion.facts.merge = crate::providers::MergeState::Conflicts;
         let stored = store.upsert_pr_cache(session_id, &fetched).unwrap();
         let read = store.get_pr_cache(session_id).unwrap().unwrap();
         assert_eq!(read.discussion, stored.discussion);
+        assert_eq!(read.discussion.facts, fetched.discussion.facts);
         assert_eq!(
             read.discussion.conversation,
             fetched.discussion.conversation
@@ -3653,6 +4067,95 @@ mod tests {
         );
         assert!(read.discussion.kept_earlier);
         assert!(read.discussion.notes()[0].contains("earlier sync"));
+    }
+
+    #[test]
+    fn checks_that_could_not_be_read_are_kept_for_the_same_commit_only() {
+        use crate::providers::{ChecksRead, CiCheck, PullRequestInfo};
+        let store = ReviewStore::open_in_memory().unwrap();
+        let session = store.ensure_session("feature/x", None, None).unwrap();
+        let check = |name: &str, how: &str| CiCheck {
+            name: name.into(),
+            status: "completed".into(),
+            conclusion: Some(how.into()),
+            ..CiCheck::default()
+        };
+        let mut read = PullRequestInfo {
+            provider: "github".into(),
+            number: 7,
+            checks: vec![check("build", "failure"), check("lint", "success")],
+            ..PullRequestInfo::default()
+        };
+        read.discussion.facts.checks_read = ChecksRead::All;
+        read.discussion.facts.head_sha = Some("abc".into());
+        let first = store.upsert_pr_cache(session.id, &read).unwrap();
+        assert_eq!(first.facts().checks_kept_from, None);
+
+        // The request for the runs failed, the one for the statuses did not.
+        let mut failed = read.clone();
+        failed.checks = vec![check("lint", "failure")];
+        failed.discussion.facts.checks_read = ChecksRead::Unknown;
+        for _ in 0..2 {
+            let kept = store.upsert_pr_cache(session.id, &failed).unwrap();
+            assert_eq!(store.get_pr_cache(session.id).unwrap().unwrap(), kept);
+            let named = |name: &str| kept.checks.iter().find(|c| c.name == name).unwrap();
+            assert_eq!(kept.checks.len(), 2);
+            let failure = Some("failure".to_string());
+            assert_eq!(named("build").conclusion, failure);
+            assert_eq!(named("lint").conclusion, failure);
+            // Said to be from the first read, also after another one that failed.
+            assert_eq!(kept.facts().checks_kept_from, Some(first.fetched_at));
+        }
+
+        // Checks of another commit say nothing about this one.
+        failed.checks.clear();
+        failed.discussion.facts.head_sha = Some("def".into());
+        let other = store.upsert_pr_cache(session.id, &failed).unwrap();
+        assert!(other.checks.is_empty());
+        assert_eq!(other.facts().checks_kept_from, None);
+
+        // A read that worked replaces what was kept.
+        let again = store.upsert_pr_cache(session.id, &read).unwrap();
+        assert_eq!(again.facts().checks_kept_from, None);
+    }
+
+    #[test]
+    fn what_an_older_version_stored_is_not_taken_for_a_whole_read() {
+        use crate::providers::{ChecksRead, PrReviewThread, PullRequestInfo};
+        let store = ReviewStore::open_in_memory().unwrap();
+        let session = store.ensure_session("feature/x", None, None).unwrap();
+        let mut pr = PullRequestInfo {
+            provider: "github".into(),
+            number: 7,
+            threads: vec![PrReviewThread {
+                id: "PRRT_x".into(),
+                ..PrReviewThread::default()
+            }],
+            ..PullRequestInfo::default()
+        };
+        pr.discussion.facts.checks_read = ChecksRead::All;
+        pr.discussion.facts.author = Some("carol".into());
+        store.upsert_pr_cache(session.id, &pr).unwrap();
+        let read = store.get_pr_cache(session.id).unwrap().unwrap();
+        assert_eq!(read.facts().checks_read, ChecksRead::All);
+        assert!(!read.discussion.resolved_unknown);
+
+        // The same row without the fields, and with one this version does not know.
+        for old in ["", r#""checks_read":"newer","#] {
+            let sql = "UPDATE pr_cache SET discussion_json = replace(discussion_json, \
+                       '\"checks_read\":\"all\",', ?1)";
+            store.upsert_pr_cache(session.id, &pr).unwrap();
+            assert_eq!(store.conn.execute(sql, params![old]).unwrap(), 1);
+            let read = store.get_pr_cache(session.id).unwrap().unwrap();
+            assert_eq!(read.facts().author.as_deref(), Some("carol"));
+            assert_eq!(read.facts().checks_read, ChecksRead::Unknown, "{old}");
+        }
+
+        // A thread read over REST has a comment's number for an id.
+        pr.threads[0].id = "123456".into();
+        store.upsert_pr_cache(session.id, &pr).unwrap();
+        let read = store.get_pr_cache(session.id).unwrap().unwrap();
+        assert!(read.discussion.resolved_unknown);
     }
 
     #[test]
@@ -3919,6 +4422,7 @@ mod tests {
         let saved_hunks = store.list_hunk_reviews(session.id, "src/lib.rs").unwrap();
         let (statuses, progress) = derive_hunk_statuses(
             file_rec,
+            DerivedStatus::Stale,
             &saved_hunks,
             &["hunk_a".to_string(), "hunk_b_v2".to_string()],
         );
@@ -3986,6 +4490,68 @@ mod tests {
         let mut empty = draft;
         empty.body = "   ".into();
         assert!(store.add_comment_proposal(&empty, "assistant").is_err());
+    }
+
+    #[test]
+    fn a_proposal_can_be_accepted_with_another_text_and_label() {
+        let store = ReviewStore::open_in_memory().unwrap();
+        let session = store.ensure_session("feat/assistant", None, None).unwrap();
+        let draft = NewComment {
+            session_id: session.id,
+            path: Some("src/auth.rs".into()),
+            anchor_kind: AnchorKind::Line,
+            side: DiffSide::Old,
+            start_line: Some(42),
+            end_line: Some(43),
+            hunk_hash: Some("hh1".into()),
+            label: "blocker".into(),
+            blocking: true,
+            body: "Token expiry is never checked.".into(),
+            snippet: Some("-let exp = token.exp;".into()),
+        };
+        let proposal = store.add_comment_proposal(&draft, "assistant").unwrap();
+        let edit = |body: &str| CommentEdit {
+            label: "nit".into(),
+            blocking: false,
+            body: body.into(),
+        };
+
+        // A text that is no comment changes nothing: the suggestion still waits.
+        assert!(
+            store
+                .accept_edited_proposal(proposal.id, &edit("  "))
+                .is_err()
+        );
+        assert!(store.list_comments(session.id, None).unwrap().is_empty());
+        assert_eq!(
+            store
+                .list_comment_proposals(session.id, true)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let comment = store
+            .accept_edited_proposal(proposal.id, &edit("Check the expiry."))
+            .unwrap();
+        assert_eq!(
+            (
+                comment.label.as_str(),
+                comment.blocking,
+                comment.body.as_str()
+            ),
+            ("nit", false, "Check the expiry.")
+        );
+        // It stays where the assistant put it.
+        assert_eq!(comment.side, DiffSide::Old);
+        assert_eq!((comment.start_line, comment.end_line), (Some(42), Some(43)));
+        assert_eq!(comment.snippet, draft.snippet);
+        assert!(
+            store
+                .accept_edited_proposal(proposal.id, &edit("Again."))
+                .is_err()
+        );
+        assert_eq!(store.list_comments(session.id, None).unwrap().len(), 1);
     }
 
     #[test]
@@ -4643,7 +5209,7 @@ mod tests {
     fn a_glance_counts_what_is_stored_about_one_branch() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("glintdiff.db");
-        // The database is closed again: nobody has it open, as on a start page.
+        // The database is closed again: nobody has it open, as on Home.
         drop(glance_fixture(&db_path));
 
         let glance = ReviewStore::glance(&db_path, "feature/proj-7-export").unwrap();
@@ -4721,7 +5287,12 @@ mod tests {
         assert_eq!(std::fs::read(&db_path).unwrap(), b"not a database");
 
         // A directory of that name, and a path with characters a URI gives a meaning to.
-        let odd = dir.path().join("50% done? #1");
+        // Windows allows no question mark in a name.
+        let odd = dir.path().join(if cfg!(windows) {
+            "50% done #1"
+        } else {
+            "50% done? #1"
+        });
         std::fs::create_dir_all(odd.join("glintdiff.db")).unwrap();
         assert_eq!(ReviewStore::glance(&odd.join("glintdiff.db"), "main"), None);
         let odd_db = odd.join("review.db");
@@ -4864,7 +5435,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, "6");
+        assert_eq!(version, "7");
         assert_eq!(issue_rows(&store), 6, "no row is lost");
         let legacy: i64 = store
             .conn

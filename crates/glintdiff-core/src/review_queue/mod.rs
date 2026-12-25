@@ -13,6 +13,7 @@
 //! the pull requests the reviewer snoozed, on this machine only.
 
 pub mod detail;
+pub mod filters;
 pub mod local;
 pub mod provider;
 pub mod query;
@@ -168,6 +169,12 @@ pub struct QueueItem {
 pub struct LocalFacts {
     pub clone: Option<PathBuf>,
     pub remote: Option<String>,
+    /// The Git directory the clone shares with its worktrees, with links resolved: whether two
+    /// working trees are of one repository.
+    pub repository: Option<PathBuf>,
+    /// Files with a `Reviewed` mark, as [`ReviewGlance::reviewed_files`] counts them.
+    ///
+    /// [`ReviewGlance::reviewed_files`]: crate::store::ReviewGlance::reviewed_files
     pub reviewed_files: u64,
     pub flagged_files: u64,
     pub open_comments: u64,
@@ -266,7 +273,7 @@ mod tests {
                 base_ref: "main".to_string(),
                 head_oid: "abc123".to_string(),
                 labels: vec!["needs review".to_string()],
-                assignees: vec!["niklas".to_string()],
+                assignees: vec!["acme-reviewer".to_string()],
                 size: Some(DiffSize {
                     additions: 182,
                     deletions: 40,
@@ -275,7 +282,7 @@ mod tests {
                 review_decision: Some(ReviewDecision::ReviewRequired),
                 requested: vec![
                     RequestedReviewer {
-                        who: Reviewer::User("niklas".to_string()),
+                        who: Reviewer::User("acme-reviewer".to_string()),
                         code_owner: false,
                     },
                     RequestedReviewer {
@@ -301,6 +308,7 @@ mod tests {
             local: Known::Known(LocalFacts {
                 clone: Some(PathBuf::from("/repos/app")),
                 remote: Some("origin".to_string()),
+                repository: None,
                 reviewed_files: 3,
                 flagged_files: 1,
                 open_comments: 2,
@@ -324,6 +332,7 @@ mod tests {
         let facts = LocalFacts {
             clone: None,
             remote: None,
+            repository: None,
             reviewed_files: 0,
             flagged_files: 0,
             open_comments: 0,

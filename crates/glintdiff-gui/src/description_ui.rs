@@ -1,4 +1,4 @@
-//! The pull request description on the PR card of the side panel, and the bodies of review
+//! The pull request description of the Overview, and the bodies of review
 //! comments, replies and review threads, which are drawn the same way.
 //!
 //! The description is Markdown from the host. `AppState::set_external` prepares it once when
@@ -11,10 +11,11 @@
 //! and are prepared by the same rules, once each, when the comments are loaded: see
 //! [`CommentBodies`]. The composer edits plain text; only stored bodies are drawn here.
 
+use glintdiff_core::assistant::answer::{folders_before_name, place_of};
 use glintdiff_core::description::{Description, PreparedBodies, segments_prepared};
-use rune::{El, TextStyle, Tx, col, text};
+use rune::{El, InlineBox, TextStyle, Tx, col, text};
 use rune_kit::syntax::SyntaxTheme;
-use rune_kit::{Kit, Markdown, MarkdownStyle};
+use rune_kit::{InlineBoxItem, InlineDecorations, InlineTextCtx, Kit, Markdown, MarkdownStyle};
 
 use crate::AppState;
 use crate::markdown_ui;
@@ -51,13 +52,48 @@ pub fn document_of(description: &Description) -> markdown_ui::Document {
     }
 }
 
-/// The description of the review's pull request, or `None` when there is nothing to show.
-pub fn render(s: &AppState, theme: &GuiTheme, kit: &Kit, syn: &SyntaxTheme) -> Option<El> {
+/// One piece of an answer of the assistant, drawn as a comment is. A link to a place of the
+/// review (`glintdiff_core::assistant::answer::place_of`) goes there.
+pub fn render_answer_piece(
+    piece: &CommentBody,
+    key: &str,
+    theme: &GuiTheme,
+    kit: &Kit,
+    syn: &SyntaxTheme,
+) -> Option<El> {
     render_prepared(
-        &s.pr_description,
-        &s.pr_description_document,
+        &piece.description,
+        &piece.document,
+        Selection::OfTheWhole,
+        key,
+        theme.ui(kit),
+        theme,
+        kit,
+        syn,
+    )
+}
+
+/// The description of the review's pull request, or `None` when there is nothing to show.
+/// `folded` where only its start is in sight: a long one is then no more than that.
+pub fn render(
+    s: &AppState,
+    folded: bool,
+    font: TextStyle,
+    theme: &GuiTheme,
+    kit: &Kit,
+    syn: &SyntaxTheme,
+) -> Option<El> {
+    let start = s.pr_description_start.as_ref().filter(|_| folded);
+    let (description, document) = match start {
+        Some(start) => (&start.description, &start.document),
+        None => (&s.pr_description, &s.pr_description_document),
+    };
+    render_prepared(
+        description,
+        document,
+        Selection::ItsOwn,
         "pr-description",
-        theme.small(kit),
+        font,
         theme,
         kit,
         syn,
@@ -77,6 +113,7 @@ pub fn render_description(
     render_prepared(
         description,
         document,
+        Selection::ItsOwn,
         key,
         theme.small(kit),
         theme,
@@ -101,6 +138,7 @@ pub fn render_comment_body(
         Some(prepared) => render_prepared(
             &prepared.description,
             &prepared.document,
+            Selection::ItsOwn,
             key,
             font,
             theme,
@@ -121,12 +159,50 @@ pub fn render_comment_body(
     rendered.unwrap_or_else(|| col().key(key.to_string()))
 }
 
+/// Leaves out what does not have to show of a link to a place: the folders before the name of a
+/// file no other file of the review goes by. The card is narrow. Only the drawing leaves them
+/// out: a copy and a screen reader have the whole path.
+fn without_folders(ctx: &InlineTextCtx<'_>, content: &str) -> InlineDecorations {
+    let mut shown = InlineDecorations::new();
+    for (start, end, url) in ctx.links() {
+        let folders = folders_before_name(url);
+        if folders == 0 {
+            continue;
+        }
+        // The text of a link in inline code starts with the room around the code.
+        let at = place_of(url).and_then(|place| {
+            let folders = place.path.get(..folders)?;
+            Some(*start + content.get(*start..*end)?.find(folders)?)
+        });
+        if let Some(at) = at {
+            shown.push_inline_box(InlineBoxItem::replace(
+                at..at + folders,
+                InlineBox::new(0.0, 0.0),
+                col().key(format!("place-folders-{at}")),
+            ));
+        }
+    }
+    shown
+}
+
+/// What a drag over a prepared text selects.
+#[derive(Clone, Copy)]
+enum Selection {
+    /// The text alone.
+    ItsOwn,
+    /// What the text is a piece of, which is a selection group itself.
+    OfTheWhole,
+}
+
 /// Text from the host, prepared: Markdown with no HTML and no image whose links are web
 /// addresses, or plain text under a note. Nothing that reads the repository or the network is
-/// attached: no image source, and a link handler that opens web addresses only.
+/// attached: no image source, and a link handler that opens web addresses and places of the review
+/// only.
+#[allow(clippy::too_many_arguments)]
 fn render_prepared(
     description: &Description,
     document: &markdown_ui::Document,
+    selection: Selection,
     key: &str,
     font: TextStyle,
     theme: &GuiTheme,
@@ -142,6 +218,7 @@ fn render_prepared(
                 body: font,
             };
             let look_for_addresses = document.look_for_addresses();
+            let is_piece = matches!(selection, Selection::OfTheWhole);
             let document =
                 markdown_ui::render(markdown, document, &look, theme, kit, |_, markdown| {
                     Markdown::new(markdown)
@@ -162,12 +239,20 @@ fn render_prepared(
                         // The card is narrow: a long address or path breaks rather than
                         // widening it.
                         .wrap_anywhere(true)
+                        .on_inline_text(without_folders)
                         // The text of a link is the author's; where it goes is shown on
                         // hover.
-                        .link_help(|url| Some(url.to_string()))
-                        .on_link_tx(|st: &mut AppState, url, tx: &mut Tx| st.open_link(url, tx))
+                        .link_help(|url| {
+                            let to = place_of(url).map(|at| at.label());
+                            let to = to.as_deref().unwrap_or(url);
+                            Some(crate::tooltips::wrappable(to).into_owned())
+                        })
+                        .on_link_tx(|st: &mut AppState, url, tx: &mut Tx| match place_of(url) {
+                            Some(at) => st.go_to_place(at, tx),
+                            None => st.open_link(url, tx),
+                        })
                         .on_link_hover(|st: &mut AppState, url, rect, tx: &mut Tx| {
-                            st.hover_link(url, rect, tx)
+                            st.hover_link(url.filter(|url| place_of(url).is_none()), rect, tx)
                         })
                 });
             Some(
@@ -175,7 +260,11 @@ fn render_prepared(
                     .key(key.to_string())
                     .w_full()
                     .min_w(0.0)
-                    .child(document),
+                    .child(if is_piece {
+                        document.selection_group(false)
+                    } else {
+                        document
+                    }),
             )
         }
         Description::Plain { text: body, note } => Some(
@@ -200,7 +289,7 @@ fn render_prepared(
                         .selectable(true),
                 )
                 // A selection of its own, also inside the rows of a diff.
-                .selection_group(true),
+                .selection_group(matches!(selection, Selection::ItsOwn)),
         ),
     }
 }

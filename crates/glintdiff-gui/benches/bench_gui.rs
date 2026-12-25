@@ -9,7 +9,8 @@
 //!
 //! ```bash
 //! cargo bench --manifest-path crates/glintdiff-gui/Cargo.toml --bench bench_gui -- \
-//!   --repo <PATH> --scenario startup|interactions|session [--base <REF>] [--mode <MODE>]
+//!   --repo <PATH> --scenario startup|interactions|session|open-items|one-item \
+//!   [--base <REF>] [--mode <MODE>]
 //! ```
 #![forbid(unsafe_code)]
 
@@ -18,13 +19,17 @@ use std::time::{Duration, Instant};
 
 use glintdiff_bench::report::{Recorder, ScenarioReport, emit};
 use glintdiff_bench::scenario::{
-    BARE_CARGO_BENCH_HINT, SCENARIO_INTERACTIONS, SCENARIO_SESSION, SCENARIO_STARTUP, ScenarioArgs,
-    started_by_bare_cargo_bench,
+    BARE_CARGO_BENCH_HINT, SCENARIO_INTERACTIONS, SCENARIO_ONE_ITEM, SCENARIO_OPEN_ITEMS,
+    SCENARIO_SESSION, SCENARIO_STARTUP, ScenarioArgs, started_by_bare_cargo_bench,
 };
 use glintdiff_core::config::AppConfig;
 use glintdiff_core::focus::FocusPane;
 use glintdiff_core::git::FlatTreeRow;
+use glintdiff_core::refs::BrowseRef;
+use glintdiff_core::store::{AnchorKind, CardFold, CommentState, DiffSide, ReviewComment};
 use glintdiff_core::theme::ThemeRegistry;
+use glintdiff_gui::frame_ui::WindowTab;
+use glintdiff_gui::rows::NavRow;
 use glintdiff_gui::{
     AppState, DiffLayoutMode, GuiConfig, InspectorTab, MainViewMode, NavScope, NavViewMode,
     handle_key, poll_state, view,
@@ -38,6 +43,8 @@ const SCALE: f32 = 2.0;
 const DT: f64 = 1.0 / 60.0;
 /// A point inside the diff pane, where wheel events are sent.
 const DIFF_POINT: (f32, f32) = (760.0, 430.0);
+/// A point inside the panel on the right.
+const PANEL_POINT: (f32, f32) = (1180.0, 430.0);
 /// Wheel deltas that scroll down by one notch and by one page, in logical points (a negative
 /// delta moves the content up, which is scrolling down).
 const WHEEL_NOTCH: f32 = -60.0;
@@ -72,8 +79,11 @@ fn main() -> ExitCode {
         SCENARIO_STARTUP => startup(&args),
         SCENARIO_INTERACTIONS => interactions(&args),
         SCENARIO_SESSION => session(&args),
+        SCENARIO_OPEN_ITEMS => open_items(&args, SCENARIO_OPEN_ITEMS, true),
+        SCENARIO_ONE_ITEM => open_items(&args, SCENARIO_ONE_ITEM, false),
         other => Err(format!(
-            "bench_gui has no '{other}' scenario (expected startup, interactions or session)"
+            "bench_gui has no '{other}' scenario (expected startup, interactions, session, \
+             open-items or one-item)"
         )),
     };
     match result {
@@ -108,6 +118,32 @@ fn sample_search_match(index: usize) -> glintdiff_core::search::SearchMatch {
         length: 9,
         line_text: "let workspace = workspace();".to_string(),
         is_definition: index.is_multiple_of(7),
+    }
+}
+
+/// Comment `index` of a long list, on one of `paths`. It lives in memory only.
+fn sample_comment(index: usize, paths: &[String]) -> ReviewComment {
+    let at = std::time::SystemTime::UNIX_EPOCH;
+    ReviewComment {
+        id: index as i64 + 1,
+        session_id: 1,
+        path: paths.get(index % paths.len().max(1)).cloned(),
+        anchor_kind: AnchorKind::Line,
+        side: DiffSide::New,
+        start_line: Some(index as u32 % 40 + 1),
+        end_line: None,
+        hunk_hash: None,
+        label: "comment".to_string(),
+        blocking: false,
+        state: CommentState::Open,
+        body: format!("Remark {index}: `total` is read **twice** here, once per caller."),
+        snippet: None,
+        github_comment_id: None,
+        created_at: at.into(),
+        updated_at: at.into(),
+        edited_at: None,
+        fold: CardFold::default(),
+        replies: Vec::new(),
     }
 }
 
@@ -299,8 +335,12 @@ impl Gui {
 
     /// One wheel event over the diff pane, and the frame that shows the result.
     fn wheel(&mut self, rec: &mut Recorder, name: &str, distance: f32) {
+        self.wheel_at(rec, name, DIFF_POINT, distance);
+    }
+
+    fn wheel_at(&mut self, rec: &mut Recorder, name: &str, at: (f32, f32), distance: f32) {
         let start = Instant::now();
-        self.rt.wheel(DIFF_POINT.0, DIFF_POINT.1, distance);
+        self.rt.wheel(at.0, at.1, distance);
         self.rt.frame(DT);
         rec.sample(&format!("ui:{name}"), start.elapsed());
     }
@@ -401,27 +441,44 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
         gui.act(&mut rec, "blame_toggle_off", |s, _| s.toggle_blame());
     }
 
-    // Repo View's commits: the list, its filters, the next page and a commit's inspector.
+    // The file through time: its commits above it, two versions back, and away again.
+    gui.text_key(&mut rec, "file_time_open", "H");
+    gui.settle(&mut rec);
+    for _ in 0..2 {
+        gui.text_key(&mut rec, "file_time_older", "<");
+        gui.settle(&mut rec);
+    }
+    gui.frames(&mut rec, "file_time_drawn", 10);
+    gui.text_key(&mut rec, "file_time_close", "H");
+    gui.settle(&mut rec);
+
+    // Commits: the list, its filters, the next page, a commit with its files and their diffs.
     gui.text_key(&mut rec, "open_commits_g", "g");
     gui.text_key(&mut rec, "open_commits_c", "c");
     gui.frames(&mut rec, "commits_list", 10);
-    gui.text_key(&mut rec, "commit_cycle_scope", "a");
     gui.text_key(&mut rec, "commit_toggle_merges", "m");
-    gui.act(&mut rec, "commit_load_more", |s, _| {
-        if s.history.log.can_load_more() {
-            s.history.cursor = s.history.len().saturating_sub(1);
-            s.history_activate();
-        }
+    gui.settle(&mut rec);
+    gui.text_key(&mut rec, "commit_last_row", "G");
+    gui.text_key(&mut rec, "commit_load_more", "k");
+    gui.settle(&mut rec);
+    repeat(20, || {
+        gui.text_key(&mut rec, "commit_step", "k");
+        true
     });
-    gui.act(&mut rec, "open_commit", |s, _| {
-        if !s.history.is_empty() {
-            s.history.cursor = 0;
-            s.history_activate();
-        }
+    gui.settle(&mut rec);
+    gui.key(&mut rec, "open_commit", Key::Enter, Mods::default());
+    gui.settle(&mut rec);
+    repeat(5, || {
+        gui.text_key(&mut rec, "commit_file_step", "j");
+        gui.settle(&mut rec);
+        true
     });
-    gui.frames(&mut rec, "commit_inspector", 10);
+    gui.frames(&mut rec, "commit_diff", 10);
+    gui.text_key(&mut rec, "commit_message", "i");
+    gui.frames(&mut rec, "commit_message_drawn", 10);
+    gui.text_key(&mut rec, "commit_message", "i");
     // Repository search, textual references, in-file find and the tree filters. The lists are
-    // answered with a fixed result set, so the step measures the dialogs and their rows;
+    // answered with a fixed result set, so the step measures the list and its rows;
     // `glintdiff-bench --bench search` measures the scanner itself.
     gui.act(&mut rec, "open_repo_search", |s, _| s.open_repo_search());
     gui.act(&mut rec, "type_repo_search", |s, _| {
@@ -499,35 +556,16 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
     });
     gui.frames(&mut rec, "tree_filtered_drawn", 40);
 
-    // Repo View's branches: the list, its filter, the movement keys and Browse-at-Ref.
-    gui.text_key(&mut rec, "open_branches_g", "g");
-    gui.text_key(&mut rec, "open_branches_c", "c");
-    gui.frames(&mut rec, "branches_list", 10);
+    // The switcher with the branches, and the files at one of them, an item of their own.
+    gui.text_key(&mut rec, "open_switcher_g", "g");
+    gui.text_key(&mut rec, "open_switcher_w", "w");
     gui.settle(&mut rec);
-    gui.text_key(&mut rec, "branch_filter_f", "f");
-    gui.text_key(&mut rec, "branch_filter_type", "main");
-    gui.key(&mut rec, "branch_filter_done", Key::Enter, Mods::default());
-    gui.key(
-        &mut rec,
-        "branch_move",
-        Key::Text("j".into()),
-        Mods::default(),
-    );
-    gui.settle(&mut rec);
-    if !gui.rt.state.branches_shown() {
-        return Err("the Branches navigator is not shown: gc did not reach it".to_string());
-    }
-    let rows = gui.rt.state.branch_rows();
-    let index = (0..rows.len())
-        .find(|index| {
-            matches!(
-                rows.get(*index),
-                Some(glintdiff_gui::rows::BranchRow::Ref(_))
-            )
-        })
-        .ok_or_else(|| "the Branches navigator has no ref row to browse".to_string())?;
-    gui.rt.state.branches.cursor = index;
-    gui.key(&mut rec, "branch_browse", Key::Enter, Mods::default());
+    gui.frames(&mut rec, "switcher_drawn", 10);
+    gui.key(&mut rec, "close_switcher", Key::Escape, Mods::default());
+    let refs = &gui.rt.state.branches.refs.rows;
+    let files = refs.first().and_then(BrowseRef::of_entry);
+    let files = files.ok_or_else(|| "the switcher has no ref to browse".to_string())?;
+    gui.act(&mut rec, "branch_browse", |s, _| s.request_browse(files));
     gui.frames(&mut rec, "browse_ref_source", 10);
     gui.key(&mut rec, "branch_return", Key::Escape, Mods::default());
     gui.text_key(&mut rec, "switch_to_review_view", "\\");
@@ -728,17 +766,18 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
     gui.act(&mut rec, "show_directory_tree", |s, _| {
         s.nav_mode = NavViewMode::DirectoryTree;
     });
-    let folders: Vec<String> = gui
-        .rt
-        .state
-        .visible_tree_rows()
-        .into_iter()
-        .filter_map(|row| match row {
-            FlatTreeRow::Dir { dir_path, .. } => Some(dir_path),
-            FlatTreeRow::File { .. } => None,
+    let rows = gui.rt.state.nav_rows();
+    let folders: Vec<String> = (0..rows.len())
+        .filter_map(|row| match rows.get(row)? {
+            NavRow::Tree {
+                row: FlatTreeRow::Dir { dir_path, .. },
+                ..
+            } => Some(dir_path.clone()),
+            _ => None,
         })
         .take(20)
         .collect();
+    drop(rows);
     let mut folders = folders.into_iter();
     repeat(20, || {
         let Some(folder) = folders.next() else {
@@ -842,6 +881,65 @@ fn interactions(args: &ScenarioArgs) -> Outcome {
         });
     }
 
+    // A long list of comments in the panel on the right, and the same ones handed off.
+    {
+        let (inspector_open, inspector_tab) =
+            (gui.rt.state.inspector_open, gui.rt.state.inspector_tab);
+        let own = gui.rt.state.all_comments.clone();
+        gui.act(&mut rec, "show_changes_tab", |s, _| {
+            s.show_tab(WindowTab::Changes, None);
+        });
+        let entries = &gui.rt.state.entries;
+        let paths: Vec<String> = entries
+            .iter()
+            .take(50)
+            .map(|e| e.stat.path.clone())
+            .collect();
+        gui.act(&mut rec, "comments_open", move |s, _| {
+            s.all_comments = (0..500).map(|n| sample_comment(n, &paths)).collect();
+            s.refresh_comment_bodies();
+            s.inspector_open = true;
+            s.inspector_tab = InspectorTab::Comments;
+        });
+        gui.frames(&mut rec, "comments", 30);
+        repeat(100, || {
+            gui.wheel_at(&mut rec, "scroll_comments", PANEL_POINT, WHEEL_NOTCH);
+            true
+        });
+        gui.text_key(&mut rec, "hand_off_open", "P");
+        gui.frames(&mut rec, "hand_off", 30);
+        gui.key(&mut rec, "hand_off_close", Key::Escape, Mods::default());
+        gui.rt.update(move |s, _| {
+            s.all_comments = own;
+            s.refresh_comment_bodies();
+            s.inspector_open = inspector_open;
+            s.inspector_tab = inspector_tab;
+        });
+        gui.rt.frame(DT);
+    }
+
+    // What is shown of the review, and going on from file to file.
+    gui.text_key(&mut rec, "scopes_open", "m");
+    gui.frames(&mut rec, "scopes", 10);
+    gui.key(&mut rec, "scopes_close", Key::Escape, Mods::default());
+    rec.memory("after_comments");
+    // Forty times another file. Where `]` ends at the last one it starts over by hand, so runs
+    // of different versions load equally many files and their memory can be compared.
+    let first = gui.rt.state.entries.first().map(|e| e.stat.path.clone());
+    let mut changes = 0;
+    repeat(80, || {
+        let file = gui.rt.state.selected_path.clone();
+        gui.text_key(&mut rec, "next_file", "]");
+        if gui.rt.state.selected_path != file {
+            changes += 1;
+        } else if let Some(first) = first.clone() {
+            gui.rt.update(move |s, _| s.select_file(&first));
+            gui.rt.frame(DT);
+        }
+        changes < 40
+    });
+    rec.memory("after_next_file");
+
     // The command palette: open, type, pick.
     let command = Mods {
         cmd: true,
@@ -893,7 +991,11 @@ fn session(args: &ScenarioArgs) -> Outcome {
                 break;
             }
             gui.act(&mut rec, "file_switch", move |s, _| {
-                s.select_adjacent_file(delta)
+                let paths = s.ordered_visible_paths();
+                let shown = s.selected_path.as_deref();
+                let at = paths.iter().position(|path| Some(path.as_str()) == shown);
+                let next = at.unwrap_or(0).saturating_add_signed(delta);
+                s.select_file(&paths[next.min(paths.len() - 1)]);
             });
             opened += 1;
             // Look at each file a little, as a reviewer would.
@@ -908,4 +1010,98 @@ fn session(args: &ScenarioArgs) -> Outcome {
     }
     rec.counter("files_opened", opened);
     Ok((rec.finish(), gui))
+}
+
+/// Five repositories opened one after another, each with its largest diff scrolled and its
+/// source looked at, and then visited in turn, with memory after each step. With `keep` they
+/// all stay in the strip; without it each is closed before the next one opens, so the two runs
+/// open and read the same and differ in what the strip holds.
+fn open_items(args: &ScenarioArgs, scenario: &str, keep: bool) -> Outcome {
+    const ITEMS: usize = 5;
+    const ROUNDS: usize = 3;
+
+    // The other four are copies: repositories of their own with the same changes.
+    let copies = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut repos = vec![args.repo.clone()];
+    for n in 2..=ITEMS {
+        let to = copies.path().join(format!("copy-{n}"));
+        let copied = std::process::Command::new("cp")
+            .arg("-R")
+            .args([&args.repo, &to])
+            .status();
+        if !copied.is_ok_and(|status| status.success()) {
+            return Err(format!("could not copy {}", args.repo.display()));
+        }
+        repos.push(to);
+    }
+
+    let mut rec = Recorder::new("gui", scenario, &args.label);
+    let mut gui = open_gui(args, &mut rec)?;
+    gui.read_item(&mut rec);
+    rec.memory("opened_1");
+    for (at, repo) in repos.iter().enumerate().skip(1) {
+        gui.show_repository(&mut rec, repo, keep)?;
+        gui.read_item(&mut rec);
+        rec.memory(&format!("opened_{}", at + 1));
+    }
+    for round in 1..=ROUNDS {
+        for repo in &repos {
+            gui.show_repository(&mut rec, repo, keep)?;
+            gui.read_item(&mut rec);
+        }
+        rec.memory(&format!("round_{round}"));
+    }
+    rec.counter("items", gui.rt.state.open_items.items().len());
+    Ok((rec.finish(), gui))
+}
+
+impl Gui {
+    /// Looks at what is on screen as a reviewer would: its largest diff to the end, and the
+    /// same file in Code.
+    fn read_item(&mut self, rec: &mut Recorder) {
+        if let Some(path) = self.largest_diff_path() {
+            self.act(rec, "open_largest_diff", |s, _| s.select_file(&path));
+        }
+        for _ in 0..20 {
+            self.wheel(rec, "scroll_page", WHEEL_PAGE);
+        }
+        self.text_key(rec, "cross_to_code", "\\");
+        self.text_key(rec, "cross_to_changes", "\\");
+    }
+
+    /// Shows the review of `repo` through the strip, opening it when it is not there, and
+    /// waits until its first file is on screen. Without `keep` the item it leaves is closed.
+    fn show_repository(
+        &mut self,
+        rec: &mut Recorder,
+        repo: &std::path::Path,
+        keep: bool,
+    ) -> Result<(), String> {
+        let left = self.rt.state.open_items.active();
+        let started = Instant::now();
+        let repo = repo.to_path_buf();
+        self.rt.update(|s, _| s.open_repository(repo.clone()));
+        self.rt.frame(DT);
+        rec.sample("ui:switch_item", started.elapsed());
+        while self.rt.state.is_opening_repository() {
+            if started.elapsed() > WORKER_TIMEOUT {
+                return Err(format!("{} did not open", repo.display()));
+            }
+            std::thread::sleep(Duration::from_micros(100));
+            self.rt.frame(DT);
+        }
+        self.settle(rec);
+        rec.sample("settled:switch_item", started.elapsed());
+        if let Some(error) = &self.rt.state.startup_error {
+            return Err(format!("could not open {}: {error}", repo.display()));
+        }
+        if !keep
+            && let Some(left) = left
+            && self.rt.state.open_items.active() != Some(left)
+        {
+            self.rt.update(|s, _| s.close_item(left));
+        }
+        self.rt.frame(DT);
+        Ok(())
+    }
 }

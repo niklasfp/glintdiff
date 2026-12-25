@@ -1,13 +1,17 @@
 //! Desktop color palettes and typography helpers for `glintdiff-gui`,
 //! derived directly from `glintdiff_core::theme::Theme`.
 
+use glintdiff_core::classify::TriageBucket;
 use glintdiff_core::comment_labels::SystemLabel;
 use glintdiff_core::font_settings::{ResolvedFonts, TextMetrics};
 use glintdiff_core::markdown::AlertKind;
 use glintdiff_core::store::DerivedStatus;
 use glintdiff_core::theme::{Rgb, SyntaxPalette, Theme};
-use rune::{Color, TextStyle};
+use rune::{Color, El, TextStyle, el};
 use rune_kit::{Kit, PaletteSeed, ScrollBarStyle};
+
+/// The key of [`GuiTheme::group_mark`] beside each name.
+pub(crate) const GROUP_MARK_KEY: &str = "group-mark";
 
 fn srgb_u8(v: u8) -> f32 {
     let c = v as f32 / 255.0;
@@ -33,6 +37,14 @@ pub fn from_rgb(c: Rgb) -> Color {
     }
 }
 
+/// `color` moved towards `ink` until it has 3:1 against `bg`.
+fn seen_on(color: Rgb, bg: Rgb, ink: Rgb) -> Rgb {
+    (0..=20)
+        .map(|step| color.mix(ink, step as f32 / 20.0))
+        .find(|color| color.contrast_ratio(bg) >= 3.0)
+        .unwrap_or(ink)
+}
+
 /// Semantic desktop palette supporting built-in presets, accessibility palettes, and custom themes.
 #[derive(Clone, Debug)]
 pub struct GuiTheme {
@@ -47,6 +59,9 @@ pub struct GuiTheme {
     pub border: Color,
     pub border_subtle: Color,
     pub border_focus: Color,
+    /// The line between two panes, which can be dragged: at least 3:1 against `bg`, also in a
+    /// theme of the reader's own.
+    pub pane_line: Color,
     /// Background of the line the cursor of the main pane is on.
     pub cursor_bg: Color,
     pub ink: Color,
@@ -90,6 +105,8 @@ pub struct GuiTheme {
     /// that is not committed yet draws.
     blame_colors: [Color; 5],
     blame_uncommitted: Color,
+    /// The colour of each group of changed files, in the order of [`TriageBucket::ALL`].
+    group_colors: [Color; 6],
     pub scrim: Color,
 
     pub status_unreviewed: Color,
@@ -130,6 +147,23 @@ impl GuiTheme {
         self.blame_colors[index]
     }
 
+    /// The colour of a group of changed files: of what is not reviewed yet in it, and of the
+    /// mark beside its name.
+    pub const fn group_color(&self, group: TriageBucket) -> Color {
+        self.group_colors[group as usize]
+    }
+
+    /// The small mark in the colour of `group` that stands beside its name.
+    pub(crate) fn group_mark(&self, group: TriageBucket) -> El {
+        let side = 0.75 * self.fonts.small.size;
+        el().key(GROUP_MARK_KEY)
+            .w(side)
+            .h(side)
+            .radius(2.0)
+            .fill(self.group_color(group))
+            .a11y_hidden()
+    }
+
     /// Builds a desktop `GuiTheme` from a resolved `glintdiff_core::theme::Theme`.
     pub fn from_core(theme: &Theme) -> Self {
         let dark = theme.is_dark();
@@ -146,6 +180,11 @@ impl GuiTheme {
             border: from_rgb(theme.chrome.border),
             border_subtle: from_rgb(theme.chrome.border_subtle),
             border_focus: from_rgb(theme.chrome.border_focus),
+            pane_line: from_rgb(seen_on(
+                theme.chrome.border,
+                theme.chrome.bg,
+                theme.chrome.ink,
+            )),
             cursor_bg: from_rgb(theme.diff.cursor_bg),
             ink: from_rgb(theme.chrome.ink),
             ink_secondary: from_rgb(theme.chrome.ink_secondary),
@@ -191,6 +230,7 @@ impl GuiTheme {
             blame_colors: glintdiff_core::blame::BlameAge::all()
                 .map(|age| from_rgb(theme.blame_color(age))),
             blame_uncommitted: from_rgb(theme.blame.uncommitted),
+            group_colors: TriageBucket::ALL.map(|group| from_rgb(theme.group_color(group))),
             scrim: from_rgb(theme.chrome.scrim).alpha(scrim_alpha),
 
             status_unreviewed: from_rgb(theme.status.unreviewed),
@@ -268,6 +308,23 @@ impl GuiTheme {
         self.alert_colors[kind as usize]
     }
 
+    /// `width` points at the usual text size, wider with larger text: for a column of labels.
+    pub(crate) fn text_width(&self, width: f32) -> f32 {
+        width * self.fonts.interface_scale.max(1.0)
+    }
+
+    /// `button` with the height and the corners of a text field, for the line it shares with one.
+    /// The field grows with the interface font, and so does the button.
+    pub(crate) fn beside_field(button: rune::El, kit: &Kit) -> rune::El {
+        const FIELD_HEIGHT: f32 = 28.0;
+        const FIELD_PADDING: f32 = 12.0;
+        button
+            .h(FIELD_HEIGHT.max(kit.ty.ui_compact.line_px() + FIELD_PADDING))
+            .py(0.0)
+            .center_y()
+            .radius(kit.radius.md)
+    }
+
     pub fn kit(&self) -> Kit {
         let mut k = Kit::from_palette(PaletteSeed {
             bg: self.bg,
@@ -291,6 +348,12 @@ impl GuiTheme {
         k.c.bg_accent = self.accent;
         k.c.text_contrast = self.on_accent;
         k.c.scrim = self.scrim;
+        // Rune draws the knob of a switch and a slider in the ink, which is black on a light theme.
+        if self.bg.luminance() > 0.5 {
+            k.c.knob = Color::WHITE;
+            k.c.knob_on = Color::WHITE;
+            k.c.layer_04 = self.border;
+        }
         k.radius.sm = 4.0;
         k.radius.md = 6.0;
         if self.fonts != ResolvedFonts::default() {

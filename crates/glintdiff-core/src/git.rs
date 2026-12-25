@@ -3,10 +3,11 @@
 //!
 //! Strictly read-only: never mutates user files, index, refs, or commits.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gix::bstr::ByteSlice;
@@ -20,10 +21,15 @@ use crate::diff::compute_diff_stats;
 use crate::error::{CoreError, Result};
 use crate::preview::{self, MAX_IMAGE_PREVIEW_BYTES, PreviewKind};
 use crate::pull_request::PullRequestKey;
+use crate::range_marks::CleanMerge;
+use crate::review_scope::{RangePart, ResolvedPart};
 use crate::shown_file::ShownFile;
 
 /// Maximum number of branch commits enumerated for single-commit selection.
 const MAX_BRANCH_COMMITS: usize = 200;
+
+/// Most commits looked at to tell the ones of a branch from its base's.
+const MAX_BRANCH_COMMITS_SCAN: usize = 2_000;
 
 /// The ref namespace GlintDiff owns. Fetching a pull request writes here and nowhere else, and
 /// only refs here are ever deleted.
@@ -58,6 +64,9 @@ pub enum DiffTarget {
         /// checked-out review uses ([`crate::refs::comparison_target`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+        /// Which of its changes are shown. Every part belongs to the same review.
+        #[serde(default, skip_serializing_if = "RangePart::is_all")]
+        part: RangePart,
     },
 }
 
@@ -71,6 +80,32 @@ impl DiffTarget {
         match self {
             Self::Range { head, .. } => Some(head),
             _ => None,
+        }
+    }
+
+    /// The part of a range this shows, or that this mode of the checked-out branch stands for
+    /// when a range is asked for in it (`--pr 7 --mode since-last-review`).
+    pub fn range_part(&self) -> RangePart {
+        match self {
+            Self::Range { part, .. } => part.clone(),
+            Self::SinceLastReview => RangePart::SinceReview,
+            Self::SingleCommit { rev } => RangePart::Commit { rev: rev.clone() },
+            _ => RangePart::All,
+        }
+    }
+
+    /// The same range with another part of it shown; any other target as it is.
+    pub fn with_part(&self, part: RangePart) -> Self {
+        match self {
+            Self::Range {
+                base, head, name, ..
+            } => Self::Range {
+                base: base.clone(),
+                head: head.clone(),
+                name: name.clone(),
+                part,
+            },
+            _ => self.clone(),
         }
     }
 
@@ -115,10 +150,22 @@ impl DiffTarget {
                 format!("Commit {}", rev.chars().take(8).collect::<String>())
             }
             Self::SinceLastReview => "Since Last Review Pass".to_string(),
-            Self::Range { base, head, .. } => match PullRequestKey::from_head_ref(head) {
-                Some(pr) => format!("Pull Request #{}", pr.number()),
-                None => format!("{base}...{head}"),
-            },
+            Self::Range {
+                base, head, part, ..
+            } => {
+                let whole = match PullRequestKey::from_head_ref(head) {
+                    Some(pr) => format!("Pull Request #{}", pr.number()),
+                    None => format!("{base}...{head}"),
+                };
+                match part {
+                    RangePart::All => whole,
+                    RangePart::SinceReview => format!("{whole}, since your last review"),
+                    RangePart::Commit { rev } => {
+                        let rev: String = rev.chars().take(8).collect();
+                        format!("{whole}, commit {rev}")
+                    }
+                }
+            }
         }
     }
 
@@ -182,10 +229,56 @@ pub struct RepoContext {
     pub base_oid: Option<String>,
     pub merge_base_oid: Option<String>,
     pub on_base_branch: bool,
+    /// The commits the base does not have, newest first. How many there are is said by
+    /// [`crate::overview::commits_text`], because the list can be cut.
     pub commits: Vec<CommitSummary>,
+    /// There are more commits than `commits` holds, or it is not known that there are not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub commits_cut: bool,
+    /// What the part of a [`DiffTarget::Range`] that was asked for came to. Always
+    /// [`ResolvedPart::All`] for the checked-out branch.
+    #[serde(default, skip_serializing_if = "is_whole")]
+    pub part: ResolvedPart,
+}
+
+fn is_whole(part: &ResolvedPart) -> bool {
+    *part == ResolvedPart::All
 }
 
 impl RepoContext {
+    /// The name of the repository: the folder of its main working tree, which its linked
+    /// worktrees share. Worked out from the path as it is written, so a frame can ask for it.
+    pub fn repository_name(&self) -> String {
+        let mut folders = Vec::new();
+        for part in self.git_common_dir.components() {
+            match part {
+                // A linked worktree names the shared directory from its own:
+                // `…/worktrees/x/../..`.
+                Component::ParentDir => {
+                    folders.pop();
+                }
+                Component::Normal(name) => folders.push(name),
+                _ => {}
+            }
+        }
+        if folders.last().is_some_and(|name| *name == ".git") {
+            folders.pop();
+        }
+        let name = folders.last().map_or(".".into(), |n| n.to_string_lossy());
+        name.trim_end_matches(".git").to_string()
+    }
+
+    /// The two commits whose difference a range (or the committed changes) shows, old and
+    /// new, in the part of it that is shown.
+    pub fn compared(&self) -> (Option<&str>, Option<&str>) {
+        let (base, head) = (self.merge_base_oid.as_deref(), self.head_oid.as_deref());
+        match &self.part {
+            ResolvedPart::Since { head: reviewed, .. } => (Some(reviewed), head),
+            ResolvedPart::Commit { oid, parent, .. } => (parent.as_deref(), Some(oid)),
+            _ => (base, head),
+        }
+    }
+
     /// The branch being reviewed: the compared branch of a range, else the review's name,
     /// which for the checked-out branch is its branch. A pull request's branch comes from the
     /// pull request, never from here.
@@ -374,6 +467,37 @@ pub struct FileChangeStat {
     /// list before the stats are in. A [`FileChangeKind::Submodule`] row never is one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stats_pending: bool,
+    /// The file's row in all changes, on a row of a part of a range. What is marked reviewed
+    /// is the file's whole change ([`crate::range_marks`]), so its hash is the one stored
+    /// ([`Self::review_hash`]). `None` where the row is of all changes already, and for a file
+    /// that is no longer among them.
+    #[serde(default, skip_serializing)]
+    pub whole: Option<Box<FileChangeStat>>,
+    /// The file's change up to where the part starts, on a row that has a [`Self::whole`].
+    #[serde(skip)]
+    pub before_part: BeforePart,
+    /// The modes of the two sides in their trees, in a listing read from the object database;
+    /// 0 where there is no file and in every other listing.
+    #[serde(skip)]
+    pub old_mode: u16,
+    #[serde(skip)]
+    pub new_mode: u16,
+    /// Which of the merges [`crate::range_marks`] asked about for this row hold.
+    #[serde(skip)]
+    pub clean_merges: Vec<CleanMerge>,
+}
+
+/// What the review changed in a file up to the head a part of a range starts from: what the
+/// part does not show.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum BeforePart {
+    /// Not worked out: the part does not start at a head that was reviewed.
+    #[default]
+    Unknown,
+    /// Nothing: the part shows all there is of the file.
+    Unchanged,
+    /// The file's row in all changes as they were at that head.
+    Changed(Box<FileChangeStat>),
 }
 
 /// Version of what [`FileStats`] holds for a [`StatsKey`]. Raise it when the same key would
@@ -435,6 +559,14 @@ impl FileChangeStat {
             None => stats.file_hash,
         };
         self.stats_pending = false;
+    }
+
+    /// The hash a mark of the file is stored with: that of its whole change
+    /// in the review ([`Self::whole`]).
+    pub fn review_hash(&self) -> &str {
+        self.whole
+            .as_ref()
+            .map_or(&self.net_diff_hash, |whole| &whole.net_diff_hash)
     }
 
     /// Whether the row has line counts to show: its stats, or, while they are being computed
@@ -607,6 +739,34 @@ pub struct SourceFileBlob {
     pub from_disk: bool,
 }
 
+fn remote_url(repo: &gix::Repository, name: &str) -> Option<String> {
+    let remote = repo.find_remote(name).ok()?;
+    remote
+        .url(gix::remote::Direction::Fetch)
+        .map(|u| u.to_bstring().to_str_lossy().into_owned())
+}
+
+fn primary_remote_url(repo: &gix::Repository) -> Option<String> {
+    remote_url(repo, "origin").or_else(|| {
+        repo.remote_names()
+            .iter()
+            .find_map(|name| remote_url(repo, &name.to_str_lossy()))
+    })
+}
+
+/// What a branch or tag given by its full name is shown as: `feat/x`, `origin/feat/x` or
+/// `tag v1.4`, which says what it is because a branch can have the same name, and which no
+/// branch is called. `None` for any other revision.
+fn shown_ref_name(full: &str) -> Option<String> {
+    let branch = ["refs/heads/", "refs/remotes/"]
+        .iter()
+        .find_map(|kind| full.strip_prefix(kind));
+    match branch {
+        Some(branch) => Some(branch.to_string()),
+        None => Some(format!("tag {}", full.strip_prefix("refs/tags/")?)),
+    }
+}
+
 /// The branch `HEAD` is on, or the name its review goes by when it is on none.
 fn head_branch_name(repo: &gix::Repository, head_id: Option<gix::ObjectId>) -> String {
     match repo.head_name() {
@@ -616,6 +776,29 @@ fn head_branch_name(repo: &gix::Repository, head_id: Option<gix::ObjectId>) -> S
             None => "unborn".to_string(),
         },
     }
+}
+
+/// Answers, in memory, whether the file system of `repo` has symbolic links, for a repository
+/// `gix` does not trust because it belongs to another user. `gix` would find out by writing a
+/// link into the working tree with every listing, since it does not take the repository's own
+/// word there. The answer is a section of its own for the same reason: added to the `[core]` of
+/// the repository it would not be taken either.
+fn say_whether_links_work(repo: &mut gix::Repository) -> Result<()> {
+    if repo.git_dir_trust() == gix::sec::Trust::Full {
+        return Ok(());
+    }
+    let configured = repo.config_snapshot().boolean("core.symlinks");
+    let answer = configured.unwrap_or(!cfg!(windows));
+    let failed = |e: &dyn std::fmt::Display| CoreError::Git(format!("configure links: {e}"));
+    let mut config = repo.config_snapshot_mut();
+    config
+        .append_config(
+            [format!("core.symlinks={answer}")],
+            gix::config::Source::Api,
+        )
+        .map_err(|e| failed(&e))?;
+    config.commit().map_err(|e| failed(&e))?;
+    Ok(())
 }
 
 /// Thread-safe handle to a discovered Git repository (`gix::ThreadSafeRepository`).
@@ -630,12 +813,18 @@ pub struct GitRepository {
 impl GitRepository {
     /// Discovers the enclosing Git repository starting at `path`.
     pub fn discover(path: &Path) -> Result<Self> {
-        let local = gix::discover(path).map_err(|e| {
+        let local = gix::discover(without_parent_parts(path)).map_err(|e| {
             CoreError::Git(format!(
                 "failed to discover git repo at {}: {e}",
                 path.display()
             ))
         })?;
+        Self::of(local, path)
+    }
+
+    /// The repository `gix` opened for `path`.
+    fn of(mut local: gix::Repository, path: &Path) -> Result<Self> {
+        say_whether_links_work(&mut local)?;
         let workdir = local
             .workdir()
             .ok_or_else(|| CoreError::BareRepository(path.to_path_buf()))?
@@ -696,29 +885,22 @@ impl GitRepository {
         GitAttributes::with_root(root.as_deref(), &self.git_dir)
     }
 
-    /// Reads the fetch URL of a named Git remote (e.g. `"origin"`), if configured.
-    pub fn remote_url(&self, name: &str) -> Option<String> {
-        let repo = self.repo.to_thread_local();
-        let remote = repo.find_remote(name).ok()?;
-        remote
-            .url(gix::remote::Direction::Fetch)
-            .map(|u| u.to_bstring().to_str_lossy().into_owned())
+    /// The fetch URL the remote `name` has now, of `"origin"` or else the first remote without
+    /// a name. The handle keeps the configuration it was opened with, and a remote can be given
+    /// another address while the app runs, so the configuration is read again. `None` when it
+    /// cannot be read: an address that may be an old one is never handed out.
+    pub(crate) fn current_remote_url(&self, name: Option<&str>) -> Option<String> {
+        let mut repo = self.repo.to_thread_local();
+        repo.reload().ok()?;
+        match name {
+            Some(name) => remote_url(&repo, name),
+            None => primary_remote_url(&repo),
+        }
     }
 
     /// Returns the URL of `"origin"`, or falls back to the first configured Git remote.
     pub fn primary_remote_url(&self) -> Option<String> {
-        if let Some(url) = self.remote_url("origin") {
-            return Some(url);
-        }
-        let repo = self.repo.to_thread_local();
-        for name in repo.remote_names() {
-            if let Ok(remote) = repo.find_remote(name.as_bstr())
-                && let Some(url) = remote.url(gix::remote::Direction::Fetch)
-            {
-                return Some(url.to_bstring().to_str_lossy().into_owned());
-            }
-        }
-        None
+        self.current_remote_url(None)
     }
 
     /// Every configured remote with a fetch URL as `(name, url)`, `origin` first and the rest
@@ -763,6 +945,46 @@ impl GitRepository {
         resolve_commit_oid(&repo, rev).ok().map(|id| id.to_string())
     }
 
+    /// The commit `rev` of the range `ctx` is of: its full id, its first parent and its
+    /// subject. `None` when there is no such commit, or it is not between the range's base and
+    /// its head.
+    pub fn commit_of_range(
+        &self,
+        ctx: &RepoContext,
+        rev: &str,
+    ) -> Option<(String, Option<String>, String)> {
+        let repo = self.repo.to_thread_local();
+        let id = resolve_commit_oid(&repo, rev).ok()?;
+        let oid = id.to_string();
+        let listed = ctx.commits.iter().find(|c| c.oid == oid);
+        // The list of commits is cut. A commit past its end is still one of the range when
+        // the head has it and the base has not.
+        if listed.is_none() {
+            if !ctx.commits_cut {
+                return None;
+            }
+            let has = |tip: &str| {
+                parse_opt_oid(Some(tip)).is_some_and(|tip| {
+                    repo.merge_base(id, tip)
+                        .is_ok_and(|base| base.is_some_and(|base| base.detach() == id))
+                })
+            };
+            if !has(ctx.head_oid.as_deref()?) || ctx.merge_base_oid.as_deref().is_some_and(has) {
+                return None;
+            }
+        }
+        let commit = repo.find_commit(id).ok()?;
+        let parent = commit.parent_ids().next().map(|id| id.to_string());
+        let summary = match listed {
+            Some(listed) => listed.summary.clone(),
+            None => commit
+                .message()
+                .map(|m| m.summary().to_str_lossy().into_owned())
+                .unwrap_or_default(),
+        };
+        Some((oid, parent, summary))
+    }
+
     /// The repository's default base branch and its commit, from the base cascade the review
     /// uses without an explicit `--base`: `origin/HEAD`, then `main`, `master`, and their
     /// remote forms. `None` when nothing resolves (a repository without a commit).
@@ -774,6 +996,31 @@ impl GitRepository {
         let head = repo.head_id().ok().map(|id| id.detach());
         let (name, oid) = resolve_base_ref(&repo, None, None, None, head).ok()?;
         Some((name, oid?.to_string()))
+    }
+
+    /// The branch the local branch `name` follows, as `origin/main`, and its commit: the
+    /// configured upstream, else the branch of the same name at `origin`. `None` when `name`
+    /// is no local branch or follows nothing that is here. Read-only: nothing is fetched, so
+    /// it is where the branch was at the last fetch.
+    pub fn upstream_of(&self, name: &str) -> Option<(String, String)> {
+        let repo = self.repo.to_thread_local();
+        let local = repo
+            .try_find_reference(&format!("refs/heads/{name}"))
+            .ok()??;
+        let configured = repo
+            .branch_remote_tracking_ref_name(local.name(), gix::remote::Direction::Fetch)
+            .and_then(std::result::Result::ok)
+            .map(|name| name.as_bstr().to_str_lossy().into_owned());
+        let of_same_name = format!("refs/remotes/origin/{name}");
+        [configured, Some(of_same_name)]
+            .into_iter()
+            .flatten()
+            .find_map(|full| {
+                let mut reference = repo.try_find_reference(&full).ok()??;
+                let oid = reference.peel_to_id().ok()?.to_string();
+                let short = full.strip_prefix("refs/remotes/").unwrap_or(&full);
+                Some((short.to_string(), oid))
+            })
     }
 
     /// The full names of the refs under `prefix` (which ends in `/`).
@@ -830,11 +1077,11 @@ impl GitRepository {
         let head_id = resolve_commit_oid(&repo, head)?;
         // The branch a comparison compares, when its head is one: the review's name may be a
         // name of its own. A detached head keeps the glance's `HEAD@abcdef12` label.
-        let head_branch = if repo
-            .find_reference(format!("refs/heads/{head}").as_str())
-            .is_ok()
-        {
+        let is_ref = |name: &str| repo.find_reference(name).is_ok();
+        let head_branch = if is_ref(&format!("refs/heads/{head}")) {
             Some(head.to_string())
+        } else if let Some(name) = shown_ref_name(head).filter(|_| is_ref(head)) {
+            Some(name)
         } else if gix::ObjectId::from_hex(head.as_bytes()).is_ok() {
             Some(format!("HEAD@{}", &head[..8.min(head.len())]))
         } else {
@@ -858,7 +1105,11 @@ impl GitRepository {
                 .or(Some(b)),
             None => None,
         };
-        let commits = collect_branch_commits(&repo, Some(head_id), merge_base_id);
+        let (commits, commits_cut) = if merge_base_id == Some(head_id) {
+            (Vec::new(), false)
+        } else {
+            collect_branch_commits(&repo, Some(head_id), base_id)
+        };
 
         Ok(RepoContext {
             workdir: self.workdir.clone(),
@@ -873,6 +1124,8 @@ impl GitRepository {
             // A range is reviewed as a branch even when it has nothing ahead of its base.
             on_base_branch: false,
             commits,
+            commits_cut,
+            part: ResolvedPart::All,
         })
     }
 
@@ -912,7 +1165,11 @@ impl GitRepository {
             || branch_name == short_base
             || (merge_base_id.is_some() && merge_base_id == head_id);
 
-        let commits = collect_branch_commits(&repo, head_id, merge_base_id);
+        let (commits, commits_cut) = if merge_base_id == head_id {
+            (Vec::new(), false)
+        } else {
+            collect_branch_commits(&repo, head_id, base_id)
+        };
 
         Ok(RepoContext {
             workdir: self.workdir.clone(),
@@ -926,6 +1183,8 @@ impl GitRepository {
             merge_base_oid: merge_base_id.map(|id| id.to_string()),
             on_base_branch,
             commits,
+            commits_cut,
+            part: ResolvedPart::All,
         })
     }
 
@@ -1009,6 +1268,15 @@ impl GitRepository {
         Ok((head_id.map(|id| id.to_string()), paths))
     }
 
+    /// How many files differ between `HEAD` and the working tree, counted as
+    /// [`DiffTarget::UncommittedOnly`] lists them: a renamed file is one. Read-only.
+    pub fn uncommitted_files(&self) -> Result<usize> {
+        let repo = self.repo.to_thread_local();
+        let head_id = repo.head_id().ok().map(|id| id.detach());
+        list_tree_to_workdir_changes(&self.repo, &repo, &self.workdir, head_id, false)
+            .map(|rows| rows.len())
+    }
+
     /// The paths whose entries differ between the trees of two commits, read from the object
     /// database only. A missing commit is the empty tree.
     pub fn paths_between_commits(
@@ -1026,6 +1294,22 @@ impl GitRepository {
             paths.push(row.path);
         }
         Ok(paths)
+    }
+
+    /// The rows of a range as [`Self::list_change_rows`] lists them, and the files of the
+    /// range that the part shown does not list. Read from the object database only.
+    pub fn list_range_rows(&self, ctx: &RepoContext) -> Result<RangeRows> {
+        let repo = self.repo.to_thread_local();
+        let old_id = parse_opt_oid(ctx.merge_base_oid.as_deref());
+        let new_id = parse_opt_oid(ctx.head_oid.as_deref());
+        let whole = list_tree_to_tree_changes(&repo, old_id, new_id)?;
+        if ctx.part.shows_all() {
+            return Ok(RangeRows {
+                shown: whole,
+                outside: Vec::new(),
+            });
+        }
+        list_part_changes(&repo, ctx, whole)
     }
 
     /// Lists the changed files of `target` as rows whose stats may still be pending
@@ -1048,7 +1332,11 @@ impl GitRepository {
             DiffTarget::CommittedOnly | DiffTarget::Range { .. } => {
                 let old_id = parse_opt_oid(ctx.merge_base_oid.as_deref());
                 let new_id = parse_opt_oid(ctx.head_oid.as_deref());
-                list_tree_to_tree_changes(&repo, old_id, new_id)
+                let whole = list_tree_to_tree_changes(&repo, old_id, new_id)?;
+                if ctx.part.shows_all() {
+                    return Ok(whole);
+                }
+                Ok(list_part_changes(&repo, ctx, whole)?.shown)
             }
             DiffTarget::SingleCommit { rev } => {
                 let new_id = resolve_commit_oid(&repo, rev)?;
@@ -1139,6 +1427,11 @@ impl GitRepository {
                                 net_diff_hash: hash,
                                 submodule: None,
                                 stats_pending: false,
+                                whole: None,
+                                before_part: Default::default(),
+                                old_mode: 0,
+                                new_mode: 0,
+                                clean_merges: Vec::new(),
                             });
                         }
                         Ok(None) => {
@@ -1165,6 +1458,11 @@ impl GitRepository {
                                 net_diff_hash: hash,
                                 submodule: None,
                                 stats_pending: false,
+                                whole: None,
+                                before_part: Default::default(),
+                                old_mode: 0,
+                                new_mode: 0,
+                                clean_merges: Vec::new(),
                             });
                         }
                         Err(_) => {}
@@ -1173,6 +1471,42 @@ impl GitRepository {
                 Ok(out)
             }
         }
+    }
+
+    /// Whether `merge` holds: a three-way merge of these blobs has no conflict and gives the
+    /// version there is now. No for a binary file, one over the load cap and one that is not
+    /// in the repository any more.
+    pub(crate) fn is_clean_merge(&self, merge: &CleanMerge) -> bool {
+        let repo = self.repo.to_thread_local();
+        let read = |id: &str| {
+            let id = parse_opt_oid(Some(id))?;
+            let (bytes, _, _) = read_blob_bounded(&repo, id, TEXT_READ_CAP).ok()?;
+            bytes.filter(|bytes| !is_binary_bytes(bytes))
+        };
+        let (Some(base), Some(reviewed), Some(base_now), Some(now)) = (
+            read(&merge.base),
+            read(&merge.reviewed),
+            read(&merge.base_now),
+            read(&merge.now),
+        ) else {
+            return false;
+        };
+        let mut merged = Vec::new();
+        let resolution = gix::merge::blob::builtin_driver::text(
+            &mut merged,
+            &mut gix::diff::blob::InternedInput::new(&[][..], &[][..]),
+            Default::default(),
+            &reviewed,
+            &base,
+            &base_now,
+            Default::default(),
+        );
+        resolution == gix::merge::blob::Resolution::Complete && merged == now
+    }
+
+    /// The Git blob id the bytes would have.
+    pub(crate) fn blob_id(&self, bytes: &[u8]) -> Result<String> {
+        blob_id_of(&self.repo.to_thread_local(), bytes).map(|id| id.to_string())
     }
 
     /// Lazily loads the old and new blobs for a single focused file, honoring the 2 MiB
@@ -1213,7 +1547,7 @@ impl GitRepository {
                 } else {
                     let old_commit = match target {
                         DiffTarget::CommittedOnly | DiffTarget::Range { .. } => {
-                            parse_opt_oid(ctx.merge_base_oid.as_deref())
+                            parse_opt_oid(ctx.compared().0)
                         }
                         DiffTarget::UncommittedOnly => parse_opt_oid(ctx.head_oid.as_deref()),
                         DiffTarget::SingleCommit { rev } => {
@@ -1243,7 +1577,7 @@ impl GitRepository {
                         .map_err(|e| CoreError::Git(format!("bad new oid {oid_str}: {e}")))?;
                     read_blob_bounded(&repo, oid, new_cap)?
                 } else {
-                    let head_id = parse_opt_oid(ctx.head_oid.as_deref());
+                    let head_id = parse_opt_oid(ctx.compared().1);
                     read_tree_path_bounded(&repo, head_id, &stat.path, new_cap)?
                 }
             }
@@ -1457,7 +1791,7 @@ impl GitRepository {
 
         match target {
             DiffTarget::CommittedOnly | DiffTarget::Range { .. } => {
-                let head = parse_opt_oid(ctx.head_oid.as_deref());
+                let head = parse_opt_oid(ctx.compared().1);
                 let tree = commit_tree_or_empty(&repo, head)?;
                 collect_tree_paths(&repo, &tree, "", &mut paths)?;
             }
@@ -1608,7 +1942,7 @@ impl GitRepository {
         let mut disk = None;
         let (bytes, size, cut) = match target {
             DiffTarget::CommittedOnly | DiffTarget::Range { .. } => {
-                let head = parse_opt_oid(ctx.head_oid.as_deref());
+                let head = parse_opt_oid(ctx.compared().1);
                 read_tree_path_bounded(&repo, head, path, cap)?
             }
             DiffTarget::SingleCommit { rev } => {
@@ -1699,7 +2033,7 @@ fn snapshot_commit_for_side(
         crate::store::DiffSide::Old => {
             let commit_id = match target {
                 DiffTarget::CommittedOnly | DiffTarget::Range { .. } => {
-                    parse_opt_oid(ctx.merge_base_oid.as_deref())
+                    parse_opt_oid(ctx.compared().0)
                 }
                 DiffTarget::UncommittedOnly => parse_opt_oid(ctx.head_oid.as_deref()),
                 DiffTarget::SingleCommit { rev } => {
@@ -1721,7 +2055,7 @@ fn snapshot_commit_for_side(
         }
         crate::store::DiffSide::New => match target {
             DiffTarget::CommittedOnly | DiffTarget::Range { .. } => {
-                Ok((parse_opt_oid(ctx.head_oid.as_deref()), false))
+                Ok((parse_opt_oid(ctx.compared().1), false))
             }
             DiffTarget::SingleCommit { rev } => Ok((Some(resolve_commit_oid(repo, rev)?), false)),
             DiffTarget::BranchAndWorkingTree
@@ -1870,33 +2204,29 @@ fn resolve_commit_oid(repo: &gix::Repository, rev: &str) -> Result<gix::ObjectId
     Ok(commit.id)
 }
 
+/// The commits `head` has and `base` does not, newest first and at most
+/// [`MAX_BRANCH_COMMITS`], and whether there can be more. Told apart as the count of commits
+/// ahead does it, so a branch that merged its base has its own commits here and all of them.
 fn collect_branch_commits(
     repo: &gix::Repository,
-    head_id: Option<gix::ObjectId>,
-    merge_base_id: Option<gix::ObjectId>,
-) -> Vec<CommitSummary> {
-    let Some(head) = head_id else {
-        return Vec::new();
+    head: Option<gix::ObjectId>,
+    base: Option<gix::ObjectId>,
+) -> (Vec<CommitSummary>, bool) {
+    let Some(head) = head else {
+        return (Vec::new(), false);
     };
-    if Some(head) == merge_base_id {
-        return Vec::new();
-    }
-
-    let walk = match repo.rev_walk([head]).all() {
-        Ok(w) => w,
-        Err(_) => return Vec::new(),
-    };
-
-    let mut out = Vec::new();
-    for info in walk {
-        let Ok(info) = info else { break };
-        if Some(info.id) == merge_base_id {
-            break;
+    let (ids, cut) = match base {
+        Some(base) => crate::refs::commits_added(repo, head, base, MAX_BRANCH_COMMITS_SCAN),
+        None => {
+            let walk = repo.rev_walk([head]).all().into_iter().flatten();
+            let ids = walk.map_while(|info| info.ok().map(|info| info.id));
+            (ids.take(MAX_BRANCH_COMMITS + 1).collect(), false)
         }
-        let Ok(commit) = repo.find_commit(info.id) else {
-            continue;
-        };
-        let oid = info.id.to_string();
+    };
+    let cut = cut || ids.len() > MAX_BRANCH_COMMITS;
+    let read = |id: gix::ObjectId| {
+        let commit = repo.find_commit(id).ok()?;
+        let oid = id.to_string();
         let short_oid = oid[..oid.len().min(8)].to_string();
         let message = commit.message_raw_sloppy().to_str_lossy();
         let (subject, rest) = message.split_once('\n').unwrap_or((&message, ""));
@@ -1908,20 +2238,17 @@ fn collect_branch_commits(
             .map(|a| a.name.to_str_lossy().into_owned())
             .unwrap_or_default();
         let timestamp = commit.time().map(|t| t.seconds).unwrap_or(0);
-
-        out.push(CommitSummary {
+        Some(CommitSummary {
             oid,
             short_oid,
             summary,
             body,
             author,
             timestamp,
-        });
-        if out.len() >= MAX_BRANCH_COMMITS {
-            break;
-        }
-    }
-    out
+        })
+    };
+    let listed = ids.into_iter().take(MAX_BRANCH_COMMITS);
+    (listed.filter_map(read).collect(), cut)
 }
 
 /// Whether a tree entry is a file to read: a blob or a symbolic link. Directories are not
@@ -2203,6 +2530,103 @@ fn pending_row(
     }
 }
 
+/// The change list of a range ([`GitRepository::list_range_rows`]).
+#[derive(Clone, Debug, Default)]
+pub struct RangeRows {
+    /// The rows of the part that is shown.
+    pub shown: Vec<FileChangeStat>,
+    /// The rows of all changes whose files are not among `shown`, by path.
+    pub outside: Vec<FileChangeStat>,
+}
+
+/// The rows of the part of a range that `ctx` shows, each with the row of its file in `whole`,
+/// the changes of the whole range, and what is left of those.
+///
+/// What is new since the last review is the difference of two heads. When the branch was put
+/// on a newer base in between, that difference also holds everything the base brought along,
+/// so it is limited to the files the range changes now or changed then.
+fn list_part_changes(
+    repo: &gix::Repository,
+    ctx: &RepoContext,
+    whole: Vec<FileChangeStat>,
+) -> Result<RangeRows> {
+    let (old, new) = ctx.compared();
+    let mut rows = list_tree_to_tree_changes(repo, parse_opt_oid(old), parse_opt_oid(new))?;
+    let mut whole: HashMap<String, FileChangeStat> = whole
+        .into_iter()
+        .map(|row| (row.path.clone(), row))
+        .collect();
+    let mut before = None;
+    if let ResolvedPart::Since { head, merge_base } = &ctx.part {
+        let reviewed = parse_opt_oid(Some(head));
+        let base = parse_opt_oid(ctx.base_oid.as_deref());
+        let recorded =
+            parse_opt_oid(merge_base.as_deref()).filter(|&id| repo.find_commit(id).is_ok());
+        let fork = match (base, reviewed) {
+            _ if recorded.is_some() => recorded,
+            (Some(base), Some(reviewed)) => repo
+                .merge_base(base, reviewed)
+                .ok()
+                .flatten()
+                .map(|id| id.detach())
+                .or(Some(base)),
+            _ => None,
+        };
+        let then = list_tree_to_tree_changes(repo, fork, reviewed)?;
+        let changed_then: BTreeSet<&str> = then
+            .iter()
+            .flat_map(|row| {
+                row.old_path
+                    .as_deref()
+                    .into_iter()
+                    .chain([row.path.as_str()])
+            })
+            .collect();
+        let of_the_range = |path: &str| whole.contains_key(path) || changed_then.contains(path);
+        rows.retain(|row| {
+            of_the_range(&row.path) || row.old_path.as_deref().is_some_and(of_the_range)
+        });
+        let by_path: HashMap<String, FileChangeStat> = then
+            .into_iter()
+            .map(|row| (row.path.clone(), row))
+            .collect();
+        before = Some(by_path);
+    }
+    for row in &mut rows {
+        row.whole = whole.remove(&row.path).map(Box::new);
+        if let (Some(before), Some(_)) = (&mut before, &row.whole) {
+            // A file that was renamed since had its old name then.
+            let name_then = row.old_path.as_deref().unwrap_or(&row.path);
+            row.before_part = before
+                .get(name_then)
+                .cloned()
+                .map_or(BeforePart::Unchanged, |row| {
+                    BeforePart::Changed(Box::new(row))
+                });
+        }
+    }
+    let mut outside: Vec<FileChangeStat> = whole.into_values().collect();
+    outside.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(RangeRows {
+        shown: rows,
+        outside,
+    })
+}
+
+/// `row` with the modes its sides have in their trees.
+fn with_modes(
+    row: FileChangeStat,
+    old: Option<gix::object::tree::EntryMode>,
+    new: Option<gix::object::tree::EntryMode>,
+) -> FileChangeStat {
+    let mode = |side: Option<gix::object::tree::EntryMode>| side.map_or(0, |m| m.kind() as u16);
+    FileChangeStat {
+        old_mode: mode(old),
+        new_mode: mode(new),
+        ..row
+    }
+}
+
 fn list_tree_to_tree_changes(
     repo: &gix::Repository,
     old_commit: Option<gix::ObjectId>,
@@ -2237,7 +2661,8 @@ fn list_tree_to_tree_changes(
                         if let Some(change) = submodule_change(None, pointer) {
                             pointers.push((path, change));
                         } else if is_file_entry(entry_mode) {
-                            out.push(added_file_row(path, id.detach()));
+                            let row = added_file_row(path, id.detach());
+                            out.push(with_modes(row, None, Some(entry_mode)));
                         }
                     }
                     Change::Deletion {
@@ -2251,7 +2676,8 @@ fn list_tree_to_tree_changes(
                         if let Some(change) = submodule_change(pointer, None) {
                             pointers.push((path, change));
                         } else if is_file_entry(entry_mode) {
-                            out.push(deleted_file_row(path, id.detach()));
+                            let row = deleted_file_row(path, id.detach());
+                            out.push(with_modes(row, Some(entry_mode), None));
                         }
                     }
                     Change::Modification {
@@ -2271,9 +2697,11 @@ fn list_tree_to_tree_changes(
                             // a file. The file, if there is one, is listed as deleted or
                             // added and gets the pointer change as its other half.
                             if is_file_entry(previous_entry_mode) {
-                                out.push(deleted_file_row(path.clone(), old_oid));
+                                let row = deleted_file_row(path.clone(), old_oid);
+                                out.push(with_modes(row, Some(previous_entry_mode), None));
                             } else if is_file_entry(entry_mode) {
-                                out.push(added_file_row(path.clone(), new_oid));
+                                let row = added_file_row(path.clone(), new_oid);
+                                out.push(with_modes(row, None, Some(entry_mode)));
                             }
                             if let Some(change) = submodule_change(old_pointer, new_pointer) {
                                 pointers.push((path, change));
@@ -2288,7 +2716,8 @@ fn list_tree_to_tree_changes(
                         } else {
                             FileChangeKind::Modified
                         };
-                        out.push(pending_row(path, None, kind, Some(old_oid), Some(new_oid)));
+                        let row = pending_row(path, None, kind, Some(old_oid), Some(new_oid));
+                        out.push(with_modes(row, Some(previous_entry_mode), Some(entry_mode)));
                     }
                     Change::Rewrite {
                         source_location,
@@ -2313,13 +2742,15 @@ fn list_tree_to_tree_changes(
                                 if let Some(change) = submodule_change(old_pointer, None) {
                                     pointers.push((src, change));
                                 } else if is_file_entry(source_entry_mode) {
-                                    out.push(deleted_file_row(src, old_oid));
+                                    let row = deleted_file_row(src, old_oid);
+                                    out.push(with_modes(row, Some(source_entry_mode), None));
                                 }
                             }
                             if let Some(change) = submodule_change(None, new_pointer) {
                                 pointers.push((path, change));
                             } else if is_file_entry(entry_mode) {
-                                out.push(added_file_row(path, new_oid));
+                                let row = added_file_row(path, new_oid);
+                                out.push(with_modes(row, None, Some(entry_mode)));
                             }
                             return Ok(Action::Continue(()));
                         }
@@ -2335,13 +2766,8 @@ fn list_tree_to_tree_changes(
                                 similarity: sim,
                             }
                         };
-                        out.push(pending_row(
-                            path,
-                            Some(src),
-                            kind,
-                            Some(old_oid),
-                            Some(new_oid),
-                        ));
+                        let row = pending_row(path, Some(src), kind, Some(old_oid), Some(new_oid));
+                        out.push(with_modes(row, Some(source_entry_mode), Some(entry_mode)));
                     }
                 }
                 Ok(Action::Continue(()))
@@ -2477,7 +2903,8 @@ impl Candidate {
 struct DiskProbe {
     /// Size and "over the load cap" of the file there, if there is one.
     file: Option<(u64, bool)>,
-    /// The file has the content of the base's blob: no net change (edited, then reverted).
+    /// The file has the content of the base's blob, as it is or as Git would store it (see
+    /// [`is_base_with_crlf`]): no net change (edited, then reverted).
     same_as_base: bool,
     /// The file starts like a binary one (see [`sniff_binary`]). A row has this before its
     /// stats, so that it is in the triage group of binary files from the start.
@@ -2486,7 +2913,8 @@ struct DiskProbe {
 
 /// Looks at a candidate's path on disk. The file is read whole only when it has the size of
 /// the base's blob, which is the only way it can have its content; of any other file at most
-/// the first `BINARY_SNIFF_BYTES` are read, to see whether it is binary.
+/// the first `BINARY_SNIFF_BYTES` are read, to see whether it is binary, unless those say that
+/// it could be the base's with other line endings.
 fn probe_candidate(
     repo: &gix::Repository,
     workdir: &Path,
@@ -2496,7 +2924,7 @@ fn probe_candidate(
     let file = disk_file(&disk_path)?;
     // What the whole read below says about the file being binary, when there is one.
     let mut read_binary = None;
-    let same_as_base = match (candidate.base_file(), file) {
+    let mut same_as_base = match (candidate.base_file(), file) {
         // A file over the load cap is not compared and stays listed.
         (Some(base), Some((size, false))) if blob_size(repo, base)? == size => {
             match read_workdir_bounded(&disk_path, TEXT_READ_CAP)? {
@@ -2510,9 +2938,17 @@ fn probe_candidate(
         _ => false,
     };
     let binary = match file {
-        Some((size, false)) if size > 0 && !same_as_base => {
-            read_binary.unwrap_or_else(|| sniff_binary(&disk_path))
-        }
+        Some((size, false)) if size > 0 && !same_as_base => match read_binary {
+            Some(binary) => binary,
+            None => {
+                let head = read_head(&disk_path);
+                let binary = is_binary_bytes(&head);
+                if !binary && has_crlf(&head) {
+                    same_as_base = is_base_with_crlf(repo, &disk_path, candidate, size)?;
+                }
+                binary
+            }
+        },
         _ => false,
     };
     Ok(DiskProbe {
@@ -2522,29 +2958,156 @@ fn probe_candidate(
     })
 }
 
-/// Whether the file at `path` starts like a binary one: the test [`is_binary_bytes`] makes,
-/// on the bytes it looks at. Reads at most `BINARY_SNIFF_BYTES` (8 KiB), and only of what
-/// `lstat` says is a regular file: not a symbolic link (whose content is its target), a
-/// directory, a pipe or a device. Like every read of the working tree here it looks first and
-/// opens second, so a path that is swapped in between is opened as what it has become. A file
-/// that cannot be read is not binary here; reading it for its stats reports why.
-fn sniff_binary(path: &Path) -> bool {
+/// The first `BINARY_SNIFF_BYTES` (8 KiB) of the file at `path`, for the test
+/// [`is_binary_bytes`] makes on them. Reads only what `lstat` says is a regular file: not a
+/// symbolic link (whose content is its target), a directory, a pipe or a device. Like every
+/// read of the working tree here it looks first and opens second, so a path that is swapped in
+/// between is opened as what it has become. Empty for a file that cannot be read; reading it
+/// for its stats reports why.
+fn read_head(path: &Path) -> Vec<u8> {
     let is_regular = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file());
-    if !is_regular {
-        return false;
+    let mut head = Vec::with_capacity(BINARY_SNIFF_BYTES);
+    let read = is_regular
+        && File::open(path).is_ok_and(|file| {
+            file.take(BINARY_SNIFF_BYTES as u64)
+                .read_to_end(&mut head)
+                .is_ok()
+        });
+    if !read {
+        head.clear();
     }
-    let Ok(file) = File::open(path) else {
+    head
+}
+
+/// Whether the file at `path` starts like a binary one. A file that cannot be read is not.
+fn sniff_binary(path: &Path) -> bool {
+    is_binary_bytes(&read_head(path))
+}
+
+/// Whether the attributes of `path` name no filter driver (`filter=lfs`), a program that
+/// converting the file would start. `status` starts one too, but not for a file whose size is
+/// another than the index has, so it may be that nothing has started it for this file.
+fn has_no_filter_driver(repo: &gix::Repository, path: &str) -> bool {
+    use gix::worktree::stack::state::attributes::Source;
+
+    let Ok(index) = repo.index_or_empty() else {
         return false;
     };
-    let mut head = Vec::with_capacity(BINARY_SNIFF_BYTES);
-    if file
-        .take(BINARY_SNIFF_BYTES as u64)
-        .read_to_end(&mut head)
-        .is_err()
-    {
+    let Ok(mut stack) = repo.attributes_only(&index, Source::WorktreeThenIdMapping) else {
         return false;
+    };
+    let mut found = stack.selected_attribute_matches(["filter"]);
+    let Ok(platform) = stack.at_path(Path::new(path), None) else {
+        return false;
+    };
+    platform.matching_attributes(&mut found);
+    let names_driver = |state| matches!(state, gix::attrs::StateRef::Value(_));
+    !found
+        .iter_selected()
+        .any(|attribute| names_driver(attribute.assignment.state))
+}
+
+fn has_crlf(bytes: &[u8]) -> bool {
+    bytes.windows(2).any(|pair| pair == b"\r\n")
+}
+
+/// Whether nothing but the `\r\n` of the file at `path` on disk differs from the base: neither
+/// line endings nor the mode of what is in the index, which is where a committed or a staged
+/// change shows, nor the executable bit on disk. When it cannot be told, something does: there
+/// is no single entry for the path, Git was told not to look at the file on disk, or the blob
+/// cannot be read or is over the load cap.
+///
+/// Other content in the index is no reason to list the file: a listing that includes the
+/// working tree compares the file on disk, and one that was put back is no change.
+fn only_disk_has_crlf(repo: &gix::Repository, path: &Path, candidate: &Candidate) -> Result<bool> {
+    use gix::index::entry::{Flags, Stage};
+
+    // A symbolic link that is a file on disk is another kind of entry.
+    let Some((base_mode, base_id)) = candidate.base.filter(|(mode, _)| !mode.is_link()) else {
+        return Ok(false);
+    };
+    let index = repo
+        .index_or_empty()
+        .map_err(|e| CoreError::Git(format!("read index: {e}")))?;
+    let name = candidate.path.as_str();
+    let Some(entry) = index.entry_by_path_and_stage(name.into(), Stage::Unconflicted) else {
+        return Ok(false);
+    };
+    let not_looked_at = Flags::ASSUME_VALID | Flags::SKIP_WORKTREE | Flags::INTENT_TO_ADD;
+    if entry.flags.intersects(not_looked_at) || entry.mode.to_tree_entry_mode() != Some(base_mode) {
+        return Ok(false);
     }
-    is_binary_bytes(&head)
+    if !mode_on_disk_is(repo, path, base_mode) {
+        return Ok(false);
+    }
+    // The base's own blob has none: the caller compared it with the file without them.
+    if entry.id == base_id {
+        return Ok(true);
+    }
+    let stored = read_blob_bounded(repo, entry.id, TEXT_READ_CAP);
+    Ok(stored.is_ok_and(|(bytes, _, _)| bytes.is_some_and(|bytes| !has_crlf(&bytes))))
+}
+
+/// Whether the executable bit of the file at `path` is the one of `mode`, or says nothing: on a
+/// system without one, or where Git was told not to look at it. `false` when it cannot be told.
+///
+/// `core.fileMode` is read alone: `gix` gives it with everything else the file system can do,
+/// and in a repository of another user it finds that out with a file in the working tree.
+fn mode_on_disk_is(repo: &gix::Repository, path: &Path, mode: gix::objs::tree::EntryMode) -> bool {
+    if !cfg!(unix) {
+        return true;
+    }
+    match repo.config_snapshot().try_boolean("core.fileMode") {
+        Ok(Some(false)) => true,
+        Ok(Some(true) | None) => gix::index::fs::Metadata::from_path_no_follow(path)
+            .is_ok_and(|meta| meta.is_executable() == mode.is_executable()),
+        Err(_) => false,
+    }
+}
+
+/// Whether the file at `path`, `size` bytes long, is the base's blob but for the `\r\n` its
+/// lines end with, and Git takes those out when it stores the file, as Git for Windows does
+/// unless it is told otherwise. To Git such a file is not changed, unless line endings or a
+/// mode were committed or staged (see [`only_disk_has_crlf`]). The file is read whole only
+/// when its size allows for it, and Git's configuration only when the content is the base's. No
+/// program is started for it: a file with a filter driver stays listed.
+fn is_base_with_crlf(
+    repo: &gix::Repository,
+    path: &Path,
+    candidate: &Candidate,
+    size: u64,
+) -> Result<bool> {
+    let Some(base) = candidate.base_file() else {
+        return Ok(false);
+    };
+    let base_size = blob_size(repo, base)?;
+    if size <= base_size || size > base_size * 2 {
+        return Ok(false);
+    }
+    let Some((bytes, _, false)) = read_workdir_bounded(path, TEXT_READ_CAP)? else {
+        return Ok(false);
+    };
+    let mut stored = Vec::with_capacity(bytes.len());
+    for (at, &byte) in bytes.iter().enumerate() {
+        if byte != b'\r' || bytes.get(at + 1) != Some(&b'\n') {
+            stored.push(byte);
+        }
+    }
+    if stored.len() as u64 != base_size || blob_id_of(repo, &stored)? != base {
+        return Ok(false);
+    }
+    if !only_disk_has_crlf(repo, path, candidate)? || !has_no_filter_driver(repo, &candidate.path) {
+        return Ok(false);
+    }
+    // A configuration Git itself would refuse says nothing about the file: it stays listed.
+    let Ok((mut pipeline, index)) = repo.filter_pipeline(None) else {
+        return Ok(false);
+    };
+    let mut as_git = Vec::with_capacity(stored.len());
+    let converted = pipeline
+        .convert_to_git(&bytes[..], Path::new(&candidate.path), &index)
+        .is_ok_and(|mut outcome| outcome.read_to_end(&mut as_git).is_ok());
+    Ok(converted && as_git == stored)
 }
 
 fn blob_size(repo: &gix::Repository, oid: gix::ObjectId) -> Result<u64> {
@@ -3254,6 +3817,21 @@ pub(crate) fn read_workdir_bounded(
     Ok(Some((buf, size, false)))
 }
 
+/// `path` without `..`, which would stay in every path that is made from it and shown: the
+/// folder of `--repo ../..` is the one it leads to. Any other path is taken as it is written.
+fn without_parent_parts(path: &Path) -> Cow<'_, Path> {
+    let is_up = |part| part == std::path::Component::ParentDir;
+    if !path.components().any(is_up) {
+        return Cow::Borrowed(path);
+    }
+    // Windows takes `..` out by the text alone, and its canonical paths are not ones to show.
+    let plain = match cfg!(windows) {
+        true => std::path::absolute(path),
+        false => path.canonicalize(),
+    };
+    plain.map_or(Cow::Borrowed(path), Cow::Owned)
+}
+
 /// How much of a file decides whether it is binary.
 const BINARY_SNIFF_BYTES: usize = 8192;
 
@@ -3498,6 +4076,7 @@ mod tests {
             base: "main".into(),
             head: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into(),
             name: name.map(str::to_string),
+            part: crate::review_scope::RangePart::All,
         };
         assert!(
             range(Some("HEAD@deadbeef (worktree a)"))
@@ -3531,6 +4110,100 @@ mod tests {
             args,
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    /// Gives the folder `dir` a time of long ago, and says whether anything was made or removed
+    /// in it since. A time taken from the clock could be the very one a write gives it.
+    fn folder_watch(dir: &Path) -> impl Fn() -> bool {
+        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        options.read(true);
+        #[cfg(windows)]
+        {
+            // FILE_FLAG_BACKUP_SEMANTICS, without which Windows opens no folder.
+            std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0200_0000);
+            options.write(true);
+        }
+        options.open(dir).unwrap().set_modified(long_ago).unwrap();
+        let dir = dir.to_path_buf();
+        move || std::fs::metadata(&dir).unwrap().modified().unwrap() != long_ago
+    }
+
+    /// The two tests below rely on that: what `gix` writes is gone again when it has its answer.
+    #[test]
+    fn a_folder_watch_sees_a_file_that_was_removed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let written = folder_watch(dir.path());
+        assert!(!written());
+        std::fs::write(dir.path().join("probe"), "").unwrap();
+        std::fs::remove_file(dir.path().join("probe")).unwrap();
+        assert!(written());
+    }
+
+    /// Nothing is written to the working tree to learn what its file system can do, which is
+    /// what `gix` does in a repository of another user.
+    #[test]
+    fn line_endings_are_looked_at_without_a_write_in_a_repository_of_another_user() {
+        let dir = tempfile::tempdir().unwrap();
+        run_git(dir.path(), &["init", "-b", "main"]);
+        std::fs::write(dir.path().join("a.sh"), "one\ntwo\n").unwrap();
+        run_git(dir.path(), &["add", "a.sh"]);
+        run_git(dir.path(), &["commit", "-m", "init"]);
+        std::fs::write(dir.path().join("a.sh"), "one\r\ntwo\r\n").unwrap();
+
+        let not_ours = gix::open::Options::default().with_enforced_trust(gix::sec::Trust::Reduced);
+        let repo = gix::open_opts(dir.path(), not_ours).unwrap();
+        let tree = repo.head_tree().unwrap();
+        let entry = tree.lookup_entry_by_path("a.sh").unwrap().unwrap();
+        let candidate = Candidate {
+            path: "a.sh".to_string(),
+            base: Some((entry.mode(), entry.object_id())),
+        };
+        let written = folder_watch(dir.path());
+        assert!(only_disk_has_crlf(&repo, &dir.path().join("a.sh"), &candidate).unwrap());
+        assert!(!written(), "something was written next to the file");
+    }
+
+    /// Nor are the changes listed with one, whatever the repository says about links and whether
+    /// or not the reader's own configuration or environment (`GIT_EDITOR`) has a `[core]` too.
+    #[test]
+    fn changes_are_listed_without_a_write_in_a_repository_of_another_user() {
+        for links in [None, Some("true"), Some("false")] {
+            let dir = tempfile::tempdir().unwrap();
+            run_git(dir.path(), &["init", "-b", "main"]);
+            std::fs::write(dir.path().join("a.rs"), "one\n").unwrap();
+            run_git(dir.path(), &["add", "a.rs"]);
+            run_git(dir.path(), &["commit", "-m", "init"]);
+            std::fs::write(dir.path().join("a.rs"), "two\n").unwrap();
+            std::fs::write(dir.path().join("b.rs"), "new\n").unwrap();
+            if let Some(links) = links {
+                run_git(dir.path(), &["config", "core.symlinks", links]);
+            }
+
+            for own_core in [None, Some("core.editor=true")] {
+                let case = format!("core.symlinks {links:?}, a [core] of the reader {own_core:?}");
+                // Isolated: nothing of the machine the test runs on is read.
+                let not_ours = gix::open::Options::isolated()
+                    .with_enforced_trust(gix::sec::Trust::Reduced)
+                    .config_overrides(own_core);
+                let repo = gix::open_opts(dir.path(), not_ours).unwrap();
+                let git = GitRepository::of(repo, dir.path()).unwrap();
+                let target = DiffTarget::UncommittedOnly;
+                let written = folder_watch(dir.path());
+                let ctx = git.resolve_context(None, None, None).unwrap();
+                let rows = git.list_changes(&ctx, &target, None).unwrap();
+                let paths: Vec<&str> = rows.iter().map(|row| row.path.as_str()).collect();
+                assert_eq!(paths, ["a.rs", "b.rs"], "{case}");
+                git.list_repo_files(&ctx, &target).unwrap();
+                assert!(!written(), "{case}: something was written");
+
+                // What the repository says of itself is still what is gone by.
+                let links_work = git.repo.to_thread_local().filesystem_options().unwrap();
+                let expected = links.map_or(!cfg!(windows), |links| links == "true");
+                assert_eq!(links_work.symlink, expected, "{case}");
+            }
+        }
     }
 
     /// Submodule pointers are index entries of mode 160000 naming a commit of another
@@ -3650,6 +4323,7 @@ mod tests {
             base: "main".to_string(),
             head: "feat/submodules".to_string(),
             name: None,
+            part: crate::review_scope::RangePart::All,
         };
         let ranged = git_repo.list_changes(&range_ctx, &range, None).unwrap();
         assert_eq!(ranged, committed);
@@ -4320,6 +4994,33 @@ mod tests {
             .list_repo_files(&ctx, &DiffTarget::BranchAndWorkingTree)
             .unwrap();
         assert_eq!(files, [".gitmodules", "lib.rs", "notes.txt"]);
+    }
+
+    #[test]
+    fn a_folder_named_by_way_of_its_parent_is_opened_under_its_plain_path() {
+        let dir = tempfile::tempdir().unwrap();
+        run_git(dir.path(), &["init", "-b", "main"]);
+        std::fs::create_dir_all(dir.path().join("crates/app")).unwrap();
+        let up = GitRepository::discover(&dir.path().join("crates/app/../..")).unwrap();
+        let plain = GitRepository::discover(&dir.path().canonicalize().unwrap()).unwrap();
+        for (up, plain) in [
+            (up.workdir(), plain.workdir()),
+            (up.git_dir(), plain.git_dir()),
+            (up.git_common_dir(), plain.git_common_dir()),
+        ] {
+            assert!(
+                !up.components()
+                    .any(|part| part == std::path::Component::ParentDir),
+                "{}",
+                up.display()
+            );
+            assert_eq!(up.canonicalize().unwrap(), plain.canonicalize().unwrap());
+        }
+        // The crate's own folder is in this repository.
+        let relative = GitRepository::discover(Path::new("..")).unwrap();
+        assert!(relative.workdir().is_absolute());
+        let up = |part| part == std::path::Component::ParentDir;
+        assert!(!relative.workdir().components().any(up));
     }
 
     #[test]

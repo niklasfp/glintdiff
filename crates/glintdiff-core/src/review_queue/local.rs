@@ -34,6 +34,7 @@ pub struct LocalScan {
 struct KnownClone {
     path: PathBuf,
     remotes: Vec<HostedRemote>,
+    repository: PathBuf,
     db: PathBuf,
 }
 
@@ -65,6 +66,8 @@ impl KnownClones {
             known.push(KnownClone {
                 path: path.clone(),
                 remotes: hosted_remotes(&git),
+                repository: crate::paths::resolved(git.git_common_dir())
+                    .unwrap_or_else(|_| git.git_common_dir().to_path_buf()),
                 db: ReviewStore::default_db_path(git.git_common_dir()),
             });
         }
@@ -112,6 +115,7 @@ fn facts(key: &QueueItemKey, clone: Option<(&KnownClone, &str)>) -> LocalFacts {
         return LocalFacts {
             clone: None,
             remote: None,
+            repository: None,
             reviewed_files: 0,
             flagged_files: 0,
             open_comments: 0,
@@ -126,6 +130,7 @@ fn facts(key: &QueueItemKey, clone: Option<(&KnownClone, &str)>) -> LocalFacts {
     LocalFacts {
         clone: Some(clone.path.clone()),
         remote: Some(remote.to_string()),
+        repository: Some(clone.repository.clone()),
         reviewed_files: glance.reviewed_files,
         flagged_files: glance.flagged_files,
         open_comments: glance.open_comments,
@@ -281,6 +286,7 @@ mod tests {
             LocalFacts {
                 clone: Some(app.clone()),
                 remote: Some("upstream".to_string()),
+                repository: Some(crate::paths::resolved(&app.join(".git")).unwrap()),
                 reviewed_files: 1,
                 flagged_files: 1,
                 open_comments: 2,

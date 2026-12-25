@@ -31,7 +31,7 @@ use crate::review_queue::{
 pub const SAMPLE_HOST: &str = "github.com";
 
 /// The login the sample account belongs to.
-pub const SAMPLE_LOGIN: &str = "niklas";
+pub const SAMPLE_LOGIN: &str = "acme-reviewer";
 
 /// Which state of the queue a scene shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +44,8 @@ pub enum SampleQueue {
     RateLimited,
     /// No login: the host refused before anything was listed.
     SignedOut,
+    /// The rows of an earlier refresh, and a refresh that did not reach the host.
+    Offline,
     /// [`Self::Rows`] with what only this machine knows: `acme/app #412` changed since its
     /// review was opened here, `acme/web #1203` is snoozed until tomorrow and
     /// `acme/infra #77` until it changes.
@@ -137,6 +139,21 @@ pub fn sample_queue(state: SampleQueue) -> ReviewQueue {
                     kind: ProviderErrorKind::RateLimited,
                     retry_at: Some(at + TimeDelta::minutes(30)),
                     message: "GitHub's request limit is used up until 10:30. Try again then."
+                        .to_string(),
+                },
+                at,
+            );
+        }
+        SampleQueue::Offline => {
+            fill(&mut queue, sample_items(), true, at - TimeDelta::days(1));
+            fail(
+                &mut queue,
+                ProviderError {
+                    provider: "github".to_string(),
+                    host: Some(SAMPLE_HOST.to_string()),
+                    kind: ProviderErrorKind::Unreachable,
+                    retry_at: None,
+                    message: "Could not reach github.com. Check the network connection."
                         .to_string(),
                 },
                 at,
@@ -330,15 +347,18 @@ pub fn sample_items() -> Vec<QueueItem> {
     billing.size = size(940, 310, 31);
     billing.requested = vec![team("platform", false)];
     billing.updated_at = sample_fetched_at() - TimeDelta::hours(3);
+    billing.labels = vec!["needs review".to_string()];
 
     let mut image = item("acme/infra", 77, "Bump base image", "dependabot");
     image.author.is_bot = true;
     image.size = size(4, 4, 1);
     image.requested = vec![you()];
     image.updated_at = sample_fetched_at() - TimeDelta::days(2);
+    image.labels = vec!["dependencies".to_string()];
 
     let mut onboarding = item("acme/web", 1203, "New onboarding flow", "lee");
     onboarding.is_draft = true;
+    onboarding.labels = vec!["bug".to_string(), "needs review".to_string()];
     onboarding.requested = vec![team("design", true)];
     onboarding.updated_at = sample_fetched_at() - TimeDelta::minutes(40);
 
@@ -379,6 +399,7 @@ fn sample_local_facts() -> Vec<(QueueItemKey, LocalFacts)> {
     let cloned = |reviewed_files, unpublished_comments| LocalFacts {
         clone: Some(PathBuf::from("/repos/app")),
         remote: Some("origin".to_string()),
+        repository: None,
         reviewed_files,
         flagged_files: 0,
         open_comments: unpublished_comments,
@@ -393,6 +414,7 @@ fn sample_local_facts() -> Vec<(QueueItemKey, LocalFacts)> {
             LocalFacts {
                 clone: None,
                 remote: None,
+                repository: None,
                 reviewed_files: 0,
                 flagged_files: 0,
                 open_comments: 0,
@@ -403,9 +425,39 @@ fn sample_local_facts() -> Vec<(QueueItemKey, LocalFacts)> {
     ]
 }
 
+/// What the list says of the checks of a sample row; none have run on a row of another sample.
+fn sample_ci(item: &QueueItem) -> Known<CiRollup> {
+    if !sample_items().iter().any(|sample| sample.key == item.key) {
+        return Known::Known(CiRollup::None);
+    }
+    let id = format!("PR_{}_{}", item.key.repo_path, item.key.number);
+    let mut enriched = sample_enrichment().into_iter();
+    enriched
+        .find(|(of, _)| *of == id)
+        .map_or(Known::Unknown, |(_, enrichment)| enrichment.ci)
+}
+
+/// Two checks that add up to `ci`.
+fn sample_checks(ci: CiRollup) -> Vec<CheckLine> {
+    let last = match ci {
+        CiRollup::None => return Vec::new(),
+        CiRollup::Passing => CheckOutcome::Passed,
+        CiRollup::Failing => CheckOutcome::Failed,
+        CiRollup::Pending => CheckOutcome::Pending,
+    };
+    let check = |name: &str, outcome| CheckLine {
+        name: name.to_string(),
+        outcome,
+    };
+    vec![
+        check("build", CheckOutcome::Passed),
+        check("test (ubuntu)", last),
+    ]
+}
+
 /// The details the host would give for a sample row, read from its host alone: `acme/app
 /// #412` has a description, the issue it closes, two reviews and its checks; every other row
-/// has a short description and no checks.
+/// has a short description. The checks of a row are what the list says of them.
 pub fn sample_detail(item: &QueueItem) -> PullRequestDetail {
     let rich = item.key.repo_path == "acme/app" && item.key.number == 412;
     let (body, closing, reviews, checks, checks_state) = if rich {
@@ -457,6 +509,11 @@ pub fn sample_detail(item: &QueueItem) -> PullRequestDetail {
             CiRollup::None,
         )
     };
+    let (checks, checks_state) = match sample_ci(item) {
+        Known::Known(ci) if !rich => (sample_checks(ci), Known::Known(ci)),
+        Known::Known(_) => (checks, Known::Known(checks_state)),
+        Known::Unknown => (Vec::new(), Known::Unknown),
+    };
     let checks_total = u32::try_from(checks.len()).unwrap_or(u32::MAX);
     PullRequestDetail {
         key: item.key.clone(),
@@ -467,7 +524,7 @@ pub fn sample_detail(item: &QueueItem) -> PullRequestDetail {
         body,
         closing_issues: Known::Known(closing),
         reviews: Known::Known(reviews),
-        checks_state: Known::Known(checks_state),
+        checks_state,
         checks: Known::Known(checks),
         checks_total,
         updated_at: item.updated_at,
@@ -524,8 +581,8 @@ mod tests {
         assert_eq!(threads_text(&token.item.threads), "2 unresolved");
         assert_eq!(why_text(&token.item, SAMPLE_LOGIN), "you");
         assert_eq!(
-            local_line(token).as_deref(),
-            Some("3 of 6 files reviewed · 2 local drafts")
+            local_line(token, None).as_deref(),
+            Some("3 of 6 files marked reviewed · 2 local drafts")
         );
         let draft = rows[1].row;
         assert_eq!(threads_text(&draft.item.threads), "?");
@@ -533,9 +590,23 @@ mod tests {
             why_text(&draft.item, SAMPLE_LOGIN),
             "team: design · code owner"
         );
-        assert_eq!(local_line(draft), None);
-        assert_eq!(local_line(rows[3].row).as_deref(), Some("not cloned"));
+        assert_eq!(local_line(draft, None), None);
+        assert_eq!(local_line(rows[3].row, None).as_deref(), Some("not cloned"));
         assert_eq!(queue.status_line(&view, &sample_clock()), "updated 4m ago");
+    }
+
+    #[test]
+    fn the_details_say_the_same_of_the_checks_as_the_list() {
+        let queue = sample_queue(SampleQueue::Rows);
+        let rows = queue.rows(&involvement_view(), None);
+        assert_eq!(rows.len(), 4);
+        for row in rows {
+            let item = &row.row.item;
+            let detail = sample_detail(item);
+            assert_eq!(detail.checks_state, item.ci, "{}", item.key.label());
+            let ran = matches!(item.ci, Known::Known(ci) if ci != CiRollup::None);
+            assert_eq!(detail.checks_total > 0, ran, "{}", item.key.label());
+        }
     }
 
     #[test]
@@ -556,6 +627,13 @@ mod tests {
             Some(ProviderErrorKind::Unauthenticated)
         );
 
+        let offline = sample_queue(SampleQueue::Offline);
+        assert_eq!(offline.count(&view, None), Some(4));
+        assert_eq!(
+            offline.accounts(&view)[0].error.as_ref().map(|e| e.kind),
+            Some(ProviderErrorKind::Unreachable)
+        );
+
         let empty = sample_queue(SampleQueue::Empty);
         assert_eq!(empty.count(&view, None), Some(0));
         assert_eq!(sample_queue_of(500).count(&view, None), Some(500));
@@ -571,14 +649,21 @@ mod tests {
         let labels: Vec<String> = rows.iter().map(|row| row.row.item.key.label()).collect();
         assert_eq!(labels, ["acme/app #412", "acme/app #398"]);
         assert_eq!(
-            local_line(rows[0].row).as_deref(),
-            Some("changed since you opened it · 3 of 6 files reviewed · 2 local drafts")
+            local_line(rows[0].row, None).as_deref(),
+            Some("changed since you opened it · 3 of 6 files marked reviewed · 2 local drafts")
         );
         let snoozed = ViewQuery::parse("is:snoozed").unwrap();
         let rows = queue.rows(&snoozed, None);
         let lines: Vec<Option<String>> = rows
             .iter()
-            .map(|row| second_line(row.row, queue.snooze_of(&row.row.item.key), &sample_clock()))
+            .map(|row| {
+                second_line(
+                    row.row,
+                    None,
+                    queue.snooze_of(&row.row.item.key),
+                    &sample_clock(),
+                )
+            })
             .collect();
         assert_eq!(
             lines,

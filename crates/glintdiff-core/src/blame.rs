@@ -369,17 +369,17 @@ pub fn blame_file(
     now: i64,
 ) -> Result<BlameFile> {
     let repo = git.handle();
-    let rev = match &request.rev {
-        Some(rev) => rev.clone(),
-        // Exactly the commit whose content the Source view reads (see `read_repo_file_capped`).
-        None => match target {
-            DiffTarget::SingleCommit { rev } => rev.clone(),
-            _ => context
-                .head_oid
-                .clone()
-                .ok_or_else(|| CoreError::Git("This repository has no commit to blame.".into()))?,
-        },
-    };
+    let rev =
+        match &request.rev {
+            Some(rev) => rev.clone(),
+            // Exactly the commit whose content the Source view reads (see `read_repo_file_capped`).
+            None => match target {
+                DiffTarget::SingleCommit { rev } => rev.clone(),
+                _ => context.compared().1.map(str::to_string).ok_or_else(|| {
+                    CoreError::Git("This repository has no commit to blame.".into())
+                })?,
+            },
+        };
     let rev_oid = resolve_commit(&repo, &rev)?;
     let rev_id: gix::ObjectId = rev_oid
         .parse()
@@ -831,6 +831,8 @@ fn renamed_from(
     let mut ctx = context.clone();
     ctx.merge_base_oid = Some(parent.to_string());
     ctx.head_oid = Some(commit.to_string());
+    // The part of the review that is shown says nothing about this commit.
+    ctx.part = crate::review_scope::ResolvedPart::All;
     let rows = git
         .list_change_rows(&ctx, &DiffTarget::CommittedOnly, None)
         .ok()?;

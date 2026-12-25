@@ -12,10 +12,11 @@ use glintdiff_core::assistant::{
     AssistantChat, AssistantError, AssistantEvent, ChatMessage, Citation, PromptContext,
     QuickAction, TurnSummary,
 };
+use glintdiff_core::assistant_setup::AGENT_CHANGED_MESSAGE;
 use glintdiff_core::ast::{
     AstLanguage, AstSymbol, ChangedSymbol, SyntaxSpan, extract_identifier_at, tokenize_lines,
 };
-use glintdiff_core::autolink_settings::{self, ImportReport, PatternChange};
+use glintdiff_core::autolink_settings::{self, ImportReport, PatternChange, PatternScope};
 use glintdiff_core::classify::TriageBucket;
 use glintdiff_core::comment_fold;
 use glintdiff_core::comment_labels::{LabelPick, LabelSet};
@@ -25,6 +26,7 @@ use glintdiff_core::config::{
     AppConfig, DEFAULT_SIDE_BY_SIDE_MIN_COLS, blocks_settings_save, review_queue_startup_warnings,
 };
 use glintdiff_core::config_paths::ConfigPaths;
+use glintdiff_core::config_write::ConfigChanges;
 use glintdiff_core::description::Description;
 use glintdiff_core::diff::{DiffLine, DiffLineKind, DiffOptions, SideBySideRow};
 use glintdiff_core::git::{
@@ -36,16 +38,20 @@ use glintdiff_core::overview_rail::{
     source_line_changes,
 };
 use glintdiff_core::providers::{
-    ExternalReviewContext, PrReviewThread, PublishDefaults, PublishReviewRequest, ReviewVerdict,
-    SyncReport, build_publish_request_from_comments,
+    ExternalReviewContext, PrReviewThread, PublishDefaults, PublishReviewRequest, REVIEW_NOT_SENT,
+    REVIEW_ON_ITS_WAY, ReviewVerdict, SyncReport, belongs_to_another,
+    build_publish_request_from_comments, changed_since_shown, outside_sentence,
 };
 use glintdiff_core::pull_request::{
     OpenedPullRequest, PullRequestKey, PullRequestRef, reopen_reference, review_noun, review_title,
+    without_pull_request,
 };
 use glintdiff_core::references::IssuePin;
 use glintdiff_core::refs::WorktreeInfo;
 use glintdiff_core::review_queue::QueueItemKey;
+use glintdiff_core::review_queue::filters::Listed;
 use glintdiff_core::review_queue::run::{LocalRequest, QueueRequest};
+use glintdiff_core::review_scope::{MarkOutcome, RangePart, scope_note};
 use glintdiff_core::review_threads::{
     self, CommentFilter, CommentItem, CommentKey, PlacedThread, ShownThread, ThreadFolds,
     ThreadPlace,
@@ -74,6 +80,7 @@ use glintdiff_core::{
 };
 
 use crate::activity_view::Spin;
+use crate::config_save::{WriteJob, Written};
 pub use crate::history_view::NavSubView;
 use crate::links::LinkState;
 use crate::preview::{ImageKey, PictureSide, PreparedImage, PreviewState};
@@ -449,7 +456,11 @@ pub enum Overlay {
         pr_title: String,
         verdict: ReviewVerdict,
         summary_body: String,
-        draft_inline_count: usize,
+        /// What the dialog shows, without the summary's words and with the verdict `Comment`:
+        /// only that is sent.
+        shown: Box<PublishReviewRequest>,
+        /// Which comments go into the summary because the pull request has no line for them.
+        outside: Option<String>,
         /// The verdict the dialog opened with and how many of the comments block.
         defaults: PublishDefaults,
     },
@@ -981,6 +992,9 @@ pub struct AppModel {
     pub assistant_mode: AssistantMode,
     /// The Code Mode conversation, apart from the read-only assistant's.
     pub code_assistant: AssistantChat,
+    /// The answers of both conversations as they are drawn ([`AppModel::refresh_answers`]).
+    pub assistant_answers: crate::assistant_view::AnswerBodies,
+    pub code_answers: crate::assistant_view::AnswerBodies,
     /// What Code Mode needs from the disk (the worktree's directory, the trust), read on a
     /// thread of its own while it can run here (`code_mode_view::keep_disk`).
     pub code_disk: glintdiff_core::assistant::code_mode::CodeModeDisk,
@@ -997,6 +1011,8 @@ pub struct AppModel {
     /// When the card of the request that waits became visible: its keys count only a moment
     /// later. Kept by the frames that draw it ([`crate::code_mode_view::card_drawn`]).
     pub permission_arming: glintdiff_core::assistant::code_mode::PermissionArming,
+    /// The time that is counted by.
+    pub card_clock: glintdiff_core::assistant::code_mode::CardClock,
     /// The request whose card the frame being drawn shows, if any.
     pub permission_card_drawn: std::cell::Cell<Option<u64>>,
     /// That request, when its card has no room to show what it is about: it can be rejected only.
@@ -1073,6 +1089,12 @@ pub struct AppModel {
     pub update_run: Option<glintdiff_core::updates::UpdateCheckRun>,
     /// The pull request a review is being published to, while the worker publishes it.
     pub publishing_review: Option<u64>,
+    /// The words of that review.
+    review_on_its_way: Option<UnsentReview>,
+    /// The words of reviews that did not get there, until `P` in their review shows them again.
+    reviews_not_sent: Vec<UnsentReview>,
+    /// The publish dialog was refused and counts the comments again with the next list.
+    publish_dialog_is_behind: bool,
     /// What the pull request being opened is doing, as the event loop last read it from the
     /// worker. `None` when none is being opened, and in a model no event loop runs.
     pub opening_activity: Option<Activity>,
@@ -1097,6 +1119,9 @@ pub struct AppModel {
 
     pub theme_registry: ThemeRegistry,
     pub theme_spec: String,
+    /// What `--theme` said, when it was given: it decides the theme of this run and is never
+    /// written to the settings file.
+    pub command_line_theme: Option<String>,
     pub theme: Theme,
     pub tui_theme: TuiTheme,
     pub color_support: ColorSupport,
@@ -1313,6 +1338,24 @@ impl AppModel {
             bodies,
             crate::comment_view::CommentBody::new,
         );
+    }
+
+    /// Prepares what is new in the assistant's answers. Called after every message, never while
+    /// a frame is drawn; what was prepared before is kept.
+    pub fn refresh_answers(&mut self) {
+        // The citations under an answer lead to its places here, so none is made a link.
+        let no_places = |_: &str| None;
+        for (chat, answers) in [
+            (&self.assistant, &mut self.assistant_answers),
+            (&self.code_assistant, &mut self.code_answers),
+        ] {
+            answers.refresh(
+                &chat.entries,
+                &self.external.links,
+                &no_places,
+                &mut crate::comment_view::CommentBody::new,
+            );
+        }
     }
 
     /// How a comment body is laid out in the diff pane, `indent` cells in.
@@ -1581,29 +1624,26 @@ impl AppModel {
         }
     }
 
-    /// Writes `config` to the settings file of [`Self::config_paths`] and applies the outcome
-    /// ([`Msg::ConfigSaved`]): written, the settings hold and the status line says where they
-    /// were saved (and, for the save that moves the settings out of the old macOS file, that the
-    /// old file was left in place). Not written, it says why and nothing else changes. Returns
-    /// what is left to do.
-    pub fn save_config(&mut self, config: &AppConfig) -> Vec<Effect> {
-        let outcome = self
-            .config_paths
-            .save(config)
-            .map(|saved| saved.message())
-            .map_err(|e| e.to_string());
-        if outcome.is_ok() {
-            if !config.ui.remember_recent_repositories
-                && let Some(file) = self.config_paths.recent_file()
-            {
-                let _ = glintdiff_core::recent::RecentRepositories::clear(file);
-            }
-            // The queue is off: the listings and snoozes it kept are not kept any more.
-            if !config.review_queue.enabled {
-                crate::queue_runs::delete_queue_files(&self.config_paths);
-            }
+    /// The write [`Effect::SaveConfig`] asks for: what makes the settings this app runs with
+    /// into `draft`, and nothing else of the file.
+    pub(crate) fn settings_write(&self, draft: Box<AppConfig>) -> WriteJob {
+        WriteJob::Settings {
+            changes: ConfigChanges::between(&self.config, &draft),
+            draft,
         }
-        update(self, Msg::ConfigSaved(Box::new(config.clone()), outcome))
+    }
+
+    /// Makes the write of [`Effect::SaveConfig`] and applies its outcome
+    /// ([`Msg::ConfigSaved`]) at once, where the event loop hands it to the writer's thread:
+    /// written, the settings hold and the status line says where they were saved (and, for the
+    /// save that moves the settings out of the old macOS file, that the old file was left in
+    /// place). Not written, it says why and nothing else changes. Returns what is left to do.
+    pub fn save_config(&mut self, draft: &AppConfig) -> Vec<Effect> {
+        let job = self.settings_write(Box::new(draft.clone()));
+        match job.run(&self.config_paths) {
+            Written::Settings(draft, outcome) => update(self, Msg::ConfigSaved(draft, outcome)),
+            Written::TurnedOn(_) | Written::View(..) => Vec::new(),
+        }
     }
 
     /// Initializes an `AppModel` synchronously from a `ReviewWorkspace` with deterministic
@@ -1808,11 +1848,14 @@ impl AppModel {
             assistant_scroll: 0,
             assistant_mode: AssistantMode::default(),
             code_assistant: AssistantChat::default(),
+            assistant_answers: Default::default(),
+            code_answers: Default::default(),
             code_disk: Default::default(),
             trusted: Default::default(),
             code_wanted: false,
             code_mode_note: false,
             permission_arming: Default::default(),
+            card_clock: Default::default(),
             permission_card_drawn: Default::default(),
             permission_no_room: Default::default(),
             permission_had_no_room: None,
@@ -1843,6 +1886,9 @@ impl AppModel {
             update_check_seq: 0,
             update_run: None,
             publishing_review: None,
+            review_on_its_way: None,
+            reviews_not_sent: Vec::new(),
+            publish_dialog_is_behind: false,
             opening_activity: None,
             spin: Spin { millis: 0, animate },
             file_seq: 0,
@@ -1856,6 +1902,7 @@ impl AppModel {
             pending_g: false,
             theme_registry,
             theme_spec: resolution.requested,
+            command_line_theme: None,
             theme: resolution.theme,
             tui_theme,
             color_support,
@@ -1974,6 +2021,16 @@ impl AppModel {
         }))
     }
 
+    /// Says what a stored mark came to where that is less than the file: in what changed since
+    /// the last review, a mark covers what is shown.
+    pub fn say_mark_outcome(&mut self, path: &str, status: ReviewStatus, outcome: MarkOutcome) {
+        if status == ReviewStatus::Reviewed
+            && let Some(rest) = outcome.sentence(path)
+        {
+            self.status_message = Some(rest);
+        }
+    }
+
     /// Marks the file on screen with what `next` makes of its status, or says why not.
     fn mark_shown_file(
         &mut self,
@@ -1987,9 +2044,15 @@ impl AppModel {
         let refusal = match self.change_to_mark() {
             None => return,
             Some(Ok(change)) => {
+                // In a part of a range the mark can be one of what is shown alone.
+                let status = if change.is_read() {
+                    DerivedStatus::Reviewed
+                } else {
+                    change.status
+                };
                 effects.push(Effect::PersistFileStatus {
                     stat: change.stat.clone(),
-                    status: next(change.status),
+                    status: next(status),
                 });
                 return;
             }
@@ -2692,10 +2755,8 @@ impl AppModel {
                 .enumerate()
                 .filter(|(_, e)| match self.nav_filter {
                     NavFilter::All => true,
-                    NavFilter::UnreviewedOnly => e.status != DerivedStatus::Reviewed,
-                    NavFilter::FlaggedOrStaleOnly => {
-                        e.status.is_attention_needed() || e.addressed_comments > 0
-                    }
+                    NavFilter::UnreviewedOnly => !e.is_read(),
+                    NavFilter::FlaggedOrStaleOnly => e.needs_attention(),
                 })
                 .map(|(i, _)| i)
                 .collect();
@@ -2823,15 +2884,16 @@ impl AppModel {
                 NavViewMode::FlatUnreviewed => {
                     let mut sorted = filtered_indices;
                     sorted.sort_by(|&a, &b| {
-                        let rank = |s: DerivedStatus| match s {
+                        let rank = |e: &ReviewedFileEntry| match e.status {
+                            _ if e.is_read() => 4,
                             DerivedStatus::Stale => 0,
                             DerivedStatus::Flagged => 1,
                             DerivedStatus::Question => 2,
                             DerivedStatus::Unreviewed => 3,
                             DerivedStatus::Reviewed => 4,
                         };
-                        rank(self.entries[a].status)
-                            .cmp(&rank(self.entries[b].status))
+                        rank(&self.entries[a])
+                            .cmp(&rank(&self.entries[b]))
                             .then_with(|| self.entries[a].stat.path.cmp(&self.entries[b].stat.path))
                     });
                     for idx in sorted {
@@ -3881,14 +3943,15 @@ impl AppModel {
     /// replaced by the question (the prompt is put aside and comes back). One line each, in
     /// the words of the desktop app's question.
     pub fn unsaved_drafts(&self) -> Vec<&'static str> {
-        let mut drafts = Vec::new();
-        let kept_reply = self.external.pull_request.as_ref().is_some_and(|pr| {
-            pr.threads
-                .iter()
-                .any(|thread| self.thread_actions.kept_reply(&thread.id).is_some())
-        });
-        if kept_reply {
-            drafts.push("The reply to a GitHub thread you are writing");
+        let pull_request = self.external.pull_request.as_ref();
+        let threads = pull_request.map_or(&[][..], |pr| pr.threads.as_slice());
+        let mut drafts = self.thread_actions.kept_reply_drafts(threads);
+        let typed = |review: &UnsentReview| !review.words.trim().is_empty();
+        if self.review_on_its_way.as_ref().is_some_and(typed) {
+            drafts.push(REVIEW_ON_ITS_WAY);
+        }
+        if self.reviews_not_sent.iter().any(typed) {
+            drafts.push(REVIEW_NOT_SENT);
         }
         if self.assistant.busy {
             drafts.push("The answer the assistant is still writing");
@@ -3918,6 +3981,15 @@ impl AppModel {
     /// and the review is of the checked-out worktree, in either view.
     pub fn code_mode_offered(&self) -> bool {
         self.config.assistant.allow_code_mode && self.target.is_checked_out()
+    }
+
+    /// The answers of the conversation the `AI` tab shows ([`Self::shown_assistant`]).
+    pub fn shown_answers(&self) -> &crate::assistant_view::AnswerBodies {
+        if self.code_mode() {
+            &self.code_answers
+        } else {
+            &self.assistant_answers
+        }
     }
 
     /// Whether the files-modified chip is a row of the `AI` tab, before the drafts.
@@ -4201,6 +4273,7 @@ impl AppModel {
             main_view_mode: self.main_view_mode,
             rev: self.target.range_head().map(str::to_string),
             source_rev: self.source_rev.clone(),
+            tree: None,
         })
     }
 
@@ -4299,10 +4372,9 @@ impl AppModel {
                     items.push(FuzzyItem {
                         label: e.stat.path.clone(),
                         detail: format!(
-                            "{} +{} -{}",
+                            "{} {}",
                             e.stat.kind.badge(),
-                            e.stat.additions,
-                            e.stat.deletions
+                            glintdiff_core::preview::changed_text(&e.stat)
                         ),
                         path: e.stat.path.clone(),
                         line: None,
@@ -4433,13 +4505,17 @@ impl AppModel {
 
     /// Reads the repository's issue tracker patterns into the open Settings dialog: when it
     /// opens, when its patterns section is entered, and after an import. Reads the review
-    /// database only.
-    pub fn load_patterns(&mut self, store: &ReviewStore) {
+    /// database and the repository's Git configuration only.
+    pub fn load_patterns(&mut self, workspace: &ReviewWorkspace) {
+        let scope = PatternScope::of(workspace, &self.config);
         if let Overlay::Settings(st) = &mut self.overlay {
             // With no patterns listed before, the cursor was on "Add pattern" only because
             // that was the first row: it stays on the first row.
             let on_first_row = st.patterns.rows().is_empty() && st.field_index == 0;
-            st.update_patterns(|patterns| patterns.reload(store));
+            st.update_patterns(|patterns| {
+                patterns.scope = scope;
+                patterns.reload(&workspace.store);
+            });
             if on_first_row {
                 st.field_index = 0;
             }
@@ -4703,7 +4779,10 @@ pub enum Msg {
     /// The trusted worktrees were read, or one was taken off the list.
     TrustedAnswered(glintdiff_core::trusted_worktrees::TrustAnswer),
     /// Answer the Code Mode permission request that waits (a button).
-    AnswerPermission(PermissionDecision),
+    AnswerPermission {
+        id: u64,
+        decision: PermissionDecision,
+    },
     /// `y`, `Y` or `n` on the card of the request that waits: answers it once the card has
     /// shown for a moment ([`glintdiff_core::assistant::code_mode::PERMISSION_ARMING`]).
     PermissionKey(PermissionDecision),
@@ -4788,6 +4867,10 @@ pub enum Msg {
     WorkerReviewPublished {
         message: String,
     },
+    /// The review was not sent: its comments are other ones than the dialog showed.
+    WorkerPublishRefused {
+        why: String,
+    },
     /// How a thread action ended.
     WorkerThreadActed {
         thread_id: String,
@@ -4864,6 +4947,12 @@ fn is_write_effect(effect: &Effect) -> bool {
 
 /// Pure MVU state reducer returning side-effects for the runtime to execute.
 pub fn update(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
+    let effects = apply(model, msg);
+    model.refresh_answers();
+    effects
+}
+
+fn apply(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
     let mut effects = reduce(model, msg);
 
     // A version from another commit is not the file on disk: `e` would open another file.
@@ -4957,6 +5046,7 @@ fn settings_saved(model: &mut AppModel, saved: AppConfig, message: String) -> Ve
     }
     let queue_was_on = model.config.review_queue.enabled;
     let github_changed = model.config.github != saved.github;
+    let agent_changed = model.config.assistant.agent() != saved.assistant.agent();
     model.config = saved.clone();
     model.follow_update_channel();
     model.comment_labels = model.config.comments.labels();
@@ -4980,9 +5070,57 @@ fn settings_saved(model: &mut AppModel, saved: AppConfig, message: String) -> Ve
             effects.push(Effect::SaveQueueSnapshot);
         }
     }
-    model.apply_settings_preview(&saved, &mut effects);
+    let mut shown = saved;
+    if model.command_line_theme.as_ref() == Some(&model.theme_spec) {
+        shown.ui.theme.clone_from(&model.theme_spec);
+    }
+    model.apply_settings_preview(&shown, &mut effects);
     model.status_message = Some(message);
+    if agent_changed {
+        assistant_agent_changed(model, &mut effects);
+    }
     effects
+}
+
+/// Another assistant, or another program for it: one that is answering is stopped, before
+/// anything else that saving the settings asks for.
+fn assistant_agent_changed(model: &mut AppModel, effects: &mut Vec<Effect>) {
+    let busy = model.assistant.busy || model.code_assistant.busy;
+    let code = model.code_mode();
+    let mut stop = Vec::new();
+    crate::code_mode_view::leave(model, &mut stop);
+    if busy {
+        stop.push(Effect::AssistantCancel);
+    }
+    effects.splice(0..0, stop);
+    if busy || code {
+        let saved = model.status_message.take().unwrap_or_default();
+        model.status_message = Some(format!("{saved} {AGENT_CHANGED_MESSAGE}"));
+    }
+}
+
+/// Why no comment can be written on a line of `side` in the part of the review that is shown;
+/// `None` when it can, and for a comment that is not on a line.
+fn line_refusal(model: &AppModel, path: Option<&str>, side: Option<DiffSide>) -> Option<String> {
+    line_refusal_in(&model.context, &model.entries, path, side)
+}
+
+/// [`line_refusal`], where the overlay is borrowed from the model.
+fn line_refusal_in(
+    context: &RepoContext,
+    entries: &[ReviewedFileEntry],
+    path: Option<&str>,
+    side: Option<DiffSide>,
+) -> Option<String> {
+    let row = entries
+        .iter()
+        .map(|e| &e.stat)
+        .find(|stat| path == Some(stat.path.as_str()));
+    let head = context.head_oid.as_deref();
+    context
+        .part
+        .new_line_comment_refusal(side?, head, row)
+        .map(str::to_string)
 }
 
 /// The effect that carries out what an action in the Settings patterns section asked for.
@@ -5008,7 +5146,8 @@ fn next_in_queue_view(model: &AppModel) -> Option<&str> {
 /// The choices of the mode switcher (`m`).
 ///
 /// For the checked-out branch: its diff modes and its commits. In a pull request review: the
-/// pull request, and the modes of the checked-out branch, which leave the pull request.
+/// pull request, what is new in it since the last review, and the modes of the checked-out
+/// branch, which leave the pull request.
 fn mode_switcher_options(model: &AppModel) -> Vec<(String, DiffTarget)> {
     let branch_modes = [
         (
@@ -5038,10 +5177,14 @@ fn mode_switcher_options(model: &AppModel) -> Vec<(String, DiffTarget)> {
         }
         return options;
     }
-    let mut options = vec![(
-        format!("{} (this review)", model.target.label()),
-        model.target.clone(),
-    )];
+    let whole = model.target.with_part(RangePart::All);
+    let mut options = vec![(format!("{} (this review)", whole.label()), whole)];
+    let since = model.target.with_part(RangePart::SinceReview);
+    options.push((format!("{} (this review)", since.label()), since));
+    // One of its commits, when the app was started on it.
+    if !options.iter().any(|(_, target)| *target == model.target) {
+        options.push((model.target.label(), model.target.clone()));
+    }
     options.extend(
         branch_modes
             .into_iter()
@@ -5143,6 +5286,9 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             return settings_saved(model, *saved, message);
         }
         Msg::ConfigSaved(_, Err(why)) => {
+            if let Overlay::Settings(settings) = &mut model.overlay {
+                settings.saving = false;
+            }
             model.status_message = Some(format!("Failed to save settings: {why}"));
             return effects;
         }
@@ -5250,10 +5396,11 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             if seq < model.reload_seq {
                 return effects;
             }
-            model.context = *context;
+            let part_before = std::mem::replace(&mut model.context, *context).part;
             // What the reviewer asked to see whole holds for a file while it is a change of
             // this review. (Another branch checked out under the app is another review.)
-            if session_id != model.session_id {
+            let session_before = model.session_id;
+            if session_id != session_before {
                 model.whole_files.review_changed();
                 model.thread_folds.clear();
                 model.thread_actions.review_changed();
@@ -5284,6 +5431,9 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.counts_missing = !all_counts_known(&model.entries);
             model.all_comments = all_comments;
             model.set_external(*external);
+            if std::mem::take(&mut model.publish_dialog_is_behind) {
+                let _ = update_publish_dialog(model);
+            }
             model.keep_comment_cursor(comment_cursor);
             // The text in the pane is read again only when the reviewer asked for it, or for
             // other changes; until then the banner stands.
@@ -5292,6 +5442,17 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 model.dirty_banner = false;
             }
             model.rebuild_nav_rows();
+            // Another part of the review is shown than before, or the whole because there is
+            // no such part any more: say which.
+            if model.context.part != part_before
+                && !model.target.is_checked_out()
+                && let Some(note) = scope_note(&model.target, &model.context, &model.summary)
+            {
+                model.status_message = Some(note);
+            }
+            if let Some(why) = close_publish_dialog_of_another(model, session_before) {
+                model.status_message = Some(why);
+            }
             // The first list of a start that did not wait for it: the cursor goes where a
             // start that waited puts it, on the first file.
             if std::mem::take(&mut model.changes_loading) && model.view() == WorkspaceView::Review {
@@ -5551,7 +5712,9 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 format!(" · {}", report.warnings[0])
             };
             model.set_external(report.context);
-            model.status_message = Some(format!("Synced {pr_part}, {issue_part}{warn_suffix}"));
+            let closed = close_publish_dialog_of_another(model, model.session_id);
+            model.status_message =
+                closed.or_else(|| Some(format!("Synced {pr_part}, {issue_part}{warn_suffix}")));
             return effects;
         }
         Msg::WorkerThreadActed {
@@ -5567,8 +5730,25 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             model.status_message = Some(finished.message);
             return effects;
         }
+        Msg::WorkerPublishRefused { why } => {
+            model.publishing_review = None;
+            model.status_message = Some(why);
+            // Back to the dialog and what was typed there, unless the reviewer went on to
+            // something else: then `P` shows it. It counts the comments again when they are
+            // loaded.
+            let refused = model.review_on_its_way.as_ref();
+            let on_screen = refused.is_some_and(|review| review.is_of(model));
+            review_not_sent(model);
+            if on_screen && model.overlay == Overlay::None {
+                model.publish_dialog_is_behind = open_publish_dialog(model);
+            }
+            model.reload_seq += 1;
+            effects.push(Effect::RequestReload);
+            return effects;
+        }
         Msg::WorkerReviewPublished { message } => {
             model.publishing_review = None;
+            model.review_on_its_way = None;
             let mut said = format!("Published PR review: {message}");
             // A pull request opened from the queue: the key that goes on is named, and
             // nothing opens until it is pressed.
@@ -5726,6 +5906,7 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             // Each indicator ends with its own task's failure, or with the worker's.
             if matches!(task, WorkerTask::Publish | WorkerTask::Open) {
                 model.publishing_review = None;
+                review_not_sent(model);
             }
             // If it was the change list that failed, it is not on its way any more.
             model.switching_review = false;
@@ -5845,6 +6026,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 && let Some(status) = crate::code_mode_view::waiting_status(model, prompt)
             {
                 model.status_message = Some(status);
+            }
+            if let AssistantEvent::PermissionRenewed { .. } = &event {
+                model.status_message =
+                    Some(glintdiff_core::assistant::code_mode::CARD_RENEWED_MESSAGE.to_string());
             }
             model.code_assistant.apply(&event);
             // What the agent did may have changed the file in the pane.
@@ -6139,16 +6324,12 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
         }
         Msg::ToggleAssistantMode => crate::code_mode_view::toggle(model, &mut effects),
         Msg::ShowPermissionRequest => crate::code_mode_view::show_request(model),
-        Msg::AnswerPermission(decision) => {
-            crate::code_mode_view::answer(model, decision, &mut effects);
+        Msg::AnswerPermission { id, decision } => {
+            crate::code_mode_view::press_answer(model, id, decision, &mut effects);
         }
         Msg::PermissionKey(decision) => {
-            crate::code_mode_view::key_answer(
-                model,
-                decision,
-                std::time::Instant::now(),
-                &mut effects,
-            );
+            let now = model.card_clock.now();
+            crate::code_mode_view::key_answer(model, decision, now, &mut effects);
         }
         Msg::ReviewCodeChanges => crate::code_mode_view::review_changes(model, &mut effects),
         Msg::NextPane => {
@@ -6596,7 +6777,11 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                             Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
                     } else if let Some(proposal) = model.shown_assistant().proposals.get(cursor) {
                         // A draft whose file the review no longer changes becomes no comment.
-                        match model.new_comment_refusal(proposal.path.as_deref()) {
+                        let line = proposal.start_line.map(|_| proposal.side);
+                        let refusal = model
+                            .new_comment_refusal(proposal.path.as_deref())
+                            .or_else(|| line_refusal(model, proposal.path.as_deref(), line));
+                        match refusal {
                             Some(refusal) => model.status_message = Some(refusal),
                             None => effects.push(Effect::AcceptProposal { id: proposal.id }),
                         }
@@ -6873,8 +7058,12 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 .map(|t| t.id.clone())
             {
                 None => {
-                    model.status_message =
-                        Some(review_threads::PUBLISHED_NOT_SYNCED_MESSAGE.to_string());
+                    let pr = model.external.pull_request.as_ref();
+                    let reviews = pr.map_or(&[][..], |pr| &pr.discussion.reviews);
+                    let comment = model.selected_published_comment();
+                    model.status_message = comment.map(|comment| {
+                        review_threads::no_thread_message(comment, reviews).to_string()
+                    });
                 }
                 Some(_) if model.thread_actions.running().is_some() => {
                     model.status_message = Some(RUNNING_MESSAGE.to_string());
@@ -6926,6 +7115,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 return effects;
             }
             let (side, start_line, hunk_idx) = model.comment_anchor();
+            if let Some(refusal) = line_refusal(model, path.as_deref(), start_line.map(|_| side)) {
+                model.status_message = Some(refusal);
+                return effects;
+            }
             let hunk_hash = hunk_idx.and_then(|idx| {
                 model
                     .focused
@@ -7221,27 +7414,13 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 model.status_message = Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
                 return effects;
             }
-            if let Some(ref pr) = model.external.pull_request {
-                let defaults = PublishDefaults::for_comments(&model.all_comments);
-                let preview = build_publish_request_from_comments(
-                    pr.number,
-                    ReviewVerdict::Comment,
-                    "",
-                    &model.all_comments,
-                    &model.comment_labels,
-                );
-                model.overlay = Overlay::PublishReview {
-                    pr_number: pr.number,
-                    pr_title: pr.title.clone(),
-                    verdict: defaults.verdict,
-                    defaults,
-                    summary_body: String::new(),
-                    draft_inline_count: preview.comments.len(),
-                };
-            } else {
-                model.status_message = Some(
-                    "No cached PR for this branch — press S to sync GitHub PR first.".to_string(),
-                );
+            if model.publishing_review.is_some() {
+                model.status_message = Some("A review is already being published.".to_string());
+            } else if !open_publish_dialog(model) {
+                let none = without_pull_request(&model.context, &model.target);
+                model.status_message = none.or_else(|| {
+                    Some("No cached PR for this branch — press S to sync GitHub PR first.".into())
+                });
             }
         }
         Msg::ResolveSelectedComment | Msg::ReopenSelectedComment
@@ -8123,6 +8302,14 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                                     && model.focused.as_ref().is_some_and(|f| f.stat.path == p)
                             },
                         )
+                        .or_else(|| {
+                            line_refusal_in(
+                                &model.context,
+                                &model.entries,
+                                path.as_deref(),
+                                start_line.map(|_| *side),
+                            )
+                        })
                     })
                     .flatten()
                 {
@@ -8218,7 +8405,6 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             _ => {}
         },
         Overlay::PublishReview {
-            pr_number,
             verdict,
             summary_body,
             ..
@@ -8235,14 +8421,32 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
                     return effects;
                 }
-                let request = build_publish_request_from_comments(
+                // The comments can have been loaded again since the dialog opened, and another
+                // program can have changed them since: the worker reads them once more.
+                if let Some(why) = update_publish_dialog(model) {
+                    model.status_message = Some(why);
+                    return effects;
+                }
+                let Overlay::PublishReview {
+                    pr_number,
+                    verdict,
+                    summary_body,
+                    shown,
+                    ..
+                } = &model.overlay
+                else {
+                    return effects;
+                };
+                let mut request = build_publish_request_from_comments(
                     *pr_number,
                     *verdict,
                     summary_body,
                     &model.all_comments,
                     &model.comment_labels,
+                    &model.summary.commented_outside,
                 );
-                model.overlay = Overlay::None;
+                request.repository.clone_from(&shown.repository);
+                model.review_on_its_way = take_publish_dialog(model, model.session_id);
                 // The footer says the review is being published until the worker answers.
                 model.publishing_review = Some(request.pr_number);
                 model.status_message = None;
@@ -8393,6 +8597,11 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             else {
                 return effects;
             };
+            if st.saving {
+                // The answer closes Settings, or gives the draft back with the reason.
+                model.overlay = Overlay::Settings(st);
+                return effects;
+            }
 
             if st.searching {
                 match msg {
@@ -8430,6 +8639,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
 
             if st.editing.is_some() {
                 match msg {
+                    _ if st.query_help_key(&msg) => {}
                     Msg::OverlayCancel => {
                         st.cancel_text_edit();
                     }
@@ -8451,6 +8661,10 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     }
                     _ => {}
                 }
+                let listed = st
+                    .types_view_query()
+                    .then(|| Listed::of(model.queue.queue.all_rows()));
+                st.follow_view_query(listed.as_ref());
                 model.overlay = Overlay::Settings(st);
                 return effects;
             }
@@ -8584,8 +8798,8 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                         st.revalidate(model);
                     }
                 }
-                // `d` removes a view; on the queue's switch and refresh rows and the rows of Home's
-                // Suggested reviews it resets that row.
+                // `d` removes a view; on the queue's switch and refresh rows and the row of the
+                // view Home opens on it resets that row.
                 Msg::SettingsResetField
                     if st.section == SettingsSection::QueueViews
                         && st
@@ -8666,7 +8880,8 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                     } else {
                         // Nothing changes before it is written: a save that fails leaves
                         // Settings open on its draft, and a running agent as it is.
-                        effects.push(Effect::SaveConfig(Box::new(st.draft.clone())));
+                        st.saving = true;
+                        effects.push(Effect::SaveConfig(Box::new(st.tracker.to_save(&st.draft))));
                     }
                 }
                 _ => {}
@@ -8992,6 +9207,15 @@ fn jump_to_comment(model: &mut AppModel, comment: &ReviewComment, effects: &mut 
         return;
     };
     match anchor {
+        Anchor::Lines { start, .. }
+            if model
+                .context
+                .part
+                .has_no_line_of(comment, model.context.head_oid.as_deref()) =>
+        {
+            let said = comment_location::line_not_shown_message(&path, start);
+            model.status_message = Some(said);
+        }
         Anchor::Lines { side, start, .. } => {
             navigate(model, path, (start, side), None, true, true, effects);
         }
@@ -9276,6 +9500,164 @@ const REFERENCE_KEY_HINT: &str =
 /// The matcher of the `/` fuzzy jump, shared with the filter of the AST Symbols tab.
 fn fuzzy_match(haystack: &str, needle: &str) -> bool {
     glintdiff_core::symbol_list::fuzzy_matches(haystack, needle)
+}
+
+/// What was typed and picked for a review GitHub has not taken. It belongs to that review and
+/// never shows in the dialog of another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UnsentReview {
+    session: i64,
+    pull_request: u64,
+    words: String,
+    /// The verdict, when it is not the one the dialog opened with.
+    picked: Option<ReviewVerdict>,
+}
+
+impl UnsentReview {
+    /// Whether it is of the review on screen, and of the pull request that has now.
+    fn is_of(&self, model: &AppModel) -> bool {
+        let number = model.external.pull_request.as_ref().map(|pr| pr.number);
+        self.session == model.session_id && number == Some(self.pull_request)
+    }
+}
+
+/// Opens the publish dialog for the review on screen, with what was typed for it before and not
+/// sent. `false` when it has no pull request.
+fn open_publish_dialog(model: &mut AppModel) -> bool {
+    let unsent = model.reviews_not_sent.iter().position(|r| r.is_of(model));
+    let unsent = unsent.map(|at| model.reviews_not_sent.remove(at));
+    let Some(pr) = &model.external.pull_request else {
+        return false;
+    };
+    let (words, picked) = unsent.map_or_else(Default::default, |r| (r.words, r.picked));
+    let defaults = PublishDefaults::for_comments(&model.all_comments);
+    let outside = &model.summary.commented_outside;
+    model.overlay = Overlay::PublishReview {
+        pr_number: pr.number,
+        pr_title: pr.title.clone(),
+        verdict: picked.unwrap_or(defaults.verdict),
+        defaults,
+        summary_body: words,
+        shown: Box::new(
+            publish_request(
+                pr.number,
+                &model.all_comments,
+                &model.comment_labels,
+                outside,
+            )
+            .confirmed_for(pr),
+        ),
+        outside: outside_sentence(&model.all_comments, outside),
+    };
+    true
+}
+
+/// Closes the publish dialog, which was opened in `session`, and hands over what was typed and
+/// picked there. `None` when it is not open.
+fn take_publish_dialog(model: &mut AppModel, session: i64) -> Option<UnsentReview> {
+    let Overlay::PublishReview {
+        pr_number,
+        verdict,
+        summary_body,
+        defaults,
+        ..
+    } = &mut model.overlay
+    else {
+        return None;
+    };
+    let review = UnsentReview {
+        session,
+        pull_request: *pr_number,
+        words: std::mem::take(summary_body),
+        picked: (*verdict != defaults.verdict).then_some(*verdict),
+    };
+    model.overlay = Overlay::None;
+    Some(review)
+}
+
+/// The review on its way did not get there: `P` in its review shows its words again.
+fn review_not_sent(model: &mut AppModel) {
+    model
+        .reviews_not_sent
+        .extend(model.review_on_its_way.take());
+}
+
+/// Closes the publish dialog, which was opened in `session`, when the review on screen is
+/// another one by now or belongs to another pull request, and says so: what it would send are
+/// the comments of the review on screen. The words are kept for the review they were typed for.
+fn close_publish_dialog_of_another(model: &mut AppModel, session: i64) -> Option<String> {
+    let Overlay::PublishReview {
+        pr_number, shown, ..
+    } = &model.overlay
+    else {
+        return None;
+    };
+    let number = *pr_number;
+    let why = if session != model.session_id {
+        "another review is on screen now".to_string()
+    } else {
+        let now = model.external.pull_request.as_ref();
+        belongs_to_another(number, shown.repository.as_ref(), now)?
+    };
+    let review = take_publish_dialog(model, session)?;
+    let kept = if review.words.trim().is_empty() {
+        ""
+    } else {
+        " The summary you typed is kept for it."
+    };
+    model.reviews_not_sent.push(review);
+    Some(format!("Nothing was sent to PR #{number}: {why}.{kept}"))
+}
+
+/// Has the publish dialog show the comments there are now. Says what changed since it showed
+/// them last, when something did.
+fn update_publish_dialog(model: &mut AppModel) -> Option<String> {
+    let Overlay::PublishReview {
+        pr_number,
+        verdict,
+        shown,
+        defaults,
+        outside,
+        ..
+    } = &mut model.overlay
+    else {
+        return None;
+    };
+    let mut now = publish_request(
+        *pr_number,
+        &model.all_comments,
+        &model.comment_labels,
+        &model.summary.commented_outside,
+    );
+    // The dialog stays that of the pull request it was opened for.
+    now.repository.clone_from(&shown.repository);
+    let why = changed_since_shown(shown, &now)?;
+    **shown = now;
+    let new = PublishDefaults::for_comments(&model.all_comments);
+    // A verdict that was picked stays; the one it opened on follows.
+    if *verdict == defaults.verdict {
+        *verdict = new.verdict;
+    }
+    *defaults = new;
+    *outside = outside_sentence(&model.all_comments, &model.summary.commented_outside);
+    Some(why)
+}
+
+/// The comments a review of pull request `number` would send now, without words or a verdict.
+fn publish_request(
+    number: u64,
+    comments: &[ReviewComment],
+    labels: &LabelSet,
+    outside: &std::collections::BTreeSet<String>,
+) -> PublishReviewRequest {
+    build_publish_request_from_comments(
+        number,
+        ReviewVerdict::Comment,
+        "",
+        comments,
+        labels,
+        outside,
+    )
 }
 
 /// Comment `id` was resolved or reopened here (`action`): when it is published to GitHub, the

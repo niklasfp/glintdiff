@@ -22,8 +22,10 @@ use glintdiff_core::git::FlatTreeRow;
 use glintdiff_core::store::{DerivedStatus, DiffSide, ReviewStatus};
 use rune::{El, Key, KeyEvent, ScrollPos, Tx};
 
+use crate::assistant_panel_ui::conversation_key;
+use crate::frame_ui::WindowTab;
 use crate::rows::{NavRow, NavRows};
-use crate::symbols_ui::SYMBOL_LIST_KEY;
+use crate::symbols_ui::{OUTLINE_KEY, SYMBOL_LIST_KEY};
 use crate::theme::GuiTheme;
 use crate::{AppState, InspectorTab, MainViewMode};
 
@@ -33,6 +35,9 @@ pub const NAV_PANE_KEY: &str = "file-navigator";
 pub const MAIN_PANE_KEY: &str = "diff-pane";
 /// The main pane's element while it shows no file.
 pub const MAIN_PANE_EMPTY_KEY: &str = "diff-pane-empty";
+/// The Overview, which is the main pane of its tab, and its scroll view.
+pub const OVERVIEW_PANE_KEY: &str = "overview-pane";
+pub const OVERVIEW_SCROLL_KEY: &str = "overview-scroll";
 /// The side panel's element.
 pub const SIDE_PANEL_KEY: &str = "inspector-drawer";
 /// The scroll viewport of the file navigator.
@@ -136,6 +141,21 @@ impl Move {
             _ => return None,
         })
     }
+
+    /// Where the step puts a cursor that is at `at` of `count` rows, for a list on Home. `None`
+    /// for a step that moves to no row, or when there are none.
+    pub(crate) fn within(self, at: usize, count: usize) -> Option<usize> {
+        const PAGE: usize = 10;
+        let last = count.checked_sub(1)?;
+        Some(match self {
+            Self::Top => 0,
+            Self::Bottom => last,
+            step => at
+                .min(last)
+                .saturating_add_signed(step.rows(PAGE)?)
+                .min(last),
+        })
+    }
 }
 
 /// Whether the pane that has the keyboard is marked. Every way the mark could be shown less
@@ -162,24 +182,33 @@ pub fn pane_region(
         // The ring below is drawn from the state, also while Rune has nothing focused.
         .no_focus_ring()
         .on_key(crate::handle_key)
-        .on_focus_within_change(move |st: &mut AppState, within, _tx: &mut Tx| {
+        .on_focus_within_change(move |st: &mut AppState, within, tx: &mut Tx| {
             if within {
                 st.focus = pane;
+                // Whatever had the keys of the left pane when it was left, a press or a field
+                // that brings the keyboard back says which part of it has them now.
+                if pane == FocusPane::Files && !tx.focus_within(OUTLINE_KEY) {
+                    st.leave_outline();
+                }
             }
         });
-    if focus_mark_shows(s, pane) {
-        // The ring is a child laid over the pane, last, so it is drawn above what the pane
-        // holds: as the pane's own border it would be drawn under its children, and a header
-        // or a row with a fill of its own would hide an edge of it.
-        el.child(
-            rune::el()
-                .key(PANE_RING_KEY)
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .border(FOCUS_RING_WIDTH, theme.border_focus),
-        )
+    // The list on the left and the Outline below it each have a ring of their own.
+    let in_parts = pane == FocusPane::Files && s.outline_shown();
+    if focus_mark_shows(s, pane) && !in_parts {
+        el.child(pane_ring(theme))
     } else {
         el
     }
+}
+
+/// The ring around a pane, or a part of one, that has the keyboard. It is a child laid over the
+/// pane, last, so it is drawn above what the pane holds: as the pane's own border it would be
+/// drawn under its children, and a header or a row with a fill of its own would hide an edge.
+pub(crate) fn pane_ring(theme: &GuiTheme) -> El {
+    rune::el()
+        .key(PANE_RING_KEY)
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .border(FOCUS_RING_WIDTH, theme.border_focus)
 }
 
 /// The key of the ring drawn over the pane that has the keyboard.
@@ -193,7 +222,7 @@ pub fn track_side_panel_scroll(viewport: El, s: &AppState) -> El {
 }
 
 /// Scrolls the viewport keyed `key`, which was last reported at `pos`, as `step` asks.
-fn scroll_viewport(tx: &mut Tx, key: &'static str, pos: ScrollPos, step: Move) {
+pub(crate) fn scroll_viewport(tx: &mut Tx, key: &'static str, pos: ScrollPos, step: Move) {
     let by = |delta: f32| (pos.offset[1] + delta).clamp(0.0, pos.max[1].max(0.0));
     let half = (pos.viewport[1] * 0.5).max(SCROLL_LINE);
     match step {
@@ -218,7 +247,9 @@ impl AppState {
     /// The pane that has the keyboard. A pane that is hidden cannot have it: the main pane
     /// has it then.
     pub fn focused_pane(&self) -> FocusPane {
-        self.focus.or_shown(self.nav_open, self.inspector_open)
+        let shown = self.panes();
+        self.focus
+            .or_shown(shown.list.is_some(), shown.panel.is_some())
     }
 
     /// Takes the keyboard away from a pane that was hidden, for good: it does not get it
@@ -230,12 +261,16 @@ impl AppState {
     /// The key of the element that is `pane` now.
     pub(crate) fn pane_element_key(&self, pane: FocusPane) -> &'static str {
         match pane {
+            // The Outline takes the keys of its half of the pane.
+            FocusPane::Files if self.outline_has_keyboard() => SYMBOL_LIST_KEY,
             FocusPane::Files => NAV_PANE_KEY,
-            FocusPane::Diff if self.main_pane_is_empty() => MAIN_PANE_EMPTY_KEY,
-            FocusPane::Diff => MAIN_PANE_KEY,
-            // The list of the AST Symbols tab owns its keyboard.
-            FocusPane::Inspector if self.inspector_tab == InspectorTab::AstSymbols => {
-                SYMBOL_LIST_KEY
+            FocusPane::Diff => match self.tab() {
+                WindowTab::Overview => OVERVIEW_PANE_KEY,
+                _ if self.main_pane_is_empty() => MAIN_PANE_EMPTY_KEY,
+                _ => MAIN_PANE_KEY,
+            },
+            FocusPane::Inspector if self.tab() == WindowTab::History => {
+                crate::commits_ui::COMMIT_PANE_KEY
             }
             FocusPane::Inspector => SIDE_PANEL_KEY,
         }
@@ -255,8 +290,14 @@ impl AppState {
     pub(crate) fn keep_pane_focus(&mut self, held: (FocusPane, &'static str), tx: &mut Tx) {
         let (pane, was) = held;
         let now = self.pane_element_key(pane);
-        if self.focused_pane() == pane && now != was && tx.focus_within(was) {
+        if self.focused_pane() != pane || now == was {
+            return;
+        }
+        if tx.focus_within(was) {
             tx.focus(now, false);
+        } else if self.dialog_open() {
+            // The dialog gives the keyboard back to an element that is gone by then.
+            self.keyboard_to(pane);
         }
     }
 
@@ -267,21 +308,47 @@ impl AppState {
         !shows_source && self.focused.is_none()
     }
 
-    /// Gives `pane` the keyboard (the main pane, when `pane` is hidden). Nothing scrolls.
+    /// Gives `pane` the keyboard (the main pane, when `pane` is hidden). Nothing scrolls. Of
+    /// the left pane it is the list, not the Outline below it.
     pub fn focus_pane(&mut self, pane: FocusPane, tx: &mut Tx) {
-        self.focus = pane.or_shown(self.nav_open, self.inspector_open);
+        self.focus = pane;
+        self.settle_focus();
+        if self.focus == FocusPane::Files {
+            self.leave_outline();
+        }
         tx.focus(self.pane_element_key(self.focus), false);
     }
 
-    /// `Tab` / `Shift-Tab`: the keyboard goes to the next or the previous pane that shows.
+    /// `Tab` / `Shift-Tab`: the keyboard goes to the next or the previous pane that shows. The
+    /// Outline is one, after the list it is below.
     pub fn cycle_focus(&mut self, back: bool, tx: &mut Tx) {
         let from = self.focused_pane();
+        let outline = self.outline_height().is_some();
+        let in_outline = self.outline_has_keyboard();
+        if from == FocusPane::Files && outline && in_outline == back {
+            return if back {
+                self.focus_pane(FocusPane::Files, tx);
+            } else {
+                self.focus_outline(tx);
+            };
+        }
+        let shown = self.panes();
+        let (list, panel) = (shown.list.is_some(), shown.panel.is_some());
         let to = if back {
-            from.prev(self.nav_open, self.inspector_open)
+            from.prev(list, panel)
         } else {
-            from.next(self.nav_open, self.inspector_open)
+            from.next(list, panel)
         };
-        self.focus_pane(to, tx);
+        if back && to == FocusPane::Files && outline {
+            self.focus_outline(tx);
+        } else {
+            self.focus_pane(to, tx);
+        }
+    }
+
+    fn focus_outline(&mut self, tx: &mut Tx) {
+        self.enter_outline();
+        tx.focus(self.pane_element_key(FocusPane::Files), false);
     }
 
     // ----- The keys of the pane that has the keyboard -------------------------------------
@@ -292,20 +359,16 @@ impl AppState {
         // A cursor is where it was put at once: a mark that fades in behind a held key would
         // trail the cursor it marks.
         tx.instant();
-        // The Branches navigator owns the movement keys while it has the keyboard.
-        if self.view() == crate::WorkspaceView::Repo
-            && self.history.sub_view == glintdiff_core::history::HistorySubView::Branches
-            && self.focused_pane() == FocusPane::Files
-        {
-            self.branch_move(step, tx);
-            return true;
+        // The Outline is below every list, and has the keys of its pane while it has the keyboard.
+        if self.outline_has_keyboard() {
+            return self.move_in_symbol_list(step, tx);
         }
-        // The commit inspector and the commits list own the movement keys while they have
-        // the keyboard, whatever the navigator sub-view.
-        if self.history_move(step, tx) {
+        // The commits, and the message of the open one. Its diff has the keys of every diff.
+        if self.move_on_commits(step, tx) {
             return true;
         }
         match self.focused_pane() {
+            FocusPane::Files if self.search_list_shown() => self.move_in_search(step, tx),
             FocusPane::Files => self.move_in_navigator(step, tx),
             FocusPane::Diff => self.move_in_main_pane(step, tx),
             FocusPane::Inspector => return self.move_in_side_panel(step, tx),
@@ -319,7 +382,7 @@ impl AppState {
     /// row shows, else the row of the selected file.
     pub fn nav_cursor_row(&self, rows: &NavRows) -> Option<usize> {
         let heading = self.nav_cursor.as_ref().and_then(|heading| {
-            rows.rows().iter().position(|row| match (row, heading) {
+            rows.rows().position(|row| match (row, heading) {
                 (NavRow::Bucket { bucket, .. }, NavHeading::Bucket(at)) => bucket == at,
                 (
                     NavRow::Tree {
@@ -345,7 +408,7 @@ impl AppState {
     /// Puts the navigator's cursor on `row` and keeps that row in view. A file is selected
     /// as the cursor reaches it, as in the TUI: its diff is asked for, and an answer that a
     /// later selection overtook is dropped, so holding a key down ends on one file.
-    fn set_nav_cursor(&mut self, row: usize, rows: &NavRows, tx: &mut Tx) {
+    pub(crate) fn set_nav_cursor(&mut self, row: usize, rows: &NavRows, tx: &mut Tx) {
         match rows.get(row) {
             Some(NavRow::Bucket { bucket, .. }) => {
                 self.nav_cursor = Some(NavHeading::Bucket(*bucket));
@@ -389,7 +452,7 @@ impl AppState {
             // No row has the cursor yet: it starts on the first one.
             (_, None) => 0,
             (step, Some(at)) => match step.rows(page) {
-                Some(delta) => (at as isize + delta).clamp(0, last as isize) as usize,
+                Some(delta) => at.saturating_add_signed(delta).min(last),
                 None => return,
             },
         };
@@ -400,7 +463,7 @@ impl AppState {
 
     /// The row of the folder `dir`.
     fn nav_dir_row(rows: &NavRows, dir: &str) -> Option<usize> {
-        rows.rows().iter().position(|row| {
+        rows.rows().position(|row| {
             matches!(row, NavRow::Tree { row: FlatTreeRow::Dir { dir_path, .. }, .. } if dir_path == dir)
         })
     }
@@ -414,7 +477,7 @@ impl AppState {
                 collapsed: false,
                 ..
             }) => {
-                self.collapsed_buckets.insert(*bucket);
+                self.toggle_bucket(*bucket);
                 return;
             }
             Some(NavRow::Tree {
@@ -448,7 +511,7 @@ impl AppState {
                 bucket, collapsed, ..
             }) => {
                 if *collapsed {
-                    self.collapsed_buckets.remove(bucket);
+                    self.toggle_bucket(*bucket);
                 }
             }
             Some(NavRow::Tree {
@@ -476,11 +539,7 @@ impl AppState {
     /// the keyboard goes to the main pane, which shows it.
     fn nav_activate(&mut self, at: usize, rows: &NavRows, tx: &mut Tx) {
         match rows.get(at) {
-            Some(NavRow::Bucket { bucket, .. }) => {
-                if !self.collapsed_buckets.remove(bucket) {
-                    self.collapsed_buckets.insert(*bucket);
-                }
-            }
+            Some(NavRow::Bucket { bucket, .. }) => self.toggle_bucket(*bucket),
             Some(NavRow::Tree {
                 row: FlatTreeRow::Dir { dir_path, .. },
                 ..
@@ -523,6 +582,16 @@ impl AppState {
     }
 
     fn move_in_main_pane(&mut self, step: Move, tx: &mut Tx) {
+        match self.tab() {
+            // The Overview has no cursor: the keys scroll it, and Enter goes on with the
+            // review.
+            WindowTab::Overview if step == Move::Activate => return self.continue_review(tx),
+            WindowTab::Overview => {
+                let pos = self.frame.overview_scroll.get();
+                return scroll_viewport(tx, OVERVIEW_SCROLL_KEY, pos, step);
+            }
+            WindowTab::Changes | WindowTab::History | WindowTab::Code => {}
+        }
         match step {
             // In a CSV/TSV table preview, Left and Right scroll the table sideways before pane
             // switching so horizontal scrolling works even while the navigator or side panel is
@@ -538,16 +607,15 @@ impl AppState {
                 tx.scroll_to_instant(crate::preview::PREVIEW_SCROLL_KEY, target, pos.offset[1]);
                 return;
             }
-            Move::Left if self.nav_open => return self.focus_pane(FocusPane::Files, tx),
-            Move::Right if self.inspector_open => {
+            Move::Left if self.list_shown() => return self.focus_pane(FocusPane::Files, tx),
+            Move::Right if self.panes().panel.is_some() => {
                 return self.focus_pane(FocusPane::Inspector, tx);
             }
             // A line has no action of its own, except with the blame gutter showing: Enter
             // opens the commit that last changed the cursor line.
             Move::Activate
-                if self.view() == crate::WorkspaceView::Repo
+                if self.tab() == WindowTab::Code
                     && self.main_view_mode == crate::MainViewMode::Source
-                    && self.history.inspector.is_none()
                     && self.blame.shown
                     && self
                         .blame
@@ -731,6 +799,12 @@ impl AppState {
 
     /// `x`: marks the hunk under the cursor Reviewed, or Unreviewed again.
     pub fn toggle_cursor_hunk_reviewed(&mut self, tx: &mut Tx) {
+        if self.refuses_on_commit() {
+            return;
+        }
+        if self.browsing_is_read_only() {
+            return;
+        }
         if let Some(hunk) = self.hunk_for_key(tx) {
             self.toggle_hunk_reviewed(hunk);
         }
@@ -738,6 +812,9 @@ impl AppState {
 
     /// `X`: flags the hunk under the cursor.
     pub fn flag_cursor_hunk(&mut self, tx: &mut Tx) {
+        if self.refuses_on_commit() {
+            return;
+        }
         if self.browsing_is_read_only() {
             return;
         }
@@ -788,7 +865,7 @@ impl AppState {
     /// composer names. Where there is no line to see (a rendered preview, a file without
     /// lines) the comment is on the file.
     pub fn open_composer_at_cursor(&mut self, tx: &mut Tx) {
-        // Repo View writes no comments at all, changed file or not, and says so before the
+        // All files writes no comments at all, changed file or not, and says so before the
         // cursor moves.
         if self.refuses_comment_in_repo_view() {
             return;
@@ -862,7 +939,7 @@ impl AppState {
     /// `gd`, `Ctrl-]` and `K`: code navigation from the cursor line, when its row is one the
     /// reviewer has seen.
     pub fn code_nav_at_cursor_key(&mut self, peek_only: bool, tx: &mut Tx) {
-        if self.acts_on_drawn_rows() {
+        if self.acts_on_tab_file() && self.acts_on_drawn_rows() {
             self.trigger_code_nav_at_cursor(peek_only, Some(tx));
         }
     }
@@ -875,20 +952,18 @@ impl AppState {
 
     // ----- The side panel -----------------------------------------------------------------
 
-    /// The side panel's keys: the AST Symbols list and the Comments tab have their own, and
-    /// the other tabs scroll. `Enter` and `Space` are left to the controls of those tabs.
+    /// The side panel's keys: the Comments tab has its own, and the other tabs scroll. `Enter`
+    /// and `Space` are left to the controls of those tabs.
     fn move_in_side_panel(&mut self, step: Move, tx: &mut Tx) -> bool {
         if step == Move::Left {
             self.focus_pane(FocusPane::Diff, tx);
             return true;
         }
-        if self.inspector_tab == InspectorTab::AstSymbols {
-            return self.move_in_symbol_list(step, tx);
-        }
-        if self.inspector_tab == InspectorTab::Comments {
+        let tab = self.panel_tab();
+        if tab == Some(InspectorTab::Comments) {
             return self.move_in_comments(step, tx);
         }
-        if self.inspector_tab == InspectorTab::FileInfo {
+        if tab == Some(InspectorTab::FileInfo) {
             let len = self.file_info.len();
             if len == 0 && step != Move::Left {
                 return true;
@@ -914,11 +989,17 @@ impl AppState {
                 Move::Right => return false,
             }
             let key = format!("file-info-row-{}", self.file_info_cursor);
-            tx.scroll_into_view_in(SIDE_PANEL_SCROLL_KEY, key);
+            tx.scroll_into_view_in(crate::code_ui::FILE_FACTS_SCROLL_KEY, key);
             return true;
         }
         if matches!(step, Move::Right | Move::Activate) {
             return false;
+        }
+        if tab == Some(InspectorTab::Assistant) {
+            let code = self.code_mode();
+            let pos = self.assistant_panel.scroll(code);
+            scroll_viewport(tx, conversation_key(code), pos, step);
+            return true;
         }
         let pos = self.side_panel_scroll.get();
         scroll_viewport(tx, SIDE_PANEL_SCROLL_KEY, pos, step);

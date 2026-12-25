@@ -22,6 +22,7 @@ use std::time::Duration;
 use crate::autolink_settings::{self, ImportReport};
 use crate::config::AppConfig;
 use crate::diff::DiffOptions;
+use crate::file_versions::{FileVersion, LineIn};
 use crate::git::{DiffTarget, FileChangeStat, RepoContext};
 use crate::history::{
     CommitDetail, CommitLogPage, CommitLogQuery, FileDossier, FileHistoryPage, HistoryCursor,
@@ -136,6 +137,41 @@ pub enum WorkerReq<F: WorkerFrontend> {
         /// As for [`WorkerReq::LoadFile`]; ignored for a file read at `rev`.
         shown: Option<ShownFile>,
     },
+    /// Load the source of a file as the commit `rev` has it, with the lines that commit changed
+    /// as its gutter. Answered with [`WorkerResp::SourceLoaded`].
+    LoadFileVersion {
+        seq: u64,
+        path: String,
+        rev: String,
+        /// The changes the review is of, for the requests after this one.
+        target: DiffTarget,
+        allow_large: bool,
+    },
+    /// Load what the commit `rev` changed in the file at `path`, for reading: without the marks
+    /// and comments of the review, which stays the one it is. Answered with
+    /// [`WorkerResp::FileLoaded`].
+    LoadCommitFile {
+        seq: u64,
+        path: String,
+        rev: String,
+        /// The file's row among the changes of the commit, when the frontend has it.
+        row: Option<Box<FileChangeStat>>,
+        diff_opts: DiffOptions,
+        allow_large: bool,
+    },
+    /// Find the line of `to` that line `line` of `from` is ([`crate::file_versions`]).
+    /// Answered with [`WorkerResp::LineFound`].
+    FindLine {
+        seq: u64,
+        from: Box<LineIn>,
+        line: u32,
+        to: Box<FileVersion>,
+        /// What the file can be called there instead. Only where there is none of the name in
+        /// `to`.
+        other_name: Option<String>,
+        /// The reader has the file loaded whole, also over the load limit.
+        allow_large: bool,
+    },
     /// Look whether the file on screen has another content by now. Reads the file and
     /// computes nothing. Answered with [`WorkerResp::ShownCompared`].
     CompareShown {
@@ -150,6 +186,11 @@ pub enum WorkerReq<F: WorkerFrontend> {
     },
     SyncExternal {
         config: Box<AppConfig>,
+    },
+    /// Read what the page about the whole review needs besides the change list
+    /// ([`crate::overview::OverviewFacts`]). Answered by [`WorkerResp::OverviewLoaded`].
+    LoadOverview {
+        seq: u64,
     },
     PublishReview {
         config: Box<AppConfig>,
@@ -171,6 +212,12 @@ pub enum WorkerReq<F: WorkerFrontend> {
     /// discovery, answered by [`WorkerResp::WorktreesLoaded`].
     ListWorktrees {
         seq: u64,
+    },
+    /// Write an export to the file the reviewer chose, which is never in the repository
+    /// ([`crate::export::save_outside_repository`]). Answered by [`WorkerResp::ExportSaved`].
+    SaveExport {
+        path: std::path::PathBuf,
+        words: String,
     },
     /// List local branches, remote branches and tags, read-only from the refs and the object
     /// database. Answered by [`WorkerResp::RefsLoaded`].
@@ -306,6 +353,13 @@ pub enum WorkerResp<F: WorkerFrontend> {
         /// As for [`WorkerResp::FileLoaded`].
         behind: bool,
     },
+    /// The line a [`WorkerReq::FindLine`] asked for, in the file of that name there; `None` when
+    /// that version could not be read.
+    LineFound {
+        seq: u64,
+        path: String,
+        line: Option<u32>,
+    },
     ShownCompared {
         seq: u64,
         path: String,
@@ -315,7 +369,20 @@ pub enum WorkerResp<F: WorkerFrontend> {
     ExternalSynced {
         report: Box<SyncReport>,
     },
+    OverviewLoaded {
+        seq: u64,
+        facts: Box<crate::overview::OverviewFacts>,
+    },
     ReviewPublished {
+        message: String,
+    },
+    /// The review was not sent: its comments are other ones than those that were confirmed.
+    /// The frontend loads them again and shows them for another confirmation.
+    PublishRefused {
+        why: String,
+    },
+    /// Where a [`WorkerReq::SaveExport`] was saved, or why it was not.
+    ExportSaved {
         message: String,
     },
     /// How a [`WorkerReq::ThreadAction`] ended.
@@ -433,6 +500,30 @@ fn list_review<F: WorkerFrontend>(
     })
 }
 
+/// The diff of a file with the syntax of both its sides.
+fn file_loaded<F: WorkerFrontend>(
+    seq: u64,
+    focused: FocusedFileView,
+    behind: bool,
+) -> WorkerResp<F> {
+    let (path, blobs) = (&focused.stat.path, &focused.blobs);
+    let (old_syntax, new_syntax) = if blobs.is_binary || blobs.truncated {
+        (F::Syntax::default(), F::Syntax::default())
+    } else {
+        (
+            F::highlight(path, &blobs.old_text),
+            F::highlight(path, &blobs.new_text),
+        )
+    };
+    WorkerResp::FileLoaded {
+        seq,
+        focused: Box::new(focused),
+        old_syntax,
+        new_syntax,
+        behind,
+    }
+}
+
 /// Answers one request. `None` for [`WorkerReq::Shutdown`], which has no answer.
 fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Option<WorkerResp<F>> {
     let failed = |seq: u64, task: WorkerTask, e: crate::error::CoreError| WorkerResp::Error {
@@ -471,6 +562,10 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
             },
             Err(e) => failed(0, WorkerTask::Sync, e),
         },
+        WorkerReq::LoadOverview { seq } => WorkerResp::OverviewLoaded {
+            seq,
+            facts: Box::new(ws.overview_facts()),
+        },
         WorkerReq::ThreadAction {
             config,
             thread_id,
@@ -486,6 +581,7 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
         WorkerReq::PublishReview { config, request } => {
             match ws.publish_review_to_pr(&config, &request) {
                 Ok(message) => WorkerResp::ReviewPublished { message },
+                Err(crate::CoreError::NotAsConfirmed(why)) => WorkerResp::PublishRefused { why },
                 Err(e) => failed(0, WorkerTask::Publish, e),
             }
         }
@@ -507,14 +603,25 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
                 },
             }
         }
+        WorkerReq::SaveExport { path, words } => WorkerResp::ExportSaved {
+            message: crate::export::save_outside_repository(&ws.git, &path, &words),
+        },
         WorkerReq::ListRefs { seq } => {
             let now = chrono::Utc::now().timestamp();
+            // The commits of a branch that is new in this list are named after it.
+            ws.forget_ref_names();
             match crate::refs::list_refs(&ws.git, now) {
-                Ok(refs) => WorkerResp::RefsLoaded {
-                    seq,
-                    refs,
-                    error: None,
-                },
+                Ok(mut refs) => {
+                    // The branches are worth showing without them.
+                    refs.pull_requests =
+                        crate::pull_request::fetched_pull_requests(&ws.git, Some(&ws.store))
+                            .unwrap_or_default();
+                    WorkerResp::RefsLoaded {
+                        seq,
+                        refs,
+                        error: None,
+                    }
+                }
                 Err(e) => WorkerResp::RefsLoaded {
                     seq,
                     refs: crate::refs::RefList::default(),
@@ -606,6 +713,45 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
                 Err(e) => failed(seq, WorkerTask::Source, e),
             }
         }
+        WorkerReq::LoadFileVersion {
+            seq,
+            path,
+            rev,
+            target,
+            allow_large,
+        } => {
+            ws.target = target;
+            match ws.load_file_version(&path, &rev, allow_large) {
+                Ok((source, gutter)) => WorkerResp::SourceLoaded {
+                    seq,
+                    syntax: if source.blob.is_binary || source.blob.truncated {
+                        F::Syntax::default()
+                    } else {
+                        F::highlight(&source.path, &source.blob.text)
+                    },
+                    source: Box::new(source),
+                    gutter: Some(Box::new(gutter)),
+                    behind: false,
+                },
+                Err(e) => failed(seq, WorkerTask::Source, e),
+            }
+        }
+        WorkerReq::FindLine {
+            seq,
+            from,
+            line,
+            to,
+            other_name,
+            allow_large,
+        } => {
+            let other_name = other_name.as_deref();
+            let (path, line) = ws.line_under_either_name(&from, line, &to, other_name, allow_large);
+            WorkerResp::LineFound {
+                seq,
+                path,
+                line: line.ok(),
+            }
+        }
         WorkerReq::LoadFile {
             seq,
             stat,
@@ -616,27 +762,21 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
         } => {
             ws.target = target;
             match ws.load_shown_file(&stat, &diff_opts, allow_large, shown.as_ref()) {
-                Ok((focused, behind)) => {
-                    let (old_syntax, new_syntax) =
-                        if focused.blobs.is_binary || focused.blobs.truncated {
-                            (F::Syntax::default(), F::Syntax::default())
-                        } else {
-                            (
-                                F::highlight(&focused.stat.path, &focused.blobs.old_text),
-                                F::highlight(&focused.stat.path, &focused.blobs.new_text),
-                            )
-                        };
-                    WorkerResp::FileLoaded {
-                        seq,
-                        focused: Box::new(focused),
-                        old_syntax,
-                        new_syntax,
-                        behind,
-                    }
-                }
+                Ok((focused, behind)) => file_loaded::<F>(seq, focused, behind),
                 Err(e) => failed(seq, WorkerTask::File, e),
             }
         }
+        WorkerReq::LoadCommitFile {
+            seq,
+            path,
+            rev,
+            row,
+            diff_opts,
+            allow_large,
+        } => match ws.load_commit_file(&rev, &path, row.as_deref(), &diff_opts, allow_large) {
+            Ok(focused) => file_loaded::<F>(seq, focused, false),
+            Err(e) => failed(seq, WorkerTask::File, e),
+        },
         WorkerReq::CompareShown {
             seq,
             target,

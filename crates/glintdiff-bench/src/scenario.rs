@@ -25,6 +25,11 @@ pub const SCENARIO_STARTUP: &str = "startup";
 pub const SCENARIO_INTERACTIONS: &str = "interactions";
 pub const SCENARIO_SESSION: &str = "session";
 pub const SCENARIO_WATCH: &str = "watch";
+/// Five repositories opened in the desktop app one after another and all kept in the strip.
+pub const SCENARIO_OPEN_ITEMS: &str = "open-items";
+/// The same repositories opened the same way, each closed before the next one: what
+/// [`SCENARIO_OPEN_ITEMS`] is compared with.
+pub const SCENARIO_ONE_ITEM: &str = "one-item";
 
 /// Arguments of one benchmark process: which repository, how to diff it, which scenario.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -203,6 +208,8 @@ pub fn core_startup(args: &ScenarioArgs) -> Result<ScenarioReport, String> {
         session,
         target: args.target.clone(),
         symbol_cache: RepoSymbolCache::new(),
+        ref_names: Default::default(),
+        merges: Default::default(),
     };
 
     let (entries, summary) = rec

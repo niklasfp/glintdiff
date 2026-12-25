@@ -1,15 +1,17 @@
-//! Frontend-neutral change tracking for the Settings dialog, shared by `glintdiff-tui` and
+//! Frontend-neutral change tracking for Settings, shared by `glintdiff-tui` and
 //! `glintdiff-gui`.
 //!
 //! Every setting is compared three ways: against the built-in default, against what is saved in
 //! `config.toml`, and against the draft being edited. A [`ChangeTracker`] holds the two fixed
 //! sides and turns a draft into [`SettingsChanges`]: the state of every row plus per-section and
-//! total counts. Both frontends draw their markers, badges, header summary and Save button from
-//! that one value, so the numbers cannot disagree, and neither compares config fields itself.
+//! total counts. The terminal app keeps a draft until Save; in the desktop app, where a change
+//! applies when it is made, the draft is what the window runs with. Both draw their markers and
+//! counts from that one value, so the numbers cannot disagree, and neither compares config
+//! fields itself.
 
 use std::fmt;
 
-use crate::assistant_setup::{self, AssistantField};
+use crate::assistant_setup::{self, AssistantField, FieldKind};
 use crate::config::{AnimationConfig, AppConfig, AssistantConfig, FontConfig, Renderer};
 use crate::font_settings::{self, FontField, FontRole};
 use crate::preview::PreviewClass;
@@ -32,7 +34,7 @@ pub enum Section {
     Comments,
     Editor,
     Providers,
-    /// The Review Queue: its switch and refresh interval, Home's Suggested reviews and the
+    /// The Review Queue: its switch and refresh interval, the view Home opens on and the
     /// views (`[[review_queue.views]]`, edited through [`crate::review_queue::view_settings`]).
     QueueViews,
     /// The repository's issue tracker patterns ([`crate::autolink_settings`]). The one section
@@ -66,7 +68,7 @@ impl Section {
     }
 }
 
-/// One row of the Settings dialog. `Display` prints its config path (`ui.theme`,
+/// One row of Settings. `Display` prints its config path (`ui.theme`,
 /// `ui.fonts.code.size`, `github.host`), which is stable and safe to use as a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SettingId {
@@ -109,12 +111,8 @@ pub enum SettingId {
     /// The Review Queue's views, as one list: added, removed, changed or moved, it is one
     /// change. Empty is the default: the built-in views.
     ReviewQueueViews,
-    /// Whether Home shows its Suggested reviews (`[review_queue] home_suggestions`).
-    ReviewQueueHomeSuggestions,
-    /// The view Home's Suggested reviews come from (`[review_queue] home_view`).
+    /// The view the desktop app's Home opens on (`[review_queue] home_view`).
     ReviewQueueHomeView,
-    /// The filter over them (`[review_queue] home_filter`).
-    ReviewQueueHomeFilter,
     /// A row of a provider connection form. Only rows the form currently shows have a state.
     Provider(ProviderKind, SetupField),
     /// A row of the assistant setup form. Only rows the chosen backend shows have a state.
@@ -123,7 +121,7 @@ pub enum SettingId {
 
 /// Settings that are a single config value, in display order. Provider rows are not listed
 /// here because which of them exist depends on the chosen connection method.
-const PLAIN_SETTINGS: [SettingId; 31] = [
+const PLAIN_SETTINGS: [SettingId; 29] = [
     SettingId::UpdatesCheck,
     SettingId::UpdatesChannel,
     SettingId::RememberRecent,
@@ -152,9 +150,7 @@ const PLAIN_SETTINGS: [SettingId; 31] = [
     SettingId::ReviewQueueEnabled,
     SettingId::ReviewQueueRefresh,
     SettingId::ReviewQueueViews,
-    SettingId::ReviewQueueHomeSuggestions,
     SettingId::ReviewQueueHomeView,
-    SettingId::ReviewQueueHomeFilter,
 ];
 
 impl SettingId {
@@ -185,9 +181,7 @@ impl SettingId {
             Self::ReviewQueueEnabled
             | Self::ReviewQueueRefresh
             | Self::ReviewQueueViews
-            | Self::ReviewQueueHomeSuggestions
-            | Self::ReviewQueueHomeView
-            | Self::ReviewQueueHomeFilter => Section::QueueViews,
+            | Self::ReviewQueueHomeView => Section::QueueViews,
             Self::Provider(..) => Section::Providers,
             Self::Assistant(..) => Section::Assistant,
         }
@@ -212,7 +206,7 @@ impl SettingId {
     }
 }
 
-/// Which settings a Settings dialog shows and can change.
+/// Which settings the Settings of an app show and can change.
 ///
 /// The desktop app shows every setting ([`Scope::All`]). The terminal UI has no animations and
 /// no renderer to choose, and shows no `[ui.animations]` rows and no `[ui] renderer` row
@@ -273,9 +267,7 @@ impl fmt::Display for SettingId {
             Self::EditorCommand => "editor.command",
             Self::CommentLabels => "comments.labels",
             Self::ReviewQueueViews => "review_queue.views",
-            Self::ReviewQueueHomeSuggestions => "review_queue.home_suggestions",
             Self::ReviewQueueHomeView => "review_queue.home_view",
-            Self::ReviewQueueHomeFilter => "review_queue.home_filter",
             Self::Provider(kind, field) => {
                 return write!(f, "{}.{}", kind.key(), field.key().replace('-', "_"));
             }
@@ -290,12 +282,12 @@ impl fmt::Display for SettingId {
 /// Why a row counts as unsaved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Unsaved {
-    /// Changed in this dialog.
+    /// Changed in the draft.
     Edit,
-    /// Changed in this dialog back to the built-in default; saving removes the customisation.
+    /// Changed in the draft back to the built-in default; saving removes the customisation.
     PendingReset,
     /// Differs from the saved config because of how the session is running (a `--theme` flag,
-    /// a view toggle pressed before opening Settings), not because of an edit in the dialog.
+    /// a view toggle pressed before opening Settings), not because of an edit in Settings.
     /// Saving still writes it, so it is counted as unsaved.
     SessionOverride,
 }
@@ -378,7 +370,7 @@ impl SettingState {
 }
 
 /// A config table whose entries are added, changed or removed as whole units and have no
-/// editor in the Settings dialog.
+/// editor in Settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EntryTable {
     /// `[themes.<name>]`
@@ -405,6 +397,15 @@ impl EntryTable {
             Self::McpServers => "MCP server",
         }
     }
+
+    /// Row label of its entry `name`, e.g. `Custom theme "oceanic"`.
+    pub fn label(self, name: &str) -> String {
+        if name.is_empty() {
+            self.noun().to_string()
+        } else {
+            format!("{} \"{name}\"", self.noun())
+        }
+    }
 }
 
 /// A table entry that is not at its default (defaults have no entries), counted once.
@@ -419,11 +420,7 @@ pub struct EntryChange<'a> {
 impl EntryChange<'_> {
     /// Row label, e.g. `Custom theme "oceanic"`.
     pub fn label(&self) -> String {
-        if self.name.is_empty() {
-            self.table.noun().to_string()
-        } else {
-            format!("{} \"{}\"", self.table.noun(), self.name)
-        }
+        self.table.label(self.name)
     }
 
     /// What the row says about its state.
@@ -479,6 +476,14 @@ impl<'a> SettingsChanges<'a> {
             .map_or(SettingState::Default, |(_, state)| *state)
     }
 
+    /// The settings of `section` that are not at their default, in the order of the rows.
+    pub fn changed_settings(&self, section: Section) -> impl Iterator<Item = SettingId> {
+        self.settings
+            .iter()
+            .filter(move |(id, state)| id.section() == section && !state.is_default())
+            .map(|(id, _)| *id)
+    }
+
     /// Non-default table entries shown in `section`.
     pub fn entries(&self, section: Section) -> impl Iterator<Item = &EntryChange<'a>> {
         self.entries
@@ -522,7 +527,7 @@ impl<'a> SettingsChanges<'a> {
 }
 
 /// The fixed sides of the comparison: built-in defaults, the saved config, and the draft as it
-/// was when Settings opened. Build one when the dialog opens and again after a save.
+/// was when Settings opened. Build one when Settings opens and again after a save.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChangeTracker {
     default: AppConfig,
@@ -531,6 +536,7 @@ pub struct ChangeTracker {
     default_providers: ProviderSetups,
     saved_providers: ProviderSetups,
     scope: Scope,
+    command_line: Vec<SettingId>,
 }
 
 impl Default for ChangeTracker {
@@ -541,7 +547,7 @@ impl Default for ChangeTracker {
 }
 
 impl ChangeTracker {
-    /// `saved` is the config on disk. `opened` is the draft the dialog starts with, which also
+    /// `saved` is the config on disk. `opened` is the draft Settings starts with, which also
     /// carries session state such as a `--theme` flag; rows where the two differ are session
     /// overrides until the user edits them.
     pub fn new(saved: &AppConfig, opened: &AppConfig) -> Self {
@@ -558,7 +564,49 @@ impl ChangeTracker {
             saved: saved.clone(),
             opened: opened.clone(),
             scope,
+            command_line: Vec::new(),
         }
+    }
+
+    /// Names the settings a switch on the command line decides for this run (`--theme`). As
+    /// long as nobody edits such a row, it stands for what is saved and is never written.
+    pub fn given_on_command_line(mut self, ids: impl IntoIterator<Item = SettingId>) -> Self {
+        self.command_line.extend(ids);
+        self
+    }
+
+    /// Whether the row of `id` shows what the command line said and nobody has edited it.
+    pub fn is_from_command_line(&self, draft: &AppConfig, id: SettingId) -> bool {
+        self.command_line.contains(&id) && same_setting(id, draft, &self.opened)
+    }
+
+    /// What the row of a setting says while the command line decides it.
+    pub fn switch_note(&self, draft: &AppConfig, id: SettingId) -> Option<String> {
+        self.is_from_command_line(draft, id).then(|| {
+            format!(
+                "From the command line for this run · saved is {}",
+                self.saved_value_label(id)
+            )
+        })
+    }
+
+    /// The configuration a save of `draft` is about: the draft without what only the command
+    /// line said.
+    pub fn to_save(&self, draft: &AppConfig) -> AppConfig {
+        let mut config = draft.clone();
+        for id in &self.command_line {
+            if self.is_from_command_line(draft, *id) {
+                let mut providers = self.saved_providers.clone();
+                copy_setting(
+                    *id,
+                    &self.saved,
+                    &self.saved_providers,
+                    &mut config,
+                    &mut providers,
+                );
+            }
+        }
+        config
     }
 
     pub fn scope(&self) -> Scope {
@@ -612,7 +660,7 @@ impl ChangeTracker {
         }
     }
 
-    /// State of a single row. Prefer [`ChangeTracker::changes`] when drawing a whole dialog.
+    /// State of a single row. Prefer [`ChangeTracker::changes`] when drawing all of Settings.
     pub fn state(
         &self,
         draft: &AppConfig,
@@ -641,6 +689,11 @@ impl ChangeTracker {
     }
 
     fn plain_state(&self, draft: &AppConfig, id: SettingId) -> SettingState {
+        if self.is_from_command_line(draft, id) {
+            // The switch is not a change of the file.
+            let saved_is_default = same_setting(id, &self.saved, &self.default);
+            return SettingState::classify(true, saved_is_default, false, false);
+        }
         let draft_is_saved = same_setting(id, draft, &self.saved);
         let session_override = !draft_is_saved
             && same_setting(id, draft, &self.opened)
@@ -827,9 +880,7 @@ impl ChangeTracker {
                 self.reset_to_default(draft, providers, SettingId::ReviewQueueEnabled);
                 self.reset_to_default(draft, providers, SettingId::ReviewQueueRefresh);
                 draft.review_queue.views = self.default.review_queue.views.clone();
-                self.reset_to_default(draft, providers, SettingId::ReviewQueueHomeSuggestions);
                 self.reset_to_default(draft, providers, SettingId::ReviewQueueHomeView);
-                self.reset_to_default(draft, providers, SettingId::ReviewQueueHomeFilter);
             }
             Section::Providers => {
                 draft.github = self.default.github.clone();
@@ -845,14 +896,19 @@ impl ChangeTracker {
 
     /// Resets every setting in this tracker's [`Scope`] to its built-in default. Settings
     /// outside the scope (`[ui.animations]` and `[ui] renderer` under [`Scope::Terminal`])
-    /// keep what `draft` holds. The Review Queue's views are shown by both Settings dialogs and
+    /// keep what `draft` holds. The Review Queue's views are shown in the Settings of both apps and
     /// go back to the built-in views.
     pub fn reset_all(&self, draft: &mut AppConfig, providers: &mut ProviderSetups) {
         let animations = (!self.scope.includes(SettingId::AnimationMode))
             .then(|| std::mem::take(&mut draft.ui.animations));
         let renderer = (!self.scope.includes(SettingId::Renderer))
             .then(|| std::mem::take(&mut draft.ui.renderer));
+        // Keys of earlier versions no row shows: what the user wrote stays in the file.
+        let home_suggestions = draft.review_queue.home_suggestions.take();
+        let home_filter = draft.review_queue.home_filter.take();
         *draft = self.default.clone();
+        draft.review_queue.home_suggestions = home_suggestions;
+        draft.review_queue.home_filter = home_filter;
         if let Some(animations) = animations {
             draft.ui.animations = animations;
         }
@@ -947,14 +1003,8 @@ fn same_setting(id: SettingId, a: &AppConfig, b: &AppConfig) -> bool {
         }
         SettingId::CommentLabels => a.comments.labels == b.comments.labels,
         SettingId::ReviewQueueViews => a.review_queue.views == b.review_queue.views,
-        SettingId::ReviewQueueHomeSuggestions => {
-            a.review_queue.home_suggestions == b.review_queue.home_suggestions
-        }
         SettingId::ReviewQueueHomeView => {
             a.review_queue.home_view.trim() == b.review_queue.home_view.trim()
-        }
-        SettingId::ReviewQueueHomeFilter => {
-            a.review_queue.home_filter.trim() == b.review_queue.home_filter.trim()
         }
         // Provider rows are compared through their forms.
         SettingId::Provider(..) => true,
@@ -1103,9 +1153,6 @@ fn copy_setting(
                 &draft.review_queue.views,
             );
         }
-        SettingId::ReviewQueueHomeSuggestions => {
-            draft.review_queue.home_suggestions = from.review_queue.home_suggestions;
-        }
         SettingId::ReviewQueueHomeView => {
             // A name the draft's views do not have would only leave a warning behind.
             let name = from.review_queue.home_view.trim();
@@ -1117,9 +1164,6 @@ fn copy_setting(
             } else {
                 String::new()
             };
-        }
-        SettingId::ReviewQueueHomeFilter => {
-            draft.review_queue.home_filter = from.review_queue.home_filter.clone();
         }
         SettingId::Provider(kind, field) => {
             let source = from_providers.get(kind);
@@ -1212,14 +1256,9 @@ fn value_label(id: SettingId, config: &AppConfig, providers: &ProviderSetups) ->
             1 => "1 view".to_string(),
             n => format!("{n} views"),
         },
-        SettingId::ReviewQueueHomeSuggestions => on_off(config.review_queue.home_suggestions),
         SettingId::ReviewQueueHomeView => match config.review_queue.home_view.trim() {
             "" => "the first view".to_string(),
             name => name.to_string(),
-        },
-        SettingId::ReviewQueueHomeFilter => match config.review_queue.home_filter.trim() {
-            "" => "none".to_string(),
-            filter => filter.to_string(),
         },
         SettingId::Provider(kind, field) => {
             let value = providers.get(kind).value(field).trim();
@@ -1233,6 +1272,33 @@ fn value_label(id: SettingId, config: &AppConfig, providers: &ProviderSetups) ->
                 value
             }
         }
+    }
+}
+
+/// What `config` says for `id`, for a sentence about the settings file. `None` when that is not
+/// for a screen: a name of a key, and an address that holds a login. Of a command it is the
+/// program alone.
+pub fn value_on_screen(id: SettingId, config: &AppConfig) -> Option<String> {
+    use AssistantField as A;
+    let providers = ProviderSetups::from_config(config);
+    let value = value_label(id, config, &providers);
+    let is_address = |value: &str| value.starts_with("http://") || value.starts_with("https://");
+    let address = |value: String| (!value.contains(['@', '?', '#'])).then_some(value);
+    let is_set = !matches!(value.as_str(), "unset" | "auto");
+    match id {
+        SettingId::Provider(_, field) if field.is_secret() => None,
+        SettingId::Assistant(field) if field.kind() == FieldKind::Secret => None,
+        SettingId::Provider(_, SetupField::McpServer) if is_address(&value) => address(value),
+        SettingId::Provider(_, SetupField::BaseUrl | SetupField::GitHubHost)
+        | SettingId::Assistant(A::AnthropicBaseUrl | A::OpenAiBaseUrl) => address(value),
+        SettingId::EditorCommand
+        | SettingId::Provider(_, SetupField::McpServer)
+        | SettingId::Assistant(A::ClaudeCommand | A::AcpCommand)
+            if is_set =>
+        {
+            Some(assistant_setup::program_name(&value))
+        }
+        _ => Some(value),
     }
 }
 
@@ -1250,13 +1316,47 @@ mod tests {
     const GH_METHOD: SettingId = SettingId::Provider(ProviderKind::GitHub, SetupField::Method);
     const GH_HOST: SettingId = SettingId::Provider(ProviderKind::GitHub, SetupField::GitHubHost);
 
-    /// Tracker for a dialog opened on `saved` with no session state.
+    /// Tracker for Settings opened on `saved` with no session state.
     fn opened_on(saved: &AppConfig) -> (ChangeTracker, AppConfig, ProviderSetups) {
         (
             ChangeTracker::new(saved, saved),
             saved.clone(),
             ProviderSetups::from_config(saved),
         )
+    }
+
+    #[test]
+    fn what_the_command_line_decides_counts_as_saved_until_its_row_is_edited() {
+        let mut saved = AppConfig::default();
+        saved.ui.theme = "nord".to_string();
+        let mut opened = saved.clone();
+        opened.ui.theme = "light".to_string();
+        let tracker = ChangeTracker::new(&saved, &opened).given_on_command_line([SettingId::Theme]);
+        let providers = ProviderSetups::from_config(&opened);
+        let mut draft = opened.clone();
+        draft.diff.context_lines = 9;
+        assert_eq!(
+            tracker.state(&draft, &providers, SettingId::Theme),
+            SettingState::Modified,
+            "nord is not the default"
+        );
+        assert_eq!(
+            tracker.switch_note(&draft, SettingId::Theme).as_deref(),
+            Some("From the command line for this run · saved is nord")
+        );
+        let mut expected = saved.clone();
+        expected.diff.context_lines = 9;
+        assert_eq!(tracker.to_save(&draft), expected);
+
+        draft.ui.theme = "dracula".to_string();
+        assert!(!tracker.is_from_command_line(&draft, SettingId::Theme));
+        assert_eq!(tracker.switch_note(&draft, SettingId::Theme), None);
+        assert!(
+            tracker
+                .state(&draft, &providers, SettingId::Theme)
+                .is_unsaved()
+        );
+        assert_eq!(tracker.to_save(&draft), draft);
     }
 
     #[test]
@@ -1436,14 +1536,8 @@ mod tests {
                 query: "author:@me".to_string(),
             }]
         });
-        assert_lifecycle(SettingId::ReviewQueueHomeSuggestions, |d, _| {
-            d.review_queue.home_suggestions = false
-        });
         assert_lifecycle(SettingId::ReviewQueueHomeView, |d, _| {
             d.review_queue.home_view = "Re-review".to_string()
-        });
-        assert_lifecycle(SettingId::ReviewQueueHomeFilter, |d, _| {
-            d.review_queue.home_filter = "repo:acme/app".to_string()
         });
         assert_lifecycle(SettingId::ReviewQueueRefresh, |d, _| {
             d.review_queue.refresh_after_minutes = 30
@@ -1504,12 +1598,10 @@ mod tests {
         use crate::comment_label_settings::{LabelDraft, LabelForm, LabelRowId};
 
         let mut saved = AppConfig::default();
-        let mut form = LabelForm {
-            draft: LabelDraft {
-                name: "praise".to_string(),
-                ..LabelDraft::default()
-            },
-            ..LabelForm::default()
+        let mut form = LabelForm::default();
+        form.draft = LabelDraft {
+            name: "praise".to_string(),
+            ..LabelDraft::default()
         };
         assert!(form.submit(&mut saved.comments.labels));
         let (tracker, mut draft, mut providers) = opened_on(&saved);
@@ -2226,12 +2318,19 @@ mod tests {
             name: "Mine".to_string(),
             query: "author:@me".to_string(),
         }];
+        saved.review_queue.home_filter = Some("repo:acme/app".into());
         let (tracker, mut draft, mut providers) = opened_on(&saved);
         draft.diff.context_lines = 9;
 
         tracker.reset_all(&mut draft, &mut providers);
 
-        // Both Settings dialogs show the switch, the interval and the views: the views go back
+        // A reset leaves a key that no row shows in the file.
+        assert_eq!(
+            draft.review_queue.home_filter,
+            saved.review_queue.home_filter
+        );
+
+        // The Settings of both apps show the switch, the interval and the views: the views go back
         // to the built-in ones.
         assert!(!draft.review_queue.enabled);
         assert_eq!(
@@ -2297,6 +2396,61 @@ mod tests {
         assert!(unsaved.search_keywords().contains("unsaved"));
         assert!(unsaved.search_keywords().contains("changed"));
         assert!(SettingState::Default.search_keywords().is_empty());
+    }
+
+    #[test]
+    fn no_key_is_in_what_the_file_says() {
+        use crate::config::{AssistantBackend, GitHubBackend};
+        let shown = |id, change: &dyn Fn(&mut AppConfig)| {
+            let mut config = AppConfig::default();
+            change(&mut config);
+            value_on_screen(id, &config)
+        };
+        let some = |text: &str| Some(text.to_string());
+        let agent = SettingId::Assistant(AssistantField::AcpCommand);
+        assert_eq!(
+            shown(agent, &|c| {
+                c.assistant.backend = AssistantBackend::Acp;
+                c.assistant.acp.command = "my-agent --api-key secret".to_string();
+            }),
+            some("my-agent")
+        );
+        assert_eq!(shown(agent, &|_| {}), some("unset"));
+        let base = SettingId::Assistant(AssistantField::OpenAiBaseUrl);
+        assert_eq!(
+            shown(base, &|c| c.assistant.openai.base_url =
+                some("https://me:secret@ai.example.com")),
+            None
+        );
+        assert_eq!(
+            shown(base, &|c| c.assistant.openai.base_url =
+                some("https://ai.example.com/v1")),
+            some("https://ai.example.com/v1")
+        );
+        let key = SettingId::Assistant(AssistantField::OpenAiApiKey);
+        assert_eq!(
+            shown(key, &|c| c.assistant.openai.api_key_env = some("secret")),
+            None
+        );
+        let token = SettingId::Provider(ProviderKind::GitHub, SetupField::Token);
+        assert_eq!(shown(token, &|c| c.github.token_env = some("secret")), None);
+        let server = SettingId::Provider(ProviderKind::GitHub, SetupField::McpServer);
+        assert_eq!(
+            shown(server, &|c| {
+                c.github.backend = GitHubBackend::Mcp;
+                let run = McpServerConfig::Stdio {
+                    command: "/opt/github-mcp".to_string(),
+                    args: vec!["--token".to_string(), "secret".to_string()],
+                    env: Default::default(),
+                };
+                c.mcp_servers.insert("github".to_string(), run);
+            }),
+            some("github-mcp")
+        );
+        assert_eq!(
+            shown(SettingId::ContextLines, &|c| c.diff.context_lines = 12),
+            some("12 lines")
+        );
     }
 
     #[test]

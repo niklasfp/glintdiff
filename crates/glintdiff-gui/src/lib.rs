@@ -6,45 +6,77 @@
 
 pub mod about_ui;
 pub mod activity_ui;
+pub mod answer_ui;
+pub mod assistant_panel_ui;
 pub mod assistant_ui;
 pub mod blame_ui;
 pub mod branches_ui;
+pub mod changes_ui;
 pub mod cli;
 pub mod code_mode_ui;
+pub mod code_sides;
+pub mod code_ui;
 pub(crate) mod cold_trim;
 pub mod comments_ui;
+pub mod commits_ui;
 pub mod compare_ui;
 pub mod copy_ui;
 pub mod crash_ui;
+pub mod definition_picker;
 pub mod description_ui;
 pub mod dialog_ui;
+pub mod file_head;
+pub mod file_time;
+pub mod filter_ui;
+pub mod finish_ui;
 pub mod focus_ui;
+pub mod frame_ui;
 pub mod front_matter_ui;
 pub mod github_ui;
 pub mod history_ui;
+pub mod home_detail_ui;
+pub mod home_ui;
 pub mod link_card_ui;
 pub mod links_ui;
+pub mod list_header;
 pub mod login_env;
 pub mod markdown_ui;
 pub mod mermaid_ui;
+pub mod on_its_way;
+pub mod open_items;
+mod overview_files;
 pub mod overview_rail_ui;
+pub mod overview_ui;
+mod overview_view;
+pub mod pane_line;
 pub mod panel_toggle;
+pub(crate) mod parked_pane;
+pub mod places;
 pub mod preview;
 pub mod pull_request_ui;
-pub mod queue_page_ui;
 pub mod quit_ui;
 pub mod renderer;
+pub mod repositories_ui;
 pub mod repository_ui;
+pub mod review_bar;
 pub mod review_queue_ui;
 pub mod rows;
+pub mod search_ui;
 pub mod settings;
-pub mod start_ui;
+pub mod split_room;
+pub mod strip_ui;
 pub mod submodule_ui;
+pub mod suggestion_ui;
+pub mod switcher_folders;
+pub mod switcher_ui;
 pub mod symbols_ui;
 pub mod syntax;
 pub mod syntax_run;
 pub mod theme;
 pub mod thread_actions_ui;
+pub mod tooltips;
+pub mod unread_file;
+pub mod unsaved_ui;
 pub mod updates_ui;
 pub mod views;
 pub mod worker;
@@ -63,11 +95,11 @@ use std::time::Duration;
 
 use glintdiff_core::assistant::ChatMessage;
 use glintdiff_core::assistant::code_mode::AssistantMode;
+use glintdiff_core::assistant::panel::Subject;
 use glintdiff_core::assistant::permission_change::sample::Sample;
 use glintdiff_core::assistant::runner::AssistantRunners;
 use glintdiff_core::assistant::{
-    AssistantChat, Citation, PromptContext, QuickAction, RunnerUpdate, TurnLaunch,
-    mcp_server_command,
+    AssistantChat, PromptContext, QuickAction, RunnerUpdate, TurnLaunch, mcp_server_command,
 };
 use glintdiff_core::ast::{LineIdentifier, extract_line_identifiers};
 use glintdiff_core::classify::TriageBucket;
@@ -75,7 +107,7 @@ use glintdiff_core::comment_labels::{LabelPick, LabelSet};
 use glintdiff_core::comment_location;
 use glintdiff_core::comment_time::Clock;
 use glintdiff_core::config::{
-    AnimationConfig, AppConfig, blocks_settings_save, renderer_startup_warning,
+    AnimationConfig, AppConfig, AssistantBackend, renderer_startup_warning,
     review_queue_startup_warnings,
 };
 use glintdiff_core::config_paths::{self, ConfigPaths};
@@ -84,19 +116,20 @@ use glintdiff_core::diff::DiffOptions;
 use glintdiff_core::error::CoreError;
 use glintdiff_core::focus::FocusPane;
 use glintdiff_core::font_settings::ResolvedFonts;
-use glintdiff_core::git::{DiffTarget, FlatTreeRow, GitRepository, flatten_directory_tree};
+use glintdiff_core::git::{DiffTarget, GitRepository};
 use glintdiff_core::link_preview::sample::SampleCard;
 use glintdiff_core::nav::{DefinitionMatch, JumpHistory, JumpLocation, PeekSnippet};
-use glintdiff_core::providers::{ExternalReviewContext, PublishDefaults, ReviewVerdict};
+use glintdiff_core::overview::sample::SamplePage;
+use glintdiff_core::providers::ExternalReviewContext;
 use glintdiff_core::pull_request::{PullRequestRef, review_title};
 use glintdiff_core::references::IssuePin;
 use glintdiff_core::review_threads::{CommentFilter, CommentKey, ThreadFolds};
-use glintdiff_core::search::{InFileFind, SearchEvent, SearchQuery, SearchRequest, SearchView};
+use glintdiff_core::search::{InFileFind, SearchEvent, SearchQuery, SearchView};
 use glintdiff_core::store::{
     AnchorKind, CommentEdit, DerivedStatus, DiffSide, EditOutcome, NewComment, ReviewComment,
     ReviewStatus,
 };
-use glintdiff_core::symbol_list::SymbolList;
+use glintdiff_core::symbol_list::{SymbolItem, SymbolList};
 use glintdiff_core::theme::{Theme, ThemeAppearance, ThemeRegistry};
 use glintdiff_core::watch::DirtyWatcher;
 use glintdiff_core::worker::NavTarget;
@@ -111,17 +144,18 @@ use rune::{AppSpec, Cx, El, Key, KeyEvent, TextEdit, Tx};
 use rune_kit::syntax::Highlight;
 
 use crate::focus_ui::Move;
+use crate::overview_ui::{SampleHost, overview_scene};
 use crate::preview::{PreviewUi, ZoomStep};
-use crate::pull_request_ui::{OPEN_PR_INPUT_KEY, OpenPullRequestUi, open_pull_request_key};
+use crate::pull_request_ui::{OPEN_PR_INPUT_KEY, OpenPullRequestUi};
+use crate::settings::GuiSettingsState;
 use crate::settings::fonts::FontSettingsUi;
 use crate::settings::patterns::PatternsUi;
-use crate::settings::{GuiSettingsState, SETTINGS_SEARCH_INPUT_KEY};
 use crate::theme::GuiTheme;
 use crate::worker::{AfterReload, Background};
 use glintdiff_core::preview::PreviewKind;
 
 /// What the status bar says while a `g` waits for its second key.
-const G_CHORD_HINT: &str = "g: g top, d definition, b blame, p parent, t/T tab, c commits, w worktree, v view, / search, f find, r references, F filter, a ask/code, y request";
+const G_CHORD_HINT: &str = "g: g top, d definition, b blame, p parent, t/T tab, c commits, w switch to, v changes/code, / search, f find, r uses, F filter, s outline, o/O commit of this version, a ask/code, y request";
 
 pub const DEFAULT_NAV_WIDTH: f32 = 290.0;
 pub const MIN_NAV_WIDTH: f32 = 180.0;
@@ -181,23 +215,7 @@ pub enum NavScope {
     AllFiles,
 }
 
-impl NavScope {
-    pub fn toggle(self) -> Self {
-        match self {
-            Self::Changed => Self::AllFiles,
-            Self::AllFiles => Self::Changed,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Changed => "Changed",
-            Self::AllFiles => "All Files",
-        }
-    }
-}
-
-/// File navigator grouping mode (parity with TUI).
+/// The order the changed files are listed in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NavViewMode {
     #[default]
@@ -209,23 +227,30 @@ pub enum NavViewMode {
 }
 
 impl NavViewMode {
-    pub fn next(self) -> Self {
-        match self {
-            Self::TriageGroups => Self::DirectoryTree,
-            Self::DirectoryTree => Self::FlatChurn,
-            Self::FlatChurn => Self::FlatPath,
-            Self::FlatPath => Self::FlatUnreviewed,
-            Self::FlatUnreviewed => Self::TriageGroups,
-        }
-    }
+    /// In the order of the menu, which is the one `t` goes through.
+    pub const ALL: [Self; 5] = [
+        Self::TriageGroups,
+        Self::DirectoryTree,
+        Self::FlatChurn,
+        Self::FlatPath,
+        Self::FlatUnreviewed,
+    ];
+
+    /// The ones for the files of a commit, where nothing is reviewed.
+    pub const OF_COMMIT: [Self; 4] = [
+        Self::TriageGroups,
+        Self::DirectoryTree,
+        Self::FlatChurn,
+        Self::FlatPath,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::TriageGroups => "Triage",
-            Self::DirectoryTree => "Tree",
-            Self::FlatChurn => "Churn",
-            Self::FlatPath => "Path",
-            Self::FlatUnreviewed => "Unreviewed",
+            Self::TriageGroups => "Groups",
+            Self::DirectoryTree => "Folders",
+            Self::FlatChurn => "Largest change first",
+            Self::FlatPath => "By path",
+            Self::FlatUnreviewed => "Unreviewed first",
         }
     }
 }
@@ -244,7 +269,7 @@ impl NavFilter {
         match self {
             Self::All => "All",
             Self::UnreviewedOnly => "Unreviewed",
-            Self::FlaggedOrStaleOnly => "Stale/Flagged",
+            Self::FlaggedOrStaleOnly => "Look again",
         }
     }
 }
@@ -363,7 +388,7 @@ impl PaletteGroup {
     pub fn heading(self) -> &'static str {
         match self {
             Self::Files => "FILES",
-            Self::RepoView => "REPO VIEW",
+            Self::RepoView => "CODE",
             Self::Symbols => "CHANGED AST SYMBOLS",
             Self::Commands => "COMMANDS",
         }
@@ -379,6 +404,9 @@ pub enum PaletteAction {
         line: u32,
     },
     SetTarget(DiffTarget),
+    /// Shows an item of the strip, or takes it out of the strip.
+    SwitchToItem(u64),
+    CloseItem(u64),
     ToggleLayout,
     ToggleWhitespace,
     TogglePreview,
@@ -395,6 +423,10 @@ pub enum PaletteAction {
     OpenCommentComposer,
     SyncExternal,
     OpenPublishModal,
+    /// Hands the open comments off to a coding agent, or exports them.
+    HandOff,
+    /// Opens the list of what Changed can show.
+    ChooseScope,
     OpenPullRequest,
     OpenAssistant,
     AssistantQuickAction(QuickAction),
@@ -410,48 +442,70 @@ pub enum PaletteAction {
     OpenRecent(PathBuf),
     ClearRecent,
     CloseRepository,
-    /// Show the start page over the open review, the palette's way to Home.
-    ShowStartPage,
-    /// Show Home on its Review Queue.
+    /// Show Home over what is open.
+    ShowHome,
+    /// Show Home on a view of the Review Queue.
     ShowReviewQueue,
     /// Ask the hosts for the Review Queue again.
     RefreshReviewQueue,
+    /// Show Home with the menu of filters open (`F` there).
+    FilterReviewQueue,
     /// Open the next pull request of the Review Queue (`N`).
     NextInReviewQueue,
     /// Go to Definition (`gd`) from the cursor line.
     GoToDefinition,
     /// Peek Definition (`K`) from the cursor line.
     PeekDefinition,
-    /// Switch between Review View and Repo View.
-    SwitchWorkspaceView(WorkspaceView),
+    /// Show the Overview or one of the three sides of Code.
+    ShowTab(frame_ui::WindowTab),
+    /// The file and line on screen in All files instead of Changed, or back (`\`).
+    CrossOver,
+    /// Back and forward through the places the reader was at (`Ctrl+O`, `Ctrl+I`).
+    JumpBack,
+    JumpForward,
+    /// Hide or show the file list.
+    ToggleFileList,
+    /// The strip of open work with its names, or its icons alone.
+    ToggleStrip,
+    ResetPaneSizes,
+    GoToOutline,
+    ToggleOutline,
+    ChangedOrAllSymbols,
+    /// Show the comments beside the changes, or hide them.
+    ToggleComments,
     /// Search the whole repository (`⇧⌘F`).
     SearchRepository,
     /// Find in the file the Source view shows (`⌘F`).
     FindInFile,
     /// The textual references of the symbol under the cursor (`gr`).
     FindReferences,
-    /// Put the keyboard in the sidebar's repository path filter (`gF`).
+    /// Put the keyboard in the filter field of the list of files (`gF`).
     FilterFilesByPath,
+    /// List the changed files in this order.
+    SetListOrder(NavViewMode),
     /// The next language of the repository tree.
     CycleFileLanguage,
     /// Show or hide the generated and vendored files of the tree.
     ToggleGeneratedFiles,
     /// Show the whole repository tree again.
     ClearFileFilters,
-    /// Browse the selected branch or tag read-only in Repo View.
-    BrowseAtRef,
-    /// Compare the selected branch or tag with the review's base, in Review View.
-    CompareRef,
-    /// Show the commits of the selected branch or tag.
-    ViewBranchCommits,
-    /// Leave Browse-at-Ref and show the working tree again.
-    ReturnToWorkingTree,
+    /// Back to the changes from whatever shows beside them.
+    BackToReview,
+    /// The commits of the file in Code above it, or away again (`H`).
+    ToggleFileTime,
+    /// The version of the file before the one that shows, or after it (`<` / `>`).
+    OlderVersion,
+    NewerVersion,
+    /// The commit whose version of the file shows (`go`).
+    OpenVersionCommit,
+    /// The whole repository at the commit whose version of the file shows (`gO`).
+    BrowseAtVersion,
     /// Move keyboard focus to the diff/source overview rail (`↑`/`↓`/`j`/`k`/`n`/`p` step marks, `Esc` returns).
     FocusOverviewRail,
 }
 
 /// The commands Repo View's palette lists first, in its own group.
-fn repo_view_commands() -> [(&'static str, Option<&'static str>, PaletteAction); 8] {
+fn repo_view_commands() -> [(&'static str, Option<&'static str>, PaletteAction); 13] {
     [
         (
             "Search Repository…",
@@ -465,7 +519,7 @@ fn repo_view_commands() -> [(&'static str, Option<&'static str>, PaletteAction);
             PaletteAction::FindReferences,
         ),
         (
-            "Filter Files by Path",
+            "Filter Files by Name or Folder",
             Some("gF"),
             PaletteAction::FilterFilesByPath,
         ),
@@ -485,9 +539,34 @@ fn repo_view_commands() -> [(&'static str, Option<&'static str>, PaletteAction);
             PaletteAction::ClearFileFilters,
         ),
         (
-            "Switch to Review View",
-            Some("\\ / gv"),
-            PaletteAction::SwitchWorkspaceView(WorkspaceView::Review),
+            "Show This Line in the Review",
+            Some("\\"),
+            PaletteAction::CrossOver,
+        ),
+        (
+            "Show or Hide the File's History",
+            Some("H"),
+            PaletteAction::ToggleFileTime,
+        ),
+        (
+            "Read the Version Before This One",
+            Some("<"),
+            PaletteAction::OlderVersion,
+        ),
+        (
+            "Read the Version After This One",
+            Some(">"),
+            PaletteAction::NewerVersion,
+        ),
+        (
+            "Open the Commit of This Version",
+            Some("go"),
+            PaletteAction::OpenVersionCommit,
+        ),
+        (
+            "Browse Everything at This Version's Commit",
+            Some("gO"),
+            PaletteAction::BrowseAtVersion,
         ),
     ]
 }
@@ -503,7 +582,12 @@ fn repo_view_palette_action(action: &PaletteAction) -> bool {
             | PaletteAction::CycleFileLanguage
             | PaletteAction::ToggleGeneratedFiles
             | PaletteAction::ClearFileFilters
-            | PaletteAction::SwitchWorkspaceView(WorkspaceView::Review)
+            | PaletteAction::CrossOver
+            | PaletteAction::ToggleFileTime
+            | PaletteAction::OlderVersion
+            | PaletteAction::NewerVersion
+            | PaletteAction::OpenVersionCommit
+            | PaletteAction::BrowseAtVersion
     )
 }
 
@@ -566,22 +650,21 @@ pub struct AppState {
     pub workspace: Option<ReviewWorkspace>,
     pub watcher: Option<DirtyWatcher>,
     pub startup_error: Option<String>,
-    /// No repository is open and that is no failure: the window shows the start page. It is
+    /// No repository is open and that is no failure: the window shows Home. It is
     /// what a start without `--repo` outside any repository shows (from Finder or an
     /// application menu), and what Close Repository goes back to.
     pub no_repository: bool,
-    /// The start page was toggled over a review that is still open: the workspace, its
-    /// drafts and its scroll position stay as they are until the reviewer goes back or
-    /// chooses another repository.
-    pub start_page_open: bool,
-    /// The start page, the list of repositories opened before, and what switching to
-    /// another repository is waiting for. Session-wide: it outlives the review on screen.
-    pub start: start_ui::StartUi,
-    /// The Review Queue on Home: its rows, the chosen view and filter, and the runs that
-    /// fill it. Session-wide, like the start page.
+    /// Home: whether it covers the review, where the reader is on it, and the details of the
+    /// chosen pull request. Session-wide: it outlives the review on screen.
+    pub home: home_ui::HomeUi,
+    /// The repositories opened before, with what was seen of them. Session-wide, like Home.
+    pub repositories: repositories_ui::RepositoriesUi,
+    /// The Review Queue: its rows, the chosen view and filter, and the runs that fill it.
+    /// Session-wide, like Home.
     pub queue: review_queue_ui::QueueUi,
     /// The preview card of the issue or pull request link under the pointer.
     pub link_card: link_card_ui::LinkCardUi,
+    pub tooltips: tooltips::Tooltips,
     /// The notice about a crash of an earlier run, and the dialog with its report.
     pub crash: crash_ui::CrashUi,
     /// What opens, replaces and closes the repository in this window: the question asked
@@ -592,6 +675,11 @@ pub struct AppState {
     /// Pending quit or update-restart confirmation while unsaved drafts or active assistant tasks
     /// exist.
     pub(crate) quit_confirm: Option<quit_ui::PendingQuit>,
+    /// A quit that goes on once the settings are written.
+    pub(crate) quit_waits: Option<rune::QuitReason>,
+    /// The quit or restart the reader agreed to while settings were not saved. The answer
+    /// counts for that one only.
+    pub(crate) quit_answer: Option<rune::QuitReason>,
 
     pub entries: Vec<ReviewedFileEntry>,
     pub summary: ReviewProgressSummary,
@@ -613,6 +701,8 @@ pub struct AppState {
     pub pr_description: Description,
     /// That description cut at its alerts, made with it.
     pub(crate) pr_description_document: markdown_ui::Document,
+    /// What the Overview draws of a long description until the reader asks for all of it.
+    pub(crate) pr_description_start: Option<description_ui::CommentBody>,
     /// Every comment, reply and review thread body shown, prepared and cut at its alerts once
     /// ([`AppState::refresh_comment_bodies`]).
     pub(crate) comment_bodies: description_ui::CommentBodies,
@@ -625,10 +715,10 @@ pub struct AppState {
     pub new_identifiers: Vec<Vec<LineIdentifier>>,
     /// Which workspace view is shown, and what each view remembers.
     pub views: WorkspaceViews,
-    /// Repo View's `Commits` navigator, the commit inspector and the `File Info` dossier.
+    /// The Commits side: the commits it lists, the open one, and what is on its way.
     pub history: history_ui::HistoryUi,
-    /// Repo View's `Branches` navigator: the worktrees, local and remote branches and tags,
-    /// with their filter and lazily counted ahead/behind.
+    /// The branches and tags the switcher lists, with their lazily counted ahead/behind, and
+    /// the pull requests fetched into the repository.
     pub branches: branches_ui::BranchUi,
     pub file_dossier: history_ui::FileInfoUi,
     pub main_view_mode: MainViewMode,
@@ -636,6 +726,10 @@ pub struct AppState {
     /// The commit whose version of the source is in the pane, when it is not the one the
     /// review shows (blame peeled back to a parent).
     pub source_rev: Option<String>,
+    /// The commit whose change of a file `focused` is; `None` for the diff of the review.
+    pub(crate) focused_rev: Option<String>,
+    /// The file of the review, while a commit's diff is in the pane.
+    pub(crate) parked: Option<Box<parked_pane::ParkedPane>>,
     pub source_highlights: syntax::FileHighlights,
     /// Incremental background syntax highlighter state for the main pane.
     pub(crate) syntax: syntax_run::SyntaxUi,
@@ -650,15 +744,25 @@ pub struct AppState {
     pub(crate) source_identifiers: Vec<Vec<LineIdentifier>>,
     /// The navigator's first visible row to restore after a view switch.
     pub(crate) pending_nav_scroll: Option<usize>,
-    /// The room the toolbar's progress area had, and what its text used, as the last frame laid
-    /// them out. The view switcher is placed in the rest.
-    pub(crate) toolbar_progress_width: f32,
-    pub(crate) toolbar_progress_text_width: f32,
-    /// The widths of Repo View's dirty chip and view switcher as the last frame measured
-    /// them, so the toolbar decides what fits from real text, never from a window threshold.
-    pub(crate) repo_chip_width: f32,
-    pub(crate) switcher_full_width: f32,
-    pub(crate) switcher_one_word_width: f32,
+    /// The tabs of the window, the panes beside the main one, and where each tab was left.
+    pub frame: frame_ui::FrameUi,
+    /// The side Changed: the part of the review it shows, its bar and its panel.
+    pub changes: changes_ui::ChangesUi,
+    /// The work the strip on the left lists.
+    pub open_items: open_items::OpenItems,
+    /// The Overview: what the repository and the host said, and what is unfolded there.
+    pub overview: overview_ui::OverviewUi,
+    /// What was asked for that is not on screen yet.
+    on_its_way: Option<on_its_way::OnItsWay>,
+    /// The row at the top of the main pane, as its list last said.
+    pub(crate) top_row: places::TopRow,
+    /// The place in a file that is on its way back into the main pane.
+    pub(crate) returning_to: Option<places::MainPlace>,
+    /// The file that could not be read, which the main pane says in place of a file.
+    pub(crate) unread: Option<unread_file::UnreadFile>,
+    /// The row the main pane is scrolled to next, by its key within the file, and how far
+    /// into it.
+    pub(crate) place_scroll: Option<(String, f64)>,
     /// A file and line to open when Repo View's file listing arrives: the handoff's target.
     pub(crate) pending_repo_handoff: Option<(String, u32)>,
     /// Rendered preview of the focused file (Markdown, images).
@@ -668,11 +772,15 @@ pub struct AppState {
 
     pub nav_open: bool,
     pub nav_width: f32,
+    /// The lines between the panes, as they are dragged.
+    pub pane_lines: pane_line::PaneLines,
     pub nav_scope: NavScope,
     pub nav_mode: NavViewMode,
     pub nav_filter: NavFilter,
     pub collapsed_buckets: HashSet<TriageBucket>,
     pub collapsed_dirs: HashSet<String>,
+    /// The header of the lists of files.
+    pub list_ui: list_header::ListUi,
     pub repo_files: Vec<String>,
     /// What the tree knows about each listed file: its language, and whether it is generated
     /// or vendored. Read on the worker thread once per listing.
@@ -684,22 +792,22 @@ pub struct AppState {
     pub repo_files_target: Option<DiffTarget>,
     /// The repository file listing stopped at its cap, so the tree is incomplete.
     pub repo_files_truncated: bool,
-    /// Repo View's tree filters: path substring, one language, hide generated and vendored.
+    /// What the lists of files are filtered by: a part of the path for both, and for all files
+    /// also one language and whether generated and vendored ones are hidden.
     pub tree_filters: TreeFilters,
-    /// The listed files the filters show, and how many of the listing they are, worked out
+    /// The files of the repository the filters show, worked out
     /// when the listing or a filter changed: never while a frame is drawn.
     pub repo_files_shown: Vec<String>,
-    pub repo_files_summary: Option<String>,
-    /// The sidebar's path filter field.
+    /// The filter field of the lists.
     pub tree_filter_path: TextEdit,
-    /// The repository search or references list, while its dialog is open.
+    /// What Code knows beyond the file in its pane.
+    pub code: code_ui::CodeUi,
+    /// The search of the repository or the uses of a symbol, until it is ended.
     pub search: Option<SearchView>,
     /// The number of the next search run.
     pub search_seq: u64,
-    /// The search dialog's query field.
+    /// The search's query field.
     pub search_input: TextEdit,
-    /// Whether the search dialog is open.
-    pub search_open: bool,
     /// In-file find over the Source view, while its bar is open.
     pub find: Option<InFileFind>,
     /// The find bar's query field.
@@ -722,13 +830,16 @@ pub struct AppState {
     pub inspector_open: bool,
     pub inspector_width: f32,
     pub inspector_tab: InspectorTab,
-    /// The AST Symbols tab: symbols of the focused file, the filter and the cursor (shared
-    /// model with the TUI).
+    /// The Outline: the symbols of the file in the main pane, the search in them and the
+    /// cursor.
     pub symbols: SymbolList,
-    /// The text field the filter of the AST Symbols tab is typed into.
+    /// The text field the search of the Outline is typed into.
     pub symbol_filter: TextEdit,
-    /// The keyboard focus is in the AST Symbols tab: its cursor row shows.
-    pub symbol_list_focused: bool,
+    pub outline: symbols_ui::OutlineUi,
+    /// How the strip of open work is.
+    pub strip: strip_ui::StripUi,
+    /// The menu of what has no room above the file in the pane.
+    pub file_head: file_head::FileHeadUi,
 
     /// The pane that has the keyboard. Read it through [`AppState::focused_pane`]: a hidden
     /// pane cannot have it.
@@ -738,8 +849,6 @@ pub struct AppState {
     pub nav_cursor: Option<focus_ui::NavHeading>,
     /// The row the `File Info` tab's cursor rests on.
     pub file_info_cursor: usize,
-    /// A commit's review is being resolved: no mark belongs to the review still on screen.
-    pub switching_review: bool,
     /// Where the side panel's tabs are scrolled to, as their viewport last reported.
     pub(crate) side_panel_scroll: focus_ui::TrackedScroll,
 
@@ -808,6 +917,9 @@ pub struct AppState {
     /// while it runs.
     pub code_agent: Option<glintdiff_core::assistant::code_mode::CodeAgent>,
     pub status_message: Option<String>,
+    /// The last thing that went wrong, as the status bar said it: while the bar still says it,
+    /// it is drawn as an error and not as a hint ([`Self::say_failed`]).
+    failed_status: Option<String>,
 
     pub palette_open: bool,
     pub palette_query: TextEdit,
@@ -828,10 +940,8 @@ pub struct AppState {
     /// fixed one in tests and headless scenes.
     pub clock: Clock,
 
+    /// Finish review is open beside the diff, and what was typed into it (`finish_ui.rs`).
     pub publish_open: bool,
-    pub publish_verdict: ReviewVerdict,
-    /// The verdict the publish dialog opened with and how many of the comments it sends block.
-    pub publish_defaults: PublishDefaults,
     pub publish_summary: TextEdit,
 
     /// Thread actions on GitHub: the one on its way and the replies kept per thread.
@@ -847,10 +957,16 @@ pub struct AppState {
     /// Ask, one for Code Mode, whose turns never overlap.
     pub assistant_runners: AssistantRunners,
     pub assistant_input: TextEdit,
+    /// What the assistant's panel keeps from frame to frame: its places, the steps that are
+    /// open, and what of a card is in view.
+    pub assistant_panel: assistant_panel_ui::AssistantPanel,
     /// Ask (read-only) or Code Mode, in the `AI` tab.
     pub assistant_mode: AssistantMode,
     /// The Code Mode conversation, kept apart from the read-only one.
     pub code_assistant: AssistantChat,
+    /// The answers of both conversations as they are drawn ([`AppState::refresh_answers`]).
+    pub assistant_answers: answer_ui::AnswerBodies,
+    pub code_answers: answer_ui::AnswerBodies,
     /// The worktree whose trust for Code Mode is being asked about, while the question is open.
     pub code_trust: Option<PathBuf>,
     /// Whether the trust question's text opens scrolled to its end: set only by the scene that
@@ -860,7 +976,7 @@ pub struct AppState {
     /// thread of its own while it can run here ([`AppState::poll_code_disk`]).
     pub code_disk: glintdiff_core::assistant::code_mode::CodeModeDisk,
     /// The worktrees trusted for Code Mode as Settings lists them, and the thread that reads
-    /// and changes them. Not part of the Settings draft.
+    /// and changes them. They are not in `config.toml`.
     pub trusted: glintdiff_core::trusted_worktrees::TrustedWorktrees,
     /// The reviewer asked for Code Mode (or trusted the worktree) while the disk was still
     /// being read: the answer decides, when it comes.
@@ -869,13 +985,26 @@ pub struct AppState {
     /// `AI` tab says why and offers Settings → Assistant while that is still so
     /// ([`code_mode_ui::render_agent_note`]).
     pub code_mode_note: bool,
-    /// When the card of the request that waits became visible: its keys count only a moment
+    /// When the card of the request that waits became visible: it can be allowed only a moment
     /// later. Kept by the frames that build it ([`code_mode_ui::card_built`]).
     pub permission_arming: std::cell::Cell<glintdiff_core::assistant::code_mode::PermissionArming>,
+    /// The same from when it came on screen, whether all of it was in view or not: `n` rejects
+    /// after that.
+    permission_on_screen: std::cell::Cell<glintdiff_core::assistant::code_mode::PermissionArming>,
     /// The request whose card the frame being built shows, if any.
     pub permission_card_built: std::cell::Cell<Option<u64>>,
-    /// Whether the change on a card has more than shows without scrolling, as its scroll view
-    /// last said, and the request that is about.
+    /// The time that is counted by.
+    pub card_clock: glintdiff_core::assistant::code_mode::CardClock,
+    /// The request whose card can be allowed and shows that it can.
+    permission_ready: Option<u64>,
+    /// For a scene, which draws one moment: its card can be allowed.
+    pub still_card_ready: bool,
+    /// The press on a button of a card that began in time.
+    permission_press: Option<code_mode_ui::CardPress>,
+    /// Whether what a card says has more than shows without scrolling, and the request that is
+    /// about.
+    pub permission_asked_scrolls: Option<(u64, bool)>,
+    /// The same of the change on it, as its scroll view last said.
     pub permission_change_scrolls: Option<(u64, bool)>,
     /// The same of what the request is about, above the change.
     pub permission_request_scrolls: Option<(u64, bool)>,
@@ -890,8 +1019,8 @@ pub struct AppState {
     pub settings: GuiSettingsState,
     /// Font picker inputs, installed-font list and the families applied to Rune.
     pub fonts_ui: FontSettingsUi,
-    /// The repository's issue tracker patterns as Settings shows them. Not part of the
-    /// Settings draft: a change is stored when it is made.
+    /// The repository's issue tracker patterns as Settings shows them. They are not in
+    /// `config.toml`: a change is stored in the repository when it is made.
     pub patterns_ui: PatternsUi,
     /// The "Open pull request" prompt and its background fetch.
     pub open_pr: OpenPullRequestUi,
@@ -901,7 +1030,7 @@ pub struct AppState {
     pub worktrees_loading: bool,
     pub worktrees_error: Option<String>,
     pub worktrees_seq: u64,
-    pub worktree_ui: worktree_ui::WorktreeUi,
+    pub switcher: switcher_ui::SwitcherUi,
     /// The worker thread that does the repository work, and what is on its way to or from it.
     pub(crate) background: Background,
     /// The rows of the long lists (diff, Source view, navigator, palette), kept until their
@@ -945,10 +1074,14 @@ impl AppState {
     /// stderr instead (`main.rs`), so that its picture does not depend on where the settings of
     /// whoever renders it are kept.
     pub fn with_moved_settings_notice(mut self) -> Self {
+        let is_problem = self.status_is_failure();
         self.status_message = config_paths::startup_status(
             self.status_message.take(),
             self.config_paths.moved_notice(),
         );
+        if is_problem {
+            self.failed_status = self.status_message.clone();
+        }
         self
     }
 
@@ -1059,6 +1192,7 @@ impl AppState {
             .or_else(|| renderer_startup_warning(&app_config));
         let opening_view = config.view;
         let views = WorkspaceViews::opening_in(opening_view);
+        let settings = GuiSettingsState::of(&app_config);
 
         Self {
             inspector_open: app_config.ui.inspector_open,
@@ -1077,14 +1211,17 @@ impl AppState {
             watcher: None,
             startup_error: None,
             no_repository: false,
-            start_page_open: false,
-            start: start_ui::StartUi::default(),
+            home: home_ui::HomeUi::default(),
+            repositories: repositories_ui::RepositoriesUi::default(),
             queue: review_queue_ui::QueueUi::default(),
             link_card: Default::default(),
+            tooltips: Default::default(),
             crash: crash_ui::CrashUi::default(),
             repository: repository_ui::RepositoryUi::default(),
             cold_trim: cold_trim::ColdTrim::default(),
             quit_confirm: None,
+            quit_waits: None,
+            quit_answer: None,
             entries: Vec::new(),
             summary: ReviewProgressSummary::default(),
             all_comments: Vec::new(),
@@ -1094,6 +1231,7 @@ impl AppState {
             external: ExternalReviewContext::default(),
             pr_description: Description::Empty,
             pr_description_document: markdown_ui::Document::default(),
+            pr_description_start: None,
             comment_bodies: Default::default(),
             selected_path: None,
             focused: None,
@@ -1107,6 +1245,8 @@ impl AppState {
                 MainViewMode::Diff
             },
             views,
+            focused_rev: None,
+            parked: None,
             history: history_ui::HistoryUi::new(),
             branches: branches_ui::BranchUi::new(),
             file_dossier: history_ui::FileInfoUi::default(),
@@ -1119,14 +1259,19 @@ impl AppState {
             file_info: Vec::new(),
             source_identifiers: Vec::new(),
             pending_nav_scroll: None,
-            toolbar_progress_width: 0.0,
-            toolbar_progress_text_width: 0.0,
-            repo_chip_width: 0.0,
-            switcher_full_width: 0.0,
-            switcher_one_word_width: 0.0,
+            frame: frame_ui::FrameUi::default(),
+            changes: changes_ui::ChangesUi::default(),
+            open_items: open_items::OpenItems::default(),
+            overview: overview_ui::OverviewUi::default(),
+            on_its_way: None,
+            top_row: places::TopRow::default(),
+            returning_to: None,
+            unread: None,
+            place_scroll: None,
             pending_repo_handoff: None,
             nav_open: true,
             nav_width: DEFAULT_NAV_WIDTH,
+            pane_lines: pane_line::PaneLines::default(),
             nav_scope: if opening_view == WorkspaceView::Repo {
                 NavScope::AllFiles
             } else {
@@ -1136,6 +1281,7 @@ impl AppState {
             nav_filter: NavFilter::All,
             collapsed_buckets,
             collapsed_dirs: HashSet::new(),
+            list_ui: list_header::ListUi::default(),
             repo_files: Vec::new(),
             repo_file_info: Vec::new(),
             repo_files_loaded: false,
@@ -1144,12 +1290,11 @@ impl AppState {
             repo_files_truncated: false,
             tree_filters: TreeFilters::default(),
             repo_files_shown: Vec::new(),
-            repo_files_summary: None,
             tree_filter_path: TextEdit::default(),
+            code: code_ui::CodeUi::default(),
             search: None,
             search_seq: 0,
             search_input: TextEdit::default(),
-            search_open: false,
             find: None,
             find_input: TextEdit::default(),
             diff_layout: DiffLayoutMode::SideBySide,
@@ -1161,11 +1306,12 @@ impl AppState {
             inspector_tab: InspectorTab::default_for(opening_view),
             symbols: SymbolList::default(),
             symbol_filter: TextEdit::default(),
-            symbol_list_focused: false,
+            outline: symbols_ui::OutlineUi::default(),
+            strip: strip_ui::StripUi::default(),
+            file_head: file_head::FileHeadUi::default(),
             focus: FocusPane::default(),
             nav_cursor: None,
             file_info_cursor: 0,
-            switching_review: false,
             side_panel_scroll: focus_ui::TrackedScroll::default(),
             active_diff_cursor: None,
             highlighted_line: None,
@@ -1199,6 +1345,7 @@ impl AppState {
             shown_as: None,
             look_after_load: None,
             code_agent: None,
+            failed_status: initial_status.clone(),
             status_message: initial_status,
             palette_open: false,
             palette_query: TextEdit::default(),
@@ -1213,8 +1360,6 @@ impl AppState {
             composer_snippet: None,
             composer_body: TextEdit::default(),
             publish_open: false,
-            publish_verdict: ReviewVerdict::Comment,
-            publish_defaults: PublishDefaults::for_comments(&[]),
             publish_summary: TextEdit::default(),
             thread_actions: Default::default(),
             thread_dialog: None,
@@ -1222,8 +1367,11 @@ impl AppState {
             assistant: AssistantChat::default(),
             assistant_runners: AssistantRunners::default(),
             assistant_input: TextEdit::default(),
+            assistant_panel: Default::default(),
             assistant_mode: AssistantMode::default(),
             code_assistant: AssistantChat::default(),
+            assistant_answers: Default::default(),
+            code_answers: Default::default(),
             code_trust: None,
             code_trust_opens_at_end: false,
             code_disk: Default::default(),
@@ -1231,13 +1379,19 @@ impl AppState {
             code_wanted: false,
             code_mode_note: false,
             permission_arming: Default::default(),
+            permission_on_screen: Default::default(),
             permission_card_built: Default::default(),
+            card_clock: Default::default(),
+            permission_ready: None,
+            still_card_ready: false,
+            permission_press: None,
+            permission_asked_scrolls: None,
             permission_change_scrolls: None,
             permission_request_scrolls: None,
             permission_request_rows: RefCell::new(None),
             window_visible: true,
             window_focused: true,
-            settings: GuiSettingsState::default(),
+            settings,
             fonts_ui: FontSettingsUi::default(),
             patterns_ui: PatternsUi::default(),
             open_pr: OpenPullRequestUi::default(),
@@ -1245,7 +1399,7 @@ impl AppState {
             worktrees_loading: false,
             worktrees_error: None,
             worktrees_seq: 0,
-            worktree_ui: worktree_ui::WorktreeUi::default(),
+            switcher: switcher_ui::SwitcherUi::default(),
             background: Background::default(),
             rows: rows::RowCache::default(),
         }
@@ -1269,6 +1423,7 @@ impl AppState {
         self.workspace = Some(ws);
         self.startup_error = None;
         self.no_repository = false;
+        self.follow_review();
         self.start_worker();
         self.list_changes_at_start();
         if self.view() == WorkspaceView::Repo {
@@ -1286,7 +1441,9 @@ impl AppState {
         self.workspace = Some(opened.workspace);
         self.startup_error = None;
         self.no_repository = false;
+        self.follow_review();
         self.start_worker();
+        self.show_arriving_item();
         self.list_changes_at_start();
         if self.view() == WorkspaceView::Repo {
             self.ensure_repo_files_loaded();
@@ -1302,7 +1459,9 @@ impl AppState {
         let Some(reference) = self.config.open_pr.take() else {
             return;
         };
+        self.open_pr.part = self.config.target.range_part();
         if self.workspace.is_some() {
+            self.item_is_passing();
             self.fetch_pull_request_here(reference);
         } else {
             // No repository to fetch it into yet: the prompt has it typed, and Enter settles
@@ -1319,8 +1478,8 @@ impl AppState {
     /// `XDG_CONFIG_HOME` from the shell's startup files is missing, so the paths that notice
     /// names may not be the ones a start with it would use.
     pub fn with_startup_notice(mut self, notice: Option<String>) -> Self {
-        if notice.is_some() {
-            self.status_message = notice;
+        if let Some(notice) = notice {
+            self.say_failed(notice);
         }
         self
     }
@@ -1351,9 +1510,25 @@ impl AppState {
 
     /// What the reviewer is looking at, sent along with an assistant question.
     pub fn assistant_context(&self) -> PromptContext {
-        let cursor = self.active_diff_cursor.map(|(side, line, _)| (side, line));
+        // The cursor is in the file the pane shows, and a hunk is only what a diff has: the
+        // diff that was loaded last stays behind a source, also of another file.
+        let cursor = self
+            .active_diff_cursor
+            .filter(|_| self.shows_selected_file())
+            .map(|(side, line, _)| (side, line));
+        // The assistant reads the review: of an older version it is told the file as it is
+        // called now, and the line only where it is known which one that is.
+        let older = self.place_beside_older_version();
+        let (focused_path, cursor) = match older {
+            Some((path, line)) => (path, line.map(|line| (DiffSide::New, line))),
+            None => (self.selected_path.clone(), cursor),
+        };
+        let diff = self
+            .focused
+            .as_ref()
+            .filter(|_| self.main_view_mode == MainViewMode::Diff);
         let hunk = cursor.and_then(|(side, line)| {
-            self.focused.as_ref().and_then(|f| {
+            diff.and_then(|f| {
                 f.diff
                     .hunks
                     .iter()
@@ -1379,18 +1554,12 @@ impl AppState {
             base_ref,
             target_label,
             files_on_disk_differ: !self.config.target.is_checked_out(),
-            focused_path: self.selected_path.clone(),
+            focused_path,
             cursor,
             hunk,
             issue_keys: self.external.issue_keys.clone(),
             primary_issue: self.external.primary_issue_line(),
         }
-    }
-
-    /// `path:line` references in the latest assistant answer that point at changed files.
-    pub fn assistant_citations(&self) -> Vec<Citation> {
-        self.assistant
-            .citations(|path| self.entries.iter().any(|e| e.stat.path == path))
     }
 
     /// Ends a `g` chord: the next key means what it means on its own, and the hint the `g`
@@ -1433,8 +1602,21 @@ impl AppState {
         }
     }
 
-    fn remember_view_state(&mut self) {
+    pub(crate) fn remember_view_state(&mut self) {
         let tab = self.inspector_tab;
+        self.keep_keyboard();
+        let place = self.main_place();
+        if self.reads_commit() {
+            // What Repo View remembers is of All files, and was kept when that was left.
+            self.frame.commits_place = place;
+            self.drop_load();
+            return;
+        }
+        if !self.changes_are_listed() && place.is_none() {
+            // Nothing of the view is on screen yet: what is remembered of it still holds.
+            self.views.memory_mut().inspector_tab = Some(tab);
+            return;
+        }
         let cursor = self.nav_cursor_key();
         let collapsed: std::collections::BTreeSet<String> =
             self.collapsed_dirs.iter().cloned().collect();
@@ -1447,41 +1629,113 @@ impl AppState {
             .map(|(_, line, _)| line)
             .unwrap_or(1);
         let mode = self.main_view_mode;
-        let nav_scroll = self.nav_rows_in_view().start;
+        let nav_scroll = self.nav_top_row();
         let memory = self.views.memory_mut();
         memory.inspector_tab = Some(tab);
         memory.nav_cursor = cursor;
-        memory.nav_scroll = nav_scroll;
+        if let Some(row) = nav_scroll {
+            memory.nav_scroll = row;
+        }
         memory.collapsed_dirs = collapsed;
         memory.last_path = last_path;
         memory.last_line = last_line;
         memory.main_view_mode = mode;
+        if self.tab_shows_file() && place.is_some() {
+            match self.view() {
+                WorkspaceView::Review => self.frame.changes_place = place,
+                WorkspaceView::Repo => self.frame.code_place = place,
+            }
+            // A file on its way is in that place: the tab asks for it again when it is back.
+            self.drop_load();
+        }
     }
 
-    fn restore_view_state(&mut self) {
+    /// The row at the top of the file list, or `None` while the list does not show it: another
+    /// tab is on screen, the list is hidden, or it has not been brought back to its row yet.
+    pub(crate) fn nav_top_row(&self) -> Option<usize> {
+        let in_view = self.nav_rows_in_view();
+        let shows =
+            self.tab_shows_file() && self.pending_nav_scroll.is_none() && !self.search_list_shown();
+        (shows && !in_view.is_empty()).then_some(in_view.start)
+    }
+
+    /// Brings the file list back to the row it had at its top, once the list is on screen and
+    /// has its files. Until then the row stays asked for.
+    fn apply_nav_scroll(&mut self, tx: &mut Tx) -> bool {
+        let Some(row) = self.pending_nav_scroll else {
+            return false;
+        };
+        let listed = match self.tab() {
+            frame_ui::WindowTab::Changes => self.changes_are_listed(),
+            frame_ui::WindowTab::Code => self.repo_files_loaded,
+            frame_ui::WindowTab::Overview | frame_ui::WindowTab::History => false,
+        };
+        if !listed
+            || self.covers_review()
+            || self.panes().list.is_none()
+            || self.search_list_shown()
+        {
+            return false;
+        }
+        self.pending_nav_scroll = None;
+        let rows = self.nav_rows();
+        // Or the last one, when the list is shorter now.
+        let Some(last) = rows.len().checked_sub(1) else {
+            return false;
+        };
+        let key = rows.key(row.min(last), &self.entries);
+        tx.scroll_to_anchor(rune::ScrollAnchor::new(key, 0.0));
+        true
+    }
+
+    pub(crate) fn restore_view_state(&mut self) {
         let view = self.view();
+        let tabs = match view {
+            WorkspaceView::Review => frame_ui::WindowTab::Changes,
+            WorkspaceView::Repo => frame_ui::WindowTab::Code,
+        }
+        .panel_tabs();
         self.inspector_tab = self
             .views
             .memory()
             .inspector_tab
-            .unwrap_or_else(|| InspectorTab::default_for(view))
-            .or_default_for(view);
+            .filter(|tab| tabs.contains(tab))
+            .unwrap_or(tabs[0]);
         self.collapsed_dirs = self.views.memory().collapsed_dirs.iter().cloned().collect();
         let cursor = self.views.memory().nav_cursor.clone();
         self.restore_nav_cursor(cursor.as_deref());
         self.pending_nav_scroll = Some(self.views.memory().nav_scroll);
     }
 
-    /// Switches to `view`, keeping what the view left behind and handing the file and line in
-    /// the main pane over to the other view.
-    pub fn switch_workspace_view(&mut self, view: WorkspaceView, tx: Option<&mut Tx>) {
-        if self.view() == view {
+    /// Makes `view` the one that shows, with its list, folders and side panel as they were.
+    /// What the view left behind is remembered. No file is opened: the caller says which.
+    pub(crate) fn enter_view(&mut self, view: WorkspaceView) {
+        if self.view() == view || view == WorkspaceView::Review && self.refuses_review_of_files() {
             return;
         }
-        // The commit inspector belongs to Repo View; another view closes it.
-        self.history.inspector = None;
-        self.history.inspector_seq += 1;
         self.remember_view_state();
+        if self.view() == WorkspaceView::Repo {
+            self.frame.code_place = self.code_place_kept();
+        }
+        self.leave_history();
+        self.views.set_active(view);
+        self.restore_view_state();
+        self.frame.overview = false;
+        self.pending_repo_handoff = None;
+        self.nav_scope = frame_ui::nav_scope_of(view);
+        self.nav_rows_changed();
+    }
+
+    /// Switches to the files of `view`, keeping what the view left behind and handing the file
+    /// and line in the main pane over to the other view.
+    pub fn switch_workspace_view(&mut self, view: WorkspaceView, tx: Option<&mut Tx>) {
+        if self.view() == view {
+            self.show_file_tab();
+            return;
+        }
+        if view == WorkspaceView::Review && self.refuses_review_of_files() {
+            return;
+        }
         let path = self
             .shown_path()
             .map(str::to_string)
@@ -1491,19 +1745,13 @@ impl AppState {
             .active_diff_cursor
             .map(|(_, line, _)| line)
             .unwrap_or(1);
-        self.views.set_active(view);
-        // Another view of the worktree leaves Code Mode as it is, but a ref Repo View remembers is
-        // not the worktree: the agent is stopped before anything of it shows.
-        if self.is_read_only_browse() {
-            self.leave_code_mode();
-        }
-        self.restore_view_state();
+        self.enter_view(view);
+        self.keyboard_to_kept_pane();
         match view {
             WorkspaceView::Repo => {
                 // Repo View shows one text and never a diff. The file opens when the listing
                 // is there, which may be the answer to the request made here.
                 self.main_view_mode = MainViewMode::Source;
-                self.nav_scope = NavScope::AllFiles;
                 self.pending_repo_handoff = path.map(|path| (path, line));
                 // The held listing may be of another target (the review's, or a ref another
                 // walk remembered): the handoff waits for the answer when it is.
@@ -1513,11 +1761,8 @@ impl AppState {
                 {
                     self.resolve_repo_handoff(tx);
                 }
-                self.nav_rows_changed();
             }
             WorkspaceView::Review => {
-                self.pending_repo_handoff = None;
-                self.nav_scope = NavScope::Changed;
                 let memory = self.views.memory();
                 // The file Repo View showed when the review changes it, at the line the
                 // reviewer read there; otherwise the last changed file Review View showed,
@@ -1535,10 +1780,10 @@ impl AppState {
                 if let Some((path, line)) = target {
                     self.navigate_to_diff_target(path, line, DiffSide::New, false, true, tx);
                 } else {
-                    self.status_message =
-                        Some(glintdiff_core::workspace_view::NO_CHANGED_FILE_MESSAGE.to_string());
+                    self.status_message = Some(crate::frame_ui::tab_words(
+                        glintdiff_core::workspace_view::NO_CHANGED_FILE_MESSAGE,
+                    ));
                 }
-                self.nav_rows_changed();
             }
         }
         self.request_dossier_if_wanted();
@@ -1547,7 +1792,8 @@ impl AppState {
     /// Opens the file a switch from Review View left to hand over, once the repository listing
     /// is there. A path the listing does not hold leaves Repo View with no file and says why.
     pub(crate) fn resolve_repo_handoff(&mut self, tx: Option<&mut Tx>) {
-        if self.view() != WorkspaceView::Repo {
+        // Only All files shows it: the handover waits until that side does.
+        if self.tab() != frame_ui::WindowTab::Code {
             return;
         }
         let Some((path, line)) = self.pending_repo_handoff.take() else {
@@ -1555,7 +1801,7 @@ impl AppState {
         };
         if self.repo_files.iter().any(|listed| listed == &path) {
             self.expand_parents_of(&path);
-            self.navigate_to_target(path, line, DiffSide::New, false, tx);
+            self.navigate_to_line_now(path, line, None, false, tx);
             return;
         }
         if self
@@ -1564,11 +1810,11 @@ impl AppState {
             .any(|entry| entry.stat.path == path && entry.stat.is_submodule())
         {
             self.status_message = Some(format!(
-                "{path} is a submodule pointer: Repo View has no file to show."
+                "{path} is a submodule pointer: there is no file to show."
             ));
         } else if self.repo_files_truncated {
             self.status_message = Some(format!(
-                "{path} is past the first {} files Repo View lists.",
+                "{path} is past the first {} files that are listed.",
                 glintdiff_core::git::MAX_REPO_FILES
             ));
         }
@@ -1585,23 +1831,14 @@ impl AppState {
         &self.repo_files_shown
     }
 
-    /// How many files the filters show, while they show fewer than all of them.
-    pub fn tree_filter_summary(&self) -> Option<&str> {
-        self.repo_files_summary.as_deref()
-    }
-
-    /// Works out what the tree shows and how many files that is. Called when the listing or a
+    /// Works out what the tree shows. Called when the listing or a
     /// filter changes, never while a frame is drawn.
     pub(crate) fn refresh_repo_files_shown(&mut self) {
-        let shown: Vec<String> = if self.repo_file_info.is_empty() {
+        self.repo_files_shown = if self.repo_file_info.is_empty() {
+            let needle = self.tree_filters.needle();
             self.repo_files
                 .iter()
-                .filter(|path| {
-                    self.tree_filters.path.is_empty()
-                        || path
-                            .to_lowercase()
-                            .contains(&self.tree_filters.path.to_lowercase())
-                })
+                .filter(|path| TreeFilters::is_in_path(path, &needle))
                 .cloned()
                 .collect()
         } else {
@@ -1610,31 +1847,11 @@ impl AppState {
                 .map(|info| info.path.clone())
                 .collect()
         };
-        let total = if self.repo_file_info.is_empty() {
-            self.repo_files.len()
-        } else {
-            self.repo_file_info.len()
-        };
-        self.repo_files_summary = self
-            .tree_filters
-            .summary(shown.len(), total)
-            .map(|summary| summary.to_string());
-        self.repo_files_shown = shown;
     }
 
     /// The languages the tree holds, for the language chip.
     pub fn tree_languages(&self) -> Vec<String> {
         TreeFilters::languages(&self.repo_file_info)
-    }
-
-    /// Applies the path typed into the sidebar's filter field.
-    pub fn sync_tree_filter_path(&mut self) {
-        let typed = self.tree_filter_path.text.clone();
-        if self.tree_filters.path == typed {
-            return;
-        }
-        self.tree_filters.path = typed;
-        self.nav_rows_changed();
     }
 
     /// Moves the language filter to the next language of the tree, or to all of them.
@@ -1660,16 +1877,6 @@ impl AppState {
         self.nav_rows_changed();
     }
 
-    /// Puts the keyboard in Repo View's path filter field (`gF`).
-    pub fn focus_tree_filter(&mut self) {
-        if self.view() != WorkspaceView::Repo {
-            self.switch_workspace_view(WorkspaceView::Repo, None);
-        }
-        self.nav_open = true;
-        self.focus = FocusPane::Files;
-        self.pending_focus = Some(TREE_FILTER_INPUT_KEY);
-    }
-
     /// Moves keyboard focus to the diff or source overview rail so arrow / `j`/`k`/`n`/`p` keys
     /// step through marks and announce them. `Esc` returns focus to the main pane.
     pub fn focus_overview_rail(&mut self) {
@@ -1688,13 +1895,11 @@ impl AppState {
 
     /// Shows the whole repository tree again.
     pub fn clear_tree_filters(&mut self) {
-        self.tree_filters = TreeFilters::default();
-        self.tree_filter_path = TextEdit::default();
-        self.nav_rows_changed();
+        self.restore_list_filters(TreeFilters::default());
     }
 
     /// The identifier under the cursor in the file the main pane shows, for `gr`.
-    fn identifier_at_cursor(
+    pub(crate) fn identifier_at_cursor(
         &mut self,
     ) -> Option<(String, Option<glintdiff_core::ast::AstLanguage>)> {
         let (side, line, col) = self.active_diff_cursor?;
@@ -1742,179 +1947,11 @@ impl AppState {
         Some((name, glintdiff_core::ast::AstLanguage::from_path(&path)))
     }
 
-    /// Opens the repository-wide search (`⇧⌘F`). Nothing is scanned until `Enter`.
-    pub fn open_repo_search(&mut self) {
-        if self.search_open {
-            return;
-        }
-        self.search_seq += 1;
-        self.search = Some(SearchView::text(self.search_seq, SearchQuery::default()));
-        self.search_input = TextEdit::default();
-        self.search_open = true;
-        self.pending_focus = Some(crate::SEARCH_INPUT_KEY);
-        self.palette_open = false;
-    }
-
-    /// Opens `gr`: the textual references of the symbol under the cursor, scanned at once.
-    pub fn open_references(&mut self, tx: Option<&mut Tx>) {
-        let Some((name, language)) = self.identifier_at_cursor() else {
-            self.status_message =
-                Some("No symbol under the cursor to find references of.".to_string());
-            return;
-        };
-        self.search_seq += 1;
-        let search = SearchView::references(self.search_seq, name, language);
-        let (seq, request) = (search.seq, search.request.clone());
-        self.search = Some(search);
-        self.search_input = TextEdit::default();
-        self.search_open = true;
-        self.palette_open = false;
-        self.start_search(seq, request, tx);
-    }
-
-    /// Closes the search or references list and stops its run.
-    pub fn close_search(&mut self) {
-        let was_running = self.search.as_ref().is_some_and(|search| search.running);
-        self.search = None;
-        self.search_open = false;
-        if was_running {
-            self.background.cancel_search();
-        }
-    }
-
-    /// Keeps the dialog's query in step with its field. A changed query drops the old rows:
-    /// they answer a question that is no longer asked.
-    pub fn sync_search_input(&mut self) {
-        let typed = self.search_input.text.clone();
-        let Some(search) = &mut self.search else {
-            return;
-        };
-        if search.query().is_some_and(|query| query.text == typed) {
-            return;
-        }
-        let mut query = search.query().cloned().unwrap_or_default();
-        query.text = typed;
-        search.set_query(query);
-        self.background.cancel_search();
-    }
-
-    /// Starts the query of the search dialog, as run `seq`.
-    pub fn start_search(&mut self, seq: u64, request: SearchRequest, _tx: Option<&mut Tx>) {
-        if request.is_empty() {
-            self.status_message = Some("Type what to search for first.".to_string());
-            return;
-        }
-        if self.search.as_ref().is_none_or(|search| search.seq != seq) {
-            return;
-        }
-        if let Some(search) = &mut self.search {
-            search.restart(seq);
-        }
-        let (repo, context) = match &self.workspace {
-            Some(ws) => (ws.git.clone(), ws.context.clone()),
-            None => return,
-        };
-        // On the search's own threads, also in a test or a headless render: the dialog fills
-        // in as its answers arrive.
-        self.background.start_search(
-            repo,
-            context,
-            self.repo_target(),
-            DiffSide::New,
-            request,
-            seq,
-        );
-    }
-
-    /// Starts the dialog's query again as a new run.
-    pub fn restart_search(&mut self, tx: Option<&mut Tx>) {
-        let Some(search) = &self.search else {
-            return;
-        };
-        let request = search.request.clone();
-        self.search_seq += 1;
-        let seq = self.search_seq;
-        if let Some(search) = &mut self.search {
-            search.restart(seq);
-        }
-        self.start_search(seq, request, tx);
-    }
-
-    /// One event of a search run.
-    pub fn apply_search_event(&mut self, seq: u64, event: SearchEvent) {
-        if !self.search_open {
-            return;
-        }
-        if let Some(search) = &mut self.search {
-            search.apply(seq, event);
-        }
-    }
-
-    /// Selects the result of `path:line:column` and opens it: what a press on a result row
-    /// does. The row names the match, not its place in the list.
-    pub fn select_search_result(&mut self, path: &str, line: u32, column: usize) {
-        let Some(search) = &mut self.search else {
-            return;
-        };
-        let Some(index) = search
-            .results
-            .iter()
-            .position(|found| found.path == path && found.line == line && found.column == column)
-        else {
-            return;
-        };
-        search.selected = index;
-        self.jump_to_search_match(None);
-    }
-
-    /// Opens the match the search list's cursor is on in Repo View's Source view, through the
-    /// jump history.
-    pub fn jump_to_search_match(&mut self, tx: Option<&mut Tx>) {
-        let Some(found) = self
-            .search
-            .as_ref()
-            .and_then(SearchView::selected_match)
-            .cloned()
-        else {
-            return;
-        };
-        // Where the reviewer was is recorded before the switch, so `Ctrl-o` goes back to the
-        // review and not to the Repo View that is opening.
-        let record = self.view() == WorkspaceView::Repo;
-        if !record {
-            if let Some(current) = self.current_jump_location() {
-                self.jump_history.push(current);
-            }
-            // A ref remembered in Repo View would show its version of the file, not the one
-            // the review was searched.
-            self.forget_browse_ref();
-            self.switch_workspace_view(WorkspaceView::Repo, None);
-            self.pending_repo_handoff = None;
-        }
-        self.close_search();
-        self.expand_parents_of(&found.path);
-        // The jump, not the load, puts the cursor on the line: a file that still has to be
-        // read finishes through `continue_jump_after_load`, as a symbol's jump does. A match
-        // is an exact line, so this is the exact jump (`nearest: false`), never the nearest
-        // line the Review <-> Repo handoff takes, and its column is kept.
-        let status_before = self.status_message.clone();
-        self.navigate_to_target_at(
-            found.path.clone(),
-            found.line,
-            Some(found.column),
-            DiffSide::New,
-            record,
-            tx,
-        );
-        // The jump says why it could not land ("line not there", "the review is being
-        // reloaded"); the match's place is only for a jump that did not.
-        if self.status_message == status_before {
-            self.status_message = Some(format!("{}:{}", found.path, found.line));
-        }
-    }
-
     /// Opens in-file find (`⌘F` / `Ctrl-f`) over the Source view.
     pub fn open_find_in_file(&mut self) {
+        if !self.acts_on_tab_file() {
+            return;
+        }
         if self.main_view_mode != MainViewMode::Source || self.source_view.is_none() {
             self.status_message =
                 Some("In-file find works in Source view: press O to show it.".to_string());
@@ -1981,45 +2018,6 @@ impl AppState {
             .map(|source| (source.path.clone(), found.line, DiffSide::New));
     }
 
-    /// Keys of the search and references dialog: `Esc` closes, `Enter` searches or opens,
-    /// `↑` / `↓`, `Tab` / `Shift-Tab` move the selection, and `Alt-r` / `Alt-c` switch the
-    /// regular expression and matching case. The query field keeps its own keys.
-    pub fn search_key(&mut self, e: &KeyEvent, tx: &mut Tx) -> bool {
-        if let Some(regex) = search_setting_key(e) {
-            toggle_search_option(self, regex);
-            return true;
-        }
-        let Some(key) = ListKey::from_event(e) else {
-            return false;
-        };
-        match key {
-            ListKey::Dismiss => self.close_search(),
-            ListKey::Next | ListKey::Previous => {
-                let delta = if key == ListKey::Next { 1 } else { -1 };
-                let mut revealed = None;
-                if let Some(search) = &mut self.search {
-                    search.move_selection(delta);
-                    revealed = search.selected_match().map(crate::rows::search_result_key);
-                }
-                if let Some(key) = revealed {
-                    tx.scroll_into_view_in(crate::SEARCH_SCROLL_KEY, key);
-                }
-            }
-            ListKey::Accept => {
-                let has_match = self
-                    .search
-                    .as_ref()
-                    .is_some_and(|search| search.selected_match().is_some());
-                if has_match {
-                    self.jump_to_search_match(Some(tx));
-                } else {
-                    self.restart_search(Some(tx));
-                }
-            }
-        }
-        true
-    }
-
     /// Keys of the find bar: `Esc` closes, `Enter` / `Tab` go to the next match and
     /// `Shift-Tab` to the previous one, and `Alt-r` / `Alt-c` switch the regular expression and
     /// matching case.
@@ -2059,22 +2057,8 @@ impl AppState {
     /// Shows `view` with what it remembered, without opening a file: a jump restores its own
     /// location next.
     pub fn restore_workspace_view(&mut self, view: WorkspaceView) {
-        if self.view() == view {
-            return;
-        }
-        self.remember_view_state();
-        self.views.set_active(view);
-        // Another view of the worktree leaves Code Mode as it is, but a ref Repo View remembers is
-        // not the worktree: the agent is stopped before anything of it shows.
-        if self.is_read_only_browse() {
-            self.leave_code_mode();
-        }
-        self.restore_view_state();
-        self.nav_scope = match view {
-            WorkspaceView::Repo => NavScope::AllFiles,
-            WorkspaceView::Review => NavScope::Changed,
-        };
-        self.nav_rows_changed();
+        self.enter_view(view);
+        self.show_file_tab();
     }
 
     /// `D` in Repo View: open the file and line in Review View.
@@ -2091,7 +2075,7 @@ impl AppState {
                 Some("This file is not part of the review: there is no line to open.".to_string());
             return;
         }
-        self.switch_workspace_view(WorkspaceView::Review, tx);
+        self.see_in_changes(tx);
     }
 
     /// A press on a source line's gutter: Review View opens that line.
@@ -2100,33 +2084,46 @@ impl AppState {
         self.jump_to_review_from_repo(tx);
     }
 
-    /// Opens every folder above `path` in the navigator's tree.
-    fn expand_parents_of(&mut self, path: &str) {
-        let mut parent = std::path::Path::new(path)
-            .parent()
-            .map(std::path::Path::to_path_buf);
-        while let Some(dir) = parent {
-            let dir = dir.to_string_lossy().replace('\\', "/");
-            self.collapsed_dirs.remove(&dir);
-            parent = std::path::Path::new(&dir)
-                .parent()
-                .map(std::path::Path::to_path_buf);
+    /// Says in the status bar that something went wrong.
+    pub(crate) fn say_failed(&mut self, what: impl Into<String>) {
+        let what = what.into();
+        self.failed_status = Some(what.clone());
+        self.status_message = Some(what);
+    }
+
+    /// Says how something ended: well, or as [`Self::say_failed`] does.
+    pub(crate) fn say_outcome(&mut self, outcome: Result<String, String>) {
+        match outcome {
+            Ok(said) => {
+                self.failed_status = None;
+                self.status_message = Some(said);
+            }
+            Err(why) => self.say_failed(why),
         }
     }
 
-    /// Shows `tab` in the side panel and opens the panel when it is hidden (`1`–`4`, `gt`,
-    /// `gT`). The keyboard stays with the pane that has it, as it does for `]`.
+    /// Whether what the status bar says is that something went wrong.
+    pub(crate) fn status_is_failure(&self) -> bool {
+        self.status_message.is_some() && self.status_message == self.failed_status
+    }
+
+    /// Shows `tab` in the side panel and opens the panel when it is hidden (`gt`, `gT`). The
+    /// keyboard stays with the pane that has it. The pull request is no tab of the panel: it is
+    /// the Overview.
     pub fn show_inspector_tab(&mut self, tab: InspectorTab) {
-        self.inspector_open = true;
-        self.inspector_tab = tab.or_default_for(self.view());
+        self.show_panel(tab);
         self.request_dossier_if_wanted();
     }
 
-    /// Opens the inspector on the Assistant tab and focuses the question box.
+    /// Opens the side panel on the Assistant tab with the keyboard in the question box, or on
+    /// the button that sets the assistant up.
     pub fn open_assistant(&mut self) {
-        self.inspector_open = true;
-        self.inspector_tab = InspectorTab::Assistant;
-        self.pending_focus = Some(ASSISTANT_INPUT_KEY);
+        self.show_panel(InspectorTab::Assistant);
+        self.pending_focus = Some(if self.assistant_box_shown() {
+            ASSISTANT_INPUT_KEY
+        } else {
+            assistant_panel_ui::ASSISTANT_SETUP_KEY
+        });
     }
 
     /// Sends the text in the question box to the assistant.
@@ -2142,8 +2139,12 @@ impl AppState {
 
     /// Starts answering `question` in the background. Returns whether a turn was started.
     pub fn ask_assistant(&mut self, question: &str) -> bool {
-        self.inspector_open = true;
-        self.inspector_tab = InspectorTab::Assistant;
+        self.show_panel(InspectorTab::Assistant);
+        self.ask_assistant_in(question, self.assistant_context())
+    }
+
+    /// Starts answering `question`, asked about what `context` names, in the panel that shows.
+    pub(crate) fn ask_assistant_in(&mut self, question: &str, context: PromptContext) -> bool {
         if !self.app_config.assistant.is_enabled() {
             self.status_message = Some(
                 "The assistant is off. Open Settings → Review Assistant and choose a backend."
@@ -2162,8 +2163,11 @@ impl AppState {
         let Some(ws) = &self.workspace else {
             return false;
         };
-        let launch = self.turn_launch(ws, self.assistant_context().question(question));
-        self.assistant.begin_turn(question);
+        let context = context.for_question(question);
+        let launch = self.turn_launch(ws, context.question(question));
+        self.assistant
+            .begin_turn_about(question, Subject::of(&context));
+        self.follow_answer();
         if let Err(e) = self
             .assistant_runners
             .start(AssistantMode::ReviewReadOnly, launch, None)
@@ -2177,8 +2181,7 @@ impl AppState {
     /// Asks one of the quick-action questions about what is currently focused.
     pub fn run_assistant_quick_action(&mut self, action: QuickAction) {
         if !self.quick_actions().contains(&action) {
-            self.inspector_open = true;
-            self.inspector_tab = InspectorTab::Assistant;
+            self.show_panel(InspectorTab::Assistant);
             self.status_message = Some(format!("\"{}\" is not available here.", action.label()));
             return;
         }
@@ -2187,8 +2190,7 @@ impl AppState {
                 self.ask_assistant(&prompt);
             }
             None => {
-                self.inspector_open = true;
-                self.inspector_tab = InspectorTab::Assistant;
+                self.show_panel(InspectorTab::Assistant);
                 self.status_message =
                     Some(format!("\"{}\" is not available here.", action.label()));
             }
@@ -2226,6 +2228,9 @@ impl AppState {
         self.code_assistant = AssistantChat::from_history(self.assistant_runners.code.history());
         self.assistant_mode = AssistantMode::ReviewReadOnly;
         self.code_trust = None;
+        self.assistant_panel.forget(false);
+        self.assistant_panel.forget(true);
+        self.refresh_answers();
     }
 
     /// Forgets the assistant conversation, including the persisted copy.
@@ -2237,6 +2242,7 @@ impl AppState {
                 .runner_mut(self.assistant_mode)
                 .clear(&ws.store, ws.session.id)
         {
+            self.assistant_panel.forget(code);
             if code {
                 self.code_assistant.clear();
                 self.status_message = Some("Cleared the Code Mode conversation.".to_string());
@@ -2268,7 +2274,7 @@ impl AppState {
                         && summary.proposals_changed
                     {
                         self.status_message = Some(
-                            "The assistant proposed draft comments. Accept or dismiss them in the Assistant tab."
+                            "The assistant suggested a comment. Add it to the review or dismiss it."
                                 .to_string(),
                         );
                     }
@@ -2276,61 +2282,6 @@ impl AppState {
             }
         }
         true
-    }
-
-    /// Promotes an agent's draft comment to a local review comment (human decision).
-    pub fn accept_proposal(&mut self, proposal_id: i64) {
-        if self.browsing_is_read_only() {
-            return;
-        }
-        if !self.acts_on_drawn_repository() {
-            return;
-        }
-        // A draft whose file the review no longer changes becomes no comment.
-        let path = self
-            .assistant
-            .proposals
-            .iter()
-            .find(|p| p.id == proposal_id)
-            .and_then(|p| p.path.clone());
-        if let Some(refusal) = self.new_comment_refusal(path.as_deref()) {
-            self.status_message = Some(refusal);
-            return;
-        }
-        let Some(ws) = &self.workspace else {
-            return;
-        };
-        match ws.store.accept_comment_proposal(proposal_id) {
-            Ok(_) => {
-                self.status_message =
-                    Some("Saved the draft as a local review comment.".to_string());
-            }
-            Err(e) => self.status_message = Some(format!("Accept failed: {e}")),
-        }
-        self.refresh_entries();
-        if let Some(path) = self.selected_path.clone()
-            && self.main_view_mode == MainViewMode::Diff
-        {
-            self.select_file(&path);
-        }
-    }
-
-    /// Dismisses an agent's draft comment without creating a review comment.
-    pub fn dismiss_proposal(&mut self, proposal_id: i64) {
-        if self.browsing_is_read_only() {
-            return;
-        }
-        if !self.acts_on_drawn_repository() {
-            return;
-        }
-        let Some(ws) = &self.workspace else {
-            return;
-        };
-        match ws.store.dismiss_comment_proposal(proposal_id) {
-            Ok(()) => self.status_message = Some("Dismissed the draft.".to_string()),
-            Err(e) => self.status_message = Some(format!("Dismiss failed: {e}")),
-        }
-        self.refresh_entries();
     }
 
     /// Takes the review's pull request and issues, and prepares the pull request description
@@ -2348,10 +2299,13 @@ impl AppState {
                 None => Description::Empty,
             };
             self.pr_description_document = description_ui::document_of(&self.pr_description);
+            let start = self.pr_description.start(overview_view::FOLDED_LINES);
+            self.pr_description_start = start.map(description_ui::CommentBody::new);
         }
         let threads_changed = self.external.pull_request.as_ref().map(|pr| &pr.threads)
             != external.pull_request.as_ref().map(|pr| &pr.threads);
         self.external = external;
+        self.external_changed();
         // A sync can answer links that had no details before.
         self.link_card.previews.clear_cache();
         self.refresh_comment_bodies();
@@ -2361,6 +2315,8 @@ impl AppState {
         if threads_changed {
             self.main_rows_changed();
         }
+        // A pull request's title is the name of its item.
+        self.follow_review();
     }
 
     /// Prepares the comment, reply and review thread bodies that are shown and not prepared
@@ -2381,7 +2337,8 @@ impl AppState {
                     .iter()
                     .flat_map(|thread| thread.comments.iter().map(|c| c.body.as_str()))
                     .chain(pr.discussion_entries().into_iter().map(|e| e.body()))
-            }));
+            }))
+            .chain(self.assistant.proposals.iter().map(|p| p.body.as_str()));
         self.comment_bodies.refresh(
             &self.external.links,
             bodies,
@@ -2430,40 +2387,7 @@ impl AppState {
                     IssuePin::Auto => "Primary issue is deduced again.".to_string(),
                 });
             }
-            Err(e) => self.status_message = Some(format!("Could not save the issue: {e}")),
-        }
-    }
-
-    /// Opens the explicit human-confirmation modal for publishing a GitHub PR review.
-    pub fn open_publish_modal(&mut self) {
-        if self.browsing_is_read_only() {
-            return;
-        }
-        if self.is_publishing() {
-            // One review at a time: the one on its way is answered first.
-            self.status_message = Some("A review is already being published.".to_string());
-            return;
-        }
-        if self.is_reloading() {
-            // The dialog would be for the review that is on its way out, and the answer of a
-            // switch closes it with what was typed.
-            self.status_message =
-                Some("The review is being reloaded. Publish when it is done.".to_string());
-            return;
-        }
-        if self.external.pull_request.is_some() {
-            self.palette_open = false;
-            self.composer_open = false;
-            self.theme_picker_open = false;
-            self.about_open = false;
-            self.publish_open = true;
-            self.publish_defaults = PublishDefaults::for_comments(&self.all_comments);
-            self.publish_verdict = self.publish_defaults.verdict;
-            self.publish_summary = TextEdit::default();
-            self.pending_focus = Some(PUBLISH_INPUT_KEY);
-        } else {
-            self.status_message =
-                Some("No cached PR for this branch — press S to sync GitHub PR first.".to_string());
+            Err(e) => self.say_failed(format!("Could not save the issue: {e}")),
         }
     }
 
@@ -2476,38 +2400,14 @@ impl AppState {
             );
             return;
         }
-        if self.publish_open && !self.publish_summary.text.trim().is_empty() {
-            self.status_message = Some(
-                "Finish or cancel the review summary you are writing before opening the palette."
-                    .to_string(),
-            );
-            return;
-        }
         self.ensure_repo_files_loaded();
         self.composer_open = false;
-        self.publish_open = false;
         self.theme_picker_open = false;
         self.about_open = false;
         self.palette_open = true;
         self.palette_index = 0;
         self.palette_query = TextEdit::default();
         self.pending_focus = Some(PALETTE_INPUT_KEY);
-    }
-
-    /// Switches navigator scope between `Changed` and `All Files`.
-    pub fn set_nav_scope(&mut self, scope: NavScope) {
-        self.nav_scope = scope;
-        if scope == NavScope::AllFiles {
-            self.ensure_repo_files_loaded();
-        }
-    }
-
-    /// Toggles collapsed state of a directory in the file tree (preserved across reloads).
-    pub fn toggle_dir_collapsed(&mut self, dir_path: &str) {
-        if !self.collapsed_dirs.remove(dir_path) {
-            self.collapsed_dirs.insert(dir_path.to_string());
-        }
-        self.nav_rows_changed();
     }
 
     /// Toggles between `Diff` and read-only `Source` view for the currently selected file.
@@ -2525,6 +2425,9 @@ impl AppState {
                 Some("A submodule has no file to show: only its pointer changed.".to_string());
             return;
         }
+        if self.reads_commit() {
+            return self.read_file_of_commit(&path);
+        }
         let is_changed = self.entries.iter().any(|e| e.stat.path == path);
         // The view the selected file is in, or is on its way into: a second press before the
         // first one is answered goes back.
@@ -2541,28 +2444,10 @@ impl AppState {
         }
     }
 
-    /// Returns flattened collapsible tree rows for the active navigator scope/mode.
-    pub fn visible_tree_rows(&self) -> Vec<FlatTreeRow> {
-        let changed_set: HashSet<&str> =
-            self.entries.iter().map(|e| e.stat.path.as_str()).collect();
-        match self.nav_scope {
-            NavScope::AllFiles => {
-                let paths: Vec<&str> = self.repo_files.iter().map(String::as_str).collect();
-                flatten_directory_tree(&paths, &self.collapsed_dirs, &changed_set, true)
-            }
-            NavScope::Changed => {
-                let filtered = self.filtered_entries();
-                let paths: Vec<&str> = filtered.iter().map(|e| e.stat.path.as_str()).collect();
-                flatten_directory_tree(&paths, &self.collapsed_dirs, &changed_set, true)
-            }
-        }
-    }
-
     /// Opens the About GlintDiff dialog, on its About tab and with its motion at the start.
     pub fn open_about_modal(&mut self) {
         self.palette_open = false;
         self.composer_open = false;
-        self.publish_open = false;
         self.theme_picker_open = false;
         self.about_open = true;
         self.about_tab = glintdiff_core::about::AboutTab::About;
@@ -2666,7 +2551,6 @@ impl AppState {
     pub fn open_theme_picker(&mut self, system_dark: bool) {
         self.palette_open = false;
         self.composer_open = false;
-        self.publish_open = false;
         self.about_open = false;
         self.theme_picker_saved_spec = Some(self.theme_spec.clone());
         let entries = self.theme_picker_entries(system_dark);
@@ -2731,37 +2615,57 @@ impl AppState {
     /// checked-out branch again) with its own session: everything that belongs to the review
     /// left behind is dropped.
     pub fn set_target(&mut self, target: DiffTarget) {
+        self.ask_for_target(&target);
         self.switch_target(target, AfterReload::Switched);
     }
 
     pub(crate) fn switch_target(&mut self, target: DiffTarget, then: AfterReload) {
         // Another review is not the worktree Code Mode works in: its agent is stopped first.
-        if !target.same_review(&self.config.target) {
+        let another = !target.same_review(&self.config.target);
+        if another {
             self.leave_code_mode();
+            self.keep_asked_part();
         }
-        // A review that starts showing another target is the review on screen, not the page
-        // that covered it: a pull request opened from there lands on its diff.
-        self.close_start_page();
-        self.close_review_queue_page();
+        self.uncover_review();
         self.config.target = target;
         self.request_reload(then);
     }
 
-    /// Whether Repo View is reading a ref that is not the checked-out tree, refusing a write
-    /// with the sentence in core. The one answer both the keys and the assistant drafts use.
+    /// Whether what is on screen is only read: a ref that is not the checked-out tree, a file as
+    /// an older commit has it, or what one commit changed. It refuses a write with a sentence.
+    /// The one answer both the keys and the assistant drafts use.
     pub(crate) fn browsing_is_read_only(&mut self) -> bool {
-        if !self.is_read_only_browse() {
+        self.refuses_on_commit() || self.refuses_older_files()
+    }
+
+    /// [`Self::browsing_is_read_only`] without the commit that is read on Commits: that one is
+    /// read beside the review, which can be finished from there.
+    pub(crate) fn refuses_older_files(&mut self) -> bool {
+        let refusal = if self.is_read_only_browse() {
+            glintdiff_core::refs::BROWSE_WRITE_REFUSAL
+        } else if self.reads_old_version() {
+            glintdiff_core::refs::VERSION_WRITE_REFUSAL
+        } else {
             return false;
-        }
-        self.status_message = Some(glintdiff_core::refs::BROWSE_WRITE_REFUSAL.to_string());
+        };
+        self.status_message = Some(refusal.to_string());
         true
     }
 
     /// Why the focused file cannot be opened in an editor, when it cannot: a pull request is
     /// read from Git, and the files on disk are the checked-out branch.
     fn editor_unavailable(&mut self) -> bool {
+        if self.reads_commit() {
+            let refusal = glintdiff_core::refs::VERSION_EDITOR_REFUSAL;
+            self.status_message = Some(refusal.to_string());
+            return true;
+        }
         if self.is_read_only_browse() {
             self.status_message = Some(glintdiff_core::refs::BROWSE_EDITOR_REFUSAL.to_string());
+            return true;
+        }
+        if self.reads_old_version() {
+            self.status_message = Some(glintdiff_core::refs::VERSION_EDITOR_REFUSAL.to_string());
             return true;
         }
         if self.config.target.is_checked_out() {
@@ -2775,62 +2679,57 @@ impl AppState {
         true
     }
 
-    /// Selects the next or previous visible file in the navigator.
-    pub fn select_adjacent_file(&mut self, delta: isize) {
-        let paths = self.ordered_visible_paths();
-        if paths.is_empty() {
-            return;
-        }
-        let cur = self
-            .selected_path
-            .as_deref()
-            .and_then(|p| paths.iter().position(|x| x == p))
-            .unwrap_or(0);
-        let next = (cur as isize + delta).clamp(0, (paths.len() - 1) as isize) as usize;
-        let next_path = paths[next].clone();
-        self.diff_opts.expanded_gaps.clear();
-        self.diff_opts.expand_all_context = false;
-        self.open_repo_file(&next_path, false);
-    }
-
     /// Marks the file in the pane Reviewed (or toggles back to Unreviewed), for the version on
     /// screen, in the diff and in the Source view alike.
     pub fn toggle_focused_file_reviewed(&mut self) {
         if self.browsing_is_read_only() {
             return;
         }
-        if self.switching_review {
-            self.status_message = Some("Switching to the commit…".to_string());
-            return;
-        }
         if self.shown_path().is_none() || !self.acts_on_shown_file() {
             return;
         }
-        let Some(path) = self.selected_path.clone() else {
-            return;
+        let reviewed = self.shown_change().is_some_and(|change| change.is_read());
+        let next = if reviewed {
+            ReviewStatus::Unreviewed
+        } else {
+            ReviewStatus::Reviewed
         };
-        let stored = match (self.shown_change(), &self.workspace) {
-            (Some(change), Some(ws)) => {
-                let next = match change.status {
-                    DerivedStatus::Reviewed => ReviewStatus::Unreviewed,
-                    _ => ReviewStatus::Reviewed,
-                };
-                ws.mark_shown_file(&change, next)
-                    .map_err(|e| format!("Save failed: {e}"))
-            }
-            (None, _) => Err(glintdiff_core::shown_file::mark_refusal(
-                &path,
+        if self.mark_shown_file(next) {
+            self.reload_shown_file();
+        }
+    }
+
+    /// Stores `status` for the file in the pane, for the version on screen, and asks for the
+    /// list again. The status bar says why it cannot be; the pane is not loaded again.
+    pub(crate) fn mark_shown_file(&mut self, status: ReviewStatus) -> bool {
+        if self.browsing_is_read_only() || !self.acts_on_shown_file() || self.part_refuses_mark() {
+            return false;
+        }
+        let Some(ws) = &self.workspace else {
+            return false;
+        };
+        let Some(change) = self.shown_change() else {
+            let path = self.selected_path.as_deref().unwrap_or_default();
+            self.status_message = Some(glintdiff_core::shown_file::mark_refusal(
+                path,
                 self.source_rev.is_some(),
                 self.entries.iter().any(|entry| entry.stat.path == path),
-            )),
-            (Some(_), None) => return,
+            ));
+            return false;
         };
-        if let Err(sentence) = stored {
-            self.status_message = Some(sentence);
-            return;
+        let outcome = ws.mark_shown_file(&change, status);
+        let stored = self.mark_stored(status, outcome);
+        if stored {
+            self.refresh_entries();
         }
-        self.refresh_entries();
-        self.load_again(&path);
+        stored
+    }
+
+    /// Loads the file in the pane again, for the marks that were just stored.
+    pub(crate) fn reload_shown_file(&mut self) {
+        if let Some(path) = self.shown_path().map(str::to_string) {
+            self.load_again(&path);
+        }
     }
 
     /// Marks a single hunk Reviewed (or toggles back to Unreviewed).
@@ -2838,14 +2737,10 @@ impl AppState {
         if self.browsing_is_read_only() {
             return;
         }
-        if self.switching_review {
-            self.status_message = Some("Switching to the commit…".to_string());
+        if self.focused.is_none() || !self.acts_on_focused_diff() || self.part_refuses_mark() {
             return;
         }
-        if self.focused.is_none() || !self.acts_on_focused_diff() {
-            return;
-        }
-        let Some(focused) = self.focused.clone() else {
+        let Some((ws, focused)) = self.workspace.as_ref().zip(self.focused.as_ref()) else {
             return;
         };
         let cur = focused
@@ -2858,20 +2753,19 @@ impl AppState {
         } else {
             ReviewStatus::Reviewed
         };
-        if let Some(ws) = &self.workspace {
-            let _ = ws.mark_shown_hunk(&focused.change(), hunk_index, next);
-        }
+        let outcome = ws.mark_shown_hunk(&focused.change(), hunk_index, next);
+        self.mark_stored(next, outcome);
         self.refresh_entries();
-        let path = focused.stat.path;
-        self.select_file(&path);
+        self.reload_shown_file();
     }
 
     /// Expands `+20` lines of context around a hidden gap in the focused file. Repo View
     /// shows one text and has no gaps; it says so.
     pub fn expand_gap(&mut self, gap_index: usize) {
-        if self.view() == WorkspaceView::Repo {
-            self.status_message =
-                Some(glintdiff_core::workspace_view::CONTEXT_IN_REPO_VIEW_MESSAGE.to_string());
+        if self.reads_text_of_files() {
+            self.status_message = Some(crate::frame_ui::tab_words(
+                glintdiff_core::workspace_view::CONTEXT_IN_REPO_VIEW_MESSAGE,
+            ));
             return;
         }
         // The gap is one of the diff in the pane, not of a file that is on its way.
@@ -2880,21 +2774,22 @@ impl AppState {
         }
         *self.diff_opts.expanded_gaps.entry(gap_index).or_insert(0) += 20;
         if let Some(path) = self.selected_path.clone() {
-            self.select_file(&path);
+            self.load_shown_diff(&path);
         }
     }
 
     /// Toggles full-file context expansion on the focused file. Repo View shows one text and
     /// has no context; it says so.
     pub fn toggle_full_context(&mut self) {
-        if self.view() == WorkspaceView::Repo {
-            self.status_message =
-                Some(glintdiff_core::workspace_view::CONTEXT_IN_REPO_VIEW_MESSAGE.to_string());
+        if self.reads_text_of_files() {
+            self.status_message = Some(crate::frame_ui::tab_words(
+                glintdiff_core::workspace_view::CONTEXT_IN_REPO_VIEW_MESSAGE,
+            ));
             return;
         }
         self.diff_opts.expand_all_context = !self.diff_opts.expand_all_context;
         if let Some(path) = self.selected_path.clone() {
-            self.select_file(&path);
+            self.load_shown_diff(&path);
         }
     }
 
@@ -2902,12 +2797,12 @@ impl AppState {
     /// marks the lines the options now call changed.
     pub fn toggle_whitespace(&mut self) {
         self.diff_opts.ignore_whitespace = !self.diff_opts.ignore_whitespace;
-        if self.view() == WorkspaceView::Repo {
+        if self.reads_text_of_files() {
             if let Some(path) = self.source_view.as_ref().map(|view| view.path.clone()) {
-                self.open_repo_file(&path, true);
+                self.load_again(&path);
             }
         } else if let Some(path) = self.selected_path.clone() {
-            self.select_file(&path);
+            self.load_shown_diff(&path);
         }
     }
 
@@ -2938,6 +2833,13 @@ impl AppState {
         self.open_composer_on(anchor, Some(h_idx));
     }
 
+    /// Whether [`Self::open_composer`] without a line and a hunk is about a line of the diff, the
+    /// first one its first hunk shows, and not about the file.
+    pub(crate) fn composes_on_first_hunk(&self) -> bool {
+        let hunks = self.focused.as_ref().map_or(0, |f| f.diff.hunks.len());
+        !self.preview.active && self.main_view_mode == MainViewMode::Diff && hunks > 0
+    }
+
     /// Opens the comment composer on exactly what is given: a line of one side of the file in
     /// the pane and the hunk it is in, either of which there may be none of. Without both the
     /// comment is on the file (on the branch, when no file is selected).
@@ -2950,7 +2852,9 @@ impl AppState {
         if self.selected_path.is_some() && !self.acts_on_shown_file() {
             return;
         }
-        if self.refuses_new_comment() {
+        let path = self.selected_path.clone();
+        let side = anchor.map(|(side, _)| side);
+        if self.refuses_new_comment() || self.part_refuses_comment(path.as_deref(), side) {
             return;
         }
         let hunk_hash = self
@@ -2968,7 +2872,6 @@ impl AppState {
         self.composer_side = anchor.map_or(DiffSide::New, |(side, _)| side);
 
         self.palette_open = false;
-        self.publish_open = false;
         self.theme_picker_open = false;
         self.about_open = false;
         self.composer_open = true;
@@ -2981,20 +2884,32 @@ impl AppState {
         self.pending_focus = Some(COMPOSER_INPUT_KEY);
     }
 
-    /// Whether a new comment is refused because Repo View writes no comments, changed file or
-    /// not, and says why. It comes before the review's own rule for a file it does not change.
+    /// Whether a new comment is refused because the text of a file takes none on All files,
+    /// changed or not, and says why. It comes before the review's own rule for a file it does
+    /// not change. The diff of a changed file is the review's wherever it shows.
     pub(crate) fn refuses_comment_in_repo_view(&mut self) -> bool {
         if self.view() != WorkspaceView::Repo {
             return false;
         }
-        self.status_message = Some(
-            if glintdiff_core::refs::is_read_only_browse(self.browse_ref()) {
-                glintdiff_core::refs::BROWSE_WRITE_REFUSAL
-            } else {
-                glintdiff_core::workspace_view::REPO_VIEW_COMMENT_REFUSAL
-            }
-            .to_string(),
-        );
+        if self.refuses_on_commit() {
+            return true;
+        }
+        if !self.reads_text_of_files() {
+            return false;
+        }
+        self.status_message = Some(crate::frame_ui::tab_words(if self.is_read_only_browse() {
+            glintdiff_core::refs::BROWSE_WRITE_REFUSAL
+        } else if self.reads_old_version() {
+            glintdiff_core::refs::VERSION_WRITE_REFUSAL
+        } else if self
+            .shown_path()
+            .is_some_and(|path| self.is_no_change(path))
+        {
+            // There is no change on Changed to comment on either.
+            return self.refuses_new_comment();
+        } else {
+            glintdiff_core::workspace_view::REPO_VIEW_COMMENT_REFUSAL
+        }));
         true
     }
 
@@ -3049,6 +2964,7 @@ impl AppState {
         let editing = EditTarget {
             id: comment.id,
             path: comment.path.clone(),
+            suggestion: false,
         };
         self.composer_line = comment.start_line;
         self.composer_side = comment.side;
@@ -3058,7 +2974,6 @@ impl AppState {
         self.composer_label = label;
         self.composer_editing = Some(editing);
         self.palette_open = false;
-        self.publish_open = false;
         self.theme_picker_open = false;
         self.about_open = false;
         self.composer_open = true;
@@ -3079,6 +2994,10 @@ impl AppState {
             blocking: self.composer_label.blocks(&self.comment_labels),
             body,
         };
+        if target.suggestion {
+            self.submit_edited_suggestion(target.id, &edit);
+            return;
+        }
         let outcome = ws.store.edit_comment(target.id, &edit);
         // A refused edit (the comment was published meanwhile) leaves the composer open with
         // its text.
@@ -3087,10 +3006,10 @@ impl AppState {
             self.composer_editing = None;
             self.composer_body = TextEdit::default();
         }
-        self.status_message = Some(match outcome {
-            Ok(EditOutcome::Edited) => "Saved the edited comment.".to_string(),
-            Ok(EditOutcome::Unchanged) => "Comment unchanged.".to_string(),
-            Err(e) => format!("Edit failed: {e}"),
+        self.say_outcome(match outcome {
+            Ok(EditOutcome::Edited) => Ok("Saved the edited comment.".to_string()),
+            Ok(EditOutcome::Unchanged) => Ok("Comment unchanged.".to_string()),
+            Err(e) => Err(format!("Edit failed: {e}")),
         });
         self.refresh_entries();
         if let Some(path) = self.selected_path.clone() {
@@ -3118,7 +3037,9 @@ impl AppState {
         }
         // The change list can have dropped the file while the composer was open; the draft
         // stays in the composer.
-        if self.refuses_new_comment() {
+        let side = self.composer_line.map(|_| self.composer_side);
+        let path = self.selected_path.clone();
+        if self.refuses_new_comment() || self.part_refuses_comment(path.as_deref(), side) {
             return;
         }
         let Some(ws) = &self.workspace else {
@@ -3205,20 +3126,18 @@ impl AppState {
     /// Opens the focused file at `line` in a desktop-aware external editor (detached, null stdio).
     pub fn open_in_editor(&mut self, line: u32) {
         // `line` is a line of the file in the pane.
-        if self.source_rev.is_some() {
-            self.status_message = Some(
-                "This is another commit's version of the file: the editor opens only the file \
-                 on disk. Ctrl-o returns to it."
-                    .to_string(),
-            );
-            return;
-        }
         if self.editor_unavailable()
+            || self.open_unread_in_editor()
             || !self.acts_on_shown_file()
             || self.refuse_editor_at_submodule()
         {
             return;
         }
+        self.launch_editor(line);
+    }
+
+    /// `$EDITOR` at `line` of the selected file, for a caller that knows the editor may open it.
+    pub(crate) fn launch_editor(&mut self, line: u32) {
         let (Some(ws), Some(rel)) = (&self.workspace, &self.selected_path) else {
             return;
         };
@@ -3235,7 +3154,7 @@ impl AppState {
                 self.status_message = Some(format!("Opened {rel}:{line} in {cmd}"));
             }
             Err(e) => {
-                self.status_message = Some(format!("Failed to launch {cmd}: {e}"));
+                self.say_failed(format!("Failed to launch {cmd}: {e}"));
             }
         }
     }
@@ -3267,7 +3186,7 @@ impl AppState {
         }
         self.nav_modifier_held = held;
         if held {
-            if self.view() == WorkspaceView::Repo {
+            if self.reads_text_of_files() {
                 self.ensure_source_identifiers();
             } else {
                 self.ensure_focused_identifiers();
@@ -3307,7 +3226,7 @@ impl AppState {
                 self.status_message = Some(format!("Opened {rel_path}:{line} in {cmd}"));
             }
             Err(e) => {
-                self.status_message = Some(format!("Failed to launch {cmd}: {e}"));
+                self.say_failed(format!("Failed to launch {cmd}: {e}"));
             }
         }
     }
@@ -3319,7 +3238,7 @@ impl AppState {
         let rows = self.diff_rows();
         match (rows.row_of_line(side, line), &self.focused) {
             (Some(row), Some(focused)) => self.main_row_key(&rows.key(row, focused)),
-            _ => diff_line_element_key(self.diff_layout, side, line),
+            _ => diff_line_element_key(self.shown_layout(), side, line),
         }
     }
 
@@ -3366,6 +3285,10 @@ impl AppState {
     /// on, or else to the top for a file it did not show before. Returns whether it asked for
     /// either.
     pub(crate) fn apply_pending_scroll(&mut self, tx: &mut Tx) -> bool {
+        if self.apply_place_scroll(tx) {
+            self.main_pane_was_moved();
+            return true;
+        }
         let top = std::mem::take(&mut self.pending_scroll_top);
         let then = self.pending_scroll_then.take();
         match self.pending_scroll_key.take() {
@@ -3380,6 +3303,7 @@ impl AppState {
             None if top => tx.scroll_to_instant(self.main_scroll_key(), 0.0, 0.0),
             None => return false,
         }
+        self.main_pane_was_moved();
         true
     }
 
@@ -3403,28 +3327,27 @@ impl AppState {
             view: self.view(),
             main_view_mode: self.main_view_mode,
             rev: self.config.target.range_head().map(str::to_string),
-            source_rev: self.source_rev.clone(),
+            source_rev: self.pane_rev().map(str::to_string),
+            tree: Some(self.repo_target()),
         })
     }
 
-    /// The document code navigation works on: the focused diff, or the source file in Repo
-    /// View.
+    /// The document code navigation works on: the diff in the pane, or the source file on All
+    /// files.
     pub fn nav_target(&self) -> Option<NavTarget> {
-        match self.view() {
-            WorkspaceView::Repo => self
-                .source_view
-                .clone()
-                .map(|view| NavTarget::Source(Box::new(view))),
-            WorkspaceView::Review => self
-                .focused
-                .clone()
-                .map(|view| NavTarget::Focused(Box::new(view))),
+        if self.reads_text_of_files() {
+            let source = self.source_view.clone();
+            source.map(|view| NavTarget::Source(Box::new(view)))
+        } else {
+            let focused = self.focused.clone();
+            focused.map(|view| NavTarget::Focused(Box::new(view)))
         }
     }
 
     /// Whether the main pane shows the Source view of `path`.
     fn source_view_shows(&self, path: &str) -> bool {
         self.main_view_mode == MainViewMode::Source
+            && self.pane_holds(MainViewMode::Source)
             && self.selected_path.as_deref() == Some(path)
             && self.source_view.as_ref().is_some_and(|sv| sv.path == path)
     }
@@ -3442,17 +3365,52 @@ impl AppState {
         self.trigger_code_nav(line, col, side, peek_only, tx);
     }
 
-    /// Confirms the currently highlighted item in the disambiguation picker.
-    pub fn confirm_def_picker(&mut self, tx: Option<&mut Tx>) {
-        let Some(picker) = self.def_picker.take() else {
+    /// Goes to a position of the jump history.
+    fn return_to_jump(&mut self, to: JumpLocation, tx: Option<&mut Tx>) {
+        if to.rev.as_deref() != self.config.target.range_head() {
+            self.status_message =
+                Some("The review changed since that position was saved.".to_string());
             return;
+        }
+        if to.main_view_mode == MainViewMode::Diff
+            && let Some(rev) = to.source_rev
+        {
+            self.return_to_commit_line(rev, to.path, to.side, to.line);
+            return;
+        }
+        self.restore_workspace_view(to.view);
+        let commit = |tree: &Option<DiffTarget>| {
+            let commit = tree.as_ref().and_then(file_time::commit_of);
+            commit.map(str::to_string)
         };
-        if let Some(chosen) = picker.matches.get(picker.selected).cloned() {
-            if picker.peek_only || !chosen.is_changed_file {
-                self.open_peek_snippet(&chosen);
-            } else {
-                self.navigate_to_target(chosen.path, chosen.line, chosen.side, true, tx);
-            }
+        let other_tree = commit(&to.tree) != commit(&Some(self.repo_target()));
+        let deleted = |s: &Self| {
+            let entry = s.entries.iter().find(|e| e.stat.path == to.path);
+            entry.is_some_and(|e| e.stat.kind == glintdiff_core::git::FileChangeKind::Deleted)
+        };
+        if to.main_view_mode != MainViewMode::Source {
+            self.navigate_to_diff_target(to.path, to.line, to.side, false, false, tx);
+        } else if let Some(rev) = to.source_rev {
+            self.jumps_to_version();
+            self.open_repo_file_at_rev(&to.path, &rev, to.line);
+            return;
+        } else if self.view() != WorkspaceView::Repo {
+            self.open_repo_file(&to.path, true);
+            self.active_diff_cursor = Some((to.side, to.line, None));
+            self.pending_scroll_key = Some(self.source_line_key(to.line));
+        } else if let Some(tree) = to.tree.clone().filter(|_| other_tree && !deleted(self)) {
+            // Code read another commit then: its line is worked out for the tree of now.
+            self.open_line_of_tree(&to.path, to.line, tree);
+            return;
+        } else {
+            // Repo View reads one text: the jump's own machinery keeps the line when the file
+            // still has to be loaded, as it does for a symbol. An older version in the pane, or
+            // on its way there, gives way to the one of now.
+            self.navigate_to_line_now(to.path, to.line, None, false, tx);
+            return;
+        }
+        if other_tree {
+            self.status_message = Some(file_time::LINE_OF_ANOTHER_VERSION.to_string());
         }
     }
 
@@ -3462,30 +3420,7 @@ impl AppState {
             return;
         };
         if let Some(prev) = self.jump_history.go_back(cur) {
-            if prev.rev.as_deref() != self.config.target.range_head() {
-                self.status_message =
-                    Some("The review changed since that position was saved.".to_string());
-                return;
-            }
-            self.restore_workspace_view(prev.view);
-            if prev.main_view_mode == MainViewMode::Source {
-                match prev.source_rev.clone() {
-                    Some(rev) => self.open_repo_file_at_rev(&prev.path, &rev, prev.line),
-                    // Repo View reads one text: the jump's own machinery keeps the line when
-                    // the file still has to be loaded, as it does for a symbol. A pane on
-                    // another commit's version reads the file on disk again below.
-                    None if self.view() == WorkspaceView::Repo && self.source_rev.is_none() => {
-                        self.navigate_to_target(prev.path, prev.line, prev.side, false, tx);
-                    }
-                    None => {
-                        self.open_repo_file(&prev.path, true);
-                        self.active_diff_cursor = Some((prev.side, prev.line, None));
-                        self.pending_scroll_key = Some(self.source_line_key(prev.line));
-                    }
-                }
-            } else {
-                self.navigate_to_diff_target(prev.path, prev.line, prev.side, false, false, tx);
-            }
+            self.return_to_jump(prev, tx);
         } else {
             self.status_message = Some("Jump history: at oldest location".to_string());
         }
@@ -3497,41 +3432,10 @@ impl AppState {
             return;
         };
         if let Some(next) = self.jump_history.go_forward(cur) {
-            if next.rev.as_deref() != self.config.target.range_head() {
-                self.status_message =
-                    Some("The review changed since that position was saved.".to_string());
-                return;
-            }
-            self.restore_workspace_view(next.view);
-            if next.main_view_mode == MainViewMode::Source {
-                match next.source_rev.clone() {
-                    Some(rev) => self.open_repo_file_at_rev(&next.path, &rev, next.line),
-                    // Repo View reads one text: the jump's own machinery keeps the line when
-                    // the file still has to be loaded, as it does for a symbol. A pane on
-                    // another commit's version reads the file on disk again below.
-                    None if self.view() == WorkspaceView::Repo && self.source_rev.is_none() => {
-                        self.navigate_to_target(next.path, next.line, next.side, false, tx);
-                    }
-                    None => {
-                        self.open_repo_file(&next.path, true);
-                        self.active_diff_cursor = Some((next.side, next.line, None));
-                        self.pending_scroll_key = Some(self.source_line_key(next.line));
-                    }
-                }
-            } else {
-                self.navigate_to_diff_target(next.path, next.line, next.side, false, false, tx);
-            }
+            self.return_to_jump(next, tx);
         } else {
             self.status_message = Some("Jump history: at newest location".to_string());
         }
-    }
-
-    /// Returns filtered entries honoring `nav_filter`.
-    pub fn filtered_entries(&self) -> Vec<&ReviewedFileEntry> {
-        self.entries
-            .iter()
-            .filter(|e| self.nav_filter.admits(e))
-            .collect()
     }
 
     /// Returns ordered repo-relative paths currently visible in the navigator: the files of
@@ -3597,17 +3501,11 @@ impl AppState {
                     out.push(PaletteEntry {
                         group: PaletteGroup::Files,
                         label: e.stat.path.clone(),
-                        hint: Some(if !e.stat.has_counts() {
-                            // The line counts have not arrived yet.
-                            format!("{} …", e.stat.kind.badge())
-                        } else {
-                            format!(
-                                "{} +{} -{}",
-                                e.stat.kind.badge(),
-                                e.stat.additions,
-                                e.stat.deletions
-                            )
-                        }),
+                        hint: Some(format!(
+                            "{} {}",
+                            e.stat.kind.badge(),
+                            glintdiff_core::preview::changed_text(&e.stat)
+                        )),
                         action: PaletteAction::SelectFile(e.stat.path.clone()),
                     });
                 }
@@ -3683,6 +3581,11 @@ impl AppState {
         if has_repo {
             commands.extend([
                 (
+                    "Choose What Is Shown of the Changes…",
+                    Some("m"),
+                    PaletteAction::ChooseScope,
+                ),
+                (
                     "Mode: Branch + Working Tree",
                     Some("default"),
                     PaletteAction::SetTarget(DiffTarget::BranchAndWorkingTree),
@@ -3708,43 +3611,58 @@ impl AppState {
                     PaletteAction::ToggleLayout,
                 ),
                 (
-                    "Toggle Ignore Whitespace",
+                    "Toggle Hide Whitespace",
                     Some("w"),
                     PaletteAction::ToggleWhitespace,
                 ),
                 (
-                    "Toggle Side Panel",
-                    Some("i"),
-                    PaletteAction::ToggleInspector,
-                ),
-                ("Browse at Ref", Some("Enter"), PaletteAction::BrowseAtRef),
-                (
-                    "Compare Ref with Base",
-                    Some("c"),
-                    PaletteAction::CompareRef,
+                    "Show Overview",
+                    Some("1"),
+                    PaletteAction::ShowTab(frame_ui::WindowTab::Overview),
                 ),
                 (
-                    "View Branch Commits",
-                    Some("v"),
-                    PaletteAction::ViewBranchCommits,
+                    "Show Changed Files",
+                    Some("2"),
+                    PaletteAction::ShowTab(frame_ui::WindowTab::Changes),
                 ),
                 (
-                    "Return to Working Tree",
+                    "Show Commits",
+                    Some("3"),
+                    PaletteAction::ShowTab(frame_ui::WindowTab::History),
+                ),
+                (
+                    "Show All Files",
+                    Some("4"),
+                    PaletteAction::ShowTab(frame_ui::WindowTab::Code),
+                ),
+                ("Toggle File List", Some("b"), PaletteAction::ToggleFileList),
+                ("Reset Pane Sizes", None, PaletteAction::ResetPaneSizes),
+                ("Go to Outline", Some("gs"), PaletteAction::GoToOutline),
+                ("Show or Hide Outline", None, PaletteAction::ToggleOutline),
+                (
+                    "Expand or Collapse the Strip",
+                    Some(strip_ui::STRIP_SHORTCUT),
+                    PaletteAction::ToggleStrip,
+                ),
+                (
+                    "Outline: Changed or All Symbols",
+                    Some("a"),
+                    PaletteAction::ChangedOrAllSymbols,
+                ),
+                ("Toggle Comments", Some("i"), PaletteAction::ToggleComments),
+                ("Toggle Side Panel", None, PaletteAction::ToggleInspector),
+                (
+                    "Back to the Review",
                     Some("Esc"),
-                    PaletteAction::ReturnToWorkingTree,
+                    PaletteAction::BackToReview,
                 ),
                 (
-                    "Switch to Repo View",
-                    Some("\\ / gv"),
-                    PaletteAction::SwitchWorkspaceView(WorkspaceView::Repo),
+                    "Show This Line in All Files or Back in the Review",
+                    Some("\\"),
+                    PaletteAction::CrossOver,
                 ),
                 (
-                    "Switch to Review View",
-                    Some("\\ / gv"),
-                    PaletteAction::SwitchWorkspaceView(WorkspaceView::Review),
-                ),
-                (
-                    "Switch Worktree…",
+                    "Switch Worktree or Branch…",
                     Some("gw"),
                     PaletteAction::SwitchWorktree,
                 ),
@@ -3760,7 +3678,7 @@ impl AppState {
                     PaletteAction::FindReferences,
                 ),
                 (
-                    "Filter Files by Path",
+                    "Filter Files by Name or Folder",
                     Some("gF"),
                     PaletteAction::FilterFilesByPath,
                 ),
@@ -3780,6 +3698,18 @@ impl AppState {
                     PaletteAction::ClearFileFilters,
                 ),
             ]);
+            if self.view() == WorkspaceView::Review || self.reads_commit() {
+                commands.extend(self.list_orders().iter().map(|&order| {
+                    let name = match order {
+                        NavViewMode::TriageGroups => "Order: Groups",
+                        NavViewMode::DirectoryTree => "Order: Folders",
+                        NavViewMode::FlatChurn => "Order: Largest Change First",
+                        NavViewMode::FlatPath => "Order: By Path",
+                        NavViewMode::FlatUnreviewed => "Order: Unreviewed First",
+                    };
+                    (name, Some("t"), PaletteAction::SetListOrder(order))
+                }));
+            }
             // Code Mode is offered only where it can be.
             if self.code_mode_offered() {
                 commands.push((
@@ -3840,9 +3770,14 @@ impl AppState {
                     PaletteAction::SyncExternal,
                 ),
                 (
-                    "Publish PR Review (Confirm Modal)",
+                    "Finish Review… (Publish to the Pull Request)",
                     Some("P"),
                     PaletteAction::OpenPublishModal,
+                ),
+                (
+                    "Hand Off Comments… (Copy as Prompt, Export)",
+                    None,
+                    PaletteAction::HandOff,
                 ),
                 (
                     "Ask Review Assistant",
@@ -3876,6 +3811,16 @@ impl AppState {
                 ),
                 ("Reload Repository", Some("r"), PaletteAction::Reload),
             ]);
+            if self.jump_history.can_go_back() {
+                commands.push((
+                    "Back to Where You Were",
+                    Some("Ctrl+O"),
+                    PaletteAction::JumpBack,
+                ));
+            }
+            if self.jump_history.can_go_forward() {
+                commands.push(("Forward Again", Some("Ctrl+I"), PaletteAction::JumpForward));
+            }
             if self.overview_rail_enabled() && !self.preview.active {
                 commands.push((
                     "Focus Overview Rail",
@@ -3889,6 +3834,17 @@ impl AppState {
             Some("#"),
             PaletteAction::OpenPullRequest,
         ));
+
+        for (label, hint, action) in self.item_palette_entries() {
+            if q.is_empty() || label.to_lowercase().contains(&q) {
+                out.push(PaletteEntry {
+                    group: PaletteGroup::Commands,
+                    label,
+                    hint,
+                    action,
+                });
+            }
+        }
 
         for (label, hint, action) in commands {
             if repo_view && repo_view_palette_action(&action) {
@@ -3927,28 +3883,33 @@ impl AppState {
         if self.can_close_repository() {
             file.push((
                 "Close Repository".to_string(),
-                Some("Home / Start Page".to_string()),
+                Some("Home".to_string()),
                 PaletteAction::CloseRepository,
             ));
         }
         if self.workspace.is_some() {
             file.push((
-                "Show Start Page".to_string(),
-                Some("Home".to_string()),
-                PaletteAction::ShowStartPage,
+                "Show Home".to_string(),
+                Some(home_ui::HOME_KEY_LABEL.to_string()),
+                PaletteAction::ShowHome,
             ));
         }
         file.push((
             "Review Queue".to_string(),
-            Some(queue_page_ui::QUEUE_PAGE_KEY_LABEL.to_string()),
+            Some(home_ui::HOME_KEY_LABEL.to_string()),
             PaletteAction::ShowReviewQueue,
         ));
         if self.review_queue_enabled() {
             file.push((
                 "Refresh Review Queue".to_string(),
-                // `r` refreshes on Home and on the page; in a review it reloads.
-                Some("r on the queue".to_string()),
+                // In a review the key reloads.
+                Some("r on Home".to_string()),
                 PaletteAction::RefreshReviewQueue,
+            ));
+            file.push((
+                "Filter Pull Requests…".to_string(),
+                Some("F on Home".to_string()),
+                PaletteAction::FilterReviewQueue,
             ));
             file.push((
                 "Next in Review Queue".to_string(),
@@ -3958,7 +3919,9 @@ impl AppState {
         }
         for (label, hint, action) in file {
             let matches = |text: &str| text.to_ascii_lowercase().contains(&q);
-            if q.is_empty() || matches(&label) || hint.as_deref().is_some_and(matches) {
+            // Home is where the app starts, and is looked for by that word too.
+            let also = matches!(action, PaletteAction::ShowHome) && matches("start page");
+            if q.is_empty() || also || matches(&label) || hint.as_deref().is_some_and(matches) {
                 out.push(PaletteEntry {
                     group: PaletteGroup::Commands,
                     label,
@@ -4023,10 +3986,10 @@ impl AppState {
         );
         self.theme_spec = res.requested;
         self.refresh_mermaid_theme(system_dark);
-        self.status_message = Some(
-            res.fallback_warning
-                .unwrap_or_else(|| format!("Theme: {}", res.theme.label)),
-        );
+        self.say_outcome(match res.fallback_warning {
+            Some(warning) => Err(warning),
+            None => Ok(format!("Theme: {}", res.theme.label)),
+        });
     }
 
     /// Cycles live to the next available built-in or user theme in `theme_registry`.
@@ -4042,7 +4005,7 @@ impl AppState {
         self.palette_query = TextEdit::default();
         self.palette_index = 0;
 
-        // A command that acts on the review takes the start page away first; the ones that
+        // A command that acts on the review takes Home away first; the ones that
         // belong to the page, or open a dialog over it, leave it in place.
         let stays_on_page = matches!(
             &action,
@@ -4058,34 +4021,76 @@ impl AppState {
                 | PaletteAction::OpenThemePicker
                 | PaletteAction::SelectTheme(_)
                 | PaletteAction::CloseRepository
-                | PaletteAction::ShowStartPage
+                | PaletteAction::ShowHome
                 | PaletteAction::ShowReviewQueue
                 | PaletteAction::RefreshReviewQueue
+                | PaletteAction::FilterReviewQueue
+                | PaletteAction::ResetPaneSizes
+                | PaletteAction::GoToOutline
+                | PaletteAction::ToggleOutline
+                | PaletteAction::ToggleStrip
+                | PaletteAction::ChangedOrAllSymbols
         );
-        if self.start_page_open && !stays_on_page {
-            self.close_start_page();
+        if !stays_on_page {
+            self.close_home();
         }
-        if self.queue.page.open && !stays_on_page {
-            self.close_review_queue_page();
+
+        // What acts on the file in the pane needs a tab that shows one.
+        let acts_on_file = matches!(
+            &action,
+            PaletteAction::ToggleLayout
+                | PaletteAction::ToggleWhitespace
+                | PaletteAction::TogglePreview
+                | PaletteAction::OpenCommentComposer
+                | PaletteAction::GoToDefinition
+                | PaletteAction::PeekDefinition
+                | PaletteAction::FindInFile
+                | PaletteAction::FindReferences
+                | PaletteAction::FocusOverviewRail
+                | PaletteAction::ToggleFileTime
+                | PaletteAction::OlderVersion
+                | PaletteAction::NewerVersion
+                | PaletteAction::OpenVersionCommit
+                | PaletteAction::BrowseAtVersion
+        );
+        if acts_on_file && !self.acts_on_tab_file() {
+            return;
         }
 
         match action {
-            PaletteAction::SelectFile(path) => self.open_repo_file(&path, false),
+            PaletteAction::SelectFile(path) => {
+                self.show_file_tab();
+                self.open_repo_file(&path, false);
+            }
             PaletteAction::JumpToSymbol { path, line } => {
                 self.navigate_to_target(path, line, DiffSide::New, true, None);
             }
-            PaletteAction::SetTarget(target) => {
-                self.set_target(target);
-            }
+            PaletteAction::SwitchToItem(id) => self.switch_to_item(id),
+            PaletteAction::CloseItem(id) => self.close_item(id),
+            PaletteAction::SetTarget(target) => self.request_target_switch(target),
             PaletteAction::OpenPullRequest => self.open_pull_request_prompt(),
-            PaletteAction::ToggleLayout => self.diff_layout = self.diff_layout.toggle(),
+            PaletteAction::ToggleLayout => self.toggle_layout(),
             PaletteAction::ToggleWhitespace => self.toggle_whitespace(),
             PaletteAction::TogglePreview => self.toggle_preview(),
-            PaletteAction::ToggleInspector => {
-                self.inspector_open = !self.inspector_open;
-                self.settle_focus();
+            PaletteAction::ToggleInspector => self.toggle_side_panel(),
+            PaletteAction::ToggleComments => self.toggle_comments(),
+            PaletteAction::ToggleFileList => self.toggle_file_list(),
+            PaletteAction::ResetPaneSizes => self.reset_pane_lines(),
+            PaletteAction::GoToOutline => self.go_to_outline(),
+            PaletteAction::ToggleOutline => self.toggle_outline(),
+            PaletteAction::ToggleStrip => self.toggle_strip(),
+            PaletteAction::ChangedOrAllSymbols => {
+                self.switch_changed_symbols();
             }
-            PaletteAction::SwitchWorkspaceView(view) => self.switch_workspace_view(view, None),
+            PaletteAction::ShowTab(tab) => self.show_tab(tab, None),
+            PaletteAction::CrossOver => self.cross_over(None),
+            PaletteAction::JumpBack => self.jump_back(None),
+            PaletteAction::JumpForward => self.jump_forward(None),
+            PaletteAction::ToggleFileTime => self.toggle_file_time(),
+            PaletteAction::OlderVersion => self.step_file_time(true),
+            PaletteAction::NewerVersion => self.step_file_time(false),
+            PaletteAction::OpenVersionCommit => self.open_commit_of_version(),
+            PaletteAction::BrowseAtVersion => self.browse_at_version(),
             PaletteAction::CycleTheme => self.cycle_theme(true),
             PaletteAction::OpenThemePicker => self.open_theme_picker(true),
             PaletteAction::SelectTheme(spec) => self.set_theme(spec, true),
@@ -4096,59 +4101,32 @@ impl AppState {
             PaletteAction::OpenCommentComposer => self.open_composer(None, None),
             PaletteAction::SyncExternal => self.sync_external(),
             PaletteAction::OpenPublishModal => self.open_publish_modal(),
+            PaletteAction::HandOff => self.open_hand_off(),
+            PaletteAction::ChooseScope => {
+                self.show_tab(frame_ui::WindowTab::Changes, None);
+                self.toggle_scope_menu();
+            }
             PaletteAction::OpenAssistant => self.open_assistant(),
             PaletteAction::AssistantQuickAction(action) => {
                 self.run_assistant_quick_action(action);
             }
             PaletteAction::Reload => self.reload_repo(),
             PaletteAction::OpenRepository => self.choose_repository(),
-            PaletteAction::SwitchWorktree => self.open_worktree_switcher(),
-            PaletteAction::BrowseAtRef => {
-                if self.branches_shown() {
-                    self.branch_activate();
-                } else {
-                    self.status_message =
-                        Some("Open the Branches navigator to browse a ref.".to_string());
-                }
-            }
-            PaletteAction::CompareRef => {
-                if self.branches_shown() {
-                    self.branch_compare();
-                } else {
-                    self.status_message =
-                        Some("Open the Branches navigator to compare a ref.".to_string());
-                }
-            }
-            PaletteAction::ViewBranchCommits => {
-                if self.branches_shown() {
-                    self.branch_view_commits();
-                } else {
-                    self.status_message =
-                        Some("Open the Branches navigator to show a branch's commits.".to_string());
-                }
-            }
-            PaletteAction::ReturnToWorkingTree => {
-                if self.is_read_only_browse() {
-                    self.return_to_working_tree();
-                } else {
-                    self.status_message = Some("The working tree is already shown.".to_string());
-                }
-            }
+            PaletteAction::SwitchWorktree => self.open_switcher(),
+            PaletteAction::BackToReview => self.back_to_review(None),
             PaletteAction::ToggleAssistantMode => self.toggle_assistant_mode(),
             PaletteAction::ShowPermissionRequest => self.show_permission_request(),
             PaletteAction::OpenRecent(path) => self.open_recent(&path),
             PaletteAction::ClearRecent => self.clear_recents(),
             PaletteAction::CloseRepository => self.close_repository(),
-            PaletteAction::ShowStartPage => {
-                // Home is under the page: the page goes, as with the title bar's button.
-                if self.queue.page.open {
-                    self.show_home_from_queue_page();
-                } else if !self.start_page_open {
-                    self.toggle_start_page();
+            PaletteAction::ShowHome => {
+                if !self.home.open || self.settings.open {
+                    self.toggle_home();
                 }
             }
-            PaletteAction::ShowReviewQueue => self.open_review_queue_page(),
+            PaletteAction::ShowReviewQueue => self.show_review_queue(),
             PaletteAction::RefreshReviewQueue => self.refresh_review_queue_on_home(),
+            PaletteAction::FilterReviewQueue => self.show_filter_menu_on_home(),
             PaletteAction::NextInReviewQueue => self.next_in_review_queue(),
             PaletteAction::GoToDefinition => {
                 if self.acts_on_drawn_rows() {
@@ -4164,6 +4142,7 @@ impl AppState {
             PaletteAction::FindInFile => self.open_find_in_file(),
             PaletteAction::FindReferences => self.open_references(None),
             PaletteAction::FilterFilesByPath => self.focus_tree_filter(),
+            PaletteAction::SetListOrder(order) => self.set_list_order(order),
             PaletteAction::CycleFileLanguage => self.cycle_tree_language(),
             PaletteAction::ToggleGeneratedFiles => self.toggle_hide_generated(),
             PaletteAction::ClearFileFilters => self.clear_tree_filters(),
@@ -4201,302 +4180,9 @@ impl AppState {
         false
     }
 
-    /// Returns the active animation configuration (live draft while Settings is open).
+    /// How the window moves.
     pub fn effective_animations(&self) -> &AnimationConfig {
-        if self.settings.open {
-            &self.settings.draft.ui.animations
-        } else {
-            &self.app_config.ui.animations
-        }
-    }
-
-    /// Opens the interactive Settings dialog, preserving current reading viewport and drafts.
-    pub fn open_settings(&mut self) {
-        self.palette_open = false;
-        self.composer_open = false;
-        self.publish_open = false;
-        self.theme_picker_open = false;
-        self.about_open = false;
-
-        let mut draft = self.app_config.clone();
-        draft.ui.theme = self.theme_spec.clone();
-        draft.ui.inspector_open = self.inspector_open;
-        draft.diff.context_lines = self.diff_opts.context_lines;
-        draft.diff.ignore_whitespace = self.diff_opts.ignore_whitespace;
-
-        // The draft carries session state (a `--theme` flag, view toggles), so rows where it
-        // differs from the saved config start out as session overrides.
-        self.settings.tracker =
-            glintdiff_core::settings_changes::ChangeTracker::new(&self.app_config, &draft);
-        self.settings.modified_only = false;
-        // Settings opens at General, as the terminal app's does; a caller that wants another
-        // section picks it after this.
-        self.settings.section = crate::settings::SettingsSection::General;
-        self.settings.draft = draft;
-        self.settings.original = self.app_config.clone();
-        self.settings.original_theme_spec = self.theme_spec.clone();
-        self.settings.original_diff_opts = self.diff_opts.clone();
-        self.settings.original_inspector_open = self.inspector_open;
-        self.settings.search_query = TextEdit::default();
-        self.settings.sync_text_edits_from_draft();
-        let fonts = self.settings.draft.ui.fonts.clone();
-        self.fonts_ui.sync_from(&fonts);
-        self.open_patterns();
-        self.open_trusted();
-        self.open_comment_labels();
-        self.open_queue_views();
-        self.settings.open = true;
-        self.revalidate_settings();
-    }
-
-    /// Re-validates the Settings draft against available themes and secrets invariants.
-    pub fn revalidate_settings(&mut self) {
-        let theme_ids: Vec<&str> = self
-            .theme_registry
-            .list()
-            .into_iter()
-            .map(|t| t.id.as_str())
-            .collect();
-        self.settings.validation_errors = self.settings.draft.validate(Some(&theme_ids));
-    }
-
-    /// Applies live-previewable Settings options (theme, inspector, diff options) without
-    /// discarding drafts or shifting the focused file.
-    pub fn apply_settings_live_preview(&mut self, system_dark: bool) {
-        self.revalidate_settings();
-        if self.theme_spec != self.settings.draft.ui.theme {
-            let spec = self.settings.draft.ui.theme.clone();
-            self.preview_theme_spec(&spec, system_dark);
-        }
-        self.inspector_open = self.settings.draft.ui.inspector_open;
-        self.refresh_mermaid_theme(system_dark);
-
-        let diff_changed = self.diff_opts.context_lines != self.settings.draft.diff.context_lines
-            || self.diff_opts.ignore_whitespace != self.settings.draft.diff.ignore_whitespace;
-        if diff_changed {
-            self.diff_opts.context_lines = self.settings.draft.diff.context_lines;
-            self.diff_opts.ignore_whitespace = self.settings.draft.diff.ignore_whitespace;
-            if let Some(path) = self.selected_path.clone()
-                && self.main_view_mode == MainViewMode::Diff
-            {
-                self.select_file(&path);
-            }
-        }
-    }
-
-    /// Cancels Settings and reverts all unsaved live previews.
-    pub fn cancel_settings(&mut self) {
-        if !self.settings.open {
-            return;
-        }
-        self.settings.open = false;
-        // A check of the draft's channel is not about the channel that stays.
-        self.updates.sync_config(&self.app_config);
-        self.theme_spec = self.settings.original_theme_spec.clone();
-        self.refresh_mermaid_theme(self.system_dark.get());
-        self.inspector_open = self.settings.original_inspector_open;
-        let diff_changed = self.diff_opts != self.settings.original_diff_opts;
-        self.diff_opts = self.settings.original_diff_opts.clone();
-        if diff_changed
-            && let Some(path) = self.selected_path.clone()
-            && self.main_view_mode == MainViewMode::Diff
-        {
-            self.select_file(&path);
-        }
-        // Patterns and trust are stored when they are changed: Cancel leaves them.
-        let mut said = "Settings canceled (changes reverted).".to_string();
-        for (changed, note) in [
-            (
-                self.patterns_ui.form.changed,
-                glintdiff_core::autolink_settings::CANCEL_NOTE,
-            ),
-            (
-                self.trusted.list().changed(),
-                glintdiff_core::trusted_worktrees::CANCEL_NOTE,
-            ),
-        ] {
-            if changed {
-                said.push(' ');
-                said.push_str(note);
-            }
-        }
-        self.status_message = Some(said);
-    }
-
-    /// Resets the Settings draft to `AppConfig::default()` with live preview.
-    pub fn reset_settings_to_defaults(&mut self, system_dark: bool) {
-        let settings = &mut self.settings;
-        settings
-            .tracker
-            .reset_all(&mut settings.draft, &mut settings.providers);
-        self.settings.sync_text_edits_from_forms();
-        let fonts = self.settings.draft.ui.fonts.clone();
-        self.fonts_ui.sync_from(&fonts);
-        self.apply_settings_live_preview(system_dark);
-        self.status_message = Some("Draft reset to defaults (click Save to persist).".to_string());
-    }
-
-    /// Shows the draft in every Settings input after it changed from outside the inputs, then
-    /// applies the live preview.
-    fn settings_draft_restored(&mut self, system_dark: bool) {
-        self.settings.sync_text_edits_from_forms();
-        let fonts = self.settings.draft.ui.fonts.clone();
-        self.fonts_ui.sync_from(&fonts);
-        self.apply_settings_live_preview(system_dark);
-    }
-
-    /// Resets one setting of the Settings draft to its default, with live preview.
-    pub fn reset_setting(
-        &mut self,
-        id: glintdiff_core::settings_changes::SettingId,
-        system_dark: bool,
-    ) {
-        self.settings.sync_draft_from_text_edits();
-        let settings = &mut self.settings;
-        settings
-            .tracker
-            .reset_to_default(&mut settings.draft, &mut settings.providers, id);
-        self.settings_draft_restored(system_dark);
-        self.status_message = Some(format!(
-            "Reset {id} to its default (click Save to persist)."
-        ));
-    }
-
-    /// Reverts one setting of the Settings draft to its saved value, with live preview.
-    pub fn revert_setting(
-        &mut self,
-        id: glintdiff_core::settings_changes::SettingId,
-        system_dark: bool,
-    ) {
-        self.settings.sync_draft_from_text_edits();
-        let settings = &mut self.settings;
-        settings
-            .tracker
-            .revert_to_saved(&mut settings.draft, &mut settings.providers, id);
-        self.settings_draft_restored(system_dark);
-        self.status_message = Some(format!("Reverted {id} to its saved value."));
-    }
-
-    /// Removes one config table entry from the Settings draft.
-    pub fn reset_settings_entry(
-        &mut self,
-        table: glintdiff_core::settings_changes::EntryTable,
-        name: &str,
-        system_dark: bool,
-    ) {
-        let settings = &mut self.settings;
-        settings
-            .tracker
-            .reset_entry(&mut settings.draft, table, name);
-        self.settings_draft_restored(system_dark);
-        self.status_message =
-            Some("Entry will be removed from config.toml (click Save to persist).".to_string());
-    }
-
-    /// Restores one config table entry of the Settings draft to what is saved.
-    pub fn revert_settings_entry(
-        &mut self,
-        table: glintdiff_core::settings_changes::EntryTable,
-        name: &str,
-        system_dark: bool,
-    ) {
-        let settings = &mut self.settings;
-        settings
-            .tracker
-            .revert_entry(&mut settings.draft, table, name);
-        self.settings_draft_restored(system_dark);
-        self.status_message = Some("Entry restored to its saved value.".to_string());
-    }
-
-    /// Resets every setting of one Settings section to its default, with live preview.
-    pub fn reset_settings_section(
-        &mut self,
-        section: settings::SettingsSection,
-        system_dark: bool,
-    ) {
-        if !section.changes_section().tracks_changes() {
-            self.status_message = Some(glintdiff_core::autolink_settings::RESET_NOTE.to_string());
-            return;
-        }
-        self.settings.sync_draft_from_text_edits();
-        let settings = &mut self.settings;
-        settings.tracker.reset_section(
-            &mut settings.draft,
-            &mut settings.providers,
-            section.changes_section(),
-        );
-        self.settings_draft_restored(system_dark);
-        self.status_message = Some(format!(
-            "{} reset to defaults (click Save to persist).",
-            section.label()
-        ));
-    }
-
-    /// Validates and atomically persists Settings to `config.toml` (or test override path).
-    pub fn save_settings(&mut self, system_dark: bool) -> bool {
-        self.settings.sync_draft_from_text_edits();
-        self.revalidate_settings();
-        if let Some(first) = self
-            .settings
-            .validation_errors
-            .iter()
-            .find(|issue| blocks_settings_save(issue))
-        {
-            self.status_message = Some(format!(
-                "Cannot save settings ({}): {}",
-                first.field, first.message
-            ));
-            return false;
-        }
-
-        let to_save = self.settings.draft.clone();
-        let save_res = match &self.settings.config_path_override {
-            Some(path) => ConfigPaths::for_file(path).save(&to_save),
-            None => self.config_paths.save(&to_save),
-        };
-
-        match save_res {
-            Ok(saved) => {
-                // A saved default replaces what the session remembered.
-                if self.app_config.diff.preview != to_save.diff.preview {
-                    self.preview.modes = to_save.diff.preview;
-                }
-                let remembers = self.app_config.ui.remember_recent_repositories;
-                let remembers_changed = remembers != to_save.ui.remember_recent_repositories;
-                let github_changed = self.app_config.github != to_save.github;
-                let queue_was = self.app_config.review_queue.clone();
-                let queue_changed = queue_was != to_save.review_queue;
-                self.app_config = to_save;
-                // Code Mode turned off stops its agent before anything else.
-                self.keep_code_mode_valid();
-                self.updates.sync_config(&self.app_config);
-                self.comment_labels = self.app_config.comments.labels();
-                // A sign-in or another backend can answer what could not be fetched.
-                self.link_card.previews.clear_cache();
-                self.apply_settings_live_preview(system_dark);
-                self.settings.open = false;
-                self.status_message = Some(saved.message());
-                if remembers_changed {
-                    // Turned off, the list is deleted with the save that says so.
-                    self.recent_setting_saved();
-                }
-                if queue_changed {
-                    if github_changed && self.review_queue_enabled() {
-                        self.queue.queue.reset_freshness();
-                        self.queue_details_reset();
-                    }
-                    // Turned off, the queue's saved list is deleted too.
-                    self.review_queue_setting_saved(queue_was.enabled);
-                } else if github_changed {
-                    self.review_queue_github_setting_saved();
-                }
-                true
-            }
-            Err(e) => {
-                self.status_message = Some(format!("Failed to save settings: {e}"));
-                false
-            }
-        }
+        &self.app_config.ui.animations
     }
 }
 
@@ -4520,8 +4206,14 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     let core_theme = s.resolved_theme(system_dark);
     let theme = GuiTheme::from_core(&core_theme)
-        .with_fonts(ResolvedFonts::from_config(s.effective_fonts()));
+        .with_fonts(ResolvedFonts::from_config(&s.effective_fonts()));
     let kit = theme.kit();
+    cx.help_look(tooltips::look(s, &theme, &kit, cx.window_width()));
+    s.frame.window_width.set(cx.window_width());
+    s.outline.window_height.set(cx.window_height());
+    s.fit_strip(&theme.fonts);
+    s.no_file_head_yet();
+    s.home.set_width(cx.window_width() - s.strip_width());
     let mut insets = cx.chrome_insets();
     insets.leading = insets.leading.max(cx.titlebar_inset());
     views::render_app(s, &theme, &kit, insets, system_dark, system_reduced_motion)
@@ -4552,24 +4244,6 @@ pub fn search_setting_key(e: &KeyEvent) -> Option<bool> {
     }
 }
 
-/// Flips one setting of the search dialog's query (`regex` or case) and stops the run its old
-/// rows came from.
-pub fn toggle_search_option(s: &mut AppState, regex: bool) {
-    let Some(search) = &mut s.search else {
-        return;
-    };
-    let Some(mut query) = search.query().cloned() else {
-        return;
-    };
-    if regex {
-        query.options.regex = !query.options.regex;
-    } else {
-        query.options.case_sensitive = !query.options.case_sensitive;
-    }
-    search.set_query(query);
-    s.background.cancel_search();
-}
-
 /// Flips one setting of the find bar's query and finds its matches again.
 pub fn toggle_find_option(s: &mut AppState, regex: bool) {
     let Some(find) = &mut s.find else {
@@ -4581,12 +4255,6 @@ pub fn toggle_find_option(s: &mut AppState, regex: bool) {
         find.query.options.case_sensitive = !find.query.options.case_sensitive;
     }
     s.recompute_find();
-}
-
-/// The keys of the repository search and references dialog, for its `on_key_preview` and for
-/// [`handle_key`], exactly as [`palette_key`] is.
-pub fn search_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
-    s.search_key(e, tx)
 }
 
 /// The keys of the find bar, for its `on_key_preview` and for [`handle_key`].
@@ -4625,12 +4293,14 @@ pub fn palette_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-/// The stored comment the composer edits.
+/// What the composer edits: a stored comment, or one the assistant suggests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EditTarget {
     pub id: i64,
     /// The file the comment is on (`None`: the branch), which the dialog names.
     pub path: Option<String>,
+    /// `id` is a suggestion's, which becomes a comment when it is saved.
+    pub suggestion: bool,
 }
 
 /// What the status bar says when an edit of a comment published to GitHub is asked for.
@@ -4650,41 +4320,18 @@ pub fn composer_key(s: &mut AppState, e: &KeyEvent) -> bool {
         Key::Tab if s.composer_body.preedit().is_none() => {
             s.composer_label.cycle(&s.comment_labels);
         }
-        // `Ctrl-B` (or `⌘B`) makes the comment block, or stop blocking.
-        Key::Command('b' | 'B') => s.composer_label.toggle_blocking(&s.comment_labels),
-        Key::Text(ref t) if (e.mods.ctrl || e.mods.cmd) && t.eq_ignore_ascii_case("b") => {
+        // `Ctrl-B` (or `⌘B`) makes the comment block, or stop blocking. With `⇧` it is the key of
+        // the strip, which does nothing behind the composer.
+        Key::Command('b' | 'B') if !e.mods.shift => {
+            s.composer_label.toggle_blocking(&s.comment_labels)
+        }
+        Key::Text(ref t)
+            if (e.mods.ctrl || e.mods.cmd) && !e.mods.shift && t.eq_ignore_ascii_case("b") =>
+        {
             s.composer_label.toggle_blocking(&s.comment_labels);
         }
         _ => return false,
     }
-    true
-}
-
-/// Keys of the Publish Review confirmation: `Esc` closes it and `Tab` cycles the verdict, from
-/// the focused summary field as well, as in [`composer_key`].
-pub fn publish_key(s: &mut AppState, e: &KeyEvent) -> bool {
-    match e.key {
-        Key::Escape => {
-            s.publish_open = false;
-            s.publish_summary = TextEdit::default();
-        }
-        Key::Tab if s.publish_summary.preedit().is_none() => {
-            s.publish_verdict = s.publish_verdict.next();
-        }
-        _ => return false,
-    }
-    true
-}
-
-/// `Esc` on a typed Settings search clears it; with nothing typed the key is not taken. The
-/// search row installs it as its key preview too, so the first `Esc` clears the search from the
-/// focused field, which would otherwise only lose the focus.
-pub fn settings_search_key(s: &mut AppState, e: &KeyEvent) -> bool {
-    if e.key != Key::Escape || s.settings.search_query.text.is_empty() {
-        return false;
-    }
-    // Cleared in place: a new `TextEdit` would be another field to Rune and drop the focus.
-    s.settings.search_query.clear();
     true
 }
 
@@ -4695,6 +4342,9 @@ pub fn handle_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if e.key == Key::Escape && s.dismiss_link_card() {
         return true;
     }
+    s.quiet_row_card();
+    s.changes.bar.quiet();
+    s.changes.split_note.quiet();
     // A pane that was hidden since the last key no longer has the keyboard.
     s.settle_focus();
     let held = s.pane_focus_held();
@@ -4702,6 +4352,13 @@ pub fn handle_key(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     s.keep_pane_focus(held, tx);
     handled
 }
+
+/// The keys that act on the file in the main pane, on the lines and hunks of it, or on how the
+/// changed files are listed and drawn. Overview has neither.
+const FILE_KEYS: [&str; 26] = [
+    "n", "p", "K", "v", "x", "X", "E", "F", "c", "z", "e", "o", "M", "B", "D", "s", "w", "t", "I",
+    "<", ">", "+", "=", "-", "0", "*",
+];
 
 /// What [`handle_key`] does with a key.
 fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
@@ -4722,16 +4379,19 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.switch_awaits_answer() {
         s.pending_g = false;
-        return repository_ui::switch_confirm_key(s, e);
+        return repository_ui::switch_confirm_key(s, e, tx);
     }
 
     // Open Repository: `⌘O` on macOS, and `Ctrl+Shift+O` (`⌘⇧O`) everywhere. `Ctrl-o`
     // alone stays "jump back", on macOS too, where `⌘` is not Ctrl. The window's chords do
-    // nothing behind an open dialog, as nothing behind it takes a key; `⌘K` and `⌘,` still
-    // close their own dialog.
-    if chord_char == Some('o') && (e.mods.shift || (e.mods.logo && !e.mods.ctrl)) {
+    // nothing behind an open dialog, as nothing behind it takes a key; `⌘K` still closes its
+    // own dialog.
+    // The switcher has a line for it, so it works there too.
+    if repository_ui::is_open_repository_chord(e) {
         s.pending_g = false;
-        if !s.dialog_open() {
+        if s.open_pr.open {
+            s.open_switcher_row(&switcher_ui::SwitcherRow::OpenFolder);
+        } else if !s.dialog_open() {
             s.choose_repository();
         }
         return true;
@@ -4739,9 +4399,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
 
     if chord_char == Some('k') {
         s.pending_g = false;
-        if s.search_open {
-            s.close_search();
-        } else if s.palette_open {
+        if s.palette_open {
             s.palette_open = false;
         } else if !s.dialog_open() {
             s.open_palette();
@@ -4750,7 +4408,20 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
-    // `⌘A` / `Ctrl+A` while the file navigator has the keyboard, or while the start page
+    // The switcher, which `⌘L` closes as well.
+    if chord_char == Some('l') && !e.mods.shift && !e.mods.alt {
+        s.pending_g = false;
+        if s.open_pr.open || !s.dialog_open() {
+            s.toggle_switcher(switcher_folders::SwitcherFrom::Name);
+            if s.open_pr.open {
+                tx.focus_when_shown(OPEN_PR_INPUT_KEY, false);
+                s.pending_focus = None;
+            }
+        }
+        return true;
+    }
+
+    // `⌘A` / `Ctrl+A` while the file navigator has the keyboard, or while Home
     // covers the review: there is no text of the review to select, and Rune would otherwise
     // select the only text there is, the covered diff's.
     if chord_char == Some('a')
@@ -4773,20 +4444,13 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
 
     // A dialog takes the keys from here on, so a `g` pressed before it opened, or before
     // `⌘,`, does not change what a key means after it closes.
-    if chord_char == Some(',')
-        || s.settings.open
-        || s.crash_report_open()
-        || s.about_open
-        || s.theme_picker_open
-    {
+    if chord_char == Some(',') || s.crash_report_open() || s.about_open || s.theme_picker_open {
         s.end_g_chord();
     }
 
     if chord_char == Some(',') {
-        if s.settings.open {
-            s.cancel_settings();
-        } else if !s.dialog_open() {
-            s.open_settings();
+        if !s.dialog_open() {
+            s.toggle_settings();
         }
         return true;
     }
@@ -4807,20 +4471,28 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
 
-    if s.settings.open {
-        if chord_char == Some('f') {
-            tx.focus_when_shown(SETTINGS_SEARCH_INPUT_KEY, false);
-            return true;
-        }
-        return match e.key {
-            Key::Escape => {
-                if !settings_search_key(s, e) {
-                    s.cancel_settings();
-                }
-                true
-            }
-            _ => false,
-        };
+    // `⌘1`–`⌘9`: the items of the strip, also from Home.
+    if let Some(place) = chord_char.and_then(|c| c.to_digit(10)).filter(|n| *n > 0)
+        && !s.dialog_open()
+    {
+        s.pending_g = false;
+        s.switch_to_item_at(place as usize);
+        return true;
+    }
+
+    // `⇧⌘B` / `Ctrl+Shift+B`: the names in the strip, which is there on every page.
+    if chord_char == Some('b') && e.mods.shift && !e.mods.alt && !s.dialog_open() {
+        s.pending_g = false;
+        s.toggle_strip();
+        return true;
+    }
+
+    // `⌘B` / `Ctrl+B`: the file list. Home has its own list on the left, and
+    // a text field its own meaning for the key.
+    if chord_char == Some('b') && !s.dialog_open() && !s.covers_review() {
+        s.pending_g = false;
+        s.toggle_file_list();
+        return true;
     }
 
     if s.crash_report_open() {
@@ -4879,76 +4551,34 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         };
     }
 
-    if s.search_open {
-        s.pending_g = false;
-        return s.search_key(e, tx);
-    }
-
     if s.palette_open {
         s.pending_g = false;
         return palette_key(s, e, tx);
     }
 
+    if s.file_head.menu.is_some() {
+        s.pending_g = false;
+        file_head::menu_key(s, e, tx);
+        return true;
+    }
+    if s.queue.menu.is_some() && s.shows_home() && !s.settings.open {
+        s.pending_g = false;
+        return filter_ui::menu_key(s, e, tx);
+    }
+    if s.list_ui.order_menu.is_some() {
+        s.pending_g = false;
+        list_header::order_menu_key(s, e, tx);
+        return true;
+    }
+    if s.changes.scope.is_some() {
+        s.pending_g = false;
+        // Nothing behind the list takes a key while it is open.
+        changes_ui::scope_menu_key(s, e, tx);
+        return true;
+    }
     if s.def_picker.is_some() {
         s.pending_g = false;
-        return match &e.key {
-            Key::Escape => {
-                s.def_picker = None;
-                true
-            }
-            Key::Down => {
-                if let Some(picker) = &mut s.def_picker
-                    && picker.selected + 1 < picker.matches.len()
-                {
-                    picker.selected += 1;
-                }
-                true
-            }
-            Key::Up => {
-                if let Some(picker) = &mut s.def_picker {
-                    picker.selected = picker.selected.saturating_sub(1);
-                }
-                true
-            }
-            Key::Enter => {
-                s.confirm_def_picker(Some(tx));
-                true
-            }
-            Key::Text(t) if !cmd => match t.as_str() {
-                "j" => {
-                    if let Some(picker) = &mut s.def_picker
-                        && picker.selected + 1 < picker.matches.len()
-                    {
-                        picker.selected += 1;
-                    }
-                    true
-                }
-                "k" => {
-                    if let Some(picker) = &mut s.def_picker {
-                        picker.selected = picker.selected.saturating_sub(1);
-                    }
-                    true
-                }
-                "e" => {
-                    if let Some(chosen) = s
-                        .def_picker
-                        .as_ref()
-                        .and_then(|p| p.matches.get(p.selected))
-                        .cloned()
-                    {
-                        s.def_picker = None;
-                        s.open_path_in_editor(&chosen.path, chosen.line);
-                    }
-                    true
-                }
-                "q" => {
-                    s.def_picker = None;
-                    true
-                }
-                _ => false,
-            },
-            _ => false,
-        };
+        return definition_picker::def_picker_key(s, e, cmd, tx);
     }
 
     if s.peek_snippet.is_some() {
@@ -4996,11 +4626,6 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return composer_key(s, e);
     }
 
-    if s.publish_open {
-        s.pending_g = false;
-        return publish_key(s, e);
-    }
-
     if s.thread_dialog.is_some() {
         s.pending_g = false;
         return thread_actions_ui::thread_dialog_key(s, e);
@@ -5008,18 +4633,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
 
     if s.open_pr.open {
         s.pending_g = false;
-        return open_pull_request_key(s, e);
-    }
-
-    if s.worktree_ui.open {
-        s.pending_g = false;
-        return worktree_ui::worktree_key(s, e, tx);
-    }
-
-    // The Review Queue page covers Home and the review alike.
-    if s.queue.page.open {
-        s.pending_g = false;
-        return queue_page_ui::queue_page_key(s, e, tx);
+        return switcher_ui::switcher_key(s, e, tx);
     }
 
     if s.code_trust.is_some() {
@@ -5027,28 +4641,40 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return code_mode_ui::trust_window_key(s, e, tx);
     }
 
-    // Without a repository the keys are the start page's.
-    if s.shows_start_page() {
+    // Settings is over whatever the window shows, and has its own keys.
+    if s.settings.open {
+        return settings::settings_key(s, e, tx);
+    }
+
+    // `⌥←` / `⌥→`: the line beside the pane that has the keyboard, `⌥↑` / `⌥↓` the one above the
+    // Outline.
+    if s.step_pane_line(e) {
         s.pending_g = false;
-        return start_ui::start_key(s, e, tx);
+        return true;
+    }
+
+    // While Home shows, over a review or alone, the keys are its own.
+    if s.shows_home() {
+        s.pending_g = false;
+        return home_ui::home_key(s, e, tx);
     }
 
     // `Tab` / `Shift-Tab`: the keyboard goes to the next or the previous pane. In a dialog
     // (the branches above) and in a text field, `Tab` keeps the meaning it has there.
     if e.key == Key::Tab && !cmd && !e.mods.alt {
         s.pending_g = false;
+        // The Overview is one pane, whose buttons take the keyboard one after the other.
+        if s.tab() == frame_ui::WindowTab::Overview {
+            return false;
+        }
         s.cycle_focus(e.mods.shift, tx);
         return true;
     }
 
     // `⌘F` / `Ctrl-F` finds in the file the Source view shows; with Shift it searches the
     // whole repository. A dialog that holds text of its own keeps the key.
-    let dialog_holds_text = s.palette_open
-        || s.composer_open
-        || s.publish_open
-        || s.theme_picker_open
-        || s.about_open
-        || s.search_open;
+    let dialog_holds_text =
+        s.palette_open || s.composer_open || s.theme_picker_open || s.about_open;
     if chord_char == Some('f') && !dialog_holds_text {
         s.pending_g = false;
         if e.mods.shift {
@@ -5106,7 +4732,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         }
         if t == "w" && s.pending_g {
             s.end_g_chord();
-            s.open_worktree_switcher();
+            s.open_switcher();
             return true;
         }
         // `gb` and `gp` are the blame keys in Repo View's Source view; elsewhere `b` and `p`
@@ -5132,28 +4758,31 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         }
         if (t == "t" || t == "T") && s.pending_g {
             s.end_g_chord();
-            let tab = if t == "t" {
-                s.inspector_tab.next(s.view())
-            } else {
-                s.inspector_tab.previous(s.view())
-            };
-            s.show_inspector_tab(tab);
+            s.step_panel_tab(t == "T");
             return true;
         }
         if t == "v" && s.pending_g {
             s.end_g_chord();
-            let view = s.view().toggled();
-            s.switch_workspace_view(view, Some(tx));
+            s.cross_over(Some(tx));
             return true;
         }
         if t == "c" && s.pending_g {
             s.end_g_chord();
-            s.toggle_history_subview();
+            s.toggle_commits();
             return true;
         }
         if t == "r" && s.pending_g {
             s.end_g_chord();
             s.open_references(Some(tx));
+            return true;
+        }
+        if (t == "o" || t == "O") && s.pending_g && s.tab() == frame_ui::WindowTab::Code {
+            s.end_g_chord();
+            if t == "o" {
+                s.open_commit_of_version();
+            } else {
+                s.browse_at_version();
+            }
             return true;
         }
         if t == "/" && s.pending_g {
@@ -5170,71 +4799,68 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             }
             return true;
         }
+        if t == "s" && s.pending_g {
+            s.end_g_chord();
+            s.go_to_outline();
+            return true;
+        }
         if t == "F" && s.pending_g {
             s.end_g_chord();
             s.focus_tree_filter();
-            tx.focus_when_shown(TREE_FILTER_INPUT_KEY, false);
+            if let Some(field) = s.pending_focus {
+                tx.focus_when_shown(field, false);
+            }
             return true;
         }
         if t == "\\" {
             s.end_g_chord();
-            let view = s.view().toggled();
-            s.switch_workspace_view(view, Some(tx));
+            s.cross_over(Some(tx));
+            return true;
+        }
+        if let Some(tab) = frame_ui::WindowTab::from_digit(t) {
+            s.end_g_chord();
+            s.show_tab(tab, Some(tx));
             return true;
         }
     }
     s.end_g_chord();
 
-    // Repo View's history surfaces have keys of their own while they are shown.
-    // The commit inspector owns its keys while it is open and the main pane has the
-    // keyboard, whatever the navigator shows. `Esc` closes it before it leaves a browsed ref.
-    if s.history.inspector.is_some()
-        && e.key == Key::Escape
+    // The Outline has a few keys of its own while it has the keyboard.
+    if symbols_ui::outline_key(s, e, tx) {
+        return true;
+    }
+
+    // The commits have keys of their own while they are shown.
+    if commits_ui::commits_key(s, e, tx) {
+        return true;
+    }
+    // `Esc` takes back what Code shows on top of its files, one thing at a time: the search
+    // that has the keyboard, then the commits above the file with the older version they led to.
+    if e.key == Key::Escape && s.focused_pane() == FocusPane::Files && s.search_list_shown() {
+        s.close_search();
+        return true;
+    }
+    if e.key == Key::Escape
         && s.focused_pane() != FocusPane::Inspector
+        && s.tab() == frame_ui::WindowTab::Code
+        && (s.file_time_open() || s.reads_old_version())
     {
-        s.history.inspector = None;
-        s.history.inspector_seq += 1;
-        s.status_message = Some("Back to the commit list.".to_string());
+        s.close_file_time();
         return true;
     }
-    // `Esc` is the one step back from Browse-at-Ref the banner promises.
-    if e.key == Key::Escape && s.is_read_only_browse() && s.focused_pane() != FocusPane::Inspector {
-        s.return_to_working_tree();
-        return true;
-    }
-    if s.history_is_commits()
-        && s.focused_pane() == FocusPane::Files
-        && let Key::Text(t) = &e.key
-        && !cmd
+    // Nothing of its own is on top of the files any more: `Esc` leads back to the review.
+    if e.key == Key::Escape
+        && s.focused_pane() != FocusPane::Inspector
+        && (s.is_read_only_browse()
+            || code_ui::has_way_back(s)
+                && (s.tab() == frame_ui::WindowTab::Code || s.changes_show_no_change()))
     {
-        match t.as_str() {
-            "f" => {
-                crate::history_ui::focus_filter(tx);
-                return true;
-            }
-            "a" => {
-                s.history_cycle_scope();
-                return true;
-            }
-            "m" => {
-                s.history_toggle_merges();
-                return true;
-            }
-            "H" => {
-                s.history_toggle_file();
-                return true;
-            }
-            _ => {}
-        }
+        s.back_to_review(Some(tx));
+        return true;
     }
     // `y`, `Y` and `n` answer the request of the Code Mode agent while the side panel's `AI`
     // tab has the keyboard.
     if code_mode_ui::permission_key(s, e, tx.key_repeat()) {
-        return true;
-    }
-
-    // The Branches navigator's own keys: filter, compare and branch commits.
-    if crate::branches_ui::branch_key(s, e, tx) {
         return true;
     }
 
@@ -5245,12 +4871,29 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         return s.move_in_focused_pane(step, tx);
     }
 
+    // `H` puts the commits of the file above it on Code; `<` and `>` go through them.
+    if let Key::Text(t) = &e.key
+        && !cmd
+        && s.tab() == frame_ui::WindowTab::Code
+    {
+        match t.as_str() {
+            "H" => {
+                s.toggle_file_time();
+                return true;
+            }
+            "<" | ">" if s.file_time_open() && !s.comparison_showing() => {
+                s.step_file_time(t == "<");
+                return true;
+            }
+            _ => {}
+        }
+    }
+
     // `H` cycles which comments the Comments tab lists, while the tab is shown.
     if let Key::Text(t) = &e.key
         && !cmd
         && t == "H"
-        && s.inspector_open
-        && s.inspector_tab == InspectorTab::Comments
+        && s.shows_panel_tab(InspectorTab::Comments)
     {
         s.cycle_comment_filter();
         return true;
@@ -5261,7 +4904,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if let Key::Text(t) = &e.key
         && !cmd
         && s.focused_pane() == FocusPane::Inspector
-        && s.inspector_tab == InspectorTab::Comments
+        && s.panel_tab() == Some(InspectorTab::Comments)
     {
         match t.as_str() {
             "R" => {
@@ -5295,6 +4938,17 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
 
+    // The keys that act on the file in the pane, or on how it is listed and drawn, do nothing
+    // on a tab that shows none.
+    if let Key::Text(t) = &e.key
+        && !cmd
+        && !s.tab_shows_file()
+        && FILE_KEYS.contains(&t.as_str())
+    {
+        s.acts_on_tab_file();
+        return true;
+    }
+
     match &e.key {
         Key::Text(t) if !cmd => match t.as_str() {
             "n" => {
@@ -5302,7 +4956,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             "Q" => {
-                s.open_review_queue_page();
+                s.toggle_home();
                 true
             }
             "N" => {
@@ -5342,7 +4996,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             "s" => {
-                s.diff_layout = s.diff_layout.toggle();
+                s.toggle_layout();
                 true
             }
             "w" => {
@@ -5350,12 +5004,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             "i" => {
-                s.inspector_open = !s.inspector_open;
-                s.settle_focus();
+                s.toggle_comments();
                 true
             }
             "]" => {
-                s.inspector_tab = s.inspector_tab.next(s.view());
+                s.open_next_file(tx);
                 true
             }
             "S" => {
@@ -5369,10 +5022,11 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             "P" => {
-                s.open_publish_modal();
-                if s.publish_open {
-                    tx.focus_when_shown(PUBLISH_INPUT_KEY, false);
-                }
+                s.open_primary_action(tx);
+                true
+            }
+            "m" => {
+                s.toggle_scope_menu();
                 true
             }
             "#" => {
@@ -5384,8 +5038,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             "b" => {
-                s.nav_open = !s.nav_open;
-                s.settle_focus();
+                s.toggle_file_list();
                 true
             }
             "B" => {
@@ -5393,14 +5046,7 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             "t" => {
-                s.nav_mode = s.nav_mode.next();
-                true
-            }
-            "a" => {
-                if s.view() == WorkspaceView::Review {
-                    let next = s.nav_scope.toggle();
-                    s.set_nav_scope(next);
-                }
+                s.next_list_order();
                 true
             }
             "o" => {
@@ -5443,16 +5089,8 @@ fn key_action(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> bool {
             {
                 true
             }
-            "1" if s.picture_preview_showing() => {
+            "*" if s.picture_preview_showing() => {
                 s.zoom_preview(ZoomStep::ActualSize, tx);
-                true
-            }
-            // Elsewhere `1`–`4` pick a side panel tab, as many as the view shows.
-            "1" | "2" | "3" | "4" => {
-                let ch = t.chars().next().unwrap_or('1');
-                if let Some(tab) = InspectorTab::numbered(s.view(), ch) {
-                    s.show_inspector_tab(tab);
-                }
                 true
             }
             // The comparison keys belong to a changed image while its two pictures show.
@@ -5577,78 +5215,70 @@ fn first_changed_line_cursor(focused: &FocusedFileView) -> Option<(DiffSide, u32
 /// Named headless scene descriptor for Rune `--scene` / `--snap` verification.
 pub type SceneDef = (&'static str, fn(&mut AppState));
 
-/// The scene of the start page as a first start outside any repository shows it: nothing
-/// was opened before. Unlike the scenes of a review it cannot be left again.
-pub const START_PAGE_SCENE: &str = "start-page";
+/// The scene of a first start outside any repository: Home with nothing opened before and the
+/// card that says what the Review Queue does. Unlike the scenes of a review it cannot be left
+/// again.
+pub const NO_REPOSITORY_SCENE: &str = "home-start";
+/// Settings at the issue tracker patterns with nothing open, which cannot be left again either.
+pub const PATTERNS_NO_REPOSITORY_SCENE: &str = "settings-patterns-no-repository";
 
-/// The scene of the start page with repositories that were opened before. It cannot be left
-/// again either.
-pub const START_PAGE_RECENT_SCENE: &str = "start-page-recent";
-
-/// The scene of the start page whose first recent repository has a folder and branch too
-/// long for the card beside the Review Queue. It cannot be left again either.
-pub const START_PAGE_RECENT_LONG_SCENE: &str = "start-page-recent-long";
-
-/// The scene of the start page toggled over a review that stays open, with the way back to
-/// it. Unlike the scenes of a start outside a repository it can be left again.
+/// The scene of Home over a review that stays open: the first view of the Review Queue, with
+/// the details of its first row.
 pub const HOME_SCENE: &str = "home";
+/// Home while the first row's details are on their way.
+pub const HOME_LOADING_SCENE: &str = "home-details-loading";
+/// Home with a pull request chosen that has no clone here.
+pub const HOME_UNCLONED_SCENE: &str = "home-uncloned";
+/// Home with the pointer resting on a row, whose card shows.
+pub const HOME_ROW_CARD_SCENE: &str = "home-row-card";
+/// Home with the places folded away by hand.
+pub const HOME_FOLDED_SCENE: &str = "home-folded";
+/// Home in a narrow window. Rendered as wide as it is laid out for (`--size 760x820`).
+pub const HOME_NARROW_SCENE: &str = "home-narrow";
+/// Home in a narrow window, with the details in place of the rows (`--size 760x820`).
+pub const HOME_NARROW_DETAIL_SCENE: &str = "home-narrow-details";
+/// Home with a refresh on its way that counts the rows it has read threads and checks of.
+pub const HOME_REFRESHING_SCENE: &str = "home-refreshing";
+/// Home when nothing waits.
+pub const HOME_EMPTY_SCENE: &str = "home-empty";
+/// Home with the rows of an earlier refresh and the request limit the last one ran into.
+pub const HOME_RATE_LIMITED_SCENE: &str = "home-rate-limited";
+/// Home without a login.
+pub const HOME_SIGNED_OUT_SCENE: &str = "home-signed-out";
+/// Home with the rows of an earlier refresh and no network.
+pub const HOME_OFFLINE_SCENE: &str = "home-offline";
+/// Home with what only this machine knows: a pull request that changed since its review was
+/// opened here, and two snoozed ones out of the view.
+pub const HOME_LOCAL_SCENE: &str = "home-changed";
+/// The question how long to snooze a row.
+pub const HOME_SNOOZE_SCENE: &str = "home-snooze";
+/// Home on the Snoozed view.
+pub const HOME_SNOOZED_SCENE: &str = "home-snoozed";
+/// Home asking for the name of the view Save as view keeps.
+pub const HOME_SAVE_VIEW_SCENE: &str = "home-save-view";
+/// Home with the menu of filters open and two of them picked.
+pub const HOME_FILTER_MENU_SCENE: &str = "home-filter-menu";
+/// Home with filters set, each with its chip.
+pub const HOME_FILTER_CHIPS_SCENE: &str = "home-filter-chips";
+/// Home with the keyboard in the empty filter line, which lists what can be typed.
+pub const HOME_FILTER_EMPTY_SCENE: &str = "home-filter-empty";
+/// Home while the value of a filter is typed.
+pub const HOME_FILTER_TYPING_SCENE: &str = "home-filter-typing";
+/// Home with a filter that cannot be read, and what would be right.
+pub const HOME_FILTER_MISTAKE_SCENE: &str = "home-filter-mistake";
+/// The repositories on Home, with the Review Queue on.
+pub const HOME_REPOSITORIES_SCENE: &str = "home-repositories";
+/// The repositories on Home while the Review Queue is off.
+pub const HOME_QUEUE_OFF_SCENE: &str = "home-queue-off";
 
-/// The scene of the start page with the Review Queue on: rows with facts known, unknown and
-/// from the local clones. It cannot be left again.
-pub const HOME_QUEUE_SCENE: &str = "home-review-queue";
-
-/// The scene of the start page with the card that turns the Review Queue on.
-pub const HOME_QUEUE_OFF_SCENE: &str = "home-review-queue-off";
-
-/// The scene of the Review Queue when the host lists nothing.
-pub const HOME_QUEUE_EMPTY_SCENE: &str = "home-review-queue-empty";
-
-/// The scene of the Review Queue with the rows of an earlier refresh and the request limit the
-/// last one ran into.
-pub const HOME_QUEUE_RATE_LIMITED_SCENE: &str = "home-review-queue-rate-limited";
-
-/// The scene of the Review Queue without a GitHub login.
-pub const HOME_QUEUE_SIGNED_OUT_SCENE: &str = "home-review-queue-signed-out";
-
-/// The scene of the Review Queue page asking for the name of the view Save as view keeps:
-/// the chosen view with the filter line.
-pub const QUEUE_PAGE_SAVE_VIEW_SCENE: &str = "review-queue-page-save-view";
-
-/// The scene of Home with the Review Queue on in a narrow window: the summary, then
-/// Suggested reviews above the recent repositories. Rendered narrower than
-/// [`start_ui::HOME_COLUMNS_WIDTH`] (`--size 760x1000`), as the page is laid out for it.
-pub const HOME_QUEUE_NARROW_SCENE: &str = "home-review-queue-narrow";
-/// The scene of the Review Queue with what only this machine knows: a pull request that
-/// changed since its review was opened here, and two snoozed ones out of the view.
-pub const HOME_QUEUE_LOCAL_FIRST_SCENE: &str = "home-review-queue-local-first";
-
-/// The scene of the question how long to snooze a row.
-pub const HOME_QUEUE_SNOOZE_SCENE: &str = "home-review-queue-snooze";
-
-/// The scene of Home whose Suggested reviews come from the Snoozed view, whose rows offer
-/// Bring back.
-pub const HOME_QUEUE_SNOOZED_SCENE: &str = "home-review-queue-snoozed";
-
-/// The scene of the Review Queue page over a review: the views on the left, the rows, and the
-/// details of the first row read from its host.
-pub const QUEUE_PAGE_SCENE: &str = "review-queue-page";
-
-/// The scene of the Review Queue page with its views folded into the switcher above the rows.
-pub const QUEUE_PAGE_COLLAPSED_SCENE: &str = "review-queue-page-collapsed";
-
-/// The scene of the Review Queue page while the selected row's details are on their way.
-pub const QUEUE_PAGE_LOADING_SCENE: &str = "review-queue-page-loading";
-
-/// The scene of the Review Queue page with a pull request that has no clone here selected.
-pub const QUEUE_PAGE_UNCLONED_SCENE: &str = "review-queue-page-uncloned";
-
-/// The scene of the Review Queue page in a narrow window, showing the details in place of the
-/// rows. Rendered at most 560 points wide (`--size 520x720`), as the page is laid out for it.
-pub const QUEUE_PAGE_NARROW_SCENE: &str = "review-queue-page-narrow";
-
-/// The Review Queue page over the review, with the sample queue and its details, against the
-/// scenes' fixed clock.
-fn queue_page_scene(s: &mut AppState, selected: usize, loading: bool, sidebar: Option<bool>) {
+/// Home over the review with the sample queue of `scene` and the row `selected` chosen, against
+/// the scenes' fixed clock.
+fn home_scene(
+    s: &mut AppState,
+    scene: review_queue_ui::QueueScene,
+    selected: usize,
+    loading: bool,
+) {
     s.clock = glintdiff_core::review_queue::sample::sample_clock();
     s.palette_open = false;
     s.composer_open = false;
@@ -5657,20 +5287,18 @@ fn queue_page_scene(s: &mut AppState, selected: usize, loading: bool, sidebar: O
     s.about_open = false;
     s.peek_snippet = None;
     s.def_picker = None;
-    s.queue_page_scene(
-        review_queue_ui::QueueScene::Rows,
-        selected,
-        loading,
-        sidebar,
-    );
+    s.status_message = None;
+    s.home_queue_scene(scene, selected, loading);
+}
+
+/// The sample rows on Home, with their details read.
+fn home_rows_scene(s: &mut AppState) {
+    home_scene(s, review_queue_ui::QueueScene::Rows, 0, false);
 }
 
 /// The scene of a review opened from the Review Queue just after it was published: the status
 /// line names the key that opens the next pull request.
 pub const REVIEW_QUEUE_NEXT_SCENE: &str = "review-queue-next";
-
-/// The scene of the Review Queue with a refresh on its way that counts the rows it enriches.
-pub const HOME_QUEUE_ENRICHING_SCENE: &str = "home-review-queue-enriching";
 
 /// The scene of a review with a sync of its pull request and a thread action on GitHub on
 /// their way: the status bar names the first and counts the other.
@@ -5681,8 +5309,7 @@ pub const ACTIVITY_STATIC_SCENE: &str = "activity-static";
 
 /// A review with a sync and a thread action on their way, and animations off when `still`.
 fn activity_scene(s: &mut AppState, still: bool) {
-    s.inspector_open = true;
-    s.inspector_tab = InspectorTab::PrAndIssues;
+    s.show_inspector_tab(InspectorTab::PrAndIssues);
     s.palette_open = false;
     s.composer_open = false;
     s.publish_open = false;
@@ -5701,20 +5328,6 @@ fn activity_scene(s: &mut AppState, still: bool) {
             thread_id: "PRRT_sample".to_string(),
             action: glintdiff_core::thread_actions::ThreadAction::Resolve,
         });
-}
-
-/// The start page with the made-up repositories of its scenes and the Review Queue of `scene`,
-/// or the card that turns it on for `None`. Read against the scenes' fixed clock.
-fn review_queue_scene(s: &mut AppState, scene: Option<review_queue_ui::QueueScene>) {
-    s.clock = glintdiff_core::review_queue::sample::sample_clock();
-    s.start_page_scene(true);
-    let Some(scene) = scene else {
-        return;
-    };
-    s.review_queue_scene(true, |queue| {
-        review_queue_ui::fill_scene_queue(queue, scene);
-    });
-    s.set_start_cursor(start_ui::StartRow::Queue(0));
 }
 
 /// The scene of a review with the notice about a crash of an earlier run.
@@ -5876,25 +5489,29 @@ fn discussion_clock(context: &ExternalReviewContext) -> glintdiff_core::comment_
     }
 }
 
-/// The `PR & Jira` tab of the canned review with the preview card of one of its links: the
-/// pointer is taken to rest on the link's line box where the tab draws it at 1320 × 820.
+/// The Overview of a canned review with the preview card of one of its links: the pointer is
+/// taken to rest on the link's line box where the page draws it at 1320 × 820.
 fn link_card_scene(s: &mut AppState, which: SampleCard) {
-    s.set_external(glintdiff_core::providers::sample_review_context());
+    overview_scene(s, SamplePage::Branch, SampleHost::Answered);
+    // Without the pull request the issues are high on the page.
+    s.set_external(glintdiff_core::providers::ExternalReviewContext {
+        pull_request: None,
+        ..glintdiff_core::providers::sample_review_context()
+    });
     show_pr_tab(s);
     s.clock = glintdiff_core::comment_time::sample_clock();
     let (previews, _) = glintdiff_core::link_preview::sample::previews(which);
     let rect = match which {
-        SampleCard::Issue => [1026.0, 492.0, 22.0, 17.0],
-        SampleCard::Offline => [1026.0, 635.0, 66.0, 17.0],
-        SampleCard::PullRequest | SampleCard::Loading => [1026.0, 573.0, 110.0, 17.0],
+        SampleCard::Issue => [1028.0, 459.0, 21.0, 15.0],
+        SampleCard::Offline => [1028.0, 618.0, 60.0, 15.0],
+        SampleCard::PullRequest | SampleCard::Loading => [1028.0, 555.0, 101.0, 15.0],
     };
     s.link_card.previews = previews;
     s.link_card.rect = Some(rect);
 }
 
 fn show_pr_tab(s: &mut AppState) {
-    s.inspector_open = true;
-    s.inspector_tab = InspectorTab::PrAndIssues;
+    s.show_inspector_tab(InspectorTab::PrAndIssues);
     s.palette_open = false;
     s.composer_open = false;
     s.publish_open = false;
@@ -5904,22 +5521,8 @@ fn show_pr_tab(s: &mut AppState) {
     s.def_picker = None;
 }
 
-/// Loads a synthetic changed-image pair into the main pane for deterministic raster-format
-/// scenes (`preview-avif`, `preview-jxl`, `preview-exr`) without relying on committed image
-/// changes in the repository under inspection.
-fn sample_raster_scene(
-    s: &mut AppState,
-    path: &str,
-    old_bytes: Vec<u8>,
-    new_bytes: Vec<u8>,
-    mode: compare_ui::CompareMode,
-) {
-    use glintdiff_core::FocusedFileView;
-    use glintdiff_core::diff::FileDiff;
-    use glintdiff_core::git::{FileBlobs, FileChangeKind, FileChangeStat};
-    use glintdiff_core::preview::{DiffPreview, inspect_blob};
-    use glintdiff_core::store::FileHunkProgress;
-
+/// A review with nothing over it and no side panel, for a scene about the main pane.
+fn main_pane_scene(s: &mut AppState) {
     s.palette_open = false;
     s.composer_open = false;
     s.publish_open = false;
@@ -5928,16 +5531,25 @@ fn sample_raster_scene(
     s.peek_snippet = None;
     s.def_picker = None;
     s.inspector_open = false;
+    s.main_view_mode = MainViewMode::Diff;
+}
+
+/// A changed file that the repository under inspection does not have, for a scene that has to
+/// show something in every review: a file without lines, whose two sides are the bytes given.
+fn sample_file(
+    path: &str,
+    old_bytes: Vec<u8>,
+    new_bytes: Vec<u8>,
+    preview: glintdiff_core::preview::DiffPreview,
+) -> glintdiff_core::FocusedFileView {
+    use glintdiff_core::FocusedFileView;
+    use glintdiff_core::diff::FileDiff;
+    use glintdiff_core::git::{FileBlobs, FileChangeKind, FileChangeStat};
+    use glintdiff_core::store::FileHunkProgress;
 
     let old_size = old_bytes.len() as u64;
     let new_size = new_bytes.len() as u64;
-    let preview = DiffPreview {
-        old: inspect_blob(path, Some(&old_bytes), old_size, false),
-        new: inspect_blob(path, Some(&new_bytes), new_size, false),
-    };
-    s.main_view_mode = MainViewMode::Diff;
-    s.selected_path = Some(path.to_string());
-    s.focused = Some(FocusedFileView {
+    FocusedFileView {
         stat: FileChangeStat {
             path: path.to_string(),
             old_path: None,
@@ -5954,6 +5566,11 @@ fn sample_raster_scene(
             net_diff_hash: String::new(),
             submodule: None,
             stats_pending: false,
+            whole: None,
+            before_part: Default::default(),
+            old_mode: 0,
+            new_mode: 0,
+            clean_merges: Vec::new(),
         },
         blobs: FileBlobs {
             old_bytes: Some(old_bytes),
@@ -5980,12 +5597,37 @@ fn sample_raster_scene(
         },
         hunk_statuses: Vec::new(),
         hunk_progress: FileHunkProgress::default(),
+        symbols: Vec::new(),
         changed_symbols: Vec::new(),
         file_status: DerivedStatus::Unreviewed,
+        shown_reviewed: false,
         comments: Vec::new(),
         preview,
-    });
+    }
+}
+
+/// Loads a synthetic changed-image pair into the main pane for deterministic raster-format
+/// scenes (`preview-avif`, `preview-jxl`, `preview-exr`) without relying on committed image
+/// changes in the repository under inspection.
+fn sample_raster_scene(
+    s: &mut AppState,
+    path: &str,
+    old_bytes: Vec<u8>,
+    new_bytes: Vec<u8>,
+    mode: compare_ui::CompareMode,
+) {
+    use glintdiff_core::preview::{DiffPreview, inspect_blob};
+
+    main_pane_scene(s);
+    let inspect = |bytes: &[u8]| inspect_blob(path, Some(bytes), bytes.len() as u64, false);
+    let preview = DiffPreview {
+        old: inspect(&old_bytes),
+        new: inspect(&new_bytes),
+    };
+    s.selected_path = Some(path.to_string());
+    s.focused = Some(sample_file(path, old_bytes, new_bytes, preview));
     s.main_file_changed();
+    s.sync_symbol_list();
     s.sync_preview_after_load(false);
     if !s.preview.active {
         s.toggle_preview();
@@ -5994,19 +5636,157 @@ fn sample_raster_scene(
     s.preview.wait_for_images();
 }
 
+/// The first changed submodule pointer of the review, or one of its own in a review without.
+fn submodule_scene(s: &mut AppState) {
+    use glintdiff_core::git::{FileChangeKind, SubmoduleChange};
+
+    main_pane_scene(s);
+    let pointer = s
+        .entries
+        .iter()
+        .find(|e| e.stat.is_submodule())
+        .or_else(|| s.entries.iter().find(|e| e.stat.submodule.is_some()))
+        .map(|e| e.stat.path.clone());
+    if let Some(path) = pointer {
+        return s.select_file(&path);
+    }
+    let mut file = sample_file("vendor/parser", Vec::new(), Vec::new(), Default::default());
+    file.stat.kind = FileChangeKind::Submodule;
+    file.stat.is_binary = false;
+    file.diff.is_binary = false;
+    file.stat.submodule = Some(SubmoduleChange {
+        old_commit: Some("4f1c0d9a7b3e52861f0c9d4ab7e6358210fedc93".to_string()),
+        new_commit: Some("b82e6a5d10c94f37e8a2b6d5c3f1904e7a8d6b21".to_string()),
+    });
+    show_sample_file(s, file);
+}
+
+/// A changed file too large to be loaded by itself.
+fn large_file_scene(s: &mut AppState) {
+    main_pane_scene(s);
+    let mut file = sample_file(
+        "data/prices.sql",
+        Vec::new(),
+        Vec::new(),
+        Default::default(),
+    );
+    file.stat.is_binary = false;
+    file.diff.is_binary = false;
+    file.stat.truncated = true;
+    file.diff.truncated = true;
+    (file.stat.old_size, file.stat.new_size) = (2_936_013, 3_145_728);
+    let blobs = std::sync::Arc::make_mut(&mut file.blobs);
+    blobs.is_binary = false;
+    blobs.truncated = true;
+    (blobs.old_size, blobs.new_size) = (2_936_013, 3_145_728);
+    show_sample_file(s, file);
+}
+
+fn show_sample_file(s: &mut AppState, file: glintdiff_core::FocusedFileView) {
+    s.selected_path = Some(file.stat.path.clone());
+    s.focused = Some(file);
+    s.main_file_changed();
+    s.sync_preview_after_load(false);
+    s.sync_symbol_list();
+}
+
+/// A file of the scene's own on All files, rendered.
+fn show_sample_source(s: &mut AppState, path: &str, text: &str) {
+    let bytes = text.as_bytes().to_vec();
+    let size = bytes.len() as u64;
+    let preview = glintdiff_core::preview::inspect_blob(path, Some(&bytes), size, false);
+    s.main_view_mode = MainViewMode::Source;
+    s.selected_path = Some(path.to_string());
+    s.source_view = Some(glintdiff_core::SourceFileView {
+        change: None,
+        path: path.to_string(),
+        blob: glintdiff_core::git::SourceFileBlob {
+            from_disk: true,
+            path: path.to_string(),
+            bytes: Some(bytes),
+            text: text.to_string(),
+            is_binary: false,
+            truncated: false,
+            size,
+        }
+        .into(),
+        symbols: Vec::new(),
+        comments: Vec::new(),
+        preview,
+    });
+    s.main_file_changed();
+    s.sync_symbol_list();
+    s.sync_preview_after_load(false);
+    if !s.preview.active {
+        s.toggle_preview();
+    }
+}
+
+/// The definitions of one name, in files of the review and one that it does not change.
+fn definitions_scene(s: &mut AppState) {
+    use glintdiff_core::ast::SymbolKind;
+    use glintdiff_core::nav::{DefinitionMatch, MatchOrigin};
+
+    main_pane_scene(s);
+    let places = [
+        ("src/cart.rs".to_string(), true),
+        ("src/orders.rs".to_string(), true),
+        ("tests/support/orders.rs".to_string(), false),
+    ];
+    let places = places.into_iter();
+    let of = ["Cart", "Order", "FakeOrder"];
+    let matches = places
+        .zip(of)
+        .enumerate()
+        .map(|(i, ((path, is_changed_file), of))| {
+            let line = 18 + 45 * i as u32;
+            DefinitionMatch {
+                path,
+                line,
+                end_line: line + 9,
+                name: "total".to_string(),
+                kind: SymbolKind::Method,
+                container: Some(of.to_string()),
+                signature: Some("pub fn total(&self) -> Money".to_string()),
+                doc_comment: None,
+                origin: match is_changed_file {
+                    true => MatchOrigin::ChangedFile,
+                    false => MatchOrigin::RepoFile,
+                },
+                is_changed_file,
+                side: DiffSide::New,
+                score: 1,
+            }
+        });
+    s.def_picker = Some(DefinitionPickerState {
+        query_name: "total".to_string(),
+        matches: matches.collect(),
+        selected: 0,
+        peek_only: false,
+    });
+}
+
+/// Another file could not be read, the one with the longest path: the pane says so in place of
+/// the one before it.
+fn unreadable_file_scene(s: &mut AppState) {
+    main_pane_scene(s);
+    let shown = s.shown_path().map(str::to_string);
+    let paths = s.entries.iter().map(|entry| entry.stat.path.clone());
+    let others = paths.filter(|path| Some(path) != shown.as_ref());
+    if let Some(next) = others.max_by_key(String::len) {
+        s.hold_pending_load(&next);
+        s.fail_pending_load("Permission denied (os error 13)");
+    }
+}
+
 /// A changed image with an old and a new picture, compared in `mode`: the one with the most
 /// bytes, where a comparison has most to show, or with `sizes_differ` the first whose two
-/// pictures have different pixel sizes. Without such a file the scene shows what the review
-/// has.
+/// pictures have different pixel sizes. Without such a file the scene shows two pictures of its
+/// own.
 fn compare_scene(s: &mut AppState, mode: compare_ui::CompareMode, sizes_differ: bool) {
-    s.palette_open = false;
-    s.composer_open = false;
-    s.publish_open = false;
-    s.theme_picker_open = false;
-    s.about_open = false;
-    s.peek_snippet = None;
-    s.def_picker = None;
-    s.inspector_open = false;
+    use glintdiff_core::preview::sample;
+
+    main_pane_scene(s);
     let is_picture =
         |p: &str| glintdiff_core::preview::classify(p, None).is_some_and(|k| k.is_picture());
     let mut candidates: Vec<(u64, String)> = s
@@ -6032,11 +5812,16 @@ fn compare_scene(s: &mut AppState, mode: compare_ui::CompareMode, sizes_differ: 
         });
         let differ = sizes.is_some_and(|(old, new)| old.is_some() && new.is_some() && old != new);
         if s.comparison_showing() && (!sizes_differ || differ) {
-            break;
+            s.set_compare_mode(mode);
+            s.preview.wait_for_images();
+            return;
         }
     }
-    s.set_compare_mode(mode);
-    s.preview.wait_for_images();
+    let (old, new) = match sizes_differ {
+        true => sample::exr_pair_of_two_sizes(),
+        false => sample::exr_pair(),
+    };
+    sample_raster_scene(s, "assets/lighting.exr", old, new, mode);
 }
 
 /// Opens a changed binary file that has comments: one with stored comments when there is
@@ -6114,11 +5899,12 @@ pub const QUIT_CONFIRM_UPDATE_SCENE: &str = "quit-confirm-update";
 /// Opens the quit-confirmation modal with realistic unsaved drafts and an active assistant task
 /// for deterministic headless scenes.
 fn quit_confirm_scene(s: &mut AppState, reason: rune::QuitReason) {
+    use unsaved_ui::Unsaved;
+
     s.switch_workspace_view(WorkspaceView::Review, None);
     s.diff_layout = DiffLayoutMode::SideBySide;
     s.inspector_open = false;
     s.palette_open = false;
-    s.search_open = false;
     s.composer_open = false;
     s.publish_open = false;
     s.thread_dialog = None;
@@ -6130,16 +5916,24 @@ fn quit_confirm_scene(s: &mut AppState, reason: rune::QuitReason) {
     s.settings.open = false;
     s.about_open = false;
     s.close_crash_report();
-    s.worktree_ui.open = false;
     s.repository.confirm = None;
-    s.queue.page.open = false;
-    s.start_page_open = false;
+    s.home.open = false;
     s.open_quit_confirm_scene(
         reason,
         vec![
-            "The comment you are writing",
-            "The question to the assistant you have not sent",
-            "The answer the assistant is still writing",
+            Unsaved::text(
+                "The comment you are writing",
+                Some("src/orders/checkout.rs:48".into()),
+                "This rounds the discount twice: once here and once in the total. Should the \
+                 line keep the exact amount, so that only the total is rounded? The tests for \
+                 the export expect that.",
+            ),
+            Unsaved::text(
+                "The question to the assistant you have not sent",
+                None,
+                "Which callers pass a discount of more than 100?",
+            ),
+            Unsaved::named("The answer the assistant is still writing"),
         ],
     );
 }
@@ -6188,38 +5982,15 @@ kanban\n\
     Todo\n\
         Draft review notes\n\
 ```\n";
-    let bytes = SAMPLE_MERMAID_DOC.as_bytes().to_vec();
-    let preview = glintdiff_core::preview::inspect_blob(
-        "docs/pipeline.md",
-        Some(&bytes),
-        bytes.len() as u64,
-        false,
-    );
-    s.main_view_mode = MainViewMode::Source;
-    s.selected_path = Some("docs/pipeline.md".to_string());
-    s.source_view = Some(glintdiff_core::SourceFileView {
-        change: None,
-        path: "docs/pipeline.md".to_string(),
-        blob: glintdiff_core::git::SourceFileBlob {
-            from_disk: true,
-            path: "docs/pipeline.md".to_string(),
-            bytes: Some(bytes),
-            text: SAMPLE_MERMAID_DOC.to_string(),
-            is_binary: false,
-            truncated: false,
-            size: SAMPLE_MERMAID_DOC.len() as u64,
-        }
-        .into(),
-        symbols: Vec::new(),
-        comments: Vec::new(),
-        preview,
-    });
-    s.main_file_changed();
-    s.sync_preview_after_load(false);
-    if !s.preview.active {
-        s.toggle_preview();
-    }
+    show_sample_source(s, "docs/pipeline.md", SAMPLE_MERMAID_DOC);
 }
+
+/// The scene of the strip with several items.
+pub const OPEN_ITEMS_SCENE: &str = "open-items";
+/// The scene of the strip with the names of the items.
+pub const STRIP_EXPANDED_SCENE: &str = "strip-expanded";
+/// The scene of the switcher over what is open, the worktrees and the branches.
+pub const SWITCHER_SCENE: &str = "switcher";
 
 /// Named headless `--scene` presets for `--snap` visual regression verification.
 pub const SCENES: &[SceneDef] = &[
@@ -6245,23 +6016,17 @@ pub const SCENES: &[SceneDef] = &[
         s.peek_snippet = None;
         s.def_picker = None;
     }),
-    ("inspector", |s| {
-        s.diff_layout = DiffLayoutMode::SideBySide;
-        s.inspector_open = true;
-        s.inspector_tab = InspectorTab::AstSymbols;
-        s.palette_open = false;
-        s.composer_open = false;
-        s.publish_open = false;
-        s.theme_picker_open = false;
-        s.about_open = false;
-        s.peek_snippet = None;
-        s.def_picker = None;
-    }),
     ("symbols", |s| symbols_scene(s, SymbolsScene::Outline)),
     ("symbols-filter", |s| {
         symbols_scene(s, SymbolsScene::Filtered)
     }),
     ("symbols-empty", |s| symbols_scene(s, SymbolsScene::NoMatch)),
+    ("outline", |s| outline_scene(s, OutlineScene::Changed)),
+    ("outline-all", |s| outline_scene(s, OutlineScene::All)),
+    ("outline-elsewhere", |s| {
+        outline_scene(s, OutlineScene::Elsewhere)
+    }),
+    ("outline-off", |s| outline_scene(s, OutlineScene::Off)),
     ("comments", |s| {
         s.inspector_open = true;
         s.inspector_tab = InspectorTab::Comments;
@@ -6322,9 +6087,9 @@ pub const SCENES: &[SceneDef] = &[
         s.composer_label.select("question");
         s.composer_body.text = "Why saturate instead of returning an error?".to_string();
     }),
-    ("pr", |s| {
-        s.inspector_open = true;
-        s.inspector_tab = InspectorTab::PrAndIssues;
+    // The Overview of the review itself, where the others show a sample.
+    ("overview", |s| {
+        s.show_inspector_tab(InspectorTab::PrAndIssues);
         s.palette_open = false;
         s.composer_open = false;
         s.publish_open = false;
@@ -6332,6 +6097,36 @@ pub const SCENES: &[SceneDef] = &[
         s.about_open = false;
         s.peek_snippet = None;
         s.def_picker = None;
+    }),
+    ("overview-pull-request", |s| {
+        overview_scene(s, SamplePage::PullRequest, SampleHost::Answered);
+    }),
+    ("overview-unsynced", |s| {
+        overview_scene(s, SamplePage::Unsynced, SampleHost::NotAsked);
+    }),
+    ("overview-offline", |s| {
+        overview_scene(s, SamplePage::PullRequest, SampleHost::Offline);
+    }),
+    ("overview-signed-out", |s| {
+        overview_scene(s, SamplePage::PullRequest, SampleHost::SignedOut);
+    }),
+    ("overview-rate-limited", |s| {
+        overview_scene(s, SamplePage::PullRequest, SampleHost::RateLimited);
+    }),
+    ("overview-branch", |s| {
+        overview_scene(s, SamplePage::Branch, SampleHost::Answered);
+    }),
+    ("overview-behind", |s| {
+        overview_scene(s, SamplePage::BehindUpstream, SampleHost::Answered);
+    }),
+    ("overview-comparison", |s| {
+        overview_scene(s, SamplePage::Comparison, SampleHost::NotAsked);
+    }),
+    ("overview-many-files", |s| {
+        overview_scene(s, SamplePage::ManyFiles, SampleHost::Answered);
+    }),
+    ("overview-long", |s| {
+        overview_scene(s, SamplePage::Long, SampleHost::Answered);
     }),
     ("issues", |s| {
         // A canned pull request and issue references, so the links can be inspected without
@@ -6480,37 +6275,72 @@ pub const SCENES: &[SceneDef] = &[
         s.set_external(context);
         show_pr_tab(s);
     }),
-    ("publish", |s| {
-        s.inspector_open = true;
-        s.inspector_tab = InspectorTab::PrAndIssues;
-        s.palette_open = false;
-        s.composer_open = false;
-        s.theme_picker_open = false;
-        s.about_open = false;
-        s.peek_snippet = None;
-        s.def_picker = None;
-        if s.external.pull_request.is_some() {
-            s.open_publish_modal();
-        }
-    }),
-    ("publish-blocking", |s| {
-        s.clock = glintdiff_core::comment_time::sample_clock();
-        // The dialog as it opens on a review with a blocking comment (`blocker`) among the
-        // open ones it sends.
-        s.inspector_open = true;
-        s.inspector_tab = InspectorTab::PrAndIssues;
-        s.palette_open = false;
-        s.composer_open = false;
-        s.theme_picker_open = false;
-        s.about_open = false;
-        s.peek_snippet = None;
-        s.def_picker = None;
-        s.set_external(glintdiff_core::providers::sample_review_context());
-        if let Some(path) = s.focused.as_ref().map(|f| f.stat.path.clone()) {
-            let comments = glintdiff_core::store::sample_located_comments(&path, 1);
-            s.all_comments.splice(0..0, comments);
-        }
+    ("finish-review", |s| {
+        changes_ui::changes_scene(s, true);
         s.open_publish_modal();
+    }),
+    ("finish-another", |s| {
+        // Words typed for one pull request, whose number is of another repository since a sync.
+        changes_ui::changes_scene(s, true);
+        s.open_publish_modal();
+        s.publish_summary = rune::TextEdit::new("Close to done. Two questions below.");
+        let mut context = s.external.clone();
+        if let Some(pr) = &mut context.pull_request {
+            pr.url = format!("https://github.com/someone/else/pull/{}", pr.number);
+        }
+        s.set_external(context);
+    }),
+    ("hand-off", |s| {
+        changes_ui::changes_scene(s, false);
+        s.open_hand_off();
+    }),
+    ("pane-lines", |s| {
+        // The line of the list as it is under the pointer, the other one at rest.
+        changes_ui::changes_scene(s, false);
+        s.inspector_open = true;
+        s.pane_lines.lit = Some(pane_line::PaneLine::List);
+    }),
+    ("changes-half-reviewed", changes_ui::half_reviewed_scene),
+    ("changes-bar-tooltip", |s| {
+        changes_ui::half_reviewed_scene(s);
+        s.inspector_open = true;
+        s.point_at_end_of_bar();
+    }),
+    ("file-more", |s| {
+        changes_ui::changes_scene(s, false);
+        file_head::menu_scene(s);
+    }),
+    ("changes-filter", |s| {
+        // A part of the open file's name, so that something is found in any repository.
+        changes_ui::changes_scene(s, false);
+        let path = s.selected_path.clone().unwrap_or_default();
+        let name = path.rsplit('/').next().unwrap_or_default();
+        list_header::filter_scene(s, &name.chars().take(2).collect::<String>());
+    }),
+    ("changes-filter-empty", |s| {
+        changes_ui::changes_scene(s, false);
+        list_header::filter_scene(s, "no such file");
+    }),
+    ("changes-order", |s| {
+        changes_ui::changes_scene(s, false);
+        s.toggle_order_menu();
+    }),
+    ("changes-scopes", |s| {
+        changes_ui::changes_scene(s, false);
+        s.toggle_scope_menu();
+    }),
+    ("changes-next-file", |s| {
+        // A file whose end is in view.
+        changes_ui::changes_scene(s, false);
+        let shortest = s
+            .entries
+            .iter()
+            .filter(|e| !e.stat.is_binary && e.stat.additions > 0)
+            .min_by_key(|e| e.stat.additions + e.stat.deletions)
+            .map(|e| e.stat.path.clone());
+        if let Some(path) = shortest {
+            s.select_file(&path);
+        }
     }),
     ("comment-edited", |s| comment_edit_scene(s, false)),
     ("comment-edit", |s| comment_edit_scene(s, true)),
@@ -6587,135 +6417,269 @@ pub const SCENES: &[SceneDef] = &[
         s.def_picker = None;
         s.open_theme_picker(true);
     }),
-    ("fonts", |s| {
-        s.open_settings();
-        s.settings.section = settings::SettingsSection::Appearance;
-        // Snapshots show the curated suggestions rather than this machine's fonts.
-        s.fonts_ui.catalog = settings::fonts::FontCatalog::Ready(Default::default());
-        s.pending_scroll_key = Some("settings-font-code-preview".to_string());
+    ("settings", |s| {
+        settings_scene(s, settings::SettingsSection::General, |_| {});
+    }),
+    ("settings-updates", |s| {
+        settings_scene(s, settings::SettingsSection::General, |_| {});
+        s.updates.status = glintdiff_core::updates::sample::available_status(
+            glintdiff_core::updates::UpdateProduct::Gui,
+        );
+    }),
+    ("settings-appearance", |s| {
+        settings_scene(s, settings::SettingsSection::Appearance, |_| {});
+    }),
+    // Some rows changed from the default, further down the same page.
+    ("settings-fonts", |s| {
+        settings_scene(s, settings::SettingsSection::Appearance, |c| {
+            c.ui.fonts.code.family = "JetBrains Mono".to_string();
+            c.ui.fonts.code.size = 15.0;
+            c.ui.fonts.interface.size = 13.5;
+        });
+        s.settings.scroll_to = Some("settings-font-code-preview".to_string());
     }),
     ("settings-animations", |s| {
-        s.open_settings();
-        s.settings.section = settings::SettingsSection::Appearance;
-        s.fonts_ui.catalog = settings::fonts::FontCatalog::Ready(Default::default());
-        s.pending_scroll_key = Some("settings-anim-landing".to_string());
+        settings_scene(s, settings::SettingsSection::Appearance, |_| {});
+        s.settings.scroll_to = Some("settings-anim-landing".to_string());
     }),
-    ("settings-changes", |s| {
-        // Saved customisations (Modified) plus edits made in the dialog (Unsaved).
-        s.app_config.ui.fonts.code.family = "JetBrains Mono".to_string();
-        s.app_config.ui.fonts.interface.size = 13.5;
-        s.app_config.diff.side_by_side_min_cols = 140;
-        s.open_settings();
-        s.settings.section = settings::SettingsSection::Appearance;
-        s.fonts_ui.catalog = settings::fonts::FontCatalog::Ready(Default::default());
-        let code = glintdiff_core::font_settings::FontRole::Code;
-        s.step_font_setting(
-            code,
-            glintdiff_core::font_settings::FontField::Size,
-            4,
-            true,
+    ("settings-renderer", |s| {
+        // CPU is picked in a run started with `--renderer gpu`, which comes before the setting.
+        settings_scene(s, settings::SettingsSection::Appearance, |c| {
+            c.ui.renderer = glintdiff_core::config::Renderer::Cpu.key().to_string();
+        });
+        s.renderer = Some(renderer::RendererChoice::resolve(
+            None,
+            Some(glintdiff_core::config::Renderer::Gpu),
+            glintdiff_core::config::Renderer::Auto,
+        ));
+        s.settings.scroll_to = Some("settings-renderer".to_string());
+    }),
+    ("settings-diff", |s| {
+        settings_scene(s, settings::SettingsSection::Diff, |c| {
+            c.diff.side_by_side_min_cols = 140;
+        });
+    }),
+    ("settings-comment-labels", |s| {
+        // One label is configured, and it is being edited.
+        use glintdiff_core::comment_label_settings::LabelRowId;
+        settings_scene(s, settings::SettingsSection::Comments, scene_labels);
+        s.edit_comment_label(LabelRowId::Entry(0));
+    }),
+    ("settings-label-removed", |s| {
+        // A label was removed, which can be undone.
+        use glintdiff_core::comment_label_settings::LabelRowId;
+        settings_scene(s, settings::SettingsSection::Comments, scene_labels);
+        s.remove_comment_label(LabelRowId::Entry(1));
+        // A scene has no settings file, which the row would say.
+        s.settings.failed.clear();
+    }),
+    ("settings-editor", |s| {
+        settings_scene(s, settings::SettingsSection::Editor, |c| {
+            c.editor.command = Some("code --wait".to_string());
+        });
+    }),
+    ("settings-providers", |s| {
+        // A connection that is not filled in yet.
+        use glintdiff_core::provider_setup::{ProviderKind, SetupField};
+        settings_scene(s, settings::SettingsSection::Providers, |_| {});
+        let kind = ProviderKind::Atlassian;
+        s.change_provider(
+            kind,
+            glintdiff_core::settings_changes::SettingId::Provider(kind, SetupField::Method),
+            |form| form.set_method_index(1),
         );
-        s.step_font_setting(
-            code,
-            glintdiff_core::font_settings::FontField::LineHeight,
-            1,
-            true,
-        );
-        s.pending_scroll_key = Some("settings-font-code-preview".to_string());
     }),
-    // Settings → Assistant, down at the Code Mode switch and the trusted worktrees. The list
-    // is set here, so no trust file is read.
-    ("settings-code-mode", |s| {
-        allow_code_mode(s);
-        s.open_assistant_settings();
-        s.trusted
-            .set_for_scene(glintdiff_core::trusted_worktrees::TrustedList::sample());
-        s.pending_scroll_key = Some(settings::trusted::stop_key(2));
+    ("settings-server-removed", |s| {
+        // An MCP server was removed from the file, which can be undone.
+        use glintdiff_core::settings_changes::EntryTable;
+        settings_scene(s, settings::SettingsSection::Providers, |c| {
+            let server = glintdiff_core::config::McpServerConfig::Stdio {
+                command: "example-mcp".to_string(),
+                args: Vec::new(),
+                env: Default::default(),
+            };
+            c.mcp_servers.insert("example".to_string(), server);
+        });
+        s.reset_setting_row(&settings::RowRef::Entry(
+            EntryTable::McpServers,
+            "example".to_string(),
+        ));
+        // A scene has no settings file, which the row would say.
+        s.settings.failed.clear();
+        s.settings.scroll_to = Some("settings-entries-notice".to_string());
     }),
-    // The same with an assistant that has no Code Mode, and no worktree trusted.
-    ("settings-code-mode-refused", |s| {
-        allow_code_mode(s);
-        s.app_config.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
-        s.app_config.assistant.allow_code_mode = false;
-        s.open_assistant_settings();
-        s.trusted
-            .set_for_scene(glintdiff_core::trusted_worktrees::TrustedList::none());
-        s.pending_scroll_key = Some(settings::trusted::TRUSTED_EMPTY_KEY.to_string());
+    ("settings-review-queue", |s| {
+        settings_scene(s, settings::SettingsSection::QueueViews, |c| {
+            c.review_queue.enabled = true;
+        });
+    }),
+    ("settings-queue-views", |s| {
+        // A new view whose query has a term the queue cannot read.
+        settings_scene(s, settings::SettingsSection::QueueViews, |c| {
+            c.review_queue.enabled = true;
+        });
+        s.add_queue_view();
+        s.settings.view_name = TextEdit::new("Milestone");
+        s.settings.view_query = TextEdit::new("org:acme milestone:q4 label:security");
+        s.queue_view_draft_changed();
+        s.settings.scroll_to = Some("settings-view-actions".to_string());
     }),
     ("settings-patterns", |s| {
-        // Settings → Issue Tracker Patterns. The rows are set here instead of being read
-        // from the repository, so the scene shows the same patterns anywhere and never
-        // writes to the review database.
-        use glintdiff_core::autolink_settings::{PatternForm, PatternNotice};
+        // The rows are set here instead of being read from the repository, so the scene shows
+        // the same patterns anywhere and never writes to the review database.
+        use glintdiff_core::autolink_settings::{
+            NoticeKind, PatternForm, PatternNotice, PatternScope,
+        };
         use glintdiff_core::autolinks::Autolink;
         let pattern = |prefix: &str, template: &str, alphanumeric| Autolink {
             key_prefix: prefix.to_string(),
             url_template: template.to_string(),
             is_alphanumeric: alphanumeric,
         };
-        s.open_settings();
-        s.settings.section = settings::SettingsSection::Patterns;
+        settings_scene(s, settings::SettingsSection::Patterns, |_| {});
         s.patterns_ui.form = PatternForm::new(vec![
             pattern("PROJ-", "https://jira.example.com/browse/PROJ-<num>", false),
             pattern("DOC-", "ftp://docs.example.com/<num>", true),
             pattern("TICKET-", "https://tickets.example.com/t/<num>", true),
         ]);
+        s.patterns_ui.form.scope = PatternScope {
+            repository: "acme/widgets".to_string(),
+            github: Some("acme/widgets".to_string()),
+        };
         s.patterns_ui.form.notice = Some(PatternNotice {
             text: "Imported 2 patterns from acme/widgets on GitHub: 1 added, 1 updated, \
                    0 unchanged."
                 .to_string(),
-            is_error: false,
+            kind: NoticeKind::Changed,
         });
     }),
-    ("settings-comment-labels", |s| {
-        // Settings → Comment Labels: praise is saved, security is added in the dialog (flag,
-        // blocking), so the list is an unsaved change, and an edit of praise is open.
-        use glintdiff_core::comment_label_settings::{LabelDraft, LabelRowId};
-        use glintdiff_core::comment_labels::{CustomLabel, LabelIcon};
-        s.app_config.comments.labels = LabelSet::with_custom([CustomLabel {
-            name: "praise".to_string(),
-            icon: LabelIcon::Star,
-            blocking: false,
-        }])
-        .to_config();
-        s.comment_labels = s.app_config.comments.labels();
-        s.open_settings();
-        s.settings.section = settings::SettingsSection::Comments;
-        s.settings.labels.draft = LabelDraft {
-            name: "security".to_string(),
-            icon: LabelIcon::Flag,
-            blocking: true,
-            editing: None,
+    ("settings-patterns-nothing-found", |s| {
+        // GitHub answered, and there was nothing to import.
+        use glintdiff_core::autolink_settings::{NoticeKind, PatternNotice, PatternScope};
+        settings_scene(s, settings::SettingsSection::Patterns, |_| {});
+        s.patterns_ui.form.scope = PatternScope {
+            repository: "acme/widgets".to_string(),
+            github: Some("acme/widgets".to_string()),
         };
-        s.settings.label_name = TextEdit::new("security");
-        s.submit_comment_label();
-        s.edit_comment_label(LabelRowId::Entry(0));
+        s.patterns_ui.form.notice = Some(PatternNotice {
+            text: "acme/widgets has no autolink references on GitHub, so nothing was imported."
+                .to_string(),
+            kind: NoticeKind::Unchanged,
+        });
     }),
-    ("settings-queue-views", |s| {
-        // Settings → Review Queue: the built-in views are kept with Security added in
-        // the dialog, so the list is an unsaved change, and a new view's query has a term the
-        // queue cannot read, marked.
-        s.app_config.review_queue = Default::default();
-        s.open_settings();
-        s.settings.section = settings::SettingsSection::QueueViews;
-        s.settings.view_name = TextEdit::new("Security");
-        s.settings.view_query = TextEdit::new("review-requested:@me label:security");
-        s.submit_queue_view();
-        s.settings.view_name = TextEdit::new("Milestone");
-        s.settings.view_query = TextEdit::new("org:acme milestone:q4 label:security");
-        s.queue_view_draft_changed();
-        s.pending_scroll_key = Some("settings-view-actions".to_string());
+    (PATTERNS_NO_REPOSITORY_SCENE, |s| {
+        s.no_repository_scene();
+        settings_scene(s, settings::SettingsSection::Patterns, |_| {});
     }),
-    ("settings-home-suggestions", |s| {
-        // Settings → Review Queue at Home's Suggested reviews: another view chosen and a
-        // filter typed, both unsaved.
-        s.app_config.review_queue = Default::default();
-        s.open_settings();
-        s.settings.section = settings::SettingsSection::QueueViews;
-        s.step_home_view(true);
-        s.step_home_view(true);
-        s.settings.home_filter = TextEdit::new("repo:acme/app");
-        s.home_filter_edited();
+    ("settings-assistant", |s| {
+        // A backend with the full set of rows, including the API key reference.
+        use glintdiff_core::assistant_setup::{self, AssistantField};
+        settings_scene(s, settings::SettingsSection::Assistant, |c| {
+            assistant_setup::set_choice_index(&mut c.assistant, AssistantField::Backend, 2);
+        });
+    }),
+    ("settings-assistant-acp", |s| {
+        use glintdiff_core::assistant_setup::{self, AssistantField};
+        settings_scene(s, settings::SettingsSection::Assistant, |c| {
+            assistant_setup::set_choice_index(&mut c.assistant, AssistantField::Backend, 4);
+            assistant_setup::set_choice_index(&mut c.assistant, AssistantField::AcpAgent, 1);
+        });
+    }),
+    ("settings-assistant-agent-open", |s| {
+        // ACP is chosen and no agent yet: the assistant in use answers until there is one.
+        use glintdiff_core::assistant_setup::{self, AssistantField};
+        settings_scene(s, settings::SettingsSection::Assistant, |c| {
+            c.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
+        });
+        s.change_assistant(AssistantField::Backend, |assistant| {
+            assistant_setup::set_choice_index(assistant, AssistantField::Backend, 4);
+        });
+    }),
+    // Down at the Code Mode switch and the trusted worktrees. The list is set here, so no
+    // trust file is read.
+    ("settings-code-mode", |s| {
+        settings_scene(s, settings::SettingsSection::Assistant, |c| {
+            code_mode_settings(c);
+        });
+        s.trusted
+            .set_for_scene(glintdiff_core::trusted_worktrees::TrustedList::sample());
+        s.settings.scroll_to = Some(settings::trusted::stop_key(2));
+    }),
+    // The same with an assistant that has no Code Mode, and no worktree trusted.
+    ("settings-code-mode-refused", |s| {
+        settings_scene(s, settings::SettingsSection::Assistant, |c| {
+            c.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
+        });
+        s.settings.scroll_to = Some(settings::trusted::TRUSTED_EMPTY_KEY.to_string());
+    }),
+    ("settings-search", |s| {
+        settings_scene(s, settings::SettingsSection::General, |_| {});
+        s.settings.search_query = TextEdit::new("font");
+    }),
+    ("settings-changed-only", |s| {
+        settings_scene(s, settings::SettingsSection::General, |c| {
+            scene_labels(c);
+            c.ui.fonts.code.size = 15.0;
+            c.diff.side_by_side_min_cols = 140;
+            c.editor.command = Some("code --wait".to_string());
+        });
+        s.settings.modified_only = true;
+    }),
+    ("settings-reset-question", |s| {
+        settings_scene(s, settings::SettingsSection::Diff, |c| {
+            c.diff.side_by_side_min_cols = 140;
+            c.diff.context_lines = 6;
+        });
+        s.ask_reset_section();
+    }),
+    ("settings-file-unreadable", |s| {
+        // The settings file cannot be read: what is changed lasts until the app is closed.
+        use glintdiff_core::settings_changes::SettingId;
+        settings_scene(s, settings::SettingsSection::Editor, |c| {
+            c.editor.command = Some("code --wait".to_string());
+        });
+        s.settings.unreadable =
+            Some("line 7: expected `=` after the key `context_lines`".to_string());
+        let note = settings::NotSavedNote {
+            why: "Not saved. It lasts until GlintDiff is closed.".to_string(),
+            file_says: None,
+        };
+        s.settings
+            .failed
+            .insert(SettingId::EditorCommand.into(), note);
+    }),
+    ("settings-not-saved", |s| not_saved_scene(s)),
+    ("settings-server-login", |s| {
+        // Another address is typed for an MCP server that has a login: that waits for an answer.
+        use glintdiff_core::config::{GitHubBackend, McpServerConfig};
+        use glintdiff_core::provider_setup::{ProviderKind, SetupField};
+        settings_scene(s, settings::SettingsSection::Providers, |c| {
+            c.github.backend = GitHubBackend::Mcp;
+            let server = McpServerConfig::StreamableHttp {
+                url: "https://mcp.example.com/github".to_string(),
+                bearer_token_env: Some("GITHUB_TOKEN".to_string()),
+                headers: [("X-Team".to_string(), "review".to_string())].into(),
+            };
+            c.mcp_servers.insert("github".to_string(), server);
+        });
+        let id = glintdiff_core::settings_changes::SettingId::Provider(
+            ProviderKind::GitHub,
+            SetupField::McpServer,
+        );
+        let field = s.settings.texts.entry(id).or_default();
+        field.edit = TextEdit::new("https://github.example.org/mcp");
+        s.commit_setting_text(id);
+    }),
+    ("settings-not-saved-all", |s| {
+        // The way to them: every row that is not saved, of every section.
+        not_saved_scene(s);
+        s.show_unsaved_settings();
+    }),
+    ("quit-confirm-settings", |s| {
+        // Quitting while settings are not saved.
+        not_saved_scene(s);
+        s.config_paths = ConfigPaths::for_file("config.toml");
+        s.open_quit_confirm_scene(rune::QuitReason::User, Vec::new());
     }),
     (ABOUT_SCENE, |s| {
         about_scene(s, glintdiff_core::about::AboutTab::About)
@@ -6740,31 +6704,10 @@ pub const SCENES: &[SceneDef] = &[
     (ABOUT_DIAGNOSTICS_SCENE, |s| {
         about_scene(s, glintdiff_core::about::AboutTab::Diagnostics)
     }),
-    ("settings-updates", |s| {
-        s.updates.status = glintdiff_core::updates::sample::available_status(
-            glintdiff_core::updates::UpdateProduct::Gui,
-        );
-        s.open_settings();
-        s.fonts_ui.catalog = settings::fonts::FontCatalog::Ready(Default::default());
-        s.pending_scroll_key = Some("settings-updates-now".to_string());
-    }),
-    ("settings", |s| {
-        s.open_settings();
-        s.fonts_ui.catalog = settings::fonts::FontCatalog::Ready(Default::default());
-    }),
-    ("settings-renderer", |s| {
-        // Settings → Appearance at the Renderer row: CPU picked and not yet saved, in a run
-        // started with `--renderer gpu`, which comes before the setting.
-        s.open_settings();
-        s.settings.section = settings::SettingsSection::Appearance;
-        s.fonts_ui.catalog = settings::fonts::FontCatalog::Ready(Default::default());
-        s.renderer = Some(renderer::RendererChoice::resolve(
-            None,
-            Some(glintdiff_core::config::Renderer::Gpu),
-            glintdiff_core::config::Renderer::Auto,
-        ));
-        s.settings.draft.ui.renderer = glintdiff_core::config::Renderer::Cpu.key().to_string();
-        s.pending_scroll_key = Some("settings-renderer".to_string());
+    // Nothing set up: what the assistant can do and the way to its settings.
+    ("assistant-off", |s| {
+        s.assistant_input = TextEdit::default();
+        assistant_scene(s, AssistantBackend::Off);
     }),
     ("assistant", |s| {
         // A canned exchange so the tab can be inspected without calling a model.
@@ -6778,6 +6721,7 @@ pub const SCENES: &[SceneDef] = &[
         s.def_picker = None;
         s.inspector_open = true;
         s.inspector_tab = InspectorTab::Assistant;
+        s.app_config.assistant.backend = AssistantBackend::ClaudeCode;
         if s.assistant.entries.is_empty() {
             let path = s.selected_path.clone().unwrap_or_default();
             s.assistant.begin_turn("Is this change safe?");
@@ -6800,42 +6744,71 @@ pub const SCENES: &[SceneDef] = &[
             s.assistant.finish(None);
         }
     }),
-    ("assistant-settings", |s| {
-        use glintdiff_core::assistant_setup::{self, AssistantField};
-        s.open_settings();
-        s.settings.section = settings::SettingsSection::Assistant;
-        // Show a backend with the full set of rows, including the API key reference.
-        assistant_setup::set_choice_index(
-            &mut s.settings.draft.assistant,
-            AssistantField::Backend,
-            2,
-        );
-        s.settings.sync_text_edits_from_draft();
-        s.revalidate_settings();
-    }),
-    ("assistant-acp", |s| {
-        use glintdiff_core::assistant_setup::{self, AssistantField};
-        s.open_settings();
-        s.settings.section = settings::SettingsSection::Assistant;
-        let draft = &mut s.settings.draft.assistant;
-        assistant_setup::set_choice_index(draft, AssistantField::Backend, 4);
-        assistant_setup::set_choice_index(draft, AssistantField::AcpAgent, 1);
-        s.settings.sync_text_edits_from_draft();
-        s.revalidate_settings();
-    }),
-    ("providers", |s| {
-        s.open_settings();
-        s.settings.section = settings::SettingsSection::Providers;
-        let kind = glintdiff_core::provider_setup::ProviderKind::Atlassian;
-        s.settings.set_provider_method(kind, 1);
-        if let Some(edit) = s
-            .settings
-            .provider_edits
-            .get_mut(&(kind, glintdiff_core::provider_setup::SetupField::McpServer))
-        {
-            edit.text = "https://mcp.atlassian.com/v1/mcp".to_string();
+    // It works on an answer: a step that runs, and Stop in the question box.
+    ("assistant-answering", |s| {
+        let path = assistant_scene(s, AssistantBackend::ClaudeCode);
+        s.assistant
+            .begin_turn_about("Is this change safe?", scene_subject(&path));
+        for event in scene_steps(&path, false) {
+            s.assistant.apply(&event);
         }
-        s.settings.sync_draft_from_text_edits();
+    }),
+    ("assistant-stopped", |s| {
+        let path = assistant_scene(s, AssistantBackend::ClaudeCode);
+        s.assistant
+            .begin_turn_about("Is this change safe?", scene_subject(&path));
+        for event in scene_steps(&path, true) {
+            s.assistant.apply(&event);
+        }
+        s.assistant
+            .apply(&glintdiff_core::assistant::AssistantEvent::TextDelta(
+                "The bound is checked before".to_string(),
+            ));
+        s.assistant
+            .finish(Some(&glintdiff_core::assistant::AssistantError::Cancelled));
+    }),
+    ("assistant-failed", |s| {
+        let path = assistant_scene(s, AssistantBackend::ClaudeCode);
+        s.assistant
+            .begin_turn_about("Is this change safe?", scene_subject(&path));
+        s.assistant
+            .finish(Some(&glintdiff_core::assistant::AssistantError::Agent(
+                "Claude Code is not signed in. Run `claude` once in a terminal and sign in."
+                    .to_string(),
+            )));
+    }),
+    // A comment it suggests, under its line and in the panel, with the steps before it open.
+    ("assistant-suggestion", |s| {
+        let path = assistant_scene(s, AssistantBackend::ClaudeCode);
+        s.assistant
+            .begin_turn_about("What should I ask about?", scene_subject(&path));
+        for event in scene_steps(&path, true) {
+            s.assistant.apply(&event);
+        }
+        let line = s
+            .focused
+            .as_ref()
+            .and_then(|f| f.diff.hunks.first())
+            .map_or(1, |hunk| hunk.new_start + 1);
+        s.assistant
+            .apply(&glintdiff_core::assistant::AssistantEvent::TextDelta(
+                format!("The limit at `{path}:{line}` is the one open question.\n"),
+            ));
+        s.assistant.finish(None);
+        s.assistant_panel.open_steps(1);
+        s.set_suggestions(vec![glintdiff_core::store::sample_suggestion(&path, line)]);
+    }),
+    ("assistant-answer", |s| {
+        // An answer with one of each kind of Markdown a model writes.
+        use glintdiff_core::assistant::{AssistantEvent, answer};
+        s.inspector_open = true;
+        s.inspector_tab = InspectorTab::Assistant;
+        s.assistant.clear();
+        let path = s.selected_path.clone().unwrap_or_default();
+        s.assistant.begin_turn("Is this change safe?");
+        s.assistant
+            .apply(&AssistantEvent::TextDelta(answer::sample(&path)));
+        s.assistant.finish(None);
     }),
     (REVIEW_QUEUE_NEXT_SCENE, |s| {
         // The status line a publish leaves while the review on screen is the pull request
@@ -6852,105 +6825,119 @@ pub const SCENES: &[SceneDef] = &[
             glintdiff_core::review_queue::text::published_next_hint("Needs review")
         ));
     }),
-    (QUEUE_PAGE_SCENE, |s| queue_page_scene(s, 0, false, None)),
-    (QUEUE_PAGE_COLLAPSED_SCENE, |s| {
-        queue_page_scene(s, 0, false, Some(false));
+    (HOME_SCENE, home_rows_scene),
+    (HOME_LOADING_SCENE, |s| {
+        home_scene(s, review_queue_ui::QueueScene::Rows, 0, true)
     }),
-    (QUEUE_PAGE_LOADING_SCENE, |s| {
-        queue_page_scene(s, 0, true, None)
+    (HOME_ROW_CARD_SCENE, |s| {
+        home_rows_scene(s);
+        s.home_row_card_scene(2, [430.0, 215.0, 1.0, 46.0]);
     }),
-    (QUEUE_PAGE_NARROW_SCENE, |s| {
-        queue_page_scene(s, 0, false, None);
-        // One frame is drawn: the width the window would report is the one it is laid out
-        // for.
-        s.queue_page_laid_out(520.0);
-        s.show_queue_page_detail();
+    (HOME_FOLDED_SCENE, |s| {
+        home_rows_scene(s);
+        s.toggle_home_places();
     }),
-    (QUEUE_PAGE_UNCLONED_SCENE, |s| {
-        queue_page_scene(s, 0, false, None);
+    (HOME_NARROW_SCENE, |s| {
+        home_rows_scene(s);
+    }),
+    (HOME_NARROW_DETAIL_SCENE, |s| {
+        home_rows_scene(s);
+        // Before the first frame, which is the one that is drawn.
+        s.home.set_width(700.0);
+        s.show_home_detail();
+    }),
+    (HOME_UNCLONED_SCENE, |s| {
+        home_rows_scene(s);
         if let Some(at) = s
             .queue
             .rows()
             .iter()
             .position(|shown| shown.row.item.key.label() == "acme/infra #77")
         {
-            s.select_queue_page_row(at);
+            s.select_home_row(at);
         }
     }),
-    // What a start from Finder or an application menu shows. These close the review, so no
-    // other scene can follow one in the same run.
-    (CRASH_NOTICE_SCENE, |s| s.crash_scene(false)),
-    (CRASH_REPORT_SCENE, |s| s.crash_scene(true)),
-    (START_PAGE_SCENE, |s| s.start_page_scene(false)),
-    (START_PAGE_RECENT_SCENE, |s| s.start_page_scene(true)),
-    (START_PAGE_RECENT_LONG_SCENE, |s| {
-        s.start_page_long_recent_scene()
+    (HOME_REFRESHING_SCENE, |s| {
+        home_scene(s, review_queue_ui::QueueScene::Enriching, 0, false);
     }),
-    (HOME_QUEUE_SCENE, |s| {
-        review_queue_scene(s, Some(review_queue_ui::QueueScene::Rows));
+    (HOME_EMPTY_SCENE, |s| {
+        home_scene(s, review_queue_ui::QueueScene::Empty, 0, false);
     }),
-    (HOME_QUEUE_OFF_SCENE, |s| review_queue_scene(s, None)),
-    (HOME_QUEUE_ENRICHING_SCENE, |s| {
-        review_queue_scene(s, Some(review_queue_ui::QueueScene::Enriching));
+    (HOME_RATE_LIMITED_SCENE, |s| {
+        home_scene(s, review_queue_ui::QueueScene::RateLimited, 0, false);
     }),
-    (HOME_QUEUE_EMPTY_SCENE, |s| {
-        review_queue_scene(s, Some(review_queue_ui::QueueScene::Empty));
+    (HOME_SIGNED_OUT_SCENE, |s| {
+        home_scene(s, review_queue_ui::QueueScene::SignedOut, 0, false);
     }),
-    (HOME_QUEUE_RATE_LIMITED_SCENE, |s| {
-        review_queue_scene(s, Some(review_queue_ui::QueueScene::RateLimited));
+    (HOME_OFFLINE_SCENE, |s| {
+        home_scene(s, review_queue_ui::QueueScene::Offline, 0, false);
     }),
-    (HOME_QUEUE_LOCAL_FIRST_SCENE, |s| {
-        review_queue_scene(s, Some(review_queue_ui::QueueScene::LocalFirst));
+    (HOME_LOCAL_SCENE, |s| {
+        home_scene(s, review_queue_ui::QueueScene::LocalFirst, 0, false);
     }),
-    (HOME_QUEUE_SNOOZE_SCENE, |s| {
-        review_queue_scene(s, Some(review_queue_ui::QueueScene::LocalFirst));
-        if let Some(key) = s.queue.home_rows().first().map(|r| r.row.item.key.clone()) {
-            s.set_start_cursor(start_ui::StartRow::Queue(0));
+    (HOME_SNOOZE_SCENE, |s| {
+        home_scene(s, review_queue_ui::QueueScene::LocalFirst, 0, false);
+        if let Some(key) = s.home_anchor() {
             s.ask_snooze_review_queue_row(&key);
         }
     }),
-    (HOME_QUEUE_SNOOZED_SCENE, |s| {
-        review_queue_scene(s, Some(review_queue_ui::QueueScene::LocalFirst));
-        if let Some(name) = s
+    (HOME_SNOOZED_SCENE, |s| {
+        home_scene(s, review_queue_ui::QueueScene::LocalFirst, 0, false);
+        let snoozed = s
             .queue
             .views()
             .iter()
-            .find(|(_, query)| query.shows_snoozed())
-            .map(|(view, _)| view.name.clone())
-        {
-            s.app_config.review_queue.home_view = name;
-            s.sync_queue_views();
+            .position(|(_, query)| query.shows_snoozed());
+        if let Some(at) = snoozed {
+            s.select_review_queue_view(at);
         }
-        s.set_start_cursor(start_ui::StartRow::Queue(0));
     }),
-    (HOME_QUEUE_NARROW_SCENE, |s| {
-        review_queue_scene(s, Some(review_queue_ui::QueueScene::Rows));
-        // One frame is drawn: the width the window would report is the one it is laid out
-        // for.
-        s.home_laid_out(700.0);
-    }),
-    (HOME_QUEUE_SIGNED_OUT_SCENE, |s| {
-        review_queue_scene(s, Some(review_queue_ui::QueueScene::SignedOut));
-    }),
-    (QUEUE_PAGE_SAVE_VIEW_SCENE, |s| {
-        queue_page_scene(s, 0, false, None);
+    (HOME_SAVE_VIEW_SCENE, |s| {
+        home_rows_scene(s);
         s.set_review_queue_filter("ci:passing");
         s.begin_save_queue_view();
         s.queue.save_view_name = TextEdit::new("Passing CI");
         s.save_view_name_changed();
     }),
-    (HOME_SCENE, |s| {
-        // The queue as a first start has it, whatever the settings of whoever renders.
-        s.review_queue_scene(false, |_| {});
-        s.toggle_start_page();
+    (HOME_FILTER_MENU_SCENE, |s| {
+        home_rows_scene(s);
+        s.set_review_queue_filter("ci:failing repo:acme/app");
+        s.toggle_filter_menu();
     }),
+    (HOME_FILTER_CHIPS_SCENE, |s| {
+        home_rows_scene(s);
+        s.set_review_queue_filter("repo:acme/app is:ready -label:dependencies size:50..500");
+    }),
+    (HOME_FILTER_EMPTY_SCENE, |s| {
+        home_rows_scene(s);
+        s.filter_typing_scene("");
+    }),
+    (HOME_FILTER_TYPING_SCENE, |s| {
+        home_rows_scene(s);
+        s.filter_typing_scene("ci:failing repo:");
+    }),
+    (HOME_FILTER_MISTAKE_SCENE, |s| {
+        home_rows_scene(s);
+        s.set_review_queue_filter("repo:acme/app is:ready ci:failed");
+    }),
+    (HOME_REPOSITORIES_SCENE, |s| {
+        home_rows_scene(s);
+        s.show_home_place(home_ui::HomePlace::Repositories);
+    }),
+    (HOME_QUEUE_OFF_SCENE, |s| {
+        home_rows_scene(s);
+        s.review_queue_scene(false, |_| {});
+    }),
+    (CRASH_NOTICE_SCENE, |s| s.crash_scene(false)),
+    (CRASH_REPORT_SCENE, |s| s.crash_scene(true)),
+    // What a start from Finder or an application menu shows. It closes the review, so no other
+    // scene can follow it in the same run.
+    (NO_REPOSITORY_SCENE, |s| s.no_repository_scene()),
     ("worktrees", |s| {
         // The main and linked worktrees as a repository with four linked ones lists them:
         // one current, one locked, one gone.
-        s.worktrees = glintdiff_core::refs::sample_worktrees();
-        s.worktrees_loading = false;
-        s.worktree_ui.selected = 1;
-        s.worktree_ui.open = true;
+        switcher_scene(s);
+        s.switcher.picked = Some(switcher_ui::SwitcherRow::Worktree(s.worktrees[1].key()));
         s.palette_open = false;
         s.composer_open = false;
         s.publish_open = false;
@@ -6965,7 +6952,7 @@ pub const SCENES: &[SceneDef] = &[
         s.publish_open = false;
         s.theme_picker_open = false;
         s.about_open = false;
-        s.set_nav_scope(NavScope::AllFiles);
+        s.show_tab(frame_ui::WindowTab::Code, None);
     }),
     ("source", |s| {
         s.palette_open = false;
@@ -6973,9 +6960,9 @@ pub const SCENES: &[SceneDef] = &[
         s.publish_open = false;
         s.theme_picker_open = false;
         s.about_open = false;
-        s.set_nav_scope(NavScope::AllFiles);
+        s.show_tab(frame_ui::WindowTab::Code, None);
         s.inspector_open = true;
-        s.inspector_tab = InspectorTab::AstSymbols;
+        s.inspector_tab = InspectorTab::FileInfo;
         let target = s
             .repo_files
             .iter()
@@ -6994,7 +6981,7 @@ pub const SCENES: &[SceneDef] = &[
         s.publish_open = false;
         s.theme_picker_open = false;
         s.about_open = false;
-        s.set_nav_scope(NavScope::AllFiles);
+        s.show_tab(frame_ui::WindowTab::Code, None);
         s.inspector_open = false;
         let target = s
             .repo_files
@@ -7017,7 +7004,7 @@ pub const SCENES: &[SceneDef] = &[
         s.publish_open = false;
         s.theme_picker_open = false;
         s.about_open = false;
-        s.set_nav_scope(NavScope::AllFiles);
+        s.show_tab(frame_ui::WindowTab::Code, None);
         let target = s
             .repo_files
             .iter()
@@ -7036,7 +7023,7 @@ pub const SCENES: &[SceneDef] = &[
         s.theme_picker_open = false;
         s.about_open = false;
         s.inspector_open = false;
-        s.set_nav_scope(NavScope::AllFiles);
+        s.show_tab(frame_ui::WindowTab::Code, None);
         let is_markdown =
             |p: &&String| glintdiff_core::preview::classify(p, None) == Some(PreviewKind::Markdown);
         let target = s
@@ -7051,6 +7038,8 @@ pub const SCENES: &[SceneDef] = &[
                 s.toggle_preview();
             }
             s.preview.wait_for_images();
+            // What opening the file said is no part of the picture.
+            s.status_message = None;
         }
     }),
     ("preview-failed", |s| {
@@ -7062,7 +7051,7 @@ pub const SCENES: &[SceneDef] = &[
         s.theme_picker_open = false;
         s.about_open = false;
         s.inspector_open = false;
-        s.set_nav_scope(NavScope::AllFiles);
+        s.show_tab(frame_ui::WindowTab::Code, None);
         let target = s
             .repo_files
             .iter()
@@ -7085,7 +7074,7 @@ pub const SCENES: &[SceneDef] = &[
         s.theme_picker_open = false;
         s.about_open = false;
         s.inspector_open = false;
-        s.set_nav_scope(NavScope::AllFiles);
+        s.show_tab(frame_ui::WindowTab::Code, None);
         let is_markdown =
             |p: &&String| glintdiff_core::preview::classify(p, None) == Some(PreviewKind::Markdown);
         let target = s
@@ -7111,7 +7100,7 @@ pub const SCENES: &[SceneDef] = &[
         s.theme_picker_open = false;
         s.about_open = false;
         s.inspector_open = false;
-        s.set_nav_scope(NavScope::AllFiles);
+        s.show_tab(frame_ui::WindowTab::Code, None);
         let is_markdown =
             |p: &&String| glintdiff_core::preview::classify(p, None) == Some(PreviewKind::Markdown);
         let target = s
@@ -7138,7 +7127,7 @@ pub const SCENES: &[SceneDef] = &[
         s.theme_picker_open = false;
         s.about_open = false;
         s.inspector_open = false;
-        s.set_nav_scope(NavScope::AllFiles);
+        s.show_tab(frame_ui::WindowTab::Code, None);
         let is_markdown =
             |p: &&String| glintdiff_core::preview::classify(p, None) == Some(PreviewKind::Markdown);
         let target = s
@@ -7165,7 +7154,7 @@ pub const SCENES: &[SceneDef] = &[
         s.theme_picker_open = false;
         s.about_open = false;
         s.inspector_open = false;
-        s.set_nav_scope(NavScope::AllFiles);
+        s.show_tab(frame_ui::WindowTab::Code, None);
         open_sample_mermaid_preview(s);
         s.preview
             .seed_mermaid_zoom(mermaid_ui::DiagramId::Fence(0, 0), 2.5, [0.0, 0.0]);
@@ -7178,7 +7167,7 @@ pub const SCENES: &[SceneDef] = &[
         s.theme_picker_open = false;
         s.about_open = false;
         s.inspector_open = false;
-        s.set_nav_scope(NavScope::AllFiles);
+        s.show_tab(frame_ui::WindowTab::Code, None);
         open_sample_mermaid_preview(s);
         s.preview
             .seed_mermaid_zoom(mermaid_ui::DiagramId::Fence(0, 0), 2.5, [160.0, -30.0]);
@@ -7191,7 +7180,7 @@ pub const SCENES: &[SceneDef] = &[
         s.theme_picker_open = false;
         s.about_open = false;
         s.inspector_open = false;
-        s.set_nav_scope(NavScope::AllFiles);
+        s.show_tab(frame_ui::WindowTab::Code, None);
         let is_mermaid =
             |p: &&String| glintdiff_core::preview::classify(p, None) == Some(PreviewKind::Mermaid);
         let target = s.repo_files.iter().find(is_mermaid).cloned();
@@ -7207,37 +7196,7 @@ pub const SCENES: &[SceneDef] = &[
     Reviewed --> Stale : diff changes\n\
     Stale --> Reviewed : re-check\n\
     Reviewed --> [*]\n";
-            let bytes = SAMPLE_MMD.as_bytes().to_vec();
-            let preview = glintdiff_core::preview::inspect_blob(
-                "docs/review-state.mmd",
-                Some(&bytes),
-                bytes.len() as u64,
-                false,
-            );
-            s.main_view_mode = MainViewMode::Source;
-            s.selected_path = Some("docs/review-state.mmd".to_string());
-            s.source_view = Some(glintdiff_core::SourceFileView {
-                change: None,
-                path: "docs/review-state.mmd".to_string(),
-                blob: glintdiff_core::git::SourceFileBlob {
-                    from_disk: true,
-                    path: "docs/review-state.mmd".to_string(),
-                    bytes: Some(bytes),
-                    text: SAMPLE_MMD.to_string(),
-                    is_binary: false,
-                    truncated: false,
-                    size: SAMPLE_MMD.len() as u64,
-                }
-                .into(),
-                symbols: Vec::new(),
-                comments: Vec::new(),
-                preview,
-            });
-            s.main_file_changed();
-            s.sync_preview_after_load(false);
-            if !s.preview.active {
-                s.toggle_preview();
-            }
+            show_sample_source(s, "docs/review-state.mmd", SAMPLE_MMD);
         }
     }),
     ("preview-html", |s| {
@@ -7249,39 +7208,9 @@ pub const SCENES: &[SceneDef] = &[
         s.theme_picker_open = false;
         s.about_open = false;
         s.inspector_open = false;
-        s.set_nav_scope(NavScope::AllFiles);
+        s.show_tab(frame_ui::WindowTab::Code, None);
         let sample = glintdiff_core::preview_html::SAMPLE_HTML_PREVIEW;
-        let bytes = sample.as_bytes().to_vec();
-        let preview = glintdiff_core::preview::inspect_blob(
-            "docs/release-report.html",
-            Some(&bytes),
-            bytes.len() as u64,
-            false,
-        );
-        s.main_view_mode = MainViewMode::Source;
-        s.selected_path = Some("docs/release-report.html".to_string());
-        s.source_view = Some(glintdiff_core::SourceFileView {
-            change: None,
-            path: "docs/release-report.html".to_string(),
-            blob: glintdiff_core::git::SourceFileBlob {
-                from_disk: true,
-                path: "docs/release-report.html".to_string(),
-                bytes: Some(bytes),
-                text: sample.to_string(),
-                is_binary: false,
-                truncated: false,
-                size: sample.len() as u64,
-            }
-            .into(),
-            symbols: Vec::new(),
-            comments: Vec::new(),
-            preview,
-        });
-        s.main_file_changed();
-        s.sync_preview_after_load(false);
-        if !s.preview.active {
-            s.toggle_preview();
-        }
+        show_sample_source(s, "docs/release-report.html", sample);
     }),
     ("preview-csv", |s| {
         // A wide CSV dataset rendered as a virtualized table with horizontal scroll in Preview
@@ -7292,39 +7221,9 @@ pub const SCENES: &[SceneDef] = &[
         s.theme_picker_open = false;
         s.about_open = false;
         s.inspector_open = false;
-        s.set_nav_scope(NavScope::AllFiles);
+        s.show_tab(frame_ui::WindowTab::Code, None);
         let sample = glintdiff_core::preview_table::SAMPLE_CSV_PREVIEW;
-        let bytes = sample.as_bytes().to_vec();
-        let preview = glintdiff_core::preview::inspect_blob(
-            "data/service-metrics.csv",
-            Some(&bytes),
-            bytes.len() as u64,
-            false,
-        );
-        s.main_view_mode = MainViewMode::Source;
-        s.selected_path = Some("data/service-metrics.csv".to_string());
-        s.source_view = Some(glintdiff_core::SourceFileView {
-            change: None,
-            path: "data/service-metrics.csv".to_string(),
-            blob: glintdiff_core::git::SourceFileBlob {
-                from_disk: true,
-                path: "data/service-metrics.csv".to_string(),
-                bytes: Some(bytes),
-                text: sample.to_string(),
-                is_binary: false,
-                truncated: false,
-                size: sample.len() as u64,
-            }
-            .into(),
-            symbols: Vec::new(),
-            comments: Vec::new(),
-            preview,
-        });
-        s.main_file_changed();
-        s.sync_preview_after_load(false);
-        if !s.preview.active {
-            s.toggle_preview();
-        }
+        show_sample_source(s, "data/service-metrics.csv", sample);
     }),
     ("preview-image", |s| {
         // A changed image shows old and new side by side; otherwise the first image file
@@ -7346,7 +7245,7 @@ pub const SCENES: &[SceneDef] = &[
         if let Some(p) = changed {
             s.select_file(&p);
         } else {
-            s.set_nav_scope(NavScope::AllFiles);
+            s.show_tab(frame_ui::WindowTab::Code, None);
             if let Some(p) = s.repo_files.iter().find(|p| is_picture(p)).cloned() {
                 s.open_repo_file(&p, true);
             }
@@ -7410,29 +7309,49 @@ pub const SCENES: &[SceneDef] = &[
         // file has comments.
         commented_binary_scene(s, true);
     }),
-    ("submodule", |s| {
-        // The first row with a submodule pointer change, in a review that has one: a scratch
-        // repository with a staged pointer (`git update-index --add --cacheinfo
-        // 160000,<commit>,<path>`) is enough, no submodule needs cloning.
-        s.palette_open = false;
-        s.composer_open = false;
-        s.publish_open = false;
-        s.theme_picker_open = false;
-        s.about_open = false;
-        s.inspector_open = false;
-        let pointer = s
-            .entries
-            .iter()
-            .find(|e| e.stat.is_submodule())
-            .or_else(|| s.entries.iter().find(|e| e.stat.submodule.is_some()))
-            .map(|e| e.stat.path.clone());
-        if let Some(path) = pointer {
-            s.select_file(&path);
-        }
-    }),
+    ("submodule", submodule_scene),
+    ("large-file", large_file_scene),
+    ("definitions", definitions_scene),
     (ACTIVITY_SCENE, |s| activity_scene(s, false)),
     (ACTIVITY_STATIC_SCENE, |s| activity_scene(s, true)),
-    // The "Open pull request" prompt: typed, fetching, and with the reason a fetch failed.
+    // The strip with open work of every kind, as icons, and the switcher over it.
+    (OPEN_ITEMS_SCENE, |s| {
+        s.diff_layout = DiffLayoutMode::SideBySide;
+        s.sample_items_for_scene();
+        s.set_strip_for_scene(false);
+    }),
+    // The same with its names, also where the window is narrow.
+    (STRIP_EXPANDED_SCENE, |s| {
+        s.diff_layout = DiffLayoutMode::SideBySide;
+        s.sample_items_for_scene();
+        s.set_strip_for_scene(true);
+    }),
+    (SWITCHER_SCENE, |s| {
+        s.sample_items_for_scene();
+        switcher_scene(s);
+    }),
+    // A press on Split where nothing beside the diff can make room for it.
+    ("split-no-room", |s| {
+        s.open_hand_off();
+        s.nav_open = false;
+        s.inspector_width = 700.0;
+        s.changes.split_note.ask();
+    }),
+    // As **+** opens it: the repositories opened before come first.
+    ("switcher-repositories", |s| {
+        s.sample_items_for_scene();
+        switcher_scene(s);
+        s.switcher.from = switcher_folders::SwitcherFrom::Strip;
+    }),
+    // Filtered to a branch and the tags, with what the branch offers below the list.
+    ("switcher-refs", |s| {
+        switcher_scene(s);
+        s.open_pr.input = TextEdit::new("rele");
+        s.switcher.picked = Some(switcher_ui::SwitcherRow::Branch(
+            "refs/heads/release/1.4".to_string(),
+        ));
+    }),
+    // The switcher with a pull request: typed, fetching, and with the reason a fetch failed.
     ("open-pr", |s| {
         s.open_pull_request_prompt();
         s.open_pr.input = TextEdit::new("acme/app#128");
@@ -7489,15 +7408,33 @@ pub const SCENES: &[SceneDef] = &[
         }
     }),
     ("repo-view", |s| repo_view_scene(s, false)),
+    ("repo-view-diff", |s| {
+        repo_view_scene(s, false);
+        s.toggle_diff_source_mode();
+    }),
     ("repo-view-preview", |s| repo_view_scene(s, true)),
-    ("repo-commits", |s| repo_commits_scene(s)),
+    ("commits", |s| commits_scene(s, false)),
+    ("commits-message", |s| commits_scene(s, true)),
+    ("commits-folders", |s| {
+        commits_scene(s, false);
+        s.set_list_order(NavViewMode::DirectoryTree);
+        s.status_message = None;
+    }),
+    ("commits-groups", |s| {
+        commits_scene(s, false);
+        s.set_list_order(NavViewMode::TriageGroups);
+        s.status_message = None;
+    }),
+    ("commits-order", |s| {
+        commits_scene(s, false);
+        s.toggle_order_menu();
+    }),
     ("repo-blame", |s| repo_blame_scene(s)),
+    ("file-time", |s| file_time_scene(s)),
     ("repo-search", |s| {
         repo_view_scene(s, false);
         s.status_message = None;
-        s.open_repo_search();
-        s.search_input = TextEdit::new("SourceDiffGutter");
-        s.search = Some(finished_search(SearchView::text(
+        s.show_search_for_scene(finished_search(SearchView::text(
             1,
             SearchQuery::new("SourceDiffGutter"),
         )));
@@ -7505,12 +7442,11 @@ pub const SCENES: &[SceneDef] = &[
     ("repo-references", |s| {
         repo_view_scene(s, false);
         s.status_message = None;
-        s.search = Some(finished_search(SearchView::references(
+        s.show_search_for_scene(finished_search(SearchView::references(
             1,
             "SourceDiffGutter",
             Some(glintdiff_core::ast::AstLanguage::Rust),
         )));
-        s.search_open = true;
     }),
     ("find-in-file", |s| {
         repo_view_scene(s, false);
@@ -7543,6 +7479,7 @@ pub const SCENES: &[SceneDef] = &[
         s.focused = Some(sample.focused);
         s.set_external(sample.external);
         s.main_file_changed();
+        s.sync_symbol_list();
         s.pending_scroll_top = false;
         // Scroll slightly past the comment & GitHub thread cards so both cards sit cleanly in view
         // while the viewport band frames their ticks on the rail.
@@ -7565,7 +7502,12 @@ pub const SCENES: &[SceneDef] = &[
         s.status_message = None;
     }),
     ("overview-rail-source", |s| {
-        let sample = glintdiff_core::overview_rail::sample::overview_rail_scene();
+        let mut sample = glintdiff_core::overview_rail::sample::overview_rail_scene();
+        // Under the name of a file of the review, or the page says that it does not change it.
+        let is_rust = |entry: &&ReviewedFileEntry| entry.stat.path.ends_with(".rs");
+        if let Some(of_review) = s.entries.iter().find(is_rust) {
+            sample.focused.stat.path = of_review.stat.path.clone();
+        }
         let path = sample.focused.stat.path.clone();
         let new_text = sample.focused.blobs.new_text.clone();
         let comments = sample.focused.comments.clone();
@@ -7603,6 +7545,7 @@ pub const SCENES: &[SceneDef] = &[
         });
         s.main_view_mode = MainViewMode::Source;
         s.main_file_changed();
+        s.sync_symbol_list();
         s.start_syntax_for_source(false);
         s.settle_syntax();
         s.open_find_in_file();
@@ -7624,8 +7567,7 @@ pub const SCENES: &[SceneDef] = &[
         s.tree_filters.hide_generated = true;
         s.nav_rows_changed();
     }),
-    ("repo-branches", |s| repo_branches_scene(s, false)),
-    ("repo-browse-ref", |s| repo_branches_scene(s, true)),
+    ("repo-browse-ref", browse_ref_scene),
     ("repo-code-mode", |s| {
         code_mode_scene(s, false, Some(Sample::Placed))
     }),
@@ -7663,6 +7605,28 @@ pub const SCENES: &[SceneDef] = &[
         s.show_inspector_tab(InspectorTab::Comments);
         s.status_message = None;
     }),
+    // The card just came up: it cannot be allowed yet.
+    ("code-mode-not-ready", |s| {
+        code_mode_scene(s, true, Some(Sample::Placed));
+        s.switch_workspace_view(WorkspaceView::Review, None);
+        s.show_inspector_tab(InspectorTab::Assistant);
+        s.still_card_ready = false;
+        s.status_message = None;
+    }),
+    // The agent waits for an answer, and the turn after it was allowed, with the change one
+    // press away.
+    ("code-mode-waiting", |s| {
+        code_mode_scene(s, true, Some(Sample::Placed));
+        s.switch_workspace_view(WorkspaceView::Review, None);
+        s.show_inspector_tab(InspectorTab::Assistant);
+        s.status_message = None;
+    }),
+    ("code-mode-done", |s| {
+        code_mode_scene(s, false, Some(Sample::Placed));
+        s.switch_workspace_view(WorkspaceView::Review, None);
+        s.show_inspector_tab(InspectorTab::Assistant);
+        s.status_message = None;
+    }),
     ("code-mode-file-changed", |s| {
         code_mode_scene(s, false, Some(Sample::Placed));
         s.switch_workspace_view(WorkspaceView::Review, None);
@@ -7698,7 +7662,7 @@ pub const SCENES: &[SceneDef] = &[
     ("repo-code-mode-agent-note", |s| {
         repo_view_scene(s, false);
         allow_code_mode(s);
-        s.app_config.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
+        s.app_config.assistant.backend = AssistantBackend::ClaudeCode;
         s.code_mode_note = true;
         s.status_message = None;
     }),
@@ -7711,6 +7675,22 @@ pub const SCENES: &[SceneDef] = &[
         s.code_assistant = AssistantChat::default();
         s.status_message = None;
     }),
+    // A file that changed on disk, by nobody the app knows of.
+    ("changed-on-disk", |s| {
+        main_pane_scene(s);
+        s.leave_code_mode();
+        if let Some(path) = s.shown_path().map(str::to_string) {
+            let by = glintdiff_core::shown_file::ChangedBy::Unknown;
+            s.reading.note_change(&path, by);
+        }
+        s.dirty_banner = true;
+    }),
+    // Something went wrong: a reload that failed, and a file that could not be read.
+    ("reload-failed", |s| {
+        main_pane_scene(s);
+        s.say_failed("Reload failed: could not find the base branch main".to_string());
+    }),
+    ("file-not-read", unreadable_file_scene),
     // Quit-confirmation modals over the review workspace: normal quit and update restart.
     (QUIT_CONFIRM_SCENE, |s| {
         quit_confirm_scene(s, rune::QuitReason::User);
@@ -7753,6 +7733,11 @@ pub const SCENES: &[SceneDef] = &[
     (STARTING_SCENE, |s| {
         s.inspector_open = false;
         s.show_as_starting();
+    }),
+    // Last, because the scenes after it would show the same part.
+    ("changes-part", |s| {
+        changes_ui::changes_scene(s, false);
+        s.set_target(DiffTarget::SinceLastReview);
     }),
 ];
 
@@ -7877,8 +7862,7 @@ fn symbols_scene(s: &mut AppState, scene: SymbolsScene) {
     s.about_open = false;
     s.peek_snippet = None;
     s.def_picker = None;
-    s.inspector_open = true;
-    s.inspector_tab = InspectorTab::AstSymbols;
+    s.show_tab(frame_ui::WindowTab::Code, None);
 
     s.ensure_repo_files_loaded();
     let mut candidates: Vec<String> = s.selected_path.clone().into_iter().collect();
@@ -7908,9 +7892,8 @@ fn symbols_scene(s: &mut AppState, scene: SymbolsScene) {
         .map(|symbol| symbol.name.clone())
         .unwrap_or_default();
     s.activate_selected_symbol(None);
-    // The keyboard is in the tab, so its cursor row shows.
-    s.symbol_list_focused = true;
-    s.focus = FocusPane::Inspector;
+    // The keyboard is in the list, so its cursor row shows.
+    s.go_to_outline();
     match scene {
         SymbolsScene::Outline => {}
         SymbolsScene::Filtered => {
@@ -7921,8 +7904,71 @@ fn symbols_scene(s: &mut AppState, scene: SymbolsScene) {
     }
 }
 
-/// A scene of Repo View: the repository tree beside a source file, with the side panel on AST
-/// Symbols. The preview scene shows a Markdown file rendered in place of its text.
+enum OutlineScene {
+    Changed,
+    All,
+    /// A search that finds nothing among what changed and something in the whole file.
+    Elsewhere,
+    Off,
+}
+
+/// The Outline below the changed files, with the keyboard in it.
+fn outline_scene(s: &mut AppState, scene: OutlineScene) {
+    s.show_tab(frame_ui::WindowTab::Changes, None);
+    // The changed file with the most to show: changed symbols, and others beside them.
+    let paths: Vec<String> = s
+        .entries
+        .iter()
+        .take(SYMBOL_SCENE_FILES)
+        .map(|entry| entry.stat.path.clone())
+        .collect();
+    let mut best: Option<(usize, String)> = None;
+    for path in paths {
+        s.open_repo_file(&path, true);
+        let symbols = s.symbols.items();
+        let changed = symbols.iter().filter(|item| item.change.is_some()).count();
+        let score = changed.min(symbols.len() - changed);
+        if best.as_ref().is_none_or(|(most, _)| score > *most) {
+            best = Some((score, path));
+        }
+    }
+    if let Some((_, path)) = best {
+        s.select_file(&path);
+        // The reader is in a changed method.
+        let items = s.symbols.items();
+        let changed = |item: &SymbolItem| item.change.is_some() && item.new_line.is_some();
+        let method = (items.iter()).position(|item| changed(item) && item.depth > 0);
+        if let Some(item) = method.or_else(|| items.iter().position(changed)) {
+            s.activate_symbol(item, None);
+        }
+        // Its file is a few rows below the top of the list.
+        let row = s.nav_rows().row_of_file(&path, &s.entries);
+        s.pending_nav_scroll = row.map(|row| row.saturating_sub(4));
+    }
+    // A narrow window shows the list in place of the panel, as `b` does.
+    s.frame.list_brought_out = true;
+    s.go_to_outline();
+    match scene {
+        OutlineScene::Changed => {}
+        OutlineScene::All => s.show_changed_symbols(false),
+        OutlineScene::Elsewhere => {
+            let unchanged = |item: &&SymbolItem| item.change.is_none();
+            let others = s.symbols.items().iter().filter(unchanged);
+            let names: Vec<String> = others.map(|item| item.name.clone()).collect();
+            for name in names {
+                s.set_symbol_filter(&name);
+                if s.symbols.matches_elsewhere() > 0 {
+                    break;
+                }
+            }
+        }
+        OutlineScene::Off => s.toggle_outline(),
+    }
+    s.status_message = None;
+}
+
+/// A scene of Repo View: the repository tree beside a source file, with the side panel on what
+/// is known about the file. The preview scene shows a Markdown file rendered in place of its text.
 fn repo_view_scene(s: &mut AppState, preview: bool) {
     s.switch_workspace_view(WorkspaceView::Repo, None);
     s.ensure_repo_files_loaded();
@@ -7952,122 +7998,66 @@ fn repo_view_scene(s: &mut AppState, preview: bool) {
         }
     }
     s.inspector_open = true;
-    s.inspector_tab = InspectorTab::AstSymbols;
+    s.inspector_tab = InspectorTab::FileInfo;
     s.focus = FocusPane::Diff;
     if preview {
         s.toggle_preview();
     }
 }
 
-/// The commits navigator, the commit inspector and the file dossier, filled synchronously
-/// from the workspace so the scene shows them in one frame.
-fn repo_commits_scene(s: &mut AppState) {
-    use glintdiff_core::history::{CommitLogQuery, CommitScope};
-    s.switch_workspace_view(WorkspaceView::Repo, None);
-    s.ensure_repo_files_loaded();
-    if let Some(path) = s
-        .repo_files
-        .iter()
-        .find(|path| path.ends_with(".rs"))
-        .cloned()
-    {
-        s.open_repo_file(&path, true);
+/// The Commits side: the commits of the review, the files of the newest one under it, and what
+/// it changed in the first of them. With `message`, its whole message beside that.
+fn commits_scene(s: &mut AppState, message: bool) {
+    s.show_tab(frame_ui::WindowTab::History, None);
+    if message {
+        s.toggle_commit_message();
     }
-    let (page, detail, dossier) = {
-        let Some(ws) = s.workspace.as_ref() else {
-            return;
-        };
-        let links = s.external.links.clone();
-        let Ok(page) = ws.commit_log(&CommitLogQuery::first(CommitScope::Head), None, &links)
-        else {
-            return;
-        };
-        let index = page.entries.len().saturating_sub(2);
-        let detail = page
-            .entries
-            .get(index)
-            .and_then(|entry| ws.commit_detail(&entry.oid, &links).ok());
-        let dossier = s
-            .shown_path()
-            .and_then(|path| ws.file_dossier(path, None, &links).ok());
-        (page, detail, dossier)
-    };
-    s.history.sub_view = glintdiff_core::history::HistorySubView::Commits;
-    s.history.log.replace(page);
-    s.history.cursor = s.history.log.len().saturating_sub(2);
-    s.history.inspector = detail.map(crate::history_ui::CommitInspector::new);
-    s.file_dossier.path = dossier.as_ref().map(|dossier| dossier.path.clone());
-    s.file_dossier.dossier = dossier;
-    s.rebuild_file_info();
-    s.inspector_open = true;
-    s.inspector_tab = InspectorTab::FileInfo;
-    s.focus = FocusPane::Diff;
+    s.keyboard_to(FocusPane::Files);
     s.status_message = None;
 }
 
-/// The Branches navigator, filled synchronously from the samples so the scene shows the
-/// sections, the filter and the counts in one frame; with `browse`, the banner and tree of a
-/// read-only ref.
-fn repo_branches_scene(s: &mut AppState, browse: bool) {
-    s.switch_workspace_view(WorkspaceView::Repo, None);
-    if browse {
-        // Browse a ref that is not the checked-out head, with Repo View's Files sub-view and
-        // the banner a reader reaches: the tree and the Source view come from that commit.
-        let Some(ws) = s.workspace.as_ref() else {
-            return;
-        };
-        let refs = glintdiff_core::refs::list_refs(&ws.git, 1_796_600_000).unwrap_or_default();
-        let browse = refs
-            .rows
-            .iter()
-            .find(|row| row.is_branch() && !row.is_head)
-            .or_else(|| refs.rows.iter().find(|row| row.is_tag()))
-            .and_then(glintdiff_core::refs::BrowseRef::of_entry)
-            .unwrap_or_else(|| {
-                glintdiff_core::refs::BrowseRef::new(
-                    ws.context.head_oid.clone().unwrap_or_default(),
-                    "HEAD",
-                )
-            });
-        s.set_browse_ref(Some(browse));
-        if s.source_view.is_none()
-            && let Some(path) = s
-                .repo_files
-                .iter()
-                .find(|path| path.ends_with(".rs"))
-                .cloned()
-        {
-            s.open_repo_file(&path, true);
-        }
-        s.history.sub_view = glintdiff_core::history::HistorySubView::Files;
-        s.inspector_open = false;
-        s.focus = FocusPane::Files;
-        s.status_message = None;
-        return;
-    }
+/// The switcher over the sample worktrees, branches, tags and fetched pull requests.
+fn switcher_scene(s: &mut AppState) {
+    s.open_switcher();
+    s.repositories_scene();
+    // The listings the switcher asked for would replace the samples.
+    s.worktrees_seq += 1;
+    s.worktrees_loading = false;
+    s.worktrees = glintdiff_core::refs::sample_worktrees();
+    let version = s.branches.version + 1;
+    s.branches = branches_ui::sample_ui();
+    s.branches.version = version;
+}
 
-    s.ensure_repo_files_loaded();
-    if let Some(path) = s
-        .repo_files
+/// The files at a ref that is not the checked-out head, an item of its own beside the review,
+/// with the banner that leads back.
+fn browse_ref_scene(s: &mut AppState) {
+    s.switch_workspace_view(WorkspaceView::Repo, None);
+    let Some(ws) = s.workspace.as_ref() else {
+        return;
+    };
+    let refs = glintdiff_core::refs::list_refs(&ws.git, 1_796_600_000).unwrap_or_default();
+    let browse = refs
+        .rows
         .iter()
-        .find(|path| path.ends_with(".rs"))
-        .cloned()
+        .find(|row| row.is_branch() && !row.is_head)
+        .or_else(|| refs.rows.iter().find(|row| row.is_tag()))
+        .and_then(glintdiff_core::refs::BrowseRef::of_entry)
+        .unwrap_or_else(|| {
+            glintdiff_core::refs::BrowseRef::new(
+                ws.context.head_oid.clone().unwrap_or_default(),
+                "HEAD",
+            )
+        });
+    s.request_browse(browse);
+    if s.source_view.is_none()
+        && let Some(path) = s
+            .repo_files
+            .iter()
+            .find(|path| path.ends_with(".rs"))
+            .cloned()
     {
         s.open_repo_file(&path, true);
-    }
-    s.history.sub_view = glintdiff_core::history::HistorySubView::Branches;
-    s.worktrees = glintdiff_core::refs::sample_worktrees();
-    s.branches = crate::branches_ui::sample_ui();
-    s.branch_rows_changed();
-    let rows = s.branch_rows();
-    if let Some(position) = (0..rows.len()).find(|index| {
-        matches!(
-            rows.get(*index),
-            Some(crate::rows::BranchRow::Ref(at))
-                if s.branches.refs.rows.get(*at).is_some_and(|entry| entry.short_name == "feat/repo-view")
-        )
-    }) {
-        s.branches.cursor = position;
     }
     s.inspector_open = false;
     s.focus = FocusPane::Files;
@@ -8079,8 +8069,6 @@ fn repo_branches_scene(s: &mut AppState, browse: bool) {
 fn repo_blame_scene(s: &mut AppState) {
     s.switch_workspace_view(WorkspaceView::Repo, None);
     s.ensure_repo_files_loaded();
-    s.history.sub_view = glintdiff_core::history::HistorySubView::Files;
-    s.history.inspector = None;
     let path = s
         .entries
         .iter()
@@ -8110,13 +8098,24 @@ fn repo_blame_scene(s: &mut AppState) {
     }
     s.focus = FocusPane::Diff;
     s.status_message = None;
+    s.highlighted_line = None;
     s.main_rows_changed();
+}
+
+/// A changed file through time, at the commit before the last one that changed it.
+fn file_time_scene(s: &mut AppState) {
+    repo_view_scene(s, false);
+    s.open_file_time();
+    s.step_file_time(true);
+    s.step_file_time(true);
+    s.status_message = None;
 }
 
 /// The search list the search scene shows: sample matches of a query, as a finished run of
 /// `files` files would have found them. Drawn from this rather than from a scan of the
 /// repository the screenshot is taken in, so the picture does not depend on it.
 fn finished_search(mut search: SearchView) -> SearchView {
+    let text = search.is_text();
     let found = |path: &str, line: u32, column: usize, line_text: &str| {
         glintdiff_core::search::SearchMatch {
             path: path.to_string(),
@@ -8124,7 +8123,7 @@ fn finished_search(mut search: SearchView) -> SearchView {
             column,
             length: 16,
             line_text: line_text.to_string(),
-            is_definition: false,
+            is_definition: !text && line_text.starts_with("pub struct"),
         }
     };
     let seq = search.seq;
@@ -8132,6 +8131,12 @@ fn finished_search(mut search: SearchView) -> SearchView {
         seq,
         SearchEvent::Batch {
             matches: vec![
+                found(
+                    "crates/glintdiff-core/src/workspace_view.rs",
+                    296,
+                    11,
+                    "pub struct SourceDiffGutter {",
+                ),
                 found(
                     "crates/glintdiff-core/src/workspace_view.rs",
                     303,
@@ -8176,13 +8181,85 @@ fn finished_search(mut search: SearchView) -> SearchView {
     search
 }
 
+/// Settings at `section` for a scene, with the settings of a new install and nothing of the
+/// machine it is drawn on: `set` changes them before the page opens. Nothing is written.
+fn settings_scene(
+    s: &mut AppState,
+    section: settings::SettingsSection,
+    set: impl FnOnce(&mut AppConfig),
+) {
+    let mut config = AppConfig::default();
+    config.ui.theme.clone_from(&s.theme_spec);
+    set(&mut config);
+    s.config.cli_theme = None;
+    s.config_paths = ConfigPaths::default();
+    s.comment_labels = config.comments.labels();
+    s.settings = GuiSettingsState::of(&config);
+    s.app_config = config;
+    // The curated suggestions rather than this machine's fonts.
+    s.fonts_ui.catalog = settings::fonts::FontCatalog::Ready(Default::default());
+    s.fonts_ui.session_size = None;
+    s.sync_queue_views();
+    s.patterns_ui.form = Default::default();
+    s.open_settings_at(section);
+    s.trusted
+        .set_for_scene(glintdiff_core::trusted_worktrees::TrustedList::none());
+    s.patterns_ui.form = glintdiff_core::autolink_settings::PatternForm::new(Vec::new());
+    s.status_message = None;
+}
+
+/// Settings of two sections that could not be written, one of which somebody changed in the file
+/// meanwhile.
+fn not_saved_scene(s: &mut AppState) {
+    use glintdiff_core::settings_changes::SettingId;
+    settings_scene(s, settings::SettingsSection::Diff, |c| {
+        c.diff.context_lines = 7;
+        c.diff.soft_wrap = !c.diff.soft_wrap;
+        c.editor.command = Some("code --wait".to_string());
+    });
+    for (id, file_says) in [
+        (SettingId::ContextLines, Some("The file says 12 lines.")),
+        (SettingId::SoftWrap, None),
+        (SettingId::EditorCommand, None),
+    ] {
+        let note = settings::NotSavedNote {
+            why: "Not saved: cannot write ~/.config/glintdiff/config.toml: the file is \
+                  read-only. It lasts until GlintDiff is closed."
+                .to_string(),
+            file_says: file_says.map(str::to_string),
+        };
+        s.settings.failed.insert(id.into(), note);
+    }
+}
+
 /// The settings Code Mode is offered with, and the `AI` tab, for a scene.
 fn allow_code_mode(s: &mut AppState) {
-    s.app_config.assistant.backend = glintdiff_core::config::AssistantBackend::Acp;
-    s.app_config.assistant.acp.command = "opencode acp".to_string();
-    s.app_config.assistant.allow_code_mode = true;
+    code_mode_settings(&mut s.app_config);
     s.focus = FocusPane::Inspector;
     s.inspector_tab = InspectorTab::Assistant;
+}
+
+fn code_mode_settings(config: &mut AppConfig) {
+    config.assistant.backend = glintdiff_core::config::AssistantBackend::Acp;
+    config.assistant.acp.command = "opencode acp".to_string();
+    config.assistant.allow_code_mode = true;
+}
+
+fn scene_labels(config: &mut AppConfig) {
+    use glintdiff_core::comment_labels::{CustomLabel, LabelIcon};
+    config.comments.labels = LabelSet::with_custom([
+        CustomLabel {
+            name: "praise".to_string(),
+            icon: LabelIcon::Star,
+            blocking: false,
+        },
+        CustomLabel {
+            name: "security".to_string(),
+            icon: LabelIcon::Flag,
+            blocking: true,
+        },
+    ])
+    .to_config();
 }
 
 /// The question before Code Mode first starts in a worktree, with the agent `command` starts.
@@ -8214,6 +8291,52 @@ fn code_request_scene(
     }
 }
 
+/// Review View with the assistant's panel, an assistant that is set up and nothing asked. The
+/// path of the file in the pane.
+fn assistant_scene(s: &mut AppState, backend: AssistantBackend) -> String {
+    s.app_config.assistant.backend = backend;
+    s.inspector_open = true;
+    s.inspector_tab = InspectorTab::Assistant;
+    s.assistant_mode = AssistantMode::ReviewReadOnly;
+    s.assistant.clear();
+    s.set_suggestions(Vec::new());
+    s.selected_path.clone().unwrap_or_default()
+}
+
+/// What a question about the first hunk of `path` is about.
+fn scene_subject(path: &str) -> Option<Subject> {
+    Some(Subject {
+        path: path.to_string(),
+        place: Some("the hunk at line 1".to_string()),
+    })
+}
+
+/// Three steps the assistant took, the last of which still runs unless `ended`.
+fn scene_steps(path: &str, ended: bool) -> Vec<glintdiff_core::assistant::AssistantEvent> {
+    use glintdiff_core::assistant::AssistantEvent;
+    let steps = [
+        ("get_review_summary", String::new()),
+        ("get_file_diff", format!(" {path}")),
+        ("read_file", format!(" {path}")),
+    ];
+    let mut events = Vec::new();
+    for (at, (name, of)) in steps.into_iter().enumerate() {
+        let id = format!("step-{at}");
+        events.push(AssistantEvent::ToolCallStarted {
+            id: id.clone(),
+            name: name.to_string(),
+            summary: format!("{name}{of}"),
+        });
+        if ended || at < 2 {
+            events.push(AssistantEvent::ToolCallFinished {
+                id,
+                is_error: false,
+            });
+        }
+    }
+    events
+}
+
 /// Code Mode in Repo View's `AI` tab with a canned turn: nothing is started, no trust is read
 /// or recorded, and no agent is asked. `waiting` leaves the agent's request on screen, which is
 /// an edit with the change `edit`, or without one to open a file the agent asks about.
@@ -8224,6 +8347,7 @@ fn code_mode_scene(s: &mut AppState, waiting: bool, edit: Option<Sample>) {
     };
     let read = edit.is_none();
     repo_view_scene(s, false);
+    s.still_card_ready = true;
     // A still frame has no earlier layout to know from that not all of the change shows.
     if matches!(edit, Some(Sample::Placed | Sample::Long)) {
         s.permission_change_scrolls = Some((1, true));
@@ -8347,12 +8471,19 @@ impl AppState {
 pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     // What was built by now is what the frame before showed.
     s.frame_begins();
+    s.track_top_row(tx);
+    s.follow_layout(tx);
+    s.track_list_place();
     let mut changed = s.poll_watcher();
+    changed |= s.tooltips.poll(now);
+    changed |= s.poll_split_note(now, tx);
     // A pane that was hidden no longer has the keyboard.
     s.settle_focus();
     let held = s.pane_focus_held();
     // Answers of the worker: the change list, a file for the main pane, a definition.
     changed |= s.poll_worker();
+    // What the Overview says of the repository, once per change list.
+    changed |= s.ask_for_overview();
     // Incremental syntax highlight chunks from the dedicated background syntax thread.
     changed |= s.poll_syntax();
     // A blame of the Source view read on a thread of its own.
@@ -8360,17 +8491,24 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.poll_fonts(tx);
     // Streamed assistant output arrives from a background thread and never blocks the UI.
     changed |= s.poll_assistant();
+    s.refresh_answers();
     changed |= s.keep_code_mode_valid();
     // What Code Mode needs from the disk is read on a thread of its own.
     changed |= s.poll_code_disk();
     // So are the trusted worktrees Settings lists.
     changed |= s.poll_trusted();
+    // The settings are read and written on a thread of their own.
+    changed |= s.poll_settings_writes();
+    // A quit that waited for them goes on.
+    changed |= s.poll_quit(tx);
     // A pull request being fetched for review reports back from its own thread.
     changed |= s.poll_open_pull_request();
+    // A path typed in the switcher is looked up on a thread too.
+    changed |= s.poll_typed_folder();
     // An import of issue tracker patterns asked GitHub from its own thread.
     changed |= s.poll_pattern_import();
-    // The repositories of the start page are looked at on a thread of their own.
-    changed |= s.poll_start_page();
+    // The repositories opened before are read, looked at and counted on threads of their own.
+    changed |= s.poll_repositories();
     // The Review Queue is read, fetched and joined with the clones on threads of its own.
     changed |= s.poll_review_queue();
     // Reports of an earlier crash are looked for on a thread of their own.
@@ -8393,19 +8531,27 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.refresh_mermaid_theme(s.system_dark.get());
     changed |= s.preview.apply_pending_scroll(tx);
     changed |= s.apply_pending_scroll(tx);
-    changed |= s.apply_queue_page_scroll(tx);
+    changed |= s.follow_reader_in_outline(tx);
+    s.follow_file_menu();
+    changed |= s.quiet_changed_bar();
+    s.keep_window_layout();
+    changed |= s.apply_home_scroll(tx);
+    changed |= s.focus_filter_menu(tx);
+    changed |= s.apply_settings_scroll(tx);
+    changed |= s.keep_tab_scroll(tx);
+    changed |= s.poll_assistant_panel(tx);
+    changed |= s.poll_permission_card(tx);
     changed |= s.clear_left_selection(tx);
-    if let Some(index) = s.pending_nav_scroll.take() {
-        let rows = s.nav_rows();
-        if index < rows.len() {
-            tx.scroll_into_view(rows.key(index, &s.entries));
-            changed = true;
-        }
-    }
+    changed |= s.apply_nav_scroll(tx);
+    s.settle_on_its_way();
+    s.give_owed_keyboard(now, tx);
     if let Some(key) = s.pending_focus.take() {
         tx.focus_when_shown(key, false);
         changed = true;
     }
+    changed |= s.keep_search_current(tx);
+    changed |= s.reopen_file_time();
+    changed |= s.reveal_in_file_time(tx);
     // A scroll or cursor jump can move the visible window for syntax highlighting and blame.
     s.sync_syntax_viewport();
     s.blame_ensure_visible();
@@ -8460,7 +8606,7 @@ pub const RELEASE_GPU_AFTER: std::time::Duration = std::time::Duration::from_sec
 pub fn app_spec(init: fn() -> AppState) -> AppSpec<AppState> {
     register_desktop_identity();
     AppSpec {
-        min_size: Some((800.0, 520.0)),
+        min_size: Some((760.0, 520.0)),
         scenes: SCENES,
         poll: Some(poll_state),
         setup: Some(|s, waker| {

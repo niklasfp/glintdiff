@@ -178,6 +178,9 @@ pub struct ChangedSymbol {
     /// Nesting depth, as [`AstSymbol::depth`].
     #[serde(default)]
     pub depth: u32,
+    /// The last line of the symbol in the old version, when it exists there.
+    #[serde(skip)]
+    pub old_end_line: Option<u32>,
 }
 
 /// Syntax token categories used by `glintdiff-tui` (and core consumers).
@@ -380,14 +383,31 @@ pub fn extract_changed_symbols(
     changed_old_lines: &HashSet<u32>,
     changed_new_lines: &HashSet<u32>,
 ) -> Vec<ChangedSymbol> {
-    let old_syms: Vec<AstSymbol> = extract_symbols(path, old_source)
-        .into_iter()
-        .filter(|s| s.kind.is_outline_kind())
-        .collect();
-    let new_syms: Vec<AstSymbol> = extract_symbols(path, new_source)
-        .into_iter()
-        .filter(|s| s.kind.is_outline_kind())
-        .collect();
+    changed_symbols_against(
+        path,
+        old_source,
+        (new_source, &extract_symbols(path, new_source)),
+        changed_old_lines,
+        changed_new_lines,
+    )
+}
+
+/// [`extract_changed_symbols`] for a new version whose symbols ([`extract_symbols`]) are known,
+/// so only the old one is parsed.
+pub fn changed_symbols_against(
+    path: &str,
+    old_source: &str,
+    (new_source, new_symbols): (&str, &[AstSymbol]),
+    changed_old_lines: &HashSet<u32>,
+    changed_new_lines: &HashSet<u32>,
+) -> Vec<ChangedSymbol> {
+    let old_symbols = extract_symbols(path, old_source);
+    fn in_outline(symbols: &[AstSymbol]) -> Vec<&AstSymbol> {
+        let of_kind = |s: &&AstSymbol| s.kind.is_outline_kind();
+        symbols.iter().filter(of_kind).collect()
+    }
+    let old_syms = in_outline(&old_symbols);
+    let new_syms = in_outline(new_symbols);
 
     // A symbol is matched across the versions by its container, name and kind. Symbols that
     // share all three (overloads, a C++ member declared in its class and defined outside it)
@@ -396,9 +416,9 @@ pub fn extract_changed_symbols(
     fn key(sym: &AstSymbol) -> Key<'_> {
         (sym.container.as_deref(), sym.name.as_str(), sym.kind)
     }
-    fn by_key(syms: &[AstSymbol]) -> HashMap<Key<'_>, Vec<&AstSymbol>> {
-        let mut map: HashMap<Key<'_>, Vec<&AstSymbol>> = HashMap::new();
-        for sym in syms {
+    fn by_key<'a>(syms: &[&'a AstSymbol]) -> HashMap<Key<'a>, Vec<&'a AstSymbol>> {
+        let mut map: HashMap<Key<'a>, Vec<&'a AstSymbol>> = HashMap::new();
+        for &sym in syms {
             map.entry(key(sym)).or_default().push(sym);
         }
         map
@@ -407,16 +427,18 @@ pub fn extract_changed_symbols(
         syms.iter()
             .any(|s| range_intersects(s.start_line, s.end_line, lines))
     }
-    let changed_symbol = |sym: &AstSymbol, change, old_line, new_line| ChangedSymbol {
-        name: sym.name.clone(),
-        kind: sym.kind,
-        change,
-        old_line,
-        new_line,
-        signature: sym.signature.clone(),
-        container: sym.container.clone(),
-        depth: sym.depth,
-    };
+    let changed_symbol =
+        |sym: &AstSymbol, change, old: Option<&AstSymbol>, new_line| ChangedSymbol {
+            name: sym.name.clone(),
+            kind: sym.kind,
+            change,
+            old_line: old.map(|old| old.start_line),
+            old_end_line: old.map(|old| old.end_line),
+            new_line,
+            signature: sym.signature.clone(),
+            container: sym.container.clone(),
+            depth: sym.depth,
+        };
     let old_by_key = by_key(&old_syms);
     let new_by_key = by_key(&new_syms);
 
@@ -424,7 +446,7 @@ pub fn extract_changed_symbols(
     let mut seen = HashSet::new();
 
     // Check added and modified symbols in new version
-    for sym in &new_syms {
+    for &sym in &new_syms {
         let key = key(sym);
         if !seen.insert(key) {
             continue;
@@ -435,7 +457,7 @@ pub fn extract_changed_symbols(
                 changed.push(changed_symbol(
                     sym,
                     SymbolChangeKind::Modified,
-                    Some(olds[0].start_line),
+                    Some(olds[0]),
                     Some(sym.start_line),
                 ));
             }
@@ -450,7 +472,7 @@ pub fn extract_changed_symbols(
     }
 
     // Check removed symbols from old version
-    for sym in &old_syms {
+    for &sym in &old_syms {
         let key = key(sym);
         if new_by_key.contains_key(&key) || !seen.insert(key) {
             continue;
@@ -459,7 +481,7 @@ pub fn extract_changed_symbols(
             changed.push(changed_symbol(
                 sym,
                 SymbolChangeKind::Removed,
-                Some(sym.start_line),
+                Some(sym),
                 None,
             ));
         }

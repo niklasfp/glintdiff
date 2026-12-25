@@ -14,6 +14,53 @@ use glintdiff_core::store::{AnchorKind, DiffSide, NewComment};
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use tempfile::TempDir;
 
+mod agent;
+mod all_files;
+mod assistant;
+mod assistant_panel;
+mod back_and_forward;
+mod changes;
+mod code;
+mod code_now;
+mod commits;
+mod failures;
+mod file_head;
+mod files_at_commit;
+mod finish_rules;
+mod frame;
+mod home;
+mod home_cards;
+mod home_filter;
+mod home_views;
+mod late_answers;
+mod layout_switch;
+mod lists;
+mod narrow_panes;
+mod open_items;
+mod outline;
+mod outline_keyboard;
+mod outline_on_commits;
+mod overview;
+mod pane_line;
+mod permission_card;
+mod progress;
+mod repositories;
+mod settings;
+mod settings_lists;
+mod settings_logins;
+mod settings_unfinished;
+mod settings_unsaved;
+mod shared_file;
+mod split_room;
+mod strip;
+mod suggestions;
+mod switcher;
+mod switcher_folders;
+mod switcher_refs;
+mod tooltips;
+mod unread_file;
+mod unsaved;
+
 use crate::compare_ui::CompareMode;
 use crate::{
     AppState, DiffLayoutMode, GuiConfig, InspectorTab, MainViewMode, SCENES, WorkspaceView,
@@ -145,32 +192,14 @@ fn long_history_fixture(commits: usize) -> Fixture {
     }
 }
 
-/// The scenes of the start page. Each closes the review for good, so it cannot share a
-/// runtime with the scenes of a review.
-const START_PAGE_SCENES: [&str; 13] = [
-    crate::START_PAGE_SCENE,
-    crate::START_PAGE_RECENT_SCENE,
-    crate::START_PAGE_RECENT_LONG_SCENE,
-    crate::HOME_QUEUE_SCENE,
-    crate::HOME_QUEUE_OFF_SCENE,
-    crate::HOME_QUEUE_EMPTY_SCENE,
-    crate::HOME_QUEUE_RATE_LIMITED_SCENE,
-    crate::HOME_QUEUE_SIGNED_OUT_SCENE,
-    crate::HOME_QUEUE_NARROW_SCENE,
-    crate::HOME_QUEUE_LOCAL_FIRST_SCENE,
-    crate::HOME_QUEUE_SNOOZE_SCENE,
-    crate::HOME_QUEUE_SNOOZED_SCENE,
-    crate::HOME_QUEUE_ENRICHING_SCENE,
-];
-
-/// Every scene that shows a review. The ones left out close the review for good or hide it
-/// behind the start page, so they cannot share a runtime with the others; they have their
-/// own tests.
+/// Every scene that shows a review. The ones left out close the review for good or are Home,
+/// which hides it, so they cannot share a runtime with the others; they have their own tests.
 fn workspace_scenes() -> impl Iterator<Item = &'static crate::SceneDef> {
     SCENES.iter().filter(|(name, _)| {
-        !START_PAGE_SCENES.contains(name)
+        *name != crate::NO_REPOSITORY_SCENE
+            && *name != crate::PATTERNS_NO_REPOSITORY_SCENE
             && *name != crate::STARTING_SCENE
-            && *name != crate::HOME_SCENE
+            && !name.starts_with(crate::HOME_SCENE)
     })
 }
 
@@ -236,8 +265,9 @@ fn renders_all_named_scenes_in_dark_and_light_themes() {
                 "scene {scene_name} (dark={dark}) missing toolbar"
             );
             assert!(
-                rt.find("diff-pane").is_some(),
-                "scene {scene_name} (dark={dark}) missing diff pane"
+                rt.find(rt.state.pane_element_key(FocusPane::Diff))
+                    .is_some(),
+                "scene {scene_name} (dark={dark}) missing main pane"
             );
         }
     }
@@ -274,7 +304,7 @@ fn interactive_review_comment_palette_and_dirty_banner() {
     assert!(rt.find("dirty-banner").is_some());
     assert!(rt.find("file-navigator").is_some());
 
-    // Toggle inspector (`i`), toggle layout (`s`), mark reviewed (`v`), open palette (`⌘K`).
+    // Toggle layout (`s`), toggle inspector (`i`), mark reviewed (`v`), open palette (`⌘K`).
     let press = |rt: &mut Runtime<AppState>, key: Key, mods: Mods| {
         let ev = KeyEvent { key, mods };
         rt.update(|s, tx| {
@@ -283,12 +313,12 @@ fn interactive_review_comment_palette_and_dirty_banner() {
         rt.frame(1.0 / 60.0);
     };
 
+    press(&mut rt, Key::Text("s".into()), Mods::default());
+    assert_eq!(rt.state.diff_layout, DiffLayoutMode::Unified);
+
     press(&mut rt, Key::Text("i".into()), Mods::default());
     assert!(rt.state.inspector_open);
     assert!(rt.find("inspector-drawer").is_some());
-
-    press(&mut rt, Key::Text("s".into()), Mods::default());
-    assert_eq!(rt.state.diff_layout, DiffLayoutMode::Unified);
 
     press(&mut rt, Key::Text("v".into()), Mods::default());
     assert_eq!(rt.state.summary.reviewed_files, 1);
@@ -407,6 +437,7 @@ fn pr_and_jira_inspector_and_publish_confirmation_modal() {
                         status: "completed".into(),
                         conclusion: Some("success".into()),
                         details_url: None,
+                        ..Default::default()
                     }],
                     threads: vec![PrReviewThread {
                         id: "PRRT_55".into(),
@@ -461,17 +492,21 @@ fn pr_and_jira_inspector_and_publish_confirmation_modal() {
 
     let mut state = AppState::from_config(fx.config.clone(), false);
     state.inspector_open = true;
-    state.inspector_tab = crate::InspectorTab::PrAndIssues;
+    state.show_inspector_tab(crate::InspectorTab::PrAndIssues);
 
     let mut rt = runtime(state, true);
-    assert!(rt.find("pr-jira-body").is_some());
-    assert!(rt.find("pr-card").is_some());
+    assert!(rt.find("overview-body").is_some());
+    assert!(rt.find("pr-title").is_some());
     assert!(rt.find("pr-check-0").is_some());
     assert!(rt.find("pr-thread-0").is_some());
     assert!(rt.find("issue-card-0").is_some());
+    // What the issue asks for, and the documents that go with it, are one press away.
+    click_shown(&mut rt, "issue-more-0");
+    settle_frames(&mut rt);
     assert!(rt.find("issue-0-doc-0").is_some());
+    assert!(drawn_text(&rt).contains("Clamp pct to 0..=100"));
 
-    // Press `P` to open explicit human-confirmation publish modal, `Tab` to cycle verdict, `Esc` to cancel.
+    // `P` opens Finish review beside the diff, on the side Changed, and `Esc` puts it away.
     let press = |rt: &mut Runtime<AppState>, key: Key| {
         let ev = KeyEvent {
             key,
@@ -485,17 +520,16 @@ fn pr_and_jira_inspector_and_publish_confirmation_modal() {
 
     press(&mut rt, Key::Text("P".into()));
     assert!(rt.state.publish_open);
-    assert!(rt.find("publish-review-dialog").is_some());
-    assert_eq!(rt.state.publish_verdict, ReviewVerdict::Comment);
+    assert!(rt.find(crate::finish_ui::VERDICTS_KEY).is_some());
+    assert_eq!(rt.state.publish_verdict(), ReviewVerdict::Comment);
+    rt.update(|s, tx| {
+        s.publish_open = false;
+        tx.blur();
+    });
+    rt.frame(1.0 / 60.0);
 
-    press(&mut rt, Key::Tab);
-    assert_eq!(rt.state.publish_verdict, ReviewVerdict::Approve);
-
-    press(&mut rt, Key::Escape);
-    assert!(!rt.state.publish_open);
-
-    // The same keys as the window delivers them, with the summary field focused: `Tab` still
-    // cycles the verdict and one `Esc` closes.
+    // The keys as the window delivers them: the summary has the keyboard, `Tab` goes on to
+    // the verdict, whose arrows change it, and one `Esc` closes.
     rt.on_key = Some(handle_key);
     window_key(&mut rt, Key::Text("P".into()), plain());
     assert!(rt.state.publish_open);
@@ -503,11 +537,13 @@ fn pr_and_jira_inspector_and_publish_confirmation_modal() {
     window_key(&mut rt, Key::Text("ok".into()), plain());
     assert_eq!(rt.state.publish_summary.text, "ok");
     window_key(&mut rt, Key::Tab, plain());
-    assert_eq!(rt.state.publish_verdict, ReviewVerdict::Approve);
-    assert!(field_has_focus(&rt, crate::PUBLISH_INPUT_KEY));
-    assert_eq!(rt.state.publish_summary.text, "ok");
+    assert!(!field_has_focus(&rt, crate::PUBLISH_INPUT_KEY));
+    window_key(&mut rt, Key::Down, plain());
+    assert_eq!(rt.state.publish_verdict(), ReviewVerdict::Approve);
     window_key(&mut rt, Key::Escape, plain());
     assert!(!rt.state.publish_open);
+    // What was typed is there the next time.
+    assert_eq!(rt.state.publish_summary.text, "ok");
 }
 
 #[test]
@@ -667,6 +703,31 @@ fn code_nav_repo(repo: &Path) -> GuiConfig {
     }
 }
 
+/// The definition in the unchanged `src/utils.rs` opened on All files, and `Ctrl-o` leads back
+/// to the file of the review it was asked from.
+fn is_at_the_unchanged_definition_and_back(rt: &mut Runtime<AppState>, from: &str) {
+    settle(rt);
+    assert!(rt.state.peek_snippet.is_none());
+    assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::Code);
+    assert_eq!(rt.state.shown_path(), Some("src/utils.rs"));
+    assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Source);
+    let at = rt.state.highlighted_line.as_ref();
+    assert_eq!(
+        at.map(|(p, l, _)| (p.as_str(), *l)),
+        Some(("src/utils.rs", 2))
+    );
+    let back = KeyEvent {
+        key: Key::Text("o".into()),
+        mods: ctrl(),
+    };
+    rt.update(|s, tx| {
+        handle_key(s, &back, tx);
+    });
+    settle(rt);
+    assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::Changes);
+    assert_eq!(rt.state.shown_path(), Some(from));
+}
+
 #[test]
 fn interactive_code_navigation_cmd_click_gd_peek_picker_and_history() {
     let dir = tempfile::tempdir().unwrap();
@@ -713,7 +774,7 @@ fn interactive_code_navigation_cmd_click_gd_peek_picker_and_history() {
     assert_eq!(rt.state.selected_path.as_deref(), Some("src/app.rs"));
 
     // 3. `⌘+Click` (simulated via `set_nav_modifier_held(true)` + `Link` press on `format_total` at line 7)
-    //    resolves unchanged repo file `src/utils.rs:2` -> opens read-only peek modal!
+    //    resolves unchanged repo file `src/utils.rs:2` -> opens it on All files, and back.
     rt.update(|s, _| s.set_nav_modifier_held(true));
     rt.frame(1.0 / 60.0);
     let fmt_id = rt
@@ -728,13 +789,7 @@ fn interactive_code_navigation_cmd_click_gd_peek_picker_and_history() {
     rt.pointer_down(lx, ly);
     rt.pointer_up(lx, ly);
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.peek_snippet.is_some());
-    assert!(rt.find("peek-definition-dialog").is_some());
-    assert_eq!(rt.state.peek_snippet.as_ref().unwrap().path, "src/utils.rs");
-
-    // Close peek with Esc.
-    press(&mut rt, Key::Escape, Mods::default());
-    assert!(rt.state.peek_snippet.is_none());
+    is_at_the_unchanged_definition_and_back(&mut rt, "src/app.rs");
 
     // 4. `K` on line 6 (`let _ = a.ping();`) opens disambiguation picker modal with A::ping & B::ping!
     rt.state.nav_modifier_held = false;
@@ -951,7 +1006,7 @@ fn assert_code_menu_offers_navigation(rt: &mut Runtime<AppState>) {
 }
 
 #[test]
-fn cmd_click_in_the_source_view_jumps_to_a_changed_file_and_peeks_into_an_unchanged_one() {
+fn cmd_click_in_the_source_view_jumps_to_a_changed_file_and_to_an_unchanged_one() {
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::from_config(code_nav_repo(dir.path()), false);
     let mut rt = window_runtime_with_modifiers(state);
@@ -990,20 +1045,14 @@ fn cmd_click_in_the_source_view_jumps_to_a_changed_file_and_peeks_into_an_unchan
     );
     assert!(rt.state.peek_snippet.is_none());
 
-    // `format_total` on line 7 is defined in `src/utils.rs`, which it does not: a peek.
+    // `format_total` on line 7 is defined in `src/utils.rs`, which it does not: All files.
     hold_modifiers(&mut rt, Mods::default());
     open_source_with_o(&mut rt, "src/app.rs");
     hold_modifiers(&mut rt, primary);
     click_source_identifier(&mut rt, 7, "format_total");
-    assert_eq!(
-        rt.state.peek_snippet.as_ref().map(|p| p.path.as_str()),
-        Some("src/utils.rs")
-    );
-    assert!(rt.find("peek-definition-dialog").is_some());
-    assert_eq!(rt.state.selected_path.as_deref(), Some("src/app.rs"));
+    is_at_the_unchanged_definition_and_back(&mut rt, "src/app.rs");
 
     // Letting go of the modifier takes the links away again.
-    window_key(&mut rt, Key::Escape, plain());
     hold_modifiers(&mut rt, Mods::default());
     assert!(!rt.state.nav_modifier_held);
     assert!(rt.find(&format!("n:7:{}", 4)).is_none());
@@ -1064,18 +1113,11 @@ fn the_code_menu_navigates_and_peeks_in_the_split_diff() {
     settle(&mut rt);
 
     // The old side of the removed line 4: `format_total` is defined in the unchanged
-    // `src/utils.rs`, so navigating to it peeks.
+    // `src/utils.rs`, so navigating to it opens that on All files.
     secondary_click_diff_identifier(&mut rt, DiffSide::Old, 4, "format_total");
     assert_code_menu_offers_navigation(&mut rt);
     rt.resolve_popup(Some("go-to-definition")).unwrap();
-    settle(&mut rt);
-    assert_eq!(
-        rt.state.peek_snippet.as_ref().map(|p| p.path.as_str()),
-        Some("src/utils.rs")
-    );
-    assert_eq!(rt.state.selected_path.as_deref(), Some("src/app.rs"));
-    window_key(&mut rt, Key::Escape, plain());
-    settle(&mut rt);
+    is_at_the_unchanged_definition_and_back(&mut rt, "src/app.rs");
 
     // A selection still copies from the same menu, as before.
     let rect = code_rect(&rt, DiffLayoutMode::SideBySide, DiffSide::New, 5);
@@ -1108,7 +1150,7 @@ fn the_code_menu_resolves_the_identifier_under_the_pointer() {
     settle(&mut rt);
 
     // On `format_total(v)`, the right click on `v` goes to the binding on line 5 of the same
-    // file; `format_total` is defined in the unchanged `src/utils.rs` and would peek instead.
+    // file; `format_total` is defined in the unchanged `src/utils.rs` and would open that instead.
     secondary_click_diff_identifier(&mut rt, DiffSide::New, 7, "v");
     assert_code_menu_offers_navigation(&mut rt);
     rt.resolve_popup(Some("go-to-definition")).unwrap();
@@ -1171,19 +1213,11 @@ fn the_code_menu_navigates_and_peeks_in_the_unified_diff() {
     settle(&mut rt);
 
     // The removed line 4, on the old side: `format_total` is defined in the unchanged
-    // `src/utils.rs`, so navigating to it peeks.
+    // `src/utils.rs`, so navigating to it opens that on All files.
     secondary_click_diff_identifier(&mut rt, DiffSide::Old, 4, "format_total");
     assert_code_menu_offers_navigation(&mut rt);
     rt.resolve_popup(Some("go-to-definition")).unwrap();
-    settle(&mut rt);
-    assert_eq!(
-        rt.state.peek_snippet.as_ref().map(|p| p.path.as_str()),
-        Some("src/utils.rs")
-    );
-    assert!(rt.state.peek_snippet.is_some());
-    assert_eq!(rt.state.selected_path.as_deref(), Some("src/app.rs"));
-    window_key(&mut rt, Key::Escape, plain());
-    settle(&mut rt);
+    is_at_the_unchanged_definition_and_back(&mut rt, "src/app.rs");
 
     // The blank line 3 has no identifier: both items are there, and disabled.
     secondary_click_code(&mut rt, DiffLayoutMode::Unified, DiffSide::New, 3);
@@ -1201,7 +1235,7 @@ fn the_code_menu_navigates_and_peeks_in_the_unified_diff() {
 }
 
 #[test]
-fn the_code_menu_navigates_from_the_source_view_and_refuses_another_file() {
+fn the_code_menu_navigates_from_the_source_view_and_in_a_file_the_review_leaves_alone() {
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::from_config(code_nav_repo(dir.path()), false);
     let mut rt = window_runtime_with_modifiers(state);
@@ -1235,8 +1269,7 @@ fn the_code_menu_navigates_from_the_source_view_and_refuses_another_file() {
     window_key(&mut rt, Key::Escape, plain());
     settle(&mut rt);
 
-    // A file the review does not change has no definitions to look up: the two items are
-    // there, so the menu still says code navigation exists, and both are disabled.
+    // A file the review does not change is read on All files, and has its definitions there.
     rt.update(|s, _| s.open_repo_file("src/utils.rs", true));
     settle(&mut rt);
     assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Source);
@@ -1245,20 +1278,7 @@ fn the_code_menu_navigates_from_the_source_view_and_refuses_another_file() {
         Some("src/utils.rs")
     );
     secondary_click_source(&mut rt, 2);
-    let menu = rt.popup_menu().expect("the code's menu");
-    assert!(
-        menu.find("go-to-definition")
-            .is_some_and(|item| !item.is_enabled())
-    );
-    assert!(
-        menu.find("peek-definition")
-            .is_some_and(|item| !item.is_enabled())
-    );
-    assert!(menu.find("copy-code").is_some());
-    assert!(rt.resolve_popup(Some("go-to-definition")).is_err());
-    rt.resolve_popup(None).unwrap();
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.selected_path.as_deref(), Some("src/utils.rs"));
+    assert_code_menu_offers_navigation(&mut rt);
 }
 
 #[test]
@@ -1479,6 +1499,9 @@ fn select_word_in_card(rt: &mut Runtime<AppState>, shown: &str) {
 fn text_selected_in_a_comment_card_is_no_code_to_the_code_menu() {
     let dir = tempfile::tempdir().unwrap();
     let mut rt = code_menu_runtime_with_comment(dir.path(), "Words of a comment");
+    // Without the list there is room for two sides beside the comments.
+    rt.update(|s, _| s.nav_open = false);
+    rt.frame(1.0);
     let layout = DiffLayoutMode::SideBySide;
     // The blank line 3 has no word a right click could select in place of the comment's.
     select_word_in_card(&mut rt, "Words of a comment");
@@ -1695,18 +1718,12 @@ fn cmd_click_in_the_diff_navigates_on_both_sides_and_layouts() {
     );
 
     // Split, old side: `format_total` on the removed line 4 is defined in the unchanged
-    // `src/utils.rs`, so it opens the peek.
+    // `src/utils.rs`, which opens on All files.
     rt.update(|s, _| s.select_file("src/app.rs"));
     settle(&mut rt);
     hold_modifiers(&mut rt, primary);
     click_diff_identifier(&mut rt, DiffSide::Old, 4, "format_total");
-    assert_eq!(
-        rt.state.peek_snippet.as_ref().map(|p| p.path.as_str()),
-        Some("src/utils.rs")
-    );
-    assert_eq!(rt.state.selected_path.as_deref(), Some("src/app.rs"));
-    window_key(&mut rt, Key::Escape, plain());
-    settle(&mut rt);
+    is_at_the_unchanged_definition_and_back(&mut rt, "src/app.rs");
 
     // Unified, new side.
     rt.update(|s, _| s.diff_layout = DiffLayoutMode::Unified);
@@ -1720,11 +1737,7 @@ fn cmd_click_in_the_diff_navigates_on_both_sides_and_layouts() {
     settle(&mut rt);
     hold_modifiers(&mut rt, primary);
     click_diff_identifier(&mut rt, DiffSide::Old, 4, "format_total");
-    assert_eq!(
-        rt.state.peek_snippet.as_ref().map(|p| p.path.as_str()),
-        Some("src/utils.rs")
-    );
-    assert!(rt.state.peek_snippet.is_some());
+    is_at_the_unchanged_definition_and_back(&mut rt, "src/app.rs");
 }
 
 #[test]
@@ -1908,16 +1921,6 @@ fn views_that_scroll_have_a_scroll_bar() {
             truncated: false,
         });
     });
-    let worktrees = scene("worktrees");
-    let many_worktrees: Setup = Box::new(move |s| {
-        worktrees(s);
-        let last = s.worktrees.last().cloned().expect("a worktree");
-        s.worktrees.extend((0..20).map(|n| {
-            let mut more = last.clone();
-            more.id = format!("more-{n}");
-            more
-        }));
-    });
     let reply = scene("thread-resolve-confirm");
     let long_reply: Setup = Box::new(move |s| {
         reply(s);
@@ -1937,18 +1940,94 @@ fn views_that_scroll_have_a_scroll_bar() {
     });
 
     // The key of the scroll view, what shows it, and a window short enough for it to overflow.
+    // The diff and the source have the overview rail in place of a bar.
     let cases: Vec<(&str, Setup, (f32, f32))> = vec![
         (
-            crate::start_ui::START_PAGE_KEY,
-            scene(crate::START_PAGE_RECENT_LONG_SCENE),
+            crate::repositories_ui::REPOSITORIES_ROWS_KEY,
+            scene(crate::HOME_REPOSITORIES_SCENE),
+            (1320.0, 260.0),
+        ),
+        (
+            crate::home_ui::HOME_PLACES_SCROLL_KEY,
+            scene(crate::HOME_SCENE),
+            (1320.0, 260.0),
+        ),
+        (
+            crate::home_ui::HOME_ROWS_KEY,
+            scene(crate::HOME_SCENE),
+            (1320.0, 320.0),
+        ),
+        (
+            crate::home_detail_ui::HOME_DETAIL_SCROLL_KEY,
+            scene(crate::HOME_SCENE),
+            (1320.0, 320.0),
+        ),
+        (
+            "open-items",
+            scene(crate::OPEN_ITEMS_SCENE),
+            (1320.0, 320.0),
+        ),
+        (
+            crate::switcher_ui::SWITCHER_SCROLL_KEY,
+            scene(crate::SWITCHER_SCENE),
             (1320.0, 420.0),
         ),
         (
-            "queue-page-views-scroll",
-            scene(crate::QUEUE_PAGE_SCENE),
+            crate::focus_ui::OVERVIEW_SCROLL_KEY,
+            scene("pr-threads"),
             (1320.0, 320.0),
         ),
-        ("worktree-scroll", many_worktrees, (1320.0, 820.0)),
+        (
+            crate::focus_ui::NAV_SCROLL_KEY,
+            scene("diff"),
+            (1320.0, 260.0),
+        ),
+        (
+            crate::SEARCH_SCROLL_KEY,
+            scene("repo-references"),
+            (1320.0, 320.0),
+        ),
+        (
+            crate::code_ui::FILE_FACTS_SCROLL_KEY,
+            scene("repo-view"),
+            // The facts have the panel to themselves, and there are few of them here.
+            (1320.0, 240.0),
+        ),
+        (
+            crate::focus_ui::NAV_SCROLL_KEY,
+            scene("repo-view"),
+            (1320.0, 260.0),
+        ),
+        (
+            crate::focus_ui::NAV_SCROLL_KEY,
+            scene("commits"),
+            (1320.0, 260.0),
+        ),
+        (
+            crate::focus_ui::NAV_SCROLL_KEY,
+            scene("commits-message"),
+            (1320.0, 260.0),
+        ),
+        (
+            crate::history_ui::COMMIT_SCROLL_KEY,
+            scene("commits-message"),
+            (1320.0, 200.0),
+        ),
+        (
+            crate::focus_ui::SIDE_PANEL_SCROLL_KEY,
+            scene("comments-github"),
+            (1320.0, 320.0),
+        ),
+        (
+            crate::focus_ui::SIDE_PANEL_SCROLL_KEY,
+            scene("finish-review"),
+            (1320.0, 420.0),
+        ),
+        (
+            crate::changes_ui::SCOPE_SCROLL_KEY,
+            scene("changes-scopes"),
+            (1320.0, 200.0),
+        ),
         ("def-picker-scroll", picker, (1320.0, 820.0)),
         ("peek-scroll", peek, (1320.0, 820.0)),
         ("crash-report-scroll", large_crash_report, (1320.0, 820.0)),
@@ -1979,7 +2058,10 @@ fn views_that_scroll_have_a_scroll_bar() {
             rt.frame(1.0 / 60.0);
         }
         if scroll_bar_height(&rt, key).is_none_or(|height| height <= 0.0) {
-            without.push(format!("{key}: {:?}", scroll_bar_height(&rt, key)));
+            without.push(format!(
+                "{key} at {size:?}: {:?}",
+                scroll_bar_height(&rt, key)
+            ));
         }
     }
     assert!(without.is_empty(), "no scroll bar: {without:#?}");
@@ -1991,12 +2073,12 @@ fn titlebar_theme_picker_about_focus_scrollbars_and_splitters() {
     let state = AppState::from_config(fx.config.clone(), false);
     let mut rt = runtime(state, true);
 
-    // 1. macOS titlebar leading chrome inset pushes GlintDiff brand badge right of traffic lights.
-    let before_badge = rt.find("brand-badge").expect("brand badge before inset");
+    // 1. macOS titlebar leading chrome inset pushes the name of what is open right of traffic lights.
+    let before_badge = rt.find("titlebar-name").expect("brand badge before inset");
     rt.set_titlebar_inset(78.0);
     rt.frame(1.0 / 60.0);
     rt.frame(1.0);
-    let badge_pos = rt.find("brand-badge").expect("brand badge");
+    let badge_pos = rt.find("titlebar-name").expect("brand badge");
     assert!(
         badge_pos.0 >= before_badge.0 + 78.0,
         "expected brand badge to shift right by chrome inset (before={}, after={})",
@@ -3000,6 +3082,7 @@ fn composer_shows_every_system_label_and_a_click_selects_one() {
         "",
         std::slice::from_ref(&comment),
         &LabelSet::system(),
+        &Default::default(),
     );
     let published = request
         .comments
@@ -3117,57 +3200,40 @@ fn accessible(rt: &Runtime<AppState>, key: &str) -> (String, String, Vec<String>
 }
 
 #[test]
-fn title_bar_icons_show_and_hide_both_side_panels() {
+fn the_icons_of_the_page_bar_show_and_hide_both_side_panels() {
     use crate::panel_toggle::SidePanel;
 
     let nav = SidePanel::Navigator.toggle_key();
     let side = SidePanel::Inspector.toggle_key();
 
     let fx = create_fixture();
-    let state = app_with_default_config(&fx);
+    let mut state = app_with_default_config(&fx);
+    // Changes has the buttons of its panel in place of the right icon.
+    state.show_tab(crate::frame_ui::WindowTab::Code, None);
     assert!(state.nav_open && !state.inspector_open);
     let mut rt = runtime(state, true);
 
-    // One icon at each end of the bar, and no text button among the diff controls.
-    assert!(rt.find("btn-inspector").is_none());
-    assert!(!drawn_text(&rt).lines().any(|line| line == "Inspector"));
+    // The list has its icon at its start, over it, and the side panel at the end of the bar.
     let [nav_x, _, nav_w, _] = rect_of_key(&rt, nav);
     let [side_x, _, side_w, _] = rect_of_key(&rt, side);
-    let toolbar = rect_of_key(&rt, "top-toolbar");
-    for other in [
-        "btn-start-page",
-        "brand-badge",
-        "mode-branch",
-        "btn-layout",
-        "btn-ws",
-        "btn-theme",
-        "btn-palette",
-        "btn-settings",
-    ] {
-        let [x, _, w, _] = rect_of_key(&rt, other);
-        assert!(
-            nav_x + nav_w <= x,
-            "{other} starts left of the navigator icon"
-        );
-        assert!(x + w <= side_x, "{other} ends right of the side panel icon");
-    }
+    let bar = rect_of_key(&rt, crate::frame_ui::PAGE_BAR_KEY);
+    let list = rect_of_key(&rt, crate::focus_ui::NAV_PANE_KEY);
+    assert!(nav_x + nav_w <= bar[0], "the list's icon is over the list");
+    let from_edge = nav_x - list[0];
     assert!(
-        nav_x - toolbar[0] < 20.0,
-        "the navigator icon is at the left end"
+        (0.0..20.0).contains(&from_edge),
+        "the list's icon is at its left end"
     );
+    assert!(side_x >= bar[0], "the side panel's icon is in the bar");
     assert!(
-        toolbar[0] + toolbar[2] - (side_x + side_w) < 20.0,
-        "the side panel icon is at the right end"
+        bar[0] + bar[2] - (side_x + side_w) < 20.0,
+        "the side panel's icon is at the right end"
     );
 
     // Each is a named toggle button whose state and tooltip follow its panel.
     assert_eq!(
         accessible(&rt, nav),
-        (
-            "button".into(),
-            "File navigator".into(),
-            vec!["checked".into()]
-        )
+        ("button".into(), "List".into(), vec!["checked".into()])
     );
     assert_eq!(
         accessible(&rt, side),
@@ -3177,10 +3243,7 @@ fn title_bar_icons_show_and_hide_both_side_panels() {
             vec!["unchecked".into()]
         )
     );
-    assert_eq!(
-        help_of_key(&rt, nav).as_deref(),
-        Some("Hide file navigator (b)")
-    );
+    assert_eq!(help_of_key(&rt, nav).as_deref(), Some("Hide list (b)"));
     assert_eq!(
         help_of_key(&rt, side).as_deref(),
         Some("Show side panel (i)")
@@ -3213,10 +3276,7 @@ fn title_bar_icons_show_and_hide_both_side_panels() {
     assert!(!rt.state.nav_open);
     assert!(rt.find("nav-splitter").is_none());
     assert_eq!(accessible(&rt, nav).2, ["unchecked"]);
-    assert_eq!(
-        help_of_key(&rt, nav).as_deref(),
-        Some("Show file navigator (b)")
-    );
+    assert_eq!(help_of_key(&rt, nav).as_deref(), Some("Show list (b)"));
     assert_eq!(rect_of_key(&rt, nav), nav_open);
     click(&mut rt, nav);
     rt.frame(4.0);
@@ -3236,11 +3296,7 @@ fn title_bar_icons_show_and_hide_both_side_panels() {
     press_key(&mut rt, "b");
     assert!(rt.state.nav_open && !rt.state.inspector_open);
 
-    // `]` still switches the tab, and the command palette still has the toggle, under its
-    // new name.
-    let tab = rt.state.inspector_tab;
-    press_key(&mut rt, "]");
-    assert_ne!(rt.state.inspector_tab, tab);
+    // The command palette has the toggle too.
     rt.update(|s, _| {
         s.open_palette();
         s.palette_query.text = "side panel".to_string();
@@ -3251,7 +3307,6 @@ fn title_bar_icons_show_and_hide_both_side_panels() {
         .find(|entry| matches!(entry.action, crate::PaletteAction::ToggleInspector))
         .expect("the side panel entry");
     assert_eq!(entry.label, "Toggle Side Panel");
-    assert_eq!(entry.hint.as_deref(), Some("i"));
     rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::ToggleInspector));
     rt.frame(5.0);
     assert!(rt.state.inspector_open);
@@ -3265,6 +3320,9 @@ fn title_bar_icons_show_and_hide_both_side_panels() {
     rt.update(|s, _| {
         s.palette_open = false;
         scene(s);
+        s.show_tab(crate::frame_ui::WindowTab::Code, None);
+        s.nav_open = false;
+        s.inspector_open = false;
     });
     rt.frame(6.0);
     assert!(rt.find("nav-splitter").is_none() && rt.find("inspector-drawer").is_none());
@@ -3276,60 +3334,41 @@ fn title_bar_icons_show_and_hide_both_side_panels() {
 }
 
 #[test]
-fn the_side_panel_toggles_are_disabled_on_the_start_page() {
+fn home_has_no_tabs_and_no_page_bar() {
+    use crate::frame_ui::{PAGE_BAR_KEY, TABS_KEY};
     use crate::panel_toggle::SidePanel;
-
-    let nav = SidePanel::Navigator.toggle_key();
-    let side = SidePanel::Inspector.toggle_key();
 
     let fx = create_fixture();
     let mut rt = window_runtime(app_with_default_config(&fx));
-    rt.update(|s, _| s.close_repository());
+    let frame = [
+        TABS_KEY,
+        PAGE_BAR_KEY,
+        SidePanel::Navigator.toggle_key(),
+        crate::changes_ui::COMMENTS_BUTTON_KEY,
+    ];
+    for key in frame {
+        assert!(rt.find(key).is_some(), "{key:?} is on a review's page");
+    }
+    window_key(&mut rt, Key::Text("Q".into()), shift());
     settle(&mut rt);
-    assert!(rt.state.shows_start_page());
-
-    // Both toggles keep their places at the ends of the bar, drawn closed and unavailable:
-    // no accent, no tooltip, and assistive technology is told they are disabled.
-    let (nav_at, side_at) = (rect_of_key(&rt, nav), rect_of_key(&rt, side));
-    for key in [nav, side] {
-        assert_eq!(
-            accessible(&rt, key).2,
-            ["disabled", "unchecked"],
-            "{key:?} is not a disabled, closed toggle on the start page"
-        );
-        assert_eq!(help_of_key(&rt, key), None, "{key:?} still has a tooltip");
+    assert!(rt.state.shows_home());
+    // The review stays under the page, where nothing reaches it.
+    let tree = accessibility_tree(&rt).to_string();
+    for key in frame {
+        assert!(!tree.contains(&format!("\"{key}\"")), "{key:?} is on Home");
     }
-
-    // Clicking either one changes nothing and lights neither up.
-    let before = (rt.state.nav_open, rt.state.inspector_open);
-    for key in [nav, side] {
-        click(&mut rt, key);
-        rt.frame(1.0);
-    }
-    assert_eq!((rt.state.nav_open, rt.state.inspector_open), before);
-    for key in [nav, side] {
-        assert_eq!(
-            accessible(&rt, key).2,
-            ["disabled", "unchecked"],
-            "{key:?} was toggled on the start page"
-        );
-    }
-
-    // Once a repository is open they act again, from the same places.
-    rt.update(|s, _| s.open_repository(fx.config.repo_path.clone()));
-    settle(&mut rt);
-    assert!(!rt.state.shows_start_page());
-    assert_eq!(rect_of_key(&rt, nav), nav_at);
-    assert_eq!(rect_of_key(&rt, side), side_at);
-    assert_eq!(accessible(&rt, nav).2, ["checked"]);
-    assert_eq!(accessible(&rt, side).2, ["unchecked"]);
+    // The strip and the name of the page stay.
+    assert!(rt.find(crate::strip_ui::STRIP_KEY).is_some());
     assert_eq!(
-        help_of_key(&rt, nav).as_deref(),
-        Some("Hide file navigator (b)")
+        accessible(&rt, crate::frame_ui::NAME_BUTTON_KEY).1,
+        "Home: switch to something else"
     );
-    click(&mut rt, side);
-    rt.frame(2.0);
-    assert!(rt.state.inspector_open);
+    window_key(&mut rt, Key::Escape, plain());
+    settle(&mut rt);
+    let tree = accessibility_tree(&rt).to_string();
+    for key in frame {
+        assert!(tree.contains(&format!("\"{key}\"")), "{key:?} came back");
+    }
 }
 
 #[test]
@@ -3342,7 +3381,15 @@ fn the_side_panel_icon_starts_from_the_inspector_open_setting() {
     let state = font_app(&fx, config);
     assert!(state.inspector_open);
     let mut rt = runtime(state, true);
+    assert_eq!(
+        help_of_key(&rt, crate::changes_ui::COMMENTS_BUTTON_KEY).as_deref(),
+        Some("Comments (i)")
+    );
+    let shown = accessible(&rt, crate::changes_ui::COMMENTS_BUTTON_KEY).2;
+    assert_eq!(shown, ["expanded"]);
     assert!(rt.find("inspector-drawer").is_some());
+    rt.update(|s, _| s.show_tab(crate::frame_ui::WindowTab::Code, None));
+    rt.frame(0.5);
     assert_eq!(
         accessible(&rt, SidePanel::Inspector.toggle_key()).2,
         ["checked"]
@@ -3360,11 +3407,9 @@ fn the_side_panel_icon_starts_from_the_inspector_open_setting() {
 }
 
 #[test]
-fn side_panel_icons_keep_clear_of_the_window_controls() {
-    use crate::panel_toggle::SidePanel;
+fn the_title_bar_keeps_clear_of_the_window_controls() {
+    use crate::frame_ui::NAME_BUTTON_KEY;
 
-    let nav = SidePanel::Navigator.toggle_key();
-    let side = SidePanel::Inspector.toggle_key();
     let fx = create_fixture();
     let mut rt = runtime(app_with_default_config(&fx), true);
     let window_width = rect_of_key(&rt, "glintdiff-root")[2];
@@ -3372,12 +3417,8 @@ fn side_panel_icons_keep_clear_of_the_window_controls() {
     // macOS: the traffic lights are at the left end.
     rt.set_titlebar_inset(78.0);
     rt.frame(1.0);
-    let [nav_x, _, nav_w, _] = rect_of_key(&rt, nav);
-    assert!(
-        nav_x >= 78.0,
-        "navigator icon at {nav_x} is under the window controls"
-    );
-    assert!(nav_x + nav_w <= rect_of_key(&rt, "brand-badge")[0]);
+    let name_x = rect_of_key(&rt, NAME_BUTTON_KEY)[0];
+    assert!(name_x >= 78.0, "the name at {name_x} is under them");
 
     // Windows and Linux: the caption buttons are at the right end.
     let mut insets = rune::ChromeInsets::default();
@@ -3386,103 +3427,134 @@ fn side_panel_icons_keep_clear_of_the_window_controls() {
     rt.set_titlebar_inset(0.0);
     rt.set_chrome_insets(insets);
     rt.frame(2.0);
-    let [side_x, _, side_w, _] = rect_of_key(&rt, side);
-    let gap = window_width - 138.0 - (side_x + side_w);
+    let [x, _, w, _] = rect_of_key(&rt, "btn-palette");
     assert!(
-        gap >= 16.0,
-        "side panel icon ends {gap} points before the caption buttons"
+        x + w <= window_width - 138.0,
+        "the palette's button ends at {} under the caption buttons",
+        x + w
     );
-    assert!(rect_of_key(&rt, "btn-settings")[0] < side_x);
+}
 
-    // Neither icon moves when its panel opens or closes there either.
-    let before = (rect_of_key(&rt, nav), rect_of_key(&rt, side));
-    rt.update(|s, _| {
-        s.nav_open = !s.nav_open;
-        s.inspector_open = !s.inspector_open;
-    });
-    rt.frame(3.0);
-    assert_eq!((rect_of_key(&rt, nav), rect_of_key(&rt, side)), before);
+/// Everything a press can reach in the frame: the title bar, the strip and the page's bar.
+fn frame_controls(rt: &Runtime<AppState>) -> Vec<rune::ElementInfo> {
+    let within = |outer: [f32; 4], [x, y, _, _]: [f32; 4]| {
+        x >= outer[0] && y >= outer[1] && x < outer[0] + outer[2] && y < outer[1] + outer[3]
+    };
+    let bars: Vec<[f32; 4]> = [
+        "top-toolbar",
+        crate::strip_ui::STRIP_KEY,
+        crate::frame_ui::PAGE_BAR_KEY,
+    ]
+    .iter()
+    .filter(|key| rt.find(key).is_some())
+    .map(|key| rect_of_key(rt, key))
+    .collect();
+    rt.elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.key.is_some())
+        .filter(|e| e.role == "button" || e.role == "tab")
+        .filter(|e| bars.iter().any(|bar| within(*bar, e.rect)))
+        .collect()
 }
 
 #[test]
-fn side_panel_icons_stay_at_the_ends_of_a_wrapped_or_narrow_toolbar() {
-    use crate::panel_toggle::SidePanel;
+fn a_narrow_window_cuts_nothing_of_its_frame_off() {
+    narrow_window_cuts_nothing_off(false);
+}
 
-    let nav = SidePanel::Navigator.toggle_key();
-    let side = SidePanel::Inspector.toggle_key();
-    let fx = create_fixture();
-    let between = [
-        "btn-start-page",
-        "brand-badge",
-        "mode-branch",
-        "btn-layout",
-        "btn-ws",
-        "btn-theme",
-        "btn-palette",
-        "btn-settings",
-    ];
+#[test]
+fn a_narrow_window_cuts_nothing_of_its_frame_off_beside_the_names_in_the_strip() {
+    narrow_window_cuts_nothing_off(true);
+}
 
-    // Enlarged text wraps the controls onto a second line. The icons stay on the first line,
-    // one at each end, and no control is drawn under or beyond them; the caption buttons
-    // keep their room on every line.
-    let mut large = glintdiff_core::config::AppConfig::default();
-    large.ui.fonts.interface.size = 20.0;
-    let mut rt = runtime(font_app(&fx, large), true);
-    let mut insets = rune::ChromeInsets::default();
-    insets.trailing = 138.0;
-    insets.height = 40.0;
-    rt.set_chrome_insets(insets);
-    rt.frame(1.0);
-    let window_width = rect_of_key(&rt, "glintdiff-root")[2];
-    let [nav_x, nav_y, nav_w, nav_h] = rect_of_key(&rt, nav);
-    let [side_x, side_y, side_w, _] = rect_of_key(&rt, side);
-    let tops: Vec<f32> = between.iter().map(|key| rect_of_key(&rt, key)[1]).collect();
-    assert!(
-        tops.iter().any(|top| *top >= nav_y + nav_h),
-        "the controls were expected to wrap: {tops:?}"
-    );
-    assert_eq!(side_y, nav_y, "both icons are on the first line");
-    assert!(side_x + side_w <= window_width - 138.0);
-    assert!(window_width - 138.0 - (side_x + side_w) < 40.0);
-    for key in between {
-        let [x, _, w, _] = rect_of_key(&rt, key);
-        assert!(
-            nav_x + nav_w <= x && x + w <= side_x,
-            "{key} at {x}..{} is not between the icons",
-            x + w
-        );
-    }
+/// Every control of the frame is whole, over and beside a strip that shows its names or not.
+fn narrow_window_cuts_nothing_off(expanded: bool) {
+    use crate::frame_ui::WindowTab;
 
-    // A window too narrow for every control cuts the controls short, not the icon: it stays
-    // inside the window at the right end, and what does not fit is not drawn over it.
-    let mut rt = Runtime::new(
-        app_with_default_config(&fx),
-        view,
-        (900.0, 700.0),
-        Env::new(true, 2.0),
-    );
-    rt.frame(0.0);
-    let [side_x, _, side_w, _] = rect_of_key(&rt, side);
-    assert!(
-        side_x + side_w <= 900.0 - 12.0,
-        "side panel icon at {side_x}"
-    );
-    assert!(900.0 - (side_x + side_w) < 20.0);
-    let cut = rt
-        .elements()
+    let fx = create_issue_fixture();
+    let mut macos = rune::ChromeInsets::default();
+    macos.leading = 78.0;
+    let mut windows = rune::ChromeInsets::default();
+    windows.trailing = 138.0;
+    windows.height = 40.0;
+    let largest = glintdiff_core::config::MAX_INTERFACE_FONT_SIZE;
+    let cases = [None, Some(16.0), Some(18.0), Some(20.0), Some(largest)]
         .into_iter()
-        .find(|e| e.key.as_deref() == Some("btn-settings"))
-        .expect("the Settings button");
-    assert!(
-        cut.visible[2] <= 0.0 || cut.visible[0] + cut.visible[2] <= side_x,
-        "a control that does not fit is drawn at {:?}, over the icon at {side_x}",
-        cut.visible
-    );
-    // A press on it reaches it, not a control cut off beneath it.
-    click(&mut rt, side);
-    rt.frame(1.0);
-    assert!(!rt.state.palette_open && !rt.state.settings.open && !rt.state.theme_picker_open);
-    assert!(rt.state.inspector_open);
+        .flat_map(|size| [(size, macos), (size, windows)]);
+    for (size, insets) in cases {
+        let width = 760.0;
+        let mut config = glintdiff_core::config::AppConfig::default();
+        if let Some(size) = size {
+            config.ui.fonts.interface.size = size;
+        }
+        let mut rt = Runtime::new(
+            font_app(&fx, config),
+            view,
+            (width, 700.0),
+            Env::new(true, 2.0),
+        );
+        rt.on_key = Some(handle_key);
+        rt.set_titlebar_inset(insets.leading);
+        rt.set_chrome_insets(insets);
+        let width = format!("{width} at {size:?}, {insets:?}, names {expanded}");
+        rt.frame(0.0);
+        if expanded {
+            rt.update(|s, _| s.toggle_strip());
+        }
+        assert_eq!(rt.state.strip_expanded(), expanded);
+        for tab in WindowTab::ALL {
+            rt.update(|s, tx| s.show_tab(tab, Some(tx)));
+            settle(&mut rt);
+            let controls = frame_controls(&rt);
+            let bar = rect_of_key(&rt, "top-toolbar");
+            let in_title_bar =
+                |e: &rune::ElementInfo| e.rect[0] >= bar[0] && e.rect[1] < bar[1] + bar[3];
+            for needed in [
+                "titlebar-name",
+                "btn-palette",
+                crate::frame_ui::PRIMARY_ACTION_KEY,
+                "btn-home",
+                "btn-settings",
+                crate::strip_ui::STRIP_SWITCH_KEY,
+            ]
+            .into_iter()
+            .chain([WindowTab::Overview.key(), crate::frame_ui::CODE_TAB_KEY])
+            {
+                assert!(
+                    controls.iter().any(|e| e.key.as_deref() == Some(needed)),
+                    "{width}, {tab:?}: no {needed}"
+                );
+            }
+            for control in &controls {
+                let [x, y, w, h] = control.visible;
+                assert!(
+                    (w - control.rect[2]).abs() < 0.6 && (h - control.rect[3]).abs() < 0.6,
+                    "{width}, {tab:?}: {:?} is cut to {:?} of {:?}",
+                    control.key,
+                    control.visible,
+                    control.rect
+                );
+                assert!(
+                    x >= 0.0 && x + w <= 760.0 && y >= 0.0,
+                    "{width}, {tab:?}: {:?} is outside: {:?}",
+                    control.key,
+                    control.visible
+                );
+                // The window's own buttons are over the first line of the title bar.
+                let first_line = y < insets.height.max(40.0);
+                assert!(
+                    !first_line
+                        || (x >= insets.leading && x + w <= 760.0 - insets.trailing)
+                        || !in_title_bar(control),
+                    "{width}, {tab:?}: {:?} is under the window's buttons",
+                    control.key
+                );
+            }
+            // The main pane keeps its room whatever shows beside it.
+            let main = rect_of_key(&rt, rt.state.pane_element_key(FocusPane::Diff));
+            assert!(main[2] >= 300.0, "{width}, {tab:?}: {main:?}");
+        }
+    }
 }
 
 #[test]
@@ -3493,19 +3565,25 @@ fn side_panel_icons_follow_the_font_size_and_the_theme() {
     let side = SidePanel::Inspector.toggle_key();
     let fx = create_fixture();
 
-    // The icon is as tall as a line of the toolbar's text, so the button is as tall as the
-    // text buttons beside it at the default size and at a larger one.
+    // The icon is as tall as a line of the bar's text, so the button is as tall as the text
+    // buttons beside it at the default size and at a larger one.
     let mut large = glintdiff_core::config::AppConfig::default();
     large.ui.fonts.interface.size = 20.0;
     let mut heights = Vec::new();
     for config in [glintdiff_core::config::AppConfig::default(), large] {
-        let rt = runtime(font_app(&fx, config), true);
+        let mut state = font_app(&fx, config);
+        state.show_tab(crate::frame_ui::WindowTab::Code, None);
+        let mut rt = runtime(state, true);
         let height = rect_of_key(&rt, side)[3];
-        assert_eq!(height, rect_of_key(&rt, "btn-settings")[3]);
         assert_eq!(
             rect_of_key(&rt, SidePanel::Navigator.toggle_key())[3],
             height
         );
+        // The bar of Changed has the text buttons.
+        rt.update(|s, tx| s.show_tab(crate::frame_ui::WindowTab::Changes, Some(tx)));
+        settle(&mut rt);
+        assert_eq!(height, rect_of_key(&rt, "btn-ws")[3]);
+        assert_eq!(height, rect_of_key(&rt, "layout-switch")[3]);
         heights.push(height);
     }
     assert!(heights[1] > heights[0], "{heights:?}");
@@ -3544,13 +3622,13 @@ fn repo_browsing_collapsible_tree_and_source_view_in_the_desktop_app() {
     let state = AppState::from_config(fx.config.clone(), false);
     let mut rt = runtime(state, true);
 
-    // 1. Switch to All Files scope (`a`) and verify collapsible tree rows render.
-    let a_key = KeyEvent {
-        key: Key::Text("a".into()),
+    // 1. Go to All files (`4`) and verify collapsible tree rows render.
+    let four = KeyEvent {
+        key: Key::Text("4".into()),
         mods: Mods::default(),
     };
     rt.update(|s, tx| {
-        handle_key(s, &a_key, tx);
+        handle_key(s, &four, tx);
     });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.nav_scope, crate::NavScope::AllFiles);
@@ -3566,10 +3644,8 @@ fn repo_browsing_collapsible_tree_and_source_view_in_the_desktop_app() {
     rt.frame(3.0 / 60.0);
     assert!(rt.find("tree-file-src/pricing.rs").is_some());
 
-    // 3. Open Source view on a Rust file and verify full-file AST outline + `Diff` toggle.
+    // 3. Open Source view on a Rust file and verify `Diff` toggle.
     rt.update(|s, _| {
-        s.inspector_open = true;
-        s.inspector_tab = crate::InspectorTab::AstSymbols;
         s.open_repo_file("src/pricing.rs", true);
     });
     rt.frame(4.0 / 60.0);
@@ -3577,7 +3653,6 @@ fn repo_browsing_collapsible_tree_and_source_view_in_the_desktop_app() {
     assert!(rt.find("source-file-header").is_some());
     assert!(rt.find("source-scroll").is_some());
     assert!(rt.find("btn-view-diff").is_some());
-    assert!(rt.find("src-ast-sym-0").is_some());
 
     // 4. Toggle back to Diff view with `o`.
     let o_key = KeyEvent {
@@ -3590,6 +3665,14 @@ fn repo_browsing_collapsible_tree_and_source_view_in_the_desktop_app() {
     rt.frame(5.0 / 60.0);
     assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Diff);
     assert!(rt.find("diff-file-header").is_some());
+
+    // 5. The outline of the file is beside its source on the Code tab.
+    rt.update(|s, _| {
+        s.show_tab(crate::frame_ui::WindowTab::Code, None);
+        s.open_repo_file("src/pricing.rs", true);
+    });
+    rt.frame(6.0 / 60.0);
+    assert!(rt.find("outline-row-0").is_some());
 }
 
 const POINTER_1: &str = "1111111111111111111111111111111111111111";
@@ -3691,15 +3774,16 @@ fn submodule_pointers_are_rows_with_a_body_and_no_file_behind_them() {
         assert!(rt.find(row).is_some(), "{row}");
     }
     assert!(
-        screen.contains("S\nvendor/dep\n1111111..2222222"),
+        screen.contains("S\ndep\nvendor\n1111111..2222222"),
         "{screen}"
     );
-    assert!(screen.contains("S\nvendor/gone\n-1111111"), "{screen}");
-    assert!(screen.contains("S\nvendor/new\n+2222222"), "{screen}");
+    assert!(screen.contains("S\ngone\nvendor\n-1111111"), "{screen}");
+    assert!(screen.contains("S\nnew\nvendor\n+2222222"), "{screen}");
     assert!(screen.contains("D\ntool\n+0\n-2\n+1111111"), "{screen}");
-    assert!(screen.contains("M\nsrc/lib.rs\n+1\n-1"), "{screen}");
+    assert!(screen.contains("M\nlib.rs\nsrc\n+1\n-1"), "{screen}");
 
-    // The body of a pointer row: what happened, the path and both commit ids in full.
+    // The body of a pointer row: what happened and both commit ids in full. The path is in the
+    // head of the pane.
     click(&mut rt, "file-row-vendor/dep");
     rt.frame(1.0 / 60.0);
     rt.update(|s, _| assert!(s.shows_submodule_pointer()));
@@ -3712,6 +3796,7 @@ fn submodule_pointers_are_rows_with_a_body_and_no_file_behind_them() {
     assert!(screen.contains(&format!("Was\n{POINTER_1}")), "{screen}");
     assert!(screen.contains(&format!("Now\n{POINTER_2}")), "{screen}");
     assert!(screen.contains("Only the pointer is shown."), "{screen}");
+    assert!(!screen.contains("Submodule\nvendor/dep"), "{screen}");
     assert!(rt.find("hunk-hdr-0").is_none());
     // Nothing in the header needs a file: no Source, Full File, Preview or Editor.
     for absent in ["btn-view-source", "btn-full-ctx", "btn-open-editor"] {
@@ -3791,7 +3876,7 @@ fn submodule_pointers_are_rows_with_a_body_and_no_file_behind_them() {
     });
     rt.frame(1.0 / 60.0);
     let screen = drawn_text(&rt);
-    assert!(screen.contains("Stale / Flagged (1)"), "{screen}");
+    assert!(screen.contains("Look again (1)"), "{screen}");
     assert!(
         screen.contains("Submodule bumped 1111111..3333333"),
         "{screen}"
@@ -4577,22 +4662,8 @@ fn a_changed_image_shows_old_and_new_side_by_side_and_zooms() {
     rt.frame(1.0 / 60.0);
     rt.frame(2.0 / 60.0);
 
-    assert_eq!(
-        text_of_key(&rt, "preview-image-facts"),
-        format!(
-            "Change: 4×2 → 2000×1500 · {} → {} ({})",
-            glintdiff_core::preview::format_byte_size(
-                png_bytes(4, 2, [255, 0, 0, 255]).len() as u64
-            ),
-            glintdiff_core::preview::format_byte_size(
-                png_bytes(2000, 1500, [0, 0, 255, 128]).len() as u64
-            ),
-            glintdiff_core::preview::format_byte_delta(
-                png_bytes(4, 2, [255, 0, 0, 255]).len() as u64,
-                png_bytes(2000, 1500, [0, 0, 255, 128]).len() as u64
-            ),
-        )
-    );
+    // Each picture has its facts over it, and nothing says them twice.
+    assert!(rt.find("preview-image-facts").is_none());
     assert!(text_of_key(&rt, "preview-caption-old").starts_with("Old · PNG image · 4×2 · "));
     assert!(text_of_key(&rt, "preview-caption-new").starts_with("New · PNG image · 2000×1500 · "));
     for key in [
@@ -4600,9 +4671,6 @@ fn a_changed_image_shows_old_and_new_side_by_side_and_zooms() {
         "preview-side-new",
         "preview-image-old",
         "preview-image-new",
-        "btn-zoom-in",
-        "btn-zoom-out",
-        "btn-zoom-fit",
         "btn-zoom-actual",
     ] {
         assert!(rt.find(key).is_some(), "missing {key}");
@@ -4643,7 +4711,7 @@ fn a_changed_image_shows_old_and_new_side_by_side_and_zooms() {
     assert!(rt.state.preview.new_zoom.zoomed());
     press_key(&mut rt, "0");
     assert!(!rt.state.preview.new_zoom.zoomed());
-    press_key(&mut rt, "1");
+    press_key(&mut rt, "*");
     assert!(rt.state.preview.new_zoom.zoomed());
 
     // `M` falls back to the placeholder, which still says what changed.
@@ -4660,7 +4728,7 @@ fn a_changed_image_shows_old_and_new_side_by_side_and_zooms() {
         "{placeholder}"
     );
     // Zoom keys are the image preview's only while it shows.
-    press_key(&mut rt, "1");
+    press_key(&mut rt, "*");
     assert!(!rt.state.preview.active);
 
     // An added image has one side.
@@ -4805,13 +4873,24 @@ fn an_image_over_the_load_limit_previews_without_loading_it_by_hand() {
         screen.contains("image is 17.0 MiB; previews are limited to 16.0 MiB"),
         "{screen}"
     );
-    assert!(!screen.contains("Large file"), "{screen}");
+    assert!(!screen.contains("file is large"), "{screen}");
     assert!(rt.find("btn-load-anyway").is_none());
+
+    // In place of zero counts the list says what the file is, or how large.
+    rt.update(|s, _| {
+        s.collapsed_buckets.clear();
+        s.nav_rows_changed();
+    });
+    frames(&mut rt);
+    let screen = drawn_text(&rt);
+    for row in ["big.png\nassets\nImage", "big.txt\n3.0 MiB"] {
+        assert!(screen.contains(row), "{row}: {screen}");
+    }
 
     // Text over the load limit keeps its notice and "Load anyway".
     rt.update(|s, _| s.select_file("big.txt"));
     rt.frame(4.0 / 60.0);
-    assert!(drawn_text(&rt).contains("Large file not loaded (> 2 MiB: "));
+    assert!(drawn_text(&rt).contains("This file is large ("));
     assert!(rt.find("btn-load-anyway").is_some());
 
     // An image over the load limit that a Markdown file links to is drawn too.
@@ -5114,51 +5193,6 @@ fn toggling_the_preview_carries_the_reading_position_over() {
     assert!(fraction > 0.99, "{fraction}");
 }
 
-#[test]
-fn settings_list_how_each_previewable_kind_opens() {
-    use glintdiff_core::preview::{PreviewClass, PreviewMode};
-    use glintdiff_core::settings_changes::SettingId;
-
-    let fx = create_preview_fixture();
-    let dir = tempfile::tempdir().unwrap();
-    let mut state = AppState::from_config(fx.config.clone(), false);
-    state.settings.config_path_override = Some(dir.path().join("config.toml"));
-    state.open_settings();
-    state.settings.section = crate::settings::SettingsSection::Diff;
-    let mut rt = runtime(state, true);
-    for key in [
-        "settings-preview-image",
-        "settings-preview-svg",
-        "settings-preview-markdown",
-    ] {
-        assert!(rt.find(key).is_some(), "missing {key}");
-    }
-
-    // Changing the draft marks the row unsaved; saving makes it how Markdown opens.
-    rt.update(|s, _| {
-        s.settings.draft.diff.preview.markdown = PreviewMode::Preview;
-        s.apply_settings_live_preview(true);
-    });
-    assert_eq!(rt.state.preview.modes.markdown, PreviewMode::Source);
-    assert!(
-        !rt.state
-            .settings
-            .changes()
-            .state(SettingId::Preview(PreviewClass::Markdown))
-            .is_default()
-    );
-    rt.update(|s, _| {
-        assert!(s.save_settings(true));
-    });
-    assert_eq!(rt.state.preview.modes.markdown, PreviewMode::Preview);
-    assert_eq!(
-        rt.state.app_config.diff.preview.markdown,
-        PreviewMode::Preview
-    );
-    rt.update(|s, _| s.open_repo_file("NOTES.md", true));
-    assert!(rt.state.preview.active, "Markdown now opens rendered");
-}
-
 fn review_queue_problem_config() -> glintdiff_core::config::AppConfig {
     let mut config = glintdiff_core::config::AppConfig::default();
     config.review_queue.refresh_after_minutes = 0;
@@ -5167,64 +5201,6 @@ fn review_queue_problem_config() -> glintdiff_core::config::AppConfig {
         query: "milestone:done".to_string(),
     }];
     config
-}
-
-#[test]
-fn a_review_queue_problem_does_not_block_settings_save() {
-    let fx = create_fixture();
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("config.toml");
-    let mut state = app_without_cli_theme(&fx, review_queue_problem_config());
-    let status = state.status_message.clone().unwrap_or_default();
-    assert!(
-        status.ends_with("Edit [review_queue] in config.toml."),
-        "{status}"
-    );
-    state.settings.config_path_override = Some(cfg_path.clone());
-    state.open_settings();
-    let mut rt = runtime(state, true);
-    rt.frame(1.0 / 60.0);
-
-    // The footer offers Save and names no blocking validation error.
-    assert_eq!(text_of_key(&rt, "settings-save-label"), "Save");
-    assert_eq!(
-        text_of_key(&rt, "settings-footer-text"),
-        cfg_path.display().to_string()
-    );
-    assert!(rt.find("settings-save-btn").is_some());
-
-    rt.update(|s, _| assert!(s.save_settings(true)));
-    assert!(cfg_path.exists(), "the settings file was not written");
-    let status = rt.state.status_message.clone().unwrap_or_default();
-    assert!(!status.starts_with("Cannot save"), "{status}");
-    assert!(status.contains("Saved settings"), "{status}");
-}
-
-#[test]
-fn a_non_queue_problem_still_blocks_settings_save() {
-    let fx = create_fixture();
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("config.toml");
-    let mut config = review_queue_problem_config();
-    config.diff.context_lines = 99;
-    let mut state = app_without_cli_theme(&fx, config);
-    state.settings.config_path_override = Some(cfg_path.clone());
-    state.open_settings();
-    let mut rt = runtime(state, true);
-    rt.frame(1.0 / 60.0);
-
-    assert!(
-        text_of_key(&rt, "settings-footer-text").starts_with("✗ diff.context_lines:"),
-        "{}",
-        text_of_key(&rt, "settings-footer-text")
-    );
-    rt.update(|s, _| assert!(!s.save_settings(true)));
-    assert!(!cfg_path.exists());
-    let status = rt.state.status_message.clone().unwrap_or_default();
-    assert!(
-        status.starts_with("Cannot save settings (diff.context_lines)"),
-        "{status}"
-    );
 }
 
 #[test]
@@ -5250,197 +5226,6 @@ fn a_theme_warning_wins_the_start_line_over_a_review_queue_problem() {
         !status.ends_with("Edit [review_queue] in config.toml."),
         "{status}"
     );
-}
-
-#[test]
-fn settings_panel_live_preview_save_cancel_and_reduced_motion() {
-    use glintdiff_core::config::{AnimationMode, AppConfig};
-
-    let fx = create_fixture();
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("glintdiff").join("config.toml");
-
-    let mut state = AppState::from_config_with_app_config(
-        fx.config.clone(),
-        AppConfig::default(),
-        glintdiff_core::theme::ThemeRegistry::builtin(),
-        false,
-    );
-    state.settings.config_path_override = Some(cfg_path.clone());
-    // Seed an in-progress comment draft to verify Settings never discards it.
-    state.composer_body.text = "in-progress draft".to_string();
-
-    let mut rt = runtime(state, true);
-    assert!(rt.find("btn-settings").is_some());
-
-    // 1. Open Settings via `⌘,`.
-    let cmd_comma = KeyEvent {
-        key: Key::Command(','),
-        mods: Mods {
-            cmd: true,
-            ..Mods::default()
-        },
-    };
-    rt.update(|s, tx| {
-        handle_key(s, &cmd_comma, tx);
-    });
-    rt.frame(1.0 / 60.0);
-    assert!(rt.state.settings.open);
-    assert!(rt.find("settings-dialog").is_some());
-    assert!(rt.find("settings-sidebar").is_some());
-    assert!(rt.find("settings-search-input").is_some());
-
-    // 1b. Cross-section search filters rows across all sections; Esc clears search before closing.
-    rt.update(|s, _| {
-        s.settings.search_query.text = "whitespace".to_string();
-    });
-    rt.frame(1.5 / 60.0);
-    assert!(rt.find("settings-diff-ws").is_some());
-    assert!(rt.find("settings-search-clear").is_some());
-    let esc_clear = KeyEvent {
-        key: Key::Escape,
-        mods: Mods::default(),
-    };
-    rt.update(|s, tx| {
-        handle_key(s, &esc_clear, tx);
-    });
-    rt.frame(1.8 / 60.0);
-    assert!(rt.state.settings.open, "first Esc clears search query");
-    assert!(rt.state.settings.search_query.text.is_empty());
-
-    // 2. Live-preview theme change and Esc rollback preserves draft & reverts theme.
-    let initial_theme = rt.state.theme_spec.clone();
-    rt.update(|s, _| {
-        s.settings.draft.ui.theme = "nord".to_string();
-        s.apply_settings_live_preview(true);
-    });
-    rt.frame(2.0 / 60.0);
-    assert_eq!(rt.state.theme_spec, "nord");
-
-    let esc = KeyEvent {
-        key: Key::Escape,
-        mods: Mods::default(),
-    };
-    rt.update(|s, tx| {
-        handle_key(s, &esc, tx);
-    });
-    rt.frame(3.0 / 60.0);
-    assert!(!rt.state.settings.open);
-    assert_eq!(rt.state.theme_spec, initial_theme);
-    assert_eq!(rt.state.composer_body.text, "in-progress draft");
-
-    // 3. Re-open Settings, test Animations & Motion subsection under Appearance + OS reduced motion wiring.
-    rt.update(|s, _| {
-        s.open_settings();
-        s.settings.section = crate::settings::SettingsSection::Appearance;
-    });
-    rt.set_system_reduced_motion(true);
-    rt.frame(4.0 / 60.0);
-    assert!(rt.find("settings-subsection-theme-window").is_some());
-    assert!(rt.find("settings-subsection-fonts").is_some());
-    assert!(rt.find("settings-subsection-animations").is_some());
-    assert!(rt.find("settings-nav-fonts").is_none());
-    assert!(rt.find("settings-nav-animations").is_none());
-    assert!(rt.find("settings-anim-panels").is_some());
-    assert!(rt.state.effective_animations().is_reduced_motion(true));
-
-    // Explicit `On` overrides OS reduced motion; `Off` forces reduced motion even when OS is false.
-    rt.update(|s, _| {
-        s.settings.draft.ui.animations.mode = AnimationMode::On;
-        s.settings.draft.ui.animations.speed_scale = 0.5;
-        s.apply_settings_live_preview(true);
-    });
-    rt.frame(5.0 / 60.0);
-    assert!(!rt.state.effective_animations().is_reduced_motion(true));
-
-    rt.set_system_reduced_motion(false);
-    rt.update(|s, _| {
-        s.settings.draft.ui.animations.mode = AnimationMode::Off;
-        s.apply_settings_live_preview(true);
-    });
-    rt.frame(6.0 / 60.0);
-    assert!(rt.state.effective_animations().is_reduced_motion(false));
-
-    // 4. Providers section rejects raw tokens before saving, then persists atomically once fixed.
-    rt.update(|s, _| {
-        s.settings.section = crate::settings::SettingsSection::Providers;
-        s.settings
-            .provider_edits
-            .entry((ProviderKind::GitHub, SetupField::Token))
-            .or_default()
-            .text = "ghp_raw_secret_token".to_string();
-        s.settings.sync_draft_from_text_edits();
-        s.revalidate_settings();
-    });
-    rt.frame(7.0 / 60.0);
-    assert!(rt.find("settings-github-method").is_some());
-    assert!(rt.find("settings-github-token").is_some());
-    assert!(
-        rt.find("settings-atlassian-base-url").is_none(),
-        "Atlassian is off by default, so its fields stay hidden"
-    );
-    assert!(
-        !rt.state.save_settings(true),
-        "raw token must fail validation"
-    );
-    assert!(rt.state.settings.open);
-    assert!(!cfg_path.exists());
-
-    rt.update(|s, _| {
-        s.settings
-            .provider_edits
-            .entry((ProviderKind::GitHub, SetupField::Token))
-            .or_default()
-            .text = "GITHUB_TOKEN".to_string();
-        s.settings.draft.diff.context_lines = 5;
-        // Atlassian: pick "MCP" (index 1); only the server field appears.
-        s.settings.set_provider_method(ProviderKind::Atlassian, 1);
-        s.revalidate_settings();
-    });
-    rt.frame(8.0 / 60.0);
-    assert!(rt.find("settings-atlassian-mcp-server").is_some());
-    assert!(rt.find("settings-atlassian-problem").is_some());
-    assert!(rt.find("settings-atlassian-mcp-token").is_none());
-    assert!(rt.find("settings-atlassian-base-url").is_none());
-    assert!(rt.find("settings-atlassian-email").is_none());
-
-    // A URL is a hosted server: the bearer token field appears.
-    let set_server = |s: &mut AppState, value: &str| {
-        s.settings
-            .provider_edits
-            .entry((ProviderKind::Atlassian, SetupField::McpServer))
-            .or_default()
-            .text = value.to_string();
-        s.settings.sync_draft_from_text_edits();
-        s.revalidate_settings();
-    };
-    rt.update(|s, _| set_server(s, "https://mcp.atlassian.com/v1/mcp"));
-    rt.frame(9.0 / 60.0);
-    assert!(rt.find("settings-atlassian-mcp-token").is_some());
-    assert!(rt.find("settings-atlassian-problem").is_none());
-
-    // A command is a local stdio server: no token field.
-    rt.update(|s, _| set_server(s, "docker mcp gateway run --servers atlassian"));
-    rt.frame(10.0 / 60.0);
-    assert!(rt.find("settings-atlassian-mcp-token").is_none());
-    assert!(rt.state.save_settings(true), "valid settings should save");
-    assert!(!rt.state.settings.open);
-
-    let reloaded = AppConfig::load_from(&cfg_path).expect("saved config loads cleanly");
-    assert_eq!(reloaded.ui.animations.mode, AnimationMode::Off);
-    assert_eq!(reloaded.diff.context_lines, 5);
-    assert_eq!(reloaded.github.token_env.as_deref(), Some("GITHUB_TOKEN"));
-    assert_eq!(
-        reloaded.atlassian.backend,
-        glintdiff_core::config::AtlassianBackend::Mcp
-    );
-    match reloaded.mcp_servers.get("atlassian") {
-        Some(glintdiff_core::config::McpServerConfig::Stdio { command, args, .. }) => {
-            assert_eq!(command, "docker");
-            assert_eq!(args, &["mcp", "gateway", "run", "--servers", "atlassian"]);
-        }
-        other => panic!("expected docker gateway stdio entry, got {other:?}"),
-    }
 }
 
 // ── Fonts (`[ui.fonts]`) ─────────────────────────────────────────────────────────────────────
@@ -5603,299 +5388,6 @@ fn default_fonts_reproduce_the_built_in_text_styles() {
 }
 
 #[test]
-fn fonts_settings_search_live_preview_cancel_and_save() {
-    use glintdiff_core::config::{AppConfig, FontConfig};
-    use glintdiff_core::font_settings::{FontField, FontRole};
-
-    use crate::settings::SettingsSection;
-
-    let fx = create_fixture();
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("glintdiff").join("config.toml");
-
-    let mut state = font_app(&fx, AppConfig::default());
-    state.settings.config_path_override = Some(cfg_path.clone());
-    state.fonts_ui.catalog = test_font_catalog();
-    state.composer_body.text = "in-progress draft".to_string();
-    assert!(state.selected_path.is_some(), "a file is focused");
-
-    let mut rt = runtime(state, true);
-    rt.update(|s, tx| {
-        s.poll_fonts(tx);
-    });
-    assert_eq!(rt.font_families(), ("Inter", "ui-monospace"));
-    let built_in = code_style(&rt);
-    assert_eq!((built_in.size, built_in.line_height), (12.0, 17.0));
-
-    // 1. Appearance lists Theme & Window, Fonts (every row, both previews, reset button),
-    //    and Animations & Motion under a 9-section sidebar.
-    assert_eq!(SettingsSection::ALL.len(), 9);
-    rt.update(|s, _| {
-        s.open_settings();
-        s.settings.section = SettingsSection::Appearance;
-    });
-    rt.frame(1.0 / 60.0);
-    assert!(rt.find("settings-nav-fonts").is_none());
-    assert!(rt.find("settings-nav-animations").is_none());
-    for key in [
-        "settings-nav-appearance",
-        "settings-subsection-theme-window",
-        "settings-subsection-fonts",
-        "settings-subsection-animations",
-        "settings-font-code-family",
-        "settings-font-code-family-input",
-        "settings-font-code-size",
-        "settings-font-code-line-height",
-        "settings-font-code-letter-spacing",
-        "settings-font-code-bold-weight",
-        "settings-font-code-preview",
-        "settings-font-interface-family",
-        "settings-font-interface-size",
-        "settings-font-interface-line-height",
-        "settings-font-interface-letter-spacing",
-        "settings-font-interface-preview",
-        "settings-font-reset",
-        "settings-anim-mode",
-        "settings-anim-speed",
-        "settings-anim-panels",
-        "settings-anim-modals",
-        "settings-anim-scroll",
-        "settings-anim-landing",
-    ] {
-        assert!(
-            rt.find(key).is_some(),
-            "Appearance section is missing {key}"
-        );
-    }
-    assert!(rt.find("settings-font-interface-bold-weight").is_none());
-    assert_eq!(text_of_key(&rt, "settings-font-code-size-value"), "12 pt");
-    assert_eq!(
-        text_of_key(&rt, "settings-font-code-line-height-value"),
-        "1.42 (17 px)"
-    );
-    // The preview is drawn in the code font, with its emphasised heading at the bold weight.
-    assert_eq!(style_of_text(&rt, "## Review notes").size, 12.0);
-
-    // 2. Settings search reaches theme, font, and animation rows from any section with accurate
-    //    match counts on Appearance, hiding unmatched subsections.
-    rt.update(|s, _| {
-        s.settings.section = SettingsSection::Diff;
-        s.settings.search_query.text = "letter spacing".to_string();
-    });
-    rt.frame(2.0 / 60.0);
-    assert!(rt.find("settings-font-code-letter-spacing").is_some());
-    assert!(rt.find("settings-font-interface-letter-spacing").is_some());
-    assert!(rt.find("settings-font-code-size").is_none());
-    assert!(rt.find("settings-font-code-preview").is_none());
-    assert!(rt.find("settings-subsection-fonts").is_some());
-    assert!(rt.find("settings-subsection-theme-window").is_none());
-    assert!(rt.find("settings-subsection-animations").is_none());
-    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "2");
-
-    rt.update(|s, _| s.settings.search_query.text = "font".to_string());
-    rt.frame(3.0 / 60.0);
-    assert!(rt.find("settings-font-code-family").is_some());
-    assert!(rt.find("settings-font-interface-size").is_some());
-    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "9");
-
-    rt.update(|s, _| s.settings.search_query.text = "motion".to_string());
-    rt.frame(3.5 / 60.0);
-    assert!(rt.find("settings-anim-mode").is_some());
-    assert!(rt.find("settings-anim-landing").is_some());
-    assert!(rt.find("settings-subsection-animations").is_some());
-    assert!(rt.find("settings-subsection-fonts").is_none());
-    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "6");
-
-    // Searching "window" finds the side panel toggle and the renderer under Appearance, and
-    // the recent repositories under General.
-    rt.update(|s, _| s.settings.search_query.text = "window".to_string());
-    rt.frame(3.6 / 60.0);
-    assert!(rt.find("settings-toggle-inspector").is_some());
-    assert!(rt.find("settings-toggle-recent").is_some());
-    assert!(rt.find("settings-renderer").is_some());
-    assert!(rt.find("settings-subsection-theme-window").is_some());
-    assert!(rt.find("settings-subsection-fonts").is_none());
-    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "2");
-    assert_eq!(text_of_key(&rt, "settings-nav-general-badge"), "1");
-
-    // Queries that only match extra preview/reset keywords must not render an orphan Fonts
-    // subsection header, preview-only cards, or a lone Reset button.
-    for query in ["preview", "default"] {
-        rt.update(|s, _| s.settings.search_query.text = query.to_string());
-        rt.frame(3.7 / 60.0);
-        assert!(
-            rt.find("settings-subsection-fonts").is_none(),
-            "orphan Fonts subsection rendered for query {query:?}"
-        );
-        assert!(
-            rt.find("settings-font-code-preview").is_none(),
-            "orphan code preview rendered for query {query:?}"
-        );
-        assert!(
-            rt.find("settings-font-interface-preview").is_none(),
-            "orphan interface preview rendered for query {query:?}"
-        );
-        assert!(
-            rt.find("settings-font-reset").is_none(),
-            "orphan font reset button rendered for query {query:?}"
-        );
-    }
-
-    rt.update(|s, _| {
-        s.settings.search_query.text.clear();
-        s.settings.section = SettingsSection::Appearance;
-    });
-
-    // 3. Stepping the size restyles the whole app at once, without touching the saved config.
-    rt.update(|s, _| s.step_font_setting(FontRole::Code, FontField::Size, 4, true));
-    rt.frame(4.0 / 60.0);
-    let previewed = code_style(&rt);
-    assert_eq!((previewed.size, previewed.line_height), (14.0, 20.0));
-    assert_eq!(text_of_key(&rt, "settings-font-code-size-value"), "14 pt");
-    assert_eq!(style_of_text(&rt, "## Review notes").size, 14.0);
-    assert_eq!(rt.state.app_config.ui.fonts, FontConfig::default());
-
-    rt.update(|s, _| s.step_font_setting(FontRole::Interface, FontField::Size, 3, true));
-    rt.frame(5.0 / 60.0);
-    assert_eq!(style_of_text(&rt, "GlintDiff").size, 14.0);
-    assert_eq!(
-        text_of_key(&rt, "settings-font-interface-size-value"),
-        "14 pt"
-    );
-
-    // 4. Typing a family switches Rune's font slot, falling back to the launch default.
-    rt.update(|s, tx| {
-        s.fonts_ui.code_family.text = "Menlo".to_string();
-        s.font_family_typed(FontRole::Code, true);
-        s.poll_fonts(tx);
-    });
-    rt.frame(6.0 / 60.0);
-    assert_eq!(rt.state.settings.draft.ui.fonts.code.family, "Menlo");
-    assert_eq!(rt.font_families(), ("Inter", "\"Menlo\", ui-monospace"));
-    assert!(rt.find("settings-font-code-family-hint").is_none());
-
-    // A proportional or missing family is allowed, with a non-blocking hint.
-    rt.update(|s, _| {
-        s.fonts_ui.code_family.text = "Georgia".to_string();
-        s.font_family_typed(FontRole::Code, true);
-    });
-    rt.frame(7.0 / 60.0);
-    assert!(text_of_key(&rt, "settings-font-code-family-hint").contains("monospaced"));
-    rt.update(|s, _| {
-        s.fonts_ui.code_family.text = "Definitely Not Installed Mono".to_string();
-        s.font_family_typed(FontRole::Code, true);
-    });
-    rt.frame(8.0 / 60.0);
-    assert_eq!(
-        text_of_key(&rt, "settings-font-code-family-hint"),
-        "Font not installed, using default"
-    );
-    assert!(rt.state.settings.validation_errors.is_empty());
-
-    // 5. The picker narrows to what is typed and applies a pick.
-    rt.update(|s, _| {
-        s.fonts_ui.code_family.text = "mon".to_string();
-        s.font_family_typed(FontRole::Code, true);
-        s.toggle_font_picker(FontRole::Code);
-    });
-    rt.frame(9.0 / 60.0);
-    assert!(rt.find("settings-font-code-picker").is_some());
-    assert!(rt.find("settings-font-code-choice-Monaco").is_some());
-    assert!(rt.find("settings-font-code-choice-Menlo").is_none());
-    rt.update(|s, tx| {
-        s.choose_font_family(FontRole::Code, "Monaco", true);
-        s.poll_fonts(tx);
-    });
-    rt.frame(10.0 / 60.0);
-    assert_eq!(rt.state.fonts_ui.code_family.text, "Monaco");
-    assert_eq!(rt.font_families(), ("Inter", "\"Monaco\", ui-monospace"));
-    assert!(rt.find("settings-font-code-choice-Menlo").is_some());
-
-    // 6. Esc restores the previous fonts exactly and keeps the comment draft.
-    let esc = KeyEvent {
-        key: Key::Escape,
-        mods: Mods::default(),
-    };
-    rt.update(|s, tx| {
-        handle_key(s, &esc, tx);
-        s.poll_fonts(tx);
-    });
-    rt.frame(11.0 / 60.0);
-    assert!(!rt.state.settings.open);
-    assert_eq!(rt.font_families(), ("Inter", "ui-monospace"));
-    let restored = code_style(&rt);
-    assert_eq!((restored.size, restored.line_height), (12.0, 17.0));
-    assert_eq!(style_of_text(&rt, "GlintDiff").size, 12.5);
-    assert_eq!(rt.state.app_config.ui.fonts, FontConfig::default());
-    assert_eq!(rt.state.composer_body.text, "in-progress draft");
-    assert!(!cfg_path.exists(), "cancel must not write the config");
-
-    // 7. "Reset fonts" resets only the fonts of the draft, keeping Theme, Animations, Diff, and
-    //    unsaved text edits in other sections.
-    rt.update(|s, _| {
-        s.open_settings();
-        s.settings.section = SettingsSection::Appearance;
-        s.settings.draft.ui.theme = "nord".to_string();
-        s.settings.draft.ui.animations.smooth_scroll = false;
-        s.settings.draft.diff.context_lines = 7;
-        s.settings.editor_command.text = "nvim +{line} {path}".to_string();
-        s.step_font_setting(FontRole::Code, FontField::LineHeight, 2, true);
-        s.choose_font_family(FontRole::Interface, "Georgia", true);
-        s.reset_font_settings(true);
-    });
-    assert_eq!(rt.state.settings.draft.ui.fonts, FontConfig::default());
-    assert_eq!(rt.state.settings.draft.ui.theme, "nord");
-    assert!(!rt.state.settings.draft.ui.animations.smooth_scroll);
-    assert_eq!(rt.state.settings.draft.diff.context_lines, 7);
-    assert_eq!(
-        rt.state.settings.draft.editor.command.as_deref(),
-        Some("nvim +{line} {path}")
-    );
-    assert_eq!(rt.state.settings.editor_command.text, "nvim +{line} {path}");
-    assert!(rt.state.fonts_ui.interface_family.text.is_empty());
-
-    // 8. Save persists the fonts and keeps them applied after the dialog closes.
-    rt.update(|s, tx| {
-        s.step_font_setting(FontRole::Code, FontField::Size, 6, true);
-        s.step_font_setting(FontRole::Code, FontField::LetterSpacing, 3, true);
-        s.step_font_setting(FontRole::Code, FontField::BoldWeight, 1, true);
-        s.choose_font_family(FontRole::Code, "Menlo", true);
-        s.choose_font_family(FontRole::Interface, "Georgia", true);
-        assert!(s.save_settings(true), "valid fonts should save");
-        s.poll_fonts(tx);
-    });
-    rt.frame(12.0 / 60.0);
-    assert!(!rt.state.settings.open);
-    let reloaded = AppConfig::load_from(&cfg_path).expect("saved config loads cleanly");
-    assert_eq!(reloaded.ui.fonts.code.family, "Menlo");
-    assert_eq!(reloaded.ui.fonts.code.size, 15.0);
-    assert!((reloaded.ui.fonts.code.letter_spacing - 0.3).abs() < 1e-6);
-    assert_eq!(reloaded.ui.fonts.code.bold_weight, 700);
-    assert_eq!(reloaded.ui.fonts.interface.family, "Georgia");
-    assert_eq!(reloaded.ui.fonts, rt.state.app_config.ui.fonts);
-    assert_eq!(
-        rt.font_families(),
-        ("\"Georgia\", Inter", "\"Menlo\", ui-monospace")
-    );
-    let saved = code_style(&rt);
-    assert_eq!(saved.size, 15.0);
-    assert!((saved.tracking - built_in.tracking - 0.3).abs() < 1e-6);
-
-    // The saved file drives the next launch.
-    let relaunched = font_app(&fx, reloaded);
-    let mut rt2 = runtime(relaunched, true);
-    rt2.update(|s, tx| {
-        s.poll_fonts(tx);
-    });
-    rt2.frame(1.0 / 60.0);
-    assert_eq!(code_style(&rt2).size, 15.0);
-    assert_eq!(
-        rt2.font_families(),
-        ("\"Georgia\", Inter", "\"Menlo\", ui-monospace")
-    );
-}
-
-#[test]
 fn unknown_or_malformed_font_family_falls_back_without_error() {
     use glintdiff_core::config::AppConfig;
 
@@ -5987,7 +5479,10 @@ fn extreme_font_sizes_render_every_scene() {
             rt.update(|s, _| setup(s));
             rt.frame(1.0 / 60.0);
             assert!(
-                rt.find("top-toolbar").is_some() && rt.find("diff-pane").is_some(),
+                rt.find("top-toolbar").is_some()
+                    && rt
+                        .find(rt.state.pane_element_key(FocusPane::Diff))
+                        .is_some(),
                 "{name} fonts: scene {scene_name} lost the workspace"
             );
         }
@@ -6026,7 +5521,7 @@ fn code_font_zoom_keys_keep_drafts_and_reading_position() {
         assert!(handle_key(s, &chord('='), tx));
         s.poll_fonts(tx);
     });
-    assert_eq!(rt.state.app_config.ui.fonts.code.size, 13.0);
+    assert_eq!(rt.state.effective_fonts().code.size, 13.0);
     assert!(rt.state.pending_scroll_key.is_some());
     rt.frame(1.0 / 60.0);
     assert_eq!(code_style(&rt).size, 13.0);
@@ -6043,11 +5538,11 @@ fn code_font_zoom_keys_keep_drafts_and_reading_position() {
         assert!(handle_key(s, &chord('-'), tx));
         assert!(handle_key(s, &chord('-'), tx));
     });
-    assert_eq!(rt.state.app_config.ui.fonts.code.size, 11.0);
+    assert_eq!(rt.state.effective_fonts().code.size, 11.0);
     rt.update(|s, tx| {
         assert!(handle_key(s, &chord('0'), tx));
     });
-    assert_eq!(rt.state.app_config.ui.fonts.code.size, 12.0);
+    assert_eq!(rt.state.effective_fonts().code.size, 12.0);
 
     // The size never leaves its range.
     rt.update(|s, tx| {
@@ -6055,22 +5550,23 @@ fn code_font_zoom_keys_keep_drafts_and_reading_position() {
             handle_key(s, &chord('+'), tx);
         }
     });
-    assert_eq!(rt.state.app_config.ui.fonts.code.size, 32.0);
+    assert_eq!(rt.state.effective_fonts().code.size, 32.0);
     rt.update(|s, tx| {
         for _ in 0..40 {
             handle_key(s, &chord('-'), tx);
         }
     });
-    assert_eq!(rt.state.app_config.ui.fonts.code.size, 8.0);
+    assert_eq!(rt.state.effective_fonts().code.size, 8.0);
 
-    // While Settings is open the keys leave both the saved fonts and the draft alone.
+    // Over Settings too, where the size can be kept.
     rt.update(|s, tx| {
         handle_key(s, &chord('0'), tx);
         s.open_settings();
-        assert!(!handle_key(s, &chord('='), tx));
+        assert!(handle_key(s, &chord('='), tx));
     });
+    assert_eq!(rt.state.effective_fonts().code.size, 13.0);
+    // A size the keys chose is this session's: the setting stays as it is.
     assert_eq!(rt.state.app_config.ui.fonts.code.size, 12.0);
-    assert_eq!(rt.state.settings.draft.ui.fonts.code.size, 12.0);
 }
 
 // ── Settings change markers ──────────────────────────────────────────────────────────────────
@@ -6095,332 +5591,26 @@ fn click(rt: &mut Runtime<AppState>, key: &str) {
     rt.pointer_up(x, y);
 }
 
-/// Keys of every mounted element that marks a changed row.
-fn change_marks(rt: &Runtime<AppState>) -> Vec<String> {
-    rt.elements()
-        .into_iter()
-        .filter(|e| !e.exiting)
-        .filter_map(|e| e.key)
-        .filter(|key| key.ends_with("-marked"))
-        .collect()
-}
-
-#[test]
-fn fresh_config_has_no_markers_and_an_inactive_save() {
-    use glintdiff_core::config::AppConfig;
-
-    use crate::settings::SettingsSection;
-
-    let fx = create_fixture();
-    let mut rt = runtime(app_without_cli_theme(&fx, AppConfig::default()), true);
-    rt.update(|s, _| s.open_settings());
-    rt.frame(1.0 / 60.0);
-
-    assert_eq!(
-        text_of_key(&rt, "settings-summary"),
-        "0 modified · 0 unsaved"
-    );
-    assert_eq!(text_of_key(&rt, "settings-save-label"), "Save");
-    assert!(!rt.state.settings.is_dirty());
-    for (i, section) in SettingsSection::ALL.into_iter().enumerate() {
-        rt.update(|s, _| s.settings.section = section);
-        rt.frame((2 + i) as f64 / 60.0);
-        assert!(change_marks(&rt).is_empty(), "{section:?}");
-        assert!(rt.find(&format!("{}-badge", section.key_id())).is_none());
-        assert!(rt.find(&format!("{}-unsaved", section.key_id())).is_none());
-    }
-
-    // "Modified only" with nothing modified says so instead of showing an empty pane.
-    click(&mut rt, "settings-modified-only");
-    rt.frame(10.0 / 60.0);
-    assert!(rt.state.settings.modified_only);
-    assert!(rt.find("settings-search-empty").is_some());
-    assert!(rt.find("settings-diff-ws").is_none());
-}
-
-#[test]
-fn rows_are_marked_counted_reset_and_reverted_one_at_a_time() {
-    use glintdiff_core::config::AppConfig;
-    use glintdiff_core::font_settings::{FontField, FontRole};
-    use glintdiff_core::settings_changes::Counts;
-
-    use crate::settings::SettingsSection;
-
-    let fx = create_fixture();
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("glintdiff").join("config.toml");
-    let mut state = app_without_cli_theme(&fx, AppConfig::default());
-    state.settings.config_path_override = Some(cfg_path.clone());
-    state.fonts_ui.catalog = test_font_catalog();
-    let mut rt = runtime(state, true);
-
-    // 1. Changing a value marks its row Unsaved and updates every count at once.
-    rt.update(|s, _| {
-        s.open_settings();
-        s.settings.section = SettingsSection::Appearance;
-        s.step_font_setting(FontRole::Code, FontField::Size, 4, true);
-    });
-    rt.frame(1.0 / 60.0);
-    assert_eq!(change_marks(&rt), ["settings-font-code-size-marked"]);
-    assert!(rt.find("settings-font-code-size-bar").is_some());
-    assert_eq!(
-        text_of_key(&rt, "settings-font-code-size-state-text"),
-        "✱ Unsaved · was 12 pt"
-    );
-    assert_eq!(
-        text_of_key(&rt, "settings-summary"),
-        "0 modified · 1 unsaved"
-    );
-    assert_eq!(text_of_key(&rt, "settings-save-label"), "Save (1)");
-    assert_eq!(text_of_key(&rt, "settings-nav-appearance-unsaved"), "✱1");
-    assert!(rt.find("settings-nav-appearance-badge").is_none());
-
-    // 2. Saving turns it into Modified, shown on the next open.
-    rt.update(|s, _| {
-        assert!(s.save_settings(true));
-        s.open_settings();
-        s.settings.section = SettingsSection::Appearance;
-    });
-    rt.frame(2.0 / 60.0);
-    assert_eq!(
-        text_of_key(&rt, "settings-font-code-size-state-text"),
-        "● Modified"
-    );
-    assert_eq!(
-        text_of_key(&rt, "settings-summary"),
-        "1 modified · 0 unsaved"
-    );
-    assert_eq!(text_of_key(&rt, "settings-save-label"), "Save");
-    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "1");
-    assert!(rt.find("settings-nav-appearance-unsaved").is_none());
-    assert!(rt.find("settings-font-code-size-revert").is_none());
-
-    // 3. Per-setting reset restores only that setting, with live preview.
-    //    Scroll down into the Fonts subsection inside Appearance to click its controls.
-    rt.update(|s, _| s.step_font_setting(FontRole::Interface, FontField::Size, 2, true));
-    rt.frame(3.0 / 60.0);
-    click_shown(&mut rt, "settings-font-code-size-reset");
-    assert_eq!(rt.state.settings.draft.ui.fonts.code.size, 12.0);
-    assert_eq!(rt.state.settings.draft.ui.fonts.interface.size, 13.5);
-    assert_eq!(code_style(&rt).size, 12.0, "reset previews live");
-    assert_eq!(
-        text_of_key(&rt, "settings-font-code-size-state-text"),
-        "✱ Unsaved · will reset to default on save"
-    );
-    assert!(rt.find("settings-font-code-size-reset").is_none());
-    assert_eq!(text_of_key(&rt, "settings-save-label"), "Save (2)");
-
-    // 4. "Revert" restores only that setting's saved value.
-    click_shown(&mut rt, "settings-font-code-size-revert");
-    assert_eq!(rt.state.settings.draft.ui.fonts.code.size, 14.0);
-    assert_eq!(rt.state.settings.draft.ui.fonts.interface.size, 13.5);
-    assert_eq!(
-        text_of_key(&rt, "settings-font-code-size-state-text"),
-        "● Modified"
-    );
-    assert_eq!(
-        text_of_key(&rt, "settings-font-interface-size-state-text"),
-        "✱ Unsaved · was 12.5 pt"
-    );
-    assert_eq!(
-        text_of_key(&rt, "settings-summary"),
-        "1 modified · 1 unsaved"
-    );
-    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "1");
-    assert_eq!(text_of_key(&rt, "settings-nav-appearance-unsaved"), "✱1");
-
-    // 5. "Modified only" hides default rows across sections and combines with search.
-    click(&mut rt, "settings-modified-only");
-    rt.frame(6.0 / 60.0);
-    assert!(rt.find("settings-font-code-size").is_some());
-    assert!(rt.find("settings-font-interface-size").is_some());
-    assert!(rt.find("settings-font-code-line-height").is_none());
-    assert!(rt.find("settings-font-code-preview").is_none());
-    assert!(rt.find("settings-diff-ws").is_none());
-    rt.update(|s, _| s.settings.search_query.text = "interface".to_string());
-    rt.frame(7.0 / 60.0);
-    assert!(rt.find("settings-font-interface-size").is_some());
-    assert!(rt.find("settings-font-code-size").is_none());
-    // Typing the state finds the same rows without the toggle.
-    rt.update(|s, _| {
-        s.settings.modified_only = false;
-        s.settings.search_query.text = "unsaved".to_string();
-    });
-    rt.frame(8.0 / 60.0);
-    assert!(rt.find("settings-font-interface-size").is_some());
-    assert!(rt.find("settings-font-code-size").is_none());
-    rt.update(|s, _| s.settings.search_query.text = "modified".to_string());
-    rt.frame(9.0 / 60.0);
-    assert!(rt.find("settings-font-interface-size").is_some());
-    assert!(rt.find("settings-font-code-size").is_some());
-    assert!(rt.find("settings-font-code-line-height").is_none());
-
-    // 6. Section reset on Appearance resets Theme & Window, Fonts, and Animations, leaving Diff alone;
-    //    Esc still discards every unsaved edit.
-    rt.update(|s, _| {
-        s.settings.search_query.text.clear();
-        s.settings.section = SettingsSection::Diff;
-        s.settings.draft.diff.soft_wrap = true;
-        s.settings.draft.ui.animations.smooth_scroll = false;
-        s.apply_settings_live_preview(true);
-        s.settings.section = SettingsSection::Appearance;
-    });
-    rt.frame(10.0 / 60.0);
-    click(&mut rt, "settings-reset-section-btn");
-    rt.frame(11.0 / 60.0);
-    assert_eq!(
-        rt.state.settings.draft.ui.fonts,
-        glintdiff_core::config::FontConfig::default()
-    );
-    assert_eq!(
-        rt.state.settings.draft.ui.animations,
-        glintdiff_core::config::AnimationConfig::default()
-    );
-    assert!(rt.state.settings.draft.diff.soft_wrap);
-    assert_eq!(
-        rt.state.settings.changes().total(),
-        Counts {
-            modified: 0,
-            unsaved: 2
-        }
-    );
-    let esc = KeyEvent {
-        key: Key::Escape,
-        mods: Mods::default(),
-    };
-    rt.update(|s, tx| {
-        handle_key(s, &esc, tx);
-    });
-    assert!(!rt.state.settings.open);
-    assert_eq!(rt.state.app_config.ui.fonts.code.size, 14.0);
-    assert!(!rt.state.app_config.diff.soft_wrap);
-}
-
-#[test]
-fn loaded_config_is_modified_in_every_section_and_session_overrides_are_labelled() {
-    use glintdiff_core::config::{AnimationMode, AppConfig, McpServerConfig};
-
-    use crate::settings::SettingsSection;
-
-    let fx = create_fixture();
-    let mut cfg = AppConfig::default();
-    cfg.ui.inspector_open = true;
-    cfg.ui.fonts.code.family = "Menlo".to_string();
-    cfg.ui.animations.mode = AnimationMode::Off;
-    cfg.diff.side_by_side_min_cols = 140;
-    cfg.editor.command = Some("code --goto {path}:{line}".to_string());
-    cfg.github.host = Some("ghe.example.com".to_string());
-    cfg.mcp_servers.insert(
-        "linear".to_string(),
-        McpServerConfig::Stdio {
-            command: "linear-mcp".to_string(),
-            args: Vec::new(),
-            env: Default::default(),
-        },
-    );
-    // The fixture launches with `--theme auto`; `w` is pressed before opening Settings.
-    let mut state = font_app(&fx, cfg.clone());
-    state.fonts_ui.catalog = test_font_catalog();
-    assert_eq!(state.theme_spec, "auto");
-    state.diff_opts.ignore_whitespace = true;
-    let mut rt = runtime(state, true);
-    rt.update(|s, _| {
-        s.open_settings();
-        s.settings.section = SettingsSection::Appearance;
-    });
-    rt.frame(1.0 / 60.0);
-
-    assert_eq!(
-        text_of_key(&rt, "settings-summary"),
-        "7 modified · 2 unsaved"
-    );
-    // Neither was changed in the dialog: Save would write them, so they are unsaved, but
-    // they are labelled as session overrides rather than edits.
-    assert_eq!(
-        text_of_key(&rt, "settings-theme-state-text"),
-        "✱ Session override · saved is dark"
-    );
-    // Inspector, font family, and animation mode all roll up into Appearance (3 modified + 1 unsaved).
-    assert_eq!(text_of_key(&rt, "settings-nav-appearance-badge"), "3");
-    assert_eq!(text_of_key(&rt, "settings-nav-appearance-unsaved"), "✱1");
-    for (i, (section, marked)) in [
-        (
-            SettingsSection::Appearance,
-            "settings-toggle-inspector-marked",
-        ),
-        (
-            SettingsSection::Appearance,
-            "settings-font-code-family-marked",
-        ),
-        (SettingsSection::Appearance, "settings-anim-mode-marked"),
-        (SettingsSection::Diff, "settings-sbs-cols-marked"),
-        (SettingsSection::Editor, "settings-editor-command-marked"),
-        (SettingsSection::Providers, "settings-github-host-marked"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        rt.update(|s, _| s.settings.section = section);
-        rt.frame((2 + i) as f64 / 60.0);
-        assert!(rt.find(marked).is_some(), "{section:?} is missing {marked}");
-        assert!(
-            rt.find(&format!("{}-badge", section.key_id())).is_some(),
-            "{section:?} has no sidebar badge"
-        );
-    }
-
-    // A config table entry without an editor still gets a row, so the counts add up.
-    assert_eq!(
-        text_of_key(&rt, "settings-entry-mcp-server-linear-state-text"),
-        "● Modified · defined in config.toml"
-    );
-    assert_eq!(text_of_key(&rt, "settings-nav-providers-badge"), "2");
-
-    rt.update(|s, _| s.settings.section = SettingsSection::Diff);
-    rt.frame(9.0 / 60.0);
-    assert_eq!(
-        text_of_key(&rt, "settings-diff-ws-state-text"),
-        "✱ Session override · saved is Off"
-    );
-    assert_eq!(text_of_key(&rt, "settings-save-label"), "Save (2)");
-    assert_eq!(text_of_key(&rt, "settings-nav-diff-unsaved"), "✱1");
-
-    // Reverting it drops the override for that row only.
-    click(&mut rt, "settings-diff-ws-revert");
-    rt.frame(10.0 / 60.0);
-    assert!(!rt.state.diff_opts.ignore_whitespace);
-    assert!(rt.find("settings-diff-ws-marked").is_none());
-    assert_eq!(
-        text_of_key(&rt, "settings-summary"),
-        "7 modified · 1 unsaved"
-    );
-    rt.update(|s, _| s.settings.section = SettingsSection::Appearance);
-    rt.frame(10.5 / 60.0);
-    click_shown(&mut rt, "settings-theme-revert");
-    rt.frame(10.8 / 60.0);
-    assert_eq!(rt.state.theme_spec, "dark");
-    assert_eq!(rt.state.settings.draft, cfg);
-    assert!(!rt.state.settings.is_dirty());
-
-    // Removing the entry is one pending removal, and can be reverted.
-    rt.update(|s, _| s.settings.section = SettingsSection::Providers);
-    rt.frame(11.0 / 60.0);
-    click(&mut rt, "settings-entry-mcp-server-linear-reset");
-    rt.frame(12.0 / 60.0);
-    assert!(rt.state.settings.draft.mcp_servers.is_empty());
-    assert_eq!(
-        text_of_key(&rt, "settings-entry-mcp-server-linear-state-text"),
-        "✱ Unsaved · will be removed on save"
-    );
-    click(&mut rt, "settings-entry-mcp-server-linear-revert");
-    rt.frame(13.0 / 60.0);
-    assert_eq!(rt.state.settings.draft, cfg);
+/// Presses the button of the picture stage `stage` that is called `name`.
+fn press_on_stage(rt: &mut Runtime<AppState>, stage: &str, name: &str) {
+    let of_stage = format!("{stage}/");
+    let mut elements = rt.elements().into_iter();
+    let [x, y, w, h] = elements
+        .find(|e| {
+            !e.exiting
+                && e.path.contains(&of_stage)
+                && e.path.contains("preview-controls/")
+                && e.label.as_deref() == Some(name)
+        })
+        .unwrap_or_else(|| panic!("no {name} on {stage}"))
+        .rect;
+    rt.pointer_down(x + w / 2.0, y + h / 2.0);
+    rt.pointer_up(x + w / 2.0, y + h / 2.0);
 }
 
 #[test]
 fn assistant_tab_streams_drafts_citations_and_shared_settings() {
     use glintdiff_core::assistant::{AssistantEvent, ChatEntry, ToolStatus};
-    use glintdiff_core::assistant_setup::{self, AssistantField};
     use glintdiff_core::config::{AppConfig, AssistantBackend};
     use glintdiff_core::theme::ThemeRegistry;
 
@@ -6450,11 +5640,10 @@ fn assistant_tab_streams_drafts_citations_and_shared_settings() {
     assert!(rt.state.inspector_open);
     assert_eq!(rt.state.inspector_tab, InspectorTab::Assistant);
     for key in [
-        "tab-assistant",
+        crate::changes_ui::ASK_BUTTON_KEY,
         "assistant-body",
         "assistant-empty",
-        "assistant-input",
-        "assistant-quick-file",
+        crate::assistant_panel_ui::ASSISTANT_SETUP_KEY,
     ] {
         assert!(rt.find(key).is_some(), "missing {key} with assistant off");
     }
@@ -6481,6 +5670,7 @@ fn assistant_tab_streams_drafts_citations_and_shared_settings() {
         false,
     );
     let mut rt = runtime(state, true);
+    rt.poll = Some(crate::poll_state);
     let ctx = rt.state.assistant_context();
     assert_eq!(ctx.branch, "feat/safe-discount");
     assert_eq!(ctx.focused_path.as_deref(), Some("src/pricing.rs"));
@@ -6505,10 +5695,10 @@ fn assistant_tab_streams_drafts_citations_and_shared_settings() {
             summary: "get_file_diff src/pricing.rs".into(),
         });
     });
-    rt.frame(1.0 / 60.0);
+    frames(&mut rt);
     for key in [
         "assistant-user-0",
-        "assistant-tool-1",
+        "assistant-steps-1",
         "assistant-activity",
         "assistant-stop",
     ] {
@@ -6525,12 +5715,12 @@ fn assistant_tab_streams_drafts_citations_and_shared_settings() {
             .apply(&AssistantEvent::TextDelta("src/pricing.rs:2.".into()));
         s.assistant.finish(None);
     });
-    rt.frame(1.0 / 60.0);
+    frames(&mut rt);
     assert!(rt.find("assistant-answer-2").is_some());
     assert!(rt.find("assistant-activity").is_none());
     assert!(
-        rt.find("assistant-cite-0").is_some(),
-        "citation chip for src/pricing.rs:2"
+        rt.find("#place:src/pricing.rs:2:4").is_some(),
+        "the place in the answer is a link"
     );
     assert_eq!(
         rt.state.assistant.entries[1],
@@ -6604,298 +5794,6 @@ fn assistant_tab_streams_drafts_citations_and_shared_settings() {
     rt.frame(1.0 / 60.0);
     assert!(rt.state.assistant.entries.is_empty());
     assert!(rt.find("assistant-empty").is_some());
-
-    // 6. Settings renders the same setup form as the TUI and writes the same config.
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("config.toml");
-    rt.update(|s, _| {
-        s.settings.config_path_override = Some(cfg_path.clone());
-        s.open_settings();
-        s.settings.section = crate::settings::SettingsSection::Assistant;
-    });
-    rt.frame(1.0 / 60.0);
-    for key in [
-        "settings-nav-assistant",
-        "settings-assistant-backend",
-        "settings-assistant-claude-command",
-        "settings-assistant-claude-model",
-        "settings-assistant-persist-history",
-        "settings-assistant-help",
-    ] {
-        assert!(rt.find(key).is_some(), "missing {key}");
-    }
-    assert!(rt.find("settings-assistant-openai-model").is_none());
-
-    rt.update(|s, _| {
-        assistant_setup::set_choice_index(
-            &mut s.settings.draft.assistant,
-            AssistantField::Backend,
-            3,
-        );
-        s.revalidate_settings();
-    });
-    rt.frame(1.0 / 60.0);
-    assert!(rt.find("settings-assistant-openai-model").is_some());
-    assert!(rt.find("settings-assistant-openai-api-key").is_some());
-    assert!(rt.find("settings-assistant-claude-command").is_none());
-    assert!(
-        rt.find("settings-assistant-problem").is_some(),
-        "missing model must be flagged"
-    );
-
-    // A raw key typed into the secret-reference field blocks saving.
-    rt.update(|s, _| {
-        s.settings
-            .assistant_edits
-            .entry(AssistantField::OpenAiModel)
-            .or_default()
-            .text = "llama3.3".into();
-        s.settings
-            .assistant_edits
-            .entry(AssistantField::OpenAiApiKey)
-            .or_default()
-            .text = "sk-raw-secret".into();
-        s.settings.sync_draft_from_text_edits();
-        s.revalidate_settings();
-        assert!(!s.save_settings(true));
-    });
-    assert!(rt.state.settings.open);
-    assert!(!cfg_path.exists());
-
-    rt.update(|s, _| {
-        s.settings
-            .assistant_edits
-            .entry(AssistantField::OpenAiApiKey)
-            .or_default()
-            .text = "OPENROUTER_API_KEY".into();
-        s.settings
-            .assistant_edits
-            .entry(AssistantField::OpenAiBaseUrl)
-            .or_default()
-            .text = "https://openrouter.ai/api/v1".into();
-        s.settings.sync_draft_from_text_edits();
-        assert!(s.save_settings(true));
-    });
-    rt.frame(1.0 / 60.0);
-    assert!(rt.find("settings-assistant-problem").is_none());
-    let saved = AppConfig::load_from(&cfg_path).unwrap();
-    assert_eq!(saved.assistant.backend, AssistantBackend::OpenAi);
-    assert_eq!(saved.assistant.openai.model, "llama3.3");
-    assert_eq!(
-        saved.assistant.openai.api_key_env.as_deref(),
-        Some("OPENROUTER_API_KEY")
-    );
-    assert_eq!(
-        rt.state.app_config.assistant.backend,
-        AssistantBackend::OpenAi
-    );
-    let raw = std::fs::read_to_string(&cfg_path).unwrap();
-    assert!(!raw.contains("sk-"), "no raw key may be written to config");
-}
-
-#[test]
-fn assistant_rows_are_marked_and_reset_like_any_other_setting() {
-    use glintdiff_core::config::{AppConfig, AssistantBackend};
-
-    use crate::settings::SettingsSection;
-
-    let fx = create_fixture();
-    let mut cfg = AppConfig::default();
-    cfg.assistant.backend = AssistantBackend::ClaudeCode;
-    cfg.assistant.claude_code.model = Some("opus".to_string());
-    let mut rt = runtime(app_without_cli_theme(&fx, cfg), true);
-    rt.update(|s, _| {
-        s.open_settings();
-        s.settings.section = SettingsSection::Assistant;
-    });
-    rt.frame(1.0 / 60.0);
-    assert_eq!(
-        change_marks(&rt),
-        [
-            "settings-assistant-backend-marked",
-            "settings-assistant-claude-model-marked"
-        ]
-    );
-    assert_eq!(text_of_key(&rt, "settings-nav-assistant-badge"), "2");
-    assert_eq!(
-        text_of_key(&rt, "settings-summary"),
-        "2 modified · 0 unsaved"
-    );
-
-    // Resetting the model clears its input too, and leaves the backend alone.
-    click(&mut rt, "settings-assistant-claude-model-reset");
-    rt.frame(2.0 / 60.0);
-    assert_eq!(rt.state.settings.draft.assistant.claude_code.model, None);
-    assert_eq!(
-        rt.state.settings.draft.assistant.backend,
-        AssistantBackend::ClaudeCode
-    );
-    assert_eq!(
-        text_of_key(&rt, "settings-assistant-claude-model-state-text"),
-        "✱ Unsaved · will reset to default on save"
-    );
-    assert_eq!(text_of_key(&rt, "settings-save-label"), "Save (1)");
-}
-
-#[test]
-fn acp_agent_backend_offers_presets_and_saves_the_command() {
-    use glintdiff_core::assistant_setup::AssistantField;
-    use glintdiff_core::config::{AppConfig, AssistantBackend};
-
-    use crate::settings::SettingsSection;
-
-    let fx = create_fixture();
-    let mut cfg = AppConfig::default();
-    cfg.assistant.backend = AssistantBackend::Acp;
-    let mut rt = runtime(app_without_cli_theme(&fx, cfg), true);
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("config.toml");
-    rt.update(|s, _| {
-        s.settings.config_path_override = Some(cfg_path.clone());
-        s.open_settings();
-        s.settings.section = SettingsSection::Assistant;
-    });
-    rt.frame(1.0 / 60.0);
-    for key in [
-        "settings-assistant-backend",
-        "settings-assistant-acp-agent",
-        "settings-assistant-acp-command",
-        "settings-assistant-acp-model",
-        "settings-assistant-persist-history",
-        "settings-assistant-help",
-    ] {
-        assert!(rt.find(key).is_some(), "missing {key}");
-    }
-    assert!(rt.find("settings-assistant-claude-command").is_none());
-    // No command yet: setup is flagged and saving is refused.
-    assert!(rt.find("settings-assistant-problem").is_some());
-    rt.update(|s, _| assert!(!s.save_settings(true)));
-    assert!(!cfg_path.exists());
-
-    // Picking the opencode preset fills in the command input as well as the draft.
-    click(&mut rt, "settings-assistant-acp-agent/segment1");
-    rt.frame(2.0 / 60.0);
-    assert_eq!(
-        rt.state.settings.draft.assistant.acp.command,
-        "opencode acp"
-    );
-    assert_eq!(
-        rt.state.settings.assistant_edits[&AssistantField::AcpCommand].text,
-        "opencode acp"
-    );
-    assert!(rt.find("settings-assistant-problem").is_none());
-
-    // Typing a model and saving round-trips through config.toml.
-    rt.update(|s, _| {
-        s.settings
-            .assistant_edits
-            .entry(AssistantField::AcpModel)
-            .or_default()
-            .text = "gemini-4-neon".into();
-        s.settings.sync_draft_from_text_edits();
-        s.revalidate_settings();
-        assert!(s.save_settings(true));
-    });
-    let saved = AppConfig::load_from(&cfg_path).unwrap();
-    assert_eq!(saved.assistant.backend, AssistantBackend::Acp);
-    assert_eq!(saved.assistant.acp.command, "opencode acp");
-    assert_eq!(saved.assistant.acp.model.as_deref(), Some("gemini-4-neon"));
-    assert_eq!(
-        rt.state.app_config.assistant.summary(),
-        "ACP · opencode · gemini-4-neon"
-    );
-}
-
-/// GitHub Copilot is offered where GlintDiff can start it outside the repository: the segment
-/// comes from the shared form and fills in the command with the flag that leaves it the review
-/// tools only.
-#[cfg(unix)]
-#[test]
-fn copilot_preset_fills_in_the_command() {
-    use glintdiff_core::assistant_setup::AssistantField;
-    use glintdiff_core::config::{AppConfig, AssistantBackend, COPILOT_ACP_COMMAND};
-
-    use crate::settings::SettingsSection;
-
-    let fx = create_fixture();
-    let mut cfg = AppConfig::default();
-    cfg.assistant.backend = AssistantBackend::Acp;
-    let mut rt = runtime(app_without_cli_theme(&fx, cfg), true);
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("config.toml");
-    rt.update(|s, _| {
-        s.settings.config_path_override = Some(cfg_path.clone());
-        s.open_settings();
-        s.settings.section = SettingsSection::Assistant;
-    });
-    rt.frame(1.0 / 60.0);
-
-    // agy, opencode, Gemini, Claude, Grok, Copilot, Codex, then Custom.
-    click(&mut rt, "settings-assistant-acp-agent/segment5");
-    rt.frame(2.0 / 60.0);
-    assert_eq!(
-        rt.state.settings.draft.assistant.acp.command,
-        COPILOT_ACP_COMMAND
-    );
-    assert_eq!(
-        rt.state.settings.assistant_edits[&AssistantField::AcpCommand].text,
-        "copilot --acp --stdio --available-tools=glintdiff"
-    );
-    assert!(rt.find("settings-assistant-problem").is_none());
-    assert!(rt.find("settings-assistant-acp-agent/segment7").is_some());
-    assert!(rt.find("settings-assistant-acp-agent/segment8").is_none());
-
-    rt.update(|s, _| assert!(s.save_settings(true)));
-    let saved = AppConfig::load_from(&cfg_path).unwrap();
-    assert_eq!(saved.assistant.acp.command, COPILOT_ACP_COMMAND);
-    assert_eq!(
-        rt.state.app_config.assistant.summary(),
-        "ACP · GitHub Copilot"
-    );
-}
-
-/// Codex is offered through its ACP adapter where GlintDiff can start it outside the
-/// repository: the segment comes from the shared form and fills in the adapter's command.
-#[cfg(unix)]
-#[test]
-fn codex_preset_fills_in_the_adapter_command() {
-    use glintdiff_core::assistant_setup::AssistantField;
-    use glintdiff_core::config::{AppConfig, AssistantBackend, CODEX_ACP_COMMAND};
-
-    use crate::settings::SettingsSection;
-
-    let fx = create_fixture();
-    let mut cfg = AppConfig::default();
-    cfg.assistant.backend = AssistantBackend::Acp;
-    let mut rt = runtime(app_without_cli_theme(&fx, cfg), true);
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("config.toml");
-    rt.update(|s, _| {
-        s.settings.config_path_override = Some(cfg_path.clone());
-        s.open_settings();
-        s.settings.section = SettingsSection::Assistant;
-    });
-    rt.frame(1.0 / 60.0);
-
-    click(&mut rt, "settings-assistant-acp-agent/segment6");
-    rt.frame(2.0 / 60.0);
-    assert_eq!(
-        rt.state.settings.draft.assistant.acp.command,
-        CODEX_ACP_COMMAND
-    );
-    assert_eq!(
-        rt.state.settings.assistant_edits[&AssistantField::AcpCommand].text,
-        "codex-acp"
-    );
-    assert!(rt.find("settings-assistant-problem").is_none());
-
-    rt.update(|s, _| assert!(s.save_settings(true)));
-    let saved = AppConfig::load_from(&cfg_path).unwrap();
-    assert_eq!(saved.assistant.acp.command, CODEX_ACP_COMMAND);
-    assert_eq!(
-        rt.state.app_config.assistant.summary(),
-        "ACP · Codex (ACP adapter)"
-    );
 }
 
 /// The resource script the build script embeds on Windows; `prepare` is for build scripts only.
@@ -7022,362 +5920,6 @@ fn a_start_without_the_shell_environment_says_so_in_the_status_bar() {
     assert!(!status_bar(open(None).with_startup_notice(None)));
 }
 
-#[test]
-fn settings_choose_the_renderer_for_the_next_start() {
-    use glintdiff_core::config::{AppConfig, Renderer};
-
-    use crate::settings::{self, SettingsSection};
-
-    let fx = create_fixture();
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("glintdiff").join("config.toml");
-    let state = AppState::from_config_with_app_config(
-        fx.config.clone(),
-        AppConfig::default(),
-        glintdiff_core::theme::ThemeRegistry::builtin(),
-        false,
-    );
-    // A test makes no choice of its own: nothing to say about what comes before the setting.
-    assert_eq!(state.renderer, None);
-    let mut rt = runtime(state, true);
-    rt.update(|s, _| {
-        s.settings.config_path_override = Some(cfg_path.clone());
-        s.open_settings();
-        s.settings.section = SettingsSection::Appearance;
-    });
-    rt.frame(1.0 / 60.0);
-    assert!(rt.find("settings-renderer").is_some());
-    assert!(
-        rt.elements()
-            .into_iter()
-            .any(|e| !e.exiting && e.text.as_deref() == Some(settings::RENDERER_DESCRIPTION))
-    );
-    assert!(rt.find("settings-renderer-note-0").is_none());
-    assert!(!change_marks(&rt).contains(&"settings-renderer-marked".to_string()));
-
-    // The search finds it by what people call the problem.
-    rt.update(|s, _| s.settings.search_query.text = "graphics driver".to_string());
-    rt.frame(2.0 / 60.0);
-    assert!(rt.find("settings-renderer").is_some());
-    assert!(rt.find("settings-toggle-inspector").is_none());
-    rt.update(|s, _| s.settings.search_query.text.clear());
-    rt.frame(3.0 / 60.0);
-
-    click(&mut rt, "settings-renderer-choice/segment2");
-    rt.frame(4.0 / 60.0);
-    assert_eq!(rt.state.settings.draft.ui.renderer(), Renderer::Cpu);
-    assert!(change_marks(&rt).contains(&"settings-renderer-marked".to_string()));
-    rt.update(|s, _| assert!(s.save_settings(true)));
-    let saved = std::fs::read_to_string(&cfg_path).unwrap();
-    assert!(saved.contains("renderer = \"cpu\""), "{saved}");
-    assert_eq!(rt.state.app_config.ui.renderer(), Renderer::Cpu);
-
-    // Back to Automatic, the default, which is not written.
-    rt.update(|s, _| {
-        s.open_settings();
-        s.settings.section = SettingsSection::Appearance;
-    });
-    rt.frame(5.0 / 60.0);
-    click(&mut rt, "settings-renderer-choice/segment0");
-    rt.frame(6.0 / 60.0);
-    rt.update(|s, _| assert!(s.save_settings(true)));
-    let saved = std::fs::read_to_string(&cfg_path).unwrap();
-    assert!(!saved.contains("renderer"), "{saved}");
-}
-
-#[test]
-fn settings_say_what_comes_before_the_renderer_setting_and_name_an_unknown_one() {
-    use glintdiff_core::config::{AppConfig, Renderer};
-
-    use crate::renderer::RendererChoice;
-    use crate::settings::SettingsSection;
-
-    let fx = create_fixture();
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("glintdiff").join("config.toml");
-    let mut app_config = AppConfig::default();
-    app_config.ui.renderer = "vulkan".to_string();
-    let state = AppState::from_config_with_app_config(
-        fx.config.clone(),
-        app_config,
-        glintdiff_core::theme::ThemeRegistry::builtin(),
-        false,
-    );
-    // The start goes on, drawing as with auto, and says why.
-    assert!(state.startup_error.is_none(), "{:?}", state.startup_error);
-    let status = state.status_message.clone().unwrap_or_default();
-    assert!(status.contains("'vulkan'"), "{status}");
-    assert!(status.contains("[ui] renderer"), "{status}");
-
-    // This run was opened with `--renderer gpu` under `RUNE_CPU_FIRST=only`.
-    let choice = RendererChoice::resolve(Some("only"), Some(Renderer::Gpu), Renderer::Auto);
-    let state = state.with_renderer(choice.clone());
-    let mut rt = runtime(state, true);
-    rt.update(|s, _| {
-        s.settings.config_path_override = Some(cfg_path.clone());
-        s.open_settings();
-        s.settings.section = SettingsSection::Appearance;
-    });
-    rt.frame(1.0 / 60.0);
-    let unknown = text_of_key(&rt, "settings-renderer-note-0");
-    assert!(unknown.contains("\"vulkan\""), "{unknown}");
-    let before = text_of_key(&rt, "settings-renderer-note-1");
-    assert!(before.contains("RUNE_CPU_FIRST=only"), "{before}");
-
-    // The unknown value does not keep the other settings from being saved, and is kept.
-    rt.update(|s, _| {
-        s.settings.draft.diff.context_lines = 5;
-        assert!(s.save_settings(true), "{:?}", s.status_message);
-    });
-    let saved = std::fs::read_to_string(&cfg_path).unwrap();
-    assert!(saved.contains("renderer = \"vulkan\""), "{saved}");
-    assert!(saved.contains("context_lines = 5"), "{saved}");
-
-    // Picking one replaces it; what comes before the setting is still said.
-    rt.update(|s, _| {
-        s.open_settings();
-        s.settings.section = SettingsSection::Appearance;
-    });
-    rt.frame(2.0 / 60.0);
-    click(&mut rt, "settings-renderer-choice/segment1");
-    rt.frame(3.0 / 60.0);
-    assert_eq!(rt.state.settings.draft.ui.renderer, "gpu");
-    assert!(
-        text_of_key(&rt, "settings-renderer-note-0").contains("RUNE_CPU_FIRST=only"),
-        "the unknown value's note is gone"
-    );
-    assert!(rt.find("settings-renderer-note-1").is_none());
-
-    // Opening another repository keeps what this run's window was opened with.
-    let next = rt.state.successor(fx.config.clone());
-    assert_eq!(next.renderer, Some(choice));
-}
-
-#[cfg(unix)]
-#[test]
-fn settings_from_before_the_move_on_macos_are_used_named_and_saved_to_the_new_file() {
-    use glintdiff_core::config::AppConfig;
-    use glintdiff_core::config_paths::{ConfigPaths, PathEnv, Platform};
-
-    use crate::login_env::{Failure, TIMEOUT, failure_notice};
-
-    const NOTICE: &str = "Settings now live in ~/.config/glintdiff/config.toml; they are read \
-                          from ~/Library/Application Support/glintdiff/config.toml until you \
-                          save in Settings (the old file is kept).";
-
-    // A Mac that saved its settings before they moved: a `config.toml` and a theme in
-    // `~/Library/Application Support/glintdiff/`, under a scratch home directory. The paths
-    // are resolved for macOS on whatever host runs the test.
-    let home = tempfile::tempdir().unwrap();
-    let old_dir = home.path().join("Library/Application Support/glintdiff");
-    std::fs::create_dir_all(old_dir.join("themes")).unwrap();
-    let old_file = old_dir.join("config.toml");
-    let old_text = "[ui]\ntheme = \"oceanic\"\n\n[diff]\ncontext_lines = 7\n";
-    std::fs::write(&old_file, old_text).unwrap();
-    std::fs::write(
-        old_dir.join("themes/oceanic.toml"),
-        "extends = \"dark\"\nlabel = \"Oceanic Deep\"\n\n[chrome]\nbg = \"#102030\"\n",
-    )
-    .unwrap();
-    let new_file = home.path().join(".config/glintdiff/config.toml");
-    let paths = ConfigPaths::from_env(&PathEnv {
-        platform: Platform::MacOs,
-        home: Some(home.path().to_path_buf()),
-        ..PathEnv::default()
-    });
-
-    // No `--theme`: the theme is the configured one.
-    let fx = create_fixture();
-    let config = GuiConfig {
-        cli_theme: None,
-        ..fx.config.clone()
-    };
-    let open = || AppState::from_config_at(config.clone(), &paths, false);
-    let shows = |rt: &Runtime<AppState>, text: &str| {
-        rt.elements()
-            .into_iter()
-            .any(|e| !e.exiting && e.text.as_deref() == Some(text))
-    };
-
-    // Nothing appears reset: the start runs with the old file and the old themes directory.
-    // A headless render stops here and says nothing in its picture.
-    let headless = open();
-    assert!(
-        headless.startup_error.is_none(),
-        "{:?}",
-        headless.startup_error
-    );
-    assert_eq!(headless.status_message, None);
-    assert_eq!(
-        headless.config_paths.moved_notice().as_deref(),
-        Some(NOTICE)
-    );
-
-    // A window says in its status bar where the settings live now.
-    let state = headless.with_moved_settings_notice();
-    assert_eq!(state.app_config.diff.context_lines, 7);
-    assert_eq!(state.theme_spec, "oceanic");
-    assert_eq!(
-        state
-            .theme_registry
-            .resolve("oceanic", true, None)
-            .theme
-            .label,
-        "Oceanic Deep"
-    );
-    assert_eq!(state.status_message.as_deref(), Some(NOTICE));
-    assert!(!new_file.exists(), "a start writes nothing");
-
-    // A theme that could not be loaded is still said: first the problem, then the notice.
-    let warned = AppState::from_config_at(
-        GuiConfig {
-            cli_theme: Some("no-such-theme".to_string()),
-            ..fx.config.clone()
-        },
-        &paths,
-        false,
-    );
-    let warning = warned.status_message.clone().expect("a theme warning");
-    assert_eq!(
-        warned.with_moved_settings_notice().status_message,
-        Some(format!("{warning} · {NOTICE}"))
-    );
-
-    // The one thing that takes its place: the shell's environment could not be read. Then an
-    // `XDG_CONFIG_HOME` from the shell's startup files is missing, and the paths the notice
-    // names may not be the ones a start with it would use.
-    let shell = failure_notice(
-        std::ffi::OsStr::new("/bin/zsh"),
-        &Failure::TimedOut(TIMEOUT),
-    );
-    assert_eq!(
-        open()
-            .with_moved_settings_notice()
-            .with_startup_notice(Some(shell.clone()))
-            .status_message,
-        Some(shell)
-    );
-
-    let mut rt = runtime(state, true);
-    assert!(shows(&rt, NOTICE), "the status bar shows the notice");
-
-    // Settings names the file a save writes.
-    rt.update(|s, _| s.open_settings());
-    rt.frame(1.0 / 60.0);
-    assert!(shows(&rt, "~/.config/glintdiff/config.toml"));
-
-    // The first save writes the new file, leaves the old one as it was, and says both.
-    rt.update(|s, _| {
-        s.settings.draft.ui.inspector_open = !s.settings.draft.ui.inspector_open;
-        assert!(s.save_settings(true));
-    });
-    rt.frame(1.0 / 60.0);
-    let saved_message = "Saved settings to ~/.config/glintdiff/config.toml. The old file \
-                         ~/Library/Application Support/glintdiff/config.toml was left in place \
-                         and is no longer read.";
-    assert_eq!(rt.state.status_message.as_deref(), Some(saved_message));
-    assert!(shows(&rt, saved_message));
-    assert_eq!(std::fs::read_to_string(&old_file).unwrap(), old_text);
-    let written = AppConfig::load_from(&new_file).unwrap();
-    assert_eq!(written, rt.state.app_config);
-    assert_eq!(written.diff.context_lines, 7, "what was read is what moves");
-    assert_eq!(written.ui.theme, "oceanic");
-
-    // A second save says only where it wrote.
-    rt.update(|s, _| {
-        s.open_settings();
-        s.settings.draft.ui.inspector_open = !s.settings.draft.ui.inspector_open;
-        assert!(s.save_settings(true));
-    });
-    assert_eq!(
-        rt.state.status_message.as_deref(),
-        Some("Saved settings to ~/.config/glintdiff/config.toml")
-    );
-    assert_eq!(std::fs::read_to_string(&old_file).unwrap(), old_text);
-
-    // The next start reads the new file and has nothing to say about it; the theme that is
-    // still in the old directory is still found.
-    let next = open();
-    let next = next.with_moved_settings_notice();
-    assert_eq!(next.app_config, rt.state.app_config);
-    assert_eq!(next.status_message, None);
-    assert_eq!(
-        next.theme_registry
-            .resolve("oceanic", true, None)
-            .theme
-            .label,
-        "Oceanic Deep"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn a_save_that_cannot_write_the_new_settings_file_says_which_and_keeps_the_old_settings() {
-    use glintdiff_core::config_paths::{ConfigPaths, PathEnv, Platform};
-
-    let home = tempfile::tempdir().unwrap();
-    let old_file = home
-        .path()
-        .join("Library/Application Support/glintdiff/config.toml");
-    std::fs::create_dir_all(old_file.parent().unwrap()).unwrap();
-    let old_text = "[diff]\ncontext_lines = 7\n";
-    std::fs::write(&old_file, old_text).unwrap();
-    // `~/.config` is a file: the new location cannot be created.
-    std::fs::write(home.path().join(".config"), "in the way").unwrap();
-    let paths = ConfigPaths::from_env(&PathEnv {
-        platform: Platform::MacOs,
-        home: Some(home.path().to_path_buf()),
-        ..PathEnv::default()
-    });
-
-    let fx = create_fixture();
-    let mut state = AppState::from_config_at(fx.config.clone(), &paths, false);
-    state.open_settings();
-    state.settings.draft.ui.inspector_open = !state.settings.draft.ui.inspector_open;
-    assert!(!state.save_settings(true));
-    let status = state.status_message.clone().unwrap();
-    assert!(
-        status.starts_with(
-            "Failed to save settings: config error: cannot write \
-             ~/.config/glintdiff/config.toml: "
-        ),
-        "{status}"
-    );
-    assert!(state.settings.open, "the dialog and its draft stay");
-    assert_eq!(std::fs::read_to_string(&old_file).unwrap(), old_text);
-    // The next start still runs with the old file.
-    let next = AppState::from_config_at(fx.config.clone(), &paths, false);
-    assert_eq!(next.app_config.diff.context_lines, 7);
-}
-
-#[test]
-fn a_state_given_no_configuration_paths_reads_and_claims_none() {
-    use glintdiff_core::config_paths::ConfigPaths;
-
-    // What every other test in this file starts from.
-    let fx = create_fixture();
-    let mut state = AppState::from_config(fx.config.clone(), false);
-    assert_eq!(state.config_paths, ConfigPaths::default());
-    assert_eq!(
-        state.app_config,
-        glintdiff_core::config::AppConfig::default()
-    );
-    assert_eq!(state.status_message, None);
-    state.open_settings();
-    state.settings.draft.ui.inspector_open = !state.settings.draft.ui.inspector_open;
-    assert!(!state.save_settings(true), "there is nowhere to write");
-    let status = state.status_message.clone().unwrap();
-    assert!(status.contains("GLINTDIFF_CONFIG"), "{status}");
-    let mut rt = runtime(state, true);
-    rt.frame(1.0 / 60.0);
-    assert!(
-        rt.elements()
-            .into_iter()
-            .any(|e| e.text.as_deref() == Some("no configuration folder (set GLINTDIFF_CONFIG)")),
-        "Settings names no file it would not write"
-    );
-}
-
 /// The window draws its first frame before the change list has arrived. The notice is in the
 /// status bar of that frame, and none of the answers that follow (the list, the first file,
 /// the line counts) takes it away.
@@ -7388,7 +5930,7 @@ fn the_moved_settings_notice_stays_while_the_first_answers_of_a_start_arrive() {
 
     const NOTICE: &str = "Settings now live in ~/.config/glintdiff/config.toml; they are read \
                           from ~/Library/Application Support/glintdiff/config.toml until you \
-                          save in Settings (the old file is kept).";
+                          change a setting (the old file is kept).";
 
     let home = tempfile::tempdir().unwrap();
     let old_dir = home.path().join("Library/Application Support/glintdiff");
@@ -7438,10 +5980,8 @@ fn the_moved_settings_notice_stays_while_the_first_answers_of_a_start_arrive() {
 
 #[test]
 fn start_without_a_repository_says_how_to_open_one() {
-    use crate::start_ui::{
-        OPEN_REPOSITORY_COMMAND, START_OPEN_PULL_REQUEST_KEY, START_OPEN_REPOSITORY_KEY,
-        START_PAGE_KEY,
-    };
+    use crate::home_ui::HOME_KEY;
+    use crate::repositories_ui::{OPEN_FOLDER_KEY, OPEN_REPOSITORY_COMMAND, QUEUE_OFF_KEY};
 
     let open = |repo_path: &Path| {
         AppState::from_config_with_app_config(
@@ -7466,13 +6006,17 @@ fn start_without_a_repository_says_how_to_open_one() {
     assert!(state.no_repository);
     let rt = runtime(state, true);
     assert!(rt.find("top-toolbar").is_some());
-    assert!(rt.find(START_PAGE_KEY).is_some());
-    assert!(rt.find(START_OPEN_REPOSITORY_KEY).is_some());
-    assert!(rt.find(START_OPEN_PULL_REQUEST_KEY).is_some());
+    assert!(rt.find(HOME_KEY).is_some());
+    assert!(rt.find(OPEN_FOLDER_KEY).is_some());
+    assert!(
+        rt.find("btn-open-more").is_some(),
+        "a pull request opens from the strip"
+    );
+    assert!(rt.find(QUEUE_OFF_KEY).is_some());
     assert!(rt.find("startup-error").is_none());
     assert!(
-        rt.find("btn-start-page").is_none(),
-        "there is no repository to close yet"
+        rt.find(crate::frame_ui::TABS_KEY).is_none(),
+        "nothing is open, so there is nothing the tabs could show"
     );
     assert!(rt.find("diff-pane").is_none());
     // The command line is still named, below what the window itself can do.
@@ -7488,10 +6032,10 @@ fn start_without_a_repository_says_how_to_open_one() {
     let rt = runtime(state, true);
     assert!(rt.find("startup-error").is_some());
     assert!(
-        rt.find("btn-start-page").is_none(),
-        "the start page itself has nothing to close"
+        rt.find(crate::frame_ui::TABS_KEY).is_none(),
+        "nothing is open"
     );
-    assert!(rt.find(START_OPEN_REPOSITORY_KEY).is_some());
+    assert!(rt.find(OPEN_FOLDER_KEY).is_some());
 
     // Inside a repository nothing changes.
     let fx = create_fixture();
@@ -7503,17 +6047,17 @@ fn start_without_a_repository_says_how_to_open_one() {
     // The scene shows the same state from a loaded review.
     let (_, scene) = SCENES
         .iter()
-        .find(|(name, _)| *name == crate::START_PAGE_SCENE)
-        .expect("the start page scene");
+        .find(|(name, _)| *name == crate::NO_REPOSITORY_SCENE)
+        .expect("the scene of a first start");
     rt.update(|s, _| scene(s));
     rt.frame(1.0 / 60.0);
-    assert!(rt.find(START_PAGE_KEY).is_some());
+    assert!(rt.find(HOME_KEY).is_some());
     assert!(rt.find("diff-pane").is_none());
 }
 
 #[test]
-fn the_home_scene_shows_the_start_page_over_the_review() {
-    use crate::start_ui::{START_BACK_KEY, START_PAGE_KEY};
+fn the_home_scene_shows_home_over_the_review() {
+    use crate::home_ui::HOME_KEY;
 
     let fx = create_fixture();
     let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
@@ -7524,21 +6068,20 @@ fn the_home_scene_shows_the_start_page_over_the_review() {
     rt.update(|s, _| scene(s));
     rt.frame(1.0 / 60.0);
 
-    // The review stayed open behind the page, which offers the way back.
-    assert!(rt.state.workspace.is_some() && rt.state.start_page_open);
-    assert!(rt.find(START_PAGE_KEY).is_some());
-    assert!(rt.find(START_BACK_KEY).is_some());
+    // The review stayed open behind the page.
+    assert!(rt.state.workspace.is_some() && rt.state.home.open);
+    assert!(rt.find(HOME_KEY).is_some());
     assert!(rt.find("diff-pane").is_some());
-    assert!(rt.find("start-page-layer").is_some());
+    assert!(rt.find("home-layer").is_some());
 
-    rt.update(|s, _| s.close_start_page());
+    rt.update(|s, _| s.close_home());
     rt.frame(2.0 / 60.0);
-    assert!(rt.find(START_PAGE_KEY).is_none());
+    assert!(rt.find(HOME_KEY).is_none());
     assert!(rt.find("diff-pane").is_some());
 }
 
 #[test]
-fn a_page_over_the_review_keeps_the_pointer_and_assistive_technology_out_of_it() {
+fn home_over_the_review_keeps_the_pointer_and_assistive_technology_out_of_it() {
     let fx = create_fixture();
     let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
     let row = rt
@@ -7551,7 +6094,7 @@ fn a_page_over_the_review_keeps_the_pointer_and_assistive_technology_out_of_it()
         })
         .expect("a file that is not selected");
     let selected = rt.state.selected_path.clone();
-    // The edge of the row, where neither page has anything of its own.
+    // The edge of the row, where Home has nothing of its own.
     let [x, y, _, height] = rect_of_key(&rt, &row);
     let (x, y) = (x + 2.0, y + height / 2.0);
     let press = |rt: &mut Runtime<AppState>| {
@@ -7562,28 +6105,21 @@ fn a_page_over_the_review_keeps_the_pointer_and_assistive_technology_out_of_it()
     let read = |rt: &Runtime<AppState>| accessibility_tree(rt).to_string().contains(&row);
 
     assert!(read(&rt));
-    for open in [(|s| s.start_page_open = true) as fn(&mut AppState), |s| {
-        s.queue.page.open = true
-    }] {
-        rt.update(|s, _| open(s));
-        rt.frame(1.0 / 60.0);
-        press(&mut rt);
-        assert_eq!(rt.state.selected_path, selected);
-        assert!(!read(&rt), "the covered review is still read out");
-        rt.update(|s, _| {
-            s.start_page_open = false;
-            s.queue.page.open = false;
-        });
-        rt.frame(1.0 / 60.0);
-    }
+    rt.update(|s, _| s.home.open = true);
+    rt.frame(1.0 / 60.0);
+    press(&mut rt);
+    assert_eq!(rt.state.selected_path, selected);
+    assert!(!read(&rt), "the covered review is still read out");
+    rt.update(|s, _| s.home.open = false);
+    rt.frame(1.0 / 60.0);
 
-    // Without a page the same press selects the row.
+    // Without Home the same press selects the row.
     press(&mut rt);
     assert_ne!(rt.state.selected_path, selected);
     assert!(read(&rt));
 }
 
-// ----- Issue 102: the start page, the File menu and switching repository ------------------
+// ----- Home, the File menu and switching repository ------------------
 
 /// Settings and state under a scratch home directory, resolved as on Linux on whatever host
 /// runs the test. Nothing of whoever runs the tests is read or written.
@@ -7659,7 +6195,7 @@ fn repo_config(repo: &Path) -> GuiConfig {
 
 /// A window started outside any repository that remembers what it opens, with its settings
 /// and its list under `home`. It waits for its answers, as a headless state does.
-fn start_page_app(home: &Path) -> AppState {
+fn home_app(home: &Path) -> AppState {
     let nowhere = home.join("not-a-repository");
     std::fs::create_dir_all(&nowhere).unwrap();
     let state = AppState::from_config_at(repo_config(&nowhere), &scratch_home_paths(home), false)
@@ -7673,6 +6209,13 @@ fn start_page_app(home: &Path) -> AppState {
 fn window_app(home: &Path, repo: &Path) -> AppState {
     AppState::from_config_at(repo_config(repo), &scratch_home_paths(home), false)
         .with_recent_repositories()
+}
+
+/// The state of a window with an assistant set up, so the side panel has its question box.
+fn with_an_assistant(config: GuiConfig) -> AppState {
+    let mut state = AppState::from_config(config, false);
+    state.app_config.assistant.backend = glintdiff_core::config::AssistantBackend::ClaudeCode;
+    state
 }
 
 fn polled_window(state: AppState) -> Runtime<AppState> {
@@ -7693,11 +6236,11 @@ fn frames(rt: &mut Runtime<AppState>) {
 /// The working tree of the open repository, through links.
 fn open_repository_path(state: &AppState) -> Option<std::path::PathBuf> {
     let ws = state.workspace.as_ref()?;
-    std::fs::canonicalize(ws.git.workdir()).ok()
+    glintdiff_core::paths::resolved(ws.git.workdir()).ok()
 }
 
 fn canonical(path: &Path) -> std::path::PathBuf {
-    std::fs::canonicalize(path).unwrap()
+    glintdiff_core::paths::resolved(path).unwrap()
 }
 
 /// The recent list as it is in its file under `home`.
@@ -7708,121 +6251,6 @@ fn stored_recents(home: &Path) -> Vec<std::path::PathBuf> {
 
 const APP_FILE: &str = "src/app.rs";
 const PLATFORM_FILE: &str = "lib/core.rs";
-
-#[test]
-fn the_start_page_opens_the_folder_the_picker_returns() {
-    use crate::start_ui::{
-        START_OPEN_PULL_REQUEST_KEY, START_OPEN_REPOSITORY_KEY, START_PAGE_KEY,
-        START_RECENT_EMPTY_KEY,
-    };
-
-    let home = tempfile::tempdir().unwrap();
-    let repos = tempfile::tempdir().unwrap();
-    let app = scratch_repository(
-        repos.path(),
-        "example-app",
-        "feature/proj-128-csv-export",
-        APP_FILE,
-        None,
-    );
-    let mut rt = polled_window(start_page_app(home.path()));
-
-    // The page: two actions with names for assistive technology, and no list yet.
-    assert!(rt.find(START_PAGE_KEY).is_some());
-    assert_eq!(
-        accessible(&rt, START_PAGE_KEY).1,
-        "Start page",
-        "the page is a named group"
-    );
-    assert_eq!(
-        accessible(&rt, START_OPEN_REPOSITORY_KEY),
-        (
-            "button".into(),
-            "Open Repository…".into(),
-            vec!["checked".into()]
-        )
-    );
-    assert_eq!(
-        accessible(&rt, START_OPEN_PULL_REQUEST_KEY),
-        (
-            "button".into(),
-            "Open Pull Request…".into(),
-            vec!["unchecked".into()]
-        )
-    );
-    assert_eq!(
-        text_of_key(&rt, START_RECENT_EMPTY_KEY),
-        "Repositories you open are listed here."
-    );
-    assert!(stored_recents(home.path()).is_empty());
-
-    // Open Repository shows the system's folder picker. Cancelling it changes nothing.
-    click(&mut rt, START_OPEN_REPOSITORY_KEY);
-    frames(&mut rt);
-    let (kind, options) = rt.file_dialog().expect("the folder picker");
-    assert_eq!(kind, rune::FileDialogKind::Folder);
-    assert_eq!(options.title, "Open Repository");
-    rt.resolve_file_dialog(None).unwrap();
-    frames(&mut rt);
-    assert!(rt.state.workspace.is_none());
-    assert!(rt.find(START_PAGE_KEY).is_some());
-
-    // A folder that is no repository is not opened, and the status bar says why.
-    let plain_folder = repos.path().join("notes");
-    std::fs::create_dir_all(&plain_folder).unwrap();
-    window_key(&mut rt, Key::Text("o".into()), plain());
-    rt.resolve_file_dialog(Some(plain_folder.clone())).unwrap();
-    frames(&mut rt);
-    assert!(rt.state.workspace.is_none());
-    let status = rt.state.status_message.clone().unwrap();
-    assert!(status.contains("is not a Git repository"), "{status}");
-    assert!(stored_recents(home.path()).is_empty(), "nothing opened");
-
-    // The repository's folder is: the window shows its review without a restart.
-    window_key(&mut rt, Key::Enter, plain());
-    rt.resolve_file_dialog(Some(app.clone())).unwrap();
-    frames(&mut rt);
-    assert_eq!(open_repository_path(&rt.state), Some(canonical(&app)));
-    assert!(!rt.state.no_repository && rt.state.startup_error.is_none());
-    assert!(rt.find(START_PAGE_KEY).is_none());
-    assert!(rt.find("diff-pane").is_some());
-    assert_eq!(entry_paths(&rt.state), [APP_FILE]);
-    assert_eq!(focused_path(&rt.state), Some(APP_FILE));
-    assert!(
-        frame_texts(&rt)
-            .iter()
-            .any(|t| t.starts_with("feature/proj-128-csv-export")),
-        "{:?}",
-        frame_texts(&rt)
-    );
-    // It is remembered once it has opened.
-    assert_eq!(stored_recents(home.path()), std::slice::from_ref(&app));
-
-    // A folder inside it is the same repository, which is open already.
-    rt.update(|s, _| s.open_repository(app.join("src")));
-    frames(&mut rt);
-    assert_eq!(
-        rt.state.status_message.as_deref(),
-        Some("example-app is already open.")
-    );
-
-    // A folder dropped on the window is opened the same way; a dropped file is not.
-    let platform = scratch_repository(
-        repos.path(),
-        "platform",
-        "feature/proj-97-retry-webhooks",
-        PLATFORM_FILE,
-        None,
-    );
-    rt.drop_files(vec![app.join(APP_FILE)], Some((400.0, 300.0)));
-    frames(&mut rt);
-    assert_eq!(open_repository_path(&rt.state), Some(canonical(&app)));
-    rt.drop_files(vec![platform.clone()], Some((400.0, 300.0)));
-    frames(&mut rt);
-    assert_eq!(open_repository_path(&rt.state), Some(canonical(&platform)));
-    assert_eq!(entry_paths(&rt.state), [PLATFORM_FILE]);
-    assert_eq!(stored_recents(home.path()), [platform, app]);
-}
 
 #[test]
 fn another_repository_replaces_the_review_and_keeps_nothing_of_the_one_before() {
@@ -7854,8 +6282,9 @@ fn another_repository_replaces_the_review_and_keeps_nothing_of_the_one_before() 
     state.nav_width = 333.0;
     state.diff_layout = DiffLayoutMode::Unified;
     state.collapsed_dirs.insert("src".into());
-    state.set_nav_scope(crate::NavScope::AllFiles);
+    state.show_tab(crate::frame_ui::WindowTab::Code, None);
     state.open_palette();
+    state.set_strip_for_scene(false);
     let mut rt = polled_window(state);
     let stamp = rt.state.main_rows_stamp();
 
@@ -7883,7 +6312,13 @@ fn another_repository_replaces_the_review_and_keeps_nothing_of_the_one_before() 
             .any(|t| t.starts_with("feature/proj-97-retry-webhooks")),
         "{texts:?}"
     );
-    assert!(texts.iter().all(|t| !t.contains("proj-128")), "{texts:?}");
+    // No text names the one before: only its item in the strip does, and that by its tooltip
+    // while the strip shows icons.
+    assert!(!texts.iter().any(|t| t.contains("proj-128")), "{texts:?}");
+    let items: Vec<&str> = (s.open_items.items().iter())
+        .map(|item| item.title.name.as_str())
+        .collect();
+    assert!(items.contains(&"feature/proj-128-csv-export"), "{items:?}");
     // How the window is laid out stays the reviewer's.
     assert!(s.inspector_open);
     assert_eq!(s.nav_width, 333.0);
@@ -7987,7 +6422,7 @@ fn unsaved_text_is_not_given_up_without_asking() {
     assert!(
         frame_texts(&rt)
             .iter()
-            .any(|t| t == "• The comment you are writing"),
+            .any(|t| t == "The comment you are writing"),
         "{:?}",
         frame_texts(&rt)
     );
@@ -8047,15 +6482,6 @@ fn unsaved_text_is_not_given_up_without_asking() {
     rt.update(|s, _| {
         s.publish_open = false;
         s.publish_summary = rune::TextEdit::default();
-        s.open_settings();
-        s.settings.draft.diff.context_lines += 2;
-    });
-    assert_eq!(
-        rt.state.unsaved_drafts(),
-        ["The settings you changed and have not saved"]
-    );
-    rt.update(|s, _| {
-        s.cancel_settings();
         s.patterns_ui.form.draft.prefix = "PROJ-".into();
     });
     assert_eq!(
@@ -8063,6 +6489,17 @@ fn unsaved_text_is_not_given_up_without_asking() {
         ["The issue tracker pattern you are adding"]
     );
     rt.update(|s, _| s.patterns_ui.form.draft = Default::default());
+    // What is typed in Settings belongs to the window: another review takes nothing of it.
+    rt.update(|s, _| {
+        s.open_settings();
+        s.add_queue_view();
+        s.settings.views.draft.query = "is:draft".into();
+    });
+    assert!(rt.state.unsaved_drafts().is_empty());
+    rt.update(|s, _| {
+        s.close_view_card();
+        s.close_settings();
+    });
 
     // "Discard and open" goes on: `Tab` chooses it and `Enter` presses it.
     rt.update(|s, _| {
@@ -8091,10 +6528,11 @@ fn unsaved_text_is_not_given_up_without_asking() {
 }
 
 #[test]
-fn the_title_bar_toggles_the_start_page_over_the_review() {
+fn the_strip_toggles_home_over_the_review() {
+    use crate::home_ui::{HOME_KEY, HOME_REPOSITORIES_KEY};
     use crate::panel_toggle::SidePanel;
+    use crate::repositories_ui::worktree_key;
     use crate::repository_ui::{SWITCH_DIALOG_KEY, SWITCH_DISCARD_KEY};
-    use crate::start_ui::{START_BACK_KEY, START_PAGE_KEY, recent_row_key};
 
     let home = tempfile::tempdir().unwrap();
     let repos = tempfile::tempdir().unwrap();
@@ -8114,18 +6552,15 @@ fn the_title_bar_toggles_the_start_page_over_the_review() {
     );
     let mut rt = polled_window(window_app(home.path(), &app));
 
-    // A named button in the title bar, left of the brand and the review's controls.
+    // A named button at the top of the strip, left of the review.
     assert_eq!(
-        accessible(&rt, "btn-start-page"),
+        accessible(&rt, "btn-home"),
         ("button".into(), "Home".into(), vec!["unchecked".into()])
     );
-    assert_eq!(
-        help_of_key(&rt, "btn-start-page").as_deref(),
-        Some("Show the start page")
-    );
-    let [home_x, _, home_w, _] = rect_of_key(&rt, "btn-start-page");
-    let [brand_x, _, _, _] = rect_of_key(&rt, "brand-badge");
-    assert!(home_x + home_w <= brand_x);
+    assert_eq!(help_of_key(&rt, "btn-home").as_deref(), Some("Home (Q)"));
+    let [home_x, _, home_w, _] = rect_of_key(&rt, "btn-home");
+    let [page_x, _, _, _] = rect_of_key(&rt, "tab-page");
+    assert!(home_x + home_w <= page_x);
 
     // Close Repository in the palette is still reachable by the page's other names.
     let palette_has_close = |rt: &mut Runtime<AppState>, query: &str| {
@@ -8135,7 +6570,7 @@ fn the_title_bar_toggles_the_start_page_over_the_review() {
             .iter()
             .any(|entry| matches!(entry.action, crate::PaletteAction::CloseRepository))
     };
-    for query in ["start", "home", "close repository"] {
+    for query in ["home", "close repository"] {
         assert!(palette_has_close(&mut rt, query), "{query}");
     }
     let palette_has_show = |rt: &mut Runtime<AppState>, query: &str| {
@@ -8143,36 +6578,36 @@ fn the_title_bar_toggles_the_start_page_over_the_review() {
         rt.state
             .filtered_palette_entries()
             .iter()
-            .any(|entry| matches!(entry.action, crate::PaletteAction::ShowStartPage))
+            .any(|entry| matches!(entry.action, crate::PaletteAction::ShowHome))
     };
     assert!(palette_has_show(&mut rt, "home"));
     assert!(palette_has_show(&mut rt, "start"));
     rt.state.palette_query = rune::TextEdit::default();
 
     // The palette opens the page too, and the Home button closes it.
-    rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::ShowStartPage));
+    rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::ShowHome));
     frames(&mut rt);
-    assert!(rt.state.start_page_open && rt.find(START_PAGE_KEY).is_some());
-    click(&mut rt, "btn-start-page");
+    assert!(rt.state.home.open && rt.find(HOME_KEY).is_some());
+    click(&mut rt, "btn-home");
     frames(&mut rt);
-    assert!(!rt.state.start_page_open);
+    assert!(!rt.state.home.open);
 
     // The page goes over the review without closing it: the worker, the drafts and the
     // reading position are all still there.
     let paths = entry_paths(&rt.state);
     rt.update(|s, _| s.assistant_input = rune::TextEdit::new("Why is this?"));
-    click(&mut rt, "btn-start-page");
+    click(&mut rt, "btn-home");
     frames(&mut rt);
-    assert!(rt.state.start_page_open);
+    assert!(rt.state.home.open);
     assert!(rt.state.workspace.is_some());
-    assert!(rt.state.shows_start_page());
-    assert!(rt.find(START_PAGE_KEY).is_some());
+    assert!(rt.state.shows_home());
+    assert!(rt.find(HOME_KEY).is_some());
     // The review stays mounted under the opaque page, so its panes keep their scroll state.
     assert!(
         rt.find("diff-pane").is_some(),
         "the review is still mounted"
     );
-    let layer = rect_of_key(&rt, "start-page-layer");
+    let layer = rect_of_key(&rt, "home-layer");
     let diff = rect_of_key(&rt, "diff-pane");
     assert!(
         layer[0] <= diff[0]
@@ -8205,8 +6640,8 @@ fn the_title_bar_toggles_the_start_page_over_the_review() {
     assert!(
         rt.elements()
             .into_iter()
-            .any(|e| e.focused && !e.exiting && e.path.contains(START_PAGE_KEY)),
-        "Tab left the start page"
+            .any(|e| e.focused && !e.exiting && e.path.contains(HOME_KEY)),
+        "Tab left Home"
     );
     window_key(&mut rt, Key::Command('a'), cmd());
     assert_eq!(rt.selected_text(), None, "⌘A selected the covered diff");
@@ -8214,36 +6649,30 @@ fn the_title_bar_toggles_the_start_page_over_the_review() {
     assert_eq!(entry_paths(&rt.state), paths);
     assert_eq!(open_repository_path(&rt.state), Some(canonical(&app)));
 
-    // The button stays put and shows that the page is over the review; the panel toggles
-    // are disabled there, as on the page without a repository.
+    // The button stays put and shows that the page is over the review, whose own bar is
+    // gone with its toggles.
     assert_eq!(
-        accessible(&rt, "btn-start-page"),
+        accessible(&rt, "btn-home"),
         ("button".into(), "Home".into(), vec!["checked".into()])
     );
     assert_eq!(
-        help_of_key(&rt, "btn-start-page").as_deref(),
-        Some("Back to the review")
+        help_of_key(&rt, "btn-home").as_deref(),
+        Some("Back to the review (Q)")
     );
-    for panel in [SidePanel::Navigator, SidePanel::Inspector] {
-        assert_eq!(
-            accessible(&rt, panel.toggle_key()).2,
-            ["disabled", "unchecked"],
-            "{panel:?} is enabled over the start page"
-        );
+    for panel in [
+        SidePanel::Navigator,
+        SidePanel::Outline,
+        SidePanel::Inspector,
+    ] {
+        let tree = accessibility_tree(&rt).to_string();
+        assert!(!tree.contains(panel.toggle_key()), "{panel:?} is reachable");
     }
 
-    // The page offers a way back, with the key that does the same.
-    assert_eq!(accessible(&rt, START_BACK_KEY).1, "Back to review");
-    assert_eq!(
-        help_of_key(&rt, START_BACK_KEY).as_deref(),
-        Some("Back to the review (Esc)")
-    );
-
     // A second press on Home returns to the review as it was.
-    click(&mut rt, "btn-start-page");
+    click(&mut rt, "btn-home");
     frames(&mut rt);
-    assert!(!rt.state.start_page_open && !rt.state.shows_start_page());
-    assert!(rt.find("diff-pane").is_some() && rt.find(START_PAGE_KEY).is_none());
+    assert!(!rt.state.home.open && !rt.state.shows_home());
+    assert!(rt.find("diff-pane").is_some() && rt.find(HOME_KEY).is_none());
     assert_eq!(rt.state.assistant_input.text, "Why is this?");
     assert_eq!(entry_paths(&rt.state), paths);
     assert_eq!(
@@ -8252,40 +6681,38 @@ fn the_title_bar_toggles_the_start_page_over_the_review() {
         "the panels work again once the page is gone"
     );
 
-    // So do the page's back button and Esc.
-    click(&mut rt, "btn-start-page");
+    // So do its key and Esc.
+    click(&mut rt, "btn-home");
     frames(&mut rt);
-    click(&mut rt, START_BACK_KEY);
+    window_key(&mut rt, Key::Text("Q".into()), shift());
     frames(&mut rt);
-    assert!(!rt.state.start_page_open && rt.find("diff-pane").is_some());
+    assert!(!rt.state.home.open && rt.find("diff-pane").is_some());
 
-    click(&mut rt, "btn-start-page");
+    click(&mut rt, "btn-home");
     frames(&mut rt);
     window_key(&mut rt, Key::Escape, plain());
-    assert!(!rt.state.start_page_open && rt.find("diff-pane").is_some());
+    assert!(!rt.state.home.open && rt.find("diff-pane").is_some());
 
     // A palette command that works on the review takes the page away first.
-    click(&mut rt, "btn-start-page");
+    click(&mut rt, "btn-home");
     frames(&mut rt);
     rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::SelectFile(APP_FILE.into())));
     frames(&mut rt);
-    assert!(!rt.state.start_page_open && rt.find("diff-pane").is_some());
+    assert!(!rt.state.home.open && rt.find("diff-pane").is_some());
 
-    // The already-open repository in Recent is a way back too, not a reload.
-    click(&mut rt, "btn-start-page");
+    // The repository that is open is a way back too, not a reload.
+    assert!(rt.find(HOME_REPOSITORIES_KEY).is_none());
+    click(&mut rt, "btn-home");
     frames(&mut rt);
-    click(&mut rt, &recent_row_key(0));
+    let row = worktree_key(rt.state.repositories.cursor_folder().unwrap());
+    click(&mut rt, &row);
     frames(&mut rt);
-    assert!(!rt.state.start_page_open);
+    assert!(!rt.state.home.open);
     assert_eq!(open_repository_path(&rt.state), Some(canonical(&app)));
     assert_eq!(entry_paths(&rt.state), paths);
-    assert_eq!(
-        rt.state.status_message.as_deref(),
-        Some("example-app is already open.")
-    );
 
     // Choosing another repository from the page still asks about what would be lost.
-    click(&mut rt, "btn-start-page");
+    click(&mut rt, "btn-home");
     frames(&mut rt);
     rt.update(|s, _| s.open_recent(&platform));
     frames(&mut rt);
@@ -8295,20 +6722,20 @@ fn the_title_bar_toggles_the_start_page_over_the_review() {
         "Open another repository?"
     );
     assert_eq!(open_repository_path(&rt.state), Some(canonical(&app)));
-    assert!(rt.state.start_page_open);
+    assert!(rt.state.home.open);
 
     // Discarding switches the review and leaves the page.
     click(&mut rt, SWITCH_DISCARD_KEY);
     frames(&mut rt);
     assert_eq!(open_repository_path(&rt.state), Some(canonical(&platform)));
-    assert!(!rt.state.start_page_open && rt.find("diff-pane").is_some());
+    assert!(!rt.state.home.open && rt.find("diff-pane").is_some());
     assert!(rt.state.assistant_input.text.is_empty());
 }
 
 #[test]
 fn a_home_round_trip_keeps_the_scroll_where_it_was() {
+    use crate::home_ui::HOME_KEY;
     use crate::preview::DIFF_SCROLL_KEY;
-    use crate::start_ui::{START_BACK_KEY, START_PAGE_KEY};
 
     let home = tempfile::tempdir().unwrap();
     let fx = create_long_diff_fixture();
@@ -8324,19 +6751,21 @@ fn a_home_round_trip_keeps_the_scroll_where_it_was() {
 
     // The page goes over the mounted review, so no viewport can fall back to its start.
     for way in 0..3 {
-        click(&mut rt, "btn-start-page");
+        click(&mut rt, "btn-home");
         frames(&mut rt);
-        assert!(rt.find(START_PAGE_KEY).is_some());
+        assert!(rt.find(HOME_KEY).is_some());
         assert_eq!(rt.state.preview.text_scroll_offset(), offset, "way {way}");
         match way {
-            0 => click(&mut rt, "btn-start-page"),
-            1 => click(&mut rt, START_BACK_KEY),
+            0 => click(&mut rt, "btn-home"),
+            1 => {
+                window_key(&mut rt, Key::Text("Q".into()), shift());
+            }
             _ => {
                 window_key(&mut rt, Key::Escape, plain());
             }
         }
         frames(&mut rt);
-        assert!(!rt.state.start_page_open, "way {way}");
+        assert!(!rt.state.home.open, "way {way}");
         assert_eq!(rt.state.preview.text_scroll_offset(), offset, "way {way}");
     }
 }
@@ -8358,9 +6787,9 @@ fn a_home_round_trip_keeps_the_keyboard_in_its_pane() {
     };
     assert_eq!(focused_key(&rt).as_deref(), Some(NAV_PANE_KEY));
 
-    click(&mut rt, "btn-start-page");
+    click(&mut rt, "btn-home");
     frames(&mut rt);
-    assert!(rt.state.start_page_open);
+    assert!(rt.state.home.open);
     window_key(&mut rt, Key::Escape, plain());
     assert_eq!(rt.state.focused_pane(), FocusPane::Files);
     assert_eq!(
@@ -8413,7 +6842,7 @@ fn the_review_progress_is_not_cut_with_a_pull_request_and_an_issue() {
         .find(|e| !e.exiting && e.key.as_deref() == Some("toolbar-progress-text"))
         .expect("the progress text");
     let text = progress.text.expect("progress text");
-    assert_eq!(text, "1/9 reviewed · 1 stale · 3 notes");
+    assert_eq!(text, "1/9 reviewed");
     assert!(!progress.text_cut, "the progress text was cut: {text}");
 }
 
@@ -8429,10 +6858,10 @@ fn no_repository_is_opened_while_a_review_is_being_published() {
     );
     let fx = create_fixture();
     let mut state = background_state(&fx);
-    state.external.pull_request = Some(sample_pull_request());
+    has_sample_pull_request(&mut state);
     state.open_publish_modal();
     state.publish_summary = rune::TextEdit::new("Looks good.");
-    state.submit_publish_review();
+    state.send_review(&state.review_to_send());
     assert!(state.is_publishing());
 
     state.open_repository(platform.clone());
@@ -8457,8 +6886,16 @@ fn no_repository_is_opened_while_a_review_is_being_published() {
             .ends_with("then close the repository.")
     );
 
-    // Once the outcome is in, it opens.
+    // Once the outcome is in, it opens. The summary did not get to the host, which would be
+    // asked about, and is back in its form.
     state.settle();
+    assert_eq!(
+        state.unsaved_drafts(),
+        [glintdiff_core::providers::REVIEW_NOT_SENT]
+    );
+    state.open_publish_modal();
+    assert_eq!(state.publish_summary.text, "Looks good.");
+    state.publish_summary = rune::TextEdit::default();
     assert!(!state.is_publishing());
     state.open_repository(platform.clone());
     state.wait_for_repository_open();
@@ -8524,373 +6961,6 @@ fn a_click_meant_for_the_repository_before_stores_nothing_in_the_new_one() {
 }
 
 #[test]
-fn recent_repositories_persist_show_their_review_and_can_be_removed() {
-    use crate::start_ui::{START_RECENT_EMPTY_KEY, StartRow, recent_remove_key, recent_row_key};
-
-    let home = tempfile::tempdir().unwrap();
-    let repos = tempfile::tempdir().unwrap();
-    let app = scratch_repository(
-        repos.path(),
-        "example-app",
-        "feature/proj-128-csv-export",
-        APP_FILE,
-        None,
-    );
-    let platform = scratch_repository(
-        repos.path(),
-        "platform",
-        "feature/proj-97-retry-webhooks",
-        PLATFORM_FILE,
-        None,
-    );
-    // Opened by another window and never reviewed: it is listed, and has no database.
-    let untouched = scratch_repository(repos.path(), "docs-site", "main-2", "index.md", None);
-    let list_file = scratch_home_paths(home.path())
-        .recent_file()
-        .unwrap()
-        .to_path_buf();
-    glintdiff_core::recent::RecentRepositories::record(&list_file, &untouched, chrono::Utc::now())
-        .unwrap();
-
-    // One session: a file of example-app is marked, then platform is opened, then closed.
-    let mut rt = polled_window(start_page_app(home.path()));
-    rt.update(|s, _| s.open_repository(app.clone()));
-    frames(&mut rt);
-    rt.update(|s, _| s.toggle_focused_file_reviewed());
-    rt.update(|s, _| s.open_repository(platform.clone()));
-    frames(&mut rt);
-    rt.update(|s, _| s.close_repository());
-    frames(&mut rt);
-    assert!(rt.state.workspace.is_none() && rt.state.no_repository);
-    assert_eq!(rt.state.status_message.as_deref(), Some("Closed platform."));
-    assert_eq!(
-        stored_recents(home.path()),
-        [platform.clone(), app.clone(), untouched.clone()]
-    );
-    drop(rt);
-
-    // The next start lists them, the most recent first, each with its branch and what its
-    // review database holds.
-    let mut rt = polled_window(start_page_app(home.path()));
-    let texts = frame_texts(&rt);
-    for shown in [
-        "platform",
-        "feature/proj-97-retry-webhooks",
-        "example-app",
-        "feature/proj-128-csv-export",
-        "1 file marked reviewed",
-        "docs-site",
-        "main-2",
-    ] {
-        assert!(texts.iter().any(|t| t == shown), "{shown}: {texts:?}");
-    }
-    assert!(rt.find(START_RECENT_EMPTY_KEY).is_none());
-    assert_eq!(
-        accessible(&rt, &recent_row_key(1)).0,
-        "button",
-        "a row is a button"
-    );
-    assert!(
-        accessible(&rt, &recent_row_key(1))
-            .1
-            .starts_with("Open example-app, "),
-        "{:?}",
-        accessible(&rt, &recent_row_key(1))
-    );
-    // Looking at a repository created nothing in it.
-    assert!(!untouched.join(".git/glintdiff.db").exists());
-    assert!(!untouched.join(".git/glintdiff.db-wal").exists());
-
-    // The keyboard: the cursor starts on Open Repository and walks down the list; Enter
-    // opens the repository it is on.
-    assert_eq!(rt.state.start_cursor(), StartRow::OpenRepository);
-    window_key(&mut rt, Key::Text("j".into()), plain());
-    window_key(&mut rt, Key::Down, plain());
-    window_key(&mut rt, Key::Tab, plain());
-    assert_eq!(rt.state.start_cursor(), StartRow::Recent(1));
-    window_key(&mut rt, Key::Enter, plain());
-    assert_eq!(open_repository_path(&rt.state), Some(canonical(&app)));
-    assert_eq!(rt.state.summary.reviewed_files, 1);
-    assert_eq!(
-        stored_recents(home.path()),
-        [app.clone(), platform.clone(), untouched.clone()]
-    );
-    drop(rt);
-
-    // A repository whose folder is gone is shown as missing. It does not open, and it can be
-    // taken out of the list with the key or its button.
-    std::fs::remove_dir_all(&platform).unwrap();
-    std::fs::remove_dir_all(untouched.join(".git")).unwrap();
-    let mut rt = polled_window(start_page_app(home.path()));
-    let texts = frame_texts(&rt);
-    assert!(
-        texts
-            .iter()
-            .any(|t| t == "Missing: the folder is not there any more"),
-        "{texts:?}"
-    );
-    assert!(
-        texts
-            .iter()
-            .any(|t| t == "Missing: the folder is no Git repository any more"),
-        "{texts:?}"
-    );
-    click(&mut rt, &recent_row_key(1));
-    frames(&mut rt);
-    assert!(rt.state.workspace.is_none());
-    let status = rt.state.status_message.clone().unwrap();
-    assert!(
-        status.ends_with(
-            "Missing: the folder is not there any more. Remove it from the list with x."
-        ),
-        "{status}"
-    );
-    rt.update(|s, _| s.set_start_cursor(StartRow::Recent(1)));
-    window_key(&mut rt, Key::Text("x".into()), plain());
-    assert_eq!(
-        stored_recents(home.path()),
-        [app.clone(), untouched.clone()]
-    );
-    assert_eq!(
-        rt.state.status_message.as_deref(),
-        Some("Removed platform from the recent repositories.")
-    );
-    click(&mut rt, &recent_remove_key(1));
-    frames(&mut rt);
-    assert_eq!(stored_recents(home.path()), std::slice::from_ref(&app));
-
-    // Clear forgets the rest: the file is gone.
-    click(&mut rt, "start-recent-clear");
-    frames(&mut rt);
-    assert!(rt.state.recent_repositories().is_empty());
-    assert!(!list_file.exists());
-    assert_eq!(
-        text_of_key(&rt, START_RECENT_EMPTY_KEY),
-        "Repositories you open are listed here."
-    );
-}
-
-#[test]
-fn a_long_recent_folder_and_branch_stay_inside_the_card() {
-    use crate::start_ui::{
-        BRANCH_BADGE_FLOOR, LONG_RECENT_BRANCH, LONG_RECENT_FOLDER, LONG_RECENT_ON_MAIN,
-        START_RECENT_LIST_KEY, recent_branch_key, recent_name_key, recent_remove_key,
-        recent_row_key,
-    };
-
-    let fx = create_fixture();
-    let laid_out = |width: f32| {
-        let mut state = AppState::from_config(fx.config.clone(), false);
-        state.start_page_long_recent_scene();
-        let mut rt = Runtime::new(state, view, (width, 1000.0), Env::new(true, 2.0));
-        for _ in 0..4 {
-            rt.frame(1.0 / 60.0);
-        }
-        rt
-    };
-    // Beside the Review Queue the recent card is the narrow column. Below
-    // `HOME_COLUMNS_WIDTH` the cards stack and that card is the full page, so it is wider.
-    let columns = laid_out(1320.0);
-    let stacked = laid_out(760.0);
-    assert!(columns.state.home_in_columns());
-    assert!(!stacked.state.home_in_columns());
-
-    let right = |rect: [f32; 4]| rect[0] + rect[2];
-    let assert_contained = |rt: &Runtime<AppState>, index: usize, branch: bool| {
-        let row = rect_of_key(rt, &recent_row_key(index));
-        let remove = rect_of_key(rt, &recent_remove_key(index));
-        let card = rect_of_key(rt, START_RECENT_LIST_KEY);
-        assert!(
-            remove[0] >= row[0] - 0.5 && right(remove) <= right(row) + 0.5,
-            "Remove inside row {index}: remove={remove:?} row={row:?}"
-        );
-        assert!(
-            row[0] >= card[0] - 0.5 && right(row) <= right(card) + 0.5,
-            "row {index} inside the card: row={row:?} card={card:?}"
-        );
-        let inset = right(row) - right(remove);
-        assert!(
-            (8.0..=18.0).contains(&inset),
-            "Remove at the right end of row {index}, inset={inset}"
-        );
-        if branch {
-            let badge = rect_of_key(rt, &recent_branch_key(index));
-            let name = rect_of_key(rt, &recent_name_key(index));
-            assert!(
-                right(badge) <= remove[0] + 0.5 && badge[0] >= row[0] - 0.5,
-                "badge inside the row and short of Remove on row {index}: badge={badge:?} remove={remove:?}"
-            );
-            assert!(
-                name[0] >= row[0] - 0.5 && right(name) <= badge[0] + 0.5,
-                "folder stays left of the badge on row {index}: name={name:?} badge={badge:?}"
-            );
-        }
-    };
-
-    // 0 long folder and long branch, 1 long folder on main, 2 platform on main,
-    // 3 billing-service, 4 the missing folder.
-    for rt in [&columns, &stacked] {
-        for index in 0..5 {
-            assert_contained(rt, index, index < 4);
-        }
-        let texts = frame_texts(rt);
-        for shown in [
-            LONG_RECENT_FOLDER,
-            LONG_RECENT_BRANCH,
-            LONG_RECENT_ON_MAIN,
-            "platform",
-            "main",
-            "Remove",
-        ] {
-            assert!(
-                texts.iter().any(|text| text == shown),
-                "{shown} missing from {texts:?}"
-            );
-        }
-    }
-
-    let badge =
-        |rt: &Runtime<AppState>, index: usize| rect_of_key(rt, &recent_branch_key(index))[2];
-    assert!(
-        badge(&columns, 0) + 24.0 < badge(&stacked, 0),
-        "the long branch shrinks in the narrower column: columns={} stacked={}",
-        badge(&columns, 0),
-        badge(&stacked, 0)
-    );
-    assert!(
-        badge(&columns, 0) > badge(&columns, 2),
-        "the long branch stays a visible badge: long={} main={}",
-        badge(&columns, 0),
-        badge(&columns, 2)
-    );
-    assert!(
-        (badge(&columns, 1) - badge(&stacked, 1)).abs() < 1.0,
-        "a short branch beside a long folder keeps its width: columns={} stacked={}",
-        badge(&columns, 1),
-        badge(&stacked, 1)
-    );
-    assert!(
-        (badge(&columns, 1) - badge(&columns, 2)).abs() < 1.0,
-        "that short branch is the same chip as main on a short folder: long-folder={} platform={}",
-        badge(&columns, 1),
-        badge(&columns, 2)
-    );
-    assert!(
-        (badge(&columns, 2) - badge(&stacked, 2)).abs() < 1.0,
-        "a short folder and branch keep the badge's width: columns={} stacked={}",
-        badge(&columns, 2),
-        badge(&stacked, 2)
-    );
-    let remove_w =
-        |rt: &Runtime<AppState>, index: usize| rect_of_key(rt, &recent_remove_key(index))[2];
-    assert!(
-        (remove_w(&columns, 0) - remove_w(&columns, 2)).abs() < 1.0,
-        "Remove does not shrink to make room: long={} short={}",
-        remove_w(&columns, 0),
-        remove_w(&columns, 2)
-    );
-    let name_w = |rt: &Runtime<AppState>, index: usize| rect_of_key(rt, &recent_name_key(index))[2];
-    assert!(
-        (name_w(&columns, 2) - name_w(&stacked, 2)).abs() < 1.0,
-        "a short folder keeps its width: columns={} stacked={}",
-        name_w(&columns, 2),
-        name_w(&stacked, 2)
-    );
-    assert!(
-        name_w(&columns, 1) + 8.0 < name_w(&stacked, 1),
-        "a long folder on a short branch shortens, and the branch does not: columns={} stacked={}",
-        name_w(&columns, 1),
-        name_w(&stacked, 1)
-    );
-    assert!(
-        (badge(&columns, 0) - BRANCH_BADGE_FLOOR).abs() < 2.0,
-        "the long branch stops at its floor in the narrow column: {} floor={BRANCH_BADGE_FLOOR}",
-        badge(&columns, 0)
-    );
-    assert!(
-        name_w(&columns, 0) + 8.0 < name_w(&stacked, 0),
-        "the long folder shortens once the branch has reached its floor: columns={} stacked={}",
-        name_w(&columns, 0),
-        name_w(&stacked, 0)
-    );
-}
-
-#[test]
-fn remembering_repositories_can_be_turned_off() {
-    use crate::start_ui::START_RECENT_EMPTY_KEY;
-
-    let home = tempfile::tempdir().unwrap();
-    let repos = tempfile::tempdir().unwrap();
-    let app = scratch_repository(
-        repos.path(),
-        "example-app",
-        "feature/proj-128-csv-export",
-        APP_FILE,
-        None,
-    );
-    let paths = scratch_home_paths(home.path());
-    let list_file = paths.recent_file().unwrap().to_path_buf();
-
-    let mut rt = polled_window(window_app(home.path(), &app));
-    assert_eq!(stored_recents(home.path()), std::slice::from_ref(&app));
-
-    // Saved turned off, the list is deleted and nothing is recorded from then on.
-    rt.update(|s, _| {
-        s.open_settings();
-        s.settings.draft.ui.remember_recent_repositories = false;
-        assert!(s.save_settings(true));
-    });
-    frames(&mut rt);
-    assert!(!list_file.exists());
-    assert!(rt.state.recent_repositories().is_empty());
-    assert!(!rt.state.file_menu().has_recent());
-    rt.update(|s, _| s.close_repository());
-    frames(&mut rt);
-    assert_eq!(
-        text_of_key(&rt, START_RECENT_EMPTY_KEY),
-        "Recent repositories are turned off in Settings."
-    );
-    rt.update(|s, _| s.open_repository(app.clone()));
-    frames(&mut rt);
-    assert!(rt.state.workspace.is_some());
-    assert!(!list_file.exists());
-    drop(rt);
-
-    // A start with the setting off reads nothing and deletes any leftover list file.
-    glintdiff_core::recent::RecentRepositories::record(&list_file, &app, chrono::Utc::now())
-        .unwrap();
-    let state = start_page_app(home.path());
-    assert!(!state.app_config.ui.remember_recent_repositories);
-    assert!(state.recent_repositories().is_empty());
-    assert!(!list_file.exists());
-
-    // Turned on again, the repository that is open is the first to be remembered.
-    let mut state = window_app(home.path(), &app);
-    assert!(!list_file.exists());
-    state.open_settings();
-    state.settings.draft.ui.remember_recent_repositories = true;
-    assert!(state.save_settings(true));
-    assert_eq!(stored_recents(home.path()), [app]);
-
-    // A state that was not asked to keep a list (a headless render) keeps none.
-    let quiet_home = tempfile::tempdir().unwrap();
-    let fx = create_fixture();
-    let state = AppState::from_config_at(
-        fx.config.clone(),
-        &scratch_home_paths(quiet_home.path()),
-        false,
-    );
-    assert!(state.workspace.is_some());
-    assert!(!state.remembers_repositories());
-    assert!(
-        !scratch_home_paths(quiet_home.path())
-            .recent_file()
-            .unwrap()
-            .exists()
-    );
-}
-
-#[test]
 fn the_file_menu_and_the_palette_offer_what_can_act() {
     use std::cell::Cell;
     use std::rc::Rc;
@@ -8914,8 +6984,8 @@ fn the_file_menu_and_the_palette_offer_what_can_act() {
             .collect()
     };
 
-    // The start page: nothing to close, nothing recent.
-    let mut state = start_page_app(home.path());
+    // Home with nothing open: nothing to close, nothing recent.
+    let mut state = home_app(home.path());
     let sets = Rc::new(Cell::new(0usize));
     let counted = Rc::clone(&sets);
     state.set_menu_hook(Box::new(move |items| {
@@ -8984,10 +7054,10 @@ fn the_file_menu_and_the_palette_offer_what_can_act() {
     window_key(&mut rt, Key::Command('o'), ctrl_o);
     assert!(rt.file_dialog().is_none());
 
-    // Close Repository goes back to the start page; Clear Recent empties the submenu.
+    // Close Repository goes back to Home; Clear Recent empties the submenu.
     rt.update(|s, _| s.execute_palette_action(PaletteAction::CloseRepository));
     frames(&mut rt);
-    assert!(rt.find(crate::start_ui::START_PAGE_KEY).is_some());
+    assert!(rt.find(crate::home_ui::HOME_KEY).is_some());
     assert!(!rt.state.file_menu().can_close);
     rt.update(|s, _| s.execute_palette_action(PaletteAction::OpenRecent(app.clone())));
     frames(&mut rt);
@@ -9089,7 +7159,7 @@ fn a_pull_request_url_opens_in_the_known_repository_it_belongs_to() {
         .unwrap();
     }
 
-    let mut state = start_page_app(home.path());
+    let mut state = home_app(home.path());
     state.open_pr.starter = offline_opening;
     let mut rt = polled_window(state);
 
@@ -9183,7 +7253,7 @@ fn a_pull_request_url_opens_in_the_known_repository_it_belongs_to() {
     );
     await_opening(&mut rt);
 
-    // Back on the start page, a number is opened in the repository chosen with the arrows.
+    // Back on Home, a number is opened in the repository chosen with the arrows.
     rt.update(|s, _| {
         s.close_open_pull_request();
         s.close_repository();
@@ -9194,6 +7264,7 @@ fn a_pull_request_url_opens_in_the_known_repository_it_belongs_to() {
     assert!(field_has_focus(&rt, crate::OPEN_PR_INPUT_KEY));
     // The list now starts with the clone that was just closed.
     assert_eq!(rt.state.recent_repositories()[1].path, app);
+    type_keys(&mut rt, "41");
     window_key(&mut rt, Key::Down, plain());
     assert_eq!(rt.state.open_pr.pick, 1);
     assert_eq!(accessible(&rt, "open-pr-repository-1").2, ["checked"]);
@@ -9329,15 +7400,16 @@ fn review_fixes_async_switch_draft_guard_stale_missing_theme_and_parent_repo() {
         .to_path_buf();
     glintdiff_core::recent::RecentRepositories::record(&list_file, &drive, chrono::Utc::now())
         .unwrap();
-    let mut rt = polled_window(start_page_app(home.path()));
+    let mut rt = polled_window(home_app(home.path()));
     assert!(
         rt.state
-            .start
-            .glance(&drive)
-            .and_then(|g| g.problem())
-            .is_some()
+            .repositories
+            .listed()
+            .iter()
+            .filter_map(|listed| listed.glance.as_ref())
+            .any(|glance| glance.problem().is_some())
     );
-    // Drive comes back (becomes a real clone) without returning to the start page first.
+    // Drive comes back (becomes a real clone) without returning to Home first.
     let _ = scratch_repository(
         repos.path(),
         "removable",
@@ -9355,10 +7427,10 @@ fn review_fixes_async_switch_draft_guard_stale_missing_theme_and_parent_repo() {
     std::fs::create_dir_all(&nested).unwrap();
     glintdiff_core::recent::RecentRepositories::record(&list_file, &nested, chrono::Utc::now())
         .unwrap();
-    let mut rt = polled_window(start_page_app(home.path()));
+    let mut rt = polled_window(home_app(home.path()));
     rt.update(|s, _| s.open_recent(&nested));
     frames(&mut rt);
-    assert!(rt.state.shows_start_page());
+    assert!(rt.state.shows_home());
     assert!(
         rt.state
             .status_message
@@ -9376,7 +7448,7 @@ fn review_fixes_async_switch_draft_guard_stale_missing_theme_and_parent_repo() {
     let mut cfg = glintdiff_core::config::AppConfig::default();
     cfg.ui.remember_recent_repositories = false;
     paths_off.save(&cfg).unwrap();
-    let _ = start_page_app(home_off.path());
+    let _ = home_app(home_off.path());
     assert!(
         !file_off.exists(),
         "starting with remember_recent_repositories = false deletes recent.json"
@@ -9403,8 +7475,8 @@ fn commit_mode_from_the_command_line_is_named_in_the_status_bar() {
     assert_eq!(rt.state.summary.total_files, 2);
     assert_eq!(text_of_key(&rt, "status-target"), "Commit HEAD");
 
-    // Leaving the mode removes the label: the toolbar buttons name every other mode.
-    click(&mut rt, "mode-branch");
+    // Leaving the mode removes the label.
+    click(&mut rt, "scope-show-all");
     rt.frame(16.0);
     assert_eq!(rt.state.config.target, DiffTarget::BranchAndWorkingTree);
     assert_eq!(rt.state.summary.total_files, 3);
@@ -9505,32 +7577,28 @@ fn the_toolbar_and_the_pr_tab_link_the_pull_request_and_every_issue() {
     let mut state = AppState::from_config(fx.config.clone(), false);
     assert!(state.startup_error.is_none(), "{:?}", state.startup_error);
     state.inspector_open = true;
-    state.inspector_tab = crate::InspectorTab::PrAndIssues;
+    state.show_inspector_tab(crate::InspectorTab::PrAndIssues);
     let mut rt = runtime(state, true);
 
-    // Toolbar: the review's own pull request and its primary issue open in the browser.
-    assert_eq!(text_of_key(&rt, "toolbar-pr-link"), "PR #108");
-    assert_eq!(text_of_key(&rt, "toolbar-issue-link"), "PROJ-1234");
-    assert_eq!(click_for_urls(&mut rt, "toolbar-pr-link"), [PR_108]);
-    assert_eq!(click_for_urls(&mut rt, "toolbar-issue-link"), [JIRA_1234]);
-
-    // PR tab: the PR number, then the issues with where each one was found.
+    // The number of the pull request, then the issues with where each one was found.
     assert_eq!(click_for_urls(&mut rt, "pr-link"), [PR_108]);
     assert_eq!(text_of_key(&rt, "issue-link-0"), "PROJ-1234");
-    assert_eq!(text_of_key(&rt, "issue-origin-0"), "from the branch name");
+    assert_eq!(
+        text_of_key(&rt, "issue-origin-0"),
+        "Found in the branch name."
+    );
     assert_eq!(text_of_key(&rt, "issue-link-1"), "#37");
     assert_eq!(
         text_of_key(&rt, "issue-origin-1"),
-        "PR description, commit message"
+        "Found in the PR description and commit message."
     );
     assert_eq!(click_for_urls(&mut rt, "issue-link-0"), [JIRA_1234]);
     assert_eq!(click_for_urls(&mut rt, "issue-link-1"), [GITHUB_37]);
     let drawn = drawn_text(&rt);
     for expected in [
-        "PRIMARY ISSUE",
-        "RELATED (2)",
+        "Issues",
         "Login loops on an expired session",
-        "[open]",
+        "issue, open",
         // The description is one paragraph now: its line break is a space.
         ". See ",
         " for background.",
@@ -9548,6 +7616,14 @@ fn the_toolbar_and_the_pr_tab_link_the_pull_request_and_every_issue() {
             .collect::<Vec<_>>(),
         ["PROJ-1234", "#37", "PROJ-9"]
     );
+
+    // Beside the code, the review's own pull request and its primary issue.
+    rt.update(|s, tx| s.show_tab(crate::frame_ui::WindowTab::Code, Some(tx)));
+    settle_frames(&mut rt);
+    assert_eq!(text_of_key(&rt, "toolbar-pr-link"), "PR #108");
+    assert_eq!(text_of_key(&rt, "toolbar-issue-link"), "PROJ-1234");
+    assert_eq!(click_for_urls(&mut rt, "toolbar-pr-link"), [PR_108]);
+    assert_eq!(click_for_urls(&mut rt, "toolbar-issue-link"), [JIRA_1234]);
 
     // Only web addresses are ever handed to the browser.
     rt.update(|s, tx| s.open_link("javascript:alert(1)", tx));
@@ -9574,19 +7650,21 @@ fn the_primary_issue_is_pinned_and_cleared_by_hand_and_the_choice_persists() {
     let fx = create_issue_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
     state.inspector_open = true;
-    state.inspector_tab = crate::InspectorTab::PrAndIssues;
+    state.show_inspector_tab(crate::InspectorTab::PrAndIssues);
     let mut rt = runtime(state, true);
-    assert_eq!(text_of_key(&rt, "issue-pin-1-label"), "Pin");
+    assert_eq!(
+        activity_label(&rt, "issue-pin-1").as_deref(),
+        Some("Make it the issue")
+    );
 
-    // Pin the related GitHub issue: it becomes the primary one, in the tab and the toolbar.
+    // Pin the other issue: it becomes the primary one.
     click(&mut rt, "issue-pin-1");
     rt.frame(1.0 / 60.0);
     let primary = rt.state.external.primary_issue.clone().unwrap();
     assert_eq!((primary.key.as_str(), primary.pinned), ("#37", true));
     assert_eq!(text_of_key(&rt, "issue-link-0"), "#37");
-    assert_eq!(text_of_key(&rt, "issue-origin-0"), "pinned by you");
-    assert_eq!(text_of_key(&rt, "issue-pin-0-label"), "Unpin");
-    assert_eq!(text_of_key(&rt, "toolbar-issue-link"), "#37");
+    assert_eq!(text_of_key(&rt, "issue-origin-0"), "Pinned by you.");
+    assert_eq!(activity_label(&rt, "issue-pin-0").as_deref(), Some("Unpin"));
 
     // A restart keeps the choice.
     let restarted = AppState::from_config(fx.config.clone(), false);
@@ -9599,13 +7677,16 @@ fn the_primary_issue_is_pinned_and_cleared_by_hand_and_the_choice_persists() {
     assert_eq!(text_of_key(&rt, "issue-link-0"), "PROJ-1234");
     assert_eq!(rt.state.external.issue_pin, IssuePin::Auto);
 
-    // No primary issue: the references stay listed, the toolbar shows none.
+    // No primary issue: the references stay listed, and the page says whose choice that was.
     click(&mut rt, "btn-issue-clear");
     rt.frame(1.0 / 60.0);
     assert!(rt.state.external.primary_issue.is_none());
-    assert!(rt.find("issue-cleared").is_some());
-    assert!(rt.find("toolbar-issue-link").is_none());
-    assert!(drawn_text(&rt).contains("RELATED (3)"));
+    assert_eq!(
+        text_of_key(&rt, "issue-none"),
+        "You chose that this review has no issue."
+    );
+    assert_eq!(text_of_key(&rt, "issue-link-0"), "PROJ-1234");
+    assert_eq!(text_of_key(&rt, "issue-link-1"), "#37");
     let restarted = AppState::from_config(fx.config.clone(), false);
     assert_eq!(restarted.external.issue_pin, IssuePin::Cleared);
 
@@ -9630,14 +7711,16 @@ fn a_key_without_a_pattern_or_a_known_address_is_not_a_link() {
 
     let mut state = AppState::from_config(fx.config.clone(), false);
     state.inspector_open = true;
-    state.inspector_tab = crate::InspectorTab::PrAndIssues;
+    state.show_inspector_tab(crate::InspectorTab::PrAndIssues);
     let mut rt = runtime(state, true);
     assert_eq!(text_of_key(&rt, "issue-link-0"), "PROJ-303");
     assert_eq!(
         text_of_key(&rt, "issue-origin-0"),
-        "from the branch name · no link"
+        "Found in the branch name. No link is known for it."
     );
     assert!(click_for_urls(&mut rt, "issue-link-0").is_empty());
+    rt.update(|s, tx| s.show_tab(crate::frame_ui::WindowTab::Code, Some(tx)));
+    settle_frames(&mut rt);
     assert!(click_for_urls(&mut rt, "toolbar-issue-link").is_empty());
     assert!(rt.find("toolbar-pr-link").is_none());
 }
@@ -9682,7 +7765,7 @@ fn pr_tab_with_description(fx: &Fixture, body: &str) -> Runtime<AppState> {
         .body = body.to_string();
     state.set_external(context);
     state.inspector_open = true;
-    state.inspector_tab = crate::InspectorTab::PrAndIssues;
+    state.show_inspector_tab(crate::InspectorTab::PrAndIssues);
     runtime(state, true)
 }
 
@@ -9905,23 +7988,37 @@ fn many_comments_made_to_be_slow_do_not_stop_the_window_together() {
     let mut state = AppState::from_config(fx.config.clone(), false);
     state.inspector_open = true;
     state.inspector_tab = crate::InspectorTab::Comments;
-    // About a second in all. When each comment has a limit of its own it is over this one.
-    let started = std::time::Instant::now();
-    let rt = runtime(state, true);
-    let took = started.elapsed();
-    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
-    let drawn = drawn_text(&rt);
-    for n in 0..40 {
+    let mut rt = window_runtime(state);
+    // From one end of the list to the other, so every comment has been drawn.
+    let ids: Vec<i64> = rt.state.all_comments.iter().map(|c| c.id).collect();
+    for (n, id) in ids.iter().enumerate().take(40) {
+        let card = crate::comments_ui::comment_card_key(*id);
+        rt.update(|_, tx| tx.scroll_into_view_in(crate::focus_ui::SIDE_PANEL_SCROLL_KEY, card));
+        rt.frame(1.0);
+        rt.frame(1.0);
         let start = format!("{n} ");
         let shows = |line: &str| line.starts_with(&start) && line.contains("https://a<");
-        assert!(drawn.lines().any(shows), "comment {n}");
+        assert!(drawn_text(&rt).lines().any(shows), "comment {n}");
     }
+    let last = crate::comments_ui::comment_card_key(ids[40]);
+    rt.update(|_, tx| tx.scroll_into_view_in(crate::focus_ui::SIDE_PANEL_SCROLL_KEY, last));
+    rt.frame(1.0);
+    rt.frame(1.0);
     let bodies = rt.state.all_comments.iter().map(|c| c.body.as_str());
-    let searched = bodies.filter(|body| {
+    let (searched, left): (Vec<&str>, Vec<&str>) = bodies.partition(|body| {
         let prepared = rt.state.comment_bodies.get(body).unwrap();
         prepared.document.look_for_addresses()
     });
-    assert_eq!(searched.count(), 1);
+    assert_eq!((searched.len(), left.len()), (1, 40));
+    // Only the search is timed, so a busy machine says nothing here: a fraction of a second in
+    // all. When each comment has a limit of its own it is over this one.
+    let started = std::time::Instant::now();
+    for body in searched {
+        let dialect = rune_kit::markdown::Dialect::new();
+        rune_kit::markdown::parse_with(body, dialect.autolink(false).autolink_code(true));
+    }
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
     // The comment of someone else keeps its link.
     assert_eq!(drawn_link_addresses(&rt), ["https://example.com/kept"]);
 }
@@ -10350,7 +8447,7 @@ fn the_threads_scene_draws_thread_bodies_as_markdown() {
     settle_frames(&mut rt);
     assert_eq!(drawn_alerts(&rt), ["Tip"]);
     let drawn = drawn_text(&rt);
-    assert!(drawn.contains("@reviewer"), "{drawn}");
+    assert!(drawn.contains("reviewer\nsrc/session.rs:42"), "{drawn}");
     assert!(!drawn.contains("**setting**"), "{drawn}");
     assert!(
         rt.find("https://jira.example.com/browse/PROJ-1180")
@@ -10445,7 +8542,7 @@ fn a_pull_request_opened_by_number_shows_its_description_formatted_in_the_deskto
     rt.update(|s, _| {
         s.finish_open_pull_request(Ok(opened));
         s.inspector_open = true;
-        s.inspector_tab = crate::InspectorTab::PrAndIssues;
+        s.show_inspector_tab(crate::InspectorTab::PrAndIssues);
     });
     rt.frame(1.0 / 60.0);
     let drawn = drawn_text(&rt);
@@ -10468,7 +8565,7 @@ fn the_issues_scene_and_assistant_answers_link_references() {
         .expect("the issues scene");
     rt.update(|s, _| setup(s));
     rt.frame(1.0 / 60.0);
-    assert_eq!(text_of_key(&rt, "toolbar-pr-link"), "PR #42");
+    assert_eq!(text_of_key(&rt, "pr-link"), "#42");
     assert_eq!(text_of_key(&rt, "issue-link-0"), "PROJ-1234");
     assert_eq!(text_of_key(&rt, "issue-link-2"), "acme/platform#12");
     assert_eq!(
@@ -10478,7 +8575,7 @@ fn the_issues_scene_and_assistant_answers_link_references() {
 
     // An answer that names issues: the references in it resolve to the same addresses.
     rt.update(|s, _| {
-        s.inspector_tab = crate::InspectorTab::Assistant;
+        s.show_inspector_tab(crate::InspectorTab::Assistant);
         s.assistant.begin_turn("Which issue is this?");
         s.assistant.apply(&AssistantEvent::TextDelta(
             "It implements PROJ-1234 and closes #37.".into(),
@@ -10565,14 +8662,13 @@ fn fetch_pull_request_locally(fx: &Fixture) -> glintdiff_core::pull_request::Pul
 fn open_pull_request_prompt_shows_input_fetching_and_error_states() {
     let fx = create_fixture();
     let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
-    assert!(rt.find("open-pr-dialog").is_none());
+    assert!(rt.find(crate::switcher_ui::SWITCHER_KEY).is_none());
 
     // `#` opens the prompt with its input.
     press_key(&mut rt, "#");
     assert!(rt.state.open_pr.open);
-    assert!(rt.find("open-pr-dialog").is_some());
+    assert!(rt.find(crate::switcher_ui::SWITCHER_KEY).is_some());
     assert!(rt.find(crate::pull_request_ui::OPEN_PR_INPUT_KEY).is_some());
-    assert!(rt.find("open-pr-confirm").is_some());
     assert!(rt.find("open-pr-error").is_none());
 
     // Text that is not a pull request is refused on the spot, with what to type instead.
@@ -10598,7 +8694,7 @@ fn open_pull_request_prompt_shows_input_fetching_and_error_states() {
     rt.frame(1.0 / 60.0);
     assert!(rt.find("open-pr-fetching").is_some());
     assert!(rt.find(crate::pull_request_ui::OPEN_PR_INPUT_KEY).is_none());
-    assert!(rt.find("open-pr-confirm").is_none());
+    assert!(rt.find(crate::switcher_ui::SWITCHER_SCROLL_KEY).is_none());
     assert!(rt.find("open-pr-cancel").is_some());
     // Enter does not start a second fetch.
     rt.update(|s, _| s.submit_open_pull_request());
@@ -10630,7 +8726,7 @@ fn open_pull_request_prompt_shows_input_fetching_and_error_states() {
         rt.state.status_message.as_deref(),
         Some("Stopped fetching the pull request.")
     );
-    assert!(rt.find("open-pr-dialog").is_none());
+    assert!(rt.find(crate::switcher_ui::SWITCHER_KEY).is_none());
 
     // The command palette offers it too.
     let entry = rt
@@ -10652,7 +8748,6 @@ fn an_opened_pull_request_is_reviewed_from_git_and_the_branch_modes_lead_back() 
     // The checked-out branch's review has an assistant conversation of its own.
     let key = fetch_pull_request_locally(&fx);
     let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
-    assert!(rt.find("mode-pull-request").is_none());
     let branch_session = rt.state.workspace.as_ref().unwrap().session.id;
     assert_eq!(
         rt.state.workspace.as_ref().unwrap().context.branch_name,
@@ -10684,8 +8779,10 @@ fn an_opened_pull_request_is_reviewed_from_git_and_the_branch_modes_lead_back() 
     assert_eq!(ws.context.branch_name, "PR #7 (origin)");
     assert_eq!(ws.context.base_ref, "main");
     assert_ne!(ws.session.id, branch_session);
-    assert!(rt.find("mode-pull-request").is_some());
-    assert!(rt.find("open-pr-dialog").is_none());
+    let main_button =
+        |rt: &Runtime<AppState>| accessible(rt, crate::frame_ui::PRIMARY_ACTION_KEY).1;
+    assert_eq!(main_button(&rt), "Finish review");
+    assert!(rt.find(crate::switcher_ui::SWITCHER_KEY).is_none());
 
     // The files are the pull request's two, read from its head: the local edit to the same
     // file is nowhere, in the diff or in the full-file view.
@@ -10737,18 +8834,18 @@ fn an_opened_pull_request_is_reviewed_from_git_and_the_branch_modes_lead_back() 
     );
     rt.update(|s, _| s.close_open_pull_request());
 
-    // A mode button of the checked-out branch leaves the pull request.
+    // A mode of the checked-out branch leaves the pull request.
     rt.update(|s, _| s.set_target(DiffTarget::CommittedOnly));
     assert_eq!(rt.state.config.target, DiffTarget::CommittedOnly);
     rt.frame(1.0 / 60.0);
     let ws = rt.state.workspace.as_ref().unwrap();
     assert_eq!(ws.context.branch_name, "main");
     assert_eq!(ws.session.id, branch_session);
-    assert!(rt.find("mode-pull-request").is_none());
     assert!(
         rt.state.source_view.is_none(),
         "the other review's file view is gone"
     );
+    assert_eq!(main_button(&rt), "Hand off");
     assert!(rt.state.external.pull_request.is_none());
 }
 
@@ -10850,8 +8947,8 @@ fn without_a_repository_the_open_pull_request_prompt_fetches_nothing() {
     assert!(state.open_pr.fetching.is_none());
 
     let mut rt = runtime(state, true);
-    assert!(rt.find(crate::start_ui::START_PAGE_KEY).is_some());
-    assert!(rt.find("open-pr-dialog").is_some());
+    assert!(rt.find(crate::home_ui::HOME_KEY).is_some());
+    assert!(rt.find(crate::switcher_ui::SWITCHER_KEY).is_some());
     // No repository was opened before either, so there is none to open the number in.
     rt.update(|s, _| s.submit_open_pull_request());
     rt.frame(1.0 / 60.0);
@@ -10861,16 +8958,16 @@ fn without_a_repository_the_open_pull_request_prompt_fetches_nothing() {
     assert!(rt.state.workspace.is_none());
     assert!(!rt.state.poll_open_pull_request());
 
-    // `#` opens it from the start page, and so does the palette.
+    // `#` opens it from Home, and so does the palette.
     rt.update(|s, _| s.close_open_pull_request());
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("open-pr-dialog").is_none());
+    assert!(rt.find(crate::switcher_ui::SWITCHER_KEY).is_none());
     press_key(&mut rt, "#");
     assert!(rt.state.open_pr.open);
     rt.update(|s, _| s.close_open_pull_request());
     rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::OpenPullRequest));
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("open-pr-dialog").is_some());
+    assert!(rt.find(crate::switcher_ui::SWITCHER_KEY).is_some());
 }
 
 const JIRA_TEMPLATE: &str = "https://jira.example.com/browse/PROJ-<num>";
@@ -10905,673 +9002,6 @@ fn click_shown(rt: &mut Runtime<AppState>, key: &str) {
     settle(rt);
     click(rt, key);
     settle(rt);
-}
-
-/// Opens Settings on the issue tracker patterns section through the sidebar.
-fn open_patterns_section(rt: &mut Runtime<AppState>) {
-    rt.update(|s, _| s.open_settings());
-    settle(rt);
-    click(rt, "settings-nav-patterns");
-    settle(rt);
-    assert_eq!(
-        rt.state.settings.section,
-        crate::settings::SettingsSection::Patterns
-    );
-}
-
-/// Types into the two inputs of the add and edit form, as the inputs' change handler does.
-fn type_pattern(rt: &mut Runtime<AppState>, prefix: &str, template: &str) {
-    rt.update(|s, _| {
-        s.patterns_ui.prefix = rune::TextEdit::new(prefix);
-        s.patterns_ui.template = rune::TextEdit::new(template);
-        s.pattern_inputs_changed();
-    });
-    settle(rt);
-}
-
-fn pattern_notice(rt: &Runtime<AppState>) -> (String, bool) {
-    let notice = rt.state.patterns_ui.form.notice.clone().expect("a notice");
-    (notice.text, notice.is_error)
-}
-
-#[test]
-fn settings_list_add_edit_and_remove_issue_tracker_patterns() {
-    let fx = create_issue_fixture();
-    let mut rt = runtime(app_without_cli_theme(&fx, Default::default()), true);
-    open_patterns_section(&mut rt);
-
-    // The section: where patterns live, the stored pattern with what it links, no marks.
-    assert!(rt.find("settings-patterns-note").is_some());
-    let drawn = drawn_text(&rt);
-    assert!(
-        drawn.contains("Patterns belong to this repository, not to config.toml.")
-            && drawn.contains("Save, Cancel and the reset actions do not touch patterns."),
-        "{drawn}"
-    );
-    assert_eq!(text_of_key(&rt, "settings-pattern-0-prefix"), "PROJ-");
-    assert_eq!(
-        text_of_key(&rt, "settings-pattern-0-template"),
-        JIRA_TEMPLATE
-    );
-    assert_eq!(
-        text_of_key(&rt, "settings-pattern-0-detail"),
-        "PROJ-123 → https://jira.example.com/browse/PROJ-123"
-    );
-    assert!(rt.find("settings-pattern-1").is_none());
-    assert!(change_marks(&rt).is_empty());
-    assert!(rt.find("settings-patterns-notice").is_none());
-    assert_eq!(
-        text_of_key(&rt, "settings-summary"),
-        "0 modified · 0 unsaved"
-    );
-    assert!(
-        rt.find("settings-reset-section-btn").is_none(),
-        "nothing to reset in a section outside the draft"
-    );
-
-    // An invalid template says what is wrong while it is typed, and Add stores nothing.
-    type_pattern(&mut rt, "SRE-", "ftp://ops.example.com/<num>");
-    assert_eq!(
-        text_of_key(&rt, "settings-pattern-draft-message"),
-        "The URL template must be an absolute http or https URL."
-    );
-    click_shown(&mut rt, "settings-pattern-submit");
-    settle(&mut rt);
-    assert_eq!(
-        pattern_notice(&rt),
-        (
-            "The URL template must be an absolute http or https URL.".to_string(),
-            true
-        )
-    );
-    assert!(
-        text_of_key(&rt, "settings-patterns-notice").starts_with("✗ The URL template"),
-        "the refusal is shown in the section"
-    );
-    assert_eq!(stored_patterns(&rt).len(), 1);
-    assert_eq!(
-        rt.state.patterns_ui.prefix.text, "SRE-",
-        "the draft stays for correction"
-    );
-
-    // A valid one is stored at once, listed, and the inputs are cleared.
-    type_pattern(&mut rt, "SRE-", "https://ops.example.com/t/<num>");
-    assert_eq!(text_of_key(&rt, "settings-pattern-draft-message"), "");
-    click_shown(&mut rt, "settings-pattern-submit");
-    settle(&mut rt);
-    assert_eq!(
-        pattern_notice(&rt),
-        (
-            "Added pattern SRE- → https://ops.example.com/t/<num> (numeric).".to_string(),
-            false
-        )
-    );
-    assert_eq!(
-        stored_patterns(&rt),
-        [
-            ("PROJ-".to_string(), JIRA_TEMPLATE.to_string(), false),
-            (
-                "SRE-".to_string(),
-                "https://ops.example.com/t/<num>".to_string(),
-                false
-            ),
-        ]
-    );
-    assert_eq!(text_of_key(&rt, "settings-pattern-1-prefix"), "SRE-");
-    assert!(rt.state.patterns_ui.prefix.text.is_empty());
-    assert!(rt.state.patterns_ui.template.text.is_empty());
-    // Stored, not unsaved: Save has nothing to write and no row is marked.
-    assert_eq!(text_of_key(&rt, "settings-save-label"), "Save");
-    assert!(!rt.state.settings.is_dirty());
-    assert!(change_marks(&rt).is_empty());
-
-    // Edit loads the pattern into the form; storing it moves the review's links at once.
-    assert_eq!(
-        rt.state
-            .external
-            .primary_issue
-            .as_ref()
-            .unwrap()
-            .url
-            .as_deref(),
-        Some("https://jira.example.com/browse/PROJ-1234")
-    );
-    click_shown(&mut rt, "settings-pattern-0-edit");
-    settle(&mut rt);
-    assert_eq!(rt.state.patterns_ui.prefix.text, "PROJ-");
-    assert_eq!(rt.state.patterns_ui.template.text, JIRA_TEMPLATE);
-    let drawn = drawn_text(&rt);
-    assert!(
-        drawn.contains("Edit pattern PROJ-")
-            && drawn.contains("Update Pattern")
-            && drawn.contains("Cancel Edit"),
-        "{drawn}"
-    );
-    type_pattern(&mut rt, "PROJ-", TRACKER_TEMPLATE);
-    click_shown(&mut rt, "settings-pattern-submit");
-    settle(&mut rt);
-    assert_eq!(
-        stored_patterns(&rt)[0],
-        ("PROJ-".to_string(), TRACKER_TEMPLATE.to_string(), false)
-    );
-    let primary = rt.state.external.primary_issue.clone().unwrap();
-    assert_eq!(
-        (primary.key.as_str(), primary.url.as_deref()),
-        (
-            "PROJ-1234",
-            Some("https://tracker.example.com/browse/PROJ-1234")
-        )
-    );
-
-    // The Numeric / Alphanumeric control on a row writes that one value.
-    click_shown(&mut rt, "settings-pattern-0/segment1");
-    settle(&mut rt);
-    assert_eq!(
-        stored_patterns(&rt)[0],
-        ("PROJ-".to_string(), TRACKER_TEMPLATE.to_string(), true)
-    );
-    assert_eq!(
-        pattern_notice(&rt).0,
-        "Pattern PROJ- now matches alphanumeric references."
-    );
-
-    // Remove asks first: the first click stores nothing, and Keep takes the question back.
-    click_shown(&mut rt, "settings-pattern-0-remove");
-    settle(&mut rt);
-    assert_eq!(stored_patterns(&rt).len(), 2);
-    assert_eq!(
-        text_of_key(&rt, "settings-pattern-0-confirm-text"),
-        "Remove pattern PROJ- → https://tracker.example.com/browse/PROJ-<num> (alphanumeric)? \
-         A removal is stored at once and Cancel does not bring it back."
-    );
-    assert!(rt.find("settings-pattern-1-confirm").is_none());
-
-    // The answer is not where the click that asked was, nor where Save or Add is: a second
-    // click in the same place, or one by habit, removes nothing.
-    let asked_at = rt.find("settings-pattern-0-remove").unwrap();
-    let answer_at = rt.find("settings-pattern-0-confirm-remove").unwrap();
-    let save_at = rt.find("settings-save-btn").unwrap();
-    let add_at = rt.find("settings-pattern-submit");
-    assert!(
-        asked_at.0 - answer_at.0 > 300.0,
-        "{asked_at:?} {answer_at:?}"
-    );
-    for other in [Some(save_at), add_at].into_iter().flatten() {
-        assert!(
-            (other.0 - answer_at.0).abs() > 40.0 || (other.1 - answer_at.1).abs() > 40.0,
-            "{other:?} {answer_at:?}"
-        );
-        assert!(
-            (other.0 - asked_at.0).abs() > 40.0 || (other.1 - asked_at.1).abs() > 40.0,
-            "{other:?} {asked_at:?}"
-        );
-    }
-    rt.pointer_down(asked_at.0, asked_at.1);
-    rt.pointer_up(asked_at.0, asked_at.1);
-    settle(&mut rt);
-    assert_eq!(stored_patterns(&rt).len(), 2, "a double click only asks");
-
-    click_shown(&mut rt, "settings-pattern-0-confirm-keep");
-    settle(&mut rt);
-    assert!(rt.find("settings-pattern-0-confirm").is_none());
-    assert_eq!(stored_patterns(&rt).len(), 2);
-
-    // Remove, then Remove Pattern: gone, named in full, and kept in the form for undo.
-    click_shown(&mut rt, "settings-pattern-0-remove");
-    settle(&mut rt);
-    click_shown(&mut rt, "settings-pattern-0-confirm-remove");
-    settle(&mut rt);
-    assert_eq!(
-        stored_patterns(&rt),
-        [(
-            "SRE-".to_string(),
-            "https://ops.example.com/t/<num>".to_string(),
-            false
-        )]
-    );
-    assert_eq!(
-        pattern_notice(&rt),
-        (
-            "Removed pattern PROJ- → https://tracker.example.com/browse/PROJ-<num> \
-             (alphanumeric). It is kept in the add form: add it again to undo."
-                .to_string(),
-            false
-        )
-    );
-    assert_ne!(
-        rt.state
-            .external
-            .primary_issue
-            .as_ref()
-            .and_then(|p| p.url.as_deref()),
-        Some("https://tracker.example.com/browse/PROJ-1234"),
-        "the review's issue no longer links through the removed pattern"
-    );
-    assert_eq!(rt.state.patterns_ui.prefix.text, "PROJ-");
-    assert_eq!(rt.state.patterns_ui.template.text, TRACKER_TEMPLATE);
-
-    // Undo: Add Pattern stores the removed pattern again, as it was.
-    click_shown(&mut rt, "settings-pattern-submit");
-    settle(&mut rt);
-    assert_eq!(
-        stored_patterns(&rt)[0],
-        ("PROJ-".to_string(), TRACKER_TEMPLATE.to_string(), true)
-    );
-    assert_eq!(
-        rt.state
-            .external
-            .primary_issue
-            .as_ref()
-            .unwrap()
-            .url
-            .as_deref(),
-        Some("https://tracker.example.com/browse/PROJ-1234")
-    );
-
-    // A prefix stored in another case: the form says which pattern storing it replaces.
-    type_pattern(&mut rt, "sre-", "https://ops.example.com/o/<num>");
-    assert_eq!(
-        text_of_key(&rt, "settings-pattern-draft-message"),
-        "This replaces the stored pattern SRE- → https://ops.example.com/t/<num>."
-    );
-    click_shown(&mut rt, "settings-pattern-submit");
-    settle(&mut rt);
-    assert_eq!(stored_patterns(&rt).len(), 2);
-    assert_eq!(stored_patterns(&rt)[1].0, "sre-");
-
-    // Clear drops what was typed and stores nothing.
-    type_pattern(&mut rt, "TMP-", "https://tmp.example.com/<num>");
-    click_shown(&mut rt, "settings-pattern-clear");
-    settle(&mut rt);
-    assert!(rt.state.patterns_ui.prefix.text.is_empty());
-    assert!(rt.state.patterns_ui.form.draft.is_blank());
-    assert_eq!(stored_patterns(&rt).len(), 2);
-
-    // A restart shows what was stored.
-    let restarted = AppState::from_config(fx.config.clone(), false);
-    assert_eq!(
-        restarted.external.primary_issue.unwrap().url.as_deref(),
-        Some("https://tracker.example.com/browse/PROJ-1234")
-    );
-}
-
-/// Calls of [`counting_fetch`]: how often the import asked GitHub in
-/// `the_import_runs_only_when_its_button_is_pressed`, the only test that uses it.
-static IMPORT_REQUESTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-type Fetched = glintdiff_core::error::Result<(
-    glintdiff_core::providers::github::GitHubRepoRef,
-    Vec<glintdiff_core::autolinks::Autolink>,
-)>;
-
-/// Stands in for the request to GitHub: counts the call and answers with two patterns.
-fn counting_fetch(remote: &str, _: &glintdiff_core::config::AppConfig) -> Fetched {
-    use glintdiff_core::autolinks::Autolink;
-    IMPORT_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(remote, "git@github.com:acme/widgets.git");
-    Ok((
-        glintdiff_core::providers::github::GitHubRepoRef {
-            host: "github.com".into(),
-            owner: "acme".into(),
-            repo: "widgets".into(),
-        },
-        vec![
-            Autolink {
-                key_prefix: "PROJ-".into(),
-                url_template: TRACKER_TEMPLATE.into(),
-                is_alphanumeric: false,
-            },
-            Autolink {
-                key_prefix: "TICKET-".into(),
-                url_template: "https://tickets.example.com/t/<num>".into(),
-                is_alphanumeric: true,
-            },
-        ],
-    ))
-}
-
-/// Stands in for GitHub refusing someone who is not an admin of the repository.
-fn refused_fetch(_: &str, _: &glintdiff_core::config::AppConfig) -> Fetched {
-    Err(glintdiff_core::error::CoreError::AutolinkImport {
-        reason: "reading autolinks needs admin access to acme/widgets on GitHub".into(),
-        cli_hint: "ask an admin to run `gh api repos/acme/widgets/autolinks`".into(),
-    })
-}
-
-/// Waits for the import's background thread and applies its result.
-fn finish_import(rt: &mut Runtime<AppState>) {
-    for _ in 0..2000 {
-        let mut done = false;
-        rt.update(|s, _| done = s.poll_pattern_import());
-        if done {
-            settle(rt);
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    panic!("the import did not finish");
-}
-
-#[test]
-fn the_import_runs_only_when_its_button_is_pressed() {
-    use std::sync::atomic::Ordering;
-
-    let fx = create_issue_fixture();
-    let mut state = app_without_cli_theme(&fx, Default::default());
-    state.patterns_ui.fetcher = counting_fetch;
-    let mut rt = runtime(state, true);
-
-    // Opening Settings and the section, editing, toggling and polling ask GitHub nothing.
-    open_patterns_section(&mut rt);
-    type_pattern(&mut rt, "SRE-", "https://ops.example.com/t/<num>");
-    click_shown(&mut rt, "settings-pattern-submit");
-    settle(&mut rt);
-    click_shown(&mut rt, "settings-pattern-0/segment1");
-    settle(&mut rt);
-    click_shown(&mut rt, "settings-nav-providers");
-    click_shown(&mut rt, "settings-nav-patterns");
-    settle(&mut rt);
-    rt.update(|s, _| assert!(!s.poll_pattern_import()));
-    assert_eq!(IMPORT_REQUESTS.load(Ordering::SeqCst), 0);
-    assert!(!rt.state.patterns_ui.form.importing);
-    assert!(rt.find("settings-patterns-import-btn").is_some());
-
-    // The button starts it in the background: the UI thread only marks it as running.
-    click_shown(&mut rt, "settings-patterns-import-btn");
-    settle(&mut rt);
-    assert!(rt.state.patterns_ui.form.importing);
-    assert_eq!(
-        text_of_key(&rt, "settings-patterns-importing"),
-        "Importing patterns from GitHub…"
-    );
-    assert!(
-        rt.find("settings-patterns-import-btn").is_none(),
-        "no second import while one runs"
-    );
-    rt.update(|s, _| s.start_pattern_import());
-
-    // What GitHub answered is merged, listed, and the review's links follow.
-    finish_import(&mut rt);
-    assert_eq!(IMPORT_REQUESTS.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        pattern_notice(&rt),
-        (
-            "Imported 2 patterns from acme/widgets on GitHub: 1 added, 1 updated, 0 unchanged."
-                .to_string(),
-            false
-        )
-    );
-    assert_eq!(
-        stored_patterns(&rt)
-            .into_iter()
-            .map(|(prefix, _, _)| prefix)
-            .collect::<Vec<_>>(),
-        ["PROJ-", "SRE-", "TICKET-"],
-        "the pattern added by hand is kept"
-    );
-    assert_eq!(text_of_key(&rt, "settings-pattern-2-prefix"), "TICKET-");
-    assert_eq!(
-        rt.state
-            .external
-            .primary_issue
-            .as_ref()
-            .unwrap()
-            .url
-            .as_deref(),
-        Some("https://tracker.example.com/browse/PROJ-1234")
-    );
-    assert!(!rt.state.patterns_ui.form.importing);
-    assert!(rt.find("settings-patterns-import-btn").is_some());
-
-    // No admin access: said in plain words in the section, nothing changed.
-    let before = stored_patterns(&rt);
-    rt.update(|s, _| s.patterns_ui.fetcher = refused_fetch);
-    click_shown(&mut rt, "settings-patterns-import-btn");
-    finish_import(&mut rt);
-    assert_eq!(
-        pattern_notice(&rt),
-        (
-            "Nothing was imported: reading autolinks needs admin access to acme/widgets on \
-             GitHub. Patterns can be added here by hand."
-                .to_string(),
-            true
-        )
-    );
-    assert!(text_of_key(&rt, "settings-patterns-notice").starts_with("✗ Nothing was imported"));
-    assert_eq!(stored_patterns(&rt), before);
-
-    // Cancel leaves what was added and imported, and says so.
-    click_shown(&mut rt, "settings-cancel-btn");
-    settle(&mut rt);
-    assert!(!rt.state.settings.open);
-    assert_eq!(
-        rt.state.status_message.as_deref(),
-        Some(
-            "Settings canceled (changes reverted). Issue tracker patterns changed here were \
-             already stored and stay."
-        )
-    );
-    assert_eq!(stored_patterns(&rt), before);
-}
-
-#[test]
-fn an_import_from_a_remote_that_is_not_on_github_is_refused_without_a_request() {
-    // No remote at all: refused on the spot, no thread is started.
-    let fx = create_fixture();
-    let mut rt = runtime(app_without_cli_theme(&fx, Default::default()), true);
-    open_patterns_section(&mut rt);
-    assert!(rt.find("settings-patterns-empty").is_some());
-    click_shown(&mut rt, "settings-patterns-import-btn");
-    settle(&mut rt);
-    let (text, is_error) = pattern_notice(&rt);
-    assert!(is_error);
-    assert_eq!(
-        text,
-        "Nothing was imported: this repository has no Git remote to import autolinks from. \
-         Patterns can be added here by hand."
-    );
-    assert!(!rt.state.patterns_ui.form.importing);
-    rt.update(|s, _| assert!(!s.poll_pattern_import()));
-
-    // A remote on another host: the real fetch refuses it before any request is made.
-    let out = Command::new("git")
-        .args([
-            "remote",
-            "add",
-            "origin",
-            "https://gitlab.example.com/acme/widgets.git",
-        ])
-        .current_dir(&fx.config.repo_path)
-        .output()
-        .expect("git");
-    assert!(out.status.success());
-    let mut rt = runtime(app_without_cli_theme(&fx, Default::default()), true);
-    open_patterns_section(&mut rt);
-    click_shown(&mut rt, "settings-patterns-import-btn");
-    finish_import(&mut rt);
-    let (text, is_error) = pattern_notice(&rt);
-    assert!(is_error);
-    assert!(
-        text.starts_with("Nothing was imported: the Git remote")
-            && text.contains("is not on GitHub")
-            && text.ends_with("Patterns can be added here by hand.")
-            && !text.contains("glintdiff autolink"),
-        "{text}"
-    );
-    assert!(stored_patterns(&rt).is_empty());
-
-    // Neither attempt changed a pattern, so Cancel has nothing to say about patterns.
-    click_shown(&mut rt, "settings-cancel-btn");
-    assert_eq!(
-        rt.state.status_message.as_deref(),
-        Some("Settings canceled (changes reverted).")
-    );
-}
-
-#[test]
-fn patterns_are_outside_save_cancel_and_the_resets() {
-    use glintdiff_core::autolinks::Autolink;
-    use glintdiff_core::config::AppConfig;
-    use glintdiff_core::settings_changes::{Counts, Section};
-
-    use crate::settings::SettingsSection;
-
-    let fx = create_issue_fixture();
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("glintdiff").join("config.toml");
-    let mut state = app_without_cli_theme(&fx, AppConfig::default());
-    state.settings.config_path_override = Some(cfg_path.clone());
-    let mut rt = runtime(state, true);
-    open_patterns_section(&mut rt);
-
-    // One unsaved setting, then a pattern change: only the setting is counted.
-    rt.update(|s, _| {
-        s.settings.draft.diff.side_by_side_min_cols = 140;
-        s.apply_settings_live_preview(true);
-    });
-    click_shown(&mut rt, "settings-pattern-0/segment1");
-    settle(&mut rt);
-    assert_eq!(
-        stored_patterns(&rt),
-        [("PROJ-".to_string(), JIRA_TEMPLATE.to_string(), true)]
-    );
-    assert_eq!(
-        text_of_key(&rt, "settings-summary"),
-        "0 modified · 1 unsaved"
-    );
-    assert_eq!(text_of_key(&rt, "settings-save-label"), "Save (1)");
-    assert_eq!(
-        rt.state.settings.changes().counts(Section::Patterns),
-        Counts::default()
-    );
-    assert!(rt.find("settings-nav-patterns-unsaved").is_none());
-    assert!(rt.find("settings-nav-patterns-modified").is_none());
-    assert!(rt.find("settings-nav-diff-unsaved").is_some());
-
-    // Reset Section is not offered here, and does nothing if asked for anyway.
-    assert!(rt.find("settings-reset-section-btn").is_none());
-    let draft = rt.state.settings.draft.clone();
-    rt.update(|s, _| s.reset_settings_section(SettingsSection::Patterns, true));
-    assert_eq!(
-        rt.state.status_message.as_deref(),
-        Some("Issue tracker patterns are not reset from here; remove them one at a time.")
-    );
-    assert_eq!(rt.state.settings.draft, draft);
-    assert_eq!(stored_patterns(&rt).len(), 1);
-    click_shown(&mut rt, "settings-nav-diff");
-    settle(&mut rt);
-    assert!(rt.find("settings-reset-section-btn").is_some());
-
-    // Reset to Defaults resets the config draft; the patterns are not part of it.
-    click_shown(&mut rt, "settings-reset-btn");
-    settle(&mut rt);
-    assert_eq!(rt.state.settings.draft, AppConfig::default());
-    assert_eq!(
-        stored_patterns(&rt),
-        [("PROJ-".to_string(), JIRA_TEMPLATE.to_string(), true)]
-    );
-
-    // Another process changes the patterns while Settings is open: opening the section
-    // reads them again.
-    rt.state
-        .workspace
-        .as_ref()
-        .unwrap()
-        .store
-        .upsert_autolink(&Autolink {
-            key_prefix: "SRE-".into(),
-            url_template: "https://ops.example.com/t/<num>".into(),
-            is_alphanumeric: false,
-        })
-        .unwrap();
-    assert_eq!(rt.state.patterns_ui.form.rows().len(), 1, "stale");
-    click_shown(&mut rt, "settings-nav-patterns");
-    settle(&mut rt);
-    assert_eq!(rt.state.patterns_ui.form.rows().len(), 2);
-    assert_eq!(text_of_key(&rt, "settings-pattern-1-prefix"), "SRE-");
-
-    // Every search term of the section finds its rows; a prefix finds its own row only.
-    for query in ["autolink", "issue", "tracker", "pattern", "jira", "link"] {
-        rt.update(|s, _| s.settings.search_query.text = query.to_string());
-        settle(&mut rt);
-        for key in [
-            "settings-pattern-0",
-            "settings-pattern-1",
-            "settings-pattern-submit",
-            "settings-patterns-import",
-        ] {
-            assert!(rt.find(key).is_some(), "{query}: {key}");
-        }
-        assert_eq!(text_of_key(&rt, "settings-nav-patterns-badge"), "4");
-    }
-    rt.update(|s, _| s.settings.search_query.text = "sre-".to_string());
-    settle(&mut rt);
-    assert!(rt.find("settings-pattern-1").is_some());
-    assert!(rt.find("settings-pattern-0").is_none());
-    assert!(rt.find("settings-pattern-submit").is_none());
-    // No row here has a change state, so "Modified only" shows none of them.
-    rt.update(|s, _| {
-        s.settings.search_query.text.clear();
-        s.settings.modified_only = true;
-    });
-    settle(&mut rt);
-    assert!(rt.find("settings-pattern-0").is_none());
-    assert!(rt.find("settings-patterns-note").is_none());
-    rt.update(|s, _| s.settings.modified_only = false);
-
-    // Save writes config.toml and nothing about patterns; the patterns stay as they were.
-    rt.update(|s, _| {
-        s.settings.draft.diff.context_lines = 7;
-        assert!(s.save_settings(true));
-    });
-    let saved = std::fs::read_to_string(&cfg_path).unwrap();
-    assert!(saved.contains("context_lines = 7"), "{saved}");
-    assert!(
-        !saved.contains("PROJ-") && !saved.to_lowercase().contains("autolink"),
-        "{saved}"
-    );
-    assert_eq!(stored_patterns(&rt).len(), 2);
-
-    // Cancel reverts the config draft and leaves a pattern change in place.
-    open_patterns_section(&mut rt);
-    rt.update(|s, _| {
-        s.settings.draft.diff.context_lines = 11;
-        s.apply_settings_live_preview(true);
-    });
-    click_shown(&mut rt, "settings-pattern-0/segment0");
-    settle(&mut rt);
-    click_shown(&mut rt, "settings-cancel-btn");
-    settle(&mut rt);
-    assert!(!rt.state.settings.open);
-    assert_eq!(rt.state.app_config.diff.context_lines, 7);
-    assert_eq!(rt.state.diff_opts.context_lines, 7);
-    assert_eq!(
-        stored_patterns(&rt)[0],
-        ("PROJ-".to_string(), JIRA_TEMPLATE.to_string(), false),
-        "the change made before Cancel is still stored"
-    );
-    assert!(
-        rt.state
-            .status_message
-            .as_deref()
-            .unwrap()
-            .ends_with("were already stored and stay.")
-    );
-
-    // A Cancel with no pattern change says nothing about patterns, and a half-typed pattern
-    // is dropped with it.
-    open_patterns_section(&mut rt);
-    type_pattern(&mut rt, "TMP-", "https://tmp.example.com/<num>");
-    click_shown(&mut rt, "settings-cancel-btn");
-    settle(&mut rt);
-    assert_eq!(
-        rt.state.status_message.as_deref(),
-        Some("Settings canceled (changes reverted).")
-    );
-    assert_eq!(stored_patterns(&rt).len(), 2);
-    rt.update(|s, _| s.open_settings());
-    assert!(rt.state.patterns_ui.form.draft.is_blank());
-    assert!(rt.state.patterns_ui.prefix.text.is_empty());
 }
 
 const SHAPES_BASE: &str = "pub struct Shape {\n    pub sides: u32,\n}\n\npub fn area(w: u32, h: u32) -> u32 {\n    w * h\n}\n\npub fn perimeter(w: u32, h: u32) -> u32 {\n    2 * (w + h)\n}\n\npub fn legacy_scale(v: u32) -> u32 {\n    v * 2\n}\n";
@@ -11632,13 +9062,18 @@ fn create_symbols_fixture() -> Fixture {
     }
 }
 
-/// A runtime showing `path` with the AST Symbols tab open, in Source view when `source`.
+/// A runtime showing `path` with all its symbols in the Outline: its source on All files when
+/// `source`, else its diff on the side Changed.
 fn symbols_runtime(fx: &Fixture, path: &str, source: bool) -> Runtime<AppState> {
     let mut state = AppState::from_config(fx.config.clone(), false);
     assert!(state.startup_error.is_none(), "{:?}", state.startup_error);
-    state.inspector_open = true;
-    state.inspector_tab = crate::InspectorTab::AstSymbols;
+    if source {
+        state.show_tab(crate::frame_ui::WindowTab::Code, None);
+    }
     state.open_repo_file(path, source);
+    if state.symbols.is_changed_file() {
+        state.show_changed_symbols(false);
+    }
     let mut rt = runtime(state, true);
     rt.frame(1.0 / 60.0);
     rt
@@ -11652,6 +9087,13 @@ fn symbol_item(rt: &Runtime<AppState>, name: &str) -> usize {
         .iter()
         .position(|item| item.name == name)
         .unwrap_or_else(|| panic!("no symbol named {name}"))
+}
+
+/// The key of the row of the Outline for the changed symbol `name`.
+fn changed_symbol(rt: &Runtime<AppState>, name: &str) -> String {
+    let item = symbol_item(rt, name);
+    assert!(rt.state.symbols.items()[item].change.is_some(), "{name}");
+    crate::symbols_ui::symbol_row_key(item)
 }
 
 fn visible_symbol_names(rt: &Runtime<AppState>) -> Vec<String> {
@@ -11693,14 +9135,13 @@ fn clicking_a_symbol_scrolls_the_code_to_it_in_both_views_and_back_returns() {
     let mut rt = symbols_runtime(&fx, "src/shapes.rs", true);
     assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Source);
     assert!(rt.find(SYMBOL_LIST_KEY).is_some());
-    assert!(rt.find("inspector-scroll").is_some());
     // The cursor of a file's source starts on its first line.
     assert_eq!(cursor_line(&rt), Some((DiffSide::New, 1)));
 
     // Source view: a click on a row of the outline jumps to the symbol's first line, marks
     // the line, stays in Source view and records where the reader was.
     let diagonal = symbol_item(&rt, "diagonal_squared");
-    click_then_frame(&mut rt, &format!("src-ast-sym-{diagonal}"));
+    click_then_frame(&mut rt, &format!("outline-row-{diagonal}"));
     assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Source);
     assert_eq!(cursor_line(&rt), Some((DiffSide::New, 13)));
     assert_eq!(
@@ -11723,7 +9164,7 @@ fn clicking_a_symbol_scrolls_the_code_to_it_in_both_views_and_back_returns() {
         "diagonal_squared"
     );
     assert!(rt.has_focus());
-    assert!(rt.state.symbol_list_focused);
+    assert!(rt.state.outline_has_keyboard());
 
     // The list owns its keys: `k` moves the cursor without moving the code, Enter jumps.
     send_text(&mut rt, "k");
@@ -11759,19 +9200,25 @@ fn clicking_a_symbol_scrolls_the_code_to_it_in_both_views_and_back_returns() {
         Some(area)
     );
 
-    // Diff view: the changed symbols. A removed one goes to its line on the old side.
-    rt.update(|s, _| s.open_repo_file("src/shapes.rs", false));
+    // Changes opens on the symbols that changed. A removed one goes to its line on the old
+    // side.
+    rt.update(|s, _| {
+        s.show_tab(crate::frame_ui::WindowTab::Changes, None);
+        s.open_repo_file("src/shapes.rs", false);
+    });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Diff);
+    rt.update(|s, _| s.show_changed_symbols(true));
+    rt.frame(1.0 / 60.0);
     assert_eq!(
         visible_symbol_names(&rt),
         ["area", "diagonal_squared", "legacy_scale"]
     );
-    let legacy = symbol_item(&rt, "legacy_scale");
-    click_then_frame(&mut rt, &format!("ast-sym-{legacy}"));
+    let legacy = changed_symbol(&rt, "legacy_scale");
+    click_then_frame(&mut rt, &legacy);
     assert_eq!(cursor_line(&rt), Some((DiffSide::Old, 13)));
-    let added = symbol_item(&rt, "diagonal_squared");
-    click_then_frame(&mut rt, &format!("ast-sym-{added}"));
+    let added = changed_symbol(&rt, "diagonal_squared");
+    click_then_frame(&mut rt, &added);
     assert_eq!(cursor_line(&rt), Some((DiffSide::New, 13)));
     rt.update(|s, tx| s.jump_back(Some(tx)));
     rt.frame(1.0 / 60.0);
@@ -11795,7 +9242,7 @@ fn a_click_on_a_symbol_far_down_brings_its_line_into_the_pane() {
     // The row is not built until the list is narrowed to it; then a click on it scrolls.
     rt.update(|s, _| s.set_symbol_filter("item_300"));
     rt.frame(1.0 / 60.0);
-    click_then_frame(&mut rt, &format!("src-ast-sym-{item}"));
+    click_then_frame(&mut rt, &format!("outline-row-{item}"));
     for _ in 0..90 {
         rt.frame(1.0 / 60.0);
     }
@@ -11814,13 +9261,16 @@ fn back_returns_to_a_file_that_is_not_in_the_diff_and_an_old_line_to_the_diff() 
     assert_eq!(visible_symbol_names(&rt), ["first", "second", "third"]);
 
     // Two jumps in the outline of an unchanged file.
-    click_then_frame(&mut rt, "src-ast-sym-1");
-    click_then_frame(&mut rt, "src-ast-sym-2");
+    click_then_frame(&mut rt, "outline-row-1");
+    click_then_frame(&mut rt, "outline-row-2");
     assert_eq!(cursor_line(&rt), Some((DiffSide::New, 9)));
 
     // From a changed file, back opens the unchanged one in Source view at the line left,
     // and leaves no mark of it on the file that was on screen.
-    rt.update(|s, _| s.select_file("src/shapes.rs"));
+    rt.update(|s, _| {
+        s.show_tab(crate::frame_ui::WindowTab::Changes, None);
+        s.select_file("src/shapes.rs");
+    });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Diff);
     rt.update(|s, tx| s.jump_back(Some(tx)));
@@ -11833,13 +9283,16 @@ fn back_returns_to_a_file_that_is_not_in_the_diff_and_an_old_line_to_the_diff() 
 
     // An old-side line is not in the Source view. Jump to the removed `legacy_scale` (old
     // line 13), on to `area`, switch to Source view: back goes to the diff.
-    rt.update(|s, _| s.select_file("src/shapes.rs"));
+    rt.update(|s, _| {
+        s.show_tab(crate::frame_ui::WindowTab::Changes, None);
+        s.select_file("src/shapes.rs");
+    });
     rt.frame(1.0 / 60.0);
-    let legacy = symbol_item(&rt, "legacy_scale");
-    click_then_frame(&mut rt, &format!("ast-sym-{legacy}"));
+    let legacy = changed_symbol(&rt, "legacy_scale");
+    click_then_frame(&mut rt, &legacy);
     assert_eq!(cursor_line(&rt), Some((DiffSide::Old, 13)));
-    let area = symbol_item(&rt, "area");
-    click_then_frame(&mut rt, &format!("ast-sym-{area}"));
+    let area = changed_symbol(&rt, "area");
+    click_then_frame(&mut rt, &area);
     rt.update(|s, _| s.open_repo_file("src/shapes.rs", true));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Source);
@@ -11857,7 +9310,7 @@ fn the_symbol_filter_narrows_the_list_and_enter_jumps_to_the_first_match() {
     let mut rt = symbols_runtime(&fx, "src/shapes.rs", true);
     let total = rt.state.symbols.rows().len();
     assert!(rt.find(SYMBOL_FILTER_INPUT_KEY).is_some());
-    assert!(rt.find("ast-symbol-count").is_none());
+    assert!(rt.find("outline-count").is_none());
 
     // With nothing focused `/` is the window's key: the command palette.
     let slash = KeyEvent {
@@ -11875,23 +9328,24 @@ fn the_symbol_filter_narrows_the_list_and_enter_jumps_to_the_first_match() {
     // On the list `/` puts the caret in the filter field instead.
     rt.update(|_, tx| tx.focus(SYMBOL_LIST_KEY, true));
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.symbol_list_focused);
+    assert!(rt.state.outline_has_keyboard());
     send_text(&mut rt, "/");
     assert!(!rt.state.palette_open);
     assert!(rt.state.symbol_filter.focused);
 
     // Typing narrows the list and leaves the main pane where it was.
+    let highlighted = rt.state.highlighted_line.clone();
     send_text(&mut rt, "per");
     assert_eq!(rt.state.symbol_filter.text, "per");
     assert_eq!(rt.state.symbols.query(), "per");
     assert_eq!(visible_symbol_names(&rt), ["perimeter"]);
     assert_eq!(cursor_line(&rt), Some((DiffSide::New, 1)));
-    assert_eq!(rt.state.highlighted_line, None);
+    assert_eq!(rt.state.highlighted_line, highlighted);
     let perimeter = symbol_item(&rt, "perimeter");
     let area = symbol_item(&rt, "area");
-    assert!(rt.find(&format!("src-ast-sym-{perimeter}")).is_some());
-    assert!(rt.find(&format!("src-ast-sym-{area}")).is_none());
-    assert!(rt.find("ast-symbol-count").is_some());
+    assert!(rt.find(&format!("outline-row-{perimeter}")).is_some());
+    assert!(rt.find(&format!("outline-row-{area}")).is_none());
+    assert!(rt.find("outline-count").is_some());
     assert_eq!(
         rt.state.symbols.match_count_label(),
         Some(format!("1 of {total}"))
@@ -11902,14 +9356,14 @@ fn the_symbol_filter_narrows_the_list_and_enter_jumps_to_the_first_match() {
     assert_eq!(cursor_line(&rt), Some((DiffSide::New, 9)));
     assert_eq!(rt.state.symbols.query(), "per");
     assert!(!rt.state.symbol_filter.focused);
-    assert!(rt.state.symbol_list_focused);
+    assert!(rt.state.outline_has_keyboard());
 
     // On the list, Esc clears the filter.
     send_key(&mut rt, Key::Escape);
     assert_eq!(rt.state.symbols.query(), "");
     assert_eq!(rt.state.symbol_filter.text, "");
     assert_eq!(rt.state.symbols.rows().len(), total);
-    assert!(rt.find(&format!("src-ast-sym-{area}")).is_some());
+    assert!(rt.find(&format!("outline-row-{area}")).is_some());
 
     // The arrows move through the matches while the field has the caret; `j` is typed.
     send_text(&mut rt, "/");
@@ -11927,26 +9381,33 @@ fn the_symbol_filter_narrows_the_list_and_enter_jumps_to_the_first_match() {
     assert_eq!(rt.state.symbols.query(), "");
     assert_eq!(rt.state.symbol_filter.text, "");
     assert!(!rt.state.symbol_filter.focused);
-    assert!(rt.state.symbol_list_focused);
+    assert!(rt.state.outline_has_keyboard());
 
     // A kind prefix keeps the rows of that kind.
     send_text(&mut rt, "/");
     send_text(&mut rt, "fn:");
     assert_eq!(
         visible_symbol_names(&rt),
-        ["area", "perimeter", "diagonal_squared"]
+        ["area", "perimeter", "diagonal_squared", "legacy_scale"]
     );
 
     // The clear button empties the filter too.
-    click_then_frame(&mut rt, "ast-symbol-filter-clear");
+    let clear = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.accessible_name.as_deref() == Some("Clear the search (Esc)"))
+        .expect("a clear button");
+    let [x, y] = rect_center(clear.rect);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.symbols.query(), "");
     assert_eq!(rt.state.symbol_filter.text, "");
 
-    // The filter is cleared when another file is focused, and kept by the other view of the
-    // same file.
+    // The filter is cleared when another file is focused, and kept by the same one.
     rt.update(|s, _| s.set_symbol_filter("area"));
     rt.frame(1.0 / 60.0);
-    rt.update(|s, _| s.open_repo_file("src/shapes.rs", false));
+    rt.update(|s, _| s.open_repo_file("src/shapes.rs", true));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.symbols.query(), "area");
     assert_eq!(visible_symbol_names(&rt), ["area"]);
@@ -11964,7 +9425,6 @@ const INVOICE_CS: &str = "namespace Acme.Platform {\n    class Invoice {\n      
 #[test]
 fn members_are_indented_under_their_type_and_filter_and_jump_by_their_kind() {
     use crate::symbols_ui::{SYMBOL_LIST_KEY, symbol_row_key};
-    use glintdiff_core::symbol_list::SymbolSource;
 
     let fx = create_symbols_fixture();
     std::fs::write(fx.config.repo_path.join("src/Invoice.cs"), INVOICE_CS).unwrap();
@@ -11974,23 +9434,28 @@ fn members_are_indented_under_their_type_and_filter_and_jump_by_their_kind() {
         ["Invoice", "Invoice", "~Invoice", "Total", "Send"]
     );
 
-    // The outline indents the members under their class: each card starts further right and
-    // is narrower by the same amount, so its centre moves by half the indentation.
-    let card_x = |rt: &Runtime<AppState>, item: usize| {
-        let key = format!("{}-card", symbol_row_key(SymbolSource::Outline, item));
-        rt.find(&key).unwrap_or_else(|| panic!("no {key}")).0
+    // The outline indents the members under their class.
+    let name_x = |rt: &Runtime<AppState>, item: usize| {
+        let key = symbol_row_key(item);
+        let elements = rt.elements();
+        let row = elements
+            .iter()
+            .position(|e| e.key.as_deref() == Some(&key))
+            .unwrap_or_else(|| panic!("no {key}"));
+        let first = elements.iter().find(|e| e.parent == Some(row));
+        first.expect("what the row says").rect[0]
     };
-    let class = card_x(&rt, 0);
+    let class = name_x(&rt, 0);
     for member in 1..5 {
-        let shift = card_x(&rt, member) - class;
+        let shift = name_x(&rt, member) - class;
         assert!(
-            (shift - 6.0).abs() < 0.01,
+            (shift - 12.0).abs() < 0.01,
             "member {member} moved by {shift}"
         );
     }
 
-    // A kind prefix keeps the members of that kind, each named with its class and no longer
-    // indented, and Enter jumps to the first.
+    // A kind prefix keeps the members of that kind under their class, and Enter jumps to the
+    // first.
     rt.update(|_, tx| tx.focus(SYMBOL_LIST_KEY, true));
     rt.frame(1.0 / 60.0);
     for (filter, name, line) in [
@@ -12000,17 +9465,11 @@ fn members_are_indented_under_their_type_and_filter_and_jump_by_their_kind() {
     ] {
         send_text(&mut rt, "/");
         send_text(&mut rt, filter);
-        assert_eq!(visible_symbol_names(&rt), [name], "{filter}");
-        assert_eq!(rt.state.symbols.qualifier(0).as_deref(), Some("Invoice."));
-        let item = rt.state.symbols.rows()[0].item;
-        assert!(
-            rt.find(&format!(
-                "{}-card",
-                symbol_row_key(SymbolSource::Outline, item)
-            ))
-            .is_some()
-        );
-        assert!((card_x(&rt, item) - class).abs() < 0.01, "{filter}");
+        assert_eq!(visible_symbol_names(&rt), ["Invoice", name], "{filter}");
+        let item = rt.state.symbols.selected().map(|item| item.name.clone());
+        assert_eq!(item.as_deref(), Some(name), "{filter}");
+        let item = rt.state.symbols.rows()[1].item;
+        assert!((name_x(&rt, item) - class - 12.0).abs() < 0.01, "{filter}");
         send_key(&mut rt, Key::Enter);
         assert_eq!(cursor_line(&rt), Some((DiffSide::New, line)), "{filter}");
         // Esc on the list clears the filter for the next one.
@@ -12024,9 +9483,9 @@ fn a_symbol_filter_without_matches_says_so_and_enter_does_nothing() {
     use crate::symbols_ui::SYMBOL_LIST_KEY;
 
     let fx = create_symbols_fixture();
-    let mut rt = symbols_runtime(&fx, "src/shapes.rs", false);
+    let mut rt = symbols_runtime(&fx, "src/shapes.rs", true);
     let before = cursor_line(&rt);
-    assert!(rt.find("ast-symbols-empty").is_none());
+    assert!(rt.find("outline-empty").is_none());
 
     rt.update(|_, tx| tx.focus(SYMBOL_LIST_KEY, true));
     rt.frame(1.0 / 60.0);
@@ -12037,8 +9496,8 @@ fn a_symbol_filter_without_matches_says_so_and_enter_does_nothing() {
         rt.state.symbols.empty_message().as_deref(),
         Some("No symbols match \"zzz\".")
     );
-    assert!(rt.find("ast-symbols-empty").is_some());
-    assert!(rt.find("ast-sym-0").is_none());
+    assert!(rt.find("outline-empty").is_some());
+    assert!(rt.find("outline-row-0").is_none());
 
     send_key(&mut rt, Key::Enter);
     assert_eq!(cursor_line(&rt), before);
@@ -12046,17 +9505,17 @@ fn a_symbol_filter_without_matches_says_so_and_enter_does_nothing() {
     assert!(rt.state.symbol_filter.focused);
 
     send_key(&mut rt, Key::Escape);
-    assert!(rt.find("ast-symbols-empty").is_none());
-    assert!(rt.find("ast-sym-0").is_some());
+    assert!(rt.find("outline-empty").is_none());
+    assert!(rt.find("outline-row-0").is_some());
 
     // A file without symbols says that instead of showing an empty panel.
-    rt.update(|s, _| s.symbols.show_changed("src/shapes.rs", &[]));
+    rt.update(|s, _| s.symbols.show_file("src/shapes.rs", &[], Some(&[])));
     rt.frame(1.0 / 60.0);
     assert_eq!(
         rt.state.symbols.empty_message().as_deref(),
-        Some("No changed AST symbols in this file.")
+        Some("No symbols in this file.")
     );
-    assert!(rt.find("ast-symbols-empty").is_some());
+    assert!(rt.find("outline-empty").is_some());
 }
 
 #[test]
@@ -12073,12 +9532,12 @@ fn a_long_symbol_list_builds_only_the_rows_near_the_viewport() {
             .filter(|e| {
                 e.key
                     .as_deref()
-                    .is_some_and(|k| k.starts_with("src-ast-sym-"))
+                    .is_some_and(|k| k.starts_with("outline-row-"))
             })
             .count()
     };
-    assert!(rt.find("src-ast-sym-0").is_some());
-    assert!(rt.find("src-ast-sym-399").is_none());
+    assert!(rt.find("outline-row-0").is_some());
+    assert!(rt.find("outline-row-399").is_none());
     let at_top = built(&rt);
     assert!(at_top > 0 && at_top < 200, "{at_top} of 400 rows built");
 
@@ -12091,8 +9550,8 @@ fn a_long_symbol_list_builds_only_the_rows_near_the_viewport() {
         rt.frame(1.0 / 60.0);
     }
     assert_eq!(rt.state.symbols.cursor(), 399);
-    assert!(rt.find("src-ast-sym-399").is_some());
-    assert!(rt.find("src-ast-sym-0").is_none());
+    assert!(rt.find("outline-row-399").is_some());
+    assert!(rt.find("outline-row-0").is_none());
     let at_end = built(&rt);
     assert!(at_end > 0 && at_end < 200, "{at_end} of 400 rows built");
 }
@@ -12181,10 +9640,10 @@ fn switching_files_quickly_ends_on_the_last_file_selected() {
     let mut state = background_state(&fx);
 
     for _ in 0..6 {
-        state.select_adjacent_file(1);
-        state.select_adjacent_file(-1);
+        state.open_repo_file(PRICING_TEST, false);
+        state.open_repo_file(PRICING, false);
     }
-    state.select_adjacent_file(1);
+    state.open_repo_file(PRICING_TEST, false);
     assert_eq!(state.selected_path.as_deref(), Some(PRICING_TEST));
     assert_eq!(state.outstanding_requests(), 13);
     // Whatever arrives on the way, the pane never shows a file other than the first one and
@@ -12564,6 +10023,8 @@ fn gg_goes_to_the_top_and_another_file_starts_at_its_top() {
     // of the pane that has it.
     scroll_main_to(&mut rt, 900.0);
     assert_eq!(offset(&rt), 900.0);
+    window_key(&mut rt, Key::Tab, plain());
+    assert!(rt.state.outline_has_keyboard());
     window_key(&mut rt, Key::Tab, plain());
     assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
     assert_eq!(offset(&rt), 900.0, "moving the focus scrolls nothing");
@@ -13176,7 +10637,7 @@ fn a_truncated_file_shows_its_comments_under_the_notice_until_it_is_loaded_whole
     let card = |id: i64| format!("inline-comment-{id}");
 
     // Both are listed under the notice, whatever they are anchored to.
-    let notice = rect_of_text_starting(&rt, "Large file not loaded");
+    let notice = rect_of_text_starting(&rt, "This file is large (");
     let (file_top, file_height) = span_of_key(&rt, &card(on_file)).expect("the file comment");
     let (line_top, _) = span_of_key(&rt, &card(on_line)).expect("the comment on line 1");
     assert!(file_top >= notice[1] + notice[3], "under the notice");
@@ -13321,7 +10782,7 @@ fn closing_or_replacing_the_repository_gives_back_what_its_review_kept() {
     assert!(rt.state.no_repository);
     assert_eq!(trims(&rt), 1, "once, however many frames follow");
 
-    // Opening one from the start page leaves no repository behind; replacing the one on
+    // Opening one from Home leaves no repository behind; replacing the one on
     // screen does.
     rt.update(|s, _| s.open_repository(fx.config.repo_path.clone()));
     settle_frames(&mut rt);
@@ -13615,13 +11076,14 @@ fn load_anyway_holds_whatever_loads_the_file_again() {
     state.toggle_full_context();
     whole(&state, "hunks again");
 
-    // A setting previewed and taken back.
+    // A setting changed and reset.
     state.open_settings();
-    state.settings.draft.diff.context_lines += 2;
-    state.apply_settings_live_preview(false);
-    whole(&state, "a previewed setting");
-    state.cancel_settings();
-    whole(&state, "the setting taken back");
+    let lines = glintdiff_core::settings_changes::SettingId::ContextLines;
+    assert!(state.change_setting(lines, |c| c.diff.context_lines += 2));
+    whole(&state, "a changed setting");
+    state.reset_setting_row(&crate::settings::RowRef::Setting(lines));
+    state.close_settings();
+    whole(&state, "the setting reset");
 
     // Its Source view is the same file, whole; and back.
     state.toggle_diff_source_mode();
@@ -13681,13 +11143,14 @@ fn only_the_file_asked_for_is_loaded_over_the_limit_in_the_desktop_app() {
     cut_off(&state, "its source view");
     state.toggle_diff_source_mode();
 
-    // Not for a setting that is previewed or taken back either.
+    // Not for a setting that is changed or reset either.
     state.open_settings();
-    state.settings.draft.diff.context_lines += 2;
-    state.apply_settings_live_preview(false);
-    cut_off(&state, "a previewed setting");
-    state.cancel_settings();
-    cut_off(&state, "the setting taken back");
+    let lines = glintdiff_core::settings_changes::SettingId::ContextLines;
+    assert!(state.change_setting(lines, |c| c.diff.context_lines += 2));
+    cut_off(&state, "a changed setting");
+    state.reset_setting_row(&crate::settings::RowRef::Setting(lines));
+    state.close_settings();
+    cut_off(&state, "the setting reset");
 
     // And a file that is not in the change set, in Source view.
     state.open_repo_file(UNTOUCHED_LARGE, true);
@@ -13881,10 +11344,7 @@ fn an_image_preview_says_that_the_file_has_comments() {
     });
     settle_frames(&mut rt);
     assert!(rt.state.preview.active);
-    assert_eq!(
-        note(&rt).as_deref(),
-        Some("1 comment on this file · M to read")
-    );
+    assert_eq!(note(&rt).as_deref(), Some("1 comment on this file"));
     let first = rt.state.all_comments[0].id;
     assert_eq!(rt.state.all_comments[0].anchor_kind, AnchorKind::File);
     assert!(
@@ -13901,26 +11361,37 @@ fn an_image_preview_says_that_the_file_has_comments() {
     });
     settle_frames(&mut rt);
     assert!(rt.state.preview.active);
-    assert_eq!(
-        note(&rt).as_deref(),
-        Some("1 comment on this file · M to read")
-    );
+    assert_eq!(note(&rt).as_deref(), Some("1 comment on this file"));
     rt.update(|s, _| s.resolve_comment(first));
     settle_frames(&mut rt);
     assert_eq!(
         note(&rt).as_deref(),
-        Some("1 comment on this file, 1 resolved · M to read")
+        Some("1 comment on this file, 1 resolved")
     );
     let second = store_file_comment(&rt.state, IMAGE, "And the old one was red.");
     rt.update(|s, _| s.reload_repo());
     settle_frames(&mut rt);
     assert_eq!(
         note(&rt).as_deref(),
-        Some("2 comments on this file, 1 resolved · M to read")
+        Some("2 comments on this file, 1 resolved")
     );
 
-    // Pressing the note does what `M` does: the placeholder, with the comments under it.
+    // Pressing the note opens the comments beside the picture, which stays.
+    assert!(!rt.state.shows_panel_tab(InspectorTab::Comments));
     click_then_frame(&mut rt, COMMENTS_NOTE_KEY);
+    settle_frames(&mut rt);
+    assert!(rt.state.preview.active);
+    assert!(rt.state.shows_panel_tab(InspectorTab::Comments));
+    let on_file = rt.state.focused.as_ref().unwrap().comments[0].id;
+    assert_eq!(rt.state.comment_cursor, Some(CommentKey::Local(on_file)));
+    for id in [first, second] {
+        let card = crate::comments_ui::comment_card_key(id);
+        assert!(rt.find(&card).is_some(), "{card}");
+    }
+
+    // `M` leads to the placeholder, with the comments under it.
+    rt.update(|s, _| s.inspector_open = false);
+    window_key(&mut rt, Key::Text("M".into()), shift());
     settle_frames(&mut rt);
     assert!(!rt.state.preview.active);
     assert_eq!(note(&rt), None);
@@ -14148,8 +11619,9 @@ fn the_mode_is_remembered_and_only_a_changed_image_has_it() {
         assert!(rt.find(key).is_some(), "missing {key}");
     }
     assert!(rt.find("compare-frame").is_none());
+    let caption = |side: &str| text_of_key(&rt, &format!("preview-caption-{side}"));
     assert!(
-        text_of_key(&rt, "preview-image-facts").starts_with("Change: 8×6 → 12×4 · "),
+        caption("old").contains(" · 8×6 · ") && caption("new").contains(" · 12×4 · "),
         "the size change is said above the pictures"
     );
 
@@ -14365,7 +11837,7 @@ fn the_stacked_modes_share_one_zoom_and_the_stage_keeps_its_place() {
     let stage_top = rect(&rt, "preview-stage-old")[1];
     assert_eq!(
         text_of_key(&rt, COMMENTS_NOTE_KEY),
-        "1 comment on this file · M to read"
+        "1 comment on this file"
     );
 
     // Every other mode: the note about the comments is where it was, so is the bar, and the
@@ -14396,10 +11868,10 @@ fn the_stacked_modes_share_one_zoom_and_the_stage_keeps_its_place() {
         settle_comparison(&mut rt);
         assert!(zoomed(&rt), "{:?}", compare_mode(&rt));
     }
-    // Fit and the button of the bar act on it too.
+    // Fit and the button on the stage act on it too.
     window_key(&mut rt, Key::Text("0".into()), plain());
     assert!(!zoomed(&rt));
-    click(&mut rt, "btn-zoom-in");
+    press_on_stage(&mut rt, "compare-stage", "Zoom in");
     settle_frames(&mut rt);
     assert!(zoomed(&rt));
     rt.update(|s, tx| s.zoom_preview(ZoomStep::Fit, tx));
@@ -14506,9 +11978,9 @@ fn a_picture_is_fitted_stepped_shown_at_its_own_size_and_panned_about_the_middle
         shows(&mut rt, 1.25, [40.0, 30.0], "panned");
 
         // 100% is one pixel per point, whatever was zoomed or panned before, and in the middle.
-        window_key(&mut rt, Key::Text("1".into()), plain());
+        window_key(&mut rt, Key::Text("*".into()), plain());
         shows(&mut rt, own_size, [0.0; 2], "at its own size");
-        window_key(&mut rt, Key::Text("1".into()), plain());
+        window_key(&mut rt, Key::Text("*".into()), plain());
         shows(&mut rt, own_size, [0.0; 2], "at its own size again");
         window_key(&mut rt, Key::Text("0".into()), plain());
         shows(&mut rt, 1.0, [0.0; 2], "fitted again");
@@ -14520,8 +11992,8 @@ fn a_picture_is_fitted_stepped_shown_at_its_own_size_and_panned_about_the_middle
         shows(&mut rt, 0.25, [0.0; 2], "as small as it goes");
         click(&mut rt, "btn-zoom-actual");
         shows(&mut rt, own_size, [0.0; 2], "100% from the bar");
-        click(&mut rt, "btn-zoom-fit");
-        shows(&mut rt, 1.0, [0.0; 2], "fit from the bar");
+        press_on_stage(&mut rt, stage_key, "Fit");
+        shows(&mut rt, 1.0, [0.0; 2], "fit from the stage");
 
         // Another width of the pane fits the picture to it.
         rt.update(|s, _| s.nav_open = false);
@@ -14661,7 +12133,7 @@ fn the_comparison_keys_are_text_in_a_field_and_the_difference_follows_the_file()
         assert_eq!(rt.state.preview.compare.swipe(), 0.5);
     };
 
-    // In the command palette, the comment composer and the filter of the symbol list the
+    // In the command palette, the comment composer and the summary of a review the
     // keys are what they type.
     press(&mut rt, Key::Command('k'), command());
     assert!(rt.state.palette_open);
@@ -14684,20 +12156,20 @@ fn the_comparison_keys_are_text_in_a_field_and_the_difference_follows_the_file()
     assert!(!rt.state.composer_open);
 
     rt.update(|s, _| {
-        s.inspector_open = true;
-        s.inspector_tab = crate::InspectorTab::AstSymbols;
+        s.external.pull_request = Some(sample_pull_request());
+        s.open_publish_modal();
     });
     rt.frame(1.0 / 60.0);
-    rt.update(|_, tx| tx.focus(crate::symbols_ui::SYMBOL_FILTER_INPUT_KEY, false));
+    rt.update(|_, tx| tx.focus(crate::PUBLISH_INPUT_KEY, false));
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.symbol_filter.focused);
     for key in ["I", "<", ">"] {
         text_key(&mut rt, key);
     }
-    assert_eq!(rt.state.symbol_filter.text, "I<>");
+    assert_eq!(rt.state.publish_summary.text, "I<>");
     untouched(&rt);
     rt.update(|s, tx| {
-        s.set_symbol_filter("");
+        s.publish_summary = rune::TextEdit::default();
+        s.close_side_form();
         s.inspector_open = false;
         tx.blur();
     });
@@ -14910,7 +12382,7 @@ fn the_scenes_show_a_binary_file_with_comments_and_change_no_other_file() {
     assert!(rt.state.preview.active);
     assert_eq!(
         text_of_key(&rt, COMMENTS_NOTE_KEY),
-        "2 comments on this file · M to read"
+        "2 comments on this file"
     );
     assert!(rt.state.all_comments.is_empty());
 
@@ -15334,6 +12806,7 @@ fn navigator_rows_show_their_file_as_it_is_now_and_move_only_when_asked() {
     rt.update(|s, _| {
         let entry = s.entries.iter_mut().find(|e| e.stat.path == last).unwrap();
         entry.stat.additions = 98_765;
+        s.nav_values_changed();
     });
     settle_frames(&mut rt);
     assert!(drawn_text(&rt).contains("+98765"));
@@ -15551,12 +13024,17 @@ fn a_very_long_line_is_drawn_to_a_limit_and_says_when_the_rest_is_changed() {
     rt.update(|s, _| s.open_repo_file(BUNDLE, true));
     settle_frames(&mut rt);
     assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Source);
-    assert_eq!(
-        cut_line_notes(&rt),
-        [(limit, plain.clone()), (limit, plain.clone())]
-    );
-    // The short line between them is drawn as ever.
+    assert_eq!(cut_line_notes(&rt), [(limit, plain.clone())]);
+    // The first line is one name that goes on over many lines, so the others are below the pane:
+    // the short one, drawn as ever, and the other long one.
+    let below = rt.state.source_line_key(2);
+    rt.update(|_, tx| tx.scroll_into_view(below));
+    settle_frames(&mut rt);
     assert!(drawn_text(&rt).contains("let version = 2;"));
+    let below = rt.state.source_line_key(3);
+    rt.update(|_, tx| tx.scroll_into_view(below));
+    settle_frames(&mut rt);
+    assert!(cut_line_notes(&rt).contains(&(limit, plain)));
 }
 
 fn sample_pull_request() -> glintdiff_core::providers::PullRequestInfo {
@@ -15892,7 +13370,7 @@ fn show_all_files_lists_in_the_background() {
     let fx = create_fixture();
     let mut rt = runtime(background_state(&fx), true);
 
-    rt.update(|s, _| s.set_nav_scope(crate::NavScope::AllFiles));
+    rt.update(|s, _| s.show_tab(crate::frame_ui::WindowTab::Code, None));
     rt.frame(1.0 / 60.0);
     assert!(rt.state.is_listing_repo_files());
     assert!(rt.state.repo_files.is_empty());
@@ -15906,10 +13384,21 @@ fn show_all_files_lists_in_the_background() {
     assert_eq!(rt.state.repo_files, vec![PRICING, PRICING_TEST]);
 }
 
+/// The review has the sample pull request, on screen and as a sync stores it.
+fn has_sample_pull_request(state: &mut AppState) {
+    let pr = sample_pull_request();
+    let ws = state.workspace.as_ref().unwrap();
+    ws.store.upsert_pr_cache(ws.session.id, &pr).unwrap();
+    state.external.pull_request = Some(pr);
+}
+
 #[test]
 fn a_review_is_published_once_and_the_sync_runs_once() {
     let fx = create_fixture();
     let mut state = background_state(&fx);
+    // A sync shows the Overview, which reads what it needs from the repository once.
+    state.show_tab(crate::frame_ui::WindowTab::Overview, None);
+    state.settle();
 
     // The pull request is synced on the worker; a second press while it runs adds nothing.
     state.sync_external();
@@ -15928,17 +13417,17 @@ fn a_review_is_published_once_and_the_sync_runs_once() {
         state.status_message
     );
 
-    // Publishing needs the explicit confirmation of the dialog, as before.
-    state.external.pull_request = Some(sample_pull_request());
+    // Publishing needs the button of the form.
+    has_sample_pull_request(&mut state);
     state.open_publish_modal();
     assert!(state.publish_open);
     state.publish_summary = rune::TextEdit::new("Looks good.");
-    state.submit_publish_review();
+    state.send_review(&state.review_to_send());
     assert!(state.is_publishing());
     assert!(!state.publish_open);
     assert_eq!(state.outstanding_requests(), 1);
 
-    // While that review is on its way the dialog does not open and nothing is sent again.
+    // While that review is on its way the form does not open and nothing is sent again.
     state.open_publish_modal();
     assert!(!state.publish_open);
     assert_eq!(
@@ -15946,9 +13435,9 @@ fn a_review_is_published_once_and_the_sync_runs_once() {
         Some("A review is already being published.")
     );
     state.publish_open = true;
-    state.submit_publish_review();
+    state.send_review(&state.review_to_send());
     assert_eq!(state.outstanding_requests(), 1, "one review, sent once");
-    assert!(!state.publish_open);
+    state.publish_open = false;
 
     // The outcome is reported as before. The fixture has no remote, so nothing leaves the
     // machine: the provider refuses before any request.
@@ -15958,12 +13447,13 @@ fn a_review_is_published_once_and_the_sync_runs_once() {
         state.status_message.as_deref(),
         Some(
             "Publish failed: config error: repository has no Git remote configured for PR \
-             publishing"
+             publishing · Your summary is kept (P)."
         )
     );
-    // After the answer the dialog opens again.
+    // After the answer the form opens again, with the text that did not get there.
     state.open_publish_modal();
     assert!(state.publish_open);
+    assert_eq!(state.publish_summary.text, "Looks good.");
 }
 
 #[test]
@@ -16044,7 +13534,10 @@ fn a_file_the_review_does_not_change_takes_no_new_comment() {
     );
 
     // The changed file takes one in its Source view and in its diff.
-    rt.update(|s, _| s.open_repo_file(PRICING_TEST, true));
+    rt.update(|s, _| {
+        s.show_tab(crate::frame_ui::WindowTab::Changes, None);
+        s.open_repo_file(PRICING_TEST, true);
+    });
     rt.frame(1.0 / 60.0);
     window_key(&mut rt, Key::Text("c".into()), plain());
     assert!(rt.state.composer_open);
@@ -16159,15 +13652,24 @@ fn the_worker_wakes_the_window_and_the_poll_hook_applies_the_answer() {
     assert_eq!(rt.state.selected_path.as_deref(), Some(PRICING_TEST));
 
     // The worker asks for a frame once it has answered; that frame's poll applies the answer.
+    // The worker queues an answer and wakes the window after that, so the wake for the file the
+    // test started with can come this late: the first wake need not be the one for this file. A
+    // frame is drawn for a wake only, as a window does.
     let waited = std::time::Instant::now();
-    while woken.load(Ordering::SeqCst) == 0 {
+    let mut seen = 0;
+    while seen == 0 || focused_path(&rt.state) != Some(PRICING_TEST) || rt.state.is_loading() {
         assert!(
             waited.elapsed() < std::time::Duration::from_secs(30),
-            "the worker never woke the window"
+            "the worker never woke the window for its answer"
         );
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        let now = woken.load(Ordering::SeqCst);
+        if now == seen {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            continue;
+        }
+        seen = now;
+        rt.frame(1.0 / 60.0);
     }
-    rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
     assert_eq!(focused_path(&rt.state), Some(PRICING_TEST));
     assert!(!rt.state.is_loading());
@@ -16454,7 +13956,7 @@ fn the_change_list_asked_for_during_a_reload_comes_with_the_reload() {
     assert!(!state.publish_open);
     assert_eq!(
         state.status_message.as_deref(),
-        Some("The review is being reloaded. Publish when it is done.")
+        Some("The review is being reloaded. Finish it when that is done.")
     );
     state.settle();
 
@@ -16646,6 +14148,9 @@ fn the_window_draws_before_the_change_list_and_stats_fill_in_place() {
     let texts = frame_texts(&rt);
     assert!(texts.iter().any(|t| t == "Listing changes..."), "{texts:?}");
     assert!(!texts.iter().any(|t| t.contains("pricing")));
+    // Nothing is counted yet and there is no file to choose.
+    assert!(!texts.iter().any(|t| t.ends_with(" reviewed")), "{texts:?}");
+    assert!(!texts.iter().any(|t| t.contains("a file")), "{texts:?}");
 
     // The list arrives: every row, with a mark where its line counts will be. Its first
     // file and the stats are asked for.
@@ -16947,7 +14452,9 @@ fn ringed_panes(rt: &Runtime<AppState>) -> Vec<String> {
         NAV_PANE_KEY,
         MAIN_PANE_KEY,
         MAIN_PANE_EMPTY_KEY,
+        crate::focus_ui::OVERVIEW_PANE_KEY,
         SIDE_PANEL_KEY,
+        crate::symbols_ui::OUTLINE_KEY,
     ];
     let elements = rt.elements();
     elements
@@ -16958,6 +14465,11 @@ fn ringed_panes(rt: &Runtime<AppState>) -> Vec<String> {
                 && e.border_color == Some(ring)
         })
         .filter_map(|ring| elements[ring.parent?].key.clone())
+        // The files are the part of the left pane above the Outline.
+        .map(|key| match key == crate::symbols_ui::FILES_PART_KEY {
+            true => NAV_PANE_KEY.to_string(),
+            false => key,
+        })
         .filter(|key| panes.contains(&key.as_str()))
         .collect()
 }
@@ -17046,6 +14558,8 @@ fn main_offset(rt: &Runtime<AppState>) -> f32 {
 
 #[test]
 fn tab_cycles_the_keyboard_through_the_panes_that_show() {
+    use crate::symbols_ui::OUTLINE_KEY;
+
     let fx = create_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
     state.inspector_open = true;
@@ -17059,46 +14573,46 @@ fn tab_cycles_the_keyboard_through_the_panes_that_show() {
     assert_eq!(ringed_panes(&rt), [NAV_PANE_KEY]);
 
     // Each pane is named for assistive technology.
-    assert_eq!(accessible(&rt, NAV_PANE_KEY).1, "File navigator");
+    assert_eq!(accessible(&rt, NAV_PANE_KEY).1, "Files");
     assert_eq!(accessible(&rt, MAIN_PANE_KEY).1, "Diff");
     assert_eq!(accessible(&rt, SIDE_PANEL_KEY).1, "Side panel");
 
-    // `Tab`: navigator, main pane, side panel and round again. Rune's focus goes along, so
+    // `Tab`: navigator, Outline, main pane, side panel and round again. Rune's focus goes along, so
     // the pane is what assistive technology hears as focused.
     let offset = main_offset(&rt);
     let steps = [
+        (plain(), FocusPane::Files, OUTLINE_KEY),
         (plain(), FocusPane::Diff, MAIN_PANE_KEY),
         (plain(), FocusPane::Inspector, SIDE_PANEL_KEY),
         (plain(), FocusPane::Files, NAV_PANE_KEY),
         (shift(), FocusPane::Inspector, SIDE_PANEL_KEY),
         (shift(), FocusPane::Diff, MAIN_PANE_KEY),
+        (shift(), FocusPane::Files, OUTLINE_KEY),
         (shift(), FocusPane::Files, NAV_PANE_KEY),
     ];
     for (mods, pane, key) in steps {
         press(&mut rt, Key::Tab, mods);
         assert_eq!(rt.state.focused_pane(), pane);
         assert_eq!(ringed_panes(&rt), [key], "the ring is around {pane:?} only");
-        assert_eq!(rune_focus(&rt).as_deref(), Some(key));
+        // In the Outline the list is the control that takes the keyboard.
+        let control = match key {
+            OUTLINE_KEY => crate::symbols_ui::SYMBOL_LIST_KEY,
+            _ => key,
+        };
+        assert_eq!(rt.state.outline_has_keyboard(), key == OUTLINE_KEY);
+        assert_eq!(rune_focus(&rt).as_deref(), Some(control));
         assert_eq!(main_offset(&rt), offset, "moving the focus scrolls nothing");
         assert_eq!(rt.state.selected_path.as_deref(), Some(PRICING));
     }
 
-    // On the AST Symbols tab the list is the control that takes the keyboard.
-    rt.update(|s, _| s.inspector_tab = crate::InspectorTab::AstSymbols);
-    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| {
+        s.show_tab(crate::frame_ui::WindowTab::Changes, None);
+        s.show_inspector_tab(crate::InspectorTab::Comments);
+        s.focus = FocusPane::Files;
+    });
+    rest(&mut rt);
     press(&mut rt, Key::Tab, shift());
     assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
-    assert_eq!(
-        rune_focus(&rt).as_deref(),
-        Some(crate::symbols_ui::SYMBOL_LIST_KEY)
-    );
-    assert_eq!(ringed_panes(&rt), [SIDE_PANEL_KEY]);
-    // And `Tab` leaves it for the next pane, like any other.
-    press(&mut rt, Key::Tab, plain());
-    assert_eq!(rt.state.focused_pane(), FocusPane::Files);
-    press(&mut rt, Key::Tab, shift());
-    assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
-
     // A pane that is hidden while it has the keyboard hands it to the main pane, and does
     // not take it back when it shows again.
     text_key(&mut rt, "i");
@@ -17109,8 +14623,9 @@ fn tab_cycles_the_keyboard_through_the_panes_that_show() {
     assert!(rt.state.inspector_open);
     assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
 
-    // A hidden pane is skipped, both ways.
+    // A hidden pane is skipped, both ways, and so is an Outline that was put away.
     text_key(&mut rt, "i");
+    rt.update(|s, _| s.toggle_outline());
     press(&mut rt, Key::Tab, plain());
     assert_eq!(rt.state.focused_pane(), FocusPane::Files);
     press(&mut rt, Key::Tab, plain());
@@ -17158,19 +14673,17 @@ fn a_click_in_a_pane_gives_it_the_keyboard() {
     assert_eq!(rt.state.focused_pane(), FocusPane::Files);
 
     // A click on a line makes it the cursor line and gives the main pane the keyboard.
-    let line = crate::diff_line_element_key(DiffLayoutMode::SideBySide, DiffSide::New, 3);
+    let line = crate::diff_line_element_key(DiffLayoutMode::Unified, DiffSide::New, 3);
     click(&mut rt, &line);
     rest(&mut rt);
     assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
     assert_eq!(ringed_panes(&rt), [MAIN_PANE_KEY]);
     assert_eq!(cursor_line(&rt), Some((DiffSide::New, 3)));
-    assert_cursor_is_marked(&rt, Some(DiffLayoutMode::SideBySide));
+    assert_cursor_is_marked(&rt, Some(DiffLayoutMode::Unified));
 
-    // A click on a control of the side panel: the control does what it does, and the panel
-    // has the keyboard.
-    click(&mut rt, "tab-pr-jira");
+    // A click on the side panel gives it the keyboard.
+    click(&mut rt, "panel-heading");
     rest(&mut rt);
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::PrAndIssues);
     assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
     assert_eq!(ringed_panes(&rt), [SIDE_PANEL_KEY]);
 
@@ -17218,6 +14731,16 @@ fn the_keys_that_move_go_to_the_pane_that_has_the_keyboard() {
     assert_eq!(focused_path(&rt.state), Some(LONG));
     let cursor = cursor_line(&rt);
     assert_eq!(cursor, Some((DiffSide::New, 100)));
+
+    // In the Outline below the files they go over its symbols: neither the selection nor the
+    // cursor line moves.
+    press(&mut rt, Key::Tab, plain());
+    assert!(rt.state.outline_has_keyboard());
+    for text in ["j", "k", "G"] {
+        text_key(&mut rt, text);
+        assert_eq!(selected(&rt), LONG);
+        assert_eq!(cursor_line(&rt), cursor);
+    }
 
     // In the main pane the same keys move the cursor line, and the selection stays.
     press(&mut rt, Key::Tab, plain());
@@ -17690,7 +15213,7 @@ fn keys_on_the_cursor_row_are_refused_while_the_pane_shows_something_else() {
         rest(&mut rt);
     }
 
-    // Once the rows are drawn the key acts.
+    // Once the rows are drawn the key acts, and the file is read again with its mark.
     text_key(&mut rt, "x");
     rt.update(|s, _| s.settle());
     rest(&mut rt);
@@ -17958,9 +15481,8 @@ fn c_comments_on_the_cursor_line_and_brings_it_into_view() {
 fn n_p_and_the_keys_that_move_are_text_in_a_field() {
     let fx = create_symbols_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
-    state.inspector_open = true;
-    state.inspector_tab = crate::InspectorTab::AstSymbols;
-    state.select_file("src/shapes.rs");
+    state.show_tab(crate::frame_ui::WindowTab::Code, None);
+    state.open_repo_file("src/shapes.rs", true);
     let mut rt = window_runtime(state);
     rt.poll = Some(crate::poll_state);
     rest(&mut rt);
@@ -17971,7 +15493,7 @@ fn n_p_and_the_keys_that_move_are_text_in_a_field() {
         assert_eq!(rt.state.selected_path, selected);
     };
 
-    // The filter field of the AST Symbols tab.
+    // The search field of the Outline.
     rt.update(|_, tx| tx.focus(crate::symbols_ui::SYMBOL_FILTER_INPUT_KEY, false));
     rt.frame(1.0 / 60.0);
     assert!(rt.state.symbol_filter.focused);
@@ -17988,6 +15510,14 @@ fn n_p_and_the_keys_that_move_are_text_in_a_field() {
     rt.frame(1.0 / 60.0);
 
     // The comment composer.
+    rt.update(|s, _| s.show_tab(crate::frame_ui::WindowTab::Changes, None));
+    rest(&mut rt);
+    let cursor = cursor_line(&rt);
+    let selected = rt.state.selected_path.clone();
+    let untouched = |rt: &Runtime<AppState>| {
+        assert_eq!(cursor_line(rt), cursor);
+        assert_eq!(rt.state.selected_path, selected);
+    };
     text_key(&mut rt, "c");
     assert!(rt.state.composer_open);
     for key in ["n", "p", "j", "k", "x"] {
@@ -18018,11 +15548,13 @@ fn n_p_and_the_keys_that_move_are_text_in_a_field() {
 
     // With the dialogs closed the keys are the window's again.
     press(&mut rt, Key::Tab, plain());
+    assert!(rt.state.outline_has_keyboard());
+    press(&mut rt, Key::Tab, plain());
     assert_ne!(rt.state.focused_pane(), pane);
 }
 
 #[test]
-fn the_side_panel_takes_the_keys_of_its_tab() {
+fn the_outline_takes_the_keys_of_the_left_pane() {
     let fx = create_symbols_fixture();
     let mut rt = symbols_runtime(&fx, "src/shapes.rs", true);
     rt.on_key = Some(handle_key);
@@ -18030,9 +15562,11 @@ fn the_side_panel_takes_the_keys_of_its_tab() {
     rest(&mut rt);
     let cursor = cursor_line(&rt);
 
-    // The side panel has the keyboard and Rune has focused nothing in it, as after a dialog
-    // closed: the keys still reach the list of the AST Symbols tab.
-    rt.update(|s, _| s.focus = FocusPane::Inspector);
+    // The Outline has the keyboard and Rune has focused nothing in it, as after a dialog
+    // closed: the keys still reach its list.
+    rt.update(|s, _| s.go_to_outline());
+    rest(&mut rt);
+    rt.update(|_, tx| tx.blur());
     rt.frame(1.0 / 60.0);
     assert_eq!(rune_focus(&rt), None);
     assert_eq!(rt.state.symbols.cursor(), 0);
@@ -18061,9 +15595,9 @@ fn the_side_panel_takes_the_keys_of_its_tab() {
 
     // With the list itself focused its own keys are the same ones.
     press(&mut rt, Key::Tab, plain());
-    press(&mut rt, Key::Tab, plain());
-    press(&mut rt, Key::Tab, plain());
-    assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
+    assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
+    press(&mut rt, Key::Tab, shift());
+    assert_eq!(rt.state.focused_pane(), FocusPane::Files);
     assert_eq!(
         rune_focus(&rt).as_deref(),
         Some(crate::symbols_ui::SYMBOL_LIST_KEY)
@@ -18071,17 +15605,19 @@ fn the_side_panel_takes_the_keys_of_its_tab() {
     let before = rt.state.symbols.cursor();
     text_key(&mut rt, "j");
     assert_eq!(rt.state.symbols.cursor(), before + 1);
-    // `/` there is the filter field, and `h` hands the keyboard back to the main pane.
+    // `/` there is the search field, and `l` hands the keyboard to the main pane.
     text_key(&mut rt, "/");
     assert!(rt.state.symbol_filter.focused);
     assert!(!rt.state.palette_open);
     press(&mut rt, Key::Escape, plain());
-    text_key(&mut rt, "h");
+    text_key(&mut rt, "l");
     assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
 }
 
 #[test]
 fn focus_and_keys_on_a_review_without_changes() {
+    use crate::symbols_ui::OUTLINE_KEY;
+
     let fx = create_fixture();
     let out = Command::new("git")
         .args(["checkout", "main"])
@@ -18100,10 +15636,11 @@ fn focus_and_keys_on_a_review_without_changes() {
     assert!(rt.find(MAIN_PANE_EMPTY_KEY).is_some());
     assert_eq!(accessible(&rt, MAIN_PANE_EMPTY_KEY).1, "Diff");
 
-    // The focus goes round the three panes, and every key that moves or acts on a row does
-    // nothing where there is no row.
+    // The focus goes round the panes and the Outline, and every key that moves or acts on a
+    // row does nothing where there is no row.
     for (pane, key) in [
         (FocusPane::Files, NAV_PANE_KEY),
+        (FocusPane::Files, OUTLINE_KEY),
         (FocusPane::Diff, MAIN_PANE_EMPTY_KEY),
         (FocusPane::Inspector, SIDE_PANEL_KEY),
     ] {
@@ -18117,7 +15654,10 @@ fn focus_and_keys_on_a_review_without_changes() {
             if !matches!(text, "h" | "l") {
                 assert_eq!(rt.state.focused_pane(), before, "{text} in {pane:?}");
             }
-            rt.update(|s, tx| s.focus_pane(pane, tx));
+            rt.update(|s, tx| match key {
+                OUTLINE_KEY => s.go_to_outline(),
+                _ => s.focus_pane(pane, tx),
+            });
             rt.frame(1.0 / 60.0);
         }
         for key in [Key::Enter, Key::PageDown, Key::PageUp, Key::Home, Key::End] {
@@ -18141,18 +15681,37 @@ fn focus_and_keys_on_a_review_without_changes() {
 
 #[test]
 fn the_focus_ring_is_drawn_over_the_whole_pane_above_what_it_holds() {
+    use crate::symbols_ui::{FILES_PART_KEY, OUTLINE_KEY};
+
     let fx = create_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
     state.inspector_open = true;
     let mut rt = runtime(state, true);
-    for (pane, key) in [
-        (FocusPane::Files, NAV_PANE_KEY),
-        (FocusPane::Diff, MAIN_PANE_KEY),
-        (FocusPane::Inspector, SIDE_PANEL_KEY),
+    // The files and the Outline each have a part of the left pane, and the files all of it
+    // once the Outline was put away.
+    for (pane, key, outline) in [
+        (FocusPane::Files, FILES_PART_KEY, true),
+        (FocusPane::Files, OUTLINE_KEY, true),
+        (FocusPane::Diff, MAIN_PANE_KEY, true),
+        (FocusPane::Inspector, SIDE_PANEL_KEY, true),
+        (FocusPane::Files, NAV_PANE_KEY, false),
     ] {
-        rt.update(|s, _| s.focus = pane);
+        rt.update(|s, _| {
+            if !outline {
+                s.hide_outline();
+            } else if key == OUTLINE_KEY {
+                s.go_to_outline();
+            } else {
+                s.leave_outline();
+            }
+            s.focus = pane;
+        });
         rest(&mut rt);
-        assert_eq!(ringed_panes(&rt), [key]);
+        let ringed = match key {
+            FILES_PART_KEY => NAV_PANE_KEY,
+            key => key,
+        };
+        assert_eq!(ringed_panes(&rt), [ringed]);
         let elements = rt.elements();
         let pane_at = elements
             .iter()
@@ -18242,6 +15801,8 @@ fn the_cursor_scenes_show_the_focus_ring_and_the_cursor_row() {
 
 #[test]
 fn focus_and_keys_before_the_change_list_has_arrived() {
+    use crate::symbols_ui::OUTLINE_KEY;
+
     let fx = create_fixture();
     let mut rt = window_runtime(starting_state(&fx));
     // No answer is taken yet: the window stays as its first frame has it.
@@ -18249,13 +15810,14 @@ fn focus_and_keys_before_the_change_list_has_arrived() {
     rest(&mut rt);
     assert!(rt.state.is_listing_changes());
     assert!(rt.state.entries.is_empty());
-    assert_eq!(accessible(&rt, NAV_PANE_KEY).1, "File navigator");
+    assert_eq!(accessible(&rt, NAV_PANE_KEY).1, "Files");
     assert_eq!(accessible(&rt, MAIN_PANE_EMPTY_KEY).1, "Diff");
 
     // The focus goes round the panes that show, and a key that moves or acts on a row does
     // nothing where there is no row yet.
     for (pane, key) in [
         (FocusPane::Files, NAV_PANE_KEY),
+        (FocusPane::Files, OUTLINE_KEY),
         (FocusPane::Diff, MAIN_PANE_EMPTY_KEY),
     ] {
         assert_eq!(rt.state.focused_pane(), pane);
@@ -18280,6 +15842,7 @@ fn focus_and_keys_before_the_change_list_has_arrived() {
 
     // The list and its first file arrive while the main pane has the keyboard: it keeps it,
     // on the pane that shows the file now, and the keys have rows to act on.
+    press(&mut rt, Key::Tab, plain());
     press(&mut rt, Key::Tab, plain());
     assert_eq!(rune_focus(&rt).as_deref(), Some(MAIN_PANE_EMPTY_KEY));
     rt.poll = Some(crate::poll_state);
@@ -18408,7 +15971,7 @@ fn a_click_on_text_that_can_be_selected_gives_its_pane_the_keyboard() {
     text_key(&mut rt, "j");
     assert_eq!(rt.state.selected_path.as_deref(), Some("GUIDE.md"));
 
-    // The description of a pull request in the side panel.
+    // The description of a pull request on the Overview, which has no other pane.
     let fx = create_issue_fixture();
     let mut rt = pr_tab_with_description(&fx, "Body of the description.\n");
     rt.on_key = Some(handle_key);
@@ -18416,11 +15979,10 @@ fn a_click_on_text_that_can_be_selected_gives_its_pane_the_keyboard() {
     rest(&mut rt);
     let selected = rt.state.selected_path.clone();
     assert!(selected.is_some());
-    assert_eq!(rt.state.focused_pane(), FocusPane::Files);
     click_text(&mut rt, "Body of the description.");
     rest(&mut rt);
-    assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
-    assert_eq!(ringed_panes(&rt), [SIDE_PANEL_KEY]);
+    assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
+    assert_eq!(ringed_panes(&rt), [crate::focus_ui::OVERVIEW_PANE_KEY]);
     text_key(&mut rt, "j");
     assert_eq!(rt.state.selected_path, selected);
 
@@ -18429,7 +15991,7 @@ fn a_click_on_text_that_can_be_selected_gives_its_pane_the_keyboard() {
     rt.pointer_down(x + 2.0, y + h / 2.0);
     rt.pointer_up(x + 2.0, y + h / 2.0);
     rest(&mut rt);
-    assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
+    assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
 }
 
 /// The navigator's cursor was on a heading when a file was opened some other way: the next
@@ -18594,10 +16156,10 @@ fn the_editor_opens_at_a_line_of_the_file_on_disk() {
     assert_eq!(rt.state.cursor_line_on_disk(), Some(line));
 }
 
-/// `gd` and `K` in the Source view of a file the review does not change looked the cursor
-/// line up in the diff of another file.
+/// `gd` and `K` in the text of a file the review does not change are about that file, and not
+/// about the diff that was in the pane before it.
 #[test]
-fn go_to_definition_is_refused_in_a_file_the_review_does_not_change() {
+fn go_to_definition_in_a_file_the_review_does_not_change_reads_that_file() {
     let fx = create_preview_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
     state.select_file(PRICING);
@@ -18625,7 +16187,7 @@ fn go_to_definition_is_refused_in_a_file_the_review_does_not_change() {
         rest(&mut rt);
         assert_eq!(
             rt.state.status_message.as_deref(),
-            Some("Go to definition starts from a file this review changes."),
+            Some("No navigable identifier on this line"),
             "peek: {peek}"
         );
         assert!(rt.state.peek_snippet.is_none(), "peek: {peek}");
@@ -18737,7 +16299,7 @@ fn a_change_of_focus_and_a_cursor_move_leave_the_startup_notice_in_the_status_ba
 
     const NOTICE: &str = "Settings now live in ~/.config/glintdiff/config.toml; they are read \
                           from ~/Library/Application Support/glintdiff/config.toml until you \
-                          save in Settings (the old file is kept).";
+                          change a setting (the old file is kept).";
 
     let home = tempfile::tempdir().unwrap();
     let old_dir = home.path().join("Library/Application Support/glintdiff");
@@ -18761,7 +16323,7 @@ fn a_change_of_focus_and_a_cursor_move_leave_the_startup_notice_in_the_status_ba
     rest(&mut rt);
     assert!(rt.state.is_listing_changes());
     assert!(shows_notice(&rt));
-    for _ in 0..2 {
+    for _ in 0..3 {
         press(&mut rt, Key::Tab, plain());
         for text in ["j", "k", "G", "n", "p"] {
             text_key(&mut rt, text);
@@ -18787,6 +16349,9 @@ fn a_change_of_focus_and_a_cursor_move_leave_the_startup_notice_in_the_status_ba
     // line moved by keys and by a click.
     text_key(&mut rt, "k");
     assert!(rt.state.nav_cursor.is_some());
+    assert!(shows_notice(&rt), "{:?}", rt.state.status_message);
+    press(&mut rt, Key::Tab, plain());
+    assert!(rt.state.outline_has_keyboard());
     assert!(shows_notice(&rt), "{:?}", rt.state.status_message);
     press(&mut rt, Key::Tab, plain());
     assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
@@ -19129,6 +16694,8 @@ fn a_long_table_in_a_description_builds_the_rows_in_view_and_copies_whole() {
     body.push_str("\nAfter the table.\n");
     let mut rt = pr_tab_with_description(&fx, &body);
     rt.on_key = Some(handle_key);
+    // Only icons in the strip: the Overview has room to show the description whole.
+    rt.update(|s, _| s.set_strip_for_scene(false));
     settle_frames(&mut rt);
     let built = built_table_rows(&rt);
     assert_eq!(built.first(), Some(&0));
@@ -19668,6 +17235,7 @@ fn another_file_or_review_drops_the_selection() {
             base: "main".into(),
             head: "feat/rows".into(),
             name: None,
+            part: glintdiff_core::review_scope::RangePart::All,
         })
     });
     settle_frames(&mut rt);
@@ -19904,14 +17472,14 @@ fn a_crash_report_is_offered_viewed_copied_and_not_offered_again() {
 }
 
 #[test]
-fn dismissing_the_crash_notice_on_the_start_page_marks_every_unread_report() {
+fn dismissing_the_crash_notice_on_home_marks_every_unread_report() {
     use crate::crash_ui::*;
     let fx = create_fixture();
     let (_tmp, dir) = crash_dir_with_report("first");
     glintdiff_core::crash::write_report(&dir, CRASH_APP, "second", chrono::Utc::now()).unwrap();
 
     let mut state = AppState::from_config(fx.config.clone(), false);
-    state.start_page_scene(false);
+    state.no_repository_scene();
     let state = state.with_crash_reports_in(dir.clone());
     assert_eq!(
         state.crash_report().map(|r| r.text.as_str()),
@@ -19919,10 +17487,10 @@ fn dismissing_the_crash_notice_on_the_start_page_marks_every_unread_report() {
     );
     assert_eq!(state.earlier_crash_reports(), 1);
     let mut rt = window_runtime(state);
-    assert!(rt.find("start-page").is_some());
+    assert!(rt.find(crate::home_ui::HOME_KEY).is_some());
     assert!(
         rt.find(CRASH_NOTICE_KEY).is_some(),
-        "the notice shows on the start page"
+        "the notice shows on Home"
     );
 
     click(&mut rt, CRASH_DISMISS_KEY);
@@ -20047,7 +17615,7 @@ fn an_update_check_goes_on_through_a_switch_of_repository() {
         .updates
         .run_core_check(refused_update_check(UpdateChannel::Stable));
     state.open_repository(fx.config.repo_path.clone());
-    assert!(!state.shows_start_page());
+    assert!(!state.shows_home());
     assert!(state.updates.capability.is_in_place());
     assert_eq!(state.updates.status, UpdateStatus::Checking);
     assert!(matches!(
@@ -20064,11 +17632,13 @@ fn leaving_an_update_channel_drops_what_its_check_said() {
     let fx = create_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
 
-    // Checked for the channel of the draft, which Cancel takes back: while on its way, and
-    // after it answered.
+    // Checked for a channel that is left again: while on its way, and after it answered.
+    let channel = glintdiff_core::settings_changes::SettingId::UpdatesChannel;
     for answered in [false, true] {
         state.open_settings();
-        state.settings.draft.updates.channel = UpdateChannel::Prerelease;
+        assert!(state.change_setting(channel, |c| {
+            c.updates.channel = UpdateChannel::Prerelease;
+        }));
         state
             .updates
             .run_core_check(refused_update_check(UpdateChannel::Prerelease));
@@ -20078,7 +17648,7 @@ fn leaving_an_update_channel_drops_what_its_check_said() {
                 UpdateStatus::Error { .. }
             ));
         }
-        state.cancel_settings();
+        state.reset_setting_row(&crate::settings::RowRef::Setting(channel));
         assert_eq!(state.updates.status, UpdateStatus::Idle);
         std::thread::sleep(std::time::Duration::from_millis(100));
         state.poll_updates();
@@ -20116,12 +17686,12 @@ fn the_crash_notice_stays_through_a_switch_of_repository() {
     );
     rt.update(|s, _| s.close_repository());
     settle(&mut rt);
-    assert!(rt.state.shows_start_page());
+    assert!(rt.state.shows_home());
     assert!(rt.find(CRASH_NOTICE_KEY).is_some());
     let repo = fx.config.repo_path.clone();
     rt.update(|s, _| s.open_repository(repo));
     settle(&mut rt);
-    assert!(!rt.state.shows_start_page());
+    assert!(!rt.state.shows_home());
     assert_eq!(
         rt.state.crash_report().map(|r| r.text.as_str()),
         Some("before the switch")
@@ -20544,7 +18114,7 @@ fn pull_request_threads_jump_where_they_map_and_say_why_not() {
     });
     rt.update(|s, _| {
         s.set_external(context);
-        s.inspector_tab = crate::InspectorTab::PrAndIssues;
+        s.show_inspector_tab(crate::InspectorTab::PrAndIssues);
     });
     settle_frames(&mut rt);
 
@@ -20722,6 +18292,7 @@ fn github_threads_are_cards_in_the_diff_where_they_are_placed() {
     // `z` on line 800 folds the cards under it, the thread's too.
     rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
     text_key(&mut rt, "z");
+    rt.update(|_, tx| tx.scroll_into_view(card));
     settle_frames(&mut rt);
     assert!(rt.find("thread-folded-gh-800").is_some());
 
@@ -20823,7 +18394,7 @@ fn the_comments_tab_lists_github_threads_and_h_picks_which() {
     assert_eq!(rt.state.comment_filter, CommentFilter::All);
 
     // `H` is the Comments tab's: on another tab it does nothing.
-    rt.update(|s, _| s.inspector_tab = crate::InspectorTab::PrAndIssues);
+    rt.update(|s, _| s.show_inspector_tab(crate::InspectorTab::PrAndIssues));
     text_key(&mut rt, "H");
     assert_eq!(rt.state.comment_filter, CommentFilter::All);
 }
@@ -20895,6 +18466,7 @@ fn another_review_forgets_the_thread_folds_and_the_filter() {
             base: "main".into(),
             head: "feat/rows".into(),
             name: None,
+            part: glintdiff_core::review_scope::RangePart::All,
         })
     });
     settle_frames(&mut rt);
@@ -20965,7 +18537,7 @@ fn a_file_without_lines_shows_its_github_threads_under_its_comments() {
 }
 
 #[test]
-fn the_pr_tab_shows_the_discussion_and_what_it_left_out() {
+fn the_overview_shows_the_discussion_and_what_it_left_out() {
     let fx = create_issue_fixture();
     let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
     let setup = SCENES
@@ -20994,6 +18566,13 @@ fn a_citation_of_a_line_the_file_does_not_have_says_so() {
 
     let fx = create_rows_fixture(0);
     let (mut rt, _ids) = comment_jump_runtime(&fx);
+    rt.poll = Some(crate::poll_state);
+    let place = |line: u32| {
+        format!(
+            "#place:{LONG}:{line}:{}",
+            LONG.rfind('/').map_or(0, |at| at + 1)
+        )
+    };
     rt.update(|s, _| {
         s.inspector_tab = crate::InspectorTab::Assistant;
         s.assistant.apply(&AssistantEvent::TextDelta(format!(
@@ -21002,12 +18581,12 @@ fn a_citation_of_a_line_the_file_does_not_have_says_so() {
         s.assistant.finish(None);
     });
     settle_frames(&mut rt);
-    click(&mut rt, "assistant-cite-0");
+    click(&mut rt, &place(800));
     settle_frames(&mut rt);
     assert_eq!(focused_path(&rt.state), Some(LONG));
     assert_eq!(cursor_line(&rt), Some((DiffSide::New, 800)));
 
-    click(&mut rt, "assistant-cite-1");
+    click(&mut rt, &place(7000));
     settle_frames(&mut rt);
     assert_eq!(cursor_line(&rt), Some((DiffSide::New, 800)));
     let said = rt.state.status_message.clone().unwrap_or_default();
@@ -21018,7 +18597,9 @@ fn a_citation_of_a_line_the_file_does_not_have_says_so() {
     settle_frames(&mut rt);
     assert_eq!(rt.state.main_view_mode, crate::MainViewMode::Source);
     rt.state.status_message = None;
-    click(&mut rt, "assistant-cite-1");
+    // Long enough after the last press to be a press of its own, not a double one.
+    rt.frame(1.0);
+    click(&mut rt, &place(7000));
     settle_frames(&mut rt);
     assert_ne!(cursor_line(&rt), Some((DiffSide::New, 7000)));
     let said = rt.state.status_message.clone().unwrap_or_default();
@@ -21182,74 +18763,6 @@ fn a_paste_into_the_empty_composer_takes_its_label_and_elsewhere_stays_text() {
 }
 
 #[test]
-fn the_publish_dialog_requests_changes_for_a_blocking_comment_and_warns_on_approve() {
-    use glintdiff_core::providers::ReviewVerdict;
-    let fx = create_fixture();
-    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
-    rt.update(|s, _| {
-        s.set_external(glintdiff_core::providers::sample_review_context());
-        let path = s.focused.as_ref().unwrap().stat.path.clone();
-        s.all_comments.splice(
-            0..0,
-            glintdiff_core::store::sample_located_comments(&path, 1),
-        );
-        s.open_publish_modal();
-    });
-    rt.frame(1.0 / 60.0);
-
-    assert_eq!(rt.state.publish_verdict, ReviewVerdict::RequestChanges);
-    assert_eq!(
-        text_of_key(&rt, "publish-blocking-reason"),
-        "1 blocking comment"
-    );
-    assert!(!key_shown(&rt, "publish-approve-warning"));
-
-    // RequestChanges -> Comment -> Approve.
-    window_key(&mut rt, Key::Tab, plain());
-    window_key(&mut rt, Key::Tab, plain());
-    assert_eq!(rt.state.publish_verdict, ReviewVerdict::Approve);
-    assert_eq!(
-        text_of_key(&rt, "publish-approve-warning"),
-        "Approving with 1 blocking comment open."
-    );
-}
-
-#[test]
-fn the_publish_dialog_leaves_out_comments_that_are_on_github_already() {
-    use glintdiff_core::providers::ReviewVerdict;
-    let fx = create_fixture();
-    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
-    rt.update(|s, _| {
-        s.set_external(glintdiff_core::providers::sample_review_context());
-        let path = s.focused.as_ref().unwrap().stat.path.clone();
-        s.all_comments = glintdiff_core::store::sample_located_comments(&path, 1);
-        s.open_publish_modal();
-    });
-    rt.frame(1.0 / 60.0);
-    let sends = text_of_key(&rt, "publish-sending");
-    assert!(sends.contains(" — Sends "), "{sends}");
-    assert!(!sends.contains("on GitHub already"), "{sends}");
-
-    // Once every one of them went out in an earlier review, none is sent or counted again.
-    rt.update(|s, _| {
-        s.publish_open = false;
-        for c in &mut s.all_comments {
-            c.github_comment_id = Some("https://github.com/acme/platform/pull/7".into());
-        }
-        s.open_publish_modal();
-    });
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.publish_verdict, ReviewVerdict::Comment);
-    assert!(!key_shown(&rt, "publish-blocking-reason"));
-    let sends = text_of_key(&rt, "publish-sending");
-    assert!(
-        sends.contains("No comments to send: only the verdict and the summary."),
-        "{sends}"
-    );
-    assert!(sends.contains("on GitHub already and"), "{sends}");
-}
-
-#[test]
 fn many_custom_labels_wrap_inside_the_composer() {
     use glintdiff_core::comment_labels::{CustomLabel, LabelIcon};
     let fx = create_fixture();
@@ -21319,50 +18832,37 @@ fn the_side_panel_opens_on_comments_before_ast_symbols() {
     assert_eq!(state.inspector_tab, crate::InspectorTab::Comments);
     state.inspector_open = true;
     let rt = runtime(state, true);
-    // The tab bar shows them in that order, `1` before `2`.
-    assert!(rect_of_key(&rt, "tab-comments")[0] < rect_of_key(&rt, "tab-ast")[0]);
+    assert!(rt.find("comments-empty").is_some());
+    let comments = rect_of_key(&rt, crate::changes_ui::COMMENTS_BUTTON_KEY);
+    assert!(comments[0] < rect_of_key(&rt, crate::changes_ui::ASK_BUTTON_KEY)[0]);
 }
 
 #[test]
-fn digit_keys_pick_a_side_panel_tab_and_open_the_hidden_panel() {
+fn digit_keys_pick_a_tab_of_the_window_and_the_side_panel_stays_as_it_was() {
+    use crate::frame_ui::WindowTab;
     let fx = create_fixture();
     let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
-    rt.update(|s, _| s.focus = FocusPane::Diff);
+    rt.update(|s, _| s.show_inspector_tab(crate::InspectorTab::Assistant));
     rt.frame(1.0 / 60.0);
-
     for (digit, tab) in [
-        ("3", crate::InspectorTab::PrAndIssues),
-        ("4", crate::InspectorTab::Assistant),
-        ("2", crate::InspectorTab::AstSymbols),
-        ("1", crate::InspectorTab::Comments),
+        ("1", WindowTab::Overview),
+        ("4", WindowTab::Code),
+        ("3", WindowTab::History),
+        ("2", WindowTab::Changes),
     ] {
-        rt.update(|s, _| s.inspector_open = false);
         window_key(&mut rt, Key::Text(digit.into()), plain());
-        assert!(rt.state.inspector_open, "{digit} opens the side panel");
-        assert_eq!(rt.state.inspector_tab, tab, "{digit}");
-        // Picking a tab leaves the keyboard where it was, the AI tab's question box too.
-        assert_eq!(rt.state.focused_pane(), FocusPane::Diff, "{digit}");
+        assert_eq!(rt.state.tab(), tab, "{digit}");
+        assert_eq!(accessible(&rt, tab.key()).0, "tab");
+        assert_eq!(accessible(&rt, tab.key()).2, ["selected"], "{digit}");
         assert!(!field_has_focus(&rt, crate::ASSISTANT_INPUT_KEY), "{digit}");
     }
+    assert!(rt.state.panel_shown());
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Assistant);
 
-    // Other digits are not tab keys.
+    // Other digits are no keys.
     window_key(&mut rt, Key::Text("5".into()), plain());
     window_key(&mut rt, Key::Text("0".into()), plain());
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
-
-    // With the keyboard in the side panel, on the list of the AST Symbols tab, the panel
-    // keeps it through a switch of tab and back.
-    rt.update(|s, tx| {
-        s.inspector_tab = crate::InspectorTab::AstSymbols;
-        s.focus_pane(FocusPane::Inspector, tx);
-    });
-    settle_frames(&mut rt);
-    window_key(&mut rt, Key::Text("1".into()), plain());
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
-    assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
-    window_key(&mut rt, Key::Text("2".into()), plain());
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
-    assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
+    assert_eq!(rt.state.tab(), WindowTab::Changes);
 }
 
 #[test]
@@ -21384,12 +18884,12 @@ fn gt_and_g_shift_t_step_through_the_side_panel_tabs_and_wrap() {
     assert!(hint.contains("t/T tab"), "{hint}");
     window_key(&mut rt, Key::Text("t".into()), plain());
     assert!(rt.state.inspector_open, "gt opens the side panel");
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Assistant);
     assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
     assert_eq!(rt.state.nav_mode, nav_mode, "gt is not t");
 
     for tab in [
-        crate::InspectorTab::PrAndIssues,
+        crate::InspectorTab::Comments,
         crate::InspectorTab::Assistant,
         crate::InspectorTab::Comments,
     ] {
@@ -21406,29 +18906,21 @@ fn gt_and_g_shift_t_step_through_the_side_panel_tabs_and_wrap() {
     assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Assistant);
     assert_eq!(rt.state.theme_spec, theme, "gT is not T");
     for tab in [
-        crate::InspectorTab::PrAndIssues,
-        crate::InspectorTab::AstSymbols,
         crate::InspectorTab::Comments,
+        crate::InspectorTab::Assistant,
     ] {
         window_key(&mut rt, Key::Text("g".into()), plain());
         window_key(&mut rt, Key::Text("T".into()), shift());
         assert_eq!(rt.state.inspector_tab, tab);
     }
 
-    // `]` still goes to the next tab, wrapping too.
-    rt.update(|s, _| s.inspector_tab = crate::InspectorTab::Assistant);
-    window_key(&mut rt, Key::Text("]".into()), plain());
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
-    window_key(&mut rt, Key::Text("]".into()), plain());
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
-
     // Alone, `t` cycles the navigator view and `T` the theme.
     window_key(&mut rt, Key::Text("t".into()), plain());
     assert_ne!(rt.state.nav_mode, nav_mode);
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Assistant);
     window_key(&mut rt, Key::Text("T".into()), shift());
     assert_ne!(rt.state.theme_spec, theme);
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Assistant);
 }
 
 #[test]
@@ -21446,7 +18938,7 @@ fn a_g_chord_ends_with_its_hint_and_does_not_outlive_a_dialog() {
     window_key(&mut rt, Key::Text("g".into()), plain());
     assert!(rt.state.status_message.is_some());
     window_key(&mut rt, Key::Text("t".into()), plain());
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Assistant);
     assert_eq!(rt.state.status_message, None);
 
     // A `g` before Settings opens is forgotten: after it closes, `t` is the navigator view.
@@ -21459,11 +18951,11 @@ fn a_g_chord_ends_with_its_hint_and_does_not_outlive_a_dialog() {
     assert!(!rt.state.settings.open);
     window_key(&mut rt, Key::Text("t".into()), plain());
     assert_ne!(rt.state.nav_mode, nav_mode);
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Assistant);
 }
 
 #[test]
-fn one_is_actual_size_while_an_image_preview_shows_and_a_tab_otherwise() {
+fn the_star_is_actual_size_while_an_image_preview_shows_and_the_digits_stay_tabs() {
     let fx = create_preview_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
     state.select_file("assets/logo.png");
@@ -21476,21 +18968,14 @@ fn one_is_actual_size_while_an_image_preview_shows_and_a_tab_otherwise() {
     rt.frame(1.0 / 60.0);
     rt.frame(2.0 / 60.0);
 
-    // The image is larger than the pane, so it opens fitted, and `1` shows it at 100%.
+    // The image is larger than the pane, so it opens fitted, and `*` shows it at 100%.
     assert!(!rt.state.preview.new_zoom.zoomed());
-    window_key(&mut rt, Key::Text("1".into()), plain());
-    assert!(rt.state.preview.new_zoom.zoomed(), "1 is actual size");
+    window_key(&mut rt, Key::Text("*".into()), shift());
+    assert!(rt.state.preview.new_zoom.zoomed(), "* is actual size");
     assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
-    // The other digits still pick a tab.
-    window_key(&mut rt, Key::Text("3".into()), plain());
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::PrAndIssues);
-
-    // Without the preview, `1` is the first tab again.
-    rt.update(|s, _| s.toggle_preview());
-    settle_frames(&mut rt);
-    assert!(!rt.state.picture_preview_showing());
+    // A digit picks a tab of the window, also over a picture.
     window_key(&mut rt, Key::Text("1".into()), plain());
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
+    assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::Overview);
 }
 
 #[test]
@@ -21499,7 +18984,7 @@ fn side_panel_tab_keys_are_typed_while_a_text_field_has_the_keyboard() {
     let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
     rt.update(|s, _| {
         s.inspector_open = false;
-        s.inspector_tab = crate::InspectorTab::AstSymbols;
+        s.inspector_tab = crate::InspectorTab::Comments;
     });
     rt.frame(1.0 / 60.0);
 
@@ -21512,13 +18997,14 @@ fn side_panel_tab_keys_are_typed_while_a_text_field_has_the_keyboard() {
     }
     assert_eq!(rt.state.composer_body.text, "12gtgT]4");
     assert!(!rt.state.inspector_open);
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
+    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::Comments);
     window_key(&mut rt, Key::Escape, plain());
     assert!(!rt.state.composer_open);
 
-    // The filter field of the AST Symbols tab.
-    rt.update(|s, _| s.inspector_open = true);
+    // The search field of the Outline.
+    rt.update(|s, _| s.show_tab(crate::frame_ui::WindowTab::Code, None));
     rt.frame(1.0 / 60.0);
+    let tab = rt.state.inspector_tab;
     rt.update(|_, tx| tx.focus(crate::symbols_ui::SYMBOL_FILTER_INPUT_KEY, false));
     rt.frame(1.0 / 60.0);
     assert!(rt.state.symbol_filter.focused);
@@ -21526,244 +19012,8 @@ fn side_panel_tab_keys_are_typed_while_a_text_field_has_the_keyboard() {
         window_key(&mut rt, Key::Text(key.into()), plain());
     }
     assert_eq!(rt.state.symbol_filter.text, "2gt4");
-    assert_eq!(rt.state.inspector_tab, crate::InspectorTab::AstSymbols);
+    assert_eq!(rt.state.inspector_tab, tab);
     assert!(rt.state.symbol_filter.focused);
-}
-
-/// The fixture's window with `praise` saved as a custom label, saving to a scratch file.
-fn runtime_with_saved_praise(fx: &Fixture, cfg_path: &Path) -> Runtime<AppState> {
-    use glintdiff_core::comment_labels::{CustomLabel, LabelIcon};
-    let mut config = glintdiff_core::config::AppConfig::default();
-    config.comments.labels = LabelSet::with_custom([CustomLabel {
-        name: "praise".to_string(),
-        icon: LabelIcon::Star,
-        blocking: false,
-    }])
-    .to_config();
-    let mut state = app_without_cli_theme(fx, config);
-    state.settings.config_path_override = Some(cfg_path.to_path_buf());
-    window_runtime(state)
-}
-
-/// Opens Settings on the comment labels section through the sidebar.
-fn open_comment_labels_section(rt: &mut Runtime<AppState>) {
-    rt.update(|s, _| s.open_settings());
-    settle(rt);
-    click(rt, "settings-nav-comments");
-    settle(rt);
-    assert_eq!(
-        rt.state.settings.section,
-        crate::settings::SettingsSection::Comments
-    );
-}
-
-fn custom_label_names(rt: &Runtime<AppState>) -> Vec<String> {
-    glintdiff_core::comment_label_settings::rows(&rt.state.settings.draft.comments.labels)
-        .into_iter()
-        .skip(5)
-        .map(|row| row.name)
-        .collect()
-}
-
-#[test]
-fn settings_list_the_built_in_labels_without_actions_and_refuse_to_change_them() {
-    use glintdiff_core::comment_label_settings::LabelRowId;
-    use glintdiff_core::comment_labels::SystemLabel;
-    let fx = create_fixture();
-    let dir = tempfile::tempdir().unwrap();
-    let mut rt = runtime_with_saved_praise(&fx, &dir.path().join("config.toml"));
-    open_comment_labels_section(&mut rt);
-
-    for label in SystemLabel::ALL {
-        let key = format!("settings-label-{}", label.as_str());
-        assert!(rt.find(&key).is_some(), "{key}");
-        assert!(
-            text_of_key(&rt, &format!("{key}-summary")).starts_with("built-in · "),
-            "{key}"
-        );
-        for action in ["edit", "remove", "up", "down", "blocking"] {
-            assert!(
-                rt.find(&format!("{key}-{action}")).is_none(),
-                "{key}-{action}"
-            );
-        }
-    }
-    assert_eq!(
-        text_of_key(&rt, "settings-label-blocker-summary"),
-        "built-in · blocks"
-    );
-    assert_eq!(text_of_key(&rt, "settings-label-entry-0-name"), "Praise");
-    assert!(rt.find("settings-label-entry-0-remove").is_some());
-    assert!(rt.find("settings-label-entry-0-edit").is_some());
-
-    // Asked anyway, the form refuses and says so; the draft stays as saved.
-    let saved = rt.state.settings.draft.comments.clone();
-    let nit = LabelRowId::System(SystemLabel::Nit);
-    rt.update(|s, _| s.remove_comment_label(nit));
-    settle(&mut rt);
-    assert_eq!(
-        text_of_key(&rt, "settings-labels-notice"),
-        "✗ Nit is a built-in label and cannot be removed."
-    );
-    rt.update(|s, _| s.edit_comment_label(nit));
-    rt.update(|s, _| s.move_comment_label(nit, 1));
-    rt.update(|s, _| s.set_comment_label_blocking(nit, true));
-    settle(&mut rt);
-    assert!(rt.state.settings.labels.draft.editing.is_none());
-    assert_eq!(rt.state.settings.draft.comments, saved);
-    assert!(!rt.state.settings.is_dirty());
-}
-
-#[test]
-fn settings_add_move_and_remove_comment_labels_and_a_save_reaches_the_composer() {
-    let fx = create_fixture();
-    let dir = tempfile::tempdir().unwrap();
-    let cfg_path = dir.path().join("config.toml");
-    let mut rt = runtime_with_saved_praise(&fx, &cfg_path);
-    open_comment_labels_section(&mut rt);
-    assert!(change_marks(&rt).contains(&"settings-labels-list-marked".to_string()));
-
-    // A name the core rules refuse is said while it is typed, and Enter adds nothing.
-    click_shown(&mut rt, crate::settings::labels::LABEL_NAME_INPUT_KEY);
-    type_keys(&mut rt, "nit");
-    assert_eq!(
-        text_of_key(&rt, "settings-label-draft-message"),
-        "nit is a built-in label: pick another name."
-    );
-    window_key(&mut rt, Key::Enter, plain());
-    settle(&mut rt);
-    assert_eq!(custom_label_names(&rt), ["praise"]);
-
-    // A valid one is added at the end; it blocks and has the flag icon.
-    rt.update(|s, _| {
-        s.settings.label_name = rune::TextEdit::new("security");
-        s.comment_label_name_changed();
-        s.settings.labels.draft.icon = glintdiff_core::comment_labels::LabelIcon::Flag;
-        s.settings.labels.draft.blocking = true;
-    });
-    settle(&mut rt);
-    click_shown(&mut rt, "settings-label-submit");
-    assert_eq!(custom_label_names(&rt), ["praise", "security"]);
-    assert_eq!(
-        text_of_key(&rt, "settings-label-entry-1-summary"),
-        "flag · blocks"
-    );
-    assert!(rt.state.settings.is_dirty());
-    assert_eq!(text_of_key(&rt, "settings-save-label"), "Save (1)");
-
-    // ↑ moves it above praise; the blocking switch of praise makes it block.
-    click_shown(&mut rt, "settings-label-entry-1-up");
-    assert_eq!(custom_label_names(&rt), ["security", "praise"]);
-    click_shown(&mut rt, "settings-label-entry-1-blocking");
-    assert_eq!(
-        text_of_key(&rt, "settings-label-entry-1-summary"),
-        "star · blocks"
-    );
-
-    // Add idea, then remove it again.
-    click_shown(&mut rt, crate::settings::labels::LABEL_NAME_INPUT_KEY);
-    for _ in 0..3 {
-        window_key(&mut rt, Key::Backspace, plain());
-    }
-    type_keys(&mut rt, "idea");
-    window_key(&mut rt, Key::Enter, plain());
-    settle(&mut rt);
-    assert_eq!(custom_label_names(&rt), ["security", "praise", "idea"]);
-    click_shown(&mut rt, "settings-label-entry-2-remove");
-    assert_eq!(custom_label_names(&rt), ["security", "praise"]);
-
-    // Save writes the list and the composer offers it at once, in that order.
-    click_shown(&mut rt, "settings-save-btn");
-    assert!(!rt.state.settings.open);
-    let written = std::fs::read_to_string(&cfg_path).unwrap();
-    let reloaded = glintdiff_core::config::AppConfig::load_from(&cfg_path).unwrap();
-    assert_eq!(reloaded.comments, rt.state.app_config.comments, "{written}");
-    assert!(rt.state.comment_labels.default_blocking("praise"));
-    window_key(&mut rt, Key::Text("c".into()), plain());
-    assert!(rt.state.composer_open);
-    let names: Vec<String> = ["comment", "security", "praise"]
-        .iter()
-        .map(|l| text_of_key(&rt, &format!("{}-label", crate::views::composer_tag_key(l))))
-        .collect();
-    assert_eq!(names, ["Comment", "Security", "Praise"]);
-}
-
-#[test]
-fn comment_label_changes_are_reverted_reset_and_dropped_by_cancel() {
-    use glintdiff_core::comment_label_settings::LabelRowId;
-    let fx = create_fixture();
-    let dir = tempfile::tempdir().unwrap();
-    let mut rt = runtime_with_saved_praise(&fx, &dir.path().join("config.toml"));
-    open_comment_labels_section(&mut rt);
-    let saved = rt.state.app_config.comments.clone();
-
-    rt.update(|s, _| s.remove_comment_label(LabelRowId::Entry(0)));
-    settle(&mut rt);
-    assert!(rt.find("settings-labels-empty").is_some());
-    click_shown(&mut rt, "settings-labels-list-revert");
-    assert_eq!(rt.state.settings.draft.comments, saved);
-    assert!(!rt.state.settings.is_dirty());
-
-    click_shown(&mut rt, "settings-reset-section-btn");
-    assert!(rt.state.settings.draft.comments.labels.is_empty());
-    assert!(rt.state.settings.is_dirty());
-
-    click_shown(&mut rt, "settings-cancel-btn");
-    assert_eq!(rt.state.app_config.comments, saved);
-    assert!(rt.state.comment_labels.contains("praise"));
-}
-
-#[test]
-fn the_terminal_mouse_switch_is_marked_when_changed_and_found_by_search() {
-    use glintdiff_core::config::AppConfig;
-
-    let fx = create_fixture();
-    let mut rt = runtime(app_without_cli_theme(&fx, AppConfig::default()), true);
-    rt.update(|s, _| s.open_settings());
-    rt.frame(1.0 / 60.0);
-    assert!(rt.find("settings-toggle-terminal-mouse").is_some());
-    assert!(rt.find("settings-toggle-terminal-mouse-marked").is_none());
-
-    // The switch, found by its accessible name, turns the setting off in the draft.
-    let switch = rt
-        .elements()
-        .into_iter()
-        .find(|e| !e.exiting && e.label.as_deref() == Some("Mouse in the terminal app"))
-        .expect("the Mouse switch is drawn");
-    let [x, y, w, h] = switch.rect;
-    rt.pointer_down(x + w / 2.0, y + h / 2.0);
-    rt.pointer_up(x + w / 2.0, y + h / 2.0);
-    rt.frame(2.0 / 60.0);
-    assert!(!rt.state.settings.draft.ui.terminal_mouse);
-    assert!(
-        rt.state.app_config.ui.terminal_mouse,
-        "nothing is saved yet"
-    );
-    assert!(rt.find("settings-toggle-terminal-mouse-marked").is_some());
-    assert_eq!(
-        text_of_key(&rt, "settings-toggle-terminal-mouse-state-text"),
-        "✱ Unsaved · was On"
-    );
-
-    // Search finds it by the words a reader would try, and only it in its group.
-    for (i, query) in ["mouse", "wheel", "terminal", "select text"]
-        .into_iter()
-        .enumerate()
-    {
-        rt.update(|s, _| s.settings.search_query.text = query.to_string());
-        rt.frame((3 + i) as f64 / 60.0);
-        assert!(
-            rt.find("settings-toggle-terminal-mouse").is_some(),
-            "{query:?} does not find the Mouse switch"
-        );
-        assert!(
-            rt.find("settings-toggle-recent").is_none(),
-            "{query:?} also finds Remember recent repositories"
-        );
-    }
-    rt.update(|s, _| s.settings.search_query.text = "font size".to_string());
-    rt.frame(8.0 / 60.0);
-    assert!(rt.find("settings-toggle-terminal-mouse").is_none());
 }
 
 /// The canned threads, with GitHub letting the reviewer resolve the open ones and reopen the
@@ -21905,6 +19155,7 @@ fn a_github_thread_is_replied_to_resolved_and_reopened_only_after_a_confirmation
             outcome: ThreadOutcome::Done(Box::new(glintdiff_core::providers::SyncReport {
                 context: after,
                 warnings: Vec::new(),
+                ..Default::default()
             })),
         })
     });
@@ -21992,7 +19243,8 @@ fn a_thread_dialog_closes_when_its_thread_leaves_and_keeps_the_reply() {
     assert!(
         rt.state
             .unsaved_drafts()
-            .contains(&"The reply to a GitHub thread you are writing")
+            .iter()
+            .any(|draft| draft == &"The reply to a GitHub thread you are writing")
     );
     let mut gone = github_threads_context_to_act_on(&rt);
     gone.pull_request
@@ -22008,10 +19260,10 @@ fn a_thread_dialog_closes_when_its_thread_leaves_and_keeps_the_reply() {
             .is_none()
     );
     assert_eq!(rt.state.thread_reply.text, "");
-    assert!(
-        rt.state.unsaved_drafts().is_empty(),
-        "{:?}",
-        rt.state.unsaved_drafts()
+    // No composer shows it any more, so the question names it when it would be lost.
+    assert_eq!(
+        rt.state.unsaved_drafts(),
+        [glintdiff_core::thread_actions::REPLY_DRAFT_OF_GONE_THREAD]
     );
     // The thread comes back: so does the reply.
     let back = github_threads_context_to_act_on(&rt);
@@ -22199,3411 +19451,6 @@ fn a_published_comment_is_replied_to_and_resolved_on_github_in_its_thread() {
     assert!(rt.state.thread_actions.running().is_none());
 }
 
-// ----- The Review Queue on Home ---------------------------------------------------------------
-
-mod review_queue {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Condvar, Mutex};
-    use std::time::Duration;
-
-    use chrono::{DateTime, Utc};
-    use glintdiff_core::error::Result;
-    use glintdiff_core::pull_request::OpenedPullRequest;
-    use glintdiff_core::review_queue::provider::{
-        QueueEnrichment, QueueListing, QueueSearch, ReviewQueueProvider,
-    };
-    use glintdiff_core::review_queue::query::ViewQuery;
-    use glintdiff_core::review_queue::run::QueueEvent;
-    use glintdiff_core::review_queue::sample::sample_clock;
-    use glintdiff_core::review_queue::{
-        Involvement, Known, QueueAuthor, QueueItem, QueueItemKey, ReviewQueue, SnoozeUntil,
-    };
-    use rune::Key;
-
-    use super::*;
-    use crate::pull_request_ui::OPEN_PR_CHOOSE_FOLDER_KEY;
-    use crate::review_queue_ui::{
-        QUEUE_FILTER_ERROR_KEY, QUEUE_OFF_KEY, QUEUE_SECTION_KEY, QUEUE_SNOOZE_CHANGED_KEY,
-        QUEUE_SNOOZE_KEY, QUEUE_TURN_ON_KEY, QueueProviders, queue_row_key, queue_row_snooze_key,
-        queue_suggestion_key,
-    };
-    use crate::start_ui::StartRow;
-
-    fn item(repo: &str, number: u64, title: &str) -> QueueItem {
-        let at = glintdiff_core::comment_time::sample_written_at();
-        QueueItem {
-            key: QueueItemKey {
-                host: "github.com".to_string(),
-                repo_path: repo.to_string(),
-                number,
-            },
-            node_id: format!("PR_{repo}_{number}"),
-            url: format!("https://github.com/{repo}/pull/{number}"),
-            title: title.to_string(),
-            author: QueueAuthor {
-                login: "maria".to_string(),
-                is_bot: false,
-            },
-            is_draft: false,
-            created_at: at,
-            updated_at: at + chrono::Duration::minutes(i64::try_from(number % 1000).unwrap()),
-            base_ref: "main".to_string(),
-            head_oid: format!("head{number}"),
-            labels: Vec::new(),
-            assignees: Vec::new(),
-            size: None,
-            review_decision: None,
-            requested: Vec::new(),
-            involvement: Involvement {
-                review_requested: true,
-                reviewed: false,
-            },
-            my_review: None,
-            threads: Known::Unknown,
-            ci: Known::Unknown,
-        }
-    }
-
-    /// A provider that lists fixed rows and records what it was asked.
-    struct Fake {
-        requested: Vec<QueueItem>,
-        custom: Vec<QueueItem>,
-        calls: Arc<Mutex<Vec<String>>>,
-        /// Holds `list` until the test opens it.
-        gate: Option<Arc<(Mutex<bool>, Condvar)>>,
-        /// Added to the record of each `detail`: which settings built the provider.
-        tag: Option<String>,
-    }
-
-    impl ReviewQueueProvider for Fake {
-        fn provider_name(&self) -> &'static str {
-            "fake"
-        }
-
-        fn host(&self) -> &str {
-            "github.com"
-        }
-
-        fn viewer(&self) -> Result<String> {
-            self.calls.lock().unwrap().push("viewer".to_string());
-            Ok("niklas".to_string())
-        }
-
-        fn list(&self, search: &QueueSearch, _: usize) -> Result<QueueListing> {
-            if let Some(gate) = &self.gate {
-                let (open, wake) = &**gate;
-                let mut open = open.lock().unwrap();
-                while !*open {
-                    open = wake.wait(open).unwrap();
-                }
-            }
-            let (name, items) = match search {
-                QueueSearch::ReviewRequested => ("list:requested", self.requested.clone()),
-                QueueSearch::Reviewed => ("list:reviewed", Vec::new()),
-                QueueSearch::Custom(_) => ("list:custom", self.custom.clone()),
-            };
-            self.calls.lock().unwrap().push(name.to_string());
-            Ok(QueueListing {
-                items,
-                truncated: false,
-            })
-        }
-
-        fn enrich(&self, _: &[String]) -> Result<Vec<(String, QueueEnrichment)>> {
-            self.calls.lock().unwrap().push("enrich".to_string());
-            Ok(Vec::new())
-        }
-
-        fn detail(
-            &self,
-            key: &QueueItemKey,
-            _: &str,
-        ) -> Result<glintdiff_core::review_queue::detail::PullRequestDetail> {
-            let call = match &self.tag {
-                Some(tag) => format!("detail:{}:{tag}", key.number),
-                None => format!("detail:{}", key.number),
-            };
-            self.calls.lock().unwrap().push(call);
-            // Built with no token (`""`) or out of reach (`"offline"`): the host will not answer.
-            let refused = match self.tag.as_deref() {
-                Some("") => {
-                    Some(glintdiff_core::providers::error::ProviderErrorKind::Unauthenticated)
-                }
-                Some("offline") => {
-                    Some(glintdiff_core::providers::error::ProviderErrorKind::Unreachable)
-                }
-                _ => None,
-            };
-            if let Some(kind) = refused {
-                use glintdiff_core::providers::error::ProviderError;
-                return Err(glintdiff_core::error::CoreError::ProviderRequest(
-                    ProviderError {
-                        provider: "github".to_string(),
-                        host: Some("github.com".to_string()),
-                        kind,
-                        retry_at: None,
-                        message: "The host will not answer.".to_string(),
-                    },
-                ));
-            }
-            // The providers of the details are built apart from a run's, so their rows carry
-            // another number: the pull request is the one asked about.
-            let mut asked = item(&key.repo_path, key.number, "Read from its host");
-            if let Some(listed) = self
-                .requested
-                .iter()
-                .chain(&self.custom)
-                .find(|i| i.key == *key)
-            {
-                asked = listed.clone();
-            }
-            Ok(glintdiff_core::review_queue::sample::sample_detail(&asked))
-        }
-    }
-
-    /// Providers that list `requested` (with the number of the run added to each number)
-    /// and record the calls of every run in `calls`.
-    fn fake_providers(
-        requested: Vec<QueueItem>,
-        custom: Vec<QueueItem>,
-        calls: Arc<Mutex<Vec<String>>>,
-        gate: Option<Arc<(Mutex<bool>, Condvar)>>,
-        runs: Arc<AtomicUsize>,
-    ) -> QueueProviders {
-        Arc::new(move |_| {
-            let generation = runs.fetch_add(1, Ordering::SeqCst) as u64;
-            let requested = requested
-                .iter()
-                .cloned()
-                .map(|mut item| {
-                    item.key.number += generation * 100;
-                    item.node_id = format!("{}_{generation}", item.node_id);
-                    item
-                })
-                .collect();
-            vec![(
-                "github.com".to_string(),
-                Ok(Box::new(Fake {
-                    requested,
-                    custom: custom.clone(),
-                    calls: Arc::clone(&calls),
-                    gate: gate.clone(),
-                    tag: None,
-                }) as Box<dyn ReviewQueueProvider>),
-            )]
-        })
-    }
-
-    fn numbers(state: &AppState) -> Vec<u64> {
-        state
-            .queue
-            .rows()
-            .iter()
-            .map(|shown| shown.row.item.key.number)
-            .collect()
-    }
-
-    /// Sets the filter of Home's Suggested reviews, as a Settings save would.
-    fn set_home_filter(state: &mut AppState, filter: &str) {
-        state.app_config.review_queue.home_filter = filter.to_string();
-        state.sync_queue_views();
-    }
-
-    /// The numbers of Home's Suggested reviews.
-    fn home_numbers(state: &AppState) -> Vec<u64> {
-        state
-            .queue
-            .home_rows()
-            .iter()
-            .map(|shown| shown.row.item.key.number)
-            .collect()
-    }
-
-    fn take_calls(calls: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
-        std::mem::take(&mut *calls.lock().unwrap())
-    }
-
-    /// Fills `queue` with `items` as the involvement listing of a run that finished at `now`.
-    fn fill(queue: &mut ReviewQueue, items: Vec<QueueItem>, now: DateTime<Utc>) {
-        let view = ViewQuery::parse("review-requested:@me").unwrap();
-        let request = queue
-            .refresh_request(&view, now, std::time::Duration::from_secs(60), true)
-            .unwrap();
-        for event in [
-            QueueEvent::Hosts {
-                hosts: vec!["github.com".to_string()],
-            },
-            QueueEvent::Listed {
-                host: "github.com".to_string(),
-                login: "niklas".to_string(),
-                search: None,
-                items,
-                truncated: false,
-            },
-            QueueEvent::Finished,
-        ] {
-            queue.apply(request.seq, event, now);
-        }
-    }
-
-    #[test]
-    fn home_with_the_queue_off_asks_nothing_until_it_is_turned_on() {
-        let home = tempfile::tempdir().unwrap();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let runs = Arc::new(AtomicUsize::new(0));
-        let providers = fake_providers(
-            vec![item("acme/app", 1, "Fix token refresh race")],
-            Vec::new(),
-            Arc::clone(&calls),
-            None,
-            Arc::clone(&runs),
-        );
-        let state = start_page_app(home.path()).with_review_queue_providers(providers);
-        let mut rt = polled_window(state);
-
-        // Off: the card, no section, no run, nothing asked.
-        assert!(!rt.state.review_queue_enabled());
-        assert!(rt.find(QUEUE_OFF_KEY).is_some());
-        assert!(rt.find(QUEUE_SECTION_KEY).is_none());
-        assert_eq!(rt.state.queue.runs_started, 0);
-        assert_eq!(runs.load(Ordering::SeqCst), 0);
-        assert!(take_calls(&calls).is_empty());
-        assert!(
-            !rt.state
-                .start_rows()
-                .iter()
-                .any(|row| matches!(row, StartRow::Queue(_)))
-        );
-
-        // Turn on: the setting is saved and the queue is asked for. A font zoomed for this
-        // session only is not saved with it, and stays zoomed.
-        rt.update(|s, _| s.zoom_code_font(Some(4)));
-        let zoomed = rt.state.app_config.ui.fonts.clone();
-        assert_ne!(zoomed, glintdiff_core::config::FontConfig::default());
-        click(&mut rt, QUEUE_TURN_ON_KEY);
-        frames(&mut rt);
-        assert!(rt.state.review_queue_enabled());
-        let file = scratch_home_paths(home.path())
-            .file()
-            .unwrap()
-            .to_path_buf();
-        let saved = std::fs::read_to_string(&file).unwrap();
-        assert!(saved.contains("[review_queue]"), "{saved}");
-        assert!(saved.contains("enabled = true"), "{saved}");
-        let on_disk = glintdiff_core::config::AppConfig::load_from(&file).unwrap();
-        assert_eq!(
-            on_disk.ui.fonts,
-            glintdiff_core::config::FontConfig::default()
-        );
-        assert_eq!(rt.state.app_config.ui.fonts, zoomed);
-        assert_eq!(rt.state.queue.runs_started, 1);
-        assert_eq!(numbers(&rt.state), [1]);
-        assert!(rt.find(QUEUE_SECTION_KEY).is_some());
-        assert!(rt.find(QUEUE_OFF_KEY).is_none());
-        assert!(
-            rt.find(&queue_row_key(&rt.state.queue.rows()[0].row.item.key))
-                .is_some()
-        );
-        let asked = take_calls(&calls);
-        assert!(asked.contains(&"list:requested".to_string()), "{asked:?}");
-
-        // Shown again while it is fresh: nothing more is asked.
-        rt.update(|s, _| s.show_start_page());
-        assert_eq!(rt.state.queue.runs_started, 1);
-    }
-
-    #[test]
-    fn switching_views_asks_only_for_what_the_view_needs() {
-        let home = tempfile::tempdir().unwrap();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let runs = Arc::new(AtomicUsize::new(0));
-        let providers = fake_providers(
-            vec![item("acme/app", 1, "Fix token refresh race")],
-            vec![{
-                let mut mine = item("acme/app", 2, "My own change");
-                mine.author.login = "niklas".to_string();
-                mine.involvement.review_requested = false;
-                mine
-            }],
-            Arc::clone(&calls),
-            None,
-            Arc::clone(&runs),
-        );
-        let mut state = start_page_app(home.path());
-        state.app_config.review_queue.enabled = true;
-        let mut state = state.with_review_queue_providers(providers);
-        assert_eq!(state.queue.runs_started, 1);
-        let first = take_calls(&calls);
-        assert!(first.contains(&"list:requested".to_string()), "{first:?}");
-        assert!(first.contains(&"list:reviewed".to_string()), "{first:?}");
-        assert!(!first.contains(&"list:custom".to_string()), "{first:?}");
-        // The views are chosen on the page: opening it asks for nothing more.
-        state.open_review_queue_page();
-        assert_eq!(state.queue.runs_started, 1);
-
-        let index_of = |state: &AppState, name: &str| {
-            state
-                .queue
-                .views()
-                .iter()
-                .position(|(view, _)| view.name == name)
-                .unwrap()
-        };
-        // Another view of the involvement listing: fresh, nothing is asked.
-        let re_review = index_of(&state, "Re-review");
-        state.select_review_queue_view(re_review);
-        assert_eq!(state.queue.runs_started, 1);
-        // The page reads the selected row's details; no listing is asked for.
-        let asked = take_calls(&calls);
-        assert!(
-            asked.iter().all(|call| call.starts_with("detail:")),
-            "{asked:?}"
-        );
-
-        // A custom search: only its own listing is asked for.
-        let mine = index_of(&state, "Mine");
-        state.select_review_queue_view(mine);
-        assert_eq!(state.queue.runs_started, 2);
-        let asked = take_calls(&calls);
-        assert!(asked.contains(&"list:custom".to_string()), "{asked:?}");
-        assert!(!asked.contains(&"list:requested".to_string()), "{asked:?}");
-        assert!(!asked.contains(&"list:reviewed".to_string()), "{asked:?}");
-        assert_eq!(numbers(&state), [2]);
-
-        // `[` goes back to Re-review, and `]` forward again, without asking.
-        state.step_review_queue_view(false);
-        assert_eq!(state.queue.view_index(), mine - 1);
-        state.step_review_queue_view(true);
-        assert_eq!(state.queue.view_index(), mine);
-        assert_eq!(state.queue.runs_started, 2);
-    }
-
-    #[test]
-    fn a_forced_refresh_drops_the_run_before_it_and_its_events() {
-        let home = tempfile::tempdir().unwrap();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let runs = Arc::new(AtomicUsize::new(0));
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let providers = fake_providers(
-            vec![item("acme/app", 1, "Fix token refresh race")],
-            Vec::new(),
-            Arc::clone(&calls),
-            Some(Arc::clone(&gate)),
-            Arc::clone(&runs),
-        );
-        let mut state = start_page_app(home.path());
-        state.app_config.review_queue.enabled = true;
-        state.background.set_wait(false);
-        let state = state.with_review_queue_providers(providers);
-        let mut rt = polled_window(state);
-
-        // The first run waits at the host.
-        assert!(rt.state.queue.is_running());
-        let first_seq = rt.state.queue_run_seq().unwrap();
-        let started = std::time::Instant::now();
-        while runs.load(Ordering::SeqCst) < 1 {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10));
-            std::thread::yield_now();
-        }
-
-        // `r` forces a new run; the old one is dropped.
-        window_key(&mut rt, Key::Text("r".into()), plain());
-        assert_eq!(rt.state.queue.runs_started, 2);
-        let second_seq = rt.state.queue_run_seq().unwrap();
-        assert_ne!(first_seq, second_seq);
-        while runs.load(Ordering::SeqCst) < 2 {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10));
-            std::thread::yield_now();
-        }
-
-        // Both runs may go on now: only the second one's rows arrive.
-        {
-            let (open, wake) = &*gate;
-            *open.lock().unwrap() = true;
-            wake.notify_all();
-        }
-        while rt.state.queue.is_running() {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10));
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            rt.frame(1.0 / 60.0);
-        }
-        assert_eq!(numbers(&rt.state), [101]);
-
-        // A late event of the dropped run changes nothing.
-        let before = rt.state.queue.rows().to_vec();
-        rt.update(|s, _| {
-            let changed = s.apply_queue_events(
-                first_seq,
-                vec![QueueEvent::Listed {
-                    host: "github.com".to_string(),
-                    login: "niklas".to_string(),
-                    search: None,
-                    items: vec![item("acme/app", 999, "From the dropped run")],
-                    truncated: false,
-                }],
-            );
-            assert!(!changed);
-        });
-        assert_eq!(rt.state.queue.rows(), before.as_slice());
-    }
-
-    #[test]
-    fn leaving_home_stops_the_run_on_its_way() {
-        let home = tempfile::tempdir().unwrap();
-        let repos = tempfile::tempdir().unwrap();
-        let app = scratch_repository(
-            repos.path(),
-            "example-app",
-            "feature/proj-128-csv-export",
-            APP_FILE,
-            None,
-        );
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let providers = fake_providers(
-            vec![item("acme/app", 1, "Fix token refresh race")],
-            Vec::new(),
-            calls,
-            Some(Arc::clone(&gate)),
-            Arc::new(AtomicUsize::new(0)),
-        );
-        let mut state = window_app(home.path(), &app);
-        state.app_config.review_queue.enabled = true;
-        state.background.set_wait(false);
-        let mut state = state.with_review_queue_providers(providers);
-        state.settle();
-        let mut rt = polled_window(state);
-        // Not on Home: nothing is asked.
-        assert_eq!(rt.state.queue.runs_started, 0);
-
-        rt.update(|s, _| s.toggle_start_page());
-        frames(&mut rt);
-        assert!(rt.state.queue.is_running());
-        rt.update(|s, _| s.close_start_page());
-        frames(&mut rt);
-        assert!(!rt.state.queue.is_running());
-        let view = rt.state.queue.views()[0].1.clone();
-        assert!(
-            rt.state
-                .queue
-                .queue
-                .accounts(&view)
-                .iter()
-                .all(|account| !account.refreshing)
-        );
-        let (open, wake) = &*gate;
-        *open.lock().unwrap() = true;
-        wake.notify_all();
-    }
-
-    #[test]
-    fn a_filter_that_does_not_parse_says_why_and_keeps_the_rows() {
-        let mut state = AppState::from_config(create_fixture().config, false);
-        state.start_page_scene(false);
-        let now = state.clock.now();
-        state.review_queue_scene(true, |queue| {
-            fill(
-                queue,
-                vec![
-                    item("acme/app", 1, "Fix token refresh race"),
-                    item("acme/infra", 2, "Bump base image"),
-                ],
-                now,
-            );
-        });
-        assert_eq!(numbers(&state).len(), 2);
-
-        state.set_review_queue_filter("infra");
-        assert_eq!(numbers(&state), [2]);
-        assert_eq!(state.queue.filter_error, None);
-
-        state.set_review_queue_filter("infra frobnicate:yes");
-        let error = state.queue.filter_error.clone().expect("a parse error");
-        assert!(error.contains("frobnicate"), "{error}");
-        // The rows keep the last filter that parsed.
-        assert_eq!(numbers(&state), [2]);
-        // The filter line is the page's.
-        state.open_review_queue_page();
-        let rt = runtime(state, true);
-        assert_eq!(text_of_key(&rt, QUEUE_FILTER_ERROR_KEY), error);
-        let mut state = rt.state;
-
-        state.set_review_queue_filter("");
-        assert_eq!(numbers(&state).len(), 2);
-        assert_eq!(state.queue.filter_error, None);
-    }
-
-    #[test]
-    fn with_five_hundred_rows_only_the_rows_in_view_are_built() {
-        let mut state = AppState::from_config(create_fixture().config, false);
-        state.start_page_scene(false);
-        let now = state.clock.now();
-        let items: Vec<QueueItem> = (1..=500)
-            .map(|number| item("acme/app", number, &format!("Change {number}")))
-            .collect();
-        state.review_queue_scene(true, |queue| fill(queue, items, now));
-        assert_eq!(state.queue.rows().len(), 500);
-        // Home shows the first few; the page lists them all, and builds the rows in view.
-        assert_eq!(
-            state.queue.home_rows().len(),
-            crate::review_queue_ui::HOME_ROWS
-        );
-        state.open_review_queue_page();
-        let keys: Vec<String> = state
-            .queue
-            .rows()
-            .iter()
-            .map(|shown| crate::queue_page_ui::page_row_key(&shown.row.item.key))
-            .collect();
-        let rt = runtime(state, true);
-        let built = keys.iter().filter(|key| rt.find(key).is_some()).count();
-        assert!(built > 0, "no row is built");
-        assert!(built <= 40, "{built} of 500 rows are built");
-    }
-
-    #[test]
-    fn a_row_opens_in_the_clone_that_has_it_and_home_closes_onto_the_diff() {
-        let home = tempfile::tempdir().unwrap();
-        let repos = tempfile::tempdir().unwrap();
-        let platform = scratch_repository(
-            repos.path(),
-            "platform",
-            "feature/proj-12-first",
-            PLATFORM_FILE,
-            Some("https://github.com/acme/platform.git"),
-        );
-        let list_file = scratch_home_paths(home.path())
-            .recent_file()
-            .unwrap()
-            .to_path_buf();
-        glintdiff_core::recent::RecentRepositories::record(&list_file, &platform, Utc::now())
-            .unwrap();
-
-        let mut state = start_page_app(home.path());
-        state.open_pr.starter = offline_opening;
-        let now = state.clock.now();
-        state.review_queue_scene(true, |queue| {
-            fill(
-                queue,
-                vec![
-                    item("acme/platform", 12, "First change"),
-                    item("acme/elsewhere", 7, "Not cloned here"),
-                ],
-                now,
-            );
-        });
-        let first = state
-            .queue
-            .rows()
-            .iter()
-            .position(|shown| shown.row.item.key.number == 12)
-            .unwrap();
-        state.set_start_cursor(StartRow::Queue(first));
-        let mut rt = polled_window(state);
-
-        window_key(&mut rt, Key::Enter, plain());
-        assert_eq!(open_repository_path(&rt.state), Some(canonical(&platform)));
-        assert_eq!(
-            openings().last().cloned(),
-            Some((
-                platform.clone(),
-                "https://github.com/acme/platform/pull/12".to_string()
-            ))
-        );
-        assert!(!rt.state.shows_start_page(), "Home closed onto the review");
-        await_opening(&mut rt);
-        rt.update(|s, _| s.close_open_pull_request());
-
-        // A row no known clone has: the prompt offers to choose its folder.
-        rt.update(|s, _| s.toggle_start_page());
-        frames(&mut rt);
-        let key = rt
-            .state
-            .queue
-            .rows()
-            .iter()
-            .find(|shown| shown.row.item.key.number == 7)
-            .unwrap()
-            .row
-            .item
-            .key
-            .clone();
-        click(&mut rt, &queue_row_key(&key));
-        frames(&mut rt);
-        assert!(rt.state.open_pr.open);
-        assert!(rt.state.open_pr.unmatched.is_some());
-        assert!(rt.find(OPEN_PR_CHOOSE_FOLDER_KEY).is_some());
-    }
-
-    #[test]
-    fn the_open_pull_request_prompt_suggests_rows_of_the_first_view() {
-        let mut state = AppState::from_config(create_fixture().config, false);
-        state.start_page_scene(false);
-        let now = state.clock.now();
-        state.review_queue_scene(true, |queue| {
-            fill(
-                queue,
-                vec![
-                    item("acme/app", 1, "Fix token refresh race"),
-                    item("acme/infra", 2, "Bump base image"),
-                ],
-                now,
-            );
-        });
-        let mut rt = polled_window(state);
-        window_key(&mut rt, Key::Text("#".into()), plain());
-        assert!(rt.state.open_pr.open);
-        assert_eq!(rt.state.queue.suggestions().len(), 2);
-        assert!(rt.find(&queue_suggestion_key(0)).is_some());
-
-        // Typing filters the suggestions with the queue's own words.
-        rt.update(|s, _| s.open_pr.input = rune::TextEdit::new("infra".to_string()));
-        frames(&mut rt);
-        assert_eq!(rt.state.queue.suggestions().len(), 1);
-        assert_eq!(rt.state.queue.suggestions()[0].row.item.key.number, 2);
-
-        // `↓` chooses it; an edit of what is typed lets go of it again.
-        window_key(&mut rt, Key::Down, plain());
-        assert_eq!(rt.state.open_pr.suggestion, Some(0));
-        click_shown(&mut rt, crate::pull_request_ui::OPEN_PR_INPUT_KEY);
-        // A space leaves the same suggestions, so only the edit can let go of the choice.
-        type_keys(&mut rt, " ");
-        frames(&mut rt);
-        assert_eq!(rt.state.open_pr.input.text, "infra ");
-        assert_eq!(rt.state.queue.suggestions().len(), 1);
-        assert_eq!(rt.state.open_pr.suggestion, None);
-
-        // Chosen again, Enter opens it the way its reference would be.
-        rt.update(|s, _| s.open_pr.input = rune::TextEdit::new("infra".to_string()));
-        frames(&mut rt);
-        window_key(&mut rt, Key::Down, plain());
-        assert_eq!(rt.state.open_pr.suggestion, Some(0));
-        window_key(&mut rt, Key::Enter, plain());
-        frames(&mut rt);
-        assert_eq!(
-            rt.state.open_pr.input.text,
-            "https://github.com/acme/infra/pull/2"
-        );
-    }
-
-    #[test]
-    fn turning_the_queue_off_in_settings_deletes_its_snapshot() {
-        let home = tempfile::tempdir().unwrap();
-        let paths = scratch_home_paths(home.path());
-        let file = paths.review_queue_file().unwrap().to_path_buf();
-        let mut kept = ReviewQueue::default();
-        fill(
-            &mut kept,
-            vec![item("acme/app", 1, "Fix token refresh race")],
-            Utc::now(),
-        );
-        kept.save(&file).unwrap();
-        assert!(file.exists());
-
-        let mut state = start_page_app(home.path()).with_review_queue_snapshot(file.clone());
-        state.app_config.review_queue.enabled = true;
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let mut state = state.with_review_queue_providers(fake_providers(
-            Vec::new(),
-            Vec::new(),
-            calls,
-            None,
-            Arc::new(AtomicUsize::new(0)),
-        ));
-        // A snooze next to it, kept as a snooze is kept.
-        let snooze_file = file.with_file_name("review_queue_snoozed.json");
-        let key = state.queue.rows()[0].row.item.key.clone();
-        state.ask_snooze_review_queue_row(&key);
-        state.snooze_review_queue_row(SnoozeUntil::Changed);
-        assert!(snooze_file.exists());
-        state.open_settings();
-        state.settings.draft.review_queue.enabled = false;
-        assert!(state.save_settings(true));
-        assert!(!file.exists(), "the snapshot was deleted");
-        assert!(!snooze_file.exists(), "the snoozes were deleted");
-        assert!(state.queue.rows().is_empty());
-    }
-
-    #[test]
-    fn the_badge_snoozing_and_bringing_back_ask_no_host() {
-        use glintdiff_core::review_queue::sample::{SampleQueue, sample_queue};
-        use glintdiff_core::review_queue::text::{
-            CHANGED_SINCE_OPENED, snoozed_sentence, unsnoozed_sentence,
-        };
-
-        let home = tempfile::tempdir().unwrap();
-        let file = scratch_home_paths(home.path())
-            .review_queue_file()
-            .unwrap()
-            .to_path_buf();
-        let snooze_file = file.with_file_name("review_queue_snoozed.json");
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let mut state = start_page_app(home.path()).with_review_queue_snapshot(file);
-        state.clock = glintdiff_core::review_queue::sample::sample_clock();
-        state.app_config.review_queue.enabled = true;
-        let mut state = state.with_review_queue_providers(fake_providers(
-            Vec::new(),
-            Vec::new(),
-            Arc::clone(&calls),
-            None,
-            Arc::new(AtomicUsize::new(0)),
-        ));
-        state.fill_review_queue(sample_queue(SampleQueue::LocalFirst));
-        take_calls(&calls);
-        let runs = state.queue.runs_started;
-        let mut rt = polled_window(state);
-
-        // The pull request that moved on since its review was opened here says so; the two
-        // snoozed ones are not in Needs review.
-        let drawn = drawn_text(&rt);
-        assert!(drawn.contains(CHANGED_SINCE_OPENED), "{drawn}");
-        assert!(drawn.contains("z snooze"), "{drawn}");
-        let shown = home_numbers(&rt.state);
-        assert!(shown.contains(&412), "{shown:?}");
-        assert!(!shown.contains(&1203) && !shown.contains(&77), "{shown:?}");
-
-        // `z` asks until when; `t` snoozes it until tomorrow, and the file keeps it.
-        let at = shown.iter().position(|n| *n == 412).unwrap();
-        let key = rt.state.queue.home_rows()[at].row.item.key.clone();
-        rt.update(|s, _| s.set_start_cursor(StartRow::Queue(at)));
-        window_key(&mut rt, Key::Text("z".into()), plain());
-        frames(&mut rt);
-        assert!(rt.find(QUEUE_SNOOZE_KEY).is_some());
-        window_key(&mut rt, Key::Text("t".into()), plain());
-        frames(&mut rt);
-        assert!(rt.find(QUEUE_SNOOZE_KEY).is_none());
-        assert!(!home_numbers(&rt.state).contains(&412));
-        assert_eq!(
-            rt.state.status_message.as_deref(),
-            Some(snoozed_sentence(&key, SnoozeUntil::Tomorrow).as_str())
-        );
-        let kept = glintdiff_core::review_queue::Snoozes::load(&snooze_file);
-        assert!(matches!(
-            kept.get(&key).map(|snooze| &snooze.end),
-            Some(glintdiff_core::review_queue::SnoozeEnd::At { .. })
-        ));
-
-        // Suggested reviews from the Snoozed view list it with the other two, and `u` brings
-        // it back.
-        rt.update(|s, _| {
-            s.app_config.review_queue.home_view = "Snoozed".to_string();
-            s.sync_queue_views();
-        });
-        frames(&mut rt);
-        let listed = home_numbers(&rt.state);
-        for number in [412, 1203, 77] {
-            assert!(listed.contains(&number), "{listed:?}");
-        }
-        assert!(drawn_text(&rt).contains("u bring back"));
-        let at = listed.iter().position(|n| *n == 412).unwrap();
-        rt.update(|s, _| s.set_start_cursor(StartRow::Queue(at)));
-        window_key(&mut rt, Key::Text("u".into()), plain());
-        frames(&mut rt);
-        assert!(!home_numbers(&rt.state).contains(&412));
-        assert_eq!(
-            rt.state.status_message.as_deref(),
-            Some(unsnoozed_sentence(&key).as_str())
-        );
-        assert!(
-            glintdiff_core::review_queue::Snoozes::load(&snooze_file)
-                .get(&key)
-                .is_none()
-        );
-
-        // A row's own button asks too, and the question's buttons answer it.
-        rt.update(|s, _| {
-            s.app_config.review_queue.home_view.clear();
-            s.sync_queue_views();
-        });
-        // Home's cards ease to their new height; the press goes where the button has come
-        // to rest.
-        settle(&mut rt);
-        let other = rt.state.queue.home_rows()[0].row.item.key.clone();
-        click(&mut rt, &queue_row_snooze_key(&other));
-        frames(&mut rt);
-        assert!(rt.find(QUEUE_SNOOZE_KEY).is_some());
-        assert!(
-            !rt.state.open_pr.open,
-            "the press was the button's, not the row's"
-        );
-        click(&mut rt, QUEUE_SNOOZE_CHANGED_KEY);
-        frames(&mut rt);
-        assert!(
-            rt.state.queue.snooze.is_none(),
-            "{:?}",
-            rt.state.status_message
-        );
-        assert!(
-            !rt.state
-                .queue
-                .rows()
-                .iter()
-                .any(|shown| shown.row.item.key == other)
-        );
-
-        // None of it asked a host.
-        assert!(take_calls(&calls).is_empty());
-        assert_eq!(rt.state.queue.runs_started, runs);
-    }
-
-    #[test]
-    fn after_publishing_n_opens_the_next_row_of_the_view_it_was_opened_from() {
-        use glintdiff_core::pull_request::OpenedPullRequest;
-        use glintdiff_core::review_queue::LocalFacts;
-
-        let fx = create_fixture();
-        let key = fetch_pull_request_locally(&fx);
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let state = AppState::from_config(fx.config.clone(), false).with_review_queue_providers(
-            fake_providers(
-                Vec::new(),
-                Vec::new(),
-                Arc::clone(&calls),
-                None,
-                Arc::new(AtomicUsize::new(0)),
-            ),
-        );
-        let mut rt = polled_window(state);
-        // Newest first: #7 is the pull request on screen, #6 has no clone here, #5 comes next.
-        let mut queue = ReviewQueue::default();
-        let now = rt.state.clock.now();
-        fill(
-            &mut queue,
-            vec![
-                item("acme/app", 7, "Clamp the discount"),
-                item("acme/app", 6, "No clone of this one"),
-                item("acme/app", 5, "Next one"),
-            ],
-            now,
-        );
-        let local = queue.local_request().unwrap();
-        let six = item("acme/app", 6, "").key;
-        for event in [
-            QueueEvent::Local {
-                updates: vec![(
-                    six,
-                    LocalFacts {
-                        clone: None,
-                        remote: None,
-                        reviewed_files: 0,
-                        flagged_files: 0,
-                        open_comments: 0,
-                        unpublished_comments: 0,
-                        last_opened_head: None,
-                    },
-                )],
-            },
-            QueueEvent::Finished,
-        ] {
-            queue.apply(local.seq, event, now);
-        }
-        rt.update(|s, _| s.fill_review_queue(queue));
-        let order = numbers(&rt.state);
-        let seven = item("acme/app", 7, "").key;
-        let five = item("acme/app", 5, "").key;
-
-        // The row opened from the first view is fetched and shown.
-        let opened = OpenedPullRequest {
-            key: key.clone(),
-            target: key.target(),
-            pull_request: rt_pull_request(&fx, &key),
-            head_oid: "0123456789abcdef0123456789abcdef01234567".into(),
-            head_in_fork: false,
-            notices: Vec::new(),
-        };
-        rt.update(|s, _| {
-            s.queue.opening = Some(("Needs review".to_string(), seven.clone()));
-            s.finish_open_pull_request(Ok(opened));
-        });
-        settle_frames(&mut rt);
-        assert_eq!(
-            rt.state.queue.opened.as_ref().map(|o| o.key.clone()),
-            Some(seven.clone())
-        );
-
-        // Published: the status line names the key, and nothing opens on its own.
-        rt.update(|s, _| {
-            s.apply_worker_resp(crate::worker::WorkerResp::ReviewPublished {
-                message: "1 comment".into(),
-            })
-        });
-        settle_frames(&mut rt);
-        assert_eq!(
-            rt.state.status_message.as_deref(),
-            Some("Published PR review: 1 comment · N opens the next pull request in Needs review.")
-        );
-        assert!(!rt.state.open_pr.open);
-
-        // `N` goes on in that view: #6 has no clone and is skipped, #5 is looked up.
-        window_key(&mut rt, Key::Text("N".into()), plain());
-        frames(&mut rt);
-        assert!(rt.state.open_pr.open, "{order:?}");
-        assert_eq!(
-            rt.state.open_pr.input.text,
-            five.reference().to_string(),
-            "{:?}",
-            rt.state.status_message
-        );
-        assert_eq!(
-            rt.state.status_message.as_deref(),
-            Some("Next in Needs review: opening acme/app #5…")
-        );
-
-        // After the last row the view is done, in one sentence.
-        rt.update(|s, _| {
-            s.close_open_pull_request();
-            if let Some(opened) = s.queue.opened.as_mut() {
-                opened.key = five.clone();
-            }
-        });
-        window_key(&mut rt, Key::Text("N".into()), plain());
-        assert!(!rt.state.open_pr.open);
-        assert_eq!(
-            rt.state.status_message.as_deref(),
-            Some(
-                "Needs review is done: no pull request with a clone here comes after acme/app #5."
-            )
-        );
-        assert!(take_calls(&calls).is_empty());
-        assert_eq!(rt.state.queue.runs_started, 0);
-    }
-
-    #[test]
-    fn n_moves_past_a_row_whose_clone_was_not_found_before_any_local_join() {
-        use glintdiff_core::pull_request::OpenedPullRequest;
-
-        let fx = create_fixture();
-        let key = fetch_pull_request_locally(&fx);
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let state = AppState::from_config(fx.config.clone(), false).with_review_queue_providers(
-            fake_providers(
-                Vec::new(),
-                Vec::new(),
-                Arc::clone(&calls),
-                None,
-                Arc::new(AtomicUsize::new(0)),
-            ),
-        );
-        let mut rt = polled_window(state);
-        // Newest first: #7 is on screen, #6 is of a repository with no clone here, #5 comes
-        // after it. No local join has run, so nothing is known about #6's clone.
-        let mut queue = ReviewQueue::default();
-        let now = rt.state.clock.now();
-        fill(
-            &mut queue,
-            vec![
-                item("acme/app", 7, "Clamp the discount"),
-                item("acme/elsewhere", 6, "No clone of this one"),
-                item("acme/app", 5, "Next one"),
-            ],
-            now,
-        );
-        rt.update(|s, _| s.fill_review_queue(queue));
-        let seven = item("acme/app", 7, "").key;
-        let six = item("acme/elsewhere", 6, "").key;
-        let five = item("acme/app", 5, "").key;
-        let opened = OpenedPullRequest {
-            key: key.clone(),
-            target: key.target(),
-            pull_request: rt_pull_request(&fx, &key),
-            head_oid: "0123456789abcdef0123456789abcdef01234567".into(),
-            head_in_fork: false,
-            notices: Vec::new(),
-        };
-        rt.update(|s, _| {
-            s.queue.opening = Some(("Needs review".to_string(), seven.clone()));
-            s.finish_open_pull_request(Ok(opened));
-        });
-        settle_frames(&mut rt);
-
-        // `N` looks for #6's clone and finds none.
-        window_key(&mut rt, Key::Text("N".into()), plain());
-        frames(&mut rt);
-        assert_eq!(rt.state.open_pr.input.text, six.reference().to_string());
-        assert!(
-            rt.state.open_pr.error.is_some(),
-            "{:?}",
-            rt.state.status_message
-        );
-        let row = (0..)
-            .map_while(|at| rt.state.queue_row_at(at))
-            .find(|shown| shown.row.item.key == six)
-            .expect("the row of #6");
-        assert!(
-            matches!(&row.row.local, Known::Known(local) if local.clone.is_none()),
-            "{:?}",
-            row.row.local
-        );
-
-        // Closed and pressed again, `N` goes past it to #5 instead of looking for #6 again.
-        rt.update(|s, _| s.close_open_pull_request());
-        window_key(&mut rt, Key::Text("N".into()), plain());
-        frames(&mut rt);
-        assert_eq!(
-            rt.state.open_pr.input.text,
-            five.reference().to_string(),
-            "{:?}",
-            rt.state.status_message
-        );
-        assert!(take_calls(&calls).is_empty());
-    }
-
-    #[test]
-    fn the_empty_snoozed_view_does_not_offer_a_refresh() {
-        let home = tempfile::tempdir().unwrap();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let mut state = start_page_app(home.path());
-        state.app_config.review_queue.enabled = true;
-        let mut state = state.with_review_queue_providers(fake_providers(
-            Vec::new(),
-            Vec::new(),
-            Arc::clone(&calls),
-            None,
-            Arc::new(AtomicUsize::new(0)),
-        ));
-        // Nothing is listed at all: the view of snoozed rows still has nothing to fetch.
-        state.fill_review_queue(ReviewQueue::default());
-        // Suggested reviews from the Snoozed view.
-        state.app_config.review_queue.home_view = "Snoozed".to_string();
-        state.sync_queue_views();
-        take_calls(&calls);
-        let rt = polled_window(state);
-        let drawn = drawn_text(&rt);
-        assert!(
-            drawn.contains("No pull request is snoozed. z on a row snoozes it."),
-            "{drawn}"
-        );
-        assert!(!drawn.contains("Press r to refresh"), "{drawn}");
-        assert!(take_calls(&calls).is_empty());
-    }
-
-    #[test]
-    fn leaving_home_drops_an_unanswered_snooze_question() {
-        let fx = create_fixture();
-        let mut state = AppState::from_config(fx.config.clone(), false);
-        let mut queue = ReviewQueue::default();
-        let now = state.clock.now();
-        fill(&mut queue, vec![item("acme/app", 7, "Snooze me")], now);
-        state.fill_review_queue(queue);
-        state.toggle_start_page();
-        assert!(state.start_page_open);
-        let seven = item("acme/app", 7, "").key;
-        state.ask_snooze_review_queue_row(&seven);
-        assert!(state.queue.snooze.is_some());
-        state.toggle_start_page();
-        assert!(!state.start_page_open);
-        assert!(state.queue.snooze.is_none());
-    }
-
-    /// Applies `items` as the involvement listing of a run, as its events arrive.
-    fn arrive(state: &mut AppState, items: Vec<QueueItem>) {
-        let now = state.clock.now();
-        let view = ViewQuery::parse("review-requested:@me").unwrap();
-        let request = state
-            .queue
-            .queue
-            .refresh_request(&view, now, std::time::Duration::from_secs(60), true)
-            .unwrap();
-        state.apply_queue_events(
-            request.seq,
-            vec![
-                QueueEvent::Hosts {
-                    hosts: vec!["github.com".to_string()],
-                },
-                QueueEvent::Listed {
-                    host: "github.com".to_string(),
-                    login: "niklas".to_string(),
-                    search: None,
-                    items,
-                    truncated: false,
-                },
-                QueueEvent::Finished,
-            ],
-        );
-    }
-
-    fn items(numbers: &[u64]) -> Vec<QueueItem> {
-        numbers
-            .iter()
-            .map(|&number| item("acme/app", number, &format!("Change {number}")))
-            .collect()
-    }
-
-    #[test]
-    fn the_home_cursor_stays_on_what_it_was_on_while_the_queue_changes() {
-        let mut state = AppState::from_config(create_fixture().config, false);
-        state.start_page_scene(true);
-        let now = state.clock.now();
-        state.review_queue_scene(true, |queue| fill(queue, items(&[1, 2]), now));
-
-        // On a repository: rows that arrive above it leave it on that repository.
-        state.set_start_cursor(StartRow::Recent(2));
-        arrive(&mut state, items(&[1, 2, 3, 4]));
-        assert_eq!(home_numbers(&state), [4, 3, 2, 1]);
-        assert_eq!(state.start_cursor(), StartRow::Recent(2));
-        arrive(&mut state, items(&[5]));
-        assert_eq!(state.start_cursor(), StartRow::Recent(2));
-
-        // On a pull request: it stays on that pull request wherever its row goes.
-        arrive(&mut state, items(&[1, 2]));
-        state.set_start_cursor(StartRow::Queue(0));
-        assert_eq!(state.queue.home_rows()[0].row.item.key.number, 2);
-        arrive(&mut state, items(&[1, 2, 3, 4]));
-        let StartRow::Queue(at) = state.start_cursor() else {
-            panic!("the cursor left the queue: {:?}", state.start_cursor());
-        };
-        assert_eq!(state.queue.home_rows()[at].row.item.key.number, 2);
-        assert_eq!(at, 2);
-
-        // Its row gone: the row that took its place.
-        arrive(&mut state, items(&[1, 3, 4]));
-        assert_eq!(state.start_cursor(), StartRow::Queue(2));
-        assert_eq!(state.queue.home_rows()[2].row.item.key.number, 1);
-
-        // A filter of Suggested reviews: the same pull request while it is shown, the Review
-        // Queue button above them when they have no rows left.
-        state.set_start_cursor(StartRow::Queue(1));
-        assert_eq!(state.queue.home_rows()[1].row.item.key.number, 3);
-        set_home_filter(&mut state, "Change 3");
-        assert_eq!(home_numbers(&state), [3]);
-        assert_eq!(state.start_cursor(), StartRow::Queue(0));
-        set_home_filter(&mut state, "nothing-matches-this");
-        assert!(home_numbers(&state).is_empty());
-        assert_eq!(state.start_cursor(), StartRow::ReviewQueue);
-
-        // An action stays the action.
-        set_home_filter(&mut state, "");
-        assert_eq!(state.start_cursor(), StartRow::ReviewQueue);
-
-        // The page's filter line leaves Suggested reviews alone.
-        state.set_start_cursor(StartRow::Queue(1));
-        state.set_review_queue_filter("Change 3");
-        assert_eq!(numbers(&state), [3]);
-        assert_eq!(home_numbers(&state), [4, 3, 1]);
-        assert_eq!(state.start_cursor(), StartRow::Queue(1));
-    }
-
-    /// Writes a snapshot that is fresh now, so a refresh that is not forced asks nothing.
-    fn fresh_snapshot(home: &Path) -> std::path::PathBuf {
-        let file = scratch_home_paths(home)
-            .review_queue_file()
-            .unwrap()
-            .to_path_buf();
-        let mut kept = ReviewQueue::default();
-        fill(&mut kept, items(&[1, 2]), Utc::now());
-        kept.save(&file).unwrap();
-        file
-    }
-
-    fn await_queue(rt: &mut Runtime<AppState>) {
-        let started = std::time::Instant::now();
-        while !rt.state.review_queue_loaded() || rt.state.queue.is_running() {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10));
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            rt.frame(1.0 / 60.0);
-        }
-        frames(rt);
-    }
-
-    #[test]
-    fn a_refresh_asked_for_before_the_snapshot_is_read_is_forced_once_it_is() {
-        let home = tempfile::tempdir().unwrap();
-        let repos = tempfile::tempdir().unwrap();
-        let app = scratch_repository(
-            repos.path(),
-            "example-app",
-            "feature/proj-128-csv-export",
-            APP_FILE,
-            None,
-        );
-        let file = fresh_snapshot(home.path());
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let providers = fake_providers(
-            items(&[1, 2]),
-            Vec::new(),
-            Arc::clone(&calls),
-            None,
-            Arc::new(AtomicUsize::new(0)),
-        );
-
-        // The palette's "Refresh Review Queue" from a review: Home, and one forced run,
-        // although the snapshot is fresh and is still being read.
-        let mut state = window_app(home.path(), &app).with_review_queue_snapshot(file.clone());
-        state.app_config.review_queue.enabled = true;
-        state.background.set_wait(false);
-        let mut state = state.with_review_queue_providers(Arc::clone(&providers));
-        state.settle();
-        let mut rt = polled_window(state);
-        assert!(!rt.state.review_queue_loaded());
-        rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::RefreshReviewQueue));
-        assert!(rt.state.shows_start_page());
-        await_queue(&mut rt);
-        assert_eq!(rt.state.queue.runs_started, 1);
-
-        // `r` on Home before the snapshot is read: one forced run once it is.
-        let mut state = start_page_app(home.path()).with_review_queue_snapshot(file);
-        state.app_config.review_queue.enabled = true;
-        state.background.set_wait(false);
-        let mut state = state.with_review_queue_providers(providers);
-        assert!(!state.review_queue_loaded());
-        state.refresh_review_queue();
-        assert_eq!(state.queue.runs_started, 0);
-        let mut rt = polled_window(state);
-        await_queue(&mut rt);
-        assert_eq!(rt.state.queue.runs_started, 1);
-    }
-
-    #[test]
-    fn the_open_pull_request_prompt_reads_the_snapshot_without_asking_a_host() {
-        let home = tempfile::tempdir().unwrap();
-        let repos = tempfile::tempdir().unwrap();
-        let app = scratch_repository(
-            repos.path(),
-            "example-app",
-            "feature/proj-128-csv-export",
-            APP_FILE,
-            None,
-        );
-        let file = fresh_snapshot(home.path());
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let runs = Arc::new(AtomicUsize::new(0));
-        let mut state = window_app(home.path(), &app).with_review_queue_snapshot(file);
-        state.app_config.review_queue.enabled = true;
-        let state = state.with_review_queue_providers(fake_providers(
-            Vec::new(),
-            Vec::new(),
-            Arc::clone(&calls),
-            None,
-            Arc::clone(&runs),
-        ));
-        let mut rt = polled_window(state);
-        assert!(!rt.state.review_queue_loaded());
-
-        window_key(&mut rt, Key::Text("#".into()), plain());
-        frames(&mut rt);
-        assert!(rt.state.open_pr.open);
-        assert_eq!(rt.state.queue.suggestions().len(), 2);
-        assert!(rt.find(&queue_suggestion_key(0)).is_some());
-        assert_eq!(rt.state.queue.runs_started, 0);
-        assert_eq!(runs.load(Ordering::SeqCst), 0);
-        assert!(take_calls(&calls).is_empty());
-    }
-
-    fn drain_queue_io(state: &mut AppState) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            state.poll_review_queue();
-            if !state.queue_io_pending() {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for background queue I/O"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    #[test]
-    fn serialized_async_snooze_adopts_cross_instance_merge_and_retries_failed_write() {
-        let dir = tempfile::tempdir().unwrap();
-        let snapshot_file = dir.path().join("review_queue.json");
-        let snooze_file = dir.path().join("review_queue_snoozed.json");
-        let now = sample_clock().now();
-        let mut queue = ReviewQueue::default();
-        fill(&mut queue, items(&[5, 6, 7]), now);
-
-        let mut state = AppState::from_config(create_fixture().config, false)
-            .with_review_queue_snapshot(snapshot_file)
-            .load_in_background();
-        state.clock = sample_clock();
-        state.fill_review_queue(queue);
-
-        let five = item("acme/app", 5, "").key;
-        let six = item("acme/app", 6, "").key;
-        let seven = item("acme/app", 7, "").key;
-
-        // Another running instance snoozed #5 on disk.
-        let mut other = glintdiff_core::review_queue::ReviewQueue::default();
-        fill(&mut other, items(&[5, 6, 7]), now);
-        assert!(other.snooze(&five, SnoozeUntil::Tomorrow, &sample_clock()));
-        other.save_snoozes(&snooze_file, now).unwrap();
-
-        // This async window snoozes #7; polling adopts #5 from the other instance into memory.
-        state.ask_snooze_review_queue_row(&seven);
-        state.snooze_review_queue_row(SnoozeUntil::Changed);
-        drain_queue_io(&mut state);
-        assert!(
-            state.queue.queue.snooze_of(&five).is_some(),
-            "cross-instance snooze for #5 must be adopted in memory"
-        );
-        assert!(state.queue.queue.snooze_of(&seven).is_some());
-        assert_eq!(numbers(&state), vec![6]);
-        let on_disk = glintdiff_core::review_queue::Snoozes::load(&snooze_file);
-        assert!(on_disk.get(&five).is_some());
-        assert!(on_disk.get(&seven).is_some());
-
-        // Make snooze_file fail to write by replacing it with a directory.
-        std::fs::remove_file(&snooze_file).unwrap();
-        std::fs::create_dir(&snooze_file).unwrap();
-        state.ask_snooze_review_queue_row(&six);
-        state.snooze_review_queue_row(SnoozeUntil::Changed);
-        drain_queue_io(&mut state);
-        assert!(
-            state.queue.queue.has_snooze_changes(),
-            "failed async snooze save must restore pending changes for retry"
-        );
-        assert!(
-            state.status_message.as_deref().is_some_and(|msg| {
-                msg.starts_with("Could not keep the snoozed pull requests for the next start:")
-            }),
-            "failed async snooze save must surface an error in status_message: {:?}",
-            state.status_message
-        );
-
-        // Restore a writable path and unsnooze #7: both the restored #6 snooze and the newer
-        // #7 unsnooze are written in chronological order.
-        std::fs::remove_dir(&snooze_file).unwrap();
-        state.unsnooze_review_queue_row(&seven);
-        drain_queue_io(&mut state);
-        assert!(!state.queue.queue.has_snooze_changes());
-        let on_disk = glintdiff_core::review_queue::Snoozes::load(&snooze_file);
-        assert!(
-            on_disk.get(&six).is_some(),
-            "retried snooze #6 must persist"
-        );
-        assert!(
-            on_disk.get(&seven).is_none(),
-            "newer unsnooze #7 must persist"
-        );
-    }
-
-    #[test]
-    fn serialized_async_turn_off_deletes_files_after_inflight_saves() {
-        let dir = tempfile::tempdir().unwrap();
-        let snapshot_file = dir.path().join("review_queue.json");
-        let snooze_file = dir.path().join("review_queue_snoozed.json");
-        let now = sample_clock().now();
-        let mut queue = ReviewQueue::default();
-        fill(&mut queue, items(&[5, 7]), now);
-        queue.save(&snapshot_file).unwrap();
-
-        let mut state = AppState::from_config(create_fixture().config, false)
-            .with_review_queue_snapshot(snapshot_file.clone())
-            .load_in_background();
-        state.clock = sample_clock();
-        state.fill_review_queue(queue);
-
-        let seven = item("acme/app", 7, "").key;
-        // Enqueue an async snooze save, then immediately disable the queue.
-        state.ask_snooze_review_queue_row(&seven);
-        state.snooze_review_queue_row(SnoozeUntil::Changed);
-        state.app_config.review_queue.enabled = false;
-        state.review_queue_setting_saved(true);
-        drain_queue_io(&mut state);
-
-        assert!(
-            !snapshot_file.exists(),
-            "snapshot must stay deleted after in-flight saves drain"
-        );
-        assert!(
-            !snooze_file.exists(),
-            "snooze file must stay deleted after in-flight saves drain"
-        );
-        assert!(state.queue.queue.snoozes().is_empty());
-    }
-
-    #[test]
-    fn opened_from_survives_view_reorder_and_delete_in_settings() {
-        let fx = create_fixture();
-        let key = fetch_pull_request_locally(&fx);
-        let state = AppState::from_config(fx.config.clone(), false)
-            .with_review_queue_providers(Arc::new(|_| panic!("Next in Review Queue asks no host")));
-        let now = sample_clock().now();
-        let mut queue = ReviewQueue::default();
-        fill(&mut queue, items(&[7, 5]), now);
-        let mut rt = polled_window(state);
-        rt.update(|s, _| s.fill_review_queue(queue));
-        let seven = item("acme/app", 7, "").key;
-        let opened = OpenedPullRequest {
-            key: key.clone(),
-            target: key.target(),
-            pull_request: rt_pull_request(&fx, &key),
-            head_oid: "0123456789abcdef0123456789abcdef01234567".into(),
-            head_in_fork: false,
-            notices: Vec::new(),
-        };
-        rt.update(|s, _| {
-            s.queue.opening = Some(("Needs review".to_string(), seven.clone()));
-            s.finish_open_pull_request(Ok(opened));
-        });
-        settle_frames(&mut rt);
-        assert_eq!(rt.state.next_in_queue_view(), Some("Needs review"));
-
-        // Reorder "Needs review" from index 0 to index 1.
-        let mut views = glintdiff_core::review_queue::builtin_views();
-        views.swap(0, 1);
-        rt.update(|s, _| {
-            s.app_config.review_queue.views = views.clone();
-            s.sync_queue_views();
-            s.select_review_queue_view(0);
-        });
-        settle_frames(&mut rt);
-        assert_eq!(rt.state.queue.views()[1].0.name, "Needs review");
-        assert_eq!(rt.state.next_in_queue_view(), Some("Needs review"));
-
-        // Delete the view before "Needs review": it shifts back to index 0 and still resolves.
-        views.remove(0);
-        rt.update(|s, _| {
-            s.app_config.review_queue.views = views.clone();
-            s.sync_queue_views();
-        });
-        assert_eq!(rt.state.queue.views()[0].0.name, "Needs review");
-        assert_eq!(rt.state.next_in_queue_view(), Some("Needs review"));
-
-        // Delete "Needs review" itself: never redirects to whichever unrelated view is now index 0.
-        views.remove(0);
-        rt.update(|s, _| {
-            s.app_config.review_queue.views = views;
-            s.sync_queue_views();
-        });
-        assert_eq!(rt.state.next_in_queue_view(), None);
-        rt.update(|s, _| s.next_in_review_queue());
-        assert_eq!(
-            rt.state.status_message.as_deref(),
-            Some("The view Needs review is no longer in the Review Queue.")
-        );
-    }
-
-    #[test]
-    fn ad_hoc_is_snoozed_filter_shows_bring_back_button_and_footer_hint() {
-        use glintdiff_core::review_queue::sample::{SampleQueue, sample_queue};
-
-        let mut state = AppState::from_config(create_fixture().config, false);
-        state.clock = sample_clock();
-        state.start_page_scene(true);
-        state.fill_review_queue(sample_queue(SampleQueue::LocalFirst));
-        let mut rt = window_runtime(state);
-        settle(&mut rt);
-
-        // Ordinary "Needs review" view filtered with ad-hoc `is:snoozed`, on the page, whose
-        // filter line it is.
-        assert_eq!(
-            rt.state.queue.views()[rt.state.queue.view_index()].0.name,
-            "Needs review"
-        );
-        rt.update(|s, _| {
-            s.open_review_queue_page();
-            s.set_review_queue_filter("is:snoozed");
-        });
-        settle(&mut rt);
-        assert_eq!(rt.state.queue.rows().len(), 2);
-        let first_key = rt.state.queue.rows()[0].row.item.key.clone();
-        let drawn = drawn_text(&rt);
-        assert!(drawn.contains("Bring back"), "{drawn}");
-        assert!(drawn.contains("u bring back"), "{drawn}");
-        // Pressing the row's button brings it back instead of opening the Snooze dialog.
-        click(
-            &mut rt,
-            &crate::queue_page_ui::page_row_snooze_key(&first_key),
-        );
-        settle(&mut rt);
-        assert!(rt.find(QUEUE_SNOOZE_KEY).is_none());
-        assert!(rt.state.queue.queue.snooze_of(&first_key).is_none());
-        assert_eq!(rt.state.queue.rows().len(), 1);
-    }
-
-    #[test]
-    fn held_view_refresh_shows_status_note_and_github_settings_reset_freshness() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg_path = dir.path().join("config.toml");
-        std::fs::write(&cfg_path, "[review_queue]\nenabled = true\n").unwrap();
-
-        let runs = Arc::new(AtomicUsize::new(0));
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let mut state = start_page_app(dir.path());
-        state.settings.config_path_override = Some(cfg_path);
-        state.app_config.review_queue.enabled = true;
-        let state = state.with_review_queue_providers(fake_providers(
-            items(&[7]),
-            Vec::new(),
-            Arc::clone(&calls),
-            None,
-            Arc::clone(&runs),
-        ));
-        let mut rt = polled_window(state);
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
-
-        // Selecting Snoozed on the page and pressing `r` shows the status note and starts no
-        // run.
-        rt.update(|s, _| s.open_review_queue_page());
-        // The page reads the selected row's details with providers of its own, so runs are
-        // counted by the queue from here on.
-        frames(&mut rt);
-        let listed = rt.state.queue.runs_started;
-        let snoozed_idx = rt
-            .state
-            .queue
-            .views()
-            .iter()
-            .position(|(_, q)| q.shows_snoozed())
-            .unwrap();
-        rt.update(|s, _| {
-            s.select_review_queue_view(snoozed_idx);
-            s.refresh_review_queue();
-        });
-        assert_eq!(rt.state.queue.runs_started, listed);
-        assert_eq!(
-            rt.state.status_message.as_deref(),
-            Some(glintdiff_core::review_queue::text::HELD_VIEW_REFRESH_NOTE)
-        );
-
-        // Switch back to Needs review (which is fresh) and change `[github] token_env` in
-        // Settings: attempt freshness resets and a new run starts immediately.
-        rt.update(|s, _| {
-            use glintdiff_core::provider_setup::{ProviderKind, SetupField};
-            s.select_review_queue_view(0);
-            s.open_settings();
-            s.settings.provider_edits.insert(
-                (ProviderKind::GitHub, SetupField::Token),
-                rune::TextEdit::new("GH_CUSTOM_TOKEN"),
-            );
-            assert!(s.save_settings(true));
-        });
-        settle_frames(&mut rt);
-        assert_eq!(rt.state.queue.runs_started, listed + 1);
-    }
-
-    /// A review of the fixture with the queue on, two rows listed by `providers`' host.
-    fn queue_page_review(
-        home: &std::path::Path,
-        fx: &Fixture,
-        calls: &Arc<Mutex<Vec<String>>>,
-    ) -> Runtime<AppState> {
-        queue_page_with(
-            home,
-            fx,
-            calls,
-            vec![
-                item("acme/app", 1, "Fix token refresh race"),
-                item("acme/web", 2, "New onboarding flow"),
-            ],
-        )
-    }
-
-    /// The page's review with sixty rows, more than the window shows: `acme/app#400` to
-    /// `#459`, of which `#412` has the long sample details.
-    fn queue_page_long(
-        home: &std::path::Path,
-        fx: &Fixture,
-        calls: &Arc<Mutex<Vec<String>>>,
-    ) -> Runtime<AppState> {
-        let rows = (400..460)
-            .map(|n| item("acme/app", n, &format!("Change number {n}")))
-            .collect();
-        queue_page_with(home, fx, calls, rows)
-    }
-
-    fn queue_page_with(
-        home: &std::path::Path,
-        fx: &Fixture,
-        calls: &Arc<Mutex<Vec<String>>>,
-        requested: Vec<QueueItem>,
-    ) -> Runtime<AppState> {
-        let providers = fake_providers(
-            requested,
-            Vec::new(),
-            Arc::clone(calls),
-            None,
-            Arc::new(AtomicUsize::new(0)),
-        );
-        let mut state = window_app(home, &fx.config.repo_path);
-        state.app_config.review_queue.enabled = true;
-        polled_window(state.with_review_queue_providers(providers))
-    }
-
-    #[test]
-    fn q_opens_the_review_queue_page_over_the_review_and_esc_goes_back_to_it() {
-        let home = tempfile::tempdir().unwrap();
-        let fx = create_fixture();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let mut rt = queue_page_review(home.path(), &fx, &calls);
-        assert!(rt.state.workspace.is_some());
-        assert!(rt.find(crate::queue_page_ui::QUEUE_PAGE_KEY).is_none());
-        assert!(
-            take_calls(&calls).is_empty(),
-            "nothing is asked over a review"
-        );
-
-        window_key(&mut rt, Key::Text("Q".into()), shift());
-        assert!(rt.state.queue.page.open);
-        assert!(!rt.state.start_page_open);
-        assert!(rt.find(crate::queue_page_ui::QUEUE_PAGE_KEY).is_some());
-        assert!(
-            rt.find(crate::queue_page_ui::QUEUE_PAGE_SIDEBAR_KEY)
-                .is_some()
-        );
-        // The page asked for the view, and for the details of the row it selected.
-        let asked = take_calls(&calls);
-        assert!(asked.contains(&"list:requested".to_string()), "{asked:?}");
-        let first = rt.state.queue.rows()[0].row.item.key.clone();
-        assert!(
-            asked.contains(&format!("detail:{}", first.number)),
-            "{asked:?}"
-        );
-        let detail = rt.state.queue.page.detail.clone().unwrap();
-        assert_eq!(detail.key, first);
-        assert_eq!(
-            detail.status,
-            glintdiff_core::review_queue::detail::DetailStatus::Loaded
-        );
-        assert!(
-            detail
-                .branches
-                .ends_with(&format!("maria/pr-{}", first.number))
-        );
-        assert!(rt.find(crate::queue_page_ui::QUEUE_PAGE_OPEN_KEY).is_some());
-        assert!(
-            rt.find(crate::queue_page_ui::QUEUE_PAGE_BROWSER_KEY)
-                .is_some()
-        );
-
-        // Back on the same row, nothing is read again.
-        window_key(&mut rt, Key::Text("j".into()), plain());
-        window_key(&mut rt, Key::Text("k".into()), plain());
-        let asked = take_calls(&calls);
-        assert_eq!(
-            asked.iter().filter(|c| c.starts_with("detail:")).count(),
-            1,
-            "only the second row was read: {asked:?}"
-        );
-
-        // `Esc` goes back to the review as it was, and the run stops with the page.
-        window_key(&mut rt, Key::Escape, plain());
-        assert!(!rt.state.queue.page.open);
-        assert!(rt.find(crate::queue_page_ui::QUEUE_PAGE_KEY).is_none());
-        assert!(rt.find("diff-pane").is_some());
-        assert!(!rt.state.queue.is_running());
-
-        // The title bar's button and the palette open it too.
-        click(&mut rt, "btn-review-queue");
-        frames(&mut rt);
-        assert!(rt.state.queue.page.open);
-        click(&mut rt, "btn-review-queue");
-        frames(&mut rt);
-        assert!(!rt.state.queue.page.open);
-        rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::ShowReviewQueue));
-        frames(&mut rt);
-        assert!(rt.state.queue.page.open);
-    }
-
-    #[test]
-    fn a_click_selects_a_row_of_the_page_and_enter_or_a_double_click_opens_it() {
-        let home = tempfile::tempdir().unwrap();
-        let fx = create_fixture();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let mut rt = queue_page_review(home.path(), &fx, &calls);
-        rt.update(|s, _| s.open_review_queue_page());
-        frames(&mut rt);
-        let second = rt.state.queue.rows()[1].row.item.key.clone();
-
-        // A click selects and shows the details: nothing is opened.
-        click(&mut rt, &crate::queue_page_ui::page_row_key(&second));
-        frames(&mut rt);
-        assert_eq!(rt.state.queue.page.cursor, 1);
-        assert_eq!(
-            rt.state.queue.page.detail.as_ref().map(|d| d.key.clone()),
-            Some(second.clone())
-        );
-        assert!(!rt.state.open_pr.open);
-
-        // Enter opens the selected row the way a row of Home opens.
-        window_key(&mut rt, Key::Enter, plain());
-        assert!(rt.state.open_pr.open);
-        assert_eq!(rt.state.open_pr.input.text, second.reference().to_string());
-        rt.update(|s, _| s.close_open_pull_request());
-        frames(&mut rt);
-
-        // So does a double click.
-        let first = rt.state.queue.rows()[0].row.item.key.clone();
-        let (x, y) = rt
-            .find(&crate::queue_page_ui::page_row_key(&first))
-            .unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        frames(&mut rt);
-        assert!(rt.state.open_pr.open);
-        assert_eq!(rt.state.open_pr.input.text, first.reference().to_string());
-        assert_eq!(rt.state.queue.page.cursor, 0);
-    }
-
-    #[test]
-    fn the_page_folds_its_views_when_narrow_or_by_hand_and_takes_turns_when_narrower() {
-        let home = tempfile::tempdir().unwrap();
-        let fx = create_fixture();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let mut rt = queue_page_review(home.path(), &fx, &calls);
-        rt.update(|s, _| s.open_review_queue_page());
-        frames(&mut rt);
-        assert!(rt.state.queue.page.sidebar_shown());
-
-        // By hand: folded, and kept so.
-        window_key(&mut rt, Key::Text("\\".into()), command());
-        assert!(!rt.state.queue.page.sidebar_shown());
-        assert!(
-            rt.find(crate::queue_page_ui::QUEUE_PAGE_SIDEBAR_KEY)
-                .is_none()
-        );
-        assert!(
-            rt.find(crate::queue_page_ui::QUEUE_PAGE_SWITCHER_KEY)
-                .is_some()
-        );
-        window_key(&mut rt, Key::Text("b".into()), ctrl());
-        assert!(rt.state.queue.page.sidebar_shown());
-
-        // By width: below the fold the views follow the width again once nothing was chosen
-        // by hand.
-        let mut page = crate::queue_page_ui::QueuePage::default();
-        page.width = 880.0;
-        assert!(!page.sidebar_shown() && !page.narrow());
-        page.width = 1200.0;
-        assert!(page.sidebar_shown());
-        page.sidebar = Some(true);
-        page.width = 500.0;
-        assert!(page.narrow() && !page.sidebar_shown());
-
-        // Narrow: the details take the place of the rows, with the way back.
-        rt.update(|s, _| s.queue_page_laid_out(500.0));
-        rt.update(|s, _| s.show_queue_page_detail());
-        assert!(rt.state.queue.page.showing_detail);
-        rt.update(|s, _| {
-            assert!(s.queue.page.narrow());
-        });
-        window_key(&mut rt, Key::Escape, plain());
-        assert!(!rt.state.queue.page.showing_detail);
-        assert!(rt.state.queue.page.open);
-        window_key(&mut rt, Key::Escape, plain());
-        assert!(!rt.state.queue.page.open);
-    }
-    #[test]
-    fn a_github_setting_saved_with_the_page_open_reads_the_details_with_it() {
-        let home = tempfile::tempdir().unwrap();
-        let cfg_path = home.path().join("config.toml");
-        std::fs::write(&cfg_path, "[review_queue]\nenabled = true\n").unwrap();
-        let fx = create_fixture();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&calls);
-        // Each provider says which `token_env` it was built with.
-        let providers: crate::review_queue_ui::QueueProviders = Arc::new(move |config| {
-            vec![(
-                "github.com".to_string(),
-                Ok(Box::new(Fake {
-                    requested: vec![
-                        item("acme/app", 1, "Fix token refresh race"),
-                        item("acme/web", 2, "New onboarding flow"),
-                    ],
-                    custom: Vec::new(),
-                    calls: Arc::clone(&recorded),
-                    gate: None,
-                    tag: Some(config.github.token_env.clone().unwrap_or_default()),
-                }) as Box<dyn ReviewQueueProvider>),
-            )]
-        });
-        let mut state = window_app(home.path(), &fx.config.repo_path);
-        state.settings.config_path_override = Some(cfg_path);
-        state.app_config.review_queue.enabled = true;
-        let mut rt = polled_window(state.with_review_queue_providers(providers));
-        rt.update(|s, _| s.open_review_queue_page());
-        frames(&mut rt);
-        let asked = take_calls(&calls);
-        assert!(
-            asked
-                .iter()
-                .any(|c| c.starts_with("detail:") && c.ends_with(':')),
-            "read with the settings as they were: {asked:?}"
-        );
-        assert!(matches!(
-            rt.state.queue.page.detail.as_ref().map(|d| &d.status),
-            Some(glintdiff_core::review_queue::detail::DetailStatus::Unavailable(_))
-        ));
-
-        rt.update(|s, _| {
-            use glintdiff_core::provider_setup::{ProviderKind, SetupField};
-            s.open_settings();
-            s.settings.provider_edits.insert(
-                (ProviderKind::GitHub, SetupField::Token),
-                rune::TextEdit::new("GH_CUSTOM_TOKEN"),
-            );
-            assert!(s.save_settings(true));
-        });
-        settle_frames(&mut rt);
-        assert!(rt.state.queue.page.open);
-        // The row shown is read again with the settings as saved, not as the fetch began.
-        let asked = take_calls(&calls);
-        let details: Vec<&String> = asked.iter().filter(|c| c.starts_with("detail:")).collect();
-        assert!(
-            !details.is_empty() && details.iter().all(|c| c.ends_with(":GH_CUSTOM_TOKEN")),
-            "{asked:?}"
-        );
-        assert_eq!(
-            rt.state.queue.page.detail.as_ref().map(|d| &d.status),
-            Some(&glintdiff_core::review_queue::detail::DetailStatus::Loaded)
-        );
-    }
-
-    /// The key of the selected row, and of the first.
-    fn selected_and_first(rt: &Runtime<AppState>) -> (QueueItemKey, QueueItemKey) {
-        let rows = rt.state.queue.rows();
-        (
-            rows[rt.state.queue.page.cursor].row.item.key.clone(),
-            rows[0].row.item.key.clone(),
-        )
-    }
-
-    #[test]
-    fn another_view_on_the_page_starts_at_its_first_row_scrolled_to_it() {
-        use crate::queue_page_ui::{
-            QUEUE_PAGE_DETAIL_SCROLL_KEY, QUEUE_PAGE_ROWS_KEY, page_row_key, page_view_key,
-        };
-        let home = tempfile::tempdir().unwrap();
-        let fx = create_fixture();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let mut rt = queue_page_long(home.path(), &fx, &calls);
-        rt.update(|s, _| s.open_review_queue_page());
-        frames(&mut rt);
-        window_key(&mut rt, Key::End, plain());
-        frames(&mut rt);
-        assert_eq!(rt.state.queue.page.cursor, 59);
-        let (last, first) = selected_and_first(&rt);
-        assert!(row_is_visible(
-            &rt,
-            QUEUE_PAGE_ROWS_KEY,
-            &page_row_key(&last)
-        ));
-        assert!(!row_is_visible(
-            &rt,
-            QUEUE_PAGE_ROWS_KEY,
-            &page_row_key(&first)
-        ));
-
-        // "No open threads" lists the same rows (their threads are not known).
-        click(&mut rt, &page_view_key(2));
-        frames(&mut rt);
-        assert_eq!(rt.state.queue.view_index(), 2);
-        assert_eq!(rt.state.queue.rows().len(), 60);
-        assert_eq!(rt.state.queue.page.cursor, 0, "starts at its first row");
-        let (_, first) = selected_and_first(&rt);
-        assert!(
-            row_is_visible(&rt, QUEUE_PAGE_ROWS_KEY, &page_row_key(&first)),
-            "and shows it"
-        );
-
-        // Another pull request's details start at their top.
-        let rich = rt
-            .state
-            .queue
-            .rows()
-            .iter()
-            .position(|r| r.row.item.key.number == 412)
-            .unwrap();
-        rt.update(|s, _| s.select_queue_page_row(rich));
-        frames(&mut rt);
-        // A description long enough to scroll.
-        rt.update(|s, _| {
-            use glintdiff_core::review_queue::detail::{
-                DetailAnswer, DetailOutcome, PreparedDetail,
-            };
-            let row = s.queue_page_selected().unwrap().row.clone();
-            let mut detail = glintdiff_core::review_queue::sample::sample_detail(&row.item);
-            detail.body = "A paragraph of the description.\n\n".repeat(80);
-            let outcome = DetailOutcome::Read(Ok(Box::new(PreparedDetail::prepare(detail))));
-            let now = s.clock.now();
-            s.queue.page.details.apply(
-                DetailAnswer {
-                    key: row.item.key.clone(),
-                    outcome,
-                },
-                now,
-            );
-            s.sync_queue_detail();
-        });
-        frames(&mut rt);
-        let facts = "queue-page-detail-facts";
-        assert!(row_is_visible(&rt, QUEUE_PAGE_DETAIL_SCROLL_KEY, facts));
-        let [left, top, width, height] = rect_of_key(&rt, QUEUE_PAGE_DETAIL_SCROLL_KEY);
-        rt.wheel(left + width / 2.0, top + height / 2.0, -600.0);
-        frames(&mut rt);
-        assert!(
-            !row_is_visible(&rt, QUEUE_PAGE_DETAIL_SCROLL_KEY, facts),
-            "scrolled down"
-        );
-        window_key(&mut rt, Key::Text("j".into()), plain());
-        frames(&mut rt);
-        assert!(row_is_visible(&rt, QUEUE_PAGE_DETAIL_SCROLL_KEY, facts));
-    }
-
-    #[test]
-    fn save_as_view_on_the_page_keeps_the_selected_pull_request() {
-        let home = tempfile::tempdir().unwrap();
-        let cfg_path = home.path().join("config.toml");
-        std::fs::write(&cfg_path, "[review_queue]\nenabled = true\n").unwrap();
-        let fx = create_fixture();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let mut rt = queue_page_long(home.path(), &fx, &calls);
-        rt.update(|s, _| {
-            s.settings.config_path_override = Some(cfg_path.clone());
-            s.open_review_queue_page();
-        });
-        frames(&mut rt);
-        rt.update(|s, _| s.set_review_queue_filter("repo:acme/app"));
-        frames(&mut rt);
-        window_key(&mut rt, Key::End, plain());
-        frames(&mut rt);
-        let (selected, _) = selected_and_first(&rt);
-        rt.update(|s, _| {
-            s.begin_save_queue_view();
-            s.queue.save_view_name = rune::TextEdit::new("Open ones");
-            s.save_view_name_changed();
-            s.save_queue_view();
-        });
-        frames(&mut rt);
-        assert_eq!(
-            rt.state.queue.views()[rt.state.queue.view_index()].0.name,
-            "Open ones"
-        );
-        let (now_selected, _) = selected_and_first(&rt);
-        assert_eq!(now_selected, selected, "the rows are the ones on screen");
-        assert!(row_is_visible(
-            &rt,
-            crate::queue_page_ui::QUEUE_PAGE_ROWS_KEY,
-            &crate::queue_page_ui::page_row_key(&selected)
-        ));
-    }
-
-    #[test]
-    fn the_selected_row_is_in_view_when_the_page_opens_again() {
-        use crate::queue_page_ui::{QUEUE_PAGE_ROWS_KEY, page_row_key};
-        let home = tempfile::tempdir().unwrap();
-        let fx = create_fixture();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let mut rt = queue_page_long(home.path(), &fx, &calls);
-        rt.update(|s, _| s.open_review_queue_page());
-        frames(&mut rt);
-        window_key(&mut rt, Key::End, plain());
-        frames(&mut rt);
-        let (last, _) = selected_and_first(&rt);
-        window_key(&mut rt, Key::Escape, plain());
-        // Long enough for the rows to leave, with their scroll position.
-        for _ in 0..20 {
-            rt.frame(0.5);
-        }
-        assert!(rt.find(crate::queue_page_ui::QUEUE_PAGE_ROWS_KEY).is_none());
-        window_key(&mut rt, Key::Text("Q".into()), shift());
-        frames(&mut rt);
-        assert_eq!(rt.state.queue.page.cursor, 59);
-        assert!(row_is_visible(
-            &rt,
-            QUEUE_PAGE_ROWS_KEY,
-            &page_row_key(&last)
-        ));
-    }
-
-    #[test]
-    fn a_view_moved_in_settings_under_the_page_starts_the_one_in_its_place_at_its_first_row() {
-        let home = tempfile::tempdir().unwrap();
-        let fx = create_fixture();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let mut rt = queue_page_long(home.path(), &fx, &calls);
-        rt.update(|s, _| s.open_review_queue_page());
-        frames(&mut rt);
-        click(&mut rt, &crate::queue_page_ui::page_view_key(2));
-        frames(&mut rt);
-        window_key(&mut rt, Key::End, plain());
-        frames(&mut rt);
-        assert_eq!(rt.state.queue.page.cursor, 59);
-        // The chosen view moves: the view now in its place, which lists the same rows,
-        // starts at its first row.
-        let mut views = glintdiff_core::review_queue::builtin_views();
-        views.swap(0, 2);
-        rt.update(|s, _| {
-            s.app_config.review_queue.views = views;
-            s.sync_queue_views();
-        });
-        frames(&mut rt);
-        assert_eq!(rt.state.queue.page.cursor, 0);
-    }
-
-    #[test]
-    fn a_view_renamed_in_settings_under_the_page_keeps_its_selection() {
-        let home = tempfile::tempdir().unwrap();
-        let fx = create_fixture();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let mut rt = queue_page_long(home.path(), &fx, &calls);
-        rt.update(|s, _| s.open_review_queue_page());
-        frames(&mut rt);
-        click(&mut rt, &crate::queue_page_ui::page_view_key(2));
-        frames(&mut rt);
-        window_key(&mut rt, Key::End, plain());
-        frames(&mut rt);
-        assert_eq!(rt.state.queue.page.cursor, 59);
-        let mut views = glintdiff_core::review_queue::builtin_views();
-        views[2].name = "Renamed".to_string();
-        rt.update(|s, _| {
-            s.app_config.review_queue.views = views;
-            s.sync_queue_views();
-        });
-        frames(&mut rt);
-        assert_eq!(rt.state.queue.page.cursor, 59, "the same rows");
-    }
-
-    #[test]
-    fn the_github_switch_and_the_queue_switch_saved_together_read_the_details_again() {
-        let home = tempfile::tempdir().unwrap();
-        let cfg_path = home.path().join("config.toml");
-        std::fs::write(&cfg_path, "[review_queue]\nenabled = true\n").unwrap();
-        let fx = create_fixture();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&calls);
-        let providers: crate::review_queue_ui::QueueProviders = Arc::new(move |config| {
-            vec![(
-                "github.com".to_string(),
-                Ok(Box::new(Fake {
-                    requested: vec![item("acme/app", 1, "Fix token refresh race")],
-                    custom: Vec::new(),
-                    calls: Arc::clone(&recorded),
-                    gate: None,
-                    tag: Some(config.github.token_env.clone().unwrap_or_default()),
-                }) as Box<dyn ReviewQueueProvider>),
-            )]
-        });
-        let mut state = window_app(home.path(), &fx.config.repo_path);
-        state.settings.config_path_override = Some(cfg_path);
-        state.app_config.review_queue.enabled = true;
-        let mut rt = polled_window(state.with_review_queue_providers(providers));
-        rt.update(|s, _| s.open_review_queue_page());
-        frames(&mut rt);
-        take_calls(&calls);
-        rt.update(|s, _| {
-            use glintdiff_core::provider_setup::{ProviderKind, SetupField};
-            s.open_settings();
-            s.settings.provider_edits.insert(
-                (ProviderKind::GitHub, SetupField::Token),
-                rune::TextEdit::new("GH_CUSTOM_TOKEN"),
-            );
-            s.settings.draft.review_queue.refresh_after_minutes += 1;
-            assert!(s.save_settings(true));
-        });
-        settle_frames(&mut rt);
-        let asked = take_calls(&calls);
-        assert!(
-            asked.iter().any(|c| c == "detail:1:GH_CUSTOM_TOKEN"),
-            "{asked:?}"
-        );
-    }
-
-    #[test]
-    fn in_a_narrow_window_another_view_s_or_the_filter_brings_the_rows_back() {
-        let home = tempfile::tempdir().unwrap();
-        let fx = create_fixture();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let mut rt = queue_page_review(home.path(), &fx, &calls);
-        rt.update(|s, _| s.open_review_queue_page());
-        frames(&mut rt);
-        rt.update(|s, _| s.queue_page_laid_out(500.0));
-        frames(&mut rt);
-        for key in ["/", "S"] {
-            rt.update(|s, _| s.show_queue_page_detail());
-            assert!(rt.state.queue.page.showing_detail);
-            window_key(&mut rt, Key::Text(key.into()), plain());
-            assert!(!rt.state.queue.page.showing_detail, "{key}");
-            rt.update(|s, _| s.cancel_save_queue_view());
-            frames(&mut rt);
-        }
-        // Another view with rows of its own ("No open threads").
-        rt.update(|s, _| s.show_queue_page_detail());
-        rt.update(|s, _| s.select_review_queue_view(2));
-        assert!(!rt.state.queue.rows().is_empty());
-        assert!(!rt.state.queue.page.showing_detail);
-    }
-
-    /// A window whose queue reads every detail from a provider built with `tag`.
-    fn queue_page_tagged(
-        home: &std::path::Path,
-        fx: &Fixture,
-        calls: &Arc<Mutex<Vec<String>>>,
-        tag: &str,
-    ) -> Runtime<AppState> {
-        let recorded = Arc::clone(calls);
-        let tag = tag.to_string();
-        let providers: crate::review_queue_ui::QueueProviders = Arc::new(move |_| {
-            vec![(
-                "github.com".to_string(),
-                Ok(Box::new(Fake {
-                    requested: vec![
-                        item("acme/app", 1, "Fix token refresh race"),
-                        item("acme/app", 2, "New onboarding flow"),
-                    ],
-                    custom: Vec::new(),
-                    calls: Arc::clone(&recorded),
-                    gate: None,
-                    tag: Some(tag.clone()),
-                }) as Box<dyn ReviewQueueProvider>),
-            )]
-        });
-        let mut state = window_app(home, &fx.config.repo_path);
-        state.app_config.review_queue.enabled = true;
-        let mut rt = polled_window(state.with_review_queue_providers(providers));
-        rt.update(|s, _| s.open_review_queue_page());
-        frames(&mut rt);
-        assert!(take_calls(calls).iter().any(|c| c.starts_with("detail:")));
-        rt
-    }
-
-    #[test]
-    fn a_host_the_details_found_out_of_reach_holds_its_link_cards_and_the_reverse() {
-        use glintdiff_core::link_preview::{FetchOutcome, LinkTarget};
-        use glintdiff_core::providers::error::ProviderErrorKind;
-        let link = |s: &AppState, url: &str| -> LinkTarget { s.link_card_target(url).unwrap() };
-        let now = std::time::Instant::now();
-        let home = tempfile::tempdir().unwrap();
-        let fx = create_fixture();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-
-        // Signed out for the details is not signed out for the cards: a public repository
-        // answers them without a login.
-        let mut rt = queue_page_tagged(home.path(), &fx, &calls, "");
-        rt.update(|s, _| {
-            let pr = link(s, "https://github.com/acme/web/pull/9");
-            s.link_card.previews.peek(pr.clone(), None, now);
-            assert_eq!(s.link_card.previews.due(now), Some(pr));
-        });
-
-        // Out of reach for the details is out of reach for the cards.
-        let mut rt = queue_page_tagged(home.path(), &fx, &calls, "offline");
-        rt.update(|s, _| {
-            let pr = link(s, "https://github.com/acme/web/pull/9");
-            s.link_card.previews.peek(pr, None, now);
-            assert_eq!(s.link_card.previews.due(now), None);
-            assert_eq!(
-                s.link_card
-                    .previews
-                    .card(now, &s.clock)
-                    .and_then(|card| card.note().map(str::to_string))
-                    .as_deref(),
-                Some("GitHub could not be reached: offline?")
-            );
-        });
-
-        // The reverse: a link card that found the host out of reach holds the next row.
-        rt.update(|s, _| {
-            s.link_card.previews = Default::default();
-            s.queue.page.details.forget_failures();
-            let issue = link(s, "https://github.com/acme/web/issues/10");
-            s.link_card.previews.peek(issue.clone(), None, now);
-            assert_eq!(s.link_card.previews.due(now), Some(issue.clone()));
-            s.link_card.previews.answer(
-                &issue.url,
-                FetchOutcome::Failed {
-                    kind: ProviderErrorKind::Unreachable,
-                    retry_at: None,
-                },
-                now,
-            );
-        });
-        frames(&mut rt);
-        take_calls(&calls);
-        window_key(&mut rt, Key::Text("j".into()), plain());
-        frames(&mut rt);
-        assert!(
-            !take_calls(&calls).iter().any(|c| c.starts_with("detail:")),
-            "the host is held"
-        );
-        assert_eq!(
-            rt.state.queue.page.detail.as_ref().map(|d| &d.status),
-            Some(
-                &glintdiff_core::review_queue::detail::DetailStatus::Unavailable(
-                    "github.com could not be reached: offline?".to_string()
-                )
-            )
-        );
-    }
-
-    #[test]
-    fn a_link_to_a_pull_request_the_page_read_shows_its_details_at_once() {
-        let home = tempfile::tempdir().unwrap();
-        let fx = create_fixture();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let mut rt = queue_page_long(home.path(), &fx, &calls);
-        rt.update(|s, _| s.open_review_queue_page());
-        frames(&mut rt);
-        let rich = rt
-            .state
-            .queue
-            .rows()
-            .iter()
-            .position(|r| r.row.item.key.number == 412)
-            .unwrap();
-        rt.update(|s, _| s.select_queue_page_row(rich));
-        frames(&mut rt);
-        rt.update(|s, tx| {
-            s.hover_link(Some("https://github.com/acme/app/pull/412"), None, tx);
-            let now = std::time::Instant::now();
-            assert_eq!(s.link_card.previews.due(now), None, "nothing to fetch");
-            let card = s.link_card.previews.card(now, &s.clock).unwrap();
-            assert!(!card.excerpt().is_empty(), "the description the page read");
-        });
-    }
-
-    #[test]
-    fn with_no_review_open_link_cards_are_fetched_only_by_a_state_that_asks_hosts() {
-        let fx = create_fixture();
-        let mut headless = AppState::from_config(fx.config.clone(), false);
-        headless.workspace = None;
-        assert!(headless.link_fetch_setup().is_none());
-
-        let home = tempfile::tempdir().unwrap();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let mut rt = queue_page_review(home.path(), &fx, &calls);
-        rt.update(|s, _| s.workspace = None);
-        let setup = rt.state.link_fetch_setup().unwrap();
-        assert!(setup.repository.is_none() && setup.db_path.is_none());
-    }
-
-    #[test]
-    fn the_details_on_their_way_are_an_activity_of_the_window() {
-        use crate::activity_ui::summary;
-        let home = tempfile::tempdir().unwrap();
-        let fx = create_fixture();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let mut rt = queue_page_review(home.path(), &fx, &calls);
-        rt.update(|s, _| s.open_review_queue_page());
-        frames(&mut rt);
-        let key = rt
-            .state
-            .queue_page_selected()
-            .map(|r| r.row.item.key.clone());
-        let Some(key) = key else {
-            panic!("the page has rows");
-        };
-        rt.update(|s, _| {
-            let row = s.queue_page_selected().unwrap().row.clone();
-            s.queue.page.details.mark_loading(&row);
-        });
-        assert_eq!(
-            summary(&rt.state).as_deref(),
-            Some(format!("Reading the details of {}#{}…", key.repo_path, key.number).as_str())
-        );
-        rt.update(|s, _| s.close_review_queue_page());
-        assert_eq!(summary(&rt.state), None, "gone with the page");
-    }
-
-    #[test]
-    fn in_a_narrow_window_a_click_selects_and_the_details_take_turns_with_the_rows() {
-        let home = tempfile::tempdir().unwrap();
-        let fx = create_fixture();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let mut rt = queue_page_review(home.path(), &fx, &calls);
-        rt.update(|s, _| {
-            s.open_review_queue_page();
-            s.queue_page_laid_out(500.0);
-        });
-        frames(&mut rt);
-        rt.update(|s, _| s.queue_page_laid_out(500.0));
-        frames(&mut rt);
-        assert!(rt.state.queue.page.narrow());
-        let second = rt.state.queue.rows()[1].row.item.key.clone();
-
-        // A click only selects: the second press of a double click finds the row still there.
-        click(&mut rt, &crate::queue_page_ui::page_row_key(&second));
-        frames(&mut rt);
-        assert_eq!(rt.state.queue.page.cursor, 1);
-        assert!(!rt.state.queue.page.showing_detail);
-
-        click(&mut rt, crate::queue_page_ui::QUEUE_PAGE_DETAILS_KEY);
-        frames(&mut rt);
-        assert!(rt.state.queue.page.showing_detail);
-        assert!(rt.find(crate::queue_page_ui::QUEUE_PAGE_BACK_KEY).is_some());
-
-        // The filter is with the rows: `f` brings them back before it takes the keyboard.
-        window_key(&mut rt, Key::Text("f".into()), plain());
-        assert!(!rt.state.queue.page.showing_detail);
-    }
-
-    #[test]
-    fn show_start_page_from_the_palette_leaves_the_page_for_home() {
-        let home = tempfile::tempdir().unwrap();
-        let fx = create_fixture();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let mut rt = queue_page_review(home.path(), &fx, &calls);
-        rt.update(|s, _| s.open_review_queue_page());
-        frames(&mut rt);
-        rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::ShowStartPage));
-        frames(&mut rt);
-        assert!(!rt.state.queue.page.open);
-        assert!(rt.state.start_page_open);
-        assert!(rt.find(crate::start_ui::START_PAGE_KEY).is_some());
-        assert!(rt.state.queue_on_screen());
-    }
-
-    #[test]
-    fn suggested_reviews_come_from_their_own_view_and_filter_and_can_be_hidden() {
-        use crate::review_queue_ui::{HOME_ROWS, QUEUE_HOME_MORE_KEY};
-
-        let mut state = AppState::from_config(create_fixture().config, false);
-        state.start_page_scene(false);
-        let now = state.clock.now();
-        state.review_queue_scene(true, |queue| {
-            fill(queue, items(&[1, 2, 3, 4, 5, 6, 7]), now)
-        });
-
-        // The first view by default: its first rows on Home, every row on the page.
-        assert_eq!(numbers(&state).len(), 7);
-        assert_eq!(home_numbers(&state), numbers(&state)[..HOME_ROWS]);
-        let rt = runtime(state, true);
-        assert!(rt.find(QUEUE_SECTION_KEY).is_some());
-        assert!(rt.find(QUEUE_HOME_MORE_KEY).is_some());
-        assert!(drawn_text(&rt).contains(&format!(
-            "{HOME_ROWS} of 7 · the rest are on the Review Queue page"
-        )));
-        let mut state = rt.state;
-
-        // A filter of their own, which the page's filter line does not share.
-        set_home_filter(&mut state, "Change 3");
-        assert_eq!(home_numbers(&state), [3]);
-        assert_eq!(numbers(&state).len(), 7);
-        assert_eq!(state.queue.filter.text, "");
-
-        // A view of their own, which leaves the page's chosen view where it is.
-        set_home_filter(&mut state, "");
-        state.app_config.review_queue.home_view = "Mine".to_string();
-        state.sync_queue_views();
-        assert_eq!(state.queue.home_view().unwrap().0.name, "Mine");
-        assert_eq!(state.queue.view_index(), 0);
-        // A name no view has: the first view, as Settings warns.
-        state.app_config.review_queue.home_view = "Gone".to_string();
-        state.sync_queue_views();
-        assert_eq!(state.queue.home_view().unwrap().0.name, "Needs review");
-
-        // Hidden: no card and no rows to move to, while the queue and its button stay.
-        state.app_config.review_queue.home_suggestions = false;
-        state.sync_queue_views();
-        assert!(!state.shows_suggested_reviews());
-        let rows = state.start_rows();
-        assert!(rows.contains(&StartRow::ReviewQueue));
-        assert!(!rows.iter().any(|row| matches!(row, StartRow::Queue(_))));
-        // The palette's "Review Queue" rests on the action, the one stop of the queue left.
-        state.show_review_queue();
-        assert_eq!(state.start_cursor(), StartRow::ReviewQueue);
-        let rt = runtime(state, true);
-        assert!(rt.find(QUEUE_SECTION_KEY).is_none());
-        assert!(rt.find(crate::start_ui::START_QUEUE_PAGE_KEY).is_some());
-    }
-
-    #[test]
-    fn the_figures_of_home_open_the_page_on_what_they_count() {
-        use crate::start_ui::{START_CHANGED_KEY, START_UNDER_WAY_KEY, START_WAITING_KEY};
-        use glintdiff_core::review_queue::sample::{SampleQueue, sample_queue};
-
-        let mut state = AppState::from_config(create_fixture().config, false);
-        state.clock = sample_clock();
-        state.start_page_scene(true);
-        state.fill_review_queue(sample_queue(SampleQueue::LocalFirst));
-        state.app_config.review_queue.home_filter = "-is:draft".to_string();
-        state.sync_queue_views();
-        let mut rt = window_runtime(state);
-        settle(&mut rt);
-        let home_view = rt.state.queue.home_view_index();
-
-        // Changed since opened: the page on Home's view, with Home's filter and the term.
-        click(&mut rt, START_CHANGED_KEY);
-        settle(&mut rt);
-        assert!(rt.state.queue.page.open);
-        assert_eq!(rt.state.queue.view_index(), home_view);
-        assert_eq!(rt.state.queue.filter.text, "-is:draft local:changed");
-        // Every row the figure counted, and the rows it cannot tell about yet, marked.
-        let changed: Vec<_> = rt
-            .state
-            .queue
-            .rows()
-            .iter()
-            .filter(|shown| {
-                glintdiff_core::review_queue::changed_since_opened(&shown.row) == Some(true)
-            })
-            .collect();
-        assert_eq!(changed.len(), rt.state.queue.home_changed);
-        assert!(
-            rt.state
-                .queue
-                .rows()
-                .iter()
-                .all(|shown| changed.contains(&shown) || shown.uncertain)
-        );
-
-        // Waiting: the same view under Home's filter alone.
-        rt.update(|s, _| s.close_review_queue_page());
-        settle(&mut rt);
-        click(&mut rt, START_WAITING_KEY);
-        settle(&mut rt);
-        assert!(rt.state.queue.page.open);
-        assert_eq!(rt.state.queue.filter.text, "-is:draft");
-        assert_eq!(Some(rt.state.queue.rows().len()), rt.state.queue.home_count);
-
-        // Reviews under way: the cursor on the first repository that has one, Home stays.
-        rt.update(|s, _| s.close_review_queue_page());
-        settle(&mut rt);
-        assert!(rt.state.reviews_under_way() > 0);
-        click(&mut rt, START_UNDER_WAY_KEY);
-        settle(&mut rt);
-        assert!(!rt.state.queue.page.open);
-        assert!(matches!(rt.state.start_cursor(), StartRow::Recent(_)));
-    }
-
-    #[test]
-    fn open_review_queue_keeps_the_page_as_it_was_left_and_the_rest_line_opens_homes_view() {
-        use crate::review_queue_ui::{QUEUE_HOME_MORE_KEY, QUEUE_OPEN_PAGE_KEY};
-
-        let mut state = AppState::from_config(create_fixture().config, false);
-        state.start_page_scene(false);
-        let now = state.clock.now();
-        state.review_queue_scene(true, |queue| {
-            fill(queue, items(&[1, 2, 3, 4, 5, 6, 7]), now)
-        });
-        set_home_filter(&mut state, "-is:draft");
-        let mut rt = window_runtime(state);
-        settle(&mut rt);
-
-        // A view and a filter chosen on the page, which is then closed.
-        rt.update(|s, _| {
-            s.open_review_queue_page();
-            s.select_review_queue_view(1);
-            s.set_review_queue_filter("Change 3");
-            s.close_review_queue_page();
-        });
-        settle(&mut rt);
-
-        click(&mut rt, QUEUE_OPEN_PAGE_KEY);
-        settle(&mut rt);
-        assert!(rt.state.queue.page.open);
-        assert_eq!(rt.state.queue.view_index(), 1);
-        assert_eq!(rt.state.queue.filter.text, "Change 3");
-
-        // The line that counts the rest opens the page on what it counts.
-        rt.update(|s, _| s.close_review_queue_page());
-        settle(&mut rt);
-        click(&mut rt, QUEUE_HOME_MORE_KEY);
-        settle(&mut rt);
-        assert!(rt.state.queue.page.open);
-        assert_eq!(
-            rt.state.queue.view_index(),
-            rt.state.queue.home_view_index()
-        );
-        assert_eq!(rt.state.queue.filter.text, "-is:draft");
-    }
-
-    #[test]
-    fn home_stands_its_cards_side_by_side_only_where_it_is_wide_enough() {
-        use crate::start_ui::{HOME_COLUMNS_WIDTH, START_RECENT_LIST_KEY};
-
-        let mut state = AppState::from_config(create_fixture().config, false);
-        crate::review_queue_scene(&mut state, Some(crate::review_queue_ui::QueueScene::Rows));
-        // Not laid out yet: columns, as the first frame of a wide window.
-        assert!(state.home_in_columns());
-        state.home_laid_out(HOME_COLUMNS_WIDTH - 1.0);
-        assert!(!state.home_in_columns());
-        let narrow = runtime(state, true);
-        let (_, queue_y) = narrow.find(QUEUE_SECTION_KEY).unwrap();
-        let (_, recent_y) = narrow.find(START_RECENT_LIST_KEY).unwrap();
-        assert!(recent_y > queue_y, "stacked: {queue_y} then {recent_y}");
-
-        let mut state = narrow.state;
-        state.home_laid_out(HOME_COLUMNS_WIDTH);
-        assert!(state.home_in_columns());
-        let wide = runtime(state, true);
-        let (queue_x, _) = wide.find(QUEUE_SECTION_KEY).unwrap();
-        let (recent_x, _) = wide.find(START_RECENT_LIST_KEY).unwrap();
-        assert!(
-            recent_x > queue_x,
-            "side by side: {queue_x} then {recent_x}"
-        );
-    }
-
-    #[test]
-    fn the_review_queue_action_is_a_stop_of_the_home_cursor_only_while_the_queue_is_on() {
-        let mut state = AppState::from_config(create_fixture().config, false);
-        crate::review_queue_scene(&mut state, Some(crate::review_queue_ui::QueueScene::Rows));
-        let rows = state.start_rows();
-        let at = rows
-            .iter()
-            .position(|row| *row == StartRow::ReviewQueue)
-            .expect("the Review Queue action");
-        assert_eq!(rows[at - 1], StartRow::OpenPullRequest);
-        state.set_start_cursor(StartRow::ReviewQueue);
-        let mut rt = window_runtime(state);
-        settle(&mut rt);
-        window_key(&mut rt, Key::Enter, plain());
-        settle(&mut rt);
-        assert!(rt.state.queue.page.open);
-
-        let mut state = rt.state;
-        state.close_review_queue_page();
-        state.app_config.review_queue.enabled = false;
-        state.sync_queue_views();
-        assert!(!state.start_rows().contains(&StartRow::ReviewQueue));
-        let rt = runtime(state, true);
-        assert!(rt.find(crate::start_ui::START_QUEUE_PAGE_KEY).is_none());
-    }
-
-    #[test]
-    fn next_after_a_suggested_review_goes_on_under_homes_filter_not_the_pages() {
-        let fx = create_fixture();
-        let key = fetch_pull_request_locally(&fx);
-        let state = AppState::from_config(fx.config.clone(), false)
-            .with_review_queue_providers(Arc::new(|_| panic!("Next in Review Queue asks no host")));
-        let now = sample_clock().now();
-        let mut queue = ReviewQueue::default();
-        fill(&mut queue, items(&[7, 5, 3]), now);
-        let mut rt = polled_window(state);
-        rt.update(|s, _| s.fill_review_queue(queue));
-        let home: Vec<QueueItemKey> = rt
-            .state
-            .queue
-            .home_rows()
-            .iter()
-            .map(|shown| shown.row.item.key.clone())
-            .collect();
-        assert_eq!(home.len(), 3);
-        let opened = OpenedPullRequest {
-            key: key.clone(),
-            target: key.target(),
-            pull_request: rt_pull_request(&fx, &key),
-            head_oid: "0123456789abcdef0123456789abcdef01234567".into(),
-            head_in_fork: false,
-            notices: Vec::new(),
-        };
-        let first = home[0].clone();
-        rt.update(|s, _| {
-            s.queue.opening = Some(("Needs review".to_string(), first.clone()));
-            s.queue.opening_home = true;
-            s.finish_open_pull_request(Ok(opened));
-        });
-        settle_frames(&mut rt);
-
-        // The page's filter line hides the next suggestion; N goes to it all the same.
-        rt.update(|s, _| {
-            let only = format!("Change {}", first.number);
-            s.set_review_queue_filter(&only);
-        });
-        assert_eq!(numbers(&rt.state), [first.number]);
-        rt.update(|s, _| s.next_in_review_queue());
-        assert_eq!(
-            rt.state.status_message.as_deref(),
-            Some(
-                glintdiff_core::review_queue::text::next_sentence("Needs review", &home[1])
-                    .as_str()
-            )
-        );
-        assert_eq!(
-            rt.state.queue.opening,
-            Some(("Needs review".to_string(), home[1].clone()))
-        );
-        assert!(rt.state.queue.opening_home);
-    }
-
-    #[test]
-    fn next_goes_on_where_the_row_was_opened_whatever_shows_now() {
-        let fx = create_fixture();
-        let key = fetch_pull_request_locally(&fx);
-        let state = AppState::from_config(fx.config.clone(), false)
-            .with_review_queue_providers(Arc::new(|_| panic!("Next in Review Queue asks no host")));
-        let mut state = state;
-        state.clock = sample_clock();
-        let now = sample_clock().now();
-        let mut queue = ReviewQueue::default();
-        fill(&mut queue, items(&[7, 5, 3]), now);
-        let mut rt = polled_window(state);
-        rt.update(|s, _| s.fill_review_queue(queue));
-        let page: Vec<QueueItemKey> = rt
-            .state
-            .queue
-            .rows()
-            .iter()
-            .map(|shown| shown.row.item.key.clone())
-            .collect();
-        let opened = OpenedPullRequest {
-            key: key.clone(),
-            target: key.target(),
-            pull_request: rt_pull_request(&fx, &key),
-            head_oid: "0123456789abcdef0123456789abcdef01234567".into(),
-            head_in_fork: false,
-            notices: Vec::new(),
-        };
-        // Opened from the page, then Home is shown with its suggestions under a filter of
-        // their own.
-        let first = page[0].clone();
-        rt.update(|s, _| {
-            s.queue.opening = Some(("Needs review".to_string(), first.clone()));
-            s.queue.opening_home = false;
-            s.finish_open_pull_request(Ok(opened));
-        });
-        settle_frames(&mut rt);
-        rt.update(|s, _| {
-            let only = format!("Change {}", page[2].number);
-            s.app_config.review_queue.home_filter = only;
-            s.sync_queue_views();
-            s.toggle_start_page();
-        });
-        // Showing Home joined the rows with the clones it knows, which here have none: the
-        // rows as they were, so that N has somewhere to go.
-        settle_frames(&mut rt);
-        let mut again = ReviewQueue::default();
-        fill(&mut again, items(&[7, 5, 3]), now);
-        rt.update(|s, _| s.fill_review_queue(again));
-        assert!(rt.state.shows_start_page());
-        let cursor = rt.state.start_cursor();
-
-        // N goes on in the page's view, and leaves Home's cursor where it is.
-        rt.update(|s, _| s.next_in_review_queue());
-        assert_eq!(
-            rt.state.queue.opening,
-            Some(("Needs review".to_string(), page[1].clone()))
-        );
-        assert!(!rt.state.queue.opening_home);
-        assert_eq!(rt.state.start_cursor(), cursor);
-
-        // A suggestion of the "Open pull request" prompt goes on in the first view, whatever
-        // the page has chosen.
-        rt.update(|s, _| {
-            s.close_open_pull_request();
-            s.select_review_queue_view(1);
-            s.open_review_queue_row_from(&page[2], crate::review_queue_ui::RowOrigin::Prompt);
-        });
-        assert_eq!(
-            rt.state.queue.opening,
-            Some(("Needs review".to_string(), page[2].clone()))
-        );
-        assert!(!rt.state.queue.opening_home);
-    }
-
-    #[test]
-    fn next_on_home_before_anything_was_opened_starts_at_the_first_suggestion() {
-        let mut state = AppState::from_config(create_fixture().config, false)
-            .with_review_queue_providers(Arc::new(|_| panic!("Next in Review Queue asks no host")));
-        state.start_page_scene(false);
-        let now = state.clock.now();
-        state.review_queue_scene(true, |queue| fill(queue, items(&[7, 5, 3]), now));
-        set_home_filter(&mut state, "Change 5");
-        assert_eq!(home_numbers(&state), [5]);
-        assert!(state.queue.opened.is_none());
-        let mut rt = polled_window(state);
-        rt.update(|s, _| s.next_in_review_queue());
-        let (view, key) = rt.state.queue.opening.clone().expect("a row being opened");
-        assert_eq!((view.as_str(), key.number), ("Needs review", 5));
-        assert!(rt.state.queue.opening_home);
-        assert_eq!(rt.state.start_cursor(), StartRow::Queue(0));
-    }
-}
-
-/// Creating, editing, reordering and removing Review Queue views in Settings and on Home.
-mod review_queue_views {
-    use super::*;
-    use crate::review_queue_ui::{
-        QUEUE_EDIT_VIEWS_KEY, QUEUE_SAVE_VIEW_CARD_KEY, QUEUE_SAVE_VIEW_KEY,
-        QUEUE_SAVE_VIEW_NAME_KEY, QUEUE_SAVE_VIEW_NOTICE_KEY, QueueScene,
-    };
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use crate::settings::SettingsSection;
-    use crate::settings::views::{VIEW_NAME_INPUT_KEY, VIEW_QUERY_CHECK_KEY, VIEW_QUERY_INPUT_KEY};
-    use glintdiff_core::review_queue::QueueView;
-    use glintdiff_core::review_queue::view_settings::{
-        BUILTIN_NOTE, CUSTOM_SEARCH_NOTE, SAVE_FILTER_FIRST,
-    };
-
-    /// What the terminal app's test of the same steps saves: the built-in views kept, Security
-    /// added and moved above Mine, and Mine removed.
-    const EDITED_VIEWS_TOML: &str = r#"[[review_queue.views]]
-name = "Needs review"
-query = "review-requested:@me"
-
-[[review_queue.views]]
-name = "Re-review"
-query = "re-review:yes"
-
-[[review_queue.views]]
-name = "No open threads"
-query = "review-requested:@me threads:resolved"
-
-[[review_queue.views]]
-name = "Has local drafts"
-query = "in:queue local:drafts"
-
-[[review_queue.views]]
-name = "Security"
-query = "org:acme label:security"
-
-[[review_queue.views]]
-name = "Snoozed"
-query = "is:snoozed"
-"#;
-
-    fn view_names(rt: &Runtime<AppState>) -> Vec<String> {
-        glintdiff_core::review_queue::view_settings::rows(
-            &rt.state.settings.draft.review_queue.views,
-        )
-        .into_iter()
-        .map(|row| row.name)
-        .collect()
-    }
-
-    #[test]
-    fn settings_views_start_from_the_builtins_and_a_save_writes_the_edited_list() {
-        let fx = create_fixture();
-        let dir = tempfile::tempdir().unwrap();
-        let cfg_path = dir.path().join("config.toml");
-        let mut state = app_without_cli_theme(&fx, glintdiff_core::config::AppConfig::default());
-        state.settings.config_path_override = Some(cfg_path.clone());
-        let mut rt = window_runtime(state);
-        rt.update(|s, _| s.open_settings());
-        settle(&mut rt);
-        click(&mut rt, "settings-nav-views");
-        settle(&mut rt);
-        assert_eq!(rt.state.settings.section, SettingsSection::QueueViews);
-        assert_eq!(text_of_key(&rt, "settings-views-builtin"), BUILTIN_NOTE);
-        assert_eq!(text_of_key(&rt, "settings-view-4-summary"), "custom search");
-        assert!(change_marks(&rt).is_empty());
-
-        // A name that is taken is said while it is typed, and Add View adds nothing.
-        click_shown(&mut rt, VIEW_NAME_INPUT_KEY);
-        type_keys(&mut rt, "Mine");
-        assert_eq!(
-            text_of_key(&rt, "settings-view-draft-message"),
-            "There is a view called Mine already."
-        );
-        // A query that cannot be read: the sentence, and the term it is about marked.
-        rt.update(|s, _| {
-            s.settings.view_name = rune::TextEdit::new("Security");
-            s.settings.view_query = rune::TextEdit::new("org:acme milestone:q4");
-            s.queue_view_draft_changed();
-        });
-        settle(&mut rt);
-        assert_eq!(
-            text_of_key(&rt, "settings-view-query-marked"),
-            "org:acme milestone:q4"
-        );
-        assert!(
-            text_of_key(&rt, VIEW_QUERY_CHECK_KEY)
-                .contains("\"milestone:\" is not a filter GlintDiff knows."),
-        );
-        click_shown(&mut rt, "settings-view-submit");
-        assert!(rt.state.settings.draft.review_queue.views.is_empty());
-        assert!(
-            text_of_key(&rt, "settings-views-notice").starts_with("✗ The query cannot be used:")
-        );
-
-        // A custom search says so as it is typed, and Add View adds it after the built-ins.
-        click_shown(&mut rt, VIEW_QUERY_INPUT_KEY);
-        rt.update(|s, _| {
-            s.settings.view_query = rune::TextEdit::new("org:acme label:security");
-            s.queue_view_draft_changed();
-        });
-        settle(&mut rt);
-        assert_eq!(text_of_key(&rt, VIEW_QUERY_CHECK_KEY), CUSTOM_SEARCH_NOTE);
-        click_shown(&mut rt, "settings-view-submit");
-        assert_eq!(rt.state.settings.draft.review_queue.views.len(), 7);
-        assert!(rt.state.settings.view_name.text.is_empty());
-
-        // ↑ twice moves it above Snoozed and Mine; Remove on Mine removes it.
-        click_shown(&mut rt, "settings-view-6-up");
-        click_shown(&mut rt, "settings-view-5-up");
-        click_shown(&mut rt, "settings-view-5-remove");
-        assert_eq!(
-            view_names(&rt),
-            [
-                "Needs review",
-                "Re-review",
-                "No open threads",
-                "Has local drafts",
-                "Security",
-                "Snoozed"
-            ]
-        );
-        assert!(change_marks(&rt).contains(&"settings-views-list-marked".to_string()));
-
-        // Save writes the list, and the queue's tabs follow at once.
-        rt.update(|s, _| {
-            assert!(s.save_settings(true));
-        });
-        let text = std::fs::read_to_string(&cfg_path).unwrap();
-        let block = format!(
-            "[review_queue]\nenabled = false\nrefresh_after_minutes = 5\n\n{EDITED_VIEWS_TOML}"
-        );
-        assert!(text.contains(&block), "{text}");
-        let tabs: Vec<&str> = rt
-            .state
-            .queue
-            .views()
-            .iter()
-            .map(|(view, _)| view.name.as_str())
-            .collect();
-        assert_eq!(
-            tabs,
-            [
-                "Needs review",
-                "Re-review",
-                "No open threads",
-                "Has local drafts",
-                "Security",
-                "Snoozed"
-            ]
-        );
-    }
-
-    #[test]
-    fn settings_views_restore_the_builtins_and_reset_and_revert_the_list() {
-        let fx = create_fixture();
-        let mut config = glintdiff_core::config::AppConfig::default();
-        config.review_queue.views = vec![QueueView {
-            name: "Mine".to_string(),
-            query: "author:@me".to_string(),
-        }];
-        let mut rt = window_runtime(app_without_cli_theme(&fx, config));
-        rt.update(|s, _| {
-            s.open_settings();
-            s.settings.section = SettingsSection::QueueViews;
-        });
-        settle(&mut rt);
-        assert!(rt.find("settings-views-builtin").is_none());
-        click_shown(&mut rt, "settings-views-restore");
-        assert!(rt.state.settings.draft.review_queue.views.is_empty());
-        assert_eq!(
-            text_of_key(&rt, "settings-views-notice"),
-            "✓ Restored the built-in views."
-        );
-        assert!(rt.find("settings-views-restore").is_none());
-
-        // Revert puts the saved list back; Reset Section the built-in views again.
-        click_shown(&mut rt, "settings-views-list-revert");
-        assert_eq!(view_names(&rt), ["Mine"]);
-        rt.update(|s, _| s.reset_settings_section(SettingsSection::QueueViews, true));
-        settle(&mut rt);
-        assert!(rt.state.settings.draft.review_queue.views.is_empty());
-
-        // Removing the view being edited clears the form with it.
-        click_shown(&mut rt, "settings-view-0-edit");
-        assert_eq!(rt.state.settings.view_name.text, "Needs review");
-        rt.update(|s, _| s.remove_queue_view(0));
-        assert!(rt.state.settings.view_name.text.is_empty());
-        assert!(rt.state.settings.views.draft.editing.is_none());
-        rt.update(|s, _| {
-            s.revert_setting(
-                glintdiff_core::settings_changes::SettingId::ReviewQueueViews,
-                true,
-            )
-        });
-        settle(&mut rt);
-
-        // Removing the last view brings the built-in views back.
-        rt.update(|s, _| {
-            s.revert_setting(
-                glintdiff_core::settings_changes::SettingId::ReviewQueueViews,
-                true,
-            )
-        });
-        settle(&mut rt);
-        click_shown(&mut rt, "settings-view-0-remove");
-        assert!(rt.state.settings.draft.review_queue.views.is_empty());
-        assert_eq!(
-            text_of_key(&rt, "settings-views-notice"),
-            "✓ Removed view Mine. It was the last one, so the built-in views are back."
-        );
-
-        // Reset to Defaults resets the views too.
-        rt.update(|s, _| {
-            s.revert_setting(
-                glintdiff_core::settings_changes::SettingId::ReviewQueueViews,
-                true,
-            )
-        });
-        rt.update(|s, _| s.reset_settings_to_defaults(true));
-        assert!(rt.state.settings.draft.review_queue.views.is_empty());
-    }
-
-    /// The Review Queue page over Home, with the sample rows: Save as view and Edit views
-    /// are the page's.
-    fn page_with_rows(cfg_path: &Path) -> Runtime<AppState> {
-        let mut state = AppState::from_config(create_fixture().config, false);
-        state.settings.config_path_override = Some(cfg_path.to_path_buf());
-        crate::review_queue_scene(&mut state, Some(QueueScene::Rows));
-        state.open_review_queue_page();
-        runtime(state, true)
-    }
-
-    #[test]
-    fn save_as_view_keeps_the_view_with_the_filter_and_its_rows_are_the_ones_on_screen() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg_path = dir.path().join("config.toml");
-        std::fs::write(&cfg_path, "[review_queue]\nenabled = true\n").unwrap();
-        let mut rt = page_with_rows(&cfg_path);
-
-        // Nothing to save without a filter.
-        click(&mut rt, QUEUE_SAVE_VIEW_KEY);
-        settle(&mut rt);
-        assert_eq!(
-            text_of_key(&rt, QUEUE_SAVE_VIEW_NOTICE_KEY),
-            SAVE_FILTER_FIRST
-        );
-        assert!(rt.find(QUEUE_SAVE_VIEW_CARD_KEY).is_none());
-
-        rt.update(|s, _| s.set_review_queue_filter("ci:passing"));
-        settle(&mut rt);
-        let shown: Vec<_> = rt
-            .state
-            .queue
-            .rows()
-            .iter()
-            .map(|row| row.row.item.key.clone())
-            .collect();
-        assert!(!shown.is_empty());
-        click(&mut rt, QUEUE_SAVE_VIEW_KEY);
-        settle(&mut rt);
-        assert!(rt.find(QUEUE_SAVE_VIEW_NOTICE_KEY).is_none());
-        assert_eq!(
-            text_of_key(&rt, "queue-page-save-view-query"),
-            "review-requested:@me ci:passing"
-        );
-
-        // A name that is taken keeps the card open and says why.
-        rt.update(|s, _| {
-            s.queue.save_view_name = rune::TextEdit::new("Mine");
-            s.save_view_name_changed();
-        });
-        settle(&mut rt);
-        assert_eq!(
-            text_of_key(&rt, "queue-page-save-view-problem"),
-            "There is a view called Mine already."
-        );
-        click(&mut rt, "queue-page-save-view-save");
-        settle(&mut rt);
-        assert!(rt.find(QUEUE_SAVE_VIEW_CARD_KEY).is_some());
-        assert!(rt.find(QUEUE_SAVE_VIEW_NAME_KEY).is_some());
-
-        rt.update(|s, _| {
-            s.queue.save_view_name = rune::TextEdit::new("Passing CI");
-            s.save_view_name_changed();
-        });
-        click(&mut rt, "queue-page-save-view-save");
-        settle(&mut rt);
-        assert!(rt.find(QUEUE_SAVE_VIEW_CARD_KEY).is_none());
-        assert!(rt.state.queue.filter.text.is_empty());
-        let chosen = rt.state.queue.view_index();
-        assert_eq!(rt.state.queue.views()[chosen].0.name, "Passing CI");
-        let rows: Vec<_> = rt
-            .state
-            .queue
-            .rows()
-            .iter()
-            .map(|row| row.row.item.key.clone())
-            .collect();
-        assert_eq!(rows, shown);
-        let saved = glintdiff_core::config::AppConfig::load_from(&cfg_path).unwrap();
-        assert_eq!(saved.review_queue.views.len(), 7);
-        assert_eq!(
-            saved.review_queue.views,
-            rt.state.app_config.review_queue.views
-        );
-        assert!(saved.review_queue.enabled);
-        assert!(
-            rt.state
-                .status_message
-                .as_deref()
-                .unwrap()
-                .starts_with("Added view Passing CI. The built-in views are kept as your own.")
-        );
-    }
-
-    /// The Review Queue page over Home with the scene's queue, in a window that takes keys,
-    /// with `providers` counting every time a host would be asked.
-    fn page_window_counting(cfg_path: &Path) -> (Runtime<AppState>, Arc<AtomicUsize>) {
-        let mut state = AppState::from_config(create_fixture().config, false);
-        state.settings.config_path_override = Some(cfg_path.to_path_buf());
-        crate::review_queue_scene(&mut state, Some(QueueScene::Rows));
-        state.open_review_queue_page();
-        let asked = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&asked);
-        let state = state.with_review_queue_providers(Arc::new(move |_| {
-            counted.fetch_add(1, Ordering::SeqCst);
-            Vec::new()
-        }));
-        // Polled as the window is: a focus asked for by a press is given at the next frame.
-        let mut rt = window_runtime(state);
-        rt.poll = Some(crate::poll_state);
-        settle(&mut rt);
-        // The page reads the selected row's details on a thread that builds providers of its
-        // own once; what is counted from here on is a host asked for a listing.
-        asked.store(0, Ordering::SeqCst);
-        (rt, asked)
-    }
-
-    fn shown_keys(rt: &Runtime<AppState>) -> Vec<glintdiff_core::review_queue::QueueItemKey> {
-        rt.state
-            .queue
-            .rows()
-            .iter()
-            .map(|row| row.row.item.key.clone())
-            .collect()
-    }
-
-    #[test]
-    fn closing_the_page_onto_home_asks_for_the_view_of_its_suggestions() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg_path = dir.path().join("config.toml");
-        std::fs::write(&cfg_path, "[review_queue]\nenabled = true\n").unwrap();
-        let (mut rt, asked) = page_window_counting(&cfg_path);
-        // Home's suggestions from a search the queue has never listed; the page stays on
-        // its first view.
-        rt.update(|s, _| {
-            s.app_config.review_queue.views = vec![
-                QueueView {
-                    name: "Needs review".to_string(),
-                    query: "review-requested:@me".to_string(),
-                },
-                QueueView {
-                    name: "Security".to_string(),
-                    query: "org:acme label:security".to_string(),
-                },
-            ];
-            s.app_config.review_queue.home_view = "Security".to_string();
-            s.sync_queue_views();
-        });
-        settle(&mut rt);
-        assert_eq!(rt.state.queue.home_view().unwrap().0.name, "Security");
-        let runs = rt.state.queue.runs_started;
-        asked.store(0, Ordering::SeqCst);
-
-        rt.update(|s, _| s.close_review_queue_page());
-        settle(&mut rt);
-        assert!(rt.state.shows_start_page());
-        assert_eq!(rt.state.queue.runs_started, runs + 1);
-        assert!(asked.load(Ordering::SeqCst) > 0);
-    }
-
-    #[test]
-    fn a_custom_search_saved_with_its_filter_keeps_its_rows_without_asking_the_host() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg_path = dir.path().join("config.toml");
-        std::fs::write(&cfg_path, "[review_queue]\nenabled = true\n").unwrap();
-        let (mut rt, asked) = page_window_counting(&cfg_path);
-        let runs = rt.state.queue.runs_started;
-
-        // Mine, the built-in custom search, with a filter.
-        rt.update(|s, _| s.select_review_queue_view(4));
-        assert_eq!(rt.state.queue.views()[4].0.name, "Mine");
-        rt.update(|s, _| s.set_review_queue_filter("-is:draft"));
-        settle(&mut rt);
-        let shown = shown_keys(&rt);
-        assert!(!shown.is_empty());
-
-        click(&mut rt, QUEUE_SAVE_VIEW_KEY);
-        settle(&mut rt);
-        rt.update(|s, _| {
-            s.queue.save_view_name = rune::TextEdit::new("Mine, ready");
-            s.save_view_name_changed();
-        });
-        click(&mut rt, "queue-page-save-view-save");
-        settle(&mut rt);
-
-        let chosen = rt.state.queue.view_index();
-        assert_eq!(rt.state.queue.views()[chosen].0.name, "Mine, ready");
-        assert_eq!(shown_keys(&rt), shown);
-        assert_eq!(rt.state.queue.runs_started, runs);
-        assert_eq!(asked.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn the_save_as_view_card_takes_the_typing_and_esc_cancels_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut rt, _) = page_window_counting(&dir.path().join("config.toml"));
-        rt.update(|s, _| s.set_review_queue_filter("ci:passing"));
-        settle(&mut rt);
-        click(&mut rt, QUEUE_SAVE_VIEW_KEY);
-        settle(&mut rt);
-        assert!(field_has_focus(&rt, QUEUE_SAVE_VIEW_NAME_KEY));
-        // Letters the start page would take (o, r, f, x) are the name.
-        type_keys(&mut rt, "for x");
-        assert_eq!(rt.state.queue.save_view_name.text, "for x");
-        assert!(rt.state.open_pr.input.text.is_empty());
-
-        // One Esc cancels the card from its field, and the page stays.
-        window_key(&mut rt, Key::Escape, plain());
-        settle(&mut rt);
-        assert!(rt.find(QUEUE_SAVE_VIEW_CARD_KEY).is_none());
-        assert!(rt.state.queue.page.open);
-
-        // Without the focus in the field, Esc still closes the card before anything else.
-        click(&mut rt, QUEUE_SAVE_VIEW_KEY);
-        settle(&mut rt);
-        rt.update(|_, tx| tx.focus_when_shown(crate::queue_page_ui::QUEUE_PAGE_KEY, false));
-        settle(&mut rt);
-        window_key(&mut rt, Key::Escape, plain());
-        settle(&mut rt);
-        assert!(rt.find(QUEUE_SAVE_VIEW_CARD_KEY).is_none());
-        assert!(rt.state.queue.page.open);
-    }
-
-    #[test]
-    fn removing_a_custom_search_view_in_settings_drops_its_listing_from_the_snapshot() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg_path = dir.path().join("config.toml");
-        let file = dir.path().join("review_queue.json");
-        let mut state = AppState::from_config(create_fixture().config, false);
-        state.settings.config_path_override = Some(cfg_path);
-        crate::review_queue_scene(&mut state, Some(QueueScene::Rows));
-        let mut state = state.with_review_queue_snapshot(file.clone());
-        state.queue.queue.save(&file).unwrap();
-        assert!(
-            std::fs::read_to_string(&file)
-                .unwrap()
-                .contains("author:@me")
-        );
-
-        state.open_settings();
-        let mut views = Vec::new();
-        let mut form = glintdiff_core::review_queue::view_settings::ViewForm::default();
-        assert!(form.remove(&mut views, 4));
-        state.settings.draft.review_queue.views = views;
-        assert!(state.save_settings(true));
-        let text = std::fs::read_to_string(&file).unwrap();
-        assert!(!text.contains("author:@me"), "{text}");
-        assert_eq!(state.queue.views().len(), 5);
-    }
-
-    #[test]
-    fn edit_views_opens_settings_at_the_views() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut rt = page_with_rows(&dir.path().join("config.toml"));
-        click(&mut rt, QUEUE_EDIT_VIEWS_KEY);
-        settle(&mut rt);
-        assert!(rt.state.settings.open);
-        assert_eq!(rt.state.settings.section, SettingsSection::QueueViews);
-        assert!(rt.find("settings-views-list-rows").is_some());
-        // The queue's switch leads the section; Edit views asks the window to scroll past it
-        // to the views.
-        assert!(rt.find("settings-toggle-review-queue").is_some());
-        assert!(rt.find(crate::settings::views::VIEWS_NOTE_KEY).is_some());
-        assert_eq!(
-            rt.state.pending_scroll_key.as_deref(),
-            Some(crate::settings::views::VIEWS_NOTE_KEY)
-        );
-    }
-
-    #[test]
-    fn save_as_view_closes_on_tab_switch_and_respects_snooze_modal_esc_order() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg_path = dir.path().join("config.toml");
-        std::fs::write(&cfg_path, "[review_queue]\nenabled = true\n").unwrap();
-        let (mut rt, _) = page_window_counting(&cfg_path);
-
-        // Clicking Save as view with empty filter shows a notice; editing filter clears it.
-        click(&mut rt, QUEUE_SAVE_VIEW_KEY);
-        settle(&mut rt);
-        assert!(rt.state.queue.save_view_notice.is_some());
-        rt.update(|s, _| s.set_review_queue_filter("ci:passing"));
-        settle(&mut rt);
-        assert!(rt.state.queue.save_view_notice.is_none());
-
-        // Open Save as view on Needs review, then switch tab: card closes cleanly so another
-        // tab's listing can never be copied under the original tab's query.
-        click(&mut rt, QUEUE_SAVE_VIEW_KEY);
-        settle(&mut rt);
-        assert!(rt.state.queue.save_view.is_some());
-        rt.update(|s, _| s.select_review_queue_view(4));
-        settle(&mut rt);
-        assert!(rt.state.queue.save_view.is_none());
-
-        // With both Save as view card AND topmost snooze modal open, Esc dismisses the snooze
-        // modal first while keeping Save as view open.
-        rt.update(|s, _| s.select_review_queue_view(0));
-        settle(&mut rt);
-        click(&mut rt, QUEUE_SAVE_VIEW_KEY);
-        settle(&mut rt);
-        let first_key = rt.state.queue.rows()[0].row.item.key.clone();
-        rt.update(|s, _| s.ask_snooze_review_queue_row(&first_key));
-        rt.update(|_, tx| tx.focus_when_shown(crate::queue_page_ui::QUEUE_PAGE_KEY, false));
-        settle(&mut rt);
-        assert!(rt.state.queue.snooze.is_some());
-        assert!(rt.state.queue.save_view.is_some());
-
-        window_key(&mut rt, Key::Escape, plain());
-        settle(&mut rt);
-        assert!(
-            rt.state.queue.snooze.is_none(),
-            "Esc must close topmost snooze modal first"
-        );
-        assert!(
-            rt.state.queue.save_view.is_some(),
-            "save_view stays open behind it"
-        );
-
-        window_key(&mut rt, Key::Escape, plain());
-        settle(&mut rt);
-        assert!(rt.state.queue.save_view.is_none());
-
-        // Closing the Home overlay clears any open save_view card and notice.
-        click(&mut rt, QUEUE_SAVE_VIEW_KEY);
-        settle(&mut rt);
-        assert!(rt.state.queue.save_view.is_some());
-        rt.update(|s, _| {
-            s.start_page_open = true;
-            s.close_start_page();
-        });
-        assert!(rt.state.queue.save_view.is_none());
-        assert!(rt.state.queue.save_view_notice.is_none());
-    }
-
-    #[test]
-    fn save_as_view_copies_listing_before_retain_views_when_source_view_removed_externally() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg_path = dir.path().join("config.toml");
-        std::fs::write(&cfg_path, "[review_queue]\nenabled = true\n").unwrap();
-        let (mut rt, asked) = page_window_counting(&cfg_path);
-        let runs = rt.state.queue.runs_started;
-
-        // Open Save as view on Mine (custom search) with a filter.
-        rt.update(|s, _| s.select_review_queue_view(4));
-        assert_eq!(rt.state.queue.views()[4].0.name, "Mine");
-        rt.update(|s, _| s.set_review_queue_filter("-is:draft"));
-        settle(&mut rt);
-        let shown = shown_keys(&rt);
-        assert!(!shown.is_empty());
-
-        click(&mut rt, QUEUE_SAVE_VIEW_KEY);
-        settle(&mut rt);
-        // Externally remove Mine from config.toml before submitting Save as view.
-        let mut ext = glintdiff_core::config::AppConfig::default();
-        ext.review_queue.enabled = true;
-        ext.review_queue.views = glintdiff_core::review_queue::builtin_views()
-            .into_iter()
-            .filter(|v| v.name != "Mine")
-            .collect();
-        glintdiff_core::config_paths::ConfigPaths::for_file(&cfg_path)
-            .save(&ext)
-            .unwrap();
-
-        rt.update(|s, _| {
-            s.queue.save_view_name = rune::TextEdit::new("Mine, ready");
-            s.save_view_name_changed();
-        });
-        click(&mut rt, "queue-page-save-view-save");
-        settle(&mut rt);
-
-        assert_eq!(shown_keys(&rt), shown);
-        assert_eq!(rt.state.queue.runs_started, runs);
-        assert_eq!(asked.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn settings_choose_where_suggested_reviews_come_from_and_follow_a_renamed_view() {
-        use crate::settings::views::{
-            HOME_FILTER_CHECK_KEY, HOME_SUGGESTIONS_KEY, HOME_VIEW_LABEL_KEY,
-        };
-
-        let fx = create_fixture();
-        let dir = tempfile::tempdir().unwrap();
-        let cfg_path = dir.path().join("config.toml");
-        let mut config = glintdiff_core::config::AppConfig::default();
-        config.review_queue.enabled = true;
-        let mut state = app_without_cli_theme(&fx, config);
-        state.settings.config_path_override = Some(cfg_path.clone());
-        let mut rt = window_runtime(state);
-        rt.update(|s, _| {
-            s.open_settings();
-            s.settings.section = SettingsSection::QueueViews;
-        });
-        settle(&mut rt);
-
-        // The switch, shown on by default.
-        assert!(rt.state.settings.draft.review_queue.home_suggestions);
-        assert!(rt.find(HOME_SUGGESTIONS_KEY).is_some());
-        rt.update(|s, _| s.toggle_home_suggestions());
-        assert!(!rt.state.settings.draft.review_queue.home_suggestions);
-        rt.update(|s, _| s.toggle_home_suggestions());
-
-        // The view: the first view, then each view by name, and round again.
-        settle(&mut rt);
-        assert_eq!(
-            text_of_key(&rt, HOME_VIEW_LABEL_KEY),
-            "First view (Needs review)"
-        );
-        click_shown(&mut rt, "settings-home-view-next");
-        assert_eq!(
-            rt.state.settings.draft.review_queue.home_view,
-            "Needs review"
-        );
-        click_shown(&mut rt, "settings-home-view-next");
-        assert_eq!(rt.state.settings.draft.review_queue.home_view, "Re-review");
-        assert_eq!(text_of_key(&rt, HOME_VIEW_LABEL_KEY), "Re-review");
-        click_shown(&mut rt, "settings-home-view-prev");
-        click_shown(&mut rt, "settings-home-view-prev");
-        assert_eq!(rt.state.settings.draft.review_queue.home_view, "");
-        click_shown(&mut rt, "settings-home-view-prev");
-        assert_eq!(rt.state.settings.draft.review_queue.home_view, "Snoozed");
-        click_shown(&mut rt, "settings-home-view-prev");
-        assert_eq!(rt.state.settings.draft.review_queue.home_view, "Mine");
-
-        // The filter: checked as it is typed, kept trimmed.
-        rt.update(|s, _| {
-            s.settings.home_filter = rune::TextEdit::new("ci:");
-            s.home_filter_edited();
-        });
-        settle(&mut rt);
-        assert!(
-            text_of_key(&rt, HOME_FILTER_CHECK_KEY).starts_with("Left out, it cannot be read: ")
-        );
-        rt.update(|s, _| {
-            s.settings.home_filter = rune::TextEdit::new(" ci:passing ");
-            s.home_filter_edited();
-        });
-        settle(&mut rt);
-        assert_eq!(
-            rt.state.settings.draft.review_queue.home_filter,
-            "ci:passing"
-        );
-        assert_eq!(
-            text_of_key(&rt, HOME_FILTER_CHECK_KEY),
-            glintdiff_core::review_queue::view_settings::HOME_FILTER_READ
-        );
-
-        // Renaming the view they come from takes them along; removing it lets go of it.
-        let mine = glintdiff_core::review_queue::view_settings::rows(
-            &rt.state.settings.draft.review_queue.views,
-        )
-        .iter()
-        .position(|row| row.name == "Mine")
-        .unwrap();
-        rt.update(|s, _| {
-            s.edit_queue_view(mine);
-            s.settings.view_name = rune::TextEdit::new("My changes");
-            s.submit_queue_view();
-        });
-        assert_eq!(rt.state.settings.draft.review_queue.home_view, "My changes");
-        rt.update(|s, _| s.remove_queue_view(mine));
-        assert_eq!(rt.state.settings.draft.review_queue.home_view, "");
-
-        // Saved, the three keys are in the file; the switch only while it is off.
-        rt.update(|s, _| {
-            s.step_home_view(false);
-            assert!(s.save_settings(true));
-        });
-        let text = std::fs::read_to_string(&cfg_path).unwrap();
-        assert!(text.contains("home_filter = \"ci:passing\""), "{text}");
-        assert!(text.contains("home_view = "), "{text}");
-        assert!(!text.contains("home_suggestions"), "{text}");
-    }
-}
-
 /// The label of the element keyed `key`, or `None` when it is not drawn.
 fn activity_label(rt: &Runtime<AppState>, key: &str) -> Option<String> {
     rt.elements()
@@ -25685,7 +19532,7 @@ fn the_review_queue_heading_counts_the_rows_it_enriches_until_the_run_is_dropped
     let mut state = AppState::from_config(fx.config.clone(), false);
     let enriching = SCENES
         .iter()
-        .find(|(name, _)| *name == crate::HOME_QUEUE_ENRICHING_SCENE)
+        .find(|(name, _)| *name == crate::HOME_REFRESHING_SCENE)
         .unwrap()
         .1;
     enriching(&mut state);
@@ -25817,19 +19664,52 @@ fn a_new_step_of_the_fetch_wakes_the_window_and_shows_in_the_prompt() {
 }
 
 #[test]
-fn the_pr_tab_says_a_sync_is_on_its_way_instead_of_asking_for_one() {
+fn the_overview_says_a_sync_is_on_its_way_instead_of_asking_for_one() {
+    use crate::activity_ui::STATUS_ACTIVITY_KEY;
+
     let fx = create_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
     state.inspector_open = true;
-    state.inspector_tab = crate::InspectorTab::PrAndIssues;
+    state.show_inspector_tab(crate::InspectorTab::PrAndIssues);
     let mut rt = runtime(state, true);
     assert_eq!(activity_label(&rt, "pr-sync-activity"), None);
     rt.update(|s, _| s.mark_external_work_for_scene(true, false));
     rt.frame(1.0 / 60.0);
-    assert_eq!(
-        activity_label(&rt, "pr-sync-activity").as_deref(),
-        Some("Syncing the pull request and its issues…")
-    );
+    let syncing = Some("Syncing the pull request and its issues…");
+    assert_eq!(activity_label(&rt, "pr-sync-activity").as_deref(), syncing);
+
+    // Once: the status bar says it where the page does not.
+    assert_eq!(activity_label(&rt, STATUS_ACTIVITY_KEY), None);
+    rt.update(|s, _| s.show_tab(crate::frame_ui::WindowTab::Changes, None));
+    frames(&mut rt);
+    assert_eq!(activity_label(&rt, STATUS_ACTIVITY_KEY).as_deref(), syncing);
+}
+
+#[test]
+fn what_went_wrong_does_not_look_like_a_hint() {
+    let fx = create_fixture();
+    let state = AppState::from_config(fx.config.clone(), false);
+    let mut rt = runtime(state, true);
+    let theme = crate::GuiTheme::from_core(&rt.state.resolved_theme(true));
+    let bar = |rt: &Runtime<AppState>, says: &str| {
+        let mut elements = rt.elements().into_iter();
+        elements
+            .find(|e| e.path.contains("status-bar/") && e.text.as_deref() == Some(says))
+            .unwrap_or_else(|| panic!("the status bar does not say {says}"))
+            .text_color
+    };
+    rt.update(|s, _| {
+        s.hold_pending_load("src/pricing.rs");
+        s.fail_pending_load("Permission denied");
+    });
+    settle(&mut rt);
+    let failed = "Failed to load src/pricing.rs: Permission denied";
+    assert_eq!(bar(&rt, failed), Some(theme.crit));
+
+    // What is said next is no failure, also when it is said in the same place.
+    rt.update(|s, _| s.status_message = Some("Copied.".to_string()));
+    settle(&mut rt);
+    assert_eq!(bar(&rt, "Copied."), Some(theme.muted));
 }
 
 #[test]
@@ -25973,7 +19853,9 @@ fn a_link_card_stays_in_the_window_and_off_its_link() {
 #[test]
 fn the_card_scenes_show_each_state_of_a_card() {
     let fx = create_fixture();
+    let mut moved = Vec::new();
     for (scene, heading, expected) in [
+        ("link-card-issue", "Issue · acme/widgets#37", ""),
         (
             "link-card-pr",
             "Pull request · acme/platform#12",
@@ -26000,7 +19882,22 @@ fn the_card_scenes_show_each_state_of_a_card() {
         rt.frame(1.0 / 60.0);
         assert_eq!(text_of_key(&rt, "link-card-heading"), heading, "{scene}");
         assert!(drawn_text(&rt).contains(expected), "{scene}");
+
+        // The card is drawn at the link it is about.
+        let link = rt.elements().into_iter().find(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("issue-link-"))
+                && e.text.as_deref().is_some_and(|t| heading.ends_with(t))
+        });
+        let link = link.expect("the link").rect;
+        let at = rt.state.link_card.rect.expect("the card's link");
+        let off = link.iter().zip(at).map(|(a, b)| (a - b).abs());
+        if off.fold(0.0, f32::max) >= 2.0 {
+            moved.push(format!("{scene}: {link:?}, {at:?}"));
+        }
     }
+    assert!(moved.is_empty(), "{moved:#?}");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -26047,10 +19944,10 @@ fn the_worktree_scene_shows_the_switcher_with_branches_glances_and_broken_worktr
         .1;
     rt.update(|s, _| setup(s));
     settle(&mut rt);
-    assert!(rt.find(crate::worktree_ui::WORKTREE_DIALOG_KEY).is_some());
+    assert!(rt.find(crate::switcher_ui::SWITCHER_KEY).is_some());
     let drawn = drawn_text(&rt);
     for expected in [
-        "Worktree Switcher",
+        "WORKTREES",
         "feat/review-queue",
         "12 files marked reviewed",
         "PROJ-1234",
@@ -26081,10 +19978,10 @@ fn the_badge_shows_only_with_linked_worktrees_and_gw_or_the_palette_opens_the_sw
     // `gw`, through the window's own key routing and `g` chord.
     window_key(&mut rt, Key::Text("g".into()), plain());
     window_key(&mut rt, Key::Text("w".into()), plain());
-    assert!(rt.state.worktree_ui.open);
-    assert!(rt.find(crate::worktree_ui::WORKTREE_DIALOG_KEY).is_some());
+    assert!(rt.state.open_pr.open);
+    assert!(rt.find(crate::switcher_ui::SWITCHER_KEY).is_some());
     window_key(&mut rt, Key::Escape, plain());
-    assert!(!rt.state.worktree_ui.open);
+    assert!(!rt.state.open_pr.open);
 
     // `Ctrl-W` is not the binding any more.
     window_key(
@@ -26095,11 +19992,11 @@ fn the_badge_shows_only_with_linked_worktrees_and_gw_or_the_palette_opens_the_sw
             ..Default::default()
         },
     );
-    assert!(!rt.state.worktree_ui.open);
+    assert!(!rt.state.open_pr.open);
 
     // The palette's entry opens it too.
     rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::SwitchWorktree));
-    assert!(rt.state.worktree_ui.open);
+    assert!(rt.state.open_pr.open);
 }
 
 #[test]
@@ -26110,12 +20007,14 @@ fn switching_to_a_linked_worktree_opens_its_repository_in_place() {
     settle(&mut rt);
     assert_eq!(rt.state.worktrees.len(), 2, "{:?}", rt.state.worktrees);
 
-    // `gw`, down to the linked worktree, `Enter`.
+    // `gw` and `Enter`.
     window_key(&mut rt, Key::Text("g".into()), plain());
     window_key(&mut rt, Key::Text("w".into()), plain());
-    window_key(&mut rt, Key::Text("j".into()), plain());
-    window_key(&mut rt, Key::Text("k".into()), plain());
-    window_key(&mut rt, Key::Text("j".into()), plain());
+    // The first row that leads somewhere else is the linked worktree.
+    assert_eq!(
+        rt.state.switcher_choice(),
+        Some(worktree_row("linked:linked"))
+    );
     window_key(&mut rt, Key::Enter, plain());
     settle(&mut rt);
     let workdir = rt
@@ -26148,10 +20047,9 @@ fn comparing_a_linked_worktree_shows_its_branch_in_a_review_of_its_own() {
 
     window_key(&mut rt, Key::Text("g".into()), plain());
     window_key(&mut rt, Key::Text("w".into()), plain());
-    window_key(&mut rt, Key::Text("j".into()), plain());
-    window_key(&mut rt, Key::Text("c".into()), plain());
+    window_key(&mut rt, Key::Enter, command());
     settle(&mut rt);
-    assert!(!rt.state.worktree_ui.open);
+    assert!(!rt.state.open_pr.open);
     let DiffTarget::Range { head, name, .. } = &rt.state.config.target else {
         panic!("expected a range review, got {:?}", rt.state.config.target);
     };
@@ -26166,7 +20064,7 @@ fn comparing_a_linked_worktree_shows_its_branch_in_a_review_of_its_own() {
 }
 
 #[test]
-fn y_and_e_of_the_switcher_act_through_the_window() {
+fn a_worktrees_path_is_copied_and_its_folder_opened_from_the_switcher() {
     let fx = create_worktree_fixture();
     let linked = fx._dir.path().join("linked");
     let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
@@ -26176,8 +20074,14 @@ fn y_and_e_of_the_switcher_act_through_the_window() {
     });
     window_key(&mut rt, Key::Text("g".into()), plain());
     window_key(&mut rt, Key::Text("w".into()), plain());
-    window_key(&mut rt, Key::Text("j".into()), plain());
-    window_key(&mut rt, Key::Text("y".into()), plain());
+    window_key(
+        &mut rt,
+        Key::Text("c".into()),
+        Mods {
+            shift: true,
+            ..command()
+        },
+    );
     assert!(
         rt.state
             .status_message
@@ -26186,7 +20090,7 @@ fn y_and_e_of_the_switcher_act_through_the_window() {
         "{:?}",
         rt.state.status_message
     );
-    window_key(&mut rt, Key::Text("e".into()), plain());
+    window_key(&mut rt, Key::Text("e".into()), command());
     assert!(
         rt.state
             .status_message
@@ -26198,24 +20102,40 @@ fn y_and_e_of_the_switcher_act_through_the_window() {
     assert!(linked.is_dir());
 }
 
+/// The row of the switcher for the worktree `key`.
+fn worktree_row(key: &str) -> crate::switcher_ui::SwitcherRow {
+    crate::switcher_ui::SwitcherRow::Worktree(key.to_string())
+}
+
+/// Opens the switcher over `worktrees`, as if the worker had listed them.
+fn switcher_over(s: &mut AppState, worktrees: Vec<glintdiff_core::refs::WorktreeInfo>) {
+    s.open_switcher();
+    let seq = s.worktrees_seq + 1;
+    s.worktrees_seq = seq;
+    s.apply_worktrees(seq, worktrees, None);
+}
+
 #[test]
-fn a_listing_keeps_the_selection_by_worktree_id() {
+fn a_listing_keeps_the_chosen_worktree() {
     let fx = create_fixture();
     let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
     settle(&mut rt);
     rt.update(|s, _| {
-        s.worktrees = glintdiff_core::refs::sample_worktrees();
-        s.worktree_ui.open = true;
-        s.worktree_ui.selected = 2;
-        s.apply_worktrees(1, glintdiff_core::refs::sample_worktrees(), None);
-        assert_eq!(s.worktree_ui.selected, 2, "the cursor did not move");
-        // A listing that no longer holds that worktree falls back to the current one.
+        switcher_over(s, glintdiff_core::refs::sample_worktrees());
+        let chosen = worktree_row(&s.worktrees[2].key());
+        s.switcher.picked = Some(chosen.clone());
+        // Another order leaves the choice on the worktree it was on.
+        let mut moved = glintdiff_core::refs::sample_worktrees();
+        moved.swap(1, 2);
+        s.apply_worktrees(s.worktrees_seq, moved, None);
+        assert_eq!(s.switcher_choice(), Some(chosen));
+        // Without that worktree the first row that leads somewhere else is what `Enter` opens.
         let mut fewer = glintdiff_core::refs::sample_worktrees();
         fewer.remove(2);
-        s.apply_worktrees(2, fewer, None);
+        s.apply_worktrees(s.worktrees_seq, fewer, None);
         assert_eq!(
-            s.worktree_ui.selected, 0,
-            "the current worktree is the fallback"
+            s.switcher_choice(),
+            Some(worktree_row(&s.worktrees[1].key()))
         );
     });
 }
@@ -26226,18 +20146,17 @@ fn switching_worktrees_asks_before_it_gives_up_a_comment_being_written() {
     let repo = std::fs::canonicalize(&fx.config.repo_path).unwrap();
     let mut rt = runtime(AppState::from_config(fx.config.clone(), false), true);
     settle(&mut rt);
-    let index = rt
+    let linked = rt
         .state
         .worktrees
         .iter()
-        .position(|worktree| !worktree.is_main)
+        .find(|worktree| !worktree.is_main)
+        .map(|worktree| worktree.key())
         .expect("the linked worktree");
     rt.update(|s, _| {
         s.composer_open = true;
         s.composer_body = rune::TextEdit::new("a comment not yet stored");
-        s.worktree_ui.open = true;
-        s.worktree_ui.selected = index;
-        s.switch_selected_worktree();
+        s.switch_to_worktree(&linked);
     });
     settle(&mut rt);
     assert!(rt.state.switch_awaits_answer());
@@ -26264,12 +20183,11 @@ fn a_comparison_over_unsent_text_asks_first_and_discard_applies_it() {
 
     window_key(&mut rt, Key::Text("g".into()), plain());
     window_key(&mut rt, Key::Text("w".into()), plain());
-    window_key(&mut rt, Key::Text("j".into()), plain());
-    window_key(&mut rt, Key::Text("c".into()), plain());
+    window_key(&mut rt, Key::Enter, command());
     assert!(rt.state.switch_awaits_answer());
     assert_eq!(rt.state.config.target, before, "nothing was switched yet");
 
-    // `Tab` picks "Discard and compare"; `Enter` goes on.
+    // `Tab` picks "Discard and show"; `Enter` goes on.
     window_key(&mut rt, Key::Tab, plain());
     window_key(&mut rt, Key::Enter, plain());
     settle(&mut rt);
@@ -26292,9 +20210,7 @@ fn worktree_rows_are_keyed_and_truncated_by_worktree() {
     rows[2].is_locked = true;
     rows[2].lock_reason = Some("an external disk whose reason is far too long for the row".into());
     rt.update(|s, _| {
-        s.worktrees = rows;
-        s.worktree_ui.open = true;
-        s.worktree_ui.selected = 2;
+        switcher_over(s, rows);
     });
     settle(&mut rt);
     let keys = built_keys(&rt, "worktree-row-");
@@ -26326,9 +20242,7 @@ fn a_linked_worktree_folder_named_main_has_its_own_row_and_glance_keys() {
     rows[1].id = "main".to_string();
     rows[1].name = "main".to_string();
     rt.update(|s, _| {
-        s.worktrees = rows;
-        s.worktree_ui.open = true;
-        s.worktree_ui.selected = 0;
+        switcher_over(s, rows);
     });
     settle(&mut rt);
     assert!(rt.find("worktree-row-main").is_some());
@@ -26336,18 +20250,15 @@ fn a_linked_worktree_folder_named_main_has_its_own_row_and_glance_keys() {
     assert!(rt.find("worktree-glance-main").is_some());
     assert!(rt.find("worktree-glance-linked:main").is_some());
 
-    let row = rect_of_key(&rt, "worktree-row-linked:main");
-    rt.pointer_down(row[0] + 4.0, row[1] + 4.0);
-    rt.pointer_up(row[0] + 4.0, row[1] + 4.0);
-    rt.frame(1.0 / 60.0);
-    assert_eq!(
-        rt.state.worktree_ui.selected, 1,
-        "the linked row was clicked"
-    );
+    rt.update(|s, _| s.switcher.picked = Some(worktree_row("linked:main")));
+    settle(&mut rt);
+    assert_eq!(accessible(&rt, "worktree-row-linked:main").2, ["checked"]);
+    let main = accessible(&rt, "worktree-row-main").2;
+    assert!(!main.contains(&"checked".to_string()), "{main:?}");
 }
 
 #[test]
-fn backslash_and_gv_toggle_repo_view_and_keep_each_views_tab() {
+fn backslash_and_gv_cross_between_changes_and_code_and_keep_each_ones_panel() {
     let fx = create_fixture();
     let state = background_state(&fx);
     assert_eq!(state.view(), WorkspaceView::Review);
@@ -26357,9 +20268,9 @@ fn backslash_and_gv_toggle_repo_view_and_keep_each_views_tab() {
     settle(&mut rt);
     assert_eq!(rt.state.view(), WorkspaceView::Repo);
     assert_eq!(rt.state.nav_scope, crate::NavScope::AllFiles);
-    assert_eq!(rt.state.inspector_tab, InspectorTab::AstSymbols);
+    assert_eq!(rt.state.inspector_tab, InspectorTab::FileInfo);
 
-    rt.update(|s, _| s.inspector_tab = InspectorTab::FileInfo);
+    rt.update(|s, _| s.inspector_tab = InspectorTab::Assistant);
     press(&mut rt, Key::Text("g".into()), plain());
     press(&mut rt, Key::Text("v".into()), plain());
     settle(&mut rt);
@@ -26369,89 +20280,45 @@ fn backslash_and_gv_toggle_repo_view_and_keep_each_views_tab() {
 
     press(&mut rt, Key::Text("\\".into()), plain());
     settle(&mut rt);
-    assert_eq!(rt.state.inspector_tab, InspectorTab::FileInfo);
-    // `4` is no tab in Repo View; `1` is AST Symbols.
-    press(&mut rt, Key::Text("4".into()), plain());
-    assert_eq!(rt.state.inspector_tab, InspectorTab::FileInfo);
-    press(&mut rt, Key::Text("1".into()), plain());
-    assert_eq!(rt.state.inspector_tab, InspectorTab::AstSymbols);
+    assert_eq!(rt.state.inspector_tab, InspectorTab::Assistant);
 }
 
 #[test]
-fn repo_commits_lists_the_log_filters_it_and_opens_a_commit_in_review() {
+fn gc_lists_the_commits_and_the_filter_narrows_them() {
     let fx = create_fixture();
     let state = AppState::from_config(fx.config.clone(), false);
     let mut rt = window_runtime(state);
 
-    // `gc` shows the commits of the review's head.
+    // `gc` shows the commits of the review's head, and the newest one is open.
     press(&mut rt, Key::Text("g".into()), plain());
     press(&mut rt, Key::Text("c".into()), plain());
     settle(&mut rt);
-    assert_eq!(rt.state.view(), WorkspaceView::Repo);
-    assert!(rt.state.history.is_commits());
+    assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::History);
     assert!(!rt.state.history.log.is_empty());
-
-    // `Enter` opens the commit in the inspector.
-    press(&mut rt, Key::Enter, plain());
-    settle(&mut rt);
     assert!(rt.state.history.inspector.is_some());
-
-    // Its action row reviews the commit.
-    press(&mut rt, Key::Enter, plain());
-    settle(&mut rt);
-    assert_eq!(rt.state.view(), WorkspaceView::Review);
-    assert!(matches!(
-        rt.state.config.target,
-        glintdiff_core::git::DiffTarget::SingleCommit { .. }
-    ));
-
-    // `Enter` on a file row opens that file's diff in Review View.
-    press(&mut rt, Key::Text("g".into()), plain());
-    press(&mut rt, Key::Text("c".into()), plain());
-    settle(&mut rt);
-    press(&mut rt, Key::Enter, plain());
-    settle(&mut rt);
-    let at = rt
-        .state
-        .history
-        .inspector
-        .as_ref()
-        .and_then(|inspector| {
-            inspector
-                .rows
-                .iter()
-                .position(|row| matches!(row, crate::history_ui::InspectorRow::File(0)))
-        })
-        .expect("a file row");
-    rt.update(|s, _| {
-        if let Some(inspector) = s.history.inspector.as_mut() {
-            inspector.cursor = at;
-        }
-    });
-    press(&mut rt, Key::Enter, plain());
-    settle(&mut rt);
-    assert_eq!(rt.state.view(), WorkspaceView::Review);
-    assert_eq!(rt.state.selected_path.as_deref(), Some("src/pricing.rs"));
-    assert_eq!(rt.state.main_view_mode, MainViewMode::Diff);
+    assert_eq!(rt.state.config.target, DiffTarget::BranchAndWorkingTree);
 
     // The filter narrows the log by message.
-    press(&mut rt, Key::Text("g".into()), plain());
-    press(&mut rt, Key::Text("c".into()), plain());
-    settle(&mut rt);
     press(&mut rt, Key::Text("f".into()), plain());
     settle(&mut rt);
     assert!(field_has_focus(&rt, crate::history_ui::COMMIT_FILTER_KEY));
     text_key(&mut rt, "clamp");
     press(&mut rt, Key::Enter, plain());
     settle(&mut rt);
-    assert_eq!(rt.state.history.log.len(), 1);
-    assert!(
-        rt.state
-            .history
-            .log
-            .get(0)
-            .is_some_and(|entry| entry.subject.contains("clamp"))
-    );
+    let own = rt.state.history.own.iter().flat_map(|own| &own.entries);
+    let listed: Vec<&str> = own
+        .chain(&rt.state.history.log.entries)
+        .map(|entry| entry.subject.as_str())
+        .collect();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(listed[0].contains("clamp"));
+
+    // `gc` again is the way to every file.
+    assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::History);
+    press(&mut rt, Key::Text("g".into()), plain());
+    press(&mut rt, Key::Text("c".into()), plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::Code);
 }
 
 #[test]
@@ -26462,192 +20329,99 @@ fn a_reload_keeps_the_commit_pages_and_the_cursor_in_the_window() {
     press(&mut rt, Key::Text("g".into()), plain());
     press(&mut rt, Key::Text("c".into()), plain());
     settle(&mut rt);
-    assert_eq!(rt.state.history.log.len(), 200);
+    let own = |s: &AppState| s.history.own.as_ref().expect("its own commits").len();
+    assert_eq!(own(&rt.state), 200, "a page, and not all of them");
 
-    // `G` is the load-more row; `Enter` appends the next page.
+    // The row that stands for more of them is above the heading, which is the last row:
+    // having it on screen reads the next page, and the cursor goes up from the heading to the
+    // last of them.
     press(&mut rt, Key::Text("G".into()), plain());
-    press(&mut rt, Key::Enter, plain());
     settle(&mut rt);
-    assert_eq!(rt.state.history.log.len(), 220);
+    assert_eq!(own(&rt.state), 219);
+    press(&mut rt, Key::Text("k".into()), plain());
+    settle(&mut rt);
+    let oid = rt.state.history.own.as_ref().unwrap().entries[218]
+        .oid
+        .clone();
+    let cursor = crate::commits_ui::ListCursor::Commit(oid);
+    assert_eq!(rt.state.history.cursor, cursor);
 
     // Deep in the list, `r` keeps every page and the row the reader is on.
-    press(&mut rt, Key::Text("G".into()), plain());
-    settle(&mut rt);
-    let oid = rt
-        .state
-        .history
-        .log
-        .get(rt.state.history.cursor)
-        .map(|entry| entry.oid.clone())
-        .expect("a row under the cursor");
     press(&mut rt, Key::Text("r".into()), plain());
     settle(&mut rt);
-    assert_eq!(rt.state.history.log.len(), 220);
-    assert_eq!(
-        rt.state
-            .history
-            .log
-            .get(rt.state.history.cursor)
-            .map(|entry| entry.oid.clone()),
-        Some(oid)
-    );
+    assert_eq!(own(&rt.state), 219);
+    assert_eq!(rt.state.history.cursor, cursor);
 }
 
 #[test]
 fn a_file_history_error_clears_its_own_loading() {
-    use glintdiff_core::history::FileHistory;
     use glintdiff_core::worker::WorkerTask;
 
     let fx = create_fixture();
-    let mut state = AppState::from_config(fx.config.clone(), false);
-    state.history.file = Some(FileHistory::new("src/pricing.rs"));
-    state.history.file.as_mut().unwrap().loading = true;
-    state.history.file_seq = 7;
+    let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    state.show_tab(crate::frame_ui::WindowTab::Code, None);
+    drain_answers(&mut state);
+    state.open_repo_file("src/pricing.rs", true);
+    drain_answers(&mut state);
+    state.open_file_time();
+    let seq = state.history.file_asked;
+    let loading = |s: &AppState| s.code.time.as_ref().unwrap().history.loading;
+    assert!(loading(&state));
     state.history.log.loading = true;
-    state.apply_worker_error(7, WorkerTask::FileHistory, "no".into());
-    assert!(!state.history.file.as_ref().unwrap().loading);
-    assert!(
-        state
-            .status_message
-            .as_deref()
-            .unwrap_or_default()
-            .contains("File history"),
-        "{:?}",
-        state.status_message
-    );
+
+    // An answer for another question is dropped.
+    state.apply_worker_error(seq + 1, WorkerTask::FileHistory, "late".into());
+    assert!(loading(&state));
+    state.apply_worker_error(seq, WorkerTask::FileHistory, "no".into());
+    assert!(!loading(&state));
+    assert_eq!(state.status_message.as_deref(), Some("File history: no"));
+    assert!(state.status_is_failure());
     // A file history's failure does not touch the log's page.
     assert!(state.history.log.loading);
-
-    // An answer for another sequence is dropped.
-    state.history.file.as_mut().unwrap().loading = true;
-    state.history.file_seq = 9;
-    state.apply_worker_error(7, WorkerTask::FileHistory, "late".into());
-    assert!(state.history.file.as_ref().unwrap().loading);
 }
 
 #[test]
-fn a_press_on_the_load_more_row_appends_to_the_file_history() {
-    let fx = long_history_fixture(220);
-    let state = AppState::from_config(fx.config.clone(), false);
-    let mut rt = window_runtime(state);
-    press(&mut rt, Key::Text("g".into()), plain());
-    press(&mut rt, Key::Text("c".into()), plain());
-    settle(&mut rt);
-    assert_eq!(rt.state.history.log.len(), 200);
-
-    // `H` lists the file's history: 220 commits touch it, 50 a page.
-    press(&mut rt, Key::Text("H".into()), plain());
-    settle(&mut rt);
-    let file = rt.state.history.file.as_ref().expect("the file's history");
-    assert_eq!(file.len(), 50);
-    assert!(file.can_load_more());
-
-    // A press on the row does what `Enter` does: the file's history gains a page, the log
-    // keeps its own.
-    click_shown(&mut rt, "commit-more");
-    settle(&mut rt);
-    let file = rt.state.history.file.as_ref().expect("the file's history");
-    assert_eq!(file.len(), 100);
-    assert_eq!(rt.state.history.log.len(), 200);
-}
-
-#[test]
-fn opening_another_file_from_the_inspector_loads_it_in_the_window() {
-    let fx = create_fixture();
-    let state = AppState::from_config(fx.config.clone(), false);
-    let mut rt = window_runtime(state);
-    settle(&mut rt);
-    assert_eq!(rt.state.selected_path.as_deref(), Some("src/pricing.rs"));
-
-    // The commit changes `tests/pricing_test.rs` too: its row opens that file.
-    press(&mut rt, Key::Text("g".into()), plain());
-    press(&mut rt, Key::Text("c".into()), plain());
-    settle(&mut rt);
-    press(&mut rt, Key::Enter, plain());
-    settle(&mut rt);
-    let at = rt
-        .state
-        .history
-        .inspector
-        .as_ref()
-        .and_then(|inspector| {
-            inspector.rows.iter().position(|row| match row {
-                crate::history_ui::InspectorRow::File(index) => {
-                    inspector.detail.files[*index].path == "tests/pricing_test.rs"
-                }
-                _ => false,
-            })
-        })
-        .expect("the test file's row");
-    rt.update(|s, _| {
-        if let Some(inspector) = s.history.inspector.as_mut() {
-            inspector.cursor = at;
-        }
-    });
-    press(&mut rt, Key::Enter, plain());
-    settle(&mut rt);
-
-    assert_eq!(
-        rt.state.selected_path.as_deref(),
-        Some("tests/pricing_test.rs")
-    );
-    assert_eq!(
-        rt.state.focused.as_ref().map(|f| f.stat.path.as_str()),
-        Some("tests/pricing_test.rs"),
-        "the file that loaded is the one the row named"
-    );
-}
-
-#[test]
-fn a_late_commit_detail_does_not_reopen_a_closed_inspector_in_the_window() {
+fn a_late_commit_detail_does_not_take_the_place_of_another_one_in_the_window() {
     let fx = create_fixture();
     let state = AppState::from_config(fx.config.clone(), false);
     let mut rt = window_runtime(state);
     press(&mut rt, Key::Text("g".into()), plain());
     press(&mut rt, Key::Text("c".into()), plain());
-    settle(&mut rt);
-    press(&mut rt, Key::Enter, plain());
     settle(&mut rt);
     let detail = rt.state.history.inspector.as_ref().unwrap().detail.clone();
     let seq = rt.state.history.inspector_seq;
-    press(&mut rt, Key::Escape, plain());
+    let parent = detail.parents[0].clone();
+    rt.update(|s, _| s.press_commit(&parent));
     settle(&mut rt);
-    assert!(rt.state.history.inspector.is_none());
+    assert_eq!(rt.state.history.open_oid(), Some(parent.as_str()));
     rt.update(|s, _| {
         s.apply_history_resp(crate::worker::WorkerResp::CommitDetailLoaded {
             seq,
             detail: Box::new(detail),
         });
     });
-    assert!(rt.state.history.inspector.is_none());
+    assert_eq!(rt.state.history.open_oid(), Some(parent.as_str()));
 }
 
 #[test]
-fn the_file_history_has_its_own_sequence_in_the_window() {
+fn an_empty_page_of_commits_ends_the_loading() {
     let fx = create_fixture();
     let state = AppState::from_config(fx.config.clone(), false);
     let mut rt = window_runtime(state);
     press(&mut rt, Key::Text("g".into()), plain());
     press(&mut rt, Key::Text("c".into()), plain());
     settle(&mut rt);
-    // A log answer and a file answer both carry their own sequence number.
-    let page = glintdiff_core::history::CommitLogPage::default();
     rt.update(|s, _| {
-        let seq = s.history.log_seq;
+        s.history.log.loading = true;
         s.apply_history_resp(crate::worker::WorkerResp::CommitLogLoaded {
-            seq,
+            seq: s.history.log_seq,
             append: false,
             query: Box::new(s.history.log.query.clone()),
-            page: Box::new(page),
+            page: Box::default(),
         });
     });
     assert!(!rt.state.history.log.loading);
-    rt.update(|s, _| {
-        s.show_file_history();
-    });
-    settle(&mut rt);
-    assert!(rt.state.history.file_seq > 0);
-    assert!(rt.state.history.file.is_some());
+    assert!(rt.state.history.log.is_empty());
 }
 
 #[test]
@@ -26681,13 +20455,13 @@ fn commit_rows_and_pills_fit_the_default_navigator() {
                 kind: ReferenceKind::GitHub,
             }),
         }];
-        s.history.version += 1;
-        s.history.cursor = 0;
+        s.history.own = None;
+        s.history.rows_changed();
     });
     settle(&mut rt);
     let nav = rt
-        .presented(crate::focus_ui::NAV_PANE_KEY)
-        .expect("the navigator")
+        .presented(crate::focus_ui::NAV_SCROLL_KEY)
+        .expect("the commits")
         .0;
     let inside = |key: &str| {
         let rect = rt
@@ -26696,19 +20470,13 @@ fn commit_rows_and_pills_fit_the_default_navigator() {
             .0;
         rect[0] >= nav[0] - 0.5 && rect[0] + rect[2] <= nav[0] + nav[2] + 0.5
     };
-    for key in [
-        "hist-commits",
-        "hist-merges",
-        "hist-file",
-        "hist-scope",
-        &format!("commit-pr-{oid}"),
-    ] {
-        assert!(inside(key), "{key} lies inside the navigator");
+    for key in ["hist-merges", &format!("commit-pr-{oid}")] {
+        assert!(inside(key), "{key} lies inside the list of the commits");
     }
 }
 
 #[test]
-fn the_load_more_row_can_be_pressed_in_the_window() {
+fn the_end_of_the_commits_in_view_reads_the_next_page_in_the_window() {
     use glintdiff_core::history::{CommitLogEntry, HistoryCursor};
     let fx = create_fixture();
     let state = AppState::from_config(fx.config.clone(), false);
@@ -26735,20 +20503,12 @@ fn the_load_more_row_can_be_pressed_in_the_window() {
             ..HistoryCursor::default()
         });
         s.history.log.truncated = false;
-        s.history.cursor = s.history.len() - 1;
-        s.history.version += 1;
+        s.history.own = None;
+        s.history.rows_changed();
     });
     rt.update(|_, tx| {
         tx.scroll_into_view_in(crate::focus_ui::NAV_SCROLL_KEY, "commit-more".to_string());
     });
-    settle(&mut rt);
-    let rect = rt
-        .presented("commit-more")
-        .expect("the load-more row is drawn")
-        .0;
-    let (x, y) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
     settle(&mut rt);
     // The page was asked for and answered: no cursor is left after the last page.
     assert!(rt.state.history.log.next.is_none());
@@ -26792,7 +20552,7 @@ fn the_file_info_history_action_opens_the_file_history_in_the_window() {
     settle(&mut rt);
     rt.update(|s, _| s.open_repo_file("src/pricing.rs", true));
     settle(&mut rt);
-    press(&mut rt, Key::Text("2".into()), plain());
+    rt.update(|s, _| s.show_inspector_tab(InspectorTab::FileInfo));
     settle(&mut rt);
     let at = rt
         .state
@@ -26810,20 +20570,15 @@ fn the_file_info_history_action_opens_the_file_history_in_the_window() {
     }
     press(&mut rt, Key::Enter, plain());
     settle(&mut rt);
-    assert!(rt.state.history.is_commits());
-    assert!(rt.state.history.file_only());
-    assert_eq!(
-        rt.state
-            .history
-            .file
-            .as_ref()
-            .map(|history| history.path.as_str()),
-        Some("src/pricing.rs")
-    );
+    assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::Code);
+    assert!(rt.state.file_time_open());
+    let time = rt.state.code.time.as_ref().unwrap();
+    assert_eq!(time.history.path, "src/pricing.rs");
+    assert!(!time.history.is_empty());
 }
 
 #[test]
-fn repo_file_info_opens_a_recent_commit_and_the_inspector_owns_the_keys() {
+fn a_recent_commit_of_a_file_opens_on_commits_and_the_jump_leads_back() {
     let fx = create_fixture();
     let state = AppState::from_config(fx.config.clone(), false);
     let mut rt = window_runtime(state);
@@ -26831,7 +20586,7 @@ fn repo_file_info_opens_a_recent_commit_and_the_inspector_owns_the_keys() {
     settle(&mut rt);
     rt.update(|s, _| s.open_repo_file("src/pricing.rs", true));
     settle(&mut rt);
-    press(&mut rt, Key::Text("2".into()), plain());
+    rt.update(|s, _| s.show_inspector_tab(InspectorTab::FileInfo));
     settle(&mut rt);
     assert_eq!(rt.state.inspector_tab, InspectorTab::FileInfo);
     let row = rt
@@ -26850,64 +20605,22 @@ fn repo_file_info_opens_a_recent_commit_and_the_inspector_owns_the_keys() {
     }
     assert_eq!(rt.state.focused_pane(), FocusPane::Inspector);
 
-    // Enter on the recent commit opens it in the inspector, which has the keyboard.
+    // `Enter` on the recent commit reads what it changed in the file, on Commits.
+    let commit = rt.state.file_info[row].commit.clone().unwrap();
     press(&mut rt, Key::Enter, plain());
     settle(&mut rt);
-    assert!(rt.state.history.inspector.is_some());
+    assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::History);
+    let open = rt.state.history.open_oid().expect("the commit").to_string();
+    assert!(open.starts_with(&commit), "{open} is not {commit}");
+    assert_eq!(rt.state.commit_file_shown(), Some("src/pricing.rs"));
     assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
-    // `j` moves the inspector, `gg` goes to its action row, Enter reviews the commit.
-    press(&mut rt, Key::Text("j".into()), plain());
-    press(&mut rt, Key::Text("g".into()), plain());
-    press(&mut rt, Key::Text("g".into()), plain());
-    settle(&mut rt);
-    press(&mut rt, Key::Enter, plain());
-    settle(&mut rt);
-    assert_eq!(rt.state.view(), WorkspaceView::Review);
-    assert!(matches!(
-        rt.state.config.target,
-        glintdiff_core::git::DiffTarget::SingleCommit { .. }
-    ));
+    assert_eq!(rt.state.config.target, DiffTarget::BranchAndWorkingTree);
 
-    // Esc closes an inspector, whatever the navigator shows.
-    press(&mut rt, Key::Text("g".into()), plain());
-    press(&mut rt, Key::Text("c".into()), plain());
+    // `Ctrl-o` is the way back to the file it was read from.
+    window_key(&mut rt, Key::Text("o".into()), ctrl());
     settle(&mut rt);
-    press(&mut rt, Key::Enter, plain());
-    settle(&mut rt);
-    assert!(rt.state.history.inspector.is_some());
-    press(&mut rt, Key::Escape, plain());
-    settle(&mut rt);
-    assert!(rt.state.history.inspector.is_none());
-}
-
-#[test]
-fn commit_filter_keys_belong_to_the_navigator_in_the_window() {
-    let fx = create_fixture();
-    let state = AppState::from_config(fx.config.clone(), false);
-    let mut rt = window_runtime(state);
-    press(&mut rt, Key::Text("g".into()), plain());
-    press(&mut rt, Key::Text("c".into()), plain());
-    settle(&mut rt);
-    press(&mut rt, Key::Text("a".into()), plain());
-    settle(&mut rt);
-    assert_eq!(
-        rt.state.history.log.query.scope,
-        glintdiff_core::history::CommitScope::AllBranches
-    );
-    press(&mut rt, Key::Text("m".into()), plain());
-    settle(&mut rt);
-    assert!(rt.state.history.log.query.hide_merges);
-    // With the main pane focused the same keys are not taken.
-    press(&mut rt, Key::Tab, plain());
-    settle(&mut rt);
-    assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
-    let merges = rt.state.history.log.query.hide_merges;
-    let scope = rt.state.history.log.query.scope.clone();
-    press(&mut rt, Key::Text("m".into()), plain());
-    press(&mut rt, Key::Text("a".into()), plain());
-    settle(&mut rt);
-    assert_eq!(rt.state.history.log.query.hide_merges, merges);
-    assert_eq!(rt.state.history.log.query.scope, scope);
+    assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::Code);
+    assert_eq!(rt.state.shown_path(), Some("src/pricing.rs"));
 }
 
 #[test]
@@ -26933,20 +20646,22 @@ fn repo_commits_scrolls_the_cursor_into_view_with_g() {
                 pull_request: None,
             })
             .collect();
+        s.history.own = None;
         s.history.log.loading = false;
         s.history.log.next = None;
         s.history.log.truncated = false;
-        s.history.cursor = 0;
-        s.history.version += 1;
+        s.history.rows_changed();
     });
     settle(&mut rt);
     press(&mut rt, Key::Text("G".into()), plain());
     for _ in 0..10 {
         rt.frame(1.0 / 60.0);
     }
-    assert_eq!(rt.state.history.cursor, 200);
+    let last = crate::commits_ui::ListCursor::Commit(format!("{:040x}", 200));
+    assert_eq!(rt.state.history.cursor, last);
+    let at = rt.state.history.list().position(&last).unwrap();
     assert!(
-        rt.state.history.list_in_view.contains(&200),
+        rt.state.history.list_in_view.contains(&at),
         "{:?}",
         rt.state.history.list_in_view
     );
@@ -26991,7 +20706,8 @@ fn the_commit_filter_applies_on_escape_in_the_window() {
     press(&mut rt, Key::Escape, plain());
     settle(&mut rt);
     assert_eq!(rt.state.history.log.query.text, "clamp");
-    assert_eq!(rt.state.history.log.len(), 1);
+    let own = rt.state.history.own.iter().flat_map(|own| &own.entries);
+    assert_eq!(own.chain(&rt.state.history.log.entries).count(), 1);
 }
 
 #[test]
@@ -27004,12 +20720,13 @@ fn repo_file_info_shows_the_dossier_of_the_file_in_the_pane() {
     rt.update(|s, _| s.open_repo_file("src/pricing.rs", true));
     settle(&mut rt);
 
-    press(&mut rt, Key::Text("2".into()), plain());
+    rt.update(|s, _| s.show_inspector_tab(InspectorTab::FileInfo));
     settle(&mut rt);
     assert_eq!(rt.state.inspector_tab, InspectorTab::FileInfo);
     let dossier = rt.state.file_dossier.dossier.as_ref().expect("the dossier");
     assert_eq!(dossier.path, "src/pricing.rs");
-    assert!(rt.find("tab-file-info").is_some());
+    assert!(crate::code_ui::shows_file_page(&rt.state));
+    assert!(rt.find(crate::code_ui::FILE_FACTS_SCROLL_KEY).is_some());
     assert!(rt.state.file_info.iter().any(|row| row.commit.is_some()));
 }
 
@@ -27185,69 +20902,58 @@ fn gp_blames_the_parents_version_and_ctrl_o_comes_back() {
 }
 
 #[test]
-fn enter_does_not_replace_an_open_commit_inspector() {
+fn the_commit_of_a_blamed_line_opens_on_commits_and_leads_back() {
+    use crate::frame_ui::WindowTab;
+
     let fx = create_fixture();
-    let mut rt = repo_source_rt(&fx);
-    press(&mut rt, Key::Text("B".into()), plain());
-    settle(&mut rt);
-    press(&mut rt, Key::Text("g".into()), plain());
-    press(&mut rt, Key::Text("b".into()), plain());
-    settle(&mut rt);
-    let opened = rt
-        .state
-        .history
-        .inspector
-        .as_ref()
-        .map(|inspector| inspector.detail.oid.clone())
-        .expect("gb opens the inspector");
+    for keys in [&["g", "b"][..], &["Enter"]] {
+        let mut rt = repo_source_rt(&fx);
+        press(&mut rt, Key::Text("B".into()), plain());
+        settle(&mut rt);
+        rt.update(|s, _| {
+            s.focus = FocusPane::Diff;
+            s.active_diff_cursor = Some((DiffSide::New, 1, None));
+        });
+        let blamed = rt.state.shown_path().map(str::to_string);
+        let line = rt.state.blame.file.as_ref().and_then(|file| file.at(1));
+        let line = line
+            .and_then(|line| line.commit.as_ref())
+            .expect("a commit");
+        let oid = line.oid.clone();
+        let key = |rt: &mut Runtime<AppState>, key: &str| match key {
+            "Enter" => press(rt, Key::Enter, plain()),
+            text => press(rt, Key::Text(text.into()), plain()),
+        };
+        for step in keys {
+            key(&mut rt, step);
+        }
+        settle(&mut rt);
+        // What that commit changed in the file, and the review stays the one it was.
+        assert_eq!(rt.state.tab(), WindowTab::History, "{keys:?}");
+        assert_eq!(rt.state.history.open_oid(), Some(oid.as_str()), "{keys:?}");
+        assert_eq!(rt.state.focused_rev.as_ref(), Some(&oid), "{keys:?}");
+        assert_eq!(
+            rt.state.shown_path().map(str::to_string),
+            blamed,
+            "{keys:?}"
+        );
+        assert_eq!(rt.state.config.target, DiffTarget::BranchAndWorkingTree);
+        // `Enter` in its diff opens no other commit.
+        press(&mut rt, Key::Enter, plain());
+        settle(&mut rt);
+        assert_eq!(rt.state.history.open_oid(), Some(oid.as_str()), "{keys:?}");
 
-    rt.update(|s, _| s.focus = FocusPane::Diff);
-    press(&mut rt, Key::Text("j".into()), plain());
-    press(&mut rt, Key::Enter, plain());
-    settle(&mut rt);
-    assert_eq!(
-        rt.state
-            .history
-            .inspector
-            .as_ref()
-            .map(|inspector| inspector.detail.oid.as_str()),
-        Some(opened.as_str()),
-        "the inspector keeps the commit it was opened on"
-    );
-}
-
-#[test]
-fn gb_opens_an_inspector_that_keeps_the_keyboard_and_esc_closes_it() {
-    let fx = create_fixture();
-    let mut rt = repo_source_rt(&fx);
-    press(&mut rt, Key::Text("B".into()), plain());
-    settle(&mut rt);
-    press(&mut rt, Key::Text("g".into()), plain());
-    press(&mut rt, Key::Text("b".into()), plain());
-    settle(&mut rt);
-    let opened = rt
-        .state
-        .history
-        .inspector
-        .as_ref()
-        .map(|inspector| inspector.detail.oid.clone())
-        .expect("gb opens the inspector");
-
-    press(&mut rt, Key::Text("j".into()), plain());
-    press(&mut rt, Key::Enter, plain());
-    assert_eq!(
-        rt.state
-            .history
-            .inspector
-            .as_ref()
-            .map(|inspector| inspector.detail.oid.as_str()),
-        Some(opened.as_str())
-    );
-    press(&mut rt, Key::Escape, plain());
-    assert!(
-        rt.state.history.inspector.is_none(),
-        "Esc closes the inspector"
-    );
+        // All files has the file with the blame as it was left.
+        text_key(&mut rt, "4");
+        settle(&mut rt);
+        assert_eq!(
+            rt.state.shown_path().map(str::to_string),
+            blamed,
+            "{keys:?}"
+        );
+        assert_eq!(rt.state.main_view_mode, MainViewMode::Source, "{keys:?}");
+        assert!(rt.state.blame.shown, "{keys:?}");
+    }
 }
 
 #[test]
@@ -27334,14 +21040,14 @@ fn e_refuses_another_commits_version_with_a_sentence() {
 
     rt.update(|s, _| s.open_in_editor(1));
     let said = rt.state.status_message.clone().unwrap_or_default();
-    assert!(said.contains("another commit's version"), "{said}");
+    assert_eq!(said, glintdiff_core::refs::VERSION_EDITOR_REFUSAL);
 }
 
 #[test]
 fn the_file_info_blame_row_never_hides_the_gutter() {
     let fx = create_fixture();
     let mut rt = repo_source_rt(&fx);
-    press(&mut rt, Key::Text("2".into()), plain());
+    rt.update(|s, _| s.show_inspector_tab(InspectorTab::FileInfo));
     settle(&mut rt);
     rt.update(|s, _| s.request_dossier_if_wanted());
     settle(&mut rt);
@@ -27530,13 +21236,13 @@ fn ctrl_o_and_i_restore_the_version_a_parent_blame_peeled_back() {
 fn the_gutter_follows_the_view_when_the_cursor_is_far_away() {
     let dir = long_source_repo(25_000);
     let mut rt = window_on(dir.path().to_path_buf());
+    rt.poll = Some(crate::poll_state);
     press(&mut rt, Key::Text("\\".into()), plain());
     settle(&mut rt);
     rt.update(|s, _| s.open_repo_file("long.rs", true));
     settle(&mut rt);
     rt.state.blame.now = Some(BLAME_NOW);
     rt.state.focus = FocusPane::Diff;
-    rt.poll = Some(crate::poll_state);
     press(&mut rt, Key::Text("B".into()), plain());
     settle(&mut rt);
     assert!(rt.state.blame.shown);
@@ -27707,7 +21413,7 @@ fn a_press_on_the_gutter_opens_the_inspector() {
 fn enter_on_the_file_info_blame_row_turns_the_gutter_on() {
     let fx = create_fixture();
     let mut rt = repo_source_rt(&fx);
-    press(&mut rt, Key::Text("2".into()), plain());
+    rt.update(|s, _| s.show_inspector_tab(InspectorTab::FileInfo));
     settle(&mut rt);
     rt.update(|s, _| s.request_dossier_if_wanted());
     settle(&mut rt);
@@ -27785,7 +21491,7 @@ fn an_overtaken_blame_answer_is_dropped() {
 fn the_file_info_blame_row_turns_the_gutter_on() {
     let fx = create_fixture();
     let mut rt = repo_source_rt(&fx);
-    press(&mut rt, Key::Text("2".into()), plain());
+    rt.update(|s, _| s.show_inspector_tab(InspectorTab::FileInfo));
     settle(&mut rt);
     rt.update(|s, _| s.request_dossier_if_wanted());
     settle(&mut rt);
@@ -27807,11 +21513,8 @@ fn the_view_switch_is_in_the_palette_and_opens_in_repo_view_from_the_config() {
 
     let entries = state.filtered_palette_entries();
     assert!(entries.iter().any(|entry| {
-        entry.label == "Switch to Review View"
-            && matches!(
-                entry.action,
-                crate::PaletteAction::SwitchWorkspaceView(WorkspaceView::Review)
-            )
+        entry.label == "Show This Line in the Review"
+            && matches!(entry.action, crate::PaletteAction::CrossOver)
     }));
 }
 
@@ -27858,13 +21561,26 @@ fn repo_view_refuses_comments_and_gd_reads_an_unchanged_source() {
     settle(&mut rt);
     assert_eq!(rt.state.selected_path.as_deref(), Some("a.rs"));
 
-    // `c` opens no composer in Repo View, changed or unchanged.
-    window_key(&mut rt, Key::Text("c".into()), plain());
-    assert!(!rt.state.composer_open);
-    assert_eq!(
-        rt.state.status_message.as_deref(),
-        Some(glintdiff_core::workspace_view::REPO_VIEW_COMMENT_REFUSAL)
-    );
+    // `c` opens no composer on a text of All files, changed or unchanged, and says where a
+    // comment can be written, or that none can.
+    for (path, said) in [
+        (
+            "b.rs",
+            crate::frame_ui::tab_words(glintdiff_core::workspace_view::REPO_VIEW_COMMENT_REFUSAL)
+                .to_string(),
+        ),
+        (
+            "a.rs",
+            "a.rs is not changed in this review. Comments can only be added to changed files."
+                .to_string(),
+        ),
+    ] {
+        rt.update(|s, _| s.open_repo_file(path, true));
+        settle(&mut rt);
+        window_key(&mut rt, Key::Text("c".into()), plain());
+        assert!(!rt.state.composer_open);
+        assert_eq!(rt.state.status_message, Some(said));
+    }
 
     // `gd` on the unchanged source goes to its definition there.
     rt.update(|s, _| s.active_diff_cursor = Some((DiffSide::New, 2, Some(26))));
@@ -27894,7 +21610,7 @@ fn repo_view_refuses_comments_and_gd_reads_an_unchanged_source() {
 }
 
 #[test]
-fn repo_view_successor_lists_its_tree() {
+fn code_of_another_repository_lists_its_tree() {
     let fx = create_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
     state.switch_workspace_view(WorkspaceView::Repo, None);
@@ -27903,7 +21619,8 @@ fn repo_view_successor_lists_its_tree() {
     let other = create_fixture();
     state.open_repository(other.config.repo_path.clone());
     state.wait_for_repository_open();
-    assert_eq!(state.view(), WorkspaceView::Repo);
+    assert_eq!(state.view(), WorkspaceView::Review, "it opens at Changes");
+    state.switch_workspace_view(WorkspaceView::Repo, None);
     assert_eq!(state.nav_scope, crate::NavScope::AllFiles);
     assert_eq!(state.main_view_mode, MainViewMode::Source);
     assert!(state.repo_files_loaded, "the new repository lists its tree");
@@ -27936,7 +21653,7 @@ fn repo_view_handoff_waits_for_the_file_listing() {
 }
 
 #[test]
-fn repo_to_review_handoff_moves_to_the_nearest_line_without_full_context() {
+fn a_line_outside_the_diff_shows_in_changes_with_the_context_around_it() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
     let git = |args: &[&str]| {
@@ -27977,29 +21694,25 @@ fn repo_to_review_handoff_moves_to_the_nearest_line_without_full_context() {
     window_key(&mut rt, Key::Text("\\".into()), plain());
     settle(&mut rt);
     assert_eq!(rt.state.view(), WorkspaceView::Repo);
+    // The reader moved on in Code, so this is no way back to where they were.
+    rt.update(|s, _| s.active_diff_cursor = Some((DiffSide::New, 61, None)));
     window_key(&mut rt, Key::Text("\\".into()), plain());
     settle(&mut rt);
     assert_eq!(rt.state.view(), WorkspaceView::Review);
     assert_eq!(rt.state.main_view_mode, MainViewMode::Diff);
-    assert!(!rt.state.diff_opts.expand_all_context);
-    assert!(
-        rt.state
-            .active_diff_cursor
-            .is_some_and(|(_, line, _)| line <= 5),
-        "nearest diff line: {:?}",
-        rt.state.active_diff_cursor
-    );
+    assert!(rt.state.diff_opts.expand_all_context);
+    assert_eq!(rt.state.cursor_line(), Some((DiffSide::New, 61)));
 }
 
 #[test]
-fn all_files_asks_again_when_a_is_pressed_during_a_reload() {
+fn all_files_asks_again_when_it_is_opened_during_a_reload() {
     let fx = create_fixture();
     let state = AppState::from_config(fx.config.clone(), false);
     let mut rt = window_runtime(state);
     settle(&mut rt);
 
     window_key(&mut rt, Key::Text("r".into()), plain());
-    window_key(&mut rt, Key::Text("a".into()), plain());
+    window_key(&mut rt, Key::Text("4".into()), plain());
     rt.update(|s, _| s.settle());
     settle(&mut rt);
     assert_eq!(rt.state.nav_scope, crate::NavScope::AllFiles);
@@ -28096,14 +21809,14 @@ fn ref_and_tree_words_fixture() -> Fixture {
     }
 }
 
-/// Opens the search dialog, types `text`, runs it on the search threads and waits for the end.
+/// Opens the search, types `text`, runs it on the search threads and waits for the end.
 fn search_for(rt: &mut Runtime<AppState>, text: &str) {
     rt.update(|s, _| s.open_repo_search());
     rt.update(|s, _| {
         s.search_input = rune::TextEdit::new(text);
         s.sync_search_input();
     });
-    rt.update(|s, tx| s.restart_search(Some(tx)));
+    rt.update(|s, _| s.restart_search());
     wait_for_search(rt);
 }
 
@@ -28156,33 +21869,41 @@ fn drain_answers(state: &mut AppState) {
     }
 }
 
+/// The same with the answers to what those ask for.
+fn drain_all_answers(state: &mut AppState) {
+    while state.outstanding_requests() > 0 {
+        drain_answers(state);
+    }
+}
+
+/// The review that shows the files at `main`.
+fn files_of_main() -> DiffTarget {
+    glintdiff_core::refs::BrowseRef::new("main", "main").review_target()
+}
+
 #[test]
 fn gui_browsing_before_the_first_listing_arrived_keeps_the_refs_tree() {
     let fx = ref_and_tree_paths_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
     state.switch_workspace_view(WorkspaceView::Repo, None);
-    state.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main")));
+    state.request_browse(glintdiff_core::refs::BrowseRef::new("main", "main"));
     // The working tree's listing arrives first, for a tree that is no longer shown.
-    drain_answers(&mut state);
+    drain_all_answers(&mut state);
     assert!(state.repo_files_loaded);
     assert!(state.repo_files.contains(&"src/refonly.rs".to_string()));
     assert!(!state.repo_files.contains(&"src/treeonly.rs".to_string()));
-    assert_eq!(
-        state.repo_files_target,
-        Some(DiffTarget::SingleCommit {
-            rev: "main".to_string()
-        })
-    );
+    assert_eq!(state.repo_files_target, Some(files_of_main()));
 }
 
 #[test]
-fn gui_browse_then_escape_at_once_ends_on_the_working_trees_listing() {
+fn gui_browse_then_back_at_once_ends_on_the_working_trees_listing() {
     let fx = ref_and_tree_paths_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
     state.switch_workspace_view(WorkspaceView::Repo, None);
-    state.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main")));
-    state.return_to_working_tree();
-    drain_answers(&mut state);
+    state.request_browse(glintdiff_core::refs::BrowseRef::new("main", "main"));
+    state.leave_files_at_commit();
+    drain_all_answers(&mut state);
+    assert!(state.browse_ref().is_none());
     assert!(state.repo_files.contains(&"src/treeonly.rs".to_string()));
     assert!(!state.repo_files.contains(&"src/refonly.rs".to_string()));
     assert_eq!(
@@ -28196,21 +21917,20 @@ fn gui_browse_review_reload_and_back_keeps_the_refs_tree() {
     let fx = ref_and_tree_paths_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
     state.switch_workspace_view(WorkspaceView::Repo, None);
-    state.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main")));
-    // Leaves before the listing arrived, reloads the review, comes back.
-    state.switch_workspace_view(WorkspaceView::Review, None);
+    state.request_browse(glintdiff_core::refs::BrowseRef::new("main", "main"));
+    drain_all_answers(&mut state);
+    let [first, files] = [0, 1].map(|at| state.open_items.items()[at].id);
+    // Leaves, reloads the review, comes back before that is there.
+    state.switch_to_item(first);
+    drain_all_answers(&mut state);
+    assert!(state.browse_ref().is_none());
     state.reload_repo();
-    drain_answers(&mut state);
-    state.switch_workspace_view(WorkspaceView::Repo, None);
-    drain_answers(&mut state);
+    state.switch_to_item(files);
+    drain_all_answers(&mut state);
+    assert_eq!(state.tab(), crate::frame_ui::WindowTab::Code);
     assert!(state.repo_files.contains(&"src/refonly.rs".to_string()));
     assert!(!state.repo_files.contains(&"src/treeonly.rs".to_string()));
-    assert_eq!(
-        state.repo_files_target,
-        Some(DiffTarget::SingleCommit {
-            rev: "main".to_string()
-        })
-    );
+    assert_eq!(state.repo_files_target, Some(files_of_main()));
 }
 
 #[test]
@@ -28218,51 +21938,54 @@ fn gui_browse_review_compare_and_back_keeps_the_refs_tree() {
     let fx = ref_and_tree_paths_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
     state.switch_workspace_view(WorkspaceView::Repo, None);
-    state.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main")));
-    state.switch_workspace_view(WorkspaceView::Review, None);
+    state.request_browse(glintdiff_core::refs::BrowseRef::new("main", "main"));
+    drain_all_answers(&mut state);
+    let [first, files] = [0, 1].map(|at| state.open_items.items()[at].id);
+    state.switch_to_item(first);
+    drain_all_answers(&mut state);
     state.request_branches();
-    drain_answers(&mut state);
-    select_branch(&mut state, "feat");
-    state.branch_compare();
-    drain_answers(&mut state);
+    drain_all_answers(&mut state);
+    compare_listed(&mut state, "feat");
+    drain_all_answers(&mut state);
     assert_eq!(state.views.active(), WorkspaceView::Review);
-    state.switch_workspace_view(WorkspaceView::Repo, None);
-    drain_answers(&mut state);
+    assert_eq!(state.open_items.items().len(), 3);
+    assert!(
+        state.browse_ref().is_none(),
+        "the comparison browses nothing"
+    );
+    // The files at the ref are still open beside both.
+    state.switch_to_item(files);
+    drain_all_answers(&mut state);
     assert!(state.repo_files.contains(&"src/refonly.rs".to_string()));
     assert!(!state.repo_files.contains(&"src/treeonly.rs".to_string()));
-    assert_eq!(
-        state.repo_files_target,
-        Some(DiffTarget::SingleCommit {
-            rev: "main".to_string()
-        })
-    );
+    assert_eq!(state.repo_files_target, Some(files_of_main()));
 }
 
 #[test]
-fn gui_all_files_in_review_asks_for_the_reviews_listing_again() {
+fn the_palette_over_the_review_lists_the_reviews_files_and_not_the_browsed_ones() {
     let fx = ref_and_tree_paths_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
     state.switch_workspace_view(WorkspaceView::Repo, None);
-    state.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main")));
-    drain_answers(&mut state);
-    state.switch_workspace_view(WorkspaceView::Review, None);
-    state.set_nav_scope(crate::NavScope::AllFiles);
-    drain_answers(&mut state);
+    state.request_browse(glintdiff_core::refs::BrowseRef::new("main", "main"));
+    drain_all_answers(&mut state);
+    let [first, files] = [0, 1].map(|at| state.open_items.items()[at].id);
+    state.switch_to_item(first);
+    drain_all_answers(&mut state);
+    state.open_palette();
+    drain_all_answers(&mut state);
     assert!(state.repo_files.contains(&"src/treeonly.rs".to_string()));
     assert_eq!(
         state.repo_files_target,
         Some(DiffTarget::BranchAndWorkingTree)
     );
-    // Back in Repo View the ref is remembered and its own listing is asked for again.
-    state.switch_workspace_view(WorkspaceView::Repo, None);
-    drain_answers(&mut state);
+    // Over the files at the ref the palette has theirs.
+    state.palette_open = false;
+    state.switch_to_item(files);
+    drain_all_answers(&mut state);
+    state.open_palette();
+    drain_all_answers(&mut state);
     assert!(state.repo_files.contains(&"src/refonly.rs".to_string()));
-    assert_eq!(
-        state.repo_files_target,
-        Some(DiffTarget::SingleCommit {
-            rev: "main".to_string()
-        })
-    );
+    assert_eq!(state.repo_files_target, Some(files_of_main()));
 }
 
 #[test]
@@ -28273,9 +21996,10 @@ fn gui_a_search_reads_the_browsed_ref_and_not_the_working_tree() {
     settle(&mut rt);
     rt.update(|s, _| s.switch_workspace_view(WorkspaceView::Repo, None));
     settle(&mut rt);
-    rt.update(|s, _| s.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main"))));
+    rt.update(|s, _| s.request_browse(glintdiff_core::refs::BrowseRef::new("main", "main")));
+    settle(&mut rt);
 
-    // The dialog names the ref whose files it reads.
+    // The list names the ref whose files it reads.
     rt.update(|s, _| s.open_repo_search());
     settle(&mut rt);
     assert!(
@@ -28309,7 +22033,8 @@ fn gui_a_search_reads_the_browsed_ref_and_not_the_working_tree() {
 
     // Back on the working tree it is the other way round.
     rt.update(|s, _| s.close_search());
-    rt.update(|s, _| s.set_browse_ref(None));
+    rt.update(|s, _| s.leave_files_at_commit());
+    settle(&mut rt);
     search_for(&mut rt, "treeonly");
     assert!(
         rt.state
@@ -28332,40 +22057,27 @@ fn gui_a_search_reads_the_browsed_ref_and_not_the_working_tree() {
 }
 
 #[test]
-fn gui_a_search_result_found_in_review_view_clears_a_remembered_browse() {
+fn a_match_of_the_review_opens_its_own_file_while_files_at_a_ref_are_open_too() {
     let fx = ref_and_tree_words_fixture();
     let state = AppState::from_config(fx.config.clone(), false);
     let mut rt = window_runtime(state);
     settle(&mut rt);
 
-    // The ref is browsed, then the review is shown again: Repo View remembers it.
-    rt.update(|s, _| s.switch_workspace_view(WorkspaceView::Repo, None));
+    // The files at the ref are opened, then the review is shown again.
+    rt.update(|s, _| s.request_browse(glintdiff_core::refs::BrowseRef::new("main", "main")));
     settle(&mut rt);
-    rt.update(|s, _| s.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main"))));
-    rt.update(|s, _| s.switch_workspace_view(WorkspaceView::Review, None));
+    rt.update(|s, _| s.leave_files_at_commit());
     settle(&mut rt);
-    assert!(
-        rt.state
-            .views
-            .memory_of(WorkspaceView::Repo)
-            .browse_ref
-            .is_some()
-    );
+    assert_eq!(rt.state.view(), WorkspaceView::Review);
+    assert_eq!(rt.state.open_items.items().len(), 2);
 
     // A match of the review's own working tree opens the file that was searched.
     search_for(&mut rt, "treeonly");
     assert!(!rt.state.search.as_ref().unwrap().results.is_empty());
-    rt.update(|s, tx| s.jump_to_search_match(Some(tx)));
+    rt.update(|s, tx| s.show_search_match(Some(tx)));
     settle(&mut rt);
     assert_eq!(rt.state.view(), WorkspaceView::Repo);
-    assert!(
-        rt.state
-            .views
-            .memory_of(WorkspaceView::Repo)
-            .browse_ref
-            .is_none(),
-        "the remembered ref is cleared"
-    );
+    assert!(rt.state.browse_ref().is_none(), "the review is on screen");
     assert_eq!(rt.state.shown_path(), Some("src/calc.rs"));
     let text = rt
         .state
@@ -28552,84 +22264,10 @@ fn whitespace_toggle_reads_the_repo_source_again_so_the_gutter_follows() {
     assert!(!rt.state.diff_opts.expand_all_context);
     assert_eq!(
         rt.state.status_message.as_deref(),
-        Some(glintdiff_core::workspace_view::CONTEXT_IN_REPO_VIEW_MESSAGE)
+        Some(&*crate::frame_ui::tab_words(
+            glintdiff_core::workspace_view::CONTEXT_IN_REPO_VIEW_MESSAGE
+        ))
     );
-}
-
-#[test]
-fn repo_view_always_draws_the_switcher_across_widths() {
-    let fx = create_fixture();
-    for width in [
-        800.0, 900.0, 1000.0, 1100.0, 1200.0, 1320.0, 1400.0, 1600.0, 1700.0,
-    ] {
-        let mut config = fx.config.clone();
-        config.view = WorkspaceView::Repo;
-        let state = AppState::from_config_at(config, &crate::ConfigPaths::default(), false);
-        let mut rt = Runtime::new(state, crate::view, (width, 820.0), Env::new(true, 2.0));
-        for _ in 0..8 {
-            rt.frame(1.0 / 60.0);
-        }
-        assert!(
-            rt.find("view-switcher").is_some(),
-            "{width}: Repo View always draws its switcher"
-        );
-        if width >= 1400.0 {
-            assert!(
-                rt.find("view-review").is_some(),
-                "{width}: the switcher is the full [Review | Repo]"
-            );
-        }
-    }
-}
-
-#[test]
-fn review_view_keeps_mains_toolbar_without_the_switcher() {
-    let fx = create_fixture();
-    for width in [1320.0, 1400.0, 1600.0] {
-        let state = background_state(&fx);
-        let mut rt = Runtime::new(state, crate::view, (width, 820.0), Env::new(true, 2.0));
-        for _ in 0..8 {
-            rt.frame(1.0 / 60.0);
-        }
-        assert!(
-            rt.find("view-switcher").is_none(),
-            "{width}: Review View keeps main's toolbar"
-        );
-        let progress = rt
-            .elements()
-            .into_iter()
-            .find(|e| !e.exiting && e.key.as_deref() == Some("toolbar-progress-text"))
-            .expect("the progress text");
-        assert!(
-            !progress.text_cut,
-            "{width}: the progress text is cut with an ellipsis, not hard-clipped"
-        );
-        let text = text_of_key(&rt, "toolbar-progress-text");
-        assert!(
-            text.contains("reviewed") && text.contains("notes"),
-            "{width}: the progress text is whole: {text:?}"
-        );
-        // The text starts the area it is in and sits centered in it, as main has it: the
-        // switcher may not move it left or by a pixel's worth of height.
-        let area = rt
-            .elements()
-            .into_iter()
-            .find(|e| !e.exiting && e.key.as_deref() == Some("toolbar-progress"))
-            .expect("the progress area");
-        assert!(
-            (progress.rect[0] - area.rect[0]).abs() < 0.01,
-            "{width}: the progress text starts its area: {:?} in {:?}",
-            progress.rect,
-            area.rect
-        );
-        let centered = area.rect[1] + (area.rect[3] - progress.rect[3]) / 2.0;
-        assert!(
-            (progress.rect[1] - centered).abs() < 0.75,
-            "{width}: the progress text is centered in its area: {:?} in {:?}",
-            progress.rect,
-            area.rect
-        );
-    }
 }
 
 #[test]
@@ -28687,7 +22325,7 @@ fn cmd_click_works_after_a_jump_while_the_modifier_is_held() {
 }
 
 #[test]
-fn handing_an_unchanged_file_back_to_review_opens_the_last_changed_file_at_its_line() {
+fn an_unchanged_file_of_all_files_leads_back_to_the_review_as_it_was_left() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
     let git = |args: &[&str]| {
@@ -28727,15 +22365,21 @@ fn handing_an_unchanged_file_back_to_review_opens_the_last_changed_file_at_its_l
     settle(&mut rt);
     assert_eq!(rt.state.selected_path.as_deref(), Some("a.rs"));
 
-    window_key(&mut rt, Key::Text("\\".into()), plain());
-    settle(&mut rt);
-    assert_eq!(rt.state.view(), WorkspaceView::Review);
-    assert_eq!(rt.state.selected_path.as_deref(), Some("new.rs"));
-    assert_eq!(rt.state.main_view_mode, MainViewMode::Diff);
-    assert_eq!(
-        rt.state.status_message.as_deref(),
-        Some("Jumped to new.rs:1")
-    );
+    // Changed has the file the review was left at, and never one it does not change. All files
+    // keeps its own.
+    for _ in 0..2 {
+        window_key(&mut rt, Key::Text("\\".into()), plain());
+        settle(&mut rt);
+        assert_eq!(rt.state.view(), WorkspaceView::Review);
+        assert_eq!(rt.state.shown_path(), Some("new.rs"));
+        assert_eq!(rt.state.main_view_mode, MainViewMode::Diff);
+
+        window_key(&mut rt, Key::Text("4".into()), plain());
+        settle(&mut rt);
+        assert_eq!(rt.state.view(), WorkspaceView::Repo);
+        assert_eq!(rt.state.shown_path(), Some("a.rs"));
+        assert_eq!(rt.state.main_view_mode, MainViewMode::Source);
+    }
 }
 
 #[test]
@@ -28785,7 +22429,9 @@ fn handing_back_to_the_review_says_when_there_is_no_changed_file() {
     assert_eq!(rt.state.view(), WorkspaceView::Review);
     assert_eq!(
         rt.state.status_message.as_deref(),
-        Some(glintdiff_core::workspace_view::NO_CHANGED_FILE_MESSAGE)
+        Some(&*crate::frame_ui::tab_words(
+            glintdiff_core::workspace_view::NO_CHANGED_FILE_MESSAGE
+        ))
     );
 }
 
@@ -28885,7 +22531,7 @@ fn command_shift_f_searches_the_repository_and_a_result_opens_in_repo_view() {
 
     window_key(&mut rt, Key::Text("f".into()), command_shift());
     settle(&mut rt);
-    assert!(rt.state.search_open);
+    assert!(rt.state.search_list_shown());
     window_key(&mut rt, Key::Text("p".into()), plain());
     settle(&mut rt);
     window_key(&mut rt, Key::Enter, plain());
@@ -28913,16 +22559,25 @@ fn command_shift_f_searches_the_repository_and_a_result_opens_in_repo_view() {
             .map(|e| e.path)
             .collect::<Vec<_>>()
     );
+    // The first press shows the match the cursor starts on, the next one the match after it.
+    window_key(&mut rt, Key::Down, plain());
+    settle(&mut rt);
+    assert_eq!(rt.state.search.as_ref().unwrap().selected, 0);
     window_key(&mut rt, Key::Down, plain());
     settle(&mut rt);
     assert_eq!(rt.state.search.as_ref().unwrap().selected, 1);
+    // `Tab` takes the keyboard to the list, where `j` goes on.
     window_key(&mut rt, Key::Tab, plain());
+    settle(&mut rt);
+    assert!(!field_has_focus(&rt, crate::SEARCH_INPUT_KEY));
+    window_key(&mut rt, Key::Text("j".into()), plain());
     settle(&mut rt);
     assert_eq!(rt.state.search.as_ref().unwrap().selected, 2);
 
     window_key(&mut rt, Key::Enter, plain());
     settle(&mut rt);
-    assert!(!rt.state.search_open);
+    assert!(rt.state.search_list_shown(), "the matches stay in the list");
+    assert_eq!(rt.state.focused_pane(), FocusPane::Diff);
     assert_eq!(rt.state.view(), WorkspaceView::Repo);
     assert_eq!(rt.state.main_view_mode, MainViewMode::Source);
     assert_eq!(rt.state.shown_path(), Some("src/pricing.rs"));
@@ -28948,7 +22603,7 @@ fn g_r_lists_the_textual_references_of_the_symbol_under_the_cursor() {
     settle(&mut rt);
     wait_for_search(&mut rt);
     settle(&mut rt);
-    assert!(rt.state.search_open);
+    assert!(rt.state.search_list_shown());
     let search = rt.state.search.as_ref().unwrap();
     assert!(search.heading().contains("Textual references"));
     assert!(search.heading().contains("same language family"));
@@ -28985,7 +22640,7 @@ fn the_sidebar_filters_the_repository_tree_and_the_palette_does_the_rest() {
         rt.state.repo_files_shown(),
         ["tests/pricing_test.rs"].map(str::to_string)
     );
-    assert_eq!(rt.state.tree_filter_summary(), Some("1 of 2 files"));
+    assert_eq!(rt.state.list_count(crate::NavScope::AllFiles), (1, 2));
 
     // The chips' commands are in the palette too, so the filters work without the mouse.
     rt.update(|s, _| s.execute_palette_action(crate::PaletteAction::ClearFileFilters));
@@ -29026,9 +22681,11 @@ fn an_overtaken_search_and_a_cancelled_one_do_not_answer_the_next() {
     settle(&mut rt);
     window_key(&mut rt, Key::Enter, plain());
     let first = rt.state.search.as_ref().unwrap().seq;
-    // The new query replaces the run through the worker, before any answer was taken.
-    rt.state.search_input = rune::TextEdit::new("clamp");
-    rt.update(|s, _| s.sync_search_input());
+    // The new query replaces the run, before any answer was taken.
+    window_key(&mut rt, Key::Text("a".into()), command());
+    window_key(&mut rt, Key::Text("clamp".into()), plain());
+    assert_eq!(rt.state.search_input.text, "clamp");
+    assert!(field_has_focus(&rt, crate::SEARCH_INPUT_KEY));
     window_key(&mut rt, Key::Enter, plain());
     let second = rt.state.search.as_ref().unwrap().seq;
     assert!(second > first, "a new run takes a new number");
@@ -29072,9 +22729,7 @@ fn an_overtaken_search_and_a_cancelled_one_do_not_answer_the_next() {
             .all(|found| found.path != "stale.txt")
     );
 
-    // Closing the dialog stops the run on its way: nothing of it is left to poll. It is
-    // closed through the runtime, so the window takes the dialog down and the keyboard is
-    // no longer in its field.
+    // Ending the search stops the run on its way: nothing of it is left to poll.
     rt.update(|s, _| s.close_search());
     assert!(rt.state.background.poll_search().is_empty());
 
@@ -29271,7 +22926,7 @@ fn a_search_jump_inside_repo_view_comes_back_with_ctrl_o_and_goes_on_with_ctrl_i
 }
 
 // ---------------------------------------------------------------------------------------------
-// Branches: the sections, the filter, Browse-at-Ref and the comparison it hands to Review View.
+// The files at a ref: opening them, what they refuse and the ways back to the review.
 // ---------------------------------------------------------------------------------------------
 
 fn branches_state() -> (Fixture, AppState) {
@@ -29279,69 +22934,68 @@ fn branches_state() -> (Fixture, AppState) {
     let mut state = background_state(&fx);
     state.switch_workspace_view(WorkspaceView::Repo, None);
     state.worktrees = glintdiff_core::refs::sample_worktrees();
-    state.branches = crate::branches_ui::sample_ui();
-    state.history.sub_view = glintdiff_core::history::HistorySubView::Branches;
-    state.branch_rows_changed();
+    state.branches = sample_branches(&state);
     state.focus = FocusPane::Files;
     (fx, state)
 }
 
-fn select_branch(state: &mut AppState, short: &str) {
-    let rows = state.branch_rows();
-    let position = (0..rows.len())
-        .find(|index| {
-            matches!(
-                rows.get(*index),
-                Some(crate::rows::BranchRow::Ref(at))
-                    if state
-                        .branches
-                        .refs
-                        .rows
-                        .get(*at)
-                        .is_some_and(|entry| entry.short_name == short)
-            )
-        })
-        .expect("the ref is listed");
-    state.branches.cursor = position;
+/// The sample's branches and tags, at the commit that is checked out: the ones they name are
+/// not in the repository, whose files are read.
+fn sample_branches(state: &AppState) -> crate::branches_ui::BranchUi {
+    let head = head_of(state);
+    let mut branches = crate::branches_ui::sample_ui();
+    for row in &mut branches.refs.rows {
+        row.tip_oid = Some(head.clone());
+    }
+    branches
+}
+
+/// The commit that is checked out.
+fn head_of(state: &AppState) -> String {
+    let context = &state.workspace.as_ref().unwrap().context;
+    context.head_oid.clone().expect("a commit")
+}
+
+/// The full name of the listed ref with this short one.
+fn listed_ref(state: &AppState, short: &str) -> String {
+    let mut rows = state.branches.refs.rows.iter();
+    let entry = rows.find(|entry| entry.short_name == short);
+    entry.expect("the ref is listed").full_name.clone()
+}
+
+/// Reads the files of the listed ref with this short name.
+fn browse_branch(state: &mut AppState, short: &str) {
+    let row = crate::switcher_ui::SwitcherRow::Branch(listed_ref(state, short));
+    state.browse_switcher_row(&row);
+    drain_all_answers(state);
+}
+
+/// Compares the listed ref with this short name with the base of the review.
+fn compare_listed(state: &mut AppState, short: &str) {
+    state.compare_branch(&listed_ref(state, short));
 }
 
 #[test]
-fn the_branches_navigator_lists_worktrees_local_remote_and_tags() {
-    let (_fx, state) = branches_state();
-    let mut rt = window_runtime(state);
-    settle(&mut rt);
-    let text = drawn_text(&rt);
-    for section in ["Worktrees", "Local Branches", "Remote Branches", "Tags"] {
-        assert!(text.contains(section), "{section} is missing:\n{text}");
-    }
-    for name in ["feat/repo-view", "origin/feat/repo-view", "v1.0.0"] {
-        assert!(text.contains(name), "{name} is missing:\n{text}");
-    }
-    assert!(rt.find("hist-branches").is_some());
-}
-
-#[test]
-fn enter_browses_a_ref_and_escape_returns_to_the_working_tree() {
+fn the_files_at_a_ref_open_and_escape_returns_to_the_review() {
     let (_fx, mut state) = branches_state();
-    select_branch(&mut state, "feat/repo-view");
-    let mut rt = window_runtime(state);
-    settle(&mut rt);
-    window_key(&mut rt, Key::Enter, plain());
+    browse_branch(&mut state, "feat/repo-view");
+    let mut rt = polled_window(state);
     settle(&mut rt);
     let browse = rt.state.browse_ref().expect("browsing").clone();
     assert_eq!(browse.label, "feat/repo-view");
     assert_eq!(
         rt.state.repo_target(),
-        DiffTarget::SingleCommit {
-            rev: "4d81f0c2a4b6d8e0f13579bdf02468ace13579bd".to_string()
-        }
+        glintdiff_core::refs::BrowseRef::new(browse.rev.clone(), "feat/repo-view").review_target()
     );
     let text = drawn_text(&rt);
     assert!(
         text.contains("Browsing feat/repo-view · read-only"),
         "{text}"
     );
-    assert!(rt.find("browse-ref-return").is_some(), "the return button");
+    assert!(
+        rt.find(crate::commits_ui::BACK_TO_REVIEW_KEY).is_some(),
+        "the way back"
+    );
     // The editor opens the working tree's file only: browsing another ref refuses it.
     rt.update(|state, _| state.open_in_editor(1));
     assert_eq!(
@@ -29359,203 +23013,69 @@ fn enter_browses_a_ref_and_escape_returns_to_the_working_tree() {
 }
 
 #[test]
-fn a_tree_filter_applies_to_the_browsed_listing_not_to_the_one_left_behind() {
-    use glintdiff_core::workspace_view::RepoFileInfo;
+fn a_tree_filter_applies_to_the_files_at_a_ref_and_not_to_the_ones_left_behind() {
+    let fx = ref_and_tree_paths_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
+    drain_all_answers(&mut state);
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    drain_all_answers(&mut state);
+    state.tree_filter_path = rune::TextEdit::new("only");
+    state.sync_tree_filter_path();
+    assert_eq!(state.repo_files_shown(), ["src/treeonly.rs"]);
 
-    let (_fx, mut state) = branches_state();
-    // The working tree's listing is classified and filtered before a ref is browsed.
-    state.repo_files = vec!["src/lib.rs".to_string(), "docs/readme.md".to_string()];
-    state.repo_file_info = vec![RepoFileInfo {
-        path: "src/lib.rs".to_string(),
-        language: Some("Rust"),
-        generated: false,
-        vendored: false,
-    }];
-    state.tree_filters.path = "src".to_string();
-    state.refresh_repo_files_shown();
-    assert_eq!(state.repo_files_shown(), ["src/lib.rs"]);
-
-    select_branch(&mut state, "feat/repo-view");
-    state.branch_activate();
+    state.request_browse(glintdiff_core::refs::BrowseRef::new("main", "main"));
+    drain_all_answers(&mut state);
     assert!(state.is_read_only_browse());
-    // Nothing of the tree the reader left is still shown or filtered: the answer for the
-    // browsed commit is what the filters apply to.
-    assert!(state.repo_file_info.is_empty());
-    assert!(state.repo_files.is_empty());
-    assert!(state.repo_files_shown().is_empty());
+    // They are an item of their own, with a field of its own that nothing is typed into yet.
+    assert_eq!(state.tree_filter_path.text, "");
+    assert_eq!(state.repo_files_shown(), state.repo_files.as_slice());
+    // What it says is applied to the files that are listed now.
+    state.tree_filter_path = rune::TextEdit::new("only");
+    state.sync_tree_filter_path();
+    assert_eq!(state.repo_files_shown(), ["src/refonly.rs"]);
 
-    // The browsed listing arrives: the same filter keeps only what the ref has.
-    state.repo_file_info = vec![
-        RepoFileInfo {
-            path: "src/main.rs".to_string(),
-            language: Some("Rust"),
-            generated: false,
-            vendored: false,
-        },
-        RepoFileInfo {
-            path: "README.md".to_string(),
-            language: Some("Markdown"),
-            generated: false,
-            vendored: false,
-        },
-    ];
-    state.repo_files = state
-        .repo_file_info
-        .iter()
-        .map(|info| info.path.clone())
-        .collect();
-    state.refresh_repo_files_shown();
-    assert_eq!(state.repo_files_shown(), ["src/main.rs"]);
-
-    // Returning to the working tree lists it again, with no stale browsed file.
-    state.return_to_working_tree();
-    assert!(state.repo_file_info.is_empty());
-    assert!(state.repo_files.is_empty());
+    state.leave_files_at_commit();
+    drain_all_answers(&mut state);
+    assert_eq!(state.tree_filter_path.text, "only");
+    assert_eq!(state.repo_files_shown(), ["src/treeonly.rs"]);
 }
 
 #[test]
-fn the_branch_keys_are_plain_and_leave_the_command_chords_alone() {
+fn a_ref_is_compared_with_the_base_of_the_review() {
     let (_fx, mut state) = branches_state();
-    select_branch(&mut state, "feat/repo-view");
-    let mut rt = window_runtime(state);
-    settle(&mut rt);
-    let branch = rt.state.branches.cursor;
-
-    // `⌘F` finds in the file; the Branches filter does not take it.
-    window_key(
-        &mut rt,
-        Key::Text("f".to_string()),
-        Mods {
-            cmd: true,
-            ..Mods::default()
-        },
-    );
-    settle(&mut rt);
-    // The key reached find in file, which asks for the Source view in this state; the
-    // Branches filter never saw it.
-    assert!(
-        rt.state
-            .status_message
-            .as_deref()
-            .is_some_and(|message| message.contains("In-file find works in Source view")),
-        "{:?}",
-        rt.state.status_message
-    );
-    assert!(
-        rt.state.branches.filter.text.is_empty(),
-        "the filter took no key"
-    );
-    assert_eq!(rt.state.branches.cursor, branch);
-    rt.update(|state, _| state.status_message = None);
-
-    // `⌘C` copies; it does not compare the ref.
-    let target = rt.state.config.target.clone();
-    window_key(
-        &mut rt,
-        Key::Text("c".to_string()),
-        Mods {
-            cmd: true,
-            ..Mods::default()
-        },
-    );
-    settle(&mut rt);
-    assert_eq!(rt.state.config.target, target);
-    assert_eq!(rt.state.views.active(), WorkspaceView::Repo);
-
-    // Plain `c` is the ref's comparison, as the Branches navigator documents.
-    window_key(&mut rt, Key::Text("c".to_string()), plain());
-    settle(&mut rt);
-    assert_eq!(rt.state.views.active(), WorkspaceView::Review);
-    assert!(matches!(rt.state.config.target, DiffTarget::Range { .. }));
-}
-
-#[test]
-fn c_compares_the_selected_ref_in_review_view() {
-    let (_fx, mut state) = branches_state();
-    select_branch(&mut state, "feat/repo-view");
     let base = state.review_base();
-    state.branch_compare();
-    assert_eq!(state.views.active(), WorkspaceView::Review);
+    compare_listed(&mut state, "feat/repo-view");
+    // The branch is still being resolved: what is on screen stays until it is.
+    assert_eq!(state.tab(), crate::frame_ui::WindowTab::Code);
     assert_eq!(
         state.config.target,
         DiffTarget::Range {
             base,
             head: "refs/heads/feat/repo-view".to_string(),
             name: Some("feat/repo-view (ref refs/heads/feat/repo-view)".to_string()),
+            part: glintdiff_core::review_scope::RangePart::All,
         }
     );
 }
 
 #[test]
-fn v_shows_the_selected_branchs_commits() {
+fn the_palette_leads_from_the_files_at_a_ref_back_to_the_review() {
     let (_fx, mut state) = branches_state();
-    select_branch(&mut state, "feat/repo-view");
-    state.branch_view_commits();
-    assert_eq!(
-        state.history.sub_view,
-        glintdiff_core::history::HistorySubView::Commits
-    );
-    assert_eq!(
-        state.history.log.query.scope,
-        glintdiff_core::history::CommitScope::Ref("refs/heads/feat/repo-view".to_string())
-    );
-}
-
-#[test]
-fn the_branch_filter_is_typed_in_its_field_and_narrows_the_sections() {
-    let (_fx, state) = branches_state();
-    let mut rt = window_runtime(state);
-    settle(&mut rt);
-    rt.update(|s, tx| s.focus_branch_filter(tx));
-    settle(&mut rt);
-    for ch in "repo".chars() {
-        window_key(&mut rt, Key::Text(ch.to_string()), plain());
-    }
-    window_key(&mut rt, Key::Enter, plain());
-    settle(&mut rt);
-    assert_eq!(rt.state.branches.filter_applied, "repo");
-    let rows = rt.state.branch_rows();
-    let refs: Vec<String> = (0..rows.len())
-        .filter_map(|index| match rows.get(index) {
-            Some(crate::rows::BranchRow::Ref(at)) => rt
-                .state
-                .branches
-                .refs
-                .rows
-                .get(*at)
-                .map(|entry| entry.short_name.clone()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(refs, ["feat/repo-view", "origin/feat/repo-view"]);
-    assert!(
-        !(0..rows.len())
-            .any(|index| matches!(rows.get(index), Some(crate::rows::BranchRow::Worktree(_))))
-    );
-}
-
-#[test]
-fn the_branches_palette_returns_to_the_working_tree_only_while_browsing() {
-    let (_fx, mut state) = branches_state();
-    state.execute_palette_action(crate::PaletteAction::ReturnToWorkingTree);
-    assert_eq!(
-        state.status_message.as_deref(),
-        Some("The working tree is already shown.")
-    );
-
-    select_branch(&mut state, "feat/repo-view");
-    state.branch_activate();
+    browse_branch(&mut state, "feat/repo-view");
     assert!(state.browse_ref().is_some());
-    state.execute_palette_action(crate::PaletteAction::ReturnToWorkingTree);
+    state.execute_palette_action(crate::PaletteAction::BackToReview);
+    drain_all_answers(&mut state);
     assert!(state.browse_ref().is_none());
 }
 
 #[test]
-fn gui_counts_fill_the_refs_in_view_not_the_same_positions_in_the_list() {
+fn gui_counts_without_a_base_stop_asking() {
     let (_fx, mut state) = branches_state();
-    // The list positions 8..11 are local branches, whose `refs.rows` positions are not the
-    // same at all (worktrees and section headings come first).
-    state.branches.list_in_view = 8..11;
+    // The switcher asks for the branches again as it opens: the ones listed now are the sample's.
+    state.open_switcher();
+    let version = state.branches.version + 1;
+    state.branches = crate::branches_ui::sample_ui();
+    state.branches.version = version;
     for row in &mut state.branches.refs.rows {
         if row.is_branch() {
             row.ahead = None;
@@ -29563,38 +23083,7 @@ fn gui_counts_fill_the_refs_in_view_not_the_same_positions_in_the_list() {
         }
     }
     state.background.set_wait(false);
-    state.request_branch_counts();
-    let rows = state.branch_rows();
-    let expected: Vec<String> = (8..11)
-        .filter_map(|index| match rows.get(index) {
-            Some(crate::rows::BranchRow::Ref(at)) => state
-                .branches
-                .refs
-                .rows
-                .get(*at)
-                .map(|entry| entry.key().to_string()),
-            _ => None,
-        })
-        .collect();
-    let asked: Vec<String> = state.branches.pending_keys.clone();
-    assert!(!asked.is_empty());
-    assert_eq!(
-        &asked[..expected.len().min(asked.len())],
-        &expected[..expected.len().min(asked.len())],
-        "the batch follows the rows in the list, not `refs.rows` positions: {asked:?}"
-    );
-}
-
-#[test]
-fn gui_counts_without_a_base_stop_asking_and_say_n_a() {
-    let (_fx, mut state) = branches_state();
-    for row in &mut state.branches.refs.rows {
-        if row.is_branch() {
-            row.ahead = None;
-            row.counts_unavailable = false;
-        }
-    }
-    state.background.set_wait(false);
+    state.switcher.in_view = 0..state.switcher_rows().len();
     state.request_branch_counts();
     let seq = state.branches.counts_seq;
     assert!(!state.branches.pending_keys.is_empty());
@@ -29614,16 +23103,12 @@ fn gui_counts_without_a_base_stop_asking_and_say_n_a() {
         state.branches.pending_keys.is_empty(),
         "nothing is asked for after no base was named"
     );
-    let mut rt = window_runtime(state);
-    settle(&mut rt);
-    assert!(drawn_text(&rt).contains("n/a"));
 }
 
 #[test]
 fn writes_are_refused_while_browsing_a_ref_in_the_gui() {
     let (_fx, mut state) = branches_state();
-    select_branch(&mut state, "feat/repo-view");
-    state.branch_activate();
+    browse_branch(&mut state, "feat/repo-view");
     assert!(state.is_read_only_browse());
 
     state.toggle_focused_file_reviewed();
@@ -29659,8 +23144,7 @@ fn writes_are_refused_while_browsing_a_ref_in_the_gui() {
 fn a_repository_switch_forgets_the_browsed_ref() {
     let fx = create_fixture();
     let (_fx2, mut state) = branches_state();
-    select_branch(&mut state, "feat/repo-view");
-    state.branch_activate();
+    browse_branch(&mut state, "feat/repo-view");
     assert!(state.browse_ref().is_some());
 
     let next = state.successor(fx.config.clone());
@@ -29668,21 +23152,14 @@ fn a_repository_switch_forgets_the_browsed_ref() {
         next.browse_ref().is_none(),
         "the repository left behind is not browsed"
     );
-    assert!(
-        next.views
-            .memory_of(WorkspaceView::Repo)
-            .browse_ref
-            .is_none()
-    );
 }
 
 #[test]
 fn comparing_a_ref_asks_before_it_gives_up_a_draft() {
     let (_fx, mut state) = branches_state();
-    select_branch(&mut state, "feat/repo-view");
     state.composer_body = rune::TextEdit::new("still writing");
     state.composer_open = true;
-    state.branch_compare();
+    compare_listed(&mut state, "feat/repo-view");
     assert!(state.switch_awaits_answer(), "the question is asked");
     assert_eq!(
         state.views.active(),
@@ -29690,64 +23167,23 @@ fn comparing_a_ref_asks_before_it_gives_up_a_draft() {
         "the view does not move while the question is open"
     );
     state.confirm_switch();
-    assert_eq!(state.views.active(), WorkspaceView::Review);
     assert!(matches!(state.config.target, DiffTarget::Range { .. }));
+    assert!(state.composer_body.text.is_empty());
 }
 
 #[test]
-fn a_gui_branch_press_acts_on_the_ref_it_was_built_for() {
-    let (_fx, mut state) = branches_state();
-    // The ref sits at another list position after the filter changes the sections.
-    state.branches.filter_applied = "repo".to_string();
-    state.branch_rows_changed();
-    let target = crate::branches_ui::BranchTarget::Ref("refs/heads/feat/repo-view".to_string());
-    state.branch_row_pressed(target);
-    let browse = state.browse_ref().expect("the press browsed the ref");
-    assert_eq!(browse.label, "feat/repo-view");
-}
-
-#[test]
-fn a_worktree_enter_while_browsing_forgets_the_ref() {
+fn another_worktree_opened_while_browsing_forgets_the_ref() {
     let fx = create_worktree_fixture();
     let linked = std::fs::canonicalize(fx._dir.path().join("linked")).unwrap();
     let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
     settle(&mut rt);
     rt.update(|s, _| {
-        s.switch_workspace_view(WorkspaceView::Repo, None);
-        s.history.sub_view = glintdiff_core::history::HistorySubView::Branches;
-        let head = s
-            .workspace
-            .as_ref()
-            .and_then(|ws| ws.context.head_oid.clone())
-            .unwrap_or_default();
-        s.views.memory_mut().browse_ref = Some(glintdiff_core::refs::BrowseRef::new(head, "main"));
-        s.branch_rows_changed();
+        s.request_browse(glintdiff_core::refs::BrowseRef::new(head_of(s), "main"));
     });
     settle(&mut rt);
     assert!(rt.state.browse_ref().is_some());
-    let row = rt
-        .state
-        .branch_rows()
-        .rows()
-        .iter()
-        .enumerate()
-        .find_map(|(position, row)| match row {
-            crate::rows::BranchRow::Worktree(index)
-                if rt
-                    .state
-                    .worktrees
-                    .get(*index)
-                    .is_some_and(|w| w.is_switchable()) =>
-            {
-                Some(position)
-            }
-            _ => None,
-        })
-        .expect("the linked worktree row");
-    rt.update(|s, _| {
-        s.branches.cursor = row;
-        s.branch_activate();
-    });
+    let other = linked.clone();
+    rt.update(|s, _| s.open_worktree_repository(other));
     settle(&mut rt);
     let workdir = rt
         .state
@@ -29758,15 +23194,14 @@ fn a_worktree_enter_while_browsing_forgets_the_ref() {
     assert_eq!(std::fs::canonicalize(&workdir).unwrap(), linked);
     assert!(
         rt.state.browse_ref().is_none(),
-        "the worktree switch forgot the browsed ref"
+        "the other worktree is not the files at the ref"
     );
 }
 
 #[test]
 fn gui_drafts_and_folds_are_refused_while_browsing() {
     let (_fx, mut state) = branches_state();
-    select_branch(&mut state, "feat/repo-view");
-    state.branch_activate();
+    browse_branch(&mut state, "feat/repo-view");
     assert!(state.is_read_only_browse());
 
     state.accept_proposal(1);
@@ -29791,7 +23226,7 @@ fn gui_drafts_and_folds_are_refused_while_browsing() {
     );
 }
 
-/// A state in Repo View's Commits list with a commit inspector open and the navigator focused.
+/// A state on Commits with the message of the newest commit beside its diff.
 fn commits_inspector_state() -> (Fixture, AppState) {
     let fx = create_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false);
@@ -29806,113 +23241,66 @@ fn commits_inspector_state() -> (Fixture, AppState) {
                 .and_then(|oid| ws.commit_detail(oid, &state.external.links).ok())
         })
         .expect("a commit");
-    state.history.sub_view = glintdiff_core::history::HistorySubView::Commits;
+    state.history.open();
     state.history.inspector = Some(crate::history_ui::CommitInspector::new(detail));
-    state.inspector_open = true;
-    state.focus = FocusPane::Files;
+    state.history.message_open = true;
+    state.focus = FocusPane::Diff;
     (fx, state)
 }
 
 #[test]
-fn gui_inspector_open_keeps_the_commits_lists_keys() {
+fn the_keys_of_the_commits_work_from_every_pane_of_the_side() {
     let (_fx, state) = commits_inspector_state();
     let mut rt = window_runtime(state);
     settle(&mut rt);
-
-    let scope = rt.state.history.log.query.scope.clone();
-    window_key(&mut rt, Key::Text("a".into()), plain());
-    settle(&mut rt);
-    assert_ne!(
-        rt.state.history.log.query.scope, scope,
-        "a cycles the scope"
-    );
-
-    let merges = rt.state.history.log.query.hide_merges;
-    window_key(&mut rt, Key::Text("m".into()), plain());
-    settle(&mut rt);
-    assert_ne!(
-        rt.state.history.log.query.hide_merges, merges,
-        "m toggles merges"
-    );
-
-    let filter = rt.state.history.filter.text.clone();
-    window_key(&mut rt, Key::Text("f".into()), plain());
-    settle(&mut rt);
-    window_key(&mut rt, Key::Text("x".into()), plain());
-    settle(&mut rt);
-    assert_eq!(
-        rt.state.history.filter.text,
-        format!("{filter}x"),
-        "f puts the keyboard in the filter"
-    );
-    assert!(
-        rt.state.history.inspector.is_some(),
-        "the inspector stayed open"
-    );
+    for pane in [FocusPane::Files, FocusPane::Diff, FocusPane::Inspector] {
+        rt.update(|s, tx| s.focus_pane(pane, tx));
+        settle(&mut rt);
+        let merges = rt.state.history.log.query.hide_merges;
+        window_key(&mut rt, Key::Text("m".into()), plain());
+        settle(&mut rt);
+        assert_ne!(
+            rt.state.history.log.query.hide_merges, merges,
+            "m, {pane:?}"
+        );
+        window_key(&mut rt, Key::Text("f".into()), plain());
+        settle(&mut rt);
+        assert!(
+            field_has_focus(&rt, crate::history_ui::COMMIT_FILTER_KEY),
+            "f, {pane:?}"
+        );
+        window_key(&mut rt, Key::Escape, plain());
+        settle(&mut rt);
+        assert_eq!(
+            rt.state.tab(),
+            crate::frame_ui::WindowTab::History,
+            "`Esc` leaves the field first"
+        );
+        assert!(rt.state.history.inspector.is_some(), "the commit is open");
+    }
 }
 
 #[test]
-fn gui_esc_leaves_the_inspector_alone_from_the_side_panel_and_a_typed_filter() {
-    let (_fx, mut state) = commits_inspector_state();
-    state.views.memory_mut().browse_ref = Some(glintdiff_core::refs::BrowseRef::new(
-        state
-            .workspace
-            .as_ref()
-            .and_then(|ws| ws.context.head_oid.clone())
-            .expect("a head"),
+fn escape_in_the_side_panel_does_not_leave_the_browsed_ref() {
+    let fx = create_fixture();
+    let mut state = AppState::from_config(fx.config.clone(), false);
+    state.switch_workspace_view(WorkspaceView::Repo, None);
+    state.request_browse(glintdiff_core::refs::BrowseRef::new(
+        head_of(&state),
         "main",
     ));
-    state.focus = FocusPane::Inspector;
+    state.inspector_open = true;
     let mut rt = window_runtime(state);
+    settle(&mut rt);
+    rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
     settle(&mut rt);
     window_key(&mut rt, Key::Escape, plain());
     settle(&mut rt);
-    assert!(
-        rt.state.history.inspector.is_some(),
-        "the side panel's Esc is its tab's, not the inspector's"
-    );
-    assert!(rt.state.is_read_only_browse(), "and the browse stays");
-
-    // A Branches filter being typed takes Esc before the inspector does.
-    let mut state = commits_inspector_state().1;
-    state.history.sub_view = glintdiff_core::history::HistorySubView::Branches;
-    state.branches = crate::branches_ui::sample_ui();
-    state.branch_rows_changed();
-    state.focus = FocusPane::Files;
-    let mut rt = window_runtime(state);
-    settle(&mut rt);
-    rt.update(|s, tx| s.focus_branch_filter(tx));
-    settle(&mut rt);
-    for ch in "feat".chars() {
-        window_key(&mut rt, Key::Text(ch.to_string()), plain());
-    }
+    assert!(rt.state.is_read_only_browse());
+    rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
     window_key(&mut rt, Key::Escape, plain());
     settle(&mut rt);
-    assert_eq!(rt.state.branches.filter_applied, "feat");
-    assert!(rt.state.history.inspector.is_some(), "the inspector stays");
-}
-
-#[test]
-fn gui_forget_browse_ref_keeps_the_listing_when_nothing_is_remembered() {
-    let fx = ref_and_tree_paths_fixture();
-    let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
-    drain_answers(&mut state);
-    state.switch_workspace_view(WorkspaceView::Repo, None);
-    drain_answers(&mut state);
-    state.open_repo_file("src/calc.rs", true);
-    drain_answers(&mut state);
-    assert!(state.repo_files_loaded);
-    assert!(state.source_view.is_some());
-
-    state.forget_browse_ref();
-    assert!(
-        state.repo_files_loaded,
-        "no ref was remembered, so the review's listing is kept"
-    );
-    assert!(
-        state.source_view.is_some(),
-        "and so is the file in the pane"
-    );
+    assert!(!rt.state.is_read_only_browse());
 }
 
 #[test]
@@ -29930,18 +23318,16 @@ fn gui_a_failed_restore_asks_for_the_listing_again() {
     fx.config.cli_base = Some("base".into());
     let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
     drain_answers(&mut state);
-    state.switch_workspace_view(WorkspaceView::Repo, None);
-    drain_answers(&mut state);
 
     // The base the review was opened with is deleted, so neither the reload nor its restore
     // resolves. (The repository itself stays: the open review holds files in it, which
     // Windows does not let anything delete.)
     git(&["branch", "-D", "base"]);
 
-    // A reload starts, and a ref is browsed while it is on its way: the ref's listing is
-    // wanted, not sent, and the target it is of is remembered.
+    // A reload starts, and All files is shown for the first time while it is on its way: its
+    // listing is wanted, not sent, and the target it is of is remembered.
     state.reload_repo();
-    state.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main")));
+    state.switch_workspace_view(WorkspaceView::Repo, None);
     assert!(state.repo_files_requested());
 
     assert!(state.apply_next_answer(), "the reload's failure");
@@ -29979,104 +23365,77 @@ fn gui_a_failed_restore_asks_for_the_listing_again() {
 }
 
 #[test]
-fn gui_browsing_drops_the_file_load_on_its_way() {
+fn the_file_on_its_way_is_the_one_that_opens_at_the_ref() {
     let fx = ref_and_tree_paths_fixture();
     let mut state = AppState::from_config(fx.config.clone(), false).load_in_background();
     state.switch_workspace_view(WorkspaceView::Repo, None);
+    drain_all_answers(&mut state);
     state.open_repo_file("src/calc.rs", true);
     assert!(state.pending_load().is_some(), "the file is on its way");
 
-    state.set_browse_ref(Some(glintdiff_core::refs::BrowseRef::new("main", "main")));
-    assert!(state.pending_load().is_none(), "the load is dropped");
-    assert_eq!(
-        state.pending_repo_handoff,
-        Some(("src/calc.rs".to_string(), 1)),
-        "the file that was being read is the one opened in the ref"
-    );
+    state.request_browse(glintdiff_core::refs::BrowseRef::new("main", "main"));
+    drain_all_answers(&mut state);
+    assert_eq!(state.shown_path(), Some("src/calc.rs"));
+    let shown = state.source_view.as_ref().expect("its text");
+    assert_eq!(shown.blob.text, "pub fn base() {}\n");
+    assert!(state.browse_ref().is_some());
 }
 
 #[test]
-fn gui_escape_closes_the_commit_inspector_from_the_navigator_too() {
-    let fx = ref_and_tree_paths_fixture();
-    let mut state = AppState::from_config(fx.config.clone(), false);
-    state.switch_workspace_view(WorkspaceView::Repo, None);
-    let detail = state
-        .workspace
-        .as_ref()
-        .and_then(|ws| {
-            ws.context
-                .head_oid
-                .as_deref()
-                .and_then(|oid| ws.commit_detail(oid, &state.external.links).ok())
-        })
-        .expect("a commit");
-    let oid = detail.oid.clone();
-    state.history.inspector = Some(crate::history_ui::CommitInspector::new(detail));
-    state.views.memory_mut().browse_ref = Some(glintdiff_core::refs::BrowseRef::new(oid, "main"));
-    // The navigator has the keyboard, not the pane the inspector was read in.
-    state.focus = FocusPane::Files;
-
-    let mut rt = window_runtime(state);
-    settle(&mut rt);
-    window_key(&mut rt, Key::Escape, plain());
-    settle(&mut rt);
-    assert!(
-        rt.state.history.inspector.is_none(),
-        "Esc closes the inspector from the navigator too"
-    );
-    assert!(rt.state.is_read_only_browse(), "the browse stays");
-}
-
-#[test]
-fn gui_ai_tab_says_it_reads_the_review_not_the_browsed_ref() {
+fn the_assistant_beside_the_files_at_a_ref_reads_those_files() {
     let (_fx, mut state) = branches_state();
-    select_branch(&mut state, "feat/repo-view");
-    state.branch_activate();
+    browse_branch(&mut state, "feat/repo-view");
     state.inspector_open = true;
     state.inspector_tab = InspectorTab::Assistant;
     let mut rt = window_runtime(state);
     settle(&mut rt);
+    let drawn = drawn_text(&rt);
     assert!(
-        drawn_text(&rt).contains(glintdiff_core::refs::BROWSE_AI_NOTE),
-        "the AI tab says what the assistant read"
+        !drawn.contains(glintdiff_core::refs::BROWSE_AI_NOTE),
+        "{drawn}"
     );
+    // A question is about these files, not about the review they were opened from.
+    let ws = rt.state.workspace.as_ref().unwrap();
+    let launch = rt.state.turn_launch(
+        ws,
+        glintdiff_core::assistant::ChatMessage::user_text("Why?"),
+    );
+    assert_eq!(launch.target, rt.state.config.target);
+    assert!(rt.state.browse_ref().is_some());
 }
 
 #[test]
-fn gui_escape_closes_the_commit_inspector_before_leaving_the_browsed_ref() {
-    let fx = create_fixture();
-    let mut state = background_state(&fx);
-    state.switch_workspace_view(WorkspaceView::Repo, None);
-    let detail = state
-        .workspace
-        .as_ref()
-        .and_then(|ws| {
-            ws.context
-                .head_oid
-                .as_deref()
-                .and_then(|oid| ws.commit_detail(oid, &state.external.links).ok())
-        })
-        .expect("a commit");
-    let oid = detail.oid.clone();
-    state.history.inspector = Some(crate::history_ui::CommitInspector::new(detail));
-    state.views.memory_mut().browse_ref = Some(glintdiff_core::refs::BrowseRef::new(oid, "main"));
-    state.focus = FocusPane::Diff;
+fn escape_on_a_commit_of_the_files_at_a_ref_leads_to_the_review() {
+    use crate::frame_ui::WindowTab;
 
-    let mut rt = window_runtime(state);
-    settle(&mut rt);
-    window_key(&mut rt, Key::Escape, plain());
-    settle(&mut rt);
-    assert!(
-        rt.state.history.inspector.is_none(),
-        "the inspector closes first"
-    );
-    assert!(rt.state.is_read_only_browse(), "the browse stays");
-    window_key(&mut rt, Key::Escape, plain());
-    settle(&mut rt);
-    assert!(
-        !rt.state.is_read_only_browse(),
-        "the second Esc leaves the ref"
-    );
+    let fx = create_fixture();
+    // From the list of the commits and from the diff of the open one.
+    for pane in [FocusPane::Files, FocusPane::Diff] {
+        let mut state = AppState::from_config(fx.config.clone(), false);
+        state.request_browse(glintdiff_core::refs::BrowseRef::new(
+            head_of(&state),
+            "main",
+        ));
+        let mut rt = polled_window(state);
+        settle(&mut rt);
+        assert!(rt.state.is_read_only_browse(), "{pane:?}");
+        rt.update(|s, _| s.show_commit("HEAD".to_string(), None));
+        settle(&mut rt);
+        rt.update(move |s, tx| s.focus_pane(pane, tx));
+        assert!(rt.state.reads_commit(), "{pane:?}");
+
+        window_key(&mut rt, Key::Escape, plain());
+        settle(&mut rt);
+        assert_eq!(rt.state.tab(), WindowTab::Changes, "{pane:?}");
+        assert!(!rt.state.reads_commit(), "{pane:?}");
+        assert!(!rt.state.is_read_only_browse(), "{pane:?}");
+
+        // The files stay open, with the commit that was read there.
+        window_key(&mut rt, Key::Text("2".into()), command());
+        settle(&mut rt);
+        assert!(rt.state.is_read_only_browse(), "{pane:?}");
+        assert!(rt.state.reads_commit(), "{pane:?}");
+    }
 }
 
 /// A window on the fixture in Repo View with Code Mode allowed and opencode as the agent, and
@@ -30098,11 +23457,17 @@ fn code_mode_state(fx: &Fixture, home: &std::path::Path) -> AppState {
     state
 }
 
-/// Settings at the Assistant section, saving to a file of the test's own.
-fn open_assistant_settings(rt: &mut Runtime<AppState>, home: &std::path::Path) {
-    let file = home.join("saved-config.toml");
+/// Settings at the Assistant page.
+fn open_assistant_settings(rt: &mut Runtime<AppState>) {
     rt.update(|s, _| {
-        s.settings.config_path_override = Some(file);
+        // The file says what the test set up.
+        let config = s.app_config.clone();
+        s.config_paths
+            .update(|c| {
+                *c = config;
+                true
+            })
+            .unwrap();
         s.open_assistant_settings();
     });
     frames(rt);
@@ -30121,7 +23486,7 @@ fn settings_turns_code_mode_on_and_off_and_finds_the_row() {
     state.app_config.assistant.allow_code_mode = false;
     state.app_config.assistant.backend = AssistantBackend::ClaudeCode;
     let mut rt = polled_window(state);
-    open_assistant_settings(&mut rt, home.path());
+    open_assistant_settings(&mut rt);
     let drawn = drawn_text(&rt);
     assert!(drawn.contains("It asks before each one."), "{drawn}");
     assert!(drawn.contains("Code Mode needs an ACP agent"), "{drawn}");
@@ -30129,23 +23494,9 @@ fn settings_turns_code_mode_on_and_off_and_finds_the_row() {
     assert!(rt.find(TRUSTED_EMPTY_KEY).is_some());
     assert!(drawn.contains("No worktree is trusted."), "{drawn}");
 
-    // Without a Code Mode agent the switch still changes; nothing happens before Save.
-    rt.update(|s, _| {
-        crate::assistant_ui::toggle_setting(
-            s,
-            glintdiff_core::assistant_setup::AssistantField::AllowCodeMode,
-        );
-    });
-    frames(&mut rt);
-    assert!(rt.state.settings.draft.assistant.allow_code_mode);
-    assert!(!rt.state.app_config.assistant.allow_code_mode);
-    let id = glintdiff_core::settings_changes::SettingId::Assistant(
-        glintdiff_core::assistant_setup::AssistantField::AllowCodeMode,
-    );
-    assert!(matches!(
-        rt.state.settings.changes().state(id),
-        glintdiff_core::settings_changes::SettingState::Unsaved(_)
-    ));
+    // Without a Code Mode agent the switch still changes, at once.
+    click_shown(&mut rt, "settings-assistant-allow-code-mode-control");
+    assert!(rt.state.app_config.assistant.allow_code_mode);
     for query in ["code mode", "agent"] {
         rt.update(|s, _| s.settings.search_query = rune::TextEdit::new(query));
         frames(&mut rt);
@@ -30153,14 +23504,15 @@ fn settings_turns_code_mode_on_and_off_and_finds_the_row() {
         assert!(rt.find(NOTE).is_some(), "{query}");
     }
     rt.update(|s, _| s.settings.search_query = rune::TextEdit::default());
-    rt.update(|s, _| assert!(s.save_settings(true)));
-    assert!(rt.state.app_config.assistant.allow_code_mode);
-    let saved = std::fs::read_to_string(home.path().join("saved-config.toml")).unwrap();
+    let saved = std::fs::read_to_string(home.path().join(".config/glintdiff/config.toml")).unwrap();
     assert!(saved.contains("allow_code_mode = true"), "{saved}");
 }
 
 #[test]
-fn turning_code_mode_off_stops_the_agent_once_it_is_saved() {
+fn turning_code_mode_off_stops_the_agent_and_cancels_its_waiting_card_at_once() {
+    use glintdiff_core::assistant::RunnerUpdate;
+    use glintdiff_core::assistant::code_mode::PermissionDecision;
+
     let fx = create_fixture();
     let home = tempfile::tempdir().unwrap();
     let mut state = code_mode_state(&fx, home.path());
@@ -30170,17 +23522,22 @@ fn turning_code_mode_off_stops_the_agent_once_it_is_saved() {
         .assistant_runners
         .runner_mut(glintdiff_core::assistant::code_mode::AssistantMode::Code)
         .hold_busy_for_tests();
+    let mut asked = held.ask_permission();
+    state.code_assistant.begin_turn("Round the total.");
+    state.apply_code_update(RunnerUpdate::Event(edit_request(asked.id, true)));
     let mut rt = polled_window(state);
-    open_assistant_settings(&mut rt, home.path());
-    rt.update(|s, _| s.settings.draft.assistant.allow_code_mode = false);
-    frames(&mut rt);
-    assert!(rt.state.code_mode(), "nothing is saved yet");
+    open_assistant_settings(&mut rt);
+    assert!(rt.state.code_mode(), "it goes on under Settings");
     assert!(!held.is_cancelled());
-    rt.update(|s, _| {
-        assert!(s.save_settings(true));
-        assert!(held.is_cancelled());
-        assert!(!s.code_mode());
-    });
+    assert_eq!(asked.answer(), None, "the card waits");
+    assert!(rt.state.code_assistant.waiting_permission().is_some());
+    click_shown(&mut rt, "settings-assistant-allow-code-mode-control");
+    assert!(held.is_cancelled());
+    assert!(!rt.state.code_mode());
+    assert_eq!(asked.answer(), Some(PermissionDecision::Cancelled));
+    rt.update(|s, _| s.close_settings());
+    frames(&mut rt);
+    assert!(rt.find(crate::code_mode_ui::PERMISSION_CARD_KEY).is_none());
 }
 
 #[test]
@@ -30211,7 +23568,7 @@ fn settings_lists_the_trusted_worktrees_and_stops_trusting_one_at_once() {
         .runner_mut(glintdiff_core::assistant::code_mode::AssistantMode::Code)
         .hold_busy_for_tests();
     let mut rt = polled_window(state);
-    open_assistant_settings(&mut rt, home.path());
+    open_assistant_settings(&mut rt);
 
     // The missing worktree is listed as missing, and taking it off leaves the agent alone.
     let rows = rt.state.trusted.list().rows();
@@ -30243,17 +23600,8 @@ fn settings_lists_the_trusted_worktrees_and_stops_trusting_one_at_once() {
     assert!(!CodeModeTrust::is_trusted_in(Some(&file), &workdir));
     assert!(rt.find(TRUSTED_EMPTY_KEY).is_some());
 
-    // Cancel leaves it, and Code Mode asks its question here again.
-    rt.update(|s, _| s.cancel_settings());
-    assert!(
-        rt.state
-            .status_message
-            .as_deref()
-            .unwrap()
-            .ends_with("Worktrees no longer trusted stay that way."),
-        "{:?}",
-        rt.state.status_message
-    );
+    // Code Mode asks its question here again.
+    rt.update(|s, _| s.close_settings());
     drop(held);
     frames(&mut rt);
     rt.update(|s, _| s.toggle_assistant_mode());
@@ -30289,7 +23637,7 @@ fn the_trust_question_fits_a_short_window_and_its_text_scrolls_above_the_buttons
         CODE_TRUST_CANCEL_KEY, CODE_TRUST_CONFIRM_KEY, CODE_TRUST_KEY, CODE_TRUST_TEXT_KEY,
     };
     use glintdiff_core::assistant::code_mode::code_mode_agent;
-    use glintdiff_core::code_mode_trust::trust_question;
+    use glintdiff_core::code_mode_trust::{TRUST_TAKE_BACK, trust_question};
 
     // A scroll glides: a second of frames lets it land.
     let settle = |rt: &mut Runtime<AppState>| {
@@ -30320,10 +23668,12 @@ fn the_trust_question_fits_a_short_window_and_its_text_scrolls_above_the_buttons
         );
         let agent = code_mode_agent(&rt.state.app_config.assistant).unwrap();
         let workdir = rt.state.code_trust.clone().unwrap();
-        let sentences = trust_question(&workdir, agent);
+        let question = trust_question(&workdir, agent);
+        let points = &question.points;
 
         // The card stays inside the window with both buttons, and its text is cut by its own
-        // scroll view: the question and the sentences every agent shares first.
+        // scroll view: the points every agent shares first. The question, its folder and where
+        // the trust is taken back never scroll.
         let inside = |rect: [f32; 4]| rect[1] >= 0.0 && rect[1] + rect[3] <= height;
         let card = rect_of_key(&rt, CODE_TRUST_KEY);
         assert!(inside(card), "{command}: {card:?}");
@@ -30336,10 +23686,18 @@ fn the_trust_question_fits_a_short_window_and_its_text_scrolls_above_the_buttons
             let rect = rect_of_text(rt, sentence);
             rect[1] >= text_view[1] - 0.5 && rect[1] + rect[3] <= text_view[1] + text_view[3] + 0.5
         };
-        for sentence in &sentences[..4] {
+        for sentence in [
+            &points[0].heading,
+            &points[0].text,
+            &points[1].heading,
+            &points[1].text,
+        ] {
             assert!(shown(&rt, sentence), "{command}: {sentence}");
         }
-        let last = sentences.last().unwrap();
+        for pinned in [&question.title, &question.folder, TRUST_TAKE_BACK] {
+            assert!(inside(rect_of_text(&rt, pinned)), "{command}: {pinned}");
+        }
+        let last = &points[3].text;
         assert!(
             !shown(&rt, last),
             "{command}: the question does not fit, so its end is hidden until the text scrolls"
@@ -30358,7 +23716,7 @@ fn the_trust_question_fits_a_short_window_and_its_text_scrolls_above_the_buttons
         );
         window_key(&mut rt, Key::Home, plain());
         settle(&mut rt);
-        assert!(shown(&rt, &sentences[0]), "{command}: Home");
+        assert!(shown(&rt, &points[0].heading), "{command}: Home");
         for _ in 0..8 {
             window_key(&mut rt, Key::PageDown, plain());
         }
@@ -30368,7 +23726,7 @@ fn the_trust_question_fits_a_short_window_and_its_text_scrolls_above_the_buttons
             window_key(&mut rt, Key::PageUp, plain());
         }
         settle(&mut rt);
-        assert!(shown(&rt, &sentences[0]), "{command}: Page Up");
+        assert!(shown(&rt, &points[0].heading), "{command}: Page Up");
         let offset = |rt: &Runtime<AppState>| rt.scroll_offset_f64(CODE_TRUST_TEXT_KEY).unwrap().1;
         assert_eq!(offset(&rt), 0.0, "{command}");
         window_key(&mut rt, Key::Down, plain());
@@ -30426,14 +23784,17 @@ fn the_scrolled_trust_scene_shows_the_end_of_the_question_above_the_buttons() {
     let mut rt = Runtime::new(state, view, (1320.0, height), Env::new(true, 2.0));
     frames(&mut rt);
     assert!(rt.find(CODE_TRUST_KEY).is_some());
-    let sentences = trust_question(std::path::Path::new("/work/demo"), CodeAgent::Opencode);
+    let question = trust_question(std::path::Path::new("/work/demo"), CodeAgent::Opencode);
     let text_view = rect_of_key(&rt, CODE_TRUST_TEXT_KEY);
     let shown = |sentence: &str| {
         let rect = rect_of_text(&rt, sentence);
         rect[1] >= text_view[1] - 0.5 && rect[1] + rect[3] <= text_view[1] + text_view[3] + 0.5
     };
-    assert!(shown(sentences.last().unwrap()), "the end is in view");
-    assert!(!shown(&sentences[1]), "the start is scrolled away");
+    assert!(shown(&question.points[3].text), "the end is in view");
+    assert!(
+        !shown(&question.points[0].heading),
+        "the start is scrolled away"
+    );
     for key in [CODE_TRUST_CONFIRM_KEY, CODE_TRUST_CANCEL_KEY] {
         let rect = rect_of_key(&rt, key);
         assert!(
@@ -30466,7 +23827,9 @@ fn code_mode_is_offered_in_both_views_of_a_worktree_and_starts_after_it_is_trust
     assert!(!rt.state.code_mode());
     assert_eq!(
         rt.state.status_message.as_deref(),
-        Some(&*CodeModeRefusal::NotAllowed.sentence())
+        Some(&*crate::frame_ui::tab_words(
+            &CodeModeRefusal::NotAllowed.sentence()
+        ))
     );
 
     // Review View of a review read from the repository's history (a pull request, a
@@ -30476,6 +23839,7 @@ fn code_mode_is_offered_in_both_views_of_a_worktree_and_starts_after_it_is_trust
         base: "main".to_string(),
         head: "feat/safe-discount".to_string(),
         name: None,
+        part: glintdiff_core::review_scope::RangePart::All,
     });
     state.inspector_tab = InspectorTab::Assistant;
     let mut rt = polled_window(state);
@@ -30523,7 +23887,10 @@ fn code_mode_is_offered_in_both_views_of_a_worktree_and_starts_after_it_is_trust
     assert!(rt.find(CODE_TRUST_KEY).is_some());
     let drawn = drawn_text(&rt);
     assert!(drawn.contains("AGENTS.md"), "{drawn}");
-    assert!(drawn.contains("every Code Mode agent"), "{drawn}");
+    assert!(
+        drawn.contains("Trust belongs to the folder, not to "),
+        "{drawn}"
+    );
     assert!(
         drawn.contains("caught only after it has happened"),
         "{drawn}"
@@ -30600,7 +23967,7 @@ fn the_agent_goes_on_through_views_settings_and_other_changes_of_its_worktree() 
             goes_on(&rt, "another tab");
         }
     }
-    open_assistant_settings(&mut rt, home.path());
+    open_assistant_settings(&mut rt);
     goes_on(&rt, "Settings");
     window_key(&mut rt, Key::Escape, plain());
     frames(&mut rt);
@@ -30620,13 +23987,15 @@ fn the_agent_goes_on_through_views_settings_and_other_changes_of_its_worktree() 
         assert_eq!(rt.state.config.target, target);
         goes_on(&rt, &target.label());
     }
-    // A commit of the list, and what the agent changed.
-    rt.update(|s, _| s.open_commit_in_review_at("HEAD".to_string(), None));
+    // A commit that is read, and what the agent changed.
+    rt.update(|s, _| s.show_commit("HEAD".to_string(), None));
     frames(&mut rt);
-    goes_on(&rt, "a commit's review");
+    assert!(rt.state.reads_commit());
+    goes_on(&rt, "a commit's diff");
     rt.update(|s, _| s.review_code_changes(None));
     frames(&mut rt);
-    assert_eq!(rt.state.config.target, DiffTarget::BranchAndWorkingTree);
+    assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::Changes);
+    assert_eq!(rt.state.config.target, DiffTarget::UncommittedOnly);
     goes_on(&rt, "Review changes");
 
     // Stop ends the turn; Code Mode stays on for the next question.
@@ -30641,33 +24010,20 @@ fn what_leaves_the_worktree_stops_the_agent_that_works_there() {
     use glintdiff_core::refs::BrowseRef;
 
     type Leave = fn(&mut AppState);
-    let cases: [(&str, Leave); 7] = [
+    let cases: [(&str, Leave); 5] = [
         ("switching to Ask", |s| s.toggle_assistant_mode()),
-        ("Home", |s| s.toggle_start_page()),
+        ("Home", |s| s.toggle_home()),
         ("browsing a commit", |s| {
-            s.switch_workspace_view(WorkspaceView::Repo, None);
-            s.set_browse_ref(Some(BrowseRef::new("0".repeat(40), "v1.0.0")));
-        }),
-        ("Repo View with a ref it remembers", |s| {
-            let view = s.view();
-            s.views.set_active(WorkspaceView::Repo);
-            s.views.memory_mut().browse_ref = Some(BrowseRef::new("0".repeat(40), "v1.0.0"));
-            s.views.set_active(view);
-            assert!(s.code_mode());
-            s.switch_workspace_view(WorkspaceView::Repo, None);
-        }),
-        ("a jump there", |s| {
-            let view = s.view();
-            s.views.set_active(WorkspaceView::Repo);
-            s.views.memory_mut().browse_ref = Some(BrowseRef::new("0".repeat(40), "v1.0.0"));
-            s.views.set_active(view);
-            s.restore_workspace_view(WorkspaceView::Repo);
+            s.request_browse(BrowseRef::new(head_of(s), "v1.0.0"));
+            assert!(s.switch_awaits_answer(), "the running agent is named first");
+            s.confirm_switch();
         }),
         ("a comparison or a pull request", |s| {
             s.set_target(DiffTarget::Range {
                 base: "main".to_string(),
                 head: "feat/safe-discount".to_string(),
                 name: Some("PR #7 (origin)".to_string()),
+                part: glintdiff_core::review_scope::RangePart::All,
             });
         }),
         ("closing the repository", |s| {
@@ -30891,7 +24247,7 @@ fn a_file_opened_as_source_after_it_changed_is_reviewed_as_it_was_read() {
         std::fs::write(&file, "// new\n").unwrap();
         rt.update(|s, _| {
             s.dirty_banner = true;
-            s.open_repo_file(PRICING, false);
+            s.open_repo_file(PRICING, true);
         });
         frames(&mut rt);
         assert_eq!(rt.state.source_view.as_ref().unwrap().blob.text, "// new\n");
@@ -30947,8 +24303,7 @@ fn a_mark_on_another_commits_version_of_a_file_is_refused() {
     assert_eq!(rt.state.summary.reviewed_files, 0);
     assert_eq!(
         rt.state.status_message.as_deref().unwrap(),
-        "This is another commit's version of pricing.rs: only the version in this review can be \
-         marked."
+        glintdiff_core::refs::VERSION_WRITE_REFUSAL
     );
 }
 
@@ -31206,7 +24561,10 @@ fn a_file_the_agent_puts_back_stays_on_screen_and_an_earlier_change_is_not_its_d
     rt.update(|s, _| s.look_at_shown_file(s.agent_at_work()));
     frames(&mut rt);
     let drawn = drawn_text(&rt);
-    assert!(drawn.contains("Changes detected"), "{drawn}");
+    assert!(
+        drawn.contains("pricing.rs changed on disk. You are still reading the text from before."),
+        "{drawn}"
+    );
     assert!(!drawn.contains("while opencode was working"), "{drawn}");
     // An edit of its own names it after all.
     agent_edits_pricing(&mut rt, &fx, "// mine\n// and more\n");
@@ -31255,7 +24613,8 @@ fn a_look_at_the_file_that_waits_for_a_load_is_taken_when_the_load_has_ended() {
             state.apply_worker_resp(answer);
             state.settle();
             assert!(state.dirty_banner, "{what}");
-            assert_eq!(state.changed_file_notice().is_some(), names_agent, "{what}");
+            let notice = state.changed_file_notice().expect("it says what changed");
+            assert_eq!(notice.contains("opencode"), names_agent, "{what}: {notice}");
             assert!(state.look_after_load.is_none(), "{what}");
         }
     }
@@ -31418,10 +24777,7 @@ fn code_mode_with_an_agent_that_has_none_says_so_in_the_ai_tab_and_opens_setting
     assert!(text.contains("claude-agent-acp"), "{text}");
     assert!(rt.find(CODE_MODE_CODE_KEY).is_some(), "the toggle stays");
 
-    // The button opens Settings at the Assistant section.
-    let cfg_dir = tempfile::tempdir().unwrap();
-    let cfg_path = cfg_dir.path().join("config.toml");
-    rt.update(|s, _| s.settings.config_path_override = Some(cfg_path.clone()));
+    // The button opens Settings at the Assistant page.
     click(&mut rt, CODE_AGENT_SETTINGS_KEY);
     frames(&mut rt);
     assert!(rt.state.settings.open);
@@ -31454,6 +24810,7 @@ fn code_mode_with_an_agent_that_has_none_says_so_in_the_ai_tab_and_opens_setting
             base: "main".to_string(),
             head: "feat/safe-discount".to_string(),
             name: None,
+            part: glintdiff_core::review_scope::RangePart::All,
         });
     });
     frames(&mut rt);
@@ -31487,7 +24844,7 @@ fn copilot_with_a_switch_that_lets_it_do_more_is_refused_before_the_trust_questi
     assert!(rt.state.code_trust.is_none());
     assert_eq!(
         rt.state.status_message.as_deref(),
-        Some(&*refusal.sentence())
+        Some(&*crate::frame_ui::tab_words(&refusal.sentence()))
     );
     assert_eq!(rt.state.code_agent_note(), Some(refusal));
     assert!(rt.find(CODE_AGENT_NOTE_KEY).is_some());
@@ -31808,10 +25165,10 @@ fn a_permission_request_leaves_the_keyboard_where_it_is_and_is_answered_by_key_a
     };
     // The card has shown long enough for its keys to count.
     let armed = |s: &mut AppState, id: u64| {
-        s.permission_arming.set(PermissionArming::shown_since(
-            id,
-            std::time::Instant::now() - PERMISSION_ARMING,
-        ));
+        let since = std::time::Instant::now() - PERMISSION_ARMING;
+        let arming = PermissionArming::shown_since(id, since);
+        s.permission_arming.set(arming);
+        s.permission_on_screen.set(arming);
     };
 
     let fx = create_fixture();
@@ -32045,8 +25402,9 @@ fn a_long_change_scrolls_on_its_card_and_leaves_the_buttons_in_place() {
     );
     window_key(&mut rt, Key::PageUp, plain());
     assert!(rt.state.code_assistant.waiting_permission().is_some());
+    // Rejecting waits for as long as the card is on screen, however fast this runs.
     rt.update(|s, _| {
-        s.permission_arming.set(PermissionArming::shown_since(
+        s.permission_on_screen.set(PermissionArming::shown_since(
             1,
             std::time::Instant::now() - PERMISSION_ARMING,
         ));
@@ -32568,8 +25926,8 @@ fn ga_switches_the_assistants_mode_also_from_the_commits_list() {
     let mut state = code_mode_state(&fx, home.path());
     state.switch_workspace_view(WorkspaceView::Repo, None);
     state.inspector_tab = InspectorTab::Assistant;
-    state.toggle_history_subview();
-    assert!(state.history_is_commits());
+    state.toggle_commits();
+    assert!(state.reads_commit());
     let mut rt = polled_window(state);
     rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
     frames(&mut rt);
@@ -32577,7 +25935,7 @@ fn ga_switches_the_assistants_mode_also_from_the_commits_list() {
     window_key(&mut rt, Key::Text("a".into()), plain());
     // The first use in a worktree asks whether to trust it; the list's scope is as it was.
     assert!(rt.find(CODE_TRUST_KEY).is_some());
-    assert!(rt.state.history_is_commits());
+    assert!(rt.state.reads_commit());
     assert!(!rt.state.pending_g);
 }
 
@@ -32597,9 +25955,8 @@ fn switching_to_or_comparing_another_worktree_leaves_code_mode() {
         frames(&mut rt);
         window_key(&mut rt, Key::Text("g".into()), plain());
         window_key(&mut rt, Key::Text("w".into()), plain());
-        window_key(&mut rt, Key::Text("j".into()), plain());
         if compare {
-            window_key(&mut rt, Key::Text("c".into()), plain());
+            window_key(&mut rt, Key::Enter, command());
         } else {
             window_key(&mut rt, Key::Enter, plain());
         }
@@ -32622,26 +25979,24 @@ fn switching_to_or_comparing_another_worktree_leaves_code_mode() {
     }
 }
 
-/// Code Mode on in Repo View with the `Branches` list, the sample refs, and the agent's
-/// request 1 waiting in the `AI` tab.
-fn code_mode_over_branches(fx: &Fixture, home: &std::path::Path) -> AppState {
+/// Code Mode on, the sample refs read, and the agent's request 1 waiting in the `AI` tab of All
+/// files.
+fn code_mode_with_refs(fx: &Fixture, home: &std::path::Path) -> AppState {
     use glintdiff_core::assistant::RunnerUpdate;
 
     let mut state = code_mode_state(fx, home);
     state.switch_workspace_view(WorkspaceView::Repo, None);
     state.worktrees = glintdiff_core::refs::sample_worktrees();
-    state.branches = crate::branches_ui::sample_ui();
-    state.history.sub_view = glintdiff_core::history::HistorySubView::Branches;
-    state.branch_rows_changed();
-    state.focus = FocusPane::Files;
+    state.branches = sample_branches(&state);
     state.enter_code_mode();
+    state.focus = FocusPane::Files;
     state.code_assistant.begin_turn("Return an error instead.");
     state.apply_code_update(RunnerUpdate::Event(edit_request(1, true)));
     assert!(state.code_mode());
     state
 }
 
-/// Whether request 1 of [`code_mode_over_branches`] still waits for the reviewer.
+/// Whether request 1 of [`code_mode_with_refs`] still waits for the reviewer.
 fn request_waits(s: &AppState) -> bool {
     s.code_assistant.waiting_permission().map(|p| p.id) == Some(1)
 }
@@ -32658,15 +26013,14 @@ fn browsing_a_ref_leaves_code_mode_and_refuses_it_until_the_working_tree_is_back
     for name in ["feat/repo-view", "origin/feat/repo-view", "v1.0.0"] {
         let fx = create_fixture();
         let home = tempfile::tempdir().unwrap();
-        let mut state = code_mode_over_branches(&fx, home.path());
-        select_branch(&mut state, name);
+        let state = code_mode_with_refs(&fx, home.path());
         let mut rt = polled_window(state);
         rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
         frames(&mut rt);
-        assert!(rt.find(PERMISSION_CARD_KEY).is_some(), "{name}");
+        assert!(rt.state.code_mode() && request_waits(&rt.state), "{name}");
         // Called by itself, with no frame after it: the mode is left before anything shows.
         rt.update(|s, _| {
-            s.branch_activate();
+            browse_branch(s, name);
             assert!(!s.code_mode());
         });
         frames(&mut rt);
@@ -32677,7 +26031,9 @@ fn browsing_a_ref_leaves_code_mode_and_refuses_it_until_the_working_tree_is_back
         assert!(rt.find(CODE_TRUST_KEY).is_none());
         assert_eq!(
             rt.state.status_message.as_deref(),
-            Some(&*CodeModeRefusal::BrowsingRevision.sentence())
+            Some(&*crate::frame_ui::tab_words(
+                &CodeModeRefusal::BrowsingRevision.sentence()
+            ))
         );
         // A question is refused where it is sent, too.
         rt.update(|s, _| {
@@ -32686,9 +26042,9 @@ fn browsing_a_ref_leaves_code_mode_and_refuses_it_until_the_working_tree_is_back
             s.assistant_mode = glintdiff_core::assistant::code_mode::AssistantMode::ReviewReadOnly;
         });
 
-        // Review View and back: the ref is remembered, and refuses it again.
-        for _ in 0..2 {
-            window_key(&mut rt, Key::Text("\\".into()), plain());
+        // The review and back: it is refused there again.
+        for item in ["1", "2"] {
+            window_key(&mut rt, Key::Text(item.into()), command());
             frames(&mut rt);
         }
         assert!(rt.state.is_read_only_browse(), "{name}");
@@ -32696,7 +26052,9 @@ fn browsing_a_ref_leaves_code_mode_and_refuses_it_until_the_working_tree_is_back
         ga(&mut rt);
         assert_eq!(
             rt.state.status_message.as_deref(),
-            Some(&*CodeModeRefusal::BrowsingRevision.sentence())
+            Some(&*crate::frame_ui::tab_words(
+                &CodeModeRefusal::BrowsingRevision.sentence()
+            ))
         );
 
         // Back on the working tree it stays off until it is asked for again.
@@ -32712,16 +26070,19 @@ fn browsing_a_ref_leaves_code_mode_and_refuses_it_until_the_working_tree_is_back
 }
 
 #[test]
-fn code_mode_does_not_stay_on_over_a_ref_whatever_browses_it() {
+fn code_mode_does_not_stay_on_over_the_files_at_a_ref_whatever_turned_it_on() {
     let fx = create_fixture();
     let home = tempfile::tempdir().unwrap();
-    let mut rt = polled_window(code_mode_over_branches(&fx, home.path()));
+    let mut rt = polled_window(code_mode_with_refs(&fx, home.path()));
     frames(&mut rt);
     assert!(rt.state.code_mode());
-    rt.state.views.memory_mut().browse_ref = Some(glintdiff_core::refs::BrowseRef::new(
-        "0".repeat(40),
-        "v1.0.0",
-    ));
+    rt.update(|s, _| {
+        browse_branch(s, "v1.0.0");
+        s.confirm_switch();
+    });
+    frames(&mut rt);
+    assert!(rt.state.is_read_only_browse());
+    rt.state.assistant_mode = glintdiff_core::assistant::code_mode::AssistantMode::Code;
     frames(&mut rt);
     assert!(!rt.state.code_mode());
 }
@@ -32730,17 +26091,15 @@ fn code_mode_does_not_stay_on_over_a_ref_whatever_browses_it() {
 fn comparing_a_ref_leaves_code_mode() {
     let fx = create_fixture();
     let home = tempfile::tempdir().unwrap();
-    let mut state = code_mode_over_branches(&fx, home.path());
-    select_branch(&mut state, "feat/repo-view");
+    let state = code_mode_with_refs(&fx, home.path());
     let mut rt = polled_window(state);
     rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
     frames(&mut rt);
     rt.update(|s, _| {
-        s.branch_compare();
+        compare_listed(s, "feat/repo-view");
         assert!(!s.code_mode());
     });
     frames(&mut rt);
-    assert_eq!(rt.state.view(), WorkspaceView::Review);
     assert!(!rt.state.code_mode());
 }
 
@@ -32751,9 +26110,11 @@ fn a_look_at_the_disk_that_ends_over_home_or_a_ref_starts_no_code_mode() {
 
     type Leave = fn(&mut AppState);
     let leaving: [(&str, Leave); 2] = [
-        ("Home", |s| s.toggle_start_page()),
-        ("a browsed ref", |s| {
-            s.set_browse_ref(Some(BrowseRef::new("1f2e3d4c", "v1.0.0")));
+        ("Home", |s| s.toggle_home()),
+        ("the files at a ref", |s| {
+            s.request_browse(BrowseRef::new(head_of(s), "v1.0.0"));
+            drain_answers(s);
+            assert!(s.is_read_only_browse());
         }),
     ];
     for (what, leave) in leaving {
@@ -32800,23 +26161,25 @@ fn going_home_and_opening_a_pull_request_leave_code_mode() {
     use glintdiff_core::pull_request::{OpenedPullRequest, PullRequestKey};
 
     let fx = create_fixture();
-    // Home covers Repo View.
+    // Home covers every tab.
     let home = tempfile::tempdir().unwrap();
-    let mut rt = polled_window(code_mode_over_branches(&fx, home.path()));
+    let mut rt = polled_window(code_mode_with_refs(&fx, home.path()));
     frames(&mut rt);
     rt.update(|s, _| {
-        s.toggle_start_page();
+        s.toggle_home();
         assert!(!s.code_mode());
-        s.toggle_start_page();
+        s.toggle_home();
     });
     frames(&mut rt);
     assert!(!rt.state.code_mode(), "coming back does not turn it on");
     assert!(rt.find(PERMISSION_CARD_KEY).is_none());
 
-    // The Review Queue page only covers it: the card's keys count from when it is seen again.
+    // A dialog only covers it: the card's keys count from when it is seen again.
     let home = tempfile::tempdir().unwrap();
-    let mut state = code_mode_over_branches(&fx, home.path());
+    let mut state = code_mode_with_refs(&fx, home.path());
     state.app_config.review_queue.enabled = true;
+    // The card is beside the source.
+    state.show_tab(crate::frame_ui::WindowTab::Code, None);
     let mut rt = polled_window(state);
     frames(&mut rt);
     let armed = |s: &AppState| {
@@ -32826,14 +26189,14 @@ fn going_home_and_opening_a_pull_request_leave_code_mode() {
         )
     };
     assert!(armed(&rt.state));
-    rt.update(|s, _| s.queue.page.open = true);
+    rt.update(|s, _| s.open_about_modal());
     frames(&mut rt);
     assert!(rt.state.code_mode());
     assert!(!armed(&rt.state), "a card that is covered is not seen");
     window_key(&mut rt, Key::Text("y".into()), plain());
     assert!(request_waits(&rt.state));
 
-    // A pull request opened from the page leaves it, before its review shows.
+    // A pull request that was asked for leaves it, before its review shows.
     let key = PullRequestKey::new("origin", 7).unwrap();
     rt.update(|s, _| {
         s.finish_open_pull_request(Ok(OpenedPullRequest {
@@ -32849,79 +26212,70 @@ fn going_home_and_opening_a_pull_request_leave_code_mode() {
 }
 
 #[test]
-fn code_modes_keys_work_next_to_the_branches_list_and_the_commit_inspector() {
+fn a_waiting_request_is_answered_from_its_panel_only_and_a_commit_can_be_read_meanwhile() {
     use crate::code_mode_ui::PERMISSION_CARD_KEY;
     use glintdiff_core::assistant::code_mode::{PERMISSION_ARMING, PermissionArming};
 
     let fx = create_fixture();
     let home = tempfile::tempdir().unwrap();
-    let mut state = code_mode_over_branches(&fx, home.path());
-    select_branch(&mut state, "feat/repo-view");
-    let detail = state
-        .workspace
-        .as_ref()
-        .and_then(|ws| {
-            let oid = ws.context.head_oid.as_deref()?;
-            ws.commit_detail(oid, &state.external.links).ok()
-        })
-        .expect("a commit");
-    state.history.inspector = Some(crate::history_ui::CommitInspector::new(detail));
-    let mut rt = polled_window(state);
+    let mut rt = polled_window(code_mode_with_refs(&fx, home.path()));
     frames(&mut rt);
-    rt.update(|s, _| {
-        s.permission_arming.set(PermissionArming::shown_since(
-            1,
-            std::time::Instant::now() - PERMISSION_ARMING,
-        ));
-    });
-
-    // In the list and in the main pane the card's keys answer nothing, nor does a filter's text.
-    for pane in [FocusPane::Files, FocusPane::Diff] {
-        rt.update(|s, tx| s.focus_pane(pane, tx));
-        rt.frame(1.0 / 60.0);
+    let armed = |rt: &mut Runtime<AppState>| {
+        let since = std::time::Instant::now() - PERMISSION_ARMING;
+        rt.update(|s, _| {
+            let arming = PermissionArming::shown_since(1, since);
+            s.permission_arming.set(arming);
+            s.permission_on_screen.set(arming);
+        });
+    };
+    let answer_keys = |rt: &mut Runtime<AppState>| {
         for key in ["y", "n"] {
-            window_key(&mut rt, Key::Text(key.into()), plain());
+            window_key(rt, Key::Text(key.into()), plain());
         }
-        window_key(&mut rt, Key::Text("Y".into()), shift());
-        assert!(request_waits(&rt.state), "{pane:?}");
+        window_key(rt, Key::Text("Y".into()), shift());
+    };
+    // In the list and in the main pane the card's keys answer nothing, nor does a filter's text.
+    for tab in [
+        crate::frame_ui::WindowTab::Code,
+        crate::frame_ui::WindowTab::History,
+    ] {
+        rt.update(|s, tx| s.show_tab(tab, Some(tx)));
+        settle(&mut rt);
+        for pane in [FocusPane::Files, FocusPane::Diff] {
+            rt.update(|s, tx| s.focus_pane(pane, tx));
+            rt.frame(1.0 / 60.0);
+            armed(&mut rt);
+            answer_keys(&mut rt);
+            assert!(request_waits(&rt.state), "{tab:?}, {pane:?}");
+        }
     }
-    rt.update(|s, tx| {
-        s.focus_pane(FocusPane::Files, tx);
-        s.focus_branch_filter(tx);
-    });
+    assert!(rt.find(PERMISSION_CARD_KEY).is_none(), "Commits has none");
+    window_key(&mut rt, Key::Text("f".into()), plain());
     frames(&mut rt);
     for key in ["g", "a", "n"] {
         window_key(&mut rt, Key::Text(key.into()), plain());
     }
-    assert!(rt.state.code_mode() && request_waits(&rt.state));
+    assert_eq!(rt.state.history.filter.text, "gan");
     window_key(&mut rt, Key::Escape, plain());
-    assert_eq!(rt.state.branches.filter_applied, "gan");
-    assert!(rt.state.history.inspector.is_some());
+    assert!(rt.state.code_mode() && request_waits(&rt.state));
 
-    // From the side panel `Esc` is neither the inspector's nor the list's, and `y` answers.
+    // `gy` leads to the card, and from its panel the keys answer it.
+    window_key(&mut rt, Key::Text("g".into()), plain());
+    window_key(&mut rt, Key::Text("y".into()), plain());
+    settle(&mut rt);
+    assert!(rt.find(PERMISSION_CARD_KEY).is_some());
     rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
     frames(&mut rt);
-    window_key(&mut rt, Key::Escape, plain());
-    assert!(rt.state.history.inspector.is_some());
-    assert!(rt.state.code_mode());
-    rt.update(|s, tx| s.focus_pane(FocusPane::Inspector, tx));
-    rt.update(|s, _| {
-        s.permission_arming.set(PermissionArming::shown_since(
-            1,
-            std::time::Instant::now() - PERMISSION_ARMING,
-        ));
-    });
+    armed(&mut rt);
     rt.frame(1.0 / 60.0);
     window_key(&mut rt, Key::Text("n".into()), plain());
     frames(&mut rt);
     assert!(!request_waits(&rt.state));
     assert!(rt.find(PERMISSION_CARD_KEY).is_none());
 
-    // From the main pane `Esc` closes the commit, and `ga` in the list leaves Code Mode.
-    rt.update(|s, tx| s.focus_pane(FocusPane::Diff, tx));
-    window_key(&mut rt, Key::Escape, plain());
-    assert!(rt.state.history.inspector.is_none());
-    rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+    // `ga` leaves Code Mode, also from the commits.
+    rt.update(|s, tx| s.show_tab(crate::frame_ui::WindowTab::History, Some(tx)));
+    settle(&mut rt);
     window_key(&mut rt, Key::Text("g".into()), plain());
     window_key(&mut rt, Key::Text("a".into()), plain());
     assert!(!rt.state.code_mode());
@@ -32962,13 +26316,6 @@ fn dialog_cases(elsewhere: &std::path::Path) -> Vec<DialogCase> {
             closes_outside: true,
         },
         DialogCase {
-            name: "repo-search",
-            card: "repo-search",
-            open: scene("repo-search"),
-            is_open: |s| s.search_open,
-            closes_outside: true,
-        },
-        DialogCase {
             name: "composer",
             card: "comment-composer",
             open: scene("composer"),
@@ -32976,13 +26323,24 @@ fn dialog_cases(elsewhere: &std::path::Path) -> Vec<DialogCase> {
             closes_outside: true,
         },
         DialogCase {
-            name: "publish",
-            card: "publish-review-dialog",
-            open: Box::new(|s| {
-                s.external.pull_request = Some(sample_pull_request());
-                s.open_publish_modal();
-            }),
-            is_open: |s| s.publish_open,
+            name: "scopes",
+            card: crate::changes_ui::SCOPE_MENU_KEY,
+            open: Box::new(AppState::toggle_scope_menu),
+            is_open: |s| s.changes.scope.is_some(),
+            closes_outside: true,
+        },
+        DialogCase {
+            name: "order",
+            card: crate::list_header::ORDER_MENU_KEY,
+            open: Box::new(AppState::toggle_order_menu),
+            is_open: |s| s.list_ui.order_menu.is_some(),
+            closes_outside: true,
+        },
+        DialogCase {
+            name: "file-more",
+            card: crate::file_head::MORE_MENU_KEY,
+            open: Box::new(AppState::toggle_file_menu),
+            is_open: |s| s.file_head.menu.is_some(),
             closes_outside: true,
         },
         DialogCase {
@@ -33001,15 +26359,22 @@ fn dialog_cases(elsewhere: &std::path::Path) -> Vec<DialogCase> {
         },
         DialogCase {
             name: "open-pr",
-            card: "open-pr-dialog",
+            card: crate::switcher_ui::SWITCHER_KEY,
             open: scene("open-pr"),
             is_open: |s| s.open_pr.open,
             closes_outside: true,
         },
         DialogCase {
+            name: "filter-menu",
+            card: crate::filter_ui::FILTER_MENU_KEY,
+            open: scene(crate::HOME_FILTER_MENU_SCENE),
+            is_open: |s| s.queue.menu.is_some(),
+            closes_outside: true,
+        },
+        DialogCase {
             name: "snooze",
             card: crate::review_queue_ui::QUEUE_SNOOZE_KEY,
-            open: scene(crate::HOME_QUEUE_SNOOZE_SCENE),
+            open: scene(crate::HOME_SNOOZE_SCENE),
             is_open: |s| s.queue.snooze.is_some(),
             closes_outside: true,
         },
@@ -33066,10 +26431,10 @@ fn dialog_cases(elsewhere: &std::path::Path) -> Vec<DialogCase> {
             closes_outside: true,
         },
         DialogCase {
-            name: "settings",
-            card: crate::settings::SETTINGS_DIALOG_KEY,
-            open: scene("settings"),
-            is_open: |s| s.settings.open,
+            name: "settings-reset",
+            card: "settings-reset-dialog",
+            open: scene("settings-reset-question"),
+            is_open: |s| s.settings.reset_question.is_some(),
             closes_outside: true,
         },
         DialogCase {
@@ -33088,9 +26453,9 @@ fn dialog_cases(elsewhere: &std::path::Path) -> Vec<DialogCase> {
         },
         DialogCase {
             name: "worktrees",
-            card: crate::worktree_ui::WORKTREE_DIALOG_KEY,
+            card: crate::switcher_ui::SWITCHER_KEY,
             open: scene("worktrees"),
-            is_open: |s| s.worktree_ui.open,
+            is_open: |s| s.open_pr.open,
             closes_outside: true,
         },
         DialogCase {
@@ -33112,6 +26477,16 @@ fn dialog_cases(elsewhere: &std::path::Path) -> Vec<DialogCase> {
             closes_outside: false,
         },
     ]
+}
+
+/// A key where Settings takes only the name of one: it is not applied, and stays typed.
+fn type_a_raw_key(s: &mut AppState) {
+    s.open_settings();
+    let id = glintdiff_core::settings_changes::SettingId::Provider(
+        ProviderKind::GitHub,
+        SetupField::Token,
+    );
+    s.settings.texts.get_mut(&id).unwrap().edit = rune::TextEdit::new("ghp_raw");
 }
 
 /// The path of the element keyed `key` that is not leaving the window.
@@ -33154,7 +26529,14 @@ fn accessible_keys(rt: &Runtime<AppState>) -> Vec<String> {
 fn window_with_dialog(fx: &Fixture, case: &DialogCase) -> (Runtime<AppState>, String) {
     let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
     settle(&mut rt);
-    rt.update(|s, tx| s.focus_pane(FocusPane::Files, tx));
+    rt.update(|s, tx| {
+        // Only icons in the strip: the list is beside every dialog then.
+        s.set_strip_for_scene(false);
+        s.focus_pane(FocusPane::Files, tx);
+    });
+    if case.name == "file-more" {
+        rt.update(|s, _| s.leave_file_no_room());
+    }
     frames(&mut rt);
     rt.update(|s, _| (case.open)(s));
     frames(&mut rt);
@@ -33196,7 +26578,7 @@ fn every_dialog_keeps_tab_inside_and_hides_the_window_behind_it() {
         for behind in [
             crate::focus_ui::NAV_PANE_KEY,
             crate::focus_ui::MAIN_PANE_KEY,
-            crate::start_ui::START_PAGE_KEY,
+            crate::home_ui::HOME_KEY,
         ] {
             assert!(
                 !keys.iter().any(|k| k == behind),
@@ -33244,8 +26626,14 @@ fn escape_closes_every_dialog_and_the_keyboard_goes_back() {
         frames(&mut rt);
         assert!(!(case.is_open)(&rt.state), "{name}: Esc left it open");
         assert!(rt.find(case.card).is_none(), "{name}");
-        if case.name == "snooze" {
+        if ["snooze", "filter-menu"].contains(&case.name) {
             // Home has the keyboard behind the question.
+            continue;
+        }
+        if case.name == "settings-reset" {
+            // The question was asked on the page, which is still there.
+            let page = element_path(&rt, crate::settings::SETTINGS_PAGE_KEY).unwrap();
+            assert!(focused_element_path(&rt).is_some_and(|f| inside(&f, &page)));
             continue;
         }
         let focused = focused_element_path(&rt);
@@ -33344,29 +26732,6 @@ fn the_window_behind_a_dialog_does_not_scroll_or_copy() {
 }
 
 #[test]
-fn escape_in_a_settings_field_leaves_the_field_before_it_closes_settings() {
-    let fx = create_fixture();
-    let case = dialog_cases(std::path::Path::new("."))
-        .into_iter()
-        .find(|case| case.name == "settings")
-        .unwrap();
-    let (mut rt, card) = window_with_dialog(&fx, &case);
-    // Settings opens with the keyboard on the dialog, not in its search field.
-    assert_eq!(focused_element_path(&rt).as_deref(), Some(card.as_str()));
-
-    rt.update(|_, tx| tx.focus(crate::settings::SETTINGS_SEARCH_INPUT_KEY, false));
-    frames(&mut rt);
-    assert!(focused_element_path(&rt).is_some_and(|f| f.contains("settings-search-input")));
-    // The first `Esc` takes the keyboard out of the field and keeps Settings open.
-    window_key(&mut rt, Key::Escape, plain());
-    assert!(rt.state.settings.open);
-    assert_eq!(focused_element_path(&rt).as_deref(), Some(card.as_str()));
-    // The second closes Settings.
-    window_key(&mut rt, Key::Escape, plain());
-    assert!(!rt.state.settings.open);
-}
-
-#[test]
 fn tab_in_a_dialogs_only_field_keeps_the_keyboard_in_the_field() {
     let fx = create_fixture();
     let repos = tempfile::tempdir().unwrap();
@@ -33427,16 +26792,20 @@ fn the_windows_chords_and_menu_do_nothing_behind_a_dialog() {
         // `⌘O` opens no folder picker, `⌘K` no palette over the dialog, `⌘,` no Settings,
         // and the zoom keys leave the code font alone; each leaves the dialog open, but for
         // the dialog that is its own.
-        let size = rt.state.app_config.ui.fonts.code.size;
-        window_key(&mut rt, Key::Command('o'), command_o);
+        let size = rt.state.effective_fonts().code.size;
+        // The switcher has a line for `⌘O`, which is tried last.
+        let has_command_o = rt.state.open_pr.open;
+        if !has_command_o {
+            window_key(&mut rt, Key::Command('o'), command_o);
+        }
         assert!(rt.file_dialog().is_none(), "{name}: ⌘O");
         for chord in ['=', '-', '0'] {
             window_key(&mut rt, Key::Command(chord), command());
         }
-        assert_eq!(rt.state.app_config.ui.fonts.code.size, size, "{name}: zoom");
+        assert_eq!(rt.state.effective_fonts().code.size, size, "{name}: zoom");
         assert!((case.is_open)(&rt.state), "{name}: a chord closed it");
 
-        let palette_was_open = rt.state.palette_open || rt.state.search_open;
+        let palette_was_open = rt.state.palette_open;
         window_key(&mut rt, Key::Command('k'), command());
         if palette_was_open {
             assert!(
@@ -33451,11 +26820,17 @@ fn the_windows_chords_and_menu_do_nothing_behind_a_dialog() {
         let settings_was_open = rt.state.settings.open;
         window_key(&mut rt, Key::Command(','), command());
         if settings_was_open {
-            assert!(!rt.state.settings.open, "{name}: ⌘, closes Settings");
+            assert!(rt.state.settings.open, "{name}: ⌘, waits for the question");
             continue;
         }
         assert!(!rt.state.settings.open, "{name}: ⌘, opened Settings");
         assert!((case.is_open)(&rt.state), "{name}: ⌘,");
+
+        if has_command_o {
+            window_key(&mut rt, Key::Command('o'), command_o);
+            assert!(rt.file_dialog().is_some(), "{name}: ⌘O");
+            assert!(!(case.is_open)(&rt.state), "{name}: the picker takes over");
+        }
     }
 }
 
@@ -33480,36 +26855,6 @@ fn an_item_of_a_menu_drawn_before_a_dialog_opened_does_nothing_behind_it() {
     assert!(!rt.state.about_open, "About");
     assert!(rt.state.workspace.is_some(), "Close Repository");
     assert!(rt.state.theme_picker_open, "an item closed the dialog");
-}
-
-#[test]
-fn the_worktree_switchers_letters_leave_chords_alone() {
-    let fx = create_fixture();
-    let mut rt = polled_window(AppState::from_config(fx.config.clone(), false));
-    settle(&mut rt);
-    let setup = SCENES
-        .iter()
-        .find(|(scene, _)| *scene == "worktrees")
-        .expect("the worktrees scene")
-        .1;
-    rt.update(|s, _| setup(s));
-    settle(&mut rt);
-    let selected = rt.state.worktree_ui.selected;
-    let ctrl = Mods {
-        ctrl: true,
-        ..Mods::default()
-    };
-    for mods in [command(), ctrl] {
-        window_key(&mut rt, Key::Text("j".into()), mods);
-    }
-    assert_eq!(
-        rt.state.worktree_ui.selected, selected,
-        "a chord moved the cursor"
-    );
-    assert!(rt.state.worktree_ui.open);
-    // The plain letter still moves it.
-    window_key(&mut rt, Key::Text("j".into()), plain());
-    assert_ne!(rt.state.worktree_ui.selected, selected);
 }
 
 #[test]
@@ -34089,7 +27434,7 @@ fn mermaid_diagrams_follow_dark_and_light_themes() {
     let system_dark = rt.state.system_dark.get();
     rt.state.theme_spec = "dark".to_string();
     rt.state.preview.panics_when_prepared = true;
-    assert!(rt.state.refresh_mermaid_theme(system_dark));
+    rt.update(|s, _| assert!(s.refresh_mermaid_theme(system_dark)));
     rt.frame(2.0 / 60.0);
     assert!(failure_note(&rt).is_some());
     assert!(
@@ -35433,6 +28778,11 @@ fn overview_rail_stays_bounded_on_twenty_thousand_line_diff() {
             net_diff_hash: "big-hash".to_string(),
             submodule: None,
             stats_pending: false,
+            whole: None,
+            before_part: Default::default(),
+            old_mode: 0,
+            new_mode: 0,
+            clean_merges: Vec::new(),
         },
         blobs: FileBlobs {
             old_text: old_text.clone(),
@@ -35454,8 +28804,10 @@ fn overview_rail_stays_bounded_on_twenty_thousand_line_diff() {
             flagged_hunks: 0,
             question_hunks: 0,
         },
+        symbols: Vec::new(),
         changed_symbols: Vec::new(),
         file_status: DerivedStatus::Unreviewed,
+        shown_reviewed: false,
         comments: Vec::new(),
         preview: DiffPreview::default(),
     };
@@ -35887,38 +29239,150 @@ fn two_far_apart_hunks_stay_colored_under_tight_budget_without_restart_loop() {
 fn for_each_scene(
     fx: &Fixture,
     dark: bool,
+    look: impl FnMut(&'static str, &mut Runtime<AppState>),
+) {
+    for_each_scene_in(fx, dark, false, look);
+}
+
+/// The same with or without the system's reduced motion, from before a scene is set up.
+fn for_each_scene_in(
+    fx: &Fixture,
+    dark: bool,
+    reduced_motion: bool,
     mut look: impl FnMut(&'static str, &mut Runtime<AppState>),
 ) {
     // Workspace scenes can share one runtime (reset by each scene setup).
     let state = AppState::from_config(fx.config.clone(), false);
     assert!(state.startup_error.is_none(), "{:?}", state.startup_error);
+    let (nav, inspector) = (state.nav_open, state.inspector_open);
     let mut rt = runtime(state, dark);
+    rt.set_system_reduced_motion(reduced_motion);
     for &(scene_name, setup) in workspace_scenes() {
-        rt.update(|s, _| setup(s));
+        rt.update(|s, _| {
+            // A scene that hides a pane, or makes it wide, does it for itself.
+            (s.nav_open, s.inspector_open) = (nav, inspector);
+            s.nav_width = crate::DEFAULT_NAV_WIDTH;
+            s.inspector_width = crate::DEFAULT_INSPECTOR_WIDTH;
+            setup(s);
+        });
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
         look(scene_name, &mut rt);
     }
 
-    // Start-page, starting, and home scenes close or hide the review, so each gets a fresh
-    // runtime (and the narrow home scene runs at its documented 760x1000 viewport).
-    for &(scene_name, setup) in SCENES.iter().filter(|(name, _)| {
-        START_PAGE_SCENES.contains(name)
-            || *name == crate::STARTING_SCENE
-            || *name == crate::HOME_SCENE
-    }) {
-        let size = if scene_name == crate::HOME_QUEUE_NARROW_SCENE {
-            (760.0, 1000.0)
+    // The others close or hide the review, so each gets a fresh runtime, and the narrow
+    // scenes of Home the narrowest window there is.
+    for &(scene_name, setup) in SCENES
+        .iter()
+        .filter(|(name, _)| !workspace_scenes().any(|(shared, _)| shared == name))
+    {
+        let narrow = [crate::HOME_NARROW_SCENE, crate::HOME_NARROW_DETAIL_SCENE];
+        let size = if narrow.contains(&scene_name) {
+            (760.0, 820.0)
         } else {
             (1320.0, 820.0)
         };
         let state = AppState::from_config(fx.config.clone(), false);
         let mut rt = Runtime::new(state, view, size, Env::new(dark, 2.0));
+        rt.set_system_reduced_motion(reduced_motion);
         rt.frame(0.0);
         rt.update(|s, _| setup(s));
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
         look(scene_name, &mut rt);
+    }
+}
+
+/// Where everything on screen is drawn.
+fn drawn_places(rt: &Runtime<AppState>) -> std::collections::BTreeMap<String, [f32; 4]> {
+    let elements = rt.elements().into_iter().filter(|e| !e.exiting);
+    let keyed = elements.filter_map(|e| Some((e.path, e.key?)));
+    keyed
+        .filter_map(|(path, key)| Some((path, rt.presented(&key)?.0)))
+        .collect()
+}
+
+/// What is drawn in another place after some time in which nothing was done.
+fn moved_since(
+    before: &std::collections::BTreeMap<String, [f32; 4]>,
+    rt: &Runtime<AppState>,
+) -> Option<String> {
+    let mut after = drawn_places(rt).into_iter();
+    after.find_map(|(path, to)| {
+        let from = before.get(&path)?;
+        let far = from
+            .iter()
+            .zip(to)
+            .any(|(from, to)| (from - to).abs() > 0.5);
+        far.then(|| format!("{path}: {from:?} to {to:?}"))
+    })
+}
+
+#[test]
+fn with_reduced_motion_nothing_moves_on_any_scene() {
+    let fx = create_fixture();
+    let mut moving = Vec::new();
+    for_each_scene_in(&fx, true, true, |scene, rt| {
+        // What comes up fades in and what was there fades out, each in its place. After that a
+        // scene stands still.
+        for _ in 0..5 {
+            rt.frame(0.2);
+        }
+        let before = drawn_places(rt);
+        for _ in 0..3 {
+            rt.frame(0.2);
+        }
+        let moved = moved_since(&before, rt);
+        if rt.animating() || moved.is_some() {
+            moving.push(format!("{scene}: {moved:?}"));
+        }
+    });
+    assert!(moving.is_empty(), "{}", moving.join("\n"));
+}
+
+#[test]
+fn with_reduced_motion_what_is_opened_is_there_at_once() {
+    let fx = create_fixture();
+    let mut rt = window_runtime(AppState::from_config(fx.config.clone(), false));
+    rt.set_system_reduced_motion(true);
+    frames(&mut rt);
+    type Step = (&'static str, fn(&mut AppState));
+    let steps: [Step; 10] = [
+        ("the side panel", |s| s.toggle_side_panel()),
+        ("the list", |s| s.toggle_file_list()),
+        ("the Outline", |s| s.toggle_outline()),
+        ("the Overview", |s| {
+            s.show_tab(crate::frame_ui::WindowTab::Overview, None)
+        }),
+        ("the changes", |s| {
+            s.show_tab(crate::frame_ui::WindowTab::Changes, None)
+        }),
+        ("the palette", |s| s.palette_open = true),
+        ("a question", |s| {
+            s.palette_open = false;
+            s.open_about_modal();
+        }),
+        ("Settings", |s| {
+            s.close_about_modal();
+            s.open_settings();
+        }),
+        ("Home", |s| {
+            s.close_settings();
+            s.toggle_home();
+        }),
+        ("the review", |s| s.toggle_home()),
+    ];
+    for (what, step) in steps {
+        rt.update(|s, _| step(s));
+        // One frame that lays it out, and one that knows what was measured.
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let before = drawn_places(&rt);
+        for _ in 0..3 {
+            rt.frame(0.2);
+        }
+        assert_eq!(moved_since(&before, &rt), None, "{what} moved");
+        assert!(!rt.animating(), "{what} is still moving");
     }
 }
 
@@ -35961,8 +29425,8 @@ fn audit_finding_is_meant(issue: &rune::A11yIssue) -> bool {
     match issue.rule {
         rune::A11yAuditRule::FocusRoleMismatch => match key {
             // The panes hold the keyboard themselves and are named groups.
-            "diff-pane" | "diff-pane-empty" | "file-navigator" | "inspector-drawer"
-            | "overview-rail" => true,
+            "diff-pane" | "diff-pane-empty" | "overview-pane" | "file-navigator"
+            | "inspector-drawer" | "overview-rail" | "home" | "settings-page" => true,
             // Picked with the composer's own keys while its text field keeps the keyboard.
             "composer-blocking-toggle" => true,
             _ if key.starts_with("composer-tag-") => true,
@@ -35970,11 +29434,13 @@ fn audit_finding_is_meant(issue: &rune::A11yIssue) -> bool {
             "control" => issue.role == "check-box",
             _ => false,
         },
-        // A row is named by what it opens and not by every figure and button in it.
+        // A row, or the card of a thread or a comment, is named by what it opens and not by every
+        // figure, button and line of text in it.
         rune::A11yAuditRule::LabelInNameMismatch => {
-            let recent = key.strip_prefix("start-recent-");
-            recent.is_some_and(|index| index.parse::<usize>().is_ok())
-                || (key.starts_with("start-queue-row-") && !key.ends_with("-snooze"))
+            key.starts_with("home-row-")
+                || key.starts_with("repository-")
+                || key.starts_with("overview-comment-")
+                || key.starts_with("pr-thread-")
         }
         _ => false,
     }
@@ -36231,11 +29697,10 @@ fn difference_image_uses_gpu_only_pixels_and_recovers_on_reload() {
 
     // An eviction signaled while the Difference canvas is covered or hidden must NOT consume the
     // reload latch; it defers until the canvas is visible again and then reloads cleanly.
-    for cover in ["start-page", "queue-page", "source-mode"] {
+    for cover in ["home", "source-mode"] {
         assert!(rt.state.preview.compare.trigger_difference_reload());
         match cover {
-            "start-page" => rt.state.start_page_open = true,
-            "queue-page" => rt.state.queue.page.open = true,
+            "home" => rt.state.home.open = true,
             "source-mode" => rt.state.main_view_mode = MainViewMode::Source,
             _ => unreachable!(),
         }
@@ -36249,8 +29714,7 @@ fn difference_image_uses_gpu_only_pixels_and_recovers_on_reload() {
             "covered ({cover}) must keep reload deferred"
         );
         match cover {
-            "start-page" => rt.state.start_page_open = false,
-            "queue-page" => rt.state.queue.page.open = false,
+            "home" => rt.state.home.open = false,
             "source-mode" => rt.state.main_view_mode = MainViewMode::Diff,
             _ => unreachable!(),
         }
@@ -36429,7 +29893,7 @@ fn csv_and_tsv_preview_virtualizes_rows_scrolls_horizontally_and_handles_edge_ca
     rt.frame(1.0 / 60.0);
     assert!(rt.find("settings-preview-html").is_some());
     assert!(rt.find("settings-preview-table").is_some());
-    rt.update(|s, _| s.cancel_settings());
+    rt.update(|s, _| s.close_settings());
 
     // Open wide 200-row CSV and toggle Preview.
     rt.update(|s, _| {
@@ -36696,13 +30160,10 @@ fn a_changed_image_whose_preview_fails_gives_its_keys_back() {
     assert!(failure_note(&rt).is_some());
     assert!(!rt.state.comparison_showing());
     assert!(!rt.state.preview.compare.holds_difference());
-    window_key(&mut rt, Key::Text("2".into()), plain());
+    // `<` moves nothing of a picture that is not there, and the tabs answer.
+    window_key(&mut rt, Key::Text("<".into()), shift());
     window_key(&mut rt, Key::Text("1".into()), plain());
-    assert_eq!(
-        rt.state.inspector_tab,
-        glintdiff_core::workspace_view::InspectorTab::Comments
-    );
-    assert!(rt.state.inspector_open);
+    assert_eq!(rt.state.tab(), crate::frame_ui::WindowTab::Overview);
 }
 
 fn quit_window_runtime(state: AppState) -> Runtime<AppState> {
@@ -36795,7 +30256,7 @@ fn quit_defers_for_every_unsaved_draft_kind_and_lists_it_in_the_modal() {
     let fx = create_fixture();
 
     type DraftCase = (&'static str, &'static str, fn(&mut AppState));
-    let cases: [DraftCase; 7] = [
+    let cases: [DraftCase; 9] = [
         ("comment draft", "The comment you are writing", |s| {
             s.open_composer(None, None);
             s.composer_body = rune::TextEdit::new("Draft comment");
@@ -36838,18 +30299,31 @@ fn quit_defers_for_every_unsaved_draft_kind_and_lists_it_in_the_modal() {
             },
         ),
         (
-            "dirty settings",
-            "The settings you changed and have not saved",
-            |s| {
-                s.open_settings();
-                s.settings.draft.diff.context_lines += 2;
-            },
+            "text Settings cannot use",
+            "What you typed in Settings and is not applied",
+            type_a_raw_key,
         ),
         (
             "pattern draft",
             "The issue tracker pattern you are adding",
             |s| {
                 s.patterns_ui.form.draft.prefix = "PROJ-".into();
+            },
+        ),
+        (
+            "changed pattern",
+            "The issue tracker pattern you are editing",
+            |s| {
+                s.patterns_ui.form.draft.prefix = "PROJ-".into();
+                s.patterns_ui.form.draft.editing = Some("PROJ-".into());
+            },
+        ),
+        (
+            "name of a view",
+            "The name of the view you are saving",
+            |s| {
+                s.queue.save_view = Some(Default::default());
+                s.queue.save_view_name = rune::TextEdit::new("Passing CI");
             },
         ),
     ];
@@ -37191,7 +30665,7 @@ fn quit_confirm_allows_follow_up_quit_once_active_task_finishes_and_restores_pub
     let mut rt = quit_window_runtime(AppState::from_config(fx.config.clone(), false));
     settle(&mut rt);
 
-    // 1. Focus returns to publish summary input when cancelling quit over the publish dialog.
+    // 1. Focus returns to publish summary input when cancelling quit over Finish review.
     rt.update(|s, _| {
         s.external.pull_request = Some(sample_pull_request());
         s.open_publish_modal();
@@ -37283,15 +30757,15 @@ fn quit_confirm_discard_clears_all_unsaved_draft_kinds_for_handoff_reconsultatio
                 .runner_mut(AssistantMode::Code)
                 .hold_busy_for_tests(),
         );
-        s.open_settings();
-        s.settings.draft.diff.context_lines += 2;
+        type_a_raw_key(s);
         s.patterns_ui.form.draft.prefix = "PROJ-".into();
     });
     let held_ask = held_ask.unwrap();
     let held_code = held_code.unwrap();
     frames(&mut rt);
 
-    assert_eq!(rt.state.unsaved_drafts().len(), 8);
+    assert_eq!(rt.state.unsaved_drafts().len(), 7);
+    assert!(rt.state.settings.has_unused_text());
     assert_eq!(
         rt.request_quit(rune::QuitReason::Update),
         rune::QuitResponse::Defer
@@ -38277,149 +31751,20 @@ mod updates_loopback_tests {
             "Diagnostics note must be honest about opt-in update checks: {DIAGNOSTICS_NOTE}"
         );
 
-        // Settings -> General -> Updates exposes manual/auto and stable/prerelease controls
-        // and tracks changes through ChangeTracker.
+        // Settings -> General has both, and what is chosen there is what checks go by.
         rt.update(|s, _| {
             s.close_about_modal();
             s.open_settings();
-            s.settings.draft.updates.check = UpdateCheckMode::Auto;
-            s.settings.draft.updates.channel = UpdateChannel::Prerelease;
         });
-        frames(&mut rt);
-        assert!(
-            matches!(
-                rt.state.settings.tracker.state(
-                    &rt.state.settings.draft,
-                    &rt.state.settings.providers,
-                    glintdiff_core::settings_changes::SettingId::UpdatesCheck,
-                ),
-                glintdiff_core::settings_changes::SettingState::Unsaved(_)
-            ),
-            "UpdatesCheck should be tracked as Unsaved"
-        );
-        assert!(
-            matches!(
-                rt.state.settings.tracker.state(
-                    &rt.state.settings.draft,
-                    &rt.state.settings.providers,
-                    glintdiff_core::settings_changes::SettingId::UpdatesChannel,
-                ),
-                glintdiff_core::settings_changes::SettingState::Unsaved(_)
-            ),
-            "UpdatesChannel should be tracked as Unsaved"
+        settle(&mut rt);
+        click_shown(&mut rt, "settings-updates-check-choice/segment1");
+        click_shown(&mut rt, "settings-updates-channel-choice/segment1");
+        assert_eq!(rt.state.app_config.updates.check, UpdateCheckMode::Auto);
+        assert_eq!(
+            rt.state.app_config.updates.channel,
+            UpdateChannel::Prerelease
         );
     }
-}
-
-#[test]
-fn settings_open_at_general_with_the_updates_and_the_workspace() {
-    use crate::settings::SettingsSection;
-
-    let fx = create_fixture();
-    let state = font_app(&fx, glintdiff_core::config::AppConfig::default());
-    let mut rt = runtime(state, true);
-    rt.update(|s, _| {
-        // Another section last time: Settings still opens at General.
-        s.open_settings();
-        s.settings.section = SettingsSection::Diff;
-        s.cancel_settings();
-        s.open_settings();
-    });
-    rt.frame(1.0 / 60.0);
-    assert_eq!(SettingsSection::ALL[0], SettingsSection::General);
-    assert_eq!(rt.state.settings.section, SettingsSection::General);
-    for key in [
-        "settings-nav-general",
-        "settings-updates-check",
-        "settings-updates-channel",
-        "settings-updates-now",
-        "settings-toggle-recent",
-        "settings-toggle-terminal-mouse",
-    ] {
-        assert!(rt.find(key).is_some(), "General is missing {key}");
-    }
-    for key in [
-        "settings-toggle-inspector",
-        "settings-renderer",
-        "settings-toggle-review-queue",
-        "settings-review-queue-refresh",
-        "settings-subsection-theme-window",
-    ] {
-        assert!(rt.find(key).is_none(), "General shows {key}");
-    }
-    let shown = drawn_text(&rt);
-    assert!(
-        shown.contains("Updates") && shown.contains("Workspace"),
-        "{shown}"
-    );
-    // General's mark is the vector gear, never the text gear that draws too small: the one
-    // text gear on screen is the title bar's Settings button.
-    assert_eq!(shown.matches('⚙').count(), 1, "{shown}");
-    assert!(SettingsSection::General.glyph().is_empty());
-
-    // Appearance keeps how the app looks; the Review Queue section starts with the queue.
-    rt.update(|s, _| s.settings.section = SettingsSection::Appearance);
-    rt.frame(2.0 / 60.0);
-    assert!(rt.find("settings-toggle-inspector").is_some());
-    assert!(rt.find("settings-renderer").is_some());
-    assert!(rt.find("settings-updates-check").is_none());
-    assert!(rt.find("settings-toggle-recent").is_none());
-    assert!(rt.find("settings-toggle-review-queue").is_none());
-    rt.update(|s, _| s.settings.section = SettingsSection::QueueViews);
-    rt.frame(3.0 / 60.0);
-    assert!(rt.find("settings-toggle-review-queue").is_some());
-    assert!(rt.find("settings-review-queue-refresh").is_some());
-    assert_eq!(
-        SettingsSection::QueueViews.label(),
-        glintdiff_core::review_queue::view_settings::SECTION_LABEL
-    );
-    assert!(drawn_text(&rt).contains("Review Queue"));
-}
-
-#[test]
-fn reset_section_resets_only_the_settings_of_that_section() {
-    use glintdiff_core::config::{AppConfig, UpdateChannel, UpdateCheckMode};
-
-    use crate::settings::SettingsSection;
-
-    let fx = create_fixture();
-    let mut rt = runtime(font_app(&fx, AppConfig::default()), true);
-    let edit = |s: &mut AppState| {
-        s.settings.draft.updates.check = UpdateCheckMode::Auto;
-        s.settings.draft.updates.channel = UpdateChannel::Prerelease;
-        s.settings.draft.ui.remember_recent_repositories = false;
-        s.settings.draft.ui.terminal_mouse = false;
-        s.settings.draft.ui.inspector_open = !s.settings.draft.ui.inspector_open;
-        s.settings.draft.review_queue.enabled = true;
-        s.settings.draft.review_queue.refresh_after_minutes = 30;
-    };
-    rt.update(|s, _| {
-        s.open_settings();
-        edit(s);
-    });
-    rt.frame(1.0 / 60.0);
-    assert_eq!(text_of_key(&rt, "settings-nav-general-unsaved"), "✱4");
-    assert_eq!(text_of_key(&rt, "settings-nav-views-unsaved"), "✱2");
-
-    // Appearance's reset leaves the updates, the recent list, the mouse and the queue alone.
-    rt.update(|s, _| s.reset_settings_section(SettingsSection::Appearance, true));
-    let draft = rt.state.settings.draft.clone();
-    assert_eq!(draft.updates.check, UpdateCheckMode::Auto);
-    assert!(!draft.ui.remember_recent_repositories && !draft.ui.terminal_mouse);
-    assert!(draft.review_queue.enabled);
-    assert_eq!(draft.review_queue.refresh_after_minutes, 30);
-
-    // General's resets those four and nothing else.
-    rt.update(|s, _| s.reset_settings_section(SettingsSection::General, true));
-    let draft = rt.state.settings.draft.clone();
-    assert_eq!(draft.updates, AppConfig::default().updates);
-    assert!(draft.ui.remember_recent_repositories && draft.ui.terminal_mouse);
-    assert!(draft.review_queue.enabled);
-
-    // The Review Queue's turns the queue off and puts the refresh back.
-    rt.update(|s, _| s.reset_settings_section(SettingsSection::QueueViews, true));
-    let draft = rt.state.settings.draft.clone();
-    assert_eq!(draft.review_queue, AppConfig::default().review_queue);
 }
 
 #[test]
@@ -38467,8 +31812,8 @@ fn the_menu_bar_opens_settings_at_general() {
     // Picking it opens Settings at General, also after another section was shown last.
     rt.update(|s, _| {
         s.open_settings();
-        s.settings.section = SettingsSection::Assistant;
-        s.cancel_settings();
+        s.show_settings_section(SettingsSection::Assistant);
+        s.close_settings();
     });
     rt.update(|s, tx| assert!(item.invoke(s, tx)));
     rt.frame(1.0 / 60.0);
@@ -38476,18 +31821,19 @@ fn the_menu_bar_opens_settings_at_general() {
     assert_eq!(rt.state.settings.section, SettingsSection::General);
     assert!(rt.find("settings-updates-check").is_some());
 
-    // While a dialog is open (Settings itself, here) the item waits, and picking it anyway
-    // changes nothing.
+    // While a dialog is open the item waits, and picking it anyway changes nothing.
+    rt.update(|s, _| {
+        s.close_settings();
+        s.open_about_modal();
+    });
     let items = menu_items(&rt.state.file_menu());
     let item = items
         .iter()
         .find(|item| item.item_id() == SETTINGS_MENU_ID)
         .unwrap();
     assert!(!item.is_enabled());
-    rt.update(|s, _| s.settings.section = SettingsSection::Diff);
     rt.update(|s, tx| {
         item.invoke(s, tx);
     });
-    assert!(rt.state.settings.open);
-    assert_eq!(rt.state.settings.section, SettingsSection::Diff);
+    assert!(!rt.state.settings.open);
 }

@@ -322,13 +322,9 @@ impl OverviewRailUi {
 }
 
 impl AppState {
-    /// Whether the overview rail is enabled (live-previews the Settings draft while open).
+    /// Whether the overview rail is shown beside the diff and the source.
     pub fn overview_rail_enabled(&self) -> bool {
-        if self.settings.open {
-            self.settings.draft.diff.overview_rail
-        } else {
-            self.app_config.diff.overview_rail
-        }
+        self.app_config.diff.overview_rail
     }
 
     /// Ensures `self.overview_rail` holds up-to-date [`OverviewMarks`] for the current file,
@@ -430,6 +426,10 @@ impl AppState {
                     let idx = builder.push_row(comment_weight(comment), None, line);
                     builder.push_tick(idx, TickKind::Comment, line);
                 }
+                // A suggestion has its height here and no mark: it is no comment yet.
+                DiffRow::FileSuggestion { .. } | DiffRow::LineSuggestion { .. } => {
+                    builder.push_row(if weighted { 5 } else { 1 }, None, None);
+                }
                 DiffRow::LineThread { thread, .. } => {
                     let line = rows
                         .thread_of_row(*row)
@@ -503,7 +503,7 @@ impl AppState {
                 DiffRow::HunkHeader { .. } => {
                     builder.push_row(if weighted { 2 } else { 1 }, None, None);
                 }
-                DiffRow::Gap { .. } => {
+                DiffRow::Gap { .. } | DiffRow::NextFile => {
                     builder.push_row(1, None, None);
                 }
             }
@@ -525,8 +525,8 @@ impl AppState {
         let line_count = lines.len();
         let weighted = columns > 0;
         // Only overlay the review's diff, comments, and PR threads when Source view shows the
-        // review's head revision — never when peeled back to an older commit or browsing a ref.
-        let matches_review_head = self.source_rev.is_none() && !self.is_read_only_browse();
+        // review's head revision — never when peeled back to an older commit.
+        let matches_review_head = self.source_rev.is_none();
         let focused_match = if matches_review_head {
             self.focused.as_ref().filter(|f| f.stat.path == source.path)
         } else {

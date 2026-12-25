@@ -463,6 +463,30 @@ fn a_commit_detail_has_its_message_trailers_parents_and_files() {
     assert_eq!(detail.pull_request.as_ref().unwrap().key, "#42");
 }
 
+/// The refs of the repository are read once for the commits that are opened one after another,
+/// and again when the review is.
+#[test]
+fn the_names_at_a_commit_are_the_ones_of_when_the_review_was_read() {
+    let dir = history_repo();
+    let target = DiffTarget::BranchAndWorkingTree;
+    let mut ws = ReviewWorkspace::open(dir.path(), None, target).unwrap();
+    let query = CommitLogQuery::default();
+    let page = ws.commit_log(&query, None, &links()).unwrap();
+    let oid = page.entries[0].oid.clone();
+    git(dir.path(), &["branch", "made-later", &oid]);
+    let named = |ws: &ReviewWorkspace| {
+        let detail = ws.commit_detail(&oid, &links()).unwrap();
+        let page = ws.commit_log(&query, None, &links()).unwrap();
+        let of = |refs: &[glintdiff_core::history::RefDecoration]| {
+            refs.iter().any(|name| name.name == "made-later")
+        };
+        (of(&detail.refs), of(&page.entries[0].refs))
+    };
+    assert_eq!(named(&ws), (false, false));
+    ws.reload(None).unwrap();
+    assert_eq!(named(&ws), (true, true));
+}
+
 #[test]
 fn a_file_history_follows_a_rename_and_pages() {
     let dir = tempfile::tempdir().unwrap();
@@ -801,6 +825,27 @@ fn the_dossier_names_what_the_file_is_and_who_wrote_it() {
     assert!(dossier.contributors.iter().any(|c| c.name == "Ada"));
     // Every `Co-authored-by` counts, not only the first.
     assert!(dossier.contributors.iter().any(|c| c.name == "Grace"));
+}
+
+#[test]
+fn a_dossier_of_an_older_commit_is_of_the_file_as_it_was_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    init(repo);
+    write(repo, "old.txt", "one\ntwo\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "Add it"]);
+    write(repo, "old.txt", "one\n");
+    git(repo, &["commit", "-am", "Shorten it"]);
+    git(repo, &["mv", "old.txt", "new.txt"]);
+    git(repo, &["commit", "-m", "Rename it"]);
+    let ws = ReviewWorkspace::open(repo, None, DiffTarget::BranchAndWorkingTree).unwrap();
+    // The working tree has no file of that name any more.
+    for (rev, lines, commits) in [("HEAD~1", 1, 2), ("HEAD~2", 2, 1)] {
+        let dossier = ws.file_dossier("old.txt", Some(rev), &links()).unwrap();
+        assert_eq!(dossier.lines, Some(lines), "{rev}");
+        assert_eq!(dossier.commits.len(), commits, "{rev}");
+    }
 }
 
 #[test]

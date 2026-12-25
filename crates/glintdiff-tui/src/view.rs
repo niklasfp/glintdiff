@@ -15,6 +15,7 @@ use glintdiff_core::comment_time::Clock;
 use glintdiff_core::diff::{DiffLine, DiffLineKind};
 use glintdiff_core::git::FileChangeStat;
 use glintdiff_core::pull_request::review_title;
+use glintdiff_core::review_scope::RangePart;
 use glintdiff_core::review_threads::{self, CommentFilter, CommentItem, ShownThread};
 use glintdiff_core::search::{InFileFind, TextMatch};
 use glintdiff_core::store::{CommentState, DiffSide, ReviewComment};
@@ -81,7 +82,8 @@ pub fn render(model: &mut AppModel, frame: &mut Frame<'_>) {
 
     // The frame is complete: note which of its cells are links.
     model.links.end_frame(frame.buffer_mut());
-    crate::code_mode_view::card_drawn(model, std::time::Instant::now());
+    let now = model.card_clock.now();
+    crate::code_mode_view::card_drawn(model, now);
 }
 
 fn render_header(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
@@ -119,7 +121,12 @@ fn render_header(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
         Span::styled(model.context.base_ref.clone(), Style::default().fg(t.warn)),
     ];
     // The target's name. The read-only badge belongs to Repo View's snapshot review only.
-    let target = model.target.label();
+    let target = if model.context.part.fell_back() {
+        // A part was asked for and there is none: the whole is shown, and named.
+        model.target.with_part(RangePart::All).label()
+    } else {
+        model.target.label()
+    };
     let target_label = if view == WorkspaceView::Repo && !model.target.is_checked_out() {
         format!("{target} · read-only")
     } else {
@@ -222,7 +229,7 @@ fn render_header(model: &AppModel, frame: &mut Frame<'_>, area: Rect) {
         format!(
             " {} ",
             glintdiff_core::workspace_view::repo_chip_label(
-                s.total_files,
+                s.shown_files,
                 s.total_additions,
                 s.total_deletions
             )
@@ -635,7 +642,7 @@ fn render_navigator(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     let mut spans = vec![
                         Span::raw(indent),
                         Span::styled(
-                            format!("{} ", entry.status.badge()),
+                            format!("{} ", entry.badge()),
                             Style::default()
                                 .fg(status_color)
                                 .add_modifier(Modifier::BOLD),
@@ -715,7 +722,7 @@ fn render_navigator(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                 let mut spans = vec![
                     Span::raw(indent),
                     Span::styled(
-                        format!("{} ", entry.status.badge()),
+                        format!("{} ", entry.badge()),
                         Style::default()
                             .fg(status_color)
                             .add_modifier(Modifier::BOLD),
@@ -3189,6 +3196,9 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     "               S Save the view with the filter as a view   E Edit the views in Settings",
                 ),
                 Line::raw(
+                    "               While filtering: ? List the filters   Tab Complete or put right   ↑/↓ Choose   Enter Take or keep",
+                ),
+                Line::raw(
                     "               z Snooze (until it changes or tomorrow)   u Bring back   N Next in the queue (in a review)",
                 ),
                 Line::raw(
@@ -3598,7 +3608,8 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
             pr_title,
             verdict,
             summary_body,
-            draft_inline_count,
+            shown,
+            outside,
             defaults,
         } => {
             let verdict_color = match verdict {
@@ -3648,7 +3659,7 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                 Line::from(vec![
                     Span::styled(" Comments:  ", Style::default().fg(t.muted)),
                     Span::styled(
-                        defaults.sending_line(*draft_inline_count),
+                        defaults.sending_line(shown.comments.len()),
                         Style::default().fg(t.warn),
                     ),
                 ]),
@@ -3668,6 +3679,12 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     Style::default().fg(t.muted),
                 ),
             ];
+            if let Some(sentence) = outside {
+                lines.insert(
+                    3,
+                    Line::styled(format!(" {sentence}"), Style::default().fg(t.warn)),
+                );
+            }
             // Why the dialog opened on its verdict, and a warning while it approves anyway.
             let mut extra = Vec::new();
             if let Some(reason) = defaults.reason() {
@@ -4017,7 +4034,8 @@ pub(crate) fn render_horizontal_scrollbar(
     frame.render_stateful_widget(scrollbar, track, &mut state);
 }
 
-/// What changed in a navigator row, after its name: the line counts of a file, the short
+/// What changed in a navigator row, after its name: the line counts of a file, or what it is
+/// where its lines are not counted (`Image`, `Binary`, the size of a very large one), the short
 /// ids of a submodule pointer (`abc1234..def5678`), or both for a file that shares its path
 /// with one. `room` is the width left for it: where both ids of a moved pointer do not fit,
 /// the row names the new one only (`..def5678`).
@@ -4028,7 +4046,11 @@ fn change_spans(stat: &FileChangeStat, t: &TuiTheme, room: usize) -> Vec<Span<'s
         // The line counts are on their way: one mark where they will be.
         return vec![Span::styled(" …", Style::default().fg(t.muted))];
     }
-    if !stat.is_submodule() {
+    if let Some(said) = glintdiff_core::preview::in_place_of_counts(stat) {
+        let said = format!(" {said}");
+        used = said.len();
+        spans.push(Span::styled(said, Style::default().fg(t.muted)));
+    } else if !stat.is_submodule() {
         let added = format!(" +{}", stat.additions);
         let deleted = format!(" -{}", stat.deletions);
         used = added.len() + deleted.len();

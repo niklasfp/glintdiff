@@ -1,4 +1,4 @@
-//! The repositories opened before: the list a start page offers, and what it says about each.
+//! The repositories opened before: the list Home offers, and what it says about each.
 //!
 //! **The list** ([`RecentRepositories`]) is state, not configuration: it lives in the file
 //! [`crate::config_paths::ConfigPaths::recent_file`] names, in the per-user state directory,
@@ -18,12 +18,20 @@
 //!   the other's entries.
 //!
 //! **A glance** ([`glance`], [`GlanceRun`]) is what can be said about a listed repository
-//! without opening its review: whether the folder is still a repository, the branch it is on,
-//! and a line from its review database ([`crate::store::ReviewStore::glance`]). It reads
-//! `HEAD` and that database, read-only, and creates nothing; it never lists changes, never
-//! reads the index or the working tree and never uses the network. A caller with a window
-//! runs it on a thread ([`GlanceRun`]).
+//! without opening its review: whether the folder is still a repository, and its worktrees
+//! ([`crate::refs::list_worktrees`]) with their branches and a line each from the review
+//! database. It reads the administrative files of the repository and that database, never the
+//! index or a working tree. [`listed_repositories`] puts the list and its glances together: a
+//! repository that was opened in several of its worktrees is listed once.
+//!
+//! **What waits uncommitted** ([`uncommitted_files`], [`UncommittedRun`]) is counted for one
+//! working tree at a time. It reads the index and looks at every file of the tree, so it is
+//! apart from the glance and asked for only by a list that shows it.
+//!
+//! Both are read-only, create nothing in any repository and never use the network. A caller
+//! with a window runs them on a thread.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,7 +43,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
 use crate::git::GitRepository;
-use crate::store::{ReviewGlance, ReviewStore};
+use crate::references::LinkResolver;
+use crate::refs::{WorktreeInfo, list_worktrees};
 use crate::worker::WorkerNotify;
 
 /// The most repositories the list holds. Opening one more drops the one opened longest ago.
@@ -114,7 +123,7 @@ impl RecentRepositories {
                 .repositories
                 .into_iter()
                 .map(|entry| RecentRepository {
-                    path: PathBuf::from(entry.path),
+                    path: crate::paths::plain(PathBuf::from(entry.path)),
                     opened_at: entry.opened_at,
                 }),
         )
@@ -167,11 +176,20 @@ impl RecentRepositories {
             return Ok(Self::load(file));
         }
         let mut list = Self::load(file);
-        list.entries.retain(|e| e.path != repository);
+        // One folder reached by two paths, one of them through a link, is one entry: it keeps
+        // the path the user knows it by.
+        let folder = repository.canonicalize().ok();
+        let known = list.entries.iter().position(|e| {
+            e.path == repository || (folder.is_some() && e.path.canonicalize().ok() == folder)
+        });
+        let path = match known {
+            Some(at) => list.entries.remove(at).path,
+            None => repository.to_path_buf(),
+        };
         list.entries.insert(
             0,
             RecentRepository {
-                path: repository.to_path_buf(),
+                path,
                 opened_at: now,
             },
         );
@@ -180,11 +198,12 @@ impl RecentRepositories {
         Ok(list)
     }
 
-    /// Takes `repository` out of the list kept in `file` and returns the list as it is then.
-    pub fn forget(file: &Path, repository: &Path) -> Result<Self> {
+    /// Takes the working trees `forgotten` out of the list kept in `file` and returns the list
+    /// as it is then.
+    pub fn forget(file: &Path, forgotten: &[PathBuf]) -> Result<Self> {
         let mut list = Self::load(file);
         let before = list.entries.len();
-        list.entries.retain(|e| e.path != repository);
+        list.entries.retain(|e| !forgotten.contains(&e.path));
         if list.entries.len() != before {
             list.write(file)?;
         }
@@ -267,12 +286,12 @@ pub enum RepositoryGlance {
     NotARepository,
     /// The repository is there.
     Present {
-        /// The branch it is on, or the name its review goes by when `HEAD` is on none.
-        branch: String,
-        /// What its review database holds about the review of that branch. `None` when
-        /// there is no database, no review of the branch, or the database cannot be read
-        /// right now.
-        review: Option<ReviewGlance>,
+        /// Its common Git directory, canonical where that is possible: the same for every
+        /// worktree of it.
+        common_dir: PathBuf,
+        /// Its worktrees, the main one first. The one at the listed folder is the current
+        /// one. Empty when they cannot be read.
+        worktrees: Vec<WorktreeInfo>,
     },
 }
 
@@ -282,15 +301,7 @@ impl RepositoryGlance {
         matches!(self, Self::Present { .. })
     }
 
-    /// The line of review progress, when the review database has anything to say.
-    pub fn progress(&self) -> Option<String> {
-        match self {
-            Self::Present { review, .. } => review.as_ref().and_then(ReviewGlance::line),
-            Self::Missing | Self::NotARepository => None,
-        }
-    }
-
-    /// What a list says in place of a branch when the repository cannot be opened.
+    /// What a list says in place of the worktrees when the repository cannot be opened.
     pub fn problem(&self) -> Option<&'static str> {
         match self {
             Self::Missing => Some("Missing: the folder is not there any more"),
@@ -298,47 +309,198 @@ impl RepositoryGlance {
             Self::Present { .. } => None,
         }
     }
+
+    /// The worktrees that have a working tree to open or to say something about.
+    pub fn worktrees(&self) -> impl Iterator<Item = (&Path, &WorktreeInfo)> {
+        let all: &[WorktreeInfo] = match self {
+            Self::Present { worktrees, .. } => worktrees,
+            Self::Missing | Self::NotARepository => &[],
+        };
+        all.iter()
+            .filter_map(|worktree| Some((worktree.path.as_deref()?, worktree)))
+    }
 }
 
-/// Looks at the repository whose working tree is `path`. Reads `HEAD` and the review
-/// database, and writes nothing (see the module documentation).
+/// The repository whose working tree is `path`. The folder itself has to be the working tree:
+/// one that only lies inside another repository is not the repository that was opened.
+fn repository_at(path: &Path) -> Option<GitRepository> {
+    let git = GitRepository::discover(path).ok()?;
+    let listed = std::fs::canonicalize(path).ok()?;
+    let found = std::fs::canonicalize(git.workdir()).ok()?;
+    (listed == found).then_some(git)
+}
+
+/// Looks at the repository whose working tree is `path`, without reading its index or a
+/// working tree, and writes nothing (see the module documentation).
 pub fn glance(path: &Path) -> RepositoryGlance {
     if !path.is_dir() {
         return RepositoryGlance::Missing;
     }
-    let Ok(git) = GitRepository::discover(path) else {
+    let Some(git) = repository_at(path) else {
         return RepositoryGlance::NotARepository;
     };
-    // The folder itself has to be the working tree: one that only lies inside another
-    // repository is not the repository that was opened.
-    let same = match (
-        std::fs::canonicalize(path),
-        std::fs::canonicalize(git.workdir()),
-    ) {
-        (Ok(listed), Ok(found)) => listed == found,
-        _ => false,
-    };
-    if !same {
-        return RepositoryGlance::NotARepository;
+    let common_dir = git.git_common_dir();
+    RepositoryGlance::Present {
+        common_dir: crate::paths::resolved(common_dir).unwrap_or_else(|_| common_dir.to_path_buf()),
+        // The list links no issue keys, so it needs none of the repository's patterns.
+        worktrees: list_worktrees(&git, &LinkResolver::default()).unwrap_or_default(),
     }
-    let branch = git.head_branch_name();
-    let review = ReviewStore::glance(&ReviewStore::default_db_path(git.git_common_dir()), &branch)
-        .filter(|review| !review.is_empty());
-    RepositoryGlance::Present { branch, review }
 }
 
-/// Glances at several repositories on a background thread, for a caller that must not wait:
-/// the answers arrive one by one, in the order of the paths.
-pub struct GlanceRun {
-    answers: mpsc::Receiver<(PathBuf, RepositoryGlance)>,
+/// How many files are not committed in the working tree at `path`: staged, changed and
+/// untracked ones, a renamed file once. `None` when that cannot be told. Read-only.
+pub fn uncommitted_files(path: &Path) -> Option<usize> {
+    repository_at(path)?.uncommitted_files().ok()
+}
+
+/// The words for a count of [`uncommitted_files`].
+pub fn uncommitted_text(count: usize) -> String {
+    match count {
+        0 => "clean".to_string(),
+        1 => "1 file uncommitted".to_string(),
+        n => format!("{n} files uncommitted"),
+    }
+}
+
+/// A repository as Home lists it: once, however many of its worktrees were opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedRepository {
+    pub name: String,
+    /// Where it is: its main working tree, its Git directory when it is bare, or the folder
+    /// that was opened while it has not been looked at.
+    pub path: PathBuf,
+    /// When one of its worktrees was last opened.
+    pub opened_at: DateTime<Utc>,
+    /// The entries of the list it stands for, the most recent first. Never empty: removing it
+    /// from the list removes all of them.
+    pub entries: Vec<PathBuf>,
+    /// What was seen of it, once somebody looked.
+    pub glance: Option<RepositoryGlance>,
+}
+
+/// The repositories of `list` in its order, each with what `glances` holds about it. Entries
+/// that are worktrees of one repository become one, at the place of the most recent, also
+/// those not looked at yet that a worktree of it names.
+pub fn listed_repositories(
+    list: &RecentRepositories,
+    glances: &HashMap<PathBuf, RepositoryGlance>,
+) -> Vec<ListedRepository> {
+    // The repository each working tree belongs to, as far as somebody looked.
+    let mut repository_of: HashMap<&Path, &Path> = HashMap::new();
+    for glance in list.entries().iter().filter_map(|e| glances.get(&e.path)) {
+        if let Some(common_dir) = common_dir_of(glance) {
+            repository_of.extend(glance.worktrees().map(|(path, _)| (path, common_dir)));
+        }
+    }
+    let mut listed: Vec<ListedRepository> = Vec::new();
+    // Where each repository is in `listed`, by its common Git directory.
+    let mut places: HashMap<&Path, usize> = HashMap::new();
+    for entry in list.entries() {
+        let glance = glances.get(&entry.path);
+        let repository = match glance {
+            Some(glance) => common_dir_of(glance),
+            None => repository_of.get(entry.path.as_path()).copied(),
+        };
+        let at = match repository {
+            Some(common_dir) => *places.entry(common_dir).or_insert(listed.len()),
+            None => listed.len(),
+        };
+        if at == listed.len() {
+            listed.push(ListedRepository {
+                name: entry.name(),
+                path: entry.path.clone(),
+                opened_at: entry.opened_at,
+                entries: Vec::new(),
+                glance: None,
+            });
+        }
+        let known = &mut listed[at];
+        known.entries.push(entry.path.clone());
+        // What is said of it comes from the most recent entry that was looked at.
+        if known.glance.is_none() {
+            known.glance = glance.cloned();
+            if let Some(RepositoryGlance::Present {
+                common_dir,
+                worktrees,
+            }) = glance
+            {
+                (known.name, known.path) = name_and_place(common_dir, worktrees, entry);
+            }
+        }
+    }
+    listed
+}
+
+fn common_dir_of(glance: &RepositoryGlance) -> Option<&Path> {
+    match glance {
+        RepositoryGlance::Present { common_dir, .. } => Some(common_dir),
+        RepositoryGlance::Missing | RepositoryGlance::NotARepository => None,
+    }
+}
+
+/// What a repository is called and where it is, whichever of its worktrees was opened.
+fn name_and_place(
+    common_dir: &Path,
+    worktrees: &[WorktreeInfo],
+    entry: &RecentRepository,
+) -> (String, PathBuf) {
+    let main = worktrees.iter().find(|w| w.is_main);
+    match main {
+        Some(WorktreeInfo {
+            path: Some(path), ..
+        }) => (repository_name(path), path.clone()),
+        // A bare repository is called after its folder: `platform.git`, or `platform/.bare`.
+        Some(_) => {
+            let folder = repository_name(common_dir);
+            let name = match folder.strip_suffix(".git").unwrap_or(&folder) {
+                name if name.is_empty() || name.starts_with('.') => {
+                    common_dir.parent().map(repository_name).unwrap_or(folder)
+                }
+                name => name.to_string(),
+            };
+            (name, common_dir.to_path_buf())
+        }
+        None => (entry.name(), entry.path.clone()),
+    }
+}
+
+/// Asks one thing about each of several folders on a background thread, for a caller that
+/// must not wait: the answers arrive one by one, in the order of the folders.
+pub struct FolderRun<T> {
+    answers: mpsc::Receiver<(PathBuf, T)>,
     notify: Arc<OnceLock<WorkerNotify>>,
 }
 
+/// Glances at several repositories ([`glance`]).
+pub type GlanceRun = FolderRun<RepositoryGlance>;
+
+/// Counts what waits uncommitted in several working trees ([`uncommitted_files`]).
+pub type UncommittedRun = FolderRun<Option<usize>>;
+
 impl GlanceRun {
-    /// Starts glancing at `paths`. `notify`, when given, is called on the thread after each
-    /// answer, so a caller that sleeps until something happens can take it. Dropping the run
-    /// stops the thread after the repository it is looking at.
+    /// Starts glancing at the repositories of `paths`. For `notify` see [`FolderRun`].
     pub fn start(paths: Vec<PathBuf>, notify: Option<WorkerNotify>) -> Self {
+        Self::ask("glintdiff-recent", paths, notify, glance)
+    }
+}
+
+impl UncommittedRun {
+    /// Starts counting in the working trees at `paths`.
+    pub fn start(paths: Vec<PathBuf>, notify: Option<WorkerNotify>) -> Self {
+        Self::ask("glintdiff-uncommitted", paths, notify, uncommitted_files)
+    }
+}
+
+impl<T: Send + 'static> FolderRun<T> {
+    /// `notify`, when given, is called on the thread after each answer, so a caller that
+    /// sleeps until something happens can take it. Dropping the run stops the thread after the
+    /// folder it is looking at.
+    fn ask(
+        thread_name: &str,
+        paths: Vec<PathBuf>,
+        notify: Option<WorkerNotify>,
+        question: fn(&Path) -> T,
+    ) -> Self {
         let (tx, answers) = mpsc::channel();
         let slot = Arc::new(OnceLock::new());
         if let Some(notify) = notify {
@@ -347,10 +509,10 @@ impl GlanceRun {
         let thread_notify = Arc::clone(&slot);
         // Without a thread there are no answers, which a list shows as rows without details.
         let _ = thread::Builder::new()
-            .name("glintdiff-recent".to_string())
+            .name(thread_name.to_string())
             .spawn(move || {
                 for path in paths {
-                    let answer = glance(&path);
+                    let answer = question(&path);
                     if tx.send((path, answer)).is_err() {
                         break;
                     }
@@ -365,21 +527,21 @@ impl GlanceRun {
         }
     }
 
-    /// Has `notify` called on the glance thread after every answer from now on, and once now
-    /// in case answers arrived before the caller had a waker.
+    /// Has `notify` called on the thread after every answer from now on, and once now in case
+    /// answers arrived before the caller had a waker.
     pub fn set_notify(&self, notify: WorkerNotify) {
         let _ = self.notify.set(notify.clone());
         notify();
     }
 
     /// The answers that have arrived since the last call.
-    pub fn poll(&self) -> Vec<(PathBuf, RepositoryGlance)> {
+    pub fn poll(&self) -> Vec<(PathBuf, T)> {
         self.answers.try_iter().collect()
     }
 
     /// Waits for every answer that is still to come: for a caller that shows the result and
     /// not the list filling in (a headless render, a test).
-    pub fn wait(self) -> Vec<(PathBuf, RepositoryGlance)> {
+    pub fn wait(self) -> Vec<(PathBuf, T)> {
         self.answers.iter().collect()
     }
 }
@@ -391,7 +553,7 @@ mod tests {
     use chrono::TimeZone;
 
     use super::*;
-    use crate::store::{AnchorKind, DiffSide, NewComment, ReviewStatus};
+    use crate::store::{AnchorKind, DiffSide, NewComment, ReviewGlance, ReviewStatus, ReviewStore};
 
     fn at(minute: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 1, 5, 9, minute, 0).unwrap()
@@ -426,6 +588,35 @@ mod tests {
         repo
     }
 
+    /// Only a path of Windows has a second form.
+    #[cfg(windows)]
+    #[test]
+    fn an_entry_stored_as_a_resolved_path_is_read_as_one_writes_it_and_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("recent.json");
+        let entry = |path: &str| serde_json::json!({"path": path, "opened_at": at(1).to_rfc3339()});
+        let list = serde_json::json!({
+            "version": FILE_VERSION,
+            "repositories": [
+                entry(r"\\?\C:\work\repo"),
+                entry(r"C:\work\other"),
+                entry(r"C:\work\repo"),
+            ],
+        });
+        std::fs::write(&file, list.to_string()).unwrap();
+        assert_eq!(
+            RecentRepositories::load(&file).paths(),
+            [r"C:\work\repo", r"C:\work\other"].map(PathBuf::from)
+        );
+    }
+
+    /// The branch of the worktree that was looked at, and the line about its review.
+    fn current(glance: &RepositoryGlance) -> (String, Option<String>) {
+        let (_, worktree) = glance.worktrees().find(|(_, w)| w.is_current).unwrap();
+        let review = worktree.glance.as_ref().and_then(ReviewGlance::line);
+        (worktree.head_label(), review)
+    }
+
     /// Every file under `dir`, as paths relative to it, sorted.
     fn files_under(dir: &Path) -> Vec<String> {
         fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
@@ -434,7 +625,9 @@ mod tests {
                 if path.is_dir() {
                     walk(&path, root, out);
                 } else {
-                    out.push(path.strip_prefix(root).unwrap().display().to_string());
+                    out.push(crate::paths::shown_in_tree(
+                        path.strip_prefix(root).unwrap(),
+                    ));
                 }
             }
         }
@@ -442,6 +635,21 @@ mod tests {
         walk(dir, dir, &mut out);
         out.sort();
         out
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_opened_through_a_link_and_by_its_own_path_is_one_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("recent.json");
+        let folder = dir.path().join("example-app");
+        std::fs::create_dir(&folder).unwrap();
+        let link = dir.path().join("work");
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        RecentRepositories::record(&file, &link, at(1)).unwrap();
+        let list = RecentRepositories::record(&file, &folder, at(2)).unwrap();
+        assert_eq!(list.paths(), std::slice::from_ref(&link));
+        assert_eq!(list.entries()[0].opened_at, at(2));
     }
 
     #[test]
@@ -512,12 +720,12 @@ mod tests {
         RecentRepositories::record(&file, &app, at(1)).unwrap();
         RecentRepositories::record(&file, &platform, at(2)).unwrap();
 
-        let list = RecentRepositories::forget(&file, &platform).unwrap();
+        let list = RecentRepositories::forget(&file, std::slice::from_ref(&platform)).unwrap();
         assert_eq!(list.paths(), std::slice::from_ref(&app));
         assert_eq!(RecentRepositories::load(&file).paths(), [app]);
         // One that is not listed changes nothing.
         let before = std::fs::read(&file).unwrap();
-        RecentRepositories::forget(&file, &platform).unwrap();
+        RecentRepositories::forget(&file, std::slice::from_ref(&platform)).unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), before);
 
         RecentRepositories::clear(&file).unwrap();
@@ -631,11 +839,8 @@ mod tests {
 
         // No review database yet: the branch, and nothing about a review.
         assert_eq!(
-            glance(&repo),
-            RepositoryGlance::Present {
-                branch: "feature/proj-7-export".to_string(),
-                review: None,
-            }
+            current(&glance(&repo)),
+            ("feature/proj-7-export".to_string(), None)
         );
 
         {
@@ -672,20 +877,243 @@ mod tests {
         let seen = glance(&repo);
         assert!(seen.is_present());
         assert_eq!(
-            seen.progress().as_deref(),
+            current(&seen).1.as_deref(),
             Some("1 file marked reviewed · 1 open comment")
         );
         assert_eq!(seen.problem(), None);
 
         // The review of another branch is not this branch's.
         git(&repo, &["checkout", "main"]);
-        assert_eq!(
-            glance(&repo),
-            RepositoryGlance::Present {
-                branch: "main".to_string(),
-                review: None,
-            }
+        assert_eq!(current(&glance(&repo)), ("main".to_string(), None));
+    }
+
+    #[test]
+    fn a_glance_lists_the_worktrees_of_the_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::paths::resolved(dir.path()).unwrap();
+        let repo = repository(&root, "example-app", "main");
+        let linked = root.join("export-worktree");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/export",
+                linked.to_str().unwrap(),
+            ],
         );
+        let rows = |glance: &RepositoryGlance| -> Vec<(PathBuf, String, bool)> {
+            glance
+                .worktrees()
+                .map(|(path, w)| (path.to_path_buf(), w.head_label(), w.is_current))
+                .collect()
+        };
+        assert_eq!(
+            rows(&glance(&repo)),
+            [
+                (repo.clone(), "main".to_string(), true),
+                (linked.clone(), "feature/export".to_string(), false),
+            ]
+        );
+        // Looked at from the other one it is the same repository.
+        let from_linked = glance(&linked);
+        assert_eq!(common_dir_of(&from_linked), common_dir_of(&glance(&repo)));
+        assert_eq!(
+            rows(&from_linked),
+            [
+                (repo, "main".to_string(), false),
+                (linked, "feature/export".to_string(), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_repository_opened_in_several_worktrees_is_listed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::paths::resolved(dir.path()).unwrap();
+        let app = repository(&root, "example-app", "main");
+        let linked = root.join("export-worktree");
+        git(
+            &app,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/export",
+                linked.to_str().unwrap(),
+            ],
+        );
+        let tools = repository(&root, "tools", "main");
+        let gone = root.join("gone");
+        let entry = |path: &Path, minute| RecentRepository {
+            path: path.to_path_buf(),
+            opened_at: at(minute),
+        };
+        let list = RecentRepositories::from_entries([
+            entry(&linked, 9),
+            entry(&gone, 8),
+            entry(&tools, 7),
+            entry(&app, 6),
+        ]);
+
+        // Before anybody looked every entry is a repository of its own.
+        let names = |listed: &[ListedRepository]| -> Vec<String> {
+            listed.iter().map(|r| r.name.clone()).collect()
+        };
+        let unseen = listed_repositories(&list, &HashMap::new());
+        assert_eq!(
+            names(&unseen),
+            ["export-worktree", "gone", "tools", "example-app"]
+        );
+        assert!(unseen.iter().all(|r| r.glance.is_none()));
+
+        let glances: HashMap<_, _> = GlanceRun::start(list.paths(), None)
+            .wait()
+            .into_iter()
+            .collect();
+        let listed = listed_repositories(&list, &glances);
+        assert_eq!(names(&listed), ["example-app", "gone", "tools"]);
+        // The most recent of its entries gives its place, its time and its current worktree.
+        assert_eq!(listed[0].path, app);
+        assert_eq!(listed[0].opened_at, at(9));
+        assert_eq!(listed[0].entries, [linked.clone(), app.clone()]);
+        let current = listed[0].glance.as_ref().unwrap();
+        assert_eq!(
+            current.worktrees().find(|(_, w)| w.is_current).unwrap().0,
+            linked
+        );
+        assert_eq!(listed[1].glance, Some(RepositoryGlance::Missing));
+
+        // Removing it from the list forgets all of its entries, or it would come back.
+        let file = root.join("recent.json");
+        for (minute, path) in [(1, &app), (2, &tools), (3, &linked)] {
+            RecentRepositories::record(&file, path, at(minute)).unwrap();
+        }
+        let left = RecentRepositories::forget(&file, &listed[0].entries).unwrap();
+        assert_eq!(left.paths(), [tools]);
+    }
+
+    #[test]
+    fn an_entry_not_looked_at_yet_joins_the_repository_that_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::paths::resolved(dir.path()).unwrap();
+        let repo = repository(&root, "example-app", "main");
+        let linked = root.join("export-worktree");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/export",
+                linked.to_str().unwrap(),
+            ],
+        );
+        let other = repository(&root, "platform", "main");
+        for order in [[&linked, &other, &repo], [&repo, &other, &linked]] {
+            let list = RecentRepositories::from_entries(order.map(|path| RecentRepository {
+                path: path.clone(),
+                opened_at: at(1),
+            }));
+            for seen in [&linked, &repo] {
+                let glances = HashMap::from([(seen.clone(), glance(seen))]);
+                let listed = listed_repositories(&list, &glances);
+                assert_eq!(listed.len(), 2);
+                assert_eq!(listed[0].name, "example-app");
+                assert_eq!(listed[0].path, repo);
+                assert_eq!(listed[0].entries, [order[0].clone(), order[2].clone()]);
+                assert_eq!(listed[0].glance.as_ref(), glances.get(seen));
+                assert_eq!(listed[1].path, other);
+            }
+            assert_eq!(listed_repositories(&list, &HashMap::new()).len(), 3);
+        }
+    }
+
+    #[test]
+    fn a_bare_repository_is_called_after_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::paths::resolved(dir.path()).unwrap();
+        let source = repository(&root, "source", "main");
+        for (bare, name) in [("platform.git", "platform"), ("shop/.bare", "shop")] {
+            let bare = root.join(bare);
+            std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+            git(
+                &root,
+                &[
+                    "clone",
+                    "--bare",
+                    source.to_str().unwrap(),
+                    bare.to_str().unwrap(),
+                ],
+            );
+            let tree = root.join(format!("{name}-main"));
+            git(&bare, &["worktree", "add", tree.to_str().unwrap(), "main"]);
+            let list = RecentRepositories::from_entries([RecentRepository {
+                path: tree.clone(),
+                opened_at: at(1),
+            }]);
+            let glances = HashMap::from([(tree.clone(), glance(&tree))]);
+            let listed = listed_repositories(&list, &glances);
+            assert_eq!(listed[0].name, name);
+            assert_eq!(listed[0].path, bare);
+            // The bare repository has no working tree to open.
+            let glance = listed[0].glance.as_ref().unwrap();
+            let trees: Vec<_> = glance.worktrees().map(|(path, _)| path).collect();
+            assert_eq!(trees, [tree.as_path()]);
+        }
+    }
+
+    #[test]
+    fn what_waits_uncommitted_is_counted_per_working_tree_and_nothing_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::paths::resolved(dir.path()).unwrap();
+        let repo = repository(&root, "example-app", "main");
+        std::fs::write(repo.join("moved.md"), "one\ntwo\nthree\nfour\n").unwrap();
+        std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "more"]);
+        let linked = root.join("export-worktree");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/export",
+                linked.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(uncommitted_files(&repo), Some(0));
+
+        // A changed file, one that is staged, an untracked one, a rename; not the ignored one.
+        std::fs::write(repo.join("README.md"), "# Example\n\nMore\n").unwrap();
+        std::fs::write(repo.join("staged.md"), "staged\n").unwrap();
+        git(&repo, &["add", "staged.md"]);
+        git(&repo, &["mv", "moved.md", "renamed.md"]);
+        std::fs::write(repo.join("new.md"), "new\n").unwrap();
+        std::fs::create_dir(repo.join("target")).unwrap();
+        std::fs::write(repo.join("target/out"), "built\n").unwrap();
+
+        let state = |root: &Path| {
+            files_under(root)
+                .into_iter()
+                .map(|file| {
+                    let bytes = std::fs::read(root.join(&file)).unwrap();
+                    (file, bytes)
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = state(&root);
+        let gone = root.join("gone");
+        let answers =
+            UncommittedRun::start(vec![repo.clone(), linked.clone(), gone.clone()], None).wait();
+        assert_eq!(answers, [(repo, Some(4)), (linked, Some(0)), (gone, None)]);
+        assert_eq!(state(&root), before);
+
+        assert_eq!(uncommitted_text(0), "clean");
+        assert_eq!(uncommitted_text(1), "1 file uncommitted");
+        assert_eq!(uncommitted_text(4), "4 files uncommitted");
     }
 
     #[test]
@@ -721,7 +1149,7 @@ mod tests {
         assert!(before.iter().any(|f| f == ".git/glintdiff.db"));
         assert!(!before.iter().any(|f| f.starts_with(".git/glintdiff.db-")));
         assert_eq!(
-            glance(&reviewed).progress().as_deref(),
+            current(&glance(&reviewed)).1.as_deref(),
             Some("1 file marked reviewed")
         );
         assert_eq!(files_under(&reviewed), before);
@@ -734,7 +1162,7 @@ mod tests {
         let gone = dir.path().join("gone");
         assert_eq!(glance(&gone), RepositoryGlance::Missing);
         assert!(glance(&gone).problem().is_some());
-        assert_eq!(glance(&gone).progress(), None);
+        assert_eq!(glance(&gone).worktrees().count(), 0);
 
         // A file where the folder was.
         std::fs::write(&gone, "").unwrap();

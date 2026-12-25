@@ -1381,6 +1381,11 @@ pub mod sample {
             net_diff_hash: "sample-overview-rail".to_string(),
             submodule: None,
             stats_pending: false,
+            whole: None,
+            before_part: Default::default(),
+            old_mode: 0,
+            new_mode: 0,
+            clean_merges: Vec::new(),
         };
 
         let find = InFileFind::new(&new_text, SearchQuery::new("saturating_mul"));
@@ -1408,8 +1413,10 @@ pub mod sample {
                 flagged_hunks: 0,
                 question_hunks: 0,
             },
+            symbols: Vec::new(),
             changed_symbols: Vec::new(),
             file_status: DerivedStatus::Unreviewed,
+            shown_reviewed: false,
             comments,
             preview: DiffPreview::default(),
         };

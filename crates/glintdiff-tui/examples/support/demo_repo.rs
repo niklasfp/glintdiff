@@ -217,6 +217,7 @@ fn add_external_context(ws: &ReviewWorkspace) -> DemoResult<()> {
         status: status.to_string(),
         conclusion: conclusion.map(str::to_string),
         details_url: None,
+        ..Default::default()
     };
     let thread_comment = |id: &str, author: &str, body: &str| PrThreadComment {
         id: id.to_string(),

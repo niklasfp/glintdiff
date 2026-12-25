@@ -209,6 +209,32 @@ impl PendingThreadAction {
 /// Said when a thread action is asked for while another is on its way.
 pub const RUNNING_MESSAGE: &str = "A change to a GitHub thread is on its way: wait for it.";
 
+/// The line of the question about unsaved text for a reply that is written or kept.
+pub const REPLY_DRAFT: &str = "The reply to a GitHub thread you are writing";
+
+/// The same for a reply whose thread the pull request does not have any more.
+pub const REPLY_DRAFT_OF_GONE_THREAD: &str =
+    "The reply you kept for a GitHub thread that is not in the pull request any more";
+
+/// A reply that waits for its thread's composer to open again: put aside, or not taken by GitHub.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeptReply<'a> {
+    pub thread_id: &'a str,
+    /// `None` when the pull request does not have the thread any more.
+    pub thread: Option<&'a PrReviewThread>,
+    pub text: &'a str,
+}
+
+impl KeptReply<'_> {
+    /// Its line in the question about unsaved text.
+    pub fn draft(&self) -> &'static str {
+        match self.thread {
+            Some(_) => REPLY_DRAFT,
+            None => REPLY_DRAFT_OF_GONE_THREAD,
+        }
+    }
+}
+
 /// The thread actions of one frontend: the one on its way, and the replies GitHub did not
 /// take, kept per thread for the next time its reply composer opens. One per frontend, in
 /// memory only; neither frontend keeps this state itself.
@@ -225,6 +251,8 @@ pub struct ThreadActions {
 pub struct Finished {
     /// What the status line says.
     pub message: String,
+    /// Whether that is that something went wrong.
+    pub failed: bool,
     /// The review's context read again after the action, to show as a sync's. `None` when
     /// the action failed, the pull request could not be read, or the app shows another
     /// review now.
@@ -302,9 +330,60 @@ impl ThreadActions {
         self.running.as_ref()
     }
 
+    /// Whether a reply of the review on screen is on its way. Until GitHub has taken it, leaving
+    /// the review loses its text: a refusal keeps it only for a thread that is still shown.
+    pub fn reply_on_its_way(&self) -> bool {
+        !self.running_elsewhere
+            && self
+                .running
+                .as_ref()
+                .is_some_and(|running| matches!(running.action, ThreadAction::Reply(_)))
+    }
+
     /// The reply to `thread_id` GitHub did not take, or that was put aside unsent.
     pub fn kept_reply(&self, thread_id: &str) -> Option<&str> {
         self.kept_replies.get(thread_id).map(String::as_str)
+    }
+
+    /// The replies that are kept, the ones to a thread of `shown` first and in its order: the
+    /// threads of the pull request as it was last read. The rest are of threads it does not have
+    /// any more.
+    pub fn kept_replies<'a>(&'a self, shown: &'a [PrReviewThread]) -> Vec<KeptReply<'a>> {
+        let mut kept: Vec<KeptReply<'a>> = shown
+            .iter()
+            .filter_map(|thread| {
+                Some(KeptReply {
+                    thread_id: &thread.id,
+                    thread: Some(thread),
+                    text: self.kept_reply(&thread.id)?,
+                })
+            })
+            .collect();
+        let mut gone: Vec<KeptReply<'a>> = self
+            .kept_replies
+            .iter()
+            .filter(|(id, _)| !shown.iter().any(|thread| &thread.id == *id))
+            .map(|(id, text)| KeptReply {
+                thread_id: id,
+                thread: None,
+                text,
+            })
+            .collect();
+        gone.sort_by_key(|reply| reply.thread_id);
+        kept.extend(gone);
+        kept
+    }
+
+    /// What leaving the review would lose of the kept replies, each kind once
+    /// ([`KeptReply::draft`]), for a question about unsaved text that shows no text.
+    pub fn kept_reply_drafts(&self, shown: &[PrReviewThread]) -> Vec<&'static str> {
+        let mut drafts: Vec<_> = self
+            .kept_replies(shown)
+            .iter()
+            .map(KeptReply::draft)
+            .collect();
+        drafts.dedup();
+        drafts
     }
 
     /// Keeps the text of a reply composer closed without sending, for the next time.
@@ -327,6 +406,7 @@ impl ThreadActions {
         let elsewhere = std::mem::take(&mut self.running_elsewhere);
         self.running = None;
         let message = outcome.message(&action);
+        let failed = !matches!(outcome, ThreadOutcome::Done(_));
         if let (ThreadAction::Reply(body), false, false) = (&action, outcome.done(), elsewhere) {
             self.keep_reply(thread_id, body);
         }
@@ -334,7 +414,11 @@ impl ThreadActions {
             ThreadOutcome::Done(report) if !elsewhere => Some(report),
             _ => None,
         };
-        Finished { message, report }
+        Finished {
+            message,
+            failed,
+            report,
+        }
     }
 
     /// The worker stopped: the action on its way will not be answered. A reply in it is kept
@@ -513,6 +597,60 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_reply_is_unsaved_text_also_after_its_thread_has_gone() {
+        let threads = [thread("PRRT_1", false), thread("PRRT_2", false)];
+        let mut actions = ThreadActions::default();
+        assert!(actions.kept_reply_drafts(&threads).is_empty());
+        actions.keep_reply("PRRT_1", "Fixed.");
+        assert_eq!(actions.kept_reply_drafts(&threads), [REPLY_DRAFT]);
+        assert_eq!(
+            actions.kept_reply_drafts(&threads[1..]),
+            [REPLY_DRAFT_OF_GONE_THREAD]
+        );
+        actions.keep_reply("PRRT_2", "Done.");
+        assert_eq!(
+            actions.kept_reply_drafts(&threads[1..]),
+            [REPLY_DRAFT, REPLY_DRAFT_OF_GONE_THREAD]
+        );
+        let kept = |shown: &[PrReviewThread]| -> Vec<(String, bool, String)> {
+            let replies = actions.kept_replies(shown);
+            let told = |r: &KeptReply| (r.thread_id.into(), r.thread.is_some(), r.text.into());
+            replies.iter().map(told).collect()
+        };
+        assert_eq!(
+            kept(&threads[1..]),
+            [
+                ("PRRT_2".into(), true, "Done.".into()),
+                ("PRRT_1".into(), false, "Fixed.".into())
+            ]
+        );
+        assert_eq!(actions.kept_reply_drafts(&threads), [REPLY_DRAFT]);
+        actions.review_changed();
+        assert!(actions.kept_reply_drafts(&[]).is_empty());
+    }
+
+    #[test]
+    fn only_a_reply_of_the_review_on_screen_is_text_on_its_way() {
+        let open = thread("PRRT_1", false);
+        let reply = ThreadAction::Reply("Done.".into());
+        let mut actions = ThreadActions::default();
+        assert!(!actions.reply_on_its_way());
+        actions.start(actions.ask(&open, ThreadAction::Resolve).unwrap());
+        assert!(!actions.reply_on_its_way(), "nothing was typed for it");
+        actions.finish(
+            "PRRT_1",
+            ThreadAction::Resolve,
+            ThreadOutcome::Failed("offline".into()),
+        );
+        actions.start(actions.ask(&open, reply.clone()).unwrap());
+        assert!(actions.reply_on_its_way());
+        actions.review_changed();
+        assert!(!actions.reply_on_its_way(), "its review was left");
+        actions.finish("PRRT_1", reply, ThreadOutcome::Failed("offline".into()));
+        assert!(!actions.reply_on_its_way());
+    }
+
+    #[test]
     fn an_answer_after_the_review_was_left_changes_nothing_shown() {
         let open = thread("PRRT_1", false);
         let mut actions = ThreadActions::default();
@@ -547,7 +685,7 @@ mod tests {
                     pull_request: Some(pr),
                     ..Default::default()
                 },
-                warnings: Vec::new(),
+                ..SyncReport::default()
             }
         };
         assert!(matches!(

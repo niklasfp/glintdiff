@@ -7,6 +7,11 @@
 //! held (a drag selecting text), and on `Esc`. What it says, when its details are fetched and
 //! what is kept comes from `glintdiff-core::link_preview`, which the terminal app draws from
 //! too; the fetch runs on a thread of its own and the poll applies its outcome.
+//!
+//! A row of the list on Home shows the card of its pull request too, once the pointer has rested
+//! on it ([`AppState::rest_on_home_row`]). That card is made from what the list and the details
+//! already know, so going over the rows asks no host, and it stays away from the row whose
+//! details are beside it.
 
 use std::time::{Duration, Instant};
 
@@ -15,10 +20,12 @@ use glintdiff_core::link_preview::{
     CardBody, FetchSetup, LinkCardFetch, LinkCardFetches, LinkPreviews, LinkTarget, PreviewCard,
     StateTone, local_card,
 };
-use rune::{Align, El, Side, Tx, col, el, row, text};
+use glintdiff_core::review_queue::QueueItemKey;
+use rune::{Align, El, PointerEvent, Side, Tx, col, el, row, text};
 use rune_kit::Kit;
 
 use crate::AppState;
+use crate::filter_ui::FilterField;
 use crate::theme::GuiTheme;
 
 /// The key of the card.
@@ -36,6 +43,19 @@ pub struct LinkCardUi {
     pub fetches: LinkCardFetches,
     /// Whether the last poll found a card to show.
     shown: bool,
+    /// The row of Home the pointer is on.
+    row: Option<RowUnderPointer>,
+    /// How far the rows of Home were scrolled when they last said so.
+    rows_scrolled: f32,
+}
+
+/// The row of Home the pointer is on.
+#[derive(Debug)]
+struct RowUnderPointer {
+    index: usize,
+    key: QueueItemKey,
+    /// Its card was taken down, or it is not to have one: none until the pointer leaves it.
+    quiet: bool,
 }
 
 impl AppState {
@@ -60,18 +80,24 @@ impl AppState {
     pub fn hover_link(&mut self, url: Option<&str>, rect: Option<[f32; 4]>, tx: &mut Tx) {
         let now = Instant::now();
         // A button held down is a drag selecting text: the card stays out of its way.
-        let url = url.filter(|_| !tx.pressing());
-        match url.and_then(|u| self.link_card_target(u)) {
+        let target = url
+            .filter(|_| !tx.pressing())
+            .and_then(|url| self.link_card_target(url))
+            .filter(|target| !self.home_details_are_of(target));
+        match target {
             Some(target) => {
+                self.link_card.row = None;
                 let local = local_card(
                     &target,
                     &self.external,
                     Some(&self.queue.queue),
-                    Some(&self.queue.page.details),
+                    Some(&self.home.pane.details),
                 );
                 self.link_card.previews.hover(Some(target), local, now);
                 self.link_card.rect = rect;
             }
+            // The pointer went from the link to a row, which has said so already.
+            None if self.link_card.row.is_some() => {}
             None => {
                 self.link_card.previews.hover(None, None, now);
                 self.link_card.rect = None;
@@ -82,8 +108,131 @@ impl AppState {
         }
     }
 
+    /// Whether the details beside the rows of Home are those of `target`: a card would only say
+    /// again what is around the link.
+    fn home_details_are_of(&self, target: &LinkTarget) -> bool {
+        self.shows_home_queue()
+            && self
+                .home_selected()
+                .is_some_and(|shown| target.is_queue_item(&shown.row.item.key))
+    }
+
+    /// The pointer moved over the row of Home at `index`. The row's card is due once it has
+    /// rested there; moving on within the row changes nothing.
+    pub(crate) fn rest_on_home_row(&mut self, index: usize, at: PointerEvent, tx: &mut Tx) {
+        let Some(shown) = self.queue.shown.get(index) else {
+            return;
+        };
+        let key = &shown.row.item.key;
+        let same = |under: &RowUnderPointer| under.index == index && under.key == *key;
+        if !self.link_card.row.as_ref().is_some_and(same) {
+            self.link_card.row = Some(RowUnderPointer {
+                index,
+                key: key.clone(),
+                quiet: false,
+            });
+            let target = LinkTarget::of_queue_item(&shown.row.item);
+            let details = local_card(
+                &target,
+                &self.external,
+                Some(&self.queue.queue),
+                Some(&self.home.pane.details),
+            );
+            match details {
+                Some(details) => {
+                    let now = Instant::now();
+                    self.link_card.previews.rest_on(target, details, now);
+                    // At the pointer: a row is far wider than the card.
+                    self.link_card.rect = Some([at.window_x, at.window_y - at.y, 1.0, at.h]);
+                    if let Some(wait) = self.link_card.previews.next_wake(now) {
+                        tx.wake_after(wait + Duration::from_millis(1));
+                    }
+                }
+                None => self.quiet_row_card(),
+            }
+        }
+        if at.pressing || !self.row_card_may_show() {
+            self.quiet_row_card();
+        }
+        tx.live_only();
+    }
+
+    /// The pointer left the row of Home of `key`.
+    pub(crate) fn leave_home_row(&mut self, key: &QueueItemKey) {
+        if self
+            .link_card
+            .row
+            .as_ref()
+            .is_some_and(|row| row.key == *key)
+        {
+            self.quiet_row_card();
+            self.link_card.row = None;
+        }
+    }
+
+    /// The rows of Home were scrolled to `offset`: whatever is under the pointer now came there
+    /// by itself. Returns whether that took a card down.
+    pub(crate) fn home_rows_scrolled(&mut self, offset: f32) -> bool {
+        if (self.link_card.rows_scrolled - offset).abs() <= 0.5 {
+            return false;
+        }
+        self.link_card.rows_scrolled = offset;
+        let shown = self.link_card.previews.is_showing(Instant::now());
+        self.quiet_row_card();
+        shown
+    }
+
+    /// No card for the row under the pointer until the pointer has left it.
+    pub(crate) fn quiet_row_card(&mut self) {
+        if let Some(row) = &mut self.link_card.row
+            && !row.quiet
+        {
+            row.quiet = true;
+            self.link_card.previews.dismiss();
+            self.link_card.rect = None;
+        }
+    }
+
+    /// For the scene: the card of the row at `index`, drawn at `rect`.
+    pub(crate) fn home_row_card_scene(&mut self, index: usize, rect: [f32; 4]) {
+        let Some(shown) = self.queue.shown.get(index) else {
+            return;
+        };
+        let target = LinkTarget::of_queue_item(&shown.row.item);
+        let details = local_card(
+            &target,
+            &self.external,
+            Some(&self.queue.queue),
+            Some(&self.home.pane.details),
+        );
+        self.link_card
+            .previews
+            .peek(target, details, Instant::now());
+        self.link_card.rect = Some(rect);
+    }
+
+    /// Whether the row under the pointer is still the row it was and may have a card: nothing
+    /// lies over the list, what can be typed into its filter line neither, and its details are
+    /// not beside it.
+    fn row_card_may_show(&self) -> bool {
+        let Some(row) = &self.link_card.row else {
+            return false;
+        };
+        self.shows_home_queue()
+            && !self.settings.open
+            && !self.dialog_open()
+            && self.filter_list(FilterField::Line).is_none()
+            && !self.home.shows_detail()
+            && (self.home.narrow() || self.home.cursor != row.index)
+            && self
+                .queue
+                .shown
+                .get(row.index)
+                .is_some_and(|shown| shown.row.item.key == row.key)
+    }
+
     /// What a link's details are fetched with: the review's, or with no review open (the
-    /// Review Queue page over Home) the settings alone, and then only in a state that asks
+    /// details on Home) the settings alone, and then only in a state that asks
     /// hosts (a window, or a test with its own providers), never in a headless render.
     pub(crate) fn link_fetch_setup(&self) -> Option<FetchSetup> {
         match &self.workspace {
@@ -100,6 +249,7 @@ impl AppState {
     /// whose card the dwell has not shown yet, leaves `Esc` to what else it does.
     pub fn dismiss_link_card(&mut self) -> bool {
         let shown = self.link_card.previews.is_showing(Instant::now());
+        self.quiet_row_card();
         self.link_card.rect = None;
         self.link_card.previews.dismiss();
         shown
@@ -116,6 +266,9 @@ impl AppState {
     pub fn poll_link_cards(&mut self, tx: &mut Tx) -> bool {
         let now = Instant::now();
         let mut changed = false;
+        if self.link_card.row.as_ref().is_some_and(|row| !row.quiet) && !self.row_card_may_show() {
+            self.quiet_row_card();
+        }
         for (url, outcome) in self.link_card.fetches.poll() {
             changed |= self.link_card.previews.answer(&url, outcome, now);
         }

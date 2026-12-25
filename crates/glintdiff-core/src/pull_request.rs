@@ -498,6 +498,7 @@ impl PullRequestKey {
             base: self.base_ref(),
             head: self.head_ref(),
             name: None,
+            part: crate::review_scope::RangePart::All,
         }
     }
 
@@ -516,6 +517,66 @@ impl PullRequestKey {
         let (number, remote) = name.strip_prefix("PR #")?.split_once(" (")?;
         Self::new(remote.strip_suffix(')')?, parse_number(number)?).ok()
     }
+}
+
+/// At most how many fetched pull requests are listed.
+pub const MAX_FETCHED_PULL_REQUESTS: usize = 200;
+
+/// A pull request whose commits are in this repository: it was opened here before.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchedPullRequest {
+    pub key: PullRequestKey,
+    pub head_oid: String,
+    /// Its title when a review of it read it from the host, else the subject of its head commit.
+    pub title: String,
+    /// The branch it goes into, when a review of it read it from the host.
+    pub base_branch: Option<String>,
+    /// The commit time of its head.
+    pub tip_time: Option<i64>,
+    /// How far it is from the default branch, once counted ([`crate::refs::ahead_behind`], by
+    /// the name of its head ref).
+    pub ahead: Option<crate::refs::AheadBehind>,
+    pub counts_unavailable: bool,
+}
+
+/// The pull requests fetched into `refs/glintdiff/pr/`, the newest number of each remote first,
+/// at most [`MAX_FETCHED_PULL_REQUESTS`]. Reads the refs and, where `store` has a review of one,
+/// what the host said of it. Never asks a host.
+pub fn fetched_pull_requests(
+    git: &GitRepository,
+    store: Option<&ReviewStore>,
+) -> Result<Vec<FetchedPullRequest>> {
+    let mut keys: Vec<PullRequestKey> = git
+        .ref_names_under(PR_REF_NAMESPACE)?
+        .iter()
+        .filter_map(|name| PullRequestKey::from_head_ref(name))
+        .collect();
+    keys.sort_by(|a, b| (&a.remote, b.number).cmp(&(&b.remote, a.number)));
+    keys.truncate(MAX_FETCHED_PULL_REQUESTS);
+    let repo = git.handle();
+    let read = |key: PullRequestKey| {
+        let head_oid = git.resolve_commit(&key.head_ref())?;
+        let id = head_oid.parse::<gix::ObjectId>().ok()?;
+        let commit = repo.find_commit(id).ok()?;
+        let known = store.and_then(|store| {
+            let session = store.get_session_by_branch(&key.review_name()).ok()??;
+            store.get_pr_cache(session.id).ok()?
+        });
+        let subject = || crate::refs::first_line(&commit.message_raw_sloppy().to_string());
+        let title = known.as_ref().map(|pr| pr.title.trim().to_string());
+        Some(FetchedPullRequest {
+            head_oid,
+            title: title
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(subject),
+            base_branch: known.map(|pr| pr.base_ref).filter(|base| !base.is_empty()),
+            tip_time: commit.time().ok().map(|time| time.seconds),
+            ahead: None,
+            counts_unavailable: false,
+            key,
+        })
+    };
+    Ok(keys.into_iter().filter_map(read).collect())
 }
 
 /// The branch a review is of: the checked-out branch, or the head branch of the reviewed pull
@@ -540,12 +601,46 @@ pub fn review_title<'a>(ctx: &'a RepoContext, pr: Option<&'a PullRequestInfo>) -
     }
 }
 
-/// What a review is of, for a sentence: ``branch `feat/x` `` or ``pull request #123``.
+/// What a review is of, for a sentence: ``branch `feat/x` ``, ``tag `v1.4` `` or
+/// ``pull request #123``.
 pub fn review_phrase(ctx: &RepoContext) -> String {
     match PullRequestKey::from_review_name(&ctx.branch_name) {
         Some(key) => format!("pull request #{}", key.number()),
-        None => format!("branch `{}`", ctx.branch()),
+        // A tag is shown with the word in front, which no branch name can have.
+        None => match ctx.branch().strip_prefix("tag ") {
+            Some(tag) => format!("tag `{tag}`"),
+            None => format!("branch `{}`", ctx.branch()),
+        },
     }
+}
+
+/// Why the review of `target` has no pull request to look for, show or send a review to; `None`
+/// when it can have one.
+///
+/// A branch review's pull request is looked up at the host by the name of its branch, so only a
+/// branch of this repository has one: the checked-out branch, or a local one that is compared.
+/// What a remote branch is shown as (`alice/fix`) can be the name of a branch the host has too,
+/// with a pull request that is somebody else's.
+pub fn without_pull_request(ctx: &RepoContext, target: &DiffTarget) -> Option<String> {
+    let head = target.range_head()?;
+    if PullRequestKey::from_target(target).is_some() {
+        return None;
+    }
+    let local = head.strip_prefix("refs/heads/").unwrap_or(head);
+    if ctx.head_branch.as_deref() == Some(local) {
+        return None;
+    }
+    let what = if let Some(branch) = head.strip_prefix("refs/remotes/") {
+        format!("the remote branch `{branch}`")
+    } else if let Some(tag) = head.strip_prefix("refs/tags/") {
+        format!("the tag `{tag}`")
+    } else {
+        format!("`{}`", ctx.branch())
+    };
+    Some(format!(
+        "Only a local branch has its pull request looked up, and this review is of {what}. Open \
+         the pull request by its number to review it there."
+    ))
 }
 
 /// What a diff target reviews, for a sentence: a pull request, or a revision range (a fetched
@@ -894,19 +989,21 @@ impl ReviewWorkspace {
     }
 
     /// The URL of the remote that hosts what is reviewed: the pull request's remote in a pull
-    /// request review, else the repository's primary remote.
+    /// request review, else the repository's primary remote. Read from the configuration as it
+    /// is now: a sync and a write go where the remote leads at that moment, so a caller that
+    /// checks the address and then uses it asks once.
     pub fn review_remote_url(&self) -> Option<String> {
-        match self.pull_request_key() {
-            Some(key) => self.git.remote_url(key.remote()),
-            None => self.git.primary_remote_url(),
-        }
+        self.git
+            .current_remote_url(self.pull_request_key().as_ref().map(PullRequestKey::remote))
     }
 
     /// Looks the reviewed pull request up again, for a sync: its title, state, checks and
     /// review threads are refreshed in the review database.
     ///
     /// A sync never fetches. When the host reports a head other than the one under review, the
-    /// returned notice says so; opening the pull request again fetches it.
+    /// returned notice says so; opening the pull request again fetches it. A pull request of
+    /// another repository, where the remote leads by now, is an error and changes nothing,
+    /// unless its head is the commit under review: then the repository has a new name.
     pub fn sync_pull_request(
         &self,
         key: &PullRequestKey,
@@ -916,9 +1013,18 @@ impl ReviewWorkspace {
         let lookup = provider.fetch_by_number(number)?.ok_or_else(|| {
             CoreError::PullRequest(format!("PR #{number} was not found at its host any more."))
         })?;
+        let heads = (lookup.head_sha.as_deref(), self.context.head_oid.as_deref());
+        let same_head =
+            matches!(heads, (Some(theirs), Some(ours)) if theirs.eq_ignore_ascii_case(ours));
+        let stored = self.store.get_pr_cache(self.session.id)?;
+        if let Some(why) =
+            crate::providers::not_the_fetched_one(stored.as_ref(), &lookup.info, same_head)
+        {
+            return Err(CoreError::PullRequest(why));
+        }
         let info = self.store.upsert_pr_cache(self.session.id, &lookup.info)?;
-        let moved = match (lookup.head_sha.as_deref(), self.context.head_oid.as_deref()) {
-            (Some(theirs), Some(ours)) if !theirs.eq_ignore_ascii_case(ours) => Some(format!(
+        let moved = match heads {
+            (Some(theirs), Some(_)) if !same_head => Some(format!(
                 "PR #{number} has new commits ({}): open it again to fetch them",
                 theirs.chars().take(8).collect::<String>()
             )),
@@ -1740,6 +1846,7 @@ mod tests {
                 base: "main".into(),
                 head: "feature".into(),
                 name: None,
+                part: crate::review_scope::RangePart::All,
             }),
             None
         );
@@ -1777,6 +1884,8 @@ mod tests {
             merge_base_oid: None,
             on_base_branch: false,
             commits: Vec::new(),
+            commits_cut: false,
+            part: crate::review_scope::ResolvedPart::All,
         };
         assert_eq!(review_branch(&comparison, None), "feat/PROJ-7-login");
         assert_eq!(review_title(&comparison, None), "feat/PROJ-7-login");
@@ -1787,6 +1896,46 @@ mod tests {
         comparison.head_branch = Some("HEAD@deadbeef".into());
         assert_eq!(review_branch(&comparison, None), "HEAD@deadbeef");
         assert_eq!(review_phrase(&comparison), "branch `HEAD@deadbeef`");
+        comparison.head_branch = Some("tag v1.4".into());
+        assert_eq!(review_phrase(&comparison), "tag `v1.4`");
+    }
+
+    #[test]
+    fn a_detached_comparison_has_no_pull_request_and_a_fetched_one_has() {
+        let mut ctx = RepoContext {
+            workdir: "/work".into(),
+            git_dir: "/work/.git".into(),
+            git_common_dir: "/work/.git".into(),
+            branch_name: "HEAD@deadbeef (worktree old-experiment)".into(),
+            head_branch: Some("HEAD@deadbeef".into()),
+            head_oid: None,
+            base_ref: "main".into(),
+            base_oid: None,
+            merge_base_oid: None,
+            on_base_branch: false,
+            commits: Vec::new(),
+            commits_cut: false,
+            part: crate::review_scope::ResolvedPart::All,
+        };
+        let range = |head: &str| DiffTarget::Range {
+            base: "main".into(),
+            head: head.into(),
+            name: None,
+            part: crate::review_scope::RangePart::All,
+        };
+        let why = without_pull_request(&ctx, &range(&"deadbeef".repeat(5))).unwrap();
+        assert!(why.contains("`HEAD@deadbeef`"), "{why}");
+        // The checked-out branch is asked for as it always was.
+        assert_eq!(without_pull_request(&ctx, &DiffTarget::default()), None);
+
+        ctx.head_branch = None;
+        let fetched = PullRequestKey::new("origin", 7).unwrap().target();
+        assert_eq!(without_pull_request(&ctx, &fetched), None);
+        ctx.head_branch = Some("feat/x".into());
+        for head in ["feat/x", "refs/heads/feat/x"] {
+            assert_eq!(without_pull_request(&ctx, &range(head)), None, "{head}");
+        }
+        assert!(without_pull_request(&ctx, &range("refs/remotes/feat/x")).is_some());
     }
 
     #[test]
@@ -1827,6 +1976,8 @@ mod tests {
             merge_base_oid: None,
             on_base_branch: false,
             commits: Vec::new(),
+            commits_cut: false,
+            part: crate::review_scope::ResolvedPart::All,
         };
         let pr = PullRequestInfo {
             provider: "github".into(),

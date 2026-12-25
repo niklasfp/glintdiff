@@ -20,12 +20,14 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::code_mode::{PermissionKind, part_inside};
 use super::patch_text::{self, Action, Chunk, Fit, Misfit};
 use super::permission_request::named_paths;
 use crate::MAX_FILE_BYTES;
 use crate::diff::{DiffLine, DiffLineKind, DiffOptions, FileDiff, compute_file_diff};
+use crate::paths::{from_tree, shown_in_tree};
 use crate::store::is_bidi_control;
 
 /// What a card says above the change.
@@ -167,6 +169,24 @@ pub(crate) struct Proposed {
     /// The files whose change the card shows, by the names the diffs and patches it is made
     /// from give them, one that is renamed under both.
     pub shown: Vec<PathBuf>,
+    /// The files the card is about as they were when it was made.
+    pub versions: Versions,
+}
+
+/// Which version of each file a card was made from, so that it can be told later whether the
+/// card is still true: the rows alone cannot, since they leave out what no cap has room for.
+pub(crate) type Versions = BTreeMap<PathBuf, Version>;
+
+/// A file as it was on disk at one moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Version {
+    /// Not there, or not in the worktree, or not to be looked at.
+    Absent,
+    /// What was in it.
+    Content([u8; 32]),
+    /// A file whose content is not read: whether it is a regular file, its size and when it
+    /// was written.
+    Unread(bool, u64, Option<std::time::SystemTime>),
 }
 
 /// The change a card shows for a call of `kind` that names `paths`, or `None` for a call that
@@ -235,7 +255,7 @@ pub(crate) fn proposed_change(
         inputs.truncate(1);
     }
     card.replace_all = inputs.iter().any(|input| asks_to_replace_all(input));
-    let files = inputs
+    let files: Vec<PathBuf> = inputs
         .iter()
         .flat_map(|input| EditText::paths(Some(input)))
         .collect();
@@ -246,7 +266,7 @@ pub(crate) fn proposed_change(
             approves.push(text);
         }
     }
-    let shown = found
+    let shown: Vec<PathBuf> = found
         .iter()
         .flat_map(|(files, other)| files.iter().chain(other.iter().flatten()))
         .flat_map(|file| [Some(&file.path), file.moved_from.as_ref()])
@@ -254,28 +274,31 @@ pub(crate) fn proposed_change(
         .cloned()
         .collect();
     let change = match found {
-        Some((files, other)) => card.build(files, other, unreadable, paths),
+        Some((sent, other)) => card.build(sent, other, unreadable, paths),
         None if unreadable => card.without_text(paths, UNREADABLE),
         None if edits => card.without_text(paths, NO_TEXT),
         None => return None,
     };
+    for path in paths
+        .iter()
+        .chain(&files)
+        .chain(&shown)
+        .take(MAX_CHANGE_NAMES)
+    {
+        card.note_version(path);
+    }
     Some(Proposed {
         change,
         approves,
         files,
         shown,
+        versions: card.versions,
     })
 }
 
 /// `path` as the card names it: from the working tree where it lies in it, on one line.
 fn shown_path(workdir: &Path, path: &Path) -> String {
-    one_line(
-        &path
-            .strip_prefix(workdir)
-            .unwrap_or(path)
-            .display()
-            .to_string(),
-    )
+    one_line(&shown_in_tree(&from_tree(workdir, path)))
 }
 
 /// One change of a file: what it replaces and with what.
@@ -666,7 +689,9 @@ impl UnifiedDiff {
         // Git puts `a/` and `b/` before a name, others nothing, and Copilot only the letter
         // before an absolute path.
         let is_path = |name: &str| {
-            let bare = name.strip_prefix(['a', 'b']).filter(|n| n.starts_with('/'));
+            let bare = name
+                .strip_prefix(['a', 'b'])
+                .filter(|name| name.starts_with('/') || Path::new(name).is_absolute());
             [Some(name), bare, bare.map(|name| &name[1..])]
                 .into_iter()
                 .flatten()
@@ -913,24 +938,36 @@ enum OnDisk {
 
 /// The file at `path`, when it is a regular text file of the working tree `root` that is not
 /// too large, nor more than `left` bytes. Follows symlinks only to where they stay inside.
-fn read_file(root: &Path, path: &Path, left: usize) -> OnDisk {
+fn read_file(root: &Path, path: &Path, left: usize) -> (OnDisk, Option<Version>) {
     const TOGETHER: &str = "The files of this change are too large to compare together";
     let Some(inside) = part_inside(root, path) else {
-        return OnDisk::Unread("This file is not in the worktree");
+        return (OnDisk::Unread("This file is not in the worktree"), None);
     };
     let full = root.join(inside);
-    match std::fs::symlink_metadata(&full) {
+    let mut version = None;
+    let disk = read_regular(&full, left, TOGETHER, &mut version);
+    (disk, version)
+}
+
+/// [`read_file`] of the file at `full`. `version` is set when its content was read.
+fn read_regular(
+    full: &Path,
+    left: usize,
+    together: &'static str,
+    version: &mut Option<Version>,
+) -> OnDisk {
+    match std::fs::symlink_metadata(full) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return OnDisk::Missing,
         Err(_) => return OnDisk::Unread("This file could not be read"),
         Ok(meta) if !meta.is_file() => return OnDisk::Unread("This is not a regular file"),
         Ok(meta) if meta.len() > MAX_FILE_BYTES as u64 => {
             return OnDisk::Unread("This file is too large to compare");
         }
-        Ok(meta) if meta.len() > left as u64 => return OnDisk::Unread(TOGETHER),
+        Ok(meta) if meta.len() > left as u64 => return OnDisk::Unread(together),
         Ok(_) => {}
     }
     let mut bytes = Vec::new();
-    let read = std::fs::File::open(&full)
+    let read = std::fs::File::open(full)
         .and_then(|file| file.take(MAX_FILE_BYTES as u64 + 1).read_to_end(&mut bytes));
     if read.is_err() {
         return OnDisk::Unread("This file could not be read");
@@ -938,8 +975,9 @@ fn read_file(root: &Path, path: &Path, left: usize) -> OnDisk {
     if bytes.len() > MAX_FILE_BYTES {
         return OnDisk::Unread("This file is too large to compare");
     }
+    *version = Some(Version::Content(Sha256::digest(&bytes).into()));
     if bytes.len() > left {
-        return OnDisk::Unread(TOGETHER);
+        return OnDisk::Unread(together);
     }
     match String::from_utf8(bytes) {
         Ok(text) if text.contains('\0') => OnDisk::Unread("This file is not text"),
@@ -1046,6 +1084,8 @@ struct Card<'a> {
     rows: Vec<ChangeRow>,
     /// What was read from disk, so that a file is read once.
     disk: HashMap<PathBuf, Rc<OnDisk>>,
+    /// Which version of each file the card is made from.
+    versions: Versions,
     /// Which file each path is, so that a path is looked up once.
     keys: RefCell<HashMap<PathBuf, PathBuf>>,
     files_left: usize,
@@ -1074,6 +1114,7 @@ impl<'a> Card<'a> {
             replace_all: false,
             rows: Vec::new(),
             disk: HashMap::new(),
+            versions: Versions::new(),
             keys: RefCell::default(),
             files_left: MAX_CHANGE_FILES,
             lines_left: MAX_CHANGE_LINES,
@@ -1090,12 +1131,31 @@ impl<'a> Card<'a> {
         if let Some(known) = self.disk.get(&key) {
             return known.clone();
         }
-        let disk = Rc::new(read_file(self.root, path, self.disk_left));
+        let (disk, version) = read_file(self.root, path, self.disk_left);
+        let disk = Rc::new(disk);
+        if let Some(version) = version {
+            self.versions.insert(key.clone(), version);
+        }
         if let OnDisk::Text(text) = &*disk {
             self.disk_left = self.disk_left.saturating_sub(text.len());
         }
         self.disk.insert(key, disk.clone());
         disk
+    }
+
+    /// Keeps which version of the file at `path` is on disk, unless its content was read.
+    fn note_version(&mut self, path: &Path) {
+        let key = self.key(path);
+        if self.versions.contains_key(&key) {
+            return;
+        }
+        // Only the name inside the worktree is looked at, as when a file is read.
+        let version = part_inside(self.root, path)
+            .and_then(|inside| std::fs::symlink_metadata(self.root.join(inside)).ok())
+            .map_or(Version::Absent, |meta| {
+                Version::Unread(meta.is_file(), meta.len(), meta.modified().ok())
+            });
+        self.versions.insert(key, version);
     }
 
     /// One path for the same file, however it is named.
@@ -1112,8 +1172,15 @@ impl<'a> Card<'a> {
         key
     }
 
+    /// The rows made so far.
+    fn take_change(&mut self) -> ProposedChange {
+        ProposedChange {
+            rows: std::mem::take(&mut self.rows),
+        }
+    }
+
     /// The files the request names, and the sentence that says why there is no text.
-    fn without_text(mut self, paths: &[PathBuf], sentence: &str) -> ProposedChange {
+    fn without_text(&mut self, paths: &[PathBuf], sentence: &str) -> ProposedChange {
         // The paths of a request come from more than one place, so a file can be there twice.
         let mut seen = HashSet::new();
         let files: Vec<&PathBuf> = paths
@@ -1123,7 +1190,7 @@ impl<'a> Card<'a> {
         let files: Vec<Named> = files.iter().map(|path| Named::only(path)).collect();
         self.names(&files);
         self.note(sentence);
-        ProposedChange { rows: self.rows }
+        self.take_change()
     }
 
     /// The names of files whose text is not shown, each with what else is to know of it.
@@ -1169,7 +1236,7 @@ impl<'a> Card<'a> {
     /// The rows of `files`, and of the `other` form of the change unless it says the same.
     /// `unreadable` when the agent sent it in a form that cannot be read as well.
     fn build(
-        mut self,
+        &mut self,
         mut files: Vec<SentFile>,
         other: Option<Vec<SentFile>>,
         unreadable: bool,
@@ -1238,7 +1305,7 @@ impl<'a> Card<'a> {
             }));
             self.names(&hidden);
         }
-        ProposedChange { rows: self.rows }
+        self.take_change()
     }
 
     /// Whether both forms of a change leave every file with the same text, but for how its
@@ -1338,7 +1405,7 @@ impl<'a> Card<'a> {
             Some(inside) if inside == named => {}
             Some(inside) => self.note(format!(
                 "Through a link, this name leads to {}.",
-                one_line(&inside.display().to_string())
+                one_line(&shown_in_tree(&inside))
             )),
             None => self.note("Through a link, this name leads to no file of the worktree."),
         }
@@ -1906,7 +1973,7 @@ mod tests {
 
     fn tree() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap().join("tree");
+        let root = crate::paths::resolved(dir.path()).unwrap().join("tree");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/a.txt"), FILE).unwrap();
         (dir, root)
@@ -3125,12 +3192,15 @@ mod tests {
             "let a = \"\u{202e}evil\u{2066}\";\u{1b}[2J\u{200b}\u{7}\r x\u{2028}y\u{e0041}\n";
         let path = "src/\u{202e}txt.\u{1b}a\nb.rs";
         let shown = of_diffs(&root, &[path], &[sent(path, None, text)]);
+        // Windows allows no such name, so it does not say that the file is new, and no line has
+        // a number.
+        let number = if cfg!(windows) { "" } else { "1" };
         assert_eq!(
             lines(&shown),
-            [
-                "+1 let a = \"<U+202E>evil<U+2066>\";<U+001B>[2J<U+200B><U+0007><U+000D> \
+            [format!(
+                "+{number} let a = \"<U+202E>evil<U+2066>\";<U+001B>[2J<U+200B><U+0007><U+000D> \
               x<U+2028>y<U+E0041>"
-            ]
+            )]
         );
         assert_eq!(
             drawn(&shown)[0],
@@ -3202,6 +3272,7 @@ mod tests {
         std::fs::write(root.join(".git/config"), "secret one\n").unwrap();
         std::fs::write(root.join("bin.dat"), b"\xff\xfeone").unwrap();
         let outside = dir.path().join("secret.txt").display().to_string();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut paths = vec![
             (outside.as_str(), "not in the worktree"),
             ("../secret.txt", "not in the worktree"),

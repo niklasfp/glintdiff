@@ -27,10 +27,13 @@ use glintdiff_core::git::{FlatTreeRow, flatten_directory_tree};
 use glintdiff_core::providers::PrReviewThread;
 use glintdiff_core::review_threads::{PlacedThread, ThreadPlace};
 use glintdiff_core::search::SearchMatch;
-use glintdiff_core::store::{AnchorKind, DerivedStatus, DiffSide, ReviewComment};
-use glintdiff_core::workspace_view::{TreeBadge, WorkspaceView};
+use glintdiff_core::store::{AnchorKind, CommentProposal, DerivedStatus, DiffSide, ReviewComment};
+use glintdiff_core::workspace_view::{TreeBadge, TreeFilters, WorkspaceView};
 use glintdiff_core::{FocusedFileView, ReviewedFileEntry};
 
+use crate::changes_ui::NextFile;
+use crate::overview_ui::OverviewPage;
+use crate::review_bar::{BarOrder, ReviewBar};
 use crate::{
     AppState, DiffLayoutMode, NavFilter, NavScope, NavViewMode, PaletteEntry, PaletteGroup,
 };
@@ -60,6 +63,14 @@ pub enum DiffRow {
     /// A pull request thread under the line it is on, inside the card of hunk `hunk`.
     /// `thread` indexes [`DiffRows::threads`].
     LineThread { hunk: usize, thread: usize },
+    /// A comment the assistant suggests for the file, above its hunks. `suggestion` indexes
+    /// the drafts the rows show ([`DiffRows::suggestion_of_row`]).
+    FileSuggestion { suggestion: usize },
+    /// One for a line or a hunk, inside the card of hunk `hunk`.
+    LineSuggestion { hunk: usize, suggestion: usize },
+    /// The last row of a file on Changed: which file is next, and the button that
+    /// goes there.
+    NextFile,
 }
 
 impl DiffRow {
@@ -71,10 +82,12 @@ impl DiffRow {
                 | Self::Line { .. }
                 | Self::LineComment { .. }
                 | Self::LineThread { .. }
+                | Self::LineSuggestion { .. }
         )
     }
 
-    /// Whether the row is a comment card: a comment of the reviewer's or a thread from GitHub.
+    /// Whether the row is a comment card: a comment of the reviewer's, a thread from GitHub or a
+    /// comment the assistant suggests.
     pub fn is_card(self) -> bool {
         matches!(
             self,
@@ -82,6 +95,8 @@ impl DiffRow {
                 | Self::LineComment { .. }
                 | Self::FileThread { .. }
                 | Self::LineThread { .. }
+                | Self::FileSuggestion { .. }
+                | Self::LineSuggestion { .. }
         )
     }
 
@@ -91,8 +106,10 @@ impl DiffRow {
             self,
             Self::FileComment { .. }
                 | Self::FileThread { .. }
+                | Self::FileSuggestion { .. }
                 | Self::Gap { .. }
                 | Self::HunkHeader { .. }
+                | Self::NextFile
         )
     }
 }
@@ -128,6 +145,8 @@ pub struct DiffRows {
     threads: Vec<PlacedThread>,
     /// The host's id of each of `threads`, for the rows' keys.
     thread_ids: Vec<String>,
+    /// The ids of the suggested comments the rows show; each is shown once.
+    suggestion_ids: Vec<i64>,
 }
 
 impl DiffRows {
@@ -140,12 +159,13 @@ impl DiffRows {
             repeats: Vec::new(),
             threads: Vec::new(),
             thread_ids: Vec::new(),
+            suggestion_ids: Vec::new(),
         }
     }
 
-    /// The rows of `focused` in `layout`, without pull request threads.
+    /// The rows of `focused` in `layout`, without pull request threads and suggestions.
     pub fn build(focused: Option<&FocusedFileView>, layout: DiffLayoutMode) -> Self {
-        Self::build_with_threads(focused, layout, &[], &[])
+        Self::build_with(focused, layout, &[], &[], &[])
     }
 
     /// The rows of `focused` in `layout`, with `threads`, the pull request's threads placed in
@@ -153,11 +173,16 @@ impl DiffRows {
     /// which they index. A thread on a line goes under it after the reviewer's comments there;
     /// one on the file, or one that has no line in the diff, goes above the hunks after the
     /// file's comments.
-    pub fn build_with_threads(
+    ///
+    /// Of `suggestions`, the comments the assistant suggests in the review, the ones on this
+    /// file follow the comments and threads of their place. One on a line or a hunk the diff
+    /// does not have shows in the assistant's panel only.
+    pub fn build_with(
         focused: Option<&FocusedFileView>,
         layout: DiffLayoutMode,
         threads: &[PlacedThread],
         all: &[PrReviewThread],
+        suggestions: &[CommentProposal],
     ) -> Self {
         let mut out = Self::empty(layout);
         let Some(focused) = focused else {
@@ -220,6 +245,30 @@ impl DiffRows {
                 .map(|thread| DiffRow::FileThread { thread }),
         );
 
+        let mut suggested_on_line: HashMap<(DiffSide, u32), Vec<usize>> = HashMap::new();
+        let mut suggested_on_hunk: HashMap<&str, Vec<usize>> = HashMap::new();
+        for draft in suggestions {
+            if !crate::suggestion_ui::is_on(draft, &focused.stat.path) {
+                continue;
+            }
+            let at = out.suggestion_ids.len();
+            out.suggestion_ids.push(draft.id);
+            match (
+                draft.anchor_kind,
+                draft.start_line,
+                draft.hunk_hash.as_deref(),
+            ) {
+                (AnchorKind::Line | AnchorKind::Range, Some(line), _) => {
+                    let on = suggested_on_line.entry((draft.side, line));
+                    on.or_default().push(at);
+                }
+                (AnchorKind::Hunk, _, Some(hash)) => {
+                    suggested_on_hunk.entry(hash).or_default().push(at);
+                }
+                _ => out.rows.push(DiffRow::FileSuggestion { suggestion: at }),
+            }
+        }
+
         for (hunk_index, hunk) in focused.diff.hunks.iter().enumerate() {
             if hunk.hidden_before > 0 {
                 out.rows.push(DiffRow::Gap { gap: hunk_index });
@@ -240,6 +289,14 @@ impl DiffRows {
                 }
                 *before += 1;
             }
+            // Hunks with the same lines: a draft shows under the first, since it is one draft.
+            let on_hunk = suggested_on_hunk.remove(hunk.hunk_hash.as_str());
+            let suggested = |suggestion| DiffRow::LineSuggestion {
+                hunk: hunk_index,
+                suggestion,
+            };
+            out.rows
+                .extend(on_hunk.into_iter().flatten().map(suggested));
             let count = match layout {
                 DiffLayoutMode::Unified => hunk.lines.len(),
                 DiffLayoutMode::SideBySide => hunk.side_by_side.len(),
@@ -296,6 +353,14 @@ impl DiffRows {
                         hunk: hunk_index,
                         thread,
                     }));
+                let on_line = [
+                    old.map(|n| (DiffSide::Old, n)),
+                    new.map(|n| (DiffSide::New, n)),
+                ]
+                .into_iter()
+                .flatten()
+                .filter_map(|line| suggested_on_line.remove(&line));
+                out.rows.extend(on_line.flatten().map(suggested));
             }
         }
         if focused.diff.hidden_after > 0 {
@@ -310,6 +375,15 @@ impl DiffRows {
             lines.dedup_by_key(|&mut (line, _)| line);
         }
         out
+    }
+
+    /// The same rows with the one that names the next file after them. A diff without rows
+    /// has none: the pane shows it under what it shows instead.
+    pub fn with_next_file(mut self) -> Self {
+        if !self.rows.is_empty() {
+            self.rows.push(DiffRow::NextFile);
+        }
+        self
     }
 
     pub fn layout(&self) -> DiffLayoutMode {
@@ -338,7 +412,10 @@ impl DiffRows {
             && !matches!(
                 self.get(row + 1),
                 Some(
-                    DiffRow::Line { .. } | DiffRow::LineComment { .. } | DiffRow::LineThread { .. }
+                    DiffRow::Line { .. }
+                        | DiffRow::LineComment { .. }
+                        | DiffRow::LineThread { .. }
+                        | DiffRow::LineSuggestion { .. }
                 )
             )
     }
@@ -422,8 +499,13 @@ impl DiffRows {
             DiffRow::HunkHeader { hunk }
             | DiffRow::Line { hunk, .. }
             | DiffRow::LineComment { hunk, .. }
-            | DiffRow::LineThread { hunk, .. } => Some(hunk),
-            DiffRow::FileComment { .. } | DiffRow::FileThread { .. } | DiffRow::Gap { .. } => None,
+            | DiffRow::LineThread { hunk, .. }
+            | DiffRow::LineSuggestion { hunk, .. } => Some(hunk),
+            DiffRow::FileComment { .. }
+            | DiffRow::FileThread { .. }
+            | DiffRow::FileSuggestion { .. }
+            | DiffRow::Gap { .. }
+            | DiffRow::NextFile => None,
         }
     }
 
@@ -521,6 +603,12 @@ impl DiffRows {
             None => format!("diff-thread-at-{row}"),
         };
         match self.get(row) {
+            Some(row @ (DiffRow::FileSuggestion { .. } | DiffRow::LineSuggestion { .. })) => {
+                format!(
+                    "diff-suggestion-{}",
+                    self.suggestion_of_row(row).unwrap_or_default()
+                )
+            }
             Some(DiffRow::FileThread { thread } | DiffRow::LineThread { thread, .. }) => {
                 thread_key(thread)
             }
@@ -556,6 +644,7 @@ impl DiffRows {
                 Some(hunk) => format!("hunk-card-{}-{}", hunk.old_start, hunk.new_start),
                 None => format!("hunk-card-at-{hunk}"),
             },
+            Some(DiffRow::NextFile) => "diff-next-file".to_string(),
             Some(DiffRow::Line { hunk, line }) => {
                 let lines = focused.diff.hunks.get(hunk);
                 match self.layout {
@@ -615,6 +704,16 @@ impl DiffRows {
         match row {
             DiffRow::FileThread { thread } | DiffRow::LineThread { thread, .. } => {
                 self.threads.get(thread).copied()
+            }
+            _ => None,
+        }
+    }
+
+    /// The id of the suggested comment a row shows, when the row is one.
+    pub fn suggestion_of_row(&self, row: DiffRow) -> Option<i64> {
+        match row {
+            DiffRow::FileSuggestion { suggestion } | DiffRow::LineSuggestion { suggestion, .. } => {
+                self.suggestion_ids.get(suggestion).copied()
             }
             _ => None,
         }
@@ -717,6 +816,38 @@ pub enum NavRow {
     },
 }
 
+impl NavRow {
+    /// The changed file the row is, by its place among them.
+    pub(crate) fn entry(&self) -> Option<usize> {
+        match self {
+            Self::Entry { entry } => Some(*entry),
+            Self::Tree { entry, .. } => *entry,
+            Self::Bucket { .. } => None,
+        }
+    }
+
+    /// How many files a closed group or folder holds.
+    pub(crate) fn folded_away(&self) -> Option<usize> {
+        match self {
+            Self::Bucket {
+                count,
+                collapsed: true,
+                ..
+            } => Some(*count),
+            Self::Tree {
+                row:
+                    FlatTreeRow::Dir {
+                        file_count,
+                        is_collapsed: true,
+                        ..
+                    },
+                ..
+            } => Some(*file_count),
+            _ => None,
+        }
+    }
+}
+
 /// What the navigator's rows are made from.
 pub struct NavInputs<'a> {
     pub entries: &'a [ReviewedFileEntry],
@@ -725,6 +856,9 @@ pub struct NavInputs<'a> {
     pub scope: NavScope,
     pub mode: NavViewMode,
     pub filter: NavFilter,
+    /// What is typed into the filter field ([`TreeFilters::needle`]): the changed files whose
+    /// path has it in it show.
+    pub needle: &'a str,
     pub collapsed_buckets: &'a HashSet<TriageBucket>,
     pub collapsed_dirs: &'a HashSet<String>,
     /// Whether the order by size of change can be shown: every row has line counts, or will
@@ -733,10 +867,81 @@ pub struct NavInputs<'a> {
     pub counts_settled: bool,
 }
 
+/// What the orders of a list of changed files go by, of one of them.
+pub(crate) struct Ordered<'a> {
+    /// Its place among the files it is one of, by which its row names it.
+    pub at: usize,
+    pub path: &'a str,
+    pub group: TriageBucket,
+    pub churn: usize,
+    /// How soon a file that is not reviewed comes: the lowest first.
+    pub rank: u8,
+    pub badge: TreeBadge,
+}
+
+/// The rows of `files` in the order `mode`, without those of closed groups and folders.
+pub(crate) fn rows_in_order(
+    mut files: Vec<Ordered<'_>>,
+    mode: NavViewMode,
+    closed_groups: &HashSet<TriageBucket>,
+    closed_folders: &HashSet<String>,
+) -> Vec<NavRow> {
+    match mode {
+        NavViewMode::DirectoryTree => {
+            let paths: Vec<&str> = files.iter().map(|file| file.path).collect();
+            let changed = paths.iter().copied().collect();
+            return flatten_directory_tree(&paths, closed_folders, &changed, true)
+                .into_iter()
+                .map(|row| {
+                    let file = match &row {
+                        FlatTreeRow::File { file_index, .. } => files.get(*file_index),
+                        FlatTreeRow::Dir { .. } => None,
+                    };
+                    let (entry, badge) = (file.map(|file| file.at), file.map(|file| file.badge));
+                    NavRow::Tree { row, entry, badge }
+                })
+                .collect();
+        }
+        NavViewMode::TriageGroups | NavViewMode::FlatPath => {
+            files.sort_by(|a, b| a.path.cmp(b.path));
+        }
+        NavViewMode::FlatChurn => {
+            files.sort_by(|a, b| b.churn.cmp(&a.churn).then_with(|| a.path.cmp(b.path)));
+        }
+        NavViewMode::FlatUnreviewed => {
+            files.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.path.cmp(b.path)));
+        }
+    }
+    let row = |file: &Ordered<'_>| NavRow::Entry { entry: file.at };
+    if mode != NavViewMode::TriageGroups {
+        return files.iter().map(row).collect();
+    }
+    let mut rows = Vec::with_capacity(files.len() + TriageBucket::ALL.len());
+    for bucket in TriageBucket::ALL {
+        let group = files.iter().filter(|file| file.group == bucket);
+        let count = group.clone().count();
+        if count == 0 {
+            continue;
+        }
+        let collapsed = closed_groups.contains(&bucket);
+        rows.push(NavRow::Bucket {
+            bucket,
+            count,
+            collapsed,
+        });
+        if !collapsed {
+            rows.extend(group.map(row));
+        }
+    }
+    rows
+}
+
 /// The rows of the file navigator, in the order they are shown.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct NavRows {
     rows: Vec<NavRow>,
+    /// How many files the filters let through, those of closed groups and folders too.
+    files: usize,
 }
 
 impl NavFilter {
@@ -744,130 +949,124 @@ impl NavFilter {
     pub fn admits(self, entry: &ReviewedFileEntry) -> bool {
         match self {
             Self::All => true,
-            Self::UnreviewedOnly => entry.status != DerivedStatus::Reviewed,
-            Self::FlaggedOrStaleOnly => {
-                entry.status.is_attention_needed() || entry.addressed_comments > 0
-            }
+            Self::UnreviewedOnly => !entry.is_read(),
+            Self::FlaggedOrStaleOnly => entry.needs_attention(),
         }
     }
 }
 
 impl NavRows {
     pub fn build(inputs: &NavInputs<'_>) -> Self {
-        let entries = inputs.entries;
-        // The changed files the filter lets through, as indexes into `entries`.
-        let mut shown: Vec<usize> = (0..entries.len())
-            .filter(|&i| inputs.filter.admits(&entries[i]))
-            .collect();
-        let path = |i: usize| entries[i].stat.path.as_str();
+        let (rows, files) = Self::build_rows(inputs);
+        Self { rows, files }
+    }
 
-        if inputs.scope == NavScope::AllFiles || inputs.mode == NavViewMode::DirectoryTree {
-            let changed: HashSet<&str> = entries.iter().map(|e| e.stat.path.as_str()).collect();
-            let by_path: HashMap<&str, usize> = entries
-                .iter()
-                .enumerate()
-                .map(|(i, e)| (e.stat.path.as_str(), i))
-                .collect();
-            let (paths, badges_owned) = match inputs.scope {
-                NavScope::AllFiles if inputs.view == WorkspaceView::Repo => {
-                    // Deleted and renamed-away paths stay in the tree so their badges show.
-                    let tree =
-                        glintdiff_core::workspace_view::RepoTree::build(inputs.repo_files, entries);
-                    (tree.paths, Some(tree.badges))
-                }
-                NavScope::AllFiles => (inputs.repo_files.to_vec(), None),
-                NavScope::Changed => (shown.iter().map(|&i| path(i).to_string()).collect(), None),
-            };
-            let badge_of = |path: &str| {
-                badges_owned
-                    .as_ref()
-                    .and_then(|badges| badges.get(path).copied())
-                    .or_else(|| {
-                        by_path
-                            .get(path)
-                            .map(|&index| TreeBadge::of_review(&entries[index].stat))
-                    })
-            };
-            let rows = flatten_directory_tree(
-                &paths.iter().map(String::as_str).collect::<Vec<_>>(),
-                inputs.collapsed_dirs,
-                &changed,
-                true,
-            )
-            .into_iter()
-            .map(|row| {
-                let (entry, badge) = match &row {
-                    FlatTreeRow::File { path, .. } => {
-                        (by_path.get(path.as_str()).copied(), badge_of(path))
-                    }
-                    FlatTreeRow::Dir { .. } => (None, None),
-                };
-                NavRow::Tree { row, entry, badge }
+    /// The row of the file `path`.
+    pub fn row_of_file(&self, path: &str, entries: &[ReviewedFileEntry]) -> Option<usize> {
+        (0..self.len()).find(|&row| self.file_path(row, entries) == Some(path))
+    }
+
+    /// How many files the filters let through.
+    pub fn files(&self) -> usize {
+        self.files
+    }
+
+    /// The first file of the list.
+    pub fn first_file(&self, entries: &[ReviewedFileEntry]) -> Option<usize> {
+        (0..self.len()).find(|&row| self.file_path(row, entries).is_some())
+    }
+
+    fn build_rows(inputs: &NavInputs<'_>) -> (Vec<NavRow>, usize) {
+        let entries = inputs.entries;
+        if inputs.scope == NavScope::AllFiles {
+            return Self::build_tree(inputs);
+        }
+        let rank = |entry: &ReviewedFileEntry| match entry.status {
+            _ if entry.is_read() => 4,
+            DerivedStatus::Stale => 0,
+            DerivedStatus::Flagged => 1,
+            DerivedStatus::Question => 2,
+            DerivedStatus::Unreviewed => 3,
+            DerivedStatus::Reviewed => 4,
+        };
+        let shown = entries.iter().enumerate().filter(|(_, entry)| {
+            inputs.filter.admits(entry) && TreeFilters::is_in_path(&entry.stat.path, inputs.needle)
+        });
+        let shown: Vec<Ordered<'_>> = shown
+            .map(|(at, entry)| Ordered {
+                at,
+                path: &entry.stat.path,
+                group: entry.effective_bucket,
+                churn: match inputs.counts_settled {
+                    true => entry.stat.additions + entry.stat.deletions,
+                    false => 0,
+                },
+                rank: rank(entry),
+                badge: TreeBadge::of_review(&entry.stat),
             })
             .collect();
-            return Self { rows };
-        }
+        let files = shown.len();
+        let (groups, folders) = (inputs.collapsed_buckets, inputs.collapsed_dirs);
+        (rows_in_order(shown, inputs.mode, groups, folders), files)
+    }
 
-        let mut rows = Vec::with_capacity(shown.len() + TriageBucket::ALL.len());
-        match inputs.mode {
-            NavViewMode::TriageGroups => {
-                for bucket in TriageBucket::ALL {
-                    let mut group: Vec<usize> = shown
-                        .iter()
-                        .copied()
-                        .filter(|&i| entries[i].effective_bucket == bucket)
-                        .collect();
-                    if group.is_empty() {
-                        continue;
-                    }
-                    group.sort_by(|&a, &b| path(a).cmp(path(b)));
-                    let collapsed = inputs.collapsed_buckets.contains(&bucket);
-                    rows.push(NavRow::Bucket {
-                        bucket,
-                        count: group.len(),
-                        collapsed,
-                    });
-                    if !collapsed {
-                        rows.extend(group.into_iter().map(|entry| NavRow::Entry { entry }));
-                    }
+    /// Every file of the repository, by folder.
+    fn build_tree(inputs: &NavInputs<'_>) -> (Vec<NavRow>, usize) {
+        let entries = inputs.entries;
+        let changed: HashSet<&str> = entries.iter().map(|e| e.stat.path.as_str()).collect();
+        let by_path: HashMap<&str, usize> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.stat.path.as_str(), i))
+            .collect();
+        let (paths, badges) = if inputs.view == WorkspaceView::Repo {
+            // Deleted and renamed-away paths stay in the tree so their badges show.
+            let mut tree =
+                glintdiff_core::workspace_view::RepoTree::build(inputs.repo_files, entries);
+            tree.paths
+                .retain(|path| TreeFilters::is_in_path(path, inputs.needle));
+            (tree.paths, Some(tree.badges))
+        } else {
+            (inputs.repo_files.to_vec(), None)
+        };
+        let badge_of = |path: &str| {
+            badges
+                .as_ref()
+                .and_then(|badges| badges.get(path).copied())
+                .or_else(|| {
+                    by_path
+                        .get(path)
+                        .map(|&index| TreeBadge::of_review(&entries[index].stat))
+                })
+        };
+        let rows = flatten_directory_tree(
+            &paths.iter().map(String::as_str).collect::<Vec<_>>(),
+            inputs.collapsed_dirs,
+            &changed,
+            true,
+        )
+        .into_iter()
+        .map(|row| {
+            let (entry, badge) = match &row {
+                FlatTreeRow::File { path, .. } => {
+                    (by_path.get(path.as_str()).copied(), badge_of(path))
                 }
-                return Self { rows };
-            }
-            NavViewMode::FlatChurn => {
-                let churn = |i: usize| {
-                    if inputs.counts_settled {
-                        entries[i].stat.additions + entries[i].stat.deletions
-                    } else {
-                        0
-                    }
-                };
-                shown.sort_by(|&a, &b| churn(b).cmp(&churn(a)).then_with(|| path(a).cmp(path(b))));
-            }
-            NavViewMode::FlatPath => shown.sort_by(|&a, &b| path(a).cmp(path(b))),
-            NavViewMode::FlatUnreviewed => {
-                let rank = |i: usize| match entries[i].status {
-                    DerivedStatus::Stale => 0,
-                    DerivedStatus::Flagged => 1,
-                    DerivedStatus::Question => 2,
-                    DerivedStatus::Unreviewed => 3,
-                    DerivedStatus::Reviewed => 4,
-                };
-                shown.sort_by(|&a, &b| rank(a).cmp(&rank(b)).then_with(|| path(a).cmp(path(b))));
-            }
-            NavViewMode::DirectoryTree => unreachable!("the tree is built above"),
-        }
-        rows.extend(shown.into_iter().map(|entry| NavRow::Entry { entry }));
-        Self { rows }
+                FlatTreeRow::Dir { .. } => (None, None),
+            };
+            NavRow::Tree { row, entry, badge }
+        })
+        .collect();
+        (rows, paths.len())
     }
 
     /// Whether `other` has the rows this has, counted, in any order.
     fn same_rows_in_any_order(&self, other: &Self) -> bool {
-        let sorted = |rows: &[NavRow]| {
-            let mut all: Vec<String> = rows.iter().map(|row| format!("{row:?}")).collect();
+        let sorted = |rows: &Self| {
+            let mut all: Vec<String> = rows.rows().map(|row| format!("{row:?}")).collect();
             all.sort_unstable();
             all
         };
-        self.rows.len() == other.rows.len() && sorted(&self.rows) == sorted(&other.rows)
+        self.len() == other.len() && sorted(self) == sorted(other)
     }
 
     pub fn len(&self) -> usize {
@@ -882,8 +1081,13 @@ impl NavRows {
         self.rows.get(row)
     }
 
-    pub fn rows(&self) -> &[NavRow] {
-        &self.rows
+    pub fn rows(&self) -> impl Iterator<Item = &NavRow> {
+        self.rows.iter()
+    }
+
+    /// The changed file a row stands for, as an index into `AppState::entries`.
+    pub fn entry(&self, row: usize) -> Option<usize> {
+        self.get(row)?.entry()
     }
 
     /// The path of the file a row stands for; `None` for a heading or a folder.
@@ -892,7 +1096,7 @@ impl NavRows {
         row: usize,
         entries: &'a [ReviewedFileEntry],
     ) -> Option<&'a str> {
-        match self.rows.get(row)? {
+        match self.get(row)? {
             NavRow::Entry { entry } => entries.get(*entry).map(|e| e.stat.path.as_str()),
             NavRow::Tree {
                 row: FlatTreeRow::File { path, .. },
@@ -904,7 +1108,7 @@ impl NavRows {
 
     /// The key of a row. It follows the file, folder or group, not the row's position.
     pub fn key(&self, row: usize, entries: &[ReviewedFileEntry]) -> String {
-        match self.rows.get(row) {
+        match self.get(row) {
             Some(NavRow::Bucket { bucket, .. }) => format!("bucket-{}", bucket.label()),
             Some(NavRow::Entry { entry }) => match entries.get(*entry) {
                 Some(e) => format!("file-row-{}", e.stat.path),
@@ -983,148 +1187,6 @@ impl PartialEq for PaletteRows {
     }
 }
 
-// ----- The Branches navigator -------------------------------------------------------------
-
-/// One row of the Branches navigator.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BranchRow {
-    /// The heading of a section that has rows.
-    Section(&'static str),
-    /// A worktree, by its index in `AppState::worktrees`.
-    Worktree(usize),
-    /// A branch or tag, by its index in `AppState::branches.refs.rows`.
-    Ref(usize),
-    /// A sentence in place of rows: the list was cut, or there is nothing to show.
-    Note(String),
-}
-
-/// The rows of the Branches navigator, in the order they are shown.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct BranchRows {
-    rows: Vec<BranchRow>,
-}
-
-impl BranchRows {
-    pub fn build(
-        refs: &glintdiff_core::refs::RefList,
-        worktrees: &[glintdiff_core::refs::WorktreeInfo],
-        filter: &str,
-    ) -> Self {
-        let needle = filter.to_lowercase();
-        let matches = |text: &str| needle.is_empty() || text.to_lowercase().contains(&needle);
-        let mut rows = Vec::new();
-
-        let worktree_indexes: Vec<usize> = worktrees
-            .iter()
-            .enumerate()
-            .filter(|(_, worktree)| {
-                matches(&worktree.name)
-                    || worktree.head_branch.as_deref().is_some_and(matches)
-                    || worktree.issue_keys.iter().any(|key| matches(key))
-            })
-            .map(|(index, _)| index)
-            .collect();
-        if !worktree_indexes.is_empty() {
-            rows.push(BranchRow::Section("Worktrees"));
-            rows.extend(worktree_indexes.into_iter().map(BranchRow::Worktree));
-        }
-
-        for kind in [
-            glintdiff_core::refs::RefKind::LocalBranch,
-            glintdiff_core::refs::RefKind::RemoteBranch,
-            glintdiff_core::refs::RefKind::Tag,
-        ] {
-            let indexes: Vec<usize> = refs
-                .rows
-                .iter()
-                .enumerate()
-                .filter(|(_, row)| row.kind == kind)
-                .filter(|(_, row)| matches(&row.short_name) || matches(&row.tip_subject))
-                .map(|(index, _)| index)
-                .collect();
-            if indexes.is_empty() {
-                continue;
-            }
-            rows.push(BranchRow::Section(kind.label()));
-            rows.extend(indexes.into_iter().map(BranchRow::Ref));
-        }
-
-        if refs.truncated {
-            rows.push(BranchRow::Note(
-                "More refs exist than are listed.".to_string(),
-            ));
-        }
-        if rows.is_empty() {
-            rows.push(BranchRow::Note(if filter.is_empty() {
-                "No branches or tags.".to_string()
-            } else {
-                "No branch or tag matches the filter.".to_string()
-            }));
-        }
-        Self { rows }
-    }
-
-    pub fn len(&self) -> usize {
-        self.rows.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
-    }
-
-    pub fn rows(&self) -> &[BranchRow] {
-        &self.rows
-    }
-
-    pub fn get(&self, index: usize) -> Option<&BranchRow> {
-        self.rows.get(index)
-    }
-
-    pub fn is_actionable(&self, index: usize) -> bool {
-        matches!(
-            self.rows.get(index),
-            Some(BranchRow::Worktree(_) | BranchRow::Ref(_))
-        )
-    }
-
-    /// The row's identity for the list: a ref by its full name, a worktree by its key.
-    pub fn key(&self, index: usize, s: &AppState) -> String {
-        match self.rows.get(index) {
-            Some(BranchRow::Section(label)) => format!("branch-section-{label}"),
-            Some(BranchRow::Worktree(index)) => s
-                .worktrees
-                .get(*index)
-                .map(|worktree| format!("branch-worktree-{}", worktree.key()))
-                .unwrap_or_else(|| format!("branch-worktree-{index}")),
-            Some(BranchRow::Ref(index)) => s
-                .branches
-                .refs
-                .rows
-                .get(*index)
-                .map(|entry| format!("branch-ref-{}", entry.full_name))
-                .unwrap_or_else(|| format!("branch-ref-{index}")),
-            Some(BranchRow::Note(note)) => format!("branch-note-{note}"),
-            None => format!("branch-row-{index}"),
-        }
-    }
-
-    /// The cursor position of the first actionable row from `index` on, else the last.
-    pub fn nearest_actionable(&self, index: usize) -> Option<usize> {
-        (index..self.rows.len())
-            .find(|row| self.is_actionable(*row))
-            .or_else(|| {
-                (0..index.min(self.rows.len()))
-                    .rev()
-                    .find(|row| self.is_actionable(*row))
-            })
-    }
-
-    /// The position of the row whose key is `key`.
-    pub fn position_of(&self, key: &str, s: &AppState) -> Option<usize> {
-        (0..self.rows.len()).find(|index| self.key(*index, s) == key)
-    }
-}
-
 // ----- The models in the application state ------------------------------------------------
 
 /// A model with what it was built for, and a number that changes whenever it is built again.
@@ -1183,7 +1245,31 @@ type NavKey = (
     Vec<TriageBucket>,
     usize,
 );
-type PaletteKey = (String, String, usize, u64, u64, u64);
+/// What the next file depends on: the files and their order in the list, the selected one and
+/// the place it had in the list before a mark took it out.
+type NextKey = (u64, u64, Option<String>, Option<(u64, usize)>);
+/// What the order of the files in the bar of Changed depends on.
+type BarOrderKey = (u64, WorkspaceView, NavScope, NavViewMode);
+/// What that bar shows: the values of its files, the version of the file in the pane, and what
+/// the next file depends on, which includes the list.
+type BarKey = (u64, u64, NextKey);
+/// What the Overview shows: the files with their values, in the order of the list, and the
+/// pull request with its issues.
+type OverviewKey = (u64, u64, u64);
+type PaletteKey = (
+    String,
+    String,
+    usize,
+    u64,
+    u64,
+    u64,
+    OfferedItems,
+    OfferedJumps,
+);
+/// The open items and the one on screen, which the palette does not offer to switch to.
+type OfferedItems = (u64, Option<u64>);
+/// Whether there is somewhere to go back and forward to.
+type OfferedJumps = (bool, bool);
 /// The run and the number of matches its list holds.
 type SearchKey = (u64, usize);
 
@@ -1196,21 +1282,120 @@ pub fn search_result_key(found: &SearchMatch) -> String {
     )
 }
 
-/// The rows of the search and references list, by their keys.
+/// A row of the search in Code's list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchRow {
+    /// The heading above the places a symbol is defined.
+    Heading(&'static str),
+    /// A file with matches, and how many it has.
+    File { path: String, places: usize },
+    /// A match, by its index in [`SearchView::results`](glintdiff_core::search::SearchView).
+    Match { result: usize, definition: bool },
+}
+
+/// The rows of the search and references list: where the symbol is defined first, then each
+/// file with its matches, in the order they were found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SearchRows {
+    rows: Vec<SearchRow>,
     keys: Vec<String>,
 }
 
 impl SearchRows {
     pub fn build(results: &[SearchMatch]) -> Self {
-        Self {
-            keys: results.iter().map(search_result_key).collect(),
+        let mut built = Self::default();
+        let of = |definition: bool| {
+            let all = results.iter().enumerate();
+            all.filter(move |(_, found)| found.is_definition == definition)
+        };
+        for (result, found) in of(true) {
+            if built.rows.is_empty() {
+                built.push(
+                    SearchRow::Heading("Defined in"),
+                    "search-defined".to_string(),
+                );
+            }
+            let row = SearchRow::Match {
+                result,
+                definition: true,
+            };
+            built.push(row, search_result_key(found));
+        }
+        // A scan reports its matches file by file.
+        let mut file: Option<usize> = None;
+        for (result, found) in of(false) {
+            let open = file.filter(
+                |at| matches!(&built.rows[*at], SearchRow::File { path, .. } if *path == found.path),
+            );
+            let at = open.unwrap_or_else(|| {
+                let row = SearchRow::File {
+                    path: found.path.clone(),
+                    places: 0,
+                };
+                built.push(row, format!("search-file-{}", found.path));
+                built.rows.len() - 1
+            });
+            file = Some(at);
+            if let SearchRow::File { places, .. } = &mut built.rows[at] {
+                *places += 1;
+            }
+            let row = SearchRow::Match {
+                result,
+                definition: false,
+            };
+            built.push(row, search_result_key(found));
+        }
+        built
+    }
+
+    fn push(&mut self, row: SearchRow, key: String) {
+        self.rows.push(row);
+        self.keys.push(key);
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn get(&self, row: usize) -> Option<&SearchRow> {
+        self.rows.get(row)
+    }
+
+    pub fn key(&self, row: usize) -> &str {
+        self.keys.get(row).map_or("", String::as_str)
+    }
+
+    /// The match row `row` is.
+    pub fn result(&self, row: usize) -> Option<usize> {
+        match self.rows.get(row)? {
+            SearchRow::Match { result, .. } => Some(*result),
+            SearchRow::Heading(_) | SearchRow::File { .. } => None,
         }
     }
 
-    pub fn key(&self, row: usize) -> Option<&str> {
-        self.keys.get(row).map(String::as_str)
+    /// The first row at or below `from` that is a match.
+    pub fn match_from(&self, from: usize) -> Option<usize> {
+        (from..self.len()).find(|&row| self.result(row).is_some())
+    }
+
+    pub fn last_match(&self) -> Option<usize> {
+        (0..self.len()).rfind(|&row| self.result(row).is_some())
+    }
+
+    /// The match `delta` matches away from the one in row `at`, or the last one that way.
+    pub fn step(&self, at: usize, delta: isize) -> usize {
+        let is_match = |row: &usize| self.result(*row).is_some();
+        let steps = delta.unsigned_abs();
+        let to = if delta < 0 {
+            (0..at).rev().filter(is_match).take(steps).last()
+        } else {
+            (at + 1..self.len()).filter(is_match).take(steps).last()
+        };
+        to.unwrap_or(at)
     }
 }
 
@@ -1223,11 +1408,16 @@ pub struct RowCache {
     nav_rev: u64,
     /// Counts [`AppState::nav_values_changed`].
     nav_values_rev: u64,
+    /// Counts [`AppState::external_changed`].
+    external_rev: u64,
     builds: Cell<u64>,
-    diff: Slot<(u64, DiffLayoutMode), DiffRows>,
+    diff: Slot<(u64, DiffLayoutMode, bool), DiffRows>,
     source: Slot<u64, SourceLines>,
     nav: Slot<NavKey, NavRows>,
-    branches: Slot<(u64, String), BranchRows>,
+    next_file: Slot<NextKey, Option<NextFile>>,
+    bar_order: Slot<BarOrderKey, BarOrder>,
+    bar: Slot<BarKey, ReviewBar>,
+    overview: Slot<OverviewKey, OverviewPage>,
     palette: Slot<PaletteKey, PaletteRows>,
     search: Slot<SearchKey, SearchRows>,
     /// The navigator rows in view, as last reported by the list.
@@ -1259,7 +1449,11 @@ impl RowCache {
             main_rev: self.main_rev + 1,
             nav_rev: self.nav_rev + 1,
             nav_values_rev: self.nav_values_rev + 1,
+            external_rev: self.external_rev + 1,
             file_epoch: self.file_epoch + 1,
+            // The versions of the lists count on as well: Rune keeps the rows of a list that is
+            // off the screen, and shows them again for a version it knows.
+            builds: self.builds.clone(),
             ..Self::default()
         }
     }
@@ -1279,26 +1473,6 @@ impl AppState {
         // The comments of the file are drawn from their prepared bodies.
         self.refresh_comment_bodies();
         self.overview_rail.invalidate();
-    }
-
-    /// The Branches navigator's rows changed: another listing, another filter or another
-    /// worktree list.
-    pub fn branch_rows_changed(&mut self) {
-        self.branches.version += 1;
-    }
-
-    /// The Branches navigator's rows, built once per listing and filter.
-    pub fn branch_rows_versioned(&self) -> (Rc<BranchRows>, u64) {
-        let key = (self.branches.version, self.branches.filter_applied.clone());
-        let refs = &self.branches.refs;
-        let worktrees = &self.worktrees;
-        let filter = self.branches.filter_applied.clone();
-        self.rows.branches.get(
-            key,
-            &self.rows.builds,
-            || BranchRows::build(refs, worktrees, &filter),
-            |held, fresh| held == fresh,
-        )
     }
 
     /// [`Self::main_rows_changed`] for a file the pane did not show before (another file, or
@@ -1454,20 +1628,30 @@ impl AppState {
 
     /// The rows of the diff in the main pane, with the number that changes when they do.
     pub fn diff_rows_versioned(&self) -> (Rc<DiffRows>, u64) {
-        let key = (self.rows.main_rev, self.diff_layout);
+        let layout = self.shown_layout();
+        // Which file is next is a question of the review's own list.
+        let goes_on = self.tab() == crate::frame_ui::WindowTab::Changes;
+        let key = (self.rows.main_rev, layout, goes_on);
         self.rows.diff.get(
             key,
             &self.rows.builds,
-            || {
-                let threads = self.threads_in_pane();
-                DiffRows::build_with_threads(
-                    self.focused.as_ref(),
-                    self.diff_layout,
-                    &threads,
-                    self.pr_threads(),
-                )
+            || match goes_on {
+                true => self.diff_rows_in(layout).with_next_file(),
+                false => self.diff_rows_in(layout),
             },
             |held, fresh| held == fresh,
+        )
+    }
+
+    /// The rows of the diff in the main pane as they are in `layout`, without the row that
+    /// names the next file.
+    pub(crate) fn diff_rows_in(&self, layout: DiffLayoutMode) -> DiffRows {
+        DiffRows::build_with(
+            self.focused.as_ref(),
+            layout,
+            &self.threads_in_pane(),
+            self.pr_threads(),
+            &self.suggestions_in_diff(),
         )
     }
 
@@ -1496,7 +1680,7 @@ impl AppState {
 
     /// The rows of the file navigator, with the number that changes when they do.
     pub fn nav_rows_versioned(&self) -> (Rc<NavRows>, u64) {
-        let mut buckets: Vec<TriageBucket> = self.collapsed_buckets.iter().copied().collect();
+        let mut buckets: Vec<TriageBucket> = self.closed_buckets().iter().copied().collect();
         buckets.sort_unstable();
         let key = (
             self.rows.nav_rev,
@@ -1505,28 +1689,22 @@ impl AppState {
             self.nav_mode,
             self.nav_filter,
             buckets,
-            self.collapsed_dirs.len(),
+            self.closed_dirs().len(),
         );
         self.rows.nav.get(
             key,
             &self.rows.builds,
             || {
-                // The tree shows the files Repo View's filters leave; Review View's All Files
-                // list is the whole repository.
-                let repo_files = if self.view() == WorkspaceView::Repo {
-                    self.repo_files_shown.as_slice()
-                } else {
-                    self.repo_files.as_slice()
-                };
                 NavRows::build(&NavInputs {
                     entries: &self.entries,
-                    repo_files,
+                    repo_files: &self.repo_files_shown,
                     view: self.view(),
                     scope: self.nav_scope,
                     mode: self.nav_mode,
                     filter: self.nav_filter,
-                    collapsed_buckets: &self.collapsed_buckets,
-                    collapsed_dirs: &self.collapsed_dirs,
+                    needle: &self.tree_filters.needle(),
+                    collapsed_buckets: self.closed_buckets(),
+                    collapsed_dirs: self.closed_dirs(),
                     counts_settled: self.counts_settled(),
                 })
             },
@@ -1542,6 +1720,88 @@ impl AppState {
         self.nav_rows_versioned().0
     }
 
+    /// The bar of Changed, with the number that changes when it does.
+    pub fn review_bar_versioned(&self) -> (Rc<ReviewBar>, u64) {
+        // Like the rows of the list, the files stay where they are when a value they are
+        // sorted by arrives, until `nav_rows_changed` is called.
+        let order_key = (
+            self.rows.nav_rev,
+            self.view(),
+            self.nav_scope,
+            self.nav_mode,
+        );
+        let (order, _) = self.rows.bar_order.get(
+            order_key,
+            &self.rows.builds,
+            || ReviewBar::order(self),
+            |held, fresh| {
+                let sorted = |order: &BarOrder| {
+                    let mut places = order.places.clone();
+                    places.sort_unstable();
+                    (places, order.groups.clone())
+                };
+                sorted(held) == sorted(fresh)
+            },
+        );
+        let key = (
+            self.rows.nav_values_rev,
+            self.rows.main_rev,
+            self.next_file_key(),
+        );
+        self.rows.bar.get(
+            key,
+            &self.rows.builds,
+            || ReviewBar::build(self, &order),
+            |held, fresh| held == fresh,
+        )
+    }
+
+    /// The review's pull request or its issues are other values now.
+    pub(crate) fn external_changed(&mut self) {
+        self.rows.external_rev += 1;
+    }
+
+    /// What the Overview shows, prepared once per change of the review or its pull request.
+    pub fn overview_page(&self) -> Rc<OverviewPage> {
+        self.overview_page_versioned().0
+    }
+
+    pub(crate) fn overview_page_versioned(&self) -> (Rc<OverviewPage>, u64) {
+        let key = (
+            self.review_bar_versioned().1,
+            self.rows.nav_values_rev,
+            self.rows.external_rev,
+        );
+        self.rows.overview.get(
+            key,
+            &self.rows.builds,
+            || OverviewPage::build(self),
+            |held, fresh| held == fresh,
+        )
+    }
+
+    fn next_file_key(&self) -> NextKey {
+        (
+            self.rows.nav_rev,
+            self.nav_rows_versioned().1,
+            self.selected_path.clone(),
+            self.frame.list_place_key(),
+        )
+    }
+
+    /// The file after the selected one: the next one of the list that is not reviewed, going
+    /// round to the ones above when the list ends. When none is left, the next one there is.
+    /// `None` at the end of a list with nothing left to review.
+    pub fn next_file(&self) -> Option<NextFile> {
+        let (next, _) = self.rows.next_file.get(
+            self.next_file_key(),
+            &self.rows.builds,
+            || self.find_next_file(),
+            |held, fresh| held == fresh,
+        );
+        (*next).clone()
+    }
+
     /// The entries the palette's query matches and their rows, with the number that changes
     /// when they do.
     pub fn palette_rows_versioned(&self) -> (Rc<PaletteRows>, u64) {
@@ -1552,6 +1812,11 @@ impl AppState {
             self.rows.main_rev,
             self.rows.nav_rev,
             self.rows.nav_values_rev,
+            (self.open_items.version(), self.item_on_screen()),
+            (
+                self.jump_history.can_go_back(),
+                self.jump_history.can_go_forward(),
+            ),
         );
         self.rows.palette.get(
             key,
@@ -1644,8 +1909,10 @@ mod tests {
             hunk_statuses: vec![DerivedStatus::Unreviewed; diff.hunks.len()],
             diff,
             hunk_progress: Default::default(),
+            symbols: Vec::new(),
             changed_symbols: Vec::new(),
             file_status: DerivedStatus::Unreviewed,
+            shown_reviewed: false,
             comments: Vec::new(),
             preview: Default::default(),
         }
@@ -2296,6 +2563,8 @@ mod tests {
             open_comments: 0,
             addressed_comments: 0,
             has_snapshot: false,
+            marked_hunks: 0,
+            shown_reviewed: false,
         }
     }
 
@@ -2335,6 +2604,7 @@ mod tests {
         scope: NavScope,
         mode: NavViewMode,
         filter: NavFilter,
+        needle: String,
         collapsed_buckets: HashSet<TriageBucket>,
         collapsed_dirs: HashSet<String>,
         counts_settled: bool,
@@ -2348,6 +2618,7 @@ mod tests {
                 scope: NavScope::Changed,
                 mode,
                 filter: NavFilter::All,
+                needle: String::new(),
                 collapsed_buckets: HashSet::new(),
                 collapsed_dirs: HashSet::new(),
                 counts_settled: true,
@@ -2362,6 +2633,7 @@ mod tests {
                 scope: self.scope,
                 mode: self.mode,
                 filter: self.filter,
+                needle: &self.needle,
                 collapsed_buckets: &self.collapsed_buckets,
                 collapsed_dirs: &self.collapsed_dirs,
                 counts_settled: self.counts_settled,
@@ -2479,7 +2751,6 @@ mod tests {
         let rows = nav.rows();
         let changed: Vec<Option<usize>> = rows
             .rows()
-            .iter()
             .filter_map(|row| match row {
                 NavRow::Tree {
                     row: FlatTreeRow::File { .. },
@@ -2504,7 +2775,7 @@ mod tests {
         );
         let rows = nav.rows();
         let entry_of = |path: &str| {
-            rows.rows().iter().find_map(|row| match row {
+            rows.rows().find_map(|row| match row {
                 NavRow::Tree {
                     row: FlatTreeRow::File { path: p, .. },
                     entry,

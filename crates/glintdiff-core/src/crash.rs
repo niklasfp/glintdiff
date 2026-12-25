@@ -355,6 +355,8 @@ pub fn note_repository(path: &Path) {
         paths.push(absolute);
     }
     if let Ok(canonical) = std::fs::canonicalize(path) {
+        // A text can have the path in either form.
+        paths.push(crate::paths::plain(canonical.clone()));
         paths.push(canonical);
     }
     note_paths(paths);

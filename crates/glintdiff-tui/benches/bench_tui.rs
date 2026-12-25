@@ -272,6 +272,7 @@ fn worker_msg(resp: WorkerResp) -> Msg {
         },
         WorkerResp::ExternalSynced { report } => Msg::WorkerExternalSynced { report },
         WorkerResp::ReviewPublished { message } => Msg::WorkerReviewPublished { message },
+        WorkerResp::PublishRefused { why } => Msg::WorkerPublishRefused { why },
         WorkerResp::ThreadActed {
             thread_id,
             action,
@@ -296,6 +297,9 @@ fn worker_msg(resp: WorkerResp) -> Msg {
         },
         WorkerResp::PeekSnippetLoaded { seq, snippet } => {
             Msg::WorkerPeekSnippetLoaded { seq, snippet }
+        }
+        WorkerResp::LineFound { .. } => {
+            unreachable!("the terminal app asks for no line of another version")
         }
         WorkerResp::JobDone(ImagePrepared { key, result }) => {
             Msg::WorkerImagePrepared { key, result }
@@ -332,6 +336,9 @@ fn worker_msg(resp: WorkerResp) -> Msg {
             })
         }
         WorkerResp::PatternsImported { outcome } => Msg::WorkerPatternsImported { outcome },
+        WorkerResp::ExportSaved { .. } | WorkerResp::OverviewLoaded { .. } => {
+            unreachable!("the terminal app does not ask for it")
+        }
         WorkerResp::WorktreesLoaded {
             seq,
             worktrees,
@@ -377,9 +384,13 @@ fn response_kind(resp: &WorkerResp) -> &'static str {
         WorkerResp::JobDone(_) => "image_prepared",
         WorkerResp::ExternalSynced { .. }
         | WorkerResp::ReviewPublished { .. }
+        | WorkerResp::PublishRefused { .. }
+        | WorkerResp::ExportSaved { .. }
+        | WorkerResp::OverviewLoaded { .. }
         | WorkerResp::ThreadActed { .. }
         | WorkerResp::PatternsImported { .. }
         | WorkerResp::WorktreesLoaded { .. }
+        | WorkerResp::LineFound { .. }
         | WorkerResp::Error { .. } => "other",
     }
 }

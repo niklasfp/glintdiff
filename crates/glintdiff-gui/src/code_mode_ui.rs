@@ -1,37 +1,60 @@
 //! Code Mode in the `AI` tab, as the desktop app draws it: the `[Ask | Code]` toggle and the
 //! `Read-only` badge, the question before a worktree's first use, the permission card the
-//! agent's requests wait on, the line that leads to it from anywhere else, and the
-//! files-modified chip. The same parts and keys as the
-//! TUI's `code_mode_view.rs`; what is allowed and why comes from
-//! `glintdiff_core::assistant::code_mode`.
+//! agent's requests wait on, the line that leads to it from anywhere else, and the line that
+//! leads to what a turn changed. The same parts and keys as the TUI's `code_mode_view.rs`; what
+//! is allowed and why comes from `glintdiff_core::assistant::code_mode`.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use glintdiff_core::assistant::code_mode::{
-    ALLOW_EDITS_LABEL, ALLOW_ONCE_LABEL, AssistantMode, CHECKING_WORKTREE, CODE_MODE_BADGE,
-    CodeAgent, CodeModeFacts, CodeModeRefusal, CodeModeState, DiskAnswer, PermissionDecision,
-    PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL, TOO_SOON_MESSAGE, WorktreePresence,
-    agent_in_sentence, code_mode_agent, code_mode_state, files_modified_chip, waiting_sentence,
+    ALLOW_EDITS_LABEL, ALLOW_ONCE_LABEL, ANOTHER_REQUEST_MESSAGE, AssistantMode,
+    CARD_RENEWED_MESSAGE, CHECKING_WORKTREE, CODE_MODE_BADGE, CodeAgent, CodeModeFacts,
+    CodeModeRefusal, CodeModeState, DiskAnswer, NOT_READY_YET, PermissionArming,
+    PermissionDecision, PermissionPrompt, READ_ONLY_BADGE, REJECT_LABEL, TOO_SOON_MESSAGE,
+    WorktreePresence, agent_in_sentence, code_mode_agent, code_mode_state, files_modified_chip,
+    waiting_sentence,
 };
+use glintdiff_core::assistant::panel::Subject;
 use glintdiff_core::assistant::permission_change::{
     AS_THE_AGENT_DESCRIBES_IT, ChangeLine, ChangeRow, ProposedChange,
 };
 use glintdiff_core::assistant::permission_request::Detail;
 use glintdiff_core::assistant::runner::CodeLaunch;
 use glintdiff_core::assistant::{AssistantChat, AssistantError, AssistantEvent, RunnerUpdate};
-use glintdiff_core::code_mode_trust::{TRUST_CANCEL_LABEL, TRUST_CONFIRM_LABEL, trust_question};
+use glintdiff_core::code_mode_trust::{
+    TRUST_CANCEL_LABEL, TRUST_CONFIRM_LABEL, TRUST_TAKE_BACK, TrustPoint, TrustTopic,
+    trust_question,
+};
 use glintdiff_core::diff::DiffLineKind;
 use glintdiff_core::git::DiffTarget;
 use glintdiff_core::workspace_view::{InspectorTab, WorkspaceView};
-use rune::{Cursor, El, Key, KeyEvent, ScrollPos, ScrollSpec, Span, Tx, col, el, rich, row, text};
+use rune::{
+    Cursor, El, IntersectionEntry, IntersectionSpec, Key, KeyEvent, ScrollPos, ScrollSpec, Span,
+    Tx, WakeKey, col, el, rich, row, text,
+};
 use rune_kit::Kit;
 
 use crate::AppState;
 use crate::theme::GuiTheme;
 use glintdiff_core::focus::FocusPane;
+
+/// The parts of a card that must have been whole in view before it can be allowed: its answers,
+/// what the agent asks for with the sentence that says it goes on and, where there is one, the
+/// change with the sentence under it.
+pub(crate) const REQUEST_PARTS: usize = 5;
+pub(crate) const PART_ANSWERS: usize = 0;
+const PART_REQUEST: usize = 1;
+const PART_CHANGE: usize = 2;
+const PART_CHANGE_NOTE: usize = 3;
+const PART_REQUEST_NOTE: usize = 4;
+
+/// What is said when a card is allowed before all of it was in view.
+pub const NOT_IN_VIEW_MESSAGE: &str = "You have not seen all of what the agent asks for. Scroll \
+     to the end of the request, or make the window taller, to allow it.";
 
 /// Rune key of the `Ask` half of the toggle.
 pub const CODE_MODE_ASK_KEY: &str = "code-mode-ask";
@@ -64,6 +87,10 @@ pub fn permission_change_key(id: u64) -> String {
 /// The tallest the change on a card gets: the whole card, with each answer in a row of its own,
 /// fits a side panel of an ordinary window.
 const CHANGE_MAX_HEIGHT: f32 = 184.0;
+/// Rune key of all that the request `id` says, above the answers: it scrolls in a low window.
+pub fn permission_asked_key(id: u64) -> String {
+    format!("code-permission-asked-{id}")
+}
 /// What a card says under a change that does not show whole.
 pub const SCROLL_THE_CHANGE: &str = "Scroll the change to see the rest of it.";
 /// Rune key of what the request `id` is about: a scroll view of its own like the change, so a
@@ -74,6 +101,9 @@ pub fn permission_request_key(id: u64) -> String {
 /// The tallest that gets, and above a change, which needs the room more.
 const REQUEST_MAX_HEIGHT: f32 = 120.0;
 const REQUEST_ABOVE_CHANGE_MAX_HEIGHT: f32 = 72.0;
+/// What the two keep where the window is low: a line of the request and three of the change.
+const REQUEST_MIN_HEIGHT: f32 = 24.0;
+const CHANGE_MIN_HEIGHT: f32 = 60.0;
 /// What a card says under it when it does not show whole.
 pub const SCROLL_THE_REQUEST: &str = "Scroll the request to see the rest of it.";
 /// The most characters of a line that are laid out in one row: a longer line goes on in the
@@ -115,11 +145,13 @@ impl AppState {
             return CodeModeState::Refused(CodeModeRefusal::NoWorkingTree);
         };
         let workdir = ws.context.workdir.as_path();
+        // One file read as an older commit has it is as read-only as a ref that is browsed.
+        let read_only = self.browse_ref().or_else(|| self.version_as_ref());
         code_mode_state(
             &CodeModeFacts {
                 allow_code_mode: self.app_config.assistant.allow_code_mode,
                 target: &self.config.target,
-                browse: self.browse_ref(),
+                browse: read_only.as_ref(),
                 workdir: Some(workdir),
                 worktree: WorktreePresence::Present,
                 config: &self.app_config.assistant,
@@ -173,7 +205,7 @@ impl AppState {
     fn code_disk_answered(&mut self, answer: DiskAnswer) {
         if let Some(error) = answer.trust_error {
             self.code_wanted = false;
-            self.status_message = Some(format!(
+            self.say_failed(format!(
                 "Could not record the trust, so Code Mode stays off: {error}"
             ));
             return;
@@ -201,10 +233,9 @@ impl AppState {
                 // The agent is the reviewer's to change: the `AI` tab says how, and stays open.
                 if refusal.is_assistant_setting() {
                     self.code_mode_note = true;
-                    self.inspector_open = true;
-                    self.inspector_tab = InspectorTab::Assistant;
+                    self.show_panel(InspectorTab::Assistant);
                 }
-                self.status_message = Some(refusal.sentence().to_string());
+                self.status_message = Some(crate::frame_ui::tab_words(&refusal.sentence()));
             }
             CodeModeState::Checking => {
                 self.code_wanted = true;
@@ -225,7 +256,9 @@ impl AppState {
             return;
         }
         if !self.app_config.assistant.allow_code_mode {
-            self.status_message = Some(CodeModeRefusal::NotAllowed.sentence().to_string());
+            self.status_message = Some(crate::frame_ui::tab_words(
+                &CodeModeRefusal::NotAllowed.sentence(),
+            ));
             return;
         }
         if self
@@ -244,8 +277,7 @@ impl AppState {
     pub(crate) fn enter_code_mode(&mut self) {
         self.code_mode_note = false;
         self.assistant_mode = AssistantMode::Code;
-        self.inspector_open = true;
-        self.inspector_tab = InspectorTab::Assistant;
+        self.show_panel(InspectorTab::Assistant);
         self.status_message = Some(
             "Code Mode: the agent works in this worktree and asks before every edit, command \
              and web fetch."
@@ -271,8 +303,7 @@ impl AppState {
 
     /// Settings, opened at the Assistant section: the note's button.
     pub fn open_assistant_settings(&mut self) {
-        self.open_settings();
-        self.settings.section = crate::settings::SettingsSection::Assistant;
+        self.open_settings_at(crate::settings::SettingsSection::Assistant);
     }
 
     /// "Trust and start Code Mode": the worktree is recorded as trusted on a thread of its own,
@@ -286,9 +317,8 @@ impl AppState {
             .code_mode_trust_file()
             .map(Path::to_path_buf)
         else {
-            self.status_message = Some(
-                "There is no state directory to keep the trust in, so Code Mode stays off."
-                    .to_string(),
+            self.say_failed(
+                "There is no state directory to keep the trust in, so Code Mode stays off.",
             );
             return;
         };
@@ -370,18 +400,17 @@ impl AppState {
             self.status_message = Some("No request of the agent waits for an answer.".to_string());
             return;
         }
-        self.close_review_queue_page();
+        self.close_settings();
         self.show_inspector_tab(InspectorTab::Assistant);
         self.focus = FocusPane::Inspector;
         self.pending_focus = Some(PERMISSION_CARD_KEY);
     }
 
     /// Leaves Code Mode, and drops the question or the wish for it, once what it needs no longer
-    /// holds: Home over the review, a ref that is browsed, a review that is not of the
+    /// holds: Home over the review, a review that is not of the
     /// checked-out working tree, or the setting turned off. Called every frame.
     pub(crate) fn keep_code_mode_valid(&mut self) -> bool {
-        let holds = !self.start_page_open
-            && !self.is_read_only_browse()
+        let holds = !self.shows_home()
             && self.app_config.assistant.allow_code_mode
             && !matches!(self.config.target, DiffTarget::Range { .. })
             && self.config.target.is_checked_out();
@@ -400,18 +429,29 @@ impl AppState {
                 Some("The agent is still answering the previous question.".to_string());
             return false;
         }
+        // An older version of one file leaves an agent at work alone, but no question is asked
+        // from there: it would be about another text than the agent works on.
+        if self.reads_old_version()
+            && let CodeModeState::Refused(refusal) = self.code_mode_check()
+        {
+            self.status_message = Some(crate::frame_ui::tab_words(&refusal.sentence()));
+            return false;
+        }
         let Some(ws) = &self.workspace else {
             return false;
         };
-        let launch = self.turn_launch(ws, self.assistant_context().question(question));
+        let context = self.assistant_context().for_question(question);
+        let launch = self.turn_launch(ws, context.question(question));
         let code = CodeLaunch {
-            browse: self.browse_ref().cloned(),
+            browse: self.browse_ref(),
             trust_file: self
                 .config_paths
                 .code_mode_trust_file()
                 .map(Path::to_path_buf),
         };
-        self.code_assistant.begin_turn(question);
+        self.code_assistant
+            .begin_turn_about(question, Subject::of(&context));
+        self.follow_answer();
         if let Err(e) = self
             .assistant_runners
             .start(AssistantMode::Code, launch, Some(code))
@@ -437,6 +477,16 @@ impl AppState {
                         self.status_message = Some(status);
                     }
                 }
+                if let AssistantEvent::PermissionRenewed { .. } = &event {
+                    self.status_message = Some(CARD_RENEWED_MESSAGE.to_string());
+                }
+                if matches!(
+                    event,
+                    AssistantEvent::PermissionRequested(_)
+                        | AssistantEvent::PermissionRenewed { .. }
+                ) {
+                    self.assistant_panel.card_came_up();
+                }
                 self.code_assistant.apply(&event);
                 // What the agent did may have changed the file in the pane.
                 if matches!(
@@ -448,23 +498,145 @@ impl AppState {
             }
             RunnerUpdate::Finished(result) => {
                 self.code_assistant.finish(result.as_ref().err());
+                self.assistant_panel.card_is_gone();
                 if result.is_err() {
                     self.code_disk.forget();
                 }
                 self.look_at_shown_file(Some(self.code_agent_name()));
                 self.refresh_entries();
-                self.status_message = Some(match &result {
-                    Ok(summary) => match summary.files_modified.filter(|n| *n > 0) {
+                self.say_outcome(match &result {
+                    Ok(summary) => Ok(match summary.files_modified.filter(|n| *n > 0) {
                         Some(count) => {
                             format!("Code Mode answered. {}", files_modified_chip(count))
                         }
                         None => "Code Mode answered.".to_string(),
-                    },
-                    Err(AssistantError::Cancelled) => "Code Mode stopped.".to_string(),
-                    Err(e) => format!("Code Mode: {e}"),
+                    }),
+                    Err(AssistantError::Cancelled) => Ok("Code Mode stopped.".to_string()),
+                    Err(e) => Err(format!("Code Mode: {e}")),
                 });
             }
         }
+    }
+
+    /// Whether the card of the request `id` shows its answers and has shown the rest of what it
+    /// says whole, at once or by scrolling. What scrolls inside the request and the change can
+    /// still be longer; the card says so then.
+    pub(crate) fn permission_is_in_view(&self, id: u64) -> bool {
+        let Some(prompt) = self.code_assistant.waiting_permission() else {
+            return false;
+        };
+        let change = prompt.change.is_some();
+        let seen = self.assistant_panel.seen(id);
+        prompt.id == id
+            && self.assistant_panel.in_view(id)[PART_ANSWERS]
+            && seen[PART_REQUEST]
+            && (seen[PART_CHANGE] || !change)
+            && (seen[PART_CHANGE_NOTE] || self.change_note(prompt).is_none())
+            && (seen[PART_REQUEST_NOTE] || !self.request_goes_on(id))
+    }
+
+    /// Whether what the request `id` is about does not show whole, which its card says.
+    fn request_goes_on(&self, id: u64) -> bool {
+        self.permission_request_scrolls == Some((id, true))
+    }
+
+    /// What the card of `prompt` says under a change that does not show whole.
+    fn change_note(&self, prompt: &PermissionPrompt) -> Option<String> {
+        let change = prompt.change.as_ref()?;
+        if self.permission_change_scrolls != Some((prompt.id, true)) {
+            return None;
+        }
+        Some(match change.left_out() {
+            Some(left_out) => format!("{SCROLL_THE_CHANGE} {left_out}"),
+            None => SCROLL_THE_CHANGE.to_string(),
+        })
+    }
+
+    /// Whether the card of the request `id` can be allowed now; the status line says why not.
+    fn may_allow(&mut self, id: u64) -> bool {
+        let why = if !self.permission_is_in_view(id) {
+            NOT_IN_VIEW_MESSAGE
+        } else if !self.card_is_armed(id) {
+            TOO_SOON_MESSAGE
+        } else {
+            return true;
+        };
+        self.status_message = Some(why.to_string());
+        false
+    }
+
+    /// Whether `n` rejects the request `id` now: its card has been on screen for a moment, all of
+    /// it seen or not. The status line says why not.
+    fn may_reject_by_key(&mut self, id: u64) -> bool {
+        let shown = self.permission_on_screen.get();
+        let may = shown.armed(id, self.card_clock.now());
+        if !may {
+            self.status_message = Some(TOO_SOON_MESSAGE.to_string());
+        }
+        may
+    }
+
+    fn card_is_armed(&self, id: u64) -> bool {
+        self.permission_arming
+            .get()
+            .armed(id, self.card_clock.now())
+    }
+
+    /// A press begins (`on`) or ends on a button of the card of the request `id`. Rune does not
+    /// tell of one that begins while the button does not answer yet.
+    fn permission_pressing(&mut self, id: u64, on: bool) {
+        if !on {
+            if let Some(press) = &mut self.permission_press {
+                press.over = true;
+            }
+            return;
+        }
+        let in_time = self.permission_is_in_view(id) && self.card_is_armed(id);
+        self.permission_press = in_time.then_some(CardPress { id, over: false });
+    }
+
+    /// A button of the card of the request `id`, which answers that request and no other. One
+    /// that allows waits as the keys do, and a press of the pointer (`by_pointer`) has to begin
+    /// after that; **Reject** always answers.
+    pub(crate) fn press_permission_button(
+        &mut self,
+        id: u64,
+        decision: PermissionDecision,
+        by_pointer: bool,
+    ) {
+        let press = self.permission_press.take();
+        let waiting = self.code_assistant.waiting_permission();
+        if waiting.is_none_or(|prompt| prompt.id != id) {
+            self.status_message = Some(ANOTHER_REQUEST_MESSAGE.to_string());
+            return;
+        }
+        if decision.allows() {
+            if !self.may_allow(id) {
+                return;
+            }
+            if by_pointer && press.is_none_or(|press| press.id != id) {
+                self.status_message = Some(TOO_SOON_MESSAGE.to_string());
+                return;
+            }
+        }
+        self.answer_permission(decision);
+    }
+
+    /// Keeps how the buttons that allow look: as they answer. Called by the poll of every
+    /// frame, which it asks for once more when the card on screen will have shown long enough,
+    /// and only while that time runs: a card nobody can see costs no frames.
+    pub(crate) fn poll_permission_card(&mut self, tx: &mut Tx) -> bool {
+        if self.permission_press.as_ref().is_some_and(|p| p.over) {
+            self.permission_press = None;
+        }
+        let shown = self.permission_card_built.get();
+        let ready = shown.filter(|id| self.card_is_armed(*id));
+        let arming = self.permission_arming.get();
+        match shown.and_then(|id| arming.remaining(id, self.card_clock.now())) {
+            Some(left) if ready.is_none() => tx.wake_after_key(CARD_WAKE, left),
+            _ => tx.cancel_wake(CARD_WAKE),
+        }
+        std::mem::replace(&mut self.permission_ready, ready) != ready
     }
 
     /// `y`, `Y`, `n` or a button of the card: the answer to the request that waits.
@@ -482,6 +654,14 @@ impl AppState {
             return;
         }
         self.code_assistant.resolve_permission(prompt.id, decision);
+        if self.code_assistant.waiting_permission().is_none() {
+            self.assistant_panel.card_is_gone();
+        }
+        if self.focused_pane() == FocusPane::Inspector {
+            // The card goes away, and with it what had the keyboard when that was in it. Rune
+            // would hand it to a neighbour, where the next key is text.
+            self.keyboard_to(FocusPane::Inspector);
+        }
         if !self
             .assistant_runners
             .respond_permission(prompt.id, decision)
@@ -493,15 +673,8 @@ impl AppState {
         self.status_message = Some(format!("{}: {}", decision.outcome_label(), prompt.title));
     }
 
-    /// The files-modified chip of the last turn, when it changed files.
-    pub fn code_files_chip(&self) -> Option<usize> {
-        self.code_mode()
-            .then(|| self.code_assistant.files_modified())
-            .flatten()
-    }
-
-    /// "Review changes →": Review View, with the mode that shows what the agent changed,
-    /// through the guarded switch of the review.
+    /// The line of a turn that changed files: Review View, with the mode that shows what the
+    /// agent changed, through the guarded switch of the review.
     pub fn review_code_changes(&mut self, tx: Option<&mut Tx>) {
         let target = match self.config.target {
             DiffTarget::CommittedOnly
@@ -524,11 +697,21 @@ impl AppState {
     /// and the side panel's `AI` tab has the keyboard.
     pub(crate) fn takes_permission_keys(&self) -> bool {
         self.code_mode()
-            && self.inspector_open
-            && self.inspector_tab == InspectorTab::Assistant
+            && self.panel_shown()
+            && self.panel_tab() == Some(InspectorTab::Assistant)
             && self.focused_pane() == FocusPane::Inspector
             && self.code_assistant.waiting_permission().is_some()
     }
+}
+
+/// The wake that shows the buttons of a card ready.
+const CARD_WAKE: WakeKey = WakeKey::new(0x676c_696e_7463_6172);
+
+/// A press on a button of the card of the request `id` that began when that could be allowed,
+/// kept until the poll after its end.
+pub(crate) struct CardPress {
+    id: u64,
+    over: bool,
 }
 
 /// What the status bar says when a request starts to wait and its card is on screen. `None`
@@ -536,7 +719,7 @@ impl AppState {
 /// the request waits.
 fn waiting_status(s: &AppState, prompt: &PermissionPrompt) -> Option<String> {
     let what = prompt.kind.label();
-    if !(s.inspector_open && s.inspector_tab == InspectorTab::Assistant) {
+    if !s.shows_panel_tab(InspectorTab::Assistant) {
         return None;
     }
     let session = if prompt.session_eligible {
@@ -583,15 +766,36 @@ pub fn render_request_line(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<
 pub const SHOW_REQUEST_KEYS: &str = "gy";
 
 /// After the view is built: the card it showed counts from the first frame that showed it, and
-/// one it did not show, or that a dialog or the start page covers or that is in a window off
-/// screen or without the keyboard (`uncovered` false), counts again from when it is seen.
-pub fn card_built(s: &AppState, uncovered: bool, now: std::time::Instant) {
-    let mut arming = s.permission_arming.get();
-    match s.permission_card_built.get().filter(|_| uncovered) {
-        Some(id) => arming.show(id, now),
-        None => arming.hide(),
+/// one it did not show, or that a dialog or Home covers or that is in a window off
+/// screen or without the keyboard (`uncovered` false), counts again from when it is seen. So
+/// does one that has not been whole in view since then, but for `n`.
+pub fn card_built(s: &AppState, uncovered: bool) {
+    let built = s.permission_card_built.get();
+    if built.is_none() {
+        s.assistant_panel.nothing_in_view();
     }
-    s.permission_arming.set(arming);
+    let shown = built.filter(|_| uncovered);
+    s.assistant_panel.note_seen(shown);
+    let now = s.card_clock.now();
+    let count = |arming: &Cell<PermissionArming>, shown: Option<u64>| {
+        let before = arming.get();
+        let mut after = before;
+        match shown {
+            Some(id) => after.show(id, now),
+            None => after.hide(),
+        }
+        arming.set(after);
+        shown.is_some() && after != before
+    };
+    count(&s.permission_on_screen, shown);
+    let starts = count(
+        &s.permission_arming,
+        shown.filter(|id| s.permission_is_in_view(*id)),
+    );
+    // The poll of the next frame asks for the one in which the time is over.
+    if starts && let Some(wake) = s.repository.waker() {
+        wake();
+    }
 }
 
 /// The window went off screen (minimised, hidden, covered whole) or came back
@@ -612,13 +816,13 @@ pub fn window_focus(s: &mut AppState, focused: bool, _: &mut Tx) {
 }
 
 fn hide_card(s: &AppState) {
-    let mut arming = s.permission_arming.get();
-    arming.hide();
-    s.permission_arming.set(arming);
+    s.permission_arming.set(PermissionArming::default());
+    s.permission_on_screen.set(PermissionArming::default());
 }
 
 /// The keys of a waiting request: `y` allows it once, `Y` allows edits until the worktree is
-/// left, `n` rejects it, once the card has shown for a moment. Asked from the card, while it
+/// left, `n` rejects it, once the card has shown for a moment; `n` also when not all of it was
+/// in view, since rejecting is always safe. Asked from the card, while it
 /// has the keyboard, and from `handle_key`, while nothing in the side panel does; a key typed
 /// into the question box stays text. A held key's auto-repeat (`repeat`) answers nothing.
 pub fn permission_key(s: &mut AppState, e: &KeyEvent, repeat: bool) -> bool {
@@ -642,16 +846,21 @@ pub fn permission_key(s: &mut AppState, e: &KeyEvent, repeat: bool) -> bool {
     if repeat {
         return true;
     }
-    let armed = s.code_assistant.waiting_permission().is_some_and(|prompt| {
-        s.permission_arming
-            .get()
-            .armed(prompt.id, std::time::Instant::now())
-    });
-    if !armed {
-        s.status_message = Some(TOO_SOON_MESSAGE.to_string());
+    let Some(id) = s
+        .code_assistant
+        .waiting_permission()
+        .map(|prompt| prompt.id)
+    else {
         return true;
+    };
+    let may = if decision.allows() {
+        s.may_allow(id)
+    } else {
+        s.may_reject_by_key(id)
+    };
+    if may {
+        s.answer_permission(decision);
     }
-    s.answer_permission(decision);
     true
 }
 
@@ -715,7 +924,7 @@ pub fn render_mode_row(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> 
     let small = theme.small(kit);
     if !s.code_mode_offered() {
         return Some(
-            row().key("assistant-mode-row").w_full().child(
+            row().key("assistant-mode-row").child(
                 row()
                     .key(READ_ONLY_BADGE_KEY)
                     .label("The assistant is read-only in this review")
@@ -751,6 +960,7 @@ pub fn render_mode_row(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> 
     };
     let toggle = row()
         .key("assistant-mode-toggle")
+        .help("ga")
         .radius(6.0)
         .clip_rounded(6.0)
         .border(
@@ -765,7 +975,6 @@ pub fn render_mode_row(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> 
         .child(segment(CODE_MODE_CODE_KEY, "Code", code, theme.warn));
     let mut line = row()
         .key("assistant-mode-row")
-        .w_full()
         .gap(8.0)
         .center_y()
         .child(toggle);
@@ -791,10 +1000,7 @@ pub fn render_mode_row(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El> 
                 .child(text(CHECKING_WORKTREE).font(small).color(theme.muted)),
         );
     }
-    Some(
-        line.child(el().grow(1.0))
-            .child(text("ga").font(theme.mono_small(kit)).color(theme.muted)),
-    )
+    Some(line)
 }
 
 /// The note under the toggle that says why Code Mode cannot run with this agent, with the
@@ -811,7 +1017,7 @@ pub fn render_agent_note(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El
             .radius(6.0)
             .border(1.0, theme.warn)
             .child(
-                text(refusal.sentence())
+                text(crate::frame_ui::tab_words(&refusal.sentence()))
                     .wrap()
                     .w_full()
                     .font(theme.small(kit))
@@ -840,32 +1046,107 @@ pub fn render_agent_note(s: &AppState, theme: &GuiTheme, kit: &Kit) -> Option<El
     )
 }
 
-fn button(
-    key: &'static str,
-    label: String,
-    fill: rune::Color,
-    ink: rune::Color,
-    theme: &GuiTheme,
-    kit: &Kit,
-    decision: PermissionDecision,
-) -> El {
-    row()
+/// What the buttons of a card share.
+struct Answers {
+    /// The request they answer.
+    id: u64,
+    /// The card can be allowed.
+    ready: bool,
+    /// The keys answer it too.
+    keys: bool,
+}
+
+/// An answer of the card with its key, which is muted while the keys do not answer. One that
+/// does not answer yet has the same size and place, and neither its color nor its fill.
+fn button(decision: PermissionDecision, of: &Answers, theme: &GuiTheme, kit: &Kit) -> El {
+    let (key, label, answer_key) = match decision {
+        PermissionDecision::AllowOnce => {
+            (PERMISSION_ALLOW_ONCE_KEY, ALLOW_ONCE_LABEL, ALLOW_ONCE_KEY)
+        }
+        PermissionDecision::AllowEditsInRepo => (
+            PERMISSION_ALLOW_EDITS_KEY,
+            ALLOW_EDITS_LABEL,
+            ALLOW_EDITS_KEY,
+        ),
+        // No button cancels: that is what leaving Code Mode does.
+        PermissionDecision::Reject | PermissionDecision::Cancelled => {
+            (PERMISSION_REJECT_KEY, REJECT_LABEL, REJECT_KEY)
+        }
+    };
+    let waits = decision.allows() && !of.ready;
+    let clear = theme.warn.alpha(0.0);
+    let [fill, border, ink] = match decision {
+        PermissionDecision::AllowOnce if waits => [theme.bg, theme.border, theme.ink_secondary],
+        PermissionDecision::AllowOnce => [theme.warn, theme.warn, theme.bg],
+        PermissionDecision::AllowEditsInRepo if waits => [clear, clear, theme.ink_secondary],
+        PermissionDecision::AllowEditsInRepo => [clear, clear, theme.warn],
+        PermissionDecision::Reject | PermissionDecision::Cancelled => {
+            [theme.bg, theme.border, theme.ink]
+        }
+    };
+    let id = of.id;
+    let mut button = row()
         .key(key)
         .role("button")
-        .label(label.clone())
-        .px(10.0)
+        .label(format!("{label} ({answer_key})"))
+        .shrink()
+        .min_w(0.0)
+        .px(12.0)
         .py(4.0)
+        .gap(8.0)
+        .center_y()
         .radius(5.0)
         .fill(fill)
-        .border(1.0, theme.border_subtle)
+        .border(1.0, border)
         .cursor(Cursor::Pointer)
-        .on_press(move |st: &mut AppState| st.answer_permission(decision))
-        .child(text(label).font(theme.small(kit)).color(ink))
+        .on_pressing_change(move |st: &mut AppState, on, _: &mut Tx| st.permission_pressing(id, on))
+        .on_press(move |st: &mut AppState, tx: &mut Tx| {
+            st.press_permission_button(id, decision, tx.press_point().is_some());
+        })
+        .child(
+            text(label)
+                .font(theme.small(kit))
+                .color(ink)
+                .wrap()
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(
+            text(answer_key.to_string())
+                .font(theme.mono_small(kit))
+                .color(ink.alpha(if of.keys { 0.85 } else { 0.4 })),
+        );
+    if waits {
+        // It still takes a press, to say why it does not answer.
+        button = button
+            .aria_disabled(true)
+            .aria_disabled_pressable(true)
+            .description(NOT_READY_YET);
+    }
+    button
 }
+
+/// Reports when the part of the card of the request `id` comes whole into view and when it
+/// leaves it.
+fn watched(part: El, id: u64, at: usize) -> El {
+    part.on_intersection(
+        IntersectionSpec::new().thresholds(&[0.0, WHOLE]),
+        move |st: &mut AppState, entry: IntersectionEntry, _: &mut Tx| {
+            let whole = entry.is_intersecting && entry.intersection_ratio >= WHOLE;
+            st.assistant_panel.note_in_view(id, at, whole);
+        },
+    )
+}
+
+/// How much of a part is in view when it is whole, short of rounding.
+const WHOLE: f32 = 0.99;
 
 /// The card of the request that waits: what the agent asks to do, and its answers. It shows
 /// above the question box and takes the keyboard only when the reviewer gives it: a click on
 /// it, or the side panel's keyboard with nothing in it focused.
+///
+/// Where the room is short, the request and the change get lower and scroll; the answers never
+/// give way.
 pub fn render_permission_card(
     s: &AppState,
     prompt: &PermissionPrompt,
@@ -874,96 +1155,101 @@ pub fn render_permission_card(
 ) -> El {
     s.permission_card_built.set(Some(prompt.id));
     let small = theme.small(kit);
-    let mut card = col()
-        .key(PERMISSION_CARD_KEY)
-        .role("dialog")
-        .label(format!("The agent asks: {}", prompt.kind.label()))
-        .focusable(true)
+    let id = prompt.id;
+    let who = s.code_agent.map_or("The agent", CodeAgent::short_name);
+    let asks = format!("{who} asks: {}", prompt.kind.label());
+    let asked_scrolls = s.permission_asked_scrolls == Some((id, true));
+    let mut asked = col()
+        .key(permission_asked_key(id))
+        .role("group")
+        .label("The agent's request")
+        .focusable(asked_scrolls)
         .w_full()
-        .padding(10.0)
+        .shrink()
+        .min_h(0.0)
         .gap(6.0)
-        .radius(6.0)
-        .fill(theme.warn.alpha(0.10))
-        .border(1.0, theme.warn)
-        .on_key_preview(|st: &mut AppState, e: &KeyEvent, tx: &mut Tx| {
-            permission_key(st, e, tx.key_repeat())
+        .scroll(ScrollSpec::default())
+        .on_scroll_offset_state(move |st: &mut AppState, at: ScrollPos, tx: &mut Tx| {
+            note_scrolls(&mut st.permission_asked_scrolls, id, at, tx);
         })
         .child(
-            row()
-                .gap(6.0)
-                .child(text("⚠").font(theme.ui_semibold(kit)).color(theme.warn))
-                .child(
-                    text(format!("The agent asks: {}", prompt.kind.label()))
-                        .font(theme.ui_semibold(kit))
-                        .color(theme.warn),
-                ),
-        );
-    card = card.child(render_request(s, prompt, theme, kit));
-    if s.permission_request_scrolls == Some((prompt.id, true)) {
-        card = card.child(
-            text(SCROLL_THE_REQUEST)
+            text(asks.clone())
                 .wrap()
-                .font(small)
+                .font(theme.ui_semibold(kit))
                 .color(theme.warn),
-        );
+        )
+        .child(render_request(s, prompt, theme, kit));
+    if s.request_goes_on(id) {
+        let note = text(SCROLL_THE_REQUEST)
+            .key(format!("code-permission-request-note-{id}"))
+            .wrap()
+            .font(small)
+            .color(theme.warn);
+        asked = asked.child(watched(note, id, PART_REQUEST_NOTE));
     }
     if let Some(change) = &prompt.change {
         if change.shows_text() {
-            card = card.child(
+            asked = asked.child(
                 text(AS_THE_AGENT_DESCRIBES_IT)
                     .wrap()
                     .font(small)
                     .color(theme.ink_secondary),
             );
         }
-        card = card.child(render_change(prompt.id, change, theme, kit));
-        if s.permission_change_scrolls == Some((prompt.id, true)) {
-            let mut words = SCROLL_THE_CHANGE.to_string();
-            if let Some(left_out) = change.left_out() {
-                words = format!("{words} {left_out}");
-            }
-            card = card.child(text(words).wrap().font(small).color(theme.warn));
-        }
-    }
-    let mut buttons = row().w_full().gap(6.0).flex_wrap().child(button(
-        PERMISSION_ALLOW_ONCE_KEY,
-        format!("{ALLOW_ONCE_LABEL} ({ALLOW_ONCE_KEY})"),
-        theme.accent,
-        theme.on_accent,
-        theme,
-        kit,
-        PermissionDecision::AllowOnce,
-    ));
-    if prompt.session_eligible {
-        buttons = buttons.child(button(
-            PERMISSION_ALLOW_EDITS_KEY,
-            format!("{ALLOW_EDITS_LABEL} ({ALLOW_EDITS_KEY})"),
-            theme.bg,
-            theme.ink,
-            theme,
-            kit,
-            PermissionDecision::AllowEditsInRepo,
-        ));
-    }
-    buttons = buttons.child(button(
-        PERMISSION_REJECT_KEY,
-        format!("{REJECT_LABEL} ({REJECT_KEY})"),
-        theme.bg,
-        theme.crit,
-        theme,
-        kit,
-        PermissionDecision::Reject,
-    ));
-    card = card.child(buttons);
-    if !s.takes_permission_keys() {
-        card = card.child(
-            text("Press Tab until the side panel has the keyboard to answer with the keys.")
+        asked = asked.child(render_change(id, change, theme, kit));
+        if let Some(words) = s.change_note(prompt) {
+            let note = text(words)
+                .key(format!("code-permission-note-{id}"))
                 .wrap()
                 .font(small)
-                .color(theme.muted),
-        );
+                .color(theme.warn);
+            asked = asked.child(watched(note, id, PART_CHANGE_NOTE));
+        }
     }
-    card
+    let of = Answers {
+        id,
+        ready: s.permission_ready == Some(id) || s.still_card_ready,
+        keys: s.takes_permission_keys(),
+    };
+    // Under a key of the request: the answers of the next one are other buttons, so a press
+    // that began here never ends there, and they are reported in view anew.
+    let mut answers = col()
+        .key(format!("code-permission-answers-{id}"))
+        .w_full()
+        .gap(4.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(button(PermissionDecision::AllowOnce, &of, theme, kit))
+                .child(button(PermissionDecision::Reject, &of, theme, kit)),
+        );
+    if prompt.session_eligible {
+        answers = answers.child(row().w_full().child(button(
+            PermissionDecision::AllowEditsInRepo,
+            &of,
+            theme,
+            kit,
+        )));
+    }
+    col()
+        .key(PERMISSION_CARD_KEY)
+        .role("dialog")
+        .label(asks)
+        .focusable(true)
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .padding(10.0)
+        .gap(8.0)
+        .radius(6.0)
+        .fill(theme.warn.alpha(0.10))
+        .border(1.0, theme.warn)
+        .on_key_preview(|st: &mut AppState, e: &KeyEvent, tx: &mut Tx| {
+            permission_key(st, e, tx.key_repeat())
+        })
+        .child(kit.scroll_bar(asked))
+        .child(watched(answers, id, PART_ANSWERS))
 }
 
 /// What a request is about, as the rows its card builds: one for each line, or more for a line
@@ -1025,7 +1311,7 @@ fn request_rows(s: &AppState, prompt: &PermissionPrompt) -> Rc<RequestRows> {
 fn render_request(s: &AppState, prompt: &PermissionPrompt, theme: &GuiTheme, kit: &Kit) -> El {
     let id = prompt.id;
     let request = request_rows(s, prompt);
-    let scrolls = s.permission_request_scrolls == Some((id, true));
+    let scrolls = s.request_goes_on(id);
     let (count, row_theme, row_kit) = (request.rows.len(), theme.clone(), kit.clone());
     let mut area = col()
         .key(permission_request_key(id))
@@ -1037,6 +1323,8 @@ fn render_request(s: &AppState, prompt: &PermissionPrompt, theme: &GuiTheme, kit
             Some(_) => REQUEST_ABOVE_CHANGE_MAX_HEIGHT,
             None => REQUEST_MAX_HEIGHT,
         })
+        .shrink()
+        .min_h(REQUEST_MIN_HEIGHT)
         .clip_rounded(0.0)
         .scroll(ScrollSpec::default())
         .on_scroll_offset_state(move |st: &mut AppState, at: ScrollPos, tx: &mut Tx| {
@@ -1059,7 +1347,7 @@ fn render_request(s: &AppState, prompt: &PermissionPrompt, theme: &GuiTheme, kit
             )
             .virtual_rows_version(id),
     );
-    kit.scroll_bar(area)
+    watched(kit.scroll_bar(area), id, PART_REQUEST)
 }
 
 fn request_row(of: &RequestRow, theme: &GuiTheme, kit: &Kit) -> El {
@@ -1101,7 +1389,7 @@ fn render_change(id: u64, change: &Arc<ProposedChange>, theme: &GuiTheme, kit: &
         .max()
         .map_or(0, |number| number.to_string().len());
     let (rows, row_theme, row_kit) = (change.clone(), theme.clone(), kit.clone());
-    kit.scroll_bar(
+    let area = kit.scroll_bar(
         col()
             .key(permission_change_key(id))
             .role("group")
@@ -1109,6 +1397,8 @@ fn render_change(id: u64, change: &Arc<ProposedChange>, theme: &GuiTheme, kit: &
             .focusable(true)
             .w_full()
             .max_h(CHANGE_MAX_HEIGHT)
+            .shrink()
+            .min_h(CHANGE_MIN_HEIGHT)
             .radius(4.0)
             .fill(theme.bg)
             .border(1.0, theme.border_subtle)
@@ -1135,7 +1425,8 @@ fn render_change(id: u64, change: &Arc<ProposedChange>, theme: &GuiTheme, kit: &
                     )
                     .virtual_rows_version(id),
             ),
-    )
+    );
+    watched(area, id, PART_CHANGE)
 }
 
 fn change_row(change: &ChangeRow, digits: usize, theme: &GuiTheme, kit: &Kit) -> El {
@@ -1229,92 +1520,49 @@ fn change_line(line: &ChangeLine, digits: usize, theme: &GuiTheme, kit: &Kit) ->
     )
 }
 
-/// A request in the transcript: what was asked and how it was answered.
-pub fn render_permission_entry(
-    idx: usize,
-    prompt: &PermissionPrompt,
-    decision: Option<PermissionDecision>,
-    theme: &GuiTheme,
-    kit: &Kit,
-) -> El {
-    let (badge, color, outcome) = match decision {
-        None => ("⚠", theme.warn, "waiting for your answer".to_string()),
-        Some(decision) if decision.allows() => {
-            ("✓", theme.good, decision.outcome_label().to_string())
-        }
-        Some(decision) => ("✗", theme.crit, decision.outcome_label().to_string()),
-    };
-    row()
-        .key(format!("code-permission-entry-{idx}"))
-        .w_full()
-        .px(8.0)
-        .py(3.0)
-        .gap(6.0)
-        .radius(10.0)
-        .fill(theme.bg)
-        .border(1.0, theme.border_subtle)
-        .child(text(badge).font(theme.mono_small(kit)).color(color))
-        .child(
-            col().grow(1.0).min_w(0.0).clip_rounded(0.0).child(
-                text(format!(
-                    "{}: {} · {outcome}",
-                    prompt.kind.label(),
-                    prompt.title
-                ))
-                .truncate()
-                .font(theme.mono_small(kit))
-                .color(color),
-            ),
-        )
+/// What a turn changed (`label`). The newest one leads to the changed files.
+pub(crate) fn render_files_changed(label: String, newest: bool, theme: &GuiTheme, kit: &Kit) -> El {
+    let font = theme.small(kit);
+    if !newest {
+        return text(label).w_full().wrap().font(font).color(theme.muted);
+    }
+    row().w_full().child(
+        row()
+            .key(FILES_CHIP_KEY)
+            .role("button")
+            .label(format!("{label}. Review the change"))
+            .max_w_full()
+            .px(10.0)
+            .py(4.0)
+            .gap(6.0)
+            .radius(5.0)
+            .cursor(Cursor::Pointer)
+            .fill(theme.warn.alpha(0.12))
+            .border(1.0, theme.warn.alpha(0.6))
+            .on_press(|st: &mut AppState, tx: &mut Tx| st.review_code_changes(Some(tx)))
+            .child(
+                text(label)
+                    .shrink()
+                    .min_w(0.0)
+                    .wrap()
+                    .font(font)
+                    .color(theme.ink),
+            )
+            .child(text("Review").font(font).color(theme.warn)),
+    )
 }
 
-/// `N files modified · Review changes →`, which opens Review View with what the agent changed.
-pub fn render_files_chip(count: usize, theme: &GuiTheme, kit: &Kit) -> El {
-    let label = files_modified_chip(count);
-    row()
-        .key(FILES_CHIP_KEY)
-        .role("button")
-        .label(label.clone())
-        .px(10.0)
-        .py(4.0)
-        .radius(5.0)
-        .cursor(Cursor::Pointer)
-        .fill(theme.warn.alpha(0.12))
-        .border(1.0, theme.warn)
-        .on_press(|st: &mut AppState, tx: &mut Tx| st.review_code_changes(Some(tx)))
-        .child(text(label).font(theme.small(kit)).color(theme.warn))
-}
-
-/// Mounts the question before a worktree's first use of Code Mode, while it is open.
+/// Mounts the question before a worktree's first use of Code Mode, while it is open: the
+/// question and its folder, four points, and where the trust is taken back above the buttons.
 pub fn mount_trust_dialog(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &mut Vec<El>) {
     let Some(workdir) = &s.code_trust else {
         return;
     };
+    let agent = code_mode_agent(&s.app_config.assistant).unwrap_or(CodeAgent::Opencode);
+    let question = trust_question(workdir, agent);
     let small = theme.small(kit);
     let scrim = crate::dialog_ui::scrim("code-trust-scrim", theme);
-    // The card is as tall as its text and never taller than the window: the text shrinks into
-    // a scroll view of its own, and the heading and buttons stay in view.
-    let mut card = col()
-        .key(CODE_TRUST_KEY)
-        .role("dialog")
-        .label("Trust this worktree for Code Mode?")
-        .w(600.0)
-        .shrink()
-        .min_h(0.0)
-        .padding(16.0)
-        .gap(10.0)
-        .radius(9.0)
-        .fill(theme.bg)
-        .border(1.0, theme.warn)
-        // A press on the card gives its text the keyboard back.
-        .on_press(|_: &mut AppState, tx: &mut Tx| tx.focus(CODE_TRUST_TEXT_KEY, false))
-        .on_key_preview(|st: &mut AppState, e: &KeyEvent, _: &mut Tx| trust_key(st, e))
-        .child(
-            text("Trust this worktree for Code Mode?")
-                .font(theme.ui_semibold(kit))
-                .color(theme.warn),
-        );
-    let mut sentences = col()
+    let mut points = col()
         .key(CODE_TRUST_TEXT_KEY)
         .label("What trusting this worktree permits")
         .focusable(true)
@@ -1324,67 +1572,97 @@ pub fn mount_trust_dialog(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &
         .min_h(0.0)
         // Room for the scroll bar beside the text.
         .pr(12.0)
-        .gap(10.0)
+        .gap(12.0)
         .scroll(ScrollSpec {
             stick_bottom: s.code_trust_opens_at_end,
         });
-    let agent = code_mode_agent(&s.app_config.assistant).unwrap_or(CodeAgent::Opencode);
-    for (i, sentence) in trust_question(workdir, agent).into_iter().enumerate() {
-        sentences = sentences.child(
-            text(sentence)
-                .wrap()
-                .font(if i == 0 {
-                    theme.ui_semibold(kit)
-                } else {
-                    theme.ui(kit)
-                })
-                .color(if i == 0 {
-                    theme.ink
-                } else {
-                    theme.ink_secondary
-                }),
-        );
+    for point in &question.points {
+        points = points.child(trust_point(point, theme, kit));
     }
-    card = card.child(kit.scroll_bar(sentences)).child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(el().grow(1.0))
-            .child(
-                row()
-                    .key(CODE_TRUST_CANCEL_KEY)
-                    .role("button")
-                    .label(TRUST_CANCEL_LABEL)
-                    .px(12.0)
-                    .py(5.0)
-                    .radius(5.0)
-                    .cursor(Cursor::Pointer)
-                    .on_press(|st: &mut AppState| st.cancel_code_trust())
-                    .child(
-                        text(format!("{TRUST_CANCEL_LABEL} (Esc)"))
-                            .font(small)
-                            .color(theme.muted),
-                    ),
-            )
-            .child(
-                row()
-                    .key(CODE_TRUST_CONFIRM_KEY)
-                    .role("button")
-                    .label(TRUST_CONFIRM_LABEL)
-                    .px(12.0)
-                    .py(5.0)
-                    .radius(5.0)
-                    .fill(theme.warn)
-                    .cursor(Cursor::Pointer)
-                    .on_press(|st: &mut AppState| st.trust_worktree_for_code_mode())
-                    .child(
-                        text(format!("{TRUST_CONFIRM_LABEL} (Enter)"))
-                            .font(small)
-                            .color(theme.bg),
-                    ),
-            ),
-    );
+    // The card is as tall as its text and never taller than the window: the points shrink into
+    // a scroll view of their own, and the question and the buttons stay in view.
+    let card = col()
+        .key(CODE_TRUST_KEY)
+        .role("dialog")
+        .label(question.title.clone())
+        .w(580.0)
+        .shrink()
+        .min_h(0.0)
+        .padding(20.0)
+        .gap(14.0)
+        .radius(9.0)
+        .fill(theme.bg)
+        .border(1.0, theme.warn)
+        // A press on the card gives its text the keyboard back.
+        .on_press(|_: &mut AppState, tx: &mut Tx| tx.focus(CODE_TRUST_TEXT_KEY, false))
+        .on_key_preview(|st: &mut AppState, e: &KeyEvent, _: &mut Tx| trust_key(st, e))
+        .child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(
+                    text(question.title)
+                        .wrap()
+                        .font(theme.ui_semibold(kit))
+                        .color(theme.ink),
+                )
+                .child(
+                    text(question.folder)
+                        .wrap_anywhere()
+                        .font(theme.mono_small(kit))
+                        .color(theme.muted),
+                ),
+        )
+        .child(kit.scroll_bar(points))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    text(TRUST_TAKE_BACK)
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(theme.text_width(120.0))
+                        .wrap()
+                        .font(small)
+                        .color(theme.muted),
+                )
+                .child(
+                    row()
+                        .key(CODE_TRUST_CANCEL_KEY)
+                        .role("button")
+                        .label(TRUST_CANCEL_LABEL)
+                        .px(12.0)
+                        .py(5.0)
+                        .radius(5.0)
+                        .cursor(Cursor::Pointer)
+                        .on_press(|st: &mut AppState| st.cancel_code_trust())
+                        .child(
+                            text(format!("{TRUST_CANCEL_LABEL} (Esc)"))
+                                .font(small)
+                                .color(theme.muted),
+                        ),
+                )
+                .child(
+                    row()
+                        .key(CODE_TRUST_CONFIRM_KEY)
+                        .role("button")
+                        .label(TRUST_CONFIRM_LABEL)
+                        .px(12.0)
+                        .py(5.0)
+                        .radius(5.0)
+                        .fill(theme.warn)
+                        .cursor(Cursor::Pointer)
+                        .on_press(|st: &mut AppState| st.trust_worktree_for_code_mode())
+                        .child(
+                            text(format!("{TRUST_CONFIRM_LABEL} (Enter)"))
+                                .font(small)
+                                .color(theme.bg),
+                        ),
+                ),
+        );
     let layer = col()
         .key("code-trust-layer")
         .absolute(0.0, 0.0)
@@ -1401,6 +1679,66 @@ pub fn mount_trust_dialog(s: &AppState, theme: &GuiTheme, kit: &Kit, overlays: &
     overlays.push(scrim);
     overlays.push(layer);
 }
+
+/// A point of the trust question: its heading, and under it what it means.
+fn trust_point(point: &TrustPoint, theme: &GuiTheme, kit: &Kit) -> El {
+    let (icon, color) = match point.topic {
+        TrustTopic::Folder => (&TRUST_FOLDER, theme.muted),
+        TrustTopic::Reads => (&TRUST_READS, theme.warn),
+        TrustTopic::Asks => (&TRUST_ASKS, theme.good),
+        TrustTopic::Setup => (&TRUST_SETUP, theme.muted),
+    };
+    let heading = theme.ui_semibold(kit);
+    row()
+        .w_full()
+        .gap(10.0)
+        .child(
+            row().h(heading.line_height).center_y().child(
+                rune::icon(icon, heading.size + 2.0)
+                    .color(color)
+                    .a11y_hidden(),
+            ),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(point.heading.clone())
+                        .wrap()
+                        .font(heading)
+                        .color(theme.ink),
+                )
+                .child(
+                    text(point.text.clone())
+                        .wrap()
+                        .font(theme.small(kit))
+                        .color(theme.ink_secondary),
+                ),
+        )
+}
+
+/// A folder: whose the trust is.
+static TRUST_FOLDER: rune::Icon = crate::markdown_ui::outline_icon!(
+    "glintdiff-trust-folder",
+    r#"<path d="M1.75 3.25H6L7.5 5H14.25V12.75H1.75Z"/>"#
+);
+/// An eye: what is read.
+static TRUST_READS: rune::Icon = crate::markdown_ui::outline_icon!(
+    "glintdiff-trust-reads",
+    r#"<path d="M1.25 8C3 4.9 5.3 3.5 8 3.5C10.7 3.5 13 4.9 14.75 8C13 11.1 10.7 12.5 8 12.5C5.3 12.5 3 11.1 1.25 8Z"/><circle cx="8" cy="8" r="2"/>"#
+);
+/// A tick in a circle: what is asked about first.
+static TRUST_ASKS: rune::Icon = crate::markdown_ui::outline_icon!(
+    "glintdiff-trust-asks",
+    r#"<circle cx="8" cy="8" r="6.25"/><path d="M5.25 8.25L7.25 10.25L10.75 6"/>"#
+);
+/// Two sliders: the reviewer's own setup.
+static TRUST_SETUP: rune::Icon = crate::markdown_ui::outline_icon!(
+    "glintdiff-trust-setup",
+    r#"<path d="M1.75 5H8.5"/><path d="M12 5H14.25"/><circle cx="10.25" cy="5" r="1.75"/><path d="M1.75 11H4"/><path d="M7.5 11H14.25"/><circle cx="5.75" cy="11" r="1.75"/>"#
+);
 
 /// The worktree a trust question names, for tests and scenes.
 pub fn trust_question_for(s: &AppState) -> Option<&PathBuf> {

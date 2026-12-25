@@ -1,6 +1,8 @@
 //! The dialogs of the desktop app as Rune modals.
 //!
-//! Every dialog is a scrim over the window and a card on a layer above it. The card is the
+//! A dialog is a card on a layer above the window. What asks a question, or stands in the
+//! middle of the window and takes the keyboard, has a scrim under it; a menu or a list to pick
+//! from has none, so that what is behind it can still be read. The card is the
 //! modal: while it is mounted Rune keeps `Tab` inside it, makes everything behind it inert (no
 //! click, wheel, key or key preview reaches the window behind) and hides that from assistive
 //! technology, and it hands the keyboard back to what had it when the card goes away. The scrim
@@ -75,20 +77,21 @@ impl AppState {
     /// copying the diff's cursor line) does nothing.
     pub fn dialog_open(&self) -> bool {
         self.palette_open
-            || self.search_open
             || self.composer_open
-            || self.publish_open
+            || self.changes.scope.is_some()
+            || self.list_ui.order_menu.is_some()
+            || self.file_head.menu.is_some()
             || self.thread_dialog.is_some()
             || self.open_pr.open
-            || (self.queue.snooze.is_some() && self.queue_on_screen())
+            || (self.queue.snooze.is_some() && self.shows_home() && !self.settings.open)
+            || (self.queue.menu.is_some() && self.shows_home() && !self.settings.open)
             || self.code_trust.is_some()
             || self.def_picker.is_some()
             || self.peek_snippet.is_some()
             || self.theme_picker_open
-            || self.settings.open
+            || self.settings.reset_question.is_some()
             || self.about_open
             || self.crash_report_open()
-            || self.worktree_ui.open
             || self.switch_awaits_answer()
             || self.quit_awaits_answer()
     }

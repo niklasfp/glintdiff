@@ -106,7 +106,7 @@ impl AppState {
         // A state that waits for its answers already has them: its status is the one the
         // answer set.
         if let Some(error) = &self.blame.error {
-            self.status_message = Some(error.clone());
+            self.say_failed(error.clone());
         } else if self.blame.loading {
             self.status_message = Some("Reading the blame…".to_string());
         }
@@ -132,12 +132,12 @@ impl AppState {
         self.view() == WorkspaceView::Repo && self.main_view_mode == MainViewMode::Source
     }
 
-    /// Opens `oid` in the commit inspector from a press on the blame gutter.
+    /// Shows what `oid` changed, from a press on the blame gutter.
     pub fn blame_open_commit_for(&mut self, oid: &str) {
-        self.open_commit(oid.to_string());
+        self.blamed_commit(oid.to_string());
     }
 
-    /// `gb`, `Enter` or a press on the gutter: the cursor line's commit in the inspector.
+    /// `gb`, `Enter` or a press on the gutter: what the cursor line's commit changed.
     pub fn blame_open_commit(&mut self) {
         if self.view() != WorkspaceView::Repo {
             return;
@@ -157,7 +157,18 @@ impl AppState {
             );
             return;
         };
-        self.open_commit(oid);
+        self.blamed_commit(oid);
+    }
+
+    /// Shows what `oid` changed in the file that is blamed, under the name it had there.
+    fn blamed_commit(&mut self, oid: String) {
+        let commits = self.blame.file.as_ref().map(|file| file.lines.iter());
+        let blamed = commits.and_then(|mut lines| {
+            lines.find_map(|line| line.commit.as_ref().filter(|commit| commit.oid == oid))
+        });
+        let there = blamed.and_then(|commit| commit.path_at_commit.clone());
+        let path = there.or_else(|| Some(self.blame.file.as_ref()?.blame_path.clone()));
+        self.show_commit(oid, path);
     }
 
     /// `gp`: blame the parent of the cursor line's commit at the path the file had there, and
@@ -184,6 +195,7 @@ impl AppState {
         }
         // The lines of the file being left stay until its version arrives; the answer is the
         // one load site that asks for the source, and it asks for one blame after it.
+        self.leave_for_version(&target.path);
         self.open_repo_file_at_rev(&target.path, &target.rev, target.line);
         self.status_message = Some("Blaming the parent commit.".to_string());
     }
@@ -359,7 +371,7 @@ impl AppState {
             Err(message) => {
                 self.blame.file = None;
                 self.blame.error = Some(message.clone());
-                self.status_message = Some(message);
+                self.say_failed(message);
                 // The thread's answer ended it: the next request starts a new one.
                 self.blame.run = None;
             }

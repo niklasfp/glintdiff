@@ -13,6 +13,7 @@
 //! copies only the Diagnostics tab's plain Markdown.
 
 use glintdiff_core::about::{self, AboutTab, DiagnosticRow, MotionFrame};
+use glintdiff_core::updates::UpdateStatus;
 use std::sync::OnceLock;
 
 use rune::{Color, Cursor, El, Icon, TextStyle, Tx, col, el, icon, row, text};
@@ -111,14 +112,18 @@ pub(crate) fn mount(
         });
 
     let copied = s.about_copied_at.is_some();
+    let update_waits = matches!(
+        s.updates.status,
+        UpdateStatus::Available(_) | UpdateStatus::ReadyToRestart { .. }
+    );
+    let close_is_main = !(s.about_tab == AboutTab::About && update_waits);
     let actions = row()
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(link_button(theme, kit))
         .child(copy_button(copied, theme, kit))
         .child(el().grow(1.0))
-        .child(close_button(theme, kit));
+        .child(close_button(close_is_main, theme, kit));
 
     let dialog = col()
         .w_frac(1.0)
@@ -253,7 +258,7 @@ enum IconLayer {
     Stars,
 }
 
-/// One layer of the app icon, cut from the same SVG the start page draws whole.
+/// One layer of the app icon, cut from the same SVG Home draws whole.
 fn icon_layer(dark: bool, layer: IconLayer) -> &'static Icon {
     static BODIES: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
     static ICONS: [OnceLock<Icon>; 4] = [const { OnceLock::new() }; 4];
@@ -348,8 +353,6 @@ fn chip(
 }
 
 fn about_tab(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    use glintdiff_core::updates::UpdateStatus;
-
     let status = &s.updates.status;
     let status_color = match status {
         UpdateStatus::Available(_) | UpdateStatus::ReadyToRestart { .. } => theme.accent,
@@ -434,8 +437,6 @@ fn about_tab(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
 }
 
 fn about_update_action_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
-    use glintdiff_core::updates::UpdateStatus;
-
     match &s.updates.status {
         UpdateStatus::ReadyToRestart { .. } => row()
             .key("about-update-restart")
@@ -472,14 +473,8 @@ fn about_update_action_button(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                         .color(theme.on_accent),
                 )
         }
-        status if status.is_busy() => row()
-            .key("about-update-busy")
-            .px(10.0)
-            .py(4.0)
-            .radius(6.0)
-            .fill(theme.bg)
-            .border(1.0, theme.border_subtle)
-            .child(text("Working…").font(theme.small(kit)).color(theme.muted)),
+        // The line beside it says what is being done.
+        status if status.is_busy() => el(),
         _ => row()
             .key("about-update-check")
             .role("button")
@@ -516,7 +511,7 @@ fn credits_tab(theme: &GuiTheme, kit: &Kit) -> El {
                 .center_y()
                 .child(
                     text(credit.name)
-                        .w(112.0)
+                        .w(theme.text_width(112.0))
                         .font(theme.ui_semibold(kit))
                         .color(theme.ink),
                 )
@@ -549,7 +544,7 @@ fn diagnostics_tab(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
                 .gap(14.0)
                 .child(
                     text(fact.label)
-                        .w(96.0)
+                        .w(theme.text_width(96.0))
                         .font(theme.small(kit))
                         .color(theme.muted),
                 )
@@ -578,26 +573,6 @@ fn diagnostics_tab(s: &AppState, theme: &GuiTheme, kit: &Kit) -> El {
             .pt(6.0)
             .child(note.wrap().max_w(CARD_WIDTH - 48.0)),
     )
-}
-
-fn link_button(theme: &GuiTheme, kit: &Kit) -> El {
-    row()
-        .key("about-github")
-        .role("link")
-        .label("GitHub")
-        .help(glintdiff_core::APP_REPO_URL)
-        .px(10.0)
-        .py(5.0)
-        .radius(6.0)
-        .cursor(Cursor::Pointer)
-        .on_press(|_st: &mut AppState, tx: &mut Tx| {
-            let _ = tx.open_url(glintdiff_core::APP_REPO_URL);
-        })
-        .child(
-            text("GitHub ↗")
-                .font(theme.ui_semibold(kit))
-                .color(theme.accent),
-        )
 }
 
 fn copy_button(copied: bool, theme: &GuiTheme, kit: &Kit) -> El {
@@ -629,7 +604,9 @@ fn copy_button(copied: bool, theme: &GuiTheme, kit: &Kit) -> El {
         )
 }
 
-fn close_button(theme: &GuiTheme, kit: &Kit) -> El {
+/// Close: the main button, unless the card about an update has one.
+fn close_button(main: bool, theme: &GuiTheme, kit: &Kit) -> El {
+    let ink = if main { theme.on_accent } else { theme.ink };
     row()
         .key("about-close")
         .role("button")
@@ -637,22 +614,26 @@ fn close_button(theme: &GuiTheme, kit: &Kit) -> El {
         .px(14.0)
         .py(5.0)
         .radius(6.0)
-        .fill(theme.accent)
+        .fill(if main { theme.accent } else { theme.panel })
+        .border(
+            1.0,
+            if main {
+                theme.accent
+            } else {
+                theme.border_subtle
+            },
+        )
         .cursor(Cursor::Pointer)
         .on_press(|st: &mut AppState, _: &mut Tx| st.close_about_modal())
         .child(
             row()
                 .gap(6.0)
                 .center_y()
-                .child(
-                    text("Close")
-                        .font(theme.ui_semibold(kit))
-                        .color(theme.on_accent),
-                )
+                .child(text("Close").font(theme.ui_semibold(kit)).color(ink))
                 .child(
                     text("esc")
                         .font(theme.mono_small(kit))
-                        .color(theme.on_accent.alpha(0.65))
+                        .color(ink.alpha(0.65))
                         .a11y_hidden(),
                 ),
         )

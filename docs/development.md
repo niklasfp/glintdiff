@@ -75,7 +75,7 @@ variants:
 | `Uncommitted Only` | `HEAD -> working tree` |
 | `Single Commit` | `parent(rev) -> rev` |
 | `Since Last Review Pass` | the working tree against the last-reviewed snapshot of each file, and against the merge-base for a file with no snapshot yet |
-| `Range` | `merge-base(base, head) -> head` between two revisions, read from the object database only (a pull request) |
+| `Range` | `merge-base(base, head) -> head` between two revisions, read from the object database only (a pull request); or a part of it, `RangePart`: the head last reviewed `-> head`, or one commit |
 
 When the checked-out branch is the base branch itself, `Branch + Working Tree` and
 `Since Last Review Pass` fall back to `HEAD -> working tree`. In the modes that include the
@@ -95,6 +95,15 @@ after a follow-up edit or a new commit, untouched files and hunks stay reviewed 
 hunks whose changed lines differ become stale. A submodule pointer row is hashed from its path
 and the two commit ids, with an input no file hash can produce.
 
+For a range the store also keeps the heads it was reviewed at and what each was compared with
+(`reviewed_heads`), which is what "since your last review" starts from (`review_scope.rs`). A
+range has two commits, so every version of a file has a blob id, and its marks go by those: a
+file's record says that its whole change up to one version was reviewed. A mark in a part moves
+the record on when the file was reviewed at the part's start; otherwise it holds only for what
+was shown. `range_marks.rs` has the rules and `range_marks` (the table) what the older
+`file_reviews` row cannot say. When the base's version changed, a clean three-way merge has to
+give the version there is now.
+
 Each reviewed file also stores the blob it was reviewed at, which is what
 `Since Last Review Pass` diffs the working tree against. Review state belongs to a session: a
 branch name, or `PR #<n> (<remote>)` for a pull request, which no branch can be called.
@@ -111,9 +120,14 @@ list, and filter to unreviewed, flagged or stale files.
 
 ### Reading and input
 
-Both apps have the same three panes: the file navigator on the left, the diff or source view in
-the middle, and a collapsible side panel with `Comments`, `AST Symbols`, `PR & Jira` and `AI`;
-the panel opens on `Comments`, and `1`–`4` show a tab by its place in that order.
+Both apps have three panes: a list on the left, the diff or source view in the middle, and a
+collapsible side panel. In the TUI the side panel has `Comments`, `AST Symbols`, `PR & Jira` and
+`AI`; it opens on `Comments`, and `1`–`4` show a tab by its place in that order. The desktop app
+puts two tabs above the panes: Overview (`1`, one page about the review as a whole, with what the
+TUI has in `PR & Jira`) and Code, whose list on the left has three sides: Changed (`2`), Commits
+(`3`) and All files (`4`), each with the symbols of the file in the pane in the Outline below the
+list. Its strip on the left holds the open work, of which only the review on screen is loaded
+([Features](features.md#the-window-of-the-desktop-app)).
 The TUI shows side-by-side from 120 columns wide by default and collapses to unified below that
 (`[diff] side_by_side_min_cols` changes the threshold, `s` switches); the desktop app starts in
 Split and `s` toggles it.
@@ -223,10 +237,8 @@ times, so those two platforms run once a night and on request, not on every push
 | --- | --- | --- |
 | Pull request (not a draft) | Linux | the workspaces the pull request touches |
 | Push to `main` | Linux | the workspaces the pushed commits touch |
-| Nightly, 02:17 UTC, the head of `main` | Linux, macOS, and Windows for the desktop workspace | the workspaces touched since the last nightly, both after one that failed, none when `main` has not changed since |
+| Nightly, 02:17 UTC, the head of `main` | Linux, Windows and macOS | the workspaces touched since the last nightly, both after one that failed, none when `main` has not changed since |
 | Started by hand, any branch | the same three | both workspaces, whatever the branch changes |
-
-The root workspace has no Windows job on any trigger.
 
 To see a branch pass on Windows and macOS before it is merged, start the workflow by hand for
 that branch, then pick the run it started:
@@ -271,16 +283,21 @@ push entry as well as the release build — and the repository's caches already 
 that are kept. An entry that is used once a day is among the first to go, so cold nights are
 likely; the longer nightly limit below is what makes them pass. A run started by hand without
 the nightly switch still restores the plain key, whose Windows and macOS entries nothing
-refreshes any more: after a week such a run is cold on Windows too, inside the unchanged 25
-minutes.
+refreshes any more: after a week such a run is cold on Windows and macOS, and so is the first one
+of a branch. Its desktop job may take 60 minutes: building takes about 23 of them on a cold
+Windows and the tests up to 22 more, and a job stopped by its limit saves no cache for the next
+run.
 
-Only a nightly allows the desktop job 75 minutes and the root-workspace job 35, instead of 25
-and 20: the release build has nothing to reuse in two cases — the first night, when no cache
-entry exists yet, and after the entry has been evicted or a new Rust release has changed the
-cache key (the toolchain is part of it). A change to a `Cargo.toml` or a `Cargo.lock` does not
-make a night cold: rust-cache restores the previous entry through its key prefix and saves a new
-one afterwards. A warm night still compiles the crates that carry the nightly version and
-everything above them, because that version changes from night to night.
+A pull request and a push allow the desktop job 25 minutes and the root-workspace job 20. A
+nightly and a run started by hand allow the root-workspace job 45: with no cache it took 23 on
+Windows, 11 on macOS and 9 on Linux, and a nightly also builds a release on the last two. A
+nightly allows the desktop job 75: the release build has nothing to reuse in two cases — the
+first night, when no cache entry exists yet, and after the entry has been evicted or a new Rust
+release has changed the cache key (the toolchain is part of it).
+A change to a `Cargo.toml` or a `Cargo.lock` does not make a night cold: rust-cache restores
+the previous entry through its key prefix and saves a new one afterwards. A warm night still
+compiles the crates that carry the nightly version and everything above them, because that
+version changes from night to night.
 
 ### Nightly build artifacts
 
@@ -302,11 +319,10 @@ are listed newest first; open the newest run that has *Artifacts* at the bottom 
 | macOS arm64 | `glintdiff-<version>-aarch64-apple-darwin.tar.gz` | `glintdiff-gui-<version>-aarch64-apple-darwin.zip` (`GlintDiff.app`) |
 | Windows x86_64 | — | `glintdiff-gui-<version>-x86_64-pc-windows-msvc.zip` |
 
-The root workspace has no Windows job on any trigger, so a nightly's Windows runner would have to
-build `glintdiff.exe` beside the desktop app in the desktop job: measured, that build took 12.3
-minutes on top of a cold Windows night that already used 44 of the desktop job's minutes, and a
-fully cold night is the likely one (see the cache note above). Windows therefore gets the desktop
-archive only; the terminal archive for Windows is still built by a release.
+On Windows the root workspace is checked and tested, and nothing more: a release build of
+`glintdiff.exe` takes about 12 minutes there on a cold night, and a fully cold night is the likely
+one (see the cache note above). Windows therefore gets the desktop archive only; the terminal
+archive for Windows is still built by a release.
 
 `<version>` is `<cargo version>-nightly.<yyyymmdd>.<short sha>`: the version in `Cargo.toml`, the
 UTC date of the commit the run built and the first seven characters of that commit. So
