@@ -96,7 +96,7 @@ fn parse_args() -> Args {
             if mcp && let Some(notice) = paths.moved_notice() {
                 eprintln!("note: {notice}");
             }
-            let app_cfg = paths.load().unwrap_or_default();
+            let (app_cfg, _) = paths.load_or_defaults();
             eprintln!("Fetching pull request {reference}...");
             match open_pull_request(
                 &cfg.repo_path,
@@ -179,19 +179,12 @@ fn main() {
         // Headless: serve the review tools over stdio and never open a window.
         let stdin = std::io::stdin();
         let stdout = std::io::stdout();
-        let (labels, warnings) = ConfigPaths::resolve()
-            .load()
-            .unwrap_or_default()
-            .comments
-            .label_set();
-        for warning in warnings {
-            eprintln!("warning: {warning}");
-        }
+        let settings = glintdiff_mcp::SavedSettings::new(ConfigPaths::resolve());
         if let Err(e) = glintdiff_mcp::run_stdio_server(
             &cfg.repo_path,
             cfg.cli_base.as_deref(),
             &cfg.target,
-            &labels,
+            &|| settings.read(),
             std::io::BufReader::new(stdin.lock()),
             stdout.lock(),
         ) {

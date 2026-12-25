@@ -2,7 +2,7 @@
 //!
 //! A link the apps draw (a reference in a comment, the review's pull request, an issue of the
 //! `PR & Jira` tab) is read back into a [`LinkTarget`] from its address: a GitHub issue or
-//! pull request, a key of an issue tracker pattern, or a Jira `browse/KEY` page. Anything
+//! pull request, a key of an issue link pattern, or a Jira `browse/KEY` page. Anything
 //! else is an ordinary web link and has no card.
 //!
 //! What the card says comes from what the app already holds first ([`local_card`]: the
@@ -44,7 +44,8 @@ use crate::references::{
 };
 use crate::review_queue::detail::{DetailCache, PreparedDetail};
 use crate::review_queue::{CiRollup, DiffSize, Known, QueueItem, QueueItemKey, ReviewQueue};
-use crate::store::{ReviewStore, is_bidi_control};
+use crate::store::ReviewStore;
+use crate::visible_text::is_left_out_of_titles;
 
 /// How long the pointer rests on a link before its details are fetched.
 pub const DWELL: Duration = Duration::from_millis(300);
@@ -118,7 +119,7 @@ pub struct LinkTarget {
 
 impl LinkTarget {
     /// The card target of the link to `url`, or `None` for a link that is not to an issue
-    /// or a pull request. `resolver` holds the review's issue tracker patterns, `jira_host`
+    /// or a pull request. `resolver` holds the review's issue link patterns, `jira_host`
     /// the host of the configured Jira site and `github_host` the configured `[github] host`.
     pub fn from_url(
         url: &str,
@@ -747,7 +748,7 @@ pub fn card_line(text: &str, max_chars: usize) -> String {
     let mut out: Vec<char> = Vec::new();
     let mut pending_space = false;
     for ch in text.chars() {
-        if ch.is_whitespace() || ch.is_control() || is_bidi_control(ch) || is_invisible(ch) {
+        if ch.is_whitespace() || ch.is_control() || is_left_out_of_titles(ch) {
             pending_space = !out.is_empty();
             continue;
         }
@@ -768,14 +769,6 @@ pub fn card_line(text: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out.into_iter().collect()
-}
-
-/// Zero-width and other invisible format characters that could hide text in a line.
-fn is_invisible(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{200B}'..='\u{200D}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}' | '\u{00AD}' | '\u{180E}'
-    )
 }
 
 /// The start of a Markdown description as plain text on one line, at most `max_chars`
@@ -1746,6 +1739,17 @@ mod tests {
             "a evil x y"
         );
         assert_eq!(card_line("abcdefghij", 5), "abcd…");
+        // Selectors that say how a character is drawn, and the tags a flag is made of.
+        let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+        for whole in [
+            "辻\u{E0100}さん",
+            "葛\u{FE00}城",
+            "ᠭ\u{180B}ᠠ",
+            "❤\u{FE0F}",
+            england,
+        ] {
+            assert_eq!(card_line(whole, 40), whole);
+        }
         assert_eq!(card_line("\u{1b}[31mred", 40), "[31mred");
     }
 

@@ -1168,7 +1168,9 @@ pub(super) fn finish_state(fx: &Fixture, host: Option<&Host>) -> AppState {
     ws.store
         .upsert_pr_cache(ws.session.id, &sample_pull_request())
         .unwrap();
-    let context = ws.load_cached_external_context().unwrap();
+    let context = ws
+        .load_cached_external_context(&Default::default())
+        .unwrap();
     state.set_external(context);
     state
 }

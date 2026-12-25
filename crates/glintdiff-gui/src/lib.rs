@@ -99,7 +99,8 @@ use glintdiff_core::assistant::panel::Subject;
 use glintdiff_core::assistant::permission_change::sample::Sample;
 use glintdiff_core::assistant::runner::AssistantRunners;
 use glintdiff_core::assistant::{
-    AssistantChat, PromptContext, QuickAction, RunnerUpdate, TurnLaunch, mcp_server_command,
+    AssistantChat, PromptContext, QuickAction, RunnerUpdate, ToolSettings, TurnLaunch,
+    mcp_server_command,
 };
 use glintdiff_core::ast::{LineIdentifier, extract_line_identifiers};
 use glintdiff_core::classify::TriageBucket;
@@ -152,6 +153,8 @@ use crate::settings::fonts::FontSettingsUi;
 use crate::settings::patterns::PatternsUi;
 use crate::theme::GuiTheme;
 use crate::worker::{AfterReload, Background};
+use glintdiff_core::autolink_settings::sample;
+use glintdiff_core::issue_links::HostSide;
 use glintdiff_core::preview::PreviewKind;
 
 /// What the status bar says while a `g` waits for its second key.
@@ -1019,8 +1022,8 @@ pub struct AppState {
     pub settings: GuiSettingsState,
     /// Font picker inputs, installed-font list and the families applied to Rune.
     pub fonts_ui: FontSettingsUi,
-    /// The repository's issue tracker patterns as Settings shows them. They are not in
-    /// `config.toml`: a change is stored in the repository when it is made.
+    /// The issue link patterns as Settings shows them: the ones of the repository, which are
+    /// stored there when they are changed, its host's, and the pattern being written.
     pub patterns_ui: PatternsUi,
     /// The "Open pull request" prompt and its background fetch.
     pub open_pr: OpenPullRequestUi,
@@ -1059,7 +1062,7 @@ impl AppState {
     /// Initializes desktop state with the settings and custom themes found at `paths`, which
     /// are also what Settings shows as its file and where Save writes.
     pub fn from_config_at(config: GuiConfig, paths: &ConfigPaths, enable_watcher: bool) -> Self {
-        let app_config = paths.load().unwrap_or_default();
+        let (app_config, _) = paths.load_or_defaults();
         let theme_registry = ThemeRegistry::load_from_dirs(&app_config, &paths.theme_dirs());
         let mut state =
             Self::from_config_with_app_config(config, app_config, theme_registry, enable_watcher);
@@ -1112,7 +1115,7 @@ impl AppState {
         paths: &ConfigPaths,
         enable_watcher: bool,
     ) -> Self {
-        let app_config = paths.load().unwrap_or_default();
+        let (app_config, _) = paths.load_or_defaults();
         let theme_registry = ThemeRegistry::load_from_dirs(&app_config, &paths.theme_dirs());
         let mut state = Self::from_config_with_app_config_in_background(
             config,
@@ -2209,7 +2212,7 @@ impl AppState {
             cli_base: self.config.cli_base.clone(),
             target: ws.target.clone(),
             config: self.app_config.assistant.clone(),
-            labels: self.app_config.comments.labels(),
+            settings: ToolSettings::of(&self.app_config),
             mcp_command: mcp_server_command(
                 &exe,
                 &ws.context.workdir,
@@ -2377,7 +2380,7 @@ impl AppState {
         };
         let saved = ws
             .set_issue_pin(&pin)
-            .and_then(|()| ws.load_cached_external_context());
+            .and_then(|()| ws.load_cached_external_context(&self.app_config.issue_links));
         match saved {
             Ok(external) => {
                 self.set_external(external);
@@ -5219,8 +5222,8 @@ pub type SceneDef = (&'static str, fn(&mut AppState));
 /// card that says what the Review Queue does. Unlike the scenes of a review it cannot be left
 /// again.
 pub const NO_REPOSITORY_SCENE: &str = "home-start";
-/// Settings at the issue tracker patterns with nothing open, which cannot be left again either.
-pub const PATTERNS_NO_REPOSITORY_SCENE: &str = "settings-patterns-no-repository";
+/// Settings at the issue links with nothing open, which cannot be left again either.
+pub const ISSUE_LINKS_NO_REPOSITORY_SCENE: &str = "settings-issue-links-no-repository";
 
 /// The scene of Home over a review that stays open: the first view of the Review Queue, with
 /// the details of its first row.
@@ -6524,50 +6527,25 @@ pub const SCENES: &[SceneDef] = &[
         s.queue_view_draft_changed();
         s.settings.scroll_to = Some("settings-view-actions".to_string());
     }),
-    ("settings-patterns", |s| {
-        // The rows are set here instead of being read from the repository, so the scene shows
-        // the same patterns anywhere and never writes to the review database.
-        use glintdiff_core::autolink_settings::{
-            NoticeKind, PatternForm, PatternNotice, PatternScope,
-        };
-        use glintdiff_core::autolinks::Autolink;
-        let pattern = |prefix: &str, template: &str, alphanumeric| Autolink {
-            key_prefix: prefix.to_string(),
-            url_template: template.to_string(),
-            is_alphanumeric: alphanumeric,
-        };
-        settings_scene(s, settings::SettingsSection::Patterns, |_| {});
-        s.patterns_ui.form = PatternForm::new(vec![
-            pattern("PROJ-", "https://jira.example.com/browse/PROJ-<num>", false),
-            pattern("DOC-", "ftp://docs.example.com/<num>", true),
-            pattern("TICKET-", "https://tickets.example.com/t/<num>", true),
-        ]);
-        s.patterns_ui.form.scope = PatternScope {
-            repository: "acme/widgets".to_string(),
-            github: Some("acme/widgets".to_string()),
-        };
-        s.patterns_ui.form.notice = Some(PatternNotice {
-            text: "Imported 2 patterns from acme/widgets on GitHub: 1 added, 1 updated, \
-                   0 unchanged."
-                .to_string(),
-            kind: NoticeKind::Changed,
-        });
+    ("settings-issue-links", |s| {
+        issue_links_scene(s, sample::read(&s.clock.clone()), true);
     }),
-    ("settings-patterns-nothing-found", |s| {
-        // GitHub answered, and there was nothing to import.
-        use glintdiff_core::autolink_settings::{NoticeKind, PatternNotice, PatternScope};
-        settings_scene(s, settings::SettingsSection::Patterns, |_| {});
-        s.patterns_ui.form.scope = PatternScope {
-            repository: "acme/widgets".to_string(),
-            github: Some("acme/widgets".to_string()),
-        };
-        s.patterns_ui.form.notice = Some(PatternNotice {
-            text: "acme/widgets has no autolink references on GitHub, so nothing was imported."
-                .to_string(),
-            kind: NoticeKind::Unchanged,
-        });
+    ("settings-issue-links-no-access", |s| {
+        // The host does not show its patterns to this account.
+        issue_links_scene(s, sample::not_shown(), true);
     }),
-    (PATTERNS_NO_REPOSITORY_SCENE, |s| {
+    ("settings-issue-links-off", |s| {
+        issue_links_scene(s, sample::read(&s.clock.clone()), false);
+    }),
+    ("settings-issue-links-edit", |s| {
+        // A pattern for all repositories that would replace one there is.
+        issue_links_scene(s, sample::read(&s.clock.clone()), true);
+        s.add_pattern(glintdiff_core::autolink_settings::PatternScope::AllRepositories);
+        s.patterns_ui.prefix = TextEdit::new("ops-");
+        s.patterns_ui.template = TextEdit::new("https://tracker.example.com/ops/<num>");
+        s.pattern_inputs_changed();
+    }),
+    (ISSUE_LINKS_NO_REPOSITORY_SCENE, |s| {
         s.no_repository_scene();
         settings_scene(s, settings::SettingsSection::Patterns, |_| {});
     }),
@@ -8204,8 +8182,18 @@ fn settings_scene(
     s.open_settings_at(section);
     s.trusted
         .set_for_scene(glintdiff_core::trusted_worktrees::TrustedList::none());
-    s.patterns_ui.form = glintdiff_core::autolink_settings::PatternForm::new(Vec::new());
+    s.patterns_ui.form = Default::default();
     s.status_message = None;
+}
+
+/// Settings at the issue links. The patterns are set here instead of being read from the
+/// repository, so the scenes show the same anywhere and write to no review database.
+fn issue_links_scene(s: &mut AppState, host: HostSide, from_host: bool) {
+    settings_scene(s, settings::SettingsSection::Patterns, |c| {
+        c.issue_links = sample::config();
+        c.issue_links.from_host = from_host;
+    });
+    s.patterns_ui.form = sample::form(host);
 }
 
 /// Settings of two sections that could not be written, one of which somebody changed in the file
@@ -8505,8 +8493,6 @@ pub fn poll_state(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed |= s.poll_open_pull_request();
     // A path typed in the switcher is looked up on a thread too.
     changed |= s.poll_typed_folder();
-    // An import of issue tracker patterns asked GitHub from its own thread.
-    changed |= s.poll_pattern_import();
     // The repositories opened before are read, looked at and counted on threads of their own.
     changed |= s.poll_repositories();
     // The Review Queue is read, fetched and joined with the clones on threads of its own.

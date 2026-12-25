@@ -104,6 +104,14 @@ fn everything_changed() -> AppConfig {
     c.updates.channel = UpdateChannel::Prerelease;
     c.ui.remember_recent_repositories = !c.ui.remember_recent_repositories;
     c.ui.terminal_mouse = !c.ui.terminal_mouse;
+    let ops = "https://ops.example.com/<num>".to_string();
+    let pattern = glintdiff_core::autolinks::Autolink {
+        key_prefix: "OPS-".to_string(),
+        url_template: ops,
+        is_alphanumeric: false,
+    };
+    c.issue_links.store(&pattern).unwrap();
+    c.issue_links.from_host = false;
     c.ui.theme = "nord".to_string();
     c.ui.inspector_open = !c.ui.inspector_open;
     c.ui.renderer = "cpu".to_string();
@@ -238,7 +246,15 @@ const ROWS: &[(SettingsSection, &[&str])] = &[
             "settings-views-list",
         ],
     ),
-    (SettingsSection::Patterns, &["settings-patterns-import"]),
+    (
+        SettingsSection::Patterns,
+        &[
+            "settings-links-all",
+            "settings-links-from-host",
+            "settings-links-repository",
+            "settings-links-host",
+        ],
+    ),
     (
         SettingsSection::Assistant,
         &[
@@ -252,9 +268,6 @@ const ROWS: &[(SettingsSection, &[&str])] = &[
 #[test]
 fn every_setting_is_on_one_page_and_its_name_finds_it() {
     let fx = create_fixture();
-    // Patterns are imported from GitHub, where the repository is there.
-    let remote = "git@github.com:acme/widgets.git";
-    super::changes::git_in(&fx.config.repo_path, &["remote", "add", "origin", remote]);
     let file = SettingsFile::missing();
     let mut state = start(&fx, &file);
     state.app_config.assistant.backend = AssistantBackend::Acp;
@@ -309,9 +322,9 @@ fn every_changed_setting_has_a_row_and_is_counted() {
         })
         .collect();
     // All of General, Appearance and Diff & navigation, the one of Comment labels and Editor,
-    // GitHub's host and token and the MCP server, and the four of the Review Queue.
-    assert_eq!(counts[..7], [4, 18, 10, 1, 1, 3, 4]);
-    assert_eq!(counts[7], 0, "patterns are no settings");
+    // GitHub's host and token and the MCP server, the four of the Review Queue
+    // and the two of the issue links.
+    assert_eq!(counts[..8], [4, 18, 10, 1, 1, 3, 4, 2]);
     for (section, changed) in SettingsSection::ALL.into_iter().zip(&counts) {
         show(&mut rt, section);
         let shown = (*changed > 0).then(|| changed.to_string());

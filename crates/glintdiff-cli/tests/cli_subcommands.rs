@@ -426,12 +426,16 @@ fn moved_settings_are_named_on_stderr_by_the_commands_that_read_them_and_nowhere
         assert_eq!(notes(&stderr), 0, "{stderr}");
     }
 
-    // The commands that do not read the settings say nothing, in any output format.
+    // `autolink list` shows the patterns of the settings, so it says which file they are from.
+    let (stdout, stderr) = run(&["autolink", "list", "--json"], &[]);
+    assert_eq!(stdout.trim(), "[]");
+    assert_eq!(notes(&stderr), usize::from(cfg!(target_os = "macos")));
+
+    // The commands that show nothing of the settings say nothing, in any output format.
     for args in [
         &["summary"][..],
         &["summary", "--json"],
         &["export", "--format", "json"],
-        &["autolink", "list"],
     ] {
         let (stdout, stderr) = run(args, &[]);
         assert!(!stdout.contains("Settings now live"), "{args:?}: {stdout}");
@@ -1069,12 +1073,18 @@ mod pull_request_end_to_end {
 
 /// Runs `glintdiff --repo <dir> <args>` and returns (success, stdout, stderr).
 fn run(dir: &Path, args: &[&str]) -> (bool, String, String) {
+    run_with_config(dir, &dir.join(".config/glintdiff/config.toml"), args)
+}
+
+/// [`run`] with the settings of `config`, which more than one repository can share.
+fn run_with_config(dir: &Path, config: &Path, args: &[&str]) -> (bool, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_glintdiff"))
         .args(["--repo", dir.to_str().unwrap()])
         .args(args)
         // No real credentials or config: nothing here may reach the network.
         .env("HOME", dir)
         .env("XDG_CONFIG_HOME", dir.join(".config"))
+        .env("GLINTDIFF_CONFIG", config)
         .env_remove("GITHUB_TOKEN")
         .env_remove("GH_TOKEN")
         .output()
@@ -1161,7 +1171,10 @@ fn autolink_add_list_and_remove_work_offline() {
         serde_json::json!([{
             "key_prefix": "proj-",
             "url_template": "https://jira.example.com/i/<num>",
-            "is_alphanumeric": true
+            "is_alphanumeric": true,
+            "source": "repository",
+            "counts": true,
+            "note": null
         }])
     );
 
@@ -1189,6 +1202,140 @@ fn autolink_add_list_and_remove_work_offline() {
     );
     let (_, out, _) = run(repo, &["autolink", "list", "--json"]);
     assert_eq!(out.trim(), "[]");
+}
+
+#[test]
+fn a_pattern_for_all_repositories_links_in_each_and_says_where_it_comes_from() {
+    use std::io::Write;
+
+    let settings = tempfile::tempdir().unwrap();
+    let file = settings.path().join("config.toml");
+    std::fs::write(&file, "# mine\n[diff]\ncontext_lines = 5 # wide\n").unwrap();
+    let run = |dir: &Path, args: &[&str]| run_with_config(dir, &file, args);
+    let nowhere = tempfile::tempdir().unwrap();
+
+    // Outside a repository.
+    let (ok, out, err) = run(
+        nowhere.path(),
+        &[
+            "autolink",
+            "add",
+            "PROJ-",
+            PROJ_TEMPLATE,
+            "--all-repositories",
+        ],
+    );
+    assert!(ok, "{err}");
+    assert_eq!(
+        out.trim(),
+        format!("Added autolink PROJ- -> {PROJ_TEMPLATE} for all repositories")
+    );
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        text.starts_with("# mine\n[diff]\ncontext_lines = 5 # wide\n"),
+        "{text}"
+    );
+    let (ok, out, _) = run(nowhere.path(), &["autolink", "list", "--all-repositories"]);
+    assert!(
+        ok && out.contains("PROJ-") && out.contains("all repositories"),
+        "{out}"
+    );
+
+    let (first, second) = (issue_branch(), issue_branch());
+    for repo in [first.path(), second.path()] {
+        let (_, out, _) = run(repo, &["issue"]);
+        assert!(
+            out.contains("https://jira.example.com/browse/PROJ-1234"),
+            "{out}"
+        );
+    }
+
+    // An agent reads the same links from the MCP server.
+    let mut server = Command::new(env!("CARGO_BIN_EXE_glintdiff"))
+        .args(["--repo", second.path().to_str().unwrap(), "mcp"])
+        .env("HOME", settings.path())
+        .env("GLINTDIFF_CONFIG", &file)
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_pr_and_issue_context","arguments":{}}}"#;
+    writeln!(server.stdin.take().unwrap(), "{call}").unwrap();
+    let answer = server.wait_with_output().unwrap();
+    let answer = String::from_utf8_lossy(&answer.stdout);
+    assert!(
+        answer.contains("https://jira.example.com/browse/PROJ-1234"),
+        "{answer}"
+    );
+
+    // One made for a repository counts there, and only there.
+    let own = "https://own.example.com/<num>";
+    run(first.path(), &["autolink", "add", "proj-", own]);
+    let (_, out, _) = run(first.path(), &["issue"]);
+    assert!(out.contains("https://own.example.com/1234"), "{out}");
+    let (_, out, _) = run(second.path(), &["issue"]);
+    assert!(
+        out.contains("https://jira.example.com/browse/PROJ-1234"),
+        "{out}"
+    );
+    let (_, out, _) = run(first.path(), &["autolink", "list"]);
+    assert!(
+        out.contains("this repository")
+            && out.contains("Not used here: this repository has a pattern of its own"),
+        "{out}"
+    );
+    let (_, out, _) = run(first.path(), &["autolink", "list", "--json"]);
+    let listed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(listed[0]["source"], "repository");
+    assert_eq!(listed[1]["source"], "all_repositories");
+    assert_eq!(listed[1]["counts"], false);
+
+    // Removing says which of the two is meant.
+    let (ok, _, err) = run(second.path(), &["autolink", "remove", "PROJ-"]);
+    assert!(!ok && err.contains("stored for this repository"), "{err}");
+    let saved = second.path().join("autolinks.json");
+    std::fs::write(
+        &saved,
+        r#"[{"key_prefix":"T-","url_template":"https://t.example.com/<num>"}]"#,
+    )
+    .unwrap();
+    let (ok, out, err) = run(
+        nowhere.path(),
+        &[
+            "autolink",
+            "import",
+            saved.to_str().unwrap(),
+            "--replace",
+            "--all-repositories",
+        ],
+    );
+    assert!(
+        ok && out.contains("1 added, 0 updated, 0 unchanged, 1 removed"),
+        "{out}{err}"
+    );
+    let (ok, _, _) = run(
+        nowhere.path(),
+        &["autolink", "remove", "t-", "--all-repositories"],
+    );
+    assert!(ok);
+    let (ok, _, err) = run(
+        nowhere.path(),
+        &["autolink", "remove", "T-", "--all-repositories"],
+    );
+    assert!(!ok && err.contains("for all repositories"), "{err}");
+    let (ok, _, err) = run(
+        nowhere.path(),
+        &[
+            "autolink",
+            "add",
+            "X-",
+            "ftp://x/<num>",
+            "--all-repositories",
+        ],
+    );
+    assert!(!ok && err.contains("autolink 'X-'"), "{err}");
 }
 
 #[test]
@@ -2093,4 +2240,184 @@ fn a_compared_remote_branch_has_no_pull_request_on_the_command_line_and_over_mcp
     assert_eq!(answer["pull_request"], serde_json::Value::Null, "{answer}");
     assert!(answer["note"].as_str().unwrap().contains(why), "{answer}");
     assert!(host.accept().is_err(), "the host was asked");
+}
+
+/// Asks `glintdiff mcp` one question after another; `between` runs before each but the first.
+fn ask_mcp(repo: &Path, config: &Path, between: &[&dyn Fn()]) -> (Vec<String>, String) {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    let home = tempfile::tempdir().unwrap();
+    let mut server = Command::new(env!("CARGO_BIN_EXE_glintdiff"))
+        .args(["--repo", repo.to_str().unwrap(), "mcp"])
+        .env("HOME", home.path())
+        .env("GLINTDIFF_CONFIG", config)
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = server.stdin.take().unwrap();
+    let mut stdout = BufReader::new(server.stdout.take().unwrap());
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_pr_and_issue_context","arguments":{}}}"#;
+    let mut answers = Vec::new();
+    for at in 0..=between.len() {
+        if at > 0 {
+            between[at - 1]();
+        }
+        writeln!(stdin, "{call}").unwrap();
+        let mut answer = String::new();
+        stdout.read_line(&mut answer).unwrap();
+        answers.push(answer);
+    }
+    drop(stdin);
+    let mut stderr = String::new();
+    server
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    server.wait().unwrap();
+    (answers, stderr)
+}
+
+#[test]
+fn a_pattern_for_all_repositories_leaves_the_keys_of_other_trackers_recognised() {
+    let settings = tempfile::tempdir().unwrap();
+    let file = settings.path().join("config.toml");
+    let run = |dir: &Path, args: &[&str]| run_with_config(dir, &file, args);
+    let dir = issue_branch();
+    let repo = dir.path();
+    git(repo, &["checkout", "-b", "fix/PROJ-1234-login"]);
+    let (_, before, _) = run(repo, &["issue"]);
+    assert!(before.contains("PROJ-1234"), "{before}");
+
+    let ticket = "https://t.example.com/<num>";
+    run(
+        repo,
+        &["autolink", "add", "TICKET-", ticket, "--all-repositories"],
+    );
+    let (_, after, _) = run(repo, &["issue"]);
+    assert_eq!(after, before, "an unrelated pattern changes nothing here");
+
+    // One made for this repository says which prefixes are real here.
+    run(repo, &["autolink", "add", "TICKET-", ticket]);
+    let (_, own, _) = run(repo, &["issue"]);
+    assert!(!own.contains("PROJ-1234"), "{own}");
+}
+
+#[test]
+fn commands_say_on_stderr_that_the_settings_could_not_be_read() {
+    let settings = tempfile::tempdir().unwrap();
+    let file = settings.path().join("config.toml");
+    std::fs::write(&file, "[issue_links]\nfrom_host = false\n[[[\n").unwrap();
+    let dir = issue_branch();
+    let repo = dir.path();
+    // Without a remote the sync has nobody to ask.
+    git(repo, &["remote", "remove", "origin"]);
+    let said = "settings could not be read";
+    for args in [
+        &["sync"][..],
+        &["sync", "--json"],
+        &["issue"],
+        &["issue", "show", "--json"],
+        &["summary"],
+        &["summary", "--json"],
+        &["export", "--format", "json"],
+    ] {
+        let (ok, out, err) = run_with_config(repo, &file, args);
+        assert!(ok, "{args:?}: {err}");
+        assert_eq!(err.matches(said).count(), 1, "{args:?}: {err}");
+        assert!(!out.contains(said), "{args:?}: {out}");
+        if args.contains(&"--json") || args.contains(&"json") {
+            serde_json::from_str::<serde_json::Value>(&out).expect("stdout is JSON");
+        }
+    }
+    let (answers, err) = ask_mcp(repo, &file, &[&|| {}]);
+    assert!(answers.iter().all(|a| a.contains("UTF-8")), "{answers:?}");
+    assert_eq!(err.matches(said).count(), 1, "{err}");
+}
+
+#[test]
+fn the_mcp_server_reads_the_patterns_for_all_repositories_at_each_call() {
+    let settings = tempfile::tempdir().unwrap();
+    let file = settings.path().join("config.toml");
+    let dir = issue_branch();
+    let link = "https://jira.example.com/browse/PROJ-1234";
+    let add = || {
+        let args = [
+            "autolink",
+            "add",
+            "PROJ-",
+            PROJ_TEMPLATE,
+            "--all-repositories",
+        ];
+        assert!(run_with_config(dir.path(), &file, &args).0);
+    };
+    // A file that is being edited and does not parse leaves what was read last in use.
+    let breaks = || std::fs::write(&file, "[[[").unwrap();
+    let (answers, err) = ask_mcp(dir.path(), &file, &[&add, &breaks]);
+    assert!(!answers[0].contains(link), "{}", answers[0]);
+    assert!(answers[1].contains(link), "{}", answers[1]);
+    assert!(answers[2].contains(link), "{}", answers[2]);
+    assert_eq!(
+        err.matches("settings could not be read").count(),
+        1,
+        "{err}"
+    );
+}
+
+#[test]
+fn a_list_as_json_imports_as_the_same_patterns() {
+    let settings = tempfile::tempdir().unwrap();
+    let file = settings.path().join("config.toml");
+    let run = |dir: &Path, args: &[&str]| run_with_config(dir, &file, args);
+    let (first, second) = (issue_branch(), issue_branch());
+    let own = "https://own.example.com/<num>";
+    run(first.path(), &["autolink", "add", "PROJ-", own]);
+    for prefix in ["PROJ-", "TICKET-"] {
+        let args = [
+            "autolink",
+            "add",
+            prefix,
+            PROJ_TEMPLATE,
+            "--all-repositories",
+        ];
+        run(first.path(), &args);
+    }
+    let saved = settings.path().join("list.json");
+    let list = |dir: &Path, args: &[&str]| {
+        let (ok, out, err) = run(dir, &[&["autolink", "list", "--json"], args].concat());
+        assert!(ok, "{err}");
+        serde_json::from_str::<serde_json::Value>(&out).unwrap()
+    };
+    let import = |dir: &Path, args: &[&str]| {
+        let file = saved.to_str().unwrap();
+        let (ok, out, err) = run(dir, &[&["autolink", "import", file], args].concat());
+        assert!(ok, "{err}");
+        out
+    };
+
+    let listed = list(first.path(), &[]);
+    assert_eq!(listed.as_array().unwrap().len(), 3);
+    std::fs::write(&saved, listed.to_string()).unwrap();
+    let out = import(second.path(), &["--replace"]);
+    assert!(out.contains("Imported 1 autolinks"), "{out}");
+    assert!(
+        out.contains("Left out 2 patterns that are not of the repository"),
+        "{out}"
+    );
+    assert_eq!(list(second.path(), &[]), listed);
+
+    // The list of the patterns for all repositories goes back there.
+    let everywhere = list(second.path(), &["--all-repositories"]);
+    std::fs::write(&saved, everywhere.to_string()).unwrap();
+    run(
+        first.path(),
+        &["autolink", "remove", "TICKET-", "--all-repositories"],
+    );
+    import(first.path(), &["--all-repositories"]);
+    assert_eq!(list(first.path(), &["--all-repositories"]), everywhere);
 }

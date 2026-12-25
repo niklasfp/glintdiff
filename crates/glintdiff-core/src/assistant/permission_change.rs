@@ -28,7 +28,7 @@ use super::permission_request::named_paths;
 use crate::MAX_FILE_BYTES;
 use crate::diff::{DiffLine, DiffLineKind, DiffOptions, FileDiff, compute_file_diff};
 use crate::paths::{from_tree, shown_in_tree};
-use crate::store::is_bidi_control;
+pub use crate::visible_text::{one_line, visible_text};
 
 /// What a card says above the change.
 pub const AS_THE_AGENT_DESCRIBES_IT: &str = "The change, as the agent describes it:";
@@ -1723,7 +1723,9 @@ impl<'a> Card<'a> {
                 .map(|((old, _), (new, _))| {
                     if old == new {
                         "how they end"
-                    } else if old.replace('\t', TAB) == new.replace('\t', TAB) {
+                    } else if old.replace('\t', crate::visible_text::TAB)
+                        == new.replace('\t', crate::visible_text::TAB)
+                    {
                         "tabs and spaces"
                     } else {
                         "a hidden character written out here as its code, or that code as text"
@@ -1773,7 +1775,7 @@ fn shown_line(line: &DiffLine, placed: bool) -> ChangeLine {
     let mut emphasis: Vec<std::ops::Range<usize>> = Vec::new();
     for (at, ch) in shown.char_indices() {
         let start = text.len();
-        push_visible(&mut text, ch);
+        crate::visible_text::push_visible(&mut text, ch);
         if emphasized
             .iter()
             .any(|span| (span.start..span.end).contains(&at))
@@ -1809,72 +1811,6 @@ fn shown_line(line: &DiffLine, placed: bool) -> ChangeLine {
         emphasis,
         cut,
     }
-}
-
-/// `text` from an agent, made safe to draw: a control character, one that changes the reading
-/// direction and one that cannot be seen is written as its code (`<U+202E>`), so it is neither
-/// obeyed nor missed. A tab becomes spaces, and a line break stays.
-pub fn visible_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if ch == '\n' {
-            out.push(ch);
-        } else {
-            push_visible(&mut out, ch);
-        }
-    }
-    out
-}
-
-/// [`visible_text`] with its line breaks written out too, for what a card shows as one line: a
-/// title, a path, an address.
-pub fn one_line(text: &str) -> String {
-    visible_text(text).replace('\n', "<U+000A>")
-}
-
-/// How a tab is shown.
-const TAB: &str = "    ";
-
-fn push_visible(out: &mut String, ch: char) {
-    if ch == '\t' {
-        out.push_str(TAB);
-    } else if ch.is_control() || is_bidi_control(ch) || is_unseen(ch) {
-        out.push_str(&format!("<U+{:04X}>", ch as u32));
-    } else {
-        out.push(ch);
-    }
-}
-
-/// Characters that take no room, or look like a space or nothing and are none to a shell or a
-/// file name, and can hide text or a difference. The emoji variation selector (`U+FE0F`) is ordinary text.
-fn is_unseen(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{00A0}'
-            | '\u{00AD}'
-            | '\u{034F}'
-            | '\u{115F}'
-            | '\u{1160}'
-            | '\u{1680}'
-            | '\u{17B4}'
-            | '\u{17B5}'
-            | '\u{180B}'..='\u{180F}'
-            | '\u{2000}'..='\u{200D}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202F}'
-            | '\u{205F}'..='\u{206F}'
-            | '\u{2800}'
-            | '\u{3000}'
-            | '\u{3164}'
-            | '\u{FE00}'..='\u{FE0E}'
-            | '\u{FEFF}'
-            | '\u{FFA0}'
-            | '\u{FFF0}'..='\u{FFFB}'
-            | '\u{1BCA0}'..='\u{1BCA3}'
-            | '\u{1D173}'..='\u{1D17A}'
-            | '\u{E0000}'..='\u{E0FFF}'
-    )
 }
 
 /// The changes the scenes and tests of both apps draw, of a file named `path` that is not read.
@@ -3209,7 +3145,7 @@ mod tests {
         for row in drawn(&shown) {
             assert!(
                 !row.chars()
-                    .any(|ch| ch.is_control() || is_bidi_control(ch) || is_unseen(ch)),
+                    .any(|ch| ch.is_control() || crate::visible_text::is_hidden(ch)),
                 "{row:?}"
             );
         }

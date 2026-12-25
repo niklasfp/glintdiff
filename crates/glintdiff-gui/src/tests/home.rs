@@ -1876,7 +1876,10 @@ fn another_view_on_the_page_starts_at_its_first_row_scrolled_to_it() {
         let row = s.home_selected().unwrap().row.clone();
         let mut detail = glintdiff_core::review_queue::sample::sample_detail(&row.item);
         detail.body = "A paragraph of the description.\n\n".repeat(80);
-        let outcome = DetailOutcome::Read(Ok(Box::new(PreparedDetail::prepare(detail))));
+        let outcome = DetailOutcome::Read(Ok(Box::new(PreparedDetail::prepare(
+            detail,
+            &Default::default(),
+        ))));
         let now = s.clock.now();
         s.home.pane.details.apply(
             DetailAnswer {
@@ -2369,6 +2372,47 @@ fn home_scene_window(name: &str) -> Runtime<AppState> {
     let mut rt = window_runtime(state);
     settle(&mut rt);
     rt
+}
+
+#[test]
+fn the_details_follow_the_patterns_for_all_repositories() {
+    use glintdiff_core::settings_changes::SettingId;
+
+    let file = super::settings::SettingsFile::new("[review_queue]\nenabled = true\n");
+    let mut state = super::settings::start(&create_fixture(), &file);
+    let (_, scene) = SCENES.iter().find(|(scene, _)| *scene == "home").unwrap();
+    scene(&mut state);
+    let mut rt = window_runtime(state);
+    settle(&mut rt);
+    let tracker = |rt: &Runtime<AppState>| {
+        let detail = rt.state.home.pane.detail.as_ref().expect("the details");
+        let mut issues = detail.linked_issues.iter();
+        let issue = issues.find(|issue| issue.display_key == "PROJ-1234");
+        issue.expect("the key in the description").url.clone()
+    };
+    assert_eq!(tracker(&rt), None);
+    let store = |rt: &mut Runtime<AppState>, host: &str| {
+        let link = glintdiff_core::autolinks::Autolink {
+            key_prefix: "PROJ-".into(),
+            url_template: format!("https://{host}.example.com/PROJ-<num>"),
+            is_alphanumeric: false,
+        };
+        rt.update(|s, _| {
+            s.change_setting(SettingId::IssueLinkPatterns, |c| {
+                c.issue_links.store(&link).unwrap();
+            });
+        });
+        settle(rt);
+    };
+    for host in ["one", "two"] {
+        store(&mut rt, host);
+        let url = format!("https://{host}.example.com/PROJ-1234");
+        assert_eq!(
+            tracker(&rt),
+            Some(url),
+            "at once, also what was read before"
+        );
+    }
 }
 
 #[test]

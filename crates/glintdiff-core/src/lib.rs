@@ -38,6 +38,9 @@ pub mod front_matter;
 pub mod git;
 pub mod history;
 pub mod image_diff;
+pub mod issue_links;
+#[cfg(test)]
+mod issue_links_tests;
 pub mod issues;
 pub mod link_preview;
 pub mod markdown;
@@ -74,6 +77,7 @@ pub mod theme;
 pub mod thread_actions;
 pub mod trusted_worktrees;
 pub mod updates;
+pub mod visible_text;
 pub mod watch;
 pub mod whole_files;
 pub mod window_layout;
@@ -86,7 +90,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::ast::{AstSymbol, ChangedSymbol, changed_symbols_against, extract_symbols};
-use crate::autolinks::{Autolink, ImportStats, template_host};
+use crate::autolinks::{Autolink, template_host};
 use crate::classify::{GitAttributes, TriageBucket, classify_change};
 use crate::config::AppConfig;
 use crate::diff::{DiffOptions, FileDiff, compute_file_diff, compute_interdiff};
@@ -95,6 +99,7 @@ use crate::git::{
     BeforePart, DiffTarget, FileBlobs, FileChangeStat, GitRepository, RepoContext, SourceFileBlob,
     is_submodule_snapshot, submodule_snapshot,
 };
+use crate::issue_links::{HostSide, IssueLinks, IssueLinksConfig, NotRead};
 use crate::nav::{
     DefinitionMatch, NavSource, PeekSnippet, RepoSymbolCache, SymbolNavigator, SymbolQuery,
     TreeSitterNavigator,
@@ -103,9 +108,9 @@ use crate::overview::{HostState, SyncFailure};
 use crate::preview::{BlobPreview, DiffPreview, inspect_blob};
 use crate::providers::github::{GitHubRepoRef, parse_github_remote};
 use crate::providers::{
-    ExternalReviewContext, IssueTrackerProvider, PublishReviewRequest, PullRequestInfo,
-    PullRequestProvider, SyncReport, build_atlassian_provider, build_github_issue_provider,
-    build_github_provider, fetch_github_autolinks,
+    ExternalReviewContext, IssueTrackerProvider, LinkPatternProvider, PublishReviewRequest,
+    PullRequestInfo, PullRequestProvider, SyncReport, build_atlassian_provider,
+    build_github_issue_provider, build_github_provider, fetch_github_autolinks,
 };
 use crate::pull_request::{PRUNE_AFTER_DAYS, PullRequestKey, review_branch, without_pull_request};
 use crate::range_marks::{FileMarks, KnownMerges, SideMark, Sides, Standing};
@@ -1966,15 +1971,64 @@ impl ReviewWorkspace {
         .then_some(repo)
     }
 
-    /// The resolver that recognises and links issue references in this repository: the stored
-    /// autolink patterns that pass validation, plus the GitHub remote. Reads no network.
+    /// The repository the link patterns are of, as Settings names it: `acme/app` where it is on
+    /// a host GlintDiff reads patterns from, else the name of its folder.
+    pub fn pattern_repository_name(&self, configured_host: Option<&str>) -> String {
+        self.github_repo(None, configured_host).map_or_else(
+            || self.context.repository_name(),
+            |repo| format!("{}/{}", repo.owner, repo.repo),
+        )
+    }
+
+    /// Every link pattern there is for this repository: its own, the ones a sync read from its
+    /// host, and `config`'s for all repositories ([`issue_links`]). Reads no network.
+    pub fn issue_links(
+        &self,
+        config: &IssueLinksConfig,
+        configured_host: Option<&str>,
+    ) -> Result<IssueLinks> {
+        Ok(IssueLinks {
+            repository: self.store.list_autolinks()?,
+            host: self.host_patterns(config, configured_host)?,
+            all: config.clone(),
+        })
+    }
+
+    /// Where the patterns of the repository's host stand, as the last sync left them.
+    fn host_patterns(
+        &self,
+        config: &IssueLinksConfig,
+        configured_host: Option<&str>,
+    ) -> Result<HostSide> {
+        if let Some(why) = config.host_left_out() {
+            return Ok(why);
+        }
+        let Some(remote_url) = self.review_remote_url() else {
+            return Ok(HostSide::NoHost);
+        };
+        let Some(of) = providers::hosted_repository(&remote_url) else {
+            return Ok(HostSide::NotOffered {
+                host: "the place its remote is at".to_string(),
+            });
+        };
+        Ok(match self.store.host_patterns(&of)? {
+            Some(read) => HostSide::Read(read),
+            None if self.github_repo(None, configured_host).is_some() => HostSide::NotAsked,
+            None => HostSide::NotOffered { host: of.host },
+        })
+    }
+
+    /// The resolver that recognises and links issue references in this repository: the
+    /// patterns that count here ([`IssueLinks::listed`]), plus the GitHub remote. Reads no
+    /// network.
     pub fn link_resolver(
         &self,
+        config: &IssueLinksConfig,
         pr: Option<&PullRequestInfo>,
         configured_host: Option<&str>,
     ) -> Result<LinkResolver> {
-        Ok(LinkResolver::new(
-            self.store.list_autolinks()?,
+        Ok(LinkResolver::of(
+            &self.issue_links(config, configured_host)?,
             self.github_repo(pr, configured_host),
         ))
     }
@@ -2013,10 +2067,14 @@ impl ReviewWorkspace {
         )
     }
 
-    /// The keys of [`Self::review_references`], with the stored patterns and no GitHub host
-    /// override.
-    pub fn extract_branch_issue_keys(&self, pr: Option<&PullRequestInfo>) -> Vec<String> {
-        let resolver = self.link_resolver(pr, None).unwrap_or_default();
+    /// The keys of [`Self::review_references`], with the patterns that count here and no
+    /// GitHub host override.
+    pub fn extract_branch_issue_keys(
+        &self,
+        config: &IssueLinksConfig,
+        pr: Option<&PullRequestInfo>,
+    ) -> Vec<String> {
+        let resolver = self.link_resolver(config, pr, None).unwrap_or_default();
         self.review_references(&resolver, pr)
             .into_iter()
             .map(|r| r.key)
@@ -2027,10 +2085,11 @@ impl ReviewWorkspace {
     /// details, the primary issue and the resolver that links them.
     fn external_context(
         &self,
+        config: &IssueLinksConfig,
         pull_request: Option<PullRequestInfo>,
         configured_host: Option<&str>,
     ) -> Result<ExternalReviewContext> {
-        let links = self.link_resolver(pull_request.as_ref(), configured_host)?;
+        let links = self.link_resolver(config, pull_request.as_ref(), configured_host)?;
         let references = self.review_references(&links, pull_request.as_ref());
         let issue_pin = self.store.get_issue_pin(self.session.id)?;
         let mut failed = None;
@@ -2051,9 +2110,13 @@ impl ReviewWorkspace {
     }
 
     /// Reads cached PR metadata, the review's issue references and their cached details from
-    /// `.git/glintdiff.db` without performing any network calls.
-    pub fn load_cached_external_context(&self) -> Result<ExternalReviewContext> {
-        self.external_context(self.stored_pull_request()?, None)
+    /// `.git/glintdiff.db` without performing any network calls. `config` has the link patterns
+    /// for all repositories.
+    pub fn load_cached_external_context(
+        &self,
+        config: &IssueLinksConfig,
+    ) -> Result<ExternalReviewContext> {
+        self.external_context(config, self.stored_pull_request()?, None)
     }
 
     /// The pull request of this review as it was read last. One that was stored for a review
@@ -2083,17 +2146,13 @@ impl ReviewWorkspace {
             })
     }
 
-    /// Copies the autolink references of the repository's GitHub remote into the store. This
-    /// is the only place autolinks touch the network, and it runs only on request.
-    pub fn import_github_autolinks(
+    /// Reads the autolink references of the repository's GitHub remote, for an import that was
+    /// asked for by hand. Stores nothing.
+    pub fn fetch_github_autolinks(
         &self,
         config: &AppConfig,
-        replace: bool,
-    ) -> Result<(GitHubRepoRef, Vec<Autolink>, ImportStats)> {
-        let remote_url = self.autolink_import_remote()?;
-        let (repo, links) = fetch_github_autolinks(&remote_url, config)?;
-        let stats = self.store.import_autolinks(&links, replace)?;
-        Ok((repo, links, stats))
+    ) -> Result<(GitHubRepoRef, Vec<Autolink>)> {
+        fetch_github_autolinks(&self.autolink_import_remote()?, config)
     }
 
     /// Fetches fresh Pull Request metadata (GitHub) and the details of the review's issue
@@ -2176,9 +2235,25 @@ impl ReviewWorkspace {
             warnings.push(format!("GitHub sync: {gone}"));
         }
 
-        // 2. Find the references across branch name, commits, and (newly fetched) PR text.
-        let found = self.external_context(pull_request.clone(), configured_host)?;
-        // 3. Fetch their details from the provider each one belongs to: the primary issue
+        // 2. Read the link patterns of the host, which the references are found with.
+        let unread_patterns = match (&remote_url, &host) {
+            (None, _) => None,
+            // A host that has just failed to answer is not asked again.
+            (Some(remote_url), HostState::Failed(failure)) => {
+                let why = format!(
+                    "it asked for the pull request first, and that failed. {}",
+                    failure.message
+                );
+                self.host_patterns_not_asked_for(config, remote_url, &why)?;
+                None
+            }
+            (Some(remote_url), _) => self.sync_host_patterns(config, remote_url)?,
+        };
+
+        // 3. Find the references across branch name, commits, and (newly fetched) PR text.
+        let found =
+            self.external_context(&config.issue_links, pull_request.clone(), configured_host)?;
+        // 4. Fetch their details from the provider each one belongs to: the primary issue
         //    first, and only references some provider can answer for.
         let jira_host = config.atlassian.base_url.as_deref().and_then(template_host);
         let to_fetch = found.fetch_plan(jira_host.as_deref(), MAX_SYNCED_ISSUES);
@@ -2247,17 +2322,97 @@ impl ReviewWorkspace {
         }
 
         // Last, because the apps show the first one, and what failed matters more.
+        warnings.extend(unread_patterns);
         warnings.extend(no_pull_request);
 
-        // 4. Read everything back from the cache, so a failed fetch falls back to what was
+        // 5. Read everything back from the cache, so a failed fetch falls back to what was
         //    stored before.
-        let context = self.external_context(pull_request, configured_host)?;
+        let context = self.external_context(&config.issue_links, pull_request, configured_host)?;
         Ok(SyncReport {
             context,
             warnings,
             host,
             failures,
         })
+    }
+
+    /// Reads the link patterns the repository at `remote_url` has on its host, when the setting
+    /// is on and it is a host GlintDiff reads them from. Gives a warning back when they could
+    /// not be read; what was read before stays then. A host that does not show them to this
+    /// account is no failure: only the settings page says so.
+    fn sync_host_patterns(&self, config: &AppConfig, remote_url: &str) -> Result<Option<String>> {
+        if config.issue_links.host_left_out().is_some() {
+            return Ok(None);
+        }
+        let is_github = self.remote_is_github(config)?;
+        match providers::build_link_pattern_provider(remote_url, config, is_github) {
+            Ok(Some(provider)) => self.read_host_patterns(remote_url, provider.as_ref()),
+            Ok(None) => Ok(None),
+            Err(e) => {
+                self.host_patterns_not_asked_for(config, remote_url, &e.to_string())?;
+                Ok(Some(format!("Link patterns: {e}")))
+            }
+        }
+    }
+
+    fn read_host_patterns(
+        &self,
+        remote_url: &str,
+        provider: &dyn LinkPatternProvider,
+    ) -> Result<Option<String>> {
+        let Some(of) = providers::hosted_repository(remote_url) else {
+            return Ok(None);
+        };
+        let (host_name, repository) = (provider.host_name(), provider.repository());
+        let now = chrono::Utc::now();
+        match provider.fetch_link_patterns() {
+            Ok(said) => {
+                self.store
+                    .store_host_patterns(&of, host_name, &repository, &said, now)?;
+                Ok(None)
+            }
+            Err(e) => {
+                let not_read = NotRead::new(&e.to_string(), now);
+                self.store
+                    .note_host_patterns_not_read(&of, host_name, &repository, &not_read)?;
+                Ok(Some(format!(
+                    "Link patterns of {repository} on {host_name}: {e}"
+                )))
+            }
+        }
+    }
+
+    /// Notes for the settings page that this sync did not come to ask for the patterns of the
+    /// host, and why. The ones read before stay. Nothing is noted for a host that is not asked
+    /// anyway.
+    fn host_patterns_not_asked_for(
+        &self,
+        config: &AppConfig,
+        remote_url: &str,
+        why: &str,
+    ) -> Result<()> {
+        if config.issue_links.host_left_out().is_some() {
+            return Ok(());
+        }
+        let is_github = self.remote_is_github(config)?;
+        let (Some(of), Some((host_name, repository))) = (
+            providers::hosted_repository(remote_url),
+            providers::link_pattern_host(remote_url, config, is_github),
+        ) else {
+            return Ok(());
+        };
+        let not_read = NotRead::new(why, chrono::Utc::now());
+        self.store
+            .note_host_patterns_not_read(&of, host_name, &repository, &not_read)
+    }
+
+    /// Whether the remote is on GitHub, which its name alone may not say.
+    fn remote_is_github(&self, config: &AppConfig) -> Result<bool> {
+        let pull_request = self.stored_pull_request()?;
+        let configured_host = config.github.host.as_deref();
+        Ok(self
+            .github_repo(pull_request.as_ref(), configured_host)
+            .is_some())
     }
 
     /// Asks the host for the pull request of the branch and stores it. A provider can list open

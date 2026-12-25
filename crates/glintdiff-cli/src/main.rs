@@ -5,7 +5,7 @@
 //! - `glintdiff summary` prints branch progress, triage counts, and changed files.
 //! - `glintdiff export` emits structured Markdown, AI-prompt, or JSON review feedback.
 //! - `glintdiff sync` fetches GitHub PR metadata and linked Jira/Confluence issues into SQLite cache.
-//! - `glintdiff autolink` manages the repository's issue tracker patterns (autolink references).
+//! - `glintdiff autolink` manages the issue link patterns (autolink references).
 //! - `glintdiff issue` shows, pins or clears the review's primary issue.
 //! - `glintdiff ask` / `glintdiff review` put a question to the configured review assistant.
 //! - `glintdiff mcp` runs the stdio MCP server for coding-agent review handoff.
@@ -20,15 +20,18 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use glintdiff_core::ReviewWorkspace;
 use glintdiff_core::assistant::{
-    AssistantEvent, PromptContext, QuickAction, mcp_server_command, run_configured_turn,
+    AssistantEvent, PromptContext, QuickAction, ToolSettings, mcp_server_command,
+    run_configured_turn,
 };
-use glintdiff_core::autolinks::{self, Autolink, Upsert};
+use glintdiff_core::autolinks::{Autolink, Upsert};
 use glintdiff_core::cli_args::{self, QueueSelection, ReviewArgs, ReviewSelection};
+use glintdiff_core::comment_time::Clock;
 use glintdiff_core::config::{AppConfig, UpdateChannel};
 use glintdiff_core::config_paths::ConfigPaths;
 use glintdiff_core::crash;
 use glintdiff_core::export::{ExportFormat, ExportOptions, ExportProgress, render_export};
 use glintdiff_core::git::DiffTarget;
+use glintdiff_core::issue_links::{self, IssueLinks, IssueLinksConfig, PatternSource};
 use glintdiff_core::providers::ExternalReviewContext;
 use glintdiff_core::pull_request::{
     open_pull_request, review_branch, review_phrase, review_title, without_pull_request,
@@ -39,6 +42,7 @@ use glintdiff_core::updates::{
     self, APP_NAME, ARTIFACT_NAME, ManifestBuildInput, UpdateCheckOutcome, UpdateCheckRequest,
     UpdateProduct, UpdateStatus,
 };
+use glintdiff_core::visible_text::one_line;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -105,8 +109,8 @@ enum Commands {
         #[arg(long)]
         file: Option<String>,
     },
-    /// Manage the issue tracker patterns (autolink references) of this repository: a key
-    /// prefix plus a URL template, as in GitHub's repository settings.
+    /// Manage the issue link patterns (autolink references) of this repository or of all
+    /// repositories: a key prefix plus a URL template, as in GitHub's repository settings.
     Autolink {
         #[command(subcommand)]
         command: AutolinkCommands,
@@ -212,9 +216,14 @@ enum UpdateCommands {
 
 #[derive(Subcommand, Debug)]
 enum AutolinkCommands {
-    /// List the patterns stored for the repository
+    /// List the patterns that apply to the repository, and where each comes from
     List {
-        /// Output machine-readable JSON (the format GitHub's API uses) instead of a table.
+        /// List only the patterns for all repositories; works outside a repository
+        #[arg(long)]
+        all_repositories: bool,
+
+        /// Output machine-readable JSON instead of a table: the fields GitHub's API uses, with
+        /// `source` (`repository`, `host`, `all_repositories`), `counts` and `note`
         #[arg(long)]
         json: bool,
     },
@@ -230,11 +239,21 @@ enum AutolinkCommands {
         /// The reference may contain letters as well as digits (default: digits only)
         #[arg(long)]
         alphanumeric: bool,
+
+        /// For all repositories, in the settings, instead of this repository only; works
+        /// outside a repository
+        #[arg(long)]
+        all_repositories: bool,
     },
     /// Remove the pattern with this prefix
     Remove {
         /// Prefix of the pattern to remove
         prefix: String,
+
+        /// The pattern for all repositories instead of the one of this repository; works
+        /// outside a repository
+        #[arg(long)]
+        all_repositories: bool,
     },
     /// Import patterns from GitHub's repository settings, or from a file in the format
     /// GitHub's API returns
@@ -255,6 +274,10 @@ enum AutolinkCommands {
         /// Make the stored set equal the imported one (default: merge by prefix)
         #[arg(long)]
         replace: bool,
+
+        /// Store them for all repositories, in the settings, instead of this repository only
+        #[arg(long)]
+        all_repositories: bool,
     },
 }
 
@@ -331,12 +354,16 @@ fn issue_lines(external: &ExternalReviewContext) -> Vec<String> {
 /// Reads the user's settings for a subcommand. When they still come from where macOS kept them
 /// before, that is said on stderr, once per run, so stdout stays what the subcommand prints.
 fn load_config() -> glintdiff_core::error::Result<AppConfig> {
+    note_moved_settings();
+    ConfigPaths::resolve().load()
+}
+
+/// The note of [`load_config`], for a subcommand that goes on when the settings cannot be read.
+fn note_moved_settings() {
     static SAID: std::sync::Once = std::sync::Once::new();
-    let paths = ConfigPaths::resolve();
-    if let Some(notice) = paths.moved_notice() {
+    if let Some(notice) = ConfigPaths::resolve().moved_notice() {
         SAID.call_once(|| eprintln!("note: {notice}"));
     }
-    paths.load()
 }
 
 /// The comment labels of `config`, saying on stderr why an entry of `[comments] labels` was
@@ -356,100 +383,263 @@ fn load_config_for_tui() -> glintdiff_core::error::Result<AppConfig> {
     ConfigPaths::resolve().load()
 }
 
+/// The settings, or the defaults while they cannot be read, which is said on stderr: for a
+/// command that works without them.
+fn saved_config() -> AppConfig {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let (config, problem) = ConfigPaths::resolve().load_or_defaults();
+    if let Some(problem) = problem {
+        SAID.call_once(|| {
+            eprintln!(
+                "warning: the settings could not be read, so the defaults are used: {problem}"
+            );
+        });
+    }
+    config
+}
+
+/// Changes the patterns for all repositories in the settings file as it is now. `change` says
+/// what it did, or why it is refused; nothing is written then.
+fn change_patterns_for_all<T>(
+    change: impl FnOnce(&mut IssueLinksConfig) -> Result<T>,
+) -> Result<T> {
+    let mut outcome = None;
+    let written = ConfigPaths::resolve().update(|config| {
+        let before = config.issue_links.clone();
+        let done = change(&mut config.issue_links);
+        let write = done.is_ok() && config.issue_links != before;
+        outcome = Some(done);
+        write
+    })?;
+    if let Some(written) = written.filter(|written| written.saved.moved()) {
+        eprintln!("note: {}", written.saved.message());
+    }
+    outcome.expect("the change is made once")
+}
+
 fn run_autolink(repo_path: &Path, command: AutolinkCommands) -> Result<()> {
-    let ws = ReviewWorkspace::open(repo_path, None, DiffTarget::BranchAndWorkingTree)?;
+    let open = || ReviewWorkspace::open(repo_path, None, DiffTarget::BranchAndWorkingTree);
     match command {
-        AutolinkCommands::List { json } => {
-            let links = ws.store.list_autolinks()?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&links)?);
-            } else if links.is_empty() {
-                println!(
-                    "No autolink patterns are stored. Add one with `glintdiff autolink add`, \
-                     or copy them from GitHub with `glintdiff autolink import --github`."
-                );
-            } else {
-                let width = links
-                    .iter()
-                    .map(|l| l.key_prefix.chars().count())
-                    .max()
-                    .unwrap_or(0)
-                    .max("PREFIX".len());
-                println!("{:<width$}  {:<12}  URL TEMPLATE", "PREFIX", "REFERENCE");
-                for link in &links {
-                    let kind = if link.is_alphanumeric {
-                        "alphanumeric"
-                    } else {
-                        "numeric"
-                    };
-                    let note = match autolinks::invalid_reason(link) {
-                        Some(reason) => format!("  (ignored: {reason})"),
-                        None => String::new(),
-                    };
-                    println!(
-                        "{:<width$}  {kind:<12}  {}{note}",
-                        link.key_prefix, link.url_template
-                    );
+        AutolinkCommands::List {
+            all_repositories,
+            json,
+        } => {
+            // A list that left them out without a word would be wrong.
+            let config = load_config()?;
+            let links = if all_repositories {
+                IssueLinks {
+                    all: config.issue_links,
+                    ..IssueLinks::default()
                 }
+            } else {
+                open()?.issue_links(&config.issue_links, config.github.host.as_deref())?
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&patterns_json(&links))?);
+            } else {
+                print_patterns(&links, all_repositories);
             }
         }
         AutolinkCommands::Add {
             prefix,
             url_template,
             alphanumeric,
+            all_repositories,
         } => {
             let link = Autolink {
                 key_prefix: prefix,
                 url_template,
                 is_alphanumeric: alphanumeric,
             };
-            let verb = match ws.store.upsert_autolink(&link)? {
+            let stored = if all_repositories {
+                change_patterns_for_all(|links| Ok(links.store(&link)?))?
+            } else {
+                open()?.store.upsert_autolink(&link)?
+            };
+            let verb = match stored {
                 Upsert::Added => "Added",
                 Upsert::Updated => "Updated",
                 Upsert::Unchanged => "Already stored:",
             };
             println!(
-                "{verb} autolink {} -> {}",
-                link.key_prefix, link.url_template
+                "{verb} autolink {} -> {}{}",
+                link.key_prefix,
+                link.url_template,
+                for_all(all_repositories)
             );
         }
-        AutolinkCommands::Remove { prefix } => {
-            if !ws.store.remove_autolink(&prefix)? {
-                bail!("no autolink with the prefix '{prefix}' is stored");
+        AutolinkCommands::Remove {
+            prefix,
+            all_repositories,
+        } => {
+            let removed = if all_repositories {
+                change_patterns_for_all(|links| Ok(links.remove(&prefix).is_some()))?
+            } else {
+                open()?.store.remove_autolink(&prefix)?
+            };
+            if !removed {
+                bail!(
+                    "no autolink with the prefix '{prefix}' is stored{}; `glintdiff autolink \
+                     list` says where each one comes from",
+                    if all_repositories {
+                        " for all repositories"
+                    } else {
+                        " for this repository"
+                    }
+                );
             }
-            println!("Removed autolink {prefix}");
+            println!("Removed autolink {prefix}{}", for_all(all_repositories));
         }
         AutolinkCommands::Import {
             file,
             github,
             replace,
+            all_repositories,
         } => {
-            let (count, stats, source) = match (file, github) {
+            let place = if all_repositories {
+                PatternSource::AllRepositories
+            } else {
+                PatternSource::Repository
+            };
+            let ((links, others), source) = match (file, github) {
                 (Some(path), false) => {
                     let text = std::fs::read_to_string(&path)
                         .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
-                    let links = autolinks::parse_github_json(&text)?;
-                    let stats = ws.store.import_autolinks(&links, replace)?;
-                    (links.len(), stats, path.display().to_string())
+                    (
+                        issue_links::parse_list(&text, place)?,
+                        path.display().to_string(),
+                    )
                 }
                 (None, true) => {
-                    let config = load_config().unwrap_or_default();
-                    let (repo, links, stats) = ws.import_github_autolinks(&config, replace)?;
-                    (
-                        links.len(),
-                        stats,
-                        format!("GitHub {}/{}", repo.owner, repo.repo),
-                    )
+                    note_moved_settings();
+                    let config = saved_config();
+                    let (repo, links) = open()?.fetch_github_autolinks(&config)?;
+                    ((links, 0), format!("GitHub {}/{}", repo.owner, repo.repo))
                 }
                 _ => bail!("give either a FILE or --github"),
             };
+            let stats = if all_repositories {
+                change_patterns_for_all(|all| Ok(all.import(&links, replace)?))?
+            } else {
+                open()?.store.import_autolinks(&links, replace)?
+            };
             println!(
-                "Imported {count} autolinks from {source}: {} added, {} updated, {} unchanged, {} removed",
-                stats.added, stats.updated, stats.unchanged, stats.removed
+                "Imported {} autolinks from {source}{}: {} added, {} updated, {} unchanged, {} removed",
+                links.len(),
+                for_all(all_repositories),
+                stats.added,
+                stats.updated,
+                stats.unchanged,
+                stats.removed
             );
+            if others > 0 {
+                println!(
+                    "Left out {others} {} not {}",
+                    if others == 1 {
+                        "pattern that is"
+                    } else {
+                        "patterns that are"
+                    },
+                    if all_repositories {
+                        "for all repositories"
+                    } else {
+                        "of the repository"
+                    }
+                );
+            }
         }
     }
     Ok(())
+}
+
+fn for_all(all_repositories: bool) -> &'static str {
+    if all_repositories {
+        " for all repositories"
+    } else {
+        ""
+    }
+}
+
+/// The patterns as GitHub's API names their fields, with where each comes from, whether it
+/// makes links here and why it does not.
+fn patterns_json(links: &IssueLinks) -> Vec<serde_json::Value> {
+    let host = links.host.host_name();
+    links
+        .listed()
+        .into_iter()
+        .map(|pattern| {
+            serde_json::json!({
+                "key_prefix": pattern.link.key_prefix,
+                "url_template": pattern.link.url_template,
+                "is_alphanumeric": pattern.link.is_alphanumeric,
+                "source": pattern.source,
+                "counts": pattern.counts(),
+                "note": pattern.why_not(host),
+            })
+        })
+        .collect()
+}
+
+fn print_patterns(links: &IssueLinks, only_for_all: bool) {
+    let host = links.host.host_name();
+    // The rows are the patterns; what a host wrote is made visible before it reaches the
+    // terminal.
+    let rows: Vec<[String; 4]> = links
+        .listed()
+        .into_iter()
+        .map(|pattern| {
+            let from = match pattern.source {
+                PatternSource::Repository => "this repository",
+                PatternSource::Host => host,
+                PatternSource::AllRepositories => "all repositories",
+            };
+            let kind = if pattern.link.is_alphanumeric {
+                "alphanumeric"
+            } else {
+                "numeric"
+            };
+            let note = pattern
+                .why_not(host)
+                .map_or_else(String::new, |why| format!("  ({why})"));
+            [
+                one_line(&pattern.link.key_prefix),
+                kind.to_string(),
+                from.to_string(),
+                format!(
+                    "{}{}",
+                    one_line(&pattern.link.url_template),
+                    one_line(&note)
+                ),
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        let (none, option) = if only_for_all {
+            (
+                "No autolink patterns are stored for all repositories.",
+                " --all-repositories",
+            )
+        } else {
+            ("No autolink patterns are stored.", "")
+        };
+        println!("{none} Add one with `glintdiff autolink add{option}`.");
+    } else {
+        let headings = ["PREFIX", "REFERENCE", "FROM", "URL TEMPLATE"].map(str::to_string);
+        let width = |column: usize| {
+            let cells = rows.iter().chain([&headings]);
+            cells
+                .map(|row| row[column].chars().count())
+                .max()
+                .unwrap_or(0)
+        };
+        let (prefix, kind, from) = (width(0), width(1), width(2));
+        for [a, b, c, d] in std::iter::once(&headings).chain(&rows) {
+            println!("{a:<prefix$}  {b:<kind$}  {c:<from$}  {d}");
+        }
+    }
+    if !only_for_all {
+        println!("{}", one_line(&links.host.status(&Clock::System)));
+    }
 }
 
 fn run_issue(
@@ -459,6 +649,7 @@ fn run_issue(
     command: IssueCommands,
 ) -> Result<()> {
     let ws = ReviewWorkspace::open(repo_path, cli_base, target)?;
+    let issue_links = saved_config().issue_links;
     let json = match command {
         IssueCommands::Show { json } => json,
         IssueCommands::Pin { key } => {
@@ -466,7 +657,7 @@ fn run_issue(
                 bail!("the issue key to pin is empty");
             }
             // Store the key as the patterns spell it (`proj-12` becomes `PROJ-12`).
-            let external = ws.load_cached_external_context()?;
+            let external = ws.load_cached_external_context(&issue_links)?;
             let key = external.links.resolve_key(&key).key;
             ws.set_issue_pin(&IssuePin::Pinned(key))?;
             false
@@ -480,7 +671,7 @@ fn run_issue(
             false
         }
     };
-    let external = ws.load_cached_external_context()?;
+    let external = ws.load_cached_external_context(&issue_links)?;
     if json {
         println!(
             "{}",
@@ -518,7 +709,9 @@ fn run_assistant(
 ) -> Result<()> {
     let config = load_config()?;
     let ws = ReviewWorkspace::open(repo_path, cli_base, target.clone())?;
-    let external = ws.load_cached_external_context().unwrap_or_default();
+    let external = ws
+        .load_cached_external_context(&config.issue_links)
+        .unwrap_or_default();
     let context = PromptContext {
         branch: review_title(&ws.context, external.pull_request.as_ref()).to_string(),
         base_ref: ws.context.base_ref.clone(),
@@ -542,10 +735,13 @@ fn run_assistant(
     let mcp_command = mcp_server_command(&exe, &ws.context.workdir, cli_base, &target, "mcp");
     let cancel = AtomicBool::new(false);
     let mut stdout = io::stdout();
-    let labels = comment_labels(&config);
+    let settings = ToolSettings {
+        labels: comment_labels(&config),
+        links: config.issue_links.clone(),
+    };
     let result = run_configured_turn(
         &config.assistant,
-        &labels,
+        &settings,
         &ws,
         &mcp_command,
         &mut None,
@@ -904,7 +1100,9 @@ fn main() -> Result<()> {
         Some(Commands::Summary { json }) => {
             let ws = ReviewWorkspace::open(&repo_path, base.as_deref(), target)?;
             let (entries, summary) = ws.load_file_entries()?;
-            let external = ws.load_cached_external_context().unwrap_or_default();
+            let external = ws
+                .load_cached_external_context(&saved_config().issue_links)
+                .unwrap_or_default();
             if json {
                 let payload = serde_json::json!({
                     // For a pull request review this is the pull request's head branch.
@@ -989,7 +1187,8 @@ fn main() -> Result<()> {
             }
         }
         Some(Commands::Sync { json }) => {
-            let config = load_config().unwrap_or_default();
+            note_moved_settings();
+            let config = saved_config();
             let ws = ReviewWorkspace::open(&repo_path, base.as_deref(), target)?;
             let report = ws.sync_external_context(&config)?;
             if json {
@@ -1040,7 +1239,10 @@ fn main() -> Result<()> {
             let ws = ReviewWorkspace::open(&repo_path, base.as_deref(), target)?;
             let (entries, summary) = ws.load_file_entries()?;
             let comments = ws.store.list_comments(ws.session.id, None)?;
-            let external = ws.load_cached_external_context().unwrap_or_default();
+            let config = saved_config();
+            let external = ws
+                .load_cached_external_context(&config.issue_links)
+                .unwrap_or_default();
             let file_pairs: Vec<_> = entries.iter().map(|e| (&e.stat, e.status)).collect();
             let opts = ExportOptions {
                 format: match format {
@@ -1050,7 +1252,7 @@ fn main() -> Result<()> {
                 },
                 include_resolved,
                 include_file_summary: true,
-                labels: comment_labels(&ConfigPaths::resolve().load().unwrap_or_default()),
+                labels: comment_labels(&config),
                 progress: Some(ExportProgress::of(
                     &ws.target,
                     &ws.context,
@@ -1095,12 +1297,12 @@ fn main() -> Result<()> {
         Some(Commands::Mcp) => {
             let stdin = io::stdin();
             let stdout = io::stdout();
-            let labels = comment_labels(&ConfigPaths::resolve().load().unwrap_or_default());
+            let settings = glintdiff_mcp::SavedSettings::new(ConfigPaths::resolve());
             glintdiff_mcp::run_stdio_server(
                 &repo_path,
                 base.as_deref(),
                 &target,
-                &labels,
+                &|| settings.read(),
                 BufReader::new(stdin.lock()),
                 stdout.lock(),
             )?;

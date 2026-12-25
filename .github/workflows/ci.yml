@@ -328,14 +328,16 @@ jobs:
     if: needs.changes.outputs.desktop == 'true'
     runs-on: ${{ matrix.os }}
     # Only a nightly builds the release archive, and the first night after a manifest or lockfile
-    # change has no such build in its cache: the cold release build takes minutes the 25 that
+    # change has no such build in its cache: the cold release build takes minutes the 40 that
     # bound a pull request and a push do not have. A warm night stays far inside the smaller
     # limit; the larger one also covers a fully cold Windows night (44 minutes measured on a cold
     # one, with the release build itself 22 of them).
     # A run started by hand is often the first of its branch, with no Windows or macOS cache to
     # restore: a cold Windows build takes about 23 minutes there and the tests up to 22 more. A job
     # stopped by its limit saves no cache, so with too little the next run would be as cold.
-    timeout-minutes: ${{ (github.event_name == 'schedule' || inputs.nightly) && 75 || github.event_name == 'workflow_dispatch' && 60 || 25 }}
+    # The same holds for a push to `main`, whose cache is the one every branch starts from: with no
+    # cache, Linux builds for about 13 minutes and tests for up to 17 more.
+    timeout-minutes: ${{ (github.event_name == 'schedule' || inputs.nightly) && 75 || github.event_name == 'workflow_dispatch' && 60 || 40 }}
     strategy:
       fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:

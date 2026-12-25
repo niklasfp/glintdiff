@@ -501,7 +501,9 @@ impl AppState {
         }
         self.refresh_entries();
         let stored = self.workspace.as_ref();
-        if let Some(Ok(stored)) = stored.map(|ws| ws.load_cached_external_context()) {
+        if let Some(Ok(stored)) =
+            stored.map(|ws| ws.load_cached_external_context(&self.app_config.issue_links))
+        {
             self.set_external(stored);
         }
         if self.tab() == WindowTab::Changes && !self.covers_review() && !self.changes.hand_off {

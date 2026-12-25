@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 
 use glintdiff_core::assistant::code_mode::AssistantMode;
+use glintdiff_core::autolink_settings::PatternScope;
 use glintdiff_core::review_threads::location_label;
 use glintdiff_core::thread_actions::{REPLY_DRAFT, ThreadAction};
 use rune::{Cursor, El, Key, ScrollSpec, Tx, col, el, row, text};
@@ -115,12 +116,12 @@ impl AppState {
                 "The change the Code Mode agent is still making",
             ));
         }
-        if self.patterns_ui.form.draft_is_unsaved() {
+        if self.patterns_ui.writes(PatternScope::Repository) {
             let draft = &self.patterns_ui.form.draft;
             drafts.push(Unsaved::text(
                 match draft.editing {
-                    Some(_) => "The issue tracker pattern you are editing",
-                    None => "The issue tracker pattern you are adding",
+                    Some(_) => "The issue link pattern you are editing",
+                    None => "The issue link pattern you are adding",
                 },
                 None,
                 &format!("{} {}", draft.prefix, draft.template),

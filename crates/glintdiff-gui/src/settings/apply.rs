@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use glintdiff_core::assistant_setup::{self, AGENT_CHANGED_MESSAGE, AssistantField, FieldKind};
+use glintdiff_core::autolink_settings::PatternScope;
 use glintdiff_core::config::{
     AppConfig, AssistantBackend, AssistantConfig, SecretStatus, blocks_settings_save,
 };
@@ -618,18 +619,21 @@ impl AppState {
             }
             SettingId::CommentLabels => self.close_label_card(),
             SettingId::ReviewQueueViews => self.close_view_card(),
+            SettingId::IssueLinkPatterns => {
+                self.patterns_ui.form.notice = None;
+                if self.patterns_ui.form.draft.scope == PatternScope::AllRepositories {
+                    self.close_pattern_card();
+                }
+            }
             _ => {}
         }
     }
 
     /// **Reset these**: the question. Nothing is reset yet.
     pub fn ask_reset_section(&mut self) {
-        let section = self.settings.section;
-        if section.changes_section().tracks_changes() {
-            self.finish_slide();
-            self.settings.reset_question = Some(section);
-            self.pending_focus = Some(super::page::RESET_DIALOG_KEY);
-        }
+        self.finish_slide();
+        self.settings.reset_question = Some(self.settings.section);
+        self.pending_focus = Some(super::page::RESET_DIALOG_KEY);
     }
 
     /// Keep them.
@@ -758,8 +762,9 @@ impl AppState {
                 before,
                 after,
             });
-            // The button that was pressed is gone with its row.
+            // The button that was pressed is gone with its row, which can be far below.
             self.pending_focus = Some(super::page::UNDO_KEY);
+            self.settings.scroll_to = Some(super::page::UNDO_KEY.to_string());
         }
     }
 
@@ -778,6 +783,7 @@ impl AppState {
         }
         self.settings.labels.notice = None;
         self.settings.views.notice = None;
+        self.patterns_ui.form.notice = None;
         self.settings.choosing_agent &= !matches!(undo.before, Undoable::Agent(..));
         self.change_settings(std::slice::from_ref(&undo.of), |c| {
             undo.before.put_into(c);
@@ -785,6 +791,9 @@ impl AppState {
         self.sync_setting_texts();
         Some(match &undo.of {
             RowRef::Setting(SettingId::CommentLabels) => super::labels::ADD_LABEL_KEY.to_string(),
+            RowRef::Setting(SettingId::IssueLinkPatterns) => {
+                super::patterns::add_key(PatternScope::AllRepositories).to_string()
+            }
             RowRef::Setting(SettingId::Assistant(_)) => super::assistant::command_input_key(),
             RowRef::Setting(_) => super::views::ADD_VIEW_KEY.to_string(),
             RowRef::Entry(table, name) => super::page::entry_remove_key(*table, name),
@@ -830,6 +839,10 @@ impl AppState {
         }
         if before.comments != now.comments {
             self.comment_labels = now.comments.labels();
+        }
+        if before.issue_links != now.issue_links {
+            self.use_issue_links();
+            self.sync_queue_detail();
         }
         if before.updates != now.updates {
             self.updates.sync_config(&now);

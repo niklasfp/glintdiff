@@ -6,27 +6,86 @@
 //! `Resolved` (comment resolution is strictly human-owned).
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 use serde_json::{Value, json};
 
 use glintdiff_core::ReviewWorkspace;
-use glintdiff_core::assistant::ReviewTools;
-use glintdiff_core::comment_labels::LabelSet;
+use glintdiff_core::assistant::{ReviewTools, ToolSettings};
+use glintdiff_core::config_paths::ConfigPaths;
 use glintdiff_core::git::DiffTarget;
 
 /// Author recorded on replies and proposals when a tool call does not name one.
 const DEFAULT_AGENT_NAME: &str = "coding-agent";
 
+/// The settings file, read again for each request. What there is to say about it goes to
+/// stderr, once and not for every request.
+pub struct SavedSettings {
+    paths: ConfigPaths,
+    last: RefCell<LastRead>,
+}
+
+#[derive(Default)]
+struct LastRead {
+    /// The settings read last; `None` until a read went well.
+    settings: Option<ToolSettings>,
+    /// What was said on stderr about the last read.
+    said: Vec<String>,
+}
+
+impl SavedSettings {
+    pub fn new(paths: ConfigPaths) -> Self {
+        Self {
+            paths,
+            last: RefCell::default(),
+        }
+    }
+
+    /// The settings as the file has them now. While it cannot be read they stay as they were,
+    /// or are the defaults when it never could.
+    pub fn read(&self) -> ToolSettings {
+        let mut last = self.last.borrow_mut();
+        let (config, problem) = self.paths.load_or_defaults();
+        let (labels, mut notes) = config.comments.label_set();
+        let mut settings = ToolSettings {
+            labels,
+            links: config.issue_links,
+        };
+        match problem {
+            None => last.settings = Some(settings.clone()),
+            Some(problem) => {
+                let used = match &last.settings {
+                    Some(before) => {
+                        settings = before.clone();
+                        "the ones read before stay in use"
+                    }
+                    None => "the defaults are used",
+                };
+                notes = vec![format!(
+                    "the settings could not be read, so {used}: {problem}"
+                )];
+            }
+        }
+        for note in notes.iter().filter(|note| !last.said.contains(note)) {
+            eprintln!("warning: {note}");
+        }
+        last.said = notes;
+        settings
+    }
+}
+
 /// Runs a synchronous newline-delimited JSON-RPC 2.0 MCP server over `reader` / `writer`,
-/// serving the review tool registry shared with the in-app assistant for `target`. `labels`
-/// are the reviewer's comment labels, which the comment tools list and default to.
+/// serving the review tool registry shared with the in-app assistant for `target`.
+/// `settings` gives the reviewer's comment labels, which the comment tools list and default to,
+/// and issue links. It is asked for each request, because a server runs as long as its agent
+/// does and the reviewer can change them meanwhile ([`SavedSettings`]).
 pub fn run_stdio_server<R: BufRead, W: Write>(
     repo_path: &Path,
     cli_base: Option<&str>,
     target: &DiffTarget,
-    labels: &LabelSet,
+    settings: &dyn Fn() -> ToolSettings,
     reader: R,
     mut writer: W,
 ) -> io::Result<()> {
@@ -59,7 +118,15 @@ pub fn run_stdio_server<R: BufRead, W: Write>(
             continue;
         };
 
-        let response = handle_request(repo_path, cli_base, target, labels, req_id, method, &params);
+        let response = handle_request(
+            repo_path,
+            cli_base,
+            target,
+            &settings(),
+            req_id,
+            method,
+            &params,
+        );
         writeln!(writer, "{response}")?;
         writer.flush()?;
     }
@@ -70,7 +137,7 @@ fn handle_request(
     repo_path: &Path,
     cli_base: Option<&str>,
     target: &DiffTarget,
-    labels: &LabelSet,
+    settings: &ToolSettings,
     id: Value,
     method: &str,
     params: &Value,
@@ -101,16 +168,17 @@ fn handle_request(
             "result": {}
         }),
         "tools/list" => {
-            let tools: Vec<Value> = glintdiff_core::assistant::review_tool_specs_for(labels)
-                .into_iter()
-                .map(|tool| {
-                    json!({
-                        "name": tool.name,
-                        "description": tool.description,
-                        "inputSchema": tool.input_schema
+            let tools: Vec<Value> =
+                glintdiff_core::assistant::review_tool_specs_for(&settings.labels)
+                    .into_iter()
+                    .map(|tool| {
+                        json!({
+                            "name": tool.name,
+                            "description": tool.description,
+                            "inputSchema": tool.input_schema
+                        })
                     })
-                })
-                .collect();
+                    .collect();
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -120,7 +188,7 @@ fn handle_request(
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            match dispatch_tool(repo_path, cli_base, target, labels, name, &args) {
+            match dispatch_tool(repo_path, cli_base, target, settings, name, &args) {
                 Ok(text) => json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -150,14 +218,14 @@ fn dispatch_tool(
     repo_path: &Path,
     cli_base: Option<&str>,
     target: &DiffTarget,
-    labels: &LabelSet,
+    settings: &ToolSettings,
     name: &str,
     args: &Value,
 ) -> std::result::Result<String, String> {
     let ws =
         ReviewWorkspace::open(repo_path, cli_base, target.clone()).map_err(|e| e.to_string())?;
     ReviewTools::new(&ws, DEFAULT_AGENT_NAME)
-        .with_labels(labels.clone())
+        .with_settings(settings.clone())
         .call(name, args)
 }
 
@@ -166,6 +234,7 @@ mod tests {
     use std::io::Cursor;
     use std::process::Command;
 
+    use glintdiff_core::comment_labels::LabelSet;
     use glintdiff_core::store::{AnchorKind, CommentState, DiffSide, NewComment};
 
     use super::*;
@@ -243,11 +312,14 @@ mod tests {
             dir.path(),
             None,
             &DiffTarget::BranchAndWorkingTree,
-            &LabelSet::with_custom([glintdiff_core::comment_labels::CustomLabel {
-                name: "praise".into(),
-                icon: glintdiff_core::comment_labels::LabelIcon::Star,
-                blocking: false,
-            }]),
+            &|| ToolSettings {
+                labels: LabelSet::with_custom([glintdiff_core::comment_labels::CustomLabel {
+                    name: "praise".into(),
+                    icon: glintdiff_core::comment_labels::LabelIcon::Star,
+                    blocking: false,
+                }]),
+                ..ToolSettings::default()
+            },
             Cursor::new(input.as_bytes()),
             &mut out,
         )

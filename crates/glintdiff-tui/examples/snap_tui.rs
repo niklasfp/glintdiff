@@ -85,7 +85,9 @@ const SCENES: &[&str] = &[
     "peek",
     "settings",
     "settings-changes",
-    "settings-patterns",
+    "issue-links",
+    "issue-links-no-access",
+    "issue-links-off",
     "settings-comment-labels",
     "settings-queue-views",
     "settings-home-view",
@@ -1479,38 +1481,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = update(&mut model, Msg::MoveDown);
             }
         }
-        "settings-patterns" => {
-            // Settings → Issue Tracker Patterns. The rows are set here instead of being read
-            // from the repository, so the scene shows the same patterns anywhere and never
-            // writes to the review database.
-            use glintdiff_core::autolink_settings::{
-                NoticeKind, PatternForm, PatternNotice, PatternScope,
-            };
-            use glintdiff_core::autolinks::Autolink;
-            let pattern = |prefix: &str, template: &str, alphanumeric| Autolink {
-                key_prefix: prefix.to_string(),
-                url_template: template.to_string(),
-                is_alphanumeric: alphanumeric,
-            };
+        "issue-links" | "issue-links-no-access" | "issue-links-off" => {
+            // Settings → Issue links. The rows are set here instead of being read from the
+            // repository, so the scene shows the same patterns anywhere and never writes to the
+            // review database.
+            use glintdiff_core::autolink_settings::sample;
             let _ = update(&mut model, Msg::OpenSettings);
             let _ = update(&mut model, Msg::OverlayBackTab);
             let _ = update(&mut model, Msg::OverlayBackTab);
             if let glintdiff_tui::Overlay::Settings(settings) = &mut model.overlay {
-                settings.patterns = PatternForm::new(vec![
-                    pattern("PROJ-", "https://jira.example.com/browse/PROJ-<num>", false),
-                    pattern("DOC-", "ftp://docs.example.com/<num>", true),
-                    pattern("TICKET-", "https://tickets.example.com/t/<num>", true),
-                ]);
-                settings.patterns.scope = PatternScope {
-                    repository: "acme/widgets".to_string(),
-                    github: Some("acme/widgets".to_string()),
+                let host = match scene.as_str() {
+                    "issue-links-no-access" => sample::not_shown(),
+                    _ => sample::read(&model.clock),
                 };
-                settings.patterns.notice = Some(PatternNotice {
-                    text: "Imported 2 patterns from acme/widgets on GitHub: 1 added, 1 updated, \
-                           0 unchanged."
-                        .to_string(),
-                    kind: NoticeKind::Changed,
-                });
+                settings.draft.issue_links = sample::config();
+                settings.draft.issue_links.from_host = scene != "issue-links-off";
+                settings.patterns = sample::form(host);
             }
         }
         "settings-comment-labels" => {
@@ -1641,7 +1627,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     entries,
                     summary,
                     all_comments: ws.store.list_comments(ws.session.id, None)?,
-                    external: Box::new(ws.load_cached_external_context().unwrap_or_default()),
+                    external: Box::new(
+                        ws.load_cached_external_context(&Default::default())
+                            .unwrap_or_default(),
+                    ),
                 },
             );
             for effect in effects {
@@ -2067,7 +2056,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 _ => SampleQueue::Rows,
             };
             model.config.review_queue.enabled = scene != "queue-off";
-            let mut panel = QueuePanel::new(sample_queue(state), &model.config.review_queue);
+            let mut panel = QueuePanel::new(sample_queue(state), &model.config);
             panel.clock = sample_clock();
             // The details of the rows as their host would have answered, or still on their
             // way: never a request.

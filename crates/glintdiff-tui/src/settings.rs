@@ -10,7 +10,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use glintdiff_core::assistant_setup::{self, AssistantField, FieldKind};
-use glintdiff_core::autolink_settings::{self, PatternChange, PatternField, PatternForm};
+use glintdiff_core::autolink_settings::{
+    self, PatternChange, PatternField, PatternForm, PatternId,
+};
 use glintdiff_core::comment_label_settings::{self, LabelForm};
 use glintdiff_core::config::{
     AppConfig, MAX_CONTEXT_LINES, MAX_SIDE_BY_SIDE_MIN_COLS, MIN_CONTEXT_LINES,
@@ -37,7 +39,7 @@ mod trusted;
 mod views;
 
 pub use labels::LabelCursor;
-pub use patterns::{PatternCursor, PatternRequest};
+pub use patterns::PatternCursor;
 pub use views::ViewCursor;
 
 /// Top-level sections in the interactive Settings modal.
@@ -54,7 +56,8 @@ pub enum SettingsSection {
     Providers,
     /// The Review Queue's views: the built-in ones until the first change, then the draft's.
     QueueViews,
-    /// The repository's issue tracker patterns: stored at once, outside the config draft.
+    /// Issue links: the patterns for all repositories in the draft, and the ones of the
+    /// repository, which are stored at once.
     Patterns,
     Assistant,
 }
@@ -186,7 +189,7 @@ pub enum SettingsEditTarget {
         kind: ProviderKind,
         field: SetupField,
     },
-    /// A text field of the issue tracker pattern being added or edited.
+    /// A text field of the issue link pattern being added or edited.
     Pattern(PatternField),
     /// The name of the comment label being added or renamed.
     CommentLabel,
@@ -221,12 +224,13 @@ pub struct SettingsOverlayState {
     pub original_soft_wrap: bool,
     pub original_inspector_open: bool,
     pub editing: Option<SettingsTextEdit>,
-    /// The repository's issue tracker patterns. Not part of `draft`: a change is stored when
-    /// it is made.
+    /// The patterns of the repository and its host, and the pattern being added or edited.
+    /// Those of the repository are not part of `draft`: a change is stored when it is made.
+    /// The ones for all repositories are `draft.issue_links`.
     pub patterns: PatternForm,
-    /// Prefix of the pattern whose removal waits for `Enter`. Removing is stored at once, so
-    /// it is asked first.
-    pub confirm_remove: Option<String>,
+    /// The pattern of the repository whose removal waits for `Enter`. Removing is stored at
+    /// once, so it is asked first.
+    pub confirm_remove: Option<PatternId>,
     /// The comment label being added or renamed, and what the last action did. The labels
     /// themselves are `draft.comments.labels`.
     pub labels: LabelForm,
@@ -291,8 +295,6 @@ impl SettingsOverlayState {
             saving: false,
             dirty: false,
         };
-        // An import started before Settings was last closed may still be running.
-        st.patterns.importing = model.pattern_import_running;
         st.revalidate(model);
         st
     }
@@ -308,7 +310,9 @@ impl SettingsOverlayState {
             SettingsSection::Editor => 1,
             SettingsSection::Providers => self.providers.rows().len(),
             SettingsSection::QueueViews => views::row_count(&self.draft.review_queue),
-            SettingsSection::Patterns => patterns::row_count(&self.patterns),
+            SettingsSection::Patterns => {
+                patterns::row_count(&self.patterns, &self.draft.issue_links)
+            }
             SettingsSection::Assistant => {
                 assistant_setup::visible_fields(&self.draft.assistant).len()
                     + self.trusted.rows().len()
@@ -401,8 +405,9 @@ impl SettingsOverlayState {
                 .rows()
                 .get(index)
                 .map(|&(kind, field)| SettingId::Provider(kind, field)),
-            // Outside the draft: its rows are not settings.
-            SettingsSection::Patterns => None,
+            SettingsSection::Patterns => {
+                patterns::setting_at(&self.patterns, &self.draft.issue_links, index)
+            }
             SettingsSection::Assistant => assistant_setup::visible_fields(&self.draft.assistant)
                 .get(index)
                 .map(|&field| SettingId::Assistant(field)),
@@ -423,6 +428,7 @@ impl SettingsOverlayState {
                 .view_cursor()
                 .and_then(ViewCursor::row_setting)
                 .unwrap_or(SettingId::ReviewQueueViews),
+            SettingsSection::Patterns => self.pattern_cursor()?.row_setting()?,
             _ => self.selected_setting()?,
         };
         let before = (self.draft.clone(), self.providers.clone());
@@ -610,13 +616,15 @@ impl SettingsOverlayState {
                     self.revalidate(model);
                 }
             }
-            // Its rows write to the repository, which the reducer turns into effects.
-            SettingsSection::Patterns => {}
+            SettingsSection::Patterns => {
+                self.activate_pattern();
+                self.revalidate(model);
+            }
         }
     }
 
     /// Applies the inline text editor. Returns the change to store when the editor was the
-    /// last step of adding or editing an issue tracker pattern.
+    /// last step of adding or editing a pattern of the repository.
     pub fn commit_text_edit(&mut self, model: &AppModel) -> Option<PatternChange> {
         let edit = self.editing.take()?;
         let trimmed = edit.buffer.trim().to_string();
@@ -641,7 +649,9 @@ impl SettingsOverlayState {
                 }
             }
             SettingsEditTarget::Pattern(field) => {
-                return self.commit_pattern_edit(field, edit, trimmed);
+                let change = self.commit_pattern_edit(field, edit, trimmed);
+                self.revalidate(model);
+                return change;
             }
             SettingsEditTarget::CommentLabel => self.commit_label_edit(edit, trimmed),
             SettingsEditTarget::QueueViewName => self.commit_view_name(edit, trimmed),
@@ -683,15 +693,21 @@ impl SettingsOverlayState {
 /// change-marker column.
 const CURSOR_MARK: char = '▸';
 
-/// Whether `line` is the field row under the cursor.
 /// The field of the active section drawn on line `line` of its body, if that line is one.
 /// Found by drawing the section with the cursor on each field in turn: the lines are made by
-/// many forms, and this is the one way that never disagrees with them. Only a click asks.
+/// many forms, and this is the one way that never disagrees with them. Only a click asks. The
+/// issue links can be a thousand and move with the cursor, so they say themselves where each
+/// is drawn.
 pub(crate) fn field_at_line(
     model: &AppModel,
     settings: &SettingsOverlayState,
     line: usize,
 ) -> Option<usize> {
+    if settings.section == SettingsSection::Patterns {
+        let shown = shown_patterns(model, settings, &settings.changes());
+        let drawn = patterns::push_lines(&mut Vec::new(), &shown, &|_, _, _, _, _| Line::default());
+        return drawn.iter().position(|drawn| *drawn == line);
+    }
     let mut probe = settings.clone();
     (0..settings.field_count()).find(|&field| {
         probe.field_index = field;
@@ -703,6 +719,25 @@ pub(crate) fn field_at_line(
     })
 }
 
+/// What the issue links section is drawn from.
+fn shown_patterns<'s>(
+    model: &'s AppModel,
+    settings: &'s SettingsOverlayState,
+    changes: &SettingsChanges<'_>,
+) -> patterns::Shown<'s> {
+    let change = changes.state(SettingId::IssueLinkPatterns);
+    patterns::Shown {
+        form: &settings.patterns,
+        all: &settings.draft.issue_links,
+        cursor: settings.field_index,
+        change,
+        change_hint: settings.tracker.hint(SettingId::IssueLinkPatterns, change),
+        clock: model.clock,
+        theme: &model.tui_theme,
+    }
+}
+
+/// Whether `line` is the field row under the cursor.
 fn is_cursor_line(line: &Line<'_>) -> bool {
     line.spans
         .get(1)
@@ -798,8 +833,8 @@ pub fn render_settings_overlay(
     // dialog's width instead of being cut off in a narrow terminal.
     let remove_question = settings
         .confirm_remove
-        .as_deref()
-        .and_then(|prefix| settings.patterns.remove_question(prefix))
+        .as_ref()
+        .and_then(|id| settings.patterns.remove_question(id))
         .map(|question| {
             [
                 format!(" {question}"),
@@ -1092,9 +1127,15 @@ pub fn render_settings_overlay(
                         } else {
                             "Nothing to save".to_string()
                         },
-                        // A section outside the draft has nothing to reset or revert.
                         match settings.section {
-                            SettingsSection::Patterns => "[d: Remove pattern]",
+                            SettingsSection::Patterns
+                                if matches!(
+                                    settings.pattern_cursor(),
+                                    Some(PatternCursor::Pattern(_))
+                                ) =>
+                            {
+                                "[d: Remove pattern]  [u: Revert]  [D: Reset section]  [R: Reset all]"
+                            }
                             SettingsSection::Assistant if settings.selected_trusted().is_some() => {
                                 "[d: Stop trusting]  [D: Reset section]  [R: Reset all]"
                             }
@@ -1246,47 +1287,49 @@ fn build_section_lines<'a>(
     let mut lines = Vec::new();
 
     // A row is: change marker, cursor mark, label, value, then its hint.
+    let row_of =
+        |idx: usize, id: Option<SettingId>, label: &str, value: String, hint: &str| -> Line<'a> {
+            let selected = idx == settings.field_index;
+            let state = id.map_or(SettingState::Default, |id| changes.state(id));
+            let cursor = if selected { CURSOR_MARK } else { ' ' };
+            let label_style = if selected {
+                t.cursor_style().add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(t.ink)
+            };
+            let val_style = if selected {
+                t.cursor_style().fg(t.accent_secondary)
+            } else {
+                Style::default().fg(t.accent)
+            };
+            let hint_style = Style::default().fg(t.muted);
+            let mut spans = vec![
+                Span::styled(
+                    state.marker(),
+                    Style::default()
+                        .fg(state_color(t, state))
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("{cursor} {label:<30}"), label_style),
+                Span::styled(format!(" {value} "), val_style),
+            ];
+            // A changed row says what changed instead of repeating its usage hint, which keeps
+            // it on one line.
+            if let Some(note) = id.and_then(|id| settings.tracker.switch_note(&settings.draft, id))
+            {
+                spans.push(Span::styled(format!("  {note}"), hint_style));
+            } else if let Some(id) = id.filter(|_| !state.is_default()) {
+                spans.push(Span::styled(
+                    format!("  {}", settings.tracker.hint(id, state)),
+                    Style::default().fg(state_color(t, state)),
+                ));
+            } else if !hint.is_empty() {
+                spans.push(Span::styled(format!("  {hint}"), hint_style));
+            }
+            Line::from(spans)
+        };
     let field_row = |idx: usize, label: &str, value: String, hint: &str| -> Line<'a> {
-        let selected = idx == settings.field_index;
-        let state = settings
-            .setting_at(idx)
-            .map_or(SettingState::Default, |id| changes.state(id));
-        let cursor = if selected { CURSOR_MARK } else { ' ' };
-        let label_style = if selected {
-            t.cursor_style().add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(t.ink)
-        };
-        let val_style = if selected {
-            t.cursor_style().fg(t.accent_secondary)
-        } else {
-            Style::default().fg(t.accent)
-        };
-        let hint_style = Style::default().fg(t.muted);
-        let mut spans = vec![
-            Span::styled(
-                state.marker(),
-                Style::default()
-                    .fg(state_color(t, state))
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!("{cursor} {label:<30}"), label_style),
-            Span::styled(format!(" {value} "), val_style),
-        ];
-        // A changed row says what changed instead of repeating its usage hint, which keeps
-        // it on one line.
-        let id = settings.setting_at(idx);
-        if let Some(note) = id.and_then(|id| settings.tracker.switch_note(&settings.draft, id)) {
-            spans.push(Span::styled(format!("  {note}"), hint_style));
-        } else if let Some(id) = id.filter(|_| !state.is_default()) {
-            spans.push(Span::styled(
-                format!("  {}", settings.tracker.hint(id, state)),
-                Style::default().fg(state_color(t, state)),
-            ));
-        } else if !hint.is_empty() {
-            spans.push(Span::styled(format!("  {hint}"), hint_style));
-        }
-        Line::from(spans)
+        row_of(idx, settings.setting_at(idx), label, value, hint)
     };
 
     // Config table entries without an editor here: shown so their counts have a row.
@@ -1577,7 +1620,8 @@ fn build_section_lines<'a>(
             &field_row,
         ),
         SettingsSection::Patterns => {
-            patterns::push_lines(&mut lines, &settings.patterns, t, &field_row);
+            let shown = shown_patterns(model, settings, changes);
+            patterns::push_lines(&mut lines, &shown, &row_of);
         }
         SettingsSection::Assistant => {
             let cfg = &draft.assistant;

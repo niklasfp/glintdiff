@@ -900,7 +900,7 @@ impl AppState {
         // The settings belong to the window, with what is typed there and the writes on their
         // way.
         next.settings = std::mem::take(&mut self.settings);
-        next.patterns_ui.fetcher = self.patterns_ui.fetcher;
+        next.patterns_ui = self.patterns_ui.for_another_repository();
         next.open_pr.starter = self.open_pr.starter;
         // How the window is laid out is the reviewer's, not the review's.
         next.nav_open = self.nav_open;

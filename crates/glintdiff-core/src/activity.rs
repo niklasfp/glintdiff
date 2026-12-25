@@ -1,5 +1,5 @@
 //! External work in flight, as both frontends show it: running `gh`, calling GitHub or Jira,
-//! fetching a pull request with `git fetch`, importing issue tracker patterns.
+//! fetching a pull request with `git fetch`.
 //!
 //! An [`Activity`] is what one such piece of work says about itself: its [`ActivityKind`], a
 //! sentence that stands on its own ("Fetching checks and threads on github.com"), and, when the
@@ -30,8 +30,6 @@ pub enum ActivityKind {
     PublishReview,
     /// Replying to, resolving or reopening a review thread on GitHub.
     ThreadAction,
-    /// Importing issue tracker patterns from GitHub.
-    ImportPatterns,
     /// Reading the details of a pull request the Review Queue lists, from its host.
     PullRequestDetails,
     /// Checking GitHub Releases for a newer signed version of GlintDiff.
@@ -153,14 +151,6 @@ impl Activity {
         Self::new(
             ActivityKind::PullRequestDetails,
             format!("Reading the details of {reference}"),
-        )
-    }
-
-    /// Importing issue tracker patterns.
-    pub fn importing_patterns() -> Self {
-        Self::new(
-            ActivityKind::ImportPatterns,
-            "Importing issue tracker patterns from GitHub",
         )
     }
 

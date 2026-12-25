@@ -35,7 +35,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use glintdiff_core::comment_time::Clock;
-use glintdiff_core::config::ReviewQueueConfig;
+use glintdiff_core::config::{AppConfig, ReviewQueueConfig};
 use glintdiff_core::pull_request::PullRequestKey;
 use glintdiff_core::review_queue::detail::{DetailAnswer, DetailCache, DetailRequest, DetailView};
 use glintdiff_core::review_queue::filters::{Listed, Written};
@@ -288,13 +288,13 @@ pub struct QueuePanel {
 
 impl Default for QueuePanel {
     fn default() -> Self {
-        Self::new(ReviewQueue::default(), &ReviewQueueConfig::default())
+        Self::new(ReviewQueue::default(), &AppConfig::default())
     }
 }
 
 impl QueuePanel {
     /// A panel over `queue` (a snapshot, or nothing) with the views of `config`.
-    pub fn new(queue: ReviewQueue, config: &ReviewQueueConfig) -> Self {
+    pub fn new(queue: ReviewQueue, config: &AppConfig) -> Self {
         let mut panel = Self {
             queue,
             views: Vec::new(),
@@ -332,9 +332,14 @@ impl QueuePanel {
         panel
     }
 
-    /// Takes the views of `config`, after it changed: a custom-search listing of a view that
-    /// is gone is dropped.
-    pub fn configure(&mut self, config: &ReviewQueueConfig) {
+    /// Takes the views and the issue links of `config`, after it changed: a custom-search
+    /// listing of a view that is gone is dropped.
+    pub fn configure(&mut self, config: &AppConfig) {
+        self.details.use_issue_links(&config.issue_links);
+        self.take_views(&config.review_queue);
+    }
+
+    fn take_views(&mut self, config: &ReviewQueueConfig) {
         self.views = config.usable_views();
         let queries: Vec<&ViewQuery> = self.views.iter().map(|(_, query)| query).collect();
         // A listing that was dropped must leave the snapshot too.
@@ -605,11 +610,7 @@ impl QueuePanel {
         };
         let mut effects = Vec::new();
         if !self.detail_hidden && self.details.wants(&row, now) {
-            self.details.mark_loading(&row);
-            effects.push(QueueEffect::ReadDetail(DetailRequest {
-                key: row.item.key.clone(),
-                node_id: row.item.node_id.clone(),
-            }));
+            effects.push(QueueEffect::ReadDetail(self.details.request(&row)));
         }
         let viewer = self
             .view_query()
@@ -619,7 +620,7 @@ impl QueuePanel {
             .find(|account| account.host.eq_ignore_ascii_case(&row.item.key.host))
             .and_then(|account| account.login)
             .unwrap_or_default();
-        let view = DetailView::build(&row, &self.details, &viewer, now);
+        let view = DetailView::build(&row, &mut self.details, &viewer, now);
         if self.detail.as_ref().map(|detail| &detail.key) != Some(&view.key) {
             self.detail_pane.to_top();
         }
@@ -930,7 +931,7 @@ impl QueuePanel {
                 if let (Some(from), Some((_, to))) = (&from, at.and_then(|at| next_views.get(at))) {
                     self.snapshot_dirty |= self.queue.copy_search_listing(from, to);
                 }
-                self.configure(config);
+                self.take_views(config);
                 self.set_filter(String::new());
                 self.filter_editing = false;
                 self.saved_view = Some(saved.message.clone());
@@ -2284,7 +2285,13 @@ mod tests {
     /// A panel over the sample `state` whose details are hidden, so nothing is read: the
     /// tests of the details show them.
     fn panel(state: SampleQueue) -> QueuePanel {
-        let mut panel = QueuePanel::new(sample_queue(state), &enabled());
+        let mut panel = QueuePanel::new(
+            sample_queue(state),
+            &AppConfig {
+                review_queue: enabled(),
+                ..AppConfig::default()
+            },
+        );
         panel.clock = sample_clock();
         panel.detail_hidden = true;
         panel

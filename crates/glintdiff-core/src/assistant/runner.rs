@@ -25,7 +25,7 @@ use super::session::{
     AssistantEvent, TurnSummary, load_code_history, load_history, persist_code_message,
     persist_message, run_configured_turn,
 };
-use crate::comment_labels::LabelSet;
+use super::tools::ToolSettings;
 
 /// Everything a background turn needs; it opens its own workspace and store connection.
 #[derive(Clone, Debug)]
@@ -34,9 +34,10 @@ pub struct TurnLaunch {
     pub cli_base: Option<String>,
     pub target: DiffTarget,
     pub config: AssistantConfig,
-    /// The reviewer's comment labels, for the review tools the model API backends run here.
-    /// Agent clients get theirs from the MCP server, which reads them from the settings.
-    pub labels: LabelSet,
+    /// The reviewer's comment labels and issue links, for the review tools the model API
+    /// backends run here. Agent clients get theirs from the MCP server, which reads them from
+    /// the settings.
+    pub settings: ToolSettings,
     /// Executable and arguments that start the GlintDiff MCP stdio server for this repository
     /// (used by agent clients such as Claude Code).
     pub mcp_command: Vec<String>,
@@ -338,7 +339,7 @@ impl AssistantRunner {
                     }
                     run_configured_turn(
                         &launch.config,
-                        &launch.labels,
+                        &launch.settings,
                         &ws,
                         &launch.mcp_command,
                         &mut agent_session,
@@ -833,7 +834,7 @@ mod tests {
                 cli_base: None,
                 target: DiffTarget::BranchAndWorkingTree,
                 config: AssistantConfig::default(),
-                labels: LabelSet::system(),
+                settings: ToolSettings::default(),
                 mcp_command: Vec::new(),
                 user_message: ChatMessage::user_text("hi"),
             })
@@ -875,7 +876,7 @@ mod tests {
             cli_base: None,
             target,
             config,
-            labels: LabelSet::system(),
+            settings: ToolSettings::default(),
             mcp_command: vec!["/opt/glintdiff".to_string(), "mcp".to_string()],
             user_message: ChatMessage::user_text("Rename a to b."),
         }

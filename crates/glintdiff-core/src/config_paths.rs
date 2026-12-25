@@ -424,6 +424,20 @@ impl ConfigPaths {
         }
     }
 
+    /// [`Self::load`] for whatever goes on without the settings when they cannot be read, with
+    /// the reason: the defaults, marked so that nobody is asked for anything the reader may have
+    /// switched off ([`IssueLinksConfig::unread`](crate::issue_links::IssueLinksConfig::unread)).
+    pub fn load_or_defaults(&self) -> (AppConfig, Option<crate::CoreError>) {
+        match self.load() {
+            Ok(config) => (config, None),
+            Err(e) => {
+                let mut config = AppConfig::default();
+                config.issue_links.unread = true;
+                (config, Some(e))
+            }
+        }
+    }
+
     /// Makes the settings file say what `config` says and leaves the rest of it as it is
     /// ([`crate::config_write`]). An app that changes some settings writes only those, with
     /// [`Self::write`]. The old macOS file is never written; when it was the one being read,
@@ -529,6 +543,8 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::config_write::ConfigChanges;
+    use crate::issue_links::HostSide;
 
     #[cfg(unix)]
     fn env(platform: Platform, home: &Path) -> PathEnv {
@@ -894,6 +910,29 @@ mod tests {
         let paths = ConfigPaths::from_env(&env(Platform::MacOs, home.path()));
         assert_eq!(paths.old_file_in_use(), None);
         assert!(paths.load().is_err());
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_ask_no_host_and_are_no_change() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("config.toml");
+        std::fs::write(&file, "not toml [").unwrap();
+        let paths = ConfigPaths::for_file(&file);
+        let (config, problem) = paths.load_or_defaults();
+        assert!(problem.is_some());
+        assert_eq!(
+            config.issue_links.host_left_out(),
+            Some(HostSide::SettingsUnread)
+        );
+        // That is no setting: nothing says that the reader changed one, and no change drops it.
+        assert!(config.issue_links.is_default());
+        let mut changed = config.clone();
+        changed.diff.context_lines = 9;
+        let change = ConfigChanges::between(&config, &changed);
+        assert_eq!(change.applied_to(&config).unwrap(), changed);
+        let mut on = config.clone();
+        on.issue_links.unread = false;
+        assert!(ConfigChanges::between(&on, &config).is_empty());
     }
 
     #[cfg(unix)]

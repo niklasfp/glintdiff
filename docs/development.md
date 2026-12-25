@@ -143,7 +143,8 @@ All state is in `.git/glintdiff.db`, found through the Git common dir, in WAL mo
 timeout, so the TUI, the desktop app, the MCP server and every linked worktree share one review
 at the same time. The tables are `meta` (schema version), `review_sessions`, `file_reviews`,
 `hunk_reviews`, `review_comments`, `comment_replies`, `comment_proposals`, `assistant_messages`,
-`assistant_code_messages`, `pr_cache`, `issues`, `issue_cache`, `autolinks`, `session_issue_pins` and `diff_stat_cache`; the
+`assistant_code_messages`, `pr_cache`, `issues`, `issue_cache`, `autolinks`, `host_autolinks`,
+`host_autolink_reads`, `session_issue_pins` and `diff_stat_cache`; the
 migration in `store.rs` is the source of truth for their columns.
 
 Fetched issue details live in `issues`, keyed by the issue's id (tracker, host, scope, key) with
@@ -288,8 +289,8 @@ of a branch. Its desktop job may take 60 minutes: building takes about 23 of the
 Windows and the tests up to 22 more, and a job stopped by its limit saves no cache for the next
 run.
 
-A pull request and a push allow the desktop job 25 minutes and the root-workspace job 20. A
-nightly and a run started by hand allow the root-workspace job 45: with no cache it took 23 on
+A pull request and a push allow the desktop job 40 minutes and the root-workspace job 20: with no
+cache the desktop job builds for about 13 minutes on Linux and tests for up to 17 more. A nightly and a run started by hand allow the root-workspace job 45: with no cache it took 23 on
 Windows, 11 on macOS and 9 on Linux, and a nightly also builds a release on the last two. A
 nightly allows the desktop job 75: the release build has nothing to reuse in two cases — the
 first night, when no cache entry exists yet, and after the entry has been evicted or a new Rust

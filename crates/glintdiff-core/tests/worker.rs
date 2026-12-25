@@ -8,9 +8,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use glintdiff_core::autolinks::Autolink;
+use glintdiff_core::config::IssueLinksConfig;
 use glintdiff_core::diff::DiffOptions;
 use glintdiff_core::file_versions::{FileVersion, LineIn};
 use glintdiff_core::git::{DiffTarget, FileChangeKind, FileChangeStat};
+use glintdiff_core::providers::ExternalReviewContext;
 use glintdiff_core::pull_request::PullRequestKey;
 use glintdiff_core::search::{SearchEvent, SearchQuery, SearchRequest};
 use glintdiff_core::shown_file::ShownFile;
@@ -97,7 +100,12 @@ fn repo_on_branch(branch: &str) -> tempfile::TempDir {
 }
 
 fn spawn(repo: &Path) -> Worker {
-    Worker::spawn(repo.to_path_buf(), None, DiffTarget::BranchAndWorkingTree)
+    Worker::spawn(
+        repo.to_path_buf(),
+        None,
+        DiffTarget::BranchAndWorkingTree,
+        Default::default(),
+    )
 }
 
 fn next(worker: &Worker) -> Resp {
@@ -248,6 +256,39 @@ fn every_request_is_answered_once_and_in_order_with_the_frontends_syntax() {
 }
 
 /// The change list, then the diff of `lib.rs`, held to `shown`.
+#[test]
+fn a_change_of_the_issue_links_is_what_every_later_answer_goes_by() {
+    let dir = repo_on_branch("feature/PROJ-12-links");
+    let worker = spawn(dir.path());
+    let mut config = IssueLinksConfig::default();
+    let link = Autolink {
+        key_prefix: "PROJ-".into(),
+        url_template: "https://tracker.example/<num>".into(),
+        is_alphanumeric: false,
+    };
+    config.store(&link).unwrap();
+    worker.send(WorkerReq::UseIssueLinks {
+        config: Box::new(config),
+    });
+    worker.send(WorkerReq::RefreshEntries {
+        seq: 1,
+        target: DiffTarget::BranchAndWorkingTree,
+    });
+    let url = |context: &ExternalReviewContext| {
+        let found = context.references.iter().find(|r| r.key == "PROJ-12");
+        found.and_then(|r| r.url.clone())
+    };
+    let expected = Some("https://tracker.example/12");
+    let Resp::LinksLoaded { external } = next(&worker) else {
+        panic!("the links are answered first");
+    };
+    assert_eq!(url(&external).as_deref(), expected);
+    let Resp::Reloaded { external, .. } = next(&worker) else {
+        panic!("then the list");
+    };
+    assert_eq!(url(&external).as_deref(), expected);
+}
+
 fn load_lib(
     worker: &Worker,
     target: &DiffTarget,

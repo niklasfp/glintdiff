@@ -40,5 +40,6 @@ pub use session::{
     run_configured_turn, run_turn,
 };
 pub use tools::{
-    ReviewTools, ToolSpec, describe_tool_call, review_tool_specs, review_tool_specs_for,
+    ReviewTools, ToolSettings, ToolSpec, describe_tool_call, review_tool_specs,
+    review_tool_specs_for,
 };

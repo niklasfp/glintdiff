@@ -161,9 +161,12 @@ impl ConfigChanges {
     pub fn applied_to(&self, config: &AppConfig) -> Result<AppConfig> {
         let mut table = as_table(config);
         apply_values(&mut table, &self.edits);
-        table
+        let mut applied: AppConfig = table
             .try_into()
-            .map_err(|e: toml::de::Error| CoreError::Config(problem_text("", &e)))
+            .map_err(|e: toml::de::Error| CoreError::Config(problem_text("", &e)))?;
+        // No setting, so the table does not have it.
+        applied.issue_links.unread = config.issue_links.unread;
+        Ok(applied)
     }
 }
 
@@ -206,6 +209,7 @@ fn defaults() -> Table {
     let config = AppConfig::default();
     let mut table = as_table(&config);
     for (name, section) in [
+        ("issue_links", Table::try_from(&config.issue_links)),
         ("review_queue", Table::try_from(&config.review_queue)),
         ("updates", Table::try_from(&config.updates)),
     ] {

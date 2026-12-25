@@ -16,6 +16,7 @@ use glintdiff_core::assistant_setup::AssistantField;
 use glintdiff_core::config::{
     AppConfig, AssistantBackend, CommentsConfig, McpServerConfig, ReviewQueueConfig,
 };
+use glintdiff_core::issue_links::IssueLinksConfig;
 use glintdiff_core::provider_setup::{ProviderKind, ProviderSetups, SetupField};
 use glintdiff_core::settings_changes::{Section, SettingId};
 use glintdiff_core::theme::ThemeOverride;
@@ -70,7 +71,8 @@ pub enum SettingsSection {
     /// The Review Queue: its switch and refresh interval, the view Home opens on and the
     /// views, which are the built-in ones until the first change.
     QueueViews,
-    /// The repository's issue tracker patterns, which are not in `config.toml`.
+    /// Issue links: the patterns for all repositories, which are settings, and the ones of the
+    /// open repository and its host, which are not.
     Patterns,
     Assistant,
 }
@@ -97,7 +99,7 @@ impl SettingsSection {
             Self::Editor => "Editor",
             Self::Providers => "Providers",
             Self::QueueViews => "Review Queue",
-            Self::Patterns => "Issue tracker patterns",
+            Self::Patterns => glintdiff_core::autolink_settings::SECTION_LABEL,
             Self::Assistant => "Assistant",
         }
     }
@@ -147,6 +149,8 @@ pub(crate) struct Undo {
 #[derive(Clone, PartialEq)]
 enum Undoable {
     Labels(CommentsConfig),
+    /// The link patterns for all repositories, as they are in the file.
+    Links(IssueLinksConfig),
     /// The views, and the one Home opens on, which goes with its view.
     Views(ReviewQueueConfig),
     /// Who answers, and the command of the agent.
@@ -165,6 +169,10 @@ impl Undoable {
             RowRef::Setting(SettingId::CommentLabels) => {
                 Some(Self::Labels(config.comments.clone()))
             }
+            RowRef::Setting(SettingId::IssueLinkPatterns) => Some(Self::Links(IssueLinksConfig {
+                patterns: config.issue_links.patterns.clone(),
+                ..IssueLinksConfig::default()
+            })),
             RowRef::Setting(SettingId::ReviewQueueViews) => Some(Self::Views(ReviewQueueConfig {
                 views: config.review_queue.views.clone(),
                 home_view: config.review_queue.home_view.clone(),
@@ -186,6 +194,7 @@ impl Undoable {
     fn put_into(self, config: &mut AppConfig) {
         match self {
             Self::Labels(comments) => config.comments = comments,
+            Self::Links(links) => config.issue_links.patterns = links.patterns,
             Self::Views(queue) => {
                 config.review_queue.views = queue.views;
                 config.review_queue.home_view = queue.home_view;

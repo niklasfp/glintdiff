@@ -366,7 +366,7 @@ fn a_repository_waits_for_the_pattern_that_is_typed_in_settings() {
     press(&mut rt, Key::Text(",".into()), command());
     rt.update(|s, _| {
         s.show_settings_section(SettingsSection::Patterns);
-        s.add_pattern();
+        s.add_pattern(glintdiff_core::autolink_settings::PatternScope::Repository);
     });
     rest(&mut rt);
     let prefix = crate::settings::patterns::PATTERN_PREFIX_INPUT_KEY;

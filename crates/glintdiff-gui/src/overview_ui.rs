@@ -265,6 +265,10 @@ impl AppState {
             };
             self.overview.syncs.insert(ws.session.id, sync);
         }
+        if self.settings.open {
+            // It also read the patterns of the host, which Settings lists.
+            self.reload_patterns();
+        }
     }
 
     /// The sync as a whole did not come about.

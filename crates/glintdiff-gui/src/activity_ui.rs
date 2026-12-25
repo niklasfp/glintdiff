@@ -1,5 +1,5 @@
 //! External work in flight as the desktop app draws it: running `gh`, calling GitHub or Jira,
-//! fetching a pull request, importing issue tracker patterns. What is on its way and what it
+//! fetching a pull request. What is on its way and what it
 //! is called come from `glintdiff_core::activity`; this module draws it with Rune's loader
 //! (uncounted work) or progress ring (counted work) beside the activity's sentence.
 //!
@@ -28,8 +28,8 @@ pub const OPEN_PR_ACTIVITY_KEY: &str = "open-pr-activity";
 
 impl AppState {
     /// The external work on its way, the one that started first first: the Review Queue's
-    /// run, the details Home reads, a pull request being opened, a sync, a publish, a
-    /// thread action and an import of issue tracker patterns.
+    /// run, the details Home reads, a pull request being opened, a sync, a publish and a
+    /// thread action.
     pub fn activities(&self) -> Vec<Activity> {
         let mut out = Vec::new();
         if let Some(activity) = self.queue.queue.activity() {
@@ -51,9 +51,6 @@ impl AppState {
         }
         if let Some(pending) = self.thread_actions.running() {
             out.push(Activity::thread_action(&pending.action));
-        }
-        if self.importing_patterns() {
-            out.push(Activity::importing_patterns());
         }
         match &self.updates.status {
             glintdiff_core::updates::UpdateStatus::Checking => {

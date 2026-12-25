@@ -546,8 +546,13 @@ fn pair(these: &[Value], those: &[Value]) -> Vec<Option<usize>> {
     pairs
 }
 
+/// What an entry of a list is known by: its name, or the prefix of an issue link.
 fn name_of(value: &Value) -> Option<&str> {
-    value.as_table()?.get("name")?.as_str()
+    let table = value.as_table()?;
+    table
+        .get("name")
+        .or_else(|| table.get("key_prefix"))?
+        .as_str()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -963,7 +968,7 @@ fn dotted_text(path: &[Step]) -> String {
 /// The keys of a new table, what it is called or what kind it is first.
 fn in_order(table: &Table) -> Vec<(&String, &Value)> {
     let mut pairs: Vec<_> = table.iter().collect();
-    pairs.sort_by_key(|(key, _)| !matches!(key.as_str(), "name" | "transport"));
+    pairs.sort_by_key(|(key, _)| !matches!(key.as_str(), "name" | "transport" | "key_prefix"));
     pairs
 }
 
