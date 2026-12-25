@@ -315,10 +315,10 @@ fn row_name(repo: &gix::Repository, path: Option<&Path>, id: &str) -> String {
         .unwrap_or_else(|| id.to_string())
 }
 
-/// The path as it is on disk, its links resolved where that is possible: two rows of the same
-/// directory compare equal however the symlinks above it are written.
+/// The path as it is on disk, its links resolved as far as there is something left of it: two
+/// rows of the same directory compare equal however the symlinks above it are written.
 fn absolute(path: &Path) -> PathBuf {
-    crate::paths::resolved(path).unwrap_or_else(|_| path.to_path_buf())
+    crate::code_mode_trust::listed_key(path)
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -1870,6 +1870,38 @@ mod tests {
         assert!(!locked.is_prunable);
         assert!(locked.is_missing);
         assert!(!rows.iter().find(|r| r.is_main).unwrap().is_missing);
+    }
+
+    /// Git wrote where the worktree is before a folder above it moved behind a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_keeps_its_path_in_the_list_when_its_folder_is_gone() {
+        let (root, other) = scratch_repo();
+        let repo_dir = root.path().join("repo");
+        let (trees, disk) = (other.path().join("trees"), other.path().join("disk"));
+        std::fs::create_dir(&trees).unwrap();
+        let linked = trees.join("linked");
+        run_git(
+            &repo_dir,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/linked",
+                linked.to_str().unwrap(),
+            ],
+        );
+        std::fs::rename(&trees, &disk).unwrap();
+        std::os::unix::fs::symlink(&disk, &trees).unwrap();
+        let listed = || {
+            let rows = list(&repo_dir);
+            let row = rows.into_iter().find(|r| !r.is_main).unwrap();
+            (row.path.unwrap(), row.is_missing)
+        };
+        let there = disk.canonicalize().unwrap().join("linked");
+        assert_eq!(listed(), (there.clone(), false));
+        std::fs::remove_dir_all(disk.join("linked")).unwrap();
+        assert_eq!(listed(), (there, true));
     }
 
     #[test]
