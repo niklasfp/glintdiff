@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use glintdiff_core::autolink_settings::PatternScope;
 use glintdiff_core::comment_labels::{LabelSet, SystemLabel};
 use glintdiff_core::description::Description;
 use glintdiff_core::focus::FocusPane;
@@ -197,7 +198,7 @@ fn long_history_fixture(commits: usize) -> Fixture {
 fn workspace_scenes() -> impl Iterator<Item = &'static crate::SceneDef> {
     SCENES.iter().filter(|(name, _)| {
         *name != crate::NO_REPOSITORY_SCENE
-            && *name != crate::PATTERNS_NO_REPOSITORY_SCENE
+            && *name != crate::ISSUE_LINKS_NO_REPOSITORY_SCENE
             && *name != crate::STARTING_SCENE
             && !name.starts_with(crate::HOME_SCENE)
     })
@@ -6482,11 +6483,12 @@ fn unsaved_text_is_not_given_up_without_asking() {
     rt.update(|s, _| {
         s.publish_open = false;
         s.publish_summary = rune::TextEdit::default();
+        s.patterns_ui.form.draft.scope = PatternScope::Repository;
         s.patterns_ui.form.draft.prefix = "PROJ-".into();
     });
     assert_eq!(
         rt.state.unsaved_drafts(),
-        ["The issue tracker pattern you are adding"]
+        ["The issue link pattern you are adding"]
     );
     rt.update(|s, _| s.patterns_ui.form.draft = Default::default());
     // What is typed in Settings belongs to the window: another review takes nothing of it.
@@ -8855,7 +8857,7 @@ fn rt_pull_request(
 ) -> glintdiff_core::providers::PullRequestInfo {
     let ws = glintdiff_core::ReviewWorkspace::open(&fx.config.repo_path, None, key.target())
         .expect("the fetched pull request opens");
-    ws.load_cached_external_context()
+    ws.load_cached_external_context(&Default::default())
         .unwrap()
         .pull_request
         .expect("cached pull request")
@@ -30256,7 +30258,7 @@ fn quit_defers_for_every_unsaved_draft_kind_and_lists_it_in_the_modal() {
     let fx = create_fixture();
 
     type DraftCase = (&'static str, &'static str, fn(&mut AppState));
-    let cases: [DraftCase; 9] = [
+    let cases: [DraftCase; 10] = [
         ("comment draft", "The comment you are writing", |s| {
             s.open_composer(None, None);
             s.composer_body = rune::TextEdit::new("Draft comment");
@@ -30305,17 +30307,31 @@ fn quit_defers_for_every_unsaved_draft_kind_and_lists_it_in_the_modal() {
         ),
         (
             "pattern draft",
-            "The issue tracker pattern you are adding",
+            "The issue link pattern you are adding",
             |s| {
+                s.patterns_ui.form.draft.scope = PatternScope::Repository;
                 s.patterns_ui.form.draft.prefix = "PROJ-".into();
             },
         ),
         (
             "changed pattern",
-            "The issue tracker pattern you are editing",
+            "The issue link pattern you are editing",
+            |s| {
+                s.patterns_ui.form.draft.scope = PatternScope::Repository;
+                s.patterns_ui.form.draft.prefix = "PROJ-".into();
+                s.patterns_ui.form.draft.editing =
+                    Some(glintdiff_core::autolink_settings::PatternId {
+                        source: glintdiff_core::issue_links::PatternSource::Repository,
+                        index: 0,
+                        prefix: "PROJ-".into(),
+                    });
+            },
+        ),
+        (
+            "pattern for all repositories",
+            "An issue link pattern in Settings that is not added yet",
             |s| {
                 s.patterns_ui.form.draft.prefix = "PROJ-".into();
-                s.patterns_ui.form.draft.editing = Some("PROJ-".into());
             },
         ),
         (
@@ -30758,6 +30774,7 @@ fn quit_confirm_discard_clears_all_unsaved_draft_kinds_for_handoff_reconsultatio
                 .hold_busy_for_tests(),
         );
         type_a_raw_key(s);
+        s.patterns_ui.form.draft.scope = PatternScope::Repository;
         s.patterns_ui.form.draft.prefix = "PROJ-".into();
     });
     let held_ask = held_ask.unwrap();

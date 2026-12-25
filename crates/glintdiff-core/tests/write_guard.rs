@@ -423,6 +423,7 @@ fn a_review_confirmed_while_a_sync_is_on_its_way_is_not_sent_somewhere_else() {
         dir.path().to_path_buf(),
         None,
         DiffTarget::BranchAndWorkingTree,
+        Default::default(),
     );
     worker.send(WorkerReq::SyncExternal {
         config: Box::new(config.clone()),
@@ -497,7 +498,9 @@ fn a_compared_remote_branch_or_tag_has_no_pull_request() {
             assert_eq!(report.context.pull_request, None, "{full_name}");
             assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
             assert!(report.warnings[0].contains(shown), "{:?}", report.warnings);
-            let context = ws.load_cached_external_context().unwrap();
+            let context = ws
+                .load_cached_external_context(&Default::default())
+                .unwrap();
             assert_eq!(context.pull_request, None, "{full_name}");
 
             let sent = ws.publish_review_to_pr(&config, &confirmed(APP));

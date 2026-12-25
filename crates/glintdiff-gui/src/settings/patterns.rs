@@ -1,22 +1,25 @@
-//! Issue tracker patterns of the open repository, added and edited where they are listed.
+//! Issue links: the reviewer's patterns for all repositories and for the open one, added and
+//! edited where they are listed, and the ones the repository's host has.
 //!
 //! Rows, labels, validation and messages come from `glintdiff_core::autolink_settings`, shared
-//! with the terminal UI. The patterns live in the repository's review database, not in
-//! `config.toml`: every action writes to the store and reads the review's links again, and no
-//! reset touches them.
+//! with the terminal UI, and so does which pattern counts. The patterns for all repositories are
+//! one setting, which every action changes at once. The ones for the open repository are in its
+//! review database: an action writes there, and no reset touches them. The host's are read by a
+//! sync. Nothing here asks a host.
 
 use glintdiff_core::autolink_settings::{
-    self, ABOUT, ADD_LABEL, EMPTY, FetchPatterns, IMPORT_HINT, IMPORTING, NoticeKind,
-    PatternChange, PatternFetch, PatternField, PatternForm, PatternRow, PatternScope,
-    REFERENCE_KINDS, REMOVED_AT_ONCE, SEARCH_TERMS,
+    ABOUT, ADD_LABEL, ALL_ABOUT, ALL_EMPTY, EMPTY, FROM_HOST_ABOUT, FROM_HOST_LABEL, NO_REPOSITORY,
+    NoticeKind, ORDER, Outcome, PatternChange, PatternField, PatternForm, PatternId, PatternRow,
+    PatternScope, REFERENCE_KINDS, REMOVED_AT_ONCE, REPOSITORY_ABOUT, SEARCH_TERMS,
 };
-use glintdiff_core::providers::fetch_github_autolinks;
+use glintdiff_core::issue_links::{IssueLinksConfig, PatternSource};
+use glintdiff_core::settings_changes::SettingId;
 use rune::{El, TextEdit, col, row, text};
 use rune_kit::TextInput;
 
 use super::page::{
     Cx, EDIT, Group, Line, REMOVE, Row, Tone, about, button, card, card_actions, card_field,
-    choice, icon_button, note_el,
+    choice, entries, icon_button, list_notice, note_el, switch_row,
 };
 use super::text_edit_from;
 use crate::AppState;
@@ -26,14 +29,25 @@ use crate::switcher_folders::SwitcherFrom;
 pub const PATTERN_PREFIX_INPUT_KEY: &str = "settings-pattern-prefix-input";
 /// Key of the text input of the URL template in the card.
 pub const PATTERN_TEMPLATE_INPUT_KEY: &str = "settings-pattern-template-input";
-/// Key of the button that opens the card.
-const ADD_PATTERN_KEY: &str = "settings-pattern-add";
 /// Key of the button that offers a repository while none is open.
-const OPEN_REPOSITORY_KEY: &str = "settings-patterns-open-repository";
+const OPEN_REPOSITORY_KEY: &str = "settings-links-open-repository";
 
-/// State of the patterns section that is not part of the saved configuration.
+/// What the two rows of the reviewer's own patterns are called.
+const FOR_ALL: &str = "Patterns for all repositories";
+const FOR_ONE: &str = "Your patterns for this repository";
+
+/// Key of the button that opens the card for a pattern of `scope`.
+pub(super) const fn add_key(scope: PatternScope) -> &'static str {
+    match scope {
+        PatternScope::AllRepositories => "settings-pattern-add-all",
+        PatternScope::Repository => "settings-pattern-add-repository",
+    }
+}
+
+/// State of the section that is not part of the saved configuration.
+#[derive(Default)]
 pub struct PatternsUi {
-    /// The stored patterns, the draft and what the last action did.
+    /// The patterns of the repository and its host, the draft and what the last action did.
     pub form: PatternForm,
     /// Text input of the draft's key prefix.
     pub prefix: TextEdit,
@@ -41,28 +55,9 @@ pub struct PatternsUi {
     pub template: TextEdit,
     /// Whether the card to add or edit a pattern shows.
     pub card: bool,
-    /// Prefix of the pattern whose removal waits for its second click. Removing is stored at
-    /// once, so it is asked first.
-    pub confirm_remove: Option<String>,
-    /// The request of an import in progress, on its own thread.
-    fetch: Option<PatternFetch>,
-    /// Reads a GitHub repository's autolink references. Tests put a function here that makes
-    /// no request.
-    pub fetcher: FetchPatterns,
-}
-
-impl Default for PatternsUi {
-    fn default() -> Self {
-        Self {
-            form: PatternForm::default(),
-            prefix: TextEdit::default(),
-            template: TextEdit::default(),
-            card: false,
-            confirm_remove: None,
-            fetch: None,
-            fetcher: fetch_github_autolinks,
-        }
-    }
+    /// The pattern whose removal waits for its second click: one of the repository, which is
+    /// removed at once. A removal from the settings can be undone instead.
+    pub confirm_remove: Option<PatternId>,
 }
 
 impl PatternsUi {
@@ -71,35 +66,50 @@ impl PatternsUi {
         self.prefix = text_edit_from(Some(&self.form.draft.prefix));
         self.template = text_edit_from(Some(&self.form.draft.template));
     }
+
+    /// Whether a pattern of `scope` is being written.
+    pub(crate) fn writes(&self, scope: PatternScope) -> bool {
+        self.form.draft.scope == scope && self.form.draft_is_unsaved()
+    }
+
+    /// Whether the card of a pattern of the repository shows, which goes with the repository.
+    pub(crate) fn card_of_repository(&self) -> bool {
+        self.card && self.form.draft.scope == PatternScope::Repository
+    }
+
+    /// What of this stays with the window when it shows another repository: a pattern for all
+    /// repositories that is being written.
+    pub(crate) fn for_another_repository(&mut self) -> Self {
+        if !self.writes(PatternScope::AllRepositories) {
+            return Self::default();
+        }
+        let mut kept = std::mem::take(self);
+        kept.form.leave_repository();
+        kept.confirm_remove = None;
+        kept
+    }
 }
 
 impl AppState {
-    /// An import of issue tracker patterns is on its way, whether or not Settings is open.
-    pub fn importing_patterns(&self) -> bool {
-        self.patterns_ui.fetch.is_some()
-    }
-
-    /// Settings opens: the stored patterns are read, and a question or a sentence left from last
-    /// time is dropped. A pattern that is being typed stays, as other texts do. An import that is
-    /// still running stays marked as running.
+    /// Settings opens: the patterns are read, and a question or a sentence left from last time
+    /// is dropped. A pattern that is being typed stays, as other texts do.
     pub fn open_patterns(&mut self) {
         let ui = &mut self.patterns_ui;
         ui.confirm_remove = None;
         if !(ui.card && ui.form.draft_is_unsaved()) {
             ui.form = PatternForm::default();
-            ui.form.importing = ui.fetch.is_some();
             ui.card = false;
             ui.sync_inputs();
         }
         self.reload_patterns();
     }
 
-    /// Reads the stored patterns again: when the section is opened, because another process
-    /// may have changed them. Reads the review database and the Git configuration only.
+    /// Reads the patterns of the repository and what a sync read from its host again: when the
+    /// section is opened, because another process may have changed them, and after a sync. Reads
+    /// the review database and the Git configuration only.
     pub fn reload_patterns(&mut self) {
         if let Some(ws) = &self.workspace {
-            self.patterns_ui.form.scope = PatternScope::of(ws, &self.app_config);
-            self.patterns_ui.form.reload(&ws.store);
+            self.patterns_ui.form.reload(ws, &self.app_config);
         }
     }
 
@@ -116,55 +126,57 @@ impl AppState {
         ui.form.notice = None;
     }
 
-    /// Writes a change to the stored patterns, then reads the review's links and primary
-    /// issue again, which come from them.
-    fn apply_pattern_change(&mut self, change: &PatternChange) {
+    /// Does `act` on the patterns, and applies or stores what it changed.
+    fn change_patterns(
+        &mut self,
+        act: impl FnOnce(&mut PatternForm, &mut IssueLinksConfig) -> Outcome,
+    ) {
+        let mut links = self.app_config.issue_links.clone();
+        match act(&mut self.patterns_ui.form, &mut links) {
+            Outcome::Settings if links != self.app_config.issue_links => {
+                self.change_setting(SettingId::IssueLinkPatterns, |c| c.issue_links = links);
+            }
+            Outcome::Store(change) => self.store_pattern_change(&change),
+            Outcome::Settings | Outcome::Refused => {}
+        }
+        // A stored draft is cleared, and a pattern taken out of the repository is put in it.
+        self.patterns_ui.sync_inputs();
+    }
+
+    /// Writes a change to the patterns of the repository, then has the review's links and
+    /// primary issue read again, which come from them.
+    fn store_pattern_change(&mut self, change: &PatternChange) {
         let Some(ws) = &self.workspace else {
             return;
         };
         self.patterns_ui.confirm_remove = None;
         if self.patterns_ui.form.commit(&ws.store, change) {
-            self.reload_review_links();
-        }
-        // A stored draft is cleared, and a removed pattern is put in the draft for undo.
-        self.patterns_ui.sync_inputs();
-    }
-
-    fn reload_review_links(&mut self) {
-        let Some(ws) = &self.workspace else {
-            return;
-        };
-        match ws.load_cached_external_context() {
-            Ok(external) => self.set_external(external),
-            Err(e) => {
-                self.patterns_ui.form.fail(format!(
-                    "The pattern is stored, but the links were not read again: {e}"
-                ));
-            }
+            self.use_issue_links();
         }
     }
 
     /// Add Pattern / Update Pattern: stores the draft, or says why it is refused.
     pub fn submit_pattern(&mut self) {
         self.pattern_inputs_changed();
-        match self.patterns_ui.form.submit() {
-            Ok(change) => {
-                self.apply_pattern_change(&change);
-                if self.patterns_ui.form.draft.is_blank() {
-                    self.close_pattern_card();
-                }
-            }
-            Err(reason) => self.patterns_ui.form.fail(reason),
+        self.change_patterns(PatternForm::submit);
+        if self.patterns_ui.form.draft.is_blank() {
+            self.close_pattern_card();
         }
     }
 
-    /// Add pattern: the card, below the patterns. It holds the pattern that was removed last,
-    /// so adding it undoes the removal.
-    pub fn add_pattern(&mut self) {
+    /// Add pattern: the card, below the patterns of `scope`. It holds the pattern that was
+    /// removed from the repository last, so adding it undoes the removal. Pressed for the other
+    /// place while a pattern is being written, what is typed goes along.
+    pub fn add_pattern(&mut self, scope: PatternScope) {
+        self.settings.undo = None;
         let ui = &mut self.patterns_ui;
         ui.confirm_remove = None;
-        if ui.form.draft.is_blank() || ui.form.draft.editing.is_some() {
-            ui.form.begin_add();
+        let draft = &mut ui.form.draft;
+        if ui.card && draft.scope != scope && !draft.is_blank() {
+            draft.scope = scope;
+            draft.editing = None;
+        } else if draft.is_blank() || draft.editing.is_some() || draft.scope != scope {
+            ui.form.begin_add(scope);
         }
         ui.form.notice = None;
         ui.sync_inputs();
@@ -172,33 +184,46 @@ impl AppState {
         self.pending_focus = Some(PATTERN_PREFIX_INPUT_KEY);
     }
 
-    /// Edit on a stored pattern: loads it into the draft.
-    pub fn edit_pattern(&mut self, prefix: &str) {
-        self.patterns_ui.confirm_remove = None;
-        if self.patterns_ui.form.begin_edit(prefix) {
-            self.patterns_ui.form.notice = None;
-            self.patterns_ui.sync_inputs();
-            self.patterns_ui.card = true;
+    /// Edit on a pattern: loads it into the draft.
+    pub fn edit_pattern(&mut self, id: &PatternId) {
+        let ui = &mut self.patterns_ui;
+        ui.confirm_remove = None;
+        if ui.form.begin_edit(&self.app_config.issue_links, id) {
+            ui.form.notice = None;
+            ui.sync_inputs();
+            ui.card = true;
+            self.settings.undo = None;
             self.pending_focus = Some(PATTERN_PREFIX_INPUT_KEY);
+        } else {
+            ui.form.refuse_edit(id);
         }
     }
 
-    /// Cancel on the card: drops what was typed. Nothing stored changes.
+    /// Cancel on the card: drops what was typed. No pattern changes.
     pub fn close_pattern_card(&mut self) {
+        let scope = self.patterns_ui.form.draft.scope;
         self.patterns_ui.form.clear_draft();
         self.patterns_ui.sync_inputs();
         if std::mem::take(&mut self.patterns_ui.card) {
-            self.pending_focus = Some(ADD_PATTERN_KEY);
+            self.pending_focus = Some(add_key(scope));
         }
     }
 
-    /// Remove on a stored pattern: asks first. Nothing is removed yet.
-    pub fn ask_remove_pattern(&mut self, prefix: &str) {
-        self.patterns_ui.confirm_remove = self
-            .patterns_ui
-            .form
-            .row(prefix)
-            .map(|row| row.link.key_prefix.clone());
+    /// Remove on a pattern. One for all repositories is removed, which can be undone; one of
+    /// the repository is asked about first.
+    pub fn remove_pattern(&mut self, id: &PatternId) {
+        if self.patterns_ui.form.remove_question(id).is_some() {
+            self.patterns_ui.confirm_remove = Some(id.clone());
+            return;
+        }
+        self.with_undo(
+            &SettingId::IssueLinkPatterns.into(),
+            |s| {
+                let notice = s.patterns_ui.form.notice.as_ref();
+                notice.map_or_else(String::new, |notice| notice.text.clone())
+            },
+            |s| s.change_patterns(|form, all| form.remove(all, id)),
+        );
     }
 
     /// Keep on the question: the pattern stays.
@@ -208,214 +233,206 @@ impl AppState {
 
     /// Remove on the question: the removal is stored.
     pub fn confirm_remove_pattern(&mut self) {
-        let Some(prefix) = self.patterns_ui.confirm_remove.take() else {
-            return;
-        };
-        if let Some(change) = self.patterns_ui.form.remove(&prefix) {
-            self.apply_pattern_change(&change);
+        if let Some(id) = self.patterns_ui.confirm_remove.take() {
+            self.change_patterns(|form, all| form.remove(all, &id));
         }
-    }
-
-    /// The Import button: starts copying the GitHub repository's autolink references. The
-    /// request runs on its own thread; this is the only place it is started from.
-    pub fn start_pattern_import(&mut self) {
-        let Some(ws) = &self.workspace else {
-            return;
-        };
-        if !self.patterns_ui.form.begin_import() {
-            return;
-        }
-        match ws.autolink_import_remote() {
-            Ok(remote) => {
-                self.patterns_ui.fetch = Some(PatternFetch::start(
-                    &remote,
-                    &self.app_config,
-                    self.patterns_ui.fetcher,
-                ));
-            }
-            // No remote to ask: said at once, without a request.
-            Err(e) => {
-                let outcome = autolink_settings::store_imported(&ws.store, Err(e));
-                self.patterns_ui.form.finish_import(outcome);
-            }
-        }
-    }
-
-    /// Picks up what the import read, stores it and reads the review's links again. Returns
-    /// whether anything changed.
-    pub fn poll_pattern_import(&mut self) -> bool {
-        let Some(fetched) = self.patterns_ui.fetch.as_ref().and_then(|f| f.poll()) else {
-            return false;
-        };
-        self.patterns_ui.fetch = None;
-        let Some(ws) = &self.workspace else {
-            self.patterns_ui.form.importing = false;
-            return true;
-        };
-        let outcome = autolink_settings::store_imported(&ws.store, fetched);
-        // Said on the status bar too: Settings may have been closed in the meantime.
-        let said = match &outcome {
-            Ok(report) => Ok(report.message.clone()),
-            Err(message) => Err(message.clone()),
-        };
-        let changed = self.patterns_ui.form.finish_import(outcome);
-        self.patterns_ui.form.reload(&ws.store);
-        self.say_outcome(said);
-        if changed {
-            self.reload_review_links();
-        }
-        true
     }
 }
 
-/// What a stored pattern is found by.
-fn words(row: &PatternRow) -> String {
-    format!(
-        "{SEARCH_TERMS} {} {} {}",
-        row.link.key_prefix,
-        row.link.url_template,
-        row.reference_label()
-    )
+/// What the patterns of the row called `title` are found by.
+fn words(title: &str, patterns: &[PatternRow]) -> String {
+    let mut words = format!("{SEARCH_TERMS} add new edit {title}");
+    for pattern in patterns {
+        for word in [
+            pattern.shown_prefix(),
+            pattern.shown_template(),
+            pattern.reference_label().to_string(),
+        ] {
+            words.push(' ');
+            words.push_str(&word);
+        }
+    }
+    words
 }
 
 pub(super) fn groups<'a>(cx: &Cx<'a>) -> Vec<Group<'a>> {
-    if cx.s.workspace.is_none() {
-        return vec![Group::new(
-            "",
-            vec![Row::extra(SEARCH_TERMS, |cx: &Cx<'a>| {
-                col()
-                    .w_full()
-                    .items_start()
-                    .gap(6.0)
-                    .child(about(
-                        "settings-patterns-none-open",
-                        "No repository is open. Each repository has patterns of its own.",
-                        cx,
-                    ))
-                    .child(button(
-                        OPEN_REPOSITORY_KEY,
-                        "Open a Repository…",
-                        cx,
-                        |st: &mut AppState| st.toggle_switcher(SwitcherFrom::Strip),
-                    ))
-            })],
-        )];
-    }
+    let form = &cx.s.patterns_ui.form;
+    let config = &cx.config().issue_links;
+    let of = |source| form.rows_of(config, source);
+    let all = of(PatternSource::AllRepositories);
+    let everywhere = vec![
+        Row::note(|cx| about("settings-links-about", &ABOUT.join(" "), cx)),
+        Row::setting(
+            SettingId::IssueLinkPatterns,
+            FOR_ALL,
+            words(FOR_ALL, &all),
+            move |cx| {
+                let line = Line::new("settings-links-all", FOR_ALL)
+                    .about(ALL_ABOUT)
+                    .of(SettingId::IssueLinkPatterns);
+                own_patterns(line, PatternScope::AllRepositories, ALL_EMPTY, &all, cx)
+            },
+        ),
+        switch_row(
+            SettingId::IssueLinksFromHost,
+            "settings-links-from-host",
+            FROM_HOST_LABEL,
+            FROM_HOST_ABOUT,
+            SEARCH_TERMS,
+            |c| c.issue_links.from_host,
+            |c, on| c.issue_links.from_host = on,
+        ),
+    ];
+    let mut groups = vec![Group::new("", everywhere)];
+    let Some(repository) = &form.repository else {
+        groups.push(Group::new(
+            "One repository",
+            vec![Row::extra(SEARCH_TERMS, no_repository)],
+        ));
+        return groups;
+    };
+    let own = of(PatternSource::Repository);
+    let host = of(PatternSource::Host);
+    groups.push(Group::new(
+        repository.clone(),
+        vec![
+            Row::extra(words(FOR_ONE, &own), move |cx| {
+                let line = Line::new("settings-links-repository", FOR_ONE).about(REPOSITORY_ABOUT);
+                own_patterns(line, PatternScope::Repository, EMPTY, &own, cx)
+            }),
+            Row::extra(words(&form.host_heading(), &host), move |cx| {
+                host_patterns(&host, cx)
+            }),
+            Row::note(|cx| about("settings-links-order", ORDER, cx)),
+        ],
+    ));
+    groups
+}
+
+fn no_repository(cx: &Cx<'_>) -> El {
+    col()
+        .w_full()
+        .items_start()
+        .gap(6.0)
+        .child(about("settings-links-none-open", NO_REPOSITORY, cx))
+        .child(button(
+            OPEN_REPOSITORY_KEY,
+            "Open a Repository…",
+            cx,
+            |st: &mut AppState| st.toggle_switcher(SwitcherFrom::Strip),
+        ))
+}
+
+/// The reviewer's patterns of `scope` below `line`, with **Add pattern** and the card.
+fn own_patterns(
+    line: Line,
+    scope: PatternScope,
+    empty: &str,
+    patterns: &[PatternRow],
+    cx: &Cx<'_>,
+) -> El {
     let ui = &cx.s.patterns_ui;
-    let stored = ui.form.rows();
-    let editing = ui.form.draft.editing.as_deref().filter(|_| ui.card);
+    let open = ui.card && ui.form.draft.scope == scope;
+    let mut lines: Vec<El> = Vec::new();
     let mut placed = false;
-    let mut rows = vec![Row::note(note)];
-    for (index, pattern) in stored.iter().enumerate() {
-        if editing.is_some_and(|prefix| prefix.eq_ignore_ascii_case(&pattern.link.key_prefix)) {
+    for pattern in patterns {
+        if open && ui.form.is_editing(&pattern.id) {
             placed = true;
-            rows.push(Row::extra(words(pattern), pattern_card));
+            lines.push(pattern_card(cx));
         } else {
-            rows.push(Row::extra(words(pattern), move |cx| {
-                pattern_row(index, pattern, cx)
-            }));
+            lines.push(pattern_row(pattern, cx));
         }
     }
-    if stored.is_empty() {
-        rows.push(Row::note(|cx| about("settings-patterns-empty", EMPTY, cx)));
+    if open && !placed {
+        lines.push(pattern_card(cx));
     }
-    rows.push(Row::extra(
-        format!("{SEARCH_TERMS} add new edit"),
-        move |cx| {
-            if cx.s.patterns_ui.card && !placed {
-                pattern_card(cx)
-            } else {
-                row().w_full().py(10.0).child(button(
-                    ADD_PATTERN_KEY,
-                    ADD_LABEL,
-                    cx,
-                    |st: &mut AppState| st.add_pattern(),
-                ))
-            }
-        },
-    ));
-    if let Some(label) = ui.form.scope.import_label() {
-        rows.push(Row::extra(
-            format!("{SEARCH_TERMS} {label} {IMPORT_HINT}"),
-            move |cx| import(&label, cx),
-        ));
+    let mut line = line.control(
+        button(add_key(scope), ADD_LABEL, cx, move |st: &mut AppState| {
+            st.add_pattern(scope)
+        })
+        .label(format!("{ADD_LABEL} for {}", ui.form.applies_to(scope))),
+        100.0,
+    );
+    if let Some(notice) = notice(scope, open, cx) {
+        line = line.under(notice);
     }
-    vec![Group::new("", rows)]
+    if lines.is_empty() {
+        return line.note("empty", empty, Tone::Quiet).draw(cx);
+    }
+    let key = format!("settings-links-{}-patterns", scope.key());
+    line.under(entries(&key, lines, cx)).draw(cx)
 }
 
-/// Which repository the patterns are of, what one is, and what the last action did.
-fn note(cx: &Cx<'_>) -> El {
-    let ui = &cx.s.patterns_ui;
-    let mut note = col()
-        .w_full()
-        .pb(6.0)
-        .child(
-            text(ui.form.scope.note())
-                .key("settings-patterns-scope")
-                .w_full()
-                .pt(8.0)
-                .wrap_anywhere()
-                .font(cx.theme.ui(cx.kit))
-                .color(cx.theme.ink),
-        )
-        .child(about("settings-patterns-note", &ABOUT.join(" "), cx));
-    // The card says itself what is wrong with it.
-    if let Some(notice) = ui
-        .form
-        .notice
-        .as_ref()
-        .filter(|notice| !(ui.card && notice.is_error()))
+/// What the last action on the patterns of `scope` did, with **Undo** where that is offered.
+fn notice(scope: PatternScope, open: bool, cx: &Cx<'_>) -> Option<El> {
+    let key = format!("settings-links-{}-notice", scope.key());
+    if scope == PatternScope::AllRepositories
+        && let Some(undo) = list_notice(cx, SettingId::IssueLinkPatterns, &key, None)
     {
-        let tone = match notice.kind {
-            NoticeKind::Changed => Tone::Good,
-            NoticeKind::Unchanged => Tone::Quiet,
-            NoticeKind::Failed => Tone::Problem,
-        };
-        note =
-            note.child(note_el("settings-patterns-notice", &notice.text, tone, cx).role("status"));
+        return Some(undo);
     }
-    note
-}
-
-/// The import, which says from where, on the button too for who does not see the row.
-fn import(label: &str, cx: &Cx<'_>) -> El {
-    let (control, width) = if cx.s.patterns_ui.form.importing {
-        (
-            text(IMPORTING)
-                .key("settings-patterns-importing")
-                .font(cx.theme.small(cx.kit))
-                .color(cx.theme.accent),
-            210.0,
-        )
-    } else {
-        (
-            button(
-                "settings-patterns-import-btn",
-                "Import",
-                cx,
-                |st: &mut AppState| st.start_pattern_import(),
-            )
-            .label(label),
-            70.0,
-        )
+    let notice = cx.s.patterns_ui.form.notice_of(scope)?;
+    let tone = match notice.kind {
+        // The card says itself what is wrong with it.
+        NoticeKind::Failed if open => return None,
+        NoticeKind::Failed => Tone::Problem,
+        NoticeKind::Unchanged => Tone::Quiet,
+        NoticeKind::Changed => Tone::Good,
     };
-    Line::new("settings-patterns-import", label)
-        .about(IMPORT_HINT)
-        .control(control, width)
-        .draw(cx)
+    Some(note_el(&key, &notice.text, tone, cx).role("status"))
 }
 
-/// One stored pattern: its prefix and template, and what it makes of a reference, or why it is
-/// ignored. A removal that was asked for has its question below.
-fn pattern_row(index: usize, pattern: &PatternRow, cx: &Cx<'_>) -> El {
+/// The patterns the host has, which are changed there, and when they were read or why there
+/// are none.
+fn host_patterns(patterns: &[PatternRow], cx: &Cx<'_>) -> El {
+    let form = &cx.s.patterns_ui.form;
+    let status = form.host_status(&cx.config().issue_links, &cx.s.clock);
+    let mut line = Line::new("settings-links-host", form.host_heading()).about(status);
+    if !patterns.is_empty() {
+        let lines = patterns.iter().map(|pattern| pattern_row(pattern, cx));
+        line = line.under(entries("settings-links-host-patterns", lines.collect(), cx));
+    }
+    line.draw(cx)
+}
+
+/// Element key of a pattern's row.
+fn row_key(id: &PatternId) -> String {
+    let of = match id.source {
+        PatternSource::Repository => "repository",
+        PatternSource::Host => "host",
+        PatternSource::AllRepositories => "all",
+    };
+    format!("settings-pattern-{of}-{}", id.index)
+}
+
+/// One pattern: its prefix and template, and what it makes of a reference, or why it makes no
+/// link. A removal that was asked for has its question below.
+fn pattern_row(pattern: &PatternRow, cx: &Cx<'_>) -> El {
     let (theme, kit) = (cx.theme, cx.kit);
     let ui = &cx.s.patterns_ui;
-    let key = format!("settings-pattern-{index}");
-    let prefix = pattern.link.key_prefix.clone();
-    let (makes, color) = match (pattern.problem_line(), pattern.example()) {
-        (Some(problem), _) => (format!("✗ {problem}"), theme.crit),
-        (None, Some((reference, url))) => (format!("{reference} → {url}"), theme.muted),
-        (None, None) => (String::new(), theme.muted),
+    let key = row_key(&pattern.id);
+    let prefix = pattern.shown_prefix();
+    let unused = pattern.why_not.is_some();
+    let detail = match (&pattern.why_not, pattern.example()) {
+        (Some(why), _) => {
+            let tone = if pattern.is_invalid() {
+                Tone::Problem
+            } else {
+                Tone::Quiet
+            };
+            note_el(&format!("{key}-detail"), why, tone, cx)
+        }
+        (None, example) => {
+            let makes = example.map_or_else(String::new, |(reference, url)| {
+                format!("{reference} → {url}")
+            });
+            note_el(&format!("{key}-detail"), &makes, Tone::Quiet, cx)
+        }
+    };
+    let (ink, second) = if unused {
+        (theme.muted, theme.muted)
+    } else {
+        (theme.ink, theme.ink_secondary)
     };
     let words = col()
         .grow(1.0)
@@ -432,7 +449,7 @@ fn pattern_row(index: usize, pattern: &PatternRow, cx: &Cx<'_>) -> El {
                         .truncate()
                         .min_w(0.0)
                         .font(theme.ui_semibold(kit))
-                        .color(theme.ink),
+                        .color(ink),
                 )
                 .child(
                     text(pattern.reference_label())
@@ -442,48 +459,44 @@ fn pattern_row(index: usize, pattern: &PatternRow, cx: &Cx<'_>) -> El {
                 ),
         )
         .child(
-            text(pattern.link.url_template.clone())
+            text(pattern.shown_template())
                 .key(format!("{key}-template"))
                 .w_full()
                 .truncate()
                 .font(theme.mono_small(kit))
-                .color(theme.ink_secondary),
+                .color(second),
         )
-        .child(
-            text(makes)
-                .key(format!("{key}-detail"))
-                .w_full()
-                .wrap_anywhere()
-                .font(theme.small(kit))
-                .color(color),
-        );
-    let (edited, removed) = (prefix.clone(), prefix.clone());
-    let line = row()
+        .child(detail);
+    let mut line = row()
         .key(key.clone())
         .w_full()
         .py(10.0)
         .gap(10.0)
         .center_y()
-        .child(words)
-        .child(icon_button(
-            format!("{key}-edit"),
-            format!("Edit {prefix}"),
-            &EDIT,
-            cx,
-            move |st: &mut AppState| st.edit_pattern(&edited),
-        ))
-        .child(icon_button(
-            format!("{key}-remove"),
-            format!("Remove {prefix}…"),
-            &REMOVE,
-            cx,
-            move |st: &mut AppState| st.ask_remove_pattern(&removed),
-        ));
-    let asking = ui
-        .confirm_remove
-        .as_deref()
-        .is_some_and(|asked| asked.eq_ignore_ascii_case(&prefix));
-    let Some(question) = asking.then(|| ui.form.remove_question(&prefix)).flatten() else {
+        .child(words);
+    let question = ui.form.remove_question(&pattern.id);
+    if pattern.can_edit() {
+        let (edited, removed) = (pattern.id.clone(), pattern.id.clone());
+        // One that is asked about first says so.
+        let asks = if question.is_some() { "…" } else { "" };
+        line = line
+            .child(icon_button(
+                format!("{key}-edit"),
+                format!("Edit {prefix}"),
+                &EDIT,
+                cx,
+                move |st: &mut AppState| st.edit_pattern(&edited),
+            ))
+            .child(icon_button(
+                format!("{key}-remove"),
+                format!("Remove {prefix}{asks}"),
+                &REMOVE,
+                cx,
+                move |st: &mut AppState| st.remove_pattern(&removed),
+            ));
+    }
+    let asking = ui.confirm_remove.as_ref() == Some(&pattern.id);
+    let Some(question) = question.filter(|_| asking) else {
         return line;
     };
     // The answer is at the leading edge, away from the button that asked: a second click in
@@ -563,7 +576,10 @@ fn pattern_card(cx: &Cx<'_>) -> El {
         .as_ref()
         .filter(|notice| notice.is_error())
         .map(|notice| notice.text.clone());
-    let message = match (form.draft_problem().or(refused), form.draft_note()) {
+    let message = match (
+        form.draft_problem().or(refused),
+        form.draft_note(&cx.config().issue_links),
+    ) {
         (Some(problem), _) => Some((problem, Tone::Problem)),
         (None, Some(note)) => Some((note, Tone::Warn)),
         (None, None) => None,

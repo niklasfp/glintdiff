@@ -30,6 +30,11 @@ pub(crate) const RESET_DIALOG_KEY: &str = "settings-reset-dialog";
 pub(crate) const UNDO_KEY: &str = "settings-undo";
 /// Key of the line that says how many settings are not saved.
 pub(crate) const NOT_SAVED_KEY: &str = "settings-not-saved";
+/// What **Reset these** does.
+const RESET_NOTE: &str = "They apply at once, and their lines leave config.toml.";
+/// The same where a page also lists what is no setting.
+const RESET_NOTE_OF_PATTERNS: &str = "They apply at once, and their lines leave config.toml. The \
+     patterns of the open repository stay.";
 /// How many changed settings that question names.
 const NAMED_IN_QUESTION: usize = 12;
 
@@ -1643,10 +1648,14 @@ pub(crate) fn mount_reset_question(
         )
         .child(names)
         .child(
-            text("They apply at once, and their lines leave config.toml.")
-                .wrap_anywhere()
-                .font(theme.small(kit))
-                .color(theme.muted),
+            text(match section {
+                SettingsSection::Patterns => RESET_NOTE_OF_PATTERNS,
+                _ => RESET_NOTE,
+            })
+            .key("settings-reset-note")
+            .wrap_anywhere()
+            .font(theme.small(kit))
+            .color(theme.muted),
         )
         .child(
             row()

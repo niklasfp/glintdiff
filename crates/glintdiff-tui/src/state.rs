@@ -16,7 +16,7 @@ use glintdiff_core::assistant_setup::AGENT_CHANGED_MESSAGE;
 use glintdiff_core::ast::{
     AstLanguage, AstSymbol, ChangedSymbol, SyntaxSpan, extract_identifier_at, tokenize_lines,
 };
-use glintdiff_core::autolink_settings::{self, ImportReport, PatternChange, PatternScope};
+use glintdiff_core::autolink_settings::{self, PatternChange, PatternScope};
 use glintdiff_core::classify::TriageBucket;
 use glintdiff_core::comment_fold;
 use glintdiff_core::comment_labels::{LabelPick, LabelSet};
@@ -85,7 +85,7 @@ pub use crate::history_view::NavSubView;
 use crate::links::LinkState;
 use crate::preview::{ImageKey, PictureSide, PreparedImage, PreviewState};
 use crate::queue_view::{QueueEffect, QueueMsg, QueuePanel};
-use crate::settings::{LabelCursor, PatternRequest, SettingsOverlayState, SettingsSection};
+use crate::settings::{LabelCursor, PatternCursor, SettingsOverlayState, SettingsSection};
 use crate::symbols_view::SymbolFilterMsg;
 use crate::theme::{ColorSupport, TuiTheme};
 use glintdiff_core::review_queue::view_settings::{SavedViews, ViewForm};
@@ -712,8 +712,8 @@ pub enum Effect {
     MarkCrashReportsRead(Vec<std::path::PathBuf>),
     /// Store the reviewer's choice of primary issue for this review.
     SetIssuePin(IssuePin),
-    /// Read the repository's issue tracker patterns into the open Settings dialog. Reads the
-    /// review database only.
+    /// Read the patterns of the repository and its host into the open Settings dialog. Reads
+    /// the review database only.
     LoadPatterns,
     /// Read the worktrees trusted for Code Mode into the open Settings dialog, on a thread of
     /// their own ([`Msg::TrustedAnswered`]). `opening` when the dialog has just opened.
@@ -725,11 +725,11 @@ pub enum Effect {
     StopTrusting {
         path: PathBuf,
     },
-    /// Write a change to the stored issue tracker patterns, then reload the review's links.
+    /// Write a change to the patterns of the repository, then read the review's links again.
     ApplyPatternChange(PatternChange),
-    /// Copy the GitHub repository's autolink references into the stored patterns, on the
-    /// worker thread. Emitted only when the import row is activated.
-    ImportPatterns,
+    /// The settings have other issue links: hand them to the worker, which reads the review's
+    /// links again. Asks no host.
+    UseIssueLinks,
     /// Check GitHub Releases for a newer Ed25519-signed release on a background thread.
     CheckForUpdates {
         seq: u64,
@@ -1075,10 +1075,6 @@ pub struct AppModel {
     pub stats: StatsProgress,
     /// Some row has no line counts to show yet: the totals in the header are of the others.
     pub counts_missing: bool,
-    /// Whether an import of issue tracker patterns is with the worker. Kept here, not in the
-    /// Settings dialog, so that closing and reopening Settings neither hides a running import
-    /// nor lets a second one start.
-    pub pattern_import_running: bool,
     /// Current state of signed release update checks (shared wording from `glintdiff-core`).
     pub update_status: glintdiff_core::updates::UpdateStatus,
     /// The channel `update_status` is about, once a check was asked for.
@@ -1205,9 +1201,9 @@ impl AppModel {
     }
 
     /// The external work on its way, the one that started first first: the Review Queue's
-    /// run, a pull request being opened, a sync, a publish, a thread action and an import of
-    /// issue tracker patterns. Worked out from the state that says each is on its way, so an
-    /// activity is gone as soon as its answer, failure or cancellation is in.
+    /// run, a pull request being opened, a sync, a publish and a thread action. Worked out
+    /// from the state that says each is on its way, so an activity is gone as soon as its
+    /// answer, failure or cancellation is in.
     pub fn activities(&self) -> Vec<Activity> {
         let mut out = Vec::new();
         if let Some(activity) = self.queue.queue.activity() {
@@ -1237,9 +1233,6 @@ impl AppModel {
         }
         if let Some(pending) = self.thread_actions.running() {
             out.push(Activity::thread_action(&pending.action));
-        }
-        if self.pattern_import_running {
-            out.push(Activity::importing_patterns());
         }
         if matches!(
             self.update_status,
@@ -1728,7 +1721,9 @@ impl AppModel {
         let listed_now = listed.is_none();
         let (entries, summary) = listed.unwrap_or_default();
         let all_comments = ws.store.list_comments(ws.session.id, None)?;
-        let external = ws.load_cached_external_context().unwrap_or_default();
+        let external = ws
+            .load_cached_external_context(&config.issue_links)
+            .unwrap_or_default();
         let mut assistant = AssistantChat::default();
         assistant.proposals = ws
             .store
@@ -1880,7 +1875,6 @@ impl AppModel {
             changes_loading: listed_now,
             stats: StatsProgress::default(),
             counts_missing: false,
-            pattern_import_running: false,
             update_status: glintdiff_core::updates::UpdateStatus::Idle,
             update_channel: None,
             update_check_seq: 0,
@@ -4503,31 +4497,21 @@ impl AppModel {
             .citations(|path| self.entries.iter().any(|e| e.stat.path == path))
     }
 
-    /// Reads the repository's issue tracker patterns into the open Settings dialog: when it
-    /// opens, when its patterns section is entered, and after an import. Reads the review
+    /// Reads the patterns of the repository and its host into the open Settings dialog: when it
+    /// opens, when its issue links section is entered, and after a sync. Reads the review
     /// database and the repository's Git configuration only.
     pub fn load_patterns(&mut self, workspace: &ReviewWorkspace) {
-        let scope = PatternScope::of(workspace, &self.config);
         if let Overlay::Settings(st) = &mut self.overlay {
-            // With no patterns listed before, the cursor was on "Add pattern" only because
-            // that was the first row: it stays on the first row.
-            let on_first_row = st.patterns.rows().is_empty() && st.field_index == 0;
-            st.update_patterns(|patterns| {
-                patterns.scope = scope;
-                patterns.reload(&workspace.store);
-            });
-            if on_first_row {
-                st.field_index = 0;
-            }
+            st.update_patterns(|patterns, _| patterns.reload(workspace, &self.config));
         }
     }
 
-    /// Writes a change to the stored issue tracker patterns and shows what happened in the
+    /// Writes a change to the patterns of the repository and shows what happened in the
     /// Settings section, or on the status line when Settings is no longer open. Returns
     /// whether the stored patterns changed, so that the review's links are read again.
     pub fn commit_pattern_change(&mut self, store: &ReviewStore, change: &PatternChange) -> bool {
         if let Overlay::Settings(st) = &mut self.overlay {
-            return st.update_patterns(|patterns| patterns.commit(store, change));
+            return st.update_patterns(|patterns, _| patterns.commit(store, change));
         }
         match change.apply(store) {
             Ok(message) => {
@@ -4893,9 +4877,9 @@ pub enum Msg {
         key: ImageKey,
         result: Result<PreparedImage, String>,
     },
-    /// The import of issue tracker patterns ended: what it did, or why nothing was imported.
-    WorkerPatternsImported {
-        outcome: Result<ImportReport, String>,
+    /// The review's pull request and issues with the links the patterns make now.
+    WorkerLinksLoaded {
+        external: Box<ExternalReviewContext>,
     },
     WorkerError {
         seq: u64,
@@ -5047,6 +5031,9 @@ fn settings_saved(model: &mut AppModel, saved: AppConfig, message: String) -> Ve
     let queue_was_on = model.config.review_queue.enabled;
     let github_changed = model.config.github != saved.github;
     let agent_changed = model.config.assistant.agent() != saved.assistant.agent();
+    if model.config.issue_links != saved.issue_links {
+        effects.push(Effect::UseIssueLinks);
+    }
     model.config = saved.clone();
     model.follow_update_channel();
     model.comment_labels = model.config.comments.labels();
@@ -5121,14 +5108,6 @@ fn line_refusal_in(
         .part
         .new_line_comment_refusal(side?, head, row)
         .map(str::to_string)
-}
-
-/// The effect that carries out what an action in the Settings patterns section asked for.
-fn pattern_effect(request: PatternRequest) -> Effect {
-    match request {
-        PatternRequest::Apply(change) => Effect::ApplyPatternChange(change),
-        PatternRequest::Import => Effect::ImportPatterns,
-    }
 }
 
 /// The view "Next in Review Queue" goes on in, when the review on screen is the pull request
@@ -5712,6 +5691,10 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 format!(" · {}", report.warnings[0])
             };
             model.set_external(report.context);
+            // It also read the patterns of the host, which an open Settings dialog lists.
+            if matches!(model.overlay, Overlay::Settings(_)) {
+                effects.push(Effect::LoadPatterns);
+            }
             let closed = close_publish_dialog_of_another(model, model.session_id);
             model.status_message =
                 closed.or_else(|| Some(format!("Synced {pr_part}, {issue_part}{warn_suffix}")));
@@ -5774,25 +5757,8 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             }
             return effects;
         }
-        Msg::WorkerPatternsImported { outcome } => {
-            model.pattern_import_running = false;
-            let changed = if let Overlay::Settings(st) = &mut model.overlay {
-                let changed = st.patterns.finish_import(outcome);
-                effects.push(Effect::LoadPatterns);
-                changed
-            } else {
-                // Settings was closed while the import ran: say it where it is seen.
-                let (message, changed) = match outcome {
-                    Ok(report) => (report.message, report.changed),
-                    Err(message) => (message, false),
-                };
-                model.status_message = Some(message);
-                changed
-            };
-            // The links and the primary issue come from the stored patterns.
-            if changed {
-                effects.push(Effect::RequestReload);
-            }
+        Msg::WorkerLinksLoaded { external } => {
+            model.set_external(*external);
             return effects;
         }
         Msg::UpdateCheckFinished { seq, result } => {
@@ -5923,7 +5889,6 @@ fn reduce(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
             if task == WorkerTask::Open {
                 // The worker has stopped: nothing it was asked for will be answered.
                 model.thread_actions.stopped();
-                model.pattern_import_running = false;
             }
             if matches!(task, WorkerTask::Sync | WorkerTask::Open) {
                 model.syncing_external = false;
@@ -8628,7 +8593,7 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 // Only Enter removes; Esc keeps the pattern and every other key waits.
                 match msg {
                     Msg::OverlayConfirm => {
-                        effects.extend(st.confirm_remove_pattern().map(pattern_effect));
+                        effects.extend(st.confirm_remove_pattern().map(Effect::ApplyPatternChange));
                     }
                     Msg::OverlayCancel | Msg::Quit => st.confirm_remove = None,
                     _ => {}
@@ -8741,31 +8706,31 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 Msg::SettingsRevertField if st.selected_trusted().is_some() => {
                     model.status_message = Some(trusted_worktrees::RESET_NOTE.to_string());
                 }
-                // The patterns section is outside the draft: its keys write to the
-                // repository, or say why the draft's own actions do nothing here.
+                // Of the issue links, the patterns of the repository are outside the draft:
+                // their keys write to it, or say why the draft's own actions do nothing there.
                 Msg::MoveLeft | Msg::MoveRight if st.section == SettingsSection::Patterns => {
-                    effects.extend(st.toggle_pattern_reference().map(pattern_effect));
+                    effects.extend(st.step_pattern().map(Effect::ApplyPatternChange));
+                    st.revalidate(model);
                 }
-                Msg::OverlayConfirm | Msg::SelectOrActivate
-                    if st.section == SettingsSection::Patterns =>
+                Msg::SettingsResetField
+                    if matches!(st.pattern_cursor(), Some(PatternCursor::Pattern(_))) =>
                 {
-                    let request = st.activate_pattern();
-                    if request == Some(PatternRequest::Import) {
-                        model.pattern_import_running = true;
-                    }
-                    effects.extend(request.map(pattern_effect));
+                    st.remove_pattern();
+                    st.revalidate(model);
                 }
-                Msg::SettingsResetField if st.section == SettingsSection::Patterns => {
-                    if !st.ask_remove_pattern() {
-                        model.status_message =
-                            Some("Move to a pattern to remove it with d.".to_string());
-                    }
+                Msg::SettingsResetField
+                    if st.pattern_cursor()
+                        == Some(PatternCursor::Add(PatternScope::Repository)) =>
+                {
+                    model.status_message =
+                        Some("Move to a pattern to remove it with d.".to_string());
                 }
-                Msg::SettingsRevertField if st.section == SettingsSection::Patterns => {
+                Msg::SettingsRevertField
+                    if st
+                        .pattern_cursor()
+                        .is_some_and(|cursor| cursor.row_setting().is_none()) =>
+                {
                     model.status_message = Some(autolink_settings::REVERT_NOTE.to_string());
-                }
-                Msg::SettingsResetSection if st.section == SettingsSection::Patterns => {
-                    model.status_message = Some(autolink_settings::RESET_NOTE.to_string());
                 }
                 // The comment labels are one setting of the draft; these keys change the
                 // label under the cursor. A refusal (a built-in label) is said in the section.
@@ -8855,10 +8820,15 @@ fn handle_overlay_msg(model: &mut AppModel, msg: Msg) -> Vec<Effect> {
                 Msg::SettingsResetSection => {
                     st.reset_section(model);
                     model.apply_settings_preview(&st.draft, &mut effects);
-                    model.status_message = Some(format!(
+                    let mut said = format!(
                         "{} reset to defaults (press s to save).",
                         st.section.label()
-                    ));
+                    );
+                    if st.section == SettingsSection::Patterns {
+                        said.push(' ');
+                        said.push_str(autolink_settings::RESET_NOTE);
+                    }
+                    model.status_message = Some(said);
                 }
                 Msg::SettingsResetDefaults => {
                     st.reset_to_defaults(model);

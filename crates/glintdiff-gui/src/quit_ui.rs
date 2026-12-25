@@ -14,6 +14,7 @@
 //!   `QuitReason::Update`) cancels any running assistant turn and calls `tx.quit()`.
 
 use glintdiff_core::assistant::runner::AssistantRunners;
+use glintdiff_core::autolink_settings::PatternScope;
 use rune::{El, Key, KeyEvent, QuitReason, QuitResponse, TextEdit, Tx};
 use rune_kit::Kit;
 
@@ -129,6 +130,11 @@ impl AppState {
         let mut drafts = self.unsaved_drafts();
         let unfinished = self.settings.unfinished(&self.app_config);
         drafts.extend(unfinished.into_iter().map(Unsaved::named));
+        if self.patterns_ui.writes(PatternScope::AllRepositories) {
+            drafts.push(Unsaved::named(
+                "An issue link pattern in Settings that is not added yet",
+            ));
+        }
         let answered = self.quit_answer.is_some();
         if !answered && self.settings.writes.is_writing() {
             drafts.push(Unsaved::named(

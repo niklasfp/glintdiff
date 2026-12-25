@@ -37,8 +37,10 @@ pub enum Section {
     /// The Review Queue: its switch and refresh interval, the view Home opens on and the
     /// views (`[[review_queue.views]]`, edited through [`crate::review_queue::view_settings`]).
     QueueViews,
-    /// The repository's issue tracker patterns ([`crate::autolink_settings`]). The one section
-    /// that is not part of `config.toml`: see [`Section::tracks_changes`].
+    /// Issue links (`[issue_links]`, [`crate::autolink_settings`]). The section also lists the
+    /// patterns of the repository under review, which are data of its `.git/glintdiff.db`: a
+    /// change to them is stored when it is made, they have no [`SettingId`], no change marker
+    /// and no count, and Save, Cancel, Reset Section and Reset to Defaults leave them alone.
     Patterns,
     Assistant,
 }
@@ -55,17 +57,6 @@ impl Section {
         Self::Patterns,
         Self::Assistant,
     ];
-
-    /// Whether the section's rows are settings in the draft: compared with their default and
-    /// saved values, counted, written by Save and put back by Cancel and the reset actions.
-    ///
-    /// False for [`Section::Patterns`] only. Its rows are data of the repository in
-    /// `.git/glintdiff.db`, a change to them is stored when it is made, and they have no
-    /// [`SettingId`], no change marker and no count. Save, Cancel, Reset Section and Reset to
-    /// Defaults leave them alone.
-    pub fn tracks_changes(self) -> bool {
-        self != Self::Patterns
-    }
 }
 
 /// One row of Settings. `Display` prints its config path (`ui.theme`,
@@ -113,6 +104,12 @@ pub enum SettingId {
     ReviewQueueViews,
     /// The view the desktop app's Home opens on (`[review_queue] home_view`).
     ReviewQueueHomeView,
+    /// The issue link patterns for all repositories, as one list: added, removed or changed, it
+    /// is one change.
+    IssueLinkPatterns,
+    /// Whether a sync reads the link patterns of the repository's host
+    /// (`[issue_links] from_host`).
+    IssueLinksFromHost,
     /// A row of a provider connection form. Only rows the form currently shows have a state.
     Provider(ProviderKind, SetupField),
     /// A row of the assistant setup form. Only rows the chosen backend shows have a state.
@@ -121,7 +118,7 @@ pub enum SettingId {
 
 /// Settings that are a single config value, in display order. Provider rows are not listed
 /// here because which of them exist depends on the chosen connection method.
-const PLAIN_SETTINGS: [SettingId; 29] = [
+const PLAIN_SETTINGS: [SettingId; 31] = [
     SettingId::UpdatesCheck,
     SettingId::UpdatesChannel,
     SettingId::RememberRecent,
@@ -151,6 +148,8 @@ const PLAIN_SETTINGS: [SettingId; 29] = [
     SettingId::ReviewQueueRefresh,
     SettingId::ReviewQueueViews,
     SettingId::ReviewQueueHomeView,
+    SettingId::IssueLinkPatterns,
+    SettingId::IssueLinksFromHost,
 ];
 
 impl SettingId {
@@ -182,6 +181,7 @@ impl SettingId {
             | Self::ReviewQueueRefresh
             | Self::ReviewQueueViews
             | Self::ReviewQueueHomeView => Section::QueueViews,
+            Self::IssueLinkPatterns | Self::IssueLinksFromHost => Section::Patterns,
             Self::Provider(..) => Section::Providers,
             Self::Assistant(..) => Section::Assistant,
         }
@@ -268,6 +268,8 @@ impl fmt::Display for SettingId {
             Self::CommentLabels => "comments.labels",
             Self::ReviewQueueViews => "review_queue.views",
             Self::ReviewQueueHomeView => "review_queue.home_view",
+            Self::IssueLinkPatterns => "issue_links.patterns",
+            Self::IssueLinksFromHost => "issue_links.from_host",
             Self::Provider(kind, field) => {
                 return write!(f, "{}.{}", kind.key(), field.key().replace('-', "_"));
             }
@@ -845,8 +847,7 @@ impl ChangeTracker {
         }
     }
 
-    /// Resets every setting and table entry of one section to its default. A section that
-    /// does not [track changes](Section::tracks_changes) is left as it is, and settings outside
+    /// Resets every setting and table entry of one section to its default. Settings outside
     /// this tracker's [`Scope`] (such as `[ui.animations]` under [`Scope::Terminal`]) are left
     /// untouched.
     pub fn reset_section(
@@ -889,8 +890,7 @@ impl ChangeTracker {
                 *providers = ProviderSetups::from_config(draft);
             }
             Section::Assistant => draft.assistant = AssistantConfig::default(),
-            // Outside the draft: there is nothing here to reset.
-            Section::Patterns => {}
+            Section::Patterns => draft.issue_links = self.default.issue_links.clone(),
         }
     }
 
@@ -1006,6 +1006,8 @@ fn same_setting(id: SettingId, a: &AppConfig, b: &AppConfig) -> bool {
         SettingId::ReviewQueueHomeView => {
             a.review_queue.home_view.trim() == b.review_queue.home_view.trim()
         }
+        SettingId::IssueLinkPatterns => a.issue_links.patterns == b.issue_links.patterns,
+        SettingId::IssueLinksFromHost => a.issue_links.from_host == b.issue_links.from_host,
         // Provider rows are compared through their forms.
         SettingId::Provider(..) => true,
         SettingId::Assistant(field) => same_assistant_field(&a.assistant, &b.assistant, field),
@@ -1140,6 +1142,10 @@ fn copy_setting(
         }
         SettingId::EditorCommand => draft.editor.command = from.editor.command.clone(),
         SettingId::CommentLabels => draft.comments.labels = from.comments.labels.clone(),
+        SettingId::IssueLinkPatterns => {
+            draft.issue_links.patterns = from.issue_links.patterns.clone();
+        }
+        SettingId::IssueLinksFromHost => draft.issue_links.from_host = from.issue_links.from_host,
         SettingId::ReviewQueueViews => {
             // Home's view goes along: a view the copy renames back is followed, one it takes
             // away is let go of.
@@ -1251,6 +1257,12 @@ fn value_label(id: SettingId, config: &AppConfig, providers: &ProviderSetups) ->
             1 => "1 custom label".to_string(),
             n => format!("{n} custom labels"),
         },
+        SettingId::IssueLinkPatterns => match config.issue_links.patterns.len() {
+            0 => "no patterns".to_string(),
+            1 => "1 pattern".to_string(),
+            n => format!("{n} patterns"),
+        },
+        SettingId::IssueLinksFromHost => on_off(config.issue_links.from_host),
         SettingId::ReviewQueueViews => match config.review_queue.views.len() {
             0 => "the built-in views".to_string(),
             1 => "1 view".to_string(),
@@ -1608,7 +1620,6 @@ mod tests {
         let id = SettingId::CommentLabels;
         assert_eq!(id.to_string(), "comments.labels");
         assert_eq!(id.section(), Section::Comments);
-        assert!(Section::Comments.tracks_changes());
         assert_eq!(
             state_of(&tracker, &draft, &providers, id),
             SettingState::Modified
@@ -2050,7 +2061,6 @@ mod tests {
         assert_eq!(SettingId::ReviewQueueRefresh.section(), Section::QueueViews);
         assert_eq!(SettingId::Theme.section(), Section::Appearance);
         assert_eq!(SettingId::InspectorOpen.section(), Section::Appearance);
-        assert!(Section::General.tracks_changes());
 
         let mut saved = AppConfig::default();
         saved.updates.check = UpdateCheckMode::Auto;
@@ -2350,27 +2360,36 @@ mod tests {
     }
 
     #[test]
-    fn the_patterns_section_is_outside_the_draft() {
-        // Every other section tracks changes; patterns live in the repository's database.
-        for section in Section::ALL {
-            assert_eq!(section.tracks_changes(), section != Section::Patterns);
+    fn issue_links_are_two_settings_of_their_section() {
+        let (patterns, from_host) = (SettingId::IssueLinkPatterns, SettingId::IssueLinksFromHost);
+        for id in [patterns, from_host] {
+            assert_eq!(id.section(), Section::Patterns, "{id}");
         }
-
+        let link = crate::autolinks::link("PROJ-", "https://x.example/<num>", false);
         let mut saved = AppConfig::default();
-        saved.ui.fonts.code.size = 14.0;
-        saved.github.host = Some("ghe.example.com".to_string());
+        saved.issue_links.store(&link).unwrap();
         let (tracker, mut draft, mut providers) = opened_on(&saved);
-        draft.diff.context_lines = 9;
+        assert_eq!(
+            state_of(&tracker, &draft, &providers, patterns),
+            SettingState::Modified
+        );
+        assert_eq!(tracker.saved_value_label(patterns), "1 pattern");
 
-        // No row of it is ever counted, whatever the draft holds.
-        let changes = tracker.changes(&draft, &providers);
-        assert_eq!(changes.counts(Section::Patterns), Counts::default());
-        assert_eq!(changes.entries(Section::Patterns).count(), 0);
-
-        // Resetting it changes nothing in the draft or the provider forms.
-        let before = (draft.clone(), providers.clone());
+        draft.issue_links.remove("PROJ-");
+        draft.issue_links.from_host = false;
+        assert_eq!(
+            tracker
+                .changes(&draft, &providers)
+                .counts(Section::Patterns),
+            Counts {
+                modified: 0,
+                unsaved: 2
+            }
+        );
+        tracker.revert_to_saved(&mut draft, &mut providers, patterns);
+        assert_eq!(draft.issue_links.patterns, saved.issue_links.patterns);
         tracker.reset_section(&mut draft, &mut providers, Section::Patterns);
-        assert_eq!((draft, providers), before);
+        assert!(draft.issue_links.is_default());
     }
 
     #[test]

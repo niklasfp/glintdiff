@@ -206,6 +206,7 @@ fn defaults() -> Table {
     let config = AppConfig::default();
     let mut table = as_table(&config);
     for (name, section) in [
+        ("issue_links", Table::try_from(&config.issue_links)),
         ("review_queue", Table::try_from(&config.review_queue)),
         ("updates", Table::try_from(&config.updates)),
     ] {

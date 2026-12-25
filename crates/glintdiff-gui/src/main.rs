@@ -12,6 +12,7 @@
 
 use std::sync::atomic::AtomicBool;
 
+use glintdiff_core::assistant::ToolSettings;
 use glintdiff_core::cli_args::ReviewSelection;
 use glintdiff_core::config::{AppConfig, Renderer};
 use glintdiff_core::config_paths::ConfigPaths;
@@ -179,11 +180,8 @@ fn main() {
         // Headless: serve the review tools over stdio and never open a window.
         let stdin = std::io::stdin();
         let stdout = std::io::stdout();
-        let (labels, warnings) = ConfigPaths::resolve()
-            .load()
-            .unwrap_or_default()
-            .comments
-            .label_set();
+        let config = ConfigPaths::resolve().load().unwrap_or_default();
+        let (labels, warnings) = config.comments.label_set();
         for warning in warnings {
             eprintln!("warning: {warning}");
         }
@@ -191,7 +189,10 @@ fn main() {
             &cfg.repo_path,
             cfg.cli_base.as_deref(),
             &cfg.target,
-            &labels,
+            &ToolSettings {
+                labels,
+                links: config.issue_links,
+            },
             std::io::BufReader::new(stdin.lock()),
             stdout.lock(),
         ) {

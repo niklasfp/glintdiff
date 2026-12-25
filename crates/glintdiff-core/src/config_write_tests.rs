@@ -56,6 +56,9 @@ fn everything() -> AppConfig {
         "x-team" = "a b"
         [comments]
         labels = [{ name = "todo", icon = "x" }, "kept as written"]
+        [issue_links]
+        from_host = false
+        patterns = [{ key_prefix = "PROJ-", url_template = "https://x.example/<num>" }, 7]
         [review_queue]
         enabled = false
         home_view = "Mine"
@@ -843,4 +846,78 @@ fn no_arguments_and_an_empty_list_of_them_are_the_same_server() {
             text.replace("\"v\"", "\"w\"")
         );
     }
+}
+
+fn pattern(prefix: &str, host: &str) -> crate::autolinks::Autolink {
+    crate::autolinks::link(prefix, &format!("https://{host}.example/<num>"), false)
+}
+
+#[test]
+fn a_first_change_of_the_issue_links_writes_its_own_key_only() {
+    let (_dir, paths, file) = scratch("# mine\n[diff]\ncontext_lines = 5 # five\n");
+    paths
+        .update(|config| {
+            config.issue_links.store(&pattern("PROJ-", "jira")).unwrap();
+            true
+        })
+        .unwrap();
+    let text = fs::read_to_string(&file).unwrap();
+    assert_eq!(
+        text,
+        "# mine\n[diff]\ncontext_lines = 5 # five\n\n[[issue_links.patterns]]\n\
+         key_prefix = \"PROJ-\"\nis_alphanumeric = false\n\
+         url_template = \"https://jira.example/<num>\"\n"
+    );
+    paths
+        .update(|config| {
+            config.issue_links.from_host = false;
+            true
+        })
+        .unwrap();
+    let read = paths.load().unwrap().issue_links;
+    assert!(!read.from_host);
+    assert_eq!(read.read(), [(pattern("PROJ-", "jira"), None)]);
+}
+
+#[test]
+fn two_apps_change_different_patterns_and_both_changes_stay() {
+    let (_dir, paths, file) = scratch(
+        "[[issue_links.patterns]] # the tracker\nkey_prefix = \"A-\"\n\
+         url_template = \"https://a.example/<num>\"\nnote = \"mine\"\n\n\
+         [[issue_links.patterns]]\nkey_prefix = \"B-\"\n\
+         url_template = \"https://b.example/<num>\"\n",
+    );
+    let known = paths.load().unwrap();
+    // Another app adds one, and takes the first away and puts it last.
+    paths
+        .update(|config| {
+            config.issue_links.store(&pattern("C-", "c")).unwrap();
+            config.issue_links.patterns.rotate_left(1);
+            true
+        })
+        .unwrap();
+    let mut mine = known.clone();
+    mine.issue_links.store(&pattern("a-", "new")).unwrap();
+    mine.issue_links.store(&pattern("D-", "d")).unwrap();
+    let written = paths.write(&ConfigChanges::between(&known, &mine)).unwrap();
+    let mut links: Vec<_> = written.config.issue_links.read();
+    links.sort_by_key(|(link, _)| link.key_prefix.to_lowercase());
+    let read: Vec<_> = links
+        .iter()
+        .map(|(link, _)| (link.key_prefix.as_str(), link.url_template.as_str()))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            ("a-", "https://new.example/<num>"),
+            ("B-", "https://b.example/<num>"),
+            ("C-", "https://c.example/<num>"),
+            ("D-", "https://d.example/<num>"),
+        ]
+    );
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(
+        text.contains("# the tracker") && text.contains("note = \"mine\""),
+        "{text}"
+    );
 }

@@ -561,7 +561,9 @@ fn a_pull_request_is_reviewed_from_its_head_tree_not_the_working_tree() {
     );
 
     // The pull request is cached for the session, so the PR tab and publishing have it.
-    let external = ws.load_cached_external_context().unwrap();
+    let external = ws
+        .load_cached_external_context(&Default::default())
+        .unwrap();
     let pr = external.pull_request.expect("cached pull request");
     assert_eq!(
         (pr.number, pr.title.as_str()),
@@ -574,7 +576,7 @@ fn a_pull_request_is_reviewed_from_its_head_tree_not_the_working_tree() {
     assert_ne!(branch.session.id, ws.session.id);
     assert!(
         branch
-            .load_cached_external_context()
+            .load_cached_external_context(&Default::default())
             .unwrap()
             .pull_request
             .is_none()
@@ -671,7 +673,9 @@ fn issues_are_deduced_from_the_pull_request_never_from_the_review_name() {
 
     // The branch that names the issue is the pull request's head branch. "PR #1 (origin)" is
     // the review's name: nothing in it is a reference.
-    let external = ws.load_cached_external_context().unwrap();
+    let external = ws
+        .load_cached_external_context(&Default::default())
+        .unwrap();
     let keys: Vec<&str> = external.references.iter().map(|r| r.key.as_str()).collect();
     assert_eq!(keys, ["PROJ-9"]);
     assert_eq!(external.references[0].sources, [ReferenceSource::Branch]);
@@ -726,7 +730,7 @@ fn publishing_from_a_pull_request_review_targets_that_pull_request_and_the_commi
     // The request is for the cached pull request's number, pinned to the commit that was
     // read: the author may have pushed since.
     let pr = ws
-        .load_cached_external_context()
+        .load_cached_external_context(&Default::default())
         .unwrap()
         .pull_request
         .unwrap();
@@ -1059,7 +1063,7 @@ fn a_sync_refreshes_the_cached_pull_request_and_reports_new_commits_without_fetc
     assert_eq!(pr.title, "feat: the answer is 42 (v2)");
     assert_eq!(moved, None);
     let cached = ws
-        .load_cached_external_context()
+        .load_cached_external_context(&Default::default())
         .unwrap()
         .pull_request
         .unwrap();

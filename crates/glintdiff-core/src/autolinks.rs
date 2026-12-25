@@ -174,7 +174,6 @@ pub fn parse_github_json(text: &str) -> Result<Vec<Autolink>> {
     })
 }
 
-#[cfg(test)]
 pub(crate) fn link(prefix: &str, template: &str, alnum: bool) -> Autolink {
     Autolink {
         key_prefix: prefix.to_string(),

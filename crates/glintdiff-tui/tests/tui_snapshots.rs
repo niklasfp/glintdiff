@@ -140,7 +140,9 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
                 ws.reload(model.cli_base.as_deref()).unwrap();
                 let (entries, summary) = ws.load_file_entries().unwrap();
                 let all_comments = ws.store.list_comments(ws.session.id, None).unwrap();
-                let external = ws.load_cached_external_context().unwrap_or_default();
+                let external = ws
+                    .load_cached_external_context(&model.config.issue_links)
+                    .unwrap_or_default();
                 let next = update(
                     model,
                     Msg::WorkerReloaded {
@@ -466,15 +468,24 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
             Effect::LoadTrusted { .. } | Effect::StopTrusting { .. } => {}
             Effect::ApplyPatternChange(change) => {
                 if model.commit_pattern_change(&ws.store, &change) {
-                    model.reload_seq += 1;
-                    apply_effects_sync(vec![Effect::RequestReload], model, ws);
+                    apply_effects_sync(vec![Effect::UseIssueLinks], model, ws);
                 }
+            }
+            Effect::UseIssueLinks => {
+                let external = ws
+                    .load_cached_external_context(&model.config.issue_links)
+                    .unwrap();
+                let external = Box::new(external);
+                let next = update(model, Msg::WorkerLinksLoaded { external });
+                apply_effects_sync(next, model, ws);
             }
             Effect::StartSearch { seq, request } => run_search(ws, model, seq, request),
             Effect::CancelSearch => {}
             // A network request on the worker thread: never run by a test.
             Effect::ListWorktrees { seq } => {
-                let resolver = ws.link_resolver(None, None).unwrap_or_default();
+                let resolver = ws
+                    .link_resolver(&model.config.issue_links, None, None)
+                    .unwrap_or_default();
                 let worktrees =
                     glintdiff_core::refs::list_worktrees(&ws.git, &resolver).unwrap_or_default();
                 let next = update(
@@ -487,8 +498,7 @@ fn apply_effects_sync(effects: Vec<Effect>, model: &mut AppModel, ws: &mut Revie
                 );
                 apply_effects_sync(next, model, ws);
             }
-            Effect::ImportPatterns
-            | Effect::OpenInEditor { .. }
+            Effect::OpenInEditor { .. }
             | Effect::OpenUrl(_)
             | Effect::FetchLinkCard(_)
             | Effect::OpenPullRequest { .. }
@@ -540,6 +550,7 @@ fn run_search(
         ws.context.workdir.clone(),
         None,
         model.target.clone(),
+        Default::default(),
     );
     worker.start_search(
         ws.git.clone(),
@@ -3095,6 +3106,7 @@ fn hunk_review_expand_context_whitespace_and_keymap_mapping() {
         dir.path().to_path_buf(),
         None,
         DiffTarget::BranchAndWorkingTree,
+        Default::default(),
     );
     worker.send(WorkerReq::Reload {
         seq: 1,
@@ -4201,7 +4213,7 @@ fn settings_fonts_section_snapshot_edits_and_terminal_note() {
     let screen = render_to_string(&mut model, 150, 44);
     assert!(
         screen.contains(
-            " General   Appearance   Diff   Labels   Editor   Providers   Queue   Patterns   Assistant "
+            " General   Appearance   Diff   Labels   Editor   Providers   Queue   Links   Assistant "
         ),
         "9 top-level tabs without a separate Fonts tab:\n{screen}"
     );
@@ -5598,7 +5610,7 @@ fn settings_have_no_motion_section_and_leave_the_desktop_only_settings_alone() {
     let screen = render_to_string(&mut model, 150, 36);
     assert!(
         screen.contains(
-            " General   Appearance   Diff   Labels   Editor   Providers   Queue   Patterns   Assistant "
+            " General   Appearance   Diff   Labels   Editor   Providers   Queue   Links   Assistant "
         ),
         "{screen}"
     );
@@ -5651,7 +5663,7 @@ fn settings_mark_modified_and_unsaved_rows_with_counts_reset_and_revert() {
     );
     assert!(fresh.contains("0 modified · 0 unsaved") && fresh.contains("Nothing to save"));
     assert!(fresh.contains(
-        " General   Appearance   Diff   Labels   Editor   Providers   Queue   Patterns   Assistant "
+        " General   Appearance   Diff   Labels   Editor   Providers   Queue   Links   Assistant "
     ));
     assert!(!fresh.contains('●') && !fresh.contains('✱'), "{fresh}");
     let _ = update(&mut model, Msg::OverlayCancel);
@@ -9781,7 +9793,7 @@ fn a_grown_terminal_leaves_the_help_scroll_at_its_new_bottom() {
 
 const TRACKER: &str = "https://tracker.example.com/browse/PROJ-<num>";
 
-/// Opens Settings on its issue tracker patterns section, applying the effects on the way.
+/// Opens Settings on its issue links section, applying the effects on the way.
 fn open_patterns_section(model: &mut AppModel, ws: &mut ReviewWorkspace) {
     let effects = update(model, Msg::OpenSettings);
     assert_eq!(
@@ -9797,6 +9809,20 @@ fn open_patterns_section(model: &mut AppModel, ws: &mut ReviewWorkspace) {
         settings_state(model).section,
         glintdiff_tui::SettingsSection::Patterns
     );
+}
+
+/// Moves the cursor past the rows for all repositories, to the first pattern of the repository.
+fn to_own_patterns(model: &mut AppModel) {
+    use glintdiff_core::issue_links::PatternSource;
+    use glintdiff_tui::settings::PatternCursor;
+
+    let on_own = |model: &AppModel| {
+        let cursor = settings_state(model).pattern_cursor();
+        matches!(cursor, Some(PatternCursor::Pattern(id)) if id.source == PatternSource::Repository)
+    };
+    while !on_own(model) {
+        assert!(update(model, Msg::MoveDown).is_empty());
+    }
 }
 
 fn settings_state(model: &AppModel) -> &glintdiff_tui::SettingsOverlayState {
@@ -9846,25 +9872,30 @@ fn settings_patterns_section_lists_adds_edits_and_removes_patterns() {
     let (_dir, mut ws) = issue_repo();
     let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
     open_patterns_section(&mut model, &mut ws);
+    to_own_patterns(&mut model);
 
-    // The section: where patterns live, the stored pattern, the two actions, no change marks.
+    // The section: the patterns for all repositories, then those of this one; no change marks.
     let screen = render_to_string(&mut model, 170, 44);
     assert!(
-        screen.contains(" Providers   Queue   Patterns   Assistant "),
+        screen.contains(" Providers   Queue   Links   Assistant "),
         "{screen}"
     );
     let body = settings_body_lines(&screen);
     assert_eq!(
-        body[..9],
+        body[..13],
         [
-            "   Only for acme/widgets: other repositories have patterns of their own.",
-            "   A change here applies at once: Save, Cancel and the reset actions do not touch patterns.",
+            "   All repositories",
+            "   These make links in every repository you open.",
+            "   No patterns for all repositories yet.",
+            "   Add pattern                    [Enter]   key prefix, then URL template",
+            "   Use the patterns of the repository's host [✓] On",
+            "     a sync also reads the link patterns set up for the repository on its host",
             "",
+            "   acme/widgets",
+            "   These make links in this repository only. They are stored at once: Save, Cancel and the resets leave them alone.",
             " ▸ PROJ-                          https://jira.example.com/browse/PROJ-<num>   Numeric",
             "     Enter: edit · ←/→: numeric or alphanumeric · d: remove (asks first)",
-            "",
             "   Add pattern                    [Enter]   key prefix, then URL template",
-            "   Import from acme/widgets on GitHub [Enter]   copies its autolink references, the patterns set up there; needs admin access",
             "",
         ],
         "{screen}"
@@ -9873,26 +9904,28 @@ fn settings_patterns_section_lists_adds_edits_and_removes_patterns() {
         screen.contains("0 modified · 0 unsaved") && screen.contains("[d: Remove pattern]"),
         "{screen}"
     );
-    assert!(!screen.contains("[D: Reset section]"), "{screen}");
     assert!(!screen.contains('●') && !screen.contains('✱'), "{screen}");
 
     // Add: Enter on "Add pattern" asks for the key prefix, then for the URL template.
     let _ = update(&mut model, Msg::MoveDown);
     assert!(update(&mut model, Msg::OverlayConfirm).is_empty());
     let (label, text, hint) = settings_prompt(&model);
-    assert_eq!(label, "Add a pattern · Key prefix");
+    assert_eq!(label, "Add a pattern for acme/widgets · Key prefix");
     assert_eq!(text, "");
     assert!(hint.ends_with("e.g. PROJ-"), "{hint}");
 
     // A prefix that cannot be stored is refused where it is typed.
     assert!(retype_and_confirm(&mut model, "SR E-").is_empty());
     let (label, text, hint) = settings_prompt(&model);
-    assert_eq!(label, "Add a pattern · Key prefix");
+    assert_eq!(label, "Add a pattern for acme/widgets · Key prefix");
     assert_eq!(text, "SR E-");
     assert_eq!(hint, "The key prefix must not contain whitespace.");
 
     assert!(retype_and_confirm(&mut model, "SRE-").is_empty());
-    assert_eq!(settings_prompt(&model).0, "Add a pattern · URL template");
+    assert_eq!(
+        settings_prompt(&model).0,
+        "Add a pattern for acme/widgets · URL template"
+    );
 
     // An invalid template is refused with the reason: no effect, nothing stored.
     assert!(retype_and_confirm(&mut model, "ftp://ops.example.com/<num>").is_empty());
@@ -9959,7 +9992,7 @@ fn settings_patterns_section_lists_adds_edits_and_removes_patterns() {
     assert_eq!(
         settings_prompt(&model),
         (
-            "Edit pattern PROJ- · Key prefix".to_string(),
+            "Edit pattern PROJ- for acme/widgets · Key prefix".to_string(),
             "PROJ-".to_string(),
             "what a reference starts with: 1 to 32 characters, no spaces · e.g. PROJ-".to_string()
         )
@@ -10021,7 +10054,7 @@ fn settings_patterns_section_lists_adds_edits_and_removes_patterns() {
     apply_effects_sync(effects, &mut model, &mut ws);
     let screen = render_to_string(&mut model, 170, 44);
     assert_eq!(
-        settings_body_lines(&screen)[3],
+        settings_body_lines(&screen)[9],
         " ▸ PROJ-                          https://tracker.example.com/browse/PROJ-<num>   Alphanumeric"
     );
     assert!(
@@ -10039,7 +10072,10 @@ fn settings_patterns_section_lists_adds_edits_and_removes_patterns() {
     ));
     assert!(update(&mut model, Msg::SettingsResetField).is_empty());
     assert_eq!(
-        settings_state(&model).confirm_remove.as_deref(),
+        settings_state(&model)
+            .confirm_remove
+            .as_ref()
+            .map(|id| id.prefix.as_str()),
         Some("PROJ-")
     );
     let asking = render_to_string(&mut model, 170, 44);
@@ -10133,10 +10169,10 @@ fn settings_patterns_section_lists_adds_edits_and_removes_patterns() {
     // as it was, alphanumeric included.
     let body = settings_body_lines(&screen);
     assert_eq!(
-        body[6],
+        body[11],
         "   Add pattern                    [Enter]   continues with PROJ- → https://tracker.example.com/browse/PROJ-<num>"
     );
-    assert_eq!(settings_state(&model).field_index, 0, "cursor on SRE-");
+    assert_eq!(settings_state(&model).field_index, 2, "cursor on SRE-");
     let _ = update(&mut model, Msg::MoveDown);
     assert!(update(&mut model, Msg::OverlayConfirm).is_empty());
     assert_eq!(settings_prompt(&model).1, "PROJ-");
@@ -10161,7 +10197,7 @@ fn settings_patterns_section_lists_adds_edits_and_removes_patterns() {
 
     // The cursor stayed on "Add pattern" although a row was added above it. Adding a prefix
     // that is stored in another case says which pattern it replaces.
-    assert_eq!(settings_state(&model).field_index, 2);
+    assert_eq!(settings_state(&model).field_index, 4);
     assert!(update(&mut model, Msg::OverlayConfirm).is_empty());
     assert!(retype_and_confirm(&mut model, "sre-").is_empty());
     assert_eq!(
@@ -10189,42 +10225,172 @@ fn settings_patterns_section_lists_adds_edits_and_removes_patterns() {
     );
 }
 
-#[test]
-fn settings_patterns_offer_no_import_without_a_remote_on_github() {
-    for remote in [None, Some("https://git.example.com/acme/widgets.git")] {
-        let (dir, mut ws) = issue_repo();
-        git(dir.path(), &["remote", "remove", "origin"]);
-        if let Some(remote) = remote {
-            git(dir.path(), &["remote", "add", "origin", remote]);
-        }
-        ws = ReviewWorkspace::open(ws.git.workdir(), None, DiffTarget::BranchAndWorkingTree)
-            .unwrap();
-        let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
-        open_patterns_section(&mut model, &mut ws);
-        let screen = render_to_string(&mut model, 170, 44);
-        let folder = dir.path().file_name().unwrap().to_string_lossy();
-        assert!(screen.contains(&format!("Only for {folder}: ")), "{screen}");
-        assert!(!screen.contains("Import from"), "{screen}");
-
-        // The cursor rests on what is there: the pattern, then "Add pattern", and no further.
-        for _ in 0..4 {
-            let _ = update(&mut model, Msg::MoveDown);
-        }
-        assert!(update(&mut model, Msg::OverlayConfirm).is_empty());
-        assert_eq!(settings_prompt(&model).0, "Add a pattern · Key prefix");
-    }
+/// The issue links section, drawn wide enough that no line of it wraps in the middle of a rule.
+fn issue_links_screen(model: &mut AppModel) -> String {
+    settings_body_lines(&render_to_string(model, 200, 50)).join("\n")
 }
 
 #[test]
-fn settings_patterns_import_is_requested_only_when_activated() {
-    use glintdiff_core::autolink_settings::ImportReport;
-    use glintdiff_core::autolinks::Autolink;
+fn issue_links_for_all_repositories_are_part_of_the_draft() {
+    let (_dir, mut ws) = issue_repo();
+    ws.store.remove_autolink("PROJ-").unwrap();
+    let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
+    let url = |model: &AppModel| {
+        let primary = model.external.primary_issue.clone();
+        primary.and_then(|issue| issue.url)
+    };
+    assert_eq!(url(&model), None);
+    open_patterns_section(&mut model, &mut ws);
 
+    // The first row adds one: it is in the draft and in no database.
+    assert!(update(&mut model, Msg::OverlayConfirm).is_empty());
+    assert_eq!(
+        settings_prompt(&model).0,
+        "Add a pattern for all repositories · Key prefix"
+    );
+    assert!(retype_and_confirm(&mut model, "PROJ-").is_empty());
+    assert!(retype_and_confirm(&mut model, TRACKER).is_empty());
+    assert!(stored_patterns(&ws).is_empty());
+    let screen = render_to_string(&mut model, 170, 44);
+    assert!(
+        screen.contains("✓ Added pattern PROJ- → https://tracker.example.com/browse/PROJ-<num>")
+            && screen.contains("┌ Settings [1 unsaved]")
+            && screen.contains(" Links ✱1 "),
+        "{screen}"
+    );
+    // The cursor is on it: → makes it alphanumeric, and `d` takes it out without a question,
+    // which `u` takes back like any other change of the draft.
+    assert!(update(&mut model, Msg::MoveRight).is_empty());
+    assert!(issue_links_screen(&mut model).contains("PROJ-<num>   Alphanumeric"));
+    assert!(update(&mut model, Msg::MoveRight).is_empty());
+    assert!(update(&mut model, Msg::SettingsResetField).is_empty());
+    assert!(settings_state(&model).confirm_remove.is_none());
+    assert!(settings_state(&model).draft.issue_links.is_default());
+    let _ = update(&mut model, Msg::OverlayConfirm);
+    let _ = retype_and_confirm(&mut model, "PROJ-");
+    let _ = retype_and_confirm(&mut model, TRACKER);
+    assert_eq!(url(&model), None, "nothing counts before it is saved");
+
+    // Saved, the review links with it, without asking a host or reading the changes again.
+    let effects = update(&mut model, Msg::SettingsSave);
+    assert!(matches!(&effects[..], [Effect::SaveConfig(_)]));
+    let Effect::SaveConfig(saved) = &effects[0] else {
+        unreachable!();
+    };
+    let next = update(
+        &mut model,
+        Msg::ConfigSaved(saved.clone(), Ok("Saved.".into())),
+    );
+    assert_eq!(next, vec![Effect::UseIssueLinks]);
+    apply_effects_sync(next, &mut model, &mut ws);
+    assert_eq!(
+        url(&model).as_deref(),
+        Some("https://tracker.example.com/browse/PROJ-1234")
+    );
+
+    // `u` on the list goes back to what is saved, and `D` to the defaults.
+    open_patterns_section(&mut model, &mut ws);
+    let _ = update(&mut model, Msg::SettingsResetField);
+    assert!(settings_state(&model).draft.issue_links.is_default());
+    let _ = update(&mut model, Msg::SettingsRevertField);
+    assert_eq!(settings_state(&model).draft.issue_links.patterns.len(), 1);
+    let _ = update(&mut model, Msg::SettingsResetSection);
+    assert!(settings_state(&model).draft.issue_links.is_default());
+    assert!(
+        model.status_message.as_deref().unwrap().ends_with(
+            "The patterns of the repository are not reset from here; remove them one at a time."
+        ),
+        "{:?}",
+        model.status_message
+    );
+}
+
+#[test]
+fn the_issue_links_section_says_which_pattern_is_not_used_and_what_the_host_has() {
+    use glintdiff_core::autolink_settings::PatternForm;
+    use glintdiff_core::autolinks::Autolink;
+    use glintdiff_core::issue_links::{HostPatterns, HostSide};
+
+    let pattern = |prefix: &str, host: &str| Autolink {
+        key_prefix: prefix.into(),
+        url_template: format!("https://{host}.example.com/<num>"),
+        is_alphanumeric: false,
+    };
+    let (_dir, mut ws) = issue_repo();
+    let mut config = AppConfig::default();
+    for prefix in ["PROJ-", "DOC-", "OPS-"] {
+        config.issue_links.store(&pattern(prefix, "all")).unwrap();
+    }
+    let mut model = AppModel::from_workspace(&ws, config, None).unwrap();
+    open_patterns_section(&mut model, &mut ws);
+    let show = |model: &mut AppModel, host: HostSide| {
+        if let Overlay::Settings(settings) = &mut model.overlay {
+            let mut form = PatternForm::default();
+            form.set_repository("acme/widgets".into(), vec![pattern("PROJ-", "own")], host);
+            settings.patterns = form;
+        }
+    };
+    let read = HostPatterns {
+        host_name: "Forge".into(),
+        repository: "acme/widgets".into(),
+        links: vec![pattern("PROJ-", "forge"), pattern("DOC-", "forge")],
+        read_at: Some(model.clock.now()),
+        ..HostPatterns::default()
+    };
+    show(&mut model, HostSide::Read(read));
+    let screen = issue_links_screen(&mut model);
+    let own = "Not used here: this repository has a pattern of its own with this prefix.";
+    assert_eq!(screen.matches(own).count(), 2, "{screen}");
+    assert!(
+        screen.contains("Not used here: Forge has a pattern with this prefix for this repository.")
+            && screen.contains("https://forge.example.com/<num>   Numeric · from Forge")
+            && screen.contains("Read from acme/widgets on Forge"),
+        "{screen}"
+    );
+
+    // Those of the host are changed there: no key here does anything to them.
+    for _ in 0..20 {
+        let _ = update(&mut model, Msg::MoveDown);
+    }
+    for msg in [Msg::OverlayConfirm, Msg::MoveRight, Msg::SettingsResetField] {
+        assert!(update(&mut model, msg).is_empty());
+        assert!(settings_state(&model).editing.is_none());
+        assert!(settings_state(&model).confirm_remove.is_none());
+        let screen = issue_links_screen(&mut model);
+        assert!(
+            screen.contains("! Pattern DOC- is set up on Forge and is changed there."),
+            "{screen}"
+        );
+    }
+
+    // Without the access they need, the page says so.
+    let why = "Forge shows them only to admins.";
+    let not_shown = HostPatterns {
+        host_name: "Forge".into(),
+        not_shown: Some(why.into()),
+        ..HostPatterns::default()
+    };
+    show(&mut model, HostSide::Read(not_shown.clone()));
+    let screen = issue_links_screen(&mut model);
+    assert!(screen.contains(why), "{screen}");
+
+    // Switched off, none of them is listed.
+    if let Overlay::Settings(settings) = &mut model.overlay {
+        settings.field_index = 4;
+    }
+    let _ = update(&mut model, Msg::MoveRight);
+    let screen = issue_links_screen(&mut model);
+    assert!(
+        screen.contains("repository's host [ ] Off") && screen.contains("are switched off"),
+        "{screen}"
+    );
+    assert!(!screen.contains(why), "{screen}");
+}
+
+#[test]
+fn opening_a_repository_or_the_issue_links_asks_no_host() {
     let (_dir, mut ws) = issue_repo();
     let mut model = AppModel::from_workspace(&ws, AppConfig::default(), None).unwrap();
-
-    // Opening Settings, entering the section, moving and toggling: the store is read and
-    // written, the import is never asked for.
     let mut seen = update(&mut model, Msg::OpenSettings);
     for _ in 0..glintdiff_tui::SettingsSection::ALL.len() {
         seen.extend(update(&mut model, Msg::OverlayTab));
@@ -10232,160 +10398,28 @@ fn settings_patterns_import_is_requested_only_when_activated() {
     for _ in 0..2 {
         seen.extend(update(&mut model, Msg::OverlayBackTab));
     }
-    apply_effects_sync(seen.clone(), &mut model, &mut ws);
-    for msg in [Msg::MoveRight, Msg::MoveLeft, Msg::MoveDown, Msg::MoveUp] {
-        seen.extend(update(&mut model, msg));
+    for _ in 0..6 {
+        for msg in [Msg::MoveRight, Msg::MoveLeft, Msg::MoveDown] {
+            seen.extend(update(&mut model, msg));
+        }
     }
-    seen.extend(update(&mut model, Msg::SettingsResetField));
-    seen.extend(update(&mut model, Msg::OverlayCancel));
-    assert!(
-        !seen.contains(&Effect::ImportPatterns),
-        "the import ran without being activated: {seen:?}"
-    );
-    assert!(seen.contains(&Effect::LoadPatterns));
-    assert!(!settings_state(&model).patterns.importing);
-
-    // Enter on "Import from acme/widgets on GitHub" asks for it, once.
-    let _ = update(&mut model, Msg::MoveDown);
-    let _ = update(&mut model, Msg::MoveDown);
-    assert_eq!(
-        update(&mut model, Msg::OverlayConfirm),
-        vec![Effect::ImportPatterns]
-    );
-    assert!(settings_state(&model).patterns.importing);
-    let screen = render_to_string(&mut model, 170, 44);
-    assert!(
-        screen.contains("Import from acme/widgets on GitHub Importing patterns from GitHub…"),
-        "{screen}"
-    );
-    assert!(
-        update(&mut model, Msg::OverlayConfirm).is_empty(),
-        "an import that is running is not started again"
-    );
-
-    // Closing and reopening Settings neither hides the running import nor allows a second.
-    assert!(model.pattern_import_running);
-    let _ = update(&mut model, Msg::OverlayCancel);
-    let effects = update(&mut model, Msg::OpenSettings);
-    apply_effects_sync(effects, &mut model, &mut ws);
-    for _ in 0..2 {
-        let effects = update(&mut model, Msg::OverlayBackTab);
-        apply_effects_sync(effects, &mut model, &mut ws);
-    }
-    assert!(settings_state(&model).patterns.importing);
-    let _ = update(&mut model, Msg::MoveDown);
-    let _ = update(&mut model, Msg::MoveDown);
-    assert!(update(&mut model, Msg::OverlayConfirm).is_empty());
-
-    // A failure is said in plain words in the section, and nothing is reloaded.
-    let failure = "Nothing was imported: reading autolinks needs admin access to acme/widgets on \
-                   GitHub. Patterns can be added here by hand.";
-    let effects = update(
-        &mut model,
-        Msg::WorkerPatternsImported {
-            outcome: Err(failure.to_string()),
-        },
-    );
-    assert_eq!(effects, vec![Effect::LoadPatterns]);
-    apply_effects_sync(effects, &mut model, &mut ws);
-    assert!(!settings_state(&model).patterns.importing && !model.pattern_import_running);
-    let screen = render_to_string(&mut model, 170, 44);
-    assert!(screen.contains(&format!("! {failure}")), "{screen}");
-    assert_eq!(stored_patterns(&ws).len(), 1);
-
-    // An import that changed nothing says so, reloads nothing, and leaves Cancel with
-    // nothing to say about patterns.
-    assert_eq!(
-        update(&mut model, Msg::OverlayConfirm),
-        vec![Effect::ImportPatterns]
-    );
-    let same = "Imported 1 pattern from acme/widgets on GitHub: 0 added, 0 updated, 1 unchanged.";
-    let effects = update(
-        &mut model,
-        Msg::WorkerPatternsImported {
-            outcome: Ok(ImportReport {
-                message: same.to_string(),
-                changed: false,
-            }),
-        },
-    );
-    assert_eq!(effects, vec![Effect::LoadPatterns]);
-    apply_effects_sync(effects, &mut model, &mut ws);
-    assert!(!settings_state(&model).patterns.changed);
-    // As a plain sentence, not as a success.
-    let screen = render_to_string(&mut model, 170, 44);
-    assert!(
-        screen.contains(&format!("   {same}")) && !screen.contains('✓'),
-        "{screen}"
-    );
-
-    // A success: what the worker stored is listed and the review's links are read again.
-    assert_eq!(
-        update(&mut model, Msg::OverlayConfirm),
-        vec![Effect::ImportPatterns]
-    );
-    ws.store
-        .import_autolinks(
-            &[Autolink {
-                key_prefix: "PROJ-".into(),
-                url_template: TRACKER.into(),
-                is_alphanumeric: false,
-            }],
-            false,
+    let local = |effect: &Effect| {
+        matches!(
+            effect,
+            Effect::LoadPatterns | Effect::LoadTrusted { .. } | Effect::ApplyPatternChange(_)
         )
-        .unwrap();
-    let done = "Imported 1 pattern from acme/widgets on GitHub: 0 added, 1 updated, 0 unchanged.";
-    let effects = update(
-        &mut model,
-        Msg::WorkerPatternsImported {
-            outcome: Ok(ImportReport {
-                message: done.to_string(),
-                changed: true,
-            }),
-        },
-    );
-    assert_eq!(effects, vec![Effect::LoadPatterns, Effect::RequestReload]);
-    apply_effects_sync(effects, &mut model, &mut ws);
-    let screen = render_to_string(&mut model, 170, 44);
-    assert!(screen.contains(&format!("✓ {done}")), "{screen}");
+    };
+    assert!(seen.iter().all(local), "{seen:?}");
+    apply_effects_sync(seen, &mut model, &mut ws);
+    let screen = issue_links_screen(&mut model);
     assert!(
-        screen.contains("https://tracker.example.com/browse/PROJ-<num>   Numeric"),
+        screen.contains("The host has not been asked yet: the next sync reads its patterns."),
         "{screen}"
     );
-    assert_eq!(
-        model
-            .external
-            .primary_issue
-            .as_ref()
-            .unwrap()
-            .url
-            .as_deref(),
-        Some("https://tracker.example.com/browse/PROJ-1234")
-    );
-
-    // Cancel says that what was imported stays.
-    let _ = update(&mut model, Msg::OverlayCancel);
-    assert_eq!(model.overlay, Overlay::None);
-    assert_eq!(
-        model.status_message.as_deref(),
-        Some(
-            "Settings canceled (changes reverted). Issue tracker patterns changed here were already stored and stay."
-        )
-    );
-
-    // An outcome that arrives after Settings was closed goes to the status line.
-    let effects = update(
-        &mut model,
-        Msg::WorkerPatternsImported {
-            outcome: Err(failure.to_string()),
-        },
-    );
-    assert!(effects.is_empty());
-    assert_eq!(model.status_message.as_deref(), Some(failure));
 }
 
 #[test]
-fn settings_patterns_are_outside_save_cancel_and_the_resets() {
+fn patterns_of_the_repository_are_outside_save_cancel_and_the_resets() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use glintdiff_core::autolinks::Autolink;
     use glintdiff_core::settings_changes::{Counts, Section};
@@ -10414,6 +10448,7 @@ fn settings_patterns_are_outside_save_cancel_and_the_resets() {
         settings_state(&model).section,
         glintdiff_tui::SettingsSection::Patterns
     );
+    to_own_patterns(&mut model);
     let effects = update(&mut model, Msg::MoveRight);
     apply_effects_sync(effects, &mut model, &mut ws);
     assert_eq!(
@@ -10421,8 +10456,7 @@ fn settings_patterns_are_outside_save_cancel_and_the_resets() {
         [("PROJ-".to_string(), jira.to_string(), true)]
     );
 
-    // The pattern change is stored, not unsaved: only the font edit is counted, and the
-    // section never has a count of its own.
+    // The pattern change is stored, not unsaved: only the font edit is counted.
     let screen = render_to_string(&mut model, 170, 44);
     assert!(screen.contains("┌ Settings [1 unsaved]"), "{screen}");
     assert!(
@@ -10430,7 +10464,7 @@ fn settings_patterns_are_outside_save_cancel_and_the_resets() {
         "{screen}"
     );
     assert!(
-        screen.contains(" Providers   Queue   Patterns   Assistant "),
+        screen.contains(" Providers   Queue   Links   Assistant "),
         "{screen}"
     );
     assert!(screen.contains("1 modified · 1 unsaved") && screen.contains("[s: Save (1)]"));
@@ -10439,16 +10473,16 @@ fn settings_patterns_are_outside_save_cancel_and_the_resets() {
         Counts::default()
     );
 
-    // `D` (reset section) and `u` (revert) say why they do nothing here, and do nothing.
+    // `u` (revert) says why it does nothing here, and `D` (reset section) leaves them alone.
     let draft_before = settings_state(&model).draft.clone();
     for (code, message) in [
         (
-            KeyCode::Char('D'),
-            "Issue tracker patterns are not reset from here; remove them one at a time.",
+            KeyCode::Char('u'),
+            "The patterns of the repository have no saved value to go back to: a change here is stored at once.",
         ),
         (
-            KeyCode::Char('u'),
-            "Issue tracker patterns have no saved value to go back to: a change here is stored at once.",
+            KeyCode::Char('D'),
+            "Issue links reset to defaults (press s to save). The patterns of the repository are not reset from here; remove them one at a time.",
         ),
     ] {
         let msg =
@@ -10466,7 +10500,13 @@ fn settings_patterns_are_outside_save_cancel_and_the_resets() {
         stored_patterns(&ws),
         [("PROJ-".to_string(), jira.to_string(), true)]
     );
-    assert_eq!(settings_state(&model).patterns.rows().len(), 1);
+    assert_eq!(
+        settings_state(&model)
+            .patterns
+            .rows(&Default::default())
+            .len(),
+        1
+    );
 
     // Another process changes the patterns while Settings is open on another section:
     // entering the section reads them again.
@@ -10478,11 +10518,24 @@ fn settings_patterns_are_outside_save_cancel_and_the_resets() {
             is_alphanumeric: false,
         })
         .unwrap();
-    assert_eq!(settings_state(&model).patterns.rows().len(), 1, "stale");
+    assert_eq!(
+        settings_state(&model)
+            .patterns
+            .rows(&Default::default())
+            .len(),
+        1,
+        "stale"
+    );
     let effects = update(&mut model, Msg::OverlayBackTab);
     assert_eq!(effects, vec![Effect::LoadPatterns]);
     apply_effects_sync(effects, &mut model, &mut ws);
-    assert_eq!(settings_state(&model).patterns.rows().len(), 2);
+    assert_eq!(
+        settings_state(&model)
+            .patterns
+            .rows(&Default::default())
+            .len(),
+        2
+    );
 
     // Every search term of the section finds its rows.
     for query in ["autolink", "issue", "tracker", "pattern", "jira", "link"] {
@@ -10494,9 +10547,9 @@ fn settings_patterns_are_outside_save_cancel_and_the_resets() {
         let found = render_to_string(&mut model, 170, 44);
         let _ = update(&mut model, Msg::OverlayCancel);
         assert!(
-            found.contains(" Issue Tracker Patterns ")
+            found.contains(" Issue links ")
                 && found.contains("https://jira.example.com/browse/PROJ-<num>")
-                && found.contains("Import from acme/widgets on GitHub"),
+                && found.contains("Use the patterns of the repository's host"),
             "{query}:\n{found}"
         );
     }
@@ -10516,6 +10569,7 @@ fn settings_patterns_are_outside_save_cancel_and_the_resets() {
         let effects = update(&mut model, Msg::OverlayBackTab);
         apply_effects_sync(effects, &mut model, &mut ws);
     }
+    to_own_patterns(&mut model);
     let effects = update(&mut model, Msg::MoveRight);
     apply_effects_sync(effects, &mut model, &mut ws);
     let _ = update(&mut model, Msg::OverlayCancel);
@@ -10548,7 +10602,7 @@ fn settings_patterns_are_outside_save_cancel_and_the_resets() {
     let help = render_to_string(&mut model, 170, 140);
     assert!(
         help.contains(
-            "Issue tracker patterns: Enter Edit / add / import   ←/→ Numeric or alphanumeric   d Remove (asks first)"
+            "Issue links: Enter Edit / add   ←/→ Numeric or alphanumeric   d Remove (asks first for the repository's)"
         ),
         "{help}"
     );
@@ -16248,7 +16302,10 @@ fn answer_reload(ws: &mut ReviewWorkspace, model: &mut AppModel) {
         entries,
         summary,
         all_comments: ws.store.list_comments(ws.session.id, None).unwrap(),
-        external: Box::new(ws.load_cached_external_context().unwrap()),
+        external: Box::new(
+            ws.load_cached_external_context(&Default::default())
+                .unwrap(),
+        ),
     };
     let _ = update(model, answer);
 }
@@ -16341,7 +16398,9 @@ fn the_publish_dialog_closes_when_its_review_gets_another_pull_request() {
     let (_dir, ws, mut model, _) = published_comment_model("Rename this.");
     key_effects(&mut model, KeyCode::Char('P'));
     key_effects(&mut model, KeyCode::Char('H'));
-    let mut context = ws.load_cached_external_context().unwrap();
+    let mut context = ws
+        .load_cached_external_context(&Default::default())
+        .unwrap();
     context.pull_request.as_mut().unwrap().number = 9;
     let report = glintdiff_core::providers::SyncReport {
         context,
@@ -16370,7 +16429,9 @@ fn the_publish_dialog_closes_when_its_number_is_of_another_repository() {
     key_effects(&mut model, KeyCode::Char('P'));
     key_effects(&mut model, KeyCode::Char('H'));
     let sync = |model: &mut AppModel, url: Option<&str>| {
-        let mut context = ws.load_cached_external_context().unwrap();
+        let mut context = ws
+            .load_cached_external_context(&Default::default())
+            .unwrap();
         if let Some(url) = url {
             context.pull_request.as_mut().unwrap().url = url.into();
         }
@@ -16501,7 +16562,10 @@ fn the_publish_dialog_sends_only_what_it_showed() {
             entries,
             summary,
             all_comments: ws.store.list_comments(ws.session.id, None).unwrap(),
-            external: Box::new(ws.load_cached_external_context().unwrap()),
+            external: Box::new(
+                ws.load_cached_external_context(&Default::default())
+                    .unwrap(),
+            ),
         };
         let _ = update(model, answer);
     };
@@ -19403,7 +19467,6 @@ mod activity_indicators {
             thread_id: "PRRT_1".into(),
             action: ThreadAction::Resolve,
         });
-        model.pattern_import_running = true;
         // A file that failed to load ends none of them.
         let _ = update(
             &mut model,
@@ -19413,7 +19476,7 @@ mod activity_indicators {
                 message: "unreadable".into(),
             },
         );
-        assert_eq!(model.activities().len(), 4);
+        assert_eq!(model.activities().len(), 3);
         let _ = update(
             &mut model,
             Msg::WorkerError {
@@ -19502,18 +19565,13 @@ mod activity_indicators {
             thread_id: "PRRT_1".into(),
             action: ThreadAction::Resolve,
         });
-        model.pattern_import_running = true;
         assert_eq!(
             kinds(&model),
-            [
-                ActivityKind::SyncContext,
-                ActivityKind::ThreadAction,
-                ActivityKind::ImportPatterns
-            ]
+            [ActivityKind::SyncContext, ActivityKind::ThreadAction]
         );
         let line = footer(&mut model);
         assert!(
-            line.contains("Syncing the pull request and its issues… (+2 more)"),
+            line.contains("Syncing the pull request and its issues… (+1 more)"),
             "{line}"
         );
     }

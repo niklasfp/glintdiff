@@ -2005,7 +2005,7 @@ mod tests {
             "the session keeps its own name"
         );
         assert_eq!(ws.context.branch(), "PROJ-9-old");
-        let keys = ws.extract_branch_issue_keys(None);
+        let keys = ws.extract_branch_issue_keys(&Default::default(), None);
         assert!(keys.iter().any(|key| key == "PROJ-9"), "{keys:?}");
         assert!(!keys.iter().any(|key| key == "PROJ-8"), "{keys:?}");
     }

@@ -23,6 +23,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 use glintdiff_core::ReviewWorkspace;
+use glintdiff_core::assistant::ToolSettings;
 use glintdiff_core::assistant::code_mode::AssistantMode;
 use glintdiff_core::assistant::runner::{AssistantRunners, CodeLaunch};
 use glintdiff_core::assistant::{
@@ -121,6 +122,7 @@ impl ReviewUi {
             workspace.context.workdir.clone(),
             cli_base.clone(),
             target.clone(),
+            config.issue_links.clone(),
         );
         let notify_flag = Arc::clone(&worker_ready);
         worker.set_notify(Arc::new(move || {
@@ -913,7 +915,7 @@ fn event_loop(
                         result: Ok(dossier),
                     })
                 }
-                WorkerResp::PatternsImported { outcome } => Msg::WorkerPatternsImported { outcome },
+                WorkerResp::LinksLoaded { external } => Msg::WorkerLinksLoaded { external },
                 // Asked for by the desktop app only.
                 WorkerResp::ExportSaved { .. } | WorkerResp::OverviewLoaded { .. } => continue,
                 WorkerResp::WorktreesLoaded {
@@ -1845,7 +1847,7 @@ fn turn_launch(model: &AppModel, workspace: &ReviewWorkspace, message: ChatMessa
         cli_base: model.cli_base.clone(),
         target: model.target.clone(),
         config: model.config.assistant.clone(),
-        labels: model.config.comments.labels(),
+        settings: ToolSettings::of(&model.config),
         mcp_command: mcp_server_command(
             &exe,
             &workspace.context.workdir,
@@ -1886,6 +1888,13 @@ fn request_reload(model: &mut AppModel, worker: &WorkerHandle) {
         seq: model.reload_seq,
         cli_base: model.cli_base.clone(),
         target: model.target.clone(),
+    });
+}
+
+/// Has the worker read the links of the review again, with the patterns the settings have.
+fn use_issue_links(model: &AppModel, worker: &WorkerHandle) {
+    worker.send(WorkerReq::UseIssueLinks {
+        config: Box::new(model.config.issue_links.clone()),
     });
 }
 
@@ -2451,17 +2460,12 @@ fn execute_effects(
                 crate::code_mode_view::show_trusted(model);
             }
             Effect::ApplyPatternChange(change) => {
-                // The links and the primary issue come from the stored patterns.
+                // The links and the primary issue come from the patterns.
                 if model.commit_pattern_change(&workspace.store, &change) {
-                    request_reload(model, worker);
+                    use_issue_links(model, worker);
                 }
             }
-            Effect::ImportPatterns => {
-                // The request goes to the worker thread; the event loop does not wait for it.
-                worker.send(WorkerReq::ImportPatterns {
-                    config: Box::new(model.config.clone()),
-                });
-            }
+            Effect::UseIssueLinks => use_issue_links(model, worker),
             Effect::CheckForUpdates { seq, channel } => {
                 start_update_check(model, queue_runs, seq, channel);
             }

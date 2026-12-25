@@ -12,8 +12,10 @@ use serde_json::{Value, json};
 use crate::comment_labels::{
     DEFAULT_LABEL, LabelSet, SystemLabel, label_name_problem, parse_label_prefix,
 };
+use crate::config::AppConfig;
 use crate::diff::{DiffHunk, DiffLineKind, DiffOptions, FileDiff};
 use crate::git::{DiffTarget, FileChangeStat, SubmoduleChange};
+use crate::issue_links::IssueLinksConfig;
 use crate::pull_request::{review_branch, without_pull_request};
 use crate::review_scope::scope_note;
 use crate::store::{AnchorKind, AuthorKind, CommentState, DerivedStatus, DiffSide, NewComment};
@@ -240,6 +242,34 @@ pub fn describe_tool_call(name: &str, args: &Value) -> String {
     out
 }
 
+/// What the review tools take from the reviewer's settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolSettings {
+    /// The comment labels: what the comment tools list, and what a proposal without a
+    /// `blocking` argument blocks by default.
+    pub labels: LabelSet,
+    /// The link patterns for all repositories, and whether the host's count.
+    pub links: IssueLinksConfig,
+}
+
+impl Default for ToolSettings {
+    fn default() -> Self {
+        Self {
+            labels: LabelSet::system(),
+            links: IssueLinksConfig::default(),
+        }
+    }
+}
+
+impl ToolSettings {
+    pub fn of(config: &AppConfig) -> Self {
+        Self {
+            labels: config.comments.labels(),
+            links: config.issue_links.clone(),
+        }
+    }
+}
+
 /// Executes review tools against one [`ReviewWorkspace`], caching the changed-file list for
 /// the lifetime of the value (one assistant turn or one MCP request).
 pub struct ReviewTools<'a> {
@@ -247,7 +277,7 @@ pub struct ReviewTools<'a> {
     agent_name: String,
     entries: OnceCell<Vec<ReviewedFileEntry>>,
     repo_files: OnceCell<HashSet<String>>,
-    labels: LabelSet,
+    settings: ToolSettings,
 }
 
 impl<'a> ReviewTools<'a> {
@@ -258,20 +288,20 @@ impl<'a> ReviewTools<'a> {
             agent_name: agent_name.into(),
             entries: OnceCell::new(),
             repo_files: OnceCell::new(),
-            labels: LabelSet::system(),
+            settings: ToolSettings::default(),
         }
     }
 
-    /// The reviewer's labels, for the tool definitions and what a proposal without a
-    /// `blocking` argument blocks by default. Without them, the five system labels.
-    pub fn with_labels(mut self, labels: LabelSet) -> Self {
-        self.labels = labels;
+    /// What the reviewer's settings say. Without them, the tools go by the defaults: the five
+    /// system labels and no link patterns for all repositories.
+    pub fn with_settings(mut self, settings: ToolSettings) -> Self {
+        self.settings = settings;
         self
     }
 
     /// The tool definitions, with the reviewer's labels.
     pub fn specs(&self) -> Vec<ToolSpec> {
-        review_tool_specs_for(&self.labels)
+        review_tool_specs_for(&self.settings.labels)
     }
 
     /// Runs the named tool. `Ok` holds the result text (JSON or a rendered diff); `Err` holds a
@@ -339,7 +369,9 @@ impl<'a> ReviewTools<'a> {
     fn review_summary(&self) -> Result<String, String> {
         let ws = self.ws;
         let (entries, summary) = ws.load_file_entries().map_err(|e| e.to_string())?;
-        let external = ws.load_cached_external_context().unwrap_or_default();
+        let external = ws
+            .load_cached_external_context(&self.settings.links)
+            .unwrap_or_default();
         let pending_proposals = ws
             .store
             .list_comment_proposals(ws.session.id, true)
@@ -671,7 +703,7 @@ impl<'a> ReviewTools<'a> {
         };
         let blocking = blocking_arg
             .or(prefix_blocking)
-            .unwrap_or_else(|| self.labels.default_blocking(&label));
+            .unwrap_or_else(|| self.settings.labels.default_blocking(&label));
         Ok((label, blocking, body))
     }
 
@@ -802,7 +834,7 @@ impl<'a> ReviewTools<'a> {
     fn pr_and_issue_context(&self) -> Result<String, String> {
         let external = self
             .ws
-            .load_cached_external_context()
+            .load_cached_external_context(&self.settings.links)
             .map_err(|e| e.to_string())?;
         let no_pull_request = without_pull_request(&self.ws.context, &self.ws.target);
         let note = no_pull_request.or_else(|| {
@@ -1544,7 +1576,10 @@ mod tests {
             icon: LabelIcon::Flag,
             blocking: true,
         }]);
-        let tools = ReviewTools::new(&ws, "assistant").with_labels(labels);
+        let tools = ReviewTools::new(&ws, "assistant").with_settings(ToolSettings {
+            labels,
+            ..ToolSettings::default()
+        });
         let propose = |args: Value| tools.call("propose_review_comment", &args);
         let path = "src/lib.rs";
 

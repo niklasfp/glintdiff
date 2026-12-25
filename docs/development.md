@@ -143,7 +143,8 @@ All state is in `.git/glintdiff.db`, found through the Git common dir, in WAL mo
 timeout, so the TUI, the desktop app, the MCP server and every linked worktree share one review
 at the same time. The tables are `meta` (schema version), `review_sessions`, `file_reviews`,
 `hunk_reviews`, `review_comments`, `comment_replies`, `comment_proposals`, `assistant_messages`,
-`assistant_code_messages`, `pr_cache`, `issues`, `issue_cache`, `autolinks`, `session_issue_pins` and `diff_stat_cache`; the
+`assistant_code_messages`, `pr_cache`, `issues`, `issue_cache`, `autolinks`, `host_autolinks`,
+`host_autolink_reads`, `session_issue_pins` and `diff_stat_cache`; the
 migration in `store.rs` is the source of truth for their columns.
 
 Fetched issue details live in `issues`, keyed by the issue's id (tracker, host, scope, key) with

@@ -1,7 +1,5 @@
 //! What Settings edits in rows: comment labels and queue views, which are settings and apply at
-//! once, and the issue tracker patterns of the open repository, which are not in `config.toml`.
-
-use std::sync::atomic::{AtomicUsize, Ordering};
+//! once, and issue links, of which the ones of the open repository are not in `config.toml`.
 
 use super::settings::{SettingsFile, retype, search, show, start, window_at};
 use super::*;
@@ -11,16 +9,13 @@ use crate::settings::patterns::PATTERN_PREFIX_INPUT_KEY;
 use crate::settings::views::{
     HOME_VIEW_SELECT_KEY, VIEW_NAME_INPUT_KEY, VIEW_QUERY_CHECK_KEY, VIEW_QUERY_INPUT_KEY,
 };
-use glintdiff_core::autolink_settings::NoticeKind;
 use glintdiff_core::autolinks::Autolink;
 use glintdiff_core::comment_label_settings::LabelRowId;
 use glintdiff_core::comment_labels::LabelIcon;
-use glintdiff_core::config::AppConfig;
-use glintdiff_core::providers::github::GitHubRepoRef;
 use glintdiff_core::review_queue::view_settings::{BUILTIN_NOTE, CUSTOM_SEARCH_NOTE};
 use glintdiff_core::settings_changes::SettingId;
 
-// ----- Issue tracker patterns ------------------------------------------------------------------
+// ----- Issue links -----------------------------------------------------------------------------
 
 /// Settings at the patterns of the fixture's repository.
 fn patterns_window(fx: &Fixture, file: &SettingsFile) -> Runtime<AppState> {
@@ -54,29 +49,28 @@ fn patterns_are_added_edited_and_removed_where_they_are_listed() {
     let mut rt = patterns_window(&fx, &SettingsFile::missing());
 
     // Whose they are, and the stored one with what it links.
-    assert_eq!(
-        text_of_key(&rt, "settings-patterns-scope"),
-        "Only for acme/widgets: other repositories have patterns of their own."
-    );
-    let note = text_of_key(&rt, "settings-patterns-note");
+    let shown = drawn_text(&rt);
     assert!(
-        !note.contains("Save") && !note.contains("Cancel") && !note.contains("config.toml"),
-        "{note}"
+        shown.contains("acme/widgets") && !shown.contains("Save") && !shown.contains("resets"),
+        "{shown}"
     );
-    assert_eq!(text_of_key(&rt, "settings-pattern-0-prefix"), "PROJ-");
     assert_eq!(
-        text_of_key(&rt, "settings-pattern-0-template"),
+        text_of_key(&rt, "settings-pattern-repository-0-prefix"),
+        "PROJ-"
+    );
+    assert_eq!(
+        text_of_key(&rt, "settings-pattern-repository-0-template"),
         JIRA_TEMPLATE
     );
     assert_eq!(
-        text_of_key(&rt, "settings-pattern-0-detail"),
+        text_of_key(&rt, "settings-pattern-repository-0-detail"),
         "PROJ-123 → https://jira.example.com/browse/PROJ-123"
     );
-    assert!(rt.find("settings-pattern-1").is_none());
+    assert!(rt.find("settings-pattern-repository-1").is_none());
     assert!(rt.find("settings-pattern-card").is_none());
 
     // A template that cannot be used says so while it is typed, and is not stored.
-    click_shown(&mut rt, "settings-pattern-add");
+    click_shown(&mut rt, "settings-pattern-add-repository");
     assert!(field_has_focus(&rt, PATTERN_PREFIX_INPUT_KEY));
     type_pattern(&mut rt, "SRE-", "ftp://ops.example.com/<num>");
     let refused = "The URL template must be an absolute http or https URL.";
@@ -112,11 +106,14 @@ fn patterns_are_added_edited_and_removed_where_they_are_listed() {
             ),
         ]
     );
-    assert_eq!(text_of_key(&rt, "settings-pattern-1-prefix"), "SRE-");
+    assert_eq!(
+        text_of_key(&rt, "settings-pattern-repository-1-prefix"),
+        "SRE-"
+    );
     assert!(rt.find("settings-pattern-card").is_none());
     assert_eq!(
         focused_element(&rt).as_deref(),
-        Some("settings-pattern-add")
+        Some("settings-pattern-add-repository")
     );
 
     // Edit puts the card in the row's place; storing it moves the review's links at once.
@@ -124,13 +121,13 @@ fn patterns_are_added_edited_and_removed_where_they_are_listed() {
         issue_url(&rt).as_deref(),
         Some("https://jira.example.com/browse/PROJ-1234")
     );
-    click_shown(&mut rt, "settings-pattern-0-edit");
-    assert!(rt.find("settings-pattern-0").is_none());
+    click_shown(&mut rt, "settings-pattern-repository-0-edit");
+    assert!(rt.find("settings-pattern-repository-0").is_none());
     assert_eq!(rt.state.patterns_ui.prefix.text, "PROJ-");
     assert_eq!(rt.state.patterns_ui.template.text, JIRA_TEMPLATE);
     assert_eq!(
         accessible(&rt, "settings-pattern-card").1,
-        "Edit pattern PROJ-"
+        "Edit pattern PROJ- for acme/widgets"
     );
     type_pattern(&mut rt, "PROJ-", TRACKER_TEMPLATE);
     click_shown(&mut rt, "settings-pattern-reference/segment1");
@@ -145,15 +142,17 @@ fn patterns_are_added_edited_and_removed_where_they_are_listed() {
     );
 
     // Removing asks first, away from the button that asked: a double click only asks.
-    click_shown(&mut rt, "settings-pattern-0-remove");
+    click_shown(&mut rt, "settings-pattern-repository-0-remove");
     assert_eq!(
-        text_of_key(&rt, "settings-pattern-0-confirm-text"),
+        text_of_key(&rt, "settings-pattern-repository-0-confirm-text"),
         "! Remove pattern PROJ- → https://tracker.example.com/browse/PROJ-<num> (alphanumeric)? \
          It is removed at once."
     );
-    assert!(rt.find("settings-pattern-1-confirm").is_none());
-    let asked_at = rt.find("settings-pattern-0-remove").unwrap();
-    let answer_at = rt.find("settings-pattern-0-confirm-remove").unwrap();
+    assert!(rt.find("settings-pattern-repository-1-confirm").is_none());
+    let asked_at = rt.find("settings-pattern-repository-0-remove").unwrap();
+    let answer_at = rt
+        .find("settings-pattern-repository-0-confirm-remove")
+        .unwrap();
     assert!(
         asked_at.0 - answer_at.0 > 300.0,
         "{asked_at:?} {answer_at:?}"
@@ -162,12 +161,12 @@ fn patterns_are_added_edited_and_removed_where_they_are_listed() {
     rt.pointer_up(asked_at.0, asked_at.1);
     settle(&mut rt);
     assert_eq!(stored_patterns(&rt).len(), 2);
-    click_shown(&mut rt, "settings-pattern-0-confirm-keep");
-    assert!(rt.find("settings-pattern-0-confirm").is_none());
+    click_shown(&mut rt, "settings-pattern-repository-0-confirm-keep");
+    assert!(rt.find("settings-pattern-repository-0-confirm").is_none());
     assert_eq!(stored_patterns(&rt).len(), 2);
 
-    click_shown(&mut rt, "settings-pattern-0-remove");
-    click_shown(&mut rt, "settings-pattern-0-confirm-remove");
+    click_shown(&mut rt, "settings-pattern-repository-0-remove");
+    click_shown(&mut rt, "settings-pattern-repository-0-confirm-remove");
     assert_eq!(stored_patterns(&rt).len(), 1);
     assert_eq!(stored_patterns(&rt)[0].0, "SRE-");
     assert_eq!(
@@ -180,7 +179,7 @@ fn patterns_are_added_edited_and_removed_where_they_are_listed() {
         Some("https://tracker.example.com/browse/PROJ-1234")
     );
     // Add pattern has the removed one in it, as it was.
-    click_shown(&mut rt, "settings-pattern-add");
+    click_shown(&mut rt, "settings-pattern-add-repository");
     assert_eq!(rt.state.patterns_ui.prefix.text, "PROJ-");
     click_shown(&mut rt, "settings-pattern-submit");
     assert_eq!(
@@ -189,7 +188,7 @@ fn patterns_are_added_edited_and_removed_where_they_are_listed() {
     );
 
     // The same prefix in another case: the card says what storing it replaces.
-    click_shown(&mut rt, "settings-pattern-add");
+    click_shown(&mut rt, "settings-pattern-add-repository");
     type_pattern(&mut rt, "sre-", "https://ops.example.com/o/<num>");
     assert!(
         text_of_key(&rt, "settings-pattern-message")
@@ -200,7 +199,7 @@ fn patterns_are_added_edited_and_removed_where_they_are_listed() {
     assert_eq!(stored_patterns(&rt)[1].0, "sre-");
 
     // Cancel drops what was typed and stores nothing.
-    click_shown(&mut rt, "settings-pattern-add");
+    click_shown(&mut rt, "settings-pattern-add-repository");
     type_pattern(&mut rt, "TMP-", "https://tmp.example.com/<num>");
     click_shown(&mut rt, "settings-pattern-clear");
     assert!(rt.state.patterns_ui.prefix.text.is_empty());
@@ -215,16 +214,13 @@ fn patterns_are_added_edited_and_removed_where_they_are_listed() {
 }
 
 #[test]
-fn patterns_are_not_in_the_settings_file_and_no_reset_touches_them() {
+fn patterns_of_the_repository_are_not_in_the_settings_file_and_no_reset_touches_them() {
     let fx = create_issue_fixture();
     let file = SettingsFile::missing();
     let mut rt = patterns_window(&fx, &file);
     assert!(rt.find("settings-nav-patterns-badge").is_none());
     assert!(rt.find("settings-reset-section-btn").is_none());
-    rt.update(|s, _| s.ask_reset_section());
-    settle(&mut rt);
-    assert!(rt.find("settings-reset-dialog").is_none());
-    click_shown(&mut rt, "settings-pattern-0-edit");
+    click_shown(&mut rt, "settings-pattern-repository-0-edit");
     click_shown(&mut rt, "settings-pattern-reference/segment1");
     click_shown(&mut rt, "settings-pattern-submit");
     assert!(!file.path.exists(), "a pattern is no setting");
@@ -246,32 +242,65 @@ fn patterns_are_not_in_the_settings_file_and_no_reset_touches_them() {
     show(&mut rt, SettingsSection::Diff);
     click(&mut rt, "settings-nav-patterns");
     settle(&mut rt);
-    assert_eq!(text_of_key(&rt, "settings-pattern-1-prefix"), "SRE-");
+    assert_eq!(
+        text_of_key(&rt, "settings-pattern-repository-1-prefix"),
+        "SRE-"
+    );
 
     for query in ["autolink", "issue", "tracker", "pattern", "jira", "link"] {
         search(&mut rt, query);
         for key in [
-            "settings-pattern-0",
-            "settings-pattern-1",
-            "settings-pattern-add",
-            "settings-patterns-import",
+            "settings-pattern-repository-0",
+            "settings-pattern-repository-1",
+            "settings-pattern-add-repository",
+            "settings-links-all",
+            "settings-links-from-host",
+            "settings-links-host",
         ] {
             assert!(rt.find(key).is_some(), "{query}: {key}");
         }
         assert_eq!(text_of_key(&rt, "settings-nav-patterns-badge"), "4");
     }
     search(&mut rt, "sre-");
-    assert!(rt.find("settings-pattern-1").is_some());
-    assert!(rt.find("settings-pattern-0").is_none());
+    assert!(rt.find("settings-pattern-repository-1").is_some());
+    assert!(rt.find("settings-links-all").is_none());
     search(&mut rt, "");
+
+    // Both settings of the page are reset, and the patterns of the repository stay.
+    rt.update(|s, _| {
+        s.change_setting(SettingId::IssueLinkPatterns, |c| {
+            c.issue_links.store(&link("OPS-", "ops")).unwrap();
+        });
+        s.change_setting(SettingId::IssueLinksFromHost, |c| {
+            c.issue_links.from_host = false;
+        });
+    });
+    settle(&mut rt);
+    assert!(file.text().contains("OPS-"));
+    assert_eq!(text_of_key(&rt, "settings-nav-patterns-badge"), "2");
+    click_shown(&mut rt, "settings-reset-section-btn");
+    assert!(
+        text_of_key(&rt, "settings-reset-note")
+            .contains("The patterns of the open repository stay.")
+    );
+    click(&mut rt, "settings-reset-confirm");
+    settle(&mut rt);
+    assert!(rt.state.app_config.issue_links.is_default());
+    let text = file.text();
+    assert!(
+        !text.contains("OPS-") && !text.contains("from_host"),
+        "{text}"
+    );
+    assert_eq!(stored_patterns(&rt).len(), 2);
+
     click(&mut rt, "settings-modified-only");
     settle(&mut rt);
-    assert!(rt.find("settings-pattern-0").is_none());
+    assert!(rt.find("settings-pattern-repository-0").is_none());
 
     // What was typed into the card and not stored is still there when Settings opens again.
     click(&mut rt, "settings-modified-only");
     settle(&mut rt);
-    click_shown(&mut rt, "settings-pattern-add");
+    click_shown(&mut rt, "settings-pattern-add-repository");
     type_pattern(&mut rt, "TMP-", "https://tmp.example.com/<num>");
     rt.update(|s, _| s.close_settings());
     settle(&mut rt);
@@ -286,143 +315,214 @@ fn patterns_are_not_in_the_settings_file_and_no_reset_touches_them() {
     click_shown(&mut rt, "settings-pattern-submit");
     assert_eq!(stored_patterns(&rt).len(), 3);
     // A card nothing was typed into is closed.
-    click_shown(&mut rt, "settings-pattern-add");
+    click_shown(&mut rt, "settings-pattern-add-repository");
     rt.update(|s, _| s.close_settings());
     settle(&mut rt);
     show(&mut rt, SettingsSection::Patterns);
     assert!(rt.find("settings-pattern-prefix-input").is_none());
 }
 
-/// Calls of [`counting_fetch`]: how often the import asked in
-/// `the_import_runs_only_when_its_button_is_pressed`, the only test that uses it.
-static IMPORT_REQUESTS: AtomicUsize = AtomicUsize::new(0);
-
-type Fetched = glintdiff_core::error::Result<(GitHubRepoRef, Vec<Autolink>)>;
-
-/// Stands in for the request to GitHub: counts the call and answers with two patterns.
-fn counting_fetch(remote: &str, _: &AppConfig) -> Fetched {
-    IMPORT_REQUESTS.fetch_add(1, Ordering::SeqCst);
-    assert_eq!(remote, "git@github.com:acme/widgets.git");
-    Ok((
-        GitHubRepoRef {
-            host: "github.com".into(),
-            owner: "acme".into(),
-            repo: "widgets".into(),
-        },
-        vec![
-            Autolink {
-                key_prefix: "PROJ-".into(),
-                url_template: TRACKER_TEMPLATE.into(),
-                is_alphanumeric: false,
-            },
-            Autolink {
-                key_prefix: "TICKET-".into(),
-                url_template: "https://tickets.example.com/t/<num>".into(),
-                is_alphanumeric: true,
-            },
-        ],
-    ))
-}
-
-/// Stands in for GitHub refusing someone who is not an admin of the repository.
-fn refused_fetch(_: &str, _: &AppConfig) -> Fetched {
-    Err(glintdiff_core::error::CoreError::AutolinkImport {
-        reason: "reading autolinks needs admin access to acme/widgets on GitHub".into(),
-        cli_hint: "ask an admin to run `gh api repos/acme/widgets/autolinks`".into(),
-    })
-}
-
-/// Waits for the import's background thread and applies its result.
-fn finish_import(rt: &mut Runtime<AppState>) {
-    for _ in 0..2000 {
-        settle(rt);
-        if !rt.state.importing_patterns() {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
+/// `prefix` leading to `<host>.example.com`, for numbers.
+fn link(prefix: &str, host: &str) -> Autolink {
+    Autolink {
+        key_prefix: prefix.into(),
+        url_template: format!("https://{host}.example.com/<num>"),
+        is_alphanumeric: false,
     }
-    panic!("the import did not finish");
 }
+
+const JIRA_EVERYWHERE: &str = "# mine\n[issue_links]\npatterns = [\n    { key_prefix = \"PROJ-\", \
+     url_template = \"https://everywhere.example.com/<num>\" }, # all of them\n]\n";
 
 #[test]
-fn the_import_runs_only_when_its_button_is_pressed() {
-    let fx = create_issue_fixture();
-    let mut state = start(&fx, &SettingsFile::missing());
-    state.patterns_ui.fetcher = counting_fetch;
-    let mut rt = window_at(state, SettingsSection::Patterns);
-    click_shown(&mut rt, "settings-pattern-add");
-    type_pattern(&mut rt, "SRE-", "https://ops.example.com/t/<num>");
-    click_shown(&mut rt, "settings-pattern-submit");
-    show(&mut rt, SettingsSection::Providers);
-    show(&mut rt, SettingsSection::Patterns);
-    assert_eq!(IMPORT_REQUESTS.load(Ordering::SeqCst), 0);
-    assert!(!rt.state.patterns_ui.form.importing);
-
-    // Pressed, it runs once in the background, and what it brought is merged.
-    rt.update(|s, _| {
-        s.start_pattern_import();
-        assert!(s.patterns_ui.form.importing);
-        s.start_pattern_import();
-    });
-    finish_import(&mut rt);
-    assert_eq!(IMPORT_REQUESTS.load(Ordering::SeqCst), 1);
+fn a_pattern_for_all_repositories_links_in_every_one_and_is_changed_in_the_file() {
+    // One repository has a pattern of its own with the prefix, the other has none.
+    let own = create_issue_fixture();
+    let other = create_issue_fixture();
+    let ws = glintdiff_core::ReviewWorkspace::open(
+        &other.config.repo_path,
+        None,
+        DiffTarget::BranchAndWorkingTree,
+    )
+    .unwrap();
+    ws.store.take_autolink("PROJ-").unwrap();
+    let file = SettingsFile::new(JIRA_EVERYWHERE);
+    let own = window_at(start(&own, &file), SettingsSection::Patterns);
     assert_eq!(
-        pattern_notice(&rt),
-        (
-            "Imported 2 patterns from acme/widgets on GitHub: 1 added, 1 updated, 0 unchanged."
-                .to_string(),
-            false
-        )
+        issue_url(&own).as_deref(),
+        Some("https://jira.example.com/browse/PROJ-1234")
     );
-    let prefixes: Vec<String> = stored_patterns(&rt).into_iter().map(|p| p.0).collect();
-    assert_eq!(prefixes, ["PROJ-", "SRE-", "TICKET-"]);
-    assert_eq!(text_of_key(&rt, "settings-pattern-2-prefix"), "TICKET-");
+    assert!(
+        text_of_key(&own, "settings-pattern-all-0-detail")
+            .contains("Not used here: this repository has a pattern of its own with this prefix.")
+    );
+    let mut rt = window_at(start(&other, &file), SettingsSection::Patterns);
     assert_eq!(
         issue_url(&rt).as_deref(),
-        Some("https://tracker.example.com/browse/PROJ-1234")
+        Some("https://everywhere.example.com/1234")
+    );
+    assert_eq!(
+        text_of_key(&rt, "settings-pattern-all-0-detail"),
+        "PROJ-123 → https://everywhere.example.com/123"
     );
 
-    // No admin access: said in plain words on the page, nothing changed.
-    let before = stored_patterns(&rt);
-    rt.update(|s, _| s.patterns_ui.fetcher = refused_fetch);
-    click_shown(&mut rt, "settings-patterns-import-btn");
-    finish_import(&mut rt);
-    let said = "Nothing was imported: reading autolinks needs admin access to acme/widgets on \
-                GitHub. Patterns can be added here by hand.";
-    assert_eq!(pattern_notice(&rt), (said.to_string(), true));
-    assert!(text_of_key(&rt, "settings-patterns-notice").contains(said));
-    assert_eq!(stored_patterns(&rt), before);
-}
+    // Added to: the review's links and the file follow at once, and the file keeps the rest.
+    click_shown(&mut rt, "settings-pattern-add-all");
+    assert_eq!(
+        accessible(&rt, "settings-pattern-card").1,
+        "Add a pattern for all repositories"
+    );
+    type_pattern(&mut rt, "SRE-", "https://ops.example.com/t/<num>");
+    click_shown(&mut rt, "settings-pattern-submit");
+    assert!(rt.find("settings-pattern-card").is_none());
+    assert_eq!(
+        focused_element(&rt).as_deref(),
+        Some("settings-pattern-add-all")
+    );
+    assert_eq!(rt.state.external.links.links_in_text("SRE-7").len(), 1);
+    assert!(stored_patterns(&rt).is_empty(), "nothing in the repository");
+    let text = file.text();
+    assert!(
+        text.starts_with("# mine\n") && text.contains("# all of them") && text.contains("SRE-"),
+        "{text}"
+    );
+    assert_eq!(text_of_key(&rt, "settings-nav-patterns-badge"), "1");
 
-/// GitHub answers, and the repository has none.
-fn empty_fetch(_: &str, _: &AppConfig) -> Fetched {
-    let repo = GitHubRepoRef {
-        host: "github.com".into(),
-        owner: "acme".into(),
-        repo: "widgets".into(),
-    };
-    Ok((repo, Vec::new()))
+    // Edited where it is listed.
+    click_shown(&mut rt, "settings-pattern-all-0-edit");
+    assert!(rt.find("settings-pattern-all-0").is_none());
+    type_pattern(&mut rt, "PROJ-", TRACKER_TEMPLATE);
+    click_shown(&mut rt, "settings-pattern-submit");
+    let moved = Some("https://tracker.example.com/browse/PROJ-1234");
+    assert_eq!(issue_url(&rt).as_deref(), moved);
+
+    // Removed without a question, since it can be undone.
+    click_shown(&mut rt, "settings-pattern-all-0-remove");
+    assert_ne!(issue_url(&rt).as_deref(), moved);
+    assert!(!file.text().contains("PROJ-"), "{}", file.text());
+    assert!(
+        text_of_key(&rt, "settings-links-all-notice").contains("Removed pattern PROJ-"),
+        "{}",
+        text_of_key(&rt, "settings-links-all-notice")
+    );
+    click_shown(&mut rt, "settings-undo");
+    assert_eq!(issue_url(&rt).as_deref(), moved);
+    assert!(file.text().contains("PROJ-"));
+    assert_eq!(
+        focused_element(&rt).as_deref(),
+        Some("settings-pattern-add-all")
+    );
+
+    // Somebody else changes the file: the review's links follow it when it is read again.
+    std::fs::write(&file.path, JIRA_EVERYWHERE).unwrap();
+    rt.update(|s, _| s.read_settings_file());
+    settle(&mut rt);
+    assert_eq!(
+        issue_url(&rt).as_deref(),
+        Some("https://everywhere.example.com/1234")
+    );
 }
 
 #[test]
-fn the_import_says_from_where_and_finding_nothing_is_no_success() {
-    let fx = create_issue_fixture();
-    let mut state = start(&fx, &SettingsFile::missing());
-    state.patterns_ui.fetcher = empty_fetch;
-    let mut rt = window_at(state, SettingsSection::Patterns);
-    let from = "Import from acme/widgets on GitHub";
-    assert_eq!(text_of_key(&rt, "settings-patterns-import-title"), from);
-    assert_eq!(accessible(&rt, "settings-patterns-import-btn").1, from);
+fn the_page_lists_what_the_host_has_and_which_pattern_is_not_used() {
+    use glintdiff_core::issue_links::LinkPatterns;
+    use glintdiff_core::providers::{SyncReport, hosted_repository};
 
-    click_shown(&mut rt, "settings-patterns-import-btn");
-    finish_import(&mut rt);
-    // The sentence alone: no tick, and not the colour of one.
+    let fx = create_issue_fixture();
+    let mut rt = patterns_window(&fx, &SettingsFile::missing());
+    // Opening the repository and the page asked no host.
+    let status = |rt: &Runtime<AppState>| text_of_key(rt, "settings-links-host-about");
     assert_eq!(
-        text_of_key(&rt, "settings-patterns-notice"),
-        "acme/widgets has no autolink references on GitHub, so nothing was imported."
+        status(&rt),
+        "The host has not been asked yet: the next sync reads its patterns."
     );
-    let notice = rt.state.patterns_ui.form.notice.as_ref().unwrap();
-    assert_eq!(notice.kind, NoticeKind::Unchanged);
+    assert_eq!(
+        text_of_key(&rt, "settings-links-host-title"),
+        "From the host"
+    );
+    assert!(rt.state.activities().is_empty());
+
+    // What a sync does when it is through, for a host by another name.
+    let synced = |rt: &mut Runtime<AppState>, said: LinkPatterns| {
+        rt.update(|s, _| {
+            let ws = s.workspace.as_ref().unwrap();
+            let of = hosted_repository("git@github.com:acme/widgets.git").unwrap();
+            let now = chrono::Utc::now();
+            ws.store
+                .store_host_patterns(&of, "Forge", "acme/widgets", &said, now)
+                .unwrap();
+            let context = ws
+                .load_cached_external_context(&s.app_config.issue_links)
+                .unwrap();
+            let report = Box::new(SyncReport {
+                context,
+                ..SyncReport::default()
+            });
+            s.apply_worker_resp(crate::worker::WorkerResp::ExternalSynced { report });
+        });
+        settle(rt);
+    };
+    let read = LinkPatterns::Read(vec![link("PROJ-", "forge"), link("DOC-", "forge")]);
+    synced(&mut rt, read);
+    assert_eq!(text_of_key(&rt, "settings-links-host-title"), "From Forge");
+    assert!(
+        status(&rt).starts_with("Read from acme/widgets on Forge"),
+        "{}",
+        status(&rt)
+    );
+    assert!(
+        text_of_key(&rt, "settings-pattern-host-1-detail")
+            .contains("Not used here: this repository has a pattern of its own with this prefix.")
+    );
+    assert_eq!(
+        text_of_key(&rt, "settings-pattern-host-0-detail"),
+        "DOC-123 → https://forge.example.com/123"
+    );
+    // They are changed there.
+    assert!(rt.find("settings-pattern-host-0-edit").is_none());
+    assert!(rt.find("settings-pattern-host-0-remove").is_none());
+    let links = |rt: &Runtime<AppState>| rt.state.external.links.links_in_text("DOC-7").len();
+    assert_eq!(links(&rt), 1);
+
+    // Switched off, none is listed and none links; on again, they are back without a sync.
+    click_shown(&mut rt, "settings-links-from-host-control");
+    assert!(status(&rt).contains("switched off"), "{}", status(&rt));
+    assert!(rt.find("settings-pattern-host-0").is_none());
+    assert_eq!(links(&rt), 0);
+    click_shown(&mut rt, "settings-links-from-host-control");
+    assert_eq!(links(&rt), 1);
+
+    // Gone on the host, gone here.
+    synced(&mut rt, LinkPatterns::Read(vec![link("PROJ-", "forge")]));
+    assert_eq!(text_of_key(&rt, "settings-pattern-host-0-prefix"), "PROJ-");
+    assert!(rt.find("settings-pattern-host-1").is_none());
+    assert_eq!(links(&rt), 0);
+}
+
+#[test]
+fn a_pattern_for_all_repositories_that_is_typed_stays_when_the_repository_goes() {
+    let fx = create_issue_fixture();
+    let mut rt = patterns_window(&fx, &SettingsFile::missing());
+    // Typed for the repository, then wanted for all: the text goes along.
+    click_shown(&mut rt, "settings-pattern-add-repository");
+    type_pattern(&mut rt, "TMP-", "https://tmp.example.com/<num>");
+    assert_eq!(rt.state.unsaved_drafts().len(), 1);
+    click_shown(&mut rt, "settings-pattern-add-all");
+    assert_eq!(rt.state.patterns_ui.prefix.text, "TMP-");
+    assert!(rt.state.unsaved_drafts().is_empty(), "it is the window's");
+
+    rt.update(|s, _| s.close_repository());
+    settle(&mut rt);
+    assert!(rt.state.workspace.is_none());
+    show(&mut rt, SettingsSection::Patterns);
+    assert!(rt.find("settings-links-none-open").is_some());
+    assert_eq!(rt.state.patterns_ui.prefix.text, "TMP-");
+    // It can be added with no repository open.
+    click_shown(&mut rt, "settings-pattern-submit");
+    assert_eq!(
+        text_of_key(&rt, "settings-pattern-all-0-detail"),
+        "TMP-123 → https://tmp.example.com/123"
+    );
 }
 
 #[test]
@@ -431,62 +531,16 @@ fn without_a_repository_the_page_offers_to_open_one() {
     let mut state = start(&fx, &SettingsFile::missing());
     state.no_repository_scene();
     let mut rt = window_at(state, SettingsSection::Patterns);
-    assert!(text_of_key(&rt, "settings-patterns-none-open").starts_with("No repository is open."));
-    assert!(rt.find("settings-patterns-scope").is_none());
-    click_shown(&mut rt, "settings-patterns-open-repository");
+    assert!(text_of_key(&rt, "settings-links-none-open").starts_with("No repository is open."));
+    assert!(rt.find("settings-links-all").is_some());
+    assert!(rt.find("settings-links-repository").is_none());
+    click_shown(&mut rt, "settings-links-open-repository");
     settle(&mut rt);
     assert!(rt.state.open_pr.open, "the list to open one from");
     // Put away again, the page is as it was.
     rt.update(|s, _| s.close_open_pull_request());
     settle(&mut rt);
-    assert!(rt.find("settings-patterns-none-open").is_some());
-}
-
-#[test]
-fn an_import_from_a_remote_that_is_not_on_github_is_refused_without_a_request() {
-    // No remote at all: not offered, and refused on the spot, no thread is started.
-    let fx = create_fixture();
-    let mut rt = patterns_window(&fx, &SettingsFile::missing());
-    assert!(rt.find("settings-patterns-empty").is_some());
-    assert!(rt.find("settings-patterns-import").is_none());
-    let folder = rt.state.config.repo_path.file_name().unwrap();
-    let only_for = format!("Only for {}: ", folder.to_string_lossy());
-    assert!(text_of_key(&rt, "settings-patterns-scope").starts_with(&only_for));
-    rt.update(|s, _| s.start_pattern_import());
-    settle(&mut rt);
-    assert_eq!(
-        pattern_notice(&rt),
-        (
-            "Nothing was imported: this repository has no Git remote to import autolinks from. \
-             Patterns can be added here by hand."
-                .to_string(),
-            true
-        )
-    );
-    assert!(!rt.state.importing_patterns());
-
-    // A remote on another host: the real fetch refuses it before any request is made.
-    let remote = "https://gitlab.example.com/acme/widgets.git";
-    let out = Command::new("git")
-        .args(["remote", "add", "origin", remote])
-        .current_dir(&fx.config.repo_path)
-        .output()
-        .expect("git");
-    assert!(out.status.success());
-    let mut rt = patterns_window(&fx, &SettingsFile::missing());
-    assert!(rt.find("settings-patterns-import").is_none());
-    rt.update(|s, _| s.start_pattern_import());
-    finish_import(&mut rt);
-    let (text, is_error) = pattern_notice(&rt);
-    assert!(is_error);
-    assert!(
-        text.starts_with("Nothing was imported: the Git remote")
-            && text.contains("is not on GitHub")
-            && text.ends_with("Patterns can be added here by hand.")
-            && !text.contains("glintdiff autolink"),
-        "{text}"
-    );
-    assert!(stored_patterns(&rt).is_empty());
+    assert!(rt.find("settings-links-none-open").is_some());
 }
 
 // ----- Comment labels --------------------------------------------------------------------------

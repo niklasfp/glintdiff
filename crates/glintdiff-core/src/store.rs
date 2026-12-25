@@ -24,6 +24,7 @@ use crate::autolinks::{self, Autolink, ImportStats, Replaced, Upsert};
 use crate::comment_labels::SystemLabel;
 use crate::error::{CoreError, Result};
 use crate::git::{FileStats, STATS_VERSION, StatsKey};
+use crate::issue_links::{HostPatterns, HostedRepository, LinkPatterns, MAX_HOST_PATTERNS};
 use crate::issues::{IssueId, IssueKind, IssueState, StateCategory, TrackerKind};
 use crate::providers::{IssueInfo, PullRequestInfo};
 use crate::range_marks::{SideMark, Sides, WrittenWith};
@@ -953,6 +954,26 @@ impl ReviewStore {
                 key_prefix TEXT PRIMARY KEY COLLATE NOCASE,
                 url_template TEXT NOT NULL,
                 is_alphanumeric INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS host_autolinks (
+                host TEXT NOT NULL COLLATE NOCASE,
+                repository TEXT NOT NULL COLLATE NOCASE,
+                key_prefix TEXT NOT NULL COLLATE NOCASE,
+                url_template TEXT NOT NULL,
+                is_alphanumeric INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY (host, repository, key_prefix)
+            );
+
+            CREATE TABLE IF NOT EXISTS host_autolink_reads (
+                host TEXT NOT NULL COLLATE NOCASE,
+                repository TEXT NOT NULL COLLATE NOCASE,
+                host_name TEXT NOT NULL,
+                shown_as TEXT NOT NULL,
+                left_out INTEGER NOT NULL DEFAULT 0,
+                read_at TEXT,
+                not_shown TEXT,
+                PRIMARY KEY (host, repository)
             );
 
             CREATE TABLE IF NOT EXISTS session_issue_pins (
@@ -2579,6 +2600,139 @@ impl ReviewStore {
         }
         tx.commit()?;
         Ok(stats)
+    }
+
+    /// The link patterns a sync read last from the host of the repository `of`; `None` when
+    /// none has asked for them. Kept apart from the patterns made here
+    /// ([`Self::list_autolinks`]) and by the repository they are of, so those of another remote
+    /// never count for this one.
+    pub fn host_patterns(&self, of: &HostedRepository) -> Result<Option<HostPatterns>> {
+        let read = self
+            .conn
+            .query_row(
+                "SELECT host_name, shown_as, left_out, read_at, not_shown
+                 FROM host_autolink_reads WHERE host = ?1 AND repository = ?2",
+                params![of.host, of.path],
+                |r| {
+                    let read_at: Option<String> = r.get(3)?;
+                    Ok(HostPatterns {
+                        host_name: r.get(0)?,
+                        repository: r.get(1)?,
+                        links: Vec::new(),
+                        left_out: usize::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                        read_at: read_at
+                            .and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
+                            .map(|at| at.with_timezone(&Utc)),
+                        not_shown: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(mut read) = read else {
+            return Ok(None);
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT key_prefix, url_template, is_alphanumeric FROM host_autolinks
+             WHERE host = ?1 AND repository = ?2
+             ORDER BY key_prefix COLLATE NOCASE LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![of.host, of.path, MAX_HOST_PATTERNS as i64], |r| {
+            Ok(Autolink {
+                key_prefix: r.get(0)?,
+                url_template: r.get(1)?,
+                is_alphanumeric: r.get::<_, i64>(2)? != 0,
+            })
+        })?;
+        read.links = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(Some(read))
+    }
+
+    /// Stores what the host said about the link patterns of the repository `of`. Patterns that
+    /// were read take the place of all that were there; ones that cannot be used are counted
+    /// and not stored. When the host does not show them, the ones read before stay with the
+    /// reason.
+    pub fn store_host_patterns(
+        &self,
+        of: &HostedRepository,
+        host_name: &str,
+        shown_as: &str,
+        said: &LinkPatterns,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let tx = self.write_transaction()?;
+        tx.execute(
+            "INSERT INTO host_autolink_reads(host, repository, host_name, shown_as)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(host, repository) DO UPDATE SET
+                host_name = excluded.host_name, shown_as = excluded.shown_as",
+            params![of.host, of.path, host_name, shown_as],
+        )?;
+        match said {
+            LinkPatterns::NotShown(why) => {
+                tx.execute(
+                    "UPDATE host_autolink_reads SET not_shown = ?3
+                     WHERE host = ?1 AND repository = ?2",
+                    params![of.host, of.path, why],
+                )?;
+            }
+            LinkPatterns::Read(links) => {
+                tx.execute(
+                    "DELETE FROM host_autolinks WHERE host = ?1 AND repository = ?2",
+                    params![of.host, of.path],
+                )?;
+                let mut stored = 0;
+                for link in links {
+                    if stored == MAX_HOST_PATTERNS || !autolinks::is_valid(link) {
+                        continue;
+                    }
+                    stored += tx.execute(
+                        "INSERT OR IGNORE INTO host_autolinks
+                            (host, repository, key_prefix, url_template, is_alphanumeric)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            of.host,
+                            of.path,
+                            link.key_prefix,
+                            link.url_template,
+                            i64::from(link.is_alphanumeric)
+                        ],
+                    )?;
+                }
+                tx.execute(
+                    "UPDATE host_autolink_reads
+                     SET not_shown = NULL, left_out = ?3, read_at = ?4
+                     WHERE host = ?1 AND repository = ?2",
+                    params![
+                        of.host,
+                        of.path,
+                        i64::try_from(links.len() - stored).unwrap_or(i64::MAX),
+                        now.to_rfc3339()
+                    ],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Writes a pattern of a host past validation, as editing the database with plain SQL
+    /// would.
+    #[cfg(test)]
+    pub(crate) fn raw_insert_host_pattern_for_tests(&self, of: &HostedRepository, link: &Autolink) {
+        self.conn
+            .execute(
+                "INSERT INTO host_autolinks
+                    (host, repository, key_prefix, url_template, is_alphanumeric)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    of.host,
+                    of.path,
+                    link.key_prefix,
+                    link.url_template,
+                    i64::from(link.is_alphanumeric)
+                ],
+            )
+            .unwrap();
     }
 
     /// The Git remote host GitHub last answered on for this repository, if any. A GitHub
@@ -4705,6 +4859,94 @@ mod tests {
             }
         );
         assert_eq!(store.list_autolinks().unwrap(), links);
+    }
+
+    fn acme() -> HostedRepository {
+        HostedRepository {
+            host: "github.com".into(),
+            path: "acme/app".into(),
+        }
+    }
+
+    #[test]
+    fn a_read_of_the_host_takes_the_place_of_the_one_before() {
+        use crate::autolinks::link;
+        let store = ReviewStore::open_in_memory().unwrap();
+        let own = link("OWN-", "https://own.example.com/<num>", false);
+        store.upsert_autolink(&own).unwrap();
+        assert_eq!(store.host_patterns(&acme()).unwrap(), None);
+
+        let now = DateTime::from_timestamp(1_790_000_000, 0).unwrap();
+        let says = |links: &[Autolink]| {
+            store
+                .store_host_patterns(
+                    &acme(),
+                    "GitHub",
+                    "acme/app",
+                    &LinkPatterns::Read(links.to_vec()),
+                    now,
+                )
+                .unwrap();
+            store.host_patterns(&acme()).unwrap().unwrap()
+        };
+        let a = link("A-", "https://a.example.com/<num>", true);
+        let b = link("B-", "https://b.example.com/<num>", false);
+        let read = says(&[
+            b.clone(),
+            a.clone(),
+            link("a-", "https://twice.example.com/<num>", true),
+            link("X-", "javascript:alert(<num>)", true),
+        ]);
+        assert_eq!(read.links, [a.clone(), b.clone()]);
+        assert_eq!((read.left_out, read.read_at), (2, Some(now)));
+        assert_eq!(read.not_shown, None);
+
+        // What is gone there is gone here, and nothing of it touches the patterns made here.
+        let only_b = std::slice::from_ref(&b);
+        assert_eq!(says(only_b).links, only_b);
+        assert_eq!(store.list_autolinks().unwrap(), [own]);
+
+        // Not shown any more: the ones that were read stay, with the reason.
+        store
+            .store_host_patterns(
+                &acme(),
+                "GitHub",
+                "acme/app",
+                &LinkPatterns::NotShown("Admins only.".into()),
+                now,
+            )
+            .unwrap();
+        let read = store.host_patterns(&acme()).unwrap().unwrap();
+        assert_eq!(read.links, [b]);
+        assert_eq!(read.not_shown.as_deref(), Some("Admins only."));
+        assert!(says(&[]).links.is_empty());
+    }
+
+    #[test]
+    fn patterns_of_one_hosted_repository_are_not_those_of_another() {
+        use crate::autolinks::link;
+        let store = ReviewStore::open_in_memory().unwrap();
+        let a = link("A-", "https://a.example.com/<num>", true);
+        let now = DateTime::from_timestamp(1_790_000_000, 0).unwrap();
+        let said = LinkPatterns::Read(vec![a.clone()]);
+        store
+            .store_host_patterns(&acme(), "GitHub", "acme/app", &said, now)
+            .unwrap();
+        for (host, path) in [
+            ("github.com", "fork/app"),
+            ("github.example.com", "acme/app"),
+        ] {
+            let other = HostedRepository {
+                host: host.into(),
+                path: path.into(),
+            };
+            assert_eq!(store.host_patterns(&other).unwrap(), None);
+        }
+        let same = HostedRepository {
+            host: "GitHub.com".into(),
+            path: "Acme/App".into(),
+        };
+        assert_eq!(store.host_patterns(&same).unwrap().unwrap().links, [a]);
     }
 
     #[test]

@@ -166,7 +166,9 @@ pub fn second() -> i32 {
     // Verify exports (Markdown, AI Prompt, JSON).
     let comments = ws.store.list_comments(ws.session.id, None).unwrap();
     let file_pairs: Vec<_> = entries_p2.iter().map(|e| (&e.stat, e.status)).collect();
-    let external = ws.load_cached_external_context().unwrap();
+    let external = ws
+        .load_cached_external_context(&Default::default())
+        .unwrap();
 
     let md = render_export(
         &ws.context,
@@ -522,7 +524,9 @@ fn a_submodule_row_is_reviewed_goes_stale_and_is_exported() {
 
     // Every export format names the row and both commit ids.
     let comments = ws.store.list_comments(ws.session.id, None).unwrap();
-    let external = ws.load_cached_external_context().unwrap();
+    let external = ws
+        .load_cached_external_context(&Default::default())
+        .unwrap();
     let files: Vec<_> = entries.iter().map(|e| (&e.stat, e.status)).collect();
     let export = |format: ExportFormat| {
         let opts = ExportOptions {
@@ -650,7 +654,9 @@ fn a_file_replaced_by_a_submodule_and_the_reverse_are_reviewed_as_one_row_each()
         Some("file deleted, submodule added at 2222222")
     );
 
-    let external = ws.load_cached_external_context().unwrap();
+    let external = ws
+        .load_cached_external_context(&Default::default())
+        .unwrap();
     let files: Vec<_> = entries.iter().map(|e| (&e.stat, e.status)).collect();
     let markdown = render_export(
         &ws.context,
@@ -1023,7 +1029,9 @@ fn the_review_issue_is_deduced_offline_from_branch_commits_and_patterns() {
 
     // No pattern stored: the GitHub number resolves from the remote alone, and the
     // `PROJ-123` shape still counts (so `UTF-8` does too, as before).
-    let plain = ws.load_cached_external_context().unwrap();
+    let plain = ws
+        .load_cached_external_context(&Default::default())
+        .unwrap();
     let github = plain.references.iter().find(|r| r.key == "#37").unwrap();
     assert_eq!(github.kind, ReferenceKind::GitHub);
     assert_eq!(
@@ -1032,7 +1040,10 @@ fn the_review_issue_is_deduced_offline_from_branch_commits_and_patterns() {
     );
     assert_eq!(github.sources, vec![ReferenceSource::CommitBody]);
     assert!(plain.issue_keys.contains(&"UTF-8".to_string()));
-    assert_eq!(plain.issue_keys, ws.extract_branch_issue_keys(None));
+    assert_eq!(
+        plain.issue_keys,
+        ws.extract_branch_issue_keys(&Default::default(), None)
+    );
 
     // With a pattern, the branch name names the primary issue and only real prefixes count.
     ws.store
@@ -1042,7 +1053,9 @@ fn the_review_issue_is_deduced_offline_from_branch_commits_and_patterns() {
             is_alphanumeric: false,
         })
         .unwrap();
-    let ctx = ws.load_cached_external_context().unwrap();
+    let ctx = ws
+        .load_cached_external_context(&Default::default())
+        .unwrap();
     assert_eq!(ctx.issue_keys, ["PROJ-1234", "#37", "PROJ-77"]);
     let primary = ctx.primary_issue.as_ref().unwrap();
     assert_eq!(primary.key, "PROJ-1234");
@@ -1118,7 +1131,9 @@ fn a_pinned_primary_issue_survives_reopening_the_repository() {
     }
     {
         let ws = open(dir.path());
-        let ctx = ws.load_cached_external_context().unwrap();
+        let ctx = ws
+            .load_cached_external_context(&Default::default())
+            .unwrap();
         let primary = ctx.primary_issue.unwrap();
         assert_eq!(primary.key, "#37");
         assert!(primary.pinned);
@@ -1127,12 +1142,16 @@ fn a_pinned_primary_issue_survives_reopening_the_repository() {
     }
     {
         let ws = open(dir.path());
-        let ctx = ws.load_cached_external_context().unwrap();
+        let ctx = ws
+            .load_cached_external_context(&Default::default())
+            .unwrap();
         assert_eq!(ctx.primary_issue, None);
         assert!(!ctx.references.is_empty());
         ws.set_issue_pin(&IssuePin::Auto).unwrap();
     }
-    let ctx = open(dir.path()).load_cached_external_context().unwrap();
+    let ctx = open(dir.path())
+        .load_cached_external_context(&Default::default())
+        .unwrap();
     assert!(!ctx.primary_issue.unwrap().pinned);
 }
 
@@ -1140,7 +1159,9 @@ fn a_pinned_primary_issue_survives_reopening_the_repository() {
 fn a_remote_that_is_not_github_gives_numbers_no_link() {
     for remote in [None, Some("https://gitlab.com/acme/widgets.git")] {
         let dir = issue_reference_repo(remote);
-        let ctx = open(dir.path()).load_cached_external_context().unwrap();
+        let ctx = open(dir.path())
+            .load_cached_external_context(&Default::default())
+            .unwrap();
         assert!(!ctx.issue_keys.contains(&"#37".to_string()), "{remote:?}");
         assert!(ctx.references.iter().all(|r| r.url.is_none()), "{remote:?}");
     }

@@ -2,7 +2,7 @@
 //!
 //! A link the apps draw (a reference in a comment, the review's pull request, an issue of the
 //! `PR & Jira` tab) is read back into a [`LinkTarget`] from its address: a GitHub issue or
-//! pull request, a key of an issue tracker pattern, or a Jira `browse/KEY` page. Anything
+//! pull request, a key of an issue link pattern, or a Jira `browse/KEY` page. Anything
 //! else is an ordinary web link and has no card.
 //!
 //! What the card says comes from what the app already holds first ([`local_card`]: the
@@ -118,7 +118,7 @@ pub struct LinkTarget {
 
 impl LinkTarget {
     /// The card target of the link to `url`, or `None` for a link that is not to an issue
-    /// or a pull request. `resolver` holds the review's issue tracker patterns, `jira_host`
+    /// or a pull request. `resolver` holds the review's issue link patterns, `jira_host`
     /// the host of the configured Jira site and `github_host` the configured `[github] host`.
     pub fn from_url(
         url: &str,

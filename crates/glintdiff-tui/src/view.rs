@@ -3232,7 +3232,7 @@ fn render_overlay(model: &mut AppModel, frame: &mut Frame<'_>, area: Rect) {
                     " In Settings:  d Reset setting to default   u Revert to saved   D Reset section   R Reset all   s Save",
                 ),
                 Line::raw(
-                    "               Issue tracker patterns: Enter Edit / add / import   ←/→ Numeric or alphanumeric   d Remove (asks first)",
+                    "               Issue links: Enter Edit / add   ←/→ Numeric or alphanumeric   d Remove (asks first for the repository's)",
                 ),
                 Line::raw(
                     "               Comment labels: Enter Rename / add   ←/→ Icon   b Blocking   J/K Move   d Remove",

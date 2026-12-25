@@ -138,6 +138,7 @@ fn open_app(args: &ScenarioArgs, rec: &mut Recorder) -> Result<App, String> {
             workspace.context.workdir.clone(),
             args.base.clone(),
             args.target.clone(),
+            AppConfig::default().issue_links,
         );
         worker.send(WorkerReq::RefreshEntries {
             seq: 1,
@@ -335,7 +336,7 @@ fn worker_msg(resp: WorkerResp) -> Msg {
                 result: Ok(dossier),
             })
         }
-        WorkerResp::PatternsImported { outcome } => Msg::WorkerPatternsImported { outcome },
+        WorkerResp::LinksLoaded { external } => Msg::WorkerLinksLoaded { external },
         WorkerResp::ExportSaved { .. } | WorkerResp::OverviewLoaded { .. } => {
             unreachable!("the terminal app does not ask for it")
         }
@@ -388,7 +389,7 @@ fn response_kind(resp: &WorkerResp) -> &'static str {
         | WorkerResp::ExportSaved { .. }
         | WorkerResp::OverviewLoaded { .. }
         | WorkerResp::ThreadActed { .. }
-        | WorkerResp::PatternsImported { .. }
+        | WorkerResp::LinksLoaded { .. }
         | WorkerResp::WorktreesLoaded { .. }
         | WorkerResp::LineFound { .. }
         | WorkerResp::Error { .. } => "other",

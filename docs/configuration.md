@@ -36,7 +36,7 @@ defaults and the checks are the same in both apps. How a change is made is not: 
 - [Label colours in themes](#label-colours-in-themes)
 - [Review Queue](#review-queue)
 - [Recent repositories state](#recent-repositories-state)
-- [Issue tracker patterns in Settings](#issue-tracker-patterns-in-settings)
+- [Issue links](#issue-links)
 - [Environment variables](#environment-variables)
 
 The `[assistant]` section is described in [Review assistant](assistant.md#setting-it-up). Its `allow_code_mode` key (off by default; **Settings → Assistant → Allow Code Mode**) offers [Code Mode](assistant.md#code-mode) in the checked-out worktree.
@@ -474,7 +474,7 @@ Whether the [Outline](features.md#the-outline-of-the-desktop-app) shows, how hig
 | macOS, Linux | `$XDG_STATE_HOME/glintdiff/code_mode_trust.json` when `XDG_STATE_HOME` is an absolute path, otherwise `~/.local/state/glintdiff/code_mode_trust.json` |
 | Windows | `%LOCALAPPDATA%\glintdiff\code_mode_trust.json` |
 
-Both apps list these worktrees under **Settings → Assistant → Trusted worktrees**, where **Stop trusting** takes one out of the file. Like the issue tracker patterns, the list is not part of `config.toml`: it is read when Settings or the section opens, a change is made at once, and no reset, and no **Save** or **Cancel** of the terminal app, touches it. A missing or damaged file shows an empty list; a change that cannot be written says so and leaves the list as it was.
+Both apps list these worktrees under **Settings → Assistant → Trusted worktrees**, where **Stop trusting** takes one out of the file. Like the issue link patterns of one repository, the list is not part of `config.toml`: it is read when Settings or the section opens, a change is made at once, and no reset, and no **Save** or **Cancel** of the terminal app, touches it. A missing or damaged file shows an empty list; a change that cannot be written says so and leaves the list as it was.
 
 `GLINTDIFF_CONFIG` does not move it. It is versioned and written atomically with owner-only permissions on Unix; a file that is missing, damaged, too large or written by another version trusts nothing. Every GlintDiff that is running shares it: a change takes a lock on a file of its own beside it (`.code_mode_trust.json.lock`, which can stay), so a worktree one of them stops trusting is not put back by another that writes at the same moment. When the lock is not free within a few seconds, nothing is changed and a message says so. Deleting it, or an entry in it, means you are asked again. Trust belongs to the folder's path, not to the repository: a worktree whose folder is moved or renamed is no longer trusted, and you are asked again there. The file is read, and written when you trust a worktree, on a thread of its own, never while a window or the terminal waits for it.
 
@@ -513,18 +513,46 @@ A value the app does not know, such as `renderer = "vulkan"`, does not stop it f
 
 When the terminal UI or the desktop app panics, it writes a crash report into `crashes/` next to `recent.json` in the same state folder (`$XDG_STATE_HOME/glintdiff/crashes/` or `~/.local/state/glintdiff/crashes/` on macOS and Linux, `%LOCALAPPDATA%\glintdiff\crashes\` on Windows). `GLINTDIFF_CONFIG` does not move it. The folder and each report are readable by their owner only on Unix, a report is at most 64 KiB, and only the 10 newest are kept. A report that was seen is renamed to end in `.read.txt` and is not offered again. When no state folder can be found (no home folder), no report is written. There is no setting: nothing is ever sent, and deleting the folder is always safe. What a report holds is in [Features](features.md#crash-reports).
 
-## Issue tracker patterns in Settings
+## Issue links
 
-**Settings → Issue Tracker Patterns** lists the patterns of the repository that is open in both apps, and says at the top which one that is, by its name on GitHub or its folder. They count in no other repository. Add one (key prefix, URL template, numeric or alphanumeric references), edit or remove one, or import the repository's autolink references, which are the same kind of pattern set up on GitHub. With no repository open, the desktop app offers to open one. The desktop app shows what a reference becomes with the pattern while you type it. A pattern that fails validation is refused with the reason and nothing is stored; a stored one that fails it (edited by hand in the database) is listed as ignored and never links.
+A pattern is a key prefix with a URL template: with `PROJ-` and `https://jira.example.com/browse/PROJ-<num>`, `PROJ-1234` in a branch name, a commit message or a pull request becomes a link ([Issue links and the review's issue](features.md#issue-links-and-the-reviews-issue)). There are patterns from three sources. When several have the same prefix, whatever its case, the first of these counts:
 
-This is the one Settings section that is not part of `config.toml`. Patterns belong to the repository and are stored in `.git/glintdiff.db`, shared by its worktrees, the CLI and both apps, so:
+1. **Yours for one repository**, kept in its `.git/glintdiff.db`, which its worktrees, the command line and both apps share.
+2. **The host's for the repository**, which on GitHub are the autolink references in the repository's settings. A sync reads them.
+3. **Yours for all repositories**, kept in `config.toml`:
 
-- **A change applies at once**, and the review's links and primary issue follow without a restart. Rows carry no change markers and are never counted as modified or unsaved.
-- In the terminal app, **Save** writes `config.toml` only. **Cancel** closes Settings and reverts the unsaved settings; pattern changes already made stay, and the status line says so.
-- **No reset touches them:** the section has no **Reset these** in the desktop app, and in the terminal app `D` and `u` say why they do nothing.
-- **Removing** asks first, because a pattern belongs to the repository and everybody who works in it. The message names the removed prefix and template in full, and the removed pattern is kept in the add form, so adding it again undoes the removal.
-- **Import from `owner/repo` on GitHub** is there when the repository has a remote on GitHub, and is the only action that uses the network. It runs only when you activate it, in the background, and merges: stored patterns with other prefixes are kept. GitHub shows autolink references to repository admins only; a failure (no admin access, not signed in) is said in the section, and so is an import that found nothing.
-- The patterns are read again when Settings opens, when the section is opened, and after each change, so a change made elsewhere (`glintdiff autolink add` in a terminal) shows up. In the desktop app a pattern you were typing is still in its card when you leave Settings and come back.
+```toml
+[issue_links]
+from_host = true           # a sync also reads the patterns of the repository's host
+
+[[issue_links.patterns]]
+key_prefix = "PROJ-"       # 1 to 32 characters, no whitespace
+url_template = "https://jira.example.com/browse/PROJ-<num>"  # http(s), with <num> where the reference goes
+is_alphanumeric = false    # the reference may have letters; true when left out, as in GitHub's API
+```
+
+Every pattern is checked when it is stored and again when it is read, wherever it comes from. One that cannot be used makes no link and does not stand in the way of another; an entry of the file that cannot be used stays as written, and stops neither a start nor another change.
+
+### Issue links in Settings
+
+**Settings → Issue links** in both apps lists the patterns by where they apply, each with an example of what it makes. One that is not used says why: another pattern with its prefix counts, or it cannot be used.
+
+- **All repositories.** Add, edit and remove your patterns for every repository, also with no repository open. They are settings like any other: they apply at once in the desktop app, where **Undo** brings a removed one back, and with **Save** in the terminal app.
+- **The open repository**, by its name. Your patterns for it are not in `config.toml`, so a change is stored at once in both apps and has no change marker. **Save**, **Cancel** and the resets leave them alone. Removing one asks first, because the pattern belongs to the repository and every worktree of it, and leaves the removed pattern in the form, so adding it again undoes the removal. With no repository open, the desktop app offers to open one.
+- **From the host**, marked with its name. These cannot be edited here. The list says when they were read, or why there are none.
+
+To move a pattern from one repository to all of them, or back, add it there and remove it here. The list is read again when Settings or the section opens and after each change, so a change made elsewhere (`glintdiff autolink add` in a terminal) shows up. In the desktop app a pattern you were typing is still in its card when you leave Settings and come back.
+
+### Patterns from the repository's host
+
+While `from_host` is on, a sync (`S`, `glintdiff sync`) also reads the patterns the repository has on its host. The next sync brings them up to date, and one that is gone there is gone here. Nothing else asks for them: not a start, not opening a repository, and not Settings.
+
+- GitHub shows autolink references to repository admins only. Without admin access a sync goes on as usual and says nothing about it; Settings says why there are no patterns. If you had access before, the ones read last stay, with when they were read.
+- With `[github] backend = "mcp"` there are none, because the MCP server does not give them.
+- They are kept by host and repository, so a remote that leads to another repository does not get those of the one before.
+- With the switch off nothing is asked, and what was read before does not count.
+
+Patterns you copied from GitHub into a repository before, or copy with `glintdiff autolink import --github`, are your own patterns of that repository: a sync does not change them, and they count before the host's.
 
 ## MCP servers of the providers
 

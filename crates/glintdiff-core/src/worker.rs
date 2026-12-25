@@ -19,7 +19,6 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-use crate::autolink_settings::{self, ImportReport};
 use crate::config::AppConfig;
 use crate::diff::DiffOptions;
 use crate::file_versions::{FileVersion, LineIn};
@@ -27,6 +26,7 @@ use crate::git::{DiffTarget, FileChangeStat, RepoContext};
 use crate::history::{
     CommitDetail, CommitLogPage, CommitLogQuery, FileDossier, FileHistoryPage, HistoryCursor,
 };
+use crate::issue_links::IssueLinksConfig;
 use crate::nav::{DefinitionMatch, NavSource, PeekSnippet};
 use crate::providers::{ExternalReviewContext, PublishReviewRequest, SyncReport};
 use crate::pull_request::{OpenedPullRequest, PullRequestOpening, PullRequestRef};
@@ -203,10 +203,11 @@ pub enum WorkerReq<F: WorkerFrontend> {
         thread_id: String,
         action: ThreadAction,
     },
-    /// Copy the GitHub repository's autolink references into the stored issue tracker
-    /// patterns. A network request, sent only when the import is activated in Settings.
-    ImportPatterns {
-        config: Box<AppConfig>,
+    /// The settings say something else about issue links, or the repository's own patterns
+    /// changed: every answer from here on goes by `config`. Asks no host. Answered by
+    /// [`WorkerResp::LinksLoaded`].
+    UseIssueLinks {
+        config: Box<IssueLinksConfig>,
     },
     /// List the main and linked worktrees of the repository the worker has open. Read-only
     /// discovery, answered by [`WorkerResp::WorktreesLoaded`].
@@ -391,9 +392,10 @@ pub enum WorkerResp<F: WorkerFrontend> {
         action: ThreadAction,
         outcome: ThreadOutcome,
     },
-    /// What the import did, or why nothing was imported.
-    PatternsImported {
-        outcome: Result<ImportReport, String>,
+    /// What is known of the review's pull request and issues, read again with the links of a
+    /// [`WorkerReq::UseIssueLinks`].
+    LinksLoaded {
+        external: Box<ExternalReviewContext>,
     },
     /// The worktrees of the repository, main first. `error` says why the list is empty or
     /// shorter than the worktrees Git knows, when it is.
@@ -482,13 +484,14 @@ pub struct WorkerHandle<F: WorkerFrontend> {
 /// them.
 fn list_review<F: WorkerFrontend>(
     ws: &ReviewWorkspace,
+    links: &IssueLinksConfig,
     seq: u64,
 ) -> crate::error::Result<WorkerResp<F>> {
     // The rows without waiting for the stats of every file: review status is exact, and the
     // frontend asks for the stats afterwards (`WorkerReq::CompleteStats`).
     let (entries, summary) = ws.load_change_list()?;
     let all_comments = ws.store.list_comments(ws.session.id, None)?;
-    let external = ws.load_cached_external_context().unwrap_or_default();
+    let external = ws.load_cached_external_context(links).unwrap_or_default();
     Ok(WorkerResp::Reloaded {
         seq,
         context: Box::new(ws.context.clone()),
@@ -525,7 +528,12 @@ fn file_loaded<F: WorkerFrontend>(
 }
 
 /// Answers one request. `None` for [`WorkerReq::Shutdown`], which has no answer.
-fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Option<WorkerResp<F>> {
+/// `links` is what the settings say about issue links.
+fn answer<F: WorkerFrontend>(
+    ws: &mut ReviewWorkspace,
+    links: &mut IssueLinksConfig,
+    req: WorkerReq<F>,
+) -> Option<WorkerResp<F>> {
     let failed = |seq: u64, task: WorkerTask, e: crate::error::CoreError| WorkerResp::Error {
         seq,
         task,
@@ -541,12 +549,11 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
         } => {
             let previous = std::mem::replace(&mut ws.target, target);
             match ws.reload(cli_base.as_deref()) {
-                Ok(()) => {
-                    list_review(ws, seq).unwrap_or_else(|e| failed(seq, WorkerTask::Reload, e))
-                }
+                Ok(()) => list_review(ws, links, seq)
+                    .unwrap_or_else(|e| failed(seq, WorkerTask::Reload, e)),
                 Err(e) => {
-                    // The workspace keeps reviewing what it did. Syncing, publishing and
-                    // importing name no target: they work on the one that is left here.
+                    // The workspace keeps reviewing what it did. Syncing and
+                    // publishing name no target: they work on the one that is left here.
                     ws.target = previous;
                     failed(seq, WorkerTask::Reload, e)
                 }
@@ -554,7 +561,7 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
         }
         WorkerReq::RefreshEntries { seq, target } => {
             ws.target = target;
-            list_review(ws, seq).unwrap_or_else(|e| failed(seq, WorkerTask::Reload, e))
+            list_review(ws, links, seq).unwrap_or_else(|e| failed(seq, WorkerTask::Reload, e))
         }
         WorkerReq::SyncExternal { config } => match ws.sync_external_context(&config) {
             Ok(report) => WorkerResp::ExternalSynced {
@@ -585,11 +592,14 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
                 Err(e) => failed(0, WorkerTask::Publish, e),
             }
         }
-        WorkerReq::ImportPatterns { config } => WorkerResp::PatternsImported {
-            outcome: autolink_settings::import_from_github(ws, &config),
-        },
+        WorkerReq::UseIssueLinks { config } => {
+            *links = *config;
+            WorkerResp::LinksLoaded {
+                external: Box::new(ws.load_cached_external_context(links).unwrap_or_default()),
+            }
+        }
         WorkerReq::ListWorktrees { seq } => {
-            let resolver = ws.link_resolver(None, None).unwrap_or_default();
+            let resolver = ws.link_resolver(links, None, None).unwrap_or_default();
             match crate::refs::list_worktrees(&ws.git, &resolver) {
                 Ok(worktrees) => WorkerResp::WorktreesLoaded {
                     seq,
@@ -897,7 +907,15 @@ fn answer<F: WorkerFrontend>(ws: &mut ReviewWorkspace, req: WorkerReq<F>) -> Opt
 
 impl<F: WorkerFrontend> WorkerHandle<F> {
     /// Spawns a dedicated background worker owning its own `ReviewWorkspace` connection.
-    pub fn spawn(repo_path: PathBuf, cli_base: Option<String>, initial_target: DiffTarget) -> Self {
+    ///
+    /// `links` is what the settings say about issue links
+    /// ([`WorkerReq::UseIssueLinks`] changes it).
+    pub fn spawn(
+        repo_path: PathBuf,
+        cli_base: Option<String>,
+        initial_target: DiffTarget,
+        mut links: IssueLinksConfig,
+    ) -> Self {
         let (req_tx, req_rx) = mpsc::channel::<WorkerReq<F>>();
         let (resp_tx, resp_rx) = mpsc::channel::<WorkerResp<F>>();
         let notify: Arc<OnceLock<WorkerNotify>> = Arc::new(OnceLock::new());
@@ -926,7 +944,7 @@ impl<F: WorkerFrontend> WorkerHandle<F> {
                     };
 
                 while let Ok(req) = req_rx.recv() {
-                    match answer(&mut ws, req) {
+                    match answer(&mut ws, &mut links, req) {
                         Some(resp) => send(resp),
                         None => break,
                     }

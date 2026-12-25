@@ -1,109 +1,123 @@
-//! Frontend-neutral Settings form for the repository's issue tracker patterns (autolink
-//! references), shared by `glintdiff-tui` and `glintdiff-gui`.
+//! Frontend-neutral Settings form for issue links, shared by `glintdiff-tui` and
+//! `glintdiff-gui`: the reviewer's patterns for all repositories, the ones for the repository
+//! under review, and the ones its host has.
 //!
-//! The form lists the stored patterns as rows, holds the draft of the pattern being added or
-//! edited, validates it with the rules of [`crate::autolinks`], and turns what the user does
-//! into a [`PatternChange`] that is written to the review database. Both Settings panels show
-//! the same rows, labels and messages, and neither validates a pattern or decides what a
-//! change writes.
+//! The form lists every pattern as a row with where it comes from and whether it counts
+//! ([`crate::issue_links`] decides that), holds the draft of the pattern being added or edited,
+//! and validates it with the rules of [`crate::autolinks`]. Both Settings panels show the same
+//! rows, labels and messages, and neither validates a pattern or decides what a change writes.
 //!
-//! Patterns are data of the repository, stored in `.git/glintdiff.db`, not preferences in
-//! `config.toml`. The section is therefore outside the Settings draft
-//! ([`crate::settings_changes::Section::tracks_changes`]): a change is written when it is
-//! made, and Save, Cancel and the reset actions leave patterns alone.
-
-use std::sync::mpsc;
-use std::thread;
+//! The patterns of the reviewer are kept in two places, named by [`PatternScope`]:
+//!
+//! - for all repositories in `[issue_links]` of `config.toml`. An action changes the
+//!   [`IssueLinksConfig`] it is handed in place ([`Outcome::Settings`]), so it is part of the
+//!   Settings like any other setting and there with no repository open;
+//! - for one repository in its `.git/glintdiff.db`. An action gives back a [`PatternChange`]
+//!   ([`Outcome::Store`]) that is written when it is made: Save, Cancel and the reset actions
+//!   leave these patterns alone.
+//!
+//! The patterns of the host are read by a sync and cannot be changed here. Nothing here asks a
+//! host.
 
 use crate::ReviewWorkspace;
-use crate::autolinks::{self, Autolink, ImportStats, Replaced, Upsert};
+use crate::assistant::permission_change::one_line;
+use crate::autolinks::{self, Autolink, Replaced, Upsert};
+use crate::comment_time::Clock;
 use crate::config::AppConfig;
 use crate::error::{CoreError, Result};
-use crate::providers::github::GitHubRepoRef;
-use crate::providers::github_repo_for_remote;
+use crate::issue_links::{HostSide, IssueLinks, IssueLinksConfig, PatternSource, Standing};
 use crate::store::ReviewStore;
 
 /// Name of the section in a sidebar or heading.
-pub const SECTION_LABEL: &str = "Issue Tracker Patterns";
+pub const SECTION_LABEL: &str = "Issue links";
 /// Name of the section where room is short, such as a tab bar.
-pub const SECTION_SHORT_LABEL: &str = "Patterns";
+pub const SECTION_SHORT_LABEL: &str = "Links";
 /// Words a settings search finds the section and its rows by.
-pub const SEARCH_TERMS: &str = "issue tracker patterns autolink autolinks references jira links \
-     key prefix url template numeric alphanumeric import github repository";
+pub const SEARCH_TERMS: &str = "issue links tracker patterns autolink autolinks references jira \
+     key prefix url template numeric alphanumeric all repositories repository host github";
 /// What a pattern is, as two sentences.
 pub const ABOUT: [&str; 2] = [
     "A key prefix followed by a reference, such as PROJ-1234, becomes a link.",
     "References are found in the branch name, commit messages and the pull request, and name \
      the issue a review belongs to.",
 ];
-/// How a change here differs from one in every other section, for a frontend that saves those.
-pub const APPLIES_AT_ONCE: &str =
-    "A change here applies at once: Save, Cancel and the reset actions do not touch patterns.";
-/// Shown in place of the rows when nothing is stored.
-pub const EMPTY: &str = "No patterns are stored for this repository yet.";
+/// Which pattern counts when several have the same prefix.
+pub const ORDER: &str = "For the same prefix, the pattern you made for the repository counts \
+     first, then its host's, then the one for all repositories.";
+/// Heading of the patterns for all repositories.
+pub const ALL_HEADING: &str = "All repositories";
+/// What the patterns for all repositories are.
+pub const ALL_ABOUT: &str = "These make links in every repository you open.";
+/// Shown in place of the rows when there are no patterns for all repositories.
+pub const ALL_EMPTY: &str = "No patterns for all repositories yet.";
+/// Label of the switch for the patterns of the host.
+pub const FROM_HOST_LABEL: &str = "Use the patterns of the repository's host";
+/// What the switch does.
+pub const FROM_HOST_HINT: &str =
+    "a sync also reads the link patterns set up for the repository on its host";
+/// The same as sentences, for a frontend with room for them.
+pub const FROM_HOST_ABOUT: &str = "A sync also reads the link patterns set up for the \
+     repository on its host. Opening a repository or this page asks no host.";
+/// What the patterns of the repository are.
+pub const REPOSITORY_ABOUT: &str =
+    "These make links in this repository only. A change here is stored at once.";
+/// How a change to them differs from one to a setting, for a frontend that saves those.
+pub const APPLIES_AT_ONCE: &str = "These make links in this repository only. They are stored at \
+     once: Save, Cancel and the resets leave them alone.";
+/// Shown in place of the rows when the reviewer has made none for this repository.
+pub const EMPTY: &str = "You have made no patterns for this repository yet.";
+/// Shown in place of the repository's patterns while none is open.
+pub const NO_REPOSITORY: &str = "No repository is open. Patterns for one repository, and the \
+     ones its host has, show here while it is open.";
 /// Label of the action that starts a new pattern.
 pub const ADD_LABEL: &str = "Add pattern";
-/// What the import action does, and what GitHub calls what it reads.
-pub const IMPORT_HINT: &str =
-    "copies its autolink references, the patterns set up there; needs admin access";
-/// Shown while the import runs.
-pub const IMPORTING: &str = "Importing patterns from GitHub…";
-/// What the reset actions say when asked to reset this section.
+/// What the reset actions say of the patterns they leave alone.
 pub const RESET_NOTE: &str =
-    "Issue tracker patterns are not reset from here; remove them one at a time.";
+    "The patterns of the repository are not reset from here; remove them one at a time.";
 /// Said where a removal is asked for, because it is the one change here that loses something.
 pub const REMOVE_WARNING: &str = "A removal is stored at once and Cancel does not bring it back.";
 /// The same for a frontend whose settings all apply at once.
 pub const REMOVED_AT_ONCE: &str = "It is removed at once.";
-/// What a revert action says in this section.
-pub const REVERT_NOTE: &str =
-    "Issue tracker patterns have no saved value to go back to: a change here is stored at once.";
+/// What a revert action says on a pattern of the repository.
+pub const REVERT_NOTE: &str = "The patterns of the repository have no saved value to go back \
+     to: a change here is stored at once.";
 /// What cancelling Settings says when patterns were changed while it was open.
-pub const CANCEL_NOTE: &str = "Issue tracker patterns changed here were already stored and stay.";
+pub const CANCEL_NOTE: &str =
+    "Patterns of the repository changed here were already stored and stay.";
 
-/// The repository the patterns are of, and where an import reads from.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PatternScope {
-    /// `acme/app` when its remote is on GitHub, else the name of its folder.
-    pub repository: String,
-    /// The repository on GitHub an import reads from. `None` where there is none.
-    pub github: Option<String>,
+/// Where a pattern of the reviewer's applies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PatternScope {
+    /// Kept in `config.toml`.
+    #[default]
+    AllRepositories,
+    /// The repository under review: kept in its review database.
+    Repository,
 }
 
 impl PatternScope {
-    /// The scope of the repository under review. Reads its Git configuration and no network;
-    /// never called while a frame is drawn.
-    pub fn of(workspace: &ReviewWorkspace, config: &AppConfig) -> Self {
-        let remote = workspace.autolink_import_remote().ok();
-        Self::new(
-            remote.as_deref(),
-            workspace.context.repository_name(),
-            config.github.host.as_deref(),
-        )
-    }
-
-    fn new(remote: Option<&str>, folder: String, github_host: Option<&str>) -> Self {
-        let github = remote
-            .and_then(|remote| github_repo_for_remote(remote, github_host))
-            .map(|repo| format!("{}/{}", repo.owner, repo.repo));
-        Self {
-            repository: github.clone().unwrap_or(folder),
-            github,
+    pub fn source(self) -> PatternSource {
+        match self {
+            Self::AllRepositories => PatternSource::AllRepositories,
+            Self::Repository => PatternSource::Repository,
         }
     }
 
-    /// Says at the top of the section which repository it is about.
-    pub fn note(&self) -> String {
-        format!(
-            "Only for {}: other repositories have patterns of their own.",
-            self.repository
-        )
+    /// Where the patterns of a source are changed; `None` for the ones of the host.
+    pub fn of(source: PatternSource) -> Option<Self> {
+        match source {
+            PatternSource::AllRepositories => Some(Self::AllRepositories),
+            PatternSource::Repository => Some(Self::Repository),
+            PatternSource::Host => None,
+        }
     }
 
-    /// Label of the import action, which says from where. `None` where there is none to offer.
-    pub fn import_label(&self) -> Option<String> {
-        let from = self.github.as_ref()?;
-        Some(format!("Import from {from} on GitHub"))
+    /// Stable identifier used in element keys.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::AllRepositories => "all",
+            Self::Repository => "repository",
+        }
     }
 }
 
@@ -175,44 +189,69 @@ pub fn reference_label(is_alphanumeric: bool) -> &'static str {
     REFERENCE_KINDS[usize::from(is_alphanumeric)]
 }
 
-/// One stored pattern as a row of the section.
+/// Which row: the source of the pattern, its place there and its prefix. An action finds the
+/// pattern by both, because the patterns can have been changed since the row was drawn.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PatternId {
+    pub source: PatternSource,
+    pub index: usize,
+    pub prefix: String,
+}
+
+/// One pattern as a row of the section.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PatternRow {
+    pub id: PatternId,
     pub link: Autolink,
-    /// Why the stored pattern fails validation and never produces a link; `None` when it is
-    /// in use.
-    pub problem: Option<String>,
+    pub standing: Standing,
+    /// Why it makes no link here, as a sentence; `None` when it does.
+    pub why_not: Option<String>,
+    /// The host it comes from, "GitHub"; `None` for one of the reviewer's own.
+    pub from_host: Option<String>,
 }
 
 impl PatternRow {
-    fn new(link: Autolink) -> Self {
-        Self {
-            problem: autolinks::problem(&link),
-            link,
-        }
-    }
-
     pub fn reference_label(&self) -> &'static str {
         reference_label(self.link.is_alphanumeric)
     }
 
-    /// A reference this pattern matches and the address it links to; `None` for a pattern
-    /// that is ignored.
-    pub fn example(&self) -> Option<(String, String)> {
-        self.problem.is_none().then(|| {
-            (
-                format!("{}{EXAMPLE_REFERENCE}", self.link.key_prefix),
-                self.link.url_for(EXAMPLE_REFERENCE),
-            )
-        })
+    /// Whether it can be edited and removed: the patterns of the host are changed there.
+    pub fn can_edit(&self) -> bool {
+        self.from_host.is_none()
     }
 
-    /// The line that says a stored pattern is ignored, and why.
-    pub fn problem_line(&self) -> Option<String> {
-        self.problem
-            .as_ref()
-            .map(|problem| format!("Ignored: {problem}"))
+    /// Whether it fails validation, which is a mistake, unlike one that is not used because
+    /// another one counts.
+    pub fn is_invalid(&self) -> bool {
+        matches!(self.standing, Standing::Invalid(_))
     }
+
+    /// The prefix as it can be shown: what cannot be seen in it is written out, since a host
+    /// or a file can have put it there.
+    pub fn shown_prefix(&self) -> String {
+        match self.link.key_prefix.trim() {
+            "" => format!("entry {}", self.id.index + 1),
+            prefix => one_line(prefix),
+        }
+    }
+
+    /// The template as it can be shown.
+    pub fn shown_template(&self) -> String {
+        one_line(&self.link.url_template)
+    }
+
+    /// A reference this pattern matches and the address it links to; `None` for a pattern
+    /// that is not valid.
+    pub fn example(&self) -> Option<(String, String)> {
+        (!self.is_invalid()).then(|| example(&self.link))
+    }
+}
+
+fn example(link: &Autolink) -> (String, String) {
+    (
+        one_line(&format!("{}{EXAMPLE_REFERENCE}", link.key_prefix)),
+        one_line(&link.url_for(EXAMPLE_REFERENCE)),
+    )
 }
 
 /// The pattern being added or edited.
@@ -223,8 +262,10 @@ pub struct PatternDraft {
     /// Whether the reference may hold letters. A new pattern starts numeric, as
     /// `glintdiff autolink add` does.
     pub alphanumeric: bool,
-    /// Prefix of the stored pattern being edited; `None` while adding a new one.
-    pub editing: Option<String>,
+    /// Where the pattern applies.
+    pub scope: PatternScope,
+    /// The pattern being edited, as its row showed it; `None` while adding a new one.
+    pub editing: Option<PatternId>,
 }
 
 impl PatternDraft {
@@ -261,7 +302,7 @@ impl PatternDraft {
     }
 }
 
-/// A change to the stored patterns that the form has checked and that can be written. Every
+/// A change to the patterns of the repository that the form has checked and that can be written. Every
 /// change is applied to the row as it is stored at that moment, never to the copy the form
 /// shows, because another process may have changed the patterns since the form read them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -381,8 +422,8 @@ impl PatternChange {
 fn describe(link: &Autolink) -> String {
     format!(
         "{} → {} ({})",
-        link.key_prefix,
-        link.url_template,
+        one_line(&link.key_prefix),
+        one_line(&link.url_template),
         reference_label(link.is_alphanumeric).to_lowercase()
     )
 }
@@ -390,126 +431,227 @@ fn describe(link: &Autolink) -> String {
 /// How the last action ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoticeKind {
-    /// The stored patterns are different now.
+    /// The patterns are different now.
     Changed,
     /// Nothing went wrong and nothing changed, which is no success to announce.
     Unchanged,
     Failed,
 }
 
-/// What the last action did, shown in the section.
+/// What the last action did, shown with the patterns it was about.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PatternNotice {
+    pub scope: PatternScope,
     pub text: String,
     pub kind: NoticeKind,
 }
 
 impl PatternNotice {
-    fn done(text: String, changed: bool) -> Self {
-        let kind = if changed {
-            NoticeKind::Changed
-        } else {
-            NoticeKind::Unchanged
-        };
-        Self { text, kind }
-    }
-
-    fn failed(text: String) -> Self {
-        Self {
-            text,
-            kind: NoticeKind::Failed,
-        }
-    }
-
     pub fn is_error(&self) -> bool {
         self.kind == NoticeKind::Failed
     }
 }
 
-/// The section's state: the stored patterns, the draft and the outcome of the last action.
+/// What an action came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// It was about the patterns for all repositories: the [`IssueLinksConfig`] it was handed
+    /// is what the settings are to say now.
+    Settings,
+    /// To be written to the review database of the repository ([`PatternForm::commit`]).
+    Store(PatternChange),
+    /// Nothing is to be done; the notice says why.
+    Refused,
+}
+
+/// The section's state: the patterns of the repository and its host as they were read last, the
+/// draft and the outcome of the last action. The patterns for all repositories are the
+/// settings' and are handed in.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PatternForm {
-    rows: Vec<PatternRow>,
-    /// The repository the rows are of.
-    pub scope: PatternScope,
+    /// The repository under review, `acme/app` or the name of its folder; `None` while none is
+    /// open.
+    pub repository: Option<String>,
+    own: Vec<Autolink>,
+    host: HostSide,
     pub draft: PatternDraft,
     /// The draft as it was put into the form, before the reviewer changed it.
     opened: PatternDraft,
-    /// What the last change or import did, or why it was refused.
+    /// What the last change did, or why it was refused.
     pub notice: Option<PatternNotice>,
-    /// Whether an import from GitHub is running.
-    pub importing: bool,
-    /// Whether a change or an import made through this form altered the stored patterns.
+    /// Whether a change made through this form altered the patterns of the repository.
     /// Cancelling Settings does not take those back, and says so.
     pub changed: bool,
 }
 
 impl PatternForm {
-    /// A form over `stored`, the patterns as [`ReviewStore::list_autolinks`] returns them.
-    pub fn new(stored: Vec<Autolink>) -> Self {
+    /// Reads the patterns of the repository under review and what a sync read from its host.
+    /// Reads its review database and Git configuration and no network; never called while a
+    /// frame is drawn.
+    pub fn load(workspace: &ReviewWorkspace, config: &AppConfig) -> Self {
         let mut form = Self::default();
-        form.set_rows(stored);
+        form.reload(workspace, config);
         form
     }
 
-    /// Reads the stored patterns. Opening the section does this and nothing else: no network.
-    pub fn load(store: &ReviewStore) -> Result<Self> {
-        Ok(Self::new(store.list_autolinks()?))
+    /// Reads them again, after a change made here or anywhere else, keeping the draft and the
+    /// notice.
+    pub fn reload(&mut self, workspace: &ReviewWorkspace, config: &AppConfig) {
+        // The setting can be switched while the form shows, so it is asked in `rows`.
+        let read = IssueLinksConfig::default();
+        let host = config.github.host.as_deref();
+        match workspace.issue_links(&read, host) {
+            Ok(links) => self.set_repository(
+                workspace.pattern_repository_name(host),
+                links.repository,
+                links.host,
+            ),
+            Err(e) => {
+                self.repository = Some(workspace.pattern_repository_name(host));
+                self.fail(
+                    PatternScope::Repository,
+                    format!("Could not read the stored patterns: {}", plain(&e)),
+                );
+            }
+        }
     }
 
-    /// Shows `stored` as the rows, keeping the draft and the notice. An edit of a pattern that
-    /// is no longer stored carries on as a new pattern.
-    pub fn set_rows(&mut self, stored: Vec<Autolink>) {
-        self.rows = stored.into_iter().map(PatternRow::new).collect();
-        if let Some(prefix) = &self.draft.editing
-            && self.row(prefix).is_none()
+    /// Shows these as the patterns of `repository` and its host. An edit of a pattern that is
+    /// no longer stored carries on as a new pattern.
+    pub fn set_repository(&mut self, repository: String, own: Vec<Autolink>, host: HostSide) {
+        self.repository = Some(repository);
+        self.own = own;
+        self.host = host;
+        if let Some(editing) = &self.draft.editing
+            && editing.source == PatternSource::Repository
+            && self.own_pattern(&editing.prefix).is_none()
         {
             self.draft.editing = None;
         }
     }
 
-    /// Reads the rows again, after a change made here or anywhere else.
-    pub fn reload(&mut self, store: &ReviewStore) {
-        match store.list_autolinks() {
-            Ok(stored) => self.set_rows(stored),
-            Err(e) => self.fail(format!("Could not read the stored patterns: {e}")),
+    /// Another repository is shown, or none: what is known of this one is dropped, and what is
+    /// being written stays.
+    pub fn leave_repository(&mut self) {
+        self.repository = None;
+        self.own = Vec::new();
+        self.host = HostSide::default();
+        self.changed = false;
+    }
+
+    /// Heading of the patterns of the host: "From GitHub", once one has answered.
+    pub fn host_heading(&self) -> String {
+        format!("From {}", self.host.host_name())
+    }
+
+    /// Every pattern, valid or not: the repository's, its host's and the ones of `all`.
+    pub fn rows(&self, all: &IssueLinksConfig) -> Vec<PatternRow> {
+        let host_name = self.host.host_name();
+        self.links(all)
+            .listed()
+            .into_iter()
+            .map(|pattern| PatternRow {
+                why_not: pattern.why_not(host_name),
+                from_host: (pattern.source == PatternSource::Host).then(|| host_name.to_string()),
+                id: PatternId {
+                    source: pattern.source,
+                    index: pattern.index,
+                    prefix: pattern.link.key_prefix.clone(),
+                },
+                link: pattern.link,
+                standing: pattern.standing,
+            })
+            .collect()
+    }
+
+    /// The rows of one source.
+    pub fn rows_of(&self, all: &IssueLinksConfig, source: PatternSource) -> Vec<PatternRow> {
+        let mut rows = self.rows(all);
+        rows.retain(|row| row.id.source == source);
+        rows
+    }
+
+    fn links(&self, all: &IssueLinksConfig) -> IssueLinks {
+        IssueLinks {
+            repository: self.own.clone(),
+            host: self.host.clone(),
+            all: all.clone(),
         }
     }
 
-    /// The stored patterns, valid or not, sorted by prefix.
-    pub fn rows(&self) -> &[PatternRow] {
-        &self.rows
+    /// What there is to say about the patterns of the host: when they were read, or why there
+    /// are none.
+    pub fn host_status(&self, all: &IssueLinksConfig, clock: &Clock) -> String {
+        if all.from_host {
+            self.host.status(clock)
+        } else {
+            HostSide::Off.status(clock)
+        }
     }
 
-    /// The stored pattern with this prefix, ignoring case.
-    pub fn row(&self, prefix: &str) -> Option<&PatternRow> {
-        self.rows
+    fn own_pattern(&self, prefix: &str) -> Option<&Autolink> {
+        self.own
             .iter()
-            .find(|row| row.link.key_prefix.eq_ignore_ascii_case(prefix))
+            .find(|link| link.key_prefix.eq_ignore_ascii_case(prefix))
+    }
+
+    /// The pattern a row was drawn for, as it is now, with its place; `None` when it is gone,
+    /// or one of the host's.
+    fn find(&self, all: &IssueLinksConfig, id: &PatternId) -> Option<(usize, Autolink)> {
+        match id.source {
+            PatternSource::Host => None,
+            PatternSource::Repository => {
+                let own = self.own_pattern(&id.prefix)?;
+                Some((id.index, own.clone()))
+            }
+            PatternSource::AllRepositories => {
+                let entries = all.read();
+                let at = entries
+                    .get(id.index)
+                    .is_some_and(|(link, _)| link.key_prefix == id.prefix)
+                    .then_some(id.index)
+                    .or_else(|| all.position(&id.prefix))?;
+                Some((at, entries[at].0.clone()))
+            }
+        }
     }
 
     /// Starts a new, empty pattern.
-    pub fn begin_add(&mut self) {
-        self.open_draft(PatternDraft::default());
+    pub fn begin_add(&mut self, scope: PatternScope) {
+        self.open_draft(PatternDraft {
+            scope,
+            ..PatternDraft::default()
+        });
     }
 
-    /// Loads a stored pattern into the draft for editing; false when there is none.
-    pub fn begin_edit(&mut self, prefix: &str) -> bool {
-        let Some(row) = self.row(prefix) else {
+    /// Loads a pattern into the draft for editing; false when it is gone or the host's.
+    pub fn begin_edit(&mut self, all: &IssueLinksConfig, id: &PatternId) -> bool {
+        let (Some((index, link)), Some(scope)) = (self.find(all, id), PatternScope::of(id.source))
+        else {
             return false;
         };
         self.open_draft(PatternDraft {
-            prefix: row.link.key_prefix.clone(),
-            template: row.link.url_template.clone(),
-            alphanumeric: row.link.is_alphanumeric,
-            editing: Some(row.link.key_prefix.clone()),
+            prefix: link.key_prefix.clone(),
+            template: link.url_template,
+            alphanumeric: link.is_alphanumeric,
+            scope,
+            editing: Some(PatternId {
+                source: id.source,
+                index,
+                prefix: link.key_prefix,
+            }),
         });
         true
     }
 
-    /// Drops what was typed. Nothing stored changes.
+    /// Whether the draft is an edit of the pattern of this row.
+    pub fn is_editing(&self, id: &PatternId) -> bool {
+        self.draft.editing.as_ref() == Some(id)
+    }
+
+    /// Drops what was typed. No pattern changes.
     pub fn clear_draft(&mut self) {
-        self.open_draft(PatternDraft::default());
+        self.begin_add(self.draft.scope);
     }
 
     fn open_draft(&mut self, draft: PatternDraft) {
@@ -532,11 +674,21 @@ impl PatternForm {
         !self.draft.is_blank() && shown(&self.draft) != shown(&self.opened)
     }
 
-    /// Heading of the draft: adding, or which pattern is edited.
+    /// Where the patterns of a scope apply, as a reader names it: `all repositories`, or the
+    /// repository.
+    pub fn applies_to(&self, scope: PatternScope) -> &str {
+        match scope {
+            PatternScope::AllRepositories => "all repositories",
+            PatternScope::Repository => self.repository.as_deref().unwrap_or("this repository"),
+        }
+    }
+
+    /// Heading of the draft: which pattern is added or edited, and where it applies.
     pub fn draft_title(&self) -> String {
+        let place = self.applies_to(self.draft.scope);
         match &self.draft.editing {
-            Some(prefix) => format!("Edit pattern {prefix}"),
-            None => "Add a pattern".to_string(),
+            Some(edited) => format!("Edit pattern {} for {place}", one_line(&edited.prefix)),
+            None => format!("Add a pattern for {place}"),
         }
     }
 
@@ -568,96 +720,176 @@ impl PatternForm {
         autolinks::problem(&self.draft.link()).map(sentence)
     }
 
-    /// What the draft makes of a reference, as a stored pattern's row shows it; `None` while it
+    /// What the draft makes of a reference, as a pattern's row shows it; `None` while it
     /// cannot be stored.
     pub fn draft_example(&self) -> Option<(String, String)> {
-        PatternRow::new(self.draft.link()).example()
+        let link = self.draft.link();
+        autolinks::is_valid(&link).then(|| example(&link))
     }
 
-    /// Says when storing the draft would replace another stored pattern: the one whose prefix
-    /// it has, ignoring case, unless that is the pattern being edited.
-    pub fn draft_note(&self) -> Option<String> {
+    /// Says when storing the draft would replace another pattern that applies to the same: the
+    /// one whose prefix it has, ignoring case, unless that is the pattern being edited.
+    pub fn draft_note(&self, all: &IssueLinksConfig) -> Option<String> {
         let prefix = self.draft.prefix.trim();
-        let other = self.row(prefix)?;
-        let own = self
-            .draft
-            .editing
-            .as_deref()
-            .is_some_and(|editing| editing.eq_ignore_ascii_case(&other.link.key_prefix));
-        (!own).then(|| {
+        let own = |other: &str| {
+            let editing = self.draft.editing.as_ref();
+            editing.is_some_and(|editing| editing.prefix.eq_ignore_ascii_case(other))
+        };
+        let other = match self.draft.scope {
+            PatternScope::Repository => self.own_pattern(prefix)?.clone(),
+            PatternScope::AllRepositories => {
+                let at = all.position(prefix)?;
+                all.read().swap_remove(at).0
+            }
+        };
+        (!own(&other.key_prefix)).then(|| {
             format!(
                 "This replaces the stored pattern {} → {}.",
-                other.link.key_prefix, other.link.url_template
+                one_line(&other.key_prefix),
+                one_line(&other.url_template)
             )
         })
     }
 
-    /// The draft as a change to store, or why it is refused. Nothing is written here.
-    pub fn submit(&self) -> std::result::Result<PatternChange, String> {
+    /// Stores the draft: in `all`, or as the change to write to the repository's database.
+    pub fn submit(&mut self, all: &mut IssueLinksConfig) -> Outcome {
+        let scope = self.draft.scope;
         if self.draft.is_blank() {
-            return Err("Enter a key prefix and a URL template first.".to_string());
+            return self.refuse(scope, "Enter a key prefix and a URL template first.".into());
         }
         let link = self.draft.link();
-        match autolinks::problem(&link) {
-            Some(problem) => Err(sentence(problem)),
-            None => Ok(PatternChange::Store {
+        if let Some(problem) = autolinks::problem(&link) {
+            return self.refuse(scope, sentence(problem));
+        }
+        // The pattern the edit started from, as it is now.
+        let editing = self.draft.editing.clone();
+        let edited = editing.as_ref().and_then(|id| self.find(all, id));
+        if scope == PatternScope::Repository {
+            return Outcome::Store(PatternChange::Store {
                 link,
-                // The pattern the edit started from, as it was last read.
-                replaces: self
-                    .draft
-                    .editing
-                    .as_deref()
-                    .and_then(|prefix| self.row(prefix))
-                    .map(|row| row.link.clone()),
-            }),
+                replaces: edited.map(|(_, link)| link),
+            });
         }
-    }
-
-    /// The change that makes a stored pattern numeric or alphanumeric, or why it is refused:
-    /// a pattern that is ignored has to be edited into a valid one first.
-    pub fn set_reference(
-        &self,
-        prefix: &str,
-        alphanumeric: bool,
-    ) -> std::result::Result<PatternChange, String> {
-        let Some(row) = self.row(prefix) else {
-            return Err(format!("No pattern with the prefix {prefix} is stored."));
+        let before = all.clone();
+        let stored = match &edited {
+            Some((at, _)) => all.replace(*at, &link).map(|()| Upsert::Updated),
+            None => all.store(&link),
         };
-        if let Some(problem) = &row.problem {
-            return Err(format!(
-                "Pattern {} is ignored ({problem}). Edit it before changing its reference.",
-                row.link.key_prefix
-            ));
+        let shown = describe(&link);
+        let message = match (stored, edited) {
+            (Err(e), _) => {
+                return self.refuse(scope, format!("Nothing was changed: {}", plain(&e)));
+            }
+            _ if *all == before => {
+                format!("Pattern {} is already stored like this.", link.key_prefix)
+            }
+            (_, Some((_, old))) if !old.key_prefix.eq_ignore_ascii_case(&link.key_prefix) => {
+                format!("Changed pattern {} to {shown}.", one_line(&old.key_prefix))
+            }
+            (Ok(Upsert::Added), _) => format!("Added pattern {shown}."),
+            _ => format!("Updated pattern {shown}."),
+        };
+        self.clear_draft();
+        self.done(scope, message, *all != before);
+        Outcome::Settings
+    }
+
+    /// Makes a pattern numeric or alphanumeric. One that is ignored has to be edited into a
+    /// valid one first.
+    pub fn set_reference(
+        &mut self,
+        all: &mut IssueLinksConfig,
+        id: &PatternId,
+        alphanumeric: bool,
+    ) -> Outcome {
+        let (Some((at, mut link)), Some(scope)) = (self.find(all, id), PatternScope::of(id.source))
+        else {
+            return self.refuse_edit(id);
+        };
+        // An entry of the settings can also be wrong in a way its pattern does not show.
+        let problem = match scope {
+            PatternScope::Repository => autolinks::problem(&link),
+            PatternScope::AllRepositories => all.read().swap_remove(at).1,
+        };
+        if let Some(problem) = problem {
+            return self.refuse(
+                scope,
+                format!(
+                    "Pattern {} is ignored ({problem}). Edit it before changing its reference.",
+                    one_line(&link.key_prefix)
+                ),
+            );
         }
-        Ok(PatternChange::SetReference {
-            prefix: row.link.key_prefix.clone(),
-            alphanumeric,
-        })
+        if scope == PatternScope::Repository {
+            return Outcome::Store(PatternChange::SetReference {
+                prefix: link.key_prefix,
+                alphanumeric,
+            });
+        }
+        let kind = reference_label(alphanumeric).to_lowercase();
+        let changed = link.is_alphanumeric != alphanumeric;
+        link.is_alphanumeric = alphanumeric;
+        if changed && let Err(e) = all.set_at(at, &link) {
+            return self.refuse(scope, format!("Nothing was changed: {}", plain(&e)));
+        }
+        let now = if changed { "now" } else { "already" };
+        self.done(
+            scope,
+            format!(
+                "Pattern {} {now} matches {kind} references.",
+                link.key_prefix
+            ),
+            changed,
+        );
+        Outcome::Settings
     }
 
-    /// The change that removes a stored pattern; `None` when there is none with this prefix.
-    /// Removing cannot be cancelled afterwards, so a frontend asks before it applies this.
-    pub fn remove(&self, prefix: &str) -> Option<PatternChange> {
-        self.row(prefix).map(|row| PatternChange::Remove {
-            prefix: row.link.key_prefix.clone(),
-        })
+    /// Removes a pattern. A removal from the repository cannot be cancelled afterwards, so a
+    /// frontend asks [`Self::remove_question`] before it writes the change.
+    pub fn remove(&mut self, all: &mut IssueLinksConfig, id: &PatternId) -> Outcome {
+        let Some((at, link)) = self.find(all, id) else {
+            return self.refuse_edit(id);
+        };
+        if id.source == PatternSource::Repository {
+            return Outcome::Store(PatternChange::Remove {
+                prefix: link.key_prefix,
+            });
+        }
+        all.remove_at(at);
+        if self.draft.editing.as_ref().is_some_and(|editing| {
+            editing.source == PatternSource::AllRepositories && self.find(all, editing).is_none()
+        }) {
+            self.draft.editing = None;
+        }
+        self.done(
+            PatternScope::AllRepositories,
+            format!("Removed pattern {}.", describe(&link)),
+            true,
+        );
+        Outcome::Settings
     }
 
-    /// What a frontend asks before it removes a pattern; `None` when there is none with this
-    /// prefix.
-    pub fn remove_question(&self, prefix: &str) -> Option<String> {
-        self.row(prefix)
-            .map(|row| format!("Remove pattern {}?", describe(&row.link)))
+    /// What a frontend asks before it removes a pattern of the repository; `None` for any
+    /// other: a change to the settings can be taken back there.
+    pub fn remove_question(&self, id: &PatternId) -> Option<String> {
+        if id.source != PatternSource::Repository {
+            return None;
+        }
+        self.own_pattern(&id.prefix)
+            .map(|link| format!("Remove pattern {}?", describe(link)))
     }
 
-    /// Writes `change`, reads the rows again and keeps what happened as the notice. A draft
-    /// that was stored is cleared. A pattern that was removed is put in the draft when the
-    /// draft is empty, so that adding it again undoes the removal. Returns whether the stored
-    /// patterns changed, in which case the review's links have to be read again.
+    /// Writes `change` to the review database, reads the rows again and keeps what happened as
+    /// the notice. A draft that was stored is cleared. A pattern that was removed is put in the
+    /// draft when the draft is empty, so that adding it again undoes the removal. Returns
+    /// whether the stored patterns changed, in which case the review's links have to be read
+    /// again.
     pub fn commit(&mut self, store: &ReviewStore, change: &PatternChange) -> bool {
+        let scope = PatternScope::Repository;
         let changed = match change.run(store) {
             Ok(applied) => {
                 if matches!(change, PatternChange::Store { link, .. } if *link == self.draft.link())
+                    && self.draft.scope == scope
                 {
                     self.clear_draft();
                 }
@@ -668,6 +900,7 @@ impl PatternForm {
                             prefix: link.key_prefix,
                             template: link.url_template,
                             alphanumeric: link.is_alphanumeric,
+                            scope,
                             editing: None,
                         };
                         message.push_str(" It is kept in the add form: add it again to undo.");
@@ -675,116 +908,70 @@ impl PatternForm {
                         message.push_str(" Add it again to undo.");
                     }
                 }
-                self.notice = Some(PatternNotice::done(message, applied.changed));
+                self.done(scope, message, applied.changed);
                 applied.changed
             }
             Err(e) => {
-                self.fail(format!("Nothing was changed: {}", plain(&e)));
+                self.fail(scope, format!("Nothing was changed: {}", plain(&e)));
                 false
             }
         };
         self.changed |= changed;
-        self.reload(store);
+        match store.list_autolinks() {
+            Ok(own) => {
+                let name = self.applies_to(scope).to_string();
+                let host = std::mem::take(&mut self.host);
+                self.set_repository(name, own, host);
+            }
+            Err(e) => self.fail(scope, format!("Could not read the stored patterns: {e}")),
+        }
         changed
     }
 
     /// Shows why an action was refused.
-    pub fn fail(&mut self, message: String) {
-        self.notice = Some(PatternNotice::failed(message));
+    pub fn fail(&mut self, scope: PatternScope, text: String) {
+        self.notice = Some(PatternNotice {
+            scope,
+            text,
+            kind: NoticeKind::Failed,
+        });
     }
 
-    /// Marks the import as running. False when one already is: there is nothing to start.
-    pub fn begin_import(&mut self) -> bool {
-        if self.importing {
-            return false;
-        }
-        self.importing = true;
-        self.notice = None;
-        true
+    /// The notice, when it is about the patterns of this scope.
+    pub fn notice_of(&self, scope: PatternScope) -> Option<&PatternNotice> {
+        self.notice.as_ref().filter(|notice| notice.scope == scope)
     }
 
-    /// Ends the import with what it did (`Ok`) or why it failed (`Err`), both as
-    /// [`import_from_github`] and [`store_imported`] return them. Returns whether the stored
-    /// patterns changed; the caller then reads the rows and the review's links again.
-    pub fn finish_import(&mut self, outcome: std::result::Result<ImportReport, String>) -> bool {
-        self.importing = false;
-        let (notice, changed) = match outcome {
-            Ok(report) => (
-                PatternNotice::done(report.message, report.changed),
-                report.changed,
-            ),
-            Err(message) => (PatternNotice::failed(message), false),
+    fn done(&mut self, scope: PatternScope, text: String, changed: bool) {
+        let kind = if changed {
+            NoticeKind::Changed
+        } else {
+            NoticeKind::Unchanged
         };
-        self.notice = Some(notice);
-        self.changed |= changed;
-        changed
+        self.notice = Some(PatternNotice { scope, text, kind });
     }
-}
 
-/// What an import did.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ImportReport {
-    /// What happened, as a sentence for the user.
-    pub message: String,
-    /// Whether the stored patterns are different now. An import of patterns that were all
-    /// stored already, or from a repository that has none, changes nothing.
-    pub changed: bool,
-}
-
-/// Copies the autolink references of the repository's GitHub remote into the store, keeping
-/// stored patterns with other prefixes, and says what happened. This is a network request:
-/// run it off the UI thread, and only when the user asks for the import.
-pub fn import_from_github(
-    workspace: &ReviewWorkspace,
-    config: &AppConfig,
-) -> std::result::Result<ImportReport, String> {
-    workspace
-        .import_github_autolinks(config, false)
-        .map(|(repo, links, stats)| import_report(&repo, links.len(), &stats))
-        .map_err(|e| import_failure(&e))
-}
-
-/// Stores what a [`PatternFetch`] read, keeping stored patterns with other prefixes, and says
-/// what happened. Reads no network.
-pub fn store_imported(
-    store: &ReviewStore,
-    fetched: Result<(GitHubRepoRef, Vec<Autolink>)>,
-) -> std::result::Result<ImportReport, String> {
-    fetched
-        .and_then(|(repo, links)| {
-            let stats = store.import_autolinks(&links, false)?;
-            Ok(import_report(&repo, links.len(), &stats))
-        })
-        .map_err(|e| import_failure(&e))
-}
-
-fn import_report(repo: &GitHubRepoRef, count: usize, stats: &ImportStats) -> ImportReport {
-    let name = format!("{}/{}", repo.owner, repo.repo);
-    let message = if count == 0 {
-        format!("{name} has no autolink references on GitHub, so nothing was imported.")
-    } else {
-        format!(
-            "Imported {count} {} from {name} on GitHub: {} added, {} updated, {} unchanged.",
-            if count == 1 { "pattern" } else { "patterns" },
-            stats.added,
-            stats.updated,
-            stats.unchanged
-        )
-    };
-    ImportReport {
-        message,
-        changed: stats.added + stats.updated + stats.removed > 0,
+    fn refuse(&mut self, scope: PatternScope, text: String) -> Outcome {
+        self.fail(scope, text);
+        Outcome::Refused
     }
-}
 
-/// Why nothing was imported, for a form that can add patterns itself: the advice an error
-/// gives for the command line is left out.
-fn import_failure(error: &CoreError) -> String {
-    match error {
-        CoreError::AutolinkImport { reason, .. } => {
-            format!("Nothing was imported: {reason}. Patterns can be added here by hand.")
+    /// Says why the pattern of this row cannot be changed: it is gone, or the host's.
+    pub fn refuse_edit(&mut self, id: &PatternId) -> Outcome {
+        let prefix = one_line(&id.prefix);
+        match PatternScope::of(id.source) {
+            Some(scope) => self.refuse(scope, format!("Pattern {prefix} is not there any more.")),
+            None => {
+                let host = self.host.host_name().to_string();
+                self.refuse(
+                    PatternScope::Repository,
+                    format!(
+                        "Pattern {prefix} is set up on {host} and is changed there. Add one \
+                         with the same prefix here to use that instead."
+                    ),
+                )
+            }
         }
-        other => format!("Nothing was imported: {}", plain(other)),
     }
 }
 
@@ -809,41 +996,61 @@ fn sentence(message: String) -> String {
     }
 }
 
-/// Reads a GitHub repository's autolink references: the signature of
-/// [`crate::providers::fetch_github_autolinks`], which is what an import uses.
-pub type FetchPatterns = fn(&str, &AppConfig) -> Result<(GitHubRepoRef, Vec<Autolink>)>;
+/// The patterns the headless scenes of both apps draw: some of every source, two that are not
+/// used because of another one, and one that cannot be used.
+#[doc(hidden)]
+pub mod sample {
+    use super::*;
+    use crate::autolinks::link;
+    use crate::issue_links::HostPatterns;
 
-/// The network half of an import, on a background thread, for a frontend that has no worker
-/// thread of its own: the UI stays responsive, polls for the result and hands it to
-/// [`store_imported`].
-pub struct PatternFetch {
-    result: mpsc::Receiver<Result<(GitHubRepoRef, Vec<Autolink>)>>,
-}
+    const REPOSITORY: &str = "acme/widgets";
 
-impl PatternFetch {
-    /// Starts reading the autolink references of the repository `remote_url` names. `fetch`
-    /// is [`crate::providers::fetch_github_autolinks`] outside tests.
-    pub fn start(remote_url: &str, config: &AppConfig, fetch: FetchPatterns) -> Self {
-        let (tx, result) = mpsc::channel();
-        let (remote_url, config) = (remote_url.to_string(), config.clone());
-        thread::Builder::new()
-            .name("glintdiff-import-patterns".to_string())
-            .spawn(move || {
-                let _ = tx.send(fetch(&remote_url, &config));
-            })
-            .expect("spawn the pattern import thread");
-        Self { result }
+    pub fn config() -> IssueLinksConfig {
+        let mut config = IssueLinksConfig::default();
+        for (prefix, template) in [
+            ("PROJ-", "https://jira.example.com/browse/PROJ-<num>"),
+            ("OPS-", "https://jira.example.com/browse/OPS-<num>"),
+        ] {
+            let _ = config.store(&link(prefix, template, false));
+        }
+        let mut wrong = toml::Table::new();
+        wrong.insert("key_prefix".into(), "OLD-".into());
+        wrong.insert("url_template".into(), "ftp://old.example.com/<num>".into());
+        config.patterns.push(wrong.into());
+        config
     }
 
-    /// What was read, once it is there; `None` while the request is still running.
-    pub fn poll(&self) -> Option<Result<(GitHubRepoRef, Vec<Autolink>)>> {
-        match self.result.try_recv() {
-            Ok(outcome) => Some(outcome),
-            Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => Some(Err(CoreError::Provider(
-                "the import stopped unexpectedly; try again".to_string(),
-            ))),
-        }
+    pub fn form(host: HostSide) -> PatternForm {
+        let mut form = PatternForm::default();
+        let own = link("TICKET-", "https://tickets.example.com/t/<num>", true);
+        form.set_repository(REPOSITORY.into(), vec![own], host);
+        form
+    }
+
+    /// What a sync read an hour ago.
+    pub fn read(clock: &Clock) -> HostSide {
+        HostSide::Read(HostPatterns {
+            host_name: "GitHub".into(),
+            repository: REPOSITORY.into(),
+            links: vec![
+                link("DOC-", "https://docs.example.com/<num>", false),
+                link("PROJ-", "https://tracker.example.com/PROJ-<num>", false),
+                link("TICKET-", "https://tracker.example.com/t/<num>", true),
+            ],
+            read_at: Some(clock.now() - chrono::Duration::hours(1)),
+            ..HostPatterns::default()
+        })
+    }
+
+    /// The answer to an account without admin access.
+    pub fn not_shown() -> HostSide {
+        HostSide::Read(HostPatterns {
+            host_name: "GitHub".into(),
+            repository: REPOSITORY.into(),
+            not_shown: Some(crate::providers::github::not_shown(REPOSITORY)),
+            ..HostPatterns::default()
+        })
     }
 }
 
@@ -867,6 +1074,60 @@ mod tests {
         form.draft.set_value(PatternField::Template, template);
     }
 
+    /// Settings without patterns for all repositories.
+    fn none() -> IssueLinksConfig {
+        IssueLinksConfig::default()
+    }
+
+    fn own(prefix: &str) -> PatternId {
+        PatternId {
+            source: PatternSource::Repository,
+            index: 0,
+            prefix: prefix.to_string(),
+        }
+    }
+
+    fn reload(form: &mut PatternForm, store: &ReviewStore) {
+        let own = store.list_autolinks().unwrap();
+        form.set_repository("acme/app".to_string(), own, form.host.clone());
+    }
+
+    /// The form over the patterns of a repository, with one for it being added.
+    fn load(store: &ReviewStore) -> PatternForm {
+        let mut form = PatternForm::default();
+        form.begin_add(PatternScope::Repository);
+        reload(&mut form, store);
+        form
+    }
+
+    fn rows(form: &PatternForm) -> Vec<PatternRow> {
+        form.rows_of(&none(), PatternSource::Repository)
+    }
+
+    fn row(form: &PatternForm, prefix: &str) -> PatternRow {
+        let mut rows = rows(form).into_iter();
+        rows.find(|row| row.link.key_prefix.eq_ignore_ascii_case(prefix))
+            .unwrap()
+    }
+
+    /// The change an action on a pattern of the repository gives back.
+    #[track_caller]
+    fn to_store(outcome: Outcome) -> PatternChange {
+        match outcome {
+            Outcome::Store(change) => change,
+            other => panic!("not a change to store: {other:?}"),
+        }
+    }
+
+    /// Does what is refused and gives the reason.
+    #[track_caller]
+    fn refused(form: &mut PatternForm, act: impl FnOnce(&mut PatternForm) -> Outcome) -> String {
+        assert_eq!(act(form), Outcome::Refused);
+        let (text, is_error) = notice(form);
+        assert!(is_error);
+        text.to_string()
+    }
+
     fn notice(form: &PatternForm) -> (&str, bool) {
         let notice = form.notice.as_ref().expect("a notice");
         (notice.text.as_str(), notice.is_error())
@@ -875,17 +1136,17 @@ mod tests {
     #[test]
     fn a_pattern_opened_for_editing_is_unsaved_only_once_it_is_changed() {
         let stored = link("PROJ-", JIRA, false);
-        let mut form = PatternForm::new(vec![stored.clone()]);
+        let mut form = load(&store_with(std::slice::from_ref(&stored)));
         assert!(!form.draft_is_unsaved());
-        assert!(form.begin_edit("PROJ-"));
+        assert!(form.begin_edit(&none(), &own("PROJ-")));
         assert!(!form.draft_is_unsaved());
-        form.set_rows(vec![stored]);
+        reload(&mut form, &store_with(&[stored]));
         assert!(!form.draft_is_unsaved());
         form.draft.alphanumeric = true;
         assert!(form.draft_is_unsaved());
         form.draft.alphanumeric = false;
         // Removed elsewhere meanwhile: the form holds the only copy.
-        form.set_rows(Vec::new());
+        reload(&mut form, &store_with(&[]));
         assert!(form.draft_is_unsaved());
         form.clear_draft();
         assert!(!form.draft_is_unsaved());
@@ -902,23 +1163,19 @@ mod tests {
             .raw_insert_autolink_for_tests("BAD-", "ftp://x.example.com/<num>", true)
             .unwrap();
 
-        let form = PatternForm::load(&store).unwrap();
-        let prefixes: Vec<&str> = form
-            .rows()
-            .iter()
-            .map(|r| r.link.key_prefix.as_str())
-            .collect();
+        let form = load(&store);
+        let prefixes: Vec<String> = rows(&form).into_iter().map(|r| r.link.key_prefix).collect();
         assert_eq!(prefixes, ["BAD-", "PROJ-", "ZED-"]);
 
-        let bad = form.row("bad-").unwrap();
+        let bad = row(&form, "bad-");
         assert_eq!(
-            bad.problem_line().as_deref(),
-            Some("Ignored: the URL template must be an absolute http or https URL")
+            bad.why_not.as_deref(),
+            Some("Ignored: the URL template must be an absolute http or https URL.")
         );
         assert_eq!(bad.example(), None);
 
-        let proj = form.row("PROJ-").unwrap();
-        assert_eq!(proj.problem, None);
+        let proj = row(&form, "PROJ-");
+        assert_eq!(proj.why_not, None);
         assert_eq!(proj.reference_label(), "Numeric");
         assert_eq!(
             proj.example(),
@@ -927,19 +1184,19 @@ mod tests {
                 "https://jira.example.com/browse/PROJ-123".to_string()
             ))
         );
-        assert_eq!(form.row("ZED-").unwrap().reference_label(), "Alphanumeric");
-        assert!(form.notice.is_none() && !form.importing);
+        assert_eq!(row(&form, "ZED-").reference_label(), "Alphanumeric");
+        assert!(form.notice.is_none());
     }
 
     #[test]
     fn a_draft_is_validated_before_anything_is_stored() {
         let store = store_with(&[]);
-        let mut form = PatternForm::load(&store).unwrap();
+        let mut form = load(&store);
 
         // Nothing typed: no complaint yet, and nothing to submit.
         assert_eq!(form.draft_problem(), None);
         assert_eq!(
-            form.submit().unwrap_err(),
+            refused(&mut form, |f| f.submit(&mut none())),
             "Enter a key prefix and a URL template first."
         );
 
@@ -973,7 +1230,7 @@ mod tests {
         ] {
             typed(&mut form, prefix, template);
             assert_eq!(form.draft_problem().as_deref(), Some(problem));
-            assert_eq!(form.submit().unwrap_err(), problem);
+            assert_eq!(refused(&mut form, |f| f.submit(&mut none())), problem);
         }
         // Each field can say what is wrong with it alone.
         typed(&mut form, "CO RE-", JIRA);
@@ -986,7 +1243,7 @@ mod tests {
         typed(&mut form, "  PROJ- ", &format!(" {JIRA}  "));
         assert_eq!(form.draft_problem(), None);
         assert_eq!(
-            form.submit().unwrap(),
+            to_store(form.submit(&mut none())),
             PatternChange::Store {
                 link: link("PROJ-", JIRA, false),
                 replaces: None
@@ -995,11 +1252,11 @@ mod tests {
 
         // An edit names the pattern it started from, as it was read.
         let stored = store_with(&[link("PROJ-", JIRA, false)]);
-        let mut form = PatternForm::load(&stored).unwrap();
-        assert!(form.begin_edit("proj-"));
+        let mut form = load(&stored);
+        assert!(form.begin_edit(&none(), &own("proj-")));
         form.draft.set_value(PatternField::Prefix, "PLAT-");
         assert_eq!(
-            form.submit().unwrap(),
+            to_store(form.submit(&mut none())),
             PatternChange::Store {
                 link: link("PLAT-", JIRA, false),
                 replaces: Some(link("PROJ-", JIRA, false))
@@ -1010,14 +1267,14 @@ mod tests {
     #[test]
     fn a_pattern_is_added_edited_and_removed() {
         let store = store_with(&[]);
-        let mut form = PatternForm::load(&store).unwrap();
-        assert_eq!(form.draft_title(), "Add a pattern");
+        let mut form = load(&store);
+        assert_eq!(form.draft_title(), "Add a pattern for acme/app");
         assert_eq!(form.submit_label(), "Add Pattern");
         assert!(!form.changed);
 
         // Add.
         typed(&mut form, "PROJ-", JIRA);
-        let change = form.submit().unwrap();
+        let change = to_store(form.submit(&mut none()));
         assert!(form.commit(&store, &change));
         assert_eq!(
             notice(&form),
@@ -1032,16 +1289,20 @@ mod tests {
             store.list_autolinks().unwrap(),
             [link("PROJ-", JIRA, false)]
         );
-        assert_eq!(form.rows().len(), 1);
+        assert_eq!(rows(&form).len(), 1);
 
         // Edit the template, keeping the prefix.
-        assert!(form.begin_edit("proj-"));
-        assert_eq!(form.draft_title(), "Edit pattern PROJ-");
+        assert!(form.begin_edit(&none(), &own("proj-")));
+        assert_eq!(form.draft_title(), "Edit pattern PROJ- for acme/app");
         assert_eq!(form.submit_label(), "Update Pattern");
-        assert_eq!(form.draft_note(), None, "an edit does not replace itself");
+        assert_eq!(
+            form.draft_note(&none()),
+            None,
+            "an edit does not replace itself"
+        );
         let moved = "https://tracker.example.com/PROJ-<num>";
         form.draft.set_value(PatternField::Template, moved);
-        let change = form.submit().unwrap();
+        let change = to_store(form.submit(&mut none()));
         assert!(form.commit(&store, &change));
         assert!(notice(&form).0.starts_with("Updated pattern PROJ- → "));
         assert_eq!(
@@ -1050,9 +1311,9 @@ mod tests {
         );
 
         // Edit the prefix: the pattern moves, it is not copied.
-        assert!(form.begin_edit("PROJ-"));
+        assert!(form.begin_edit(&none(), &own("PROJ-")));
         form.draft.set_value(PatternField::Prefix, "PLAT-");
-        let change = form.submit().unwrap();
+        let change = to_store(form.submit(&mut none()));
         assert!(form.commit(&store, &change));
         assert!(
             notice(&form)
@@ -1065,7 +1326,7 @@ mod tests {
         );
 
         // Numeric or alphanumeric is one step on the stored pattern.
-        let change = form.set_reference("plat-", true).unwrap();
+        let change = to_store(form.set_reference(&mut none(), &own("plat-"), true));
         assert_eq!(
             change,
             PatternChange::SetReference {
@@ -1082,7 +1343,7 @@ mod tests {
             store.list_autolinks().unwrap(),
             [link("PLAT-", moved, true)]
         );
-        assert_eq!(form.rows()[0].reference_label(), "Alphanumeric");
+        assert_eq!(rows(&form)[0].reference_label(), "Alphanumeric");
 
         // Storing the same again says so and reports no change.
         assert!(!form.commit(&store, &change));
@@ -1108,14 +1369,14 @@ mod tests {
     fn a_removed_pattern_is_named_in_full_and_can_be_added_again() {
         let ops = link("OPS-", "https://ops.example.com/t/<num>", true);
         let store = store_with(&[link("PROJ-", JIRA, false), ops.clone()]);
-        let mut form = PatternForm::load(&store).unwrap();
+        let mut form = load(&store);
 
         // A frontend asks first, with the pattern in full.
         assert_eq!(
-            form.remove_question("ops-").as_deref(),
+            form.remove_question(&own("ops-")).as_deref(),
             Some("Remove pattern OPS- → https://ops.example.com/t/<num> (alphanumeric)?")
         );
-        let change = form.remove("ops-").unwrap();
+        let change = to_store(form.remove(&mut none(), &own("ops-")));
         assert_eq!(
             change,
             PatternChange::Remove {
@@ -1139,7 +1400,7 @@ mod tests {
         // The removed pattern is the draft: storing it brings back exactly what was removed.
         assert_eq!(form.draft.link(), ops);
         assert_eq!(form.draft.editing, None);
-        let undo = form.submit().unwrap();
+        let undo = to_store(form.submit(&mut none()));
         assert!(form.commit(&store, &undo));
         assert_eq!(
             store.list_autolinks().unwrap(),
@@ -1148,7 +1409,7 @@ mod tests {
         assert!(form.draft.is_blank());
 
         // The message alone is enough too: prefix and template are in it as stored.
-        let change = form.remove("OPS-").unwrap();
+        let change = to_store(form.remove(&mut none(), &own("OPS-")));
         assert!(form.commit(&store, &change));
         let text = notice(&form).0.to_string();
         let (prefix, rest) = text
@@ -1160,13 +1421,13 @@ mod tests {
         form.clear_draft();
         typed(&mut form, prefix, template);
         form.draft.alphanumeric = rest.contains("(alphanumeric)");
-        let again = form.submit().unwrap();
+        let again = to_store(form.submit(&mut none()));
         assert!(form.commit(&store, &again));
         assert_eq!(store.list_autolinks().unwrap().first(), Some(&ops));
 
         // With something else typed, the draft is left alone and the message says how to undo.
         typed(&mut form, "NEW-", "https://new.example.com/<num>");
-        let change = form.remove("OPS-").unwrap();
+        let change = to_store(form.remove(&mut none(), &own("OPS-")));
         assert!(form.commit(&store, &change));
         assert!(
             notice(&form)
@@ -1176,30 +1437,30 @@ mod tests {
         assert_eq!(form.draft.prefix, "NEW-");
 
         // Nothing left to remove or edit under that prefix.
-        assert_eq!(form.remove("OPS-"), None);
-        assert_eq!(form.remove_question("OPS-"), None);
-        assert!(!form.begin_edit("OPS-"));
+        refused(&mut form, |f| f.remove(&mut none(), &own("OPS-")));
+        assert_eq!(form.remove_question(&own("OPS-")), None);
+        assert!(!form.begin_edit(&none(), &own("OPS-")));
     }
 
     #[test]
     fn a_change_acts_on_the_stored_row_not_on_the_copy_the_form_shows() {
         let store = store_with(&[link("PROJ-", JIRA, false)]);
-        let mut form = PatternForm::load(&store).unwrap();
+        let mut form = load(&store);
 
         // `glintdiff autolink add` in a terminal moves the template while the form is open.
         let moved = "https://tracker.example.com/PROJ-<num>";
         store.upsert_autolink(&link("PROJ-", moved, false)).unwrap();
-        assert_eq!(form.rows()[0].link.url_template, JIRA, "the form is stale");
+        assert_eq!(rows(&form)[0].link.url_template, JIRA, "the form is stale");
 
         // Toggling writes only the kind of reference: the newer template survives.
-        let change = form.set_reference("PROJ-", true).unwrap();
+        let change = to_store(form.set_reference(&mut none(), &own("PROJ-"), true));
         assert!(form.commit(&store, &change));
         assert_eq!(
             store.list_autolinks().unwrap(),
             [link("PROJ-", moved, true)]
         );
         assert_eq!(
-            form.rows()[0].link.url_template,
+            rows(&form)[0].link.url_template,
             moved,
             "rows are read again"
         );
@@ -1207,7 +1468,7 @@ mod tests {
         // Removing names what was stored, so adding it again restores the newer pattern.
         let newer = "https://newer.example.com/PROJ-<num>";
         store.upsert_autolink(&link("PROJ-", newer, true)).unwrap();
-        let change = form.remove("PROJ-").unwrap();
+        let change = to_store(form.remove(&mut none(), &own("PROJ-")));
         assert!(form.commit(&store, &change));
         assert!(notice(&form).0.contains(newer), "{:?}", form.notice);
         assert_eq!(form.draft.link(), link("PROJ-", newer, true));
@@ -1216,10 +1477,10 @@ mod tests {
         // one and keeps the changed one: nothing the form never showed is deleted.
         form.clear_draft();
         store.upsert_autolink(&link("PROJ-", JIRA, false)).unwrap();
-        form.reload(&store);
-        assert!(form.begin_edit("PROJ-"));
+        reload(&mut form, &store);
+        assert!(form.begin_edit(&none(), &own("PROJ-")));
         form.draft.set_value(PatternField::Prefix, "PLAT-");
-        let rename = form.submit().unwrap();
+        let rename = to_store(form.submit(&mut none()));
         store.upsert_autolink(&link("PROJ-", moved, false)).unwrap();
         assert!(form.commit(&store, &rename));
         assert_eq!(
@@ -1236,9 +1497,9 @@ mod tests {
         );
 
         // Renaming a pattern that was removed in the meantime stores the new one and says so.
-        assert!(form.begin_edit("PROJ-"));
+        assert!(form.begin_edit(&none(), &own("PROJ-")));
         form.draft.set_value(PatternField::Prefix, "GONE-");
-        let rename = form.submit().unwrap();
+        let rename = to_store(form.submit(&mut none()));
         store.remove_autolink("PROJ-").unwrap();
         assert!(form.commit(&store, &rename));
         assert!(
@@ -1251,14 +1512,14 @@ mod tests {
         for prefix in ["PLAT-", "GONE-"] {
             store.remove_autolink(prefix).unwrap();
         }
-        form.reload(&store);
+        reload(&mut form, &store);
 
         // A pattern removed elsewhere: toggling says so and writes nothing; removing is a no-op.
         form.clear_draft();
         store.upsert_autolink(&link("OPS-", JIRA, false)).unwrap();
-        form.reload(&store);
+        reload(&mut form, &store);
         store.remove_autolink("OPS-").unwrap();
-        let change = form.set_reference("OPS-", true).unwrap();
+        let change = to_store(form.set_reference(&mut none(), &own("OPS-"), true));
         assert!(!form.commit(&store, &change));
         assert_eq!(
             notice(&form),
@@ -1268,7 +1529,7 @@ mod tests {
             )
         );
         assert!(
-            form.rows().is_empty(),
+            rows(&form).is_empty(),
             "rows are read again after a refusal too"
         );
         let gone = PatternChange::Remove {
@@ -1285,18 +1546,18 @@ mod tests {
             link("PROJ-", JIRA, false),
             link("OPS-", "https://ops.example.com/<num>", false),
         ]);
-        let mut form = PatternForm::load(&store).unwrap();
+        let mut form = load(&store);
 
         // Adding `proj-` says which pattern it replaces, then replaces it: still two rows.
         let lower = "https://jira.example.com/browse/proj-<num>";
         typed(&mut form, "proj-", lower);
         assert_eq!(
-            form.draft_note().as_deref(),
+            form.draft_note(&none()).as_deref(),
             Some(
                 "This replaces the stored pattern PROJ- → https://jira.example.com/browse/PROJ-<num>."
             )
         );
-        let change = form.submit().unwrap();
+        let change = to_store(form.submit(&mut none()));
         assert!(form.commit(&store, &change));
         assert!(notice(&form).0.starts_with("Updated pattern proj- → "));
         assert_eq!(
@@ -1308,19 +1569,19 @@ mod tests {
         );
 
         // An edit that only changes the case of its own prefix is an update, not a rename.
-        assert!(form.begin_edit("proj-"));
+        assert!(form.begin_edit(&none(), &own("proj-")));
         form.draft.set_value(PatternField::Prefix, "Proj-");
-        assert_eq!(form.draft_note(), None);
-        let change = form.submit().unwrap();
+        assert_eq!(form.draft_note(&none()), None);
+        let change = to_store(form.submit(&mut none()));
         assert!(form.commit(&store, &change));
         assert!(notice(&form).0.starts_with("Updated pattern Proj- → "));
         assert_eq!(store.list_autolinks().unwrap().len(), 2);
 
         // Renaming onto another stored prefix replaces that one and leaves one row.
-        assert!(form.begin_edit("Proj-"));
+        assert!(form.begin_edit(&none(), &own("Proj-")));
         form.draft.set_value(PatternField::Prefix, "ops-");
-        assert!(form.draft_note().unwrap().contains("OPS- → "));
-        let change = form.submit().unwrap();
+        assert!(form.draft_note(&none()).unwrap().contains("OPS- → "));
+        let change = to_store(form.submit(&mut none()));
         assert!(form.commit(&store, &change));
         assert_eq!(
             store.list_autolinks().unwrap(),
@@ -1334,16 +1595,20 @@ mod tests {
         store
             .raw_insert_autolink_for_tests("BAD-", "ftp://x.example.com/<num>", true)
             .unwrap();
-        let mut form = PatternForm::load(&store).unwrap();
+        let mut form = load(&store);
         let before = store.list_autolinks().unwrap();
 
         // An ignored pattern cannot be toggled; it has to be edited into a valid one.
-        let refused = form.set_reference("BAD-", false).unwrap_err();
+        let ignored = refused(&mut form, |f| {
+            f.set_reference(&mut none(), &own("BAD-"), false)
+        });
         assert!(
-            refused.starts_with("Pattern BAD- is ignored (") && refused.contains("Edit it"),
-            "{refused}"
+            ignored.starts_with("Pattern BAD- is ignored (") && ignored.contains("Edit it"),
+            "{ignored}"
         );
-        assert!(form.set_reference("NOPE-", true).is_err());
+        refused(&mut form, |f| {
+            f.set_reference(&mut none(), &own("NOPE-"), true)
+        });
         // The store refuses it as well, whoever asks.
         let forced = PatternChange::SetReference {
             prefix: "BAD-".into(),
@@ -1372,25 +1637,25 @@ mod tests {
         assert!(!form.changed);
 
         // Editing the ignored row into a valid one brings it into use.
-        assert!(form.begin_edit("BAD-"));
+        assert!(form.begin_edit(&none(), &own("BAD-")));
         form.draft
             .set_value(PatternField::Template, "https://x.example.com/<num>");
-        let change = form.submit().unwrap();
+        let change = to_store(form.submit(&mut none()));
         assert!(form.commit(&store, &change));
-        assert_eq!(form.row("BAD-").unwrap().problem, None);
+        assert_eq!(row(&form, "BAD-").why_not, None);
         assert!(form.changed);
     }
 
     #[test]
     fn rows_follow_the_store_and_an_edit_of_a_removed_pattern_becomes_an_add() {
         let store = store_with(&[link("PROJ-", JIRA, false)]);
-        let mut form = PatternForm::load(&store).unwrap();
-        assert!(form.begin_edit("PROJ-"));
+        let mut form = load(&store);
+        assert!(form.begin_edit(&none(), &own("PROJ-")));
 
         // `glintdiff autolink remove` in a terminal while the form is open.
         store.remove_autolink("PROJ-").unwrap();
-        form.reload(&store);
-        assert!(form.rows().is_empty());
+        reload(&mut form, &store);
+        assert!(rows(&form).is_empty());
         assert_eq!(form.draft.editing, None);
         assert_eq!(form.draft.prefix, "PROJ-", "what was typed is kept");
         assert_eq!(form.submit_label(), "Add Pattern");
@@ -1399,193 +1664,131 @@ mod tests {
         assert!(form.draft.is_blank());
     }
 
-    #[test]
-    fn the_scope_names_the_repository_and_where_an_import_reads_from() {
-        let scope = |remote: Option<&str>, host: Option<&str>| {
-            PatternScope::new(remote, "app".into(), host)
-        };
-        let on_github = scope(Some("git@github.com:acme/app.git"), None);
-        assert_eq!(
-            on_github.note(),
-            "Only for acme/app: other repositories have patterns of their own."
-        );
-        assert_eq!(
-            on_github.import_label().as_deref(),
-            Some("Import from acme/app on GitHub")
-        );
-        // No remote, or one elsewhere: the folder's name, and nothing to import from.
-        let elsewhere = "https://git.example.com/acme/tools/app.git";
-        for remote in [None, Some(elsewhere)] {
-            let scope = scope(remote, None);
-            assert_eq!(
-                scope.note(),
-                "Only for app: other repositories have patterns of their own."
-            );
-            assert_eq!(scope.import_label(), None);
+    fn everywhere(prefix: &str) -> PatternId {
+        PatternId {
+            source: PatternSource::AllRepositories,
+            index: 0,
+            prefix: prefix.to_string(),
         }
-        // The reviewer said that this host is a GitHub.
-        let own = scope(
-            Some("https://git.example.com/acme/app.git"),
-            Some("git.example.com"),
-        );
-        assert_eq!(own.github.as_deref(), Some("acme/app"));
     }
 
     #[test]
-    fn an_import_is_marked_running_once_and_reports_what_it_did() {
-        let store = store_with(&[link("OLD-", "https://old.example.com/<num>", true)]);
-        let mut form = PatternForm::load(&store).unwrap();
-        let repo = GitHubRepoRef {
-            host: "github.com".into(),
-            owner: "acme".into(),
-            repo: "app".into(),
-        };
+    fn a_pattern_for_all_repositories_is_changed_in_the_settings_with_none_open() {
+        let mut form = PatternForm::default();
+        let mut all = none();
+        form.begin_add(PatternScope::AllRepositories);
+        assert_eq!(form.draft_title(), "Add a pattern for all repositories");
+        typed(&mut form, "PROJ-", JIRA);
+        assert_eq!(form.submit(&mut all), Outcome::Settings);
+        assert!(notice(&form).0.starts_with("Added pattern PROJ- → "));
+        assert!(form.draft.is_blank());
+        assert!(!form.changed, "nothing of a repository was changed");
 
-        assert!(form.begin_import());
-        assert!(form.importing);
-        assert!(!form.begin_import(), "a second import does not start");
-
-        // What was read is merged: other prefixes stay.
-        let fetched = || {
-            Ok((
-                repo.clone(),
-                vec![
-                    link("PROJ-", JIRA, false),
-                    link("old-", "https://new.example.com/<num>", true),
-                ],
-            ))
-        };
-        let report = |message: &str, changed| {
-            Ok(ImportReport {
-                message: message.to_string(),
-                changed,
-            })
-        };
-        let outcome = store_imported(&store, fetched());
         assert_eq!(
-            outcome,
-            report(
-                "Imported 2 patterns from acme/app on GitHub: 1 added, 1 updated, 0 unchanged.",
-                true
-            )
+            form.set_reference(&mut all, &everywhere("PROJ-"), true),
+            Outcome::Settings
         );
-        assert!(form.finish_import(outcome));
-        form.reload(&store);
-        assert!(!form.importing && !notice(&form).1 && form.changed);
-        assert_eq!(form.notice.as_ref().unwrap().kind, NoticeKind::Changed);
-        assert_eq!(form.rows().len(), 2);
+        assert_eq!(all.read(), [(link("PROJ-", JIRA, true), None)]);
 
-        // An import that finds everything stored already, or nothing at all, changed nothing:
-        // the form does not claim a change that Cancel would then be said to leave in place.
-        let mut form = PatternForm::load(&store).unwrap();
-        assert!(form.begin_import());
-        let outcome = store_imported(&store, fetched());
-        assert_eq!(
-            outcome,
-            report(
-                "Imported 2 patterns from acme/app on GitHub: 0 added, 0 updated, 2 unchanged.",
-                false
-            )
-        );
-        assert!(!form.finish_import(outcome));
-        assert!(!form.changed && !form.importing && !notice(&form).1);
-        // Which is said without calling it a success.
-        assert_eq!(form.notice.as_ref().unwrap().kind, NoticeKind::Unchanged);
-        assert_eq!(
-            store_imported(&store, Ok((repo.clone(), Vec::new()))),
-            report(
-                "acme/app has no autolink references on GitHub, so nothing was imported.",
-                false
-            )
-        );
-        assert_eq!(
-            store_imported(&store, Ok((repo.clone(), vec![link("ONE-", JIRA, true)]))),
-            report(
-                "Imported 1 pattern from acme/app on GitHub: 1 added, 0 updated, 0 unchanged.",
-                true
-            )
-        );
-
-        // A failure is said in the provider's own words, without the error kind in front.
-        assert!(form.begin_import());
-        let failed = store_imported(
-            &store,
-            Err(CoreError::Provider(
-                "GitHub authentication required: run `gh auth login` or set GITHUB_TOKEN".into(),
-            )),
-        );
-        assert_eq!(
-            failed.as_ref().unwrap_err(),
-            "Nothing was imported: GitHub authentication required: run `gh auth login` or set \
-             GITHUB_TOKEN"
-        );
-        assert!(!form.finish_import(failed));
-        form.reload(&store);
-        assert!(!form.importing && notice(&form).1 && !form.changed);
-        assert_eq!(form.rows().len(), 3, "the stored patterns are untouched");
-
-        // What an error advises for the command line is left out of a form that can add
-        // patterns itself.
-        let refused = store_imported(
-            &store,
-            Err(CoreError::AutolinkImport {
-                reason: "reading autolinks needs admin access to acme/app on GitHub".into(),
-                cli_hint: "ask an admin to run `gh api repos/acme/app/autolinks`".into(),
-            }),
-        );
-        assert_eq!(
-            refused.unwrap_err(),
-            "Nothing was imported: reading autolinks needs admin access to acme/app on GitHub. \
-             Patterns can be added here by hand."
-        );
-    }
-
-    #[test]
-    fn a_fetch_runs_in_the_background_and_refuses_a_remote_that_is_not_on_github() {
-        fn wait(fetch: &PatternFetch) -> Result<(GitHubRepoRef, Vec<Autolink>)> {
-            loop {
-                if let Some(outcome) = fetch.poll() {
-                    return outcome;
-                }
-                thread::sleep(std::time::Duration::from_millis(2));
-            }
-        }
-
-        // The real fetch refuses another host before any request is made.
-        let fetch = PatternFetch::start(
-            "https://gitlab.example.com/acme/app.git",
-            &AppConfig::default(),
-            crate::providers::fetch_github_autolinks,
-        );
-        let store = store_with(&[]);
-        let refused = store_imported(&store, wait(&fetch)).unwrap_err();
+        // Another app put a pattern in front of it since the row was drawn.
+        all.patterns.insert(0, {
+            let mut other = none();
+            other.store(&link("OPS-", JIRA, false)).unwrap();
+            other.patterns.remove(0)
+        });
+        assert!(form.begin_edit(&all, &everywhere("PROJ-")));
+        assert!(form.is_editing(&form.rows(&all)[1].id));
+        form.draft.set_value(PatternField::Prefix, "PLAT-");
+        assert_eq!(form.submit(&mut all), Outcome::Settings);
         assert!(
-            refused.starts_with("Nothing was imported: the Git remote")
-                && refused.contains("is not on GitHub")
-                && refused.ends_with("Patterns can be added here by hand.")
-                && !refused.contains("glintdiff autolink"),
-            "{refused}"
+            notice(&form)
+                .0
+                .starts_with("Changed pattern PROJ- to PLAT- → ")
         );
-        assert!(store.list_autolinks().unwrap().is_empty());
+        let prefixes = |all: &IssueLinksConfig| -> Vec<String> {
+            all.read().into_iter().map(|(l, _)| l.key_prefix).collect()
+        };
+        assert_eq!(prefixes(&all), ["OPS-", "PLAT-"]);
 
-        // A fetch that answers is handed over once.
-        fn answers(remote: &str, _: &AppConfig) -> Result<(GitHubRepoRef, Vec<Autolink>)> {
-            assert_eq!(remote, "git@github.com:acme/app.git");
-            Ok((
-                GitHubRepoRef {
-                    host: "github.com".into(),
-                    owner: "acme".into(),
-                    repo: "app".into(),
-                },
-                vec![link("PROJ-", JIRA, false)],
-            ))
-        }
-        let fetch = PatternFetch::start(
-            "git@github.com:acme/app.git",
-            &AppConfig::default(),
-            answers,
+        // It can be taken back in Settings, so nothing is asked.
+        assert_eq!(form.remove_question(&everywhere("PLAT-")), None);
+        assert_eq!(
+            form.remove(&mut all, &everywhere("PLAT-")),
+            Outcome::Settings
         );
-        let (repo, links) = wait(&fetch).unwrap();
-        assert_eq!((repo.owner.as_str(), links.len()), ("acme", 1));
+        assert_eq!(prefixes(&all), ["OPS-"]);
+        let gone = refused(&mut form, |f| f.remove(&mut all, &everywhere("PLAT-")));
+        assert_eq!(gone, "Pattern PLAT- is not there any more.");
+        typed(&mut form, "NEW-", "ftp://x/<num>");
+        refused(&mut form, |f| f.submit(&mut all));
+        assert_eq!(prefixes(&all), ["OPS-"]);
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_used_is_edited_into_one_that_can() {
+        let mut form = PatternForm::default();
+        let mut all = none();
+        all.patterns = vec![toml::Value::Table(toml::from_str("note = 1").unwrap())];
+        let row = form.rows(&all).remove(0);
+        assert_eq!(row.shown_prefix(), "entry 1");
+        assert_eq!(
+            row.why_not.as_deref(),
+            Some("Ignored: it has no key_prefix.")
+        );
+        refused(&mut form, |f| f.set_reference(&mut all, &row.id, false));
+        assert!(form.begin_edit(&all, &row.id));
+        typed(&mut form, "PROJ-", JIRA);
+        assert_eq!(form.submit(&mut all), Outcome::Settings);
+        assert_eq!(all.patterns.len(), 1);
+        assert_eq!(all.read()[0].1, None);
+        assert_eq!(all.patterns[0]["note"].as_integer(), Some(1));
+    }
+
+    #[test]
+    fn patterns_of_the_host_are_listed_with_its_name_and_not_changed_here() {
+        use crate::issue_links::HostPatterns;
+        let mut form = PatternForm::default();
+        let host = HostSide::Read(HostPatterns {
+            host_name: "GitHub".into(),
+            repository: "acme/app".into(),
+            links: vec![
+                link("PROJ-", "https://host.example/<num>", false),
+                // What cannot be seen is written out.
+                link("A\u{202e}B-", "https://host.example/\u{200b}<num>", false),
+            ],
+            read_at: Some(chrono::Utc::now()),
+            ..HostPatterns::default()
+        });
+        form.set_repository("acme/app".into(), Vec::new(), host);
+        let mut all = none();
+        all.store(&link("proj-", JIRA, false)).unwrap();
+
+        let rows = form.rows(&all);
+        assert_eq!(rows[0].from_host.as_deref(), Some("GitHub"));
+        assert!(!rows[0].can_edit() && rows[2].can_edit());
+        assert_eq!(rows[1].shown_prefix(), "A<U+202E>B-");
+        assert_eq!(
+            rows[1].shown_template(),
+            "https://host.example/<U+200B><num>"
+        );
+        assert_eq!(
+            rows[2].why_not.as_deref(),
+            Some("Not used here: GitHub has a pattern with this prefix for this repository.")
+        );
+        let id = rows[0].id.clone();
+        assert!(!form.begin_edit(&all, &id));
+        assert!(refused(&mut form, |f| f.remove(&mut all, &id)).contains("set up on GitHub"));
+        assert!(
+            form.host_status(&all, &Clock::System)
+                .contains("acme/app on GitHub")
+        );
+
+        // Switched off, none of them is listed and the page says so.
+        all.from_host = false;
+        assert_eq!(form.rows(&all).len(), 1);
+        assert!(
+            form.host_status(&all, &Clock::System)
+                .contains("switched off")
+        );
     }
 }

@@ -39,7 +39,9 @@ fn refs(c: &mut Criterion) {
         "the cap branch reaches the cap"
     );
 
-    let links = ws.link_resolver(None, None).expect("the resolver");
+    let links = ws
+        .link_resolver(&Default::default(), None, None)
+        .expect("the resolver");
     let (head, base) = ("refs/heads/bench/cap", "refs/heads/main");
     let (head, base) = (head.to_string(), base.to_string());
     let added = CommitLogQuery::first(CommitScope::Added {

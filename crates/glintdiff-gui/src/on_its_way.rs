@@ -94,11 +94,11 @@ impl AppState {
 
     /// Whether a dialog is open, or a card that is none but is lost with the review all the same,
     /// with what is typed there: the one on Home that asks for the name of a view, and the one in
-    /// Settings for an issue tracker pattern, which belongs to the repository.
+    /// Settings for a link pattern of the repository.
     fn question_open(&self) -> bool {
         self.dialog_open()
             || (self.queue.save_view.is_some() && self.shows_home())
-            || (self.patterns_ui.card && self.settings.open)
+            || (self.settings.open && self.patterns_ui.card_of_repository())
     }
 
     /// What was asked for last, when that is `item` and it is still on its way.

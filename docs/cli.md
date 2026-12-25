@@ -41,13 +41,19 @@ glintdiff summary --json
 glintdiff export --format ai-prompt
 glintdiff export --format markdown --output review.md
 
-# Issue tracker patterns (autolink references), stored per repository in .git/glintdiff.db
+# Issue link patterns (autolink references) of this repository
 glintdiff autolink add PROJ- 'https://jira.example.com/browse/PROJ-<num>'
 glintdiff autolink add T- 'https://tickets.example.com/<num>' --alphanumeric
 glintdiff autolink import --github           # copy the GitHub repository's autolink references
 glintdiff autolink import autolinks.json     # or a saved `gh api repos/OWNER/REPO/autolinks`
-glintdiff autolink list
+glintdiff autolink list                      # every pattern, where it comes from and whether it counts
 glintdiff autolink remove T-
+
+# The same for all repositories, kept in config.toml; `add`, `list` and `remove` need no repository
+glintdiff autolink add PROJ- 'https://jira.example.com/browse/PROJ-<num>' --all-repositories
+glintdiff autolink list --all-repositories
+glintdiff autolink remove PROJ- --all-repositories
+glintdiff autolink import autolinks.json --all-repositories
 
 # The issue this review belongs to, with every other reference, its link and where it was found
 glintdiff issue

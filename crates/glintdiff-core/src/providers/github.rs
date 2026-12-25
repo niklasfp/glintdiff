@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use crate::autolinks::{self, Autolink};
 use crate::config::{GitHubConfig, McpServerConfig, resolve_secret_spec};
 use crate::error::{CoreError, Result};
+use crate::issue_links::{LinkPatterns, MAX_HOST_PATTERNS};
 use crate::issues::state as issues_state;
 use crate::issues::{IssueId, IssueKind, SubIssueProgress, parse_tasks};
 use crate::link_preview::{CardDetails, CardKind, CardState};
@@ -27,11 +28,11 @@ use crate::mcp_client::{McpClient, McpToolInfo};
 use crate::providers::error::{ProviderError, ProviderErrorKind};
 use crate::providers::facts::{latest_verdicts, seconds_between};
 use crate::providers::{
-    ChecksRead, CiCheck, DiscussionCut, IssueInfo, IssueTrackerProvider, MAX_CONVERSATION_COMMENTS,
-    MAX_REST_REVIEW_COMMENTS, MAX_REVIEW_SUMMARIES, MAX_REVIEW_THREADS, MAX_THREAD_COMMENTS,
-    PrDiscussion, PrFacts, PrReviewSummary, PrReviewThread, PrThreadComment, PublishReviewRequest,
-    PullRequestInfo, PullRequestLookup, PullRequestProvider, ReviewState, ReviewVerdict,
-    ReviewerVerdict,
+    ChecksRead, CiCheck, DiscussionCut, IssueInfo, IssueTrackerProvider, LinkPatternProvider,
+    MAX_CONVERSATION_COMMENTS, MAX_REST_REVIEW_COMMENTS, MAX_REVIEW_SUMMARIES, MAX_REVIEW_THREADS,
+    MAX_THREAD_COMMENTS, PrDiscussion, PrFacts, PrReviewSummary, PrReviewThread, PrThreadComment,
+    PublishReviewRequest, PullRequestInfo, PullRequestLookup, PullRequestProvider, ReviewState,
+    ReviewVerdict, ReviewerVerdict,
 };
 use crate::references::{clip_at_word, github_issue_number};
 use crate::review_queue::DiffSize;
@@ -801,6 +802,65 @@ pub(crate) fn graphql_pages<T>(
     }
 }
 
+/// GitHub's autolink references as the link patterns of a repository.
+pub(crate) struct GitHubLinkPatterns {
+    pub(crate) provider: GitHubRestProvider,
+    pub(crate) shown_as: String,
+}
+
+/// Why GitHub gives this account no autolink references of `repository`.
+pub(crate) fn not_shown(repository: &str) -> String {
+    format!(
+        "GitHub shows its autolink references only to someone with admin access to {repository}, \
+         and this account has none."
+    )
+}
+
+impl LinkPatternProvider for GitHubLinkPatterns {
+    fn host_name(&self) -> &'static str {
+        "GitHub"
+    }
+
+    fn repository(&self) -> String {
+        self.shown_as.clone()
+    }
+
+    fn fetch_link_patterns(&self) -> Result<LinkPatterns> {
+        // Nobody is an admin without a login, so there is nothing to ask.
+        let links = match self.provider.http.token {
+            Some(_) => self.provider.autolinks()?,
+            None => None,
+        };
+        Ok(match links {
+            Some(links) => LinkPatterns::Read(links),
+            None => LinkPatterns::NotShown(not_shown(&self.shown_as)),
+        })
+    }
+}
+
+/// GitHub reached through an MCP server, which has no tool for them.
+pub(crate) struct GitHubMcpLinkPatterns {
+    pub(crate) shown_as: String,
+}
+
+impl LinkPatternProvider for GitHubMcpLinkPatterns {
+    fn host_name(&self) -> &'static str {
+        "GitHub"
+    }
+
+    fn repository(&self) -> String {
+        self.shown_as.clone()
+    }
+
+    fn fetch_link_patterns(&self) -> Result<LinkPatterns> {
+        Ok(LinkPatterns::NotShown(
+            "GitHub is reached through an MCP server, which does not give its autolink \
+             references."
+                .to_string(),
+        ))
+    }
+}
+
 /// Default GitHub provider backed by `gh auth token` / `GITHUB_TOKEN` + GitHub REST/GraphQL API.
 pub struct GitHubRestProvider {
     http: GitHubHttp,
@@ -859,32 +919,61 @@ impl GitHubRestProvider {
     /// Reads the repository's autolink references (its "Autolink references" setting). GitHub
     /// only shows them to someone with admin access to the repository.
     pub fn fetch_autolinks(&self) -> Result<Vec<Autolink>> {
+        if let Some(links) = self.autolinks()? {
+            return Ok(links);
+        }
         let slug = format!("{}/{}", self.repo.owner, self.repo.repo);
-        let url = format!("{}/repos/{slug}/autolinks?per_page=100", self.api_base_url);
-        let (status, headers, text) = self.http.get_text(&url)?;
-        if (200..300).contains(&status) {
-            return autolinks::parse_github_json(&text);
+        Err(CoreError::AutolinkImport {
+            reason: format!("reading autolinks needs admin access to {slug} on GitHub"),
+            cli_hint: format!(
+                "ask an admin to run `gh api repos/{slug}/autolinks > autolinks.json` and \
+                 import that file with `glintdiff autolink import autolinks.json`, or add \
+                 them with `glintdiff autolink add`"
+            ),
+        })
+    }
+
+    /// The repository's autolink references; `None` when GitHub does not show them to this
+    /// account. A list in pages is read by their numbers, never by an address the answer
+    /// gives: the login goes to the configured host alone.
+    fn autolinks(&self) -> Result<Option<Vec<Autolink>>> {
+        let slug = format!("{}/{}", self.repo.owner, self.repo.repo);
+        let first = format!("{}/repos/{slug}/autolinks?per_page=100", self.api_base_url);
+        let mut links = Vec::new();
+        for page in 1.. {
+            let url = match page {
+                1 => first.clone(),
+                _ => format!("{first}&page={page}"),
+            };
+            let (status, headers, text) = self.http.get_text(&url)?;
+            if (200..300).contains(&status) {
+                let read = autolinks::parse_github_json(&text)?;
+                let more = !read.is_empty()
+                    && headers
+                        .get("link")
+                        .and_then(|link| link.to_str().ok())
+                        .is_some_and(|link| link.contains("rel=\"next\""));
+                links.extend(read);
+                if !more || links.len() >= MAX_HOST_PATTERNS {
+                    break;
+                }
+                continue;
+            }
+            if status == 401 {
+                return Err(self.http.unauthenticated());
+            }
+            let now = Utc::now();
+            let (kind, retry_at) = self.http.refusal(status, &headers, &text, now);
+            if kind == ProviderErrorKind::RateLimited {
+                return Err(self.http.rate_limit_error(retry_at, now));
+            }
+            if matches!(status, 403 | 404) {
+                return Ok(None);
+            }
+            let message = failure_message(kind, "GET", &url, status, &text);
+            return Err(self.http.failure(kind, retry_at, message));
         }
-        if status == 401 {
-            return Err(self.http.unauthenticated());
-        }
-        let now = Utc::now();
-        let (kind, retry_at) = self.http.refusal(status, &headers, &text, now);
-        if kind == ProviderErrorKind::RateLimited {
-            return Err(self.http.rate_limit_error(retry_at, now));
-        }
-        if matches!(status, 403 | 404) {
-            return Err(CoreError::AutolinkImport {
-                reason: format!("reading autolinks needs admin access to {slug} on GitHub"),
-                cli_hint: format!(
-                    "ask an admin to run `gh api repos/{slug}/autolinks > autolinks.json` and \
-                     import that file with `glintdiff autolink import autolinks.json`, or add \
-                     them with `glintdiff autolink add`"
-                ),
-            });
-        }
-        let message = failure_message(kind, "GET", &url, status, &text);
-        Err(self.http.failure(kind, retry_at, message))
+        Ok(Some(links))
     }
 
     /// Reads issue or pull request `number` of the repository. GitHub answers for both under
@@ -3047,6 +3136,75 @@ mod tests {
         assert!(fail().contains("returned 500: boom"));
         assert!(fail().contains("not a JSON array of autolinks"));
         server.join().unwrap();
+    }
+
+    fn link_patterns_at(base_url: &str, token: Option<&str>) -> GitHubLinkPatterns {
+        let mut provider = provider_at(base_url);
+        provider.http.token = token.map(str::to_string);
+        GitHubLinkPatterns {
+            provider,
+            shown_as: "acme/app".to_string(),
+        }
+    }
+
+    #[test]
+    fn link_patterns_are_read_page_by_page_at_the_same_host() {
+        let row = |prefix: &str| {
+            format!(
+                r#"[{{"key_prefix":"{prefix}","url_template":"https://x.example/<num>","is_alphanumeric":false}}]"#
+            )
+        };
+        // The address of the next page is another host's: only that there is one is read.
+        let next = [(
+            "Link",
+            "<https://evil.example/autolinks?page=2>; rel=\"next\"",
+        )];
+        let (base_url, server) = serve_canned(vec![
+            Canned::with_headers(200, &next, row("A-")),
+            Canned::new(200, row("B-")),
+        ]);
+        let read = link_patterns_at(&base_url, Some("test-token"))
+            .fetch_link_patterns()
+            .unwrap();
+        let LinkPatterns::Read(links) = read else {
+            panic!("{read:?}");
+        };
+        let prefixes: Vec<_> = links.iter().map(|l| l.key_prefix.as_str()).collect();
+        assert_eq!(prefixes, ["A-", "B-"]);
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                "GET /repos/acme/app/autolinks?per_page=100 HTTP/1.1",
+                "GET /repos/acme/app/autolinks?per_page=100&page=2 HTTP/1.1"
+            ]
+        );
+    }
+
+    #[test]
+    fn no_admin_access_is_an_answer_and_other_refusals_are_failures() {
+        let (base_url, server) = serve(vec![
+            (404, r#"{"message":"Not Found"}"#.to_string()),
+            (
+                403,
+                r#"{"message":"Must have admin rights to Repository."}"#.to_string(),
+            ),
+            (500, "boom".to_string()),
+        ]);
+        let patterns = link_patterns_at(&base_url, Some("test-token"));
+        for _ in 0..2 {
+            let read = patterns.fetch_link_patterns().unwrap();
+            assert!(
+                matches!(&read, LinkPatterns::NotShown(why) if why.contains("admin access to acme/app")),
+                "{read:?}"
+            );
+        }
+        assert!(patterns.fetch_link_patterns().is_err());
+        server.join().unwrap();
+        // Without a login nothing is asked: the server above is gone.
+        assert!(matches!(
+            link_patterns_at(&base_url, None).fetch_link_patterns(),
+            Ok(LinkPatterns::NotShown(_))
+        ));
     }
 
     #[test]

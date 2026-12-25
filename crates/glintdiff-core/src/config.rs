@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::comment_labels::LabelSet;
 use crate::config_paths::ConfigPaths;
 use crate::error::{CoreError, Result};
+pub use crate::issue_links::IssueLinksConfig;
 use crate::preview::PreviewDefaults;
 use crate::review_queue::query::ViewQuery;
 use crate::review_queue::{QueueView, builtin_views};
@@ -137,6 +138,10 @@ pub struct AppConfig {
     /// Review comments (`[comments]`): the custom labels.
     #[serde(skip_serializing_if = "CommentsConfig::is_empty")]
     pub comments: CommentsConfig,
+    /// Issue links (`[issue_links]`): the patterns for all repositories, and whether a sync
+    /// reads the ones of the repository's host.
+    #[serde(skip_serializing_if = "IssueLinksConfig::is_default")]
+    pub issue_links: IssueLinksConfig,
     /// Review Queue (`[review_queue]`): saved views, opt-in, and the refresh interval.
     #[serde(skip_serializing_if = "ReviewQueueConfig::is_default")]
     pub review_queue: ReviewQueueConfig,

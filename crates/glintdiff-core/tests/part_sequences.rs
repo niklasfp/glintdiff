@@ -576,7 +576,9 @@ fn an_export_of_a_part_says_so_and_counts_the_whole_review() {
             )),
             ..ExportOptions::default()
         };
-        let external = ws.load_cached_external_context().unwrap();
+        let external = ws
+            .load_cached_external_context(&Default::default())
+            .unwrap();
         render_export(&ws.context, &files, &[], &external, &options).unwrap()
     };
     let ws = repo.open(RangePart::SinceReview);

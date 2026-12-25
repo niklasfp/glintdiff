@@ -28,9 +28,11 @@ use crate::comment_labels::LabelSet;
 use crate::comment_location::location_label;
 use crate::config::{AppConfig, AtlassianBackend, GitHubBackend};
 use crate::error::{CoreError, Result};
+use crate::issue_links::{HostedRepository, LinkPatterns};
 use crate::providers::atlassian::{AtlassianMcpProvider, JiraRestProvider};
 use crate::providers::github::{
-    GitHubIssueProvider, GitHubMcpProvider, GitHubRepoRef, GitHubRestProvider, parse_github_remote,
+    GitHubIssueProvider, GitHubLinkPatterns, GitHubMcpLinkPatterns, GitHubMcpProvider,
+    GitHubRepoRef, GitHubRestProvider, parse_github_remote,
 };
 use crate::references::{
     IssuePin, IssueReference, IssueRoute, LinkResolver, PrimaryIssue, is_github_host, issue_route,
@@ -659,6 +661,22 @@ pub trait IssueTrackerProvider: Send + Sync {
 
     /// Fetches normalized ticket details + linked docs for an issue key (e.g. `"PROJ-123"`).
     fn fetch_issue(&self, issue_key: &str) -> Result<Option<IssueInfo>>;
+}
+
+/// Read-only boundary to the link patterns a repository has on its host: GitHub's autolink
+/// references. A host that has such patterns gets an implementation and a case in
+/// [`build_link_pattern_provider`]; the settings page and the sync name the host as
+/// [`Self::host_name`] says.
+pub trait LinkPatternProvider: Send + Sync {
+    /// The host as a reader knows it.
+    fn host_name(&self) -> &'static str;
+
+    /// The repository the patterns are read from, as a reader names it.
+    fn repository(&self) -> String;
+
+    /// Reads them all. An account the host does not show them to is an answer
+    /// ([`LinkPatterns::NotShown`]), not an error.
+    fn fetch_link_patterns(&self) -> Result<LinkPatterns>;
 }
 
 /// Snapshot of cached external context for the current branch session (offline-readable).
@@ -1605,6 +1623,45 @@ pub fn build_github_issue_provider(
     Ok(Some(Box::new(GitHubIssueProvider(
         GitHubRestProvider::from_config(repo, &config.github)?,
     ))))
+}
+
+/// What the link patterns of the repository a remote URL names are kept under. `None` for a
+/// remote that names no host, such as a folder.
+pub fn hosted_repository(remote_url: &str) -> Option<HostedRepository> {
+    let repo = parse_github_remote(remote_url)?;
+    let host = match repo.host.as_str() {
+        // GitHub's SSH server for networks that let only the port of HTTPS through.
+        "ssh.github.com" => "github.com".to_string(),
+        _ => repo.host,
+    };
+    Some(HostedRepository {
+        host,
+        path: format!("{}/{}", repo.owner, repo.repo),
+    })
+}
+
+/// The provider that reads the link patterns the repository of `remote_url` has on its host, or
+/// `Ok(None)` when GlintDiff reads none from there. Credentials go to GitHub only:
+/// `is_github` says that the remote's host has answered as GitHub before, which its name alone
+/// may not give away.
+pub fn build_link_pattern_provider(
+    remote_url: &str,
+    config: &AppConfig,
+    is_github: bool,
+) -> Result<Option<Box<dyn LinkPatternProvider>>> {
+    let named = github_repo_for_remote(remote_url, config.github.host.as_deref());
+    let Some(repo) = named.or_else(|| parse_github_remote(remote_url).filter(|_| is_github)) else {
+        return Ok(None);
+    };
+    let shown_as =
+        RepositoryAddress::asked(&github_repo_asked(remote_url, config)?, remote_url).short_name();
+    Ok(Some(match config.github.backend {
+        GitHubBackend::GhCliOrRest => Box::new(GitHubLinkPatterns {
+            provider: GitHubRestProvider::from_config(repo, &config.github)?,
+            shown_as,
+        }),
+        GitHubBackend::Mcp => Box::new(GitHubMcpLinkPatterns { shown_as }),
+    }))
 }
 
 /// Reads the autolink references of the GitHub repository a remote URL names, with the

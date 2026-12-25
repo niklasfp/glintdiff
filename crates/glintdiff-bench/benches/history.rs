@@ -21,7 +21,9 @@ fn history(c: &mut Criterion) {
     let repo = ensure_repo(RepoKind::History, &root).expect("the history fixture");
     let ws = ReviewWorkspace::open(&repo.path, None, DiffTarget::BranchAndWorkingTree)
         .expect("open the fixture");
-    let links = ws.link_resolver(None, None).expect("the resolver");
+    let links = ws
+        .link_resolver(&Default::default(), None, None)
+        .expect("the resolver");
     let query = CommitLogQuery::first(CommitScope::Head);
 
     // The page a "Load more" press asks for: it continues the walk from its saved frontier

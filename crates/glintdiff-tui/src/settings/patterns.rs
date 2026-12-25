@@ -1,157 +1,224 @@
-//! Issue tracker patterns section of the terminal Settings modal.
+//! Issue links section of the terminal Settings modal.
 //!
-//! Rows, labels, validation and messages come from `glintdiff_core::autolink_settings`. The
-//! patterns live in the repository's review database, not in `config.toml`, so nothing here
-//! goes through the Settings draft: an action yields a [`PatternRequest`], the reducer turns
-//! it into an effect, and the runtime writes it to the store or sends the import to the
-//! worker thread.
+//! Rows, labels, validation, messages and which pattern counts come from
+//! `glintdiff_core::autolink_settings`. The patterns for all repositories and the switch for
+//! the ones of the host are `[issue_links]` of the Settings draft: Save writes them and Cancel
+//! drops them. The patterns of the repository live in its review database: an action on one
+//! yields a [`PatternChange`], which the reducer turns into an effect and the runtime writes.
 
 use glintdiff_core::autolink_settings::{
-    ABOUT, ADD_LABEL, APPLIES_AT_ONCE, EMPTY, IMPORT_HINT, IMPORTING, NoticeKind, PatternChange,
-    PatternField, PatternForm,
+    ABOUT, ADD_LABEL, ALL_ABOUT, ALL_EMPTY, ALL_HEADING, APPLIES_AT_ONCE, EMPTY, FROM_HOST_HINT,
+    FROM_HOST_LABEL, NO_REPOSITORY, NoticeKind, ORDER, Outcome, PatternChange, PatternField,
+    PatternForm, PatternId, PatternRow, PatternScope,
 };
-use ratatui::style::Style;
+use glintdiff_core::comment_time::Clock;
+use glintdiff_core::issue_links::{IssueLinksConfig, PatternSource};
+use glintdiff_core::settings_changes::SettingId;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 
 use super::{SettingsEditTarget, SettingsOverlayState, SettingsSection, SettingsTextEdit};
 use crate::theme::TuiTheme;
 
-/// What the cursor rests on in the section: a stored pattern, or one of the actions that
-/// follow them. There is no import where the repository is not on GitHub.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PatternCursor {
-    /// The stored pattern at this index of the form's rows.
-    Pattern(usize),
-    Add,
-    Import,
-}
-
-/// What an action in the section asks the runtime to do.
+/// What the cursor rests on in the section.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PatternRequest {
-    /// Write a change to the stored patterns.
-    Apply(PatternChange),
-    /// Copy the patterns from GitHub: a network request, run on the worker thread.
-    Import,
+pub enum PatternCursor {
+    /// A pattern; one of the host's is only read here.
+    Pattern(PatternId),
+    /// Add a pattern that applies here.
+    Add(PatternScope),
+    /// The switch for the patterns of the host.
+    FromHost,
 }
 
-/// Rows the cursor can rest on: every stored pattern, then Add and, on GitHub, Import.
-pub(super) fn row_count(form: &PatternForm) -> usize {
-    form.rows().len() + 1 + usize::from(form.scope.github.is_some())
+impl PatternCursor {
+    /// The setting a row is part of; `None` for the rows of the repository, which are no
+    /// setting.
+    pub fn row_setting(&self) -> Option<SettingId> {
+        match self {
+            Self::Pattern(id) => (id.source == PatternSource::AllRepositories)
+                .then_some(SettingId::IssueLinkPatterns),
+            Self::Add(PatternScope::AllRepositories) => Some(SettingId::IssueLinkPatterns),
+            Self::Add(PatternScope::Repository) => None,
+            Self::FromHost => Some(SettingId::IssueLinksFromHost),
+        }
+    }
+
+    /// Whether both are the same row, also when a pattern has moved in its list.
+    fn is_same_row(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Pattern(a), Self::Pattern(b)) => {
+                a.source == b.source && a.prefix.eq_ignore_ascii_case(&b.prefix)
+            }
+            _ => self == other,
+        }
+    }
 }
 
-fn cursor_at(form: &PatternForm, index: usize) -> Option<PatternCursor> {
-    let patterns = form.rows().len();
-    match index {
-        i if i < patterns => Some(PatternCursor::Pattern(i)),
-        i if i == patterns => Some(PatternCursor::Add),
-        i if i == patterns + 1 && form.scope.github.is_some() => Some(PatternCursor::Import),
-        _ => None,
+/// The keys of the section, under the patterns they are for.
+const KEYS: &str = "Enter: edit · ←/→: numeric or alphanumeric · d: remove";
+
+/// The rows the cursor can rest on, in the order they are drawn: the patterns for all
+/// repositories, Add and the switch, then those of the repository, Add and those of its host.
+fn cursors(form: &PatternForm, all: &IssueLinksConfig) -> Vec<PatternCursor> {
+    let rows = form.rows(all);
+    let of = |source| {
+        rows.iter()
+            .filter(move |row| row.id.source == source)
+            .map(|row| PatternCursor::Pattern(row.id.clone()))
+    };
+    let mut cursors: Vec<_> = of(PatternSource::AllRepositories).collect();
+    cursors.push(PatternCursor::Add(PatternScope::AllRepositories));
+    cursors.push(PatternCursor::FromHost);
+    if form.repository.is_some() {
+        cursors.extend(of(PatternSource::Repository));
+        cursors.push(PatternCursor::Add(PatternScope::Repository));
+        cursors.extend(of(PatternSource::Host));
+    }
+    cursors
+}
+
+pub(super) fn row_count(form: &PatternForm, all: &IssueLinksConfig) -> usize {
+    cursors(form, all).len()
+}
+
+/// The setting with its change marker on this row: the list of patterns is one, and has it on
+/// Add, after the patterns.
+pub(super) fn setting_at(
+    form: &PatternForm,
+    all: &IssueLinksConfig,
+    index: usize,
+) -> Option<SettingId> {
+    match cursors(form, all).get(index)? {
+        PatternCursor::Pattern(_) => None,
+        cursor => cursor.row_setting(),
     }
 }
 
 impl SettingsOverlayState {
-    /// What the cursor rests on, when the patterns section is active.
+    /// What the cursor rests on, when the issue links section is active.
     pub fn pattern_cursor(&self) -> Option<PatternCursor> {
         if self.section != SettingsSection::Patterns {
             return None;
         }
-        cursor_at(&self.patterns, self.field_index)
+        let mut cursors = cursors(&self.patterns, &self.draft.issue_links);
+        (self.field_index < cursors.len()).then(|| cursors.swap_remove(self.field_index))
     }
 
-    /// Runs `change` on the patterns and keeps the cursor on what it was on: the same
-    /// pattern, wherever it is listed now, or the same action below the patterns. Rows come
-    /// and go when patterns are stored, removed or read again.
-    pub fn update_patterns<T>(&mut self, change: impl FnOnce(&mut PatternForm) -> T) -> T {
+    /// Runs `change` on the patterns and keeps the cursor on the row it was on, wherever that
+    /// is listed now. Rows come and go when patterns are stored, removed or read again.
+    pub fn update_patterns<T>(
+        &mut self,
+        change: impl FnOnce(&mut PatternForm, &mut IssueLinksConfig) -> T,
+    ) -> T {
         let cursor = self.pattern_cursor();
-        let prefix = self.selected_pattern_prefix();
-        let result = change(&mut self.patterns);
-        let patterns = self.patterns.rows().len();
-        match cursor {
-            Some(PatternCursor::Add) => self.field_index = patterns,
-            Some(PatternCursor::Import) => self.field_index = patterns + 1,
-            Some(PatternCursor::Pattern(_)) => {
-                let moved_to = prefix.and_then(|prefix| {
-                    self.patterns
-                        .rows()
-                        .iter()
-                        .position(|row| row.link.key_prefix.eq_ignore_ascii_case(&prefix))
-                });
-                if let Some(index) = moved_to {
-                    self.field_index = index;
-                }
-            }
-            None => {}
+        let result = change(&mut self.patterns, &mut self.draft.issue_links);
+        if let Some(cursor) = cursor {
+            self.rest_on_pattern(&cursor);
         }
-        self.clamp_field_index();
         result
     }
 
-    /// Prefix of the stored pattern under the cursor.
-    fn selected_pattern_prefix(&self) -> Option<String> {
-        match self.pattern_cursor()? {
-            PatternCursor::Pattern(index) => self
-                .patterns
-                .rows()
-                .get(index)
-                .map(|row| row.link.key_prefix.clone()),
-            _ => None,
+    fn rest_on_pattern(&mut self, cursor: &PatternCursor) {
+        let rows = cursors(&self.patterns, &self.draft.issue_links);
+        if let Some(index) = rows.iter().position(|row| row.is_same_row(cursor)) {
+            self.field_index = index;
+        }
+        self.clamp_field_index();
+    }
+
+    /// Runs an action on the patterns. Gives back what is to be written to the repository; an
+    /// action on the ones for all repositories has changed the draft.
+    fn change_patterns(
+        &mut self,
+        action: impl FnOnce(&mut PatternForm, &mut IssueLinksConfig) -> Outcome,
+    ) -> Option<PatternChange> {
+        match self.update_patterns(action) {
+            Outcome::Store(change) => Some(change),
+            Outcome::Settings | Outcome::Refused => None,
         }
     }
 
-    /// `Enter` in the section: edits the pattern under the cursor, starts a new one, or asks
-    /// for the import. Editing and adding open the inline text editor on the key prefix; the
-    /// URL template follows.
-    pub fn activate_pattern(&mut self) -> Option<PatternRequest> {
-        match self.pattern_cursor()? {
-            PatternCursor::Pattern(_) => {
-                let prefix = self.selected_pattern_prefix()?;
-                if self.patterns.begin_edit(&prefix) {
+    /// The pattern under the cursor.
+    fn selected_pattern(&self) -> Option<PatternRow> {
+        let PatternCursor::Pattern(id) = self.pattern_cursor()? else {
+            return None;
+        };
+        let rows = self.patterns.rows(&self.draft.issue_links);
+        rows.into_iter().find(|row| row.id == id)
+    }
+
+    /// `Enter` in the section: edits the pattern under the cursor, starts a new one, or flips
+    /// the switch. Editing and adding open the inline text editor on the key prefix; the URL
+    /// template follows.
+    pub fn activate_pattern(&mut self) {
+        match self.pattern_cursor() {
+            Some(PatternCursor::Pattern(id)) => {
+                if self.patterns.begin_edit(&self.draft.issue_links, &id) {
                     self.editing = Some(self.pattern_prompt(PatternField::Prefix));
+                } else {
+                    self.patterns.refuse_edit(&id);
                 }
-                None
             }
-            PatternCursor::Add => {
-                // A draft left by an edit is not a new pattern. One left by a removal is kept:
-                // going through the prompts again adds the removed pattern back.
-                if self.patterns.draft.editing.is_some() {
-                    self.patterns.begin_add();
+            Some(PatternCursor::Add(scope)) => {
+                // A draft left by an edit, or for elsewhere, is not a new pattern here. One left
+                // by a removal is kept: going through the prompts again adds the pattern back.
+                let draft = &self.patterns.draft;
+                if draft.editing.is_some() || draft.scope != scope {
+                    self.patterns.begin_add(scope);
                 }
                 self.editing = Some(self.pattern_prompt(PatternField::Prefix));
-                None
             }
-            // Only this, the user's own keypress on the row, ever asks for the import.
-            PatternCursor::Import => self
-                .patterns
-                .begin_import()
-                .then_some(PatternRequest::Import),
+            Some(PatternCursor::FromHost) => self.toggle_from_host(),
+            None => {}
         }
     }
 
-    /// `←` / `→` on a stored pattern: makes it numeric or alphanumeric.
-    pub fn toggle_pattern_reference(&mut self) -> Option<PatternRequest> {
-        let prefix = self.selected_pattern_prefix()?;
-        let alphanumeric = self.patterns.row(&prefix)?.link.is_alphanumeric;
-        match self.patterns.set_reference(&prefix, !alphanumeric) {
-            Ok(change) => Some(PatternRequest::Apply(change)),
-            Err(reason) => {
-                self.patterns.fail(reason);
-                None
-            }
-        }
+    fn toggle_from_host(&mut self) {
+        self.update_patterns(|_, all| all.from_host = !all.from_host);
     }
 
-    /// `d` on a stored pattern: asks before removing it. False when the cursor is not on a
-    /// pattern.
-    pub fn ask_remove_pattern(&mut self) -> bool {
-        self.confirm_remove = self.selected_pattern_prefix();
-        self.confirm_remove.is_some()
+    /// `←` / `→` in the section: makes the pattern under the cursor numeric or alphanumeric, or
+    /// flips the switch.
+    pub fn step_pattern(&mut self) -> Option<PatternChange> {
+        if self.pattern_cursor()? == PatternCursor::FromHost {
+            self.toggle_from_host();
+            return None;
+        }
+        let row = self.selected_pattern()?;
+        self.change_patterns(|form, all| {
+            form.set_reference(all, &row.id, !row.link.is_alphanumeric)
+        })
+    }
+
+    /// `d` on a pattern. One for all repositories leaves the draft, and one of the repository
+    /// is asked about first, because its removal is stored at once. False when the cursor is
+    /// not on a pattern.
+    pub fn remove_pattern(&mut self) -> bool {
+        let Some(PatternCursor::Pattern(id)) = self.pattern_cursor() else {
+            return false;
+        };
+        if self.patterns.remove_question(&id).is_some() {
+            self.confirm_remove = Some(id);
+            return true;
+        }
+        // After the last pattern the cursor goes to the one above it, not onto Add, where
+        // another `d` would reset the whole list.
+        let last = id.index + 1 == self.draft.issue_links.patterns.len();
+        self.change_patterns(|form, all| form.remove(all, &id));
+        if id.source == PatternSource::AllRepositories
+            && last
+            && self.field_index == self.draft.issue_links.patterns.len()
+        {
+            self.field_index = self.field_index.saturating_sub(1);
+        }
+        true
     }
 
     /// `Enter` on the question: the removal to store.
-    pub fn confirm_remove_pattern(&mut self) -> Option<PatternRequest> {
-        let prefix = self.confirm_remove.take()?;
-        self.patterns.remove(&prefix).map(PatternRequest::Apply)
+    pub fn confirm_remove_pattern(&mut self) -> Option<PatternChange> {
+        let id = self.confirm_remove.take()?;
+        self.change_patterns(|form, all| form.remove(all, &id))
     }
 
     /// The inline editor for one text field of the pattern being added or edited.
@@ -166,8 +233,8 @@ impl SettingsOverlayState {
     }
 
     /// `Enter` in the inline editor of a pattern field. The key prefix leads on to the URL
-    /// template, and the template to the change that stores the pattern. A value that is
-    /// refused keeps the editor open with the reason, and nothing is stored.
+    /// template, and the template to the pattern in the draft or the change that stores it. A
+    /// value that is refused keeps the editor open with the reason, and nothing is stored.
     pub(super) fn commit_pattern_edit(
         &mut self,
         field: PatternField,
@@ -187,7 +254,7 @@ impl SettingsOverlayState {
                     None => {
                         let mut next = self.pattern_prompt(PatternField::Template);
                         // Say before the last step when another stored pattern is replaced.
-                        if let Some(note) = self.patterns.draft_note() {
+                        if let Some(note) = self.patterns.draft_note(&self.draft.issue_links) {
                             next.hint = note;
                         }
                         next
@@ -195,93 +262,191 @@ impl SettingsOverlayState {
                 });
                 None
             }
-            PatternField::Template => match self.patterns.submit() {
-                Ok(change) => Some(change),
-                Err(reason) => {
-                    self.editing = Some(refused(reason));
-                    None
+            PatternField::Template => {
+                let scope = self.patterns.draft.scope;
+                let prefix = self.patterns.draft.link().key_prefix;
+                match self.patterns.submit(&mut self.draft.issue_links) {
+                    Outcome::Store(change) => Some(change),
+                    // The cursor goes to the pattern, which is where it can be changed again.
+                    Outcome::Settings => {
+                        self.rest_on_pattern(&PatternCursor::Pattern(PatternId {
+                            source: scope.source(),
+                            index: 0,
+                            prefix,
+                        }));
+                        None
+                    }
+                    Outcome::Refused => {
+                        let notice = self.patterns.notice.take();
+                        let why = notice.map_or_else(|| edit.hint.clone(), |n| n.text);
+                        self.editing = Some(refused(why));
+                        None
+                    }
                 }
-            },
+            }
             PatternField::Reference => None,
         }
     }
 }
 
-/// Appends the section body: which repository it is about, the stored patterns, the actions,
-/// what the last action did, and what a pattern is.
+/// What the section is drawn from.
+pub(super) struct Shown<'s> {
+    pub form: &'s PatternForm,
+    pub all: &'s IssueLinksConfig,
+    pub clock: Clock,
+    pub theme: &'s TuiTheme,
+}
+
+/// Appends the section body: the patterns for all repositories with the switch for those of the
+/// host, then the repository's own and its host's, each with what the last action on it did,
+/// and what a pattern is.
 pub(super) fn push_lines<'a>(
     lines: &mut Vec<Line<'a>>,
-    form: &PatternForm,
+    shown: &Shown<'_>,
+    field_row: &dyn Fn(usize, &str, String, &str) -> Line<'a>,
+) {
+    let Shown {
+        form,
+        all,
+        clock,
+        theme,
+    } = shown;
+    let muted = Style::default().fg(theme.muted);
+    let heading = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    let rows = form.rows(all);
+    let of = |source| rows.iter().filter(move |row| row.id.source == source);
+    let mut at = 0;
+    let mut next = || {
+        at += 1;
+        at - 1
+    };
+
+    lines.push(Line::styled(format!("   {ALL_HEADING}"), heading));
+    lines.push(Line::styled(format!("   {ALL_ABOUT}"), muted));
+    for row in of(PatternSource::AllRepositories) {
+        push_pattern(lines, row, next(), theme, field_row);
+    }
+    lines.push(if all.patterns.is_empty() {
+        Line::styled(format!("   {ALL_EMPTY}"), muted)
+    } else {
+        Line::styled(format!("     {KEYS}"), muted)
+    });
+    lines.push(add_row(
+        form,
+        PatternScope::AllRepositories,
+        next(),
+        field_row,
+    ));
+    push_notice(lines, form, PatternScope::AllRepositories, theme);
+    lines.push(field_row(
+        next(),
+        FROM_HOST_LABEL,
+        super::bool_badge(all.from_host),
+        "",
+    ));
+    lines.push(Line::styled(format!("     {FROM_HOST_HINT}"), muted));
+    lines.push(Line::raw(""));
+
+    let Some(repository) = &form.repository else {
+        lines.push(Line::styled(format!("   {NO_REPOSITORY}"), muted));
+        return;
+    };
+    lines.push(Line::styled(format!("   {repository}"), heading));
+    lines.push(Line::styled(format!("   {APPLIES_AT_ONCE}"), muted));
+    let mut none = true;
+    for row in of(PatternSource::Repository) {
+        none = false;
+        push_pattern(lines, row, next(), theme, field_row);
+    }
+    lines.push(if none {
+        Line::styled(format!("   {EMPTY}"), muted)
+    } else {
+        Line::styled(format!("     {KEYS} (asks first)"), muted)
+    });
+    lines.push(add_row(form, PatternScope::Repository, next(), field_row));
+    push_notice(lines, form, PatternScope::Repository, theme);
+    lines.push(Line::raw(""));
+    for row in of(PatternSource::Host) {
+        push_pattern(lines, row, next(), theme, field_row);
+    }
+    lines.push(Line::styled(
+        format!("   {}", form.host_status(all, clock)),
+        Style::default().fg(theme.ink_secondary),
+    ));
+
+    lines.push(Line::raw(""));
+    for sentence in ABOUT.into_iter().chain([ORDER]) {
+        lines.push(Line::styled(format!("   {sentence}"), muted));
+    }
+}
+
+/// One pattern: its prefix, its template and the kind of its references, with the host it comes
+/// from, and below it why it makes no links here.
+fn push_pattern<'a>(
+    lines: &mut Vec<Line<'a>>,
+    row: &PatternRow,
+    index: usize,
     theme: &TuiTheme,
     field_row: &dyn Fn(usize, &str, String, &str) -> Line<'a>,
 ) {
-    let muted = Style::default().fg(theme.muted);
-    lines.push(Line::raw(format!("   {}", form.scope.note())));
-    lines.push(Line::styled(format!("   {APPLIES_AT_ONCE}"), muted));
-    lines.push(Line::raw(""));
-
-    let patterns = form.rows().len();
-    for (index, row) in form.rows().iter().enumerate() {
-        lines.push(field_row(
-            index,
-            &row.link.key_prefix,
-            row.link.url_template.clone(),
-            row.reference_label(),
-        ));
-        if let Some(problem) = row.problem_line() {
-            lines.push(Line::styled(
-                format!("     ! {problem}"),
-                Style::default().fg(theme.crit),
-            ));
-        }
-    }
-    if patterns == 0 {
-        lines.push(Line::styled(format!("   {EMPTY}"), muted));
-    } else {
+    let kind = row.reference_label();
+    let hint = match &row.from_host {
+        Some(host) => format!("{kind} · from {host}"),
+        None => kind.to_string(),
+    };
+    lines.push(field_row(
+        index,
+        &row.shown_prefix(),
+        row.shown_template(),
+        &hint,
+    ));
+    if let Some(why) = &row.why_not {
+        let (mark, color) = if row.is_invalid() {
+            ("! ", theme.crit)
+        } else {
+            ("", theme.warn)
+        };
         lines.push(Line::styled(
-            "     Enter: edit · ←/→: numeric or alphanumeric · d: remove (asks first)",
-            muted,
+            format!("     {mark}{why}"),
+            Style::default().fg(color),
         ));
     }
-    lines.push(Line::raw(""));
+}
 
+fn add_row<'a>(
+    form: &PatternForm,
+    scope: PatternScope,
+    index: usize,
+    field_row: &dyn Fn(usize, &str, String, &str) -> Line<'a>,
+) -> Line<'a> {
     let draft = &form.draft;
-    let add_hint = if draft.is_blank() || draft.editing.is_some() {
+    let hint = if draft.is_blank() || draft.editing.is_some() || draft.scope != scope {
         "key prefix, then URL template".to_string()
     } else {
         format!("continues with {} → {}", draft.prefix, draft.template)
     };
-    lines.push(field_row(
-        patterns,
-        ADD_LABEL,
-        "[Enter]".to_string(),
-        &add_hint,
+    field_row(index, ADD_LABEL, "[Enter]".to_string(), &hint)
+}
+
+/// What the last action on the patterns of this scope did.
+fn push_notice(
+    lines: &mut Vec<Line<'_>>,
+    form: &PatternForm,
+    scope: PatternScope,
+    theme: &TuiTheme,
+) {
+    let Some(notice) = form.notice_of(scope) else {
+        return;
+    };
+    let (mark, color) = match notice.kind {
+        NoticeKind::Changed => ("✓ ", theme.good),
+        NoticeKind::Unchanged => ("", theme.ink),
+        NoticeKind::Failed => ("! ", theme.crit),
+    };
+    lines.push(Line::styled(
+        format!("   {mark}{}", notice.text),
+        Style::default().fg(color),
     ));
-    if let Some(label) = form.scope.import_label() {
-        let value = if form.importing { IMPORTING } else { "[Enter]" };
-        lines.push(field_row(
-            patterns + 1,
-            &label,
-            value.to_string(),
-            IMPORT_HINT,
-        ));
-    }
-
-    if let Some(notice) = &form.notice {
-        lines.push(Line::raw(""));
-        let (mark, color) = match notice.kind {
-            NoticeKind::Changed => ("✓ ", theme.good),
-            NoticeKind::Unchanged => ("", theme.ink),
-            NoticeKind::Failed => ("! ", theme.crit),
-        };
-        lines.push(Line::styled(
-            format!("   {mark}{}", notice.text),
-            Style::default().fg(color),
-        ));
-    }
-
-    lines.push(Line::raw(""));
-    for sentence in ABOUT {
-        lines.push(Line::styled(format!("   {sentence}"), muted));
-    }
 }

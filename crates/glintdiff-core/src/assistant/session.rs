@@ -14,8 +14,7 @@ use super::anthropic::INVALID_JSON_KEY;
 use super::backend::{AssistantBackend, BackendEvent, TurnRequest, build_backend};
 use super::code_mode::{PermissionDecision, PermissionPrompt};
 use super::message::{AssistantError, ChatMessage, ContentPart, Role, StopReason, Usage};
-use super::tools::{ReviewTools, describe_tool_call};
-use crate::comment_labels::LabelSet;
+use super::tools::{ReviewTools, ToolSettings, describe_tool_call};
 
 /// Name recorded on proposals and replies written by the in-app assistant.
 pub const ASSISTANT_AUTHOR: &str = "assistant";
@@ -117,7 +116,7 @@ pub struct TurnSummary {
 #[allow(clippy::too_many_arguments)]
 pub fn run_configured_turn(
     config: &AssistantConfig,
-    labels: &LabelSet,
+    settings: &ToolSettings,
     ws: &ReviewWorkspace,
     mcp_command: &[String],
     agent_session: &mut Option<String>,
@@ -149,7 +148,7 @@ pub fn run_configured_turn(
         ),
         BackendKind::Off | BackendKind::Anthropic | BackendKind::OpenAi => {
             let mut backend = build_backend(config)?;
-            let tools = ReviewTools::new(ws, ASSISTANT_AUTHOR).with_labels(labels.clone());
+            let tools = ReviewTools::new(ws, ASSISTANT_AUTHOR).with_settings(settings.clone());
             run_turn(
                 backend.as_mut(),
                 &tools,

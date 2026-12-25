@@ -303,6 +303,7 @@ impl AppState {
             self.config.repo_path.clone(),
             self.config.cli_base.clone(),
             self.config.target.clone(),
+            self.app_config.issue_links.clone(),
         );
         // The worker of a repository opened in a running window wakes it like the first one.
         if let Some(waker) = self.repository.waker() {
@@ -740,7 +741,13 @@ impl AppState {
     /// Replaces the worker with one started on `repo`, for tests of a worker that cannot run.
     #[cfg(test)]
     pub(crate) fn replace_worker(&mut self, repo: std::path::PathBuf) {
-        self.background.worker = Some(WorkerHandle::spawn(repo, None, self.config.target.clone()));
+        let links = self.app_config.issue_links.clone();
+        self.background.worker = Some(WorkerHandle::spawn(
+            repo,
+            None,
+            self.config.target.clone(),
+            links,
+        ));
     }
 
     /// Whether a repository listing is wanted or on its way.
@@ -1467,6 +1474,13 @@ impl AppState {
         self.status_message = None;
         let config = Box::new(self.app_config.clone());
         self.send_worker(WorkerReq::SyncExternal { config });
+    }
+
+    /// Has the links of the review made again, after the patterns they come from changed. Asks
+    /// no host.
+    pub(crate) fn use_issue_links(&mut self) {
+        let config = Box::new(self.app_config.issue_links.clone());
+        self.send_worker(WorkerReq::UseIssueLinks { config });
     }
 
     /// Sends a review to the host on the worker's thread. Whoever calls it has the reviewer's
@@ -2497,8 +2511,12 @@ impl AppState {
                     false => Ok(finished.message),
                 });
             }
-            // The GUI imports patterns on its own thread (`settings/patterns.rs`).
-            WorkerResp::PatternsImported { .. } => {}
+            WorkerResp::LinksLoaded { external } => {
+                // A review on its way brings its own, made with the same patterns.
+                if self.background.reload.is_none() {
+                    self.set_external(*external);
+                }
+            }
             WorkerResp::WorktreesLoaded {
                 seq,
                 worktrees,
