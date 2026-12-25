@@ -32,6 +32,7 @@ use tokio::sync::oneshot;
 use crate::config::{AssistantBackend, AssistantConfig};
 use crate::git::{DiffTarget, GitRepository};
 use crate::link_preview::card_line;
+use crate::paths::is_ambiguous_on_windows;
 use crate::refs::{BrowseRef, is_read_only_browse};
 use crate::shown_file::file_name;
 
@@ -1285,10 +1286,17 @@ const HOOKS_REASON: &str = "Git runs the hooks in it (core.hooksPath) on the nex
 /// The reason a file with more than one hard link is never covered.
 const LINKED_REASON: &str = "the file has other names, which an edit of it changes too";
 
+/// The reason a path with such a name is never covered.
+const AMBIGUOUS_REASON: &str = "Windows can take a name in it for that of another file";
+
 /// Why the session allowance does not cover an edit of `path` inside the working tree
 /// `workdir`, or `None` when it may. The rule, in this order:
 ///
 /// - a path that is not inside the working tree ([`edit_paths_inside`]),
+/// - on Windows, a path with a part that has a `:` in it, ends with a dot or a space or is the
+///   name of a device, as it is written or as it resolves: Windows writes `mise.toml` for
+///   `mise.toml.` and `mise.toml::$DATA`, which the names below would not find. Elsewhere
+///   these are names like any other,
 /// - a path with any part whose name starts with a dot (`.husky/`, `.vscode/tasks.json`,
 ///   `.envrc`, `.mcp.json`),
 /// - the directory `core.hooksPath` names inside the working tree and anything below it,
@@ -1311,6 +1319,10 @@ fn kept_from_session_in(root: &Path, hooks: Option<&Path>, path: &Path) -> Optio
     let Some(inside) = part_inside(root, path) else {
         return Some("it is not inside the working tree");
     };
+    let ambiguous = |path: &Path| is_ambiguous_on_windows(&path.to_string_lossy());
+    if cfg!(windows) && (ambiguous(path) || ambiguous(&inside)) {
+        return Some(AMBIGUOUS_REASON);
+    }
     if inside
         .components()
         .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
@@ -2450,6 +2462,20 @@ mod tests {
             kept_from_session(&repo, Path::new(".mcp.json")),
             Some(DOT_REASON)
         );
+        // Other spellings of such a name on Windows, and the names of other files elsewhere.
+        for spelled in [
+            "mise.toml::$DATA",
+            "lefthook.yml::$DATA",
+            "mise.toml.",
+            "AGENTS.md ",
+            "mise./config.toml",
+            "src/lib.rs:stream",
+        ] {
+            assert_eq!(covers(&[spelled]), !cfg!(windows), "{spelled:?}");
+            let whole = crate::paths::resolved(&repo).unwrap().join(spelled);
+            let whole = whole.to_str().unwrap();
+            assert_eq!(covers(&[whole]), !cfg!(windows), "{whole:?}");
+        }
         // Each name has its reason.
         for kept in KEPT_FROM_SESSION {
             assert!(!kept.reason.is_empty(), "{}", kept.name);

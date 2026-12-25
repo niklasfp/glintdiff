@@ -43,6 +43,23 @@ pub(crate) fn shown_in_tree(path: &Path) -> String {
     }
 }
 
+/// Whether Windows can take `path` for another file than its text says: a part of it has a
+/// `:`, which names a stream of the file before it, or is a name Windows changes or takes for a
+/// device. The `:` of the drive it starts at does not count. Tells from the text alone, on
+/// every system the same.
+pub(crate) fn is_ambiguous_on_windows(path: &str) -> bool {
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let names = match path.as_bytes() {
+        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &path[2..],
+        _ => path,
+    };
+    names
+        .split(['/', '\\'])
+        // The folder itself, and the one above it.
+        .filter(|name| !matches!(*name, "." | ".."))
+        .any(|name| name.contains(':') || !means_itself(name))
+}
+
 /// The path of Windows `path` without its `\\?\`, or `None` when it has none or needs it.
 fn plain_text(path: &str) -> Option<String> {
     let rest = path.strip_prefix(r"\\?\")?;
@@ -137,6 +154,47 @@ mod tests {
         let file = resolved(&folder).unwrap().join("glintdiff.db");
         crate::store::ReviewStore::open(&file).unwrap();
         assert!(folder.join("glintdiff.db").is_file());
+    }
+
+    #[test]
+    fn a_name_windows_takes_for_another_is_known_on_every_system() {
+        for path in [
+            "mise.toml::$DATA",
+            "mise.toml:x",
+            "web/lefthook.yml::$DATA",
+            r"web\lefthook.yml::$DATA",
+            "mise.toml.",
+            "mise.toml...",
+            "AGENTS.md ",
+            "AGENTS.md. .",
+            "mise./config.toml",
+            "mise /config.toml",
+            "folder::$INDEX_ALLOCATION/a.txt",
+            "C:mise.toml",
+            "src/nul.txt",
+            r"C:\work\repo\mise.toml.",
+            r"\\?\C:\work\repo\mise.toml:x",
+            r"\\server\share\repo\mise.toml ",
+        ] {
+            assert!(is_ambiguous_on_windows(path), "{path}");
+        }
+        for path in [
+            "src/lib.rs",
+            "./src/lib.rs",
+            "src//lib.rs",
+            "src/",
+            "docs/a b.md",
+            "a..b/.c",
+            "src/æøå.rs",
+            "/work/repo/src/lib.rs",
+            "C:/work/repo/src/lib.rs",
+            r"C:\work\repo\src\lib.rs",
+            r"\\?\C:\work\repo\src\lib.rs",
+            r"\\?\UNC\server\share\repo\lib.rs",
+            r"\\server\share\repo\lib.rs",
+        ] {
+            assert!(!is_ambiguous_on_windows(path), "{path}");
+        }
     }
 
     #[test]
