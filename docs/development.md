@@ -288,10 +288,12 @@ of a branch. Its desktop job may take 60 minutes: building takes about 23 of the
 Windows and the tests up to 22 more, and a job stopped by its limit saves no cache for the next
 run.
 
-A pull request and a push allow the desktop job 25 minutes, and every run but a nightly allows
-the root-workspace job 20. Only a nightly allows them 75 and 35: the release build has nothing
-to reuse in two cases — the first night, when no cache entry exists yet, and after the entry
-has been evicted or a new Rust release has changed the cache key (the toolchain is part of it).
+A pull request and a push allow the desktop job 25 minutes and the root-workspace job 20. A
+nightly and a run started by hand allow the root-workspace job 45: with no cache it took 23 on
+Windows, 11 on macOS and 9 on Linux, and a nightly also builds a release on the last two. A
+nightly allows the desktop job 75: the release build has nothing to reuse in two cases — the
+first night, when no cache entry exists yet, and after the entry has been evicted or a new Rust
+release has changed the cache key (the toolchain is part of it).
 A change to a `Cargo.toml` or a `Cargo.lock` does not make a night cold: rust-cache restores
 the previous entry through its key prefix and saves a new one afterwards. A warm night still
 compiles the crates that carry the nightly version and everything above them, because that
