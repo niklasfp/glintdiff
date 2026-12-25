@@ -1,21 +1,28 @@
 //! Paths as people and other programs write them.
 //!
 //! Resolving a path on Windows yields one like `\\?\C:\work\repo`. The standard library reads
-//! it, but nobody writes a folder so, Git makes none there, and a program that is started
-//! through `cmd.exe` cannot have it as its directory. A resolved path that is shown, stored or
+//! it, but nobody writes a folder so in a list or a message, Git makes no repository there, and
+//! an agent that is given it, as the folder of its session or in `PWD`, sends back paths in
+//! another form, which are then taken for other files. A resolved path that is shown, stored or
 //! handed to a program is therefore made here. Two paths that are only compared, both resolved,
 //! need nothing of it.
 
 use std::io;
 use std::path::{Component, MAIN_SEPARATOR, Path, PathBuf};
 
+/// The most characters a path of Windows is written plain with. Programs that know only the
+/// ordinary limit open no file whose path is longer than 259, SQLite among them, and make no
+/// folder with one longer than 247. The path here is mostly a folder that others make files in,
+/// `.git\glintdiff.db-journal` and the refs and locks of Git, so it leaves them room.
+const LONGEST_PLAIN: usize = 200;
+
 /// `path` with its links resolved, as one writes it by hand.
 pub fn resolved(path: &Path) -> io::Result<PathBuf> {
     path.canonicalize().map(plain)
 }
 
-/// `path` without the `\\?\` in front, where it names the same file without it. Any other path,
-/// and every path of another system, as it is.
+/// `path` without the `\\?\` in front, where it names the same file without it and is not too
+/// long for other programs then. Any other path, and every path of another system, as it is.
 pub fn plain(path: PathBuf) -> PathBuf {
     match path.to_str().filter(|_| cfg!(windows)).and_then(plain_text) {
         Some(text) => PathBuf::from(text),
@@ -48,10 +55,9 @@ fn plain_text(path: &str) -> Option<String> {
             (is_drive.then(|| drive.to_string())?, names)
         }
     };
-    names
-        .split('\\')
-        .all(means_itself)
-        .then(|| format!("{start}{names}"))
+    let written = format!("{start}{names}");
+    (names.split('\\').all(means_itself) && written.encode_utf16().count() <= LONGEST_PLAIN)
+        .then_some(written)
 }
 
 /// Whether Windows takes the name as it is written: without `\\?\` it leaves out a dot or a
@@ -107,6 +113,30 @@ mod tests {
         ] {
             assert_eq!(plain_text(path), None, "{path}");
         }
+    }
+
+    #[test]
+    fn a_long_path_of_windows_stays_as_it_is_resolved() {
+        let of = |length: usize| format!(r"C:\{}", "ø".repeat(length - 3));
+        for (length, is_plain) in [(200, true), (201, false), (300, false)] {
+            let path = of(length);
+            let written = plain_text(&format!(r"\\?\{path}"));
+            assert_eq!(written, is_plain.then_some(path), "{length}");
+        }
+    }
+
+    /// The database is opened by a program part that knows only the ordinary limit of Windows.
+    #[test]
+    fn a_database_opens_in_a_folder_far_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut folder = dir.path().canonicalize().unwrap();
+        while folder.as_os_str().len() < 245 {
+            folder.push("a-folder-far-down");
+        }
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = resolved(&folder).unwrap().join("glintdiff.db");
+        crate::store::ReviewStore::open(&file).unwrap();
+        assert!(folder.join("glintdiff.db").is_file());
     }
 
     #[test]

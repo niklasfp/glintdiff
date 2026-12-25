@@ -588,6 +588,28 @@ mod tests {
         repo
     }
 
+    /// Only a path of Windows has a second form.
+    #[cfg(windows)]
+    #[test]
+    fn an_entry_stored_as_a_resolved_path_is_read_as_one_writes_it_and_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("recent.json");
+        let entry = |path: &str| serde_json::json!({"path": path, "opened_at": at(1).to_rfc3339()});
+        let list = serde_json::json!({
+            "version": FILE_VERSION,
+            "repositories": [
+                entry(r"\\?\C:\work\repo"),
+                entry(r"C:\work\other"),
+                entry(r"C:\work\repo"),
+            ],
+        });
+        std::fs::write(&file, list.to_string()).unwrap();
+        assert_eq!(
+            RecentRepositories::load(&file).paths(),
+            [r"C:\work\repo", r"C:\work\other"].map(PathBuf::from)
+        );
+    }
+
     /// The branch of the worktree that was looked at, and the line about its review.
     fn current(glance: &RepositoryGlance) -> (String, Option<String>) {
         let (_, worktree) = glance.worktrees().find(|(_, w)| w.is_current).unwrap();

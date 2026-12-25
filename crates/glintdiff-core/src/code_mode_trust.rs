@@ -72,7 +72,7 @@ pub fn trust_key(workdir: &Path) -> Option<PathBuf> {
 /// gone: what is still there of the path is resolved, also a link that leads to nothing any
 /// more, and the rest is taken as it is written.
 pub(crate) fn listed_key(workdir: &Path) -> PathBuf {
-    resolve_what_is_left(workdir, MAX_DEAD_LINKS)
+    crate::paths::plain(resolve_what_is_left(workdir, MAX_DEAD_LINKS))
 }
 
 /// The most links to a folder that is gone that are followed for one path, as many as Linux
@@ -80,8 +80,8 @@ pub(crate) fn listed_key(workdir: &Path) -> PathBuf {
 const MAX_DEAD_LINKS: usize = 40;
 
 fn resolve_what_is_left(path: &Path, links: usize) -> PathBuf {
-    if let Some(key) = trust_key(path) {
-        return key;
+    if let Ok(resolved) = path.canonicalize() {
+        return resolved;
     }
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return path.to_path_buf();
@@ -492,6 +492,20 @@ pub const TRUST_CANCEL_LABEL: &str = "Cancel";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_worktree_far_down_is_listed_under_one_path_also_when_it_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut folder = dir.path().canonicalize().unwrap();
+        while folder.as_os_str().len() < 190 {
+            folder.push("far-down");
+        }
+        folder.push("a-worktree-with-a-name");
+        std::fs::create_dir_all(&folder).unwrap();
+        let there = listed_key(&folder);
+        std::fs::remove_dir(&folder).unwrap();
+        assert_eq!(listed_key(&folder), there);
+    }
     use crate::config_paths::{ConfigPaths, PathEnv, Platform};
 
     /// The trust file of a scratch home directory, never the real one.
