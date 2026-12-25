@@ -2627,6 +2627,8 @@ bearer_token_env = "ATLASSIAN_MCP_TOKEN"
         let entries: Vec<_> = std::fs::read_dir(path.parent().unwrap())
             .unwrap()
             .filter_map(|e| e.ok())
+            // On Windows the lock file stays (see `config_write`).
+            .filter(|e| !(cfg!(windows) && e.file_name() == ".config.toml.lock"))
             .collect();
         assert_eq!(entries.len(), 1, "no temporary files left behind");
     }

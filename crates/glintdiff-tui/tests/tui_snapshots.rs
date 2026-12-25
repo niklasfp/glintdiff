@@ -6010,6 +6010,8 @@ fn a_damaged_settings_file_stays_as_it_is_and_the_draft_stays_open() {
 
     model.save_config(&draft);
     let status = model.status_message.clone().unwrap();
+    // The path is of the made-up Unix home of this test, on Windows too.
+    let status = status.replace('\\', "/");
     assert!(
         status.starts_with("Failed to save settings: ~/.config/glintdiff/config.toml"),
         "{status}"
@@ -22111,7 +22113,7 @@ fn save_settings_for_effects(model: &mut AppModel) -> (AppConfig, Vec<Effect>) {
 fn scratch_state(dir: &std::path::Path) -> ConfigPaths {
     ConfigPaths::from_env(&PathEnv {
         platform: Platform::Unix,
-        home: Some(dir.canonicalize().unwrap()),
+        home: Some(glintdiff_core::paths::resolved(dir).unwrap()),
         ..PathEnv::default()
     })
 }
@@ -22286,7 +22288,7 @@ fn settings_lists_the_trusted_worktrees_and_stops_trusting_one_at_once() {
         .code_mode_trust_file()
         .unwrap()
         .to_path_buf();
-    assert!(file.starts_with(state.path().canonicalize().unwrap()));
+    assert!(file.starts_with(glintdiff_core::paths::resolved(state.path()).unwrap()));
     let gone = state.path().join("gone");
     std::fs::create_dir(&gone).unwrap();
     CodeModeTrust::trust(&file, dir.path(), chrono::Utc::now()).unwrap();

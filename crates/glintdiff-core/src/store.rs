@@ -5287,7 +5287,12 @@ mod tests {
         assert_eq!(std::fs::read(&db_path).unwrap(), b"not a database");
 
         // A directory of that name, and a path with characters a URI gives a meaning to.
-        let odd = dir.path().join("50% done? #1");
+        // Windows allows no question mark in a name.
+        let odd = dir.path().join(if cfg!(windows) {
+            "50% done #1"
+        } else {
+            "50% done? #1"
+        });
         std::fs::create_dir_all(odd.join("glintdiff.db")).unwrap();
         assert_eq!(ReviewStore::glance(&odd.join("glintdiff.db"), "main"), None);
         let odd_db = odd.join("review.db");

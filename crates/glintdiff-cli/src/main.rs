@@ -581,7 +581,7 @@ fn run_assistant(
 enum Launch {
     Queue(QueueSelection),
     Update {
-        command: Option<UpdateCommands>,
+        command: Option<Box<UpdateCommands>>,
         channel: Option<CliUpdateChannel>,
         json: bool,
     },
@@ -613,7 +613,7 @@ where
             ));
         }
         return Ok(Launch::Update {
-            command,
+            command: command.map(Box::new),
             channel,
             json,
         });
@@ -836,7 +836,7 @@ fn main() -> Result<()> {
             command,
             channel,
             json,
-        } => return run_update(command, channel, json),
+        } => return run_update(command.map(|command| *command), channel, json),
         Launch::Review(cli, selection) => (*cli, *selection),
     };
     // Only the terminal UI keeps crash reports: a subcommand's panic is said on stderr, where a

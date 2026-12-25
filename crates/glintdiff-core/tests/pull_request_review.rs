@@ -77,7 +77,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = glintdiff_core::paths::resolved(dir.path()).unwrap();
         let hosted = root.join("hosted.git");
         let author = root.join("author");
         let clone = root.join("clone");

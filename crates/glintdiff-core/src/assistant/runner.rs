@@ -660,6 +660,13 @@ pub fn launch_refusal(
 mod tests {
     use super::*;
 
+    /// An absolute path, which on Windows has a drive.
+    const REPO: &str = if cfg!(windows) {
+        r"C:\work\repo"
+    } else {
+        "/work/repo"
+    };
+
     #[test]
     fn stop_and_quitting_cancel_the_code_turn_and_its_waiting_request() {
         for quit in [false, true] {
@@ -692,7 +699,7 @@ mod tests {
         };
         let cmd = mcp_server_command(
             Path::new("/opt/glintdiff"),
-            Path::new("/work/repo"),
+            Path::new(REPO),
             Some("origin/main"),
             &target,
             "mcp",
@@ -713,7 +720,7 @@ mod tests {
     fn mcp_server_command_uses_the_shared_binary_flags() {
         let cmd = mcp_server_command(
             Path::new("/opt/glintdiff"),
-            Path::new("/work/repo"),
+            Path::new(REPO),
             Some("origin/main"),
             &DiffTarget::SingleCommit {
                 rev: "abc123".into(),
@@ -725,7 +732,7 @@ mod tests {
             vec![
                 "/opt/glintdiff",
                 "--repo",
-                "/work/repo",
+                REPO,
                 "--base",
                 "origin/main",
                 "--mode",
@@ -767,7 +774,7 @@ mod tests {
         assert_eq!(
             mcp_server_command(
                 Path::new("/opt/glintdiff"),
-                Path::new("/work/repo"),
+                Path::new(REPO),
                 None,
                 &range,
                 "mcp",
@@ -775,7 +782,7 @@ mod tests {
             vec![
                 "/opt/glintdiff",
                 "--repo",
-                "/work/repo",
+                REPO,
                 "--base",
                 "main",
                 "--head",
@@ -796,7 +803,7 @@ mod tests {
         assert_eq!(
             mcp_server_command(
                 Path::new("/opt/glintdiff"),
-                Path::new("/work/repo"),
+                Path::new(REPO),
                 Some("a-display-base"),
                 &pr,
                 "mcp",
@@ -804,7 +811,7 @@ mod tests {
             vec![
                 "/opt/glintdiff",
                 "--repo",
-                "/work/repo",
+                REPO,
                 "--head",
                 "refs/glintdiff/pr/origin/7/head",
                 "mcp"
@@ -1007,6 +1014,7 @@ mod tests {
         assert_eq!(runners.busy_mode(), None);
     }
 
+    #[cfg(unix)]
     fn git(dir: &Path, args: &[&str]) {
         let out = std::process::Command::new("git")
             .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
@@ -1024,6 +1032,7 @@ mod tests {
 
     /// A repository with one commit, a state directory for the trust file, and a stand-in
     /// opencode outside both that writes `made.txt` once an edit is allowed.
+    #[cfg(unix)]
     fn code_mode_repo() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path().canonicalize().unwrap();

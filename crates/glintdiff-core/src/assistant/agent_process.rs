@@ -107,7 +107,7 @@ impl AgentProcess {
     }
 
     /// Waits for the agent to end on its own.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn wait(&mut self) -> io::Result<ExitStatus> {
         let status = self.child.wait();
         self.agent_ended();

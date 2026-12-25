@@ -922,6 +922,12 @@ mod tests {
 
     #[test]
     fn every_mode_has_a_command_line_that_selects_it() {
+        // An absolute path, which on Windows has a drive.
+        let repo = Path::new(if cfg!(windows) {
+            r"C:\work\repo"
+        } else {
+            "/work/repo"
+        });
         for mode in DiffMode::value_variants() {
             let name = mode.to_possible_value().unwrap().get_name().to_string();
             let mut args = vec!["--mode", name.as_str()];
@@ -933,7 +939,7 @@ mod tests {
             // must select the same review when that binary parses it.
             let command = mcp_server_command(
                 Path::new("glintdiff"),
-                Path::new("/work/repo"),
+                repo,
                 Some("origin/main"),
                 &selection.target,
                 "--mcp",
@@ -944,7 +950,7 @@ mod tests {
                 .collect();
             let reparsed = parse(&shared).unwrap_or_else(|err| panic!("{name}: {err}"));
             assert_eq!(reparsed.target, selection.target, "--mode {name}");
-            assert_eq!(reparsed.repo.as_deref(), Some(Path::new("/work/repo")));
+            assert_eq!(reparsed.repo.as_deref(), Some(repo));
             assert_eq!(reparsed.base.as_deref(), Some("origin/main"));
         }
     }

@@ -2445,7 +2445,7 @@ fn project_files_refusal(agent: CodeAgent, workdir: &Path) -> Option<String> {
 }
 
 /// [`agent_command_for`], with an agent of GlintDiff's own for opencode made on the spot.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn agent_command(argv: &[String], private_dir: &PrivateDir, env: EnvLookup) -> Command {
     let owned =
         runs_program(argv, OPENCODE_PROGRAMS).then(|| OwnedAgent::new(OPENCODE_AGENT_PREFIX));
@@ -2491,7 +2491,7 @@ fn agent_environment_for(
 }
 
 /// [`agent_environment_for`], with an agent of GlintDiff's own for opencode made on the spot.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn agent_environment(
     argv: &[String],
     env: impl Fn(&str) -> Option<String>,
