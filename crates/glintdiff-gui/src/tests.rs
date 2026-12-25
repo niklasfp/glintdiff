@@ -13652,15 +13652,24 @@ fn the_worker_wakes_the_window_and_the_poll_hook_applies_the_answer() {
     assert_eq!(rt.state.selected_path.as_deref(), Some(PRICING_TEST));
 
     // The worker asks for a frame once it has answered; that frame's poll applies the answer.
+    // The worker queues an answer and wakes the window after that, so the wake for the file the
+    // test started with can come this late: the first wake need not be the one for this file. A
+    // frame is drawn for a wake only, as a window does.
     let waited = std::time::Instant::now();
-    while woken.load(Ordering::SeqCst) == 0 {
+    let mut seen = 0;
+    while seen == 0 || focused_path(&rt.state) != Some(PRICING_TEST) || rt.state.is_loading() {
         assert!(
             waited.elapsed() < std::time::Duration::from_secs(30),
-            "the worker never woke the window"
+            "the worker never woke the window for its answer"
         );
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        let now = woken.load(Ordering::SeqCst);
+        if now == seen {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            continue;
+        }
+        seen = now;
+        rt.frame(1.0 / 60.0);
     }
-    rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
     assert_eq!(focused_path(&rt.state), Some(PRICING_TEST));
     assert!(!rt.state.is_loading());
