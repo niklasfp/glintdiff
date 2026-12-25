@@ -916,7 +916,7 @@ mod tests {
     fn settings_that_cannot_be_read_ask_no_host_and_are_no_change() {
         let home = tempfile::tempdir().unwrap();
         let file = home.path().join("config.toml");
-        write(&file, "not toml [");
+        std::fs::write(&file, "not toml [").unwrap();
         let paths = ConfigPaths::for_file(&file);
         let (config, problem) = paths.load_or_defaults();
         assert!(problem.is_some());
