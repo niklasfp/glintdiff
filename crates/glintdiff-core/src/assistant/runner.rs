@@ -483,8 +483,7 @@ fn run_code_mode_turn(
     if let Some(refusal) = code_mode_refusal(&facts) {
         return Err(AssistantError::Config(refusal.sentence().to_string()));
     }
-    let workdir = workdir
-        .canonicalize()
+    let workdir = crate::paths::resolved(&workdir)
         .map_err(|e| AssistantError::Config(format!("Code Mode cannot start here: {e}.")))?;
     let before = WorkingTreeSnapshot::capture(&ws.git).ok();
     let turn = CodeTurn {

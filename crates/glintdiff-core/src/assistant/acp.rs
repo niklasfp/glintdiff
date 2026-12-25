@@ -1214,7 +1214,7 @@ fn call_targets(kind: PermissionKind, files: &[PathBuf], input: Option<&Value>) 
             .collect(),
         _ => files
             .iter()
-            .map(|path| path.display().to_string())
+            .map(|path| crate::paths::shown_in_tree(path))
             .collect(),
     }
 }

@@ -27,6 +27,7 @@ use super::patch_text::{self, Action, Chunk, Fit, Misfit};
 use super::permission_request::named_paths;
 use crate::MAX_FILE_BYTES;
 use crate::diff::{DiffLine, DiffLineKind, DiffOptions, FileDiff, compute_file_diff};
+use crate::paths::shown_in_tree;
 use crate::store::is_bidi_control;
 
 /// What a card says above the change.
@@ -297,13 +298,7 @@ pub(crate) fn proposed_change(
 
 /// `path` as the card names it: from the working tree where it lies in it, on one line.
 fn shown_path(workdir: &Path, path: &Path) -> String {
-    one_line(
-        &path
-            .strip_prefix(workdir)
-            .unwrap_or(path)
-            .display()
-            .to_string(),
-    )
+    one_line(&shown_in_tree(path.strip_prefix(workdir).unwrap_or(path)))
 }
 
 /// One change of a file: what it replaces and with what.
@@ -694,7 +689,9 @@ impl UnifiedDiff {
         // Git puts `a/` and `b/` before a name, others nothing, and Copilot only the letter
         // before an absolute path.
         let is_path = |name: &str| {
-            let bare = name.strip_prefix(['a', 'b']).filter(|n| n.starts_with('/'));
+            let bare = name
+                .strip_prefix(['a', 'b'])
+                .filter(|name| name.starts_with('/') || Path::new(name).is_absolute());
             [Some(name), bare, bare.map(|name| &name[1..])]
                 .into_iter()
                 .flatten()
@@ -1408,7 +1405,7 @@ impl<'a> Card<'a> {
             Some(inside) if inside == named => {}
             Some(inside) => self.note(format!(
                 "Through a link, this name leads to {}.",
-                one_line(&inside.display().to_string())
+                one_line(&shown_in_tree(&inside))
             )),
             None => self.note("Through a link, this name leads to no file of the worktree."),
         }
@@ -1976,7 +1973,7 @@ mod tests {
 
     fn tree() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap().join("tree");
+        let root = crate::paths::resolved(dir.path()).unwrap().join("tree");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/a.txt"), FILE).unwrap();
         (dir, root)
@@ -3195,12 +3192,15 @@ mod tests {
             "let a = \"\u{202e}evil\u{2066}\";\u{1b}[2J\u{200b}\u{7}\r x\u{2028}y\u{e0041}\n";
         let path = "src/\u{202e}txt.\u{1b}a\nb.rs";
         let shown = of_diffs(&root, &[path], &[sent(path, None, text)]);
+        // Windows allows no such name, so it does not say that the file is new, and no line has
+        // a number.
+        let number = if cfg!(windows) { "" } else { "1" };
         assert_eq!(
             lines(&shown),
-            [
-                "+1 let a = \"<U+202E>evil<U+2066>\";<U+001B>[2J<U+200B><U+0007><U+000D> \
+            [format!(
+                "+{number} let a = \"<U+202E>evil<U+2066>\";<U+001B>[2J<U+200B><U+0007><U+000D> \
               x<U+2028>y<U+E0041>"
-            ]
+            )]
         );
         assert_eq!(
             drawn(&shown)[0],
@@ -3272,6 +3272,7 @@ mod tests {
         std::fs::write(root.join(".git/config"), "secret one\n").unwrap();
         std::fs::write(root.join("bin.dat"), b"\xff\xfeone").unwrap();
         let outside = dir.path().join("secret.txt").display().to_string();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut paths = vec![
             (outside.as_str(), "not in the worktree"),
             ("../secret.txt", "not in the worktree"),

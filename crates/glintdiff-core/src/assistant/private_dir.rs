@@ -489,23 +489,29 @@ impl Drop for PrivateDir {
 ///   script in front of it) runs by name comes from the working tree either.
 #[derive(Debug)]
 pub(crate) struct RepoHost {
+    /// The working tree as the agent is given it.
     workdir: PathBuf,
+    /// The same as the system resolves it, which other paths are compared with.
+    resolved: PathBuf,
 }
 
 impl RepoHost {
     /// The host for the working tree `workdir`, which must be a directory.
     pub(crate) fn new(workdir: &Path) -> io::Result<Self> {
-        let workdir = workdir.canonicalize()?;
-        if !workdir.is_dir() {
+        let resolved = workdir.canonicalize()?;
+        if !resolved.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::NotADirectory,
                 "the working tree is not a directory",
             ));
         }
-        Ok(Self { workdir })
+        Ok(Self {
+            workdir: crate::paths::plain(resolved.clone()),
+            resolved,
+        })
     }
 
-    /// The working tree, canonical.
+    /// The working tree with its links resolved, as programs are given it.
     pub(crate) fn path(&self) -> &Path {
         &self.workdir
     }
@@ -587,7 +593,11 @@ impl RepoHost {
         if path.is_absolute() {
             // The program the working tree holds is never the one started, however it is
             // named: a link inside it that leads out is inside it too.
-            if path.starts_with(&self.workdir) || self.lies_inside(path) {
+            if [&self.workdir, &self.resolved]
+                .iter()
+                .any(|tree| path.starts_with(tree))
+                || self.lies_inside(path)
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "the command lies inside the working tree the agent would change; give a \
@@ -636,7 +646,7 @@ impl RepoHost {
         for name in missing.iter().rev() {
             resolved.push(name);
         }
-        resolved.starts_with(&self.workdir)
+        resolved.starts_with(&self.resolved)
     }
 }
 
@@ -776,7 +786,7 @@ pub(crate) fn inside_repository(root: &Path, repository: &Path) -> Option<String
              started in a directory of its own outside the repository, so that nothing in the \
              repository reaches it except through the review tools. Set {} to a directory \
              outside the repository.",
-            root.display(),
+            crate::paths::plain(root).display(),
             temp_variable()
         )
     })
@@ -1456,7 +1466,7 @@ mod repo_host_tests {
         // The working tree as written with a detour is the same directory.
         let spelled = workdir.join(".").join("..").join("repo");
         let host = RepoHost::new(&spelled).unwrap();
-        assert_eq!(host.path(), workdir.canonicalize().unwrap());
+        assert_eq!(host.path(), crate::paths::resolved(&workdir).unwrap());
 
         let mut command = Command::new("agent");
         command
@@ -1722,6 +1732,7 @@ mod repo_host_tests {
         // canonical form (`/tmp` and `/private/tmp`).
         let later = workdir.join("node_modules/.bin");
         let elsewhere = scratch.path().join("tools/later/bin");
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut entries = vec![later.clone(), outside.clone(), elsewhere.clone()];
         #[cfg(unix)]
         {

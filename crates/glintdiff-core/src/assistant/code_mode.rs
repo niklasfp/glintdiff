@@ -1448,6 +1448,7 @@ pub fn reads_need_asking(workdir: &Path, paths: &[PathBuf]) -> bool {
 /// ignored.
 fn reads_unasked(workdir: &Path, paths: &[PathBuf]) -> Option<bool> {
     let root = workdir.canonicalize().ok()?;
+    let given = crate::paths::plain(root.clone());
     let mut forms: Vec<(PathBuf, bool)> = Vec::new();
     let mut seen: Vec<&PathBuf> = Vec::new();
     for path in paths {
@@ -1460,7 +1461,11 @@ fn reads_unasked(workdir: &Path, paths: &[PathBuf]) -> Option<bool> {
             .ok()?
             .is_dir();
         let written: PathBuf = match path.is_absolute() {
-            true => path.strip_prefix(&root).ok()?,
+            // An agent writes it from the working tree as it was given that.
+            true => path
+                .strip_prefix(&root)
+                .or_else(|_| path.strip_prefix(&given))
+                .ok()?,
             false => path,
         }
         .components()
@@ -2482,7 +2487,9 @@ mod tests {
         assert!(!covers(&["githooks/pre-commit"]));
         assert!(!covers(&["githooks"]));
         assert!(!covers(&["GitHooks/pre-commit"]));
-        let absolute = repo.canonicalize().unwrap().join("githooks/post-merge");
+        let absolute = crate::paths::resolved(&repo)
+            .unwrap()
+            .join("githooks/post-merge");
         assert!(!covers(&[absolute.to_str().unwrap()]));
         assert_eq!(
             kept_from_session(&repo, Path::new("githooks/pre-push")),
@@ -2540,7 +2547,7 @@ mod tests {
     /// A repository, canonical, with files that are tracked, ignored in each way Git has, and
     /// named like environment files.
     fn repo_with_private_files(dir: &Path) -> PathBuf {
-        let dir = dir.canonicalize().unwrap();
+        let dir = crate::paths::resolved(dir).unwrap();
         let repo = dir.join("repo");
         std::fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q"]);
@@ -2687,7 +2694,7 @@ mod tests {
         for precompose in ["true", "false"] {
             for (rule, on_disk) in [(composed, decomposed), (decomposed, composed)] {
                 let scratch = tempfile::tempdir().unwrap();
-                let repo = scratch.path().canonicalize().unwrap().join("repo");
+                let repo = crate::paths::resolved(scratch.path()).unwrap().join("repo");
                 std::fs::create_dir(&repo).unwrap();
                 git(&repo, &["init", "-q"]);
                 git(&repo, &["config", "core.precomposeUnicode", precompose]);
@@ -2716,7 +2723,7 @@ mod tests {
 
         // A form that is tracked does not excuse another that is ignored.
         let scratch = tempfile::tempdir().unwrap();
-        let repo = scratch.path().canonicalize().unwrap().join("repo");
+        let repo = crate::paths::resolved(scratch.path()).unwrap().join("repo");
         std::fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q"]);
         write(&repo, ".gitignore", &format!("{decomposed}\n"));
@@ -2857,7 +2864,9 @@ mod tests {
         let repo = repo_with_private_files(scratch.path());
         git(&repo, &["rm", "-q", "-f", "--cached", "sub"]);
         git(&repo, &["commit", "-q", "-m", "First"]);
-        let linked = scratch.path().canonicalize().unwrap().join("linked");
+        let linked = crate::paths::resolved(scratch.path())
+            .unwrap()
+            .join("linked");
         git(&repo, &["worktree", "add", "-q", linked.to_str().unwrap()]);
         for path in ["excluded.txt", "everywhere.txt", "ignored.txt", "notes.txt"] {
             write(&linked, path, "text\n");
@@ -3012,7 +3021,7 @@ mod tests {
         let repo = scratch.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         gix::init(&repo).unwrap();
-        let repo = repo.canonicalize().unwrap();
+        let repo = crate::paths::resolved(&repo).unwrap();
         let trust_file = scratch.path().join("state/code_mode_trust.json");
         let mut disk = CodeModeDisk::default();
         assert_eq!(disk.facts(&repo), None);
