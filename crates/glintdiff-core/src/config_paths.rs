@@ -910,7 +910,14 @@ mod tests {
         let paths = ConfigPaths::from_env(&env(Platform::MacOs, home.path()));
         assert_eq!(paths.old_file_in_use(), None);
         assert!(paths.load().is_err());
-        // Whoever goes on without them asks no host for link patterns.
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_ask_no_host_and_are_no_change() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("config.toml");
+        write(&file, "not toml [");
+        let paths = ConfigPaths::for_file(&file);
         let (config, problem) = paths.load_or_defaults();
         assert!(problem.is_some());
         assert_eq!(
