@@ -1346,11 +1346,29 @@ fn kept_from_session_in(root: &Path, hooks: Option<&Path>, path: &Path) -> Optio
     None
 }
 
-/// Whether the name of a part of a path is `kept`, without regard to case, where a `*` in
-/// `kept` stands for any text of at least one character.
+/// `name` in a form that two names share when a file system can take them for one. macOS
+/// ignores more than the case of A to Z: `ſ` is an `s` there, the Kelvin sign a `k`, `ﬁ` the two
+/// letters and `ß` two `s`, `Ä` is `ä`, and an accent may stand apart from its letter. It joins
+/// a few names that no file system does (`ı` and `i`), which are asked about once too often.
+///
+/// The names of the environment files and of `.git` need none of it: none of their letters has
+/// another form than its capital.
+fn folded(name: &str) -> String {
+    let apart = gix::utils::str::decompose(name.into());
+    // By way of the capitals, which is where the special letters become ordinary ones.
+    apart
+        .chars()
+        .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Whether the name of a part of a path is `kept`, without regard to case ([`folded`]), where
+/// a `*` in `kept` stands for any text of at least one character.
 fn name_matches(name: &str, kept: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    let kept = kept.to_ascii_lowercase();
+    let name = folded(name);
+    let kept = folded(kept);
     match kept.split_once('*') {
         None => name == kept,
         Some((head, tail)) => {
@@ -1359,14 +1377,19 @@ fn name_matches(name: &str, kept: &str) -> bool {
     }
 }
 
-/// Whether `path` is `prefix` or lies below it, each part compared without regard to case.
+/// Whether `path` is `prefix` or lies below it, each part compared without regard to case
+/// ([`folded`]).
 fn starts_with_ignoring_case(path: &Path, prefix: &Path) -> bool {
     let mut parts = path.components();
     prefix.components().all(|want| {
         parts
             .next()
-            .is_some_and(|part| part.as_os_str().eq_ignore_ascii_case(want.as_os_str()))
+            .is_some_and(|part| same_name(part.as_os_str(), want.as_os_str()))
     })
+}
+
+fn same_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    folded(&a.to_string_lossy()) == folded(&b.to_string_lossy())
 }
 
 #[cfg(unix)]
@@ -2462,6 +2485,17 @@ mod tests {
             kept_from_session(&repo, Path::new(".mcp.json")),
             Some(DOT_REASON)
         );
+        // The same names to a file system that ignores case as macOS does.
+        for spelled in [
+            "mi\u{17f}e.toml",
+            "mi\u{17f}e.dev.toml",
+            "tools/Mi\u{17f}E/config.toml",
+            "opencode.j\u{17f}on",
+            "AGENT\u{17f}.md",
+            "lefthoo\u{212a}.yml",
+        ] {
+            assert!(!covers(&[spelled]), "{spelled}");
+        }
         // Other spellings of such a name on Windows, and the names of other files elsewhere.
         for spelled in [
             "mise.toml::$DATA",
@@ -2476,6 +2510,8 @@ mod tests {
             let whole = whole.to_str().unwrap();
             assert_eq!(covers(&[whole]), !cfg!(windows), "{whole:?}");
         }
+        let whole = crate::paths::resolved(&repo).unwrap().join("src/lib.rs");
+        assert!(covers(&[whole.to_str().unwrap()]), "{whole:?}");
         // Each name has its reason.
         for kept in KEPT_FROM_SESSION {
             assert!(!kept.reason.is_empty(), "{}", kept.name);
@@ -2524,6 +2560,23 @@ mod tests {
         std::fs::create_dir_all(repo.join("githooks")).unwrap();
         assert!(!covers(&["GITHOOKS/pre-commit"]));
         assert!(covers(&["src/githooks.rs"]));
+
+        // Any name can be the one of that directory.
+        let text = std::fs::read_to_string(&config).unwrap();
+        let text = text.replace("= githooks", "= Prüfung/off-kißhooks");
+        std::fs::write(&config, text).unwrap();
+        for hook in [
+            "Prüfung/off-kißhooks/pre-commit",
+            "PRÜFUNG/OFF-KISSHOOKS/pre-commit",
+            "pru\u{308}fung/o\u{fb00}-\u{212a}i\u{17f}\u{17f}hook\u{17f}/pre-commit",
+        ] {
+            assert_eq!(
+                kept_from_session(&repo, Path::new(hook)),
+                Some(HOOKS_REASON),
+                "{hook}"
+            );
+        }
+        assert!(covers(&["Prufung/off-kisshooks/pre-commit"]));
     }
 
     #[cfg(unix)]
