@@ -237,10 +237,8 @@ times, so those two platforms run once a night and on request, not on every push
 | --- | --- | --- |
 | Pull request (not a draft) | Linux | the workspaces the pull request touches |
 | Push to `main` | Linux | the workspaces the pushed commits touch |
-| Nightly, 02:17 UTC, the head of `main` | Linux, macOS, and Windows for the desktop workspace | the workspaces touched since the last nightly, both after one that failed, none when `main` has not changed since |
+| Nightly, 02:17 UTC, the head of `main` | Linux, Windows and macOS | the workspaces touched since the last nightly, both after one that failed, none when `main` has not changed since |
 | Started by hand, any branch | the same three | both workspaces, whatever the branch changes |
-
-The root workspace has no Windows job on any trigger.
 
 To see a branch pass on Windows and macOS before it is merged, start the workflow by hand for
 that branch, then pick the run it started:
@@ -319,11 +317,10 @@ are listed newest first; open the newest run that has *Artifacts* at the bottom 
 | macOS arm64 | `glintdiff-<version>-aarch64-apple-darwin.tar.gz` | `glintdiff-gui-<version>-aarch64-apple-darwin.zip` (`GlintDiff.app`) |
 | Windows x86_64 | — | `glintdiff-gui-<version>-x86_64-pc-windows-msvc.zip` |
 
-The root workspace has no Windows job on any trigger, so a nightly's Windows runner would have to
-build `glintdiff.exe` beside the desktop app in the desktop job: measured, that build took 12.3
-minutes on top of a cold Windows night that already used 44 of the desktop job's minutes, and a
-fully cold night is the likely one (see the cache note above). Windows therefore gets the desktop
-archive only; the terminal archive for Windows is still built by a release.
+On Windows the root workspace is checked and tested, and nothing more: a release build of
+`glintdiff.exe` takes about 12 minutes there on a cold night, and a fully cold night is the likely
+one (see the cache note above). Windows therefore gets the desktop archive only; the terminal
+archive for Windows is still built by a release.
 
 `<version>` is `<cargo version>-nightly.<yyyymmdd>.<short sha>`: the version in `Cargo.toml`, the
 UTC date of the commit the run built and the first seven characters of that commit. So
