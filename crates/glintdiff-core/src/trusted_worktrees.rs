@@ -340,7 +340,7 @@ mod tests {
         /// A home folder of the test's own, never the real one.
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let home = dir.path().canonicalize().unwrap().join("home");
+            let home = crate::paths::resolved(dir.path()).unwrap().join("home");
             let paths = ConfigPaths::from_env(&PathEnv {
                 platform: Platform::Unix,
                 home: Some(home),
@@ -351,7 +351,7 @@ mod tests {
 
         fn file(&self) -> &Path {
             let file = self.paths.code_mode_trust_file().unwrap();
-            assert!(file.starts_with(self.dir.path().canonicalize().unwrap()));
+            assert!(file.starts_with(crate::paths::resolved(self.dir.path()).unwrap()));
             file
         }
 
@@ -382,11 +382,14 @@ mod tests {
             .list()
             .rows()
             .iter()
-            .map(|r| (r.label.as_str(), r.missing, r.open))
+            .map(|r| (r.label.clone(), r.missing, r.open))
             .collect();
+        // The scratch paths are those of Unix, also where the system writes what follows `~/`
+        // in another way.
+        let shown = |name: &str| format!("~/{}", Path::new("work").join(name).display());
         assert_eq!(
             rows,
-            [("~/work/repo", false, true), ("~/work/gone", true, false)]
+            [(shown("repo"), false, true), (shown("gone"), true, false)]
         );
         assert_eq!(list.list().placeholder(), None);
         assert_eq!(list.list().notice(), None);

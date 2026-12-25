@@ -45,6 +45,7 @@ pub mod mcp_client;
 pub mod nav;
 pub mod overview;
 pub mod overview_rail;
+pub mod paths;
 pub mod preview;
 mod preview_codecs;
 pub mod preview_html;

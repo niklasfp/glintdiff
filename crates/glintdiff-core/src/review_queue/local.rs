@@ -66,9 +66,7 @@ impl KnownClones {
             known.push(KnownClone {
                 path: path.clone(),
                 remotes: hosted_remotes(&git),
-                repository: git
-                    .git_common_dir()
-                    .canonicalize()
+                repository: crate::paths::resolved(git.git_common_dir())
                     .unwrap_or_else(|_| git.git_common_dir().to_path_buf()),
                 db: ReviewStore::default_db_path(git.git_common_dir()),
             });
@@ -288,7 +286,7 @@ mod tests {
             LocalFacts {
                 clone: Some(app.clone()),
                 remote: Some("upstream".to_string()),
-                repository: Some(app.join(".git").canonicalize().unwrap()),
+                repository: Some(crate::paths::resolved(&app.join(".git")).unwrap()),
                 reviewed_files: 1,
                 flagged_files: 1,
                 open_comments: 2,

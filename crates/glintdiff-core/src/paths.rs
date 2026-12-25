@@ -1,0 +1,133 @@
+//! Paths as people and other programs write them.
+//!
+//! Resolving a path on Windows yields one like `\\?\C:\work\repo`. The standard library reads
+//! it, but nobody writes a folder so, Git makes none there, and a program that is started
+//! through `cmd.exe` cannot have it as its directory. A resolved path that is shown, stored or
+//! handed to a program is therefore made here. Two paths that are only compared, both resolved,
+//! need nothing of it.
+
+use std::io;
+use std::path::{Component, MAIN_SEPARATOR, Path, PathBuf};
+
+/// `path` with its links resolved, as one writes it by hand.
+pub fn resolved(path: &Path) -> io::Result<PathBuf> {
+    path.canonicalize().map(plain)
+}
+
+/// `path` without the `\\?\` in front, where it names the same file without it. Any other path,
+/// and every path of another system, as it is.
+pub fn plain(path: PathBuf) -> PathBuf {
+    match path.to_str().filter(|_| cfg!(windows)).and_then(plain_text) {
+        Some(text) => PathBuf::from(text),
+        None => path,
+    }
+}
+
+/// `path`, which lies in the working tree or is relative to it, as Git and the lists of files
+/// write it: with `/`. A path that starts at a drive or at the root is shown as it is.
+pub(crate) fn shown_in_tree(path: &Path) -> String {
+    let text = path.display().to_string();
+    let from_a_root = path
+        .components()
+        .any(|part| matches!(part, Component::Prefix(_) | Component::RootDir));
+    match cfg!(windows) && !from_a_root {
+        true => text.replace(MAIN_SEPARATOR, "/"),
+        false => text,
+    }
+}
+
+/// The path of Windows `path` without its `\\?\`, or `None` when it has none or needs it.
+fn plain_text(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(r"\\?\")?;
+    let (start, names) = match rest.strip_prefix(r"UNC\") {
+        Some(share) => (r"\\".to_string(), share),
+        None => {
+            let (drive, names) = rest.split_at_checked(3)?;
+            let mut letters = drive.chars();
+            let is_drive = letters.next()?.is_ascii_alphabetic() && letters.as_str() == r":\";
+            (is_drive.then(|| drive.to_string())?, names)
+        }
+    };
+    names
+        .split('\\')
+        .all(means_itself)
+        .then(|| format!("{start}{names}"))
+}
+
+/// Whether Windows takes the name as it is written: without `\\?\` it leaves out a dot or a
+/// space at the end, and takes the name of a device, with any extension, for the device.
+fn means_itself(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let stem = stem.to_ascii_uppercase();
+    let numbered = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|n| {
+            matches!(n, "0" | "¹" | "²" | "³") || matches!(n.as_bytes(), [b'1'..=b'9'])
+        });
+    let device = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    );
+    !name.ends_with(['.', ' ']) && !name.contains('/') && !device && !numbered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_resolved_path_of_windows_is_written_as_by_hand_where_it_means_the_same() {
+        for (path, written) in [
+            (r"\\?\C:\work\repo", r"C:\work\repo"),
+            (r"\\?\d:\", r"d:\"),
+            (
+                r"\\?\C:\work\.git\con-fig\nul-a.txt",
+                r"C:\work\.git\con-fig\nul-a.txt",
+            ),
+            (r"\\?\UNC\server\share\repo", r"\\server\share\repo"),
+            (r"\\?\C:\æøå\COM10", r"C:\æøå\COM10"),
+        ] {
+            assert_eq!(plain_text(path).as_deref(), Some(written), "{path}");
+        }
+        for path in [
+            r"C:\work\repo",
+            "/work/repo",
+            r"\\server\share",
+            r"\\?\Volume{0f}\repo",
+            r"\\?\C:",
+            r"\\?\æ:\x",
+            r"\\?\C:\work\ends.",
+            r"\\?\C:\work\ends \repo",
+            r"\\?\C:\work\..\repo",
+            r"\\?\C:\work\nul",
+            r"\\?\C:\work\Aux.txt\x",
+            r"\\?\C:\work\com1",
+            r"\\?\C:\a/b",
+        ] {
+            assert_eq!(plain_text(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_folder_is_resolved_to_a_path_other_programs_take() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("repo");
+        std::fs::create_dir(&folder).unwrap();
+        let found = resolved(&folder.join("..").join("repo")).unwrap();
+        assert_eq!(
+            found.canonicalize().unwrap(),
+            folder.canonicalize().unwrap()
+        );
+        assert!(!found.display().to_string().contains('?'), "{found:?}");
+        assert!(resolved(&folder.join("gone")).is_err());
+    }
+
+    #[test]
+    fn a_path_in_the_tree_is_shown_as_git_writes_it() {
+        let file: PathBuf = ["src", "ui", "a.txt"].iter().collect();
+        assert_eq!(shown_in_tree(&file), "src/ui/a.txt");
+        let whole = std::env::temp_dir().join("a.txt");
+        assert_eq!(shown_in_tree(&whole), whole.display().to_string());
+    }
+}

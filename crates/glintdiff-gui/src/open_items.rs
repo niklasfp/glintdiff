@@ -521,7 +521,9 @@ impl AppState {
             return;
         }
         // A path that cannot be resolved is compared as it is written.
-        let resolved = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let resolved = |path: &Path| {
+            glintdiff_core::paths::resolved(path).unwrap_or_else(|_| path.to_path_buf())
+        };
         let (tree, repository) = (resolved(workdir), resolved(&context.git_common_dir));
         let open = self
             .open_items

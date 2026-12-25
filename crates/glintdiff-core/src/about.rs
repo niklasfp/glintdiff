@@ -11,7 +11,7 @@
 //! is plain text a reviewer can paste into an issue; paths under the home folder are shortened
 //! to `~` first.
 
-use std::path::Path;
+use std::path::{MAIN_SEPARATOR, Path};
 
 use crate::{APP_GIT_SHA, APP_VERSION};
 
@@ -214,7 +214,9 @@ pub fn shorten_home(path: &Path, home: Option<&Path>) -> String {
         return path.display().to_string();
     };
     match path.strip_prefix(home) {
-        Ok(rest) if !rest.as_os_str().is_empty() => format!("~/{}", rest.display()),
+        Ok(rest) if !rest.as_os_str().is_empty() => {
+            format!("~{MAIN_SEPARATOR}{}", rest.display())
+        }
         _ => path.display().to_string(),
     }
 }
@@ -507,41 +509,59 @@ mod tests {
         assert_eq!(AboutTab::from_digit('4'), None);
     }
 
+    /// `path` as the system the test runs on writes it: an absolute path of Windows has a drive.
+    fn native(path: &str) -> String {
+        let drive = if cfg!(windows) && path.starts_with('/') {
+            "C:"
+        } else {
+            ""
+        };
+        format!(
+            "{drive}{}",
+            path.replace('/', std::path::MAIN_SEPARATOR_STR)
+        )
+    }
+
     #[test]
     fn the_diagnostics_shorten_the_home_folder_and_keep_other_paths() {
-        let home = Path::new("/Users/ada");
+        let shorten = |path: &str, home: Option<&str>| {
+            let home = home.map(native);
+            shorten_home(Path::new(&native(path)), home.as_deref().map(Path::new))
+        };
+        let home = Some("/Users/ada");
         assert_eq!(
-            shorten_home(
-                Path::new("/Users/ada/.config/glintdiff/config.toml"),
-                Some(home)
-            ),
-            "~/.config/glintdiff/config.toml"
+            shorten("/Users/ada/.config/glintdiff/config.toml", home),
+            native("~/.config/glintdiff/config.toml")
         );
-        // The home folder itself is shown as it is; there is no `/` to put after `~`.
-        assert_eq!(shorten_home(home, Some(home)), "/Users/ada");
+        // The home folder itself is shown as it is; there is no name to put after `~`.
+        assert_eq!(shorten("/Users/ada", home), native("/Users/ada"));
         assert_eq!(
-            shorten_home(Path::new("/etc/glintdiff.toml"), Some(home)),
-            "/etc/glintdiff.toml"
+            shorten("/etc/glintdiff.toml", home),
+            native("/etc/glintdiff.toml")
         );
         // A relative home is no anchor.
         assert_eq!(
-            shorten_home(Path::new("Users/ada/file"), Some(Path::new("Users/ada"))),
-            "Users/ada/file"
+            shorten("Users/ada/file", Some("Users/ada")),
+            native("Users/ada/file")
         );
-        assert_eq!(shorten_home(Path::new("/x/y"), None), "/x/y");
+        assert_eq!(shorten("/x/y", None), native("/x/y"));
+        let (file, home) = (native("/Users/ada/c.toml"), native("/Users/ada"));
+        let home = Some(Path::new(&home));
         assert_eq!(
-            config_label(Some(Path::new("/Users/ada/c.toml")), Some(home)),
-            "~/c.toml"
+            config_label(Some(Path::new(&file)), home),
+            native("~/c.toml")
         );
-        assert_eq!(config_label(None, Some(home)), "no configuration folder");
+        assert_eq!(config_label(None, home), "no configuration folder");
     }
 
     #[test]
     fn the_diagnostics_rows_keep_their_order_and_the_frontends_own_rows() {
         let rows = diagnostics(
             "Glint Dark",
-            Some(Path::new("/Users/ada/.config/glintdiff/config.toml")),
-            Some(Path::new("/Users/ada")),
+            Some(Path::new(&native(
+                "/Users/ada/.config/glintdiff/config.toml",
+            ))),
+            Some(Path::new(&native("/Users/ada"))),
             &[DiagnosticRow::new("Renderer", "CPU")],
         );
         let labels: Vec<&str> = rows.iter().map(|row| row.label).collect();
@@ -553,7 +573,7 @@ mod tests {
         assert_eq!(rows[1].value, APP_GIT_SHA);
         assert_eq!(rows[3].value, "CPU");
         assert_eq!(rows[4].value, "Glint Dark");
-        assert_eq!(rows[5].value, "~/.config/glintdiff/config.toml");
+        assert_eq!(rows[5].value, native("~/.config/glintdiff/config.toml"));
         assert!(!rows[2].value.is_empty());
         assert!(!rows[2].value.contains('/'));
     }

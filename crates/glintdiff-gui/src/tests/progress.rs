@@ -110,7 +110,7 @@ fn a_file_that_changed_since_it_was_marked_counts_nowhere_while_its_review_is_op
     frames(&mut rt);
     rt.update(|s, _| s.toggle_focused_file_reviewed());
     frames(&mut rt);
-    let row = worktree_key(&app.canonicalize().unwrap());
+    let row = worktree_key(&glintdiff_core::paths::resolved(&app).unwrap());
     let on_home = |rt: &mut Runtime<AppState>| {
         rt.update(|s, _| {
             if !s.shows_home() {
@@ -170,7 +170,7 @@ fn the_count_of_a_detached_worktree_is_not_said_of_another_commit() {
     frames(&mut rt);
     rt.update(|s, _| s.toggle_focused_file_reviewed());
     frames(&mut rt);
-    let row = worktree_key(&app.canonicalize().unwrap());
+    let row = worktree_key(&glintdiff_core::paths::resolved(&app).unwrap());
     let on_home = |rt: &mut Runtime<AppState>| {
         rt.update(|s, _| {
             s.toggle_home();

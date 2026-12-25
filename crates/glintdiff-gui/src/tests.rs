@@ -6236,11 +6236,11 @@ fn frames(rt: &mut Runtime<AppState>) {
 /// The working tree of the open repository, through links.
 fn open_repository_path(state: &AppState) -> Option<std::path::PathBuf> {
     let ws = state.workspace.as_ref()?;
-    std::fs::canonicalize(ws.git.workdir()).ok()
+    glintdiff_core::paths::resolved(ws.git.workdir()).ok()
 }
 
 fn canonical(path: &Path) -> std::path::PathBuf {
-    std::fs::canonicalize(path).unwrap()
+    glintdiff_core::paths::resolved(path).unwrap()
 }
 
 /// The recent list as it is in its file under `home`.

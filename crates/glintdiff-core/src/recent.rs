@@ -123,7 +123,7 @@ impl RecentRepositories {
                 .repositories
                 .into_iter()
                 .map(|entry| RecentRepository {
-                    path: PathBuf::from(entry.path),
+                    path: crate::paths::plain(PathBuf::from(entry.path)),
                     opened_at: entry.opened_at,
                 }),
         )
@@ -341,9 +341,7 @@ pub fn glance(path: &Path) -> RepositoryGlance {
     };
     let common_dir = git.git_common_dir();
     RepositoryGlance::Present {
-        common_dir: common_dir
-            .canonicalize()
-            .unwrap_or_else(|_| common_dir.to_path_buf()),
+        common_dir: crate::paths::resolved(common_dir).unwrap_or_else(|_| common_dir.to_path_buf()),
         // The list links no issue keys, so it needs none of the repository's patterns.
         worktrees: list_worktrees(&git, &LinkResolver::default()).unwrap_or_default(),
     }
@@ -605,7 +603,9 @@ mod tests {
                 if path.is_dir() {
                     walk(&path, root, out);
                 } else {
-                    out.push(path.strip_prefix(root).unwrap().display().to_string());
+                    out.push(crate::paths::shown_in_tree(
+                        path.strip_prefix(root).unwrap(),
+                    ));
                 }
             }
         }
@@ -868,7 +868,7 @@ mod tests {
     #[test]
     fn a_glance_lists_the_worktrees_of_the_repository() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::paths::resolved(dir.path()).unwrap();
         let repo = repository(&root, "example-app", "main");
         let linked = root.join("export-worktree");
         git(
@@ -909,7 +909,7 @@ mod tests {
     #[test]
     fn a_repository_opened_in_several_worktrees_is_listed_once() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::paths::resolved(dir.path()).unwrap();
         let app = repository(&root, "example-app", "main");
         let linked = root.join("export-worktree");
         git(
@@ -975,7 +975,7 @@ mod tests {
     #[test]
     fn an_entry_not_looked_at_yet_joins_the_repository_that_names_it() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::paths::resolved(dir.path()).unwrap();
         let repo = repository(&root, "example-app", "main");
         let linked = root.join("export-worktree");
         git(
@@ -1011,7 +1011,7 @@ mod tests {
     #[test]
     fn a_bare_repository_is_called_after_its_folder() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::paths::resolved(dir.path()).unwrap();
         let source = repository(&root, "source", "main");
         for (bare, name) in [("platform.git", "platform"), ("shop/.bare", "shop")] {
             let bare = root.join(bare);
@@ -1045,7 +1045,7 @@ mod tests {
     #[test]
     fn what_waits_uncommitted_is_counted_per_working_tree_and_nothing_is_written() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::paths::resolved(dir.path()).unwrap();
         let repo = repository(&root, "example-app", "main");
         std::fs::write(repo.join("moved.md"), "one\ntwo\nthree\nfour\n").unwrap();
         std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();

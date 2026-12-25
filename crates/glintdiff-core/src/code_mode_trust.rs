@@ -65,7 +65,7 @@ pub struct CodeModeTrust {
 /// The key a worktree is trusted under: its working tree's canonical path. `None` when the
 /// directory cannot be resolved (it is gone), which is never trusted.
 pub fn trust_key(workdir: &Path) -> Option<PathBuf> {
-    workdir.canonicalize().ok()
+    crate::paths::resolved(workdir).ok()
 }
 
 /// The path the worktree whose working tree is `workdir` is listed as, also when its folder is
@@ -173,7 +173,7 @@ impl CodeModeTrust {
         }
         let mut worktrees: Vec<TrustedWorktree> = Vec::new();
         for entry in stored.worktrees {
-            let path = PathBuf::from(entry.path);
+            let path = crate::paths::plain(PathBuf::from(entry.path));
             if !path.is_absolute() || worktrees.iter().any(|w| w.path == path) {
                 continue;
             }
@@ -526,7 +526,10 @@ mod tests {
         CodeModeTrust::trust(&file, &linked, now).unwrap();
         let list = CodeModeTrust::load(&file);
         assert_eq!(list.worktrees().len(), 2);
-        assert_eq!(list.worktrees()[0].path, linked.canonicalize().unwrap());
+        assert_eq!(
+            list.worktrees()[0].path,
+            crate::paths::resolved(&linked).unwrap()
+        );
 
         CodeModeTrust::revoke(&file, &main).unwrap();
         assert!(!CodeModeTrust::is_trusted_in(Some(&file), &main));

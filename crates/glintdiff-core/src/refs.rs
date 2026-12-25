@@ -315,10 +315,10 @@ fn row_name(repo: &gix::Repository, path: Option<&Path>, id: &str) -> String {
         .unwrap_or_else(|| id.to_string())
 }
 
-/// The path as it is on disk, canonical where that is possible: two rows of the same directory
-/// compare equal however the symlinks above it are written.
+/// The path as it is on disk, its links resolved where that is possible: two rows of the same
+/// directory compare equal however the symlinks above it are written.
 fn absolute(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    crate::paths::resolved(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -1815,6 +1815,11 @@ mod tests {
         let rows = list(&repo_dir);
         assert_eq!(rows.len(), 2);
         assert!(rows[0].is_main && rows[0].is_current);
+        // Shown, copied and opened: as one writes a path, not the `\\?\C:\…` of Windows.
+        for row in &rows {
+            let path = row.path.as_ref().unwrap().display().to_string();
+            assert!(!path.contains('?'), "{path}");
+        }
         let linked_row = rows.iter().find(|r| !r.is_main).unwrap();
         assert_eq!(linked_row.head_branch.as_deref(), Some("feat/linked"));
         assert!(!linked_row.is_current);

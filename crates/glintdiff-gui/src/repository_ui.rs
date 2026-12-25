@@ -295,7 +295,7 @@ fn probe_folder(
     if current_open.is_some_and(|open| same_folder(open, &root)) {
         ProbeOutcome::AlreadyOpen { root, open_for }
     } else {
-        let tree = root.canonicalize().unwrap_or_else(|_| root.clone());
+        let tree = glintdiff_core::paths::resolved(&root).unwrap_or_else(|_| root.clone());
         ProbeOutcome::Ready {
             root,
             tree,
